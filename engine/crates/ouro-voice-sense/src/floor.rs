@@ -178,6 +178,22 @@ pub fn mulaw_to_pcm16(byte: u8) -> i16 {
     signed.clamp(i16::MIN as i32, i16::MAX as i32) as i16
 }
 
+/// Encodes one signed 16-bit linear PCM sample as an ITU-T G.711 mu-law byte (the inverse of
+/// [`mulaw_to_pcm16`]).
+pub fn pcm16_to_mulaw(sample: i16) -> u8 {
+    const BIAS: i32 = 0x84;
+    const CLIP: i32 = 32_635;
+    let linear = i32::from(sample);
+    let sign = if linear < 0 { 0x80 } else { 0x00 };
+    let magnitude = linear.abs().min(CLIP) + BIAS;
+    let mut exponent = 7;
+    while exponent > 0 && magnitude & (1 << (exponent + 7)) == 0 {
+        exponent -= 1;
+    }
+    let mantissa = (magnitude >> (exponent + 3)) & 0x0f;
+    !((sign | (exponent << 4) | mantissa) as u8)
+}
+
 /// Computes normalized RMS energy in `[0.0, 1.0]` for an 8-bit mu-law audio frame.
 pub fn mulaw_rms_energy(samples: &[u8]) -> f64 {
     if samples.is_empty() {

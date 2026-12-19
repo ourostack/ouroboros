@@ -1,20 +1,23 @@
-//! `sense-voice`: Twilio Media Streams / OpenAI Realtime SIP sense binary. Configured by CLI
-//! arguments and files only (zero environment variables).
+//! `sense-voice`: phone calls over Twilio Media Streams with OpenAI Realtime as the call's ears
+//! and voice. Configured by CLI arguments and files only (zero environment variables).
 //!
-//! No live media bridge ships in this binary yet, so it runs with `UnconfiguredCallControl`:
-//! it reports `needs_config`, refuses incoming calls, and answers speech and call control with
-//! an explicit `unavailable` error rather than a receipt for something that never happened.
+//! With a Twilio account SID, auth token and OpenAI API key that check out, it runs the live
+//! media plane. With any of them missing or refused, it still runs, reports `needs_config`
+//! naming exactly which, and refuses calls. If Twilio or OpenAI cannot be reached at startup it
+//! exits non-zero so its supervisor starts it again.
 
 use ouro_sense_sdk::telemetry::{TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::{Connector, stdio_connector};
-use sense_voice::{UnconfiguredCallControl, VoiceConfig, VoiceSense};
+use sense_voice::bridge::{BridgeConfig, CredentialProblem, TwilioRealtimeBridge};
+use sense_voice::{CallControlSink, UnconfiguredCallControl, VoiceConfig, VoiceSense};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
 const USAGE: &str = "usage: sense-voice (--sense-socket <path> | --stdio) --token-file <path> \\
 --agent-id <id> --listen <addr:port> --public-base-url <url> --twilio-auth-token-file <path> \\
---openai-webhook-secret-file <path> --audio-root-dir <path> [--sip-uri <uri>]";
+--audio-root-dir <path> [--twilio-account-sid <AC...>] [--openai-api-key-file <path>] \\
+[--voice <name>] [--realtime-model <model>]";
 
 struct StderrSink;
 
@@ -35,9 +38,11 @@ struct Args {
     listen: Option<String>,
     public_base_url: Option<String>,
     twilio_auth_token_file: Option<PathBuf>,
-    openai_webhook_secret_file: Option<PathBuf>,
     audio_root_dir: Option<PathBuf>,
-    sip_uri: Option<String>,
+    twilio_account_sid: Option<String>,
+    openai_api_key_file: Option<PathBuf>,
+    voice: Option<String>,
+    realtime_model: Option<String>,
 }
 
 fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
@@ -54,11 +59,13 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--twilio-auth-token-file" => {
                 a.twilio_auth_token_file = Some(val("--twilio-auth-token-file")?.into())
             }
-            "--openai-webhook-secret-file" => {
-                a.openai_webhook_secret_file = Some(val("--openai-webhook-secret-file")?.into())
-            }
             "--audio-root-dir" => a.audio_root_dir = Some(val("--audio-root-dir")?.into()),
-            "--sip-uri" => a.sip_uri = Some(val("--sip-uri")?),
+            "--twilio-account-sid" => a.twilio_account_sid = Some(val("--twilio-account-sid")?),
+            "--openai-api-key-file" => {
+                a.openai_api_key_file = Some(val("--openai-api-key-file")?.into())
+            }
+            "--voice" => a.voice = Some(val("--voice")?),
+            "--realtime-model" => a.realtime_model = Some(val("--realtime-model")?),
             other => return Err(format!("unknown argument {other}")),
         }
     }
@@ -91,42 +98,87 @@ fn host_connector(a: &Args) -> Result<Arc<dyn Connector>, String> {
     }
 }
 
+/// The media plane, or why there is none. `Err` only when a service could not be reached.
+fn media_plane(
+    a: &Args,
+    twilio_auth_token: &str,
+    telemetry: &Arc<dyn TelemetrySink>,
+) -> Result<Arc<dyn CallControlSink>, String> {
+    let Some(sid) = a
+        .twilio_account_sid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(unconfigured(
+            "missing the Twilio account SID: pass --twilio-account-sid (vault runtime/config voice.twilioAccountSid)",
+        ));
+    };
+    let Some(key_file) = &a.openai_api_key_file else {
+        return Ok(unconfigured(
+            "missing the OpenAI API key: pass --openai-api-key-file (vault runtime/config voice.openaiRealtimeApiKey)",
+        ));
+    };
+    let key = match read_secret(key_file, "OpenAI API key") {
+        Ok(k) => k,
+        Err(e) => return Ok(unconfigured(e)),
+    };
+    let mut cfg = BridgeConfig::new(sid, twilio_auth_token, &key);
+    if let Some(v) = &a.voice {
+        cfg.voice = v.clone();
+    }
+    if let Some(m) = &a.realtime_model {
+        cfg.realtime_model = m.clone();
+    }
+    match sense_voice::bridge::verify_credentials(&cfg) {
+        Ok(()) => Ok(Arc::new(TwilioRealtimeBridge::new(
+            cfg,
+            Arc::clone(telemetry),
+        ))),
+        Err(CredentialProblem::Rejected(reason)) => Ok(unconfigured(reason)),
+        Err(CredentialProblem::Unreachable(reason)) => Err(reason),
+    }
+}
+
+fn unconfigured(reason: impl Into<String>) -> Arc<dyn CallControlSink> {
+    Arc::new(UnconfiguredCallControl::because(reason))
+}
+
 fn run() -> Result<(), String> {
     let a = parse(std::env::args().skip(1))?;
     let connector = host_connector(&a)?;
-    let sense_token = read_secret(&a.token_file.ok_or("--token-file is required")?, "token")?;
-    let agent_id = a.agent_id.ok_or("--agent-id is required")?;
-    let listen = a.listen.ok_or("--listen is required")?;
-    let public_base_url = a.public_base_url.ok_or("--public-base-url is required")?;
+    let sense_token = read_secret(
+        a.token_file.as_ref().ok_or("--token-file is required")?,
+        "token",
+    )?;
+    let agent_id = a.agent_id.clone().ok_or("--agent-id is required")?;
+    let listen = a.listen.clone().ok_or("--listen is required")?;
+    let public_base_url = a
+        .public_base_url
+        .clone()
+        .ok_or("--public-base-url is required")?;
     let twilio_auth_token = read_secret(
-        &a.twilio_auth_token_file
+        a.twilio_auth_token_file
+            .as_ref()
             .ok_or("--twilio-auth-token-file is required")?,
         "twilio auth token",
     )?;
-    let openai_webhook_secret = read_secret(
-        &a.openai_webhook_secret_file
-            .ok_or("--openai-webhook-secret-file is required")?,
-        "openai webhook secret",
-    )?;
-    let audio_root_dir = a.audio_root_dir.ok_or("--audio-root-dir is required")?;
+    let audio_root_dir = a
+        .audio_root_dir
+        .clone()
+        .ok_or("--audio-root-dir is required")?;
+    let telemetry: Arc<dyn TelemetrySink> = Arc::new(StderrSink);
+    let control = media_plane(&a, &twilio_auth_token, &telemetry)?;
 
-    let mut cfg = VoiceConfig::new(
+    let cfg = VoiceConfig::new(
         &agent_id,
         &listen,
         &public_base_url,
         &twilio_auth_token,
-        &openai_webhook_secret,
         audio_root_dir,
     );
-    cfg.sip_uri = a.sip_uri;
-    let sense = VoiceSense::start(
-        cfg,
-        &sense_token,
-        connector,
-        Arc::new(UnconfiguredCallControl),
-        Arc::new(StderrSink),
-    )
-    .map_err(|e| format!("cannot start: {e}"))?;
+    let sense = VoiceSense::start(cfg, &sense_token, connector, control, telemetry)
+        .map_err(|e| format!("cannot start: {e}"))?;
     sense.wait_for_shutdown();
     sense.stop();
     Ok(())

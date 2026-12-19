@@ -1323,18 +1323,18 @@ name = "sense-voice"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "httparse",
  "ouro-sense-sdk",
  "ouro-voice-sense",
+ "rustls",
  "serde",
  "serde_json",
  "sha1",
- "sha2",
- "subtle",
  "tempfile",
- "thiserror",
- "tiny_http",
+ "tungstenite",
  "ureq",
  "url",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]

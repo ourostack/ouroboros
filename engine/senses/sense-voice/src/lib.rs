@@ -1,19 +1,23 @@
-//! Voice sense (`sense-voice`): thin Twilio Media Streams and OpenAI Realtime SIP transport
-//! adapter built strictly on `ouro-sense-sdk` and `ouro-voice-sense`.
+//! Voice sense (`sense-voice`): phone calls over Twilio Media Streams, with OpenAI Realtime as
+//! the call's ears and voice, built strictly on `ouro-sense-sdk` and `ouro-voice-sense`.
 //!
 //! Wires typed Sense Protocol host->plugin call-control frames (`voice_pass`, `voice_send_dtmf`,
 //! `voice_end_call`, `response.cancel`), enforces PSTN caller-ID trust ceilings and single-use
 //! call admission tokens, serves audio artifacts strictly path-confined with per-call HMAC auth,
 //! and produces post-call transcript summaries.
 //!
-//! The sense is only as capable as its media actuator ([`CallControlSink`]). With a live one it
-//! declares realtime voice and the call-control actions. Without one
-//! ([`UnconfiguredCallControl`]) it declares neither, reports `needs_config` naming the missing
-//! actuator, refuses incoming calls, and answers speech and call control with `unavailable`.
+//! The sense is only as capable as its media actuator ([`CallControlSink`]). With a live one
+//! ([`bridge::TwilioRealtimeBridge`]) it declares realtime voice and the call-control actions.
+//! Without one ([`UnconfiguredCallControl`]) it declares neither, reports `needs_config` naming
+//! what is missing, refuses incoming calls, and answers speech and call control with
+//! `unavailable`.
 
+pub mod bridge;
 pub mod handler;
+pub mod http;
+pub mod media_stream;
+pub mod realtime;
 pub mod server;
-pub mod sip;
 pub mod twilio;
 
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
@@ -30,14 +34,14 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 pub use handler::{
-    ActiveCallState, CallControlSink, NO_MEDIA_ACTUATOR, PromptDelivery, ShutdownSignal,
-    TranscriptionRecovery, UnconfiguredCallControl, VoiceHandler, media_unavailable,
+    ActiveCallState, CallControlSink, CallLeg, ModelEvents, NO_MEDIA_ACTUATOR, PromptDelivery,
+    ShutdownSignal, TranscriptionRecovery, UnconfiguredCallControl, VoiceHandler,
+    media_unavailable,
 };
 pub use server::VoiceHttpServer;
 
 pub const SENSE_ID: &str = "voice";
 pub const TRANSPORT_PSTN: &str = "voice_pstn";
-pub const TRANSPORT_SIP: &str = "voice_sip";
 
 /// How often an unconfigured sense re-asserts `needs_config`. The SDK reports `ready` after
 /// every handshake; this corrects it long before the next heartbeat carries it to the host.
@@ -62,12 +66,10 @@ pub fn capabilities(media_live: bool) -> Capabilities {
     }
 }
 
-/// The health detail while no live media actuator is attached: what is missing, and what that
-/// means for callers and for the agent.
-pub fn unconfigured_health_detail() -> String {
-    format!(
-        "{NO_MEDIA_ACTUATOR}: calls are refused, and speech and call control return unavailable"
-    )
+/// The health detail while no live media actuator is attached: what is missing (`reason`), and
+/// what that means for callers and for the agent.
+pub fn unconfigured_health_detail(reason: &str) -> String {
+    format!("{reason}: calls are refused, and speech and call control return unavailable")
 }
 
 #[derive(Debug, Clone)]
@@ -76,12 +78,10 @@ pub struct VoiceConfig {
     pub listen: String,
     pub public_base_url: String,
     pub twilio_auth_token: String,
-    pub openai_webhook_secret: String,
     pub audio_root_dir: PathBuf,
     pub max_audio_bytes: usize,
     pub barge_in: BargeInConfig,
     pub reconnect: ReconnectConfig,
-    pub sip_uri: Option<String>,
 }
 
 impl VoiceConfig {
@@ -90,7 +90,6 @@ impl VoiceConfig {
         listen: &str,
         public_base_url: &str,
         twilio_auth_token: &str,
-        openai_webhook_secret: &str,
         audio_root_dir: PathBuf,
     ) -> Self {
         Self {
@@ -98,12 +97,10 @@ impl VoiceConfig {
             listen: listen.into(),
             public_base_url: public_base_url.into(),
             twilio_auth_token: twilio_auth_token.into(),
-            openai_webhook_secret: openai_webhook_secret.into(),
             audio_root_dir,
             max_audio_bytes: 10 * 1024 * 1024,
             barge_in: BargeInConfig::default(),
             reconnect: ReconnectConfig::default(),
-            sip_uri: None,
         }
     }
 }
@@ -126,6 +123,7 @@ impl VoiceSense {
         telemetry: Arc<dyn TelemetrySink>,
     ) -> std::io::Result<Self> {
         let media_live = control.media_actuator().is_some();
+        let reason = control.unconfigured_reason();
         let pending = Arc::new(PendingCallRegistry::new(512));
         let shutdown = Arc::new(ShutdownSignal::default());
         let handler = Arc::new(VoiceHandler::new(
@@ -149,7 +147,7 @@ impl VoiceSense {
             Arc::clone(&telemetry),
         )?;
         let health_upkeep = (!media_live).then(|| {
-            let detail = unconfigured_health_detail();
+            let detail = unconfigured_health_detail(&reason);
             telemetry.emit(
                 TelemetryEvent::new("sense_voice", "media_unconfigured", Level::Warn, now_ms())
                     .attr("detail", detail.as_str()),

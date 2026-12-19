@@ -101,7 +101,7 @@ pub fn stream_failure_twiml() -> String {
 }
 
 /// Admits a verified `/incoming` Twilio webhook: records identity server-side, mints a
-/// single-use `OuroToken`, and returns TwiML connecting either Media Streams or OpenAI SIP.
+/// single-use `OuroToken`, and returns TwiML connecting the call to `/media-stream`.
 pub fn admit_incoming_call(
     cfg: &VoiceConfig,
     pending: &PendingCallRegistry,
@@ -129,14 +129,9 @@ pub fn admit_incoming_call(
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
 
-    let purpose = if cfg.sip_uri.is_some() {
-        CallTokenPurpose::Sip
-    } else {
-        CallTokenPurpose::Stream
-    };
     let expires_at_ms = now.saturating_add(CALL_TOKEN_TTL_MS);
     let claims = CallTokenClaims {
-        purpose,
+        purpose: CallTokenPurpose::Stream,
         agent_id: cfg.agent_id.clone(),
         call_id: call_sid.into(),
         direction: CallDirection::Inbound,
@@ -161,18 +156,6 @@ pub fn admit_incoming_call(
         return stream_failure_twiml();
     }
 
-    if let Some(sip_uri) = &cfg.sip_uri {
-        let sep = if sip_uri.contains('?') { "&" } else { "?" };
-        let raw_target = format!(
-            "{sip_uri}{sep}X-Ouro-Agent={}&X-Ouro-Call-Token={token}",
-            cfg.agent_id
-        );
-        return format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Response><Dial><Sip>{}</Sip></Dial></Response>",
-            escape_xml(&raw_target)
-        );
-    }
-
     let base = cfg.public_base_url.trim_end_matches('/');
     let ws_url = base
         .replacen("https://", "wss://", 1)
@@ -189,17 +172,31 @@ pub fn admit_incoming_call(
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum MediaFrameOutcome {
-    Admitted { call_id: String, stream_sid: String },
+    Admitted {
+        call_id: String,
+        stream_sid: String,
+    },
     Rejected(&'static str),
     BargeIn(BargeInCancel),
-    Dtmf { call_id: String, digit: String },
-    Ended { call_id: String },
+    Dtmf {
+        call_id: String,
+        digit: String,
+    },
+    /// Twilio finished playing reply `response_id` to the caller.
+    Played {
+        call_id: String,
+        response_id: String,
+    },
+    Ended {
+        call_id: String,
+    },
     Noop,
 }
 
-/// Processes one Twilio Media Streams JSON frame (`start`, `media`, `dtmf`, `stop`).
+/// Processes one Twilio Media Streams JSON frame (`start`, `media`, `dtmf`, `mark`, `stop`).
 /// Enforces single-use `OuroToken` admission on `start` (refused outright without a live media
-/// actuator) and, on `media`, calibrated barge-in and forwarding of the caller's audio.
+/// actuator) and tells the host the call connected; on `media`, calibrated barge-in and
+/// forwarding of the caller's audio; on `mark`, that a reply finished playing.
 pub fn handle_media_stream_frame(
     frame: &Value,
     cfg: &VoiceConfig,
@@ -250,6 +247,20 @@ pub fn handle_media_stream_frame(
                 now,
             );
             *active_call_id = Some(rec.call_id.clone());
+            if let Some(c) = client {
+                let _ = c.send_inbound(&caller_inbound(
+                    &rec.call_id,
+                    &rec.caller_external_id,
+                    format!("voice:connected:{}", rec.call_id),
+                    "[call connected]".into(),
+                    now,
+                    json!({
+                        "call_id": rec.call_id,
+                        "dialed_line": rec.dialed_line,
+                        "pstn_trust_ceiling": PSTN_CALLER_ID_MAX_TRUST,
+                    }),
+                ));
+            }
             MediaFrameOutcome::Admitted {
                 call_id: rec.call_id,
                 stream_sid: stream_sid.into(),
@@ -292,27 +303,38 @@ pub fn handle_media_stream_frame(
             if let Some(c) = client
                 && let Some(caller) = handler.caller_external_id(call_id)
             {
-                let _ = c.send_inbound(&InboundParams {
-                    idempotency_key: format!("voice:dtmf:{call_id}:{now}:{digit}"),
-                    transport: TRANSPORT_PSTN.into(),
-                    conversation_id: call_id.into(),
-                    thread_id: None,
-                    sender_external_id: caller,
-                    sent_at: now,
-                    content_blocks: vec![ContentBlock::Text {
-                        text: format!("[DTMF {digit}]"),
-                    }],
-                    attachments: vec![],
-                    transport_meta: json!({
+                let _ = c.send_inbound(&caller_inbound(
+                    call_id,
+                    &caller,
+                    format!("voice:dtmf:{call_id}:{now}:{digit}"),
+                    format!("[DTMF {digit}]"),
+                    now,
+                    json!({
                         "call_id": call_id,
                         "pstn_trust_ceiling": PSTN_CALLER_ID_MAX_TRUST,
                         "dtmf_digit": digit,
                     }),
-                });
+                ));
             }
             MediaFrameOutcome::Dtmf {
                 call_id: call_id.into(),
                 digit,
+            }
+        }
+        "mark" => {
+            let (Some(call_id), Some(name)) = (
+                active_call_id.as_deref(),
+                frame
+                    .get("mark")
+                    .and_then(|m| m.get("name"))
+                    .and_then(Value::as_str),
+            ) else {
+                return MediaFrameOutcome::Noop;
+            };
+            handler.on_assistant_speech_done(call_id, name);
+            MediaFrameOutcome::Played {
+                call_id: call_id.into(),
+                response_id: name.into(),
             }
         }
         "stop" => {
@@ -323,5 +345,27 @@ pub fn handle_media_stream_frame(
             MediaFrameOutcome::Ended { call_id }
         }
         _ => MediaFrameOutcome::Noop,
+    }
+}
+
+/// A `sense.inbound` from the caller on a phone call.
+fn caller_inbound(
+    call_id: &str,
+    caller: &str,
+    idempotency_key: String,
+    text: String,
+    now: u64,
+    transport_meta: Value,
+) -> InboundParams {
+    InboundParams {
+        idempotency_key,
+        transport: TRANSPORT_PSTN.into(),
+        conversation_id: call_id.into(),
+        thread_id: None,
+        sender_external_id: caller.into(),
+        sent_at: now,
+        content_blocks: vec![ContentBlock::Text { text }],
+        attachments: vec![],
+        transport_meta,
     }
 }

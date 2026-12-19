@@ -51,6 +51,61 @@ pub fn validate_dtmf_digits(digits: &str) -> Result<String, RpcError> {
     Ok(trimmed.to_string())
 }
 
+/// Tone and pause lengths for in-band DTMF, in 8 kHz samples: 100 ms of tone, 60 ms between
+/// digits, and 500 ms for a `w`/`W` wait.
+const DTMF_TONE_SAMPLES: usize = 800;
+const DTMF_GAP_SAMPLES: usize = 480;
+const DTMF_WAIT_SAMPLES: usize = 4_000;
+/// G.711 mu-law silence.
+pub const MULAW_SILENCE: u8 = 0xff;
+
+/// The (low, high) frequency pair, in Hz, of one DTMF key, or `None` for a wait or an unknown key.
+pub fn dtmf_frequencies(key: char) -> Option<(f64, f64)> {
+    let (row, col) = match key.to_ascii_uppercase() {
+        '1' => (0, 0),
+        '2' => (0, 1),
+        '3' => (0, 2),
+        'A' => (0, 3),
+        '4' => (1, 0),
+        '5' => (1, 1),
+        '6' => (1, 2),
+        'B' => (1, 3),
+        '7' => (2, 0),
+        '8' => (2, 1),
+        '9' => (2, 2),
+        'C' => (2, 3),
+        '*' => (3, 0),
+        '0' => (3, 1),
+        '#' => (3, 2),
+        'D' => (3, 3),
+        _ => return None,
+    };
+    const ROWS: [f64; 4] = [697.0, 770.0, 852.0, 941.0];
+    const COLS: [f64; 4] = [1209.0, 1336.0, 1477.0, 1633.0];
+    Some((ROWS[row], COLS[col]))
+}
+
+/// Renders validated DTMF `digits` as 8 kHz G.711 mu-law audio to play down the call, the way a
+/// keypad does: each key is 100 ms of its two tones and a 60 ms pause, and `w`/`W` waits 500 ms.
+pub fn dtmf_mulaw(digits: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    for key in digits.chars() {
+        match dtmf_frequencies(key) {
+            Some((low, high)) => {
+                out.extend((0..DTMF_TONE_SAMPLES).map(|i| {
+                    let t = i as f64 / 8_000.0;
+                    let wave = (std::f64::consts::TAU * low * t).sin()
+                        + (std::f64::consts::TAU * high * t).sin();
+                    crate::floor::pcm16_to_mulaw((wave * 8_000.0) as i16)
+                }));
+                out.extend(std::iter::repeat_n(MULAW_SILENCE, DTMF_GAP_SAMPLES));
+            }
+            None => out.extend(std::iter::repeat_n(MULAW_SILENCE, DTMF_WAIT_SAMPLES)),
+        }
+    }
+    out
+}
+
 fn require_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, RpcError> {
     args.get(key)
         .and_then(Value::as_str)
