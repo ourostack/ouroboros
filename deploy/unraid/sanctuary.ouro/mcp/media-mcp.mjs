@@ -137,6 +137,7 @@ function genreNames(item) {
 const shelfStateOf = (c) => (!c ? "not_on_shelf" : c.has_file ? "available" : c.queued ? "downloading" : `in_${c.source}_not_downloading`)
 const shelfOf = (library, kind, tmdbId, tvdbId) => (!library ? "unknown_library_unreadable"
   : shelfStateOf(library.find((c) => c.kind === kind && ((tmdbId && c.tmdb_id === tmdbId) || (tvdbId && c.tvdb_id === tvdbId)))))
+const serviceIds = (kind, m) => ({ tvdb_id: m?.tvdbId ?? null, sonarr_id: kind === "series" ? (m?.externalServiceId ?? null) : null, radarr_id: kind === "movie" ? (m?.externalServiceId ?? null) : null })
 
 // A request exists only if Jellyseerr lists one; the media status is not a request.
 function requestStateOf(info) {
@@ -155,15 +156,13 @@ export function shelfItem(item, library) {
     year: date ? Number(date.slice(0, 4)) : null,
     kind,
     tmdb_id: item.id ?? null,
-    tvdb_id: info.tvdbId ?? null,
+    ...serviceIds(kind, info),
     genres: genreNames(item),
     overview: typeof item.overview === "string" ? item.overview.slice(0, 400) : null,
     // The two fields that stop a second call:
     on_shelf: library ? status === "available" : null,
     shelf_state: status,
     request_state: requestStateOf(info),
-    sonarr_id: kind === "series" ? (info.externalServiceId ?? null) : null,
-    radarr_id: kind === "movie" ? (info.externalServiceId ?? null) : null,
     poster_path: item.posterPath ? `https://image.tmdb.org/t/p/w500${item.posterPath}` : null,
     vote_average: item.voteAverage ?? null,
   }
@@ -452,27 +451,24 @@ export async function mediaRequest(a) {
   }
 
   const existing = await findExistingRequest(tmdbId, kind)
-  if (existing?.hasRequest) {
+  // Never request a title Jellyseerr lists as available: 2.7.3 then re-saves the approved request forever (sendToRadarr <-> afterUpdate).
+  if (existing?.hasRequest || existing?.media?.status === 5) {
     const shelf = await shelfOfTitle(kind, existing.media)
     return {
       resolved: true, title: resolvedTitle ?? existing.media?.title ?? null, year: resolvedYear, kind, tmdb_id: tmdbId,
-      request_id: `jellyseerr:${existing.id}`,
-      approval_state: "already_requested",
-      duplicate_of: `jellyseerr:${existing.id}`,
+      request_id: existing.id && `jellyseerr:${existing.id}`,
+      approval_state: existing.hasRequest ? "already_requested" : "already_available",
+      duplicate_of: existing.id && `jellyseerr:${existing.id}`,
       jellyseerr_status: REQUEST_STATUS[existing.status] ?? "unknown",
       shelf_state: shelf,
       submitted_at: existing.createdAt,
-      tvdb_id: existing.media?.tvdbId ?? null,
-      sonarr_id: kind === "series" ? (existing.media?.externalServiceId ?? null) : null,
-      radarr_id: kind === "movie" ? (existing.media?.externalServiceId ?? null) : null,
-      note: shelf === "available" ? "Already on the shelf." : "Already requested; use media_request_status to see why it has not landed.",
+      ...serviceIds(kind, existing.media),
+      note: shelf === "available" || !existing.hasRequest ? "Already on the shelf." : "Already requested; use media_request_status to see why it has not landed.",
     }
   }
 
-  const payload = { mediaType: kind === "series" ? "tv" : "movie", mediaId: tmdbId }
-  if (kind === "series") {
-    payload.seasons = a.season_number ? [a.season_number] : "all"
-  }
+  const seasons = kind === "series" ? (a.season_number ? [a.season_number] : "all") : null
+  const payload = { mediaType: kind === "series" ? "tv" : "movie", mediaId: tmdbId, ...(seasons ? { seasons } : {}) }
   const created = await seerr("/request", { method: "POST", body: payload })
   return {
     resolved: true, title: resolvedTitle, year: resolvedYear, kind, tmdb_id: tmdbId,
@@ -482,10 +478,8 @@ export async function mediaRequest(a) {
     jellyseerr_status: REQUEST_STATUS[created.status] ?? "submitted",
     shelf_state: await shelfOfTitle(kind, { tmdbId, ...created.media }),
     submitted_at: created.createdAt,
-    tvdb_id: created.media?.tvdbId ?? null,
-    sonarr_id: kind === "series" ? (created.media?.externalServiceId ?? null) : null,
-    radarr_id: kind === "movie" ? (created.media?.externalServiceId ?? null) : null,
-    seasons_requested: kind === "series" ? (a.season_number ? [a.season_number] : "all") : null,
+    ...serviceIds(kind, created.media),
+    seasons_requested: seasons,
     note: "Submitted. The indexer hunt runs next; media_request_status will show whether a release was grabbed.",
   }
 }

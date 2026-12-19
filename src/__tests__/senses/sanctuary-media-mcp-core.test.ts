@@ -851,12 +851,15 @@ describe("media MCP — search_now and blocklist_stalled", () => {
       const base = (globalThis as any).fetch
       vi.stubGlobal("fetch", async (url: string, init: any) => {
         if (url.startsWith("http://seerr") && url.includes("/movie/11219")) return json({ title: harry.title, mediaInfo: { status: 3, tmdbId: 11219, externalServiceId: 812, downloadStatus: [{}], requests: [{ id: 9, status: 2 }] } })
+        if (url.startsWith("http://seerr") && url.includes("/movie/1580")) return json({ title: "Rope", mediaInfo: { status: 5, tmdbId: 1580, requests: [] } })
+        if (url.startsWith("http://seerr") && init?.method === "POST") throw new Error(`unexpected POST ${url}`)
         if (url.startsWith("http://seerr")) return json({})
         if (url.startsWith("http://radarr/api/v3/movie/812")) return json(harry)
         if (url.includes("/history") || url.includes("/health") || url.startsWith("http://prowlarr")) return json([])
         return base(url, init)
       })
       expect(await mod.mediaRequest({ tmdb_id: 11219, kind: "movie" })).toMatchObject({ approval_state: "already_requested", shelf_state: "available", note: "Already on the shelf." })
+      expect(await mod.mediaRequest({ tmdb_id: 1580, kind: "movie" })).toMatchObject({ approval_state: "already_available", request_id: null, note: "Already on the shelf." })
       const status = await mod.mediaRequestStatus({ tmdb_id: 11219, kind: "movie" })
       expect(status.request.shelf_state).toBe("available")
       expect(status.diagnosis.summary).toMatch(/On the shelf/)

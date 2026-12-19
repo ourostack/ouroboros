@@ -1,0 +1,1 @@
+Butler no longer files a Jellyseerr request for a title Jellyseerr already lists as available: it answers `already_available` instead. Filing one made Jellyseerr 2.7.3 save the request over and over, about 13,000 log lines a minute, holding its database so nothing it wrote was kept.
