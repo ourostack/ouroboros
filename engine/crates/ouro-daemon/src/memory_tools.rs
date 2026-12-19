@@ -629,7 +629,7 @@ impl ToolExecutor for MemoryTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "track_promise",
-                "Track a promise I made to a friend from start to finish; it is the one way a promise is kept track of. `open` records it (with `friend`, `promise`, and `due`, an ISO date or UTC date-time, 14 days from now when left out), `done` marks it kept, and `cancel` drops it when it no longer applies (both take the promise `id` or its `[obligation:<id> ...]` citation, plus an optional `note`); to move a date, cancel it and open it again with the new `due`. A promise shows in that friend's context once it is due within two days, and one still open a week past due closes itself with a line in my diary. Closing a promise that is already closed only reports its status. Writes the obligation to state/ouro.db in the v1 shape (a cancelled promise is stored as fulfilled with `cancelledAt`), returns its citation, and requires Friend or Family trust. Use recall_memory with status `open` to find open promises, and record_episode for things that happened.",
+                "Track a promise I made to a friend. `open` records it with `friend`, `promise` and `due` (ISO date or UTC date-time, default 14 days from now). `done` marks it kept and `cancel` drops it; both take the `id` or its `[obligation:<id> ...]` citation and an optional `note`. To move a date, cancel and open again. A promise shows in that friend's context once due within two days; one still open a week past due closes itself with a diary line. Returns its citation; needs Friend or Family trust.",
                 json!({
                     "type": "object",
                     "required": ["action"],
