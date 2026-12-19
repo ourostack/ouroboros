@@ -183,26 +183,26 @@ describe("house_digest_send tool", () => {
     await digest({ finding_ids: [finding.id] }, ctx({ relationshipAuthorization: { profileId: "sanctuary-agent-peer" } }))
     expect(sent[2].text).toBe("From a peer:\n- Show is stuck")
   })
-  it("enforces the 7-day dedupe at send time and the one-per-day slot for scheduled digests only", async () => {
+  it("enforces the told-once dedupe at send time and the one-per-day slot for scheduled digests only", async () => {
     const other = { id: "b", fingerprint: "fpb", summary: "B" }
     const third = { id: "c", fingerprint: "fpc", summary: "C" }
     writeReport("live", [finding, other, third])
     expect((await digest({ finding_ids: [finding.id] }, ctx(SCHEDULED))).sent).toBe(true)
     const again = await digest({ finding_ids: [finding.id] })
-    expect(again.error).toContain("already told about downloads:sonarr:1 unchanged")
+    expect(again.error).toContain("already told about downloads:sonarr:1 and nothing has changed since")
     expect(again.error).toContain("leave it out")
     const second = await digest({ finding_ids: ["b"] }, ctx(SCHEDULED))
     expect(second.error).toContain("at most one scheduled digest is sent per day")
     // An on-demand digest does not take or need the daily slot.
     expect((await digest({ finding_ids: ["b"] })).sent).toBe(true)
     expect((await digest({ finding_ids: ["c"] }, ctx(SCHEDULED))).error).toContain("at most one scheduled")
-    // Next day: a changed fingerprint may go out, and after a week an old report may be repeated.
+    // Next day: a changed fingerprint may go out. Weeks later the same unchanged finding is still refused: no timer re-raises it.
     setHouseCareToolDeps({ now: () => NOW + DAY, notifyOwner: () => async (n: { noticeId: string; text: string }) => { sent.push(n) } } as never)
     writeReport("live", [{ ...finding, fingerprint: "changed" }, other])
     expect((await digest({ finding_ids: [finding.id] }, ctx(SCHEDULED))).sent).toBe(true)
     setHouseCareToolDeps({ now: () => NOW + 9 * DAY, notifyOwner: () => async (n: { noticeId: string; text: string }) => { sent.push(n) } } as never)
     writeReport("live", [{ ...finding, fingerprint: "changed" }])
-    expect((await digest({ finding_ids: [finding.id] })).sent).toBe(true)
+    expect((await digest({ finding_ids: [finding.id] })).code).toBe("already-told")
   })
   it("clips the peer name to 40 characters", async () => {
     writeReport("live", [finding])

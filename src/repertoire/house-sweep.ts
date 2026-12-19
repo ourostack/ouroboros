@@ -13,7 +13,7 @@ import type { ToolContext } from "./tools-base"
  * stalled or failed downloads and missing episodes and movies (Sonarr and Radarr), failed imports, disk and parity,
  * container state against the steward policy, and grants that expire or no longer work. It changes nothing in the
  * house. Its only writes are its own bookkeeping under `state/house-sweep/`: when each queue item last moved, and
- * which findings the owner has already been told about, so a repeat finding is not repeated unless it changed.
+ * which findings the owner has already been told about, so a finding is told once and again only if it changed.
  */
 
 export const STALL_MIN_AGE_HOURS = 6
@@ -25,6 +25,8 @@ export const MISSING_GRACE_DAYS = 3
 export const FAILED_HISTORY_DAYS = 3
 export const GRANT_WARNING_DAYS = 7
 export const REMIND_DAYS = 7
+export const STALL_FIX_DAYS = 7
+export const STALE_MISSING_DAYS = 180
 export const LIST_CAP = 8
 const HOUR_MS = 3_600_000
 const DAY_MS = 86_400_000
@@ -109,7 +111,9 @@ const lastSweeps = new Map<string, RememberedFinding[]>()
 export const rememberSweep = (agentRoot: string, scope: "live" | "replay", findings: readonly RememberedFinding[]): void => { lastSweeps.set(`${path.resolve(agentRoot)}\0${scope}`, findings.map(({ id, fingerprint, summary }) => ({ id, fingerprint, summary }))) }
 export const recallSweep = (agentRoot: string, scope: "live" | "replay"): RememberedFinding[] | undefined => lastSweeps.get(`${path.resolve(agentRoot)}\0${scope}`)
 
-export interface LedgerEntry { fingerprint: string; reportedAt: string }
+export interface LedgerEntry { fingerprint: string; reportedAt: string; goneSince?: string }
+/** The one rule for "the owner already heard this": the same finding, unchanged. Nothing re-raises it on a timer. */
+export const alreadyTold = (entry: LedgerEntry | undefined, fingerprint: string): boolean => entry?.fingerprint === fingerprint
 export const readLedger = (agentRoot: string): Record<string, LedgerEntry> => dict(readJson(ledgerPath(agentRoot)).entries) as Record<string, LedgerEntry>
 /** When the last live digest went out (ISO), or "" when none has. Kept beside the ledger so a retry or a second path cannot send two in a day. */
 export const readLastDigestAt = (agentRoot: string): string => text(readJson(ledgerPath(agentRoot)).lastDigestAt)
@@ -196,13 +200,13 @@ function summarizeArr(service: "sonarr" | "radarr", queuePayload: unknown, missi
     }
     stalled += 1
     const id = `downloads:${service}:${queueId}`
-    const series = service === "sonarr" && subjectId !== null
+    // A grab stalled past STALL_FIX_DAYS is blocklisted and searched again; without owner_words the tool keeps any download it cannot confirm dead.
+    const fix = subjectId === null ? undefined
+      : nowMs - Date.parse(since) > STALL_FIX_DAYS * DAY_MS ? { tool: "media_blocklist_stalled", args: { kind: service === "sonarr" ? "series" : "movie", service_id: subjectId, queue_ids: [queueId] }, note: "blocklists the dead release and searches again; never pass owner_words" }
+      : service === "sonarr" ? { tool: "media_fill_missing", args: { service_id: subjectId }, note: "keeps the partial download; replaces it only when a seeded alternative is grabbed" } : undefined
     findings.push({
-      id, area: "downloads", severity: "warn", refs,
-      next: series ? "fix" : "owner",
+      id, area: "downloads", severity: "warn", refs, next: fix ? "fix" : "owner", fix, fingerprint: fingerprintOf(id, "stuck"),
       summary: `${label} download of ${name} is stuck at ${percent}% (${release}): ${problem}`,
-      fingerprint: fingerprintOf(id, "stuck"),
-      ...(series ? { fix: { tool: "media_fill_missing", args: { service_id: subjectId }, note: "keeps the partial download; replaces it only when a seeded alternative is grabbed" } } : {}),
     })
   }
 
@@ -241,7 +245,7 @@ function summarizeArr(service: "sonarr" | "radarr", queuePayload: unknown, missi
     const days = Math.floor((nowMs - entry.oldest) / DAY_MS)
     findings.push({
       id, area: "missing", severity: "info", next: "fix",
-      summary: series ? `${entry.name}: ${entry.count} monitored episode${entry.count === 1 ? "" : "s"} missing, the oldest aired ${days} days ago` : `${entry.name}: monitored movie still missing after ${days} days`,
+      summary: series ? `${entry.name}: ${entry.count} monitored episode${entry.count === 1 ? "" : "s"} missing, the oldest aired ${days} days ago${days > STALE_MISSING_DAYS ? ". If it is no longer wanted, I can stop monitoring those episodes" : ""}` : `${entry.name}: monitored movie still missing after ${days} days`,
       fingerprint: fingerprintOf(id, "missing"),
       fix: series
         ? { tool: "media_fill_missing", args: { service_id: subjectId }, note: "searches, grabs a seeded release, imports what finished" }
@@ -421,20 +425,19 @@ export async function runHouseSweep(deps: HouseSweepDeps): Promise<HouseSweepRep
   // What the owner has already been told. A replay sweep reads and writes none of it.
   const ledger = deps.replay ? {} : readLedger(deps.agentRoot)
   const ordered = findings
-    .map((finding): Finding => {
-      const told = ledger[finding.id]
-      const recent = told !== undefined && told.fingerprint === finding.fingerprint && nowMs - Date.parse(told.reportedAt) < REMIND_DAYS * DAY_MS
-      return { ...finding, summary: clip(safe(finding.summary), 220), alreadyReported: recent }
-    })
+    .map((finding): Finding => ({ ...finding, summary: clip(safe(finding.summary), 220), alreadyReported: alreadyTold(ledger[finding.id], finding.fingerprint) }))
     .sort((a, b) => SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity] || a.id.localeCompare(b.id))
   if (!deps.replay) {
-    // A finding that has been gone for REMIND_DAYS is forgotten, so it is told again if it comes back after that.
+    // A finding gone for REMIND_DAYS in a row is forgotten, so it is told again if it comes back after that.
     // A brief disappearance (or an unreadable source) keeps the entry, so a flickering finding never returns as "new".
     const present = new Set(ordered.map((finding) => finding.id))
-    const kept = Object.fromEntries(Object.entries(ledger).filter(([id, told]) => present.has(id)
-      || sourcesFor(id).some((source) => sources[source] !== "ok")
-      || nowMs - Date.parse(told.reportedAt) < REMIND_DAYS * DAY_MS))
-    if (Object.keys(kept).length !== Object.keys(ledger).length) writeLedger(deps.agentRoot, kept)
+    const kept = Object.fromEntries(Object.entries(ledger).flatMap(([id, told]): [string, LedgerEntry][] => {
+      if (present.has(id)) return [[id, { fingerprint: told.fingerprint, reportedAt: told.reportedAt }]]
+      if (sourcesFor(id).some((source) => sources[source] !== "ok")) return [[id, told]]
+      const goneSince = told.goneSince ?? new Date(nowMs).toISOString()
+      return nowMs - Date.parse(goneSince) < REMIND_DAYS * DAY_MS ? [[id, { ...told, goneSince }]] : []
+    }))
+    if (JSON.stringify(kept) !== JSON.stringify(ledger)) writeLedger(deps.agentRoot, kept)
   }
 
   const sentToday = !deps.replay && sameUtcDay(readLastDigestAt(deps.agentRoot), new Date(nowMs).toISOString())
@@ -452,7 +455,7 @@ export async function runHouseSweep(deps: HouseSweepDeps): Promise<HouseSweepRep
     fresh: fresh.filter((finding) => shownIds.has(finding.id)).map((finding) => finding.id),
     digest_due: fresh.length > 0 && !sentToday,
     digest_draft: draftDigest(fresh.filter((finding) => shownIds.has(finding.id))),
-    guidance: `${sentToday ? "A digest already went out today, so none is due. " : ""}Try every finding with a fix first (the fix never deletes a partial download). Anything still unsettled, and every finding without a fix, goes in ONE short digest with house_digest_send using the finding ids. If digest_due is false, say nothing to the owner. Never remove a download or delete anything.`,
+    guidance: `${sentToday ? "A digest already went out today, so none is due. " : ""}Try every finding with a fix first, never with owner_words (a fix keeps any download it cannot confirm dead). Anything still unsettled, and every finding without a fix, goes in ONE short digest with house_digest_send using the finding ids. If digest_due is false, say nothing to the owner. A finding already told stays out until it changes. Never remove a download or delete anything yourself.`,
   }
   rememberSweep(deps.agentRoot, scope, shown)
   emitNervesEvent({ component: "repertoire", event: "repertoire.house_sweep_run", message: "house sweep gathered", meta: { scope, findings: ordered.length, fresh: fresh.length, digestDue: report.digest_due } })
