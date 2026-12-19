@@ -1,0 +1,1 @@
+The v2 context trim now measures a session the way v1 does: by the prompt tokens the provider reported for its last request (cached tokens included), plus the new message. It falls back to an estimate only when the session has no measure yet. The `context_trimmed` event says which one it used (`measured_by`).

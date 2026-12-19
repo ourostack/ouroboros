@@ -629,10 +629,50 @@ fn context_trim_oldest_to_max_tokens_less_margin_before_the_turn_never_summarize
     assert_eq!(attr(&trimmed[0], "target_tokens"), 16_000);
     assert_eq!(attr(&trimmed[0], "messages_dropped"), dropped);
     assert!(attr(&trimmed[0], "measured_tokens").as_u64().unwrap() > 16_000);
+    assert_eq!(
+        attr(&trimmed[0], "measured_by"),
+        "estimate",
+        "no request measured yet"
+    );
 
     let saved = saved_history(&root, "ledger");
     assert_eq!(saved.len(), earlier.len() - dropped + 2);
     assert!(summary_text(&saved).is_none());
+}
+
+#[test]
+fn the_trim_measures_by_what_the_provider_reported_for_the_last_request_as_v1_does() {
+    let dir = tempfile::tempdir().unwrap();
+    // A short session by the estimate, but the provider measures each request at 18,000
+    // tokens (uncached input, cache reads and cache writes together), over the 16,000 target.
+    let root = bundle(
+        dir.path(),
+        json!({"context": {"maxTokens": 20_000, "contextMargin": 20}}),
+    );
+    let earlier = earlier_turns(400);
+    seed_history(&root, "ledger", &earlier);
+    let (d, _) = daemon(&root);
+    let model = Scripted::new(|_, _| reply("Noted.", usage(9_000, 10, 6_000, 3_000)));
+
+    // No measure yet: the estimate decides, and the session is under the target.
+    let first = d
+        .run_turn(&turn("ledger", "First question?", "k1"), model.as_ref())
+        .unwrap();
+    assert_completed(&first);
+    assert_eq!(first.trimmed_messages, 0, "{first:?}");
+
+    // The provider's 18,000 decides the next turn, as v1 trims by `usage.input_tokens`.
+    let second = d
+        .run_turn(&turn("ledger", "Second question?", "k2"), model.as_ref())
+        .unwrap();
+    assert_completed(&second);
+    assert!(second.trimmed_messages > 0, "{second:?}");
+    let trimmed = events(&d, "context_trimmed");
+    assert_eq!(trimmed.len(), 1);
+    assert_eq!(attr(&trimmed[0], "measured_by"), "provider");
+    assert!(attr(&trimmed[0], "measured_tokens").as_u64().unwrap() > 18_000);
+    let sent = &model.requests(Call::Loop)[1].messages;
+    assert_eq!(spoken(sent.last().unwrap()), "Second question?");
 }
 
 /// A follow-up that imitates the harness's evidence block, as a sender could type it.

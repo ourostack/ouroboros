@@ -3,6 +3,7 @@
 **Rule:** when a conversation outgrows the model's window, drop the oldest messages. Nothing is summarized.
 
 - The limit is `context.maxTokens` in `agent.json`, defaulting to the model's context window.
+- The size is what the provider measured for the session's last request (its whole prompt, cached part included) plus the new message, as v1 measures it. Before a session has a measure, the size is estimated.
 - Past it, the oldest messages are dropped until the conversation measures `maxTokens × (1 − contextMargin/100)` (`contextMargin` defaults to 20). The margin means trimming happens now and then, not on every message, so the cached prompt stays put between trims.
 - A tool call is always dropped together with its result, and the kept history starts at a person's message. The message being answered is never dropped.
 - If the provider still says the conversation is too long, the oldest messages before the current turn are dropped once more and the step is sent again.
