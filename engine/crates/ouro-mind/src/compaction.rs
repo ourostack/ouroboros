@@ -284,17 +284,25 @@ fn summary_message(kind: CompactionKind, model: Option<String>, text: String) ->
     Message::user(vec![ContentBlock::CompactionSummary { kind, model, text }])
 }
 
-/// The current user turn: the last user message that is neither a tool result nor a summary.
+/// Whether `m` opens a turn: a user message that is neither a tool result nor a summary.
+fn opens_turn(m: &Message) -> bool {
+    m.role == Role::User && !has_tool_result(m) && summary_kind(m).is_none()
+}
+
+/// The current user turn: the last message that opens one.
 fn current_turn_index(session: &[Message]) -> usize {
     session
         .iter()
-        .rposition(|m| m.role == Role::User && !has_tool_result(m) && summary_kind(m).is_none())
+        .rposition(opens_turn)
         .unwrap_or(session.len().saturating_sub(1))
 }
 
-/// Cut positions `b` where no `ToolUse` before `b` has its `ToolResult` at or after `b`.
-fn blocked_cuts(session: &[Message]) -> Vec<bool> {
-    let mut blocked = vec![false; session.len() + 1];
+/// Cut positions `b` that would part a `ToolUse` from its `ToolResult` or, before the current
+/// turn, split a turn: a past turn's request is summarized with its answer or kept with it.
+fn blocked_cuts(session: &[Message], current: usize) -> Vec<bool> {
+    let mut blocked: Vec<bool> = (0..=session.len())
+        .map(|b| b < current && !opens_turn(&session[b]))
+        .collect();
     for (i, m) in session.iter().enumerate() {
         for (id, _, _) in m.tool_uses() {
             let result_at = session[i + 1..].iter().position(|later| {
@@ -495,9 +503,9 @@ impl<'a> Compactor<'a> {
         Some(out.injected_context)
     }
 
-    /// Oldest tool-coherent span that brings the window under `target`, or the largest span
-    /// whose summary request still fits the model. Protected: the latest LLM summary, the
-    /// current user turn and (in-turn) the last messages.
+    /// Oldest span of whole turns (in-turn: whole steps) that brings the window under `target`,
+    /// or the largest span whose summary request still fits the model. Protected: the latest LLM
+    /// summary, the current user turn and (in-turn) the last messages.
     fn select_span(
         &self,
         session: &[Message],
@@ -532,7 +540,7 @@ impl<'a> Compactor<'a> {
             .rposition(|m| summary_kind(m) == Some(CompactionKind::Mechanical))
             .map_or(start + 1, |i| start + i + 1);
 
-        let blocked = blocked_cuts(session);
+        let blocked = blocked_cuts(session, current);
         let summary_estimate = self.config.summary_max_tokens as usize;
         let (mut cumulative, mut rendered, mut first_valid, mut largest_valid) =
             (0usize, 0usize, None, None);
@@ -1104,8 +1112,16 @@ mod tests {
             Message::user(vec![ContentBlock::tool_result("t1", "ok", false)]),
             Message::assistant_text("done"),
         ];
-        let blocked = blocked_cuts(&session);
-        assert_eq!(blocked, vec![false, false, true, false, false]);
+        // Inside the current turn, any step boundary is a cut.
+        assert_eq!(
+            blocked_cuts(&session, 0),
+            vec![false, false, true, false, false]
+        );
+        // Once the turn is past, only the next turn's start is.
+        let mut session = session;
+        session.push(Message::user_text("next"));
+        let blocked = blocked_cuts(&session, 4);
+        assert_eq!(blocked, vec![false, true, true, true, false, false]);
     }
 
     fn summary(kind: CompactionKind, text: &str) -> Message {
