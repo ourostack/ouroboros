@@ -30,7 +30,6 @@
 
 use crate::LaneExecutorRegistry;
 use crate::control_api::EventBus;
-use crate::friction::{Backlog, DRAIN_COOLDOWN_MS, DRAIN_HABIT_ID};
 use crate::schedule_tools::{HabitRunOutcome, HabitRunner};
 use crate::{
     Daemon, DaemonError, Result, STATIC_INSTRUCTIONS, SYNTHETIC_PROVIDER, SessionMediaExecutor,
@@ -1540,15 +1539,6 @@ impl BackgroundScheduler {
             return report;
         }
 
-        // The friction drain, a built-in habit due when the friction backlog is, not by cadence.
-        if !daily_cap.is_some_and(|cap| used_today >= cap)
-            && !self.daemon.is_paused()
-            && let Some(paid_turn) = self.drain_friction(&arc, now_ms, &mut report)
-        {
-            used_today = used_today.saturating_add(u32::from(paid_turn));
-            runs += 1;
-        }
-
         let habit_records = match arc.list(KIND_HABITS) {
             Ok(list) => list,
             Err(e) => {
@@ -1758,39 +1748,6 @@ impl BackgroundScheduler {
         );
         report.habits_ran.push(habit_id.to_string());
         Some(paid_turn)
-    }
-
-    /// Wakes the agent to drain its friction queue when the open records in `desk/_friction/`
-    /// cross Desk's drain thresholds ([`Backlog`]), at most once per [`DRAIN_COOLDOWN_MS`], as a
-    /// Family-trust habit turn in `habit:friction-drain`. `None` when it didn't run; otherwise
-    /// whether the turn was paid.
-    fn drain_friction(&self, arc: &ArcStore, now_ms: u64, report: &mut TickReport) -> Option<bool> {
-        let backlog = Backlog::scan(self.daemon.bundle().root(), now_ms);
-        if !backlog.config.autonomous_drain || !backlog.drain_due() {
-            return None;
-        }
-        let last = arc
-            .latest_habit_receipt(DRAIN_HABIT_ID)
-            .ok()
-            .flatten()
-            .map(|r| r.ran_at_ms);
-        if last.is_some_and(|t| now_ms.saturating_sub(t) < DRAIN_COOLDOWN_MS) {
-            return None;
-        }
-        self.emit(
-            TelemetryEvent::new("scheduler", "friction_drain_due", Level::Info, now_ms)
-                .attr("open", backlog.open.len() as u64)
-                .attr("reasons", backlog.reasons.join("; ")),
-        );
-        self.run_habit_turn(
-            arc,
-            DRAIN_HABIT_ID,
-            "Friction drain",
-            &backlog.drain_prompt(now_ms),
-            Trust::Family,
-            format!("habit:{DRAIN_HABIT_ID}:{now_ms}"),
-            report,
-        )
     }
 
     /// Spawns the scheduler on a dedicated background thread (`"ouro-scheduler"`) and returns a

@@ -1,0 +1,1 @@
+- v2 agents are no longer woken by a built-in friction drain. Friction records stay in `desk/_friction/`, `report_friction` and `resolve_friction` work as before, and `sense_status` shows how many are open and closed. An agent that wants a regular friction sweep sets it up as an ordinary habit. `desk/_meta/friction-drain.json` is no longer read.

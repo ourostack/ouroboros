@@ -609,7 +609,7 @@ impl DaemonTools {
                 "entries": sense_entries,
             },
             "mcp_servers": mcp_snapshot,
-            "friction": crate::friction::Backlog::scan(&self.bundle_root, self.clock.now_ms()).summary(),
+            "friction": crate::friction::Backlog::scan(&self.bundle_root).summary(),
             "extensions": {
                 "plugins_count": self.runtime_info.plugins.len(),
                 "plugins": self.runtime_info.plugins,
@@ -857,7 +857,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "report_friction",
-                "Record a friction report under `desk/_friction/` when a tool, sense, MCP server, skill or sandbox gets in the way. A report with the same fingerprint adds an occurrence, keeps the higher severity, merges evidence and reopens a closed record. Close it with resolve_friction; an open record past the drain thresholds starts a drain turn.",
+                "Record a friction report under `desk/_friction/` when a tool, sense, MCP server, skill or sandbox gets in the way. A report with the same fingerprint adds an occurrence, keeps the higher severity, merges evidence and reopens a closed record. Close it with resolve_friction.",
                 json!({
                     "type": "object",
                     "required": ["component", "severity", "symptom"],
@@ -874,7 +874,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "resolve_friction",
-                "Close friction records in `desk/_friction/` so the queue stays honest and closed records stop triggering a drain. Accepts the records' fingerprints, a status (`resolved` when it is fixed or no longer happens, `drained` when tracked work such as an issue, pull request or task now owns it), and a resolution naming the fix or linking the tracked work. Returns what it closed, any fingerprints it couldn't find, and the open backlog that remains; requires Friend or Family trust. Close records that share a root cause in one call; a record reported again later reopens on its own.",
+                "Close friction records in `desk/_friction/` so the queue stays honest. Accepts the records' fingerprints, a status (`resolved` when it is fixed or no longer happens, `drained` when tracked work such as an issue, pull request or task now owns it), and a resolution naming the fix or linking the tracked work. Returns what it closed, any fingerprints it couldn't find, and the open backlog that remains; requires Friend or Family trust. Close records that share a root cause in one call; a record reported again later reopens on its own.",
                 json!({
                     "type": "object",
                     "required": ["fingerprints", "status", "resolution"],
