@@ -827,6 +827,43 @@ describe("media MCP — search_now and blocklist_stalled", () => {
       expect(out.note).toContain("library_matches")
     })
 
+    it("media_search reads the shelf from Radarr: imported, queue empty is on the shelf", async () => {
+      movies.push({ id: 812, title: "The Trouble with Harry", year: 1955, tmdbId: 11219, hasFile: true, monitored: true })
+      const base = (globalThis as any).fetch
+      vi.stubGlobal("fetch", async (url: string, init: any) => (url.startsWith("http://seerr")
+        ? json({ results: [{ id: 11219, mediaType: "movie", title: "The Trouble with Harry", releaseDate: "1955-09-30", mediaInfo: { status: 3, downloadStatus: [{ title: "Harry" }] } }] })
+        : base(url, init)))
+      const out = await mod.mediaSearch({ query: "trouble with harry" })
+      expect(out.items[0]).toMatchObject({ shelf_state: "available", on_shelf: true })
+      expect(out.library_matches[0]).toMatchObject({ service_id: 812, has_file: true, queued: false })
+      expect((await mod.mediaSearch({ query: "trouble with harry", on_shelf: false })).items).toEqual([])
+      expect((await mod.mediaSearch({ kind: "movie", genres: ["Comedy"], on_shelf: true })).items.map((i: any) => i.title)).toEqual(["The Trouble with Harry"])
+      jellyfinItems = [{ Id: "j9", Name: "Rope", Type: "Movie", ProviderIds: { Tmdb: "1580" } }]
+      vi.stubGlobal("fetch", async (url: string, init: any) => (url.startsWith("http://seerr") ? json({ results: [{ id: 1580, mediaType: "movie", title: "Rope" }] }) : base(url, init)))
+      expect((await mod.mediaSearch({ query: "rope" })).items[0]).toMatchObject({ shelf_state: "available", on_shelf: true })
+      queues.radarr = [{ id: 1, movieId: 3 }]
+      expect((await mod.mediaSearch({ query: "autumn" })).library_matches[0]).toMatchObject({ queued: true })
+    })
+
+    it("media_request and media_request_status read the same shelf state from Radarr", async () => {
+      const harry = { id: 812, title: "The Trouble with Harry", year: 1955, tmdbId: 11219, hasFile: true, monitored: true }
+      movies.push(harry)
+      const base = (globalThis as any).fetch
+      vi.stubGlobal("fetch", async (url: string, init: any) => {
+        if (url.startsWith("http://seerr") && url.includes("/movie/11219")) return json({ title: harry.title, mediaInfo: { status: 3, tmdbId: 11219, externalServiceId: 812, downloadStatus: [{}], requests: [{ id: 9, status: 2 }] } })
+        if (url.startsWith("http://seerr")) return json({})
+        if (url.startsWith("http://radarr/api/v3/movie/812")) return json(harry)
+        if (url.includes("/history") || url.includes("/health") || url.startsWith("http://prowlarr")) return json([])
+        return base(url, init)
+      })
+      expect(await mod.mediaRequest({ tmdb_id: 11219, kind: "movie" })).toMatchObject({ approval_state: "already_requested", shelf_state: "available", note: "Already on the shelf." })
+      const status = await mod.mediaRequestStatus({ tmdb_id: 11219, kind: "movie" })
+      expect(status.request.shelf_state).toBe("available")
+      expect(status.diagnosis.summary).toMatch(/On the shelf/)
+      radarrDown = true
+      expect((await mod.mediaRequest({ tmdb_id: 11219, kind: "movie" })).shelf_state).toBe("unknown_library_unreadable")
+    })
+
     it("media_search reports lookup candidates when nothing is in the library", async () => {
       lookups.series = [{ title: "Zebra Show", tvdbId: 3 }]
       const base = (globalThis as any).fetch
@@ -1624,31 +1661,42 @@ describe("media MCP — media_fill_missing", () => {
 })
 
 describe("shelfItem request and shelf state", () => {
-  const movie = (mediaInfo?: Record<string, unknown>) => shelfItem({ id: 7, mediaType: "movie", title: "Heat", releaseDate: "1995-12-15", ...(mediaInfo ? { mediaInfo } : {}) })
+  const radarr = (over: Record<string, unknown> = {}) => ({ kind: "movie", source: "radarr", service_id: 42, tmdb_id: 7, tvdb_id: null, has_file: false, queued: false, ...over })
+  const movie = (library: unknown[] | null, mediaInfo?: Record<string, unknown>) => shelfItem({ id: 7, mediaType: "movie", title: "Heat", releaseDate: "1995-12-15", ...(mediaInfo ? { mediaInfo } : {}) }, library)
 
-  it("never reports a request that Jellyseerr does not list (the Oct 15 'already requested, processing' lie)", () => {
-    const tracked = movie({ status: 3, externalServiceId: 42, requests: [], downloadStatus: [] })
-    expect(tracked.request_state).toBe("never_requested")
-    expect(tracked.shelf_state).toBe("in_radarr_not_downloading")
-    expect(tracked.radarr_id).toBe(42)
-    expect(tracked.sonarr_id).toBeNull()
+  // 2026-12-19: Jellyseerr still said The Trouble With Harry was downloading after Radarr imported it and emptied the queue.
+  it("imported, queue empty: on the shelf, whatever Jellyseerr's cached status says", () => {
+    const harry = movie([radarr({ has_file: true })], { status: 3, externalServiceId: 42, downloadStatus: [{ title: "Harry" }], requests: [] })
+    expect(harry).toMatchObject({ shelf_state: "available", on_shelf: true })
   })
 
-  it("names a real download and the latest real request", () => {
-    const downloading = movie({ status: 3, requests: [{ status: 1 }, { status: 2 }], downloadStatus: [{ title: "Heat" }] })
-    expect(downloading.shelf_state).toBe("downloading")
-    expect(downloading.request_state).toBe("approved")
-    expect(movie({ status: 2, requests: [{ status: 9 }] }).request_state).toBe("requested")
+  it("reads downloading from the queue and not-downloading from a tracked title with neither file nor queue row", () => {
+    expect(movie([radarr({ queued: true })], { status: 5 })).toMatchObject({ shelf_state: "downloading", on_shelf: false })
+    expect(movie([radarr()], { status: 5 })).toMatchObject({ shelf_state: "in_radarr_not_downloading", on_shelf: false })
+    expect(movie([], { status: 5 })).toMatchObject({ shelf_state: "not_on_shelf", on_shelf: false })
+  })
+
+  it("says the shelf is unknown when Radarr and Sonarr could not be read", () => {
+    expect(movie(null, { status: 5 })).toMatchObject({ shelf_state: "unknown_library_unreadable", on_shelf: null })
+  })
+
+  it("never reports a request that Jellyseerr does not list (the Oct 15 'already requested, processing' lie)", () => {
+    const tracked = movie([radarr()], { status: 3, externalServiceId: 42, requests: [], downloadStatus: [] })
+    expect(tracked.request_state).toBe("never_requested")
+    expect(tracked.radarr_id).toBe(42)
+    expect(tracked.sonarr_id).toBeNull()
+    expect(movie([], { status: 2, requests: [{ status: 1 }, { status: 2 }] }).request_state).toBe("approved")
+    expect(movie([], { status: 2, requests: [{ status: 9 }] }).request_state).toBe("requested")
   })
 
   it("says it does not know when the payload carries no request list", () => {
-    expect(movie({ status: 5 }).request_state).toBe("unknown_check_media_request_status")
-    expect(movie().request_state).toBe("never_requested")
-    expect(movie().shelf_state).toBe("not_on_shelf")
+    expect(movie([], { status: 5 }).request_state).toBe("unknown_check_media_request_status")
+    expect(movie([]).request_state).toBe("never_requested")
   })
 
-  it("puts a series' arr id in sonarr_id only", () => {
-    const series = shelfItem({ id: 9, mediaType: "tv", name: "The Chef Show", firstAirDate: "2019-06-07", mediaInfo: { status: 3, externalServiceId: 5, requests: [] } })
+  it("matches a series by TVDB id and puts its arr id in sonarr_id only", () => {
+    const sonarr = { kind: "series", source: "sonarr", service_id: 5, tmdb_id: null, tvdb_id: 11, has_file: false, queued: false }
+    const series = shelfItem({ id: 9, mediaType: "tv", name: "The Chef Show", firstAirDate: "2019-06-07", mediaInfo: { status: 3, externalServiceId: 5, tvdbId: 11, requests: [] } }, [sonarr])
     expect(series.shelf_state).toBe("in_sonarr_not_downloading")
     expect(series.sonarr_id).toBe(5)
     expect(series.radarr_id).toBeNull()
