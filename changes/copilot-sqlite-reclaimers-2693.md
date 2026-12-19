@@ -1,0 +1,1 @@
+Processes waiting to recover an abandoned session turn no longer block each other or the current owner while checking who holds the turn. If the system cannot confirm that the owner is gone, the turn stays with that owner.

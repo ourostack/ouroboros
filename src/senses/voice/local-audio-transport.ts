@@ -26,7 +26,7 @@ import type { MuteQuery } from "./local-audio-mute"
 import { sanitizeRoomText } from "./local-audio-prompts"
 import { LocalMediaStreamSocket } from "./local-media-stream"
 import { TwilioOpenAIRealtimeMediaStreamSession, type TwilioPhoneBridgeOptions, type VoiceSessionSocket } from "./twilio-phone"
-import { closeVoiceUtteranceBridge, failLeftoverVoiceUtterances, openVoiceUtteranceBridge } from "./utterances"
+import { failLeftoverVoiceUtterances, openVoiceUtteranceBridge, shutDownVoiceUtteranceBridge } from "./utterances"
 
 /** Per-mode caps. Group and listen modes (a later change) add their own entries. */
 export const LOCAL_AUDIO_MODE_LIMITS: Record<LocalAudioMode, { idleSilenceMs: number; maxDurationMs: number }> = {
@@ -195,7 +195,7 @@ export class LocalAudioDeviceTransport {
       // Left while starting: the join already ended cleanly, so a late failure changes nothing.
       if (this.finished) return
       this.state = "failed"
-      this.teardown()
+      await this.teardown()
       emitNervesEvent({
         level: "error",
         component: "senses",
@@ -419,7 +419,7 @@ export class LocalAudioDeviceTransport {
     this.queue?.stop()
     if (this.request.files) await this.devices?.finish()
     else this.devices?.stop()
-    this.closeUtteranceBridge()
+    await this.closeUtteranceBridge()
     const durationMs = this.startedAtMs ? this.endedAtMs - this.startedAtMs : 0
     this.writeMetadata({ endedAt: new Date(this.endedAtMs).toISOString(), endReason: reason, durationMs })
     emitNervesEvent({
@@ -448,21 +448,21 @@ export class LocalAudioDeviceTransport {
   }
 
   /** Failed start: stop anything that was already running. */
-  private teardown(): void {
+  private async teardown(): Promise<void> {
     this.clearIdleTimer()
     this.socket?.close()
     this.feeder?.stop()
     this.queue?.stop()
     this.devices?.stop()
-    this.closeUtteranceBridge()
+    await this.closeUtteranceBridge()
   }
 
-  private closeUtteranceBridge(): void {
+  /** Waits for spoke notes still being written, so the shutdown failure says what the room already heard. */
+  private async closeUtteranceBridge(): Promise<void> {
     const bridge = this.utteranceBridge
     if (!bridge) return
     this.utteranceBridge = undefined
-    failLeftoverVoiceUtterances(this.deps.bridgeOptions.outputDir, "shutdown", bridge, { transport: "local-audio" })
-    closeVoiceUtteranceBridge(bridge)
+    await shutDownVoiceUtteranceBridge(this.deps.bridgeOptions.outputDir, bridge, { transport: "local-audio" })
   }
 
   private metadata: Record<string, unknown> = {}

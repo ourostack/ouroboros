@@ -1052,3 +1052,132 @@ fn reflect_runs_in_the_live_daemon_when_one_is_up() {
     let v = run_bin(&["sessions", "--bundle", b, "--json"]);
     assert!(ids(&v["data"]["sessions"]).contains(&"cli"), "{v}");
 }
+
+#[test]
+fn friction_add_writes_report_friction_records_counts_repeats_and_reopens_closed_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let b = root.to_str().unwrap();
+    let record = root.join("desk/_friction/desk-disk-floor-stale-lock.json");
+    let add = |severity: &str, symptom: &str| {
+        call_json(&[
+            "friction",
+            "add",
+            "--bundle",
+            b,
+            "--component",
+            "desk:disk-floor",
+            "--severity",
+            severity,
+            "--fingerprint",
+            "desk-disk-floor-stale-lock",
+            "--evidence",
+            "/var/log/disk-floor.log",
+            "--suggested-fix",
+            "bound the hung call",
+            symptom,
+        ])
+        .1
+    };
+
+    let first = add("high", &format!("lock held 5 h, token {GITHUB_TOKEN}"));
+    assert_eq!(first["state"], "done", "{first}");
+    assert_eq!(
+        first["summary"],
+        "recorded new friction `desk-disk-floor-stale-lock` (high, seen 1 time)"
+    );
+    assert_eq!(first["target"]["kind"], "friction");
+    assert_eq!(first["postcondition"]["holds"], true, "{first}");
+    assert!(
+        first["data"]["next"]
+            .as_str()
+            .unwrap()
+            .contains("resolve_friction")
+    );
+    let on_disk: Value = serde_json::from_str(&std::fs::read_to_string(&record).unwrap()).unwrap();
+    assert_eq!(on_disk["schema"], "friction/1");
+    assert_eq!(on_disk["status"], "open");
+    assert_eq!(on_disk["evidence"], json!(["/var/log/disk-floor.log"]));
+    assert_eq!(on_disk["suggested_fix"], "bound the hung call");
+    assert_no_secret(&on_disk.to_string());
+
+    let again = add("low", "lock held 5 h");
+    assert_eq!(
+        again["summary"],
+        "counted again: friction `desk-disk-floor-stale-lock` (high, seen 2 times)"
+    );
+
+    let mut closed = on_disk.clone();
+    closed["status"] = json!("resolved");
+    closed["resolution"] = json!("fixed in #1");
+    std::fs::write(&record, closed.to_string()).unwrap();
+    let reopened = add("high", "lock held 5 h");
+    assert_eq!(reopened["data"]["reopened"], true, "{reopened}");
+    assert!(
+        reopened["summary"]
+            .as_str()
+            .unwrap()
+            .starts_with("reopened friction")
+    );
+    let on_disk: Value = serde_json::from_str(&std::fs::read_to_string(&record).unwrap()).unwrap();
+    assert_eq!(on_disk["status"], "open");
+    assert_eq!(on_disk["previous_resolution"]["resolution"], "fixed in #1");
+
+    // Text mode: the summary, then what to do about something broken now.
+    let text = call(&[
+        "friction",
+        "add",
+        "--bundle",
+        b,
+        "--component",
+        "mcp:browser",
+        "--severity",
+        "low",
+        "browser",
+        "timed",
+        "out",
+    ]);
+    assert_eq!(text.exit, EXIT_DONE, "{text:?}");
+    assert!(
+        text.stdout.starts_with("recorded new friction `fp-"),
+        "{text:?}"
+    );
+    assert_eq!(
+        text.stdout.trim_end().lines().count(),
+        1,
+        "low friction asks for no fix now"
+    );
+}
+
+#[test]
+fn friction_add_refuses_a_missing_or_unknown_severity_and_says_when_it_cannot_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let b = root.to_str().unwrap();
+    for severity in [&[][..], &["--severity", "urgent"][..]] {
+        let mut args = vec!["friction", "add", "--bundle", b, "--component", "x"];
+        args.extend_from_slice(severity);
+        args.push("it broke");
+        assert_one_line_refusal(&call(&args), EXIT_USAGE);
+    }
+    assert!(!root.join("desk/_friction").exists());
+
+    write(&root, "desk/_friction", "a file where the folder should be");
+    let (out, v) = call_json(&[
+        "friction",
+        "add",
+        "--bundle",
+        b,
+        "--component",
+        "x",
+        "--severity",
+        "low",
+        "it broke",
+    ]);
+    assert_eq!(out.exit, EXIT_ERROR, "{out:?}");
+    assert_eq!(v["error"]["code"], "friction_write_failed", "{v}");
+    assert!(
+        v["error"]["fix"].as_str().unwrap().contains("_friction"),
+        "{v}"
+    );
+}

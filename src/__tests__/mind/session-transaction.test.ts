@@ -1,7 +1,7 @@
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
-import { spawn } from "node:child_process"
+import childProcess from "node:child_process"
 import { createHash } from "node:crypto"
 import Database from "better-sqlite3"
 
@@ -99,6 +99,9 @@ const mode = process.argv[3]
     ownerId: "child-owner",
     timeoutMs: 1000,
     pollIntervalMs: 1,
+    onStaleLease: () => {
+      if (mode === "reclaim") fs.appendFileSync(process.argv[4], "RECLAIM:" + process.pid + "\n")
+    },
   })
   if (mode === "reclaim") {
     const effectsPath = process.argv[4]
@@ -111,11 +114,11 @@ const mode = process.argv[3]
   }
   if (mode === "hold") {
     process.stdout.write("READY\n")
+    const ended = require("node:events").once(process.stdin, "end")
     process.stdin.resume()
-    process.stdin.once("end", async () => {
-      await lease.release()
-      process.stdout.write("RELEASED\n")
-    })
+    await ended
+    await lease.release()
+    process.stdout.write("RELEASED\n")
     return
   }
   try {
@@ -133,25 +136,43 @@ const mode = process.argv[3]
 `
 }
 
-function waitForOutput(child: ReturnType<typeof spawn>, needle: string): Promise<string> {
-  return new Promise((resolve, reject) => {
-    let output = ""
-    child.stdout!.on("data", (chunk) => {
-      output += String(chunk)
-      if (output.includes(needle)) resolve(output)
-    })
-    child.stderr!.on("data", (chunk) => reject(new Error(String(chunk))))
-    child.once("exit", (code) => {
-      if (!output.includes(needle)) reject(new Error(`child exited ${code}: ${output}`))
-    })
-  })
-}
+const modulePath = path.resolve(__dirname, "../../mind/session-transaction.ts")
+const childOptions = { timeout: 4_000, killSignal: "SIGKILL" } as const
 
-function waitForCleanExit(child: ReturnType<typeof spawn>): Promise<void> {
-  return new Promise((resolve, reject) => {
-    child.once("error", reject)
-    child.once("exit", (code) => code === 0 ? resolve() : reject(new Error(`child exited ${code}`)))
+async function runLeaseChild(
+  sessionPath: string,
+  ...[mode, input]: ["hold", () => Promise<void>] | ["reclaim" | "stale-write", string]
+) {
+  const child = childProcess.spawn(process.execPath, ["-e", childScript(), modulePath, sessionPath, mode, typeof input === "string" ? input : ""], childOptions)
+  let stdout = ""
+  let stderr = ""
+  let failure: Error | undefined
+  const ready = Promise.withResolvers<void>()
+  child.once("error", (error) => { failure = error })
+  const closed = new Promise<void>((resolve) => child.once("close", () => resolve()))
+  child.stdout?.setEncoding("utf8").on("data", (chunk) => {
+    stdout += chunk
+    if (stdout.includes("READY\n")) ready.resolve()
   })
+  child.stderr?.setEncoding("utf8").on("data", (chunk) => { stderr += chunk })
+
+  try {
+    if (mode === "hold") {
+      await Promise.race([ready.promise, closed])
+      if (stdout.includes("READY\n")) {
+        await input()
+        child.stdin?.end()
+      }
+    }
+    await closed
+    if (failure) throw failure
+    if (stderr || child.exitCode !== 0) throw new Error(stderr || `child exited ${child.signalCode ?? child.exitCode}: ${stdout}`)
+    expect(stdout).toContain({ hold: "READY\nRELEASED", reclaim: "RECLAIMED", "stale-write": "STALE:" }[mode])
+    return child.pid
+  } finally {
+    if (child.pid && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL")
+    await closed
+  }
 }
 
 afterEach(() => {
@@ -277,6 +298,44 @@ describe("cross-process session turn transaction contract", () => {
     await lease.release()
   })
 
+  it("respects a competing claim committed while checking the old owner's PID", async () => {
+    const { acquireSessionTurnLease } = await subject()
+    const sessionPath = makeSession()
+    const lockPath = writeLock(sessionPath, { pid: 999_999_999, ownerId: "dead", ownerToken: "dead-token" })
+    const rival = new Database(lockPath, { timeout: 0 })
+    try {
+      await expect(acquireSessionTurnLease(sessionPath, {
+        timeoutMs: 0,
+        isProcessAlive: () => {
+          rival.prepare("UPDATE session_turn_lease SET pid = ?, owner_token = 'winner'").run(process.pid)
+          return false
+        },
+      })).rejects.toMatchObject({ name: "SessionTurnBusyError" })
+      expect(readLock(sessionPath)).toMatchObject({ pid: process.pid, ownerToken: "winner" })
+    } finally {
+      rival.close()
+    }
+  })
+
+  it("does not claim a vacant row taken by another writer before insertion", async () => {
+    const { acquireSessionTurnLease } = await subject()
+    const sessionPath = makeSession()
+    const rival = new Database(writeLock(sessionPath))
+    try {
+      rival.exec(`
+        CREATE TRIGGER take_slot BEFORE INSERT ON session_turn_lease WHEN NEW.owner_id = 'contender'
+        BEGIN
+          INSERT INTO session_turn_lease (singleton, pid, owner_id, owner_token) VALUES (1, ${process.pid}, 'winner', 'winner-token');
+        END
+      `)
+    } finally {
+      rival.close()
+    }
+    await expect(acquireSessionTurnLease(sessionPath, { ownerId: "contender", timeoutMs: 0 }))
+      .rejects.toMatchObject({ name: "SessionTurnBusyError" })
+    expect(readLock(sessionPath)).toMatchObject({ pid: process.pid, ownerId: "winner" })
+  })
+
   it("recovers a reused live PID only when its persisted process incarnation differs", async () => {
     const { acquireSessionTurnLease, withImmediateSessionTurnLease } = await subject()
     const asyncPath = makeSession()
@@ -318,11 +377,29 @@ describe("cross-process session turn transaction contract", () => {
     writeLock(unknownPath, { pid: 901, ownerId: "unknown", ownerToken: "unknown-token", bootIdentity: "boot-current", processStartedAt: "linux:11" })
     await expect(acquireSessionTurnLease(unknownPath, {
       getBootIdentity: () => "boot-current",
-      getProcessStartedAt: (pid) => pid === process.pid ? "linux:current" : null,
+      getProcessStartedAt: (pid: number) => pid === process.pid ? "linux:current" : null,
       isProcessAlive: () => true,
       timeoutMs: 2,
       pollIntervalMs: 1,
     })).rejects.toMatchObject({ name: "SessionTurnBusyError" })
+  })
+
+  it.each(["EPERM", "EIO"])("keeps the owner's lease when its start time is unavailable and the PID probe fails with %s", async (code) => {
+    const { acquireSessionTurnLease, withImmediateSessionTurnLease, sessionTurnInFlight, SessionTurnBusyError } = await subject()
+    const sessionPath = makeSession()
+    const owner = { pid: 901, ownerId: "holder", ownerToken: "held", bootIdentity: "boot", processStartedAt: "linux:11" }
+    writeLock(sessionPath, owner)
+    vi.spyOn(process, "kill").mockImplementation(() => { throw Object.assign(new Error(code), { code }) })
+    const probes = {
+      pid: 902,
+      getBootIdentity: () => "boot",
+      getProcessStartedAt: (pid: number) => pid === 902 ? "linux:12" : null,
+    }
+
+    await expect(acquireSessionTurnLease(sessionPath, { ...probes, timeoutMs: 0 })).rejects.toBeInstanceOf(SessionTurnBusyError)
+    expect(() => withImmediateSessionTurnLease(sessionPath, () => undefined, probes)).toThrow(SessionTurnBusyError)
+    expect(sessionTurnInFlight(sessionPath)).toBe(true)
+    expect(readLock(sessionPath)).toEqual(owner)
   })
 
   it("keeps a live identity-less same-PID row busy", async () => {
@@ -440,36 +517,21 @@ describe("cross-process session turn transaction contract", () => {
     const created = makeSession()
     const sessionPath = confined ? fs.realpathSync(created) : created
     const confinement = confined ? { confinementRoot: path.dirname(sessionPath) } : {}
-    const modulePath = path.resolve(__dirname, "../../mind/session-transaction.ts")
-    const child = spawn(process.execPath, ["-e", childScript(), modulePath, sessionPath, "hold"], {
-      stdio: ["pipe", "pipe", "pipe"],
+    await runLeaseChild(sessionPath, "hold", async () => {
+      await expect(acquireSessionTurnLease(sessionPath, {
+        ...confinement,
+        ownerId: "parent-owner",
+        timeoutMs: 10,
+        pollIntervalMs: 1,
+      })).rejects.toMatchObject({ name: "SessionTurnBusyError" })
     })
-    await waitForOutput(child, "READY")
-
-    await expect(acquireSessionTurnLease(sessionPath, {
-      ...confinement,
-      ownerId: "parent-owner",
-      timeoutMs: 10,
-      pollIntervalMs: 1,
-    })).rejects.toMatchObject({ name: "SessionTurnBusyError" })
-    const released = waitForOutput(child, "RELEASED")
-    const childExit = waitForCleanExit(child)
-    child.stdin!.end()
-    await released
-    await childExit
 
     const parentLease = await acquireSessionTurnLease(sessionPath, { ...confinement, ownerId: "parent-owner", timeoutMs: 100, pollIntervalMs: 1 })
     const base = readSessionTransaction(sessionPath, parentLease)
     writeSessionTransaction(sessionPath, { version: 2, marker: "parent" }, { lease: parentLease, expectedRevision: base.revision })
     await parentLease.release()
 
-    const staleChild = spawn(process.execPath, ["-e", childScript(), modulePath, sessionPath, "stale-write", base.revision], {
-      stdio: ["ignore", "pipe", "pipe"],
-    })
-    const staleExit = waitForCleanExit(staleChild)
-    const staleOutput = await waitForOutput(staleChild, "STALE:")
-    await staleExit
-    expect(staleOutput).toContain("STALE:")
+    await runLeaseChild(sessionPath, "stale-write", base.revision)
     expect(JSON.parse(fs.readFileSync(sessionPath, "utf8"))).toMatchObject({ marker: "parent" })
   })
 })
@@ -571,27 +633,15 @@ describe("A003 confined session transaction owner", () => {
             dev: D004_INODE_B + physical.dev * 4n,
             ino: D004_INODE_B + physical.ino * 4n,
           }))
-          const modulePath = path.resolve(__dirname, "../../mind/session-transaction.ts")
-          const child = spawn(process.execPath, ["-e", childScript(), modulePath, f.sessionPath, "hold"], { stdio: ["pipe", "pipe", "pipe"] })
-          await waitForOutput(child, "READY")
-          try {
+          await runLeaseChild(f.sessionPath, "hold", async () => {
             await expect(tx.acquireSessionTurnLease(f.sessionPath, { confinementRoot: f.confinementRoot, timeoutMs: 10, pollIntervalMs: 1 })).rejects.toBeInstanceOf(tx.SessionTurnBusyError)
-          } finally {
-            const released = waitForOutput(child, "RELEASED")
-            const exited = waitForCleanExit(child)
-            child.stdin!.end()
-            await released
-            await exited
-          }
+          })
           let beforeRevision = ""
           await tx.withSessionTurnLease(f.sessionPath, async (lease: any) => {
             beforeRevision = tx.readSessionTransaction(f.sessionPath, lease).revision
             tx.writeSessionTransaction(f.sessionPath, { marker: "large-parent" }, { lease, expectedRevision: beforeRevision })
           }, { confinementRoot: f.confinementRoot })
-          const stale = spawn(process.execPath, ["-e", childScript(), modulePath, f.sessionPath, "stale-write", beforeRevision], { stdio: ["ignore", "pipe", "pipe"] })
-          const exited = waitForCleanExit(stale)
-          expect(await waitForOutput(stale, "STALE:")).toContain("STALE:")
-          await exited
+          await runLeaseChild(f.sessionPath, "stale-write", beforeRevision)
           expect(JSON.parse(fs.readFileSync(f.sessionPath, "utf8"))).toEqual({ marker: "large-parent" })
         })
 
@@ -1190,24 +1240,66 @@ describe("A003 confined session transaction owner", () => {
     })
 
 describe("cross-process session turn transaction contract", () => {
+  async function runReclaimers(sessionPath: string, effectsPath: string) {
+    const workers = [1, 2].map(() => runLeaseChild(sessionPath, "reclaim", effectsPath))
+    try {
+      return await Promise.all(workers)
+    } finally {
+      // Keep the first error, but don't remove the database until both processes close.
+      await Promise.allSettled(workers)
+    }
+  }
+
+  it("preserves the spawn error when the child has no pipes", async () => {
+    const child = new childProcess.ChildProcess()
+    vi.spyOn(childProcess, "spawn").mockReturnValueOnce(child)
+    const failure = Object.assign(new Error("too many open files"), { code: "EMFILE" })
+    const pending = runLeaseChild(makeSession(), "hold", async () => undefined)
+    try {
+      child.emit("error", failure)
+    } finally {
+      child.emit("close", -1, null)
+      await expect(pending).rejects.toBe(failure)
+    }
+  })
+
+  it("exits with the release error even when Node only warns about unhandled rejections", () => {
+    const sessionPath = makeSession()
+    const db = new Database(writeLock(sessionPath))
+    try {
+      db.exec(`CREATE TRIGGER refuse_release BEFORE DELETE ON session_turn_lease BEGIN SELECT RAISE(ABORT, 'release refused'); END`)
+    } finally {
+      db.close()
+    }
+    const child = childProcess.spawnSync(process.execPath, [
+      "--unhandled-rejections=warn", "-e", childScript(), modulePath, sessionPath, "hold",
+    ], { ...childOptions, input: "", encoding: "utf8" })
+    expect(child.error).toBeUndefined()
+    expect(child.stdout).toBe("READY\n")
+    expect(child.stderr).toContain("release refused")
+    expect(child.stderr).not.toContain("UnhandledPromiseRejection")
+    expect(child.status).toBe(1)
+  })
+
+  it("reports the child lease error when both reclaimers fail", async () => {
+    const sessionPath = makeSession()
+    writeLock(sessionPath, { pid: -1, ownerId: "invalid", ownerToken: "invalid-token" })
+    await expect(runReclaimers(sessionPath, `${sessionPath}.log`)).rejects.toThrow("SessionTransactionError: invalid session lease record")
+  })
+
   it("serializes two real-process reclaimers of a dead SQLite lease", async () => {
     const sessionPath = makeSession()
-    const modulePath = path.resolve(__dirname, "../../mind/session-transaction.ts")
     const effectsPath = path.join(path.dirname(sessionPath), "reclaim-effects.log")
     writeLock(sessionPath, { pid: 999_999_999, ownerId: "dead", ownerToken: "dead-token" })
-    const workers = [1, 2].map(() => spawn(process.execPath, [
-      "-e", childScript(), modulePath, sessionPath, "reclaim", effectsPath,
-    ], { stdio: ["ignore", "pipe", "pipe"] }))
-
-    const exits = workers.map(waitForCleanExit)
-    await Promise.all(workers.map((worker) => waitForOutput(worker, "RECLAIMED")))
-    await Promise.all(exits)
+    const pids = await runReclaimers(sessionPath, effectsPath)
     const effects = fs.readFileSync(effectsPath, "utf8").trim().split("\n")
-    expect(effects).toHaveLength(4)
-    expect(effects[0]).toMatch(/^ENTER:/)
-    expect(effects[1]).toMatch(/^EXIT:/)
-    expect(effects[2]).toMatch(/^ENTER:/)
-    expect(effects[3]).toMatch(/^EXIT:/)
+    if (effects[0] === `RECLAIM:${pids[1]}`) pids.reverse()
+    expect(effects).toEqual([
+      `RECLAIM:${pids[0]}`,
+      `ENTER:${pids[0]}`, `EXIT:${pids[0]}`,
+      `ENTER:${pids[1]}`, `EXIT:${pids[1]}`,
+    ])
+    expect(readLock(sessionPath)).toBeNull()
   })
 
   it("uses the contextual lease for immediate mutations and exposes it only for the matching path", async () => {

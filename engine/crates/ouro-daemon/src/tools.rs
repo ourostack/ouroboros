@@ -692,49 +692,30 @@ impl DaemonTools {
                 ctx.trust
             ));
         }
-        let component = input
-            .get("component")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "`component` (non-empty string) is required".to_string())?;
-        let severity = input
-            .get("severity")
-            .and_then(Value::as_str)
-            .map(|s| s.trim().to_ascii_lowercase())
+        let text = |key: &str| {
+            input
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        };
+        let component = text("component").ok_or("`component` (non-empty string) is required")?;
+        let severity = text("severity")
+            .map(str::to_ascii_lowercase)
             .filter(|s| crate::friction::severity_rank(s).is_some())
-            .ok_or_else(|| {
-                "`severity` must be one of `low`, `medium`, `high`, or `critical`".to_string()
-            })?;
-        let symptom = input
-            .get("symptom")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "`symptom` (non-empty string) is required".to_string())?;
-        let evidence = input
-            .get("evidence")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| self.redactor.redact(s));
-        let suggested_fix = input
-            .get("suggested_fix")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| self.redactor.redact(s));
-
+            .ok_or("`severity` must be one of `low`, `medium`, `high`, or `critical`")?;
         let report = crate::friction::Report {
             component: self.redactor.redact(component),
             severity,
-            symptom: self.redactor.redact(symptom),
+            symptom: self
+                .redactor
+                .redact(text("symptom").ok_or("`symptom` (non-empty string) is required")?),
             fingerprint: input
                 .get("fingerprint")
                 .and_then(Value::as_str)
                 .map(str::to_string),
-            evidence,
-            suggested_fix,
+            evidence: text("evidence").map(|s| self.redactor.redact(s)),
+            suggested_fix: text("suggested_fix").map(|s| self.redactor.redact(s)),
         };
         let now = self.clock.now_ms();
         crate::friction::record(&self.bundle_root, report, &ctx.session_id, now)

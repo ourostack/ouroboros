@@ -678,6 +678,45 @@ const COMMANDS: &[Command] = &[
         example: "ouro-v2 reflect cli --json",
     },
     Command {
+        name: "friction add",
+        aliases: &[],
+        summary: "Record friction in desk/_friction/ as the agent's report_friction tool does: deduplicated by fingerprint, reopened if it was closed, secrets redacted",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        args: &[Arg {
+            name: "symptom",
+            description: "What got in the way; every word after the flags is part of it",
+            required: true,
+            rest: true,
+            listed_by: None,
+        }],
+        flags: &[
+            BUNDLE,
+            AGENT,
+            Flag::str_req(
+                "component",
+                "What it happened in, e.g. sense:imessage, mcp:browser or desk:disk-floor",
+            ),
+            Flag {
+                required: true,
+                ..Flag::enum_opt(
+                    "severity",
+                    &["low", "medium", "high", "critical"],
+                    "low (drag), medium, high or critical (broken now)",
+                )
+            },
+            Flag::str_opt(
+                "fingerprint",
+                "Stable id that groups repeats (default: a hash of component and symptom)",
+            ),
+            Flag::str_opt("evidence", "A pointer to evidence: a log path, URL or excerpt"),
+            Flag::str_opt("suggested-fix", "What would fix it"),
+        ],
+        refusals: &["agent_not_found", "bundle_unreadable", "friction_write_failed"],
+        example: "ouro-v2 friction add --agent me --component desk:disk-floor --severity high --fingerprint desk-disk-floor-stale-lock the disk sweep held its lock for 5 h --json",
+    },
+    Command {
         name: "backup",
         aliases: &[],
         summary: "Back up the agent's database while it runs: a checked, hashed copy in state/backups/, keeping the newest 7",
@@ -3745,6 +3784,7 @@ fn execute(
         "obligations" => memory_cli::obligations(p, &daemon, &agent),
         "sessions" => memory_cli::sessions(p, &daemon, &agent),
         "reflect" => memory_cli::reflect(p, &daemon),
+        "friction add" => memory_cli::friction_add(p, &daemon, &agent),
         "backup" => backup_cli::backup(p, &daemon, &agent)?,
         "backup list" => backup_cli::list(p, &daemon, &agent),
         "chat" => {
