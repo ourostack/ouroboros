@@ -160,6 +160,22 @@ export function recordVoiceUtterance(
   }
 }
 
+/**
+ * A bridge is shutting down: wait for the spoke notes its calls are still writing, then record what they left as
+ * failed and close the bridge. Waiting first means the failure says what the caller already heard, and no note lands
+ * in the folder after the sweep. Returns how many were recorded as failed. Never throws.
+ */
+export async function shutDownVoiceUtteranceBridge(outputDir: string, bridge: string): Promise<number> {
+  try {
+    await voiceUtterances(outputDir).flush()
+  } catch (error) {
+    recordFailed(outputDir, error)
+  }
+  const failed = failLeftoverVoiceUtterances(outputDir, "shutdown", bridge)
+  closeVoiceUtteranceBridge(bridge)
+  return failed
+}
+
 /** Record an outcome, and log one that cannot be written instead of throwing into the call. True when it landed. */
 function settleQuietly(journal: InboundJournal<VoiceUtterancePayload>, id: string, outcome: InboundOutcome, detail?: string): boolean {
   try {

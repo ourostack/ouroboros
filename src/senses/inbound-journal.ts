@@ -68,6 +68,8 @@ export interface InboundJournal<T> {
    * preserve every send, keep concurrent sync updates, and cannot leave a pending copy behind after `settle`.
    */
   markSpokeAsync(id: string, spoke?: TurnSpoke): Promise<void>
+  /** Resolves once every `markSpokeAsync` write started so far has landed or failed, so a shutdown can sweep after them. Never rejects. */
+  flush(): Promise<void>
   /** The inbound's recorded outcome, or null when it has none (still pending, never seen, or past retention). */
   outcome(id: string): InboundOutcomeRecord | null
   /** Record the inbound's one outcome. False when it was not pending (never recorded, or already settled). */
@@ -225,6 +227,9 @@ export function openInboundJournal<T>(agentRoot: string, sense: string, options:
         if (pendingWrites.get(id) === tail) pendingWrites.delete(id)
       })
       return run
+    },
+    async flush() {
+      await Promise.all([...pendingWrites.values()])
     },
     settle(id, outcome, detail) {
       const entry = get(id)

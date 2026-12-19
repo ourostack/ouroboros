@@ -21,7 +21,7 @@ import { createRealtimeToolAdvertiser, type RealtimeFunctionTool, type RealtimeT
 import { writeVoicePlaybackArtifact } from "./playback"
 import { buildVoiceTranscript } from "./transcript"
 import { runVoiceLoopbackTurn, type VoiceLoopbackTurnResult, type VoiceRunSenseTurn } from "./turn"
-import { closeVoiceUtteranceBridge, failLeftoverVoiceUtterances, openVoiceUtteranceBridge, recordVoiceUtterance, seenVoiceUtterance, type VoiceUtteranceTurn } from "./utterances"
+import { failLeftoverVoiceUtterances, openVoiceUtteranceBridge, recordVoiceUtterance, seenVoiceUtterance, shutDownVoiceUtteranceBridge, type VoiceUtteranceTurn } from "./utterances"
 import { isAudioPart, realtimeUtteranceLedger, responseMadeAudio, responseMadeToolCall, responseStatus, type RealtimeUtteranceLedger } from "./realtime-utterances"
 import type { VoiceTranscript, VoiceTranscriber, VoiceTtsService } from "./types"
 import { normalizeTwilioE164PhoneNumber } from "./phone"
@@ -6119,10 +6119,9 @@ export function createTwilioPhoneBridge(options: TwilioPhoneBridgeOptions): Twil
       })
       return true
     },
-    close(): Promise<void> {
+    async close(): Promise<void> {
       // This bridge's calls stop here, so what they left unanswered is failed; another open bridge's is left to it.
-      failLeftoverVoiceUtterances(options.outputDir, "shutdown", utteranceBridge)
-      closeVoiceUtteranceBridge(utteranceBridge)
+      await shutDownVoiceUtteranceBridge(options.outputDir, utteranceBridge)
       return new Promise((resolve, reject) => {
         mediaStreams.close((error?: Error) => error ? reject(error) : resolve())
       })
