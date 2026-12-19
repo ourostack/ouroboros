@@ -579,6 +579,33 @@ fn a_retried_send_message_call_neither_sends_nor_records_twice() {
 }
 
 #[test]
+fn a_workers_message_to_a_chat_goes_to_the_turn_there_not_past_it() {
+    let world = World::new();
+    world.deliver_from(FAMILY_PHONE, "chat-9", "free for the npm sign-in?");
+    world.outbox.wait_for(1);
+
+    let worker = "mcp:friend-ari:worker-1";
+    let receipt = world.send_message(worker, "chat-9", "Here's the sign-in link: https://x/1");
+    assert_eq!(
+        receipt,
+        json!({"handed": true, "sense": "imessage", "conversation_id": "chat-9", "status": "started_turn"})
+    );
+
+    // The person hears it once, from the chat's own turn, which read it as an item handed to
+    // it rather than as their words; nothing went out past that turn.
+    let sent = world.outbox.wait_for(2);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!(sent[1].0, "chat-9");
+    assert!(
+        sent[1]
+            .1
+            .contains(&format!("handed to you by your session {worker}")),
+        "{sent:?}"
+    );
+    assert!(world.records("imessage:chat-9").is_empty());
+}
+
+#[test]
 fn a_send_into_a_running_turns_conversation_reaches_that_turn_before_it_answers() {
     let world = World::new();
     // The held turn sends itself an update first, so it takes one more model step after the

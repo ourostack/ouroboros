@@ -29,6 +29,7 @@ use crate::link::{LinkError, SenseLink, lock};
 use crate::media::{self, AttachmentError, OutboundFile, OutboundMedia, ReadScope, StagedMedia};
 use crate::notice::{Notice, NoticeOutcome, NoticeRouter};
 use crate::outage_replay::{Booking, Replays};
+use crate::relay::{self, Relayed};
 use crate::runner::{
     ApprovalDecision, ApprovalPrompt, ReplyTo, TurnReply, TurnRequest, TurnRunner,
     is_already_claimed_approval_reply,
@@ -71,6 +72,8 @@ use decisions::{
 };
 
 const SEND_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long the same text to the same chat counts as a repeat, and is not sent again.
+pub const REPEAT_WINDOW_MS: u64 = 10 * 60 * 1000;
 const ACTION_ACTION_TTL_MS: u64 = 60_000;
 
 /// Transports where an inline reply stays part of one ongoing conversation: the turn joins
@@ -689,6 +692,119 @@ impl Host {
         Ok(SteerReceipt { session_id })
     }
 
+    /// Hands `text` to the turn in a chat, for the agent to tell the person there in its own
+    /// words, instead of sending it past that turn (see [`relay`]). `from` is the session it
+    /// came from, trusted at `trust`, and `key` makes a retry of the same hand-off a no-op.
+    /// Refused when outbound messaging is paused, the sense is not connected, or no friend has
+    /// written in the chat yet, since its turns answer the person who did.
+    pub fn relay(
+        &self,
+        sense_id: &str,
+        conversation_id: &str,
+        text: &str,
+        from: &str,
+        trust: Trust,
+        key: &str,
+    ) -> Result<Relayed, String> {
+        if text.trim().is_empty() {
+            return Err("text must not be empty".into());
+        }
+        if key.trim().is_empty() {
+            return Err("key must not be empty".into());
+        }
+        self.check_unprompted(sense_id)?;
+        let link = self.link_for(sense_id).map_err(|e| e.to_string())?;
+        let transport = self.unprompted_transport(sense_id);
+        let person = self.chat_person(&transport, conversation_id).ok_or_else(|| {
+            format!(
+                "no one has written in `{conversation_id}` on `{sense_id}` yet, so it has no turn \
+                 to hand this to"
+            )
+        })?;
+        let binding = self
+            .inner
+            .config
+            .binding(sense_id)
+            .ok_or_else(|| format!("sense `{sense_id}` is not configured"))?;
+        let bound = identity::bind_in_tenant(
+            binding,
+            self.inner.friends.as_ref(),
+            &transport,
+            &person.sender_external_id,
+            tenant_of(&person),
+        )
+        .map_err(|e| {
+            format!("the last person who wrote in `{conversation_id}` can't be answered: {e}")
+        })?;
+        if self.inner.queued.load(Ordering::SeqCst) >= self.inner.config.max_queued_turns {
+            return Err("too many turns queued; try again shortly".into());
+        }
+        let mut transport_meta = json!({relay::RELAY_META: relay::meta(from, trust)});
+        // A running turn has the person's trust, so only a sender trusted as much joins it.
+        if trust >= bound.effective {
+            transport_meta["mode"] = json!(steer::STEER_MODE);
+        }
+        for field in [
+            "tenant_id",
+            "tenantId",
+            "is_group",
+            "participants",
+            "chat_name",
+        ] {
+            if let Some(v) = person.transport_meta.get(field) {
+                transport_meta[field] = v.clone();
+            }
+        }
+        let params = InboundParams {
+            idempotency_key: format!("relay:{key}"),
+            transport,
+            conversation_id: conversation_id.to_string(),
+            thread_id: None,
+            sender_external_id: person.sender_external_id,
+            sent_at: self.now(),
+            content_blocks: vec![ContentBlock::Text {
+                text: relay::framed(from, text),
+            }],
+            attachments: Vec::new(),
+            transport_meta,
+        };
+        let relayed = match self
+            .admit(&link.sense_id, params, None)
+            .map_err(|e| format!("could not journal the hand-off: {e}"))?
+        {
+            (Some(_), Some(relayed)) => relayed,
+            _ => return Ok(Relayed::AlreadyHanded),
+        };
+        self.emit(
+            "relay_handed",
+            Level::Info,
+            &[
+                ("sense_id", json!(sense_id)),
+                ("status", json!(relayed.status())),
+            ],
+        );
+        Ok(relayed)
+    }
+
+    /// The last message someone wrote in a chat (not one the agent relayed into it): its
+    /// sender is who the chat's turns answer.
+    fn chat_person(&self, transport: &str, conversation_id: &str) -> Option<InboundParams> {
+        if conversation_id.contains('\0') || transport.contains('\0') {
+            return None;
+        }
+        let sql = format!(
+            "SELECT payload FROM inbound_journal WHERE transport = {transport} \
+             AND json_extract(payload, '$.params.conversation_id') = {conversation} \
+             AND json_extract(payload, '$.params.transport_meta.{meta}') IS NULL \
+             ORDER BY seq DESC LIMIT 1",
+            transport = sql_text(transport),
+            conversation = sql_text(conversation_id),
+            meta = relay::RELAY_META,
+        );
+        let payload = self.recall_payload(&sql)?;
+        serde_json::from_value(payload.get("params")?.clone()).ok()
+    }
+
     /// Stops the host's own replay thread for good and closes every sense connection.
     pub fn shutdown(&self) {
         self.inner.replays.stop();
@@ -939,11 +1055,29 @@ impl Host {
         if self.inner.queued.load(Ordering::SeqCst) >= self.inner.config.max_queued_turns {
             return Err(RpcError::new(code::BACKPRESSURE, "too many turns queued"));
         }
-        let key = format!("{}:{}:{}", link.sense_id, p.transport, p.idempotency_key);
-        let ck = conv_key(&p.transport, &p.conversation_id);
-        let bound_approval = self.capture_approval_binding(&ck);
+        let bound_approval =
+            self.capture_approval_binding(&conv_key(&p.transport, &p.conversation_id));
+        let (seq, _) = self
+            .admit(&link.sense_id, p, bound_approval)
+            .map_err(|e| RpcError::new(code::INTERNAL_ERROR, e))?;
+        Ok(InboundAck {
+            accepted: true,
+            duplicate: seq.is_none(),
+            seq,
+        })
+    }
+
+    /// Journals an inbound item and, the first time, admits it to its conversation. Returns its
+    /// journal sequence (`None` for one journaled before) and what happened to it.
+    fn admit(
+        &self,
+        sense_id: &str,
+        p: InboundParams,
+        bound_approval: Option<InboundApprovalBinding>,
+    ) -> Result<(Option<u64>, Option<Relayed>), String> {
+        let key = format!("{sense_id}:{}:{}", p.transport, p.idempotency_key);
         let payload = json!({
-            "sense_id": link.sense_id,
+            "sense_id": sense_id,
             "key": key,
             "params": p,
             "bound_approval": bound_approval,
@@ -959,33 +1093,22 @@ impl Host {
                 },
                 self.now(),
             )
-            .map_err(|e| RpcError::new(code::INTERNAL_ERROR, e.to_string()))?;
-        match outcome {
-            InboundOutcome::Duplicate { .. } => Ok(InboundAck {
-                accepted: true,
-                duplicate: true,
-                seq: None,
-            }),
-            InboundOutcome::Fresh { seq } => {
-                let steer = self.steer_guidance(&p);
-                let bound_ctx = match bound_approval {
-                    Some(binding) => IngressApprovalContext::Open(binding),
-                    None => IngressApprovalContext::NoneOpen,
-                };
-                self.enqueue(Job {
-                    sense_id: link.sense_id.clone(),
-                    key,
-                    params: p,
-                    steer,
-                    bound_approval: bound_ctx,
-                });
-                Ok(InboundAck {
-                    accepted: true,
-                    duplicate: false,
-                    seq: Some(seq),
-                })
-            }
-        }
+            .map_err(|e| e.to_string())?;
+        let InboundOutcome::Fresh { seq } = outcome else {
+            return Ok((None, None));
+        };
+        let steer = self.steer_guidance(&p);
+        let admitted = self.enqueue(Job {
+            sense_id: sense_id.to_string(),
+            key,
+            params: p,
+            steer,
+            bound_approval: match bound_approval {
+                Some(binding) => IngressApprovalContext::Open(binding),
+                None => IngressApprovalContext::NoneOpen,
+            },
+        });
+        Ok((Some(seq), admitted))
     }
 
     fn capture_approval_binding(&self, ck: &str) -> Option<InboundApprovalBinding> {
@@ -998,9 +1121,11 @@ impl Host {
             })
     }
 
-    fn enqueue(&self, job: Job) {
+    /// Admits a job to its conversation and says what happened to it, or `None` when the same
+    /// job is already in flight.
+    fn enqueue(&self, job: Job) -> Option<Relayed> {
         if !lock(&self.inner.active_keys).insert(job.key.clone()) {
-            return;
+            return None;
         }
         let ck = conv_key(&job.params.transport, &job.params.conversation_id);
         let transport = job.params.transport.clone();
@@ -1019,10 +1144,16 @@ impl Host {
         if steered {
             self.emit_steered(&transport, 1);
         }
-        if let Some(job) = start {
-            let host = self.clone();
-            std::thread::spawn(move || host.drain(&ck, job));
-        }
+        let Some(job) = start else {
+            return Some(if steered {
+                Relayed::JoinedRunningTurn
+            } else {
+                Relayed::QueuedBehindTurn
+            });
+        };
+        let host = self.clone();
+        std::thread::spawn(move || host.drain(&ck, job));
+        Some(Relayed::StartedTurn)
     }
 
     /// One worker per conversation: FIFO, so a conversation never has two turns in flight.
@@ -1156,6 +1287,10 @@ impl Host {
         ) else {
             return self.inner.store.complete_turn(&job.key).is_ok();
         };
+        let mut sender = sender;
+        if let Some(cap) = relay::trust_cap(&p.transport_meta) {
+            sender.effective = sender.effective.min(cap);
+        }
         let mut ctx = Ctx {
             link: &link,
             job,
@@ -1254,7 +1389,9 @@ impl Host {
             return self.handle_answer(ctx, &ck, &request_id, &digest, decision);
         }
         let mut choice_note = replayed_note;
-        if has_words && choice_note.is_none() {
+        // A relayed item is the agent's own, not the person's: it never answers a card or runs
+        // a control phrase, whatever it says.
+        if has_words && choice_note.is_none() && !relay::is_relay(&p.transport_meta) {
             let one_text = p.content_blocks.len() == 1 && p.attachments.is_empty();
             if one_text
                 && let Some(intent) = control::classify(&text)
@@ -2514,6 +2651,9 @@ impl Host {
     /// one of the conversation's choice cards, which its own turn reads.
     fn steer_guidance(&self, p: &InboundParams) -> Option<String> {
         let words = steer::guidance(p)?;
+        if relay::is_relay(&p.transport_meta) {
+            return Some(words);
+        }
         let ck = conv_key(&p.transport, &p.conversation_id);
         let answers_card = lock(&self.inner.approvals)
             .get(&ck)
@@ -3221,6 +3361,26 @@ impl Host {
         }
         self.check_unprompted(sense_id)?;
         let link = self.link_for(sense_id).map_err(|e| e.to_string())?;
+        if attachments.is_empty()
+            && let Some((message_id, ago_ms)) = self.sent_recently(
+                &self.unprompted_transport(sense_id),
+                conversation_id,
+                in_reply_to,
+                text,
+                idempotency_key,
+            )
+        {
+            self.emit(
+                "outbound_repeat_refused",
+                Level::Info,
+                &[("sense_id", json!(sense_id)), ("ago_ms", json!(ago_ms))],
+            );
+            return Err(format!(
+                "not sent: this exact text went to this chat {}s ago (message {message_id}), so \
+                 they already have it. Send something new, or nothing.",
+                ago_ms / 1000
+            ));
+        }
         if !attachments.is_empty() && !link.capabilities.media_upload {
             return Err(format!(
                 "sense `{sense_id}` can't send attachments; send the text alone or use a sense that can"
@@ -3247,6 +3407,62 @@ impl Host {
                 .collect(),
         };
         self.send_unprompted(&link, &params)
+    }
+
+    /// The message id of the same text delivered to the same chat, answering the same message
+    /// (or none), within [`REPEAT_WINDOW_MS`] under another key, by any of the agent's turns or
+    /// sends, and how long ago it went.
+    fn sent_recently(
+        &self,
+        transport: &str,
+        conversation_id: &str,
+        in_reply_to: Option<&str>,
+        text: &str,
+        idempotency_key: &str,
+    ) -> Option<(String, u64)> {
+        let text = text.trim();
+        let answers = in_reply_to.unwrap_or_default();
+        if [transport, conversation_id, answers, text, idempotency_key]
+            .iter()
+            .any(|v| v.contains('\0'))
+        {
+            return None;
+        }
+        let now = self.now();
+        let sql = format!(
+            "SELECT json_extract(j.receipt, '$.external_message_id') AS message_id, \
+             j.attempted_at_ms AS at FROM side_effect_journal j \
+             JOIN side_effect_payloads p ON p.idempotency_key = j.idempotency_key \
+             WHERE j.action = {action} AND j.receipt IS NOT NULL \
+             AND j.idempotency_key <> {key} AND j.attempted_at_ms >= {since} \
+             AND json_extract(p.payload, '$.transport') = {transport} \
+             AND json_extract(p.payload, '$.conversation_id') = {conversation} \
+             AND coalesce(json_extract(p.payload, '$.in_reply_to'), '') = {answers} \
+             AND trim(json_extract(p.payload, '$.text'), ' ' || char(9, 10, 13)) = {text} \
+             ORDER BY j.attempted_at_ms DESC LIMIT 1",
+            action = sql_text(method::OUTBOUND),
+            key = sql_text(idempotency_key),
+            since = now.saturating_sub(REPEAT_WINDOW_MS),
+            transport = sql_text(transport),
+            conversation = sql_text(conversation_id),
+            answers = sql_text(answers),
+            text = sql_text(text),
+        );
+        let found = self.inner.store.query_readonly(
+            &sql,
+            QueryOptions {
+                max_rows: 1,
+                max_bytes: DEFAULT_QUERY_MAX_BYTES,
+            },
+        );
+        let row = found.ok()?.rows.into_iter().next()?;
+        let at = row.get("at").and_then(Value::as_u64)?;
+        let message_id = row
+            .get("message_id")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_string();
+        Some((message_id, now.saturating_sub(at)))
     }
 
     /// Refuses a message the agent sends unprompted while its outbound, or the sense's, is
