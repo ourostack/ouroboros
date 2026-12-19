@@ -165,13 +165,13 @@ export function recordVoiceUtterance(
  * failed and close the bridge. Waiting first means the failure says what the caller already heard, and no note lands
  * in the folder after the sweep. Returns how many were recorded as failed. Never throws.
  */
-export async function shutDownVoiceUtteranceBridge(outputDir: string, bridge: string): Promise<number> {
+export async function shutDownVoiceUtteranceBridge(outputDir: string, bridge: string, options?: FailLeftoverVoiceUtterancesOptions): Promise<number> {
   try {
     await voiceUtterances(outputDir).flush()
   } catch (error) {
     recordFailed(outputDir, error)
   }
-  const failed = failLeftoverVoiceUtterances(outputDir, "shutdown", bridge)
+  const failed = failLeftoverVoiceUtterances(outputDir, "shutdown", bridge, options)
   closeVoiceUtteranceBridge(bridge)
   return failed
 }
