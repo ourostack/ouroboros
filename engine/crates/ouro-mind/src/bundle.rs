@@ -2,7 +2,7 @@
 
 use crate::diagnostics::{Diagnostic, RepairActor, Severity, codes};
 use crate::fsutil::{join_rel, list_files_recursive, read_dir_names, read_text};
-use crate::migration::agent_json_diagnostics;
+use crate::migration::{EXTRACTED_VERTICALS, agent_json_diagnostics};
 use crate::scheduler_settings::{SchedulerSettings, parse_scheduler};
 use ouro_core::policy::OwnerExecution;
 use serde_json::{Map, Value};
@@ -457,6 +457,76 @@ fn parse_lane(
         thinking,
         from_legacy_alias,
     }
+}
+
+/// Top-level `agent.json` keys the engine reads. A key outside this list does nothing, so
+/// loading the bundle warns about it: a setting the engine silently ignores is how v2 lost
+/// `context.contextMargin`. Add a key here in the change that starts reading it.
+const READ_KEYS: &[&str] = &[
+    "name",
+    "agentName",
+    "kind",
+    "outward",
+    "inner",
+    "humanFacing",
+    "agentFacing",
+    "context",
+    "shell",
+    "providerFallback",
+    "phrases",
+    "senses",
+    "vault",
+    "desks",
+    "habitPaidTurnsPerDay",
+    "habit_paid_turns_per_day",
+    "habits",
+    "presence",
+    "scheduler",
+    "reflection",
+    "mcpServers",
+    "integrations",
+    "smtp",
+];
+/// Keys read inside `context` and `reflection`.
+const CONTEXT_KEYS: &[&str] = &["maxTokens", "max_tokens", "contextMargin", "context_margin"];
+const REFLECTION_KEYS: &[&str] = &["auto", "idleSeconds"];
+
+fn is_read_top_level(key: &str) -> bool {
+    READ_KEYS.contains(&key)
+        || EXTRACTED_VERTICALS
+            .iter()
+            .any(|v| key == *v || key.strip_suffix("Enabled") == Some(v))
+}
+
+/// One `agent_json_key_unread` warning per `agent.json` key the engine does not read.
+fn unread_key_diagnostics(root: &Map<String, Value>) -> Vec<Diagnostic> {
+    let unread = |path: String| {
+        Diagnostic::new(
+            Severity::Warning,
+            codes::AGENT_JSON_KEY_UNREAD,
+            format!("`{path}` in agent.json is not read by this engine and does nothing"),
+            RepairActor::AgentRunnable,
+            format!(
+                "Remove `{path}`, or check its spelling against docs/architecture/rust-v2-architecture.md."
+            ),
+        )
+    };
+    let mut out: Vec<Diagnostic> = root
+        .keys()
+        .filter(|k| !is_read_top_level(k))
+        .map(|k| unread(k.clone()))
+        .collect();
+    for (section, known) in [("context", CONTEXT_KEYS), ("reflection", REFLECTION_KEYS)] {
+        if let Some(block) = root.get(section).and_then(Value::as_object) {
+            out.extend(
+                block
+                    .keys()
+                    .filter(|k| !known.contains(&k.as_str()))
+                    .map(|k| unread(format!("{section}.{k}"))),
+            );
+        }
+    }
+    out
 }
 
 fn parse_context(root: &Map<String, Value>, diags: &mut Vec<Diagnostic>) -> ContextSettings {
@@ -1031,6 +1101,7 @@ impl Bundle {
             scheduler: parse_scheduler(&obj, &mut diagnostics),
         };
         diagnostics.extend(agent_json_diagnostics(&obj, &name, &root));
+        diagnostics.extend(unread_key_diagnostics(&obj));
 
         let meta = Self::load_meta(&root, &mut diagnostics)?;
         let psyche = Self::load_psyche(&root, &mut diagnostics)?;

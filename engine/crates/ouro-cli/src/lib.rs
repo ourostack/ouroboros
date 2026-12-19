@@ -1641,6 +1641,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
             }
         };
         let daemon = Arc::new(daemon);
+        daemon.log_unread_agent_json_keys();
         // A lane model its provider does not offer fails every turn: say so in the log now.
         let checking = Arc::clone(&daemon);
         std::thread::spawn(move || checking.log_unoffered_models());
