@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "vitest"
 import * as path from "node:path"
 import { FileFriendStore, upsertAgentPeer } from "@ouro.bot/friends"
 import { createTmpBundle, type TmpBundleHandle } from "../test-helpers/tmpdir-bundle"
-import { reportFailureToolDefinition } from "../../repertoire/tools-escalation"
+import { failureReportsToolDefinition, reportFailureToolDefinition } from "../../repertoire/tools-escalation"
 import { setEscalationGrant } from "../../a2a/escalation-grants"
 import { FileOutboxStore } from "../../a2a/outbox-store"
 
@@ -69,5 +69,52 @@ describe("report_failure tool", () => {
     expect(result).toMatchObject({ filed: false, saved: true, delivery: "pending_authorization", recipients: 0 })
     expect(result.localPath).toContain(path.join(agentRoot, "state", "reports"))
     expect(result.recovery).toContain("human-required")
+  })
+})
+
+describe("failure_reports tool", () => {
+  const reports = (args: Record<string, unknown>, agentRoot?: string) =>
+    failureReportsToolDefinition.handler(args as never, (agentRoot ? { agentRoot } : {}) as never) as Promise<string>
+
+  it("has a card, and needs an agent runtime", async () => {
+    expect(failureReportsToolDefinition.ax).toMatchObject({ id: "tool:failure_reports", group: "turn-escalation", effect: "write" })
+    expect(await reports({})).toBe("failure_reports is unavailable: no agent runtime. (code: no-agent-runtime)")
+  })
+
+  it("lists, reads and closes the agent's own report, naming recipients and when each copy went out", async () => {
+    const { agentRoot, peerId } = await withPeer()
+    setEscalationGrant(agentRoot, peerId, { grant: true, source: "test", did: "did:key:z6MkHolderOne" })
+    const filed = JSON.parse(await run({ ari_words: "remove the fake copy", tried: "media_blocklist", error: "fake file" }, agentRoot, { friendId: "ari", channel: "telegram", key: "c" }))
+    expect(filed.next).toContain("failure_reports")
+    await run({ ari_words: "dim the lights", tried: "searched tools", error: "no lights tool" }, agentRoot)
+    const listed = JSON.parse(await reports({}, agentRoot)).reports
+    expect(listed).toHaveLength(2)
+    expect(listed.every((r: { status: string }) => r.status === "open")).toBe(true)
+
+    const read = JSON.parse(await reports({ id: filed.shortId }, agentRoot))
+    expect(read).toMatchObject({ shortId: filed.shortId, status: "open", asked: "remove the fake copy", recipients: ["Claude Code"], dispatches: [{ to: "Claude Code", pickedUp: false }] })
+    expect(read.closedAt).toBeUndefined()
+
+    const closed = JSON.parse(await reports({ id: filed.shortId, close_reason: "reject_file at 12:45Z: file gone, still monitored" }, agentRoot))
+    expect(closed).toMatchObject({ closed: true, withdrawn: 1, report: { status: "closed", closedReason: "reject_file at 12:45Z: file gone, still monitored" } })
+    expect(new FileOutboxStore(agentRoot).list(peerId).entries).toHaveLength(1)
+    expect(JSON.parse(await reports({}, agentRoot)).reports.map((r: { status: string }) => r.status)).toEqual(["open", "closed"])
+    expect(await reports({ id: filed.shortId, close_reason: "again" }, agentRoot)).toContain("(code: already-closed)")
+  })
+
+  it("names an unknown id and how to find the right one", async () => {
+    const { agentRoot } = await withPeer()
+    expect(await reports({ id: "nope" }, agentRoot)).toContain("(code: unknown-report)")
+    expect(await reports({ id: "nope", close_reason: "x" }, agentRoot)).toContain("(code: unknown-report)")
+  })
+
+  it("shows a fix that went live as the close reason, and a recipient no longer in the store by id", async () => {
+    const { agentRoot } = await withPeer()
+    const { fileFailureReport, listFailureReports } = await import("../../heart/failure-reports")
+    const fs = await import("node:fs")
+    await fileFailureReport(agentRoot, new FileFriendStore(path.join(agentRoot, "friends")), { ariWords: "a", tried: "b", error: "c", severity: "low", origin: { friendId: null, channel: null, key: null } })
+    const [record] = listFailureReports(agentRoot)
+    fs.writeFileSync(path.join(agentRoot, "state", "reports", `${record!.id}.json`), JSON.stringify({ ...record, recipients: ["gone"], status: "closed", closedAt: "2026-12-19T00:00:00.000Z", resolution: { version: "1.0.0", note: "Fixed." } }))
+    expect(JSON.parse(await reports({ id: record!.id }, agentRoot))).toMatchObject({ recipients: ["gone"], fix: { version: "1.0.0", note: "Fixed." }, closedReason: "its fix went live" })
   })
 })

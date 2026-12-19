@@ -8,7 +8,7 @@ import { setEscalationGrant } from "../../a2a/escalation-grants"
 import { FileOutboxStore } from "../../a2a/outbox-store"
 import { agentMetaFor, makeTestIdentity, signedResolution } from "../test-helpers/resolution-signing"
 import {
-  confirmResolvedReports, dispatchPendingFailureReports, errorClass, fileFailureReport, fixLiveNoticeText, failureFingerprint, listFailureReports, readFailureReport,
+  closeFailureReport, confirmResolvedReports, dispatchPendingFailureReports, findFailureReport, reportDispatchLog, errorClass, fileFailureReport, fixLiveNoticeText, failureFingerprint, listFailureReports, readFailureReport,
   reportBody, reportsDir, resolveFailureReport, pruneClosedReports, CLOSED_REPORT_RETENTION_MS, REPLAY_REPORT_CLOSED_REASON, REPORTS_PER_DAY, REPORTS_PER_HOUR, REPORTS_PER_ORIGIN_DAY, REPORTS_PER_ORIGIN_HOUR, type FailureReportInput,
 } from "../../heart/failure-reports"
 
@@ -182,6 +182,56 @@ describe("filing failure reports", () => {
     expect(listFailureReports(agentRoot)).toMatchObject([{
       recipients: ["claude", "later"], outboxEntries: { claude: original!.id, later: entries[0]!.id },
     }])
+  })
+
+  describe("stale re-dispatch (787b2d1c reached a newly added holder after the Butler had fixed it)", () => {
+    async function laterHolder(agentRoot: string, store: FileFriendStore) {
+      await store.put("later", friend("later", { kind: "agent", agentMeta: agentMetaFor(holderKey) }))
+      setEscalationGrant(agentRoot, "later", { grant: true, source: "test", did: holderKey.did })
+    }
+
+    it("never re-dispatches a closed or fixed report to a newly added recipient", async () => {
+      const { agentRoot, store, outbox } = await setup()
+      await fileFailureReport(agentRoot, store, input(), T0)
+      await fileFailureReport(agentRoot, store, input({ error: "another failure", failedTool: "other" }), T0)
+      const [closed, fixed] = listFailureReports(agentRoot).sort((a, b) => a.error.localeCompare(b.error))
+      await closeFailureReport(agentRoot, closed!.shortId, "fixed it myself", T0 + 1)
+      await resolve(agentRoot, { id: fixed!.id, version: "1.0.0", note: "Fixed.", byFriendId: "claude" }, T0 + 1)
+      await laterHolder(agentRoot, store)
+      expect(await dispatchPendingFailureReports(agentRoot, store, T0 + 2 * 86_400_000)).toBe(0)
+      expect(outbox.list("later").entries).toEqual([])
+    })
+
+    it("tells a newly added recipient that an old open report is old", async () => {
+      const { agentRoot, store, outbox } = await setup()
+      await fileFailureReport(agentRoot, store, input(), T0)
+      expect(outbox.list("claude").entries[0]!.body).not.toContain("Old report")
+      await laterHolder(agentRoot, store)
+      expect(await dispatchPendingFailureReports(agentRoot, store, T0 + 86_400_000)).toBe(1)
+      const [late] = outbox.list("later").entries
+      expect(late!.body).toContain(`Old report: filed ${new Date(T0).toISOString()} and still open; it reaches you now because you were added as a recipient since. It may already be handled.`)
+      expect(late!.meta).toMatchObject({ filedAt: new Date(T0).toISOString(), late: true })
+    })
+  })
+
+  describe("the agent closing its own report", () => {
+    it("closes by short id with its reason, withdraws copies nobody picked up and logs who got it when", async () => {
+      const { agentRoot, store, outbox } = await setup(["claude", "slugger"])
+      await fileFailureReport(agentRoot, store, input(), T0)
+      const [report] = listFailureReports(agentRoot)
+      outbox.ack("claude", [report!.outboxEntries.claude!])
+      expect(reportDispatchLog(agentRoot, report!)).toEqual([
+        { to: "claude", sentAt: new Date(T0).toISOString(), pickedUp: true },
+        { to: "slugger", sentAt: new Date(T0).toISOString(), pickedUp: false },
+      ])
+      const closed = await closeFailureReport(agentRoot, report!.shortId, "  reject_file at 12:45Z: blocklisted, file gone, still monitored ", T0 + 1)
+      expect(closed).toMatchObject({ ok: true, withdrawn: 1, record: { status: "closed", closedAt: new Date(T0 + 1).toISOString(), closedReason: "reject_file at 12:45Z: blocklisted, file gone, still monitored" } })
+      expect(outbox.list("slugger").entries).toEqual([])
+      expect(findFailureReport(agentRoot, report!.id)).toMatchObject({ status: "closed" })
+      expect(await closeFailureReport(agentRoot, report!.id, "again", T0 + 2)).toEqual({ ok: false, reason: "already_closed" })
+      expect(await closeFailureReport(agentRoot, "nope", "x")).toEqual({ ok: false, reason: "unknown_report" })
+      expect(await closeFailureReport(agentRoot, report!.id, "  ")).toEqual({ ok: false, reason: "bad_reason" })
+    })
   })
 
   it("keeps a resolved report with its original recipients while the fix is pending", async () => {

@@ -749,6 +749,13 @@ describe("media MCP — search_now and blocklist_stalled", () => {
       expect(r.lookup_candidates).toEqual([])
     })
 
+    it("says whether a match has its file and is monitored, so a reject_file can be checked afterwards", async () => {
+      movies[movies.length - 1] = { ...movies[movies.length - 1], hasFile: false, monitored: true }
+      series[series.length - 1] = { ...series[series.length - 1], statistics: { episodeFileCount: 3 } }
+      const r = await mod.resolveTitle("chef")
+      expect(r.library_matches.map((c: any) => [c.title, c.has_file, c.monitored])).toEqual([["Chef", false, true], ["The Chef Show", true, false]])
+    })
+
     it("tolerates a typo: chef shwo finds The Chef Show", async () => {
       const r = await mod.resolveTitle("chef shwo")
       expect(r.library_matches[0]).toMatchObject({ kind: "series", service_id: 191, match: "fuzzy" })

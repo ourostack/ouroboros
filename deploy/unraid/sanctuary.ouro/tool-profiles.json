@@ -2,7 +2,7 @@
   "version": 2,
   "profiles": {
     "sanctuary-owner": {
-      "version": 25,
+      "version": 26,
       "contextScopes": [
         "household.status",
         "household.policy",
@@ -17,6 +17,7 @@
         "care_manage",
         "await_condition",
         "report_failure",
+        "failure_reports",
         "resolve_await",
         "cancel_await",
         "list_recent_attachments",
@@ -182,7 +183,7 @@
       ]
     },
     "sanctuary-agent-peer": {
-      "version": 15,
+      "version": 16,
       "toolNames": [
         "external_event_disposition",
         "query_active_work",
@@ -192,6 +193,7 @@
         "care_manage",
         "await_condition",
         "report_failure",
+        "failure_reports",
         "resolve_await",
         "cancel_await",
         "list_recent_attachments",

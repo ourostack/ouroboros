@@ -8,7 +8,7 @@ const semver = { gte, valid }
 import type { FriendRecord, FriendStore } from "@ouro.bot/friends"
 import { ready } from "@ouro.bot/friends/a2a-client"
 import { escalationHolders, holdsEscalation, pinnedHolderDid } from "../a2a/escalation-grants"
-import { FileOutboxStore } from "../a2a/outbox-store"
+import { FileOutboxStore, outboxRoot } from "../a2a/outbox-store"
 import { verifyResolution } from "../a2a/resolution-proof"
 import { isReplayIdentity, isReplayWindowOpen } from "../a2a/replay-harness"
 import { emitNervesEvent } from "../nerves/runtime"
@@ -71,7 +71,7 @@ export interface FailureReportRecord {
   status: "open" | "resolved" | "closed"
   resolution?: { version: string; note: string; by: string; at: string; resolvedAt?: string; signedNote?: string; proof?: unknown }
   closedAt?: string
-  /** Why a report closed without a fix, for a replay report whose gate run is over. */
+  /** Why a report closed without a fix: a replay report whose gate run is over, or the agent's own words when it closed one it handled itself. */
   closedReason?: string
   /** When a repeat of this failure last told the recipients, so a recurring failure speaks at most once a day. */
   lastRepeatNoticeAt?: string
@@ -272,18 +272,25 @@ function filingResult(record: FailureReportRecord, duplicate: boolean): FileRepo
   return { ok: true, id: record.id, shortId: record.shortId, duplicate, recipients }
 }
 
-/** The report is durable before its outbox entries; appendOnce covers a crash between append and recording the entry. */
+/**
+ * The report is durable before its outbox entries; appendOnce covers a crash between append and recording the entry.
+ * A recipient added after filing gets the report late, so it says when it was filed and that it may already be handled
+ * (787b2d1c reached a holder granted a day after filing, three hours after the Butler had fixed it).
+ */
 async function enqueueReport(agentRoot: string, record: FailureReportRecord, holders: FriendRecord[], now: number): Promise<void> {
   const outbox = new FileOutboxStore(agentRoot)
   record.recipients = [...new Set([...Object.keys(record.outboxEntries), ...holders.map(holder => holder.id)])]
   writeReport(agentRoot, record)
+  const late = now - Date.parse(record.createdAt) >= HOUR_MS
+  const body = reportBody(record) + (late ? `\nOld report: filed ${record.createdAt} and still open; it reaches you now because you were added as a recipient since. It may already be handled.` : "")
   for (const holder of holders) {
     if (record.outboxEntries[holder.id] || !holdsEscalation(agentRoot, holder, now)) continue
     const entry = await outbox.appendOnce(holder.id, `failure-report:${record.id}`, {
-      kind: "failure_report", body: reportBody(record), durable: true,
+      kind: "failure_report", body, durable: true,
       meta: {
         reportId: record.id, shortId: record.shortId, severity: record.severity, failedTool: record.failedTool, fingerprint: record.fingerprint,
         ariWords: record.ariWords, conversation: { channel: record.origin.channel, key: record.origin.key }, origin: record.origin,
+        filedAt: record.createdAt, late,
       },
     }, now)
     record.outboxEntries[holder.id] = entry.id
@@ -338,6 +345,40 @@ async function foldRepeat(agentRoot: string, holders: FriendRecord[], id: string
     writeReport(agentRoot, { ...fresh, occurrences, lastSeenAt: new Date(now).toISOString(), ...(notify ? { lastRepeatNoticeAt: new Date(now).toISOString() } : {}) })
     emitNervesEvent({ component: "senses", event: "senses.failure_report_folded", message: "folded a repeat failure into an open report", meta: { reportId: fresh.id, occurrences, notified: notify } })
     return filingResult(fresh, true)
+  })
+}
+
+/** One of the agent's own reports by its full or short id. */
+export function findFailureReport(agentRoot: string, id: string): FailureReportRecord | null {
+  return readFailureReport(agentRoot, id) ?? listFailureReports(agentRoot).find(record => record.shortId === id) ?? null
+}
+
+/** Who got the report and when: each outbox entry id starts with its send time, and an entry gone from the outbox was picked up. */
+export function reportDispatchLog(agentRoot: string, record: FailureReportRecord): { to: string; sentAt: string; pickedUp: boolean }[] {
+  return Object.entries(record.outboxEntries).map(([to, entry]) => ({
+    to, sentAt: new Date(Number(entry.slice(0, 13))).toISOString(), pickedUp: !fs.existsSync(path.join(outboxRoot(agentRoot), to, `${entry}.json`)),
+  }))
+}
+
+/**
+ * The agent closes a report it handled itself, in its own words. Copies no recipient has picked up yet are withdrawn,
+ * so nobody acts on a closed report.
+ */
+export async function closeFailureReport(agentRoot: string, id: string, reason: string, now: number = Date.now()): Promise<{ ok: true; record: FailureReportRecord; withdrawn: number } | { ok: false; reason: "unknown_report" | "already_closed" | "bad_reason" }> {
+  const listed = findFailureReport(agentRoot, id)
+  if (!listed) return { ok: false, reason: "unknown_report" }
+  if (!cap(reason)) return { ok: false, reason: "bad_reason" }
+  return withFileLock(lockDir(agentRoot), `report-${listed.id}`, async () => {
+    const record = readFailureReport(agentRoot, listed.id)
+    /* v8 ignore next -- only a report pruned between the lookup and taking its lock can be missing here @preserve */
+    if (!record) return { ok: false, reason: "unknown_report" } as const
+    if (record.status === "closed") return { ok: false, reason: "already_closed" } as const
+    const closed: FailureReportRecord = { ...record, status: "closed", closedAt: new Date(now).toISOString(), closedReason: cap(reason) }
+    writeReport(agentRoot, closed)
+    const outbox = new FileOutboxStore(agentRoot)
+    const withdrawn = reportDispatchLog(agentRoot, record).filter(sent => !sent.pickedUp && outbox.ack(sent.to, [record.outboxEntries[sent.to]!]).acked.length).length
+    emitNervesEvent({ component: "senses", event: "senses.failure_report_closed_by_agent", message: "the agent closed a failure report it handled itself", meta: { reportId: record.id, withdrawn } })
+    return { ok: true, record: closed, withdrawn } as const
   })
 }
 

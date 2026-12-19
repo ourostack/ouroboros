@@ -1,6 +1,6 @@
 import * as path from "path"
 import { FileFriendStore } from "@ouro.bot/friends"
-import { fileFailureReport, type FailureSeverity } from "../heart/failure-reports"
+import { closeFailureReport, fileFailureReport, findFailureReport, listFailureReports, reportDispatchLog, type FailureReportRecord, type FailureSeverity } from "../heart/failure-reports"
 import { emitNervesEvent } from "../nerves/runtime"
 import type { ToolDefinition } from "./tools-base"
 import { withCode } from "./tool-error-code"
@@ -53,11 +53,72 @@ export const reportFailureToolDefinition: ToolDefinition = {
       })
       return withCode(`Not filed (${result.reason}): ${result.detail}`, "report-not-filed")
     }
-    return JSON.stringify({ filed: true, reportId: result.id, shortId: result.shortId, duplicate: result.duplicate, recipients: result.recipients })
+    return JSON.stringify({ filed: true, reportId: result.id, shortId: result.shortId, duplicate: result.duplicate, recipients: result.recipients, next: "If you fix this yourself later, close it with failure_reports so nobody chases it." })
   },
   riskProfile: { mutates: "none", risk: "low", reason: "files a de-duplicated failure report, which must stay possible during a correction hold and in habits" },
   ax: { id: "tool:report_failure", group: "turn-escalation", when: "Pick this when a tool you need is missing or keeps failing in a way you can't get around, to hand it to the engineers who fix you.", effect: "write", errors: [
     { code: "no-agent-runtime", means: "This turn runs without an agent home, so there is nowhere to file from.", fix: "Tell the person plainly what failed; the report can be filed from a normal chat later." },
     { code: "report-not-filed", means: "The report was refused, usually because ari_words, tried or error is missing; the message gives the reason.", fix: "Fill in all three fields and call report_failure again." },
+  ] },
+}
+
+/** One report as the agent reads it: its state, who it went to by name, and when each copy was sent and picked up. */
+async function reportView(agentRoot: string, store: FileFriendStore, record: FailureReportRecord) {
+  const name = async (id: string) => (await store.get(id))?.name ?? id
+  return {
+    shortId: record.shortId, status: record.status, filedAt: record.createdAt, lastSeenAt: record.lastSeenAt, occurrences: record.occurrences,
+    asked: record.ariWords, error: record.error, failedTool: record.failedTool,
+    recipients: await Promise.all(record.recipients.map(name)),
+    dispatches: await Promise.all(reportDispatchLog(agentRoot, record).map(async sent => ({ ...sent, to: await name(sent.to) }))),
+    ...(record.resolution ? { fix: { version: record.resolution.version, note: record.resolution.note } } : {}),
+    ...(record.closedAt ? { closedAt: record.closedAt, closedReason: record.closedReason ?? "its fix went live" } : {}),
+  }
+}
+
+/** Lets the agent see and close the reports it filed, so one it fixed itself stops reaching the engineers. */
+export const failureReportsToolDefinition: ToolDefinition = {
+  tool: {
+    type: "function",
+    function: {
+      name: "failure_reports",
+      description: "Read and close the failure reports you filed with report_failure. With no id: your reports, open ones first. With id: that report's state, recipients and when each copy was sent and picked up. With id and close_reason: close it, for a problem you have since fixed or that no longer applies; copies nobody has picked up are withdrawn.",
+      parameters: {
+        type: "object",
+        properties: {
+          id: { type: "string", description: "The report's shortId (8 characters) or full id." },
+          close_reason: { type: "string", description: "What fixed it or why it no longer applies, with the evidence, e.g. what you checked and when." },
+        },
+        additionalProperties: false,
+      },
+    },
+  },
+  handler: async (args, ctx) => {
+    if (!ctx?.agentRoot) return withCode("failure_reports is unavailable: no agent runtime.", "no-agent-runtime")
+    const store = new FileFriendStore(path.join(ctx.agentRoot, "friends"))
+    const id = text(args.id).trim()
+    const reason = text(args.close_reason).trim()
+    emitNervesEvent({ component: "repertoire", event: "repertoire.failure_reports", message: "failure reports read or closed", meta: { byId: Boolean(id), close: Boolean(reason) } })
+    if (!id) {
+      const order = { open: 0, resolved: 1, closed: 2 }
+      const reports = listFailureReports(ctx.agentRoot).filter(record => !record.replay)
+        .sort((a, b) => order[a.status] - order[b.status] || b.createdAt.localeCompare(a.createdAt))
+      return JSON.stringify({ reports: reports.map(record => ({ shortId: record.shortId, status: record.status, filedAt: record.createdAt, asked: record.ariWords.slice(0, 160) })) })
+    }
+    if (!reason) {
+      const record = findFailureReport(ctx.agentRoot, id)
+      return record ? JSON.stringify(await reportView(ctx.agentRoot, store, record)) : withCode(`No report ${id}. Call failure_reports with no id to list yours.`, "unknown-report")
+    }
+    const result = await closeFailureReport(ctx.agentRoot, id, reason)
+    if (!result.ok) {
+      if (result.reason === "unknown_report") return withCode(`No report ${id}. Call failure_reports with no id to list yours.`, "unknown-report")
+      return withCode(`Report ${id} is already closed; nothing changed.`, "already-closed")
+    }
+    return JSON.stringify({ closed: true, withdrawn: result.withdrawn, report: await reportView(ctx.agentRoot, store, result.record) })
+  },
+  riskProfile: { mutates: "none", risk: "low", reason: "reads and closes the agent's own failure reports, which must stay possible during a correction hold and in habits" },
+  ax: { id: "tool:failure_reports", group: "turn-escalation", when: "Pick this to see the failure reports you filed, who got them and when, or to close one you have fixed yourself.", effect: "write", errors: [
+    { code: "no-agent-runtime", means: "This turn runs without an agent home, so there are no reports to read.", fix: "Read or close the report from a normal chat or sweep." },
+    { code: "unknown-report", means: "No report you filed has that id.", fix: "Call failure_reports with no id to list yours, then use a shortId from the list." },
+    { code: "already-closed", means: "The report was already closed, by you or because its fix went live.", fix: "Nothing to do; read it with failure_reports and its id to see why." },
   ] },
 }
