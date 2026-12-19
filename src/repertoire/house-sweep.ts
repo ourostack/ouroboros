@@ -202,7 +202,7 @@ function summarizeArr(service: "sonarr" | "radarr", queuePayload: unknown, missi
     const id = `downloads:${service}:${queueId}`
     // A grab stalled past STALL_FIX_DAYS is blocklisted and searched again; without owner_words the tool keeps any download it cannot confirm dead.
     const fix = subjectId === null ? undefined
-      : nowMs - Date.parse(since) > STALL_FIX_DAYS * DAY_MS ? { tool: "media_blocklist_stalled", args: { kind: service === "sonarr" ? "series" : "movie", service_id: subjectId, queue_ids: [queueId] }, note: "blocklists the dead release and searches again; never pass owner_words" }
+      : nowMs - Date.parse(since) > STALL_FIX_DAYS * DAY_MS ? { tool: "media_blocklist_stalled", args: { kind: service === "sonarr" ? "series" : "movie", service_id: subjectId, queue_ids: [queueId] }, note: "blocklists the dead release and searches again; never pass go_ahead" }
       : service === "sonarr" ? { tool: "media_fill_missing", args: { service_id: subjectId }, note: "keeps the partial download; replaces it only when a seeded alternative is grabbed" } : undefined
     findings.push({
       id, area: "downloads", severity: "warn", refs, next: fix ? "fix" : "owner", fix, fingerprint: fingerprintOf(id, "stuck"),
