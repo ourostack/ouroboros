@@ -1,6 +1,7 @@
 import * as fs from "fs/promises"
 import * as path from "path"
-import { WebSocketServer, type WebSocket } from "ws"
+import type { WebSocket } from "ws"
+import { closeWebSocketServer, loopbackWebSocketServer } from "../../test-helpers/loopback-websocket-server"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { registerGlobalLogSink } from "../../../nerves"
 import { disclosureTimings } from "../../../senses/voice/local-audio-disclosure"
@@ -112,10 +113,8 @@ async function localSession(local: Partial<NonNullable<VoiceCallIdentity["local"
   }
   timeline.mark("fixture ready")
   const fromOpenAI: Array<Record<string, unknown>> = []
-  const server = new WebSocketServer({ port: 0 })
-  closers.push(() => new Promise<void>((resolve) => server.close(() => resolve())))
-  const address = server.address()
-  if (!address || typeof address === "string") throw new Error("no port")
+  const { server, url } = await loopbackWebSocketServer()
+  closers.push(() => closeWebSocketServer(server))
   timeline.mark("server listening")
   const sockets: WebSocket[] = []
   const gate = sessionUpdateGate(diagnostics.limitMs, {
@@ -139,7 +138,7 @@ async function localSession(local: Partial<NonNullable<VoiceCallIdentity["local"
     })
   })
   closers.push(async () => { for (const socket of sockets) socket.terminate() })
-  f.options.openaiRealtime = { apiKey: "k", websocketUrl: `ws://127.0.0.1:${address.port}`, model: "gpt-realtime-2" } as never
+  f.options.openaiRealtime = { apiKey: "k", websocketUrl: url, model: "gpt-realtime-2" } as never
   f.options.conversationEngine = "openai-realtime"
   const fake = fakeSocket()
   const identity: VoiceCallIdentity = {
@@ -348,10 +347,8 @@ describe("local audio identity in the Realtime session", () => {
 
 async function localSessionIn(f: Awaited<ReturnType<typeof fixture>>, local: Partial<NonNullable<VoiceCallIdentity["local"]>>, friendId: string) {
   const fromOpenAI: Array<Record<string, unknown>> = []
-  const server = new WebSocketServer({ port: 0 })
-  closers.push(() => new Promise<void>((resolve) => server.close(() => resolve())))
-  const address = server.address()
-  if (!address || typeof address === "string") throw new Error("no port")
+  const { server, url } = await loopbackWebSocketServer()
+  closers.push(() => closeWebSocketServer(server))
   const sockets: WebSocket[] = []
   server.on("connection", (ws) => {
     sockets.push(ws as WebSocket)
@@ -363,7 +360,7 @@ async function localSessionIn(f: Awaited<ReturnType<typeof fixture>>, local: Par
     })
   })
   closers.push(async () => { for (const socket of sockets) socket.terminate() })
-  f.options.openaiRealtime = { apiKey: "k", websocketUrl: `ws://127.0.0.1:${address.port}`, model: "gpt-realtime-2" } as never
+  f.options.openaiRealtime = { apiKey: "k", websocketUrl: url, model: "gpt-realtime-2" } as never
   const fake = fakeSocket()
   const callSid = `local-${Math.random().toString(36).slice(2, 8)}`
   const session = new TwilioOpenAIRealtimeMediaStreamSession(fake.socket, {

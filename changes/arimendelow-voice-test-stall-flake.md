@@ -1,0 +1,1 @@
+Voice tests no longer time out now and then on a busy Mac. Their fake OpenAI Realtime servers listened on every address while the call under test dialed 127.0.0.1, so another process could take 127.0.0.1 on the same port and answer the call with a 404. They now listen on 127.0.0.1 through one shared test helper.
