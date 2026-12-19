@@ -7,8 +7,8 @@
 //! chat, and a message typed while a turn runs steers it. Piped, it reads whole lines and prints
 //! only replies and command output, so scripts can rely on what it writes.
 //!
-//! Next to a live daemon the chat never opens the daemon's state itself: turns, approvals
-//! and `/reflect` go through the Control API, so it cannot race the daemon's locks.
+//! Next to a live daemon the chat never opens the daemon's state itself: turns and approvals
+//! go through the Control API, so it cannot race the daemon's locks.
 //! A turn streams from `POST /v1/turns/stream`, and Ctrl-C stops it with
 //! `POST /v1/turns/{session}/cancel`. A daemon that predates them answers each turn whole, and
 //! Ctrl-C then only stops the chat waiting for it.
@@ -57,7 +57,6 @@ pub const SLASH_COMMANDS: &[&str] = &[
     "/approve",
     "/deny",
     "/cancel",
-    "/reflect",
     "/doctor",
     "/quit",
     "/exit",
@@ -1507,7 +1506,6 @@ impl<'e> Chat<'e> {
             "/habits" => self.habits(),
             "/approvals" => self.approvals(&rest),
             "/approve" | "/deny" => self.decide(scope, cmd, &rest),
-            "/reflect" => self.reflect(scope),
             "/doctor" => self.doctor(scope),
             other => self.unknown(other),
         }
@@ -2939,72 +2937,6 @@ impl<'e> Chat<'e> {
         self.start(scope, job);
     }
 
-    fn reflect<'s>(&mut self, scope: &'s Scope<'s, 'e>) {
-        let session = self.session.clone();
-        let target = session.clone();
-        let done = match self.backend {
-            ChatBackend::Local { .. } => {
-                let daemon = self.daemon;
-                self.busy(scope, "reflecting", move || {
-                    daemon
-                        .reflect_session(&target)
-                        .map_err(|e| e.to_string())
-                        .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string()))
-                })
-                .and_then(|r| r)
-            }
-            ChatBackend::Live { client, addr, .. } => {
-                let client = client.clone();
-                let path = format!("/v1/sessions/{}/reflect", encode_segment(&target));
-                let reply = self
-                    .busy(scope, "reflecting", move || {
-                        client.post_turn(&path, &json!({}))
-                    })
-                    .and_then(|r| r);
-                match reply {
-                    Ok((code, data)) if (200..300).contains(&code) => Ok(data),
-                    Ok((code, data)) if not_found(code, &data) => {
-                        let why = "the daemon has no reflection endpoint yet";
-                        self.command(json!({
-                            "type": "command",
-                            "command": "/reflect",
-                            "ok": false,
-                            "error": why,
-                        }));
-                        self.out.line(format!(
-                            "reflect: {why} (daemon at {addr}), so nothing was reflected"
-                        ));
-                        return;
-                    }
-                    Ok((code, data)) => Err(http_error(code, &data)),
-                    Err(e) => Err(e),
-                }
-            }
-        };
-        match done {
-            Ok(data) => {
-                for line in reflection_lines(&session, &data) {
-                    self.out.line(line);
-                }
-                self.command(json!({
-                    "type": "command",
-                    "command": "/reflect",
-                    "ok": true,
-                    "data": data,
-                }));
-            }
-            Err(e) => {
-                self.command(json!({
-                    "type": "command",
-                    "command": "/reflect",
-                    "ok": false,
-                    "error": e,
-                }));
-                self.out.line(format!("reflect error: {e}"));
-            }
-        }
-    }
-
     fn doctor<'s>(&mut self, scope: &'s Scope<'s, 'e>) {
         let daemon = self.daemon;
         let checked = self.busy(scope, "checking", move || {
@@ -3075,8 +3007,6 @@ fn help_text(keys: bool) -> Vec<String> {
             .into(),
         "  /approve <id>, /deny <id>           Run or decline one waiting tool call".into(),
         "  /cancel                             Decline the approvals this session waits on"
-            .into(),
-        "  /reflect                            Save episodes and promises from this session"
             .into(),
         "  /doctor                             Check the bundle, lanes, senses and self-healing"
             .into(),
@@ -3184,81 +3114,6 @@ fn running_children(bundle_root: &Path) -> Result<usize, String> {
         .iter()
         .filter(|r| r.body["state"].as_str() == Some("running"))
         .count())
-}
-
-/// What `/reflect` found, from a session reflection report.
-fn reflection_lines(session: &str, data: &Value) -> Vec<String> {
-    let list = |k: &str| data[k].as_array().cloned().unwrap_or_default();
-    let episodes = list("episodes_saved");
-    let promises = list("promises");
-    let skipped = list("skipped");
-    let proposals = data
-        .pointer("/psyche/proposals")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let mut lines = Vec::new();
-    if episodes.len() + promises.len() + proposals.len() == 0 {
-        lines.push(format!(
-            "reflected on session `{session}`: nothing new to keep"
-        ));
-    } else {
-        lines.push(format!(
-            "reflected on session `{session}`: {} episode(s) saved, {} promise(s) found, {} psyche line(s) proposed",
-            episodes.len(),
-            promises.len(),
-            proposals.len()
-        ));
-    }
-    for p in promises.iter().take(5) {
-        let quote = clip(&one_line(p["quotedSnippet"].as_str().unwrap_or("")), 80);
-        let kind = p["kind"].as_str().unwrap_or("promise").replace('_', " ");
-        let status = p["status"].as_str().unwrap_or("open");
-        let due = p
-            .pointer("/dueHint/text")
-            .and_then(Value::as_str)
-            .map(|d| format!(", due {d}"))
-            .unwrap_or_default();
-        let at = format!(
-            "{}#{}",
-            p["sessionId"].as_str().unwrap_or(session),
-            p["turnIndex"].as_u64().unwrap_or(0)
-        );
-        lines.push(format!(
-            "  promise: “{quote}” ({kind}, {status}{due}) [{at}]"
-        ));
-    }
-    if promises.len() > 5 {
-        lines.push(format!("  … and {} more promise(s)", promises.len() - 5));
-    }
-    for id in episodes.iter().take(3).filter_map(Value::as_str) {
-        lines.push(format!("  episode saved: {id}"));
-    }
-    for p in proposals.iter().take(3) {
-        let file = match p["target"].as_str() {
-            Some("lore") => "LORE.md",
-            _ => "TACIT.md",
-        };
-        let line = clip(&one_line(p["line"].as_str().unwrap_or("")), 80);
-        lines.push(format!(
-            "  psyche: proposes “{line}” for {file}; nothing is written until someone applies it"
-        ));
-    }
-    if !skipped.is_empty() {
-        let mut reasons: Vec<String> = skipped
-            .iter()
-            .filter_map(|s| s["reason"].as_str())
-            .map(|r| r.replace('_', " "))
-            .collect();
-        reasons.sort();
-        reasons.dedup();
-        lines.push(format!(
-            "  skipped {} stretch(es) of turns: {}",
-            skipped.len(),
-            reasons.join(", ")
-        ));
-    }
-    lines
 }
 
 /// `/doctor`'s report: whether every check passed, and the lines that say so.
@@ -3480,7 +3335,6 @@ second turn
 /approvals
 /approve
 /deny nope
-/reflect
 /doctor
 /statuz
 /quit
@@ -3491,7 +3345,7 @@ should-not-run
         assert_eq!(summary.agent, "repl-agent");
         assert_eq!(summary.mode, "local");
         assert_eq!(summary.turns, 2);
-        assert_eq!(summary.commands, 19);
+        assert_eq!(summary.commands, 18);
         assert_eq!(summary.session, "repl-main");
         let text = summary.text();
         for expected in [
@@ -3499,7 +3353,6 @@ should-not-run
             "/model",
             "/effort",
             "/approve <id>, /deny <id>",
-            "/reflect",
             "/doctor",
             "status: agent=repl-agent state=ready mode=local session=repl-main lane=outward trust=family",
             "  model: synthetic/synthetic-1; effort: provider default",
@@ -3525,7 +3378,6 @@ should-not-run
             "approvals: none pending",
             "usage: /approve <approval-id>; `/approvals` lists the ones waiting",
             "no approval `nope` is waiting; `/approvals` lists the ones that are",
-            "reflected on session `repl-main`",
             "doctor: ",
             "did you mean `/status`",
             "goodbye.",
@@ -3583,13 +3435,6 @@ should-not-run
             .unwrap();
         assert_eq!(doctor["ok"], true);
         assert!(doctor["data"]["checks"].is_array());
-        let reflect = summary
-            .transcript
-            .iter()
-            .find(|t| t["command"] == "/reflect")
-            .unwrap();
-        assert_eq!(reflect["ok"], true);
-        assert_eq!(reflect["data"]["session"], "repl-main");
     }
     #[test]
     fn live_chat_never_touches_the_bundle_itself() {
@@ -3604,11 +3449,10 @@ should-not-run
             client: dead_client(),
             addr: "127.0.0.1:9".into(),
         };
-        let summary = chat(&backend, "live-chat", "/model\n/effort\n/reflect\n/tools\n");
+        let summary = chat(&backend, "live-chat", "/model\n/effort\n/tools\n");
         let text = summary.text();
         assert_eq!(summary.mode, "daemon");
         assert!(text.contains("model: synthetic/synthetic-1"), "{text}");
-        assert!(text.contains("reflect error: "), "{text}");
         assert!(
             text.contains(
                 "tools: the daemon runs this agent's tools and does not list them over its Control API yet (daemon at 127.0.0.1:9)"
@@ -3859,48 +3703,6 @@ should-not-run
         std::fs::write(&db, "not a database").unwrap();
         assert!(running_children(dir.path()).is_err());
     }
-    #[test]
-    fn reflection_reports_list_promises_episodes_and_proposals() {
-        let empty = json!({"session": "s", "episodes_saved": [], "promises": [], "skipped": [],
-            "psyche": {"proposals": []}});
-        assert_eq!(
-            reflection_lines("s", &empty),
-            ["reflected on session `s`: nothing new to keep"]
-        );
-        let promise = |i: u64| {
-            json!({"quotedSnippet": format!("I'll send the\nnumbers {i}"), "kind": "agent_commitment",
-                "status": "open", "dueHint": {"text": "by Friday"}, "sessionId": "s", "turnIndex": i})
-        };
-        let full = json!({
-            "episodes_saved": ["ep-1"],
-            "promises": (0..7).map(promise).collect::<Vec<_>>(),
-            "skipped": [{"reason": "below_salience"}, {"reason": "already_reflected"},
-                {"reason": "below_salience"}],
-            "psyche": {"proposals": [{"target": "lore", "line": "- Ship small."},
-                {"target": "tacit", "line": "- Ask first."}]},
-        });
-        let lines = reflection_lines("s", &full);
-        assert_eq!(
-            lines[0],
-            "reflected on session `s`: 1 episode(s) saved, 7 promise(s) found, 2 psyche line(s) proposed"
-        );
-        assert_eq!(
-            lines[1],
-            "  promise: “I'll send the numbers 0” (agent commitment, open, due by Friday) [s#0]"
-        );
-        assert!(lines.contains(&"  … and 2 more promise(s)".to_string()));
-        assert!(lines.contains(&"  episode saved: ep-1".to_string()));
-        assert!(lines.contains(
-            &"  psyche: proposes “- Ship small.” for LORE.md; nothing is written until someone applies it"
-                .to_string()
-        ));
-        assert!(lines.iter().any(|l| l.contains("for TACIT.md")));
-        assert_eq!(
-            lines.last().unwrap(),
-            "  skipped 3 stretch(es) of turns: already reflected, below salience"
-        );
-    }
-
     #[test]
     fn doctor_reports_fit_on_a_few_lines() {
         let healthy = json!({"checks": [{"check": "bundle", "ok": true}],

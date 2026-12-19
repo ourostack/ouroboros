@@ -745,10 +745,9 @@ class HelperTests(unittest.TestCase):
         # UTC-8: 06:00 UTC is 22:00 the evening before, so the hours end at 07:00 local, 15:00 UTC.
         self.assertEqual(ends(midnight + 6 * hour, offset=-480), midnight + 15 * hour)
 
-    def test_the_scheduler_block_is_quiet_hours_in_utc_and_idle_reflection(self) -> None:
+    def test_the_scheduler_block_is_quiet_hours_in_utc(self) -> None:
         self.assertEqual(li.scheduler_block(), {
-            "quietHours": {"startHour": 22, "endHour": 7, "utcOffsetMinutes": 0},
-            "autoReflectIdleMinutes": 15})
+            "quietHours": {"startHour": 22, "endHour": 7, "utcOffsetMinutes": 0}})
         self.assertEqual(li.scheduler_block(24)["quietHours"]["startHour"], 24)
 
     def test_the_hooks_record_what_they_are_handed_and_the_start_hook_adds_the_note(self) -> None:

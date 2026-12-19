@@ -265,7 +265,7 @@ fn seed_history(root: &Path, session: &str, messages: &[Message]) {
 
 /// Earlier turns of a long conversation: an objective, a decision and a next action, each with
 /// about `pad` bytes of routine progress after it. The first user turn carries the evidence a
-/// saved turn does, which the work frame must not mistake for the person's words.
+/// saved turn does.
 fn earlier_turns(pad: usize) -> Vec<Message> {
     let progress = "Row 0042 matched the bank export. ";
     let padded = |lead: &str| format!("{lead}\n{}", progress.repeat(pad / progress.len()));

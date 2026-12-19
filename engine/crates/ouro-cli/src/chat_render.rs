@@ -1145,11 +1145,11 @@ mod tests {
 
     #[test]
     fn tab_completes_slash_commands() {
-        let commands = ["/status", "/sessions", "/skills", "/reflect"];
+        let commands = ["/status", "/sessions", "/skills", "/resume"];
         let mut e = LineEditor::default();
         typed(&mut e, b"/re");
         assert!(e.complete(&commands).is_empty());
-        assert_eq!(e.line(), "/reflect ");
+        assert_eq!(e.line(), "/resume ");
 
         let mut e = LineEditor::default();
         typed(&mut e, b"/s");

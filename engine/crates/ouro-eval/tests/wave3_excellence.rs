@@ -11,12 +11,9 @@
 //! 3. guidance steered into a running turn reaches the model before its next step and stops a
 //!    booking it would have made, and a cancelled turn stops cleanly with its history whole;
 //! 4. a sub-agent started in one turn is waited on in the next with one `subagent_wait`;
-//! 5. reflection keeps a grounded episode holding a promise and opens no obligation, and the
-//!    next turn brings the episode back in its turn context while `system` stays the same;
-//! 6. `read_file`, `grep` and `edit_file` page, search and explain a miss the way agents used to
+//! 5. `read_file`, `grep` and `edit_file` page, search and explain a miss the way agents used to
 //!    Claude Code and Pi expect.
 
-use ouro_arc::{KIND_EPISODES, KIND_OBLIGATIONS};
 use ouro_core::telemetry::TelemetryEvent;
 use ouro_core::{
     CancelToken, ContentBlock, Effect, ManualClock, Message, ModelError, ModelEvent, ModelExecutor,
@@ -28,7 +25,6 @@ use ouro_daemon::{Daemon, TurnRequest};
 use ouro_eval::fixtures::{FixtureOptions, create_synthetic_bundle};
 use ouro_eval::harness_evals::{HISTORY_PREFIX_REUSE_REQUIRED, prefix_reuse};
 use ouro_mind::prompt::turn_context_of;
-use ouro_mind::reflection::SkipReason;
 use ouro_sense_host::steer::SteerError;
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -1168,154 +1164,7 @@ fn a_child_spawned_in_one_turn_is_waited_on_in_the_next_with_one_subagent_wait()
     assert_eq!(reported(&third.text)["status"], "completed");
 }
 
-// ---- 5. grounded reflection and episodic continuity ----
-
-const PROMISE: &str = "I'll send you the draft tomorrow morning.";
-
-#[test]
-fn reflection_grounds_an_episode_that_holds_a_promise_without_opening_an_obligation() {
-    let world = World::new();
-    let model = Scripted::new(|_, i| match i {
-        0 => say(&format!(
-            "We decided to use the March numbers because they are final. {PROMISE}"
-        )),
-        _ => say("On track: the draft goes out tomorrow morning."),
-    });
-
-    let first = world
-        .daemon
-        .run_turn(
-            &from_alex(
-                "w3-alex",
-                "Quarterly report: which numbers should we use?",
-                "w3-alex-1",
-            ),
-            model.as_ref(),
-        )
-        .unwrap();
-    assert_eq!(first.status, "completed", "{first:?}");
-    let after_first = world.saved("w3-alex");
-    assert_eq!(after_first.len(), 2);
-
-    let reflection = world.daemon.reflect_session("w3-alex").unwrap();
-    assert_eq!(reflection.episodes_saved.len(), 1, "{reflection:#?}");
-    assert_eq!(reflection.promises.len(), 1, "{reflection:#?}");
-    let promise = &reflection.promises[0];
-    assert_eq!(promise.quoted_snippet, PROMISE);
-    assert_eq!(promise.session_id, "w3-alex");
-    assert_eq!(
-        promise
-            .due_hint
-            .as_ref()
-            .and_then(|due| due.resolved.as_deref()),
-        Some("2026-12-11"),
-        "\"tomorrow\" said on 2026-12-10"
-    );
-
-    // Grounded: the episode names its session, its turns and a fingerprint of their content.
-    let store = world.daemon.arc_store().unwrap();
-    let episodes = store.session_episodes("w3-alex").unwrap();
-    assert_eq!(episodes.len(), 1);
-    let episode = &episodes[0].body;
-    assert_eq!(episode.id, reflection.episodes_saved[0]);
-    let origin = episode
-        .origin()
-        .expect("a reflected episode records where it came from");
-    assert_eq!(origin.session_id, "w3-alex");
-    assert!(
-        origin.overlaps(promise.turn_index, promise.turn_index),
-        "{origin:?} covers turn {}",
-        promise.turn_index
-    );
-    assert_eq!(origin.fingerprint.len(), 64);
-    assert!(origin.fingerprint.chars().all(|c| c.is_ascii_hexdigit()));
-    assert_eq!(episode.friend_ids, ["friend-alex"]);
-
-    // A promise said in passing stays in the episode: only track_promise opens an obligation
-    // (docs/design/obligations.md).
-    assert!(
-        store.list(KIND_OBLIGATIONS).unwrap().is_empty(),
-        "reflection opened an obligation"
-    );
-
-    // Reflecting again keeps nothing twice.
-    let again = world.daemon.reflect_session("w3-alex").unwrap();
-    assert!(again.episodes_saved.is_empty(), "{again:#?}");
-    assert!(
-        again
-            .skipped
-            .iter()
-            .any(|s| matches!(s.reason, SkipReason::AlreadyReflected)),
-        "{again:#?}"
-    );
-
-    // An older memory of Alex with nothing to do with the report, which the next turn leaves out.
-    store
-        .put_record(
-            KIND_EPISODES,
-            "ep-w3-harbor",
-            &json!({
-                "id": "ep-w3-harbor",
-                "timestamp": "2026-12-09T08:00:00Z",
-                "kind": "care_event",
-                "summary": "Alex takes an oat flat white at the harbor cafe before the ferry.",
-                "why_it_mattered": "A small kindness to remember on travel days.",
-                "related_entities": ["friend-alex"],
-                "salience": "low",
-                "friend_ids": ["friend-alex"],
-            }),
-        )
-        .unwrap();
-
-    world.clock.advance(2 * 3_600_000);
-    let second = world
-        .daemon
-        .run_turn(
-            &from_alex("w3-alex", "Quarterly report: any progress?", "w3-alex-2"),
-            model.as_ref(),
-        )
-        .unwrap();
-    assert_eq!(second.status, "completed", "{second:?}");
-
-    let requests = model.requests();
-    assert_eq!(requests.len(), 2);
-    let before = turn_context_of(requests[0].messages.last().unwrap()).unwrap();
-    assert!(
-        !before.contains("open_items"),
-        "nothing was owed before reflection:\n{before}"
-    );
-    // No promise was opened for it, and the episode is recalled on request, never injected.
-    let context = turn_context_of(requests[1].messages.last().unwrap()).unwrap();
-    assert!(!context.contains("open_items"), "{context}");
-    assert!(
-        context.contains("friend_context: Alex Synthetic [friend:friend-alex] (trust: family)"),
-        "{context}"
-    );
-    assert!(!context.contains(&episode.id), "{context}");
-
-    // Continuity rides on the turn: system is unchanged and turn 1 goes out again as it was.
-    assert_eq!(requests[0].system, requests[1].system);
-    let system = system_text(&requests[1]);
-    for turn_specific in [
-        PROMISE,
-        "open_items",
-        "friend_context:",
-        "relevant_episodes",
-        "time_utc",
-        promise.id.as_str(),
-    ] {
-        assert!(
-            !system.contains(turn_specific),
-            "system holds `{turn_specific}`"
-        );
-    }
-    assert_eq!(
-        unmarked(&requests[1].messages[..after_first.len()]),
-        unmarked(&after_first)
-    );
-}
-
-// ---- 6. tool ergonomics through the daemon ----
+// ---- 5. tool ergonomics through the daemon ----
 
 const MAIN_RS: &str = "fn main() {\n\tlet x = 1;\n\tprintln!(\"{x}\");\n}\n";
 

@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-//! `ouro-v2 memory search`, `obligations`, `sessions` and `reflect`, end to end over synthetic
+//! `ouro-v2 memory search`, `obligations` and `sessions`, end to end over synthetic
 //! bundles: what each prints as text and as `outcome/1` JSON, how each refuses, and that a secret
 //! in a memory, a promise, a conversation or a typed word never reaches the output.
 
@@ -196,7 +196,7 @@ fn ids(list: &Value) -> Vec<&str> {
 }
 
 #[test]
-fn help_lists_the_four_commands_with_their_words_flags_and_ranges() {
+fn help_lists_the_three_commands_with_their_words_flags_and_ranges() {
     let catalog: Value = serde_json::from_str(&call(&["help", "--json"]).stdout).unwrap();
     let command = |name: &str| {
         catalog["commands"]
@@ -266,19 +266,19 @@ fn help_lists_the_four_commands_with_their_words_flags_and_ranges() {
         200
     );
 
-    let reflect = command("reflect");
-    assert_eq!(
-        reflect["usage"],
-        "ouro-v2 reflect <session-id> [--bundle <bundle>] [--agent <agent>]"
+    assert!(
+        catalog["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["name"] != "reflect"),
+        "no command reflects on a session for the agent"
     );
-    assert_eq!(reflect["readOnly"], false);
-    assert_eq!(reflect["inputSchema"]["required"], json!(["session-id"]));
-    assert_eq!(reflect["args"][0]["rest"], false);
 
     // Every example parses: run against a bundle that is not there, each fails on the bundle.
     let dir = tempfile::tempdir().unwrap();
     let missing = dir.path().join("missing.ouro");
-    for name in ["memory search", "obligations", "sessions", "reflect"] {
+    for name in ["memory search", "obligations", "sessions"] {
         let example = command(name)["example"].as_str().unwrap().to_string();
         let mut args: Vec<&str> = example.split_whitespace().skip(1).collect();
         args.extend(["--bundle", missing.to_str().unwrap()]);
@@ -291,7 +291,7 @@ fn help_lists_the_four_commands_with_their_words_flags_and_ranges() {
     }
 
     let text = call(&["help"]).stdout;
-    for name in ["memory search", "obligations", "sessions", "reflect"] {
+    for name in ["memory search", "obligations", "sessions"] {
         assert!(
             text.lines()
                 .any(|line| line.starts_with(&format!("{name} "))),
@@ -711,12 +711,6 @@ fn sessions_lists_canonical_ids_newest_first_and_shows_redacted_turns() {
             .unwrap()
             .starts_with("ouro-v2 sessions --show cli --bundle ")
     );
-    assert!(
-        v["next"][1]["command"]
-            .as_str()
-            .unwrap()
-            .starts_with("ouro-v2 reflect cli --bundle ")
-    );
 
     let text = call(&["sessions", "--bundle", b]);
     assert_eq!(
@@ -812,7 +806,7 @@ fn sessions_lists_canonical_ids_newest_first_and_shows_redacted_turns() {
         EXIT_USAGE,
     );
 
-    // A session whose id is shaped like a secret is listed, shown and reflected on, and never
+    // A session whose id is shaped like a secret is listed and shown, and never
     // spelled out (`call` checks every reply for it).
     save_session(&root, ANTHROPIC_KEY, &[Message::user_text("hi")], JAN_2026);
     let (_, v) = call_json(&["sessions", "--bundle", b]);
@@ -824,13 +818,10 @@ fn sessions_lists_canonical_ids_newest_first_and_shows_redacted_turns() {
     assert_eq!(v["data"]["session"], "[REDACTED:anthropic]");
     assert_eq!(v["target"]["id"], "[REDACTED:anthropic]");
     call(&["sessions", "--show", ANTHROPIC_KEY, "--bundle", b]);
-    let (_, v) = call_json(&["reflect", ANTHROPIC_KEY, "--bundle", b]);
-    assert_eq!(v["state"], "done");
-    call(&["reflect", ANTHROPIC_KEY, "--bundle", b]);
 }
 
 #[test]
-fn sessions_and_reflect_take_a_hashed_stand_in_under_its_canonical_id() {
+fn sessions_take_a_hashed_stand_in_under_its_canonical_id() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
     let b = root.to_str().unwrap();
@@ -863,133 +854,38 @@ fn sessions_and_reflect_take_a_hashed_stand_in_under_its_canonical_id() {
     assert_eq!(ids(&v["data"]["sessions"]), ["teams:x"]);
     let (_, v) = call_json(&["sessions", "--show", &stand_in, "--bundle", b]);
     assert_eq!(v["data"]["session"], "teams:x");
-    let (_, v) = call_json(&["reflect", &stand_in, "--bundle", b]);
     assert_eq!(v["target"]["id"], "teams:x");
-    assert_eq!(v["data"]["session"], "teams:x");
 }
 
 #[test]
-fn reflect_offline_keeps_what_a_session_promised_and_redacts_it() {
+fn a_command_missing_its_word_says_how_to_give_it() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
     let b = root.to_str().unwrap();
-
-    // Refusals come before anything is written.
-    let (out, v) = call_json(&["reflect", "--bundle", b]);
+    let (out, v) = call_json(&["backup", "verify", "--bundle", b]);
     assert_eq!(out.exit, EXIT_USAGE);
-    assert_eq!(v["error"]["problem"], "needs <session-id>");
+    assert_eq!(v["error"]["problem"], "needs <path>");
     assert_eq!(
         v["error"]["fix"],
-        "run `ouro-v2 sessions` to list them, then `ouro-v2 reflect <session-id>`"
+        "run `ouro-v2 backup list` to list them, then `ouro-v2 backup verify <path>`"
     );
-    let (_, v) = call_json(&["reflect", "--session", "cli", "--bundle", b]);
+    let (_, v) = call_json(&["memory", "search", "--query=coffee", "--bundle", b]);
     let fix = v["error"]["fix"].as_str().unwrap();
     assert!(
-        fix.starts_with("give it as a word, not as --session: `ouro-v2 reflect cli --bundle ")
-            && fix.ends_with(" --json`"),
+        fix.starts_with(
+            "give it as a word, not as --query: `ouro-v2 memory search coffee --bundle "
+        ) && fix.ends_with(" --json`"),
         "{fix}"
     );
-    let (_, v) = call_json(&["reflect", "cli", "extra", "--bundle", b]);
+    let (_, v) = call_json(&["backup", "verify", "x.db", "extra", "--bundle", b]);
     assert_eq!(
         v["error"]["problem"],
-        "`extra` is one word too many: it takes <session-id>"
-    );
-    let (out, v) = call_json(&["reflect", "cli", "--bundle", b]);
-    assert_eq!(out.exit, EXIT_ERROR);
-    assert_eq!(v["error"]["code"], "session_not_found");
-    assert!(
-        v["error"]["fix"]
-            .as_str()
-            .unwrap()
-            .starts_with("no session is saved yet; `ouro-v2 run-turn --message <text> --bundle "),
-        "{v}"
-    );
-    assert!(!bundle_db_path(&root).exists());
-
-    save_session(&root, "cli", &coffee_chat(), JUN_2026);
-    save_session(
-        &root,
-        "tasting",
-        &[
-            Message::user_text("Could you book the coffee tasting?"),
-            Message::assistant_text("I'll book the coffee tasting for Thursday."),
-        ],
-        JAN_2026,
-    );
-
-    let text = call(&["reflect", "cli", "--bundle", b]);
-    assert_eq!(text.exit, EXIT_DONE, "{text:?}");
-    let lines: Vec<&str> = text.stdout.lines().collect();
-    assert_eq!(
-        lines[0],
-        "reflected on session `cli`: saved 1 episode and found 1 promise"
-    );
-    assert!(
-        lines.iter().any(|l| l.starts_with(
-            "  promise: “I'll send you the coffee order summary by Friday.” (agent commitment, open"
-        ) && l.ends_with(" [cli#1]")),
-        "{}",
-        text.stdout
-    );
-    assert!(lines.iter().any(|l| l.starts_with("  episode saved: ")));
-
-    let (out, v) = call_json(&["reflect", "tasting", "--bundle", b]);
-    assert_eq!(out.exit, EXIT_DONE);
-    assert_eq!(v["action"], "reflect");
-    assert_eq!(
-        v["target"],
-        json!({"kind": "conversation", "id": "tasting"})
-    );
-    let data = &v["data"];
-    assert_eq!(data["via"], "local");
-    assert_eq!(data["session"], "tasting");
-    assert_eq!(data["snapshots_exported"], true);
-    assert_eq!(data["promises"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        data["promises"][0]["quotedSnippet"],
-        "I'll book the coffee tasting for Thursday."
-    );
-    assert_eq!(data["episodes_saved"].as_array().unwrap().len(), 1);
-    assert!(
-        v["postcondition"]["how"]
-            .as_str()
-            .unwrap()
-            .starts_with("no daemon was running, so this process reflected on `tasting`"),
-        "{v}"
-    );
-    assert_eq!(v["next"], json!([]), "{v}");
-
-    // A promise said in passing stays in the episode; only track_promise opens an obligation.
-    let (_, v) = call_json(&["obligations", "--bundle", b]);
-    assert!(ids(&v["data"]["obligations"]).is_empty(), "{v}");
-    // What reflection kept is what `memory search` now finds, still redacted.
-    let (_, v) = call_json(&[
-        "memory", "search", "vendor", "--kind", "episodes", "--bundle", b,
-    ]);
-    assert_eq!(v["data"]["hit_count"], 1, "{v}");
-    assert!(
-        v["data"].to_string().contains("[REDACTED:anthropic]"),
-        "{v}"
-    );
-
-    // Reflecting again keeps nothing twice.
-    let (_, v) = call_json(&["reflect", "cli", "--bundle", b]);
-    assert_eq!(
-        v["summary"],
-        "reflected on session `cli`: nothing new to keep"
-    );
-    assert_eq!(v["data"]["skipped"][0]["reason"], "already_reflected");
-    assert_eq!(v["data"]["snapshots_exported"], false);
-    assert_eq!(v["next"], json!([]));
-    let text = call(&["reflect", "cli", "--bundle", b]);
-    assert_eq!(
-        text.stdout,
-        "reflected on session `cli`: nothing new to keep\n  skipped 1 stretch of turns: already reflected\n"
+        "`extra` is one word too many: it takes <path>"
     );
 }
 
 #[test]
-fn reflect_runs_in_the_live_daemon_when_one_is_up() {
+fn the_memory_commands_read_the_bundle_while_a_daemon_runs() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
     save_session(&root, "cli", &coffee_chat(), JUN_2026);
@@ -1034,19 +930,6 @@ fn reflect_runs_in_the_live_daemon_when_one_is_up() {
     let up = run_bin(&["up", "--bundle", b, "--synthetic", "--json"]);
     assert_eq!(up["data"]["already_running"], false);
 
-    let v = run_bin(&["reflect", "cli", "--bundle", b, "--json"]);
-    assert_eq!(v["data"]["via"], "daemon");
-    assert!(v["data"]["daemon_addr"].is_string(), "{v}");
-    assert_eq!(v["data"]["promises"].as_array().unwrap().len(), 1);
-    assert!(
-        v["postcondition"]["how"]
-            .as_str()
-            .unwrap()
-            .starts_with("the live daemon at "),
-        "{v}"
-    );
-
-    // The other commands read the same bundle while the daemon runs.
     let v = run_bin(&["obligations", "--bundle", b, "--json"]);
     assert_eq!(v["data"]["count"], 0, "{v}");
     let v = run_bin(&["sessions", "--bundle", b, "--json"]);

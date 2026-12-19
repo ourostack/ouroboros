@@ -1,33 +1,25 @@
-//! `agent.json`'s `scheduler` block: the owner's quiet hours, and how long a conversation stays
-//! quiet before it is reflected on. The background scheduler in `ouro-daemon` keeps both.
+//! `agent.json`'s `scheduler` block: the owner's quiet hours, which the background scheduler in
+//! `ouro-daemon` keeps.
 //!
 //! ```json
 //! "scheduler": {
-//!   "quietHours": { "startHour": 22, "endHour": 7, "utcOffsetMinutes": -480 },
-//!   "autoReflectIdleMinutes": 15
+//!   "quietHours": { "startHour": 22, "endHour": 7, "utcOffsetMinutes": -480 }
 //! }
 //! ```
 //!
 //! Each key may also be written in snake_case (`quiet_hours`, `start_hour`, `end_hour`,
-//! `utc_offset_minutes`, `auto_reflect_idle_minutes`); where both spellings are set, the camelCase
-//! one is used. `quietHours` also takes `"enabled": false`, which turns the hours off and keeps
-//! them written down. Each setting is off unless the block sets it, so a bundle without the block
-//! runs as before. A setting the block gets wrong stays off, with a `scheduler_settings_invalid`
+//! `utc_offset_minutes`); where both spellings are set, the camelCase one is used. `quietHours`
+//! also takes `"enabled": false`, which turns the hours off and keeps them written down. Quiet
+//! hours are off unless the block sets them, so a bundle without the block runs as before. A setting the block gets wrong stays off, with a `scheduler_settings_invalid`
 //! warning that says why and how to fix it.
 
 use crate::diagnostics::{Diagnostic, RepairActor, Severity, codes};
 use serde_json::{Map, Value};
 
-const MS_PER_MINUTE: u64 = 60_000;
 const MS_PER_HOUR: i64 = 3_600_000;
 const MS_PER_DAY: i64 = 86_400_000;
 
-/// The most minutes `autoReflectIdleMinutes` takes: a week. A larger number is more likely
-/// meant in another unit than a wish to wait that long.
-pub const MAX_AUTO_REFLECT_IDLE_MINUTES: u64 = 7 * 24 * 60;
-
 const QUIET_HOURS_KEYS: [&str; 2] = ["quietHours", "quiet_hours"];
-const IDLE_KEYS: [&str; 2] = ["autoReflectIdleMinutes", "auto_reflect_idle_minutes"];
 const START_KEYS: [&str; 2] = ["startHour", "start_hour"];
 const END_KEYS: [&str; 2] = ["endHour", "end_hour"];
 const OFFSET_KEYS: [&str; 2] = ["utcOffsetMinutes", "utc_offset_minutes"];
@@ -115,14 +107,11 @@ impl QuietHours {
 }
 
 /// What `agent.json`'s `scheduler` block sets. The default, for a bundle without the block, has
-/// both settings off.
+/// quiet hours off.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SchedulerSettings {
     /// `scheduler.quietHours`: while they last, the scheduler holds a due task that can wait.
     pub quiet_hours: Option<QuietHours>,
-    /// `scheduler.autoReflectIdleMinutes`, in milliseconds: how long a conversation goes without
-    /// a change before the scheduler reflects on it.
-    pub auto_reflect_idle_ms: Option<u64>,
 }
 
 /// Reads `agent.json`'s `scheduler` block. Each setting it can't use stays off, with a
@@ -138,33 +127,28 @@ pub(crate) fn parse_scheduler(
             diags.push(invalid(
                 format!(
                     "`scheduler` in agent.json must be an object, not `{other}`, so quiet hours \
-                     and idle reflection are off"
+                     are off"
                 ),
                 "Set `scheduler` to an object such as {\"quietHours\": {\"startHour\": 22, \
-                 \"endHour\": 7, \"utcOffsetMinutes\": -480}, \"autoReflectIdleMinutes\": 15}, \
+                 \"endHour\": 7, \"utcOffsetMinutes\": -480}}, \
                  or remove it.",
             ));
             return SchedulerSettings::default();
         }
     };
     for key in block.keys() {
-        if !QUIET_HOURS_KEYS.contains(&key.as_str()) && !IDLE_KEYS.contains(&key.as_str()) {
+        if !QUIET_HOURS_KEYS.contains(&key.as_str()) {
             diags.push(invalid(
                 format!(
                     "`scheduler.{key}` in agent.json is not a scheduler setting and is ignored"
                 ),
-                format!(
-                    "Remove `{key}` from `scheduler`, which takes `quietHours` and \
-                     `autoReflectIdleMinutes`."
-                ),
+                format!("Remove `{key}` from `scheduler`, which takes `quietHours`."),
             ));
         }
     }
     SchedulerSettings {
         quiet_hours: first_entry(block, &QUIET_HOURS_KEYS)
             .and_then(|(key, raw)| parse_quiet_hours(key, raw, diags)),
-        auto_reflect_idle_ms: first_entry(block, &IDLE_KEYS)
-            .and_then(|(key, raw)| parse_idle_minutes(key, raw, diags)),
     }
 }
 
@@ -255,29 +239,6 @@ fn read_offset(obj: &Map<String, Value>, problems: &mut Vec<String>) -> Option<i
         ));
     }
     offset
-}
-
-fn parse_idle_minutes(key: &str, raw: &Value, diags: &mut Vec<Diagnostic>) -> Option<u64> {
-    if matches!(raw, Value::Null | Value::Bool(false)) {
-        return None;
-    }
-    let minutes = raw
-        .as_u64()
-        .filter(|m| (1..=MAX_AUTO_REFLECT_IDLE_MINUTES).contains(m));
-    if minutes.is_none() {
-        diags.push(invalid(
-            format!(
-                "`scheduler.{key}` in agent.json is not used, so idle reflection is off: it must \
-                 be a whole number of minutes from 1 to {MAX_AUTO_REFLECT_IDLE_MINUTES} (a week), \
-                 not `{raw}`"
-            ),
-            format!(
-                "Set `scheduler.{key}` to how many minutes a conversation stays quiet before it is \
-                 reflected on, such as 15, or remove it."
-            ),
-        ));
-    }
-    minutes.map(|m| m * MS_PER_MINUTE)
 }
 
 fn quiet_hours_unused(path: &str, problems: &str) -> Diagnostic {

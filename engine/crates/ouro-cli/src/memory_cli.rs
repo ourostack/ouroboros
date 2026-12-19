@@ -1,6 +1,6 @@
-//! `ouro-v2 memory search`, `obligations`, `sessions`, `reflect` and `friction add`: what the
-//! agent remembers, the promises it owes, the conversations it has had, reflecting on one, and
-//! recording what got in its way, from a shell.
+//! `ouro-v2 memory search`, `obligations`, `sessions` and `friction add`: what the agent
+//! remembers, the promises it owes, the conversations it has had, and recording what got in its
+//! way, from a shell.
 //!
 //! - Memory and promises go through `recall_memory`, the agent's own tool ([`MemoryTools`]), so
 //!   the CLI ranks, filters, resolves friends and cites exactly as the agent does: FTS5 BM25
@@ -12,8 +12,6 @@
 //! - `friction add` runs the agent's own `report_friction` tool ([`DaemonTools`]), so a record
 //!   filed from a shell or a script has the same shape, fingerprint and reopening as one the
 //!   agent files.
-//! - `reflect` runs the deterministic reflection (no model call) in the live daemon when one is
-//!   up, and in this process otherwise.
 //!
 //! Every reply leaves through [`finish`], which passes the text, the summary, the data, the next
 //! steps and the error through the bundle's [`SecretRedactor`]. Text is cut to length only after
@@ -23,7 +21,7 @@ use crate::ax::{
     AxErrorShape, AxRef, EXIT_ERROR, OutcomeBuilder, Postcondition, TOOL_NAME, did_you_mean,
     error_line, next_step, one_line,
 };
-use crate::{ExecResult, Parsed, arg, daemon_error_outcome, flag, live_client_for};
+use crate::{ExecResult, Parsed, arg, daemon_error_outcome, flag};
 use ouro_arc::{
     ArcStore, DEFAULT_MEMORY_LIMIT, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, MAX_MEMORY_LIMIT,
     bundle_db_path, format_iso8601_utc,
@@ -44,9 +42,6 @@ const MESSAGE_CHARS: usize = 2_000;
 const LINE_CHARS: usize = 160;
 /// Characters of a quoted promise or proposed psyche line on a line of text.
 const QUOTE_CHARS: usize = 80;
-/// Promises, episodes, obligations and psyche lines a `reflect` reply lists as text; `--json`
-/// carries them all.
-const REFLECT_LINES: usize = 10;
 /// Session ids a `session_not_found` refusal lists as valid.
 const VALID_SESSIONS: usize = 10;
 /// The session the CLI's recall runs under, as each of the agent's tool calls runs under one.
@@ -768,16 +763,10 @@ fn list_sessions(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
         "sessions": sessions,
     }));
     out.next = match newest {
-        Some(id) => vec![
-            next_step(
-                format!("{TOOL_NAME} sessions --show {id}{scope} --json"),
-                "read the newest session's recent messages",
-            ),
-            next_step(
-                format!("{TOOL_NAME} reflect {id}{scope} --json"),
-                "keep the newest session's episodes and promises",
-            ),
-        ],
+        Some(id) => vec![next_step(
+            format!("{TOOL_NAME} sessions --show {id}{scope} --json"),
+            "read the newest session's recent messages",
+        )],
         None => vec![next_step(
             format!("{TOOL_NAME} run-turn --message <text>{scope} --json"),
             "start a conversation",
@@ -872,12 +861,6 @@ fn show_session(p: &Parsed, daemon: &Daemon, requested: &str) -> ExecResult {
         "messages": messages,
     }));
     out.next = Vec::new();
-    if total > 0 {
-        out.next.push(next_step(
-            format!("{TOOL_NAME} reflect {word}{scope} --json"),
-            "keep this session's episodes and promises",
-        ));
-    }
     if first > 0 {
         out.next.push(next_step(
             format!(
@@ -888,104 +871,6 @@ fn show_session(p: &Parsed, daemon: &Daemon, requested: &str) -> ExecResult {
         ));
     }
     finish(out, &lines.join("\n"), &redactor)
-}
-
-/// What a reflection found, as text: the counts, then the promises, episodes and psyche lines it
-/// names, then the stretches of turns it skipped and why.
-fn reflection_lines(session: &str, report: &Value) -> Vec<String> {
-    let list = |key: &str| report[key].as_array().cloned().unwrap_or_default();
-    let episodes = list("episodes_saved");
-    let promises = list("promises");
-    let skipped = list("skipped");
-    let proposals = report
-        .pointer("/psyche/proposals")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let found: Vec<String> = [
-        (episodes.len(), "saved", "episode", "episodes"),
-        (promises.len(), "found", "promise", "promises"),
-        (proposals.len(), "proposed", "psyche line", "psyche lines"),
-    ]
-    .into_iter()
-    .filter(|(n, ..)| *n > 0)
-    .map(|(n, verb, one, many)| format!("{verb} {}", count(n, one, many)))
-    .collect();
-    let mut lines = vec![match found.split_last() {
-        None => format!("reflected on session `{session}`: nothing new to keep"),
-        Some((last, [])) => format!("reflected on session `{session}`: {last}"),
-        Some((last, rest)) => format!(
-            "reflected on session `{session}`: {} and {last}",
-            rest.join(", ")
-        ),
-    }];
-    let and_more = |lines: &mut Vec<String>, total: usize, one: &str, many: &str| {
-        if total > REFLECT_LINES {
-            lines.push(format!(
-                "  … and {} more (--json lists them all)",
-                count(total - REFLECT_LINES, one, many)
-            ));
-        }
-    };
-    for promise in promises.iter().take(REFLECT_LINES) {
-        let quote = clip(
-            promise["quotedSnippet"].as_str().unwrap_or_default(),
-            QUOTE_CHARS,
-        );
-        let kind = promise["kind"]
-            .as_str()
-            .unwrap_or("promise")
-            .replace('_', " ");
-        let status = promise["status"].as_str().unwrap_or("open");
-        let due = promise
-            .pointer("/dueHint/text")
-            .and_then(Value::as_str)
-            .map(|due| format!(", due {}", clip(due, QUOTE_CHARS)))
-            .unwrap_or_default();
-        let at = format!(
-            "{}#{}",
-            promise["sessionId"].as_str().unwrap_or(session),
-            promise["turnIndex"].as_u64().unwrap_or(0)
-        );
-        lines.push(format!(
-            "  promise: “{quote}” ({kind}, {status}{due}) [{at}]"
-        ));
-    }
-    and_more(&mut lines, promises.len(), "promise", "promises");
-    for id in episodes
-        .iter()
-        .filter_map(Value::as_str)
-        .take(REFLECT_LINES)
-    {
-        lines.push(format!("  episode saved: {id}"));
-    }
-    and_more(&mut lines, episodes.len(), "episode saved", "episode saved");
-    for proposal in proposals.iter().take(REFLECT_LINES) {
-        let file = match proposal["target"].as_str() {
-            Some("lore") => "LORE.md",
-            _ => "TACIT.md",
-        };
-        let line = clip(proposal["line"].as_str().unwrap_or_default(), QUOTE_CHARS);
-        lines.push(format!(
-            "  psyche: proposes “{line}” for {file}; nothing is written until someone applies it"
-        ));
-    }
-    and_more(&mut lines, proposals.len(), "psyche line", "psyche lines");
-    if !skipped.is_empty() {
-        let mut reasons: Vec<String> = skipped
-            .iter()
-            .filter_map(|s| s["reason"].as_str())
-            .map(|r| r.replace('_', " "))
-            .collect();
-        reasons.sort();
-        reasons.dedup();
-        lines.push(format!(
-            "  skipped {}: {}",
-            count(skipped.len(), "stretch of turns", "stretches of turns"),
-            reasons.join(", ")
-        ));
-    }
-    lines
 }
 
 /// `ouro-v2 friction add <symptom>`: the agent's `report_friction` tool, run at family trust,
@@ -1073,111 +958,4 @@ pub(crate) fn friction_add(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResu
     };
     out.data = Some(reply);
     finish(out, &summary, &redactor)
-}
-
-/// `ouro-v2 reflect <session-id>`.
-pub(crate) fn reflect(p: &Parsed, daemon: &Daemon) -> ExecResult {
-    let redactor = daemon.redactor();
-    let requested = arg(p, "session-id").unwrap_or_default();
-    let scope = bundle_scope(p, daemon);
-    let session = daemon.canonical_session(requested).into_owned();
-    let saved = match daemon.read_conversation(&session) {
-        Ok(conversation) => as_count(&conversation["message_count"]),
-        Err(e) => return finish(history_failure("reflect", &e), "", &redactor),
-    };
-    let retry = |id: &str| format!("{TOOL_NAME} reflect {}{scope}", shell_word(id));
-    if saved == 0
-        && let Some(out) = unknown_session("reflect", daemon, requested, &session, &scope, &retry)
-    {
-        return finish(out, "", &redactor);
-    }
-    let (report, daemon_addr) = match live_client_for(daemon.bundle().root()) {
-        Some((descriptor, client)) => match client.reflect_session(&session) {
-            Ok(report) => (report, Some(descriptor.addr)),
-            Err(problem) => {
-                let out = failure(
-                    "reflect",
-                    "control_api_error",
-                    format!(
-                        "the daemon at {} could not reflect on `{session}`: {problem}",
-                        descriptor.addr
-                    ),
-                    format!(
-                        "run `{TOOL_NAME} status{scope}` to check the daemon, then retry; once `{TOOL_NAME} down{scope}` stops it, reflect runs here instead"
-                    ),
-                );
-                return finish(out, "", &redactor);
-            }
-        },
-        None => match daemon.reflect_session(&session) {
-            Ok(reflection) => match serde_json::to_value(&reflection) {
-                Ok(report) => (report, None),
-                Err(e) => {
-                    let out = failure(
-                        "reflect",
-                        "reflection_failed",
-                        format!("the reflection on `{session}` could not be written as JSON ({e})"),
-                        format!("run `{TOOL_NAME} doctor{scope}` and fix what it reports"),
-                    );
-                    return finish(out, "", &redactor);
-                }
-            },
-            Err(e) => {
-                let out = daemon_error_outcome(
-                    "reflect",
-                    &e,
-                    "agent-runnable",
-                    &format!(
-                        "run `{TOOL_NAME} doctor{scope}` and fix what it reports, then reflect again"
-                    ),
-                );
-                return finish(out, "", &redactor);
-            }
-        },
-    };
-    // Redacted before it is cut into lines, so no line keeps part of a secret.
-    let mut report = match redactor.redact_value(&report) {
-        Value::Object(fields) => Value::Object(fields),
-        other => json!({"report": other}),
-    };
-    let how = match &daemon_addr {
-        Some(addr) => {
-            report["via"] = json!("daemon");
-            report["daemon_addr"] = json!(addr);
-            format!(
-                "the live daemon at {addr} reflected on `{session}` under its session lock with the deterministic extractor (no model call) and stored what it reports"
-            )
-        }
-        None => {
-            report["via"] = json!("local");
-            let exported = daemon.flush_snapshots_now();
-            report["snapshots_exported"] = json!(matches!(exported, Ok(Some(_))));
-            let snapshots = match exported {
-                Ok(Some(_)) => "exported the arc/ snapshots it changed".to_string(),
-                Ok(None) => "had no arc/ snapshot to export, since nothing changed".to_string(),
-                Err(e) => {
-                    report["snapshot_error"] = json!(e.to_string());
-                    "could not export the arc/ snapshots".to_string()
-                }
-            };
-            format!(
-                "no daemon was running, so this process reflected on `{session}` under its session lock with the deterministic extractor (no model call), stored what it reports and {snapshots}"
-            )
-        }
-    };
-    let mut lines = reflection_lines(&session, &report);
-    if let Some(problem) = report["snapshot_error"].as_str() {
-        lines.push(format!("  the arc/ snapshots were not exported: {problem}"));
-    }
-    let summary = lines.first().cloned().unwrap_or_default();
-    let mut out = OutcomeBuilder::done("reflect", &summary);
-    out.target = Some(conversation_ref(&session));
-    out.postcondition = Postcondition {
-        checked: true,
-        holds: Some(true),
-        how,
-    };
-    out.data = Some(report);
-    out.next = Vec::new();
-    finish(out, &lines.join("\n"), &redactor)
 }

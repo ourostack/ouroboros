@@ -1,24 +1,21 @@
 //! `agent.json`'s `scheduler` block, carried into the background scheduler.
 //!
-//! The owner sets quiet hours and idle reflection in `agent.json`, in camelCase or snake_case. A
+//! The owner sets quiet hours in `agent.json`, in camelCase or snake_case. A
 //! setting the block gets wrong stays off, with a warning that says why and how to fix it, and a
 //! bundle without the block runs as before. `ControlServer`, which `ouro-v2 up` runs, starts its
 //! scheduler with the settings, and `GET /v1/status` shows them.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use ouro_arc::{KIND_EPISODES, KIND_OBLIGATIONS, ScheduledTask, parse_iso8601_utc_ms};
+use ouro_arc::{ScheduledTask, parse_iso8601_utc_ms};
 use ouro_core::telemetry::TelemetryEvent;
 use ouro_core::{
-    CancelToken, Clock, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
-    ModelStream, StopReason, Trust,
+    CancelToken, Clock, ManualClock, ModelError, ModelExecutor, ModelRequest, ModelStream,
 };
 use ouro_daemon::{
     BackgroundScheduler, ControlConfig, ControlServer, Daemon, SchedulerConfig, SyntheticModel,
-    TurnRequest,
 };
 use ouro_mind::diagnostics::codes;
-use ouro_mind::testing::ScriptedModel;
 use ouro_mind::{Bundle, Diagnostic, QuietHours, RepairActor, SchedulerSettings, Severity};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -27,17 +24,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 const SAM_PHONE: &str = "+15550100002";
-const SAM_SESSION: &str = "imessage:chat-sam";
-const PROMISE: &str = "I'll send you the draft tomorrow morning.";
-const MINUTE_MS: u64 = 60_000;
 const HOUR_MS: u64 = 3_600_000;
 
-/// The example block: quiet from 22:00 to 07:00 at UTC-8, and reflection on a conversation once
-/// it has been quiet for fifteen minutes.
+/// The example block: quiet from 22:00 to 07:00 at UTC-8.
 fn pacific_block() -> Value {
     json!({
         "quietHours": {"startHour": 22, "endHour": 7, "utcOffsetMinutes": -480},
-        "autoReflectIdleMinutes": 15,
     })
 }
 
@@ -199,27 +191,6 @@ fn events(daemon: &Daemon, component: &str, name: &str) -> Vec<TelemetryEvent> {
         .collect()
 }
 
-/// Sam writes `text` a minute after the last message, and the agent answers with `reply`.
-fn sam_says(daemon: &Daemon, clock: &ManualClock, text: &str, reply: &str) {
-    clock.advance(MINUTE_MS);
-    let reply = reply.to_string();
-    let model = Arc::new(ScriptedModel::new(Box::new(move |_, _| {
-        Ok(vec![
-            ModelEvent::TextDelta(reply.clone()),
-            ModelEvent::Stop(StopReason::EndTurn),
-        ])
-    })));
-    let mut req = TurnRequest::new(SAM_SESSION, text);
-    req.trust = Trust::Family;
-    req.transport = Some("imessage".into());
-    req.sender_name = Some("Sam Rivera".into());
-    req.friend_id = Some("friend-sam".into());
-    let report = daemon
-        .run_turn_arc(&req, model as Arc<dyn ModelExecutor>)
-        .unwrap();
-    assert_eq!(report.status, "completed", "{report:?}");
-}
-
 /// Polls `done` until it holds, failing the test after ten seconds.
 fn wait_until(what: &str, done: impl Fn() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -230,7 +201,7 @@ fn wait_until(what: &str, done: impl Fn() -> bool) {
 }
 
 #[test]
-fn a_bundle_without_the_block_keeps_both_settings_off_and_warns_of_nothing() {
+fn a_bundle_without_the_block_keeps_quiet_hours_off_and_warns_of_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let bundle = Bundle::load(make_bundle(dir.path(), None)).unwrap();
     assert_eq!(bundle.agent.scheduler, SchedulerSettings::default());
@@ -243,7 +214,6 @@ fn a_bundle_without_the_block_keeps_both_settings_off_and_warns_of_nothing() {
 
     let config = SchedulerConfig::from_bundle(&bundle);
     assert_eq!(config.quiet_hours, None);
-    assert_eq!(config.auto_reflect_idle_ms, None);
     // The rest is the scheduler's defaults, so the bundle runs as it did before the block existed.
     let defaults = SchedulerConfig::default();
     assert_eq!(config.tick_interval, defaults.tick_interval);
@@ -256,15 +226,14 @@ fn a_bundle_without_the_block_keeps_both_settings_off_and_warns_of_nothing() {
     );
     assert_eq!(
         config.status_json(at("2026-12-11T07:00:00Z")),
-        json!({"quiet_hours": null, "auto_reflect_idle_ms": null})
+        json!({"quiet_hours": null})
     );
 }
 
 #[test]
-fn camel_case_and_snake_case_set_the_same_quiet_hours_and_idle_reflection() {
+fn camel_case_and_snake_case_set_the_same_quiet_hours() {
     let expected = SchedulerSettings {
         quiet_hours: Some(pacific_quiet()),
-        auto_reflect_idle_ms: Some(15 * MINUTE_MS),
     };
     let spellings = [
         ("camelCase", pacific_block()),
@@ -272,7 +241,6 @@ fn camel_case_and_snake_case_set_the_same_quiet_hours_and_idle_reflection() {
             "snake_case",
             json!({
                 "quiet_hours": {"start_hour": 22, "end_hour": 7, "utc_offset_minutes": -480},
-                "auto_reflect_idle_minutes": 15,
             }),
         ),
         (
@@ -281,7 +249,6 @@ fn camel_case_and_snake_case_set_the_same_quiet_hours_and_idle_reflection() {
                 "quiet_hours": {
                     "enabled": true, "startHour": 22, "end_hour": 7, "utcOffsetMinutes": -480,
                 },
-                "autoReflectIdleMinutes": 15,
             }),
         ),
     ];
@@ -295,21 +262,17 @@ fn camel_case_and_snake_case_set_the_same_quiet_hours_and_idle_reflection() {
         );
         let config = SchedulerConfig::from_bundle(&bundle);
         assert_eq!(config.quiet_hours, Some(pacific_quiet()), "{spelling}");
-        assert_eq!(config.auto_reflect_idle_ms, Some(900_000), "{spelling}");
     }
 
     // Where both spellings are set, the camelCase one is used.
     let both = load_with(json!({
         "quietHours": {"startHour": 23, "endHour": 6, "utcOffsetMinutes": 60},
         "quiet_hours": {"start_hour": 22, "end_hour": 7, "utc_offset_minutes": -480},
-        "autoReflectIdleMinutes": 30,
-        "auto_reflect_idle_minutes": 15,
     }));
     assert_eq!(
         both.agent.scheduler,
         SchedulerSettings {
             quiet_hours: Some(QuietHours::new(23, 6, 60).unwrap()),
-            auto_reflect_idle_ms: Some(30 * MINUTE_MS),
         }
     );
     assert!(scheduler_warnings(&both).is_empty());
@@ -319,7 +282,6 @@ fn camel_case_and_snake_case_set_the_same_quiet_hours_and_idle_reflection() {
 fn each_setting_the_block_gets_wrong_stays_off_with_a_warning_that_says_why() {
     let quiet_on = SchedulerSettings {
         quiet_hours: Some(pacific_quiet()),
-        auto_reflect_idle_ms: None,
     };
     let off = SchedulerSettings::default();
     // The block, what it leaves on, what its one warning says, and what the repair says.
@@ -327,8 +289,7 @@ fn each_setting_the_block_gets_wrong_stays_off_with_a_warning_that_says_why() {
         (
             json!(true),
             off,
-            "`scheduler` in agent.json must be an object, not `true`, so quiet hours and idle \
-             reflection are off",
+            "`scheduler` in agent.json must be an object, not `true`, so quiet hours are off",
             "Set `scheduler` to an object such as",
         ),
         (
@@ -397,52 +358,20 @@ fn each_setting_the_block_gets_wrong_stays_off_with_a_warning_that_says_why() {
             "quiet hours are off: `enabled` must be true or false, not `\"no\"`",
             "or remove it",
         ),
-        (
-            json!({"autoReflectIdleMinutes": 0}),
-            off,
-            "`scheduler.autoReflectIdleMinutes` in agent.json is not used, so idle reflection is \
-             off: it must be a whole number of minutes from 1 to 10080 (a week), not `0`",
-            "Set `scheduler.autoReflectIdleMinutes` to how many minutes a conversation stays \
-             quiet before it is reflected on, such as 15, or remove it.",
-        ),
-        (
-            json!({"auto_reflect_idle_minutes": 2.5}),
-            off,
-            "`scheduler.auto_reflect_idle_minutes` in agent.json is not used, so idle reflection \
-             is off: it must be a whole number of minutes from 1 to 10080 (a week), not `2.5`",
-            "Set `scheduler.auto_reflect_idle_minutes` to how many minutes",
-        ),
-        (
-            json!({"autoReflectIdleMinutes": 20_000}),
-            off,
-            "not `20000`",
-            "such as 15",
-        ),
-        (
-            json!({"autoReflectIdleMinutes": "15"}),
-            off,
-            "not `\"15\"`",
-            "such as 15",
-        ),
-        (
-            json!({"autoReflectIdleMinutes": -5}),
-            off,
-            "not `-5`",
-            "such as 15",
-        ),
-        (
-            json!({"autoReflectIdleMinutes": true}),
-            off,
-            "not `true`",
-            "such as 15",
-        ),
         // A misspelled key turns nothing on, and says so instead of being ignored in silence.
         (
             json!({"quietHour": {"startHour": 22, "endHour": 7, "utcOffsetMinutes": -480}}),
             off,
             "`scheduler.quietHour` in agent.json is not a scheduler setting and is ignored",
-            "Remove `quietHour` from `scheduler`, which takes `quietHours` and \
-             `autoReflectIdleMinutes`.",
+            "Remove `quietHour` from `scheduler`, which takes `quietHours`.",
+        ),
+        // So does the idle reflection setting this engine no longer has.
+        (
+            json!({"autoReflectIdleMinutes": 15}),
+            off,
+            "`scheduler.autoReflectIdleMinutes` in agent.json is not a scheduler setting and is \
+             ignored",
+            "Remove `autoReflectIdleMinutes` from `scheduler`",
         ),
         // A key quiet hours don't take is ignored with a warning; the hours themselves still hold.
         (
@@ -486,18 +415,11 @@ fn each_setting_the_block_gets_wrong_stays_off_with_a_warning_that_says_why() {
 }
 
 #[test]
-fn one_wrong_setting_leaves_the_other_on_and_one_warning_names_each_problem() {
+fn one_warning_names_each_problem_with_the_quiet_hours() {
     let bundle = load_with(json!({
         "quietHours": {"startHour": 25, "endHour": "seven"},
-        "autoReflectIdleMinutes": 15,
     }));
-    assert_eq!(
-        bundle.agent.scheduler,
-        SchedulerSettings {
-            quiet_hours: None,
-            auto_reflect_idle_ms: Some(15 * MINUTE_MS),
-        }
-    );
+    assert_eq!(bundle.agent.scheduler, SchedulerSettings::default());
     let warnings = scheduler_warnings(&bundle);
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert_eq!(
@@ -505,24 +427,6 @@ fn one_wrong_setting_leaves_the_other_on_and_one_warning_names_each_problem() {
         "`scheduler.quietHours` in agent.json is not used, so quiet hours are off: `startHour` \
          must be a whole hour from 0 to 23, not `25`; `endHour` must be a whole hour from 0 to \
          23, not `\"seven\"`; `utcOffsetMinutes` is missing"
-    );
-
-    let bundle = load_with(json!({
-        "quietHours": {"startHour": 22, "endHour": 7, "utcOffsetMinutes": -480},
-        "autoReflectIdleMinutes": 0,
-    }));
-    assert_eq!(
-        bundle.agent.scheduler,
-        SchedulerSettings {
-            quiet_hours: Some(pacific_quiet()),
-            auto_reflect_idle_ms: None,
-        }
-    );
-    let warnings = scheduler_warnings(&bundle);
-    assert_eq!(warnings.len(), 1, "{warnings:?}");
-    assert!(
-        warnings[0].message.contains("so idle reflection is off"),
-        "{warnings:?}"
     );
 
     // Doctor shows the warning with its repair, for the agent to make.
@@ -555,8 +459,8 @@ fn a_setting_turned_off_on_purpose_stays_off_without_a_warning() {
     let blocks = [
         Value::Null,
         json!({}),
-        json!({"quietHours": null, "autoReflectIdleMinutes": null}),
-        json!({"quiet_hours": false, "auto_reflect_idle_minutes": false}),
+        json!({"quietHours": null}),
+        json!({"quiet_hours": false}),
         // Turned off, with the hours kept for later.
         json!({"quietHours": {
             "enabled": false, "startHour": 22, "endHour": 7, "utcOffsetMinutes": -480,
@@ -647,65 +551,6 @@ fn a_scheduler_started_from_the_bundle_holds_a_digest_through_the_owners_quiet_h
 }
 
 #[test]
-fn a_scheduler_started_from_the_bundle_reflects_on_a_conversation_quiet_for_the_set_minutes() {
-    let idle_ms = 10 * MINUTE_MS;
-    let dir = tempfile::tempdir().unwrap();
-    let root = make_bundle(dir.path(), Some(json!({"auto_reflect_idle_minutes": 10})));
-    let (clock, daemon) = open(&root, at("2026-12-10T09:00:00Z"));
-    sam_says(
-        &daemon,
-        &clock,
-        "Can you draft the quarterly report for the board?",
-        PROMISE,
-    );
-    let model = CountingModel::new();
-    let scheduler = scheduler_from_bundle(&daemon, &model);
-
-    // Quiet is counted from when the scheduler first sees the conversation as it is.
-    assert!(scheduler.tick().sessions_reflected.is_empty());
-    clock.advance(idle_ms - 1);
-    assert!(scheduler.tick().sessions_reflected.is_empty());
-    clock.advance(1);
-    let reflected = scheduler.tick();
-    assert_eq!(reflected.sessions_reflected, [SAM_SESSION], "{reflected:?}");
-    assert!(reflected.errors.is_empty(), "{reflected:?}");
-    let noted = events(&daemon, "scheduler", "session_auto_reflected");
-    assert_eq!(noted.len(), 1, "{noted:?}");
-    assert_eq!(noted[0].attrs["session_id"], SAM_SESSION);
-    assert_eq!(noted[0].attrs["quiet_ms"], json!(idle_ms));
-    // The promise made to Sam is kept in an episode, with no model call and no obligation.
-    let store = daemon.arc_store().unwrap();
-    assert!(store.list(KIND_OBLIGATIONS).unwrap().is_empty());
-    let episodes = store.list(KIND_EPISODES).unwrap();
-    assert_eq!(episodes.len(), 1, "{episodes:?}");
-    assert!(
-        episodes[0].body.to_string().contains(PROMISE),
-        "{episodes:?}"
-    );
-    assert_eq!(model.count(), 0);
-
-    // A bundle without the block never reflects on its own, however long a conversation is quiet.
-    let plain_dir = tempfile::tempdir().unwrap();
-    let plain = make_bundle(plain_dir.path(), None);
-    let (clock, daemon) = open(&plain, at("2026-12-10T09:00:00Z"));
-    sam_says(
-        &daemon,
-        &clock,
-        "Can you draft the quarterly report for the board?",
-        PROMISE,
-    );
-    let scheduler = scheduler_from_bundle(&daemon, &model);
-    assert!(scheduler.tick().sessions_reflected.is_empty());
-    clock.advance(HOUR_MS);
-    let report = scheduler.tick();
-    assert!(
-        report.sessions_reflected.is_empty() && report.reflections_skipped_busy == 0,
-        "{report:?}"
-    );
-    assert!(events(&daemon, "scheduler", "session_auto_reflected").is_empty());
-}
-
-#[test]
 fn control_server_starts_its_scheduler_with_the_bundles_settings_and_status_shows_them() {
     // 23:00 on the 10th at UTC-8, quiet until 07:00 there: 15:00 UTC.
     let night = at("2026-12-11T07:00:00Z");
@@ -749,7 +594,6 @@ fn control_server_starts_its_scheduler_with_the_bundles_settings_and_status_show
                 "active": true,
                 "ends_at_ms": morning,
             },
-            "auto_reflect_idle_ms": 900_000,
         })
     );
 
@@ -761,7 +605,7 @@ fn control_server_starts_its_scheduler_with_the_bundles_settings_and_status_show
     assert_eq!(later["scheduler"]["quiet_hours"]["ends_at_ms"], Value::Null);
     drop(server);
 
-    // A bundle without the block shows both settings off.
+    // A bundle without the block shows quiet hours off.
     let plain_dir = tempfile::tempdir().unwrap();
     let plain = make_bundle(plain_dir.path(), None);
     let (_, daemon) = open(&plain, night);
@@ -777,8 +621,5 @@ fn control_server_starts_its_scheduler_with_the_bundles_settings_and_status_show
     )
     .unwrap();
     let status = server.client().status().unwrap();
-    assert_eq!(
-        status["scheduler"],
-        json!({"quiet_hours": null, "auto_reflect_idle_ms": null})
-    );
+    assert_eq!(status["scheduler"], json!({"quiet_hours": null}));
 }

@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-//! `ouro-v2 status` shows the owner's quiet hours and idle reflection: what `agent.json` sets
+//! `ouro-v2 status` shows the owner's quiet hours: what `agent.json` sets
 //! while no daemon runs, and what the running daemon's scheduler started with while one does.
 
 use ouro_cli::{EXIT_DONE, Output, run};
@@ -81,7 +81,6 @@ fn without_a_daemon_status_shows_what_agent_json_sets_for_the_next_up() {
         dir.path(),
         Some(json!({
             "quiet_hours": {"start_hour": start, "end_hour": end, "utc_offset_minutes": 0},
-            "auto_reflect_idle_minutes": 15,
         })),
     );
     let data = status_json(&root);
@@ -96,18 +95,14 @@ fn without_a_daemon_status_shows_what_agent_json_sets_for_the_next_up() {
                 "active": true,
                 "ends_at_ms": ends_at_ms,
             },
-            "auto_reflect_idle_ms": 900_000,
         })
     );
     assert_eq!(
         status_line(&root).unwrap(),
-        format!(
-            "  scheduler: quiet hours {start:02}:00 to {end:02}:00 (UTC), quiet now; idle \
-             reflection after 15 min"
-        )
+        format!("  scheduler: quiet hours {start:02}:00 to {end:02}:00 (UTC), quiet now")
     );
 
-    // Quiet hours later today, and no idle reflection.
+    // Quiet hours later today.
     let (start, end) = ((hour + 3) % 24, (hour + 5) % 24);
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(
@@ -117,19 +112,19 @@ fn without_a_daemon_status_shows_what_agent_json_sets_for_the_next_up() {
     let data = status_json(&root);
     assert_eq!(data["scheduler"]["quiet_hours"]["active"], false);
     assert_eq!(data["scheduler"]["quiet_hours"]["ends_at_ms"], Value::Null);
-    assert_eq!(data["scheduler"]["auto_reflect_idle_ms"], Value::Null);
     assert_eq!(
         status_line(&root).unwrap(),
         format!("  scheduler: quiet hours {start:02}:00 to {end:02}:00 (UTC)")
     );
 
-    // Without the block, or with one that can't be used, both are off and there is no line.
+    // Without the block, or with one that can't be used, quiet hours are off and there is no
+    // line.
     for block in [None, Some(json!({"quietHours": {"startHour": 22}}))] {
         let dir = tempfile::tempdir().unwrap();
         let root = bundle(dir.path(), block.clone());
         assert_eq!(
             status_json(&root)["scheduler"],
-            json!({"quiet_hours": null, "auto_reflect_idle_ms": null}),
+            json!({"quiet_hours": null}),
             "{block:?}"
         );
         assert_eq!(status_line(&root), None, "{block:?}");
@@ -143,7 +138,6 @@ fn beside_a_running_daemon_status_shows_what_its_scheduler_started_with() {
         dir.path(),
         Some(json!({
             "quietHours": {"startHour": 22, "endHour": 7, "utcOffsetMinutes": -480},
-            "autoReflectIdleMinutes": 15,
         })),
     );
     // 23:00 on the 10th at UTC-8, on the daemon's clock: quiet until 07:00 there, 15:00 UTC.
@@ -174,13 +168,11 @@ fn beside_a_running_daemon_status_shows_what_its_scheduler_started_with() {
             "active": true,
             "ends_at_ms": morning,
         },
-        "auto_reflect_idle_ms": 900_000,
     });
     let data = status_json(&root);
     assert_eq!(data["daemon_running"], true, "{data}");
     assert_eq!(data["scheduler"], running);
-    let line = "  scheduler: quiet hours 22:00 to 07:00 (UTC-08:00), quiet now; idle reflection \
-                after 15 min";
+    let line = "  scheduler: quiet hours 22:00 to 07:00 (UTC-08:00), quiet now";
     assert_eq!(status_line(&root).as_deref(), Some(line));
 
     // The scheduler keeps what it started with: an edit to agent.json waits for the next `up`,
@@ -193,9 +185,6 @@ fn beside_a_running_daemon_status_shows_what_its_scheduler_started_with() {
     drop(server);
     let data = status_json(&root);
     assert_eq!(data["daemon_running"], false);
-    assert_eq!(
-        data["scheduler"],
-        json!({"quiet_hours": null, "auto_reflect_idle_ms": null})
-    );
+    assert_eq!(data["scheduler"], json!({"quiet_hours": null}));
     assert_eq!(status_line(&root), None);
 }

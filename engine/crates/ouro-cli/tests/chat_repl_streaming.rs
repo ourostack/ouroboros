@@ -876,9 +876,9 @@ fn the_prompt_edits_recalls_completes_and_leaves_on_a_second_ctrl_c() {
             tty.wait_for("ouro[keys]> /status");
             keys.press("\r");
             tty.wait_for("  senses: ");
-            keys.press("/re\t");
-            tty.wait_for("/resume  /reflect");
-            // Ctrl-U drops "/re"; Up twice skips back past "/status" to "second".
+            keys.press("/s\t");
+            tty.wait_for("/status  /sessions  /skills");
+            // Ctrl-U drops "/s"; Up twice skips back past "/status" to "second".
             keys.press("\x15\x1b[A\x1b[A again\r");
             tty.wait_for_rows("tokens: ", 3);
             keys.press("draft\x03");
@@ -1175,89 +1175,6 @@ fn status_beside_a_daemon_shows_cache_use_and_the_work_running() {
 }
 
 #[test]
-fn reflect_reports_what_it_kept_offline_and_beside_a_daemon() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = bundle(dir.path());
-    let daemon = Daemon::open(&root).unwrap();
-    let backend = local(&daemon, Arc::new(SyntheticModel));
-    let mut out: Vec<u8> = Vec::new();
-    let opts = ChatOptions {
-        interactive: false,
-        ..terminal_opts("plans")
-    };
-    let mut script = Cursor::new(
-        b"I'll send you the budget numbers by Friday, and remind me to call Jordan tomorrow.\n/reflect\n/reflect\n"
-            .to_vec(),
-    );
-    let summary = run_chat(&backend, opts, &mut script, Some(&mut out));
-    let text = String::from_utf8(out).unwrap();
-    let lines: Vec<&str> = text.lines().collect();
-    assert!(
-        lines[1].starts_with("reflected on session `plans`: "),
-        "{text}"
-    );
-    let reports = lines
-        .iter()
-        .filter(|l| l.starts_with("reflected on session `plans`: "))
-        .count();
-    assert_eq!(reports, 2, "{text}");
-    let first = &summary.transcript[1];
-    assert_eq!(first["command"], "/reflect");
-    assert_eq!(first["ok"], true);
-    let promises = first["data"]["promises"].as_array().unwrap();
-    for (p, line) in promises.iter().take(5).zip(lines.iter().skip(2)) {
-        let quote: String = p["quotedSnippet"]
-            .as_str()
-            .unwrap_or("")
-            .chars()
-            .take(20)
-            .collect();
-        assert!(line.starts_with("  promise: “"), "{text}");
-        assert!(line.contains(quote.trim()), "{line}");
-    }
-    let again = &summary.transcript[2];
-    assert_eq!(again["ok"], true);
-    assert_eq!(
-        again["data"]["episodes_saved"],
-        json!([]),
-        "reflecting again saves nothing twice: {text}"
-    );
-
-    let mock = Mock::start(|seen| match (seen.method.as_str(), seen.path.as_str()) {
-        ("POST", "/v1/sessions/plans/reflect") => (
-            200,
-            json!({"session": "plans", "episodes_saved": ["ep-9"], "skipped": [],
-                "promises": [{"quotedSnippet": "I'll send the deck", "kind": "agent_commitment",
-                    "status": "open", "sessionId": "plans", "turnIndex": 3}],
-                "psyche": {"proposals": []}}),
-        ),
-        ("GET", "/v1/approvals") => (200, json!({"approvals": []})),
-        _ => not_found(seen),
-    });
-    let backend = live(&daemon, &mock);
-    let mut out: Vec<u8> = Vec::new();
-    let opts = ChatOptions {
-        interactive: false,
-        ..terminal_opts("plans")
-    };
-    let mut script = Cursor::new(b"/reflect\n/new other\n/reflect\n".to_vec());
-    run_chat(&backend, opts, &mut script, Some(&mut out));
-    let text = String::from_utf8(out).unwrap();
-    let lines: Vec<&str> = text.lines().collect();
-    let addr = &mock.addr;
-    assert_eq!(
-        lines,
-        [
-            "reflected on session `plans`: 1 episode(s) saved, 1 promise(s) found, 0 psyche line(s) proposed".to_string(),
-            "  promise: “I'll send the deck” (agent commitment, open) [plans#3]".to_string(),
-            "  episode saved: ep-9".to_string(),
-            "started new session `other`".to_string(),
-            format!("reflect: the daemon has no reflection endpoint yet (daemon at {addr}), so nothing was reflected"),
-        ]
-    );
-}
-
-#[test]
 fn doctor_fits_the_bundle_check_on_a_few_lines() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
@@ -1452,11 +1369,7 @@ fn a_session_id_with_spaces_reaches_the_daemon_encoded() {
     let root = bundle(dir.path());
     let daemon = Daemon::open(&root).unwrap();
     let mock = Mock::start(|seen| match (seen.method.as_str(), seen.path.as_str()) {
-        ("POST", "/v1/sessions/a%2Fb%20c/reflect") => (
-            200,
-            json!({"session": "a/b c", "episodes_saved": [], "promises": [], "skipped": [],
-                "psyche": {"proposals": []}}),
-        ),
+        ("POST", "/v1/conversations/a%2Fb%20c/messages") => (200, turn_report("got it")),
         ("GET", "/v1/approvals") => (200, json!({"approvals": []})),
         _ => not_found(seen),
     });
@@ -1466,19 +1379,19 @@ fn a_session_id_with_spaces_reaches_the_daemon_encoded() {
         interactive: false,
         ..terminal_opts("a/b c")
     };
-    let mut script = Cursor::new(b"/reflect\n".to_vec());
+    let mut script = Cursor::new(b"hello\n".to_vec());
     run_chat(&backend, opts, &mut script, Some(&mut out));
+    assert_eq!(String::from_utf8(out).unwrap(), "got it\n");
     assert_eq!(
-        String::from_utf8(out).unwrap(),
-        "reflected on session `a/b c`: nothing new to keep\n"
+        mock.posts_to("/v1/conversations/a%2Fb%20c/messages").len(),
+        1
     );
-    assert_eq!(mock.posts_to("/v1/sessions/a%2Fb%20c/reflect").len(), 1);
 }
 
 // ---- Beside a real daemon ------------------------------------------------------------------------
 
 #[test]
-fn beside_a_real_daemon_turns_and_reflection_go_through_its_control_api() {
+fn beside_a_real_daemon_turns_and_status_go_through_its_control_api() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
     let served = Arc::new(Daemon::open(&root).unwrap());
@@ -1504,13 +1417,13 @@ fn beside_a_real_daemon_turns_and_reflection_go_through_its_control_api() {
         let words = "the launch checklist ".repeat(40);
         script.push_str(&format!("turn {i}: {words}\n"));
     }
-    script.push_str("/reflect\n/status\n");
+    script.push_str("/status\n");
     let mut out: Vec<u8> = Vec::new();
     let opts = ChatOptions {
         interactive: false,
         ..terminal_opts("launch")
     };
-    let summary = run_chat(
+    run_chat(
         &backend,
         opts,
         &mut Cursor::new(script.into_bytes()),
@@ -1527,17 +1440,6 @@ fn beside_a_real_daemon_turns_and_reflection_go_through_its_control_api() {
     assert_eq!(
         kept["message_count"], 8,
         "the daemon keeps every message while there is room: {kept}"
-    );
-    let reflect = summary
-        .transcript
-        .iter()
-        .find(|t| t["command"] == "/reflect")
-        .unwrap();
-    assert_eq!(reflect["ok"], true, "{reflect}");
-    assert!(
-        text.lines()
-            .any(|l| l.starts_with("reflected on session `launch`: ")),
-        "{text}"
     );
     assert!(
         text.lines().any(|l| l.starts_with(

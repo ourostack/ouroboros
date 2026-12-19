@@ -500,7 +500,7 @@ fn keys_the_engine_does_not_read_each_get_a_warning() {
         "outward": {"provider": "anthropic", "model": "claude-x"},
         "inner": {"provider": "anthropic", "model": "claude-x"},
         "context": {"maxTokens": 200000, "contextMargin": 20, "softCompactionRatio": 0.72},
-        "reflection": {"auto": true, "idelSeconds": 60},
+        "reflection": {"auto": true},
         "sync": {"enabled": true},
         "tripsEnabled": false,
     }));
@@ -513,9 +513,9 @@ fn keys_the_engine_does_not_read_each_get_a_warning() {
     assert_eq!(
         unread,
         vec![
+            "`reflection` in agent.json is not read by this engine and does nothing",
             "`sync` in agent.json is not read by this engine and does nothing",
             "`context.softCompactionRatio` in agent.json is not read by this engine and does nothing",
-            "`reflection.idelSeconds` in agent.json is not read by this engine and does nothing",
         ]
     );
     assert!(!b.has_errors(), "an unread key is a warning, never a stop");
