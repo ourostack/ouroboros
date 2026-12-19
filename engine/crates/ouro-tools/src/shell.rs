@@ -421,7 +421,7 @@ impl ToolExecutor for ShellTools {
             }
         });
         let mut shell_description = format!(
-            "Execute a shell command inside the sandboxed workspace: in the foreground it returns exit code, stdout, stderr and an overflow artifact path, as an error result when the command fails, times out or is cancelled; in the background it returns a persistent job_id that survives restarts. Output too long to return inline is cut and saved, up to {} per stream, in the file full_output names, which read_file pages and grep searches. Accepts command plus optional workspace-relative cwd, timeout_ms (up to 600000), and background boolean; network access and writes outside the workspace remain denied by default unless explicitly opted in for Family trust via agent.json. Consequential tool requiring Friend or Family trust; refuses without executing when the host sandbox cannot enforce the profile. Do not use shell for tasks covered by read_file, edit_file, apply_patch, glob, grep, fetch_url, arc_query, sense_status, or MCP tools.",
+            "Run a shell command in the sandboxed workspace. In the foreground it returns exit code, stdout and stderr; output over {} per stream is cut and saved in the file `full_output` names. With background true it returns a job_id that survives restarts. Optional cwd and timeout_ms (at most 600000). Network access and writes outside the workspace are denied unless agent.json allows them.",
             size(self.spec.limits.max_capture_bytes)
         );
         if let Some(note) = self.owner_execution_note() {
@@ -445,12 +445,12 @@ impl ToolExecutor for ShellTools {
             .with_effect(Effect::Consequential, false),
             ToolDescriptor::new(
                 "job_status",
-                "Inspect a background shell job started with `shell` (`background: true`), returning its current status (`running`, `exited`, `dead`, or `killed`), exit code, PID, command, and recent log tail. Accepts a required job_id string and reads durable job state from `ouro-arc`. Read-only with no side effects. Use this to poll long-running background commands instead of running `ps` or reading raw log files through shell.",
+                "Show a background shell job: status (`running`, `exited`, `dead` or `killed`), exit code, PID, command and the recent log tail.",
                 id.clone(),
             ),
             ToolDescriptor::new(
                 "job_kill",
-                "Terminate a running background shell job and its entire process group, updating its durable status to `killed` in `ouro-arc`. Accepts a required job_id string and returns the final job descriptor and recent log tail. Terminates local processes and requires Friend or Family trust. Only call this to stop a job started by `shell` (`background: true`), not to inspect running jobs (use job_status instead).",
+                "Stop a background shell job and its process group. Returns the job and its recent log tail.",
                 id,
             )
             .with_effect(Effect::Write, false),

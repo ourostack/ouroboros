@@ -186,7 +186,7 @@ impl ToolExecutor for VisionTools {
         vec![
             ToolDescriptor::new(
                 "view_image",
-                "Inspect a local image file inside the workspace root by loading its pixels directly into the conversation for visual analysis, such as Playwright screenshots, UI renders, charts, or local diagrams. Accepts a workspace-relative path and optional expected mime_type for a PNG, JPEG, GIF, or WebP file up to 5 MiB, validating magic bytes against the claimed type and refusing paths that escape the workspace or traverse external symlinks. Read-only with no side effects. Use read_file for UTF-8 text or SVG source files instead of view_image.",
+                "Load a PNG, JPEG, GIF or WebP file from the workspace, up to 5 MiB, into the conversation so you can see it.",
                 json!({
                     "type": "object",
                     "required": ["path"],

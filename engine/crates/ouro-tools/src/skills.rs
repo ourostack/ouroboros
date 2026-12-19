@@ -862,7 +862,7 @@ impl ToolExecutor for SkillTools {
         vec![
             ToolDescriptor::new(
                 "list_skills",
-                "List the names, descriptions, origins, and allowed-tool hints of skills currently available to this agent. Accepts an optional case-insensitive substring filter and returns structured JSON metadata without loading full skill bodies. Read-only and available at all trust levels with no side effects. Call this before load_skill when you need to discover available procedures; do not use glob or shell to scan the skills directory.",
+                "List the skills you have, with name, description, origin and allowed tools. Optional substring filter.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -876,7 +876,7 @@ impl ToolExecutor for SkillTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "load_skill",
-                "Load the complete markdown instructions for a single named skill from the agent's skill registry (built-in, bundle, or pinned plugin). Accepts a required skill name and returns its metadata header plus full procedure body on demand for progressive disclosure. Read-only and available at all trust levels with no filesystem or network side effects. Use this instead of read_file for skills because it resolves built-in, legacy markdown, and plugin skills through one canonical catalog.",
+                "Load one skill's full instructions by name, from built-in, bundle or plugin skills.",
                 json!({
                     "type": "object",
                     "required": ["name"],

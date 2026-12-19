@@ -504,7 +504,7 @@ impl ToolExecutor for ScheduleTools {
         vec![
             ToolDescriptor::new(
                 "schedule_task",
-                "Schedule a durable one-shot reminder or recurring autonomous task in `state/ouro.db` that wakes the agent on the background scheduler. Accepts required `title` and `prompt`, exactly one timing selector (`run_at` ISO-8601 UTC timestamp, `in_minutes` delay, `every_minutes` interval, or 5-field UTC `cron`), plus optional `target_sense` and `target_conversation_id` so the woken turn can deliver updates proactively via `send_message`, and optional `urgency`, which says whether it may wait out the owner's quiet hours: `now` (the default for one-shot reminders) runs on time regardless, `today` waits only when they end the same day, and `batch` (the default for recurring tasks) waits until they end. Mutates `scheduled_tasks` in `ouro.db`, triggers background turns later, and requires Friend or Family trust. Use this for reminders and recurring follow-ups; use `list_scheduled_tasks` to inspect upcoming runs and `cancel_scheduled_task` to stop one.",
+                "Schedule a reminder or a recurring task that wakes you later. Needs title, prompt and one of run_at (ISO-8601 UTC), in_minutes, every_minutes or cron (5-field, UTC). Optional target_sense and target_conversation_id say where to report. urgency decides quiet hours: `now` (the default for one-shot) runs on time, `today` waits only if they end today, `batch` (the default for recurring) waits until they end.",
                 json!({
                     "type": "object",
                     "required": ["title", "prompt"],
@@ -524,7 +524,7 @@ impl ToolExecutor for ScheduleTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "list_scheduled_tasks",
-                "List all active and completed `scheduled_tasks` plus synced bundle `habits` from `state/ouro.db`, including each item's computed `next_run_ms`, each task's `urgency`, latest execution receipt from `habit_receipts`, pause flag state, and today's remaining `habitPaidTurnsPerDay` budget. Accepts an optional `include_completed` boolean (default `true`) and returns a redacted JSON summary. Read-only with no side effects and available at all trust levels. Use this to inspect upcoming reminders, habit cadences, and recent background run outcomes instead of querying SQLite tables manually.",
+                "List scheduled tasks and habits with each one's next run, urgency and latest receipt, the pause flag and today's remaining habit turns. include_completed defaults to true.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -535,7 +535,7 @@ impl ToolExecutor for ScheduleTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "cancel_scheduled_task",
-                "Cancel and disable a scheduled task in `state/ouro.db` by its `id` so the background scheduler will not fire it again. Accepts a required `id` string and returns the updated cancelled task record with `enabled: false` and `next_run_ms: null`. Mutates `scheduled_tasks` in `ouro.db` and requires Friend or Family trust. Use `list_scheduled_tasks` first to confirm the exact task `id`; this cancels scheduled tasks only and does not delete markdown habit files under `habits/`.",
+                "Cancel a scheduled task by id so it doesn't run again. Habit files under `habits/` are not touched.",
                 json!({
                     "type": "object",
                     "required": ["id"],
@@ -547,7 +547,7 @@ impl ToolExecutor for ScheduleTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "run_habit_now",
-                "Manually trigger one synced bundle habit by its `id` right now without waiting for its next scheduled cadence tick. Accepts a required habit `id` (the stem of `habits/<id>.md`), runs one isolated turn on the `inner` lane (falling back to `outward` if unconfigured), records a durable receipt in `habit_receipts`, and returns the receipt plus execution summary. Executes a live model turn with tool access, writes `habit_receipts`, and requires Friend or Family trust. Use `list_scheduled_tasks` to inspect valid synced habit ids; use `schedule_task` to schedule a one-off or recurring task instead.",
+                "Run one habit (the stem of `habits/<id>.md`) now as its own turn, record a receipt in `habit_receipts` and return it.",
                 json!({
                     "type": "object",
                     "required": ["id"],

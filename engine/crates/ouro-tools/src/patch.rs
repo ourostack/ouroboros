@@ -1147,7 +1147,7 @@ impl ToolExecutor for PatchTools {
         vec![
             ToolDescriptor::new(
                 "apply_patch",
-                "Apply a multi-file patch to UTF-8 text files inside the workspace root, supporting both standard unified diffs and Codex Begin Patch format for creating, modifying, moving, and deleting files. Validates every target path against workspace boundaries and verifies every hunk against current file contents before writing a single byte, so any failure leaves all files untouched and names the exact file and hunk. When a hunk does not fit, the error shows the closest lines in the file with their line numbers and what differs, such as indentation, or says the patch already appears to be applied. Modifies local workspace files and requires Friend or Family trust. Prefer apply_patch for coordinated multi-file or multi-hunk edits, and use write_file or edit_file for simple single-file changes.",
+                "Apply a unified diff or a Codex Begin Patch to workspace files, creating, changing, moving or deleting them. Every hunk is checked before any file is written, so a failure changes nothing and shows the closest lines and what differs.",
                 json!({
                     "type": "object",
                     "required": ["patch"],

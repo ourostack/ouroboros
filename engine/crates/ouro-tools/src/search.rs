@@ -559,7 +559,7 @@ impl ToolExecutor for WebSearchTools {
         vec![
             ToolDescriptor::new(
                 "web_search",
-                "Search the public web for pages, documentation, and news matching an open-ended query, when you don't know the URL yet. Returns JSON hits (title, url, snippet), the `backend` that answered, and `notes` naming any backend that failed. Tries GitHub Copilot's hosted web search first (no setup for agents with a github-copilot credential), then Brave Search and Tavily (each only if a key is stored with `ouro-v2 auth`), then Wikipedia's keyless search, which covers encyclopedia topics only. Optional max_results (default 5, capped at 10) and site domain filter. Requires Friend or Family trust. To read a page in full, or when you already know the URL, use fetch_url.",
+                "Search the public web. Returns JSON hits (title, url, snippet), the backend that answered and notes on any that failed. It tries GitHub Copilot search, then Brave and Tavily when their keys are stored with `ouro-v2 auth`, then Wikipedia. Optional max_results (default 5, at most 10) and site.",
                 json!({
                     "type": "object",
                     "required": ["query"],
