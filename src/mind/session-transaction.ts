@@ -273,49 +273,50 @@ function claimLeaseRecord(
 ): { acquired: boolean; stale: LeaseRecord | null } {
   const database = openLeaseDatabase(lockPath, 0, confinement)
   try {
-    return database.transaction(() => {
-      const current = database.prepare(`
-        SELECT pid, owner_id, owner_token, boot_identity, process_started_at FROM session_turn_lease WHERE singleton = 1
-      `).get() as { pid: number; owner_id: string; owner_token: string; boot_identity: unknown; process_started_at: unknown } | undefined
-      if (!current) {
-        checkConfinement(confinement)
-        database.prepare(`
-          INSERT INTO session_turn_lease (singleton, pid, owner_id, owner_token, boot_identity, process_started_at) VALUES (1, ?, ?, ?, ?, ?)
-        `).run(record.pid, record.ownerId, record.ownerToken, record.bootIdentity, record.processStartedAt)
-        return { acquired: true, stale: null }
-      }
-      if (!Number.isSafeInteger(current.pid) || current.pid <= 0
-        || typeof current.owner_id !== "string" || current.owner_id.length === 0
-        || typeof current.owner_token !== "string" || current.owner_token.length === 0
-        || !((current.boot_identity === null && current.process_started_at === null)
-          || (typeof current.boot_identity === "string" && current.boot_identity.length > 0
-            && typeof current.process_started_at === "string" && current.process_started_at.length > 0))) {
-        throw new SessionTransactionError("invalid session lease record")
-      }
-      const observed: LeaseRecord = {
-        pid: current.pid,
-        ownerId: current.owner_id,
-        ownerToken: current.owner_token,
-        bootIdentity: current.boot_identity as string | null,
-        processStartedAt: current.process_started_at as string | null,
-      }
-      const differentBoot = observed.bootIdentity !== null && observed.bootIdentity !== record.bootIdentity
-      let differentProcess = false
-      if (observed.bootIdentity !== null && !differentBoot) {
-        const liveStartedAt = getProcessStartedAt(observed.pid)
-        differentProcess = liveStartedAt !== null && liveStartedAt !== observed.processStartedAt
-        if (liveStartedAt === observed.processStartedAt) return { acquired: false, stale: null }
-      }
-      if (!differentBoot && !differentProcess && isProcessAlive(observed.pid)) return { acquired: false, stale: null }
+    // A read lock during the process probe can block another claimant's commit or the owner's release.
+    // Each write atomically checks that the slot is still empty or still holds the exact row we probed.
+    const current = database.prepare(`
+      SELECT pid, owner_id, owner_token, boot_identity, process_started_at FROM session_turn_lease WHERE singleton = 1
+    `).get() as { pid: number; owner_id: string; owner_token: string; boot_identity: unknown; process_started_at: unknown } | undefined
+    if (!current) {
       checkConfinement(confinement)
-      const changed = database.prepare(`
-        UPDATE session_turn_lease SET pid = ?, owner_id = ?, owner_token = ?, boot_identity = ?, process_started_at = ?
-        WHERE singleton = 1 AND pid = ? AND owner_id = ? AND owner_token = ?
-          AND boot_identity IS ? AND process_started_at IS ?
-      `).run(record.pid, record.ownerId, record.ownerToken, record.bootIdentity, record.processStartedAt,
-        observed.pid, observed.ownerId, observed.ownerToken, observed.bootIdentity, observed.processStartedAt).changes
-      return changed === 1 ? { acquired: true, stale: observed } : { acquired: false, stale: null }
-    })()
+      const inserted = database.prepare(`
+        INSERT INTO session_turn_lease (singleton, pid, owner_id, owner_token, boot_identity, process_started_at) VALUES (1, ?, ?, ?, ?, ?)
+        ON CONFLICT(singleton) DO NOTHING
+      `).run(record.pid, record.ownerId, record.ownerToken, record.bootIdentity, record.processStartedAt).changes
+      return { acquired: inserted === 1, stale: null }
+    }
+    if (!Number.isSafeInteger(current.pid) || current.pid <= 0
+      || typeof current.owner_id !== "string" || current.owner_id.length === 0
+      || typeof current.owner_token !== "string" || current.owner_token.length === 0
+      || !((current.boot_identity === null && current.process_started_at === null)
+        || (typeof current.boot_identity === "string" && current.boot_identity.length > 0
+          && typeof current.process_started_at === "string" && current.process_started_at.length > 0))) {
+      throw new SessionTransactionError("invalid session lease record")
+    }
+    const observed: LeaseRecord = {
+      pid: current.pid,
+      ownerId: current.owner_id,
+      ownerToken: current.owner_token,
+      bootIdentity: current.boot_identity as string | null,
+      processStartedAt: current.process_started_at as string | null,
+    }
+    const differentBoot = observed.bootIdentity !== null && observed.bootIdentity !== record.bootIdentity
+    let differentProcess = false
+    if (observed.bootIdentity !== null && !differentBoot) {
+      const liveStartedAt = getProcessStartedAt(observed.pid)
+      differentProcess = liveStartedAt !== null && liveStartedAt !== observed.processStartedAt
+      if (liveStartedAt === observed.processStartedAt) return { acquired: false, stale: null }
+    }
+    if (!differentBoot && !differentProcess && isProcessAlive(observed.pid)) return { acquired: false, stale: null }
+    checkConfinement(confinement)
+    const changed = database.prepare(`
+      UPDATE session_turn_lease SET pid = ?, owner_id = ?, owner_token = ?, boot_identity = ?, process_started_at = ?
+      WHERE singleton = 1 AND pid = ? AND owner_id = ? AND owner_token = ?
+        AND boot_identity IS ? AND process_started_at IS ?
+    `).run(record.pid, record.ownerId, record.ownerToken, record.bootIdentity, record.processStartedAt,
+      observed.pid, observed.ownerId, observed.ownerToken, observed.bootIdentity, observed.processStartedAt).changes
+    return changed === 1 ? { acquired: true, stale: observed } : { acquired: false, stale: null }
   } finally {
     database.close()
   }
