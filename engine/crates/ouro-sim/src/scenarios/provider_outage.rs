@@ -123,7 +123,6 @@ pub fn run(seed: u64) -> Result<ScenarioReport, SimFailure> {
     // ---- Part A: 100% 429 outage + deterministic non-LLM /pause on real SenseHost ----
     let tools = Arc::new(RecordingTools::new(&[
         "desk_record_write",
-        "arc_upsert",
         "friend_note_write",
         "read_file",
     ]));

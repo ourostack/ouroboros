@@ -831,7 +831,6 @@ fn all_builtin_tool_descriptions_follow_prompt_audit_group_3_contract() {
     for expected in [
         "desk_record_write",
         "friend_note_write",
-        "arc_upsert",
         "desk_search",
         "arc_query",
         "sense_status",

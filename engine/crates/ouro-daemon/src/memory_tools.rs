@@ -1,6 +1,6 @@
 //! Personal memory tools backed by `ouro-arc`: `recall_memory` finds what I remember with
-//! provenance, `record_episode` keeps what happened with someone, and `track_promise` opens and
-//! closes the promises that lead each friend's continuity context.
+//! provenance, and `track_promise` opens and closes the promises that lead each friend's
+//! continuity context.
 //!
 //! Friends are resolved exactly ([`FriendRoster::resolve_reference`]): an id, a handle, or a
 //! name only one friend has. Lifecycle state (open or closed) always comes from
@@ -10,9 +10,8 @@ use crate::friend_context::{
     FriendIdentity, FriendRoster, cite, cite_tag, kind_from_label, kind_label,
 };
 use ouro_arc::{
-    ArcError, ArcStore, DEFAULT_MEMORY_LIMIT, KIND_EPISODES, KIND_OBLIGATIONS, MAX_MEMORY_LIMIT,
-    MEMORY_KINDS, MemoryHit, MemorySearchOptions, day_from_ms, format_iso8601_utc,
-    parse_iso8601_utc_ms,
+    ArcError, ArcStore, DEFAULT_MEMORY_LIMIT, KIND_OBLIGATIONS, MAX_MEMORY_LIMIT, MEMORY_KINDS,
+    MemoryHit, MemorySearchOptions, day_from_ms, format_iso8601_utc, parse_iso8601_utc_ms,
 };
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
@@ -26,7 +25,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Upper bound on a summary, reason, promise or note written by these tools.
 const MAX_MEMORY_TEXT_CHARS: usize = 2_000;
-const SALIENCE_LEVELS: &[&str] = &["low", "medium", "high", "critical"];
 const PROMISE_ACTIONS: &[&str] = &["open", "done", "cancel"];
 const MS_PER_DAY: u64 = 86_400_000;
 
@@ -174,8 +172,7 @@ fn parse_promise_ref(raw: &str) -> Result<String, String> {
             Some(KIND_OBLIGATIONS) => rest,
             Some(kind) => {
                 return Err(format!(
-                    "`{raw}` cites a {} record, not a promise; track_promise closes obligations, \
-                     and arc_upsert updates other records",
+                    "`{raw}` cites a {} record, not a promise; track_promise closes obligations only",
                     kind_label(kind)
                 ));
             }
@@ -212,7 +209,7 @@ impl MemoryTools {
         }
     }
 
-    /// Calls `hook` after every continuity record these tools write, as `arc_upsert` does, so
+    /// Calls `hook` after every continuity record these tools write, so
     /// git-sync snapshots know they are dirty.
     pub fn with_arc_write_hook(mut self, hook: Arc<dyn Fn() + Send + Sync>) -> Self {
         self.on_arc_write = Some(hook);
@@ -369,61 +366,6 @@ impl MemoryTools {
         Ok(self.redacted_json(&Value::Object(payload)))
     }
 
-    fn record_episode(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
-        require_trust("record_episode", ctx)?;
-        let summary = required_str(input, "summary", "a sentence or two on what happened")?;
-        let why = optional_str(input, "why_it_mattered")?;
-        let salience = optional_str(input, "salience")?
-            .unwrap_or("medium")
-            .to_lowercase();
-        if !SALIENCE_LEVELS.contains(&salience.as_str()) {
-            return Err(format!(
-                "`salience` must be one of {}, not `{salience}`",
-                SALIENCE_LEVELS.join(", ")
-            ));
-        }
-        let roster = FriendRoster::load(&self.bundle_root);
-        let friend = optional_str(input, "friend")?
-            .map(|raw| roster.resolve_reference(raw))
-            .transpose()?;
-        let now_ms = self.clock.now_ms();
-        let when_ms = optional_str(input, "when")?
-            .map(|raw| parse_when("when", raw, false))
-            .transpose()?
-            .unwrap_or(now_ms);
-        let timestamp = format_iso8601_utc(when_ms);
-        let id = format!(
-            "ep-{now_ms}-{}",
-            self.short_hash(now_ms, &[summary, &ctx.session_id])
-        );
-        let friend_ids: Vec<&str> = friend.iter().map(|f| f.id.as_str()).collect();
-        let mut body = json!({
-            "id": id,
-            "timestamp": timestamp,
-            "kind": "turning_point",
-            "summary": bounded_text(summary),
-            "whyItMattered": why.map(bounded_text).unwrap_or_default(),
-            "relatedEntities": friend_ids,
-            "salience": salience,
-            "meta": {"source": "record_episode", "sessionId": ctx.session_id},
-        });
-        if !friend_ids.is_empty() {
-            body["friendIds"] = json!(friend_ids);
-        }
-        self.store
-            .put_record(KIND_EPISODES, &id, &body)
-            .map_err(|e| e.to_string())?;
-        self.after_write();
-
-        let payload = json!({
-            "recorded": cite_tag(KIND_EPISODES, &id, None, None, when_ms),
-            "id": id,
-            "timestamp": timestamp,
-            "friend": friend.as_ref().map(friend_json),
-        });
-        Ok(self.redacted_json(&payload))
-    }
-
     fn track_promise(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
         require_trust("track_promise", ctx)?;
         match required_str(input, "action", "`open`, `done` or `cancel`")? {
@@ -536,8 +478,7 @@ impl MemoryTools {
         let mut body = record.body.clone();
         let Some(obj) = body.as_object_mut() else {
             return Err(format!(
-                "promise `{id}` is not a JSON object; inspect it with arc_query and repair it with \
-                 arc_upsert"
+                "promise `{id}` is not a JSON object; inspect it with arc_query"
             ));
         };
         let now = format_iso8601_utc(now_ms);
@@ -612,22 +553,6 @@ impl ToolExecutor for MemoryTools {
             )
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
-                "record_episode",
-                "Keep something that happened as an episode: what happened, optionally why it mattered, when (ISO date or UTC date-time, default now), importance (`low`, `medium`, `high` or `critical`, default `medium`) and `friend` (an id, a handle or a unique name; a shared name is refused with the ids to choose from). Writes one record to state/ouro.db, returns its citation like `[episode:<id> 2026-12-10]`, and needs Friend or Family trust.",
-                json!({
-                    "type": "object",
-                    "required": ["summary"],
-                    "properties": {
-                        "summary": {"type": "string", "description": "What happened, in a sentence or two."},
-                        "why_it_mattered": {"type": "string", "description": "Why it is worth remembering."},
-                        "friend": {"type": "string", "description": "Who it happened with: a friend id, a `transport:handle`, or a name only one friend has."},
-                        "when": {"type": "string", "description": "When it happened: an ISO date or UTC date-time (default now)."},
-                        "salience": {"type": "string", "enum": SALIENCE_LEVELS, "description": "How much it matters (default `medium`)."}
-                    }
-                }),
-            )
-            .with_effect(Effect::Write, false),
-            ToolDescriptor::new(
                 "track_promise",
                 "Track a promise I made to a friend. `open` records it with `friend`, `promise` and `due` (ISO date or UTC date-time, default 14 days from now). `done` marks it kept and `cancel` drops it; both take the `id` or its `[obligation:<id> ...]` citation and an optional `note`. To move a date, cancel and open again. A promise shows in that friend's context once due within two days; one still open a week past due closes itself with a diary line. Returns its citation; needs Friend or Family trust.",
                 json!({
@@ -650,7 +575,6 @@ impl ToolExecutor for MemoryTools {
     fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
         let result = match call.name.as_str() {
             "recall_memory" => self.recall_memory(&call.input, ctx),
-            "record_episode" => self.record_episode(&call.input, ctx),
             "track_promise" => self.track_promise(&call.input, ctx),
             other => Err(format!("unknown tool `{other}`")),
         };

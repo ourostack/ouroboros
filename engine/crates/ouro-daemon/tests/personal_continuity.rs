@@ -423,10 +423,6 @@ fn shared_first_names_never_leak_another_friends_context() {
             "track_promise",
             json!({"action": "open", "friend": "sam", "promise": "Call back"}),
         ),
-        (
-            "record_episode",
-            json!({"friend": "SAM", "summary": "Coffee"}),
-        ),
     ] {
         let err = h.call(tool, input).unwrap_err();
         assert!(err.contains("more than one friend"), "{tool}: {err}");
@@ -461,25 +457,39 @@ fn shared_first_names_never_leak_another_friends_context() {
 fn episodes_are_recalled_on_request_with_provenance_and_never_injected() {
     let dir = tempfile::tempdir().unwrap();
     let h = Harness::new(dir.path());
+    // Episodes already in the store, as v1 and earlier v2 builds wrote them.
+    let n = std::cell::Cell::new(0);
     let record = |friend: &str, summary: &str, when: &str| {
-        let out = h.ok(
-            "record_episode",
-            json!({
-                "friend": friend,
-                "summary": summary,
-                "why_it_mattered": "shared history",
-                "when": when
-            }),
-        );
-        out["recorded"].as_str().unwrap().to_string()
+        n.set(n.get() + 1);
+        let id = format!("ep-{}", n.get());
+        let timestamp = if when.len() == 10 {
+            format!("{when}T00:00:00Z")
+        } else {
+            when.to_string()
+        };
+        h.store
+            .put_record(
+                "episodes",
+                &id,
+                &json!({
+                    "id": id,
+                    "timestamp": timestamp,
+                    "summary": summary,
+                    "whyItMattered": "shared history",
+                    "relatedEntities": [friend],
+                    "friendIds": [friend],
+                }),
+            )
+            .unwrap();
+        format!("[episode:{id} {}]", &when[..10])
     };
     let kayak = record(
-        "Jordan",
+        "friend-jordan",
         "Kayak trip on Tomales Bay; Jordan capsized and laughed it off",
         "2026-11-02T16:00:00Z",
     );
     let thanksgiving = record(
-        "Jordan",
+        "friend-jordan",
         "Jordan's sister visited for Thanksgiving",
         "2026-11-27",
     );
@@ -489,7 +499,7 @@ fn episodes_are_recalled_on_request_with_provenance_and_never_injected() {
         "2026-12-05",
     );
     let lee_kayak = record(
-        "Sam Lee",
+        "sam-lee",
         "Sam Lee wants to try kayaking next spring",
         "2026-12-01",
     );
@@ -550,13 +560,6 @@ fn episodes_are_recalled_on_request_with_provenance_and_never_injected() {
         backwards.contains("`since` is after `until`"),
         "{backwards}"
     );
-    let bad_date = h
-        .call(
-            "record_episode",
-            json!({"summary": "x", "when": "yesterday"}),
-        )
-        .unwrap_err();
-    assert!(bad_date.contains("ISO date like 2026-12-01"), "{bad_date}");
 }
 
 struct CapturingSynthetic {
@@ -696,20 +699,4 @@ fn daemon_turns_route_the_tools_and_carry_open_promises_until_closed() {
         "{volatile}"
     );
     assert!(!volatile.contains("flight confirmation"), "{volatile}");
-
-    let episode = tool_turn(
-        r#"/tool record_episode {"friend":"friend-jordan","summary":"Jordan confirmed the trip dates","salience":"high"}"#,
-    );
-    assert!(
-        episode["recorded"]
-            .as_str()
-            .unwrap()
-            .starts_with("[episode:ep-"),
-        "{episode}"
-    );
-    let volatile = ari_turn("what's next?");
-    assert!(
-        !volatile.contains("Jordan confirmed the trip dates"),
-        "an episode was injected: {volatile}"
-    );
 }

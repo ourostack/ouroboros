@@ -90,7 +90,7 @@ const LIFECYCLE_KINDS: &[&str] = &[
 
 /// Statuses that close a lifecycle record (compared after lowercasing, with spaces and hyphens
 /// read as underscores). Covers v1 obligations (`fulfilled`), return obligations (`returned`,
-/// `deferred`), cares (`resolved`, `dormant`) and intentions (`done`, `dismissed`).
+/// `deferred`), cares (`resolved`, `dormant`) and intentions (`done`, `dismissed`, `lapsed`).
 const CLOSED_STATUSES: &[&str] = &[
     "done",
     "completed",
@@ -106,6 +106,7 @@ const CLOSED_STATUSES: &[&str] = &[
     "dropped",
     "dismissed",
     "expired",
+    "lapsed",
     "returned",
     "deferred",
     "released",
