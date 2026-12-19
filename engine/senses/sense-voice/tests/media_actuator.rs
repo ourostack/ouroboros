@@ -12,13 +12,11 @@ use ouro_sense_sdk::{
     Limits, MemorySink, NullSink, OutboundKind, OutboundParams, RpcError, SenseHandler,
     TelemetrySink, code, method, now_ms,
 };
-use ouro_voice_sense::auth::{
-    CallDirection, CallTokenClaims, CallTokenPurpose, PendingCallRecord, mint_call_token,
-};
+use ouro_voice_sense::auth::{CallDirection, CallTokenClaims, CallTokenPurpose, mint_call_token};
 use ouro_voice_sense::control::voice_action_capabilities;
 use ouro_voice_sense::floor::BargeInConfig;
 use ouro_voice_sense::reconnect::{LinkState, ReconnectConfig};
-use sense_voice::sip::{RealtimeEventOutcome, compute_openai_webhook_sig, handle_realtime_event};
+use sense_voice::realtime::{RealtimeEventOutcome, handle_realtime_event};
 use sense_voice::twilio::{
     MediaFrameOutcome, compute_twilio_signature, handle_media_stream_frame, stream_failure_twiml,
 };
@@ -37,7 +35,6 @@ use support::{
 };
 
 const TWILIO_SECRET: &str = "twilio-secret-key";
-const WEBHOOK_SECRET: &str = "openai-wh-secret";
 const BASE_URL: &str = "https://voice.example.test";
 const WAIT: Duration = Duration::from_secs(3);
 
@@ -47,7 +44,6 @@ fn config(audio_root: &Path) -> VoiceConfig {
         "127.0.0.1:0",
         BASE_URL,
         TWILIO_SECRET,
-        WEBHOOK_SECRET,
         audio_root.to_path_buf(),
     )
 }
@@ -134,65 +130,6 @@ fn signed_incoming(listen: SocketAddr, call_sid: &str, from: &str) -> String {
         .unwrap()
 }
 
-/// Records a pending OpenAI SIP call, posts its signed `realtime.call.incoming` webhook, and
-/// returns the HTTP status of the answer.
-fn signed_sip_incoming(
-    listen: SocketAddr,
-    sense: &VoiceSense,
-    call_id: &str,
-    webhook_id: &str,
-) -> u16 {
-    let now = now_ms();
-    let nonce = format!("nonce-{call_id}");
-    let token = mint_call_token(
-        TWILIO_SECRET.as_bytes(),
-        &CallTokenClaims {
-            purpose: CallTokenPurpose::Sip,
-            agent_id: "assistant".into(),
-            call_id: call_id.into(),
-            direction: CallDirection::Inbound,
-            expires_at_ms: now + 60_000,
-            nonce: nonce.clone(),
-        },
-    )
-    .unwrap();
-    sense
-        .pending()
-        .record(PendingCallRecord {
-            call_id: call_id.into(),
-            agent_id: "assistant".into(),
-            caller_external_id: "+15550202".into(),
-            dialed_line: "+15550199".into(),
-            direction: CallDirection::Inbound,
-            nonce,
-            expires_at_ms: now + 60_000,
-        })
-        .unwrap();
-    let body = json!({
-        "type": "realtime.call.incoming",
-        "data": {
-            "call_id": call_id,
-            "sip_headers": [
-                {"name": "X-Ouro-Agent", "value": "assistant"},
-                {"name": "X-Ouro-Call-Token", "value": token}
-            ]
-        }
-    })
-    .to_string();
-    let ts = (now / 1000).to_string();
-    let sig =
-        compute_openai_webhook_sig(WEBHOOK_SECRET.as_bytes(), webhook_id, &ts, body.as_bytes());
-    match ureq::post(&format!("http://{listen}/sip/openai"))
-        .set("webhook-id", webhook_id)
-        .set("webhook-timestamp", &ts)
-        .set("webhook-signature", &sig)
-        .send_string(&body)
-    {
-        Ok(resp) | Err(ureq::Error::Status(_, resp)) => resp.status(),
-        Err(e) => panic!("SIP webhook failed: {e}"),
-    }
-}
-
 #[test]
 fn without_a_media_actuator_calls_are_refused_and_every_voice_effect_is_unavailable() {
     let audio_dir = tempfile::tempdir().unwrap();
@@ -207,7 +144,7 @@ fn without_a_media_actuator_calls_are_refused_and_every_voice_effect_is_unavaila
         cfg.clone(),
         "tok-voice",
         Arc::new(connector),
-        Arc::new(UnconfiguredCallControl),
+        Arc::new(UnconfiguredCallControl::default()),
         Arc::clone(&telemetry) as Arc<dyn TelemetrySink>,
     )
     .unwrap();
@@ -293,12 +230,6 @@ fn without_a_media_actuator_calls_are_refused_and_every_voice_effect_is_unavaila
     );
     assert_eq!(active, None);
 
-    // A signed OpenAI SIP call is answered 503 and nothing registers.
-    assert_eq!(
-        signed_sip_incoming(listen, &sense, "SIP-100", "wh-100"),
-        503
-    );
-    assert_eq!(handler.caller_external_id("SIP-100"), None);
     assert_eq!(handler.active_calls(), 0);
 
     // Put a call in place directly, as a bridge would after admission, to prove every effect on
@@ -450,6 +381,13 @@ fn with_a_loopback_leg_caller_audio_reaches_the_model_and_barge_in_stops_playbac
         )
     };
     assert!(matches!(media(&start), MediaFrameOutcome::Admitted { .. }));
+    // The host hears that the call connected, so the agent can greet the caller.
+    let Some(Frame::Request { params, .. }) = host.recv_method(method::INBOUND, WAIT) else {
+        panic!("the host must hear the call connect");
+    };
+    assert_eq!(params["content_blocks"][0]["text"], "[call connected]");
+    assert_eq!(params["sender_external_id"], "+15550101");
+    assert_eq!(params["transport_meta"]["dialed_line"], "+15550199");
     assert_eq!(get_health(listen).1["active_calls"], 1);
 
     // Synthetic caller speech reaches the model leg byte for byte, in order.
@@ -579,10 +517,13 @@ fn with_a_loopback_leg_caller_audio_reaches_the_model_and_barge_in_stops_playbac
 
     // When the reply is done, a leg that fails to play the next one returns that failure, not
     // a receipt, and frees the floor so the retry plays.
-    let done = json!({"type": "response.done", "response": {"id": "resp:speak-2"}});
+    let played = json!({"event": "mark", "mark": {"name": "resp:speak-2"}});
     assert_eq!(
-        handle_realtime_event("CA900", &done, handler, client, now_ms()),
-        RealtimeEventOutcome::Noop
+        media(&played),
+        MediaFrameOutcome::Played {
+            call_id: "CA900".into(),
+            response_id: "resp:speak-2".into()
+        }
     );
     leg.fail_next_speech(RpcError::new(
         code::RETRYABLE,

@@ -63,14 +63,44 @@ impl ShutdownSignal {
     }
 }
 
+/// What the model leg tells the sense about a call: its events (transcripts, caller speech) and
+/// the state of its link.
+pub trait ModelEvents: Send + Sync {
+    /// One OpenAI Realtime server event the media actuator did not consume itself.
+    fn on_model_event(&self, call_id: &str, event: &Value);
+    /// The model link dropped; caller audio is buffered until it is back.
+    fn on_link_dropped(&self, call_id: &str);
+    /// The model link is back; buffered caller audio goes out ahead of newer audio.
+    fn on_link_restored(&self, call_id: &str);
+}
+
+/// A call's media stream as the sense hands it to the actuator: frames for the caller go out on
+/// `to_caller` (Twilio Media Streams JSON), and `events` hears from the model leg.
+pub struct CallLeg {
+    pub call_id: String,
+    pub stream_sid: String,
+    pub to_caller: std::sync::mpsc::Sender<Value>,
+    pub events: Arc<dyn ModelEvents>,
+}
+
 /// A call's live media actuator: it plays assistant speech to the caller, carries caller audio
-/// to the model, and acts on the call. A Twilio Media Streams or OpenAI Realtime SIP bridge
-/// implements it; [`UnconfiguredCallControl`] stands in when there is none.
+/// to the model, and acts on the call. [`crate::bridge::TwilioRealtimeBridge`] implements it;
+/// [`UnconfiguredCallControl`] stands in when there is none.
 pub trait CallControlSink: Send + Sync {
     /// Names the attached media actuator, or `None` when there is no live one. With `None` the
     /// sense admits no calls, declares no realtime voice or call-control actions, and reports
     /// every voice effect unavailable.
     fn media_actuator(&self) -> Option<&str>;
+    /// Why there is no live actuator, for health and errors.
+    fn unconfigured_reason(&self) -> String {
+        NO_MEDIA_ACTUATOR.into()
+    }
+    /// Takes over an admitted call's media stream. An error means the call cannot be held.
+    fn attach(&self, _leg: CallLeg) -> Result<(), RpcError> {
+        Ok(())
+    }
+    /// The call's media stream closed.
+    fn detach(&self, _call_id: &str) {}
     /// Starts playing `text` to the caller as reply `response_id`.
     fn speak(&self, call_id: &str, response_id: &str, text: &str) -> Result<(), RpcError>;
     /// Carries one chunk of caller audio to the model. Chunks for a call arrive in `seq` order.
@@ -94,13 +124,30 @@ pub trait CallControlSink: Send + Sync {
     fn hangup(&self, call_id: &str, reason: &str) -> Result<(), RpcError>;
 }
 
-/// The actuator `sense-voice` runs with until a live media bridge is attached. Every effect
-/// fails with `unavailable`, so nothing claims a caller heard a reply or a call moved.
-pub struct UnconfiguredCallControl;
+/// The actuator `sense-voice` runs with when its media plane cannot run, carrying the reason
+/// (a missing or rejected credential). Every effect fails with `unavailable`, so nothing claims
+/// a caller heard a reply or a call moved.
+#[derive(Default)]
+pub struct UnconfiguredCallControl {
+    reason: Option<String>,
+}
+
+impl UnconfiguredCallControl {
+    pub fn because(reason: impl Into<String>) -> Self {
+        Self {
+            reason: Some(reason.into()),
+        }
+    }
+}
 
 impl CallControlSink for UnconfiguredCallControl {
     fn media_actuator(&self) -> Option<&str> {
         None
+    }
+    fn unconfigured_reason(&self) -> String {
+        self.reason
+            .clone()
+            .unwrap_or_else(|| NO_MEDIA_ACTUATOR.into())
     }
     fn speak(&self, _call_id: &str, _response_id: &str, _text: &str) -> Result<(), RpcError> {
         Err(media_unavailable("voice speech"))
@@ -207,6 +254,21 @@ impl VoiceHandler {
 
     pub fn is_media_live(&self) -> bool {
         self.media_actuator().is_some()
+    }
+
+    /// Why there is no live media actuator.
+    pub fn unconfigured_reason(&self) -> String {
+        self.control.unconfigured_reason()
+    }
+
+    /// Hands an admitted call's media stream to the actuator.
+    pub fn attach_media(&self, leg: CallLeg) -> Result<(), RpcError> {
+        self.control.attach(leg)
+    }
+
+    /// Tells the actuator the call's media stream closed.
+    pub fn detach_media(&self, call_id: &str) {
+        self.control.detach(call_id);
     }
 
     /// Calls in progress.

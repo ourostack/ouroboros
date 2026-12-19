@@ -1,0 +1,724 @@
+//! The live media plane: Twilio Media Streams on the caller's side, OpenAI Realtime on the
+//! model's. The model is the call's ears (transcripts, speech detection) and voice (it reads the
+//! agent's replies aloud); the agent's mind writes every reply.
+//!
+//! Each admitted call gets its own Realtime session and a thread that pumps it: caller audio
+//! goes in as `input_audio_buffer.append`, reply audio comes back as G.711 mu-law and goes to the
+//! caller as Twilio `media` frames, and a Twilio `mark` named for the reply follows it, so the
+//! floor is released when the caller has heard the reply, not when the model finished it.
+//! Hanging up and transfers go through Twilio's REST API; DTMF is played as keypad tones.
+
+use crate::handler::{CallControlSink, CallLeg, ModelEvents, lock};
+use crate::media_stream::{POLL, would_block};
+use crate::realtime::{append_audio_frame, session_update, speak_frame};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
+use ouro_sense_sdk::{RpcError, code, now_ms};
+use ouro_voice_sense::control::dtmf_mulaw;
+use ouro_voice_sense::reconnect::{AudioChunk, ReconnectConfig};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tungstenite::client::IntoClientRequest;
+use tungstenite::http::HeaderValue;
+use tungstenite::protocol::WebSocketConfig;
+use tungstenite::{Message, WebSocket};
+
+/// What `/health` and the host see as the attached actuator.
+pub const MEDIA_ACTUATOR: &str = "twilio-media-streams+openai-realtime";
+pub const DEFAULT_VOICE: &str = "cedar";
+pub const DEFAULT_REALTIME_MODEL: &str = "gpt-realtime";
+pub const DEFAULT_TRANSCRIPTION_MODEL: &str = "gpt-4o-transcribe";
+pub const TWILIO_API_BASE: &str = "https://api.twilio.com";
+pub const OPENAI_API_BASE: &str = "https://api.openai.com";
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const REST_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_MODEL_FRAME: usize = 16 * 1024 * 1024;
+/// 20 ms of 8 kHz mu-law: the frame size Twilio plays.
+const TWILIO_FRAME_BYTES: usize = 160;
+
+/// Everything the media plane needs to reach Twilio and OpenAI.
+#[derive(Debug, Clone)]
+pub struct BridgeConfig {
+    pub twilio_account_sid: String,
+    pub twilio_auth_token: String,
+    pub openai_api_key: String,
+    pub voice: String,
+    pub realtime_model: String,
+    pub transcription_model: String,
+    /// `https://api.twilio.com`; a test points it at a local fake.
+    pub twilio_api_base: String,
+    /// `https://api.openai.com`; `http://` here means a plain `ws://` Realtime socket.
+    pub openai_api_base: String,
+    pub reconnect: ReconnectConfig,
+}
+
+impl BridgeConfig {
+    pub fn new(twilio_account_sid: &str, twilio_auth_token: &str, openai_api_key: &str) -> Self {
+        Self {
+            twilio_account_sid: twilio_account_sid.trim().into(),
+            twilio_auth_token: twilio_auth_token.trim().into(),
+            openai_api_key: openai_api_key.trim().into(),
+            voice: DEFAULT_VOICE.into(),
+            realtime_model: DEFAULT_REALTIME_MODEL.into(),
+            transcription_model: DEFAULT_TRANSCRIPTION_MODEL.into(),
+            twilio_api_base: TWILIO_API_BASE.into(),
+            openai_api_base: OPENAI_API_BASE.into(),
+            reconnect: ReconnectConfig::default(),
+        }
+    }
+
+    /// The Realtime websocket URL for this model.
+    pub fn realtime_url(&self) -> String {
+        let base = self.openai_api_base.trim_end_matches('/');
+        let ws = base
+            .replacen("https://", "wss://", 1)
+            .replacen("http://", "ws://", 1);
+        format!("{ws}/v1/realtime?model={}", self.realtime_model)
+    }
+}
+
+/// Why the media plane's credentials did not check out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CredentialProblem {
+    /// A service refused a credential or the model; the sense cannot take calls until it is fixed.
+    Rejected(String),
+    /// A service could not be reached; trying again later may work.
+    Unreachable(String),
+}
+
+/// Checks the Twilio account and auth token, and that the OpenAI key can use the Realtime
+/// model, before the sense says it can take calls.
+pub fn verify_credentials(cfg: &BridgeConfig) -> Result<(), CredentialProblem> {
+    let twilio = format!(
+        "{}/2010-04-01/Accounts/{}.json",
+        cfg.twilio_api_base.trim_end_matches('/'),
+        cfg.twilio_account_sid
+    );
+    check(
+        ureq::get(&twilio).set("Authorization", &twilio_basic_auth(cfg)),
+        "Twilio",
+        "the Twilio account SID and auth token (vault runtime/config voice.twilioAccountSid, voice.twilioAuthToken)",
+    )?;
+    let model = format!(
+        "{}/v1/models/{}",
+        cfg.openai_api_base.trim_end_matches('/'),
+        cfg.realtime_model
+    );
+    check(
+        ureq::get(&model).set("Authorization", &format!("Bearer {}", cfg.openai_api_key)),
+        "OpenAI",
+        &format!(
+            "the OpenAI API key's access to model {} (vault runtime/config voice.openaiRealtimeApiKey)",
+            cfg.realtime_model
+        ),
+    )
+}
+
+fn check(req: ureq::Request, service: &str, what: &str) -> Result<(), CredentialProblem> {
+    match req.timeout(REST_TIMEOUT).call() {
+        Ok(_) => Ok(()),
+        Err(ureq::Error::Status(status, _)) if status < 500 => Err(CredentialProblem::Rejected(
+            format!("{service} rejected {what} (HTTP {status})"),
+        )),
+        Err(ureq::Error::Status(status, _)) => Err(CredentialProblem::Unreachable(format!(
+            "{service} answered HTTP {status} while checking {what}"
+        ))),
+        Err(e) => Err(CredentialProblem::Unreachable(format!(
+            "could not reach {service} to check {what}: {e}"
+        ))),
+    }
+}
+
+fn twilio_basic_auth(cfg: &BridgeConfig) -> String {
+    let pair = format!("{}:{}", cfg.twilio_account_sid, cfg.twilio_auth_token);
+    format!("Basic {}", STANDARD.encode(pair))
+}
+
+/// Replies in flight on one call, keyed both ways between the sense's reply ids and the
+/// model's response ids.
+#[derive(Default)]
+struct Replies {
+    /// Model response id -> the sense's reply id.
+    by_model_id: HashMap<String, String>,
+    /// Replies asked for that the model has not created yet.
+    requested: HashSet<String>,
+    /// Replies stopped before they finished; their audio no longer goes to the caller.
+    cancelled: HashSet<String>,
+}
+
+struct Leg {
+    call_id: String,
+    stream_sid: String,
+    to_caller: Sender<Value>,
+    /// Taken when the call ends, which tells the leg's thread to close the model socket.
+    to_model: Mutex<Option<Sender<Value>>>,
+    replies: Mutex<Replies>,
+    closed: AtomicBool,
+}
+
+impl Leg {
+    fn send_model(&self, frame: Value) -> Result<(), RpcError> {
+        let sent = lock(&self.to_model)
+            .as_ref()
+            .is_some_and(|tx| tx.send(frame).is_ok());
+        if sent {
+            Ok(())
+        } else {
+            Err(RpcError::new(
+                code::TERMINAL,
+                "the call's model leg is closed",
+            ))
+        }
+    }
+
+    fn send_caller(&self, frame: Value) -> Result<(), RpcError> {
+        self.to_caller
+            .send(frame)
+            .map_err(|_| RpcError::new(code::TERMINAL, "the call's media stream is closed"))
+    }
+
+    fn mark(&self, response_id: &str) {
+        let _ = self.send_caller(json!({
+            "event": "mark",
+            "streamSid": self.stream_sid,
+            "mark": {"name": response_id},
+        }));
+    }
+}
+
+struct Inner {
+    cfg: BridgeConfig,
+    legs: Mutex<HashMap<String, Arc<Leg>>>,
+    telemetry: Arc<dyn TelemetrySink>,
+}
+
+/// The production [`CallControlSink`]: a Twilio Media Streams call bridged to OpenAI Realtime.
+pub struct TwilioRealtimeBridge {
+    inner: Arc<Inner>,
+}
+
+impl TwilioRealtimeBridge {
+    /// A bridge for credentials [`verify_credentials`] accepted.
+    pub fn new(cfg: BridgeConfig, telemetry: Arc<dyn TelemetrySink>) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                cfg,
+                legs: Mutex::new(HashMap::new()),
+                telemetry,
+            }),
+        }
+    }
+
+    fn leg(&self, call_id: &str) -> Result<Arc<Leg>, RpcError> {
+        lock(&self.inner.legs)
+            .get(call_id)
+            .cloned()
+            .ok_or_else(|| RpcError::new(code::TERMINAL, "no media stream for this call"))
+    }
+}
+
+impl CallControlSink for TwilioRealtimeBridge {
+    fn media_actuator(&self) -> Option<&str> {
+        Some(MEDIA_ACTUATOR)
+    }
+
+    fn attach(&self, call: CallLeg) -> Result<(), RpcError> {
+        let ws = open_session(&self.inner.cfg).map_err(|e| {
+            RpcError::new(
+                code::RETRYABLE,
+                format!("could not open the OpenAI Realtime session: {e}"),
+            )
+        })?;
+        let (to_model, from_sense) = mpsc::channel();
+        let leg = Arc::new(Leg {
+            call_id: call.call_id.clone(),
+            stream_sid: call.stream_sid,
+            to_caller: call.to_caller,
+            to_model: Mutex::new(Some(to_model)),
+            replies: Mutex::new(Replies::default()),
+            closed: AtomicBool::new(false),
+        });
+        lock(&self.inner.legs).insert(call.call_id, Arc::clone(&leg));
+        let inner = Arc::clone(&self.inner);
+        std::thread::spawn(move || run_leg(&inner, &leg, &from_sense, ws, &*call.events));
+        Ok(())
+    }
+
+    fn detach(&self, call_id: &str) {
+        if let Some(leg) = lock(&self.inner.legs).remove(call_id) {
+            leg.closed.store(true, Ordering::SeqCst);
+            lock(&leg.to_model).take();
+        }
+    }
+
+    fn speak(&self, call_id: &str, response_id: &str, text: &str) -> Result<(), RpcError> {
+        let leg = self.leg(call_id)?;
+        {
+            let mut replies = lock(&leg.replies);
+            replies.cancelled.remove(response_id);
+            replies.requested.insert(response_id.into());
+        }
+        leg.send_model(speak_frame(response_id, text))
+    }
+
+    fn forward_caller_audio(&self, call_id: &str, chunk: &AudioChunk) -> Result<(), RpcError> {
+        self.leg(call_id)?
+            .send_model(append_audio_frame(&STANDARD.encode(&chunk.bytes)))
+    }
+
+    fn cancel_response(
+        &self,
+        call_id: &str,
+        cancel_frame: &Value,
+        clear_frame: Option<&Value>,
+    ) -> Result<(), RpcError> {
+        // A call that is already gone has nothing playing.
+        let Ok(leg) = self.leg(call_id) else {
+            return Ok(());
+        };
+        let target = cancel_frame.get("response_id").and_then(Value::as_str);
+        let model_ids: Vec<String> = {
+            let mut replies = lock(&leg.replies);
+            let ours: Vec<String> = match target {
+                Some(t) => vec![t.to_string()],
+                None => replies
+                    .by_model_id
+                    .values()
+                    .chain(replies.requested.iter())
+                    .cloned()
+                    .collect(),
+            };
+            replies.cancelled.extend(ours.iter().cloned());
+            replies
+                .by_model_id
+                .iter()
+                .filter(|(_, o)| ours.contains(o))
+                .map(|(m, _)| m.clone())
+                .collect()
+        };
+        for model_id in model_ids {
+            leg.send_model(json!({"type": "response.cancel", "response_id": model_id}))?;
+        }
+        if let Some(clear) = clear_frame {
+            leg.send_caller(clear.clone())?;
+        }
+        Ok(())
+    }
+
+    fn send_dtmf(&self, call_id: &str, digits: &str) -> Result<(), RpcError> {
+        let leg = self.leg(call_id)?;
+        for frame in dtmf_mulaw(digits).chunks(TWILIO_FRAME_BYTES) {
+            leg.send_caller(json!({
+                "event": "media",
+                "streamSid": leg.stream_sid,
+                "media": {"payload": STANDARD.encode(frame)},
+            }))?;
+        }
+        Ok(())
+    }
+
+    fn transfer_call(
+        &self,
+        call_id: &str,
+        target: &str,
+        warm_transfer: bool,
+    ) -> Result<(), RpcError> {
+        if warm_transfer {
+            return Err(RpcError::new(
+                code::UNSUPPORTED,
+                "warm transfer is not supported on the Twilio media plane; pass warm_transfer=false to hand the caller straight to the target",
+            ));
+        }
+        let twiml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Response><Dial>{}</Dial></Response>",
+            escape_xml(target.trim())
+        );
+        update_call(
+            &self.inner.cfg,
+            call_id,
+            &[("Twiml", &twiml)],
+            "the transfer",
+        )
+    }
+
+    fn hangup(&self, call_id: &str, _reason: &str) -> Result<(), RpcError> {
+        update_call(
+            &self.inner.cfg,
+            call_id,
+            &[("Status", "completed")],
+            "the hang-up",
+        )
+    }
+}
+
+/// Changes a live call through Twilio's REST API.
+fn update_call(
+    cfg: &BridgeConfig,
+    call_sid: &str,
+    form: &[(&str, &str)],
+    what: &str,
+) -> Result<(), RpcError> {
+    let url = format!(
+        "{}/2010-04-01/Accounts/{}/Calls/{call_sid}.json",
+        cfg.twilio_api_base.trim_end_matches('/'),
+        cfg.twilio_account_sid
+    );
+    match ureq::post(&url)
+        .set("Authorization", &twilio_basic_auth(cfg))
+        .timeout(REST_TIMEOUT)
+        .send_form(form)
+    {
+        Ok(_) => Ok(()),
+        Err(ureq::Error::Status(status, resp)) => {
+            let detail = resp
+                .into_string()
+                .ok()
+                .and_then(|body| serde_json::from_str::<Value>(&body).ok())
+                .and_then(|v| v.get("message").and_then(Value::as_str).map(str::to_string))
+                .unwrap_or_default();
+            let retry = if status >= 500 {
+                code::RETRYABLE
+            } else {
+                code::TERMINAL
+            };
+            Err(RpcError::new(
+                retry,
+                format!("Twilio refused {what} (HTTP {status}): {detail}"),
+            ))
+        }
+        Err(e) => Err(RpcError::new(
+            code::RETRYABLE,
+            format!("could not reach Twilio for {what}: {e}"),
+        )),
+    }
+}
+
+fn escape_xml(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// The model socket: plain for a local `ws://` peer, TLS for OpenAI.
+pub(crate) enum ModelStream {
+    Plain(TcpStream),
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+}
+
+impl ModelStream {
+    fn tcp(&self) -> &TcpStream {
+        match self {
+            ModelStream::Plain(s) => s,
+            ModelStream::Tls(s) => s.get_ref(),
+        }
+    }
+}
+
+impl Read for ModelStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            ModelStream::Plain(s) => s.read(buf),
+            ModelStream::Tls(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for ModelStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            ModelStream::Plain(s) => s.write(buf),
+            ModelStream::Tls(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            ModelStream::Plain(s) => s.flush(),
+            ModelStream::Tls(s) => s.flush(),
+        }
+    }
+}
+
+type ModelSocket = WebSocket<ModelStream>;
+
+/// Connects to the Realtime model and configures the call's session.
+fn open_session(cfg: &BridgeConfig) -> Result<ModelSocket, String> {
+    let url_text = cfg.realtime_url();
+    let url = url::Url::parse(&url_text).map_err(|e| format!("bad Realtime URL: {e}"))?;
+    let host = url
+        .host_str()
+        .ok_or("Realtime URL has no host")?
+        .to_string();
+    let port = url
+        .port_or_known_default()
+        .ok_or("Realtime URL has no port")?;
+    let addr = (host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|e| format!("cannot resolve {host}: {e}"))?
+        .next()
+        .ok_or_else(|| format!("{host} has no address"))?;
+    let tcp = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
+        .map_err(|e| format!("cannot connect to {host}: {e}"))?;
+    let _ = tcp.set_nodelay(true);
+    let _ = tcp.set_read_timeout(Some(CONNECT_TIMEOUT));
+    let _ = tcp.set_write_timeout(Some(CONNECT_TIMEOUT));
+    let stream = if url.scheme() == "wss" {
+        ModelStream::Tls(Box::new(tls(&host, tcp)?))
+    } else {
+        ModelStream::Plain(tcp)
+    };
+    let mut request = url_text
+        .into_client_request()
+        .map_err(|e| format!("bad Realtime request: {e}"))?;
+    let bearer = HeaderValue::from_str(&format!("Bearer {}", cfg.openai_api_key))
+        .map_err(|_| "the OpenAI API key is not a valid header value".to_string())?;
+    request.headers_mut().insert("Authorization", bearer);
+    let ws_cfg = WebSocketConfig::default()
+        .max_message_size(Some(MAX_MODEL_FRAME))
+        .max_frame_size(Some(MAX_MODEL_FRAME));
+    let (mut ws, _) = tungstenite::client::client_with_config(request, stream, Some(ws_cfg))
+        .map_err(|e| format!("Realtime handshake failed: {e}"))?;
+    ws.send(Message::text(
+        session_update(&cfg.voice, &cfg.transcription_model).to_string(),
+    ))
+    .map_err(|e| format!("could not configure the Realtime session: {e}"))?;
+    let _ = ws.get_ref().tcp().set_read_timeout(Some(POLL));
+    Ok(ws)
+}
+
+fn tls(
+    host: &str,
+    tcp: TcpStream,
+) -> Result<rustls::StreamOwned<rustls::ClientConnection, TcpStream>, String> {
+    let roots = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    // `ring`, as ureq uses: the engine already builds it, and OpenAI does not need
+    // post-quantum key exchange.
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS setup failed: {e}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let name = rustls::pki_types::ServerName::try_from(host.to_string())
+        .map_err(|e| format!("bad TLS server name {host}: {e}"))?;
+    let conn = rustls::ClientConnection::new(Arc::new(config), name)
+        .map_err(|e| format!("TLS setup failed: {e}"))?;
+    Ok(rustls::StreamOwned::new(conn, tcp))
+}
+
+/// How one stretch of pumping the model socket ended.
+enum Pump {
+    /// The call ended; the socket can close.
+    CallEnded,
+    /// The socket dropped while the call goes on.
+    Dropped,
+}
+
+/// Pumps the call's model socket until the call ends, reconnecting when the socket drops. If
+/// the model cannot be reached again, the call is hung up rather than left in dead air.
+fn run_leg(
+    inner: &Inner,
+    leg: &Leg,
+    from_sense: &Receiver<Value>,
+    mut ws: ModelSocket,
+    events: &dyn ModelEvents,
+) {
+    loop {
+        match pump(inner, leg, from_sense, &mut ws, events) {
+            Pump::CallEnded => {
+                let _ = ws.close(None);
+                let _ = ws.flush();
+                return;
+            }
+            Pump::Dropped => {
+                events.on_link_dropped(&leg.call_id);
+                emit(inner, leg, "model_link_dropped", Level::Warn, None);
+                *lock(&leg.replies) = Replies::default();
+                let Some(fresh) = reconnect(inner, leg) else {
+                    if !leg.closed.load(Ordering::SeqCst) {
+                        emit(inner, leg, "model_link_lost", Level::Error, None);
+                        let _ = update_call(
+                            &inner.cfg,
+                            &leg.call_id,
+                            &[("Status", "completed")],
+                            "the hang-up",
+                        );
+                    }
+                    return;
+                };
+                ws = fresh;
+                emit(inner, leg, "model_link_restored", Level::Info, None);
+                events.on_link_restored(&leg.call_id);
+            }
+        }
+    }
+}
+
+fn reconnect(inner: &Inner, leg: &Leg) -> Option<ModelSocket> {
+    for attempt in 1..=inner.cfg.reconnect.max_attempts {
+        let wait = Duration::from_millis(inner.cfg.reconnect.backoff_ms(attempt));
+        let deadline = std::time::Instant::now() + wait;
+        while std::time::Instant::now() < deadline {
+            if leg.closed.load(Ordering::SeqCst) {
+                return None;
+            }
+            std::thread::sleep(POLL);
+        }
+        if let Ok(ws) = open_session(&inner.cfg) {
+            return Some(ws);
+        }
+    }
+    None
+}
+
+fn pump(
+    inner: &Inner,
+    leg: &Leg,
+    from_sense: &Receiver<Value>,
+    ws: &mut ModelSocket,
+    events: &dyn ModelEvents,
+) -> Pump {
+    loop {
+        loop {
+            match from_sense.try_recv() {
+                Ok(frame) => {
+                    if ws.write(Message::text(frame.to_string())).is_err() {
+                        return Pump::Dropped;
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return Pump::CallEnded,
+            }
+        }
+        if ws.flush().is_err() {
+            return Pump::Dropped;
+        }
+        match ws.read() {
+            Ok(Message::Text(text)) => {
+                if let Ok(event) = serde_json::from_str::<Value>(text.as_str()) {
+                    on_model_event(inner, leg, &event, events);
+                }
+            }
+            Ok(Message::Close(_)) => return Pump::Dropped,
+            Ok(_) => {}
+            Err(e) if would_block(&e) => {}
+            Err(_) => return Pump::Dropped,
+        }
+    }
+}
+
+/// Handles one Realtime server event: reply bookkeeping and audio here, everything else to the
+/// sense.
+fn on_model_event(inner: &Inner, leg: &Leg, event: &Value, events: &dyn ModelEvents) {
+    let ty = event.get("type").and_then(Value::as_str).unwrap_or("");
+    match ty {
+        "response.created" => {
+            let response = event.get("response");
+            let (Some(model_id), Some(ours)) = (
+                response.and_then(|r| r.get("id")).and_then(Value::as_str),
+                response
+                    .and_then(|r| r.get("metadata"))
+                    .and_then(|m| m.get("ouro_response_id"))
+                    .and_then(Value::as_str),
+            ) else {
+                return;
+            };
+            let cancelled = {
+                let mut replies = lock(&leg.replies);
+                replies.requested.remove(ours);
+                replies.by_model_id.insert(model_id.into(), ours.into());
+                replies.cancelled.contains(ours)
+            };
+            if cancelled {
+                let _ = leg.send_model(json!({"type": "response.cancel", "response_id": model_id}));
+            }
+        }
+        "response.output_audio.delta" | "response.audio.delta" => {
+            let (Some(model_id), Some(delta)) = (
+                event.get("response_id").and_then(Value::as_str),
+                event.get("delta").and_then(Value::as_str),
+            ) else {
+                return;
+            };
+            let audible = {
+                let replies = lock(&leg.replies);
+                replies
+                    .by_model_id
+                    .get(model_id)
+                    .is_some_and(|ours| !replies.cancelled.contains(ours))
+            };
+            if audible {
+                let _ = leg.send_caller(json!({
+                    "event": "media",
+                    "streamSid": leg.stream_sid,
+                    "media": {"payload": delta},
+                }));
+            }
+        }
+        "response.done" => {
+            let response = event.get("response");
+            let Some(model_id) = response.and_then(|r| r.get("id")).and_then(Value::as_str) else {
+                return;
+            };
+            let finished = {
+                let mut replies = lock(&leg.replies);
+                replies
+                    .by_model_id
+                    .remove(model_id)
+                    .filter(|ours| !replies.cancelled.remove(ours))
+            };
+            let status = response
+                .and_then(|r| r.get("status"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if status == "failed" || status == "incomplete" {
+                emit(inner, leg, "reply_not_completed", Level::Warn, Some(status));
+            }
+            // The mark comes back from Twilio once the caller has heard everything before it,
+            // and that releases the floor for the next reply.
+            if let Some(ours) = finished {
+                leg.mark(&ours);
+            }
+        }
+        "error" => {
+            let message = event
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("unknown error");
+            emit(inner, leg, "model_error", Level::Warn, Some(message));
+            // A reply the model refused to start would hold the floor forever; a mark frees it.
+            let refused = event
+                .get("error")
+                .and_then(|e| e.get("event_id"))
+                .and_then(Value::as_str)
+                .filter(|id| lock(&leg.replies).requested.remove(*id));
+            if let Some(ours) = refused {
+                leg.mark(ours);
+            }
+        }
+        _ => events.on_model_event(&leg.call_id, event),
+    }
+}
+
+fn emit(inner: &Inner, leg: &Leg, event: &str, level: Level, detail: Option<&str>) {
+    let mut e = TelemetryEvent::new("sense_voice", event, level, now_ms())
+        .attr("call_id", leg.call_id.as_str());
+    if let Some(d) = detail {
+        e = e.attr("detail", d);
+    }
+    inner.telemetry.emit(e);
+}

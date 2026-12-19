@@ -184,19 +184,7 @@ pub fn recv_response(host: &MockHost, id: u64, timeout: Duration) -> Result<Valu
 }
 
 /// G.711 mu-law encoder (the inverse of `ouro_voice_sense::floor::mulaw_to_pcm16`).
-pub fn encode_mulaw(sample: i16) -> u8 {
-    const BIAS: i32 = 0x84;
-    const CLIP: i32 = 32_635;
-    let linear = i32::from(sample);
-    let sign = if linear < 0 { 0x80 } else { 0x00 };
-    let magnitude = linear.abs().min(CLIP) + BIAS;
-    let mut exponent = 7;
-    while exponent > 0 && magnitude & (1 << (exponent + 7)) == 0 {
-        exponent -= 1;
-    }
-    let mantissa = (magnitude >> (exponent + 3)) & 0x0f;
-    !((sign | (exponent << 4) | mantissa) as u8)
-}
+pub use ouro_voice_sense::floor::pcm16_to_mulaw as encode_mulaw;
 
 /// `frames` 20 ms frames (160 samples at 8 kHz) of a voiced, speech-like signal peaking at
 /// `peak`: a 180 Hz fundamental with two harmonics.

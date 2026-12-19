@@ -1,0 +1,198 @@
+//! The Twilio Media Streams websocket at `/media-stream`. One polling loop per call reads
+//! Twilio's frames (`start`, `media`, `dtmf`, `mark`, `stop`) and writes what the media actuator
+//! queued for the caller (reply audio, `mark`, `clear`, DTMF tones), so neither direction waits
+//! on the other.
+
+use crate::handler::{CallLeg, ModelEvents, VoiceHandler};
+use crate::http::{HttpRequest, HttpResponse, write_response};
+use crate::realtime::handle_realtime_event;
+use crate::server::ServerState;
+use crate::twilio::{MediaFrameOutcome, handle_media_stream_frame};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use ouro_sense_sdk::telemetry::{Level, TelemetryEvent};
+use ouro_sense_sdk::{SenseClient, now_ms};
+use serde_json::Value;
+use sha1::{Digest, Sha1};
+use std::io::Write;
+use std::net::TcpStream;
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+use tungstenite::protocol::{Role, WebSocketConfig};
+use tungstenite::{Error, Message, WebSocket};
+
+/// How long one read waits before the loop turns to the caller-bound queue.
+pub const POLL: Duration = Duration::from_millis(10);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_FRAME: usize = 1024 * 1024;
+const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+/// The `Sec-WebSocket-Accept` answer to a client's `Sec-WebSocket-Key`.
+pub fn websocket_accept(key: &str) -> String {
+    let mut sha = Sha1::new();
+    sha.update(key.trim().as_bytes());
+    sha.update(WS_GUID.as_bytes());
+    STANDARD.encode(sha.finalize())
+}
+
+/// The model leg's events for one call, handed to the sense's handler and host client. Weak, so
+/// a leg that outlives its call keeps nothing alive.
+struct CallEvents {
+    handler: Weak<VoiceHandler>,
+    client: Weak<SenseClient>,
+}
+
+impl ModelEvents for CallEvents {
+    fn on_model_event(&self, call_id: &str, event: &Value) {
+        if let Some(handler) = self.handler.upgrade() {
+            let client = self.client.upgrade();
+            handle_realtime_event(call_id, event, &handler, client.as_deref(), now_ms());
+        }
+    }
+
+    fn on_link_dropped(&self, call_id: &str) {
+        if let Some(handler) = self.handler.upgrade() {
+            let _ = handler.on_realtime_socket_drop(call_id, now_ms());
+        }
+    }
+
+    fn on_link_restored(&self, call_id: &str) {
+        if let Some(handler) = self.handler.upgrade() {
+            handler.on_realtime_reconnected(call_id, now_ms());
+        }
+    }
+}
+
+/// Upgrades the connection and runs the call's media stream until Twilio stops it or the socket
+/// closes. The call ends and the actuator lets go of it either way.
+pub(crate) fn serve(req: &HttpRequest, mut stream: TcpStream, leftover: Vec<u8>, st: &ServerState) {
+    let Some(key) = req.header("Sec-WebSocket-Key") else {
+        let _ = write_response(
+            &mut stream,
+            &HttpResponse::text(400, "missing websocket key"),
+        );
+        return;
+    };
+    let accept = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+        websocket_accept(key)
+    );
+    if stream.write_all(accept.as_bytes()).is_err() {
+        return;
+    }
+    let _ = stream.set_read_timeout(Some(POLL));
+    let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
+    let cfg = WebSocketConfig::default()
+        .max_message_size(Some(MAX_FRAME))
+        .max_frame_size(Some(MAX_FRAME));
+    let mut ws = WebSocket::from_partially_read(stream, leftover, Role::Server, Some(cfg));
+    let (to_caller, outbox) = mpsc::channel::<Value>();
+    let mut active: Option<String> = None;
+    let mut attached: Option<String> = None;
+    loop {
+        if !drain(&mut ws, &outbox) {
+            break;
+        }
+        let text = match ws.read() {
+            Ok(Message::Text(text)) => text,
+            Ok(Message::Close(_)) => break,
+            Ok(_) => continue,
+            Err(e) if would_block(&e) => continue,
+            Err(_) => break,
+        };
+        let Ok(frame) = serde_json::from_str::<Value>(text.as_str()) else {
+            continue;
+        };
+        let outcome = handle_media_stream_frame(
+            &frame,
+            &st.cfg,
+            &st.pending,
+            &st.handler,
+            Some(&st.client),
+            &mut active,
+            now_ms(),
+        );
+        match outcome {
+            MediaFrameOutcome::Admitted {
+                call_id,
+                stream_sid,
+            } => {
+                let leg = CallLeg {
+                    call_id: call_id.clone(),
+                    stream_sid,
+                    to_caller: to_caller.clone(),
+                    events: Arc::new(CallEvents {
+                        handler: Arc::downgrade(&st.handler),
+                        client: Arc::downgrade(&st.client),
+                    }),
+                };
+                if let Err(e) = st.handler.attach_media(leg) {
+                    st.telemetry.emit(
+                        TelemetryEvent::new(
+                            "sense_voice",
+                            "media_attach_failed",
+                            Level::Error,
+                            now_ms(),
+                        )
+                        .attr("call_id", call_id.as_str())
+                        .attr("error", e.message.as_str()),
+                    );
+                    break;
+                }
+                attached = Some(call_id.clone());
+                st.telemetry.emit(
+                    TelemetryEvent::new("sense_voice", "call_connected", Level::Info, now_ms())
+                        .attr("call_id", call_id.as_str()),
+                );
+            }
+            MediaFrameOutcome::Rejected(reason) => {
+                st.telemetry.emit(
+                    TelemetryEvent::new(
+                        "sense_voice",
+                        "media_stream_rejected",
+                        Level::Warn,
+                        now_ms(),
+                    )
+                    .attr("reason", reason),
+                );
+                break;
+            }
+            MediaFrameOutcome::Ended { .. } => break,
+            _ => {}
+        }
+    }
+    let _ = ws.close(None);
+    let _ = ws.flush();
+    if let Some(call_id) = active.take() {
+        let _ = st.handler.end_call(&call_id, "stream_closed", now_ms());
+    }
+    if let Some(call_id) = attached {
+        st.handler.detach_media(&call_id);
+        st.telemetry.emit(
+            TelemetryEvent::new("sense_voice", "call_ended", Level::Info, now_ms())
+                .attr("call_id", call_id.as_str())
+                .attr("reason", "stream_closed"),
+        );
+    }
+}
+
+/// Writes everything queued for the caller. `false` when the socket is gone.
+fn drain(ws: &mut WebSocket<TcpStream>, outbox: &Receiver<Value>) -> bool {
+    let mut wrote = false;
+    while let Ok(frame) = outbox.try_recv() {
+        if ws.write(Message::text(frame.to_string())).is_err() {
+            return false;
+        }
+        wrote = true;
+    }
+    !wrote || ws.flush().is_ok()
+}
+
+/// The socket had nothing to give within its timeout.
+pub(crate) fn would_block(e: &Error) -> bool {
+    matches!(e, Error::Io(io) if matches!(
+        io.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    ))
+}

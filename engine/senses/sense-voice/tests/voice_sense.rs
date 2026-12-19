@@ -7,12 +7,9 @@ use ouro_sense_sdk::{
     ActionAuthorize, ActionName, ActionRequest, Decision, Frame, Limits, NullSink, OutboundKind,
     OutboundParams, method, now_ms,
 };
-use ouro_voice_sense::auth::{
-    CallDirection, CallTokenClaims, CallTokenPurpose, PendingCallRecord, mint_call_token,
-};
 use ouro_voice_sense::media::{AudioArtifactClaims, mint_audio_token};
 use ouro_voice_sense::reconnect::LinkState;
-use sense_voice::sip::{RealtimeEventOutcome, compute_openai_webhook_sig, handle_realtime_event};
+use sense_voice::realtime::{RealtimeEventOutcome, handle_realtime_event};
 use sense_voice::twilio::{MediaFrameOutcome, compute_twilio_signature, handle_media_stream_frame};
 use sense_voice::{
     CallControlSink, PromptDelivery, TranscriptionRecovery, VoiceConfig, VoiceSense,
@@ -24,7 +21,7 @@ use std::time::Duration;
 use support::RecordingCallControl;
 
 #[test]
-fn voice_sense_wires_host_actions_barge_in_sip_and_authenticated_audio_serving() {
+fn voice_sense_wires_host_actions_barge_in_and_authenticated_audio_serving() {
     let audio_dir = tempfile::tempdir().unwrap();
     let call_dir = audio_dir.path().join("CA777");
     std::fs::create_dir_all(&call_dir).unwrap();
@@ -40,7 +37,6 @@ fn voice_sense_wires_host_actions_barge_in_sip_and_authenticated_audio_serving()
         "127.0.0.1:0",
         "https://voice.example.test",
         "twilio-secret-key",
-        "openai-wh-secret",
         audio_dir.path().to_path_buf(),
     );
     let sense = VoiceSense::start(
@@ -100,21 +96,6 @@ fn voice_sense_wires_host_actions_barge_in_sip_and_authenticated_audio_serving()
         .send_string("CallSid=CA777&CallStatus=completed");
     assert!(matches!(bad_end, Err(ureq::Error::Status(401, _))));
 
-    // SIP TwiML escapes `&` as `&amp;` so XML is always well-formed.
-    let mut sip_cfg = cfg.clone();
-    sip_cfg.sip_uri = Some("sip:agent@example.test?transport=tls".into());
-    let sip_twiml = sense_voice::twilio::admit_incoming_call(
-        &sip_cfg,
-        sense.pending(),
-        &form,
-        "nonce-xml-test",
-        now_ms(),
-    );
-    assert!(
-        sip_twiml.contains("&amp;X-Ouro-Agent=") && sip_twiml.contains("&amp;X-Ouro-Call-Token="),
-        "expected XML-escaped &amp; in Sip URI: {sip_twiml}"
-    );
-
     let ok_tw = ureq::post(&format!("http://{listen}/incoming"))
         .set("X-Twilio-Signature", &sig)
         .send_string(encoded_form)
@@ -147,6 +128,7 @@ fn voice_sense_wires_host_actions_barge_in_sip_and_authenticated_audio_serving()
         ),
         MediaFrameOutcome::Admitted { .. }
     ));
+    assert!(host.recv_method(method::INBOUND, Duration::from_secs(2)).is_some());
     let mut replay_call = None;
     assert_eq!(
         handle_media_stream_frame(
@@ -316,86 +298,12 @@ fn voice_sense_wires_host_actions_barge_in_sip_and_authenticated_audio_serving()
     assert!(events.iter().any(|e| e == "pass:CA777:+15550155:true"));
     assert!(events.iter().any(|e| e == "hangup:CA777:done"));
 
-    // 6. OpenAI SIP webhook signature + single-use X-Ouro-Call-Token admission.
-    let sip_now = now_ms();
-    let sip_tok = mint_call_token(
-        b"twilio-secret-key",
-        &CallTokenClaims {
-            purpose: CallTokenPurpose::Sip,
-            agent_id: "assistant".into(),
-            call_id: "SIP-1".into(),
-            direction: CallDirection::Inbound,
-            expires_at_ms: sip_now + 60_000,
-            nonce: "sip-n1".into(),
-        },
-    )
-    .unwrap();
-    sense
-        .pending()
-        .record(PendingCallRecord {
-            call_id: "SIP-1".into(),
-            agent_id: "assistant".into(),
-            caller_external_id: "+15550202".into(),
-            dialed_line: "+15550199".into(),
-            direction: CallDirection::Inbound,
-            nonce: "sip-n1".into(),
-            expires_at_ms: sip_now + 60_000,
-        })
-        .unwrap();
-    let sip_body = json!({
-        "type": "realtime.call.incoming",
-        "data": {
-            "call_id": "SIP-1",
-            "sip_headers": [
-                {"name": "X-Ouro-Agent", "value": "assistant"},
-                {"name": "X-Ouro-Call-Token", "value": sip_tok}
-            ]
-        }
-    })
-    .to_string();
-    let ts_str = (sip_now / 1000).to_string();
-    let sip_sig =
-        compute_openai_webhook_sig(b"openai-wh-secret", "wh-1", &ts_str, sip_body.as_bytes());
-    let sip_ok = ureq::post(&format!("http://{listen}/sip/openai"))
-        .set("webhook-id", "wh-1")
-        .set("webhook-timestamp", &ts_str)
-        .set("webhook-signature", &sip_sig)
-        .send_string(&sip_body)
-        .unwrap();
-    assert_eq!(sip_ok.status(), 200);
-    assert_eq!(
-        sense.handler().caller_external_id("SIP-1").as_deref(),
-        Some("+15550202")
-    );
-
-    // OpenAI SIP webhook without X-Ouro-Call-Token fails closed with 403.
-    let bad_sip_body = json!({
-        "type": "realtime.call.incoming",
-        "data": {
-            "call_id": "SIP-UNAUTH",
-            "sip_headers": [{"name": "X-Ouro-Agent", "value": "assistant"}]
-        }
-    })
-    .to_string();
-    let bad_sip_sig = compute_openai_webhook_sig(
-        b"openai-wh-secret",
-        "wh-2",
-        &ts_str,
-        bad_sip_body.as_bytes(),
-    );
-    let bad_sip = ureq::post(&format!("http://{listen}/sip/openai"))
-        .set("webhook-id", "wh-2")
-        .set("webhook-timestamp", &ts_str)
-        .set("webhook-signature", &bad_sip_sig)
-        .send_string(&bad_sip_body);
-    assert!(matches!(bad_sip, Err(ureq::Error::Status(403, _))));
-
     // Tampered authorization digest on consequential voice_pass is refused cleanly.
     let tampered_req = ActionRequest {
         meta: host.meta(),
         request_id: "act-pass-bad".into(),
         action: ActionName::VoicePass,
-        args: json!({"call_id": "SIP-1", "target": "+15550155"}),
+        args: json!({"call_id": "CA777", "target": "+15550155"}),
         deadline: now_ms() + 60_000,
     };
     assert!(host.push(method::ACTION_REQUEST, &tampered_req, None));

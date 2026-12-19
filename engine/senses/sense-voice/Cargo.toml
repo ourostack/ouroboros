@@ -1,6 +1,6 @@
 [package]
 name = "sense-voice"
-description = "Voice sense: thin Twilio Media Streams and OpenAI Realtime SIP adapter built on ouro-sense-sdk and ouro-voice-sense"
+description = "Voice sense: phone calls over Twilio Media Streams with OpenAI Realtime as ears and voice, built on ouro-sense-sdk and ouro-voice-sense"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -18,18 +18,18 @@ path = "src/main.rs"
 ouro-sense-sdk.workspace = true
 ouro-voice-sense.workspace = true
 base64 = "0.22"
+httparse = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 serde.workspace = true
 serde_json.workspace = true
 sha1 = "0.10"
-sha2.workspace = true
-subtle = "2"
-thiserror.workspace = true
-tiny_http = "0.12"
+tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
+ureq = { workspace = true }
 url = "2"
+webpki-roots = "0.26"
 
 [dev-dependencies]
 tempfile.workspace = true
-ureq = { workspace = true }
 
 [lints]
 workspace = true
