@@ -731,7 +731,7 @@ impl Conversation {
 }
 
 #[test]
-fn the_next_turn_carries_the_tracked_promise_and_the_relevant_episode_while_system_stays_fixed() {
+fn the_next_turn_carries_the_tracked_promise_and_no_episode_while_system_stays_fixed() {
     let decided = format!("We decided to use the March numbers because they are final. {PROMISE}");
     let c = Conversation::new(&[&decided, "On track: the draft goes out tomorrow morning."]);
     c.sam_says("Can you draft the quarterly report for the board?");
@@ -784,19 +784,15 @@ fn the_next_turn_carries_the_tracked_promise_and_the_relevant_episode_while_syst
         ctx.find(needle)
             .unwrap_or_else(|| panic!("missing `{needle}` in:\n{ctx}"))
     };
-    // The promise comes first, cited and dated; then the episode this message is about, cited,
-    // and not the unrelated one.
+    // The promise, cited and dated; episodes are recalled on request, never injected.
     let obligation = format!("[obligation:{promise} status=pending]");
     assert!(at("friend_context: Sam Rivera [friend:friend-sam]") < at("open_items (1"));
     assert!(at("open_items (1") < at(PROMISE.trim_end_matches('.')));
     assert!(at(PROMISE.trim_end_matches('.')) < at(&obligation));
     assert!(ctx.contains("(due: 2026-12-11)"), "{ctx}");
-    assert!(at(&obligation) < at("relevant_episodes:"));
-    assert!(at("relevant_episodes:") < at(&format!("[episode:{episode} 2026-12-10]")));
-    assert!(
-        !ctx.contains("harbor"),
-        "an unrelated episode rode along:\n{ctx}"
-    );
+    for injected in ["episodes:", episode.as_str(), "harbor"] {
+        assert!(!ctx.contains(injected), "`{injected}` injected:\n{ctx}");
+    }
 
     // `system` is the same bytes on both turns and holds none of it; the first turn goes out
     // again exactly as it was first sent, its own evidence and all.

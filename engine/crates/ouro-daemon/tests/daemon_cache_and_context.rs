@@ -369,7 +369,6 @@ fn system_stays_byte_identical_across_turns_and_turn_evidence_rides_on_the_user_
         "sender: Alex Synthetic (friend_id: friend-alex)",
         "trust: Family",
         "friend_context:",
-        "preferences: plain text replies",
     ] {
         assert!(
             evidence1.contains(line),

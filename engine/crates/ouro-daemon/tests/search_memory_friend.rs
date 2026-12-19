@@ -260,8 +260,7 @@ fn friend_context_auto_surfaces_in_turn_context_without_breaking_prompt_cache() 
             "name": "Ari Mendelow",
             "relationship": "creator",
             "trustLevel": "family",
-            "preferences": ["no emojis", "concise status"],
-            "notes": "Secret check: leak-me-not-555"
+            "preferences": ["no emojis", "concise status"]
         })
         .to_string(),
     );
@@ -309,7 +308,7 @@ fn friend_context_auto_surfaces_in_turn_context_without_breaking_prompt_cache() 
             "care-1",
             &json!({
                 "person": "Ari",
-                "summary": "Preserve prompt cache Breakpoint 1"
+                "summary": "Preserve prompt cache Breakpoint 1 (secret check: leak-me-not-555)"
             }),
         )
         .unwrap();
@@ -382,11 +381,9 @@ fn friend_context_auto_surfaces_in_turn_context_without_breaking_prompt_cache() 
     let volatile_ari = turn_context(&seen[0]);
     assert!(volatile_ari.contains("friend_context:"), "{volatile_ari}");
     assert!(volatile_ari.contains("Ari Mendelow"), "{volatile_ari}");
-    assert!(volatile_ari.contains("no emojis"), "{volatile_ari}");
-    assert!(
-        volatile_ari.contains("Prefers Rust v2 updates with concrete test counts"),
-        "{volatile_ari}"
-    );
+    for injected in ["no emojis", "Prefers Rust v2 updates"] {
+        assert!(!volatile_ari.contains(injected), "{volatile_ari}");
+    }
     assert!(
         volatile_ari.contains("[obligation] Follow up with Ari on search benchmarks"),
         "{volatile_ari}"
