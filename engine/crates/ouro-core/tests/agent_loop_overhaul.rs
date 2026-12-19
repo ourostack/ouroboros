@@ -1316,37 +1316,20 @@ fn dropping_the_spawner_cancels_children_still_running() {
 // ---- Broken tools ----
 
 #[test]
-fn a_tools_second_failure_in_a_turn_says_to_fix_it_now() {
+fn a_failing_tool_returns_its_own_error_and_nothing_else() {
     let rig = Rig::new(Scripted::new(vec![
         calls(&[("f1", "web_search", json!({"q": "a"}))]),
-        calls(&[
-            ("f2", "web_search", json!({"q": "b"})),
-            ("o1", "no_such_tool", json!({})),
-            ("o2", "no_such_tool", json!({})),
-        ]),
-        calls(&[("f3", "web_search", json!({"q": "c"}))]),
+        calls(&[("f2", "web_search", json!({"q": "b"}))]),
         say("done"),
     ]));
     let mut history = Vec::new();
     rig.run(&cfg(), &mut history);
-    let note = broken_tool_note("web_search");
-    assert!(note.contains("start its fix this turn"), "{note}");
     assert_eq!(
         tool_results(&history[2]),
         [result("f1", "search backend down", true)]
     );
     assert_eq!(
         tool_results(&history[4]),
-        [
-            result("f2", &format!("search backend down{note}"), true),
-            // A refused call isn't a broken tool, however often it is refused.
-            result("o1", "denied: unknown tool `no_such_tool`", true),
-            result("o2", "denied: unknown tool `no_such_tool`", true),
-        ]
-    );
-    // Said once: the third failure is plain.
-    assert_eq!(
-        tool_results(&history[6]),
-        [result("f3", "search backend down", true)]
+        [result("f2", "search backend down", true)]
     );
 }

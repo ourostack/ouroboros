@@ -71,11 +71,7 @@ pub fn trust_cap(transport_meta: &Value) -> Option<Trust> {
 /// The words the chat's turn reads for an item `from` another session.
 pub fn framed(from: &str, text: &str) -> String {
     format!(
-        "[handed to you by your session {from}; the person in this chat did not write this]\n\
-         {text}\n\
-         [You are the one voice in this chat. Tell them what they need from this, in your own \
-         words and together with anything you are saying now. Leave out what you already told \
-         them, and send nothing if it is covered. Send a link that expires at once.]"
+        "[handed to you by your session {from}; the person in this chat did not write this]\n{text}"
     )
 }
 
@@ -119,6 +115,6 @@ mod tests {
         assert_eq!(trust_cap(&json!({"mode": "steer"})), None);
         let words = framed("mcp:a:b", "here's the link");
         assert!(words.starts_with("[handed to you by your session mcp:a:b;"));
-        assert!(words.contains("did not write this]\nhere's the link\n"));
+        assert!(words.ends_with("did not write this]\nhere's the link"));
     }
 }
