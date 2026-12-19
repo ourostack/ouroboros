@@ -1,0 +1,3 @@
+- The Butler can read and close its own failure reports with a new `failure_reports` tool. It lists its reports, shows one report's state, recipients and when each copy was sent and picked up, and closes a report it fixed itself, with a reason. Copies nobody has picked up are withdrawn. It works in sweeps and in turns with the owner or a family peer agent.
+- A failure report that reaches a newly added recipient after it was filed now says it is old, when it was filed, and that it may already be handled. Closed and fixed reports are never sent to new recipients.
+- `media_search` library matches now include `has_file` and `monitored`, so the Butler can check a `reject_file` worked: file gone, title still monitored.

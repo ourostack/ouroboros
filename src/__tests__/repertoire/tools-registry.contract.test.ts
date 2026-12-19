@@ -268,7 +268,10 @@ describe("tool registry contract", () => {
     // Added in identity link codes: 1 family-only tool that issues a one-time link code
     expect(names).toContain("friend_link_code");
 
-    // Exact count: 110 tools
-    expect(names).toHaveLength(110);
+    // Added with the Butler closing its own reports: failure_reports reads and closes the agent's own failure reports
+    expect(names).toContain("failure_reports");
+
+    // Exact count: 111 tools
+    expect(names).toHaveLength(111);
   });
 });
