@@ -1,0 +1,1 @@
+An old message no longer comes back hours later as if it were new. When a sense reconnects, the host replays turns that never finished. A turn that had already run once, whose last attempt is more than 30 minutes old, and whose answer never landed, is now given up with an alert instead of run again. A message that was never started is still answered, however old.

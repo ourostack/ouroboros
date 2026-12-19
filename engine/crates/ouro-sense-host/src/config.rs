@@ -79,6 +79,11 @@ pub struct HostConfig {
     /// The oldest an unconfirmed answer may be and still be resent on its own. Older, the host
     /// gives it up and tells the agent instead of sending a stale reply out of the blue.
     pub outbound_resend_window_ms: u64,
+    /// The oldest a turn's last attempt may be and still be replayed when its sense
+    /// reconnects. Older, the host abandons it and raises an alert instead of answering a
+    /// message again, out of the blue, hours after it was sent. A turn that never started is
+    /// replayed whatever its age.
+    pub turn_replay_window_ms: u64,
     /// Scrubs why a turn failed before it is stored or logged. The daemon passes its own, which
     /// also knows the vault's values.
     pub redactor: Arc<SecretRedactor>,
@@ -99,6 +104,7 @@ impl HostConfig {
             outage_replay: OutageReplayPolicy::default(),
             outbound_retry_ms: vec![1_000, 4_000, 15_000],
             outbound_resend_window_ms: 600_000,
+            turn_replay_window_ms: 1_800_000,
             redactor: Arc::new(SecretRedactor::new()),
         }
     }

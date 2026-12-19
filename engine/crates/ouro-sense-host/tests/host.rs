@@ -973,6 +973,36 @@ fn a_turn_answered_before_a_crash_is_completed_on_recovery_and_never_runs_again(
 }
 
 #[test]
+fn a_stale_unanswered_turn_is_abandoned_on_reconnect_and_a_recent_one_replays() {
+    let (runner, runs) = counting_runner(|_, _| TurnReply::Text("an answer".into()));
+    let rig = rig_with(runner, |_| {});
+    // Ran once, long ago (t=1 on the system clock), crashed, never answered.
+    let stale = journal_turn(&rig, "chat", &dm("stale", "old message"));
+    rig.store.begin_turn(&stale, 3, 1).unwrap();
+    // Ran once just now, crashed, never answered.
+    let recent = journal_turn(&rig, "chat", &dm("recent", "new message"));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    rig.store.begin_turn(&recent, 3, now).unwrap();
+
+    let (client, rec) = connected(&rig, text_caps());
+    wait_for("recent turn completed", || {
+        turn_status(&rig, &recent) == Some(TurnStatus::Completed)
+    });
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(turn_status(&rig, &stale), Some(TurnStatus::Abandoned));
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        1,
+        "only the recent turn runs again"
+    );
+    assert_eq!(rec.texts(), vec!["an answer".to_string()]);
+    client.shutdown();
+}
+
+#[test]
 fn an_answer_confirmed_by_the_same_key_retry_completes_its_turn_without_a_rerun() {
     let (runner, runs) = counting_runner(|_, _| TurnReply::Text("a second answer".into()));
     let rig = rig_with(runner, |_| {});

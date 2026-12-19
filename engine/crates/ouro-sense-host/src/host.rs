@@ -3603,12 +3603,17 @@ impl Host {
             for key in turns.abandoned {
                 self.alert("turn_abandoned", &key, "too many failed attempts");
             }
-            replays.extend(
-                turns
-                    .replay
-                    .into_iter()
-                    .filter_map(|t| replay_job(sense_id, t)),
-            );
+            let stale_before = self
+                .now()
+                .saturating_sub(self.inner.config.turn_replay_window_ms);
+            for t in turns.replay {
+                if self.is_stale_unanswered(&t, stale_before) {
+                    let _ = store.fail_turn(&t.inbound_key, STALE_TURN_REASON, 0);
+                    self.alert("turn_abandoned", &t.inbound_key, STALE_TURN_REASON);
+                    continue;
+                }
+                replays.extend(replay_job(sense_id, t));
+            }
         }
         (retries, replays)
     }
@@ -3854,6 +3859,18 @@ impl Host {
         (claimed, turns)
     }
 
+    /// Whether a turn recovery handed back already ran, last started before `stale_before`,
+    /// and has no answer that landed or is still in flight. Such a turn is not replayed: its
+    /// message would come back, out of the blue, long after the person sent it. A turn that
+    /// never started is never stale, and an answered or in-flight one is left to
+    /// [`Self::replay`], which completes or defers it.
+    fn is_stale_unanswered(&self, t: &ReplayTurn, stale_before: u64) -> bool {
+        t.attempts > 0
+            && t.last_started_ms.is_some_and(|s| s < stale_before)
+            && !self.answered(&t.inbound_key)
+            && !self.has_unresolved_approval_outbound(&t.inbound_key)
+    }
+
     /// Whether some `out:<turn>:<n>` holds a receipt: the turn's answer reached the person.
     fn answered(&self, turn_key: &str) -> bool {
         (1u32..)
@@ -4058,6 +4075,10 @@ fn notice_key(turn_key: &str, attempt: u32, n: u32) -> String {
 fn sense_pause_flag(sense_id: &str) -> String {
     format!("paused:{sense_id}")
 }
+
+/// Why a recovered turn whose last attempt is older than the replay window is abandoned.
+const STALE_TURN_REASON: &str =
+    "its last attempt is older than the replay window; not answering it again";
 
 /// The job that runs `t`, a turn recovery handed back, again through `sense_id`. A replayed
 /// message runs as its own turn: the turn it steered is gone, while its ingress-time approval

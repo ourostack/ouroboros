@@ -84,6 +84,9 @@ pub struct ReplayTurn {
     pub transport: String,
     pub payload: Value,
     pub attempts: u32,
+    /// When the turn's last attempt started, if it ever did. Lets a caller tell a message
+    /// that was never answered from one that already ran and is only now being recovered.
+    pub last_started_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -514,7 +517,7 @@ impl ArcStore {
     ) -> Result<TurnRecovery> {
         self.transaction(|tx| {
             let mut stmt = tx.conn().prepare(
-                "SELECT t.inbound_key, t.attempts, i.transport, i.payload \
+                "SELECT t.inbound_key, t.attempts, i.transport, i.payload, t.last_started_ms \
                  FROM turn_attempts t JOIN inbound_journal i ON i.idempotency_key = t.inbound_key \
                  WHERE t.status IN ('pending','running') ORDER BY i.seq",
             )?;
@@ -525,12 +528,13 @@ impl ArcStore {
                         r.get::<_, i64>(1)?,
                         r.get::<_, String>(2)?,
                         r.get::<_, String>(3)?,
+                        r.get::<_, Option<i64>>(4)?,
                     ))
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             drop(stmt);
             let mut out = TurnRecovery::default();
-            for (key, attempts, transport, payload) in rows {
+            for (key, attempts, transport, payload, last_started_ms) in rows {
                 let attempts =
                     u32::try_from(from_i64(attempts, "turn_attempts", &key, "attempts")?).map_err(
                         |_| corrupt("turn_attempts", &key, "attempts out of range".into()),
@@ -542,6 +546,7 @@ impl ArcStore {
                     transport,
                     payload,
                     attempts,
+                    last_started_ms: last_started_ms.and_then(|v| u64::try_from(v).ok()),
                 };
                 if !claim(&turn) {
                     continue;
