@@ -66,7 +66,7 @@ Hypothesis (Ari, 2026-12-19): summarizing in place fits sessions that get cleare
 | turns 0–443 | 4,442 chars | Rebuilt mostly from the latest work |
 | turns 0–798 | 4,532 chars | Today's summary (case study below) |
 
-- **Every open ask from the first summary was gone in the next one and never came back.** That covers the Spoonjoy sign-off, ghcr visibility, HEY mail and npm trusted publishing. ("2FA" reappears in today's summary only because Ari raised npm again.) Some may have been finished in between; the summaries don't say.
+- **Every open ask from the first summary was gone in the next one and never came back.** That covers the Spoonjoy sign-off, ghcr visibility, HEY mail and npm trusted publishing. ("2FA" reappears in today's summary only because Ari raised npm again.) Slugger checked them against its notes on 12-19: the Spoonjoy release had shipped, but ghcr visibility and the npm promise to Ari were still open, and HEY could not be confirmed. So the summaries dropped live obligations, not just finished ones.
 - **All four are in slugger's own diary** (entries for 2026-12-16 to 12-19). What slugger wrote down survived; what was left to the summary did not.
 - **Five compactions ran in 17 minutes** (12:38–12:55 on 12-16), three of them over one or two messages. Each pass summarized the summary before it.
 - **Facts from one span live one pass.** The trip details (where Ari was, what not to suggest again, a standing rule about images) appear only in the summary for turns 444–631 and are gone in the next.
