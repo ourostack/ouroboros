@@ -251,6 +251,33 @@ describe("the shared inbound journal", () => {
     })
   })
 
+  it("flush waits for every async spoke write started so far", async () => {
+    const root = agentRoot()
+    const journal = openInboundJournal<{ text: string }>(root, "test-sense")
+    journal.record("message-1", { text: "hello" })
+    const realWrite = atomicFile.writeJsonAtomic
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    vi.spyOn(atomicFile, "writeJsonAtomic").mockImplementationOnce(async (filePath, value) => {
+      started.resolve()
+      await release.promise
+      return realWrite(filePath, value)
+    })
+
+    const note = journal.markSpokeAsync("message-1", turnSpoke("speech:speak", "One."))
+    await started.promise
+    let flushed = false
+    const flush = journal.flush().then(() => { flushed = true })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(flushed).toBe(false)
+
+    release.resolve()
+    await flush
+    expect(journal.get("message-1")?.spoke).toBe(true)
+    await note
+    await expect(journal.flush()).resolves.toBeUndefined()
+  })
+
   it("does not leave a pending file behind when settle runs while an async spoke write is in flight", async () => {
     const root = agentRoot()
     const journal = openInboundJournal<{ text: string }>(root, "test-sense")
