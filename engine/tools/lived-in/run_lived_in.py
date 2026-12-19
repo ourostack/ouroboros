@@ -3830,7 +3830,7 @@ def scenario_s(ctx: Context) -> ScenarioResult:
         model_calls = len(w.model.requests) - model_calls
         promised = owner("obligations", "obligations")
         found = owner("memory_search", "memory", "search", "coffee")
-        # 3. The friend writes again: the agent's next turn recalls what reflection kept.
+        # 3. The friend writes again: what reflection kept stays out of the turn until asked for.
         w.deliver("li-s-2", follow)
         answered = w.wait_reply("li-s-2", follow_answer)
         asked = w.model.requests_where(when_user_ends_with(follow))
@@ -3928,12 +3928,11 @@ def scenario_s(ctx: Context) -> ScenarioResult:
                 f"the promise and shows the key as {REDACTED_KEY}" if searched
                 else f"memory search coffee --json exited {found['exit']} with hits "
                      f"{json.dumps(hits)[:800]}")
-        recalled = answered and block is not None \
-            and f"[episode:{eid} " in block and REDACTED_KEY in block and key not in block
-        r.check("next_turn_recalls_it", recalled,
-                "the friend's next message reached the model with the episode holding the "
-                f"promise in its turn context, the key shown there as {REDACTED_KEY}, and the "
-                "friend got the answer" if recalled
+        # Episodes are recalled on request (memory search, recall_memory), never injected.
+        quiet = answered and block is not None and "[episode:" not in block and key not in block
+        r.check("next_turn_injects_no_episode", quiet,
+                "the friend's next message reached the model with no episode in its turn "
+                "context and no pasted key, and the friend got the answer" if quiet
                 else f"answered: {answered}; the next turn's context was "
                      f"{(block or '')[:900]!r}"
                      + ("; it held the pasted key" if block and key in block else ""))
