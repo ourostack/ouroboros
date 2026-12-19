@@ -487,14 +487,14 @@ fn the_ouro_v2_binary_boots_a_synthetic_bundle_end_to_end() {
         "--session",
         "t",
         "--message",
-        r#"/tool arc_upsert {"kind":"cares","id":"c-9","body":{"title":"written by a turn"}}"#,
+        r#"/tool track_promise {"action":"open","promise":"written by a turn"}"#,
         "--json",
     ]);
     let v: Value = serde_json::from_slice(&tool.stdout).unwrap();
     assert_eq!(v["data"]["status"], "completed", "{v}");
     let s: Value =
         serde_json::from_slice(&run_bin(&["status", "--bundle", b, "--json"]).stdout).unwrap();
-    assert_eq!(s["data"]["state"]["records"]["cares"], 1);
+    assert_eq!(s["data"]["state"]["records"]["obligations"], 1, "{v}");
 }
 
 fn serve(command: &str, bundle: &str, requests: &[Value]) -> Vec<Value> {

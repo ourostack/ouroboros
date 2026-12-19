@@ -17,7 +17,7 @@
 //! never runs on a stale copy when no chat turn came between. A habit paused or edited in
 //! `habits/<id>.md` is synced before anything is chosen to run, and a habit whose file was
 //! removed, or no longer defines a habit, is retired from `ouro.db` and logs
-//! `daemon.habit_retired`. A habit saved any other way, such as with `arc_upsert`, is left alone.
+//! `daemon.habit_retired`. A habit saved any other way is left alone.
 //!
 //! Two opt-in behaviors, both off by default. `agent.json`'s `scheduler` block turns them on
 //! ([`SchedulerConfig::from_bundle`], which `ControlServer` starts its scheduler with), and each
@@ -365,7 +365,7 @@ pub(crate) struct RetiredHabit {
 
 /// The file in `habits/` a habit record was synced from. The sync stores it as `file`, with
 /// `source` set to `habits/<file>`, under the file's name without `.md` as the habit's id. A
-/// habit saved any other way, such as with `arc_upsert`, names no such file.
+/// habit saved any other way names no such file.
 fn synced_habit_file(rec: &Record) -> Option<&str> {
     let file = rec.body.get("file").and_then(Value::as_str)?;
     let source = rec.body.get("source").and_then(Value::as_str)?;
@@ -1109,7 +1109,8 @@ impl BackgroundScheduler {
                     .attr("logs_cut", swept.logs_cut as u64)
                     .attr("bytes_freed", swept.bytes_freed)
                     .attr("promises_lapsed", promises.lapsed.len() as u64)
-                    .attr("promises_pruned", promises.pruned as u64),
+                    .attr("promises_pruned", promises.pruned as u64)
+                    .attr("intentions_lapsed", promises.intentions_lapsed as u64),
             );
         }
     }

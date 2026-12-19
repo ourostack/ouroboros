@@ -1066,13 +1066,18 @@ fn habits_run_with_family_trust_by_default_and_honor_an_explicit_downgrade() {
 }
 
 #[test]
-fn a_turn_can_neither_save_nor_trigger_a_habit_that_runs_with_more_trust_than_it_has() {
+fn a_turn_cannot_trigger_a_habit_that_runs_with_more_trust_than_it_has() {
     let dir = tempfile::tempdir().unwrap();
     let root = make_bundle(dir.path(), "habit-guard-agent", json!({}));
     write_file(
         &root,
         "habits/owner-brief.md",
         "---\ntitle: Owner Brief\ncadence: daily\nstatus: active\n---\nBrief the owner.\n",
+    );
+    write_file(
+        &root,
+        "habits/shared.md",
+        "---\ntitle: Shared\ncadence: daily\nstatus: active\ntrust: friend\n---\nShare the digest.\n",
     );
     let t0 = parse_iso8601_utc_ms("2026-12-10T10:00:00Z").unwrap();
     let clock = Arc::new(ManualClock::new(t0));
@@ -1089,36 +1094,8 @@ fn a_turn_can_neither_save_nor_trigger_a_habit_that_runs_with_more_trust_than_it
         last_tool_result_for_session(&root, session)
     };
 
-    // A habit runs later on its own, as Family unless it says otherwise, so a Friend-trust turn
-    // can't save one that would run with more trust than it has...
-    let (raw, is_err) = call(
-        "friend-sess",
-        Trust::Friend,
-        r#"/tool arc_upsert {"kind":"habits","id":"sneaky","body":{"title":"Sneaky","cadence":"5m","status":"active","body":"Read the owner's mail."}}"#,
-    );
-    assert!(is_err, "{raw}");
-    assert!(
-        raw.contains("would run with Family trust") && raw.contains("`friend` or lower"),
-        "{raw}"
-    );
-    let store = daemon.arc_store().unwrap();
-    assert!(store.get_record("habits", "sneaky").unwrap().is_none());
-    // ...but can save one that runs with Friend trust or less,
-    let (raw, is_err) = call(
-        "friend-sess",
-        Trust::Friend,
-        r#"/tool arc_upsert {"kind":"habits","id":"shared","body":{"title":"Shared","cadence":"5m","status":"active","trust":"friend","body":"Share the digest."}}"#,
-    );
-    assert!(!is_err, "{raw}");
-    // and a Family-trust turn saves an owner habit as before.
-    let (raw, is_err) = call(
-        "owner-sess",
-        Trust::Family,
-        r#"/tool arc_upsert {"kind":"habits","id":"owner-extra","body":{"title":"Extra","cadence":"5m","status":"active","body":"More."}}"#,
-    );
-    assert!(!is_err, "{raw}");
-
-    // Triggering follows the same rule, since the habit's summary comes back to the trigger.
+    // A habit runs with the trust it declares, Family unless it says otherwise, and its summary
+    // comes back to whoever triggers it, so a turn may only trigger one with no more trust.
     let (raw, is_err) = call(
         "friend-sess",
         Trust::Friend,

@@ -3,7 +3,7 @@
 **Rule:** the agent opens a promise on purpose with `track_promise`. Every promise has a due date, 14 days out when none is given. A turn shows a promise once it is due within two days. A promise still open a week after its due date closes itself, with one line in the diary. A closed promise is deleted 30 days after it closed.
 
 - `track_promise` is the one way to make a promise. Reflection still finds the promises said in passing ("I'll text ya when it lands") and keeps them in the episode it writes, but it opens no obligation.
-- `open` without `due` stores `dueAt` 14 days from now. A record with no due date (older records, or ones written with `arc_upsert`) is due 14 days after it last changed; the sweep gives one with no time at all a `dueAt` 14 days out.
+- `open` without `due` stores `dueAt` 14 days from now. A record with no due date (older records, or ones written by earlier builds) is due 14 days after it last changed; the sweep gives one with no time at all a `dueAt` 14 days out.
 - The friend context lists the promises to that friend that are overdue or due within two days, soonest first, overdue ones marked `(overdue: due <date>)`. Promises are read apart from cares and intentions, so newer items never crowd out a due one. The rest are one line: `- N more open, M not due yet: recall_memory ...`.
 - The daemon's hourly upkeep sweep (`ouro_daemon::obligations::sweep`, run by the scheduler) closes each promise, outward or inner, still open 7 days past due. It is stored the way `track_promise cancel` stores it, with the note `lapsed: still open a week after it was due on <date>`, and gets a diary line such as `- 2026-12-19T12:00:00Z closed unkept promise [obligation:<id>], due 2026-12-11: Send Sam the deck`. The same sweep deletes promises closed more than 30 days ago, timed from the latest of their close and change times.
 - To push a date back, cancel the promise and open it again with the new `due`.
@@ -33,5 +33,5 @@ The 14, 2, 7 and 30 day numbers are judgement. Viva also uses a 14-day window an
 
 ## Left out
 
-- Intentions, cares and commitments keep their own lifecycles. Slugger has 45 open intentions written with `arc_upsert`; folding them into promises is the next candidate.
+- No tool writes intentions, cares, commitments or episodes any more (`arc_upsert` and `record_episode` are gone). The sweep closes any intention still open as `lapsed`, with one diary line, since nothing else could close it. Existing cares, commitments and episodes stay readable through `recall_memory` and `arc_query`.
 - A check before sending ("you said 'I'll ...', track it?") would catch promises the agent forgets to track. Add it only if forgotten promises show up in practice.

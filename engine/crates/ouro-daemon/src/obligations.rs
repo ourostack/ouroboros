@@ -5,10 +5,13 @@
 //! changed. A turn shows it once it is due within [`DUE_SOON_MS`]. One still open
 //! [`LAPSE_AFTER_DUE_MS`] past due closes itself, with one diary line, and a closed one is
 //! deleted [`PRUNE_CLOSED_AFTER_MS`] after it closed, so the table never grows without bound.
+//!
+//! No tool writes `intentions` any more, so the sweep closes any still open as `lapsed`, with
+//! one diary line for them all: nothing could ever close them otherwise.
 
 use ouro_arc::{
-    ArcStore, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, day_from_ms, format_iso8601_utc,
-    lifecycle_open, parse_iso8601_utc_ms, record_due_ms, record_time_ms,
+    ArcStore, KIND_INTENTIONS, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, day_from_ms,
+    format_iso8601_utc, lifecycle_open, parse_iso8601_utc_ms, record_due_ms, record_time_ms,
 };
 use ouro_mind::{DeskKind, DeskRecord};
 use serde_json::{Value, json};
@@ -61,6 +64,8 @@ pub struct Swept {
     pub lapsed: Vec<String>,
     /// Closed promises deleted.
     pub pruned: usize,
+    /// Open intentions closed as `lapsed`.
+    pub intentions_lapsed: usize,
 }
 
 /// When a closed promise last changed: the latest of its close and change times, so one closed
@@ -142,13 +147,42 @@ pub fn sweep(arc: &ArcStore, bundle_root: &Path, now_ms: u64) -> Swept {
             }
         }
     }
-    if !swept.lapsed.is_empty() {
+    for record in arc.list(KIND_INTENTIONS).unwrap_or_default() {
+        if lifecycle_open(KIND_INTENTIONS, &record.body) != Some(true) {
+            continue;
+        }
+        let mut body = record.body;
+        let Some(obj) = body.as_object_mut() else {
+            continue;
+        };
+        obj.insert("status".into(), json!("lapsed"));
+        obj.insert("updatedAt".into(), json!(now));
+        obj.insert(
+            "latestNote".into(),
+            json!("lapsed: no tool updates intentions; promises are kept with track_promise"),
+        );
+        if arc
+            .cas_update(KIND_INTENTIONS, &record.id, record.generation, &body)
+            .is_ok()
+        {
+            swept.intentions_lapsed += 1;
+        }
+    }
+    let mut lines = swept.lapsed.clone();
+    if swept.intentions_lapsed > 0 {
+        lines.push(format!(
+            "- {now} closed {} open intention(s) as lapsed: no tool updates intentions any more, \
+             and promises are kept with track_promise",
+            swept.intentions_lapsed
+        ));
+    }
+    if !lines.is_empty() {
         // The closures are in the store either way; a diary that cannot be written only loses
         // the lines, which the records' `latestNote` also says.
         let _ = DeskRecord::new(bundle_root).append(
             DeskKind::Diary,
             &day_from_ms(now_ms),
-            &swept.lapsed.join("\n"),
+            &lines.join("\n"),
         );
     }
     swept
@@ -164,6 +198,43 @@ mod tests {
 
     fn diary(root: &Path) -> String {
         std::fs::read_to_string(root.join("desk/_record/diary/2026-12-19.md")).unwrap_or_default()
+    }
+
+    #[test]
+    fn open_intentions_lapse_once_with_one_diary_line_and_closed_ones_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let arc = ArcStore::open_bundle(root).unwrap();
+        let put = |id: &str, status: &str| {
+            arc.put_record(KIND_INTENTIONS, id, &json!({"title": id, "status": status}))
+                .unwrap();
+        };
+        put("int-a", "active");
+        put("int-b", "open");
+        put("int-gone", "dismissed");
+        let swept = sweep(&arc, root, NOW);
+        assert_eq!(swept.intentions_lapsed, 2);
+        let status = |id: &str| arc.get_record(KIND_INTENTIONS, id).unwrap().unwrap().body;
+        assert_eq!(status("int-a")["status"], "lapsed");
+        assert!(
+            status("int-a")["latestNote"]
+                .as_str()
+                .unwrap()
+                .contains("track_promise")
+        );
+        assert_eq!(status("int-gone")["status"], "dismissed");
+        assert_eq!(
+            lifecycle_open(KIND_INTENTIONS, &status("int-b")),
+            Some(false)
+        );
+        let diary = diary(root);
+        assert!(
+            diary.contains("closed 2 open intention(s) as lapsed"),
+            "{diary}"
+        );
+        // Nothing is left to close: a second sweep writes nothing.
+        assert_eq!(sweep(&arc, root, NOW).intentions_lapsed, 0);
+        assert_eq!(diary.matches("intention(s)").count(), 1);
     }
 
     #[test]

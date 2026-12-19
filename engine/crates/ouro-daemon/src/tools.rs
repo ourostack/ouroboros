@@ -1,5 +1,5 @@
 //! The daemon's built-in toolset: durable memory (`desk_record_write`, `friend_note_write`,
-//! `arc_upsert`, `desk_search`, `arc_query`), runtime introspection (`sense_status`), structured
+//! `desk_search`, `arc_query`), runtime introspection (`sense_status`), structured
 //! friction reporting and closing (`report_friction`, `resolve_friction`), proactive sense messaging (`send_message`), progressive-disclosure
 //! skills (`list_skills`, `load_skill`), sandboxed workspace shell + persistent `ouro-arc`
 //! background jobs (`ouro_tools::ShellTools`), confined filesystem tools (`ouro_tools::FsTools`),
@@ -19,13 +19,12 @@ use crate::mcp_client::McpClientTools;
 use crate::memory_tools::MemoryTools;
 use crate::outbound_record::OutboundRecorder;
 use crate::schedule_tools::{HabitRunnerSlot, ScheduleTools};
-use crate::scheduler::resolve_habit_trust;
 use child_registry::{ChildRegistry, ended};
 use ouro_arc::{
     ArcStore, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, KIND_CARES, KIND_COMMITMENTS,
-    KIND_EPISODES, KIND_HABITS, KIND_INTENTIONS, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER,
-    MAX_QUERY_BYTES_CAP, MAX_QUERY_ROWS_CAP, QUERYABLE_TABLES, QueryOptions, TableLookupFilter,
-    inspect_db_stats, query_readonly_sql, query_readonly_table,
+    KIND_EPISODES, KIND_INTENTIONS, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, MAX_QUERY_BYTES_CAP,
+    MAX_QUERY_ROWS_CAP, QUERYABLE_TABLES, QueryOptions, TableLookupFilter, inspect_db_stats,
+    query_readonly_sql, query_readonly_table,
 };
 use ouro_core::hooks::Hooks;
 use ouro_core::policy::{MemoryApprovalStore, PolicyEngine};
@@ -350,46 +349,6 @@ impl DaemonTools {
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
             .ok_or_else(|| format!("sense `{sense}` is not connected (no active sense host)"))
-    }
-
-    fn arc_upsert(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
-        let kind = input["kind"].as_str().ok_or("`kind` is required")?;
-        let id = input["id"].as_str().ok_or("`id` is required")?;
-        let body = input.get("body").ok_or("`body` is required")?;
-        if kind == KIND_HABITS {
-            // A habit runs on its own later, with the trust it declares (Family by default), so a
-            // turn may only save one that runs with no more trust than the turn itself has.
-            let habit_trust = resolve_habit_trust(body)?;
-            if habit_trust > ctx.trust {
-                return Err(format!(
-                    "habit `{id}` would run with {} trust, more than this {}-trust turn has; set \
-                     the body's `trust` to `{}` or lower, or save it from a Family-trust turn",
-                    crate::format_trust(habit_trust),
-                    crate::format_trust(ctx.trust),
-                    crate::format_trust(ctx.trust).to_ascii_lowercase()
-                ));
-            }
-        }
-        let opened;
-        let store: &ArcStore = match &self.store {
-            Some(s) => s.as_ref(),
-            None => {
-                opened = ArcStore::open_bundle(&self.bundle_root).map_err(|e| e.to_string())?;
-                &opened
-            }
-        };
-        let generation = match store.get_record(kind, id).map_err(|e| e.to_string())? {
-            Some(existing) => store
-                .cas_update(kind, id, existing.generation, body)
-                .map_err(|e| e.to_string())?,
-            None => store
-                .put_record(kind, id, body)
-                .map_err(|e| e.to_string())?,
-        };
-        if let Some(hook) = &self.on_arc_write {
-            hook();
-        }
-        Ok(format!("{kind}/{id} saved at generation {generation}"))
     }
 
     fn arc_query(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
@@ -801,20 +760,6 @@ impl ToolExecutor for DaemonTools {
             )
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
-                "arc_upsert",
-                "Create or atomically update one structured continuity record in `state/ouro.db` (such as `obligations`, `obligations/inner`, `cares`, `intentions`, `commitments`, `episodes`, `packets`, or `habits`). Accepts kind, id, and a JSON object body, returning the saved record path and monotonic generation while marking git-sync snapshots dirty. Mutates `ouro.db` and requires Friend or Family trust. Use arc_query to read existing rows before overwriting, track_promise to open or close a promise, and desk_record_write for freeform diary prose.",
-                json!({
-                    "type": "object",
-                    "required": ["kind", "id", "body"],
-                    "properties": {
-                        "kind": {"type": "string", "description": "Record kind (for example `obligations`, `obligations/inner`, `cares`, `intentions`, `commitments`, `episodes`, `packets`, or `habits`)."},
-                        "id": {"type": "string", "description": "Stable relative record identifier within the kind."},
-                        "body": {"type": "object", "description": "JSON object payload for the record."}
-                    }
-                }),
-            )
-            .with_effect(Effect::Write, false),
-            ToolDescriptor::new(
                 "desk_search",
                 "Case-insensitive exact substring search across `desk/_record/diary/`, `desk/_record/notes/` and the typed records in `state/ouro.db`. Returns up to 50 redacted snippets, each with where it came from.",
                 json!({
@@ -943,7 +888,6 @@ impl ToolExecutor for DaemonTools {
                     _ => Err("`friend` and `text` are required".into()),
                 }
             }
-            "arc_upsert" => self.arc_upsert(&call.input, ctx),
             "desk_search" => call.input["query"]
                 .as_str()
                 .ok_or_else(|| "`query` is required".to_string())
