@@ -493,3 +493,30 @@ fn invalid_lane_options_and_context_window_bounds_emit_non_blocking_diagnostics(
         Severity::Info
     );
 }
+
+#[test]
+fn keys_the_engine_does_not_read_each_get_a_warning() {
+    let (_dir, b) = bundle_with(serde_json::json!({
+        "outward": {"provider": "anthropic", "model": "claude-x"},
+        "inner": {"provider": "anthropic", "model": "claude-x"},
+        "context": {"maxTokens": 200000, "contextMargin": 20, "softCompactionRatio": 0.72},
+        "reflection": {"auto": true, "idelSeconds": 60},
+        "sync": {"enabled": true},
+        "tripsEnabled": false,
+    }));
+    let unread: Vec<&str> = b
+        .diagnostics()
+        .iter()
+        .filter(|d| d.code == codes::AGENT_JSON_KEY_UNREAD)
+        .map(|d| d.message.as_str())
+        .collect();
+    assert_eq!(
+        unread,
+        vec![
+            "`sync` in agent.json is not read by this engine and does nothing",
+            "`context.softCompactionRatio` in agent.json is not read by this engine and does nothing",
+            "`reflection.idelSeconds` in agent.json is not read by this engine and does nothing",
+        ]
+    );
+    assert!(!b.has_errors(), "an unread key is a warning, never a stop");
+}

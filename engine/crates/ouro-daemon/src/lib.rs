@@ -3141,6 +3141,29 @@ impl Daemon {
         }
     }
 
+    /// Logs each `agent.json` key the engine does not read as an `agent_json_key_unread`
+    /// warning, on stderr too (the daemon's log), so a setting that does nothing is seen at
+    /// startup. `doctor` lists the same keys.
+    pub fn log_unread_agent_json_keys(&self) {
+        let log = EchoSink::stderr(self.telemetry_sink(), Level::Warn);
+        for d in self
+            .bundle()
+            .diagnostics()
+            .iter()
+            .filter(|d| d.code == ouro_mind::diagnostics::codes::AGENT_JSON_KEY_UNREAD)
+        {
+            log.emit(
+                TelemetryEvent::new(
+                    "daemon",
+                    "agent_json_key_unread",
+                    Level::Warn,
+                    self.clock.now_ms(),
+                )
+                .attr("message", d.message.as_str()),
+            );
+        }
+    }
+
     pub fn migrate_arc(&self) -> Result<ImportReceipt> {
         let arc = self.arc_store()?;
         let receipt = import_v1_arc(self.bundle().root(), &arc)?;

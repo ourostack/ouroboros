@@ -1303,3 +1303,42 @@ fn doctor_names_a_lane_model_its_provider_does_not_offer_and_fails_open_otherwis
         assert!(model_offer_diagnostics(&agent, &creds, transport, clock.clone()).is_empty());
     }
 }
+
+#[test]
+fn doctor_and_the_startup_log_name_agent_json_keys_the_engine_does_not_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(
+        dir.path(),
+        &agent(json!({"context": {"maxTokens": 8000, "softCompactionRatio": 0.72}})),
+    );
+    let d = Daemon::open(&root).unwrap();
+    let doctor = d.doctor();
+    let unread: Vec<&Value> = doctor["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|x| x["code"] == "agent_json_key_unread")
+        .collect();
+    assert_eq!(unread.len(), 1, "{doctor}");
+    assert!(
+        unread[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("`context.softCompactionRatio`"),
+        "{doctor}"
+    );
+
+    d.log_unread_agent_json_keys();
+    let logged: Vec<_> = d
+        .telemetry()
+        .into_iter()
+        .filter(|e| e.name == "agent_json_key_unread")
+        .collect();
+    assert_eq!(logged.len(), 1);
+    assert!(
+        logged[0].attrs["message"]
+            .as_str()
+            .unwrap()
+            .contains("softCompactionRatio")
+    );
+}

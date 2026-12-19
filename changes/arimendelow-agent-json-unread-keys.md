@@ -1,0 +1,1 @@
+`ouro-v2 doctor` and the daemon's startup log now warn about each `agent.json` key the engine does not read, at the top level and inside `context` and `reflection`, for example `context.softCompactionRatio`. A misspelled or retired setting used to do nothing without a word; this is how v2 ignored `contextMargin` unnoticed.
