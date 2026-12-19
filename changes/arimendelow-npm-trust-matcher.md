@@ -1,0 +1,1 @@
+`npm run release:trust:repair` now recognises a trusted publisher that is already set up correctly. `npm trust list --json` reports the publish permission as `createPackage`, which the check didn't match, so every repair revoked a good record and created it again. Each of those changes cost the package owner another 2FA approval.
