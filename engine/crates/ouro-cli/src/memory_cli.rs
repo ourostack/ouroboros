@@ -1077,12 +1077,8 @@ pub(crate) fn friction_add(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResu
             on_disk["occurrences"]
         ),
     };
-    let text = match reply["next"].as_str() {
-        Some(next) => format!("{summary}\n{next}"),
-        None => summary.clone(),
-    };
     out.data = Some(reply);
-    finish(out, &text, &redactor)
+    finish(out, &summary, &redactor)
 }
 
 /// `ouro-v2 reflect <session-id>`.
