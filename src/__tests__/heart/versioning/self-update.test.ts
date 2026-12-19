@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest"
 import { PIN_MAX_AGE_MS, runSelfUpdate, type SelfUpdateDeps } from "../../../heart/versioning/self-update"
 import { createHash } from "crypto"
 import { GITHUB_DOWNLOAD_BASE, GITHUB_RELEASES_API, installRelease, lookupLatestRelease, type ReleaseLookup, type ReleaseSourceDeps } from "../../../heart/versioning/release-sources"
-import type { SelfUpdateState } from "../../../heart/versioning/update-state"
+import { formatUpdateStatusLine, type SelfUpdateState } from "../../../heart/versioning/update-state"
 import type { VersionIntent } from "../../../heart/versioning/version-intent"
 
 const NOW = Date.parse("2026-10-11T12:00:00.000Z")
@@ -232,6 +232,26 @@ describe("runSelfUpdate", () => {
     expect(result.outcome).toBe("deferred")
     expect(result.summary).toContain("tarball is not served yet")
     expect(m.state).toMatchObject({ failedVersions: [], consecutiveFailures: 0, detail: said })
+  })
+
+  it("flags, not defers, a run where every source failed and only the mirror said ETARGET", async () => {
+    const m = machine()
+    vi.mocked(m.deps.install).mockImplementationOnce(() => installRelease("0.1.0-alpha.896", lookup("0.1.0-alpha.896"), "/h", {
+      execFile: vi.fn(async (_command: string, args: string[]) => {
+        throw new Error(args.at(-1) === "@ouro.bot/cli@0.1.0-alpha.896" ? "npm error code ETARGET" : "npm error code ENOTCONN")
+      }),
+    }))
+
+    const result = await runSelfUpdate(m.deps)
+
+    expect(result.outcome).toBe("install-failed")
+    expect(m.state).toMatchObject({ outcome: "install-failed", consecutiveFailures: 1 })
+    expect(m.state?.detail).toBe("could not install 0.1.0-alpha.896 from any source (npm-registry: npm error code ETARGET; github: npm error code ENOTCONN; npmjs: npm error code ENOTCONN)")
+    expect(formatUpdateStatusLine(m.state, { now: NOW, updaterInstalled: true })).toContain("needs attention: install-failed")
+
+    const allNotServed = machine()
+    vi.mocked(allNotServed.deps.install).mockRejectedValueOnce(Object.assign(new Error("not yet"), { failures: ["npm-registry: npm error code ETARGET", "npmjs: npm error code ETARGET"] }))
+    expect((await runSelfUpdate(allNotServed.deps)).outcome).toBe("deferred")
   })
 
   it("still fails an install on a 404 that is not a tarball, or on another error", async () => {
