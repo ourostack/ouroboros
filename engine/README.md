@@ -55,7 +55,7 @@ Dependencies flow strictly downward and are enforced on every pull request by [`
 | `sense-imessage` | BlueBubbles REST + Webhook | Constant-time webhook verification, single trunk + lane metadata, tapback reactions, typing keepalives |
 | `sense-telegram` | Telegram Bot API | Webhook/long-polling, tokenized digest-bound inline approval cards (`<= 64` bytes), streaming edits |
 | `sense-mail` | Hosted `ouro-work-substrate` / IMAP / HEY | Canonical `RSA_PKCS1_OAEP_PADDING` (SHA-256) + AES-256-GCM, fail-closed auth quarantine; **embedded cleartext SMTP removed** |
-| `sense-voice` | Twilio Media Streams & OpenAI Realtime SIP | Typed `voice_pass`, `voice_send_dtmf`, `voice_end_call`, `response.cancel`, single-use call admission tokens, PSTN trust ceiling |
+| `sense-voice` | Twilio Media Streams bridged to OpenAI Realtime | Typed `voice_pass`, `voice_send_dtmf`, `voice_end_call`, `response.cancel`, single-use call admission tokens, PSTN trust ceiling |
 | `sense-a2a` | Signed Ed25519 / X25519 A2A + `friends-relay` | `did:key` + RFC 8785 JCS + XChaCha20-Poly1305 sealing, restart-safe replay seen-ledger, OS keychain/vault key custody |
 
 ## Quickstart (`ouro-v2`)

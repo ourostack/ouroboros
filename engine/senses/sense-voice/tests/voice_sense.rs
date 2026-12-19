@@ -128,7 +128,10 @@ fn voice_sense_wires_host_actions_barge_in_and_authenticated_audio_serving() {
         ),
         MediaFrameOutcome::Admitted { .. }
     ));
-    assert!(host.recv_method(method::INBOUND, Duration::from_secs(2)).is_some());
+    assert!(
+        host.recv_method(method::INBOUND, Duration::from_secs(2))
+            .is_some()
+    );
     let mut replay_call = None;
     assert_eq!(
         handle_media_stream_frame(

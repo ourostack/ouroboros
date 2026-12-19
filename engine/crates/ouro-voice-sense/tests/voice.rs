@@ -636,3 +636,34 @@ fn voice_edge_cases_energy_exhaustion_url_credentials_and_queued_flush() {
     assert_eq!(rid, "r-queued");
     assert!(dec.allowed);
 }
+
+#[test]
+fn mulaw_encoding_inverts_decoding_and_dtmf_plays_as_keypad_tones() {
+    use ouro_voice_sense::control::{MULAW_SILENCE, dtmf_frequencies, dtmf_mulaw};
+    use ouro_voice_sense::floor::{mulaw_rms_energy, mulaw_to_pcm16, pcm16_to_mulaw};
+
+    // Every mu-law byte survives a round trip (0x7f is the second encoding of zero).
+    for byte in 0..=255u8 {
+        let expected = if byte == 0x7f { 0xff } else { byte };
+        assert_eq!(
+            pcm16_to_mulaw(mulaw_to_pcm16(byte)),
+            expected,
+            "{byte:#04x}"
+        );
+    }
+    assert_eq!(pcm16_to_mulaw(i16::MIN), pcm16_to_mulaw(-32_635));
+
+    // Keys map to their row and column tones; anything else is a pause.
+    assert_eq!(dtmf_frequencies('5'), Some((770.0, 1336.0)));
+    assert_eq!(dtmf_frequencies('d'), Some((941.0, 1633.0)));
+    assert_eq!(dtmf_frequencies('*'), Some((941.0, 1209.0)));
+    assert_eq!(dtmf_frequencies('w'), None);
+
+    // Each key is 100 ms of tone then 60 ms of silence; `w` waits 500 ms.
+    let audio = dtmf_mulaw("1w#");
+    assert_eq!(audio.len(), 2 * (800 + 480) + 4_000);
+    assert!(mulaw_rms_energy(&audio[..800]) > 0.2);
+    assert!(audio[800..1_280].iter().all(|&b| b == MULAW_SILENCE));
+    assert!(audio[1_280..5_280].iter().all(|&b| b == MULAW_SILENCE));
+    assert!(mulaw_rms_energy(&audio[5_280..6_080]) > 0.2);
+}

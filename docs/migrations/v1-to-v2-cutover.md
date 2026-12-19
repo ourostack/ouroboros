@@ -195,7 +195,7 @@ The file is left holding only where the key went, so v1 can no longer sign with 
 
 ### 3.6 Voice (`sense-voice`)
 
-Keep phone calls off v2 for now. The `sense-voice` binary ships no live media bridge, so it refuses inbound Twilio and SIP calls, answers speech, hang-up and transfer with `UNSUPPORTED`, and reports `needs_config`.
+Start `sense-voice` with the daemon's socket and `voice` token, `--agent-id`, `--listen`, `--public-base-url` (the HTTPS address Twilio reaches), `--audio-root-dir`, and the agent's Twilio and OpenAI credentials from its vault: `--twilio-account-sid` (`voice.twilioAccountSid`), `--twilio-auth-token-file` (`voice.twilioAuthToken`) and `--openai-api-key-file` (an OpenAI key with Realtime access). Point the Twilio number's voice webhook at `<public-base-url>/incoming`. v1's SIP route is gone: drop `--openai-webhook-secret-file` and `--sip-uri`. Without the credentials the sense refuses calls and its health names the one that is missing. Placing outbound calls is not in v2 yet.
 
 ### 3.7 Shell Reach & Habit Trust (`human-choice`)
 
