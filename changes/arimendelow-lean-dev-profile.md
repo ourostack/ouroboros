@@ -1,0 +1,1 @@
+Debug and test builds of the Rust engine now keep only line tables for workspace crates and no debug info for dependencies. Backtraces still show file and line. Each build folder is about a quarter smaller (`cargo test -p ouro-daemon --no-run`: 2.2 GB to 1.7 GB), and rebuild time is unchanged.
