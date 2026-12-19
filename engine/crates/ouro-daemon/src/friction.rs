@@ -1,37 +1,16 @@
 //! The bundle's friction queue: `desk/_friction/<fingerprint>.json` records that
-//! `report_friction` writes, `resolve_friction` closes and the scheduler drains.
+//! `report_friction` writes and `resolve_friction` closes.
 //!
 //! A record is open until it is closed as `resolved` (fixed, or it no longer happens) or
 //! `drained` (handed to tracked work: an issue, a pull request or a task). Reporting it again
 //! reopens it, so a fix that didn't hold comes back instead of hiding.
-//!
-//! The drain uses Desk's thresholds and file: `desk/_meta/friction-drain.json` in the bundle has
-//! the schema of Desk's `_meta/friction-drain.json`. A drain is due when `max_open_items` records
-//! are open, `min_cluster_size` open records share a component, the oldest open record is
-//! `max_age_hours` old, one is `critical`, or a `medium` or worse one has sat open
-//! [`UNOWNED_AFTER_HOURS`] with no fix or lane linked. Then the scheduler wakes the agent with
-//! [`Backlog::drain_prompt`], unless the file sets `autonomous_drain: false`.
 
 use ouro_core::{OsRng, random_hex};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// The habit id the scheduler's drain runs and keeps its receipts under (`habit:friction-drain`).
-pub const DRAIN_HABIT_ID: &str = "friction-drain";
-/// Least time between two drains the scheduler starts, so a drain that leaves records open
-/// doesn't wake the agent again every tick.
-pub const DRAIN_COOLDOWN_MS: u64 = 6 * HOUR_MS;
-const HOUR_MS: u64 = 3_600_000;
-/// How long a `medium` or worse record may stay open, unfixed and unclaimed, before it alone
-/// makes a drain due: it is breaking work now, so it shouldn't wait for a count to cross.
-pub const UNOWNED_AFTER_HOURS: u64 = 2;
 const MAX_EVIDENCE: usize = 20;
-/// Most open records a drain prompt lists; the rest are counted.
-const MAX_PROMPT_RECORDS: usize = 40;
-const MAX_PROMPT_TEXT: usize = 300;
-
 /// How a record is closed.
 const CLOSED_STATUSES: [&str; 2] = ["resolved", "drained"];
 
@@ -263,7 +242,7 @@ pub(crate) fn close(
         write_entry(&dir, &file_name, &entry)?;
         closed.push(fp.clone());
     }
-    let backlog = Backlog::scan(bundle_root, now_ms);
+    let backlog = Backlog::scan(bundle_root);
     Ok(json!({
         "closed": closed,
         "status": status,
@@ -272,68 +251,15 @@ pub(crate) fn close(
     }))
 }
 
-/// Desk's drain thresholds, read from the bundle's `desk/_meta/friction-drain.json`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DrainConfig {
-    /// Whether the scheduler wakes the agent when a drain is due. Defaults to on: the bundle is
-    /// the agent's own desk, so its owner turns it off with `"autonomous_drain": false`.
-    pub autonomous_drain: bool,
-    pub min_cluster_size: u64,
-    pub max_open_items: u64,
-    pub max_age_hours: u64,
-}
-
-impl Default for DrainConfig {
-    /// Desk's `DEFAULT_DRAIN_THRESHOLDS`.
-    fn default() -> Self {
-        Self {
-            autonomous_drain: true,
-            min_cluster_size: 3,
-            max_open_items: 8,
-            max_age_hours: 72,
-        }
-    }
-}
-
-impl DrainConfig {
-    /// Reads the file as Desk does: a missing, unreadable or out-of-range value takes the default.
-    pub fn read(bundle_root: &Path) -> Self {
-        let raw = std::fs::read_to_string(bundle_root.join("desk/_meta/friction-drain.json"))
-            .ok()
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-            .unwrap_or(Value::Null);
-        let d = Self::default();
-        let int = |key: &str, fallback: u64, max: u64| {
-            raw.get(key)
-                .and_then(Value::as_u64)
-                .filter(|v| (1..=max).contains(v))
-                .unwrap_or(fallback)
-        };
-        Self {
-            autonomous_drain: raw
-                .get("autonomous_drain")
-                .and_then(Value::as_bool)
-                .unwrap_or(d.autonomous_drain),
-            min_cluster_size: int("min_cluster_size", d.min_cluster_size, 100),
-            max_open_items: int("max_open_items", d.max_open_items, 1000),
-            max_age_hours: int("max_age_hours", d.max_age_hours, 24 * 365),
-        }
-    }
-}
-
-/// The open records in `desk/_friction/`, oldest first, and why a drain is due, if it is.
+/// The records in `desk/_friction/`: the open ones, oldest first, and how many are closed.
 #[derive(Debug, Clone)]
 pub struct Backlog {
-    pub config: DrainConfig,
     pub open: Vec<Value>,
     pub closed: usize,
-    /// Each threshold crossed; empty when no drain is due.
-    pub reasons: Vec<String>,
 }
 
 impl Backlog {
-    pub fn scan(bundle_root: &Path, now_ms: u64) -> Self {
-        let config = DrainConfig::read(bundle_root);
+    pub fn scan(bundle_root: &Path) -> Self {
         let mut open = Vec::new();
         let mut closed = 0;
         let entries = std::fs::read_dir(friction_dir(bundle_root))
@@ -364,168 +290,19 @@ impl Backlog {
                 e["fingerprint"].as_str().unwrap_or("").to_string(),
             )
         });
-
-        let mut reasons = Vec::new();
-        let total = open.len() as u64;
-        if total >= config.max_open_items {
-            reasons.push(format!(
-                "{total} records are open (drain at {})",
-                config.max_open_items
-            ));
-        }
-        let mut clusters: BTreeMap<&str, u64> = BTreeMap::new();
-        for e in &open {
-            *clusters
-                .entry(e["component"].as_str().unwrap_or("unknown"))
-                .or_default() += 1;
-        }
-        for (component, count) in clusters {
-            if count >= config.min_cluster_size {
-                reasons.push(format!(
-                    "{count} open records share `{component}` (drain at {})",
-                    config.min_cluster_size
-                ));
-            }
-        }
-        if let Some(oldest) = open.first() {
-            let age_hours =
-                now_ms.saturating_sub(oldest["first_seen_ms"].as_u64().unwrap_or(now_ms)) / HOUR_MS;
-            if age_hours >= config.max_age_hours {
-                reasons.push(format!(
-                    "the oldest open record is {age_hours}h old (drain at {}h)",
-                    config.max_age_hours
-                ));
-            }
-        }
-        let unowned = open
-            .iter()
-            .filter(|e| e["severity"].as_str().and_then(severity_rank) >= Some(2))
-            .filter(|e| {
-                let opened = e["reopened_ms"].as_u64().or(e["first_seen_ms"].as_u64());
-                now_ms.saturating_sub(opened.unwrap_or(now_ms)) >= UNOWNED_AFTER_HOURS * HOUR_MS
-            })
-            .count();
-        if unowned > 0 {
-            reasons.push(format!(
-                "{unowned} medium-or-worse records have been open {UNOWNED_AFTER_HOURS}h+ with no \
-                 fix or lane linked"
-            ));
-        }
-        for e in &open {
-            if e["severity"].as_str() == Some("critical") {
-                reasons.push(format!(
-                    "`{}` is critical",
-                    e["fingerprint"].as_str().unwrap_or("?")
-                ));
-            }
-        }
-        Self {
-            config,
-            open,
-            closed,
-            reasons,
-        }
-    }
-
-    pub fn drain_due(&self) -> bool {
-        !self.reasons.is_empty()
+        Self { open, closed }
     }
 
     /// The backlog in brief, for `sense_status` and `resolve_friction`.
     pub fn summary(&self) -> Value {
-        json!({
-            "open": self.open.len(),
-            "closed": self.closed,
-            "drain_due": self.drain_due(),
-            "reasons": self.reasons,
-            "autonomous_drain": self.config.autonomous_drain,
-            "thresholds": {
-                "min_cluster_size": self.config.min_cluster_size,
-                "max_open_items": self.config.max_open_items,
-                "max_age_hours": self.config.max_age_hours,
-            },
-        })
+        json!({"open": self.open.len(), "closed": self.closed})
     }
-
-    /// The turn the scheduler wakes the agent with when a drain is due.
-    pub fn drain_prompt(&self, now_ms: u64) -> String {
-        let mut out = format!(
-            "[Habit: Friction drain (id: {DRAIN_HABIT_ID})]\n\
-             Triggered at (UTC): {}\n\
-             Why now: {}.\n\n\
-             {} friction records are open in `desk/_friction/`. Work through every one:\n\
-             - Already fixed, or it no longer happens: close it with `resolve_friction` as \
-             `resolved`, naming the fix.\n\
-             - A real bug: start the fix now (a coding agent or a lane), then close it as \
-             `drained` with the link. Check whether you can push to its repo (for example `gh api \
-             repos/<owner>/<repo> --jq .permissions.push`), don't assume: if you can, ship it \
-             (pull request, merge on green, release, install); if you can't, fix what you own \
-             now and send the fix upstream (a pull request from a fork, or an issue with evidence \
-             and a suggested fix). Never park it silently.\n\
-             - Bigger than one fix: open tracked work (an issue or a desk task), then close it \
-             as `drained` with the link.\n\
-             - Only your owner can do it: don't park it. Give it to an agent for good (its own \
-             account, its own 2FA seed in the vault), or send your owner the phone-sized version \
-             now (one link, one tap, one code), then close it as `drained` naming that ask. \
-             Never assume they can't do it from where they are.\n\
-             Close records that share a root cause in one call. A record reported again \
-             reopens on its own.\n\nOpen records, oldest first:\n",
-            ouro_arc::format_iso8601_utc(now_ms),
-            self.reasons.join("; "),
-            self.open.len(),
-        );
-        for e in self.open.iter().take(MAX_PROMPT_RECORDS) {
-            let first_seen = e["first_seen_ms"].as_u64().unwrap_or(now_ms);
-            out.push_str(&format!(
-                "- `{}` [{}, {}, seen {}x, first {}]: {}\n",
-                e["fingerprint"].as_str().unwrap_or("?"),
-                e["component"].as_str().unwrap_or("unknown"),
-                e["severity"].as_str().unwrap_or("?"),
-                e["occurrences"].as_u64().unwrap_or(1),
-                age(now_ms.saturating_sub(first_seen)),
-                clip(e["symptom"].as_str().unwrap_or("")),
-            ));
-            if let Some(fix) = e["suggested_fix"].as_str() {
-                out.push_str(&format!("  Suggested fix: {}\n", clip(fix)));
-            }
-            if let Some(prev) = e["previous_resolution"]["resolution"].as_str() {
-                out.push_str(&format!("  Reopened; it was closed as: {}\n", clip(prev)));
-            }
-        }
-        if self.open.len() > MAX_PROMPT_RECORDS {
-            out.push_str(&format!(
-                "…and {} more in `desk/_friction/`.\n",
-                self.open.len() - MAX_PROMPT_RECORDS
-            ));
-        }
-        out
-    }
-}
-
-fn age(ms: u64) -> String {
-    let hours = ms / HOUR_MS;
-    if hours < 48 {
-        format!("{hours}h ago")
-    } else {
-        format!("{}d ago", hours / 24)
-    }
-}
-
-fn clip(text: &str) -> String {
-    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if flat.chars().count() <= MAX_PROMPT_TEXT {
-        return flat;
-    }
-    let cut: String = flat.chars().take(MAX_PROMPT_TEXT).collect();
-    format!("{cut}…")
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-
-    const H: u64 = HOUR_MS;
 
     fn report(component: &str, severity: &str, symptom: &str) -> Report {
         Report {
@@ -551,11 +328,6 @@ mod tests {
     fn write_raw(root: &Path, name: &str, text: &str) {
         std::fs::create_dir_all(friction_dir(root)).unwrap();
         std::fs::write(friction_dir(root).join(name), text).unwrap();
-    }
-
-    fn write_config(root: &Path, text: &str) {
-        std::fs::create_dir_all(root.join("desk/_meta")).unwrap();
-        std::fs::write(root.join("desk/_meta/friction-drain.json"), text).unwrap();
     }
 
     #[test]
@@ -726,218 +498,25 @@ mod tests {
     }
 
     #[test]
-    fn drain_config_reads_desk_schema_and_falls_back_per_field() {
+    fn backlog_lists_open_records_oldest_first_and_counts_closed_ones() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        assert_eq!(DrainConfig::read(root), DrainConfig::default());
-        write_config(
-            root,
-            r#"{"autonomous_drain": false, "min_cluster_size": 2, "max_open_items": 0, "max_age_hours": "x"}"#,
-        );
-        let cfg = DrainConfig::read(root);
-        assert!(!cfg.autonomous_drain);
-        assert_eq!(cfg.min_cluster_size, 2);
-        assert_eq!(cfg.max_open_items, 8);
-        assert_eq!(cfg.max_age_hours, 72);
-        write_config(root, "not json");
-        assert_eq!(DrainConfig::read(root), DrainConfig::default());
-    }
-
-    #[test]
-    fn backlog_is_quiet_below_every_threshold() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        assert!(!Backlog::scan(root, 0).drain_due());
-        record(root, with_fp(report("a", "low", "x"), "one"), "s", 0).unwrap();
-        record(root, with_fp(report("b", "high", "x"), "two"), "s", 70 * H).unwrap();
-        let backlog = Backlog::scan(root, 71 * H);
-        assert!(!backlog.drain_due(), "{:?}", backlog.reasons);
-        assert_eq!(backlog.summary()["open"], 2);
-        assert_eq!(backlog.summary()["drain_due"], false);
-    }
-
-    #[test]
-    fn backlog_names_each_threshold_it_crosses() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        for i in 0..8 {
-            let component = if i < 3 { "sense:imessage" } else { "misc" };
-            let component = if i >= 6 {
-                format!("solo-{i}")
-            } else {
-                component.into()
-            };
-            let severity = if i == 7 { "critical" } else { "medium" };
-            record(
-                root,
-                with_fp(report(&component, severity, "x"), &format!("fp{i}")),
-                "s",
-                i * H,
-            )
-            .unwrap();
-        }
-        // Skipped: dotfiles, non-JSON files, unparseable and non-object records.
-        write_raw(root, ".fp9.json.tmp.1.ab", "{}");
-        write_raw(root, "notes.md", "hi");
-        write_raw(root, "broken.json", "{");
-        write_raw(root, "array.json", "[]");
-        let backlog = Backlog::scan(root, 72 * H);
-        assert_eq!(backlog.open.len(), 8);
-        assert_eq!(backlog.open[0]["fingerprint"], "fp0");
         assert_eq!(
-            backlog.reasons,
-            vec![
-                "8 records are open (drain at 8)".to_string(),
-                "3 open records share `misc` (drain at 3)".to_string(),
-                "3 open records share `sense:imessage` (drain at 3)".to_string(),
-                "the oldest open record is 72h old (drain at 72h)".to_string(),
-                "8 medium-or-worse records have been open 2h+ with no fix or lane linked"
-                    .to_string(),
-                "`fp7` is critical".to_string(),
-            ]
+            Backlog::scan(root).summary(),
+            json!({"open": 0, "closed": 0})
         );
-        assert!(backlog.drain_due());
-
-        // Closed records stop counting.
-        let all: Vec<String> = (0..8).map(|i| format!("fp{i}")).collect();
-        close(root, &all, "resolved", "fixed", 73 * H).unwrap();
-        let backlog = Backlog::scan(root, 73 * H);
-        assert_eq!(backlog.open.len(), 0);
-        assert_eq!(backlog.closed, 8);
-        assert!(!backlog.drain_due());
-    }
-
-    #[test]
-    fn records_missing_fields_fall_back_to_defaults() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        write_config(root, r#"{"min_cluster_size": 1}"#);
-        write_raw(root, "bare.json", r#"{"severity":"critical"}"#);
-        let backlog = Backlog::scan(root, 5 * H);
-        assert_eq!(
-            backlog.reasons,
-            vec![
-                "1 open records share `unknown` (drain at 1)".to_string(),
-                "`?` is critical".to_string(),
-            ]
-        );
-        let prompt = backlog.drain_prompt(5 * H);
-        assert!(
-            prompt.contains("- `?` [unknown, critical, seen 1x, first 0h ago]: \n"),
-            "{prompt}"
-        );
-    }
-
-    #[test]
-    fn drain_prompt_lists_records_with_their_fixes_and_past_resolutions() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let mut old = with_fp(
-            report("sense:imessage", "high", "audio   not\ntranscribed"),
-            "audio",
-        );
-        old.suggested_fix = Some("detect m4a".into());
-        record(root, old, "s", 0).unwrap();
-        close(root, &["audio".into()], "resolved", "PR #9", H).unwrap();
-        record(
-            root,
-            with_fp(report("sense:imessage", "high", "again"), "audio"),
-            "s",
-            2 * H,
-        )
-        .unwrap();
-        record(
-            root,
-            with_fp(report("env", "low", &"y".repeat(400)), "long"),
-            "s",
-            80 * H,
-        )
-        .unwrap();
-        let backlog = Backlog::scan(root, 100 * H);
-        let prompt = backlog.drain_prompt(100 * H);
-        assert!(prompt.starts_with("[Habit: Friction drain (id: friction-drain)]\n"));
-        assert!(prompt.contains(
-            "Why now: the oldest open record is 100h old (drain at 72h); 1 medium-or-worse \
-             records have been open 2h+ with no fix or lane linked."
-        ));
-        assert!(prompt.contains("the phone-sized version"));
-        assert!(prompt.contains("2 friction records are open"));
-        assert!(prompt.contains("`resolve_friction`"));
-        assert!(
-            prompt.contains(
-                "- `audio` [sense:imessage, high, seen 2x, first 4d ago]: audio not transcribed\n"
-            ),
-            "{prompt}"
-        );
-        assert!(prompt.contains("  Suggested fix: detect m4a\n"));
-        assert!(prompt.contains("  Reopened; it was closed as: PR #9\n"));
-        assert!(prompt.contains(&format!(
-            "first 20h ago]: {}…\n",
-            "y".repeat(MAX_PROMPT_TEXT)
-        )));
-        assert!(!prompt.contains("…and"));
-    }
-
-    #[test]
-    fn a_medium_record_left_unowned_for_two_hours_makes_a_drain_due() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        record(
-            root,
-            with_fp(report("tool:web", "low", "x"), "drag"),
-            "s",
-            0,
-        )
-        .unwrap();
-        record(
-            root,
-            with_fp(report("tool:web", "medium", "x"), "web"),
-            "s",
-            0,
-        )
-        .unwrap();
-        assert!(!Backlog::scan(root, 2 * H - 1).drain_due());
-        assert_eq!(
-            Backlog::scan(root, 2 * H).reasons,
-            vec!["1 medium-or-worse records have been open 2h+ with no fix or lane linked"]
-        );
-
-        // A reopened record counts from when it came back, and a drained one not at all.
-        close(
-            root,
-            &["web".into()],
-            "drained",
-            "https://github.com/o/r/pull/1",
-            3 * H,
-        )
-        .unwrap();
-        assert!(!Backlog::scan(root, 9 * H).drain_due());
-        record(
-            root,
-            with_fp(report("tool:web", "medium", "x"), "web"),
-            "s",
-            10 * H,
-        )
-        .unwrap();
-        assert!(!Backlog::scan(root, 11 * H).drain_due());
-        assert!(Backlog::scan(root, 12 * H).drain_due());
-    }
-
-    #[test]
-    fn drain_prompt_counts_records_past_its_list() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        for i in 0..(MAX_PROMPT_RECORDS + 2) {
-            record(
-                root,
-                with_fp(report(&format!("c{i}"), "low", "x"), &format!("f{i:03}")),
-                "s",
-                0,
-            )
-            .unwrap();
-        }
-        let prompt = Backlog::scan(root, 0).drain_prompt(0);
-        assert_eq!(prompt.matches("\n- `f").count(), MAX_PROMPT_RECORDS);
-        assert!(prompt.contains("…and 2 more in `desk/_friction/`.\n"));
+        record(root, with_fp(report("a", "low", "x"), "late"), "s", 20).unwrap();
+        record(root, with_fp(report("b", "high", "y"), "early"), "s", 10).unwrap();
+        record(root, with_fp(report("c", "low", "z"), "done"), "s", 5).unwrap();
+        close(root, &["done".into()], "resolved", "fixed", 30).unwrap();
+        write_raw(root, "junk.json", "not json");
+        let backlog = Backlog::scan(root);
+        let order: Vec<_> = backlog
+            .open
+            .iter()
+            .map(|e| e["fingerprint"].clone())
+            .collect();
+        assert_eq!(order, [json!("early"), json!("late")]);
+        assert_eq!(backlog.summary(), json!({"open": 2, "closed": 1}));
     }
 }

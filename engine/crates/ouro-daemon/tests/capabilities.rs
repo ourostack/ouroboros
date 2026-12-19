@@ -891,11 +891,6 @@ fn all_builtin_tool_descriptions_follow_prompt_audit_group_3_contract() {
 fn resolve_friction_closes_records_and_sense_status_reports_the_backlog() {
     let dir = tempfile::tempdir().unwrap();
     let root = base_bundle(dir.path(), json!({}));
-    write(
-        &root,
-        "desk/_meta/friction-drain.json",
-        r#"{"min_cluster_size": 2}"#,
-    );
     let clock = Arc::new(ManualClock::new(1_700_000_000_000));
     let d = Daemon::open(&root).unwrap().with_clock(clock.clone());
     let call = |session: &str, text: &str, trust: Trust| {
@@ -919,11 +914,6 @@ fn resolve_friction_closes_records_and_sense_status_reports_the_backlog() {
     let (_, (raw, _)) = call("teams:conv-1", "/tool sense_status {}", Trust::Family);
     let status: Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(status["friction"]["open"], 2);
-    assert_eq!(status["friction"]["drain_due"], true);
-    assert_eq!(
-        status["friction"]["reasons"][0],
-        "2 open records share `sense:imessage` (drain at 2)"
-    );
 
     // Bad input names what's wrong.
     let (_, (raw, err)) = call(
@@ -978,7 +968,7 @@ fn resolve_friction_closes_records_and_sense_status_reports_the_backlog() {
     assert_eq!(out["closed"], json!(["audio-mime", "audio-transcribe"]));
     assert_eq!(out["missing"], json!(["ghost"]));
     assert_eq!(out["backlog"]["open"], 0);
-    assert_eq!(out["backlog"]["drain_due"], false);
+    assert_eq!(out["backlog"]["closed"], 2);
     let on_disk = std::fs::read_to_string(root.join("desk/_friction/audio-mime.json")).unwrap();
     assert!(!on_disk.contains("resolve-secret-456"), "{on_disk}");
     assert!(on_disk.contains("\"status\": \"drained\""), "{on_disk}");
