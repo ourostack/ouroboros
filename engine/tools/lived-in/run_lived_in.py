@@ -2602,13 +2602,13 @@ def scenario_e(ctx: Context) -> ScenarioResult:
         w.model.add_rule("text-alex", when_user_says(owner_ask), Reply(
             tool_name="send_message",
             tool_args={"sense": "imessage", "conversation_id": CHAT_GUID, "text": tool_text}))
-        w.model.add_rule("texted", when_tool_returns("session_record"), Reply(text=owner_done))
+        w.model.add_rule("texted", when_tool_returns('"delivered"'), Reply(text=owner_done))
         w.model.add_rule("move", when_user_says(follow), Reply(text=answer))
         w.start()
         owner_status, _ = w.control("POST", "/v1/conversations/cli/messages", {
             "message": owner_ask, "trust": "family"}, timeout=60)
         tool_landed = wait_until(lambda: w.bb.agent_bubbles_with(tool_text), 10)
-        results = w.model.requests_where(when_tool_returns("session_record"))
+        results = w.model.requests_where(when_tool_returns('"delivered"'))
         receipt = _tool_result(results[-1].final_text()) if results else {}
         status, _ = w.control("POST", "/v1/senses/imessage/send", {
             "conversation_id": CHAT_GUID, "text": proactive,
@@ -2623,7 +2623,7 @@ def scenario_e(ctx: Context) -> ScenarioResult:
         seen = {text: sum(t.count(text) for t in prompt) for text in (tool_text, proactive)}
         r.metrics.update({
             "owner_turn_status": owner_status,
-            "send_message_receipt": {k: receipt.get(k) for k in ("session_record", "error")
+            "send_message_receipt": {k: receipt.get(k) for k in ("delivered", "session_record", "error")
                                      if k in receipt},
             "send_message_copies": tool_copies,
             "send_status": status,
@@ -2633,8 +2633,11 @@ def scenario_e(ctx: Context) -> ScenarioResult:
         r.check("send_message_delivered", owner_status == 200 and tool_landed and tool_copies == 1,
                 f"the owner's turn answered {owner_status}; the friend got {tool_copies} copy(ies) "
                 "of the agent's send_message text")
-        r.check("send_message_recorded", receipt.get("session_record") == "recorded",
-                f"send_message reported session_record {receipt.get('session_record')!r}")
+        # The receipt names session_record only when saving into the chat's history failed.
+        recorded = receipt.get("delivered") is True and "session_record" not in receipt
+        r.check("send_message_recorded", recorded,
+                "send_message delivered and saved it into the chat's history" if recorded
+                else f"send_message returned {json.dumps(receipt)[:400]}")
         r.check("proactive_delivered", status == 200 and landed and copies == 1,
                 f"control API answered {status}; the recipient got {copies} copy(ies)")
         r.check("followup_answered", replied, "the follow-up was answered" if replied
@@ -2894,7 +2897,7 @@ def scenario_i(ctx: Context) -> ScenarioResult:
             and all(attached[0].get(k) == v for k, v in expected.items())
         valid = receipt.get("delivered") is True and receipt.get("sense") == "imessage" \
             and receipt.get("conversation_id") == CHAT_GUID and receipt.get("message_id") in guids \
-            and receipt.get("session_record") == "recorded" and named
+            and "session_record" not in receipt and named
         r.check("receipt_names_the_screenshot", valid,
                 "send_message's receipt says delivered and recorded, names the friend's message, "
                 "and lists the screenshot's name, type, size and digest" if valid
