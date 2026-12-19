@@ -283,6 +283,24 @@ exec node "$ENTRY" "$@"
     })
   })
 
+  it("reports the unattended updater's last run, warning when it could not confirm an update", () => {
+    const statePath = "/tmp/home/.ouro-cli/update-state.json"
+    const state = (outcome: string, detail: string) => JSON.stringify({
+      schemaVersion: 1, lastRunAt: new Date().toISOString(), outcome, currentVersion: "0.1.0-alpha.1836", latestVersion: "0.1.0-alpha.1836",
+      detail, failedVersions: [], consecutiveFailures: 1,
+    })
+    const failed = checkCliPath(createMockDeps({ readFileSync: readFileFor({ [statePath]: state("unreachable", "npmjs: fetch failed; github: HTTP 403 from api.github.com") }) }))
+    expect(failed.checks[1]).toMatchObject({ id: "cli.updates", label: "unattended updates", status: "warn" })
+    expect(failed.checks[1].detail).toContain("needs attention: unreachable")
+    expect(failed.checks[1].detail).toContain("github: HTTP 403 from api.github.com")
+
+    const current = checkCliPath(createMockDeps({ readFileSync: readFileFor({ [statePath]: state("current", "current at 0.1.0-alpha.1836") }) }))
+    expect(current.checks[1]).toMatchObject({ status: "pass", detail: expect.stringContaining("current at 0.1.0-alpha.1836") })
+
+    const none = checkCliPath(createMockDeps({ readFileSync: readFileFor({}) }))
+    expect(none.checks[1]).toMatchObject({ status: "pass", detail: expect.stringContaining("no update check recorded yet") })
+  })
+
   it("fails with exact remediation when PATH resolves to a stale external ouro first", () => {
     const deps = createMockDeps({
       envPath: "/opt/homebrew/bin:/tmp/home/.ouro-cli/bin:/usr/bin",

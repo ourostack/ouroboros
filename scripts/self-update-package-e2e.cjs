@@ -18,6 +18,7 @@ const http = require("http")
 const fs = require("fs")
 const [tarballPath, version] = process.argv.slice(1)
 const name = "ouro.bot-cli-" + version + ".tgz"
+const digest = "sha256:" + require("crypto").createHash("sha256").update(fs.readFileSync(tarballPath)).digest("hex")
 const server = http.createServer((req, res) => {
   const base = "http://127.0.0.1:" + server.address().port
   if (req.url === "/releases") {
@@ -26,7 +27,7 @@ const server = http.createServer((req, res) => {
       tag_name: "v" + version,
       draft: false,
       author: ${JSON.stringify(PUBLISHER)},
-      assets: [{ name, browser_download_url: base + "/releases/download/v" + version + "/" + name, uploader: ${JSON.stringify(PUBLISHER)} }],
+      assets: [{ name, browser_download_url: base + "/releases/download/v" + version + "/" + name, digest, uploader: ${JSON.stringify(PUBLISHER)} }],
     }]))
     return
   }

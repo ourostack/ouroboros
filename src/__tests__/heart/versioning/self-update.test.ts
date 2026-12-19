@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from "vitest"
 
 import { PIN_MAX_AGE_MS, runSelfUpdate, type SelfUpdateDeps } from "../../../heart/versioning/self-update"
-import type { ReleaseLookup } from "../../../heart/versioning/release-sources"
+import { createHash } from "crypto"
+import { GITHUB_DOWNLOAD_BASE, GITHUB_RELEASES_API, installRelease, lookupLatestRelease, type ReleaseLookup, type ReleaseSourceDeps } from "../../../heart/versioning/release-sources"
 import type { SelfUpdateState } from "../../../heart/versioning/update-state"
 import type { VersionIntent } from "../../../heart/versioning/version-intent"
 
@@ -422,6 +423,80 @@ describe("runSelfUpdate", () => {
     const clean = machine()
     vi.mocked(clean.deps.lookupLatest).mockResolvedValueOnce({ latestVersion: "0.1.0-alpha.805", answers: [{ source: "npmjs", version: "0.1.0-alpha.805" }] })
     expect((await runSelfUpdate(clean.deps)).summary).toBe("current at 0.1.0-alpha.805")
+  })
+
+  it("never reports current when only a lagging npm mirror answered", async () => {
+    const m = machine({ current: "0.1.0-alpha.1836" })
+    vi.mocked(m.deps.lookupLatest).mockResolvedValueOnce({
+      latestVersion: "0.1.0-alpha.1836",
+      answers: [
+        { source: "npmjs", error: "fetch failed" },
+        { source: "github", error: "HTTP 403 from api.github.com" },
+        { source: "npm-registry", version: "0.1.0-alpha.1836" },
+      ],
+    })
+
+    const result = await runSelfUpdate(m.deps)
+
+    expect(result.outcome).toBe("unreachable")
+    expect(m.state?.outcome).toBe("unreachable")
+    expect(m.state?.consecutiveFailures).toBe(1)
+    expect(m.state?.detail).toBe(
+      "cannot confirm 0.1.0-alpha.1836 is the newest release: only the configured npm registry answered (0.1.0-alpha.1836), and it can lag behind"
+        + " (unreachable: npmjs: fetch failed; github: HTTP 403 from api.github.com)",
+    )
+    expect(m.deps.install).not.toHaveBeenCalled()
+  })
+
+  it("updates from GitHub alone when npm is blocked, the mirror is stale and only the gh token gets past the rate limit", async () => {
+    const target = "0.1.0-alpha.2226"
+    const name = `ouro.bot-cli-${target}.tgz`
+    const tarballUrl = `${GITHUB_DOWNLOAD_BASE}v${target}/${name}`
+    const bytes = Buffer.from("packed cli")
+    const bot = { login: "github-actions[bot]" }
+    const sources = (githubToken: () => string | null): ReleaseSourceDeps => ({
+      fetchJson: vi.fn(async (url: string, _timeoutMs: number, headers?: Record<string, string>) => {
+        if (url !== GITHUB_RELEASES_API) throw new Error("fetch failed")
+        if (headers?.authorization !== "Bearer gho_test") throw new Error("HTTP 403 from api.github.com")
+        return [{ tag_name: `v${target}`, author: bot, assets: [{ name, browser_download_url: tarballUrl, uploader: bot, digest: `sha256:${createHash("sha256").update(bytes).digest("hex")}` }] }]
+      }),
+      execFile: vi.fn(async (_command: string, args: string[]) => {
+        if (args[0] === "view") return "\"0.1.0-alpha.1836\""
+        if (args.at(-1) === `@ouro.bot/cli@${target}`) throw new Error("npm error code ETARGET | No matching version found")
+        if (args.includes("--registry")) throw new Error("npm error code ENOTCONN")
+        return ""
+      }),
+      fetchBytes: vi.fn(async () => bytes),
+      githubToken,
+      hasCustomNpmRegistry: () => true,
+    })
+    const wire = (m: ReturnType<typeof machine>, d: ReleaseSourceDeps) => {
+      m.deps.lookupLatest = () => lookupLatestRelease(d)
+      m.deps.install = (version, found) => installRelease(version, found, "/h", d)
+    }
+
+    const withGh = machine({ current: "0.1.0-alpha.1836" })
+    const d = sources(() => "gho_test")
+    wire(withGh, d)
+    const updated = await runSelfUpdate(withGh.deps)
+    expect(updated.outcome).toBe("updated")
+    expect(withGh.state).toMatchObject({ outcome: "updated", currentVersion: target, source: "github" })
+    expect(d.fetchBytes).toHaveBeenCalledWith(tarballUrl, 600_000)
+
+    const withoutGh = machine({ current: "0.1.0-alpha.1836" })
+    wire(withoutGh, sources(() => null))
+    const stuck = await runSelfUpdate(withoutGh.deps)
+    expect(stuck.outcome).toBe("unreachable")
+    expect(withoutGh.state?.outcome).not.toBe("current")
+    expect(withoutGh.state?.detail).toContain("npmjs: fetch failed; github: HTTP 403 from api.github.com")
+  })
+
+  it("records a failure with every source's reason when no source answers", async () => {
+    const m = machine({ latest: null })
+    const result = await runSelfUpdate(m.deps)
+    expect(result.outcome).toBe("unreachable")
+    expect(m.state?.outcome).toBe("unreachable")
+    expect(m.state?.detail).toBe("no release source answered (npmjs: socket closed; github: HTTP 503)")
   })
 
   it("restarts a daemon still running an older version after an interrupted pass", async () => {

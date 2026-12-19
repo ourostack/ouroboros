@@ -49,6 +49,7 @@ import { collectRsvpDiagnostics, type RsvpDiagnosticStatus } from "../../rsvp/di
 import type { MailMessageIndexRecord } from "../../mailroom/file-store"
 import { canonicalMailIndexRecordSnapshot } from "../../mailroom/blob-store"
 import { mailSearchCacheDocumentMatchesRecord } from "../../mailroom/hosted-cache-sync"
+import { formatUpdateStatusLine, readUpdateState } from "../versioning/update-state"
 import {
   inspectMailSearchSkipReceipts,
   MAIL_SEARCH_TEXT_PROJECTION_VERSION,
@@ -90,8 +91,15 @@ export function checkCliPath(deps: DoctorDeps): DoctorCategory {
       detail: resolution.remediation
         ? `${resolution.detail}; fix: ${resolution.remediation}`
         : resolution.detail,
-    }],
+    }, updaterCheck(deps)],
   }
+}
+
+/** The unattended updater's last recorded run, the same line `ouro status` shows. */
+function updaterCheck(deps: DoctorDeps): DoctorCheck {
+  const state = readUpdateState({ homeDir: deps.homedir, readFileSync: (p) => deps.readFileSync(p) })
+  const detail = formatUpdateStatusLine(state, { now: Date.now(), updaterInstalled: null }).replace(/^Updates: /, "")
+  return { id: "cli.updates", label: "unattended updates", status: detail.includes("needs attention") ? "warn" : "pass", detail }
 }
 
 export async function checkDaemon(deps: DoctorDeps): Promise<DoctorCategory> {
