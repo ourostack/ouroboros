@@ -52,18 +52,6 @@ pub enum SessionRecord {
     Failed(String),
 }
 
-impl SessionRecord {
-    pub fn status(&self) -> &'static str {
-        match self {
-            Self::Recorded => "recorded",
-            Self::Deferred => "deferred",
-            Self::AlreadyRecorded => "already_recorded",
-            Self::SkippedCurrentSession => "skipped_current_session",
-            Self::Failed(_) => "failed",
-        }
-    }
-}
-
 /// A delivered proactive send and how it was recorded in its conversation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProactiveSend {
@@ -86,7 +74,6 @@ impl ProactiveSend {
             "conversation_id": conversation_id,
             "message_id": self.message_id,
             "session": self.session,
-            "session_record": self.record.status(),
         });
         if self.replayed {
             out["replayed"] = json!(true);
@@ -94,7 +81,9 @@ impl ProactiveSend {
         if self.steered {
             out["steered_running_turn"] = json!(true);
         }
+        // Saving into the chat's history is said only when it failed: the message still went.
         if let SessionRecord::Failed(error) = &self.record {
+            out["session_record"] = json!("failed");
             out["session_record_error"] = json!(error);
         }
         out
@@ -720,7 +709,18 @@ mod tests {
             panic!("expected a failed record");
         };
         assert!(error.contains("cannot write"), "{error}");
-        assert_eq!(SessionRecord::Failed(error).status(), "failed");
+        let send = |record| ProactiveSend {
+            message_id: "m1".into(),
+            session: None,
+            replayed: false,
+            record,
+            steered: false,
+        };
+        let failed = send(SessionRecord::Failed(error.clone())).receipt("teams", "x");
+        assert_eq!(failed["session_record"], "failed");
+        assert_eq!(failed["session_record_error"], error.as_str());
+        let saved = send(SessionRecord::Recorded).receipt("teams", "x");
+        assert!(saved.get("session_record").is_none(), "{saved}");
     }
 
     #[test]

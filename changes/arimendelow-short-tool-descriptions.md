@@ -1,1 +1,2 @@
 - v2 tool descriptions say what each tool does and returns, and nothing else. Advice about which other tool to use, and boilerplate about side effects and trust, is gone. 24 built-in tools now carry about half as much text on every turn, and a test keeps each description to 600 characters. The standing instructions drop "on a long multi-step turn, say where things stand".
+- `send_message`'s receipt no longer says how the message was saved into the chat's history. It says `session_record: failed`, with the error, only when saving failed; the message was still sent.

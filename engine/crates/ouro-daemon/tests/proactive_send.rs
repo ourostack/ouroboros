@@ -400,7 +400,7 @@ fn a_reply_to_a_send_message_arrives_in_a_conversation_that_holds_the_sent_messa
     assert_eq!(receipt["delivered"], true);
     assert_eq!(receipt["message_id"], "imsg-1");
     assert_eq!(receipt["session"], "imessage:chat-1");
-    assert_eq!(receipt["session_record"], "recorded");
+    assert!(receipt.get("session_record").is_none(), "{receipt}");
     assert_eq!(world.outbox.sent(), vec![("chat-1".into(), text.into())]);
 
     let record = format!("[you sent this via send_message] {text}");
@@ -427,13 +427,13 @@ fn a_control_api_send_is_recorded_once_even_when_the_request_is_retried() {
     let first = client.send_sense_message("imessage", &body).unwrap();
     assert_eq!(first["ok"], true);
     assert_eq!(first["session"], "imessage:chat-2");
-    assert_eq!(first["session_record"], "recorded");
+    assert!(first.get("session_record").is_none(), "{first}");
     assert!(first.get("replayed").is_none(), "{first}");
 
     let retry = client.send_sense_message("imessage", &body).unwrap();
     assert_eq!(retry["message_id"], first["message_id"]);
     assert_eq!(retry["replayed"], true);
-    assert_eq!(retry["session_record"], "already_recorded");
+    assert!(retry.get("session_record").is_none(), "{retry}");
     assert_eq!(world.outbox.sent().len(), 1);
 
     let record = "[you sent this via the Control API] Running ten minutes late.";
@@ -453,7 +453,7 @@ fn a_send_into_a_conversation_whose_turn_is_running_lands_when_that_turn_ends() 
     world.model.wait_until_held();
 
     let receipt = world.send_message("cli:owner", "chat-3", "Your table is booked for 7.");
-    assert_eq!(receipt["session_record"], "deferred");
+    assert!(receipt.get("session_record").is_none(), "{receipt}");
     assert!(world.records("imessage:chat-3").is_empty());
 
     world.model.release();
@@ -485,7 +485,7 @@ fn a_send_that_waited_behind_a_held_conversation_lands_before_the_next_turn_ther
     let lock = world.daemon.session_lock("imessage:chat-4");
     let busy = lock.lock().unwrap();
     let receipt = world.send_message("cli:owner", "chat-4", "The plumber comes at noon.");
-    assert_eq!(receipt["session_record"], "deferred");
+    assert!(receipt.get("session_record").is_none(), "{receipt}");
     drop(busy);
 
     let record = "[you sent this via send_message] The plumber comes at noon.";
@@ -503,7 +503,7 @@ fn a_send_into_the_conversation_the_turn_is_in_is_not_recorded_again() {
     let world = World::new();
     let receipt = world.send_message("imessage:chat-5", "chat-5", "Sending the photo now.");
     assert_eq!(receipt["session"], "imessage:chat-5");
-    assert_eq!(receipt["session_record"], "skipped_current_session");
+    assert!(receipt.get("session_record").is_none(), "{receipt}");
     assert!(world.records("imessage:chat-5").is_empty());
     assert!(
         world
@@ -528,7 +528,7 @@ fn a_mid_turn_update_to_the_turns_own_reply_to_is_sent_once_and_kept_once_in_his
     let receipt: Value =
         serde_json::from_str(reply.strip_prefix("synthetic: tool result: ").unwrap()).unwrap();
     assert_eq!(receipt["session"], "imessage:chat-9", "{receipt}");
-    assert_eq!(receipt["session_record"], "skipped_current_session");
+    assert!(receipt.get("session_record").is_none(), "{receipt}");
     assert_eq!(world.outbox.sent().len(), 2, "no other message went out");
 
     // The call itself is the turn's record of the update, so the next turn there sees it once,
@@ -553,21 +553,21 @@ fn a_mid_turn_update_to_the_turns_own_reply_to_is_sent_once_and_kept_once_in_his
 fn a_retried_send_message_call_neither_sends_nor_records_twice() {
     let world = World::new();
     let first = world.send_message("retry-session", "chat-6", "Dinner is at 7.");
-    assert_eq!(first["session_record"], "recorded");
+    assert!(first.get("session_record").is_none(), "{first}");
 
     // The turn dies before saving its history; its call runs again with the same id and input.
     world.forget("retry-session");
     let retry = world.send_message("retry-session", "chat-6", "Dinner is at 7.");
     assert_eq!(retry["replayed"], true);
     assert_eq!(retry["message_id"], first["message_id"]);
-    assert_eq!(retry["session_record"], "already_recorded");
+    assert!(retry.get("session_record").is_none(), "{retry}");
     assert_eq!(world.outbox.sent().len(), 1);
 
     // A different message under a call id the provider reuses is still sent and recorded.
     world.forget("retry-session");
     let other = world.send_message("retry-session", "chat-6", "Make that 7:30.");
     assert!(other.get("replayed").is_none(), "{other}");
-    assert_eq!(other["session_record"], "recorded");
+    assert!(other.get("session_record").is_none(), "{other}");
     assert_eq!(world.outbox.sent().len(), 2);
     assert_eq!(
         world.records("imessage:chat-6"),
@@ -614,11 +614,11 @@ fn a_send_into_a_running_turns_conversation_reaches_that_turn_before_it_answers(
     world.model.wait_until_held();
 
     let idle = world.send_message("mcp-v1:worker", "chat-11", "Elsewhere: lunch at 1.");
-    assert_eq!(idle["session_record"], "recorded");
+    assert!(idle.get("session_record").is_none(), "{idle}");
     assert!(idle.get("steered_running_turn").is_none(), "{idle}");
     let link = "Sign in to npm: https://example.test/login";
     let relayed = world.send_message("mcp-v1:worker", "chat-10", link);
-    assert_eq!(relayed["session_record"], "deferred");
+    assert!(relayed.get("session_record").is_none(), "{relayed}");
     assert_eq!(relayed["steered_running_turn"], true, "{relayed}");
 
     world.model.release();
