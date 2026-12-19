@@ -822,3 +822,43 @@ fn compaction_handles_inline_base64_media_without_premature_trigger_or_base64_le
         );
     }
 }
+
+/// 2026-12-19: a compaction before a new turn cut a finished turn in two. The person's
+/// question and the agent's first step went into the summary, which then listed the question
+/// as still to answer, while the turn's later steps and its answer stayed in the window.
+#[test]
+fn a_finished_turn_is_summarized_whole_or_kept_whole() {
+    for turns in 6..16 {
+        for result_bytes in [300, 400, 700] {
+            let model = ScriptedModel::echo();
+            let sink = MemoryTranscriptSink::new();
+            let mut s: Vec<Message> = (0..turns)
+                .flat_map(|i| turn(i, 200, result_bytes))
+                .collect();
+            s.push(Message::user_text("current question"));
+            run(&model, &mut s, &sink, true).unwrap();
+            let after = s
+                .iter()
+                .rposition(|m| summary_text_of(m).is_some())
+                .map_or(0, |i| i + 1);
+            let first_kept = &s[after];
+            assert!(
+                first_kept.role == Role::User
+                    && first_kept.tool_uses().is_empty()
+                    && !first_kept
+                        .content
+                        .iter()
+                        .any(|b| matches!(b, ContentBlock::ToolResult { .. })),
+                "turns={turns} result_bytes={result_bytes}: the window resumes mid-turn at {first_kept:?}"
+            );
+            assert_coherent(&s);
+        }
+    }
+}
+
+fn summary_text_of(m: &Message) -> Option<&str> {
+    m.content.iter().find_map(|b| match b {
+        ContentBlock::CompactionSummary { text, .. } => Some(text.as_str()),
+        _ => None,
+    })
+}
