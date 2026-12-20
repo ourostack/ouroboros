@@ -1,0 +1,1 @@
+- A phone call the voice sense hangs up on its own side (a refused or failed media stream, or Twilio stopping it) is now over before the caller sees the stream close, so the health endpoint no longer counts it as active for a moment after it ends.
