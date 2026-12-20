@@ -313,12 +313,26 @@ fn turn(rig: &Rig, key: &str) -> (TurnStatus, u32) {
 /// These turns make one send. The worker journals the decision before sending and still
 /// has to settle the turn after the receipt callback. Keep its usual allowance for that work.
 #[track_caller]
-fn wait_for_delivery(rig: &Rig, key: &str, turn_budget: Duration) {
-    assert!(
-        rig.host.wait_idle(turn_budget + SEND_TIMEOUT),
-        "waiting for {key}; {}",
-        idle_report(rig)
-    );
+fn wait_for_delivery(rig: &Rig, key: &str) {
+    wait_for_delivery_with(rig, key, T, SEND_TIMEOUT, || {});
+}
+
+#[track_caller]
+fn wait_for_delivery_with(
+    rig: &Rig,
+    key: &str,
+    turn_budget: Duration,
+    send_budget: Duration,
+    on_turn_timeout: impl FnOnce(),
+) {
+    if !rig.host.wait_idle(turn_budget) {
+        on_turn_timeout();
+        assert!(
+            rig.host.wait_idle(send_budget),
+            "waiting for {key}; {}",
+            idle_report(rig)
+        );
+    }
     // An uncertain send also releases the worker. Only a receipt for this key proves delivery.
     assert!(
         rig.store
@@ -332,7 +346,7 @@ fn wait_for_delivery(rig: &Rig, key: &str, turn_budget: Duration) {
 #[track_caller]
 fn request_deploy(rig: &Rig, client: &SenseClient) {
     client.send_inbound(&dm("m1", "ship v7")).unwrap();
-    wait_for_delivery(rig, &format!("out:{}:1", turn_key("m1")), T);
+    wait_for_delivery(rig, &format!("out:{}:1", turn_key("m1")));
     assert_eq!(turn(rig, "m1"), (TurnStatus::Completed, 1));
 }
 
@@ -740,7 +754,7 @@ fn approve_through_an_outage(how: Approve) {
         Approve::Typed => dm("m2", "1"),
     };
     client.send_inbound(&answer).unwrap();
-    wait_for_delivery(&rig, &format!("notice:{}:1:1", turn_key("m2")), T);
+    wait_for_delivery(&rig, &format!("notice:{}:1:1", turn_key("m2")));
     assert_eq!(runner.tool_runs(), 1);
     assert_eq!(turn(&rig, "m2"), (TurnStatus::Pending, 1));
     assert_eq!(rec.texts()[1], OUTAGE_NOTICE);
@@ -748,7 +762,7 @@ fn approve_through_an_outage(how: Approve) {
     runner.model.set_down(false);
     clock.advance(15_000);
     assert_eq!(rig.host.poll_outage_replays(), 1);
-    wait_for_delivery(&rig, &format!("out:{}:1", turn_key("m2")), T);
+    wait_for_delivery(&rig, &format!("out:{}:1", turn_key("m2")));
 
     assert_eq!(
         runner.tool_runs(),
@@ -887,6 +901,9 @@ fn deploy_prompt() -> ApprovalPrompt {
 
 #[test]
 fn seeing_the_approval_card_does_not_mean_its_receipt_has_settled() {
+    const TURN_BUDGET: Duration = Duration::from_millis(20);
+    const SEND_BUDGET: Duration = Duration::from_secs(2);
+
     struct HeldReceipt {
         recorder: Arc<Recorder>,
         seen: mpsc::Sender<()>,
@@ -897,7 +914,11 @@ fn seeing_the_approval_card_does_not_mean_its_receipt_has_settled() {
         fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
             let receipt = self.recorder.outbound(p)?;
             self.seen.send(()).unwrap();
-            self.release.lock().unwrap().recv_timeout(T).unwrap();
+            self.release
+                .lock()
+                .unwrap()
+                .recv_timeout(TURN_BUDGET + SEND_BUDGET)
+                .unwrap();
             Ok(receipt)
         }
     }
@@ -927,15 +948,13 @@ fn seeing_the_approval_card_does_not_mean_its_receipt_has_settled() {
         let attempt = rig.store.get_side_effect(&key).unwrap().unwrap();
         assert!(attempt.receipt.is_none());
 
-        // Exhaust the ordinary turn budget with the receipt still held. The delivery wait
-        // must allow the in-flight request to finish without retrying the turn.
-        let short_wait = scope.spawn(|| {
-            let idle = rig.host.wait_idle(Duration::from_millis(20));
+        // Only the delivery wait crossing its ordinary deadline can release the receipt.
+        let started = Instant::now();
+        wait_for_delivery_with(&rig, &key, TURN_BUDGET, SEND_BUDGET, || {
+            assert!(started.elapsed() >= TURN_BUDGET);
+            assert_eq!(rig.host.idle_counts(), (1, 0));
             release.send(()).unwrap();
-            idle
         });
-        wait_for_delivery(&rig, &key, Duration::ZERO);
-        assert!(!short_wait.join().unwrap());
         inbound.join().unwrap().unwrap();
     });
     assert_eq!(turn(&rig, "m1"), (TurnStatus::Completed, 1));
@@ -1497,10 +1516,7 @@ fn crash_after_checkpoint_consumed(how: Approve) {
     );
     let second = host_on(dir.path(), &clock, runner2.clone());
     let (client, rec) = connected_with(&second, caps);
-    wait_for("recovered approval turn", || {
-        turn(&second, "m2").0 == TurnStatus::Completed
-    });
-    assert!(second.host.wait_idle(T), "{}", idle_report(&second));
+    wait_for_delivery(&second, &format!("out:{}:1", turn_key("m2")));
 
     assert_eq!(
         tool.runs.load(Ordering::SeqCst),
@@ -1589,10 +1605,7 @@ fn a_crash_during_post_tool_model_call_recovers_from_executed_checkpoint_without
     );
     let second = host_on(dir.path(), &clock, runner2.clone());
     let (client, rec) = connected(&second);
-    wait_for("recovered executed checkpoint turn", || {
-        turn(&second, "m2").0 == TurnStatus::Completed
-    });
-    assert!(second.host.wait_idle(T), "{}", idle_report(&second));
+    wait_for_delivery(&second, &format!("out:{}:1", turn_key("m2")));
 
     assert_eq!(
         tool.runs.load(Ordering::SeqCst),
@@ -1669,10 +1682,7 @@ fn a_crash_before_tool_execution_resumes_and_executes_approved_tool_once() {
     );
     let second = host_on(dir.path(), &clock, runner2.clone());
     let (client, rec) = connected(&second);
-    wait_for("recovered pre-tool turn", || {
-        turn(&second, "m2").0 == TurnStatus::Completed
-    });
-    assert!(second.host.wait_idle(T), "{}", idle_report(&second));
+    wait_for_delivery(&second, &format!("out:{}:1", turn_key("m2")));
 
     assert_eq!(
         tool.runs.load(Ordering::SeqCst),

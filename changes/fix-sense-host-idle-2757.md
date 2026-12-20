@@ -1,1 +1,0 @@
-The Windows approval and outage tests now allow time for the sense to confirm delivery and check that the host saved the receipt for each expected message. The host’s delivery and recovery rules stay the same.
