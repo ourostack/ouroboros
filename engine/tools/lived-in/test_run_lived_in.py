@@ -991,6 +991,17 @@ class HelperTests(unittest.TestCase):
         self.assertIn("lacks sense-imessage, sense-ahp, sense-a2a", message)
         self.assertIn(li.BUILD_COMMAND, message)
 
+    def test_the_waiting_line_after_tool_results_is_not_the_person(self) -> None:
+        line = "[Ari has waited 3 min for your reply; you last wrote to them 47 s ago.]"
+        tool = {"role": "tool", "tool_call_id": "c1", "content": "pong-1"}
+        r = li.ModelRequest(1, "/chat/completions",
+                            {"messages": [tool, {"role": "user", "content": line}]}, {})
+        self.assertEqual((r.final_role(), r.final_text()), ("tool", "pong-1"))
+        self.assertTrue(li.when_tool_returns("pong-1")(r))
+        said = li.ModelRequest(1, "/chat/completions", {"messages": [
+            tool, {"role": "user", "content": "Ari has waited long enough"}]}, {})
+        self.assertEqual(said.final_role(), "user")
+
     def test_tool_results_parse_from_json_or_embedded_json(self) -> None:
         self.assertEqual(li._tool_result('{"exit_code": 0}'), {"exit_code": 0})
         self.assertEqual(li._tool_result('result: {"exit_code": 1} done'), {"exit_code": 1})
