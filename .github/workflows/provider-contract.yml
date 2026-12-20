@@ -1,0 +1,74 @@
+name: provider-contract
+
+# Sends every stored-history shape in engine/crates/ouro-providers/tests/contract/shapes.rs
+# to each live provider the secret has credentials for, through the v2 engine's real wire
+# builders, and fails when a provider refuses one (HTTP 400/422). Catches provider-contract
+# drift (like Anthropic starting to refuse blank text blocks) before a conversation breaks.
+# The job summary lists each shape per provider, and the providers it skipped and why.
+
+on:
+  schedule:
+    - cron: "41 11 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  provider-contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: engine
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: "-C debuginfo=0"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      # Same secret and pattern as real-smoke.yml. GitHub hands a step a secret only through
+      # `env`, so the value goes straight into a 0600 file and the check reads the file.
+      - name: Materialize provider secrets file
+        id: secrets
+        working-directory: .
+        env:
+          OURO_REAL_SMOKE_SECRETS_JSON: ${{ secrets.OURO_REAL_SMOKE_SECRETS_JSON }}
+        run: |
+          if [ -z "$OURO_REAL_SMOKE_SECRETS_JSON" ]; then
+            echo "::notice::Skipping the provider contract check because repo secret OURO_REAL_SMOKE_SECRETS_JSON is not configured yet."
+            echo "Skipped: repo secret \`OURO_REAL_SMOKE_SECRETS_JSON\` is not configured, so no provider was checked." >> "$GITHUB_STEP_SUMMARY"
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          umask 077
+          SECRETS_FILE="$RUNNER_TEMP/ouro-provider-contract-secrets.json"
+          printf '%s' "$OURO_REAL_SMOKE_SECRETS_JSON" > "$SECRETS_FILE"
+          echo "configured=true" >> "$GITHUB_OUTPUT"
+          echo "secrets_file=$SECRETS_FILE" >> "$GITHUB_OUTPUT"
+
+      # engine/rust-toolchain.toml pins the exact toolchain.
+      - name: Install pinned toolchain
+        if: steps.secrets.outputs.configured == 'true'
+        run: rustup show active-toolchain || rustup toolchain install
+
+      # Reuses rust-v2.yml's cache; this job never writes one.
+      - name: Restore cargo cache
+        if: steps.secrets.outputs.configured == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: rust-v2-ubuntu-latest-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          restore-keys: rust-v2-ubuntu-latest-
+
+      - name: Check live providers
+        if: steps.secrets.outputs.configured == 'true'
+        run: |
+          set -o pipefail
+          cargo run --locked -q -p ouro-providers --example provider_contract -- \
+            --secrets-file "${{ steps.secrets.outputs.secrets_file }}" | tee -a "$GITHUB_STEP_SUMMARY"
