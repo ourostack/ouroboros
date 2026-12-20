@@ -1,0 +1,1 @@
+On a machine that can't resolve its own public a2a address, `ouro-v2 doctor --probe` no longer marks a2a red. For example, Tailscale in userspace networking has no MagicDNS. The a2a line now says the peers' view went unchecked, because peers may still reach the sense when its own machine can't.
