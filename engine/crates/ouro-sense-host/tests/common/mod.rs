@@ -13,7 +13,12 @@ use ouro_sense_sdk::*;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-pub const T: Duration = Duration::from_secs(5);
+/// How long a test waits for the host before failing. It returns as soon as the condition
+/// holds, so it only bounds a broken run. It must outlast the host's own longest wait inside a
+/// turn, a send waiting up to 15 s for the sense's receipt (`SEND_TIMEOUT`): on a slow runner
+/// (Windows CI runs this suite ~20x slower than a laptop) a turn legitimately stays queued that
+/// long, and a shorter bound fails a correct host (#2757).
+pub const T: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub struct Recorder {

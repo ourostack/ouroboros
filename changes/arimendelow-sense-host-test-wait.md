@@ -1,0 +1,1 @@
+Engine tests only: the sense-host test suite now waits up to 30 seconds for the host to go idle, longer than the host's own 15-second wait for a send receipt, so a slow Windows CI runner no longer fails correct runs and evicts pull requests from the merge queue (#2757). Nothing changes for people using Ouroboros.
