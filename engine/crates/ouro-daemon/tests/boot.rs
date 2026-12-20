@@ -1092,7 +1092,8 @@ fn a_no_reply_answer_is_silence_the_agent_was_told_about() {
             let text = if asked.ends_with("👍") {
                 " no_reply\n"
             } else {
-                "NO_REPLY is my word for silence."
+                // A reply that opens with the marker is silence, so an answer names it later.
+                "It's NO_REPLY, my word for silence."
             };
             Ok(vec![
                 ModelEvent::TextDelta(text.into()),
@@ -1129,7 +1130,7 @@ fn a_no_reply_answer_is_silence_the_agent_was_told_about() {
     assert_eq!(runner.run(&turn("👍"), &mut |_| {}), TurnReply::Silent);
     assert_eq!(
         runner.run(&turn("what does NO_REPLY mean?"), &mut |_| {}),
-        TurnReply::Text("NO_REPLY is my word for silence.".into())
+        TurnReply::Text("It's NO_REPLY, my word for silence.".into())
     );
     let system = &model.requests()[0].system[0].text;
     assert!(
