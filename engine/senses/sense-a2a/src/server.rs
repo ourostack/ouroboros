@@ -631,7 +631,7 @@ fn validate_peer_url(raw: &str, allow_loopback_http: bool) -> Result<url::Url, S
     }
 }
 
-fn discover_peer_card(
+pub(crate) fn discover_peer_card(
     agent: &ureq::Agent,
     target: &url::Url,
 ) -> Result<(String, Option<String>), String> {

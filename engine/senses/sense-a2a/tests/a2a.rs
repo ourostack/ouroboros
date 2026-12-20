@@ -513,3 +513,63 @@ fn send_subcommand_discovers_agent_card_seals_envelope_and_prints_peer_reply() {
 
     sense.stop();
 }
+
+/// `doctor --probe` for a2a: the sense fetches its own agent card from its public address, as a
+/// peer would, and it must name this sense's `did`.
+#[test]
+fn the_probe_fetches_its_own_card_from_its_public_address() {
+    use ouro_sense_sdk::SenseHandler;
+    use sense_a2a::{A2AHandler, ShutdownSignal};
+    let me = A2AIdentity::generate().unwrap();
+    let handler = A2AHandler::new(
+        me.clone(),
+        HashMap::new(),
+        None,
+        Arc::new(ShutdownSignal::default()),
+        Arc::new(NullSink),
+    );
+    assert_eq!(
+        handler.probe().unwrap_err().code,
+        ouro_sense_sdk::code::UNSUPPORTED,
+        "not serving yet"
+    );
+
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", server.server_addr().to_ip().unwrap());
+    let card_did = Arc::new(Mutex::new(me.did.clone()));
+    let served = Arc::clone(&card_did);
+    std::thread::spawn(move || {
+        for req in server.incoming_requests() {
+            let card = json!({"did": served.lock().unwrap().clone()}).to_string();
+            let _ = req.respond(tiny_http::Response::from_string(card));
+        }
+    });
+    handler.set_public_url(&base);
+    assert_eq!(
+        handler.probe().unwrap(),
+        format!("peers reach this sense: its agent card at {base} answers")
+    );
+    *card_did.lock().unwrap() = "did:key:someone-else".into();
+    assert!(
+        handler
+            .probe()
+            .unwrap_err()
+            .message
+            .contains("serves another agent's card (did:key:someone-else)")
+    );
+
+    let gone = A2AHandler::new(
+        me,
+        HashMap::new(),
+        None,
+        Arc::new(ShutdownSignal::default()),
+        Arc::new(NullSink),
+    );
+    gone.set_public_url("http://127.0.0.1:9");
+    assert!(
+        gone.probe()
+            .unwrap_err()
+            .message
+            .starts_with("peers can't reach this sense")
+    );
+}

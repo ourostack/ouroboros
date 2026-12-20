@@ -1,0 +1,1 @@
+`ouro-v2 doctor --probe` now checks a2a end to end. sense-a2a fetches its own agent card from its public address, the way a peer does, and the line turns red if no card answers or the card names another agent.
