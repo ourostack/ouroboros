@@ -173,6 +173,8 @@ jobs:
           VER_OUT=$(docker run --rm ouro-v2:dryrun --version)
           echo "Container --version: $VER_OUT"
           test "$VER_OUT" = "ouro-v2 v2-dryrun ($(git rev-parse HEAD))"
+          docker run --rm ouro-v2:dryrun --version --json |
+            jq -e --arg commit "$(git rev-parse HEAD)" '.data | .commit == $commit and has("main") and .main == null and has("on_main") and .on_main == null'
 
           docker run --rm ouro-v2:dryrun help --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["tool"]=="ouro-v2"'
 
@@ -260,6 +262,16 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          # A release tag may point behind main. Fetch the graph, not historical file contents.
+          fetch-depth: ${{ github.event_name == 'push' && '0' || '1' }}
+          filter: blob:none
+
+      - name: Verify the release tag points to a commit on main
+        if: github.event_name == 'push'
+        run: |
+          test "$(git rev-parse HEAD)" = "$(git rev-parse --verify "${GITHUB_REF}^{commit}")"
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -299,20 +311,30 @@ jobs:
 
       - name: Smoke-verify binaries
         working-directory: engine
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
           BINS=(ouro-v2 sense-ahp sense-teams sense-imessage sense-telegram sense-mail sense-voice sense-a2a)
-          BIN="target/${{ matrix.target }}/release/ouro-v2${{ matrix.ext }}"
+          BIN="target/$TARGET/release/ouro-v2${{ matrix.ext }}"
+          # Only the Intel Mac binary built on Apple Silicon is non-native.
+          if [[ "$GITHUB_EVENT_NAME" == push && "$TARGET:$RUNNER_ARCH" != x86_64-apple-darwin:ARM64 ]]; then
+            "./$BIN" --version --json | jq -e \
+              --arg tag "$GITHUB_REF_NAME" --arg commit "$(git rev-parse HEAD)" \
+              --arg main "$(git rev-parse --verify refs/remotes/origin/main)" \
+              '.data | if .version == $tag and .commit == $commit and .main == $main and .on_main == true
+                       then . else error("release identity or main ancestry mismatch: \(.)") end'
+          fi
           if [ "${{ matrix.smoke }}" = "true" ]; then
             OUT=$("./$BIN" --version | tr -d '\r')
             echo "Version output: $OUT"
             test "$OUT" = "ouro-v2 ${{ needs.resolve-version.outputs.version }} ($(git rev-parse HEAD))"
             "./$BIN" help --json | python -c 'import json,sys; d=json.load(sys.stdin); assert d["tool"]=="ouro-v2"'
             for b in "${BINS[@]}"; do
-              test -f "target/${{ matrix.target }}/release/${b}${{ matrix.ext }}"
+              test -f "target/$TARGET/release/${b}${{ matrix.ext }}"
             done
           else
             for b in "${BINS[@]}"; do
-              F="target/${{ matrix.target }}/release/${b}${{ matrix.ext }}"
+              F="target/$TARGET/release/${b}${{ matrix.ext }}"
               file "$F"
               file "$F" | grep -q 'x86_64'
             done
@@ -393,6 +415,8 @@ jobs:
           VER_OUT=$(docker run --rm "ouro-v2:${VERSION}-${{ matrix.arch }}" --version)
           echo "Container --version: $VER_OUT"
           test "$VER_OUT" = "ouro-v2 $VERSION ($(git rev-parse HEAD))"
+          docker run --rm "ouro-v2:${VERSION}-${{ matrix.arch }}" --version --json |
+            jq -e --arg commit "$(git rev-parse HEAD)" '.data | .commit == $commit and has("main") and .main == null and has("on_main") and .on_main == null'
 
           EXPOSED=$(docker image inspect "ouro-v2:${VERSION}-${{ matrix.arch }}" --format '{{json .Config.ExposedPorts}}')
           test "$EXPOSED" = "null" -o "$EXPOSED" = "{}"
