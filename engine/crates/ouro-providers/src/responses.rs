@@ -132,6 +132,7 @@ pub(crate) fn build_body_with_limit(
     effort: Option<&str>,
     max_output_tokens_limit: Option<u32>,
 ) -> Result<Value, ModelError> {
+    let req = &req.sendable();
     let mut input = Vec::new();
     for m in &req.messages {
         match m.role {
