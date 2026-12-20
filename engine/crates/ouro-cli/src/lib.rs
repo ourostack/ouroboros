@@ -15,6 +15,7 @@ mod backup_cli;
 pub mod chat;
 mod doctor_fix;
 mod doctor_fleet;
+mod doctor_infra;
 mod doctor_report;
 mod doctor_tell;
 mod launchd_check;
@@ -1536,8 +1537,18 @@ fn doctor_for_fleet(p: &Parsed) -> Option<std::result::Result<ExecResult, Usage>
             .find(|m| m.agent == name && (m.ssh.is_some() || m.v1))?;
         vec![member]
     };
-    let (outcome, text) =
-        doctor_fleet::outcome(&members, home.as_deref(), has(p, "probe"), flag(p, "tell"));
+    let infra = if has(p, "all") {
+        doctor_fleet::read_infra(&path)
+    } else {
+        Vec::new()
+    };
+    let (outcome, text) = doctor_fleet::outcome(
+        &members,
+        &infra,
+        home.as_deref(),
+        has(p, "probe"),
+        flag(p, "tell"),
+    );
     Some(Ok(ExecResult::Outcome {
         outcome: Box::new(outcome),
         text,
