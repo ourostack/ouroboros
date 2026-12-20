@@ -61,9 +61,17 @@ fn check_build(data: &mut Value) {
             .filter(|v| v.starts_with("v2-"))
             .and_then(crate::updater::parse_version)
     };
-    let behind = missing.contains(&installed["commit"])
-        || matches!((release(running), release(installed)), (Some(a), Some(b)) if a < b);
-    if data["daemon_running"] != true || (!behind && running["on_main"] != false) {
+    let release_order = release(running)
+        .zip(release(installed))
+        .map(|(a, b)| a.cmp(&b));
+    let behind =
+        missing.contains(&installed["commit"]) || release_order == Some(std::cmp::Ordering::Less);
+    let unknown = installed.is_object()
+        && !behind
+        && release_order != Some(std::cmp::Ordering::Greater)
+        && data["installed_commit_in_daemon"] != true
+        && (installed["commit"] != running["commit"] || installed["version"] != running["version"]);
+    if data["daemon_running"] != true || (!behind && !unknown && running["on_main"] != false) {
         return;
     }
     let mut message = build_summary(data);
@@ -82,10 +90,15 @@ fn check_build(data: &mut Value) {
     } else if behind {
         message.push_str("; daemon is behind the installed release");
     }
+    if unknown {
+        message.push_str("; the recorded history can't tell which build is newer");
+    }
     let repair = if behind && installed["on_main"] != false {
         "restart the daemon from the installed binary, then run `ouro-v2 doctor`"
+    } else if unknown && running["on_main"] != false {
+        "compare the commits in a full checkout before restarting: `git log --oneline <running>...<installed>`"
     } else {
-        "install a main build or run `ouro-v2 update` for a release, then restart the daemon"
+        "run `ouro-v2 update --check --json`, install its data.latest_version with `ouro-v2 update --version <tag> --install-dir <daemon directory>`, then restart the daemon"
     };
     data["ok"] = json!(false);
     crate::doctor_fix::add_findings(
@@ -112,7 +125,12 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, probe: bool) -> Value {
     let senses = live.as_ref().and_then(|(_, client)| {
         // A store error can stop /status while /health and /senses still answer.
         if let Ok(mut status) = client.status() {
-            for field in ["engine", "installed_engine", "missing_commits"] {
+            for field in [
+                "engine",
+                "installed_engine",
+                "missing_commits",
+                "installed_commit_in_daemon",
+            ] {
                 data[field] = status[field].take();
             }
             return Some(status["senses"].take());
@@ -505,6 +523,33 @@ mod tests {
                 .iter()
                 .any(|l| !l.ok && l.says.contains("daemon lacks after"))
         );
+    }
+
+    #[test]
+    fn different_commits_outside_the_history_window_have_no_assumed_order() {
+        let mut report = json!({
+            "ok": true, "daemon_running": true,
+            "engine": {"version": "0.1.0", "on_main": true, "commit": "local"},
+            "installed_engine": {"version": "v2-alpha.20", "on_main": true, "commit": "release"},
+            "missing_commits": [],
+        });
+        check_build(&mut report);
+        assert_eq!(report["ok"], false);
+        let message = report["diagnostics"][0]["message"].as_str().unwrap();
+        assert!(message.contains("can't tell which build is newer"));
+        assert!(!message.contains("daemon lacks"));
+        assert!(!message.contains("behind the installed release"));
+    }
+
+    #[test]
+    fn an_off_main_daemon_gets_an_explicit_release_install_even_for_a_local_version() {
+        let mut report = json!({
+            "ok": true, "daemon_running": true,
+            "engine": {"version": "0.1.0", "on_main": false},
+        });
+        check_build(&mut report);
+        let fix = report["diagnostics"][0]["repair"].as_str().unwrap();
+        assert!(fix.contains("update --check --json") && fix.contains("update --version"));
     }
 
     #[test]

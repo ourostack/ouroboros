@@ -77,9 +77,11 @@ Test a branch in `target/`. To install a local build, run this in `engine/` from
 cargo run --release --locked --bin ouro-v2 -- update --from-main --install-dir "$HOME/.local/bin"
 ```
 
-The installer checks the staged build against the remote tip before replacing `ouro-v2`. For a published `v2-*` release, use `ouro-v2 update`. Restart the daemon after either install.
+The installer checks that `origin` points to `github.com/ourostack/ouroboros`, the remote tip still matches, and the engine files match the clean checkout that built the binary. If you changed or restored files, rebuild before installing. Only one installer can update a directory at a time.
 
-`ouro-v2 --version` identifies the CLI. `status` and `doctor` distinguish the running daemon from the binary now at its launch path. `doctor` flags off-main builds and older running code, listing recent commits it can prove are missing. `on_main` in `--json` reports ancestry at build time, not freshness today. It is `null` when Git history cannot answer, including in a source archive or the Docker build context.
+`ouro-v2 update` upgrades a release. To switch from a local build to a published release, run `ouro-v2 update --check --json`, then `ouro-v2 update --version <tag> --install-dir <directory>` with the `v2-*` tag in `data.latest_version`. A local version like `0.1.0` sorts above `v2-alpha.*`, so an automatic update can leave it in place. Restart the daemon after installing.
+
+`ouro-v2 --version` identifies the CLI. `status` and `doctor` distinguish the running daemon from the binary now at its launch path. `doctor` flags off-main builds and older running code, listing recent commits it can prove are missing. If the two builds differ and neither their release tags nor the last 64 first-parent commits establish their order, `doctor` asks you to compare them before restarting. `on_main` in `--json` reports ancestry at build time, not freshness today. It is `null` when Git history cannot answer, including in a source archive or the Docker build context.
 
 ### Everyday `ouro-v2` commands
 

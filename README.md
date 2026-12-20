@@ -19,7 +19,7 @@
 
 ## Try v2
 
-Try a branch from its build directory. For a shared binary, use `ouro-v2 update` or [install a checked build from `origin/main`](engine/README.md#build-from-source).
+Try a branch from its build directory. For a shared binary, [install a published release or a checked build from `origin/main`](engine/README.md#build-from-source).
 
 ```sh
 (cd engine && cargo build --release --locked --bin ouro-v2)

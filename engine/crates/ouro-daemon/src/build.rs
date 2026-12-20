@@ -158,6 +158,13 @@ impl Installation {
             data["installed_engine"] = data["engine"].clone();
         } else if let Some(installed) = Build::read(&self.path) {
             data["installed_engine"] = installed.info();
+            if installed
+                .commit
+                .as_ref()
+                .is_some_and(|sha| running.history.contains(sha))
+            {
+                data["installed_commit_in_daemon"] = json!(true);
+            }
             let missing = installed.missing_from(&running);
             if !missing.is_empty() {
                 data["missing_commits"] = json!(missing);

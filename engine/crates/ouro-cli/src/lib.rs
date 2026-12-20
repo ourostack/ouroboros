@@ -2480,7 +2480,7 @@ fn install_main(p: &Parsed) -> Result<ExecResult, Usage> {
                 exit: EXIT_ERROR,
                 thing: "--from-main".into(),
                 problem: format!("nothing installed: {problem}"),
-                fix: Some("rebuild from a clean, freshly fetched origin/main or run `ouro-v2 update` for a release".into()),
+                fix: Some("rebuild from a clean, freshly fetched origin/main, or run `ouro-v2 update --check --json` and install data.latest_version with `ouro-v2 update --version <tag> --install-dir <directory>`".into()),
                 actor: Some("agent-runnable".into()),
                 valid: None,
                 detail: None,
@@ -2854,10 +2854,16 @@ fn execute(
         let transport = updater::HttpsReleaseTransport::new(cli_version());
         return Ok(match updater::run_update(&opts, &transport) {
             Ok(updater::UpdateResult::Check(rep)) => {
+                let local = !rep.current_version.starts_with("v2-");
                 let text = if rep.update_available {
                     format!(
                         "update available: {} -> {} ({}, sha256={})",
                         rep.current_version, rep.latest_version, rep.asset, rep.sha256
+                    )
+                } else if local {
+                    format!(
+                        "local build {}; to switch to the published release, run `{TOOL_NAME} update --version {}` (sha256={})",
+                        rep.current_version, rep.latest_version, rep.sha256
                     )
                 } else {
                     format!(
@@ -2877,7 +2883,7 @@ fn execute(
                     how: "queried GitHub Releases and SHA256SUMS.txt without modifying disk".into(),
                 };
                 out.data = Some(rep.to_json());
-                if rep.update_available {
+                if rep.update_available || local {
                     out.next = vec![next_step(
                         format!("{TOOL_NAME} update --version {} --json", rep.latest_version),
                         "download, verify SHA-256, and atomically install this release",
@@ -2889,10 +2895,17 @@ fn execute(
                 }
             }
             Ok(updater::UpdateResult::UpToDate(rep)) => {
-                let text = format!(
-                    "already up to date: {} (latest {})",
-                    rep.current_version, rep.latest_version
-                );
+                let text = if rep.current_version.starts_with("v2-") {
+                    format!(
+                        "already up to date: {} (latest {})",
+                        rep.current_version, rep.latest_version
+                    )
+                } else {
+                    format!(
+                        "kept local build {}; to switch to a release, run `{TOOL_NAME} update --version {}`",
+                        rep.current_version, rep.latest_version
+                    )
+                };
                 let mut out = OutcomeBuilder::done("update", &text);
                 out.target = Some(AxRef {
                     kind: "release".into(),
