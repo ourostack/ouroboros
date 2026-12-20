@@ -150,6 +150,32 @@ fn is_false(value: &bool) -> bool {
 /// "👍" or "thanks"). It is never sent, and history stores a silent turn as this text.
 pub const SILENT_REPLY: &str = "NO_REPLY";
 
+/// True when `text` is no answer at all: empty, whitespace, or [`SILENT_REPLY`] in any case,
+/// alone or followed by punctuation or more words ("NO_REPLY.", "NO_REPLY needed"). A word
+/// that only begins with it ("NO_REPLYING") is an answer.
+pub fn is_silent_reply(text: &str) -> bool {
+    let t = text.trim();
+    let n = SILENT_REPLY.len();
+    t.is_empty()
+        || (t
+            .get(..n)
+            .is_some_and(|head| head.eq_ignore_ascii_case(SILENT_REPLY))
+            && !t[n..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_'))
+}
+
+/// True while streamed `text` could still turn out silent (see [`is_silent_reply`]), so a
+/// streaming sense holds it back instead of showing the sentinel as it is typed.
+pub fn may_become_silent(text: &str) -> bool {
+    let t = text.trim();
+    is_silent_reply(t)
+        || SILENT_REPLY
+            .get(..t.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(t))
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Message {
     pub role: Role,
