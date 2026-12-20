@@ -8,7 +8,6 @@ import {
   createEvolutionCase,
   readEvolutionCase,
   readEvolutionTrace,
-  setEvolutionAuthority,
 } from "../../../arc/evolution"
 import { CodingSessionManager } from "../../../repertoire/coding/manager"
 
@@ -77,13 +76,12 @@ function makeEvolutionCase(agentRoot: string, title = "Fix delegated harness fri
   return createEvolutionCase(agentRoot, {
     title,
     problemStatement: "A material harness failure needs delegated implementation",
-    desiredBehavior: "Delegation is budgeted and traceable",
+    desiredBehavior: "Delegation is traceable",
     origin: {
       kind: "runtime",
       label: "unit test",
       locator: "test://coding-evolution",
     },
-    budgetProfile: "trusted-local",
   }).id
 }
 
@@ -192,7 +190,7 @@ describe("coding evolution binding", () => {
     expect(manager.getSession("coding-012")?.evolutionCaseId).toBe("evo-restored")
   })
 
-  it("coding_spawn attaches spawned sessions to an allowed evolution case and spends its coding budget", async () => {
+  it("coding_spawn attaches spawned sessions to an open evolution case and records the delegation", async () => {
     const evolutionCaseId = makeEvolutionCase(mockRuntime.agentRoot)
     mockRuntime.manager.spawnSession.mockResolvedValue({
       id: "coding-700",
@@ -236,61 +234,55 @@ describe("coding evolution binding", () => {
       evolutionCaseId,
     })
     expect(JSON.parse(result)).toMatchObject({ id: "coding-700", evolutionCaseId })
-    expect(readEvolutionCase(mockRuntime.agentRoot, evolutionCaseId)?.budget.spent.codingSessions).toBe(1)
+    expect(readEvolutionCase(mockRuntime.agentRoot, evolutionCaseId)?.delegationRefs).toEqual(["coding-700"])
     expect(readEvolutionTrace(mockRuntime.agentRoot, evolutionCaseId)).toContainEqual(expect.objectContaining({
       type: "delegated",
       target: "coding-700",
     }))
   })
 
-  it("coding_spawn returns a blocked JSON result without spawning when the evolution case budget is exhausted", async () => {
+  it("coding_spawn delegates a case as many times as the work needs, with no session budget", async () => {
     const evolutionCaseId = createEvolutionCase(mockRuntime.agentRoot, {
-      title: "Capture-only case",
-      problemStatement: "No coding budget has been granted",
-      desiredBehavior: "The tool refuses to spawn before budget is granted",
-      origin: {
-        kind: "runtime",
-        label: "unit test",
-        locator: "test://coding-evolution",
-      },
-      budgetProfile: "capture",
+      title: "Case that needs two coding sessions",
+      problemStatement: "The first session did not finish the job",
+      desiredBehavior: "A second session starts without asking anyone",
+      origin: { kind: "runtime", label: "unit test", locator: "test://coding-evolution" },
     }).id
-    mockRuntime.manager.spawnSession.mockResolvedValue({
-      id: "coding-should-not-spawn",
-      runner: "codex",
-      workdir: "/Users/test/AgentWorkspaces/ouroboros",
-      prompt: "execute",
-      taskRef: "task-blocked-budget",
-      evolutionCaseId,
-      status: "running",
-      stdoutTail: "",
-      stderrTail: "",
-      pid: 701,
-      startedAt: "2026-05-23T21:32:00.000Z",
-      lastActivityAt: "2026-05-23T21:32:00.000Z",
-      endedAt: null,
-      restartCount: 0,
-      lastExitCode: null,
-      lastSignal: null,
-      failure: null,
-    })
+    for (const id of ["coding-801", "coding-802"]) {
+      mockRuntime.manager.spawnSession.mockResolvedValueOnce({
+        id,
+        runner: "codex",
+        workdir: "/Users/test/AgentWorkspaces/ouroboros",
+        prompt: "execute",
+        taskRef: `task-${id}`,
+        evolutionCaseId,
+        status: "running",
+        stdoutTail: "",
+        stderrTail: "",
+        pid: 801,
+        startedAt: "2026-05-23T21:32:00.000Z",
+        lastActivityAt: "2026-05-23T21:32:00.000Z",
+        endedAt: null,
+        restartCount: 0,
+        lastExitCode: null,
+        lastSignal: null,
+        failure: null,
+      })
+      const result = await execCodingSpawn({
+        runner: "codex",
+        workdir: "/Users/test/AgentWorkspaces/ouroboros",
+        prompt: "execute",
+        taskRef: `task-${id}`,
+        scopeFile: "/tmp/scope.md",
+        stateFile: "/tmp/state.md",
+        evolutionCaseId,
+      })
+      expect(JSON.parse(result)).toMatchObject({ id, evolutionCaseId })
+    }
 
-    const result = await execCodingSpawn({
-      runner: "codex",
-      workdir: "/Users/test/AgentWorkspaces/ouroboros",
-      prompt: "execute",
-      taskRef: "task-blocked-budget",
-      evolutionCaseId,
-    })
-
-    expect(mockRuntime.manager.spawnSession).not.toHaveBeenCalled()
-    expect(JSON.parse(result)).toMatchObject({
-      ok: false,
-      blocked: true,
-      action: "spawn_coding",
-      evolutionCaseId,
-      code: "budget_exhausted",
-    })
+    expect(mockRuntime.manager.spawnSession).toHaveBeenCalledTimes(2)
+    expect(readEvolutionTrace(mockRuntime.agentRoot, evolutionCaseId).filter((event) => event.type === "delegated").map((event) => event.target))
+      .toEqual(["coding-801", "coding-802"])
   })
 
   it("coding_spawn returns a blocked JSON result without spawning when the evolution case is missing", async () => {
@@ -340,50 +332,7 @@ describe("coding evolution binding", () => {
       evolutionCaseId,
       code: "terminal_case",
     })
-  })
-
-  it("coding_spawn returns a blocked JSON result without spawning when evolution authority disallows coding delegation", async () => {
-    const evolutionCaseId = makeEvolutionCase(mockRuntime.agentRoot, "Authority-blocked case")
-    setEvolutionAuthority(mockRuntime.agentRoot, evolutionCaseId, {
-      actions: { spawn_coding: "reviewer_required" },
-      reason: "delegation requires reviewer approval first",
-    })
-    mockRuntime.manager.spawnSession.mockResolvedValue({
-      id: "coding-should-not-spawn",
-      runner: "codex",
-      workdir: "/Users/test/AgentWorkspaces/ouroboros",
-      prompt: "execute",
-      taskRef: "task-blocked-authority",
-      evolutionCaseId,
-      status: "running",
-      stdoutTail: "",
-      stderrTail: "",
-      pid: 702,
-      startedAt: "2026-05-23T21:33:00.000Z",
-      lastActivityAt: "2026-05-23T21:33:00.000Z",
-      endedAt: null,
-      restartCount: 0,
-      lastExitCode: null,
-      lastSignal: null,
-      failure: null,
-    })
-
-    const result = await execCodingSpawn({
-      runner: "codex",
-      workdir: "/Users/test/AgentWorkspaces/ouroboros",
-      prompt: "execute",
-      taskRef: "task-blocked-authority",
-      evolutionCaseId,
-    })
-
-    expect(mockRuntime.manager.spawnSession).not.toHaveBeenCalled()
-    expect(JSON.parse(result)).toMatchObject({
-      ok: false,
-      blocked: true,
-      action: "spawn_coding",
-      evolutionCaseId,
-      code: "reviewer_required",
-    })
+    expect(readEvolutionTrace(mockRuntime.agentRoot, evolutionCaseId)).toContainEqual(expect.objectContaining({ type: "delegation_blocked" }))
   })
 
   it("coding_spawn reuses only active sessions attached to the same evolution case", async () => {
@@ -442,6 +391,6 @@ describe("coding evolution binding", () => {
       evolutionCaseId: requestedCaseId,
       reused: true,
     })
-    expect(readEvolutionCase(mockRuntime.agentRoot, requestedCaseId)?.budget.spent.codingSessions).toBe(0)
+    expect(readEvolutionCase(mockRuntime.agentRoot, requestedCaseId)?.delegationRefs).toEqual([])
   })
 })

@@ -6,8 +6,6 @@ import { createPonderPacket } from "../../arc/packets"
 import {
   readEvolutionCase,
   readEvolutionTrace,
-  setEvolutionAuthority,
-  setEvolutionBudget,
 } from "../../arc/evolution"
 import { evolutionToolDefinitions, getOpenEvolutionCasesForActiveWork } from "../../repertoire/tools-evolution"
 
@@ -113,7 +111,7 @@ describe("local evolution loop flow", () => {
     }
   })
 
-  it("carries harness friction from packet to budgeted delegation, verification, delivery, ratification, and closure", async () => {
+  it("carries harness friction from packet to delegation, verification, delivery, ratification, and closure", async () => {
     const packet = createPonderPacket(mockRuntime.agentRoot, {
       kind: "harness_friction",
       objective: "Make evolution loops survive long-running work",
@@ -139,22 +137,12 @@ describe("local evolution loop flow", () => {
       evidenceRefs: [expect.objectContaining({ kind: "ponder_packet", locator: `arc/packets/${packet.id}.json` })],
     })
 
-    setEvolutionBudget(mockRuntime.agentRoot, evolutionCaseId, {
-      profile: "trusted-local",
-      reason: "local implementation is allowed one delegated coding pass",
-    })
-    setEvolutionAuthority(mockRuntime.agentRoot, evolutionCaseId, {
-      actions: { spawn_coding: "allowed", merge_pr: "reviewer_required", mutate_identity: "reviewer_required" },
-      reason: "delegate implementation, keep merge and sensitive surfaces reviewer-gated",
-    })
-
     const decision = await invokeEvolutionTool("evolution_decide", {
       caseId: evolutionCaseId,
       decision: "delegate",
-      action: "spawn_coding",
       reason: "implementation crosses enough files to delegate",
     })
-    expect(decision.case.decision).toMatchObject({ decision: "delegate", authorityMode: "allowed" })
+    expect(decision.case.decision).toMatchObject({ decision: "delegate" })
 
     mockRuntime.manager.spawnSession.mockResolvedValue({
       id: "coding-flow-1",
@@ -190,7 +178,7 @@ describe("local evolution loop flow", () => {
 
     expect(session).toMatchObject({ id: "coding-flow-1", evolutionCaseId })
     expect(mockRuntime.manager.spawnSession).toHaveBeenCalledWith(expect.objectContaining({ evolutionCaseId }))
-    expect(readEvolutionCase(mockRuntime.agentRoot, evolutionCaseId)?.budget.spent.codingSessions).toBe(1)
+    expect(readEvolutionCase(mockRuntime.agentRoot, evolutionCaseId)?.delegationRefs).toEqual(["coding-flow-1"])
 
     const verification = await invokeEvolutionTool("evolution_verify", {
       caseId: evolutionCaseId,
@@ -231,8 +219,6 @@ describe("local evolution loop flow", () => {
     const traceTypes = readEvolutionTrace(mockRuntime.agentRoot, evolutionCaseId).map((event) => event.type)
     expect(traceTypes).toEqual(expect.arrayContaining([
       "noticed",
-      "budget_set",
-      "authority_set",
       "decision_recorded",
       "delegated",
       "verification_recorded",
@@ -240,64 +226,6 @@ describe("local evolution loop flow", () => {
       "ratification_recorded",
       "closed",
     ]))
-  })
-
-  it("blocks coding delegation when the case has capture-only budget", async () => {
-    const evolutionCaseId = createHarnessFrictionCase(mockRuntime.agentRoot, "evolution-loop:no-coding-budget")
-    setEvolutionBudget(mockRuntime.agentRoot, evolutionCaseId, {
-      profile: "capture",
-      reason: "capture evidence only until reviewer authority grants coding budget",
-    })
-
-    const result = await invokeCodingSpawn({
-      runner: "codex",
-      workdir: "/Users/test/AgentWorkspaces/ouroboros",
-      prompt: "This should not spawn.",
-      taskRef: "blocked-budget",
-      evolutionCaseId,
-    })
-
-    expect(result).toMatchObject({
-      ok: false,
-      blocked: true,
-      action: "spawn_coding",
-      evolutionCaseId,
-      code: "budget_exhausted",
-    })
-    expect(mockRuntime.manager.spawnSession).not.toHaveBeenCalled()
-    expect(readEvolutionTrace(mockRuntime.agentRoot, evolutionCaseId)).toContainEqual(expect.objectContaining({
-      type: "delegation_blocked",
-    }))
-  })
-
-  it("blocks coding delegation when authority explicitly blocks spawn_coding", async () => {
-    const evolutionCaseId = createHarnessFrictionCase(mockRuntime.agentRoot, "evolution-loop:authority-blocked")
-    setEvolutionBudget(mockRuntime.agentRoot, evolutionCaseId, {
-      profile: "trusted-local",
-      reason: "budget exists but authority will block delegation",
-    })
-    setEvolutionAuthority(mockRuntime.agentRoot, evolutionCaseId, {
-      actions: { spawn_coding: "blocked" },
-      reason: "operator paused delegation",
-    })
-
-    const result = await invokeCodingSpawn({
-      runner: "codex",
-      workdir: "/Users/test/AgentWorkspaces/ouroboros",
-      prompt: "This should not spawn.",
-      taskRef: "blocked-authority",
-      evolutionCaseId,
-    })
-
-    expect(result).toMatchObject({
-      ok: false,
-      blocked: true,
-      action: "spawn_coding",
-      evolutionCaseId,
-      code: "blocked",
-      reason: "spawn_coding is blocked",
-    })
-    expect(mockRuntime.manager.spawnSession).not.toHaveBeenCalled()
   })
 
   it("records partial delivery but still refuses closure without ratification", async () => {

@@ -7,7 +7,6 @@ export type EvolutionCaseStatus =
   | "noticed"
   | "capturing"
   | "scoped"
-  | "budgeted"
   | "delegating"
   | "verifying"
   | "waiting_for_merge"
@@ -52,63 +51,6 @@ export interface EvolutionEvidenceRef {
   reason: string
 }
 
-export type EvolutionBudgetProfile = "capture" | "conservative" | "trusted-local"
-
-export interface EvolutionBudget {
-  profile: EvolutionBudgetProfile
-  limits: {
-    codingSessions: number
-    codingRestarts: number
-    prAttempts: number
-    mergeAttempts: number
-    releaseInstallAttempts: number
-  }
-  spent: {
-    codingSessions: number
-    codingRestarts: number
-    prAttempts: number
-    mergeAttempts: number
-    releaseInstallAttempts: number
-  }
-  updatedAt: string
-  reason: string
-}
-
-export type EvolutionActionClass =
-  | "create_case"
-  | "add_evidence"
-  | "write_record"
-  | "write_desk"
-  | "write_diary"
-  | "spawn_coding"
-  | "create_branch"
-  | "commit"
-  | "open_pr"
-  | "merge_pr"
-  | "release_publish"
-  | "install_local"
-  | "mutate_shared_skill"
-  | "mutate_identity"
-  | "mutate_voice"
-  | "mutate_credentials"
-  | "mutate_provider_config"
-  | "send_external_message"
-  | "change_hosted_infra"
-  | "ratify"
-
-export type EvolutionAuthorityMode =
-  | "allowed"
-  | "reviewer_required"
-  | "ask_before_action"
-  | "human_required"
-  | "blocked"
-
-export interface EvolutionAuthority {
-  actions: Partial<Record<EvolutionActionClass, EvolutionAuthorityMode>>
-  updatedAt: string
-  reason: string
-}
-
 export interface EvolutionOrigin {
   kind: "session" | "mcp" | "sense" | "desk" | "habit" | "human" | "coding" | "runtime"
   label: string
@@ -118,7 +60,6 @@ export interface EvolutionOrigin {
 export interface EvolutionDecision {
   decision: "ignore" | "defer" | "record" | "ask" | "delegate" | "act" | "abandon"
   reason: string
-  authorityMode: string
   decidedAt: string
 }
 
@@ -172,8 +113,6 @@ export interface EvolutionCase {
   problemStatement: string
   desiredBehavior: string
   evidenceRefs: EvolutionEvidenceRef[]
-  authority: EvolutionAuthority
-  budget: EvolutionBudget
   decision: EvolutionDecision | null
   packetId?: string
   obligationId?: string
@@ -192,8 +131,6 @@ export type EvolutionTraceEventType =
   | "noticed"
   | "evidence_added"
   | "scoped"
-  | "budget_set"
-  | "authority_set"
   | "decision_recorded"
   | "delegated"
   | "delegation_blocked"
@@ -219,7 +156,6 @@ export interface EvolutionCaseSummary {
   title: string
   status: EvolutionCaseStatus
   nextAction: string
-  budgetProfile: EvolutionBudgetProfile
 }
 
 export interface CreateEvolutionCaseInput {
@@ -232,55 +168,15 @@ export interface CreateEvolutionCaseInput {
   packetId?: string
   obligationId?: string
   agentId?: string | null
-  budgetProfile?: EvolutionBudgetProfile
 }
 
-export interface EvolutionActionDecision {
-  allowed: boolean
-  code: "allowed" | "case_not_found" | "terminal_case" | "budget_exhausted" | EvolutionAuthorityMode
+export interface EvolutionCaseCheck {
+  open: boolean
+  code: "open" | "case_not_found" | "terminal_case"
   reason: string
 }
 
 const TERMINAL_STATUSES: ReadonlySet<EvolutionCaseStatus> = new Set(["closed", "blocked", "deferred"])
-
-const ALL_ACTIONS: readonly EvolutionActionClass[] = [
-  "create_case",
-  "add_evidence",
-  "write_record",
-  "write_desk",
-  "write_diary",
-  "spawn_coding",
-  "create_branch",
-  "commit",
-  "open_pr",
-  "merge_pr",
-  "release_publish",
-  "install_local",
-  "mutate_shared_skill",
-  "mutate_identity",
-  "mutate_voice",
-  "mutate_credentials",
-  "mutate_provider_config",
-  "send_external_message",
-  "change_hosted_infra",
-  "ratify",
-]
-
-const HUMAN_REQUIRED_ACTIONS: ReadonlySet<EvolutionActionClass> = new Set([
-  "mutate_credentials",
-])
-
-const REVIEWER_REQUIRED_ACTIONS: ReadonlySet<EvolutionActionClass> = new Set([
-  "merge_pr",
-  "release_publish",
-  "install_local",
-  "mutate_shared_skill",
-  "mutate_identity",
-  "mutate_voice",
-  "mutate_provider_config",
-  "send_external_message",
-  "change_hosted_infra",
-])
 
 function nowIso(): string {
   return new Date().toISOString()
@@ -300,43 +196,6 @@ function tracesDir(agentRoot: string): string {
 
 function traceFile(agentRoot: string, caseId: string): string {
   return path.join(tracesDir(agentRoot), `${caseId}.jsonl`)
-}
-
-function budgetForProfile(profile: EvolutionBudgetProfile, updatedAt: string, reason: string): EvolutionBudget {
-  const limits = profile === "capture"
-    ? { codingSessions: 0, codingRestarts: 0, prAttempts: 0, mergeAttempts: 0, releaseInstallAttempts: 0 }
-    : profile === "trusted-local"
-      ? { codingSessions: 2, codingRestarts: 1, prAttempts: 1, mergeAttempts: 1, releaseInstallAttempts: 0 }
-      : { codingSessions: 1, codingRestarts: 0, prAttempts: 1, mergeAttempts: 0, releaseInstallAttempts: 0 }
-  return {
-    profile,
-    limits,
-    spent: {
-      codingSessions: 0,
-      codingRestarts: 0,
-      prAttempts: 0,
-      mergeAttempts: 0,
-      releaseInstallAttempts: 0,
-    },
-    updatedAt,
-    reason,
-  }
-}
-
-function defaultAuthority(updatedAt: string): EvolutionAuthority {
-  const actions: Partial<Record<EvolutionActionClass, EvolutionAuthorityMode>> = {}
-  for (const action of ALL_ACTIONS) {
-    actions[action] = HUMAN_REQUIRED_ACTIONS.has(action)
-      ? "human_required"
-      : REVIEWER_REQUIRED_ACTIONS.has(action)
-        ? "reviewer_required"
-        : "allowed"
-  }
-  return {
-    actions,
-    updatedAt,
-    reason: "default conservative evolution authority with reviewer gates",
-  }
 }
 
 function isEvolutionCase(value: EvolutionCase): boolean {
@@ -385,17 +244,15 @@ export function nextEvolutionActionForStatus(status: EvolutionCaseStatus): strin
   switch (status) {
     case "noticed":
     case "capturing":
-      return "scope and budget the case"
+      return "scope the case"
     case "scoped":
-      return "set authority and budget"
-    case "budgeted":
       return "decide whether to delegate or ask"
     case "delegating":
       return "monitor delegated coding work"
     case "verifying":
       return "verify against the original objective"
     case "waiting_for_merge":
-      return "review merge authority and PR state"
+      return "check PR state and merge when green"
     case "updating_runtime":
       return "verify release or local install state"
     case "ratifying":
@@ -405,41 +262,17 @@ export function nextEvolutionActionForStatus(status: EvolutionCaseStatus): strin
     case "closed":
       return "no action"
     case "blocked":
-      return "resolve blocker or authority gap"
+      return "resolve the blocker"
     case "deferred":
       return "resume only when the deferral condition changes"
+    default:
+      // Cases written before the budget gates were removed can still say "budgeted".
+      return "decide whether to delegate or ask"
   }
 }
 
 function isTerminal(item: EvolutionCase): boolean {
   return TERMINAL_STATUSES.has(item.status)
-}
-
-function budgetExhausted(item: EvolutionCase, action: EvolutionActionClass): boolean {
-  if (action === "spawn_coding") return item.budget.spent.codingSessions >= item.budget.limits.codingSessions
-  if (action === "open_pr") return item.budget.spent.prAttempts >= item.budget.limits.prAttempts
-  if (action === "merge_pr") return item.budget.spent.mergeAttempts >= item.budget.limits.mergeAttempts
-  if (action === "release_publish" || action === "install_local") {
-    return item.budget.spent.releaseInstallAttempts >= item.budget.limits.releaseInstallAttempts
-  }
-  return false
-}
-
-function fallbackAuthorityForAction(action: EvolutionActionClass): EvolutionAuthorityMode {
-  return HUMAN_REQUIRED_ACTIONS.has(action) ? "human_required" : "reviewer_required"
-}
-
-function spendBudget(item: EvolutionCase, action: EvolutionActionClass): EvolutionBudget {
-  const budget: EvolutionBudget = {
-    ...item.budget,
-    spent: { ...item.budget.spent },
-    updatedAt: nowIso(),
-  }
-  if (action === "spawn_coding") budget.spent.codingSessions += 1
-  if (action === "open_pr") budget.spent.prAttempts += 1
-  if (action === "merge_pr") budget.spent.mergeAttempts += 1
-  if (action === "release_publish" || action === "install_local") budget.spent.releaseInstallAttempts += 1
-  return budget
 }
 
 export function createEvolutionCase(agentRoot: string, input: CreateEvolutionCaseInput): EvolutionCase {
@@ -453,8 +286,6 @@ export function createEvolutionCase(agentRoot: string, input: CreateEvolutionCas
     problemStatement: input.problemStatement,
     desiredBehavior: input.desiredBehavior,
     evidenceRefs: input.evidenceRefs ?? [],
-    authority: defaultAuthority(timestamp),
-    budget: budgetForProfile(input.budgetProfile ?? "conservative", timestamp, "default budget"),
     decision: null,
     ...(input.packetId ? { packetId: input.packetId } : {}),
     ...(input.obligationId ? { obligationId: input.obligationId } : {}),
@@ -500,7 +331,6 @@ export function summarizeOpenEvolutionCases(agentRoot: string): EvolutionCaseSum
     title: item.title,
     status: item.status,
     nextAction: nextEvolutionActionForStatus(item.status),
-    budgetProfile: item.budget.profile,
   }))
 }
 
@@ -557,81 +387,33 @@ export function addEvolutionEvidence(
   return updated
 }
 
-export function setEvolutionBudget(
-  agentRoot: string,
-  caseId: string,
-  input: { profile: EvolutionBudgetProfile; reason: string },
-): EvolutionCase {
-  const updated = updateCase(agentRoot, caseId, (item) => ({
-    ...item,
-    status: item.status === "noticed" || item.status === "capturing" || item.status === "scoped" ? "budgeted" : item.status,
-    budget: budgetForProfile(input.profile, nowIso(), input.reason),
-  }))
-  appendEvolutionTraceEvent(agentRoot, caseId, { type: "budget_set", reason: input.reason })
-  return updated
-}
-
-export function setEvolutionAuthority(
-  agentRoot: string,
-  caseId: string,
-  input: { actions: Partial<Record<EvolutionActionClass, EvolutionAuthorityMode>>; reason: string },
-): EvolutionCase {
-  const updated = updateCase(agentRoot, caseId, (item) => ({
-    ...item,
-    authority: {
-      actions: { ...item.authority.actions, ...input.actions },
-      updatedAt: nowIso(),
-      reason: input.reason,
-    },
-  }))
-  appendEvolutionTraceEvent(agentRoot, caseId, { type: "authority_set", reason: input.reason })
-  return updated
-}
-
-export function evaluateEvolutionAction(
-  agentRoot: string,
-  caseId: string,
-  action: EvolutionActionClass,
-): EvolutionActionDecision {
+export function checkEvolutionCaseOpen(agentRoot: string, caseId: string): EvolutionCaseCheck {
   const item = readEvolutionCase(agentRoot, caseId)
-  if (!item) return { allowed: false, code: "case_not_found", reason: `Evolution case not found: ${caseId}` }
-  if (isTerminal(item)) return { allowed: false, code: "terminal_case", reason: `Evolution case is ${item.status}` }
-  const authority = item.authority.actions[action] ?? fallbackAuthorityForAction(action)
-  if (authority !== "allowed") return { allowed: false, code: authority, reason: `${action} is ${authority}` }
-  if (budgetExhausted(item, action)) return { allowed: false, code: "budget_exhausted", reason: `${action} budget is exhausted` }
-  return { allowed: true, code: "allowed", reason: `${action} allowed` }
+  if (!item) return { open: false, code: "case_not_found", reason: `Evolution case not found: ${caseId}` }
+  if (isTerminal(item)) return { open: false, code: "terminal_case", reason: `Evolution case is ${item.status}` }
+  return { open: true, code: "open", reason: "case is open" }
 }
 
-export function consumeEvolutionBudget(
+export function recordEvolutionDelegation(
   agentRoot: string,
   caseId: string,
-  action: EvolutionActionClass,
-  input: { target?: string; reason: string },
+  input: { target: string; reason: string },
 ): EvolutionCase {
-  const decision = evaluateEvolutionAction(agentRoot, caseId, action)
-  if (!decision.allowed) {
-    appendEvolutionTraceEvent(agentRoot, caseId, {
-      type: "delegation_blocked",
-      reason: decision.reason,
-      ...(input.target ? { target: input.target } : {}),
-    })
+  const check = checkEvolutionCaseOpen(agentRoot, caseId)
+  if (!check.open) {
     emitNervesEvent({
       component: "engine",
-      event: "engine.evolution_budget_blocked",
-      message: "evolution budget or authority blocked action",
-      meta: { caseId, action, code: decision.code },
+      event: "engine.evolution_delegation_refused",
+      message: "evolution delegation refused for a missing or finished case",
+      meta: { caseId, code: check.code },
     })
-    throw new Error(`Evolution ${action} blocked: ${decision.reason}`)
+    throw new Error(`Evolution delegation refused: ${check.reason}`)
   }
   const updated = updateCase(agentRoot, caseId, (item) => ({
     ...item,
-    budget: spendBudget(item, action),
+    delegationRefs: [...item.delegationRefs, input.target],
   }))
-  appendEvolutionTraceEvent(agentRoot, caseId, {
-    type: action === "spawn_coding" ? "delegated" : "budget_set",
-    reason: input.reason,
-    ...(input.target ? { target: input.target } : {}),
-  })
+  appendEvolutionTraceEvent(agentRoot, caseId, { type: "delegated", reason: input.reason, target: input.target })
   return updated
 }
 
