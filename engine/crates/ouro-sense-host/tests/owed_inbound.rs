@@ -583,3 +583,39 @@ fn a_reconnect_on_the_build_a_turn_failed_on_does_not_retry_it() {
     );
     stop(d, client);
 }
+
+#[test]
+fn an_owed_turn_is_shown_what_the_agent_already_sent_the_chat_since() {
+    let (runner, _) = poisoned_build();
+    let d = start(None, "v1", runner, T15);
+    let (client, _) = connected(&d);
+    send(
+        &d,
+        &client,
+        &in_group("e1", "ephy-ext", "Are we on for Thursday?"),
+    );
+    // The agent answered by hand, outside any turn.
+    d.clock.advance(HOUR);
+    d.rig
+        .host
+        .send_proactive("chat", GROUP, "Yes, Thursday is on.", "hand-1")
+        .unwrap();
+    let dir = stop(d, client);
+
+    let (runner, seen) = model(|_| TurnReply::Silent);
+    let d = start(Some(dir), "v2", runner, T15 + 2 * HOUR);
+    let (client, rec) = connected(&d);
+    wait_for("the owed turn ran", || owed_turns(&seen).len() == 1);
+    assert!(d.rig.host.wait_idle(T));
+    let brief = owed_turns(&seen).remove(0);
+    assert!(
+        brief.contains(
+            "Since the oldest of them, you sent this chat (newest first); if that already \
+             answered them, reply NO_REPLY:\n- 60 min ago: Yes, Thursday is on."
+        ),
+        "{brief}"
+    );
+    assert!(sent_to(&rec, GROUP).is_empty());
+    assert!(owed(&d).is_empty());
+    stop(d, client);
+}

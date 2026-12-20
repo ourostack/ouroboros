@@ -192,6 +192,30 @@ impl Host {
             self.inner.config.build,
             self.quote_owed(owed)
         );
+        // What the agent sent there since, in case it already answered some other way.
+        let since = owed.first().map_or(now, |m| m.received_at_ms);
+        let sent: Vec<(u64, String)> = owed
+            .last()
+            .map(|m| {
+                let p = &m.payload["params"];
+                self.recent_sends(
+                    p["transport"].as_str().unwrap_or_default(),
+                    p["conversation_id"].as_str().unwrap_or_default(),
+                )
+            })
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(at, _)| *at >= since)
+            .collect();
+        if !sent.is_empty() {
+            brief.push_str(
+                "Since the oldest of them, you sent this chat (newest first); if that already \
+                 answered them, reply NO_REPLY:\n",
+            );
+            for (at, text) in &sent {
+                brief.push_str(&format!("- {}: {}\n", ago(now, *at), clip(text, 300)));
+            }
+        }
         let newest = owed.last().map_or(now, |m| m.received_at_ms);
         if now.saturating_sub(newest) >= STALE_OWED_MS {
             brief.push_str(&format!(
