@@ -16,6 +16,7 @@ pub mod chat;
 mod doctor_fix;
 mod doctor_fleet;
 mod doctor_report;
+mod doctor_tell;
 mod launchd_check;
 mod memory_cli;
 mod serve;
@@ -305,6 +306,10 @@ const COMMANDS: &[Command] = &[
             Flag::bool_opt(
                 "all",
                 "Check every agent in ~/.ouro-cli/fleet.json where it lives (this machine, or its own ouro-v2 doctor over ssh)",
+            ),
+            Flag::str_opt(
+                "tell",
+                "With --all: send this agent (a v2 agent on this machine) each line that turned red, once, and say when it clears; what was told is kept in ~/.ouro-cli/doctor-told.json",
             ),
             Flag::bool_opt(
                 "fix",
@@ -1500,6 +1505,14 @@ fn doctor_for_fleet(p: &Parsed) -> Option<std::result::Result<ExecResult, Usage>
     let home = user_home_dir();
     let path = doctor_fleet::fleet_path(home.as_deref().unwrap_or(Path::new("~")));
     let fleet = doctor_fleet::read_fleet(&path);
+    if flag(p, "tell").is_some() && !has(p, "all") {
+        return Some(Err(Usage {
+            thing: "--tell".into(),
+            problem: "--tell reports on the whole fleet, so it needs --all".into(),
+            fix: "run `ouro-v2 doctor --all --tell <agent>`".into(),
+            valid: vec!["--all --tell <agent>".into()],
+        }));
+    }
     let members = if has(p, "all") {
         match fleet {
             Ok(members) => members,
@@ -1523,7 +1536,8 @@ fn doctor_for_fleet(p: &Parsed) -> Option<std::result::Result<ExecResult, Usage>
             .find(|m| m.agent == name && (m.ssh.is_some() || m.v1))?;
         vec![member]
     };
-    let (outcome, text) = doctor_fleet::outcome(&members, home.as_deref(), has(p, "probe"));
+    let (outcome, text) =
+        doctor_fleet::outcome(&members, home.as_deref(), has(p, "probe"), flag(p, "tell"));
     Some(Ok(ExecResult::Outcome {
         outcome: Box::new(outcome),
         text,

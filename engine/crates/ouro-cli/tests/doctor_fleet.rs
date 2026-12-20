@@ -33,6 +33,9 @@ fn all_checks_each_agent_where_it_lives() {
     let (code, text) = doctor(h, &["--all", "--json"]);
     assert_eq!(code, 2, "{text}");
     assert!(text.contains("fleet.json"), "{text}");
+    let (code, text) = doctor(h, &["--tell", "here"]);
+    assert_eq!(code, 2, "{text}");
+    assert!(text.contains("needs --all"), "{text}");
 
     let root = h.join("AgentBundles/here.ouro");
     write(
@@ -74,4 +77,25 @@ fn all_checks_each_agent_where_it_lives() {
     let (code, text) = doctor(h, &["--agent", "here"]);
     assert_eq!(code, 0, "{text}");
     assert!(text.starts_with("here: all green"), "{text}");
+}
+
+/// The scheduled run: `--tell` names who hears the red lines, and with no daemon to hear them
+/// nothing is recorded as told, so the next run tries again.
+#[test]
+fn tell_with_no_daemon_to_hear_it_records_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    write(
+        &h.join(".ouro-cli/fleet.json"),
+        r#"{"agents": [{"agent": "old", "ssh": "box", "engine": "v1"}]}"#,
+    );
+    let (code, text) = doctor(h, &["--all", "--tell", "old", "--json"]);
+    assert_eq!(code, 3, "{text}");
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["data"]["told"]["sent"], json!(false), "{text}");
+    assert_eq!(
+        v["data"]["told"]["error"],
+        json!("old isn't a v2 agent on this machine in the fleet")
+    );
+    assert!(!h.join(".ouro-cli/doctor-told.json").exists());
 }

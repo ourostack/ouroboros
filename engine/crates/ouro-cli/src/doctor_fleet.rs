@@ -39,6 +39,20 @@ pub(crate) struct Member {
     pub v1: bool,
 }
 
+impl Member {
+    /// Its bundle on this machine: `bundle`, or `~/AgentBundles/<agent>.ouro`.
+    pub(crate) fn local_root(&self, home: Option<&Path>) -> PathBuf {
+        self.bundle
+            .as_deref()
+            .and_then(|b| ouro_mind::expand_tilde(b, home))
+            .unwrap_or_else(|| {
+                home.unwrap_or(Path::new("~"))
+                    .join("AgentBundles")
+                    .join(format!("{}.ouro", self.agent))
+            })
+    }
+}
+
 /// Where the fleet list lives.
 pub(crate) fn fleet_path(home: &Path) -> PathBuf {
     home.join(".ouro-cli").join("fleet.json")
@@ -218,15 +232,7 @@ fn check_member(m: &Member, home: Option<&Path>, probe: bool) -> Vec<Line> {
         )];
     }
     let Some(host) = &m.ssh else {
-        let root = m
-            .bundle
-            .as_deref()
-            .and_then(|b| ouro_mind::expand_tilde(b, home))
-            .unwrap_or_else(|| {
-                home.unwrap_or(Path::new("~"))
-                    .join("AgentBundles")
-                    .join(format!("{}.ouro", m.agent))
-            });
+        let root = m.local_root(home);
         return match ouro_daemon::Daemon::open(&root) {
             Ok(daemon) => {
                 let live = crate::live_senses(&root);
@@ -335,12 +341,17 @@ pub(crate) fn check_all(
 }
 
 /// The outcome for `doctor --all`, or `doctor --agent <name>` for one fleet member.
+/// With `tell`, that agent hears each line that turned red since it was last told
+/// ([`crate::doctor_tell`]); `data.told` says what was sent.
 pub(crate) fn outcome(
     members: &[Member],
     home: Option<&Path>,
     probe: bool,
+    tell: Option<&str>,
 ) -> (OutcomeBuilder, String) {
     let results = check_all(members, home, probe);
+    let told = tell
+        .map(|t| crate::doctor_tell::tell(t, members, &results, home.unwrap_or(Path::new("~"))));
     let red = results
         .iter()
         .filter(|(_, l)| l.iter().any(|l| !l.ok))
@@ -375,6 +386,7 @@ pub(crate) fn outcome(
             "ok": lines.iter().all(|l| l.ok),
             "lines": lines.iter().map(Line::to_json).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
+        "told": told,
     }));
     (out, text)
 }
@@ -497,7 +509,7 @@ mod tests {
         .unwrap();
         std::fs::write(root.join("psyche/SOUL.md"), "hi").unwrap();
         m.bundle = Some(root.to_string_lossy().into_owned());
-        let (out, text) = outcome(&[m], None, false);
+        let (out, text) = outcome(&[m], None, false, None);
         assert!(!out.findings, "{text}");
         assert_eq!(text.lines().next().unwrap(), "fleet: all 1 agents green");
         assert!(text.contains("  nobody  lanes   green"), "{text}");

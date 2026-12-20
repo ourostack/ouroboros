@@ -1,0 +1,238 @@
+//! `ouro-v2 doctor --all --tell <agent>`: the fleet's doctor, run on a schedule, tells one agent
+//! what turned red. Each red line is sent once, when it first turns red; when it is green again
+//! the agent hears that it cleared. What was told lives in `~/.ouro-cli/doctor-told.json`, and a
+//! line counts as told only once the message reached the agent, so a failed send tries again on
+//! the next run.
+
+use crate::doctor_fleet::Member;
+use crate::doctor_report::Line;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// Where what was told is kept: a line's key, and what it said when it was told.
+pub(crate) fn told_path(home: &Path) -> PathBuf {
+    home.join(".ouro-cli").join("doctor-told.json")
+}
+
+/// A red line's identity across runs: its agent, its area and what it says with the numbers
+/// left out, so "12 min ago" becoming "27 min ago" is the same problem and another problem in
+/// the same area is a new one.
+fn key(agent: &str, l: &Line) -> String {
+    let says: String = l.says.chars().filter(|c| !c.is_ascii_digit()).collect();
+    format!("{agent} {}: {says}", l.area)
+}
+
+/// What is new since `told`: each red line not yet told (with its key), and each told key whose
+/// line is no longer red.
+pub(crate) fn news<'a>(
+    results: &'a [(Member, Vec<Line>)],
+    told: &BTreeMap<String, String>,
+) -> (Vec<(String, &'a str, &'a Line)>, Vec<String>) {
+    let red: Vec<(String, &str, &Line)> = results
+        .iter()
+        .flat_map(|(m, lines)| {
+            lines
+                .iter()
+                .filter(|l| !l.ok)
+                .map(move |l| (key(&m.agent, l), m.agent.as_str(), l))
+        })
+        .collect();
+    let fresh = red
+        .iter()
+        .filter(|(k, _, _)| !told.contains_key(k))
+        .cloned()
+        .collect();
+    let cleared = told
+        .keys()
+        .filter(|k| !red.iter().any(|(r, _, _)| r == *k))
+        .cloned()
+        .collect();
+    (fresh, cleared)
+}
+
+/// The message the agent gets: each newly red line with its fix, then what cleared.
+pub(crate) fn message(
+    fresh: &[(String, &str, &Line)],
+    cleared: &[String],
+    told: &BTreeMap<String, String>,
+) -> String {
+    let mut out = Vec::new();
+    if !fresh.is_empty() {
+        out.push(format!(
+            "Doctor: {} line(s) turned red. Each is sent once; you'll hear when it clears.",
+            fresh.len()
+        ));
+        for (_, agent, l) in fresh {
+            let fix = match (&l.fix, &l.actor) {
+                (Some(f), Some(a)) => format!(" Fix ({a}): {f}"),
+                (Some(f), None) => format!(" Fix: {f}"),
+                _ => String::new(),
+            };
+            out.push(format!("- {agent} {}: {}.{fix}", l.area, l.says));
+        }
+    }
+    if !cleared.is_empty() {
+        out.push("Doctor: cleared, now green:".into());
+        for k in cleared {
+            let was = told.get(k).map_or(k.as_str(), String::as_str);
+            out.push(format!("- {was}"));
+        }
+    }
+    out.push("The whole picture: `ouro-v2 doctor --all`.".into());
+    out.join("\n")
+}
+
+/// Tells `target` (an agent on this machine in the fleet) what is new, through its running
+/// daemon, and records it. Answers what it did, for the outcome's `data.told`.
+pub(crate) fn tell(
+    target: &str,
+    members: &[Member],
+    results: &[(Member, Vec<Line>)],
+    home: &Path,
+) -> Value {
+    let path = told_path(home);
+    let told: BTreeMap<String, String> = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    let (fresh, cleared) = news(results, &told);
+    if fresh.is_empty() && cleared.is_empty() {
+        return json!({"agent": target, "sent": false, "new_red": 0, "cleared": 0});
+    }
+    let sent = send(target, members, home, &message(&fresh, &cleared, &told));
+    if let Err(error) = &sent {
+        return json!({"agent": target, "sent": false, "error": error,
+            "new_red": fresh.len(), "cleared": cleared.len()});
+    }
+    let mut next = told;
+    for k in &cleared {
+        next.remove(k);
+    }
+    for (k, agent, l) in &fresh {
+        next.insert(k.clone(), format!("{agent} {}: {}", l.area, l.says));
+    }
+    let written = std::fs::create_dir_all(path.parent().unwrap_or(home))
+        .and_then(|()| std::fs::write(&path, serde_json::to_vec_pretty(&next).unwrap_or_default()));
+    json!({"agent": target, "sent": true, "new_red": fresh.len(), "cleared": cleared.len(),
+        "recorded": written.is_ok()})
+}
+
+/// Posts `text` to `target`'s running daemon as a turn in its `mcp:local:doctor` conversation.
+fn send(target: &str, members: &[Member], home: &Path, text: &str) -> Result<(), String> {
+    let m = members
+        .iter()
+        .find(|m| m.agent == target && m.ssh.is_none() && !m.v1)
+        .ok_or_else(|| format!("{target} isn't a v2 agent on this machine in the fleet"))?;
+    let root = m.local_root(Some(home));
+    let (_, client) =
+        crate::live_client_for(&root).ok_or_else(|| format!("{target}'s daemon isn't running"))?;
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    client
+        .post_message(
+            "mcp:local:doctor",
+            &json!({
+                "message": text,
+                "lane": "outward",
+                "trust": "friend",
+                "inbound_key": format!("doctor:{at}"),
+                "transport": "mcp",
+            }),
+        )
+        .map(drop)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn member(agent: &str) -> Member {
+        Member {
+            agent: agent.into(),
+            ssh: None,
+            bundle: None,
+            binary: None,
+            v1: false,
+        }
+    }
+
+    fn line(area: &str, ok: bool, says: &str) -> Line {
+        Line {
+            area: area.into(),
+            ok,
+            says: says.into(),
+            fix: (!ok).then(|| "answer the person".into()),
+            actor: (!ok).then(|| "agent-runnable".into()),
+        }
+    }
+
+    #[test]
+    fn a_red_line_is_told_once_through_its_streak_and_its_clearing_is_told() {
+        let run = |says: &str, red: bool| {
+            vec![(
+                member("slugger"),
+                vec![
+                    line("imessage", !red, says),
+                    line("lanes", true, "all answered"),
+                ],
+            )]
+        };
+        let mut told = BTreeMap::new();
+
+        let first = run("latest message 12 min ago, no reply", true);
+        let (fresh, cleared) = news(&first, &told);
+        assert_eq!(fresh.len(), 1);
+        assert!(cleared.is_empty());
+        assert_eq!(
+            message(&fresh, &cleared, &told),
+            "Doctor: 1 line(s) turned red. Each is sent once; you'll hear when it clears.\n\
+             - slugger imessage: latest message 12 min ago, no reply. Fix (agent-runnable): answer the person\n\
+             The whole picture: `ouro-v2 doctor --all`."
+        );
+        told.insert(
+            fresh[0].0.clone(),
+            "slugger imessage: latest message 12 min ago, no reply".into(),
+        );
+
+        // Fifteen minutes on, the same problem with a bigger number is not news.
+        let later = run("latest message 27 min ago, no reply", true);
+        let (fresh, cleared) = news(&later, &told);
+        assert!(fresh.is_empty() && cleared.is_empty());
+
+        // Green again: it cleared, and says what it was.
+        let green = run("connected", false);
+        let (fresh, cleared) = news(&green, &told);
+        assert!(fresh.is_empty());
+        assert_eq!(
+            message(&fresh, &cleared, &told),
+            "Doctor: cleared, now green:\n\
+             - slugger imessage: latest message 12 min ago, no reply\n\
+             The whole picture: `ouro-v2 doctor --all`."
+        );
+    }
+
+    #[test]
+    fn nothing_new_sends_nothing_and_a_failed_send_records_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        let members = vec![member("slugger")];
+        let green = vec![(member("slugger"), vec![line("lanes", true, "ok")])];
+        assert_eq!(
+            tell("slugger", &members, &green, home.path())["sent"],
+            json!(false)
+        );
+        // No daemon runs for this bundle, so the red line can't be told, and stays untold.
+        let red = vec![(member("slugger"), vec![line("imessage", false, "no reply")])];
+        let did = tell("slugger", &members, &red, home.path());
+        assert_eq!(did["sent"], json!(false));
+        assert_eq!(did["error"], json!("slugger's daemon isn't running"));
+        assert!(!told_path(home.path()).exists());
+        let did = tell("ouroboros", &members, &red, home.path());
+        assert_eq!(
+            did["error"],
+            json!("ouroboros isn't a v2 agent on this machine in the fleet")
+        );
+    }
+}
