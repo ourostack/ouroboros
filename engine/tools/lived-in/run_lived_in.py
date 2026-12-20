@@ -797,11 +797,21 @@ class ModelRequest:
         """What the system messages say, in order (`sent_system` is their JSON, quotes escaped)."""
         return "\n".join(message_text(m) for m in self.messages if m.get("role") == "system")
 
+    def final_message(self) -> Dict[str, Any]:
+        """The last message, looking past the harness's line under a batch of tool results that
+        says how long the person has waited (`ouro_core::waiting`): on this wire it arrives as a
+        user message after the tool messages, but it is the harness speaking, not the person."""
+        tail = list(self.messages)
+        if len(tail) > 1 and tail[-1].get("role") == "user" \
+                and WAITING_LINE.fullmatch(message_text(tail[-1]).strip()):
+            tail.pop()
+        return tail[-1] if tail else {}
+
     def final_role(self) -> str:
-        return str(self.messages[-1].get("role", "")) if self.messages else ""
+        return str(self.final_message().get("role", ""))
 
     def final_text(self) -> str:
-        return message_text(self.messages[-1]) if self.messages else ""
+        return message_text(self.final_message()) if self.messages else ""
 
     def prior_texts(self) -> List[str]:
         """Text of everything the model saw before the final message (system and history)."""
@@ -832,6 +842,10 @@ class Rule:
     # one again (`ModelMock.add_sequence`).
     sequence: Optional[List[Reply]] = None
     used: int = 0
+
+
+# The harness's line under a batch of tool results (`ouro_core::waiting::Waiting::line`).
+WAITING_LINE = re.compile(r"\[.+ has waited \d+ (?:s|min) for your reply; .+\.\]")
 
 
 def when_user_says(fragment: str) -> Callable[[ModelRequest], bool]:
