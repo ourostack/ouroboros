@@ -13,6 +13,7 @@ use crate::exec::{
     Trust, Usage, collect_response, collect_response_streaming, random_hex,
 };
 use crate::hooks::{HookEvent, HookOutcome, Hooks};
+use crate::keep_in_touch::Verdict;
 use crate::message::{
     ContentBlock, Effect, Message, Role, ToolDescriptor, apply_conversation_cache_checkpoint,
     sort_tool_descriptors,
@@ -5747,6 +5748,19 @@ fn drive(
         continuing = false;
         continued.clear();
         history.push(message);
+        let text_streamed = dctx.observer.on_delta.is_some() && !text.trim().is_empty();
+        if let Some(held) = keep_in_touch_hold(deps, cfg, &calls, text_streamed) {
+            // The person has waited long enough: nothing runs until the agent tells them
+            // something, in its own words.
+            history.push(Message::user(held));
+            commit_step(
+                history,
+                dctx.observer,
+                dctx.commit_history,
+                dctx.ownership_fence,
+            )?;
+            continue;
+        }
         let assistant_message_index = history.len() - 1;
         let assistant_message_id = history.last().and_then(|m| m.id.as_deref());
         let batch = CallBatch {
@@ -5817,6 +5831,66 @@ fn drive(
             }
             Step::OwnershipLost(err) => return Err(err),
         }
+    }
+}
+
+/// Consults the turn's keep-in-touch rule, if its host armed one, on a fresh batch. Returns a
+/// refusal for every call when the batch is held; a release or a pass returns `None`.
+fn keep_in_touch_hold(
+    deps: &TurnDeps,
+    cfg: &TurnConfig,
+    calls: &[ToolCall],
+    text_streamed: bool,
+) -> Option<Vec<ContentBlock>> {
+    let rule = deps.cancel.keep_in_touch_rule()?;
+    match rule.check(calls, text_streamed, deps.clock.now_ms()) {
+        Verdict::Proceed => None,
+        Verdict::Hold { owed, quiet_ms } => {
+            deps.telemetry.emit(
+                event(deps, cfg, "keep_in_touch_held", Level::Info)
+                    .attr("sense", rule.sense())
+                    .attr("owed", owed.as_str())
+                    .attr("quiet_ms", quiet_ms)
+                    .attr("calls", calls.len()),
+            );
+            let why = rule.refusal(owed, quiet_ms);
+            Some(
+                calls
+                    .iter()
+                    .map(|call| ContentBlock::tool_result(&call.id, why.clone(), true))
+                    .collect(),
+            )
+        }
+        Verdict::Release {
+            owed,
+            quiet_ms,
+            holds,
+        } => {
+            deps.telemetry.emit(
+                event(deps, cfg, "keep_in_touch_released", Level::Warn)
+                    .attr("sense", rule.sense())
+                    .attr("reason", "repeated_holds")
+                    .attr("owed", owed.as_str())
+                    .attr("quiet_ms", quiet_ms)
+                    .attr("holds", holds),
+            );
+            None
+        }
+    }
+}
+
+/// Tells the turn's keep-in-touch rule how a call that speaks to the person went.
+fn keep_in_touch_settled(deps: &TurnDeps, cfg: &TurnConfig, call: &ToolCall, failed: bool) {
+    let Some(rule) = deps.cancel.keep_in_touch_rule() else {
+        return;
+    };
+    if rule.settled(call, !failed, deps.clock.now_ms()) {
+        deps.telemetry.emit(
+            event(deps, cfg, "keep_in_touch_released", Level::Warn)
+                .attr("sense", rule.sense())
+                .attr("reason", "word_not_delivered")
+                .attr("tool", call.name.as_str()),
+        );
     }
 }
 
@@ -6197,6 +6271,7 @@ fn process_calls(
             // redact model-visible output and mutate `is_error = true`: a succeeded side effect
             // whose output was redacted by a hook still executed and MUST record `Executed`.
             let raw_executor_failed = out.is_error;
+            keep_in_touch_settled(deps, cfg, &member.call, raw_executor_failed);
             let content = settle(deps, cfg, &member.call, out, &member.context, &mut results);
             if is_forced_member && let Some(approved) = group_forced {
                 forced_disposition = Some(if !approved {
