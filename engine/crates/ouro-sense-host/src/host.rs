@@ -64,6 +64,12 @@ use std::time::Duration;
 #[path = "decisions.rs"]
 mod decisions;
 
+// Messages the agent still owes an answer, and the turns that make sure they get one.
+#[path = "owed.rs"]
+mod owed;
+
+pub use owed::{OWED_ORIENT_AFTER_MS, OWED_WINDOW_MS, STALE_OWED_MS, owed_orientation};
+
 use decisions::{
     ApprovalIdentity, Approved, Decided, Decisions, ResumedDisposition, ResumedRecord, Resuming,
     approval_digest_in_params, payload_carries_approval_digest, stored_payload_matches_approval,
@@ -438,6 +444,7 @@ fn recovery_brief(
     detail: &str,
     streak: u32,
     asked: &str,
+    earlier: Option<&str>,
     recent: &[(u64, String)],
     now_ms: u64,
 ) -> String {
@@ -471,17 +478,19 @@ fn recovery_brief(
             }
         }
     }
+    if let Some(earlier) = earlier {
+        brief.push_str(
+            "Earlier messages in this chat that also went unanswered because turns failed, \
+             oldest first:\n",
+        );
+        brief.push_str(earlier);
+    }
     if recent.is_empty() {
         brief.push_str("Nothing you sent in this chat is on record.\n");
     } else {
         brief.push_str("What you last sent in this chat, newest first:\n");
         for (at, text) in recent {
-            let mins = now_ms.saturating_sub(*at) / 60_000;
-            let ago = match mins {
-                0 => "just now".to_string(),
-                m if m < 120 => format!("{m} min ago"),
-                m => format!("{} h ago", m / 60),
-            };
+            let ago = owed::ago(now_ms, *at);
             brief.push_str(&format!("- {ago}: {}\n", clip(text, RECOVERY_SEND_CHARS)));
         }
     }
@@ -490,10 +499,11 @@ fn recovery_brief(
          it; once it is out, this chat's next message goes through normally.\n",
     );
     brief.push_str(
-        "\nDecide what fits, in your own voice. Answer the message if it still needs one (your \
-         reply is sent to this chat, so never quote the error there), or reply NO_REPLY to stay \
-         quiet, which is usually right in a group or when the moment has passed. If your tools \
-         allow, tell your owner privately with send_message, and record a real bug with \
+        "\nNow answer them in your own voice: answering is the default, in a group too, and if \
+         you repaired something, the person still needs their answer. Your reply is sent to this \
+         chat, so never mention the failure or quote the error there. Reply NO_REPLY only when \
+         the moment has truly passed or a reply would be out of place. If your tools allow, \
+         tell your owner privately with send_message, and record a real bug with \
          report_friction.",
     );
     brief
@@ -1073,7 +1083,8 @@ impl Host {
         // Claim recovery BEFORE answering the handshake so a caller that sees the sense
         // connected and calls `wait_idle` waits for `execute_recovery` (including non-enqueued
         // settlements like `turn_already_answered` and their telemetry) to finish.
-        let recovery = (!retries.is_empty() || !replays.is_empty()).then(|| self.begin_recovery());
+        // The same holds for the turns that answer owed messages, which follow it.
+        let recovery = self.begin_recovery();
         // Registered before the plugin can see the answer: a sense that has seen its handshake
         // succeed is already addressable by `request_action`.
         let mut replaced = None;
@@ -1104,14 +1115,16 @@ impl Host {
             Level::Info,
             &[("sense_id", json!(hello.sense_id))],
         );
-        if let Some(guard) = recovery {
-            let host = self.clone();
-            let link = Arc::clone(&link);
-            std::thread::spawn(move || {
-                let _guard = guard;
-                host.execute_recovery(&link, retries, replays);
-            });
-        }
+        let host = self.clone();
+        let recovering = Arc::clone(&link);
+        std::thread::spawn(move || {
+            let _guard = recovery;
+            if !retries.is_empty() || !replays.is_empty() {
+                host.execute_recovery(&recovering, retries, replays);
+            }
+            // After the replays, so a chat a replay holds answers its owed messages there.
+            host.replay_owed(&recovering.sense_id);
+        });
         self.watch_silence(&link);
         while let Ok(Some(frame)) = frames.next_frame() {
             link.heard();
@@ -1355,7 +1368,21 @@ impl Host {
     fn settle_absorbed(&self, turn_key: &str, settled: bool, absorbed: &[Job]) {
         let store = &self.inner.store;
         if settled {
+            // A turn that failed without an answer leaves what it took in owed with it, unless
+            // its recovery turn settled the chat.
+            let failed = store
+                .turn_attempt(turn_key)
+                .ok()
+                .flatten()
+                .and_then(|t| t.last_error);
+            let recovered = store.owed_settled(turn_key).unwrap_or(false);
             for steer in absorbed {
+                if let Some(error) = &failed {
+                    let _ = store.note_turn_error(&steer.key, error);
+                    if recovered {
+                        let _ = store.settle_owed(&steer.key, self.now());
+                    }
+                }
                 let _ = store.complete_turn(&steer.key);
             }
         } else if let Some(booking) = self.inner.replays.booking(turn_key) {
@@ -1467,6 +1494,8 @@ impl Host {
             notices: 0,
             asked: String::new(),
             recovering: false,
+            recovery_failed: false,
+            preface: None,
         };
         self.run_job(&mut ctx) && self.inner.store.complete_turn(&job.key).is_ok()
     }
@@ -1475,6 +1504,17 @@ impl Host {
     fn run_job(&self, ctx: &mut Ctx<'_>) -> bool {
         let p = &ctx.job.params;
         let ck = conv_key(&p.transport, &p.conversation_id);
+        if owed::is_owed_replay(&ctx.job.key) {
+            // The turn that answers the chat's owed messages: nothing of its own to classify.
+            let owed = self.owed_here(p, &ctx.job.key);
+            if owed.is_empty() {
+                // Answered since it was queued.
+                return true;
+            }
+            let brief = self.owed_replay_brief(&owed);
+            let session_id = ctx.session_id.clone();
+            return self.run_model(ctx, &ck, &session_id, brief, Vec::new());
+        }
         // A replay applies what its first attempt decided on a card, and never decides again:
         // by now the card it answered is let go.
         let decided = if ctx.attempt > 1 {
@@ -1662,6 +1702,10 @@ impl Host {
         if let Some(notes) = lock(&self.inner.undelivered).remove(&ck) {
             text = format!("{}\n{text}", notes.join("\n"));
         }
+        let owed = self.owed_here(p, &ctx.job.key);
+        if !owed.is_empty() {
+            ctx.preface = Some(self.owed_preface(&owed));
+        }
         let session_id = ctx.session_id.clone();
         self.run_model(ctx, &ck, &session_id, text, staged_media)
     }
@@ -1680,6 +1724,10 @@ impl Host {
         if !ctx.recovering {
             ctx.asked.clone_from(&text);
         }
+        let text = match ctx.preface.take() {
+            Some(preface) => format!("{preface}\n\n{text}"),
+            None => text,
+        };
         let cancel = CancelToken::new();
         self.open_mailbox(ck, session_id, &cancel);
         self.typing(ctx.link, &job.params, TypingState::Start);
@@ -1860,7 +1908,8 @@ impl Host {
     fn on_failure(&self, ctx: &mut Ctx<'_>, retryable: bool, outage: bool, detail: &str) -> bool {
         if ctx.recovering {
             // The recovery turn failed too: the owner hears it once, privately, and the turn
-            // it answered for stays settled as it was.
+            // it answered for stays settled as it was, still owed.
+            ctx.recovery_failed = true;
             let detail = failure_detail(&self.inner.config.redactor, detail);
             self.emit(
                 "recovery_turn_failed",
@@ -1918,6 +1967,7 @@ impl Host {
             return finished;
         }
         if !outage {
+            self.note_failed_here(&ctx.job.key);
             let streak = self.failure_streak(&ctx.job.params);
             if streak == FAILURE_STREAK {
                 self.flag_failure_streak(ctx, owner.as_ref(), streak, &detail);
@@ -1940,7 +1990,16 @@ impl Host {
         let p = &ctx.job.params;
         let ck = conv_key(&p.transport, &p.conversation_id);
         let recent = self.recent_sends(&p.transport, &p.conversation_id);
-        let brief = recovery_brief(detail, streak, &ctx.asked, &recent, self.now());
+        let (asked, earlier) = self.recovery_owed(ctx);
+        let earlier = (!earlier.is_empty()).then(|| self.quote_owed(&earlier));
+        let brief = recovery_brief(
+            detail,
+            streak,
+            &asked,
+            earlier.as_deref(),
+            &recent,
+            self.now(),
+        );
         self.emit(
             "recovery_turn",
             Level::Warn,
@@ -1948,7 +2007,17 @@ impl Host {
         );
         ctx.recovering = true;
         let session_id = ctx.session_id.clone();
-        self.run_model(ctx, &ck, &session_id, brief, Vec::new());
+        let finished = self.run_model(ctx, &ck, &session_id, brief, Vec::new());
+        if finished && !ctx.recovery_failed {
+            // It answered, or chose to stay quiet: the chat owes nothing up to here.
+            if let Err(e) = self.inner.store.settle_owed(&ctx.job.key, self.now()) {
+                self.emit(
+                    "owed_settle_failed",
+                    Level::Warn,
+                    &[("key", json!(ctx.job.key)), ("error", json!(e.to_string()))],
+                );
+            }
+        }
     }
 
     /// How many turns in a row the chat `p` came from has failed, counting one failing now: its
@@ -3447,7 +3516,7 @@ impl Host {
     /// Broadcasts a pause/resume notification to all connected senses.
     pub fn notify_pause(&self, paused: bool) {
         let links: Vec<_> = lock(&self.inner.links).values().cloned().collect();
-        for l in links {
+        for l in &links {
             let _ = l.notify(
                 method::PAUSE,
                 &PauseParams {
@@ -3455,6 +3524,12 @@ impl Host {
                     paused,
                 },
             );
+        }
+        if !paused {
+            // Owed messages held by the pause get their turn now.
+            for l in &links {
+                self.replay_owed(&l.sense_id);
+            }
         }
     }
 
@@ -3765,6 +3840,7 @@ impl Host {
         let _guard = self.begin_recovery();
         let (retries, replays) = self.plan_recovery(&link.sense_id);
         self.execute_recovery(link, retries, replays);
+        self.replay_owed(&link.sense_id);
     }
 
     /// Verifies in a single SQLite read-snapshot that `key` holds an `attempted`
@@ -4461,6 +4537,11 @@ struct Ctx<'a> {
     asked: String,
     /// Whether this is the recovery turn after a failure, which is never itself recovered.
     recovering: bool,
+    /// Set when the recovery turn failed too.
+    recovery_failed: bool,
+    /// What the model is told before the turn's message (the chat's owed messages); never
+    /// part of what a recovery turn quotes as the message.
+    preface: Option<String>,
 }
 
 #[derive(Default)]
