@@ -1627,7 +1627,7 @@ fn cancel_turn(state: &ServerState, session: &str) -> Value {
     let listed = state.turns.cancel(session);
     // The daemon lists the turns it runs on tokens of its own by session; this module, inside
     // the crate, reaches the token directly.
-    let own = match state.daemon.own_turns().get(session) {
+    let own = match state.daemon.steering.own().get(session) {
         Some(turn) => {
             turn.token.cancel();
             true

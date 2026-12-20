@@ -19,6 +19,7 @@ use crate::mcp_client::McpClientTools;
 use crate::memory_tools::MemoryTools;
 use crate::outbound_record::OutboundRecorder;
 use crate::schedule_tools::{HabitRunnerSlot, ScheduleTools};
+use crate::steering::Steering;
 use child_registry::{ChildRegistry, ended};
 use ouro_arc::{
     ArcStore, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, KIND_CARES, KIND_COMMITMENTS,
@@ -45,6 +46,7 @@ use ouro_sandbox::{NetworkScope, Sandbox, SandboxSpec};
 use ouro_sense_host::host::Host;
 use ouro_sense_host::media::{AttachmentError, MediaError, OutboundFile, OutboundMedia, ReadScope};
 use ouro_sense_host::relay::Relayed;
+use ouro_sense_host::steer::SteerError;
 use ouro_tools::plugins::{Lockfile, Plugin, PluginStore, load_pinned};
 use ouro_tools::skills::{Skill, SkillRegistry, SkillTools, load_bundle_skills_lenient};
 use ouro_tools::{
@@ -90,6 +92,7 @@ pub struct DaemonTools {
     mcp_tools: Option<Arc<McpClientTools>>,
     runtime_info: RuntimeIntrospection,
     attachment_reads: AttachmentReads,
+    steering: Option<Arc<Steering>>,
 }
 
 /// Where `send_message` may read the files it attaches: where the owner's shell may read, so an
@@ -108,6 +111,18 @@ impl AttachmentReads {
             ReadScope::Within(self.roots.clone())
         }
     }
+}
+
+/// How far back `peek_session` reads a chat's sends.
+const PEEK_WINDOW_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// A required, non-blank string argument.
+fn required_str<'v>(input: &'v Value, key: &str) -> Result<&'v str, String> {
+    input[key]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("`{key}` is required"))
 }
 
 /// Most files one `send_message` call attaches.
@@ -160,6 +175,7 @@ impl DaemonTools {
             mcp_tools: None,
             runtime_info: RuntimeIntrospection::default(),
             attachment_reads,
+            steering: None,
         }
     }
 
@@ -206,6 +222,115 @@ impl DaemonTools {
     pub fn with_session_locks(mut self, session_locks: SessionLocks) -> Self {
         self.session_locks = session_locks;
         self
+    }
+
+    /// Lets `steer_session` reach the turns running now.
+    pub fn with_steering(mut self, steering: Option<Arc<Steering>>) -> Self {
+        self.steering = steering;
+        self
+    }
+
+    /// `steer_session`: taps another session's running turn on the shoulder. Family only: it
+    /// speaks into any chat's turn.
+    fn steer_session(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
+        if ctx.trust < Trust::Family {
+            return Err(format!(
+                "`steer_session` needs Family trust; effective trust is {:?}",
+                ctx.trust
+            ));
+        }
+        let session = required_str(input, "session")?;
+        let guidance = required_str(input, "guidance")?;
+        let session = crate::recorded_session_id(&self.bundle_root, session)
+            .unwrap_or_else(|| session.to_string());
+        if session == ctx.session_id {
+            return Err("that is this session: act on it here".into());
+        }
+        let steering = self
+            .steering
+            .as_ref()
+            .ok_or("no running turns can be reached from this session")?;
+        let host = self.host();
+        let tap = format!("[from your own session {}] {guidance}", ctx.session_id);
+        match steering.steer(host.as_ref(), &session, &tap, self.clock.now_ms()) {
+            Ok(receipt) => Ok(json!({
+                "steered": true,
+                "session": receipt.session_id,
+                "note": "its turn sees this before its next step, as guidance from you; nobody in the chat sees it",
+            })
+            .to_string()),
+            Err(SteerError::Blank) => Err("`guidance` must not be blank".into()),
+            Err(_) => {
+                let running: Vec<String> = steering
+                    .active(host.as_ref())
+                    .into_iter()
+                    .filter(|t| t.steerable && t.session_id != ctx.session_id)
+                    .map(|t| t.session_id)
+                    .collect();
+                let running = if running.is_empty() {
+                    "none".to_string()
+                } else {
+                    running.join(", ")
+                };
+                Err(format!(
+                    "no turn is running in `{session}` now, so nothing was steered (running now: \
+                     {running}). If it already answered, peek_session shows what it sent; to \
+                     correct or add to that chat, use send_message."
+                ))
+            }
+        }
+    }
+
+    /// `peek_session`: what was delivered to a session's chat lately, by which session, and
+    /// whether a turn is running there now.
+    fn peek_session(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
+        if ctx.trust < Trust::Family {
+            return Err(format!(
+                "`peek_session` needs Family trust; effective trust is {:?}",
+                ctx.trust
+            ));
+        }
+        let session = required_str(input, "session")?;
+        let session = crate::recorded_session_id(&self.bundle_root, session)
+            .unwrap_or_else(|| session.to_string());
+        let store = self.store.as_ref().ok_or("the store is not open")?;
+        let limit = input["limit"].as_u64().unwrap_or(5).clamp(1, 20) as u32;
+        let now = self.clock.now_ms();
+        let conv = session.split_once(':').map_or(session.as_str(), |(_, c)| c);
+        let labels = crate::now_board::Labels::new(store, &self.bundle_root);
+        let sends: Vec<Value> = store
+            .sends_to(conv, now.saturating_sub(PEEK_WINDOW_MS), limit)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|s| {
+                json!({
+                    "at": crate::format_utc_iso8601(s.at_ms),
+                    "by": labels.sender(&s.key),
+                    "text": self.redactor.redact(&s.text),
+                })
+            })
+            .collect();
+        let running = self.steering.as_ref().and_then(|st| {
+            st.active(self.host().as_ref())
+                .into_iter()
+                .find(|t| t.session_id == session)
+                .map(|t| json!({"for_s": now.saturating_sub(t.started_ms) / 1000, "steerable": t.steerable}))
+        });
+        let _ = ctx;
+        Ok(json!({
+            "session": session,
+            "chat": labels.session(&session),
+            "running": running,
+            "sent_last_24h_newest_first": sends,
+        })
+        .to_string())
+    }
+
+    fn host(&self) -> Option<Host> {
+        self.sense_host
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     pub fn with_mcp_tools(mut self, mcp_tools: Arc<McpClientTools>) -> Self {
@@ -866,6 +991,32 @@ impl ToolExecutor for DaemonTools {
                 }),
             )
             .with_effect(Effect::Write, false),
+            ToolDescriptor::new(
+                "steer_session",
+                "Tap another of your sessions on the shoulder: hand guidance to the turn running there now (\"hold your reply, the owner wants to add something\", \"already answered Sam, skip it\"). It sees it before its next step; nobody in its chat does. Sessions in flight are on your now board. Family trust.",
+                json!({
+                    "type": "object",
+                    "required": ["session", "guidance"],
+                    "properties": {
+                        "session": {"type": "string", "description": "The session to steer, as the now board names it (for example `imessage:any;+;421f…`)."},
+                        "guidance": {"type": "string", "description": "What that turn should know or do, in your own words."}
+                    }
+                }),
+            )
+            .with_effect(Effect::Write, false),
+            ToolDescriptor::new(
+                "peek_session",
+                "See what another of your sessions' chats was sent in the last day, newest first, which session sent each, and whether a turn is running there now. Family trust.",
+                json!({
+                    "type": "object",
+                    "required": ["session"],
+                    "properties": {
+                        "session": {"type": "string", "description": "The session, as the now board names it."},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 20, "description": "How many sends; 5 by default."}
+                    }
+                }),
+            )
+            .with_effect(Effect::Read, false),
         ]
     }
 
@@ -903,6 +1054,8 @@ impl ToolExecutor for DaemonTools {
             "report_friction" => self.report_friction(&call.input, ctx),
             "resolve_friction" => self.resolve_friction(&call.input, ctx),
             "send_message" => self.send_message(&call.input, &call.id, ctx),
+            "steer_session" => self.steer_session(&call.input, ctx),
+            "peek_session" => self.peek_session(&call.input, ctx),
             other => Err(format!(
                 "unknown tool `{other}` in session {}",
                 ctx.session_id
@@ -1105,6 +1258,8 @@ pub struct BaseToolsSpec<'a> {
     pub runtime_info: RuntimeIntrospection,
     /// The daemon's per-session turn locks, so `send_message` records sends without racing turns.
     pub session_locks: SessionLocks,
+    /// The turns running now, so `steer_session` can reach one; `None` where nothing runs.
+    pub steering: Option<Arc<Steering>>,
     pub shell_config: ShellConfig,
     pub extra: Vec<Arc<dyn ToolExecutor>>,
 }
@@ -1250,6 +1405,7 @@ pub fn build_base_tools_with_credentials(
             .with_store(Arc::clone(&spec.store))
             .with_sense_host(spec.sense_host)
             .with_session_locks(spec.session_locks)
+            .with_steering(spec.steering)
             .with_mcp_tools(Arc::clone(&spec.mcp_tools))
             .with_runtime_info(spec.runtime_info)
             .with_attachment_reads(spec.workspace_root, &spec.shell_config);

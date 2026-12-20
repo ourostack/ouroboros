@@ -22,6 +22,7 @@ mod habits;
 mod import;
 mod jobs;
 mod journals;
+mod now;
 mod owed;
 mod query;
 mod runtime;
@@ -64,6 +65,7 @@ pub use journals::{
     SideEffectStatus, SideEffectWithPayloadOutcome, TurnAttempt, TurnRecovery, TurnStart,
     TurnStatus,
 };
+pub use now::{LastSend, RunningInbound};
 pub use owed::{OWED_REPLAY_PREFIX, OwedChat, OwedMessage};
 pub use query::{
     CompactReceipt, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, DbStats, MAX_QUERY_BYTES_CAP,

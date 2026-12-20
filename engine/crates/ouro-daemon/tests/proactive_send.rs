@@ -167,7 +167,7 @@ impl ModelExecutor for SeeingModel {
         let held = request
             .messages
             .last()
-            .is_some_and(|m| m.role == Role::User && m.text().contains(HOLD));
+            .is_some_and(|m| m.role == Role::User && said(&m.text()).contains(HOLD));
         if held {
             let mut hold = self.hold.lock().unwrap();
             hold.waiting = true;
@@ -748,4 +748,11 @@ fn a_send_into_a_running_turns_conversation_reaches_that_turn_before_it_answers(
         world.records("imessage:chat-11"),
         vec!["[you sent this via send_message] Elsewhere: lunch at 1."]
     );
+}
+
+/// What the sender wrote: a user turn's text after the harness's `<turn_context>` block, which
+/// may quote other chats' messages on its now board.
+fn said(text: &str) -> &str {
+    text.rsplit_once(ouro_mind::prompt::TURN_CONTEXT_CLOSE)
+        .map_or(text, |(_, words)| words)
 }
