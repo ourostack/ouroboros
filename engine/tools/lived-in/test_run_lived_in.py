@@ -1939,5 +1939,35 @@ def _swallow(fn: Any) -> None:
         pass
 
 
+class BundleOwnerTests(unittest.TestCase):
+    def test_the_owner_is_the_one_family_human_with_a_local_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp)
+            friends = bundle / "friends"
+            self.assertIsNone(li.bundle_owner(bundle), "no friends folder, no owner")
+            friends.mkdir()
+
+            def write(name: str, record: Any) -> None:
+                (friends / name).write_text(json.dumps(record), encoding="utf-8")
+
+            def record(fid: str, kind: str, trust: str, providers: List[str]) -> Dict[str, Any]:
+                return {"id": fid, "kind": kind, "trustLevel": trust,
+                        "externalIds": [{"provider": p, "externalId": fid} for p in providers]}
+
+            write("a.json", record("owner", "human", "family", ["local", "imessage-handle"]))
+            write("b.json", record("sibling", "human", "family", ["imessage-handle"]))
+            write("c.json", record("peer", "agent", "family", ["local"]))
+            write("d.json", ["not", "a", "record"])
+            (friends / "e.json").write_text("{", encoding="utf-8")
+            self.assertEqual(li.bundle_owner(bundle), "owner")
+            write("f.json", record("other", "human", "family", ["local"]))
+            self.assertIsNone(li.bundle_owner(bundle), "two possible owners means no owner")
+
+    def test_the_synthetic_bundle_has_no_owner(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = li.write_synthetic_bundle(Path(tmp), 1)
+            self.assertIsNone(li.bundle_owner(bundle))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -116,11 +116,11 @@ HOOK_NOTE = "Owner note from a hook: travelling this week."
 MARKDOWN_MARKERS = ("#", "**", "](")
 # Scenario N: the quiet hours the owner sets in agent.json's `scheduler` block.
 QUIET_START_HOUR, QUIET_END_HOUR = 22, 7
-# Scenario O: the wait a rate-limiting provider asks for, and the note a turn sends the friend
-# on its first failure to reach the model (`ouro_sense_host::host`).
+# Scenario O: the wait a rate-limiting provider asks for. A failed turn's note goes only to the
+# owner, in their own chat, and starts with this (`ouro_sense_host::host`); a friend who is not
+# the owner hears nothing about it.
 RETRY_AFTER_SECONDS = 1
-OUTAGE_NOTICE = ("I can't reach my model right now, so I haven't answered yet. I'll pick this up "
-                 "when it's back; /pause still works.")
+OWNER_FAILURE_NOTE = "A turn in "
 # How long scenario O waits for each failure to be journaled, then for the answer. The sense host
 # replays a turn the provider failed 15s after its first failure and 60s after its second
 # (`OutageReplayPolicy`); these leave room on top of those waits.
@@ -561,6 +561,11 @@ class BlueBubblesMock:
         regex = re.compile(pattern)
         with self.lock:
             return [c for c in self.calls if c["method"] == method and regex.fullmatch(c["path"])]
+
+    def snapshot_bubbles(self) -> List[Bubble]:
+        """Every bubble on every chat, in order."""
+        with self.lock:
+            return list(self.bubbles)
 
     def snapshot(self) -> Dict[str, Any]:
         with self.lock:
@@ -2392,6 +2397,25 @@ def dicts(value: Any) -> List[Dict[str, Any]]:
     return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
 
 
+def bundle_owner(bundle: Path) -> Optional[str]:
+    """The id of the friend who owns the agent, as the sense host finds them: the one Family human
+    whose record has an id on the machine's own account (provider `local`). None when no record,
+    or more than one person, qualifies."""
+    owners = set()
+    for path in sorted((bundle / "friends").glob("*.json")):
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(record, dict):
+            continue
+        trust = record.get("trustLevel", record.get("trust"))
+        local = any(e.get("provider") == "local" for e in dicts(record.get("externalIds")))
+        if trust == "family" and record.get("kind") == "human" and local:
+            owners.add(record.get("id"))
+    return owners.pop() if len(owners) == 1 else None
+
+
 def telemetry(path: Path, name: str) -> List[Dict[str, Any]]:
     """The `attrs` of each JSON telemetry line named `name` in a sense's log, in order."""
     return [event.get("attrs") if isinstance(event.get("attrs"), dict) else {}
@@ -3539,11 +3563,32 @@ def scenario_o(ctx: Context) -> ScenarioResult:
                 "message" if once
                 else f"the try that answered showed the friend's message {mentions} time(s), "
                      f"ending with a {whole.final_role() or 'missing'!r} message")
-        told = [norm(t) for t in texts] == [norm(OUTAGE_NOTICE), norm(answer)]
-        r.check("told_once_then_answered", told,
-                f"the friend was told once that the model could not be reached, then got the "
-                f"whole answer once, {seconds}s after asking, and nothing else" if told
-                else f"the friend sees {texts!r}")
+        owner = bundle_owner(w.bundle)
+        notes = [b.text for b in w.bb.snapshot_bubbles() if b.sender == "agent"
+                 and b.text.startswith(OWNER_FAILURE_NOTE)]
+        friend_sees = [t for t in texts if not t.startswith(OWNER_FAILURE_NOTE)]
+        daemon_log = w.logs / "ouro-v2.log"
+        withheld = [e for e in telemetry(daemon_log, "failure_notice_withheld")
+                    if e.get("reason") == "no_owner_chat"]
+        alerted = [e for e in telemetry(daemon_log, "alert")
+                   if e.get("kind") == "turn_failed_unreported"]
+        r.metrics.update({"owner": owner, "owner_notes": notes,
+                          "notices_withheld": len(withheld), "alerts": len(alerted)})
+        answered_only = [norm(t) for t in friend_sees] == [norm(answer)]
+        if owner is None:
+            quiet = answered_only and not notes and bool(withheld) and bool(alerted)
+            r.check("friend_answered_only_owner_told_once", quiet,
+                    f"the friend got only the whole answer, {seconds}s after asking; the bundle "
+                    f"has no owner, so no failure note went anywhere and the host raised "
+                    f"{len(alerted)} alert(s) instead" if quiet
+                    else f"the friend sees {texts!r}; owner notes {notes!r}; withheld "
+                         f"{len(withheld)}, alerts {len(alerted)}")
+        else:
+            told = answered_only and len(notes) == 1
+            r.check("friend_answered_only_owner_told_once", told,
+                    f"the friend got only the whole answer, {seconds}s after asking, and the "
+                    f"owner ({owner}) got one brief note: {notes[0]!r}" if told
+                    else f"the friend sees {texts!r}; the owner's notes are {notes!r}")
         done = settled and turn == {"status": "completed", "attempts": 3} \
             and sends == [("receipt", 1)]
         r.check("turn_completed", done,
