@@ -174,10 +174,13 @@ export function githubTarballName(version: string): string {
   return `ouro.bot-cli-${version}.tgz`
 }
 
-/** The last lines say why npm stopped; the first ones are usually deprecation warnings. */
-function failureTail(text: string): string {
+/** A failed command's code and path lines, which name what failed (npm EEXIST names the file), then its last lines. */
+export function failureTail(output: string): string {
+  // eslint-disable-next-line no-control-regex -- strips ANSI escape sequences
+  const text = output.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "")
   const lines = text.split("\n").map((line) => line.trim()).filter((line) => line !== "" && !/^npm warn\b/i.test(line))
-  return (lines.length === 0 ? text.split("\n")[0] : lines.slice(-3).join(" | ")).slice(0, 400)
+  const kept = new Set([...lines.filter((line) => /^npm error (code|path) /.test(line)), ...lines.slice(-3)])
+  return (lines.length === 0 ? text.split("\n")[0] : [...kept].join(" | ")).slice(0, 400)
 }
 
 function message(error: unknown): string {
@@ -302,7 +305,7 @@ export async function lookupLatestRelease(deps: ReleaseSourceDeps): Promise<Rele
     try {
       registryAnswer = await askConfiguredRegistry(deps)
     } catch (error) {
-      registryAnswer = { source: "npm-registry", error: message(error) }
+      registryAnswer = { source: "npm-registry", error: failureTail(message(error)) }
     }
     answers.push(registryAnswer)
     latestVersion = newestVersionFromAnswers(answers)
@@ -340,6 +343,13 @@ async function downloadVerified(url: string, sha256: string, deps: Pick<ReleaseS
 /**
  * Install `version` into `~/.ouro-cli/versions/<version>`, trying each source
  * that can serve it. Returns the source that worked.
+ *
+ * npm writes into a new, empty folder under `staging/`, and the folder becomes
+ * `versions/<version>` only once npm succeeds. So npm never installs over a
+ * half-written tree that an earlier failed or killed attempt left behind, and
+ * two installers never write into the same folder (2026-12-20: three
+ * sources in a row failed on npm EEXIST in one shared folder, and the update
+ * stalled for hours).
  */
 export async function installRelease(
   version: string,
@@ -348,21 +358,32 @@ export async function installRelease(
   deps: Pick<ReleaseSourceDeps, "execFile" | "githubOnly" | "fetchBytes">,
 ): Promise<ReleaseSourceName> {
   const prefix = path.join(cliHome, "versions", version)
+  const staging = path.join(cliHome, "staging")
+  for (const folder of [staging, path.dirname(prefix)]) fs.mkdirSync(folder, { recursive: true })
+  // A download and an npm run each stop at the install timeout, so an older folder belongs to no live install.
+  for (const entry of fs.readdirSync(staging)) {
+    const folder = path.join(staging, entry)
+    const ageMs = Date.now() - (fs.statSync(folder, { throwIfNoEntry: false })?.mtimeMs ?? Date.now())
+    if (ageMs > 2 * INSTALL_TIMEOUT_MS) fs.rmSync(folder, { recursive: true, force: true })
+  }
   const github = lookup.answers.find((answer) => answer.source === "github" && answer.version === version && answer.tarballUrl)
   const attempts: Array<[ReleaseSourceName, string[]]> = [
-    ["npm-registry", ["install", "--prefix", prefix, `${CLI_PACKAGE}@${version}`]],
-    ...(github ? [["github", ["install", "--prefix", prefix, github.tarballUrl as string]] as [ReleaseSourceName, string[]]] : []),
-    ["npmjs", ["install", "--prefix", prefix, `${CLI_PACKAGE}@${version}`, "--registry", NPMJS_REGISTRY]],
+    ["npm-registry", [`${CLI_PACKAGE}@${version}`]],
+    ...(github ? [["github", [github.tarballUrl as string]] as [ReleaseSourceName, string[]]] : []),
+    ["npmjs", [`${CLI_PACKAGE}@${version}`, "--registry", NPMJS_REGISTRY]],
   ]
   const failures: string[] = []
-  for (const [source, args] of attempts.filter(([source]) => !deps.githubOnly || source === "github")) {
+  for (const [source, spec] of attempts.filter(([source]) => !deps.githubOnly || source === "github")) {
+    const folder = fs.mkdtempSync(path.join(staging, `${version}-`))
     let verified: string | null = null
     try {
       if (source === "github" && github?.sha256) {
         verified = await downloadVerified(github.tarballUrl as string, github.sha256, deps)
-        args[args.length - 1] = verified
+        spec[0] = verified
       }
-      await deps.execFile("npm", args, { timeoutMs: INSTALL_TIMEOUT_MS })
+      await deps.execFile("npm", ["install", "--prefix", folder, ...spec], { timeoutMs: INSTALL_TIMEOUT_MS })
+      fs.rmSync(prefix, { recursive: true, force: true })
+      fs.renameSync(folder, prefix)
       emitNervesEvent({
         component: "daemon",
         event: "daemon.self_update_installed",
@@ -373,6 +394,7 @@ export async function installRelease(
     } catch (error) {
       failures.push(`${source}: ${failureTail(message(error))}`)
     } finally {
+      fs.rmSync(folder, { recursive: true, force: true })
       if (verified) fs.rmSync(path.dirname(verified), { recursive: true, force: true })
     }
   }

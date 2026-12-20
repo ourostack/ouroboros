@@ -10,7 +10,7 @@ import { DAEMON_PLIST_LABEL } from "../daemon/launchd"
 import { HANDOFF_HEALTH_REFUSED_EXIT_CODE, handoffSnapshot, judgeRestartAfterUpFailure, unsettledReason, type HandoffSnapshot } from "../daemon/handoff-blockers"
 import { isRuntimeReplacementStranded, runtimeReplacementMarkerPath } from "../daemon/runtime-replacement-handoff"
 import { activateVersion, cliVersionAtLeast, getCurrentVersion, getOuroCliHome, pruneOldVersions, validateInstalledVersionForActivation } from "./ouro-version-manager"
-import { installRelease, lookupLatestRelease, readGhToken, selfUpdateE2eOverrides, type ReleaseSourceDeps } from "./release-sources"
+import { failureTail, installRelease, lookupLatestRelease, readGhToken, selfUpdateE2eOverrides, type ReleaseSourceDeps } from "./release-sources"
 import type { SelfUpdateDeps } from "./self-update"
 import { acquireSelfUpdateLock, isSelfUpdateLockHeld } from "./self-update-lock"
 import { readUpdateState, writeUpdateState } from "./update-state"
@@ -25,7 +25,8 @@ function execFileText(command: string, args: string[], options: { timeoutMs: num
   return new Promise((resolve, reject) => {
     execFileCb(command, args, { timeout: options.timeoutMs, maxBuffer: 16 * 1024 * 1024, env: process.env }, (error, stdout, stderr) => {
       if (error) {
-        const detail = String(stderr || "").trim().split("\n").slice(-3).join(" ")
+        // All of stderr: the caller picks the lines that matter (npm names the failing file near the top).
+        const detail = String(stderr || "").trim()
         reject(new Error(`${command} ${args[0] ?? ""} failed: ${detail || error.message}`))
         return
       }
@@ -93,11 +94,6 @@ function runDetachedFromStdin(command: string, args: string[], timeoutMs: number
 }
 
 /** The last three non-empty lines of a command's output, without terminal colour codes. */
-function failureTail(output: string): string {
-  // eslint-disable-next-line no-control-regex -- strips ANSI escape sequences
-  return output.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "").split("\n").map((line) => line.trim()).filter(Boolean).slice(-3).join(" ")
-}
-
 async function daemonHandoffSnapshot(socketPath: string): Promise<HandoffSnapshot | null> {
   try {
     const response = await sendDaemonCommand(socketPath, { kind: "daemon.status" })
@@ -150,7 +146,7 @@ export function createDefaultSelfUpdateDeps(options: { homeDir?: string; socketP
         const output = (await execFileText(process.execPath, [versionEntry(cliHome, version), "--version"], { timeoutMs: 60_000 })).trim()
         return output.includes(version) ? { ok: true } : { ok: false, detail: `--version printed "${output.slice(0, 120)}"` }
       } catch (error) {
-        return { ok: false, detail: error instanceof Error ? error.message : String(error) }
+        return { ok: false, detail: failureTail(error instanceof Error ? error.message : String(error)) }
       }
     },
     activate: (version) => {

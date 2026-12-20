@@ -14,7 +14,6 @@ export interface OuroVersionManagerDeps {
   readdirSync?: (p: string, options: { withFileTypes: true }) => fs.Dirent[]
   readFileSync?: (p: string, encoding: BufferEncoding) => string
   rmSync?: (p: string, options?: fs.RmOptions) => void
-  execSync?: (command: string, options?: { stdio?: string }) => unknown
 }
 
 /** Maximum number of installed CLI versions to retain after pruning. */
@@ -218,32 +217,6 @@ function inspectInstalledRuntimePayloadFile(
       violations.push(`${relativePath} contains ${blocked.label}`)
     }
   }
-}
-
-export function installVersion(version: string, deps: Pick<OuroVersionManagerDeps, "homeDir" | "mkdirSync" | "execSync">): void {
-  const cliHome = getOuroCliHome(deps.homeDir)
-  /* v8 ignore start -- dep defaults: tests always inject @preserve */
-  const mkdirSync = deps.mkdirSync ?? fs.mkdirSync
-  const execSync = deps.execSync ?? ((cmd: string, opts?: { stdio?: string }) => require("child_process").execSync(cmd, opts))
-  /* v8 ignore stop */
-  const versionDir = path.join(cliHome, "versions", version)
-
-  emitNervesEvent({
-    component: "daemon",
-    event: "daemon.cli_version_install_start",
-    message: "installing CLI version",
-    meta: { version, versionDir },
-  })
-
-  mkdirSync(versionDir, { recursive: true })
-  execSync(`npm install --prefix ${versionDir} @ouro.bot/cli@${version}`, { stdio: "pipe" })
-
-  emitNervesEvent({
-    component: "daemon",
-    event: "daemon.cli_version_install_end",
-    message: "CLI version installed",
-    meta: { version, versionDir },
-  })
 }
 
 export function activateVersion(version: string, deps: Pick<OuroVersionManagerDeps, "homeDir" | "readlinkSync" | "unlinkSync" | "symlinkSync" | "renameSync" | "existsSync">): void {

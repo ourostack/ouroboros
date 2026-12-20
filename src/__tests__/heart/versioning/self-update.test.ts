@@ -2,6 +2,9 @@ import { describe, expect, it, vi } from "vitest"
 
 import { PIN_MAX_AGE_MS, runSelfUpdate, type SelfUpdateDeps } from "../../../heart/versioning/self-update"
 import { createHash } from "crypto"
+import * as fs from "fs"
+import * as os from "os"
+import * as path from "path"
 import { GITHUB_DOWNLOAD_BASE, GITHUB_RELEASES_API, installRelease, lookupLatestRelease, type ReleaseLookup, type ReleaseSourceDeps } from "../../../heart/versioning/release-sources"
 import { formatUpdateStatusLine, type SelfUpdateState } from "../../../heart/versioning/update-state"
 import type { VersionIntent } from "../../../heart/versioning/version-intent"
@@ -236,7 +239,7 @@ describe("runSelfUpdate", () => {
 
   it("flags, not defers, a run where every source failed and only the mirror said ETARGET", async () => {
     const m = machine()
-    vi.mocked(m.deps.install).mockImplementationOnce(() => installRelease("0.1.0-alpha.896", lookup("0.1.0-alpha.896"), "/h", {
+    vi.mocked(m.deps.install).mockImplementationOnce(() => installRelease("0.1.0-alpha.896", lookup("0.1.0-alpha.896"), fs.mkdtempSync(path.join(os.tmpdir(), "ouro-install-")), {
       execFile: vi.fn(async (_command: string, args: string[]) => {
         throw new Error(args.at(-1) === "@ouro.bot/cli@0.1.0-alpha.896" ? "npm error code ETARGET" : "npm error code ENOTCONN")
       }),
@@ -492,7 +495,7 @@ describe("runSelfUpdate", () => {
     })
     const wire = (m: ReturnType<typeof machine>, d: ReleaseSourceDeps) => {
       m.deps.lookupLatest = () => lookupLatestRelease(d)
-      m.deps.install = (version, found) => installRelease(version, found, "/h", d)
+      m.deps.install = (version, found) => installRelease(version, found, fs.mkdtempSync(path.join(os.tmpdir(), "ouro-install-")), d)
     }
 
     const withGh = machine({ current: "0.1.0-alpha.1836" })

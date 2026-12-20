@@ -215,33 +215,6 @@ describe("ouro-version-manager", () => {
     })
   })
 
-  describe("installVersion", () => {
-    it("runs npm install with correct prefix and package specifier", async () => {
-      const { installVersion } = await import("../../../heart/versioning/ouro-version-manager")
-      const deps = {
-        homeDir: "/Users/test",
-        mkdirSync: vi.fn(),
-        execSync: vi.fn(),
-      }
-      installVersion("0.1.0-alpha.80", deps)
-      expect(deps.mkdirSync).toHaveBeenCalledWith("/Users/test/.ouro-cli/versions/0.1.0-alpha.80", { recursive: true })
-      expect(deps.execSync).toHaveBeenCalledWith(
-        "npm install --prefix /Users/test/.ouro-cli/versions/0.1.0-alpha.80 @ouro.bot/cli@0.1.0-alpha.80",
-        expect.objectContaining({ stdio: "pipe" }),
-      )
-    })
-
-    it("throws when npm install fails", async () => {
-      const { installVersion } = await import("../../../heart/versioning/ouro-version-manager")
-      const deps = {
-        homeDir: "/Users/test",
-        mkdirSync: vi.fn(),
-        execSync: vi.fn().mockImplementation(() => { throw new Error("npm install failed") }),
-      }
-      expect(() => installVersion("0.1.0-alpha.80", deps)).toThrow("npm install failed")
-    })
-  })
-
   describe("activateVersion", () => {
     const CURRENT = "/Users/test/.ouro-cli/CurrentVersion"
     const TEMP = `${CURRENT}.next-${process.pid}`
@@ -313,15 +286,14 @@ describe("ouro-version-manager", () => {
   })
 
   describe("bootstrapCliLayout (integration)", () => {
-    it("creates layout, installs version, and activates it", async () => {
-      const { ensureLayout, installVersion, activateVersion } = await import("../../../heart/versioning/ouro-version-manager")
+    it("creates layout and activates a version", async () => {
+      const { ensureLayout, activateVersion } = await import("../../../heart/versioning/ouro-version-manager")
       const mkdirCalls: string[] = []
       const symlinkCalls: Array<{ target: string; path: string }> = []
 
       const sharedDeps = {
         homeDir: "/Users/test",
         mkdirSync: vi.fn().mockImplementation((p: string) => { mkdirCalls.push(p) }),
-        execSync: vi.fn(),
         readlinkSync: vi.fn().mockImplementation(() => { throw new Error("ENOENT") }),
         unlinkSync: vi.fn(),
         symlinkSync: vi.fn().mockImplementation((target: string, p: string) => { symlinkCalls.push({ target, path: p }) }),
@@ -335,14 +307,7 @@ describe("ouro-version-manager", () => {
       expect(mkdirCalls).toContain("/Users/test/.ouro-cli/bin")
       expect(mkdirCalls).toContain("/Users/test/.ouro-cli/versions")
 
-      // 2. Install version
-      installVersion("0.1.0-alpha.80", sharedDeps)
-      expect(sharedDeps.execSync).toHaveBeenCalledWith(
-        expect.stringContaining("npm install --prefix"),
-        expect.anything(),
-      )
-
-      // 3. Activate version
+      // 2. Activate version
       activateVersion("0.1.0-alpha.80", sharedDeps)
       expect(symlinkCalls).toContainEqual({
         target: "/Users/test/.ouro-cli/versions/0.1.0-alpha.80",

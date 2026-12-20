@@ -13,7 +13,6 @@ const mocks = vi.hoisted(() => ({
   listInstalledVersions: vi.fn(() => ["0.1.0-alpha.91", "0.1.0-alpha.92"]),
   ensureLayout: vi.fn(),
   getOuroCliHome: vi.fn(() => "/mock/.ouro-cli"),
-  installVersion: vi.fn(),
   activateVersion: vi.fn((version: string) => {
     state.linkedVersion = version
   }),
@@ -60,7 +59,6 @@ vi.mock("../../../heart/versioning/ouro-version-manager", () => ({
   getCurrentVersion: mocks.getCurrentVersion,
   getPreviousVersion: mocks.getPreviousVersion,
   listInstalledVersions: mocks.listInstalledVersions,
-  installVersion: mocks.installVersion,
   activateVersion: mocks.activateVersion,
   ensureLayout: mocks.ensureLayout,
   getOuroCliHome: mocks.getOuroCliHome,
@@ -106,7 +104,6 @@ describe("ouro up runtime-version sync", () => {
 
     await runOuroCli(["up"], deps)
 
-    expect(mocks.installVersion).not.toHaveBeenCalled()
     expect(mocks.activateVersion).toHaveBeenCalledWith("0.1.0-alpha.92", {})
     expect(state.linkedVersion).toBe("0.1.0-alpha.92")
   })
