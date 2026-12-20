@@ -5,6 +5,7 @@
 FROM rust:1.100.1-slim-bookworm AS builder
 
 ARG VERSION=""
+ARG COMMIT=""
 
 RUN apt-get update \
   && apt-get install -y --no-install-recommends gcc libc6-dev \
@@ -13,9 +14,10 @@ RUN apt-get update \
 WORKDIR /src
 
 ENV RUSTFLAGS="-C debuginfo=0" \
-    OURO_V2_VERSION="${VERSION}"
+    OURO_V2_VERSION="${VERSION}" \
+    OURO_BUILD_COMMIT="${COMMIT}"
 
-COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY Cargo.toml Cargo.lock rust-toolchain.toml build-commit.rs ./
 COPY crates ./crates
 COPY senses ./senses
 
