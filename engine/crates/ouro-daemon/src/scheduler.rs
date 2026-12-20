@@ -1662,6 +1662,7 @@ pub(crate) struct LiveHabitRunner {
     pub(crate) lanes: Arc<Mutex<Option<LaneExecutorRegistry>>>,
     pub(crate) base_tools: Weak<dyn ToolExecutor>,
     pub(crate) exporter: Weak<DebouncedSnapshotExporter>,
+    pub(crate) steering: Arc<crate::steering::Steering>,
 }
 
 impl LiveHabitRunner {
@@ -1777,11 +1778,23 @@ impl HabitRunner for LiveHabitRunner {
             None => model_window,
         };
         let budget = ContextBudget::from_settings(context_window, &self.bundle.agent.context);
-        let volatile = format!(
+        let mut volatile = format!(
             "time_utc: {}\nsense: habit\ntrust: {}",
             format_utc_iso8601(now_ms),
             format_trust(trust)
         );
+        for text in crate::inner::shared_now(
+            &self.store,
+            self.bundle.root(),
+            &self.steering.active(None),
+            &session,
+            None,
+            lane == LaneName::Inner,
+            now_ms,
+        ) {
+            volatile.push('\n');
+            volatile.push_str(&self.redactor.redact(&text));
+        }
         let mut prompt_input = ouro_mind::PromptInput::new(
             &self.bundle,
             STATIC_INSTRUCTIONS,

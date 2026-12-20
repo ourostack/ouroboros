@@ -431,3 +431,74 @@ fn peek_shows_a_chats_recent_sends_and_who_sent_them() {
         "{out}"
     );
 }
+
+/// A habit's turn as the scheduler runs it.
+fn habit_turn(d: &Daemon, model: &Recording) -> String {
+    let mut req = TurnRequest::new(
+        "habit:heartbeat",
+        "[Habit: heartbeat (id: heartbeat)]\nkeep the work moving",
+    );
+    req.transport = Some("habit".into());
+    req.lane = ouro_daemon::scheduler_lane(d);
+    req.trust = Trust::Family;
+    d.run_turn(&req, model).unwrap();
+    turn_context(model.0.lock().unwrap().last().unwrap())
+}
+
+#[test]
+fn the_heartbeat_feels_its_body_and_counts_what_it_caught() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    for (fp, n) in [("blank-text-400", 3), ("one-off", 1)] {
+        write(
+            &root,
+            &format!("desk/_friction/{fp}.json"),
+            &json!({"fingerprint": fp, "component": "imessage", "symptom": format!("{fp} again"),
+                    "severity": "medium", "occurrences": n, "first_seen_ms": 1})
+            .to_string(),
+        );
+    }
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root)
+        .unwrap()
+        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+    // The heartbeat runs on the inner lane when the agent has one.
+    assert_eq!(ouro_daemon::scheduler_lane(&d), ouro_mind::LaneName::Inner);
+    let arc = d.arc_store().unwrap();
+    for (id, due) in [
+        ("p-soon", "2026-12-20T16:30:00Z"),
+        ("p-later", "2026-12-23T00:00:00Z"),
+    ] {
+        arc.put_record(
+            ouro_arc::KIND_OBLIGATIONS,
+            id,
+            &json!({"content": format!("promise {id}"), "status": "pending", "dueAt": due,
+                    "origin": {"friendId": "friend-sam"}}),
+        )
+        .unwrap();
+    }
+
+    let model = Recording(Mutex::new(Vec::new()));
+    let body = habit_turn(&d, &model);
+    assert!(body.contains("body (your inner turn"), "{body}");
+    assert!(body.contains("- running: nothing else"), "{body}");
+    assert!(
+        body.contains("- repeated friction: imessage: blank-text-400 again (reported 3 times) [blank-text-400]"),
+        "{body}"
+    );
+    assert!(!body.contains("one-off"), "{body}");
+    assert!(
+        body.contains("- about to bite: promise \"promise p-soon\" is due in 2h"),
+        "{body}"
+    );
+    assert!(!body.contains("p-later\" is due"), "{body}");
+    assert_eq!(arc.counter("inner.noticed.friction").unwrap(), 1);
+    assert_eq!(arc.counter("inner.noticed.promise").unwrap(), 1);
+
+    // A chat turn doesn't get the body sense.
+    let mut req = TurnRequest::new(&format!("imessage:{GROUP}"), "hi");
+    req.transport = Some("imessage".into());
+    d.run_turn(&req, &model).unwrap();
+    let chat = turn_context(model.0.lock().unwrap().last().unwrap());
+    assert!(!chat.contains("body (your inner turn"), "{chat}");
+}

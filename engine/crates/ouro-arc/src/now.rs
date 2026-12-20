@@ -95,6 +95,29 @@ impl ArcStore {
         })
     }
 
+    /// How many turns started since `since_ms` were abandoned, and how many sends' outcomes are
+    /// still unknown.
+    pub fn failing_counts(&self, since_ms: u64) -> Result<(u64, u64)> {
+        let since = to_i64(since_ms, "since_ms")?;
+        self.transaction(|tx| {
+            let c = tx.conn();
+            let abandoned: i64 = c.query_row(
+                "SELECT count(*) FROM turn_attempts WHERE status = 'abandoned' AND last_started_ms >= ?1",
+                params![since],
+                |r| r.get(0),
+            )?;
+            let unknown: i64 = c.query_row(
+                "SELECT count(*) FROM side_effect_journal WHERE status = 'unknown'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((
+                u64::try_from(abandoned).unwrap_or(0),
+                u64::try_from(unknown).unwrap_or(0),
+            ))
+        })
+    }
+
     /// Inbound messages whose turns are marked running and started since `since_ms`.
     pub fn running_inbound(&self, since_ms: u64) -> Result<Vec<RunningInbound>> {
         let since = to_i64(since_ms, "since_ms")?;

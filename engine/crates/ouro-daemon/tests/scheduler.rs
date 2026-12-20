@@ -796,6 +796,12 @@ fn all_four_schedule_tools_trust_validation_cancel_and_run_habit_now_work_end_to
         "habits/daily-brief.md",
         "---\ntitle: Daily Brief\ncadence: daily\nstatus: active\ntrust: friend\n---\nSummarize obligations.\n",
     );
+    // Repeated friction, so the habit's inner turn has something in its body sense.
+    write_file(
+        &root,
+        "desk/_friction/flaky-send.json",
+        r#"{"fingerprint":"flaky-send","component":"teams","symptom":"send timed out","occurrences":2}"#,
+    );
 
     let t0 = parse_iso8601_utc_ms("2026-12-10T10:00:00Z").unwrap();
     let clock = Arc::new(ManualClock::new(t0));
@@ -917,6 +923,20 @@ fn all_four_schedule_tools_trust_validation_cancel_and_run_habit_now_work_end_to
     assert_eq!(run_json["ran"], true);
     assert_eq!(run_json["habit_id"], "daily-brief");
     assert_eq!(run_json["status"], "completed");
+    // The habit started from inside a turn runs on the inner lane and feels its body too.
+    let habit_evidence: Vec<String> = model
+        .prompts()
+        .iter()
+        .zip(model.evidence.lock().unwrap().iter())
+        .filter(|(p, _)| p.starts_with("[Habit: "))
+        .map(|(_, e)| e.clone())
+        .collect();
+    assert!(
+        habit_evidence
+            .iter()
+            .all(|e| e.contains("- repeated friction: teams: send timed out (reported 2 times)")),
+        "{habit_evidence:?}"
+    );
     assert_eq!(run_json["receipt"]["paid_turn"], true);
     assert!(
         run_json["summary"]

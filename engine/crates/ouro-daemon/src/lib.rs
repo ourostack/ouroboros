@@ -10,6 +10,7 @@ pub mod credentials;
 pub mod friction;
 pub mod friend_context;
 pub mod imessage_health;
+pub mod inner;
 pub mod installation;
 pub mod mcp_bridge;
 pub mod mcp_client;
@@ -2056,6 +2057,7 @@ impl Daemon {
             lanes: Arc::clone(&self.lanes),
             base_tools: Arc::downgrade(&base_tools),
             exporter: Arc::downgrade(&exporter),
+            steering: Arc::clone(&self.steering),
         });
         self.habit_runner_slot.set(runner);
         let shared = Arc::new(SharedState {
@@ -3892,16 +3894,16 @@ impl Daemon {
         if req.transport.as_deref() != Some("subagent")
             && let Some(arc) = arc_ref
         {
-            let session = self.canonical_session(&req.session);
-            let board = now_board::read_now_board(
+            let inner = req.lane == LaneName::Inner && req.transport.as_deref() == Some("habit");
+            for text in inner::shared_now(
                 arc,
                 self.bundle().root(),
                 &self.active_turns(None),
-                &session,
+                &self.canonical_session(&req.session),
                 friend,
+                inner,
                 self.clock.now_ms(),
-            );
-            if let Some(text) = board.render() {
+            ) {
                 push_line(&mut evidence, &self.redactor.redact(&text));
             }
         }
