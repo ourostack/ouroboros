@@ -2458,6 +2458,27 @@ pub fn cli_version() -> &'static str {
     ouro_core::build::VERSION
 }
 
+fn update_word(value: &str) -> String {
+    #[cfg(windows)]
+    if value.contains('\'') {
+        return format!("'{}'", value.replace('\'', "''"));
+    }
+    memory_cli::shell_word(value)
+}
+
+fn update_command(p: &Parsed, version: Option<&str>) -> String {
+    let mut command = format!("{TOOL_NAME} update");
+    if let Some(tag) = version {
+        command.push_str(&format!(" --version {}", memory_cli::shell_word(tag)));
+    }
+    for name in ["repo", "install-dir"] {
+        if let Some(value) = flag(p, name) {
+            command.push_str(&format!(" --{name} {}", update_word(value)));
+        }
+    }
+    command
+}
+
 fn install_main(p: &Parsed) -> Result<ExecResult, Usage> {
     let Some(dir) = flag(p, "install-dir")
         .filter(|_| !["check", "version", "repo"].iter().any(|key| has(p, key)))
@@ -2865,15 +2886,21 @@ fn execute(
         return Ok(match updater::run_update(&opts, &transport) {
             Ok(updater::UpdateResult::Check(rep)) => {
                 let local = !rep.current_version.starts_with("v2-");
+                let install = update_command(p, Some(&rep.latest_version));
                 let text = if rep.update_available {
                     format!(
                         "update available: {} -> {} ({}, sha256={})",
                         rep.current_version, rep.latest_version, rep.asset, rep.sha256
                     )
+                } else if rep.current_version == "unverified" {
+                    format!(
+                        "installed version unverified; to request this release, run `{install}` (sha256={})",
+                        rep.sha256
+                    )
                 } else if local {
                     format!(
-                        "local build {}; to switch to the published release, run `{TOOL_NAME} update --version {}` (sha256={})",
-                        rep.current_version, rep.latest_version, rep.sha256
+                        "local build {}; to switch to the published release, run `{install}` (sha256={})",
+                        rep.current_version, rep.sha256
                     )
                 } else {
                     format!(
@@ -2895,7 +2922,7 @@ fn execute(
                 out.data = Some(rep.to_json());
                 if rep.update_available || local {
                     out.next = vec![next_step(
-                        format!("{TOOL_NAME} update --version {} --json", rep.latest_version),
+                        format!("{install} --json"),
                         "download, verify SHA-256, and atomically install this release",
                     )];
                 }
@@ -2912,8 +2939,9 @@ fn execute(
                     )
                 } else {
                     format!(
-                        "kept local build {}; to switch to a release, run `{TOOL_NAME} update --version {}`",
-                        rep.current_version, rep.latest_version
+                        "kept local build {}; to switch to a release, run `{}`",
+                        rep.current_version,
+                        update_command(p, Some(&rep.latest_version))
                     )
                 };
                 let mut out = OutcomeBuilder::done("update", &text);
@@ -2949,8 +2977,13 @@ fn execute(
                     how: "verified archive SHA-256 against SHA256SUMS.txt and atomically swapped binaries".into(),
                 };
                 out.data = Some(ins.to_json());
+                let binary = ins.install_dir.join(target.main_binary_name());
+                let invoke = if cfg!(windows) { "& " } else { "" };
                 out.next = vec![next_step(
-                    format!("{TOOL_NAME} --version"),
+                    format!(
+                        "{invoke}{} --version",
+                        update_word(&binary.to_string_lossy())
+                    ),
                     "confirm the installed binary version",
                 )];
                 ExecResult::Outcome {
@@ -2964,14 +2997,15 @@ fn execute(
                 } else {
                     "update_failed"
                 };
+                let check = update_command(p, flag(p, "version"));
                 let fix = if code == "checksum_mismatch" {
                     format!(
-                        "retry `{TOOL_NAME} update --check --json` or verify the release assets on https://github.com/{repo}/releases"
+                        "retry `{check} --check --json` or verify the release assets on https://github.com/{repo}/releases"
                     )
+                } else if problem.contains("unverified") {
+                    format!("run `{check} --check --json` and review the explicit install command")
                 } else {
-                    format!(
-                        "check network connectivity and retry `{TOOL_NAME} update --check --json`"
-                    )
+                    format!("check network connectivity and retry `{check} --check --json`")
                 };
                 let o = OutcomeBuilder::failed(
                     "update",
@@ -4319,6 +4353,30 @@ pub fn run_with(args: &[String], stdin: &mut dyn Read, stdout: Stdout) -> Output
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn update_follow_up_keeps_the_selected_repo_and_install_directory() {
+        for dir in ["/opt/shared bin", r"C:\Program Files\Ouro"] {
+            let args = [
+                "update",
+                "--repo",
+                "owner/repo",
+                "--install-dir",
+                dir,
+                "--check",
+            ]
+            .map(str::to_owned);
+            let Ok(p) = parse(&args) else {
+                panic!("valid update options")
+            };
+            assert_eq!(
+                update_command(&p, Some("v2-alpha.20")),
+                format!(
+                    "ouro-v2 update --version v2-alpha.20 --repo owner/repo --install-dir '{dir}'"
+                )
+            );
+        }
+    }
 
     #[test]
     fn read_bounded_stdin_accepts_valid_and_rejects_oversized_or_non_utf8() {

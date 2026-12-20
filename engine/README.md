@@ -82,13 +82,13 @@ cargo run --locked --bin ouro-v2 -- \
 
 The installer verifies `github.com/ourostack/ouroboros` as the source. It builds a fresh copy of that commit in a private directory and rechecks the inputs and remote tip before replacing `ouro-v2`. Only one installer can update a directory at a time.
 
-`ouro-v2 update` upgrades a release. To switch from a local build to a release, run `ouro-v2 update --check --json`, then `ouro-v2 update --version <tag> --install-dir <directory>` with the `v2-*` tag in `data.latest_version`. A local `0.1.0` sorts above `v2-alpha.*`, so an automatic update can leave it in place.
+`ouro-v2 update` checks the release in the destination directory under that same lock. It won't automatically replace a newer or unverified build. To choose a release explicitly, run `ouro-v2 update --check --install-dir <directory> --json`, then review the suggested `update --version` command. It keeps your directory and any `--repo` you chose.
 
 ### Check what is running
 
 Restart the daemon after installing. `ouro-v2 --version` identifies the CLI. `ouro-v2 status` and `ouro-v2 doctor` compare the running daemon with the binary now at its launch path.
 
-`doctor` flags off-main builds and older running code, naming commits it can prove are missing. If neither release tags nor the last 64 first-parent commits establish which build is newer, it asks you to compare them before restarting.
+`doctor` flags off-main builds and older running code, naming commits it can prove are missing. A missing launch file or a daemon too old to identify its replacement shows as unverified. If neither release tags nor the last 64 first-parent commits establish which build is newer, compare them before restarting.
 
 `data.on_main` in `--version --json` reports ancestry at build time. It is `null` when Git history cannot answer. Use `ouro-v2 doctor --probe` to compare with main today.
 

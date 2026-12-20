@@ -36,7 +36,7 @@ class LocalInstall(unittest.TestCase):
                         GIT_SSH=str(ssh), GIT_SSH_VARIANT="ssh", GIT_ALLOW_PROTOCOL="ssh:file",
                         GIT_CONFIG_NOSYSTEM="1", CARGO_HOME=os.getenv("CARGO_HOME", str(Path.home() / ".cargo")),
                         RUSTUP_HOME=os.getenv("RUSTUP_HOME", str(Path.home() / ".rustup")))
-        for var in ("OURO_AGENT_HOME", "OURO_V2_VERSION", "GIT_DIR", "GIT_WORK_TREE", "GIT_SSH_COMMAND"):
+        for var in ("OURO_AGENT_HOME", "OURO_V2_VERSION", "OURO_BUILD_COMMIT", "GIT_DIR", "GIT_WORK_TREE", "GIT_SSH_COMMAND"):
             self.env.pop(var, None)
         self.git("init", "--quiet", "-b", "main")
         self.git("config", "user.name", "Test")
@@ -44,7 +44,7 @@ class LocalInstall(unittest.TestCase):
         self.git("remote", "add", "origin", UPSTREAM)
         engine = self.src / "engine"
         engine.mkdir()
-        for name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "build-commit.rs", "build-source.rs"):
+        for name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "build-commit.rs"):
             shutil.copy(ENGINE / name, engine)
         for name in ("crates", "senses"):
             shutil.copytree(ENGINE / name, engine / name)

@@ -6,7 +6,6 @@ pub const INPUTS: &[&str] = &[
     "Cargo.lock",
     "rust-toolchain.toml",
     "build-commit.rs",
-    "build-source.rs",
     "crates",
     "senses",
     ".cargo/config",

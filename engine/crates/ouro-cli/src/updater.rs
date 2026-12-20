@@ -18,7 +18,7 @@ use std::process::Command;
 use std::time::Duration;
 use zeroize::Zeroizing;
 
-#[path = "../../../build-source.rs"]
+#[path = "build_source.rs"]
 mod source;
 
 pub const DEFAULT_REPO: &str = "ourostack/ouroboros";
@@ -1279,6 +1279,32 @@ pub fn run_update(
         Some((dir, lock))
     };
 
+    // Another CLI may have installed a newer release at this path. A read-only check is
+    // advisory; an automatic install re-reads the actual target while holding its lock.
+    let destination = installation
+        .as_ref()
+        .map(|(dir, _)| dir)
+        .or(opts.install_dir.as_ref());
+    let current = match destination {
+        None => Some(opts.current_version.clone()),
+        Some(dir) => {
+            let path = dir.join(opts.target.main_binary_name());
+            match std::fs::symlink_metadata(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    Some(opts.current_version.clone())
+                }
+                Ok(meta) if meta.is_file() => ouro_daemon::installation::Record::read(&path)
+                    .and_then(|record| record.tag)
+                    .filter(|tag| parse_version(tag).is_some()),
+                _ => None,
+            }
+        }
+    };
+    if current.is_none() && !opts.check_only && opts.requested_version.is_none() {
+        return Err("installed release unverified; automatic update refused. Check the release and choose an explicit --version".into());
+    }
+    let current_version = current.as_deref().unwrap_or("unverified");
+
     let api_url = match &opts.requested_version {
         Some(tag) => format!(
             "https://api.github.com/repos/{}/releases/tags/{tag}",
@@ -1300,14 +1326,14 @@ pub fn run_update(
 
     let update_available = match &opts.requested_version {
         Some(_) => {
-            compare_versions(&opts.current_version, &release.tag_name) != Some(Ordering::Equal)
-                && opts.current_version.trim() != release.tag_name.trim()
+            compare_versions(current_version, &release.tag_name) != Some(Ordering::Equal)
+                && current_version.trim() != release.tag_name.trim()
         }
-        None => is_newer(&opts.current_version, &release.tag_name),
+        None => current.is_some() && is_newer(current_version, &release.tag_name),
     };
 
     let check_report = CheckReport {
-        current_version: opts.current_version.clone(),
+        current_version: current_version.to_owned(),
         latest_version: release.tag_name.clone(),
         update_available,
         target: opts.target.triple.to_string(),
@@ -1375,7 +1401,7 @@ pub fn run_update(
     let installed_binaries = install_binaries_atomically(&install_dir, &staged_binaries)?;
 
     Ok(UpdateResult::Installed(InstallReport {
-        current_version: opts.current_version.clone(),
+        current_version: current_version.to_owned(),
         latest_version: release.tag_name,
         updated: true,
         target: opts.target.triple.to_string(),
@@ -1391,6 +1417,11 @@ pub fn run_update(
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    fn release_bytes(tag: &str) -> Vec<u8> {
+        let sha = "1".repeat(40);
+        format!("\x1eouro-v2-build:{sha}|{sha}|true|false|{tag}|{sha}|{sha}|\x1e").into_bytes()
+    }
 
     struct MockTransport {
         json_map: BTreeMap<String, Value>,
@@ -1659,6 +1690,23 @@ mod tests {
         let UpdateResult::UpToDate(kept) = run_update(&local, &transport).unwrap() else {
             panic!("the ordinary updater must not downgrade a local build");
         };
+        let path = dir.path().join(target.main_binary_name());
+        let newer = release_bytes("v2-alpha.8");
+        std::fs::write(&path, &newer).unwrap();
+        local.current_version = "v2-alpha.6".into();
+        let UpdateResult::UpToDate(found) = run_update(&local, &transport).unwrap() else {
+            panic!("the older caller must not replace a newer shared release");
+        };
+        assert_eq!(found.current_version, "v2-alpha.8");
+        assert_eq!(std::fs::read(&path).unwrap(), newer);
+        std::fs::write(&path, b"unknown build").unwrap();
+        assert!(
+            run_update(&local, &transport)
+                .unwrap_err()
+                .contains("unverified")
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"unknown build");
+        std::fs::write(&path, &newer).unwrap();
         local.requested_version = Some(kept.latest_version);
         assert!(matches!(
             run_update(&local, &transport).unwrap(),
@@ -1726,7 +1774,8 @@ mod tests {
         // 1. --check reports update metadata without mutating disk.
         let install_dir = tempfile::tempdir().unwrap();
         let main_bin_path = install_dir.path().join(target.main_binary_name());
-        std::fs::write(&main_bin_path, b"old-ouro-v2").unwrap();
+        let old = release_bytes("v2-0.1.0-alpha.1");
+        std::fs::write(&main_bin_path, &old).unwrap();
 
         let check = run_update(
             &UpdateOptions {
@@ -1746,7 +1795,7 @@ mod tests {
         assert_eq!(rep.latest_version, tag);
         assert!(rep.update_available);
         assert_eq!(rep.sha256, good_sha);
-        assert_eq!(std::fs::read(&main_bin_path).unwrap(), b"old-ouro-v2");
+        assert_eq!(std::fs::read(&main_bin_path).unwrap(), old);
 
         let guard = install_lock(install_dir.path()).unwrap();
         let blocked = run_update(
@@ -1762,7 +1811,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(blocked.contains("cannot lock"), "{blocked}");
-        assert_eq!(std::fs::read(&main_bin_path).unwrap(), b"old-ouro-v2");
+        assert_eq!(std::fs::read(&main_bin_path).unwrap(), old);
         drop(guard);
 
         // 2. Tampered archive is rejected fail-closed BEFORE touching install_dir!
@@ -1787,7 +1836,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("SHA-256 checksum mismatch"), "{err}");
-        assert_eq!(std::fs::read(&main_bin_path).unwrap(), b"old-ouro-v2");
+        assert_eq!(std::fs::read(&main_bin_path).unwrap(), old);
         assert!(
             !install_dir
                 .path()

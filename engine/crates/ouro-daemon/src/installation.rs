@@ -15,7 +15,7 @@ pub struct Record {
     pub main: Option<String>,
     pub on_main: Option<bool>,
     pub dirty: Option<bool>,
-    tag: Option<String>,
+    pub tag: Option<String>,
     base: Option<String>,
     history: Vec<String>,
     missing: Vec<String>,
@@ -88,6 +88,7 @@ pub fn current() -> Value {
 
 pub(crate) struct Installation {
     path: PathBuf,
+    #[cfg(unix)]
     started: std::fs::Metadata,
 }
 
@@ -95,6 +96,7 @@ impl Installation {
     pub(crate) fn capture() -> Option<Self> {
         let path = std::env::current_exe().ok()?;
         Some(Self {
+            #[cfg(unix)]
             started: path.metadata().ok()?,
             path,
         })
@@ -102,23 +104,34 @@ impl Installation {
 
     pub(crate) fn add_status(&self, data: &mut Value) {
         let Some(running) = RUNNING.get() else { return };
+        self.observe(running, data);
+    }
+
+    fn observe(&self, running: &Record, data: &mut Value) {
         data["missing_commits"] = json!(running.missing);
         let Ok(now) = self.path.symlink_metadata() else {
+            data["installed_build_unknown"] = json!(true);
             return;
         };
         if !now.is_file() {
+            data["installed_build_unknown"] = json!(true);
             return;
         }
-        let same =
-            self.started.len() == now.len() && self.started.modified().ok() == now.modified().ok();
+        // ZIPs preserve fixed timestamps. Only skip reading the record when we can
+        // compare file identity too; matching length and mtime alone proves nothing.
         #[cfg(unix)]
-        let same = {
+        {
             use std::os::unix::fs::MetadataExt;
-            same && self.started.ino() == now.ino() && self.started.dev() == now.dev()
-        };
-        if same {
-            data["installed_engine"] = data["engine"].clone();
-        } else if let Some(installed) = Record::read(&self.path) {
+            if self.started.ino() == now.ino()
+                && self.started.dev() == now.dev()
+                && self.started.len() == now.len()
+                && self.started.modified().ok() == now.modified().ok()
+            {
+                data["installed_engine"] = data["engine"].clone();
+                return;
+            }
+        }
+        if let Some(installed) = Record::read(&self.path) {
             data["installed_engine"] = installed.info();
             if running.history.contains(&installed.commit) {
                 data["installed_commit_in_daemon"] = json!(true);
@@ -133,7 +146,7 @@ impl Installation {
             {
                 running.base.as_deref()
             } else {
-                Some(build::commit())
+                Some(running.commit.as_str())
             };
             if let Some(n) = installed
                 .history
@@ -146,5 +159,49 @@ impl Installation {
         } else {
             data["installed_build_unknown"] = json!(true);
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn equal_size_and_timestamp_do_not_hide_a_replacement_or_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("engine");
+        let stage = dir.path().join("replacement");
+        let stamp = |sha: &str| {
+            format!("\x1eouro-v2-build:{sha}|{sha}|true|false|v2-alpha.20|{sha}|{sha}|\x1e")
+        };
+        let old = stamp(&"a".repeat(40));
+        let new = stamp(&"b".repeat(40));
+        fs::write(&path, &old).unwrap();
+        let modified = path.metadata().unwrap().modified().unwrap();
+        let launch = Installation {
+            path: path.clone(),
+            #[cfg(unix)]
+            started: path.metadata().unwrap(),
+        };
+        fs::write(&stage, &new).unwrap();
+        File::options()
+            .write(true)
+            .open(&stage)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::rename(&stage, &path).unwrap();
+        let running = Record::parse(old.as_bytes()).unwrap();
+        let mut status = json!({"engine": running.info()});
+        launch.observe(&running, &mut status);
+        assert_eq!(status["installed_engine"]["commit"], "b".repeat(40));
+        fs::remove_file(&path).unwrap();
+        let mut status = json!({"engine": running.info()});
+        launch.observe(&running, &mut status);
+        assert_eq!(status["installed_build_unknown"], true);
+        assert!(status["installed_engine"].is_null());
     }
 }

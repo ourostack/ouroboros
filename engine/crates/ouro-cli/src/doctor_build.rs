@@ -72,11 +72,13 @@ pub(crate) fn report(
     let Some(status) = status else { return out };
     let daemon = &status["engine"];
     let installed = &status["installed_engine"];
+    let unverified = !installed.is_object() || status["installed_build_unknown"] == true;
     let missing = status["missing_commits"]
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
     out["installed"] = installed.clone();
+    out["installed_verified"] = json!(!unverified);
     out["missing_commits"] = json!(missing);
     out["daemon_on_main_at_build"] = daemon["on_main"].clone();
     let mut says = out["says"].as_str().unwrap_or_default().to_owned();
@@ -103,7 +105,7 @@ pub(crate) fn report(
         .zip(release(installed))
         .map(|(a, b)| a.cmp(&b));
     let behind = missing.contains(&installed["commit"]) || order == Some(std::cmp::Ordering::Less);
-    let unknown = status["installed_build_unknown"] == true
+    let unknown = unverified
         || (installed.is_object()
             && !behind
             && order != Some(std::cmp::Ordering::Greater)
@@ -125,7 +127,13 @@ pub(crate) fn report(
     } else if behind {
         says.push_str("; daemon is behind the installed release");
     }
-    if unknown {
+    if unverified {
+        says.push_str(if status["installed_build_unknown"] == true {
+            "; installed build unverified: the launch file is missing or unreadable"
+        } else {
+            "; installed build unverified: the daemon didn't report it"
+        });
+    } else if unknown {
         says.push_str("; can't tell which build is newer");
     }
     out["says"] = json!(says);
@@ -394,8 +402,18 @@ mod tests {
     }
 
     #[test]
-    fn only_the_installed_release_can_put_an_older_running_release_behind() {
+    fn an_old_daemon_cannot_claim_a_verified_install_or_be_mistaken_for_a_newer_cli() {
         let mut status = json!({"engine":{"version":"v2-alpha.17", "commit": OLD}});
+        let legacy = report(Some(&status), None, None);
+        assert_eq!(legacy["ok"], false);
+        assert_eq!(legacy["installed_verified"], false);
+        assert!(legacy["says"].as_str().unwrap().contains("unverified"));
+        status["installed_build_unknown"] = json!(true);
+        let missing = report(Some(&status), None, None);
+        assert_eq!(missing["ok"], false);
+        assert!(missing["says"].as_str().unwrap().contains("launch file"));
+        status["installed_build_unknown"] = json!(false);
+        status["installed_engine"] = status["engine"].clone();
         assert_eq!(report(Some(&status), None, None)["ok"], true);
         status["installed_engine"] = json!({"version":"v2-alpha.18","commit": MAIN});
         let result = report(Some(&status), None, None);
