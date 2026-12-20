@@ -24,6 +24,7 @@ const http = require("http")
 const os = require("os")
 const path = require("path")
 const { spawn, spawnSync } = require("child_process")
+const { isChangeNotePath } = require("../../scripts/release-paths.cjs")
 
 const PRELOAD = path.join(__dirname, "edge-benchmark-preload.cjs")
 const CLI_RUNNER = path.join(__dirname, "edge-benchmark-cli.cjs")
@@ -32,6 +33,20 @@ const VAULT_EMAIL = "edgebench@ouro.bot"
 const VAULT_SECRET = "Benchmark1!"
 const MODEL = "claude-sonnet-4.6"
 const FAKES = new Set(["bw", "security", "secret-tool"])
+
+// Compare the exact trees pack uses. A rename out of the CLI must expose its deleted path too.
+function mergeDiff() {
+  if (spawnSync("git", ["rev-parse", "--verify", "HEAD^2"]).status !== 0) return ""
+  const diff = spawnSync("git", ["diff", "--name-only", "-z", "--no-renames", "--ignore-submodules=none", "HEAD^1", "HEAD", "--"], { encoding: "utf8" })
+  return diff.status === 0 ? diff.stdout : ""
+}
+
+function engineOnlyChange(changedFiles, diff = mergeDiff()) {
+  if (!diff.endsWith("\0")) return false
+  const paths = diff.slice(0, -1).split("\0")
+  const inEngine = (file) => file.startsWith("engine/")
+  return paths.length === changedFiles && paths.some(inEngine) && paths.every((file) => inEngine(file) || isChangeNotePath(file))
+}
 
 // ── pure helpers (unit-tested) ─────────────────────────────────────────────
 
@@ -184,6 +199,8 @@ const METRICS = [
  */
 function medianBaseline(results) {
   const merged = { host: results[0]?.host }
+  const errors = results.flatMap((result) => result.errors ?? [])
+  if (errors.length) merged.errors = errors
   for (const [key] of METRICS) {
     const value = median(results.map((result) => metricValue(result, key)))
     if (value === null) continue
@@ -266,6 +283,17 @@ function ratchetViolations(current, baseline) {
   })
 }
 
+function comparisonProblem(current, baseline) {
+  if (!baseline) return "Missing baseline. Pass the base run's JSON file with --baseline."
+  if (current.errors?.length || baseline.errors?.length) return "Fix the failed scenarios before comparing the runs."
+  const rows = compare(current, baseline).filter((row) =>
+    ratchetLimit(row.key, current.host) !== null && (row.current !== null || row.baseline !== null))
+  if (!rows.length) return "No metrics to check. Measure both builds on the same host."
+  const missing = rows.find((row) => row.current === null || row.baseline === null)
+  if (missing) return `Missing ${missing.label} in the ${missing.current === null ? "current run" : "baseline"}. Measure both builds again.`
+  return null
+}
+
 function renderRatchet(violations, accepted) {
   if (violations.length === 0) return "**Ratchet: holds.** Nothing got worse than main beyond its noise allowance.\n"
   const lines = [
@@ -312,6 +340,9 @@ function renderReport(current, baseline, baselineLabel) {
   }
   if (current.errors?.length) {
     lines.push("", "**Scenario errors:**", ...current.errors.map((error) => `- ${error}`))
+  }
+  if (baseline?.errors?.length) {
+    lines.push("", "**Baseline scenario errors:**", ...baseline.errors.map((error) => `- ${error}`))
   }
   return `${lines.join("\n")}\n`
 }
@@ -904,12 +935,16 @@ function report(options) {
   if (!options.current) throw new Error("--current is required")
   const current = JSON.parse(fs.readFileSync(options.current, "utf8"))
   const baseline = readBaseline(options.baseline)
-  const violations = options.gate === "on" ? ratchetViolations(current, baseline) : []
-  const markdown = renderReport(current, baseline, options.baselineLabel) + (options.gate === "on" ? `\n${renderRatchet(violations, options.accepted)}` : "")
+  const gated = options.gate === "on"
+  const problem = gated && comparisonProblem(current, baseline)
+  const violations = gated && !problem ? ratchetViolations(current, baseline) : []
+  let markdown = renderReport(current, baseline, options.baselineLabel)
+  if (problem) markdown += `\n**Ratchet: incomplete.** ${problem}\n`
+  else if (gated) markdown += `\n${renderRatchet(violations, options.accepted)}`
   process.stdout.write(markdown)
   if (options.summary) fs.appendFileSync(options.summary, markdown)
   // A scenario that could not run is a broken benchmark, not a slow harness.
-  if (current.errors?.length) process.exitCode = 1
+  if (current.errors?.length || problem) process.exitCode = 1
   if (violations.length > 0 && !options.accepted) process.exitCode = 1
 }
 
@@ -927,4 +962,4 @@ if (require.main === module) {
   })
 }
 
-module.exports = { SOCKET_POLL_MS, parseArgs, interleaveOrder, runSides, measureCli, unixSocketPath, median, medianBaseline, readBaseline, parsePsTable, processRole, treePids, procField, latestSnapshots, topPackages, compare, renderReport, formatValue, metricValue, METRICS, ratchetLimit, ratchetViolations, renderRatchet, report }
+module.exports = { SOCKET_POLL_MS, engineOnlyChange, parseArgs, interleaveOrder, runSides, measureCli, unixSocketPath, median, medianBaseline, readBaseline, parsePsTable, processRole, treePids, procField, latestSnapshots, topPackages, compare, renderReport, formatValue, metricValue, METRICS, ratchetLimit, ratchetViolations, renderRatchet, report }

@@ -31,6 +31,9 @@ jobs:
     # The packed package is plain JavaScript, so one Linux job packs it for every host. On a pull request, the
     # checkout is the test merge of the change into its base, and its first parent is that base.
     name: pack (${{ matrix.side }})
+    outputs:
+      base: ${{ steps.digest.outputs.base }}
+      change: ${{ steps.digest.outputs.change }}
     strategy:
       fail-fast: false
       matrix:
@@ -63,7 +66,25 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/pack/${{ matrix.side }}"
           npm pack --pack-destination "$RUNNER_TEMP/pack/${{ matrix.side }}"
+          test -s "$RUNNER_TEMP/pack/${{ matrix.side }}/"*.tgz
           git rev-parse --short HEAD > "$RUNNER_TEMP/pack/${{ matrix.side }}/commit"
+
+      - name: Check for an engine-only pull request
+        id: paths
+        if: github.event_name == 'pull_request' && matrix.side == 'change'
+        env:
+          CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
+        run: |
+          engine=$(node -p 'require("./.github/scripts/edge-benchmark.cjs").engineOnlyChange(Number(process.env.CHANGED_FILES))')
+          echo "engine=$engine" >> "$GITHUB_OUTPUT"
+
+      # Each matrix leg owns one output. Only an engine-only change can match the base.
+      - name: Fingerprint the packed CLI
+        id: digest
+        if: matrix.side == 'base' || steps.paths.outputs.engine == 'true'
+        run: |
+          digest=$(sha256sum < "$RUNNER_TEMP/pack/${{ matrix.side }}/"*.tgz)
+          echo "${{ matrix.side }}=${digest%% *}" >> "$GITHUB_OUTPUT"
 
       - name: Upload package
         uses: actions/upload-artifact@v7
@@ -75,6 +96,8 @@ jobs:
   bench:
     name: bench (${{ matrix.host }})
     needs: pack
+    # Measuring identical packages against each other can only pick up runner noise.
+    if: github.event_name != 'pull_request' || needs.pack.outputs.base == '' || needs.pack.outputs.change != needs.pack.outputs.base
     strategy:
       fail-fast: false
       matrix:
@@ -106,8 +129,10 @@ jobs:
       - name: Measure
         run: |
           pack="$RUNNER_TEMP/pack"
+          test -s "$pack"/change/*.tgz
           bench=(node .github/scripts/edge-benchmark.cjs run --tarball "$(ls "$pack"/change/*.tgz)" --out "$RUNNER_TEMP/edge-benchmark.json")
-          if [ -d "$pack/base" ]; then
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            test -s "$pack"/base/*.tgz
             bench+=(--baseline-tarball "$(ls "$pack"/base/*.tgz)" --baseline-out "$RUNNER_TEMP/baseline/edge-benchmark.json")
             mkdir -p "$RUNNER_TEMP/baseline"
             echo "BASELINE_LABEL=the base, $(cat "$pack/base/commit"), measured alongside on this runner" >> "$GITHUB_ENV"
