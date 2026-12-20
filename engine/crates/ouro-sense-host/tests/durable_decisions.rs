@@ -41,7 +41,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 const START_MS: u64 = 1_000_000;
-const OUTAGE_NOTICE: &str = "I can't reach my model right now, so I haven't answered yet. I'll pick this up when it's back; /pause still works.";
+const OUTAGE_NOTICE: &str = "My answer couldn't reach my model (model unreachable), so I haven't answered yet; I'll retry when it's back.";
 
 // ---- a host that restarts on its own database ----------------------------------------------
 

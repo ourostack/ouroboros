@@ -183,7 +183,7 @@ fn a_sense_that_stays_connected_gets_the_answer_once_the_model_is_back() {
     let (client, rec) = connected(&rig, text_caps());
     fail_first_attempt(&rig, &client, &provider);
     assert_eq!(keys(&rec), vec![format!("notice:{KEY}:1:1")]);
-    assert!(rec.texts()[0].contains("I'll pick this up when it's back"));
+    assert!(rec.texts()[0].contains("I'll retry when it's back"));
 
     // Nothing replays before the wait is over, however often anyone polls.
     clock.advance(14_999);
@@ -454,7 +454,7 @@ fn closing_a_failed_stream_does_not_count_as_telling_the_person() {
     let last = rec.outbound.lock().unwrap().last().cloned().unwrap();
     assert_eq!(last.kind, OutboundKind::Message);
     assert_eq!(last.idempotency_key, format!("notice:{KEY}:2:2"));
-    assert!(last.text.contains("can't reach my model"));
+    assert!(last.text.contains("couldn't reach my model"));
     client.shutdown();
 }
 

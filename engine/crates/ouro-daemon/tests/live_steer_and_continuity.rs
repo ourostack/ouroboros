@@ -670,6 +670,7 @@ impl Conversation {
                 media: Vec::new(),
                 group: None,
                 reply_to: None,
+                clean_context: false,
             },
             &mut |_| {},
         );

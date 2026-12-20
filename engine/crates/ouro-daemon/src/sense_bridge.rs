@@ -115,6 +115,7 @@ impl TurnRunner for DaemonTurnRunner {
         turn.media = req.media.clone();
         turn.group = req.group.clone();
         turn.reply_to = req.reply_to.clone();
+        turn.clean_context = req.clean_context;
         match self.daemon.run_turn_unjournaled_arc_streaming(
             &turn,
             Arc::clone(&self.model),

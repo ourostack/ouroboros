@@ -688,6 +688,7 @@ fn sense_bridge_forwards_transport_sender_name_and_friend_id_into_volatile_conte
         media: Vec::new(),
         group: None,
         reply_to: None,
+        clean_context: false,
     };
     let reply = runner.run(&sense_req, &mut |_| {});
     assert!(matches!(reply, TurnReply::Text(ref t) if t.contains("ping from teams")));
@@ -753,6 +754,7 @@ fn sense_bridge_renders_group_chat_into_turn_context_never_system() {
             conversation_id: "any;+;group-1".into(),
             message_id: Some("msg-1".into()),
         }),
+        clean_context: false,
     };
     runner.run(&sense_req, &mut |_| {});
     sense_req.group = Some(GroupChat::default());
@@ -1045,6 +1047,7 @@ fn sense_bridge_streams_live_deltas_and_embeds_staged_vlm_images() {
         ],
         group: None,
         reply_to: None,
+        clean_context: false,
     };
 
     let mut streamed_chunks = Vec::new();
@@ -1125,6 +1128,7 @@ fn a_no_reply_answer_is_silence_the_agent_was_told_about() {
         media: vec![],
         group: None,
         reply_to: None,
+        clean_context: false,
     };
 
     assert_eq!(runner.run(&turn("👍"), &mut |_| {}), TurnReply::Silent);

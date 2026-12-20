@@ -14,6 +14,8 @@
 //! - A follow-up that steers a running turn reaches the model and the saved session with its
 //!   look-alike `<turn_context>` tags inert, so the turn's own evidence is the only live block.
 //! - A session saved under a hashed file name lists, reads and locks under its own id.
+//! - A clean-context turn (a recovery after a failure) sends none of the stored history and
+//!   appends what it said to it.
 
 use ouro_core::{
     CancelToken, Clock, ContentBlock, ManualClock, Message, ModelError, ModelEvent, ModelExecutor,
@@ -1082,4 +1084,44 @@ fn a_mid_turn_trim_before_approval_suspend_resumes_and_expires_cleanly() {
             } if tool_use_id == "call-pay" && content.starts_with("expired:")
         ));
     }
+}
+
+#[test]
+fn a_clean_context_turn_sends_no_stored_history_and_appends_to_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({}));
+    let stored = earlier_turns(200);
+    seed_history(&root, "ledger", &stored);
+    let (d, _) = daemon(&root);
+    let model = Scripted::new(|_, _| reply("Sorry, say that again?", usage(90, 6, 0, 0)));
+
+    let mut req = turn("ledger", "[harness: recovery] Your turn failed.", "k1");
+    req.clean_context = true;
+    let report = d.run_turn(&req, model.as_ref()).unwrap();
+
+    assert_completed(&report);
+    let calls = model.requests(Call::Loop);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].messages.len(),
+        1,
+        "only the recovery message is sent"
+    );
+    assert_eq!(
+        spoken(&calls[0].messages[0]),
+        "[harness: recovery] Your turn failed."
+    );
+
+    let saved = saved_history(&root, "ledger");
+    assert_eq!(saved.len(), stored.len() + 2, "appended, nothing lost");
+    assert_eq!(unmarked(&saved[..stored.len()]), unmarked(&stored));
+    assert_eq!(saved[stored.len() + 1].text(), "Sorry, say that again?");
+
+    // The next ordinary turn sees all of it.
+    d.run_turn(&turn("ledger", "Batch 8?", "k2"), model.as_ref())
+        .unwrap();
+    assert_eq!(
+        model.requests(Call::Loop)[1].messages.len(),
+        stored.len() + 3
+    );
 }
