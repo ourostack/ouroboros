@@ -159,7 +159,7 @@ describe("npm trusted-publisher repair", () => {
     const npm = fakeNpm([otpNeeded(1), record("old-cli"), ok(), ok(), record("old-wrapper"), ok(), createNeedsApproval, ok()])
     const logs: string[] = []
     const approvals: string[] = []
-    await runRepair({ run: npm.run, approve: async (doneUrl: string) => (approvals.push(doneUrl), `otp-${approvals.length}`), log: (line: string) => logs.push(line) })
+    await runRepair({ run: npm.run, approve: async ({ doneUrl }: { doneUrl: string }) => (approvals.push(doneUrl), `otp-${approvals.length}`), log: (line: string) => logs.push(line) })
 
     expect(approvals).toEqual(["https://registry.npmjs.org/-/v1/done?authId=1", "https://registry.npmjs.org/-/v1/done?authId=2"])
     expect(logs[0]).toBe('npm needs the npm owner\'s 2FA approval (tick "skip 2FA for 5 minutes" to cover the rest): https://www.npmjs.com/auth/cli/1')
@@ -247,8 +247,8 @@ describe("npm trusted-publisher alarm", () => {
     expect(create).toEqual(expect.arrayContaining(["--title", TRUST_ALARM_TITLE, "--label", "blocked"]))
     const body = create[create.indexOf("--body") + 1]
     expect(body).toContain(RUN)
-    expect(body).toContain("npm run release:trust:repair")
-    expect(body).toContain("npm@11 login --auth-type=web")
+    expect(body).toContain("picks this up within 30 minutes")
+    expect(body).toContain("node scripts/npm-trusted-publishers.cjs heal")
     expect(body).toContain("Slugger")
   })
 

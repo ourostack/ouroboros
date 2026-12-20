@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 
-const { spawnSync } = require("child_process")
+const { spawn, spawnSync } = require("child_process")
 const fs = require("fs")
+const os = require("os")
 const path = require("path")
 
 const REGISTRY = "https://registry.npmjs.org"
@@ -134,9 +135,10 @@ async function waitForApproval(doneUrl, { fetchImpl = fetch, sleep = (ms) => new
 /**
  * Replaces each package's trusted publisher with a fresh one for ourostack/ouroboros coverage.yml. It always replaces:
  * twice npm refused a record that still read correctly, and a fresh one fixed it at once (#2458, #2768). Runs without a
- * terminal. Each 2FA approval npm asks for is printed as one link for the npm owner; the repair waits for it.
+ * terminal. Each 2FA approval npm asks for is printed as one link; approve({ authUrl, doneUrl }) gets npm's answer, by
+ * default by waiting for the npm owner, and in `heal` from the agent's own browser.
  */
-async function runRepair({ run = runCommand, approve = waitForApproval, log = console.log } = {}) {
+async function runRepair({ run = runCommand, approve = (request) => waitForApproval(request.doneUrl), log = console.log } = {}) {
   async function npm(args) {
     let otp = ""
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -147,7 +149,7 @@ async function runRepair({ run = runCommand, approve = waitForApproval, log = co
       // A third approval could never be used, so don't ask the owner for one.
       if (request && attempt < 2) {
         log(`npm needs the npm owner's 2FA approval (tick "skip 2FA for 5 minutes" to cover the rest): ${request.authUrl}`)
-        otp = await approve(request.doneUrl)
+        otp = await approve(request)
         continue
       }
       if (request) break
@@ -173,10 +175,9 @@ function trustAlarmBody(runUrl) {
     "",
     "npm no longer accepts this repository's GitHub Actions token for @ouro.bot/cli or ouro.bot, so nothing publishes until the trusted publisher on npmjs.com is repaired. Last time: #2458.",
     "",
-    "Repair (an agent on the Mac does all of it; the owner only approves on the phone):",
-    "1. `npx npm@11 login --auth-type=web --registry https://registry.npmjs.org`. Hand the printed link to Slugger, who sends it to the npm owner.",
-    "2. `npm run release:trust:repair`. It replaces both trusted publishers and prints each 2FA approval link npm asks for; send each through Slugger the same way.",
-    "3. Re-run the failed publish job, check `npm view @ouro.bot/cli version`, and close this issue.",
+    "No one needs to act: the npm trust healer on the Mac that holds Slugger's vault picks this up within 30 minutes. It signs in as the npm owner with the vault's password and security key, replaces both trusted publishers, re-runs this run and closes this issue when that passes. If it can't, it says why here.",
+    "",
+    "To run it now, on that Mac: `node scripts/npm-trusted-publishers.cjs heal`.",
   ].join("\n")
 }
 
@@ -244,6 +245,136 @@ async function runProbe(runUrl, { probe = probeTrust, alarm = raiseTrustAlarm } 
   return 1
 }
 
+/** Signs npm's CLI in through the agent's browser: npm prints a sign-in link, the browser approves it, npm finishes. */
+function signInNpm(browser, { start = (args) => spawn(args[0], args.slice(1), { stdio: ["ignore", "pipe", "pipe"] }) } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = start([...NPM, "login", "--auth-type=web", "--registry", REGISTRY])
+    let output = ""
+    let opened = false
+    const read = (chunk) => {
+      output += chunk
+      const url = /https:\/\/www\.npmjs\.com\/login\S+/.exec(output)?.[0]
+      if (!url || opened) return
+      opened = true
+      browser.approve(url).catch((error) => {
+        child.kill()
+        reject(error)
+      })
+    }
+    child.stdout.on("data", read)
+    child.stderr.on("data", read)
+    child.on("close", (code) => (code === 0 ? resolve() : reject(new Error(`npm login failed:\n${output.trim()}`))))
+  })
+}
+
+/**
+ * Repairs npm trusted publishing with no one's phone once the canary or a publish has raised the alarm. Runs on the Mac
+ * that holds the npm owner's vault item, where a launchd job (install-healer) calls it every 30 minutes. It signs npm in
+ * with the owner's password and software security key, replaces both trusted publishers, re-runs the refused run and
+ * closes the alarm when that passes. With no open alarm it does nothing, unless forced.
+ */
+async function heal({
+  gh = (args) => runCommand(["gh", ...args]),
+  openBrowser = () => require("./npm-owner-browser.cjs").openOwnerBrowser(),
+  signIn = signInNpm,
+  repair = runRepair,
+  log = console.log,
+  pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  force = false,
+} = {}) {
+  const listed = gh(["issue", "list", "--state", "open", "--search", `"${TRUST_ALARM_TITLE}" in:title`, "--json", "number,title,body,comments", "--limit", "20"])
+  if (listed.status !== 0) throw new Error(`gh issue list failed: ${listed.output.trim()}`)
+  const alarm = JSON.parse(listed.stdout).find((issue) => issue.title === TRUST_ALARM_TITLE)
+  if (!alarm && !force) {
+    log("npm trusted publishing: no open alarm, nothing to repair")
+    return 0
+  }
+
+  // Its own npm sign-in and cache, thrown away afterwards: nothing is left signed in, and ~/.npm can be root-owned.
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "npm-heal-"))
+  process.env.npm_config_userconfig = path.join(scratch, "npmrc")
+  process.env.npm_config_cache = path.join(scratch, "cache")
+  try {
+    const browser = await openBrowser()
+    try {
+      await signIn(browser)
+      await repair({
+        approve: async (request) => {
+          await browser.approve(request.authUrl)
+          return waitForApproval(request.doneUrl)
+        },
+        log,
+      })
+    } finally {
+      await browser.close()
+    }
+  } catch (error) {
+    // Say why on the alarm, once per reason, so whoever reads it knows without the Mac's log.
+    const body = `The npm trust healer on ${os.hostname()} could not repair this yet; it tries again in 30 minutes. ${error.message}`
+    if (alarm && alarm.comments?.at(-1)?.body !== body) gh(["issue", "comment", String(alarm.number), "--body", body])
+    throw error
+  } finally {
+    fs.rmSync(scratch, { recursive: true, force: true })
+  }
+  if (!alarm) return 0
+
+  const runId = [...JSON.stringify(alarm).matchAll(/actions\/runs\/(\d+)/g)].map((match) => match[1]).at(-1)
+  if (!runId) throw new Error(`alarm #${alarm.number} names no run to re-run`)
+  const rerun = gh(["run", "rerun", runId, "--failed"])
+  if (rerun.status !== 0) throw new Error(`gh run rerun ${runId} failed: ${rerun.output.trim()}`)
+  log(`re-running the refused run ${runId}; waiting for it`)
+  // gh run watch on a run that hasn't restarted yet returns its old result at once.
+  await pause(10000)
+  const watched = gh(["run", "watch", runId, "--exit-status", "--interval", "30"])
+  if (watched.status !== 0) {
+    gh(["issue", "comment", String(alarm.number), "--body", `The healer replaced both trusted publishers, but the re-run of ${runId} still failed. Look at the run.`])
+    throw new Error(`the re-run of ${runId} failed after the repair`)
+  }
+  const closed = gh(["issue", "close", String(alarm.number), "--comment",
+    `Repaired with no one's phone: the healer signed in with the npm owner's vault password and security key, replaced both trusted publishers, and the re-run of ${runId} passed.`])
+  if (closed.status !== 0) throw new Error(`gh issue close failed: ${closed.output.trim()}`)
+  log(`npm trusted publishing: repaired, the re-run of ${runId} passed, alarm #${alarm.number} closed`)
+  return 0
+}
+
+const HEALER_LABEL = "bot.ouro.npm-trust-healer"
+
+/**
+ * Installs the healer on this Mac: a sparse clone of main's scripts, refreshed before every run, and a launchd job that
+ * runs `heal` every 30 minutes in the signed-in session (the browser needs a screen). Not more often: many sign-ins in a
+ * short time set off npm's bot check (2026-12-20).
+ */
+function installHealer({ home = os.homedir(), run = runCommand, write = fs.writeFileSync, exists = fs.existsSync, pathEnv = process.env.PATH, uid = process.getuid?.() } = {}) {
+  const dir = path.join(home, ".ouro-cli", "npm-trust-healer")
+  const must = (args) => {
+    const result = run(args)
+    if (result.status !== 0) throw new Error(`${args.join(" ")} failed: ${result.output.trim()}`)
+  }
+  if (!exists(path.join(dir, ".git"))) {
+    must(["git", "clone", "--quiet", "--depth", "1", "--filter=blob:none", "--sparse", `https://github.com/${EXPECTED_REPOSITORY}.git`, dir])
+    must(["git", "-C", dir, "sparse-checkout", "set", "scripts"])
+  }
+  const plistPath = path.join(home, "Library", "LaunchAgents", `${HEALER_LABEL}.plist`)
+  const command = `git -C '${dir}' pull --quiet --ff-only && exec node '${dir}/scripts/npm-trusted-publishers.cjs' heal`
+  const escape = (text) => text.replace(/&/g, "&amp;").replace(/</g, "&lt;")
+  write(plistPath, [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+    '<plist version="1.0"><dict>',
+    `<key>Label</key><string>${HEALER_LABEL}</string>`,
+    `<key>ProgramArguments</key><array><string>/bin/sh</string><string>-c</string><string>${escape(command)}</string></array>`,
+    `<key>EnvironmentVariables</key><dict><key>PATH</key><string>${escape(pathEnv)}</string></dict>`,
+    "<key>StartInterval</key><integer>1800</integer>",
+    `<key>StandardOutPath</key><string>${dir}.log</string>`,
+    `<key>StandardErrorPath</key><string>${dir}.log</string>`,
+    "</dict></plist>",
+    "",
+  ].join("\n"))
+  run(["launchctl", "bootout", `gui/${uid}/${HEALER_LABEL}`])
+  must(["launchctl", "bootstrap", `gui/${uid}`, plistPath])
+  return { dir, plistPath, log: `${dir}.log` }
+}
+
 async function runCli(argv = process.argv.slice(2)) {
   const command = argv[0] ?? "check"
 
@@ -268,6 +399,16 @@ async function runCli(argv = process.argv.slice(2)) {
     return 0
   }
 
+  if (command === "heal") {
+    return heal({ force: argv.includes("--force") })
+  }
+
+  if (command === "install-healer") {
+    const installed = installHealer()
+    console.log(`npm trust healer: installed, runs heal every 30 minutes from ${installed.dir}; log ${installed.log}`)
+    return 0
+  }
+
   if (command === "probe") {
     const at = argv.indexOf("--run-url")
     if (at < 0 || !argv[at + 1]) throw new Error("probe needs --run-url <url of this run>, for the alarm issue")
@@ -275,7 +416,7 @@ async function runCli(argv = process.argv.slice(2)) {
   }
 
   console.error(`unknown command: ${command}`)
-  console.error("usage: node scripts/npm-trusted-publishers.cjs [check|repair|probe --run-url <url>]")
+  console.error("usage: node scripts/npm-trusted-publishers.cjs [check|repair|heal [--force]|install-healer|probe --run-url <url>]")
   return 1
 }
 
@@ -298,6 +439,9 @@ module.exports = {
   REGISTRY,
   TRUSTED_PUBLISHER_PACKAGES,
   TRUST_ALARM_TITLE,
+  heal,
+  installHealer,
+  signInNpm,
   probeTrust,
   raiseTrustAlarm,
   runProbe,
