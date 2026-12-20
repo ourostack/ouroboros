@@ -16,8 +16,8 @@ use crate::crypto::{
     check_envelope_binding, decode_did_key, message_envelope, message_send_request,
     open_sealed_envelope, seal_envelope, verify_envelope_signature, x25519_public_from_ed25519,
 };
-use crate::health::A2AHealth;
 use crate::seen::SeenLedger;
+use crate::sense::A2AHandler;
 use crate::{MAX_A2A_REQUEST_BYTES, TRANSPORT};
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::{ClientError, ContentBlock, Decision, InboundParams, SenseClient, now_ms};
@@ -111,7 +111,8 @@ pub struct ServerContext {
     pub binding_opts: BindingOptions,
     pub client: Arc<SenseClient>,
     pub telemetry: Arc<dyn TelemetrySink>,
-    pub health: Arc<A2AHealth>,
+    /// Knows the peers file and keeps the counters `GET /health` reports.
+    pub handler: Arc<A2AHandler>,
     limiter: Mutex<RateLimiter>,
 }
 
@@ -130,8 +131,8 @@ pub struct ServerStartParams {
     pub rate_limit: RateLimitConfig,
     pub client: Arc<SenseClient>,
     pub telemetry: Arc<dyn TelemetrySink>,
-    /// The counters `GET /health` reports; the handler shares them for its sends.
-    pub health: Arc<A2AHealth>,
+    /// Knows the peers file and keeps the counters `GET /health` reports.
+    pub handler: Arc<A2AHandler>,
 }
 
 impl A2AHttpServer {
@@ -150,7 +151,7 @@ impl A2AHttpServer {
             binding_opts: BindingOptions::default(),
             client: params.client,
             telemetry: params.telemetry,
-            health: params.health,
+            handler: params.handler,
             limiter: Mutex::new(RateLimiter::new(params.rate_limit)),
         });
         let stop = Arc::new(AtomicBool::new(false));
@@ -307,7 +308,9 @@ fn serve_one(mut req: tiny_http::Request, ctx: &ServerContext) {
     // else knocking, such as a scanner, and is refused without being counted.
     let refuse = |req: tiny_http::Request, status: u16, reason: &'static str, body: &Value| {
         if method == Method::Post {
-            ctx.health.record_rejection(now_ms(), status, &path, reason);
+            ctx.handler
+                .health()
+                .record_rejection(now_ms(), status, &path, reason);
         }
         respond_json(req, status, body);
     };
@@ -397,7 +400,7 @@ fn serve_one(mut req: tiny_http::Request, ctx: &ServerContext) {
     };
 
     let now = now_ms();
-    let (inbound, seen_key) = match verify_and_build_inbound(
+    let (mut inbound, seen_key) = match verify_and_build_inbound(
         &sealed,
         &ctx.identity,
         ctx.seen.as_ref(),
@@ -421,11 +424,15 @@ fn serve_one(mut req: tiny_http::Request, ctx: &ServerContext) {
         }
     };
 
+    // Only a peer in the peers file may be trusted above Friend.
+    if ctx.handler.knows(&inbound.sender_external_id) {
+        inbound.transport_meta["peer"] = json!(true);
+    }
     match ctx.client.send_inbound(&inbound) {
         Ok(_) => {
             // Mark seen ONLY after cryptographic verification & host intake acceptance.
             ctx.seen.mark_seen(&seen_key, now);
-            ctx.health.record_inbound(now_ms());
+            ctx.handler.health().record_inbound(now_ms());
             respond_json(
                 req,
                 200,
@@ -461,7 +468,10 @@ fn serve_one(mut req: tiny_http::Request, ctx: &ServerContext) {
 /// `GET /health` for a caller on this machine: `200` when ok, `503` with the same report when
 /// not, never cached.
 fn respond_health(req: tiny_http::Request, ctx: &ServerContext) {
-    let report = ctx.health.report(ctx.client.wait_connected(Duration::ZERO));
+    let report = ctx
+        .handler
+        .health()
+        .report(ctx.client.wait_connected(Duration::ZERO));
     // The fallback keeps every count `ouro-v2 doctor` reads, should the report not serialize.
     let body = serde_json::to_string(&report).unwrap_or_else(|_| {
         format!(

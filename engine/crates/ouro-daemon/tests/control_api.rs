@@ -940,6 +940,59 @@ fn auto_minted_sense_tokens_and_explicit_token_sha256_are_honored() {
 }
 
 #[test]
+fn a_family_a2a_peer_runs_at_family_only_when_listed_and_the_bundle_allows_it() {
+    use ouro_core::Trust;
+    use ouro_sense_host::friends::BundleFriends;
+    use ouro_sense_host::identity::{bind, cap_unlisted_peer};
+
+    let peer = "did:key:z6MkFamilyPeer";
+    let trust_for = |a2a: Value, meta: Value| {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("peer.ouro");
+        write_file(&root, ".gitignore", "state/\n");
+        write_file(
+            &root,
+            "agent.json",
+            &json!({
+                "name": "peer",
+                "outward": {"provider": "synthetic", "model": "synthetic-1"},
+                "inner": {"provider": "synthetic", "model": "synthetic-1"},
+                "senses": {"a2a": a2a}
+            })
+            .to_string(),
+        );
+        write_file(&root, "psyche/SOUL.md", "Know your peers.");
+        write_file(
+            &root,
+            "friends/butler.json",
+            &json!({"id": "butler", "name": "Butler", "trustLevel": "family",
+                "externalIds": [{"provider": "a2a-agent", "externalId": peer}]})
+            .to_string(),
+        );
+        let daemon = Daemon::open(&root).unwrap();
+        let cfg = ouro_daemon::host_config_from_daemon(&daemon, vec![]);
+        let friends = BundleFriends::new(&root);
+        let mut sender = bind(cfg.binding("a2a").unwrap(), &friends, "a2a", peer).unwrap();
+        cap_unlisted_peer(&mut sender, &meta);
+        sender.effective
+    };
+    let listed = json!({"peer": true});
+    let allowed = json!({"enabled": true, "maxPeerTrust": "family"});
+
+    assert_eq!(trust_for(allowed.clone(), listed.clone()), Trust::Family);
+    assert_eq!(
+        trust_for(json!({"enabled": true}), listed),
+        Trust::Friend,
+        "without maxPeerTrust a peer stays at Friend"
+    );
+    assert_eq!(
+        trust_for(allowed, json!({})),
+        Trust::Friend,
+        "a signer missing from the peers file stays at Friend"
+    );
+}
+
+#[test]
 fn an_image_a_sense_staged_in_its_state_folder_reaches_the_model() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("shots.ouro");

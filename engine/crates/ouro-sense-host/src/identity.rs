@@ -58,6 +58,14 @@ pub fn bind_in_tenant(
     })
 }
 
+/// A2A trusts a sender above Friend only when its sense vouches that the signer's DID is in its
+/// peers file (`transport_meta.peer`); any other A2A sender runs at Friend at most.
+pub fn cap_unlisted_peer(sender: &mut BoundSender, transport_meta: &serde_json::Value) {
+    if sender.transport == "a2a" && transport_meta.get("peer") != Some(&true.into()) {
+        sender.effective = sender.effective.min(Trust::Friend);
+    }
+}
+
 /// A group conversation as its sense reported it in `transport_meta` (`is_group`, optional
 /// `chat_name`, `participants` handles), each handle resolved through the friend directory.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

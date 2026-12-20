@@ -324,6 +324,10 @@ fn a2a_sense_http_edge_hardening_signed_roundtrip_and_relay_fallback() {
     assert_eq!(params["transport"], "a2a");
     assert_eq!(params["sender_external_id"], peer_id.did);
     assert_eq!(params["content_blocks"][0]["text"], "verified peer hello");
+    assert_eq!(
+        params["transport_meta"]["peer"], true,
+        "a peers-file peer is marked"
+    );
 
     // 5. Replaying the exact same sealed RPC is rejected with 409.
     let replay = ureq::post(&format!("http://{listen}/")).send_string(&rpc.to_string());
@@ -396,6 +400,35 @@ fn a2a_sense_http_edge_hardening_signed_roundtrip_and_relay_fallback() {
     assert_eq!(p2["content_blocks"][0]["kind"], "approval_answer");
     assert_eq!(p2["content_blocks"][0]["request_id"], "ap-42");
     assert_eq!(p2["content_blocks"][0]["decision"], "denied");
+
+    // 8. A validly signed sender missing from the peers file arrives unmarked.
+    let outsider = A2AIdentity::generate().unwrap();
+    let out_sealed = seal_envelope(
+        &json!({"fromAgentId": outsider.did, "text": "hi", "issuedAtMs": now_ms()}),
+        FriendsKind::Message,
+        &outsider,
+        &server_id.did,
+        &server_id.x25519_public,
+    )
+    .unwrap();
+    let out_rpc = json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "message/send",
+        "params": {"message": {"kind": "message", "role": "ROLE_USER",
+            "parts": [{"kind": "data", "data": out_sealed}]}}
+    });
+    let ok3 = ureq::post(&format!("http://{listen}/"))
+        .send_string(&out_rpc.to_string())
+        .unwrap();
+    assert_eq!(ok3.status(), 200);
+    let Some(Frame::Request { params: p3, .. }) =
+        host.recv_method(method::INBOUND, Duration::from_secs(2))
+    else {
+        panic!("the outsider's message should reach host");
+    };
+    assert_eq!(p3["sender_external_id"], outsider.did);
+    assert!(p3["transport_meta"].get("peer").is_none());
 
     // Extreme ISO-8601 timestamps return None cleanly without integer overflow panics.
     assert_eq!(

@@ -193,16 +193,6 @@ fn default_ceiling(sense_id: &str) -> Trust {
     }
 }
 
-fn parse_trust(s: &str) -> Option<Trust> {
-    match s {
-        "stranger" => Some(Trust::Stranger),
-        "acquaintance" => Some(Trust::Acquaintance),
-        "friend" => Some(Trust::Friend),
-        "family" => Some(Trust::Family),
-        _ => None,
-    }
-}
-
 /// Default Unix domain socket path for out-of-process sense plugins (`<bundle>/state/sense.sock`).
 pub fn default_sense_socket_path(bundle_root: &Path) -> PathBuf {
     bundle_root.join("state").join("sense.sock")
@@ -340,11 +330,12 @@ pub fn host_config_from_daemon(daemon: &Daemon, extra_bindings: Vec<SenseBinding
             },
         };
         if let Some(sha) = token_sha256 {
-            let ceiling = sc
-                .settings
-                .get("trust_ceiling")
-                .and_then(Value::as_str)
-                .and_then(parse_trust)
+            // A2A's ceiling is `maxPeerTrust`, reached only by peers in its peers file
+            // (`ouro_sense_host::identity::cap_unlisted_peer`).
+            let ceiling = ["trust_ceiling", "maxPeerTrust"]
+                .into_iter()
+                .find_map(|key| sc.settings.get(key))
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
                 .unwrap_or_else(|| default_ceiling(name));
             let transport = sc
                 .settings
