@@ -1108,8 +1108,17 @@ pub fn default_install_dir() -> Result<PathBuf, String> {
         .ok_or_else(|| "cannot determine install directory from current executable path".into())
 }
 
+struct InstallLock(std::fs::File);
+
+impl Drop for InstallLock {
+    fn drop(&mut self) {
+        // Closing alone leaves the lock held while a child has an inherited descriptor.
+        let _ = self.0.unlock();
+    }
+}
+
 // Keep the lock file: unlinking it lets a later installer lock a different inode.
-fn install_lock(dir: &Path) -> Result<std::fs::File, String> {
+fn install_lock(dir: &Path) -> Result<InstallLock, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let lock = std::fs::OpenOptions::new()
         .read(true)
@@ -1121,7 +1130,7 @@ fn install_lock(dir: &Path) -> Result<std::fs::File, String> {
     lock.try_lock().map_err(|e| {
         format!("cannot lock the install directory; retry after other installs finish: {e}")
     })?;
-    Ok(lock)
+    Ok(InstallLock(lock))
 }
 
 fn verify_main(commit: &str) -> Result<String, String> {
@@ -1880,6 +1889,9 @@ mod tests {
         .unwrap_err();
         assert!(blocked.contains("cannot lock"), "{blocked}");
         assert_eq!(std::fs::read(&main_bin_path).unwrap(), old);
+        // Model a concurrent fork retaining the descriptor until exec.
+        #[cfg(unix)]
+        let _inherited = guard.0.try_clone().unwrap();
         drop(guard);
 
         // 2. Tampered archive is rejected fail-closed BEFORE touching install_dir!
