@@ -56,7 +56,8 @@ pub struct SenseActivity {
     pub last_reply_ms: Option<u64>,
     /// Replies since the last delivered one that never got a receipt.
     pub unconfirmed_sends: u64,
-    /// The turn status for the latest message: `pending`, `running`, `completed` or `abandoned`.
+    /// The turn status for the latest message: `pending`, `running`, `completed`, `abandoned`,
+    /// or `failed` (it completed with an error, so nothing was said).
     pub latest_turn: Option<String>,
 }
 
@@ -245,9 +246,11 @@ fn verdict(
         .last_inbound_ms
         .filter(|&t| activity.last_reply_ms.is_none_or(|r| r < t))
         .map(|t| now_ms.saturating_sub(t));
-    // A completed turn is an answer, even a deliberately silent one (`NO_REPLY`).
+    // A completed turn is an answer, even a deliberately silent one (`NO_REPLY`); one that
+    // completed with an error is not.
     let turn = match activity.latest_turn.as_deref() {
         Some("completed") => None,
+        Some("failed") => Some("its turn failed (the `work` line has the error)"),
         Some("running") => Some("its turn is still running"),
         Some("pending") => Some("its turn is still waiting to run"),
         Some("abandoned") => Some("its turn failed and was given up on"),
@@ -326,7 +329,8 @@ pub fn read_activity(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
          ) \
          SELECT (SELECT at FROM latest) AS last_inbound_ms, \
                 (SELECT at FROM reply) AS last_reply_ms, \
-                (SELECT status FROM turn_attempts WHERE inbound_key = (SELECT k FROM latest)) \
+                (SELECT CASE WHEN status = 'completed' AND last_error IS NOT NULL THEN 'failed' \
+                  ELSE status END FROM turn_attempts WHERE inbound_key = (SELECT k FROM latest)) \
                   AS latest_turn, \
                 (SELECT COUNT(*) FROM side_effect_journal WHERE {ours} \
                   AND (status = 'unknown' OR (status = 'attempted' AND attempted_at_ms <= {cutoff})) \
@@ -549,6 +553,37 @@ mod tests {
                 ),
                 ("voice", "connected; last message 5 min ago, no replies yet"),
             ]
+        );
+    }
+
+    /// 2026-12-20: three iMessages to slugger each ended in a provider 400, completed with the
+    /// error kept, and sent nothing. Completed with an error is not an answer.
+    #[test]
+    fn a_turn_that_completed_with_an_error_is_not_an_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = bundle(dir.path(), json!({"imessage": {"enabled": true}}));
+        let (arc, db) = store(&b);
+        inbound(
+            &arc,
+            "imessage",
+            "imessage:imessage:1",
+            "text",
+            NOW - 12 * MIN,
+        );
+        arc.begin_turn("imessage:imessage:1", 3, NOW - 12 * MIN)
+            .unwrap();
+        arc.note_turn_error("imessage:imessage:1", "HTTP 400: blank text block")
+            .unwrap();
+        arc.complete_turn("imessage:imessage:1").unwrap();
+        let l = live(json!([connected("imessage")]), false);
+        let verdicts = run(&b, &db, Some(&l));
+        assert_eq!(
+            verdicts[0].says,
+            "the latest message came in 12 min ago and has no reply; its turn failed (the `work` line has the error)"
+        );
+        assert_eq!(
+            verdicts[0].problem.as_ref().map(|p| p.code),
+            Some(codes::SENSE_MESSAGE_UNANSWERED)
         );
     }
 
