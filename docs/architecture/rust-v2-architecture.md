@@ -262,18 +262,23 @@ Architectural guarantees enforced across both companions:
 
 ## Self-Healing Scorecard (`ouro-v2 doctor`)
 
-`ouro-v2 doctor --bundle <path>` runs non-destructive checks and exits `0` when clean or `3` with findings. Each finding names who repairs it and what to run. The checks: `bundle_loads`, `outward_lane_complete`, `inner_lane_complete`, `no_blocking_diagnostics`, `plugins_and_skills_valid`, `hooks_load`, a `<sense>_sense_health` check for each of `imessage`, `ahp`, `teams`, `mail` and `a2a` that is enabled, and `runtime_self_healing`. On macOS, when launchd runs the agent, `launchd_job` fails if the plist on disk would start something else at the next login or reboot (`launchd_plist_drift`), or if the job sits under v1's `bot.ouro.daemon` label instead of its own `bot.ouro.v2.<agent>` (`launchd_shared_label`).
+`ouro-v2 doctor --bundle <path>` answers one question: is this agent working for the people who talk to it? It prints one line per area, green or red, and each red line says what is broken, the fix, and who makes it (`agent-runnable`, `human-required` or `human-choice`). It exits `0` when every line is green and `3` when one is red:
 
-- **Runtime self-healing** reads `state/ouro.db` through a read-only connection and warns about sense turns unfinished for over 15 minutes (`turn_stuck`), outbound sends with no receipt after 5 minutes (`outbound_send_unresolved`), habits whose last 3 runs all failed (`habit_failing_repeatedly`) and state it cannot read (`runtime_state_unreadable`). The JSON block `self_healing` (schema `ouro.self_healing.v1`) holds numbers only, never message or error text, and `ouro-v2 status --json` carries it too.
-- **Sense health** reads each enabled sense's loopback `/health` and turns what it reports into warnings that say what to run. For `ahp`, `teams`, `mail` and `a2a`, nothing answering is `<sense>_sense_unreachable`, whose repair is the command that starts the sense on this bundle, and a lost link to the daemon is `<sense>_sense_disconnected`; an iMessage sense that does not answer adds no finding. Where it looks:
+```text
+ouroboros: 1 red
+  a2a     green  connected; last message 3 min ago, last reply 3 min ago
+  teams   red    the latest message came in 16 min ago and has no reply; its turn is still running. Fix (agent-runnable): ...
+  lanes   green  outward github-copilot/claude-opus-5.5, inner github-copilot/claude-opus-5.5
+  work    green  nothing stuck
+  bundle  green  loads cleanly
+```
 
-| Sense | `agent.json` key | Other codes |
-|---|---|---|
-| `imessage` | `senses.imessage.listen` or `port` (default `127.0.0.1:18790`) | `imessage_webhook_rejected`, `imessage_send_failing` |
-| `ahp` | `senses.ahp.listen` | `ahp_sense_unhealthy`, `ahp_frames_failing`, `ahp_health_unconfigured` |
-| `teams` | `senses.teams.listen` (`0.0.0.0:<port>` is read at `127.0.0.1:<port>`) | `teams_sense_unhealthy`, `teams_webhook_rejected`, `teams_send_failing`, `teams_health_unconfigured` |
-| `mail` | `senses.mail.health_listen` (the sense's `--health-listen`) | `mail_sense_unhealthy`, `mail_poll_failing`, `mail_send_failing`, `mail_health_unconfigured` |
-| `a2a` | `senses.a2a.listen` | `a2a_sense_unhealthy`, `a2a_requests_rejected`, `a2a_send_failing`, `a2a_health_unconfigured` |
+`--json` carries the same `lines`, the per-sense verdicts under `senses`, every finding under `diagnostics`, and the checks behind them (`bundle_loads`, `outward_lane_complete`, `inner_lane_complete`, `no_blocking_diagnostics`, `plugins_and_skills_valid`, `hooks_load`, `senses_answering`, `runtime_self_healing`, and `imessage_sense_health` when iMessage is on). On macOS, when launchd runs the agent, `launchd_job` fails if the plist on disk would start something else at the next login or reboot (`launchd_plist_drift`), or if the job sits under v1's `bot.ouro.daemon` label instead of its own `bot.ouro.v2.<agent>` (`launchd_shared_label`).
+
+- **Senses.** Every enabled sense except the in-process `cli` gets one verdict, from the running daemon (`GET /v1/senses`) and `state/ouro.db`, in this order: no daemon (`daemon_not_running`), the agent or sense paused (`sense_paused`, `human-choice`), the sense not connected (`sense_disconnected`), the sense reporting an error or missing config (`sense_reports_error`; senses push their own problem, such as Teams or mail sends failing twice in a row, with each heartbeat), replies sent with no delivery receipt after 5 minutes (`sense_sends_unconfirmed`), and for chat senses (`teams`, `imessage`, `bluebubbles`, `telegram`) a message over 10 minutes old with no reply after it (`sense_message_unanswered`, which names the state of its turn). Reactions and approval answers are not messages that need a reply.
+- **Lanes.** Each lane's provider and model, and each provider's live `/models` (skipped when unreachable): a model the provider does not offer is `model_not_offered`.
+- **Runtime self-healing** reads `state/ouro.db` through a read-only connection and warns about sense turns unfinished for over 15 minutes (`turn_stuck`), outbound sends with no receipt after 5 minutes (`outbound_send_unresolved`), habits whose last 3 runs all failed (`habit_failing_repeatedly`) and state it cannot read (`runtime_state_unreadable`). The JSON block `self_healing` (schema `ouro.self_healing.v1`) holds numbers and finding codes only, never message or error text, and `ouro-v2 status --json` carries it too.
+- **iMessage** keeps its own probe of `sense-imessage`'s loopback `/health` (`senses.imessage.listen` or `port`, default `127.0.0.1:18790`), for `imessage_webhook_rejected` and `imessage_send_failing`; the scorecard holds it as `imessage_probe`.
 
 - **`ouro-v2 doctor --fix`** makes the bundle-hygiene repairs that are safe without asking: it creates a missing `state/media` or `state/senses` folder, makes those folders and the sense tokens private on Unix (`0700` folders, `0600` tokens, without reading a token), and puts `title` and `status: paused` frontmatter in front of a habit file that has none, so it loads as a habit that does not run until someone turns it on. Every byte already there is kept. `data.fix` lists each repair and every finding left for someone else, and `--fix --dry-run` lists the repairs in `data.fix.planned` and writes nothing. Credentials, token contents and `state/ouro.db` are never read or written.
 

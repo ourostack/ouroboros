@@ -104,6 +104,8 @@ TURN_CONTEXT_TICK_SECONDS = 1.1
 SELF_HEALING_SCHEMA = "ouro.self_healing.v1"
 # Its only text: its schema, its state-db word and its breach codes. Everything else is a count.
 SELF_HEALING_LABELS = ("schema", "state_db")
+# What doctor says of each enabled sense while the agent's daemon is stopped.
+STOPPED_CODE = "daemon_not_running"
 # How long one `ouro-v2` command the owner runs gets before the harness gives up on it.
 CLI_SECONDS = 60.0
 # Scenario L: what the owner adds while the agent runs, a line in TACIT.md and a hook's note.
@@ -2241,10 +2243,11 @@ def text_values(value: Any, path: str = "") -> List[Tuple[str, str]]:
 
 
 def scorecard_text(card: Dict[str, Any]) -> List[Tuple[str, str]]:
-    """The strings in a self-healing scorecard beyond its own labels (schema, state-db word and
-    breach codes): a counts-only scorecard has none."""
+    """The strings in a self-healing scorecard beyond its own labels (schema, state-db word,
+    breach codes and each sense's finding code): a counts-only scorecard has none."""
     return [(path, text) for path, text in text_values(card)
-            if path not in SELF_HEALING_LABELS and not path.startswith("breaches[")]
+            if path not in SELF_HEALING_LABELS and not path.startswith("breaches[")
+            and not (path.startswith("senses.") and path.endswith(".code"))]
 
 
 def scorecard_counts(card: Dict[str, Any]) -> Dict[str, Any]:
@@ -3052,7 +3055,7 @@ def scenario_k(ctx: Context) -> ScenarioResult:
         habit = receipts[-1].get("outcome") if receipts else None
         counts = {name: scorecard_counts(run["card"]) for name, run in runs.items()}
         end, card = counts["end"], runs["end"]["card"]
-        imessage = (card.get("senses") or {}).get("imessage") or {}
+        imessage = card.get("imessage_probe") or {}
         secrets = (w.webhook_secret, stale, w.password_file.read_text().strip())
         words = [s for s in (ask, answer, FRIEND_HANDLE) + secrets
                  if any(s in run["text"] for run in runs.values())]
@@ -3371,7 +3374,8 @@ def scenario_n(ctx: Context) -> ScenarioResult:
         # Without this the last check would pass without having tested anything.
         warning = named[0] if len(named) == 1 else {}
         message = str(warning.get("message", ""))
-        caught = typo["exit"] == 0 and warning.get("severity") == "warning" \
+        # The agent is not running yet, so doctor's iMessage line is red and it exits with findings.
+        caught = typo["exit"] == DOCTOR_FINDINGS_EXIT and warning.get("severity") == "warning" \
             and warning.get("actor") == "agent-runnable" and "startHour" in message \
             and "24" in message and typo_scheduler == {"quiet_hours": None}
         r.check("doctor_names_the_typo", caught,
@@ -3702,16 +3706,19 @@ def scenario_r(ctx: Context) -> ScenarioResult:
             "paths_changed": dict(zip(runs, changed)),
             "habit_bytes": {"before": len(NOTE_HABIT.encode()), "after": len(habit)},
         })
+        # The agent is stopped, so every doctor run before it starts also names that, as red,
+        # and exits with findings: no bundle repair can make a stopped agent answer.
+        stopped = DOCTOR_FINDINGS_EXIT
         before = runs["doctor"]
-        named = before["exit"] == 0 and all(codes["doctor"].count(c) == 1 for c in FIX_CODES) \
-            and not changed[0]
+        named = before["exit"] == stopped and all(codes["doctor"].count(c) == 1 for c in FIX_CODES) \
+            and STOPPED_CODE in codes["doctor"] and not changed[0]
         r.check("doctor_names_the_damage", named,
                 f"with the agent stopped, doctor --json named {', '.join(FIX_CODES)} and wrote "
                 "nothing" if named
                 else f"doctor --json exited {before['exit']} with diagnostics {codes['doctor']} "
                      f"and changed {changed[0]}")
         plan = dry["fix"]
-        planned = dry["exit"] == 0 and dry["out"].get("state") == "planned" \
+        planned = dry["exit"] == stopped and dry["out"].get("state") == "planned" \
             and plan.get("dry_run") is True and is_count(plan.get("writes"), 0) \
             and plan.get("applied") == [] and plan.get("failed") == [] \
             and same_repairs(plan.get("planned"), want) and not changed[1]
@@ -3726,11 +3733,12 @@ def scenario_r(ctx: Context) -> ScenarioResult:
                      f"{json.dumps(plan.get('failed'))[:200]}; paths changed {changed[1]}")
         done = fixed["fix"]
         after = snaps[3]
-        repaired = fixed["exit"] == 0 and fixed["out"].get("state") == "done" \
+        repaired = fixed["exit"] == stopped and fixed["out"].get("state") == "done" \
             and (fixed["out"].get("postcondition") or {}).get("holds") is True \
             and done.get("dry_run") is False and is_count(done.get("writes"), 3) \
             and same_repairs(done.get("applied"), want) and done.get("planned") == [] \
-            and done.get("failed") == [] and done.get("skipped_manual") == [] \
+            and done.get("failed") == [] \
+            and [m.get("code") for m in dicts(done.get("skipped_manual"))] == [STOPPED_CODE] \
             and changed[2] == sorted([media, token_path, note]) \
             and after.get(media) == ("dir", 0o700, None) \
             and after.get(token_path) == ("file", 0o600, token_digest)
@@ -3757,16 +3765,16 @@ def scenario_r(ctx: Context) -> ScenarioResult:
         later = runs["doctor_after"]
         summary = later["data"].get("summary") if isinstance(later["data"].get("summary"), dict) \
             else {}
-        clean = later["exit"] == 0 and not set(codes["doctor_after"]) & set(FIX_CODES) \
-            and is_count(summary.get("warning"), 0) and is_count(summary.get("error"), 0) \
+        clean = later["exit"] == stopped and codes["doctor_after"] == [STOPPED_CODE] \
+            and is_count(summary.get("warning"), 1) and is_count(summary.get("error"), 0) \
             and not changed[3]
         r.check("doctor_clean_after_fix", clean,
-                "doctor --json then named none of them, with no warnings or errors" if clean
+                "doctor --json then named none of them, only that the agent is stopped" if clean
                 else f"doctor --json then exited {later['exit']} with diagnostics "
                      f"{codes['doctor_after']} (summary {json.dumps(summary)}) and changed "
                      f"{changed[3]}")
         idle = again["fix"]
-        nothing = again["exit"] == 0 and is_count(idle.get("writes"), 0) \
+        nothing = again["exit"] == stopped and is_count(idle.get("writes"), 0) \
             and idle.get("applied") == [] and idle.get("planned") == [] \
             and idle.get("failed") == [] and not changed[4]
         r.check("second_fix_writes_nothing", nothing,
@@ -4027,16 +4035,19 @@ def scenario_u(ctx: Context) -> ScenarioResult:
         custody = telemetry(w.logs / "sense-a2a.log", "identity_custody")
         secrets = {**w.secrets(), "a2a signing seed": seed or "", "a2a DID": did or ""}
         runs = {"running": up, "stopped": down, "restarted": back}
-        expected = {"probed": True, "reachable": True, "ok": True, "connected": True,
-                    "registered_peers": 0, "rejected_requests": 0,
-                    "consecutive_send_failures": 0}
+        expected = {"ok": True, "code": None}
 
         def a2a_card(run: Dict[str, Any]) -> Any:
             senses = run["card"].get("senses")
             return senses.get(A2A_SENSE) if isinstance(senses, dict) else None
 
+        def a2a_line(run: Dict[str, Any]) -> Dict[str, Any]:
+            lines = [s for s in dicts(run["data"].get("senses")) if s.get("sense") == A2A_SENSE]
+            return lines[0] if len(lines) == 1 else {}
+
         def a2a_findings(run: Dict[str, Any]) -> List[str]:
-            return [c for c in diagnostic_codes(run["data"]) if c.startswith("a2a_")]
+            return [str(d.get("code")) for d in dicts(run["data"].get("diagnostics"))
+                    if str(d.get("message", "")).startswith(f"{A2A_SENSE}:")]
 
         r.metrics.update({
             "health": health,
@@ -4085,42 +4096,36 @@ def scenario_u(ctx: Context) -> ScenarioResult:
                 else f"with X-Forwarded-For, GET /health answered HTTP {proxied_status}: "
                      f"{json.dumps(proxied)[:300]}; then HTTP {after_status}: "
                      f"{json.dumps(after)[:300]}")
-        a2a = up["data"].get("a2a_health") if isinstance(up["data"].get("a2a_health"),
-                                                         dict) else {}
-        checked = {"check": "a2a_sense_health", "ok": True} in dicts(up["data"].get("checks"))
-        reading = up["exit"] == 0 and a2a.get("probed") is True \
-            and a2a.get("reachable") is True and a2a.get("url") == url and checked \
+        line = a2a_line(up)
+        checked = {"check": "senses_answering", "ok": True} in dicts(up["data"].get("checks"))
+        reading = up["exit"] == 0 and line.get("ok") is True \
+            and str(line.get("says", "")).startswith("connected") and checked \
             and up["card"].get("schema") == SELF_HEALING_SCHEMA and a2a_card(up) == expected \
             and up["card"].get("healthy") is True and up["card"].get("breaches") == [] \
             and not a2a_findings(up) and not scorecard_text(up["card"])
         r.check("doctor_counts_it_reachable", reading,
-                f"doctor --json exited 0 having read {url}: its {SELF_HEALING_SCHEMA} scorecard "
-                f"has senses.a2a {json.dumps(expected)}, counts only, healthy, with no a2a "
-                "finding" if reading
-                else f"doctor --json exited {up['exit']}: a2a_health "
-                     f"{json.dumps(a2a)[:400]}, a2a_sense_health check {checked}, scorecard "
+                f"doctor --json exited 0 with sense-a2a connected: its line says "
+                f"{line.get('says')!r}, and its {SELF_HEALING_SCHEMA} scorecard has senses.a2a "
+                f"{json.dumps(expected)}, counts only, healthy, with no a2a finding" if reading
+                else f"doctor --json exited {up['exit']}: a2a line {json.dumps(line)[:400]}, "
+                     f"senses_answering check {checked}, scorecard "
                      f"senses.a2a {json.dumps(a2a_card(up))}, healthy "
                      f"{up['card'].get('healthy')!r}, breaches {up['card'].get('breaches')!r}, "
                      f"findings {a2a_findings(up)}, text {scorecard_text(up['card'])[:3]}")
-        named = [d for d in dicts(down["data"].get("diagnostics"))
-                 if d.get("code") == "a2a_sense_unreachable"]
-        warning = named[0] if len(named) == 1 else {}
-        repair = str(warning.get("repair", ""))
-        start = f"sense-a2a --sense-socket {w.state / 'sense.sock'}"
-        missed = down["exit"] == DOCTOR_FINDINGS_EXIT \
-            and a2a_card(down) == {"probed": True, "reachable": False} \
-            and "a2a_sense_unreachable" in (down["card"].get("breaches") or []) \
-            and down["card"].get("healthy") is False and warning.get("severity") == "warning" \
-            and warning.get("actor") == "agent-runnable" and start in repair \
-            and f"--listen 127.0.0.1:{w.a2a_port}" in repair
+        gone = a2a_line(down)
+        missed = down["exit"] == DOCTOR_FINDINGS_EXIT and gone.get("ok") is False \
+            and gone.get("code") == "sense_disconnected" \
+            and a2a_card(down) == {"ok": False, "code": "sense_disconnected"} \
+            and "sense_disconnected" in (down["card"].get("breaches") or []) \
+            and down["card"].get("healthy") is False \
+            and gone.get("actor") == "agent-runnable" and "sense-a2a" in str(gone.get("fix"))
         r.check("doctor_names_it_stopped", missed,
-                f"with sense-a2a stopped, doctor --json exited {DOCTOR_FINDINGS_EXIT}: senses.a2a "
-                "probed but not reachable, the breach a2a_sense_unreachable, and an "
-                "agent-runnable warning whose repair is the command that starts it on this "
-                "bundle's socket and port" if missed
-                else f"with sense-a2a stopped, doctor --json exited {down['exit']}: scorecard "
-                     f"senses.a2a {json.dumps(a2a_card(down))}, breaches "
-                     f"{down['card'].get('breaches')!r}, warning {json.dumps(warning)[:600]}")
+                f"with sense-a2a stopped, doctor --json exited {DOCTOR_FINDINGS_EXIT}: the a2a "
+                f"line is red ({gone.get('says')!r}), the breach sense_disconnected, and an "
+                f"agent-runnable fix: {gone.get('fix')!r}" if missed
+                else f"with sense-a2a stopped, doctor --json exited {down['exit']}: a2a line "
+                     f"{json.dumps(gone)[:400]}, scorecard senses.a2a "
+                     f"{json.dumps(a2a_card(down))}, breaches {down['card'].get('breaches')!r}")
         second = custody[1] if len(custody) > 1 else {}
         same = isinstance(card_again, dict) and card_again.get("did") == did \
             and second.get("created") is False and second.get("did") == did

@@ -6,6 +6,7 @@
 //! "why is my bot silent?" has an answer on one loopback URL.
 
 use crate::hub::lock;
+use ouro_sense_sdk::{HealthPublisher, SenseClient};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 
@@ -116,6 +117,7 @@ struct SendHealthState {
 #[derive(Debug, Default)]
 pub struct SendHealth {
     state: Mutex<SendHealthState>,
+    publisher: HealthPublisher,
 }
 
 impl SendHealth {
@@ -147,6 +149,8 @@ impl SendHealth {
         s.consecutive_send_failures = 0;
         s.last_error = None;
         s.last_success_ms = Some(now_ms);
+        drop(s);
+        self.publish();
     }
 
     /// Records a failed outbound send or token fetch with a sanitized error message.
@@ -156,6 +160,31 @@ impl SendHealth {
         s.consecutive_send_failures = s.consecutive_send_failures.saturating_add(1);
         s.last_error = Some(sanitized);
         s.last_failure_ms = Some(now_ms);
+        drop(s);
+        self.publish();
+    }
+
+    /// From now on, tells the daemon over `client` when sends to Teams fail in a row, and when
+    /// they work again ([`SendHealth::problem`]).
+    pub fn publish_to(&self, client: &Arc<SenseClient>) {
+        self.publisher.attach(client);
+    }
+
+    fn publish(&self) {
+        self.publisher.publish(|| self.problem());
+    }
+
+    /// What the daemon is told while sends to Teams (or the bot token they need) fail in a row:
+    /// people on Teams aren't hearing back. `None` while sending works.
+    pub fn problem(&self) -> Option<String> {
+        let s = lock(&self.state);
+        (s.consecutive_send_failures >= UNHEALTHY_CONSECUTIVE_FAILURES).then(|| {
+            format!(
+                "{} sends to Teams failed in a row, so people on Teams aren't hearing back (last error: {})",
+                s.consecutive_send_failures,
+                s.last_error.as_deref().unwrap_or("none given")
+            )
+        })
     }
 
     /// Records a verified activity the webhook accepted (`200 OK`).

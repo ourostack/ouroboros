@@ -14,6 +14,7 @@
 use ouro_arc::{ArcError, ArcStore};
 use ouro_core::redact::SecretRedactor;
 use ouro_daemon::imessage_health::{SelfHealingScorecard, codes};
+use ouro_daemon::sense_checks::codes as sense_codes;
 use ouro_mind::RepairActor;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -169,8 +170,8 @@ impl HealingAction {
 }
 
 /// The doctor codes the runtime self-healing checks raise at `Warning`, and the signature each
-/// counts under. `ahp_health_unconfigured` is left out: it is an `Info`, not a failure.
-const RUNTIME_SIGNATURES: [(&str, FailureDomain, Option<&str>); 10] = [
+/// counts under.
+const RUNTIME_SIGNATURES: [(&str, FailureDomain, Option<&str>); 12] = [
     (codes::TURN_STUCK, FailureDomain::Turn, None),
     (codes::OUTBOUND_SEND_UNRESOLVED, FailureDomain::Sense, None),
     (codes::HABIT_FAILING_REPEATEDLY, FailureDomain::Habit, None),
@@ -189,27 +190,25 @@ const RUNTIME_SIGNATURES: [(&str, FailureDomain, Option<&str>); 10] = [
         FailureDomain::Sense,
         Some("imessage"),
     ),
+    (sense_codes::DAEMON_NOT_RUNNING, FailureDomain::Sense, None),
+    (sense_codes::SENSE_PAUSED, FailureDomain::Sense, None),
+    (sense_codes::SENSE_DISCONNECTED, FailureDomain::Sense, None),
+    (sense_codes::SENSE_REPORTS_ERROR, FailureDomain::Sense, None),
     (
-        codes::AHP_SENSE_UNREACHABLE,
+        sense_codes::SENSE_SENDS_UNCONFIRMED,
         FailureDomain::Sense,
-        Some("ahp"),
+        None,
     ),
     (
-        codes::AHP_SENSE_DISCONNECTED,
+        sense_codes::SENSE_MESSAGE_UNANSWERED,
         FailureDomain::Sense,
-        Some("ahp"),
+        None,
     ),
-    (
-        codes::AHP_SENSE_UNHEALTHY,
-        FailureDomain::Sense,
-        Some("ahp"),
-    ),
-    (codes::AHP_FRAMES_FAILING, FailureDomain::Sense, Some("ahp")),
 ];
 
 /// The signature a runtime self-healing doctor code counts under: `turn_stuck` under `turn`,
 /// `habit_failing_repeatedly` under `habit`, `runtime_state_unreadable` under `storage`, and the
-/// send and live-sense codes under `sense` (with `imessage` or `ahp` as the transport class).
+/// send and live-sense codes under `sense` (with `imessage` as the transport class for its probe).
 /// `None` for any other code.
 pub fn runtime_signature(code: &str) -> Option<FailureSignature> {
     RUNTIME_SIGNATURES
@@ -490,7 +489,7 @@ mod tests {
                 rejected_webhooks: 0,
                 consecutive_send_failures: 4,
             }),
-            SenseCheck::Off,
+            Vec::new(),
             &diagnostics,
         )
     }
@@ -510,13 +509,14 @@ mod tests {
                 "heal:storage:runtime_state_unreadable",
                 "heal:sense:imessage_webhook_rejected:imessage",
                 "heal:sense:imessage_send_failing:imessage",
-                "heal:sense:ahp_sense_unreachable:ahp",
-                "heal:sense:ahp_sense_disconnected:ahp",
-                "heal:sense:ahp_sense_unhealthy:ahp",
-                "heal:sense:ahp_frames_failing:ahp",
+                "heal:sense:daemon_not_running",
+                "heal:sense:sense_paused",
+                "heal:sense:sense_disconnected",
+                "heal:sense:sense_reports_error",
+                "heal:sense:sense_sends_unconfirmed",
+                "heal:sense:sense_message_unanswered",
             ]
         );
-        assert_eq!(runtime_signature(codes::AHP_HEALTH_UNCONFIGURED), None);
         assert_eq!(runtime_signature("http_429"), None);
         assert_eq!(FailureDomain::Turn.as_str(), "turn");
         assert_eq!(json!(FailureDomain::Habit), json!("habit"));
@@ -615,7 +615,7 @@ mod tests {
             SelfHealingThresholds::default(),
             RuntimeCounters::default(),
             SenseCheck::Off,
-            SenseCheck::Off,
+            Vec::new(),
             &[],
         );
         assert!(runtime_healing_actions(&healthy).is_empty());

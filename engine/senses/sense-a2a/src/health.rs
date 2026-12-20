@@ -10,9 +10,9 @@
 //! ([`A2AHealthReport::protocol_health`]), so `sense_status` and the agent's next turn show when
 //! other agents can't reach it or aren't hearing from it.
 
-use ouro_sense_sdk::{HealthStatus, SenseClient};
+use ouro_sense_sdk::{HealthPublisher, HealthStatus, SenseClient};
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// Failed sends in a row before `GET /health` answers `503`: one blip stays `200`, a run of
 /// failures does not.
@@ -110,15 +110,13 @@ struct State {
     last_rejection: Option<RequestRejection>,
     last_peer_failure: Option<RequestRejection>,
     secrets: Vec<String>,
-    /// Whether this sense last told the daemon it is in `error`.
-    erroring: bool,
 }
 
 /// Thread-safe counters behind `GET /health`.
 #[derive(Debug, Default)]
 pub struct A2AHealth {
     state: Mutex<State>,
-    client: OnceLock<Weak<SenseClient>>,
+    publisher: HealthPublisher,
 }
 
 impl A2AHealth {
@@ -142,23 +140,12 @@ impl A2AHealth {
     /// From now on, tells the daemon over `client` when this sense goes into `error` and when it
     /// comes out ([`A2AHealthReport::protocol_health`]).
     pub fn publish_to(&self, client: &Arc<SenseClient>) {
-        let _ = self.client.set(Arc::downgrade(client));
+        self.publisher.attach(client);
     }
 
-    /// Sends the protocol health when it changes, under this sense's lock so two updates can't
-    /// land out of order. Only an `error` this sense set is cleared, so the SDK's own link errors
-    /// are left alone.
     fn publish(&self) {
-        let Some(client) = self.client.get().and_then(Weak::upgrade) else {
-            return;
-        };
-        let mut s = lock(&self.state);
-        let (status, detail) = report_of(&s, true).protocol_health();
-        let erroring = status == HealthStatus::Error;
-        let was = std::mem::replace(&mut s.erroring, erroring);
-        if erroring || was {
-            client.set_health(status, detail.as_deref());
-        }
+        self.publisher
+            .publish(|| report_of(&lock(&self.state), true).protocol_health().1);
     }
 
     pub fn set_registered_peers(&self, count: usize) {

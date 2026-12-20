@@ -261,6 +261,7 @@ impl TeamsSense {
             Arc::clone(&handler) as Arc<dyn ouro_sense_sdk::SenseHandler>,
             Arc::clone(&telemetry),
         ));
+        send_health.publish_to(&client);
         let mut stager_cfg = StagerConfig::new(cfg.staging_dir.clone());
         stager_cfg.max_bytes = cfg.max_attachment_bytes;
         stager_cfg.allow_loopback_http = cfg.allow_loopback_http;

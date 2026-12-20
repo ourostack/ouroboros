@@ -76,16 +76,7 @@ The status is 200 when `ok` is true and 503 when it is false. A non-loopback `Ho
 
 `ouro-v2 senses` shows whether the sense is connected to the daemon and whether it reported an error; `/health` adds the detail above.
 
-`ouro-v2 doctor --bundle ~/AgentBundles/<agent>.ouro` reads the same `/health` at the address `senses.ahp.listen` names, and its `ahp_sense_health` check warns, with the command that fixes it, when:
-
-| Code | What doctor saw |
-|---|---|
-| `ahp_sense_unreachable` | Nothing answered at that address. |
-| `ahp_sense_disconnected` | The sense answered, but its link to the daemon is down. |
-| `ahp_sense_unhealthy` | The sense reported a `problem`. |
-| `ahp_frames_failing` | `failed_frames` is above zero. |
-
-Without `listen` it reports `ahp_health_unconfigured` instead, because `sense-ahp` started without `--listen` picks a free port that doctor cannot know.
+`ouro-v2 doctor --bundle ~/AgentBundles/<agent>.ouro` prints an `ahp` line: red, with the fix, when the daemon is not running, the sense is not connected to it, or the sense reports a problem (such as refused frames) with its heartbeat. It needs no address in `agent.json`.
 
 ## What you see in the app
 

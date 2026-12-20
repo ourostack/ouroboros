@@ -1,0 +1,601 @@
+//! What `ouro-v2 doctor` says about each enabled sense: is it working for the people who talk
+//! to the agent through it?
+//!
+//! One source per fact, and no address to guess:
+//!
+//! - **Live, from the running daemon** (`GET /v1/senses`): whether the sense is connected, and
+//!   the health it reported over the Sense Protocol. A sense's own checks (sends failing in a
+//!   row, refused deliveries, failed mailbox reads) reach the daemon as `error` with a sentence
+//!   saying why ([`ouro_sense_sdk::HealthPublisher`]).
+//! - **Recorded, from `state/ouro.db`** (read-only): when the last message came in on the sense,
+//!   when the last reply on it was delivered, its sends with no delivery receipt since, and what
+//!   happened to the turn for the latest message.
+//!
+//! A sense is red when the daemon isn't running or is paused, when the sense isn't connected,
+//! when it reports `error` or `needs_config`, when its replies went out with no receipt, or, on
+//! a chat sense, when the latest message has waited [`UNANSWERED_AFTER_MS`] with no reply.
+
+use crate::Daemon;
+use ouro_arc::{QueryOptions, bundle_db_path, query_readonly_sql};
+use ouro_core::redact::SecretRedactor;
+use ouro_mind::{Bundle, Diagnostic, RepairActor, Severity};
+use serde_json::{Value, json};
+use std::path::Path;
+
+pub mod codes {
+    /// The daemon isn't running, so no sense is answering.
+    pub const DAEMON_NOT_RUNNING: &str = "daemon_not_running";
+    /// The agent, or this sense, was paused on purpose.
+    pub const SENSE_PAUSED: &str = "sense_paused";
+    /// The sense is enabled but not connected to the daemon.
+    pub const SENSE_DISCONNECTED: &str = "sense_disconnected";
+    /// The sense told the daemon it is broken, or needs setting up.
+    pub const SENSE_REPORTS_ERROR: &str = "sense_reports_error";
+    /// Replies on the sense went out with no delivery receipt.
+    pub const SENSE_SENDS_UNCONFIRMED: &str = "sense_sends_unconfirmed";
+    /// The latest message on a chat sense has waited too long with no reply.
+    pub const SENSE_MESSAGE_UNANSWERED: &str = "sense_message_unanswered";
+}
+
+/// How long the latest message on a chat sense may wait for a reply before it is red.
+pub const UNANSWERED_AFTER_MS: u64 = 10 * 60 * 1_000;
+/// A reply attempted this long ago with no receipt counts as unconfirmed.
+const SEND_UNCONFIRMED_AFTER_MS: u64 = 5 * 60 * 1_000;
+/// Senses where a person writes and expects an answer. Agents, mail and calls don't always
+/// need one, so silence there is not a fault.
+const CHAT_SENSES: [&str; 4] = ["teams", "imessage", "bluebubbles", "telegram"];
+/// Senses with no process of their own to connect.
+const IN_PROCESS_SENSES: [&str; 1] = ["cli"];
+
+/// What `state/ouro.db` records about one sense.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SenseActivity {
+    /// When the latest message that wants an answer (not a reaction) came in.
+    pub last_inbound_ms: Option<u64>,
+    /// When the latest reply on the sense was delivered.
+    pub last_reply_ms: Option<u64>,
+    /// Replies since the last delivered one that never got a receipt.
+    pub unconfirmed_sends: u64,
+    /// The turn status for the latest message: `pending`, `running`, `completed` or `abandoned`.
+    pub latest_turn: Option<String>,
+}
+
+/// One sense's verdict: green with what it `says`, or red with the problem, its fix and who
+/// makes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SenseVerdict {
+    pub sense: String,
+    pub says: String,
+    pub problem: Option<Problem>,
+    pub activity: SenseActivity,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Problem {
+    pub code: &'static str,
+    pub fix: String,
+    pub actor: RepairActor,
+}
+
+impl SenseVerdict {
+    pub fn ok(&self) -> bool {
+        self.problem.is_none()
+    }
+
+    pub fn to_json(&self) -> Value {
+        let a = &self.activity;
+        json!({
+            "sense": self.sense,
+            "ok": self.ok(),
+            "says": self.says,
+            "code": self.problem.as_ref().map(|p| p.code),
+            "fix": self.problem.as_ref().map(|p| p.fix.as_str()),
+            "actor": self.problem.as_ref().map(|p| p.actor),
+            "last_inbound_ms": a.last_inbound_ms,
+            "last_reply_ms": a.last_reply_ms,
+            "unconfirmed_sends": a.unconfirmed_sends,
+            "latest_turn": a.latest_turn,
+        })
+    }
+
+    /// The red verdict as a doctor finding.
+    pub fn diagnostic(&self) -> Option<Diagnostic> {
+        let p = self.problem.as_ref()?;
+        Some(Diagnostic::new(
+            Severity::Warning,
+            p.code,
+            format!("{}: {}", self.sense, self.says),
+            p.actor,
+            p.fix.clone(),
+        ))
+    }
+}
+
+/// Checks every enabled sense of `daemon`'s bundle. `live` is the running daemon's
+/// `GET /v1/senses` answer, `None` when no daemon is running.
+pub fn check_senses(daemon: &Daemon, live: Option<&Value>) -> Vec<SenseVerdict> {
+    check(
+        daemon.bundle(),
+        live,
+        &bundle_db_path(daemon.bundle().root()),
+        daemon.clock().now_ms(),
+        &daemon.redactor(),
+    )
+}
+
+/// [`check_senses`] on its parts.
+pub fn check(
+    bundle: &Bundle,
+    live: Option<&Value>,
+    db: &Path,
+    now_ms: u64,
+    redactor: &SecretRedactor,
+) -> Vec<SenseVerdict> {
+    let enabled = bundle
+        .agent
+        .senses
+        .iter()
+        .filter(|(id, sc)| sc.enabled && !IN_PROCESS_SENSES.contains(&id.as_str()));
+    enabled
+        .map(|(id, _)| {
+            let activity = read_activity(db, id, now_ms);
+            let entry = live.and_then(|l| live_entry(l, id));
+            let agent_paused = live.is_some_and(|l| l["paused"] == json!(true));
+            verdict(
+                id,
+                live.is_some(),
+                agent_paused,
+                entry,
+                activity,
+                now_ms,
+                redactor,
+            )
+        })
+        .collect()
+}
+
+fn live_entry<'a>(live: &'a Value, id: &str) -> Option<&'a Value> {
+    live["senses"]
+        .as_array()?
+        .iter()
+        .find(|s| s["id"].as_str() == Some(id))
+}
+
+fn verdict(
+    id: &str,
+    daemon_running: bool,
+    agent_paused: bool,
+    entry: Option<&Value>,
+    activity: SenseActivity,
+    now_ms: u64,
+    redactor: &SecretRedactor,
+) -> SenseVerdict {
+    let red = |says: String, code, fix: String, actor| SenseVerdict {
+        sense: id.to_string(),
+        says,
+        problem: Some(Problem { code, fix, actor }),
+        activity: activity.clone(),
+    };
+    if !daemon_running {
+        return red(
+            "the daemon isn't running, so nothing is answering here".into(),
+            codes::DAEMON_NOT_RUNNING,
+            "run `ouro-v2 up` (or start the agent's launchd job) and check again".into(),
+            RepairActor::AgentRunnable,
+        );
+    }
+    let entry = entry.cloned().unwrap_or(Value::Null);
+    if agent_paused || entry["paused"] == json!(true) {
+        return red(
+            "paused, so messages wait unanswered".into(),
+            codes::SENSE_PAUSED,
+            "run `ouro-v2 resume` when the pause should end".into(),
+            RepairActor::HumanChoice,
+        );
+    }
+    if entry["connected"] != json!(true) {
+        return red(
+            format!("sense-{id} isn't connected to the daemon, so nothing arrives or leaves here"),
+            codes::SENSE_DISCONNECTED,
+            format!(
+                "start sense-{id} again (its own process, such as its launchd job); it reconnects to the daemon's sense socket by itself"
+            ),
+            RepairActor::AgentRunnable,
+        );
+    }
+    let status = entry["health"]["status"].as_str().unwrap_or("ready");
+    if matches!(status, "error" | "needs_config") {
+        let detail = entry["health"]["detail"]
+            .as_str()
+            .map(|d| redactor.redact(d))
+            .unwrap_or_else(|| format!("sense-{id} reports {status} and gives no reason"));
+        let fix = if status == "needs_config" {
+            format!(
+                "finish setting up sense-{id} (`ouro-v2 connect` names what it needs), then restart it"
+            )
+        } else {
+            format!("fix what sense-{id} names, then check again; its log has the details")
+        };
+        return red(
+            detail,
+            codes::SENSE_REPORTS_ERROR,
+            fix,
+            RepairActor::AgentRunnable,
+        );
+    }
+    if activity.unconfirmed_sends > 0 {
+        return red(
+            format!(
+                "{} repl{} sent with no delivery receipt, so people may not have them",
+                activity.unconfirmed_sends,
+                if activity.unconfirmed_sends == 1 {
+                    "y was"
+                } else {
+                    "ies were"
+                }
+            ),
+            codes::SENSE_SENDS_UNCONFIRMED,
+            format!(
+                "read sense-{id}'s log for the failed sends, fix the cause, and resend what didn't arrive"
+            ),
+            RepairActor::AgentRunnable,
+        );
+    }
+    let waited = activity
+        .last_inbound_ms
+        .filter(|&t| activity.last_reply_ms.is_none_or(|r| r < t))
+        .map(|t| now_ms.saturating_sub(t));
+    if CHAT_SENSES.contains(&id) && waited.is_some_and(|w| w >= UNANSWERED_AFTER_MS) {
+        let turn = match activity.latest_turn.as_deref() {
+            Some("running") => "its turn is still running",
+            Some("pending") => "its turn is still waiting to run",
+            Some("abandoned") => "its turn failed and was given up on",
+            Some("completed") => "its turn finished without a reply",
+            _ => "no turn started for it",
+        };
+        return red(
+            format!(
+                "the latest message came in {} ago and has no reply; {turn}",
+                age(waited.unwrap_or(0))
+            ),
+            codes::SENSE_MESSAGE_UNANSWERED,
+            "read the turn in the daemon's log (`ouro-v2 status` shows what's running), fix what stopped it, and answer the person".into(),
+            RepairActor::AgentRunnable,
+        );
+    }
+    SenseVerdict {
+        sense: id.to_string(),
+        says: green_says(&activity, now_ms),
+        problem: None,
+        activity,
+    }
+}
+
+fn green_says(a: &SenseActivity, now_ms: u64) -> String {
+    let ago = |t: Option<u64>| t.map(|t| format!("{} ago", age(now_ms.saturating_sub(t))));
+    match (ago(a.last_inbound_ms), ago(a.last_reply_ms)) {
+        (None, None) => "connected; nothing in or out yet".into(),
+        (Some(i), None) => format!("connected; last message {i}, no replies yet"),
+        (None, Some(r)) => format!("connected; last reply {r}"),
+        (Some(i), Some(r)) => format!("connected; last message {i}, last reply {r}"),
+    }
+}
+
+/// A duration in its largest whole unit: `45 s`, `12 min`, `3 h`, `2 d`.
+pub fn age(ms: u64) -> String {
+    let secs = ms / 1_000;
+    match secs {
+        0..=119 => format!("{secs} s"),
+        120..=7_199 => format!("{} min", secs / 60),
+        7_200..=172_799 => format!("{} h", secs / 3_600),
+        _ => format!("{} d", secs / 86_400),
+    }
+}
+
+/// Reads what `db` records about sense `id`. A missing or unreadable database, or a sense id
+/// that isn't a plain name, reads as no activity.
+pub fn read_activity(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
+    let plain = !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if !plain || !db.is_file() {
+        return SenseActivity::default();
+    }
+    let cutoff = now_ms.saturating_sub(SEND_UNCONFIRMED_AFTER_MS);
+    let ours = format!(
+        "action = 'sense.outbound' AND (idempotency_key LIKE 'out:{id}:%' \
+         OR idempotency_key LIKE 'tool:send_message:{id}:%')"
+    );
+    let sql = format!(
+        "WITH latest AS ( \
+           SELECT idempotency_key AS k, received_at_ms AS at FROM inbound_journal \
+           WHERE transport = '{id}' AND NOT EXISTS ( \
+             SELECT 1 FROM json_each(COALESCE(json_extract(payload, '$.params.content_blocks'), '[]')) \
+             WHERE json_extract(value, '$.kind') IN ('reaction', 'approval_answer')) \
+           ORDER BY seq DESC LIMIT 1 \
+         ), reply AS ( \
+           SELECT MAX(COALESCE(resolved_at_ms, attempted_at_ms)) AS at FROM side_effect_journal \
+           WHERE {ours} AND status = 'receipt' \
+         ) \
+         SELECT (SELECT at FROM latest) AS last_inbound_ms, \
+                (SELECT at FROM reply) AS last_reply_ms, \
+                (SELECT status FROM turn_attempts WHERE inbound_key = (SELECT k FROM latest)) \
+                  AS latest_turn, \
+                (SELECT COUNT(*) FROM side_effect_journal WHERE {ours} \
+                  AND (status = 'unknown' OR (status = 'attempted' AND attempted_at_ms <= {cutoff})) \
+                  AND attempted_at_ms > COALESCE((SELECT at FROM reply), 0)) AS unconfirmed_sends"
+    );
+    let opts = QueryOptions {
+        max_rows: 1,
+        max_bytes: 16 * 1024,
+    };
+    let Ok(rows) = query_readonly_sql(db, &sql, opts).map(|r| r.rows) else {
+        return SenseActivity::default();
+    };
+    let Some(row) = rows.first() else {
+        return SenseActivity::default();
+    };
+    let ms = |k: &str| row[k].as_i64().and_then(|v| u64::try_from(v).ok());
+    SenseActivity {
+        last_inbound_ms: ms("last_inbound_ms"),
+        last_reply_ms: ms("last_reply_ms"),
+        unconfirmed_sends: ms("unconfirmed_sends").unwrap_or(0),
+        latest_turn: row["latest_turn"].as_str().map(str::to_string),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use ouro_arc::{ArcStore, InboundEvent, SideEffectAttempt};
+
+    const NOW: u64 = 1_797_760_000_000;
+    const MIN: u64 = 60_000;
+
+    fn bundle(dir: &Path, senses: Value) -> Bundle {
+        let root = dir.join("probe.ouro");
+        std::fs::create_dir_all(root.join("psyche")).unwrap();
+        std::fs::write(root.join("psyche/SOUL.md"), "I answer.").unwrap();
+        std::fs::write(
+            root.join("agent.json"),
+            json!({
+                "name": "probe",
+                "outward": {"provider": "synthetic", "model": "m1"},
+                "inner": {"provider": "synthetic", "model": "m1"},
+                "senses": senses,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        Bundle::load(&root).unwrap()
+    }
+
+    fn store(b: &Bundle) -> (ArcStore, std::path::PathBuf) {
+        let db = bundle_db_path(b.root());
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        (ArcStore::open(&db).unwrap(), db)
+    }
+
+    fn inbound(arc: &ArcStore, sense: &str, key: &str, kind: &str, at: u64) {
+        let payload = json!({"sense_id": sense, "key": key,
+            "params": {"content_blocks": [{"kind": kind, "text": "hi"}]}});
+        arc.record_inbound(
+            &InboundEvent {
+                transport: sense,
+                idempotency_key: key,
+                payload: &payload,
+            },
+            at,
+        )
+        .unwrap();
+    }
+
+    fn reply(arc: &ArcStore, key: &str, at: u64, delivered: bool) {
+        arc.begin_side_effect(
+            &SideEffectAttempt {
+                idempotency_key: key,
+                action: "sense.outbound",
+                digest: "d",
+                supports_idempotency: true,
+                can_reconcile: false,
+            },
+            at,
+        )
+        .unwrap();
+        if delivered {
+            arc.record_receipt(key, &json!({"delivered_at": at}), at)
+                .unwrap();
+        }
+    }
+
+    fn live(senses: Value, paused: bool) -> Value {
+        json!({"paused": paused, "senses": senses})
+    }
+
+    fn connected(id: &str) -> Value {
+        json!({"id": id, "connected": true, "paused": false,
+               "health": {"status": "running", "detail": null}})
+    }
+
+    fn run(b: &Bundle, db: &Path, l: Option<&Value>) -> Vec<SenseVerdict> {
+        check(b, l, db, NOW, &SecretRedactor::new())
+    }
+
+    #[test]
+    fn a_message_waiting_ten_minutes_on_teams_is_red_and_says_what_the_turn_did() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = bundle(dir.path(), json!({"teams": {"enabled": true}}));
+        let (arc, db) = store(&b);
+        inbound(&arc, "teams", "teams:1", "text", NOW - 30 * MIN);
+        reply(&arc, "out:teams:1", NOW - 29 * MIN, true);
+        inbound(&arc, "teams", "teams:2", "text", NOW - 16 * MIN);
+        arc.begin_turn("teams:2", 3, NOW - 16 * MIN).unwrap();
+        let l = live(json!([connected("teams")]), false);
+
+        let v = &run(&b, &db, Some(&l))[0];
+        let p = v.problem.as_ref().unwrap();
+        assert_eq!(p.code, codes::SENSE_MESSAGE_UNANSWERED);
+        assert_eq!(p.actor, RepairActor::AgentRunnable);
+        assert_eq!(
+            v.says,
+            "the latest message came in 16 min ago and has no reply; its turn is still running"
+        );
+        assert_eq!(
+            v.diagnostic().unwrap().code,
+            codes::SENSE_MESSAGE_UNANSWERED
+        );
+        assert_eq!(v.to_json()["ok"], json!(false));
+    }
+
+    #[test]
+    fn an_answered_chat_and_a_quiet_agent_sense_are_green() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = bundle(
+            dir.path(),
+            json!({"cli": {"enabled": true}, "imessage": {"enabled": true},
+                   "a2a": {"enabled": true}, "mail": {"enabled": false}}),
+        );
+        let (arc, db) = store(&b);
+        inbound(&arc, "imessage", "im:1", "text", NOW - 30 * MIN);
+        reply(&arc, "tool:send_message:imessage:x:1", NOW - 29 * MIN, true);
+        // A heart on the reply wants no answer.
+        inbound(&arc, "imessage", "im:2", "reaction", NOW - 20 * MIN);
+        // Another agent's FYI needs no answer either.
+        inbound(&arc, "a2a", "a2a:1", "text", NOW - 60 * MIN);
+        let l = live(json!([connected("imessage"), connected("a2a")]), false);
+
+        let verdicts = run(&b, &db, Some(&l));
+        let ids: Vec<&str> = verdicts.iter().map(|v| v.sense.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["a2a", "imessage"],
+            "cli and disabled senses are skipped"
+        );
+        assert!(verdicts.iter().all(SenseVerdict::ok));
+        assert_eq!(
+            verdicts[0].says,
+            "connected; last message 60 min ago, no replies yet"
+        );
+        assert_eq!(
+            verdicts[1].says,
+            "connected; last message 30 min ago, last reply 29 min ago"
+        );
+    }
+
+    #[test]
+    fn replies_without_a_receipt_are_red() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = bundle(dir.path(), json!({"a2a": {"enabled": true}}));
+        let (arc, db) = store(&b);
+        reply(&arc, "out:a2a:ok", NOW - 40 * MIN, true);
+        reply(&arc, "out:a2a:lost1", NOW - 30 * MIN, false);
+        reply(&arc, "out:a2a:lost2", NOW - 20 * MIN, false);
+        reply(&arc, "out:a2a:fresh", NOW - MIN, false);
+        let l = live(json!([connected("a2a")]), false);
+
+        let v = &run(&b, &db, Some(&l))[0];
+        assert_eq!(
+            v.problem.as_ref().unwrap().code,
+            codes::SENSE_SENDS_UNCONFIRMED
+        );
+        assert_eq!(
+            v.says,
+            "2 replies were sent with no delivery receipt, so people may not have them"
+        );
+    }
+
+    #[test]
+    fn daemon_down_pause_disconnect_and_reported_errors_are_red_with_who_fixes_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = bundle(
+            dir.path(),
+            json!({"teams": {"enabled": true}, "mail": {"enabled": true},
+                   "a2a": {"enabled": true}, "voice": {"enabled": true}}),
+        );
+        let db = bundle_db_path(b.root());
+        let redactor = SecretRedactor::new();
+        redactor.add_vault_value("vault-secret-77");
+
+        let down = check(&b, None, &db, NOW, &redactor);
+        assert!(
+            down.iter()
+                .all(|v| v.problem.as_ref().unwrap().code == codes::DAEMON_NOT_RUNNING)
+        );
+
+        let paused = check(&b, Some(&live(json!([]), true)), &db, NOW, &redactor);
+        assert_eq!(
+            paused[0].problem.as_ref().unwrap().actor,
+            RepairActor::HumanChoice
+        );
+
+        let l = live(
+            json!([
+                {"id": "teams", "connected": false},
+                {"id": "mail", "connected": true,
+                 "health": {"status": "error", "detail": "2 mailbox reads failed (token vault-secret-77)"}},
+                {"id": "a2a", "connected": true, "health": {"status": "needs_config", "detail": null}},
+                {"id": "voice", "connected": true, "paused": true},
+            ]),
+            false,
+        );
+        let v = check(&b, Some(&l), &db, NOW, &redactor);
+        let by = |id: &str| v.iter().find(|x| x.sense == id).unwrap();
+        assert_eq!(
+            by("teams").problem.as_ref().unwrap().code,
+            codes::SENSE_DISCONNECTED
+        );
+        assert_eq!(
+            by("mail").says,
+            "2 mailbox reads failed (token [REDACTED:vault])"
+        );
+        assert!(!by("mail").says.contains("vault-secret-77"));
+        assert_eq!(
+            by("a2a").says,
+            "sense-a2a reports needs_config and gives no reason"
+        );
+        assert!(
+            by("a2a")
+                .problem
+                .as_ref()
+                .unwrap()
+                .fix
+                .contains("ouro-v2 connect")
+        );
+        assert_eq!(
+            by("voice").problem.as_ref().unwrap().code,
+            codes::SENSE_PAUSED
+        );
+    }
+
+    #[test]
+    fn activity_reads_nothing_from_a_missing_db_or_an_odd_sense_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("none.db");
+        assert_eq!(
+            read_activity(&missing, "teams", NOW),
+            SenseActivity::default()
+        );
+        let b = bundle(dir.path(), json!({}));
+        let (_arc, db) = store(&b);
+        assert_eq!(read_activity(&db, "te'ams", NOW), SenseActivity::default());
+        assert_eq!(read_activity(&db, "", NOW), SenseActivity::default());
+        assert_eq!(
+            green_says(
+                &SenseActivity {
+                    last_reply_ms: Some(NOW - 3 * MIN),
+                    ..Default::default()
+                },
+                NOW
+            ),
+            "connected; last reply 3 min ago"
+        );
+        assert_eq!(
+            green_says(&SenseActivity::default(), NOW),
+            "connected; nothing in or out yet"
+        );
+        assert_eq!(age(3 * 3_600_000), "3 h");
+        assert_eq!(age(3 * 86_400_000), "3 d");
+    }
+}

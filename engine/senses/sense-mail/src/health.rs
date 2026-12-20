@@ -9,6 +9,7 @@
 //! The listener binds loopback addresses only, and answers a caller on this machine only: a
 //! request through a proxy or from a web page gets `403`.
 
+use ouro_sense_sdk::{HealthPublisher, SenseClient};
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -84,6 +85,7 @@ struct State {
 #[derive(Debug, Default)]
 pub struct MailHealth {
     state: Mutex<State>,
+    publisher: HealthPublisher,
 }
 
 impl MailHealth {
@@ -96,6 +98,8 @@ impl MailHealth {
         let mut s = lock(&self.state);
         s.consecutive_send_failures = 0;
         s.last_success_ms = Some(now_ms);
+        drop(s);
+        self.publish();
     }
 
     /// The mail adapter failed to send: the work substrate refused it or did not answer.
@@ -103,6 +107,8 @@ impl MailHealth {
         let mut s = lock(&self.state);
         s.consecutive_send_failures = s.consecutive_send_failures.saturating_add(1);
         s.last_failure_ms = Some(now_ms);
+        drop(s);
+        self.publish();
     }
 
     /// The mailbox was read.
@@ -110,6 +116,8 @@ impl MailHealth {
         let mut s = lock(&self.state);
         s.consecutive_poll_failures = 0;
         s.last_poll_ms = Some(now_ms);
+        drop(s);
+        self.publish();
     }
 
     /// Reading the mailbox failed.
@@ -117,6 +125,36 @@ impl MailHealth {
         let mut s = lock(&self.state);
         s.poll_errors = s.poll_errors.saturating_add(1);
         s.consecutive_poll_failures = s.consecutive_poll_failures.saturating_add(1);
+        drop(s);
+        self.publish();
+    }
+
+    /// From now on, tells the daemon over `client` when sends or mailbox reads fail in a row,
+    /// and when they work again ([`MailHealth::problem`]).
+    pub fn publish_to(&self, client: &Arc<SenseClient>) {
+        self.publisher.attach(client);
+    }
+
+    fn publish(&self) {
+        self.publisher.publish(|| self.problem());
+    }
+
+    /// What the daemon is told while sends or mailbox reads fail in a row. `None` while both
+    /// work.
+    pub fn problem(&self) -> Option<String> {
+        let s = lock(&self.state);
+        if s.consecutive_poll_failures >= UNHEALTHY_CONSECUTIVE_FAILURES {
+            return Some(format!(
+                "{} mailbox reads failed in a row, so new mail isn't reaching the agent",
+                s.consecutive_poll_failures
+            ));
+        }
+        (s.consecutive_send_failures >= UNHEALTHY_CONSECUTIVE_FAILURES).then(|| {
+            format!(
+                "{} mail sends failed in a row, so people aren't getting replies",
+                s.consecutive_send_failures
+            )
+        })
     }
 
     /// Mail, or a Screener notice, was handed to the daemon.
