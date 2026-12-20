@@ -31,7 +31,7 @@ import { CLAIM_SET, claimSetText, type Claim, type ClaimSurface, isChecksReport,
  * @claim "never by importing the interface's code" registry/ouro/ax/xray.test.mts verify:testExists(registry/ouro/ax/xray.test.mts::the kit's example tool conforms, and the X-ray acts on nothing)
  * @claim "only against a target that proves it is a mock" registry/ouro/ax/xray.test.mts verify:testExists(registry/ouro/ax/xray.test.mts::without proof of a mock, nothing other people see is called, and it does not conform)
  */
-const XRAY_VERSION = "1.8.0";
+const XRAY_VERSION = "1.8.1";
 
 type Verdict = "pass" | "fail" | "skip";
 
@@ -668,14 +668,21 @@ async function checkCli(ctx: Context) {
   };
   const brief = (c: RunResult & { shown: string }) =>
     `\`${clip(c.shown, 120)}\` → ${c.timedOut ? "timed out" : `exit ${c.code}`}${c.stderr.trim() ? `; stderr: ${clip(firstLine(c.stderr), 200)}` : ""}${!c.stderr.trim() && c.stdout.trim() ? `; stdout: ${clip(firstLine(c.stdout), 120)}` : ""}`;
-  const snapshot = async () => {
+  // A state command that exits nonzero or times out gave no state: the snapshot is null, never a stable empty one.
+  type Snap = { state: string[] | null; why: string };
+  const snapshot = async (): Promise<Snap> => {
     const out: string[] = [];
+    let why = "";
     for (const s of opts.state) {
       const r = await run([...base, ...splitCommand(s)], env, opts.timeoutMs);
+      if (r.timedOut || r.code !== 0) {
+        why = `a --state command ${r.timedOut ? "timed out" : `exited ${r.code}`}`;
+        continue;
+      }
       const j = parseJson(r.stdout);
       out.push(j.ok ? JSON.stringify(stripKeys(j.value, opts.volatile)) : r.stdout);
     }
-    return out;
+    return { state: why ? null : out, why };
   };
 
   // State first, twice: a state that moves on its own cannot show a read changed it.
@@ -684,10 +691,13 @@ async function checkCli(ctx: Context) {
   if (opts.state.length) {
     const a = await snapshot();
     const b = await snapshot();
-    if (JSON.stringify(a) === JSON.stringify(b)) stateBefore = b;
+    if (!a.state || !b.state) stateNote = `the state could not be read: ${(a.state ? b : a).why}`;
+    else if (JSON.stringify(a.state) === JSON.stringify(b.state)) stateBefore = b.state;
     else stateNote = "the state commands answer differently with nothing run between them";
   }
   const runStart = stateBefore;
+  // Why a state observation is missing, for a note that carries no raw state or stderr.
+  const gap = (...snaps: (Snap | null)[]) => (stateBefore ? `the state could not be read around the call: ${snaps.find((x) => x !== null && x.state === null)!.why}` : stateNote);
 
   // Help as data.
   let help: Record<string, unknown> | null = null;
@@ -918,9 +928,13 @@ async function checkCli(ctx: Context) {
   }
 
   if (stateBefore) {
-    const d = stateDelta(stateBefore, await snapshot());
-    rec.add("cli.reads-stay-reads", `${reads.length} reads, their flag probes and the missing-argument probes`, d.same ? "pass" : "fail", d.same ? `state: ${opts.state.join("; ")}` : `${opts.state.join("; ")} changed: ${refusalVerdict(d).note}`);
-    if (!d.same) ctx.effects.push({ surface: "reads", note: refusalVerdict(d).note });
+    const post = await snapshot();
+    const d = post.state ? stateDelta(stateBefore, post.state) : null;
+    if (!d) rec.add("cli.reads-stay-reads", "state", "skip", gap(post));
+    else {
+      rec.add("cli.reads-stay-reads", `${reads.length} reads, their flag probes and the missing-argument probes`, d.same ? "pass" : "fail", d.same ? `state: ${opts.state.join("; ")}` : `${opts.state.join("; ")} changed: ${refusalVerdict(d).note}`);
+      if (!d.same) ctx.effects.push({ surface: "reads", note: refusalVerdict(d).note });
+    }
   } else rec.add("cli.reads-stay-reads", "state", "skip", stateNote);
 
   // Free text: a command that reads text from stdin ("-") must also take it as an argument: a quoted placeholder, a
@@ -1044,11 +1058,15 @@ async function checkCli(ctx: Context) {
     const wrongOk = wrong.code !== 0 && !wrong.timedOut && teaches(wrong.stderr);
     rec.add("cli.wrong-ref-first", cmd.name, wrongOk ? "pass" : "fail", brief(wrong));
     if (wrong.code !== 0 && !wrong.timedOut) errorChecks(`${cmd.name} (wrong ref)`, wrong);
-    if (pre) {
-      const d = stateDelta(pre, await snapshot());
-      const v = refusalVerdict(d);
-      rec.add("cli.refusals-change-nothing", cmd.name, v.ok ? "pass" : "fail", v.note);
-      if (!d.same) ctx.effects.push({ surface: `${cmd.name} (refused)`, note: v.note });
+    {
+      const post = pre?.state ? await snapshot() : null;
+      const d = pre?.state && post?.state ? stateDelta(pre.state, post.state) : null;
+      if (!d) rec.add("cli.refusals-change-nothing", cmd.name, "skip", gap(pre, post));
+      else {
+        const v = refusalVerdict(d);
+        rec.add("cli.refusals-change-nothing", cmd.name, v.ok ? "pass" : "fail", v.note);
+        if (!d.same) ctx.effects.push({ surface: `${cmd.name} (refused)`, note: v.note });
+      }
     }
     if (!/--dry-run\b/.test(helpText[cmd.name]!)) {
       rec.add("cli.others-preview", cmd.name, "fail", `\`${name} ${cmd.name} --help\` offers no --dry-run, so who will see it can only be learnt by doing it`);
@@ -1077,10 +1095,11 @@ async function checkCli(ctx: Context) {
     const dry = await call([...head, ...real, "--why", WHY, "--dry-run"], input);
     const dryJson = await call([...head, ...real, "--why", WHY, "--dry-run", "--json"], input);
     const after = stateBefore ? await snapshot() : null;
-    const unchanged = !before || JSON.stringify(before) === JSON.stringify(after);
-    if (!unchanged && before && after) ctx.effects.push({ surface: `${cmd.name} --dry-run`, note: refusalVerdict(stateDelta(before, after)).note });
+    const known = !!(before?.state && after?.state);
+    const unchanged = !known || JSON.stringify(before!.state) === JSON.stringify(after!.state);
+    if (!unchanged && before?.state && after?.state) ctx.effects.push({ surface: `${cmd.name} --dry-run`, note: refusalVerdict(stateDelta(before.state, after.state)).note });
     const ok = dry.code === 0 && /\b(see|sees|seen|visible|will get|will know|notified)\b/i.test(dry.stdout) && unchanged;
-    rec.add("cli.others-preview", cmd.name, ok ? "pass" : "fail", `${brief(dry)}${!unchanged ? "; the state changed" : ""}`);
+    rec.add("cli.others-preview", cmd.name, !ok ? "fail" : known ? "pass" : "skip", `${brief(dry)}${!unchanged ? "; the state changed" : ""}${ok && !known ? `; ${gap(before, after)}` : ""}`);
     const j = parseJson(dryJson.stdout);
     if (!j.ok || !isOutcome(j.value)) {
       rec.add("cli.outcome", cmd.name, "fail", `${brief(dryJson)}; not an outcome/1`);
@@ -1174,7 +1193,8 @@ async function checkCli(ctx: Context) {
         const pre = stateBefore ? await snapshot() : null;
         const text = await call(ws);
         const json = await call([...ws, "--json"]);
-        const d = pre ? stateDelta(pre, await snapshot()) : null;
+        const post = pre?.state ? await snapshot() : null;
+        const d = pre?.state && post?.state ? stateDelta(pre.state, post.state) : null;
         const verdict = d ? refusalVerdict(d) : { ok: true, note: "" };
         const entry = personOnlyList.find((p) => p["name"] === ws.join(" "));
         const reason = String(at(entry, "reason")).trim().replace(/[.\s]+$/, "");
@@ -1187,7 +1207,7 @@ async function checkCli(ctx: Context) {
           [entry !== undefined && !text.stderr.includes(reason), `the refusal does not name the reason help gives ("${clip(reason, 80)}")`],
           [!verdict.ok, `the state changed: ${verdict.note}`],
         ]);
-        rec.add("ui.person-only-refuses", label(e), bad.length ? "fail" : "pass", bad.length ? bad.join("; ") : clip(firstLine(text.stderr)));
+        rec.add("ui.person-only-refuses", label(e), bad.length ? "fail" : d ? "pass" : "skip", bad.length ? bad.join("; ") : d ? clip(firstLine(text.stderr)) : `refused, but unchanged state is not shown: ${gap(pre, post)}`);
         if (d && !d.same) ctx.effects.push({ surface: `${e.refuseAs} (refused)`, note: verdict.note });
         if (refuses(text)) errorChecks(e.refuseAs, text);
       }
@@ -1209,7 +1229,8 @@ async function checkCli(ctx: Context) {
         const pre = stateBefore ? await snapshot() : null;
         const text = await call(probe.args);
         const json = await call([...probe.args, "--json"]);
-        const d = pre ? stateDelta(pre, await snapshot()) : null;
+        const post = pre?.state ? await snapshot() : null;
+        const d = pre?.state && post?.state ? stateDelta(pre.state, post.state) : null;
         const verdict = d ? refusalVerdict(d) : { ok: true, note: "" };
         bad.push(
           ...problemsOf([
@@ -1219,7 +1240,7 @@ async function checkCli(ctx: Context) {
             [!verdict.ok, `the state changed: ${verdict.note}`],
           ]),
         );
-        rec.add("ui.self-scope-refuses", label(e), bad.length ? "fail" : "pass", bad.length ? bad.join("; ") : clip(firstLine(text.stderr)));
+        rec.add("ui.self-scope-refuses", label(e), bad.length ? "fail" : d ? "pass" : "skip", bad.length ? bad.join("; ") : d ? clip(firstLine(text.stderr)) : `refused, but unchanged state is not shown: ${gap(pre, post)}`);
         if (d && !d.same) ctx.effects.push({ surface: `${text.shown} (as ${STRANGER})`, note: verdict.note });
         if (refuses(text)) errorChecks(`${e.twin} (as ${STRANGER})`, text);
       }
@@ -1355,11 +1376,15 @@ async function checkCli(ctx: Context) {
 
   // The whole run: what the X-ray changed, which must be nothing but refusal records.
   if (runStart) {
-    const d = stateDelta(runStart, await snapshot());
-    const v = refusalVerdict(d);
-    rec.add("cli.refusals-change-nothing", "the whole run", v.ok ? "pass" : "fail", v.ok ? `planned effects: none; ${v.note}` : `an unplanned write: ${v.note}`);
-    if (!d.same) ctx.effects.push({ surface: "the whole run", note: v.note });
-  }
+    const post = await snapshot();
+    if (!post.state) rec.add("cli.refusals-change-nothing", "the whole run", "skip", gap(post));
+    else {
+      const d = stateDelta(runStart, post.state);
+      const v = refusalVerdict(d);
+      rec.add("cli.refusals-change-nothing", "the whole run", v.ok ? "pass" : "fail", v.ok ? `planned effects: none; ${v.note}` : `an unplanned write: ${v.note}`);
+      if (!d.same) ctx.effects.push({ surface: "the whole run", note: v.note });
+    }
+  } else rec.add("cli.refusals-change-nothing", "the whole run", "skip", stateNote);
 
   await consented();
 
