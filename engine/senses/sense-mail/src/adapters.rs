@@ -163,15 +163,15 @@ impl MailAdapter for WorkSubstrateAdapter {
                     RpcError::new(code::TERMINAL, format!("bad mail item schema: {e}"))
                 })
             }
-            Err(ureq::Error::Status(s, _)) if s == 429 || s >= 500 => Err(RpcError::new(
+            Err(ureq::Error::Status(s, r)) => Err(work_substrate_status_error(
+                &format!("work-substrate read {url}"),
+                s,
+                &read_bounded_body(r),
+            )),
+            Err(e) => Err(RpcError::new(
                 code::RETRYABLE,
-                format!("work-substrate HTTP {s}"),
+                format!("work-substrate read {url} unreachable: {}", e.kind()),
             )),
-            Err(ureq::Error::Status(s, _)) => Err(RpcError::new(
-                code::TERMINAL,
-                format!("work-substrate HTTP {s}"),
-            )),
-            Err(_) => Err(RpcError::new(code::RETRYABLE, "work-substrate unreachable")),
         }
     }
 
