@@ -2,6 +2,7 @@
 //! migration is idempotent (`IF NOT EXISTS`) and runs in one transaction.
 
 use crate::error::{ArcError, Result};
+use crate::store::OpenPhase;
 use rusqlite::Connection;
 
 /// Tables sharing the `(id, body, generation, source_path, source_sha256)` shape.
@@ -267,30 +268,28 @@ fn ensure_column(
     Ok(())
 }
 
-pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
-    let initial = read_version(conn)?;
-    if initial > SCHEMA_VERSION {
+pub(crate) fn supported_version(conn: &Connection) -> Result<u32> {
+    let found = read_version(conn)?;
+    if found > SCHEMA_VERSION {
         return Err(ArcError::SchemaTooNew {
-            found: initial,
+            found,
             supported: SCHEMA_VERSION,
         });
     }
-    if initial == SCHEMA_VERSION {
+    Ok(found)
+}
+
+pub(crate) fn migrate(conn: &mut Connection, phase: &mut OpenPhase) -> Result<()> {
+    *phase = OpenPhase::VersionRead;
+    if supported_version(conn)? == SCHEMA_VERSION {
         return Ok(());
     }
     let all = migrations();
+    *phase = OpenPhase::BeginImmediate;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let live = read_version(&tx)?;
-    if live > SCHEMA_VERSION {
-        return Err(ArcError::SchemaTooNew {
-            found: live,
-            supported: SCHEMA_VERSION,
-        });
-    }
-    if live >= SCHEMA_VERSION {
-        tx.commit()?;
-        return Ok(());
-    }
+    *phase = OpenPhase::VersionReread;
+    let live = supported_version(&tx)?;
+    *phase = OpenPhase::Migration;
     for (idx, sql) in all.iter().enumerate().skip(live as usize) {
         let version = idx + 1;
         tx.execute_batch(sql)?;
@@ -327,6 +326,7 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
         }
         tx.execute_batch(&format!("PRAGMA user_version = {version}"))?;
     }
+    *phase = OpenPhase::Commit;
     tx.commit()?;
     Ok(())
 }
