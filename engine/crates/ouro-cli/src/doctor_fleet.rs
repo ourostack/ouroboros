@@ -1,0 +1,496 @@
+//! `ouro-v2 doctor --all`, and `--agent <name>` for an agent on another machine: the same lines
+//! for every agent in the fleet, one line per agent per area.
+//!
+//! The fleet is `~/.ouro-cli/fleet.json`, a list of agents and where each one lives:
+//!
+//! ```json
+//! {"agents": [
+//!   {"agent": "slugger"},
+//!   {"agent": "ouroboros", "ssh": "aris-mac-mini"},
+//!   {"agent": "butler", "ssh": "sanctuary", "engine": "v1"}
+//! ]}
+//! ```
+//!
+//! An agent with no `ssh` runs on this machine (`bundle`, default `~/AgentBundles/<agent>.ouro`).
+//! One with `ssh` is checked by running that machine's own `ouro-v2 doctor --json` over ssh
+//! (`ouro_v2`, default `~/.local/bin/ouro-v2`; `bundle`, default `~/AgentBundles/<agent>.ouro`
+//! there), which reads its daemon and its `state/ouro.db` where they are. An agent still on the
+//! v1 engine (`"engine": "v1"`) gets one honest red line: v2's doctor can't read it.
+
+use crate::ax::{AxRef, OutcomeBuilder, Postcondition};
+use crate::doctor_report::{self, Line};
+use serde_json::{Value, json};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// How long one machine gets to answer before its agent's line says it didn't.
+const REMOTE_SECONDS: u64 = 90;
+const DEFAULT_REMOTE_BINARY: &str = "~/.local/bin/ouro-v2";
+
+/// One agent in `fleet.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Member {
+    pub agent: String,
+    pub ssh: Option<String>,
+    pub bundle: Option<String>,
+    pub binary: Option<String>,
+    pub v1: bool,
+}
+
+/// Where the fleet list lives.
+pub(crate) fn fleet_path(home: &Path) -> PathBuf {
+    home.join(".ouro-cli").join("fleet.json")
+}
+
+/// The fleet list, or why it can't be read. A name or host that isn't plain
+/// (`[A-Za-z0-9._-]`) is refused, so nothing from the file reaches a shell unquoted.
+pub(crate) fn read_fleet(path: &Path) -> Result<Vec<Member>, String> {
+    let text =
+        std::fs::read_to_string(path).map_err(|e| format!("can't read {}: {e}", path.display()))?;
+    let v: Value =
+        serde_json::from_str(&text).map_err(|e| format!("{} isn't JSON: {e}", path.display()))?;
+    let plain = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@'))
+    };
+    let mut out = Vec::new();
+    for m in v["agents"].as_array().ok_or_else(|| {
+        format!(
+            "{} has no `agents` list, like {{\"agents\": [{{\"agent\": \"slugger\"}}]}}",
+            path.display()
+        )
+    })? {
+        let agent = m["agent"].as_str().unwrap_or_default().to_string();
+        if !plain(&agent) {
+            return Err(format!(
+                "{}: agent {:?} isn't a plain name",
+                path.display(),
+                m["agent"]
+            ));
+        }
+        let ssh = m["ssh"].as_str().map(str::to_string);
+        if ssh.as_deref().is_some_and(|h| !plain(h)) {
+            return Err(format!(
+                "{}: ssh host for {agent} isn't plain",
+                path.display()
+            ));
+        }
+        out.push(Member {
+            agent,
+            ssh,
+            bundle: m["bundle"].as_str().map(str::to_string),
+            binary: m["ouro_v2"].as_str().map(str::to_string),
+            v1: m["engine"] == "v1",
+        });
+    }
+    Ok(out)
+}
+
+/// A path for a remote shell: `~/` stays bare so the remote shell expands it, the rest is quoted.
+fn remote_path(path: &str) -> String {
+    let quote = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
+    match path.strip_prefix("~/") {
+        Some(rest) => format!("~/{}", quote(rest)),
+        None => quote(path),
+    }
+}
+
+/// The command a remote member's doctor runs as, on its own machine.
+pub(crate) fn remote_command(m: &Member) -> String {
+    let bundle = m
+        .bundle
+        .clone()
+        .unwrap_or_else(|| format!("~/AgentBundles/{}.ouro", m.agent));
+    let binary = m.binary.as_deref().unwrap_or(DEFAULT_REMOTE_BINARY);
+    format!(
+        "{} doctor --bundle {} --json",
+        remote_path(binary),
+        remote_path(&bundle)
+    )
+}
+
+fn red(area: &str, says: String, fix: String) -> Line {
+    Line {
+        area: area.into(),
+        ok: false,
+        says,
+        fix: Some(fix),
+        actor: Some("agent-runnable".into()),
+    }
+}
+
+/// One agent's lines from a doctor outcome's JSON (its own `ouro-v2 doctor --json`). A doctor
+/// too old to judge senses says so, rather than reading as green.
+pub(crate) fn lines_of_outcome(m: &Member, outcome: &Value) -> Vec<Line> {
+    let data = &outcome["data"];
+    if !data.is_object() {
+        let why = outcome["error"]["message"]
+            .as_str()
+            .or(outcome["summary"].as_str())
+            .unwrap_or("no report");
+        return vec![red(
+            "doctor",
+            format!("doctor couldn't check {}: {why}", m.agent),
+            "run `ouro-v2 doctor` on its machine and repair what it names".into(),
+        )];
+    }
+    let mut lines = doctor_report::lines(data);
+    if data.get("senses").is_none() {
+        let host = m.ssh.as_deref().unwrap_or("this machine");
+        lines.insert(
+            0,
+            red(
+                "senses",
+                format!("the ouro-v2 on {host} is too old to check senses"),
+                format!("install the latest ouro-v2 on {host}"),
+            ),
+        );
+    }
+    lines
+}
+
+/// Runs `program args` and gives its stdout, or why it failed, within `limit`.
+fn run_with_limit(program: &str, args: &[String], limit: Duration) -> Result<String, String> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("couldn't start {program}: {e}"))?;
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let reader = std::thread::spawn(move || {
+        let mut out = String::new();
+        let mut err = String::new();
+        if let Some(s) = stdout.as_mut() {
+            let _ = s.read_to_string(&mut out);
+        }
+        if let Some(s) = stderr.as_mut() {
+            let _ = s.read_to_string(&mut err);
+        }
+        (out, err)
+    });
+    let began = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if began.elapsed() < limit => std::thread::sleep(Duration::from_millis(100)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("no answer in {} s", limit.as_secs()));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+    let (out, err) = reader.join().unwrap_or_default();
+    // doctor exits 3 when it has findings: that is an answer, not a failure.
+    if out.trim_start().starts_with('{') {
+        return Ok(out);
+    }
+    let why = err
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("");
+    Err(format!(
+        "{status}{}{why}",
+        if why.is_empty() { "" } else { ": " }
+    ))
+}
+
+/// One member's lines: from this machine's bundle, over ssh, or the v1 line.
+fn check_member(m: &Member, home: Option<&Path>) -> Vec<Line> {
+    if m.v1 {
+        let host = m.ssh.as_deref().unwrap_or("this machine");
+        return vec![red(
+            "senses",
+            format!(
+                "{} runs v1 on {host}, so its senses aren't checked",
+                m.agent
+            ),
+            format!("move {} to the v2 engine", m.agent),
+        )];
+    }
+    let Some(host) = &m.ssh else {
+        let root = m
+            .bundle
+            .as_deref()
+            .and_then(|b| ouro_mind::expand_tilde(b, home))
+            .unwrap_or_else(|| {
+                home.unwrap_or(Path::new("~"))
+                    .join("AgentBundles")
+                    .join(format!("{}.ouro", m.agent))
+            });
+        return match ouro_daemon::Daemon::open(&root) {
+            Ok(daemon) => {
+                let live = crate::live_senses(&root);
+                let data = doctor_report::report(&daemon, &m.agent, live.as_ref());
+                lines_of_outcome(m, &json!({"data": data}))
+            }
+            Err(e) => vec![red(
+                "bundle",
+                format!("can't open {}: {e}", root.display()),
+                "fix the bundle path in ~/.ouro-cli/fleet.json, or the bundle".into(),
+            )],
+        };
+    };
+    let args = vec![
+        "-o".into(),
+        "BatchMode=yes".into(),
+        "-o".into(),
+        "ConnectTimeout=10".into(),
+        host.clone(),
+        remote_command(m),
+    ];
+    match run_with_limit("ssh", &args, Duration::from_secs(REMOTE_SECONDS)) {
+        Ok(out) => match serde_json::from_str::<Value>(out.trim()) {
+            Ok(outcome) => lines_of_outcome(m, &outcome),
+            Err(e) => vec![red(
+                "doctor",
+                format!("{host} answered with something that isn't doctor's JSON: {e}"),
+                format!(
+                    "run `ssh {host} {}` and read what it prints",
+                    remote_command(m)
+                ),
+            )],
+        },
+        Err(why) => vec![red(
+            "doctor",
+            format!("couldn't reach {} on {host}: {why}", m.agent),
+            format!(
+                "check that `ssh {host}` works without a prompt and that {} is there",
+                m.binary.as_deref().unwrap_or(DEFAULT_REMOTE_BINARY)
+            ),
+        )],
+    }
+}
+
+/// `fleet: all green` or `fleet: N of M agents red`, then `  agent  area  green|red  says`.
+pub(crate) fn render(results: &[(Member, Vec<Line>)]) -> Vec<String> {
+    let red_agents = results
+        .iter()
+        .filter(|(_, l)| l.iter().any(|l| !l.ok))
+        .count();
+    let head = match red_agents {
+        0 => format!("fleet: all {} agents green", results.len()),
+        n => format!("fleet: {n} of {} agents red", results.len()),
+    };
+    let name_w = results
+        .iter()
+        .map(|(m, _)| m.agent.len())
+        .max()
+        .unwrap_or(0);
+    let area_w = results
+        .iter()
+        .flat_map(|(_, lines)| lines.iter().map(|l| l.area.len()))
+        .max()
+        .unwrap_or(0);
+    let mut out = vec![head];
+    for (m, lines) in results {
+        for l in lines {
+            out.push(format!(
+                "  {:<name_w$}  {}",
+                m.agent,
+                doctor_report::row(l, area_w)
+            ));
+        }
+    }
+    out
+}
+
+/// Every member's lines, checked at once.
+pub(crate) fn check_all(members: &[Member], home: Option<&Path>) -> Vec<(Member, Vec<Line>)> {
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = members
+            .iter()
+            .map(|m| scope.spawn(move || (m.clone(), check_member(m, home))))
+            .collect();
+        handles
+            .into_iter()
+            .zip(members)
+            .map(|(h, m)| {
+                h.join().unwrap_or_else(|_| {
+                    (
+                        m.clone(),
+                        vec![red(
+                            "doctor",
+                            "the check panicked".into(),
+                            "report it".into(),
+                        )],
+                    )
+                })
+            })
+            .collect()
+    })
+}
+
+/// The outcome for `doctor --all`, or `doctor --agent <name>` for one fleet member.
+pub(crate) fn outcome(members: &[Member], home: Option<&Path>) -> (OutcomeBuilder, String) {
+    let results = check_all(members, home);
+    let red = results
+        .iter()
+        .filter(|(_, l)| l.iter().any(|l| !l.ok))
+        .count();
+    let text = render(&results).join("\n");
+    let summary = if red == 0 {
+        format!("all {} agents green", results.len())
+    } else {
+        format!("{red} of {} agents red", results.len())
+    };
+    let mut out = OutcomeBuilder::done("doctor", &summary);
+    out.target = Some(AxRef {
+        kind: "fleet".into(),
+        id: members
+            .iter()
+            .map(|m| m.agent.as_str())
+            .collect::<Vec<_>>()
+            .join(","),
+        name: None,
+    });
+    out.findings = red > 0;
+    out.postcondition = Postcondition {
+        checked: true,
+        holds: Some(true),
+        how: "ran each agent's doctor where it lives (this machine's bundle, or its own ouro-v2 doctor --json over ssh) and read its lines".into(),
+    };
+    out.data = Some(json!({
+        "ok": red == 0,
+        "agents": results.iter().map(|(m, lines)| json!({
+            "agent": m.agent,
+            "where": m.ssh.as_deref().unwrap_or("local"),
+            "ok": lines.iter().all(|l| l.ok),
+            "lines": lines.iter().map(Line::to_json).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+    }));
+    (out, text)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn member(agent: &str, ssh: Option<&str>) -> Member {
+        Member {
+            agent: agent.into(),
+            ssh: ssh.map(str::to_string),
+            bundle: None,
+            binary: None,
+            v1: false,
+        }
+    }
+
+    #[test]
+    fn the_fleet_file_is_read_and_unplain_names_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fleet_path(dir.path());
+        assert!(read_fleet(&path).unwrap_err().contains("can't read"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"agents": [{"agent": "slugger"},
+                {"agent": "ouroboros", "ssh": "aris-mac-mini", "ouro_v2": "/opt/o v2"},
+                {"agent": "butler", "ssh": "sanctuary", "engine": "v1"}]}"#,
+        )
+        .unwrap();
+        let fleet = read_fleet(&path).unwrap();
+        assert_eq!(fleet.len(), 3);
+        assert_eq!(fleet[0], member("slugger", None));
+        assert!(fleet[2].v1);
+        assert_eq!(
+            remote_command(&fleet[1]),
+            "'/opt/o v2' doctor --bundle ~/'AgentBundles/ouroboros.ouro' --json"
+        );
+        std::fs::write(&path, r#"{"agents": [{"agent": "x; rm -rf ~"}]}"#).unwrap();
+        assert!(
+            read_fleet(&path)
+                .unwrap_err()
+                .contains("isn't a plain name")
+        );
+        std::fs::write(&path, r#"{"agents": [{"agent": "x", "ssh": "$(boom)"}]}"#).unwrap();
+        assert!(read_fleet(&path).unwrap_err().contains("isn't plain"));
+        std::fs::write(&path, "{}").unwrap();
+        assert!(read_fleet(&path).unwrap_err().contains("no `agents` list"));
+        std::fs::write(&path, "nope").unwrap();
+        assert!(read_fleet(&path).unwrap_err().contains("isn't JSON"));
+    }
+
+    #[test]
+    fn v1_unreachable_and_old_doctors_are_honest_red_lines() {
+        let mut butler = member("butler", Some("sanctuary"));
+        butler.v1 = true;
+        let lines = check_member(&butler, None);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            lines[0].says,
+            "butler runs v1 on sanctuary, so its senses aren't checked"
+        );
+
+        let gone = member("ghost", Some("no-such-host.invalid"));
+        let lines = check_member(&gone, None);
+        assert_eq!(lines[0].area, "doctor");
+        assert!(
+            lines[0]
+                .says
+                .starts_with("couldn't reach ghost on no-such-host.invalid")
+        );
+
+        let old = json!({"data": {"lanes": {}, "diagnostics": [], "checks": []}});
+        let lines = lines_of_outcome(&member("o", Some("mini")), &old);
+        assert_eq!(
+            lines[0].says,
+            "the ouro-v2 on mini is too old to check senses"
+        );
+        let refused = json!({"error": {"message": "bundle unreadable"}});
+        let lines = lines_of_outcome(&member("o", None), &refused);
+        assert_eq!(lines[0].says, "doctor couldn't check o: bundle unreadable");
+
+        let printed = render(&[(
+            butler,
+            check_member(
+                &{
+                    let mut b = member("butler", Some("sanctuary"));
+                    b.v1 = true;
+                    b
+                },
+                None,
+            ),
+        )]);
+        assert_eq!(printed[0], "fleet: 1 of 1 agents red");
+        assert_eq!(
+            printed[1],
+            "  butler  senses  red    butler runs v1 on sanctuary, so its senses aren't checked. Fix (agent-runnable): move butler to the v2 engine"
+        );
+    }
+
+    #[test]
+    fn a_local_member_is_read_from_its_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut m = member("nobody", None);
+        let lines = check_member(&m, Some(dir.path()));
+        assert_eq!(lines[0].area, "bundle");
+        assert!(lines[0].says.starts_with("can't open"));
+        let root = dir.path().join("me.ouro");
+        std::fs::create_dir_all(root.join("psyche")).unwrap();
+        std::fs::write(
+            root.join("agent.json"),
+            json!({"name": "me", "outward": {"provider": "synthetic", "model": "m"},
+                   "inner": {"provider": "synthetic", "model": "m"},
+                   "senses": {"cli": {"enabled": true}}})
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(root.join("psyche/SOUL.md"), "hi").unwrap();
+        m.bundle = Some(root.to_string_lossy().into_owned());
+        let (out, text) = outcome(&[m], None);
+        assert!(!out.findings, "{text}");
+        assert_eq!(text.lines().next().unwrap(), "fleet: all 1 agents green");
+        assert!(text.contains("  nobody  lanes   green"), "{text}");
+        assert_eq!(out.data.unwrap()["agents"][0]["where"], "local");
+    }
+}
