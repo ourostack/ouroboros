@@ -1,0 +1,1 @@
+- Engine dev and test builds no longer keep Cargo's incremental cache, the same as CI. Each agent lane's `engine/target` grows about a third less (a typical test and clippy run went from 7.9G to 5.2G). Editing and rebuilding takes 2-4 seconds longer.

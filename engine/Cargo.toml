@@ -72,12 +72,12 @@ lto = "thin"
 strip = true
 panic = "abort"
 
-# Why: every agent lane builds its own target/, and full debuginfo made each
-# one ~10 GB. Line tables keep backtrace file:line; dependencies don't need
-# debuginfo. Measured on `cargo test -p ouro-daemon --no-run`: 2.2G -> 1.7G,
-# same 8s rebuild. Incremental stays on (off was 1.3G but 14s rebuilds).
+# Why: every agent lane builds its own target/. Line tables keep backtrace
+# file:line. Incremental is off as in CI: a lane's usual test/clippy mix
+# measured 7.9G -> 5.2G and 107s -> 93s cold, for 2-4s more per edit-rebuild.
 [profile.dev]
 debug = "line-tables-only"
+incremental = false
 
 [profile.dev.package."*"]
 debug = false
