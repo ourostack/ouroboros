@@ -436,3 +436,96 @@ pub fn model_offer_diagnostics(
     }
     out
 }
+
+/// One model in a lane's chain, called live by `doctor --probe`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaneProbe {
+    pub lane: &'static str,
+    pub provider: String,
+    pub model: String,
+    /// `false` for the lane's own model, `true` for a `providerFallback` entry.
+    pub fallback: bool,
+    /// How long it took to answer, or why it didn't.
+    pub answered: std::result::Result<u64, String>,
+}
+
+/// Calls every model in each lane's chain (its own, then each `providerFallback` entry) once,
+/// with a one-line request and a tiny token limit, so a chain that can't answer shows before a
+/// person needs it. A model both lanes use is called once. The synthetic provider is skipped.
+pub fn probe_lane_models(
+    agent: &AgentConfig,
+    creds: &CredentialManager,
+    transport: Arc<dyn HttpTransport>,
+    clock: Arc<dyn Clock>,
+    redactor: &ouro_core::redact::SecretRedactor,
+) -> Vec<LaneProbe> {
+    let ctx = BuildContext {
+        transport,
+        clock: Arc::clone(&clock),
+        sink: Arc::new(NullSink),
+    };
+    let mut seen: HashMap<(String, String), std::result::Result<u64, String>> = HashMap::new();
+    let mut out = Vec::new();
+    for lane in [LaneName::Outward, LaneName::Inner] {
+        let selected = agent.lane(lane);
+        let primary = selected.provider.clone().zip(selected.model.clone());
+        let fallbacks = parse_lane_fallbacks(agent, lane)
+            .into_iter()
+            .map(|t| (t.provider, t.model));
+        for (i, (provider, model)) in primary.into_iter().chain(fallbacks).enumerate() {
+            if provider == SYNTHETIC_PROVIDER {
+                continue;
+            }
+            let answered = seen
+                .entry((provider.clone(), model.clone()))
+                .or_insert_with(|| {
+                    let began = clock.now_ms();
+                    let executor = build_one(&provider, creds, &CredentialLookup::default(), &ctx)
+                        .map_err(|e| redactor.redact(&e.to_string()))?;
+                    let mut request = ModelRequest::new(
+                        lane.as_str(),
+                        &model,
+                        vec![ouro_core::Message::user_text("Reply with the word OK.")],
+                    );
+                    request.max_tokens = 16;
+                    executor
+                        .complete(&request, &CancelToken::new())
+                        .and_then(ouro_core::collect_response)
+                        .map_err(|e| redactor.redact(&e.to_string()))?;
+                    Ok(clock.now_ms().saturating_sub(began))
+                })
+                .clone();
+            out.push(LaneProbe {
+                lane: lane.as_str(),
+                provider,
+                model,
+                fallback: i > 0,
+                answered,
+            });
+        }
+    }
+    out
+}
+
+/// A [`LaneProbe`] that didn't answer, as an error finding (`lane_model_unanswered`).
+pub fn lane_probe_diagnostic(p: &LaneProbe) -> Option<Diagnostic> {
+    let why = p.answered.as_ref().err()?;
+    let which = if p.fallback {
+        "fallback model"
+    } else {
+        "model"
+    };
+    Some(Diagnostic::new(
+        Severity::Error,
+        "lane_model_unanswered",
+        format!(
+            "the `{}` lane's {which} `{}/{}` didn't answer a one-line request: {why}",
+            p.lane, p.provider, p.model
+        ),
+        RepairActor::AgentRunnable,
+        format!(
+            "check the `{}` credential (`ouro-v2 provider refresh`) and the provider's status; if the model is gone, pick another with `ouro-v2 use --lane {} --provider {} --model <model>`",
+            p.provider, p.lane, p.provider
+        ),
+    ))
+}

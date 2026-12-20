@@ -13,7 +13,8 @@ use serde_json::{Value, json};
 /// Every finding a doctor report can hold, gathered: bundle, lanes and their live `/models`
 /// offer, plugins, sandbox, launchd, each enabled sense (`live` is the running daemon's
 /// `GET /v1/senses`, `None` when no daemon runs) and stuck runtime work.
-pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>) -> Value {
+/// With `probe`, each model in each lane's chain is also called once, live.
+pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: bool) -> Value {
     let mut data = daemon.doctor();
     imessage_health::extend_doctor(daemon, live, &mut data);
     crate::launchd_check::extend_doctor(agent, daemon.bundle().root(), &mut data);
@@ -25,6 +26,21 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>) -> Valu
     let lane = |l: &ouro_mind::Lane| json!({"provider": l.provider, "model": l.model, "complete": l.is_complete()});
     let agent_cfg = &daemon.bundle().agent;
     data["lanes"] = json!({"outward": lane(&agent_cfg.outward), "inner": lane(&agent_cfg.inner)});
+    if probe {
+        let probes = daemon.probe_lane_models();
+        let failed: Vec<_> = probes
+            .iter()
+            .filter_map(ouro_daemon::providers::lane_probe_diagnostic)
+            .collect();
+        if !failed.is_empty() {
+            data["ok"] = json!(false);
+        }
+        crate::doctor_fix::add_findings(&mut data, &failed);
+        data["probe"] = json!({"lanes": probes.iter().map(|p| json!({
+            "lane": p.lane, "provider": p.provider, "model": p.model, "fallback": p.fallback,
+            "answered_ms": p.answered.as_ref().ok(),
+        })).collect::<Vec<_>>()});
+    }
     data
 }
 
@@ -81,10 +97,11 @@ const RUNTIME_CODES: [&str; 5] = [
 ];
 
 /// Lane findings that mean turns can't run on the lane as written.
-const LANE_RED_CODES: [&str; 3] = [
+const LANE_RED_CODES: [&str; 4] = [
     "model_not_offered",
     "lane_missing",
     "provider_model_missing",
+    "lane_model_unanswered",
 ];
 
 /// The report's lines, read from its JSON alone.
@@ -147,9 +164,20 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
         .filter(|l| data["lanes"][l]["complete"] == json!(false))
         .collect::<Vec<_>>();
     if lane_red.is_empty() && incomplete.is_empty() && data["lanes"].is_object() {
+        let probed = data["probe"]["lanes"].as_array().map_or(0, |p| {
+            p.iter()
+                .map(|l| (text(&l["provider"]), text(&l["model"])))
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+        });
+        let live = match probed {
+            0 => String::new(),
+            1 => "; its model answered a live request".to_string(),
+            n => format!("; all {n} models in the lanes' chains answered a live request"),
+        };
         out.push(Line::green(
             "lanes",
-            format!("{}, {}", lane("outward"), lane("inner")),
+            format!("{}, {}{live}", lane("outward"), lane("inner")),
         ));
     } else {
         out.extend(lane_red.iter().map(|d| Line::red("lanes", d)));
@@ -384,6 +412,29 @@ mod tests {
             "the incomplete lane is said once: {printed:?}"
         );
         assert!(printed[1].starts_with("  lanes   red    inner lane is missing"));
+    }
+
+    #[test]
+    fn a_live_probe_says_the_chain_answered_or_names_the_model_that_did_not() {
+        let mut d = data();
+        d["senses"] = json!([]);
+        d["probe"] = json!({"lanes": [
+            {"lane": "outward", "provider": "p", "model": "a"},
+            {"lane": "outward", "provider": "q", "model": "b", "fallback": true},
+            {"lane": "inner", "provider": "p", "model": "a"},
+        ]});
+        let printed = render("a", &lines(&d));
+        assert!(
+            printed[1].ends_with("; all 2 models in the lanes' chains answered a live request"),
+            "{printed:?}"
+        );
+        d["diagnostics"] = json!([{"severity": "error", "code": "lane_model_unanswered",
+            "message": "the `outward` lane's fallback model `x/y` didn't answer", "repair": "r",
+            "actor": "agent-runnable"}]);
+        let printed = render("a", &lines(&d));
+        assert!(
+            printed[1].starts_with("  lanes   red    the `outward` lane's fallback model `x/y`")
+        );
     }
 
     #[test]
