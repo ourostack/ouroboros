@@ -251,16 +251,20 @@ pub(crate) fn read_version(conn: &Connection) -> Result<u32> {
 
 fn ensure_column(
     tx: &rusqlite::Transaction<'_>,
+    phase: &mut OpenPhase,
+    version: usize,
     table: &str,
     column: &str,
     sql_type: &str,
 ) -> Result<()> {
+    *phase = OpenPhase::ColumnCheck(version);
     let mut stmt = tx.prepare(&format!("PRAGMA table_info({table})"))?;
     let columns: Vec<String> = stmt
         .query_map([], |r| r.get::<_, String>(1))?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     drop(stmt);
     if !columns.iter().any(|c| c == column) {
+        *phase = OpenPhase::ColumnAdd(version);
         tx.execute_batch(&format!(
             "ALTER TABLE {table} ADD COLUMN {column} {sql_type};"
         ))?;
@@ -289,44 +293,37 @@ pub(crate) fn migrate(conn: &mut Connection, phase: &mut OpenPhase) -> Result<()
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     *phase = OpenPhase::VersionReread;
     let live = supported_version(&tx)?;
-    *phase = OpenPhase::Migration;
     for (idx, sql) in all.iter().enumerate().skip(live as usize) {
         let version = idx + 1;
+        *phase = OpenPhase::MigrationSql(version);
         tx.execute_batch(sql)?;
+        let mut column =
+            |table, name, sql_type| ensure_column(&tx, phase, version, table, name, sql_type);
         if version == 4 {
-            ensure_column(
-                &tx,
-                "side_effect_payloads",
-                "approval_checkpoint_id",
-                "TEXT",
-            )?;
-            ensure_column(&tx, "side_effect_payloads", "approval_digest", "TEXT")?;
-            ensure_column(&tx, "side_effect_payloads", "payload_kind", "TEXT")?;
+            column("side_effect_payloads", "approval_checkpoint_id", "TEXT")?;
+            column("side_effect_payloads", "approval_digest", "TEXT")?;
+            column("side_effect_payloads", "payload_kind", "TEXT")?;
         }
         if version == 6 {
-            ensure_column(
-                &tx,
-                "runtime_blobs",
-                "generation",
-                "INTEGER NOT NULL DEFAULT 1",
-            )?;
+            column("runtime_blobs", "generation", "INTEGER NOT NULL DEFAULT 1")?;
         }
         if version == 7 {
-            ensure_column(
-                &tx,
+            column(
                 "runtime_blobs",
                 "authoritative",
                 "INTEGER NOT NULL DEFAULT 1 CHECK (authoritative IN (0,1))",
             )?;
+            *phase = OpenPhase::MigrationSql(version);
             tx.execute(
                 "UPDATE runtime_blobs SET authoritative = 0 \
                  WHERE substr(key, 1, 16) = 'session_history:'",
                 [],
             )?;
         }
+        *phase = OpenPhase::VersionUpdate(version);
         tx.execute_batch(&format!("PRAGMA user_version = {version}"))?;
     }
-    *phase = OpenPhase::Commit;
+    *phase = OpenPhase::Commit(SCHEMA_VERSION);
     tx.commit()?;
     Ok(())
 }
