@@ -1,0 +1,39 @@
+{
+  "note": "An edited message: BlueBubbles sends the same guid again as updated-message with dateEdited and the new text. It must be a new turn, not a duplicate of the original.",
+  "webhook": {
+    "type": "updated-message",
+    "data": {
+      "guid": "orig-1",
+      "isFromMe": false,
+      "dateCreated": 1766275200000,
+      "handle": {
+        "address": "+1 (555) 010-0100"
+      },
+      "chats": [
+        {
+          "guid": "iMessage;-;+15550100",
+          "participants": [
+            {
+              "address": "+15550100"
+            }
+          ]
+        }
+      ],
+      "text": "see you at 7 actually",
+      "attachments": [],
+      "associatedMessageGuid": null,
+      "associatedMessageType": null,
+      "dateEdited": 1766275260000,
+      "dateRetracted": null,
+      "itemType": 0,
+      "groupActionType": 0,
+      "hasPayloadData": false
+    }
+  },
+  "expect": {
+    "outcome": "inbound",
+    "text": "see you at 7 actually",
+    "idempotency_key": "bb:edit:orig-1:1766275260000",
+    "edited": true
+  }
+}

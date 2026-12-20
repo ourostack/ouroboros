@@ -1,0 +1,50 @@
+{
+  "note": "A Voice Memos recording shared into Messages: M4A.",
+  "webhook": {
+    "type": "new-message",
+    "data": {
+      "guid": "memo-1",
+      "isFromMe": false,
+      "dateCreated": 1766275200000,
+      "handle": {
+        "address": "+1 (555) 010-0100"
+      },
+      "chats": [
+        {
+          "guid": "iMessage;-;+15550100",
+          "participants": [
+            {
+              "address": "+15550100"
+            }
+          ]
+        }
+      ],
+      "text": "￼",
+      "attachments": [
+        {
+          "guid": "att-m4a",
+          "mimeType": "audio/x-m4a",
+          "transferName": "New Recording 12.m4a",
+          "totalBytes": 8192,
+          "uti": "com.apple.m4a-audio"
+        }
+      ],
+      "associatedMessageGuid": null,
+      "associatedMessageType": null,
+      "dateEdited": null,
+      "dateRetracted": null,
+      "itemType": 0,
+      "groupActionType": 0,
+      "hasPayloadData": false
+    }
+  },
+  "expect": {
+    "outcome": "inbound",
+    "attachments": [
+      [
+        "audio/x-m4a",
+        "New Recording 12.m4a"
+      ]
+    ]
+  }
+}

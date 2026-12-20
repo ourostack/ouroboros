@@ -1,9 +1,7 @@
 use ouro_sense_sdk::testing::MockHost;
 use ouro_sense_sdk::{
-    ContentBlock, Frame, Limits, NullSink, OutboundKind, OutboundParams, ReactionParams, code,
-    method,
+    Frame, Limits, NullSink, OutboundKind, OutboundParams, ReactionParams, code, method,
 };
-use sense_imessage::event::{ParsedEvent, parse_webhook_event};
 use sense_imessage::{IMessageConfig, IMessageSense, SendHealth};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -41,42 +39,6 @@ fn start_mock_bb() -> std::io::Result<(std::net::SocketAddr, CallLog)> {
         }
     });
     Ok((addr, seen))
-}
-
-#[test]
-fn parses_messages_filters_from_me_and_decodes_tapbacks() {
-    let from_me = json!({
-        "type": "new-message",
-        "data": {"guid": "m1", "isFromMe": true, "text": "self", "chatGuid": "iMessage;-;+15550100"}
-    });
-    assert!(matches!(
-        parse_webhook_event(&from_me, 100).unwrap(),
-        ParsedEvent::Ignored("from_me_echo")
-    ));
-
-    let tapback = json!({
-        "type": "new-message",
-        "data": {
-            "guid": "m2",
-            "isFromMe": false,
-            "chatGuid": "iMessage;-;+15550100",
-            "handle": {"address": "+1 (555) 010-0"},
-            "associatedMessageType": 2000,
-            "associatedMessageGuid": "p:0/orig-guid-1"
-        }
-    });
-    let ParsedEvent::Inbound { params, .. } = parse_webhook_event(&tapback, 200).unwrap() else {
-        panic!("expected inbound tapback");
-    };
-    assert_eq!(params.transport, "imessage");
-    assert_eq!(params.sender_external_id, "+15550100");
-    assert_eq!(
-        params.content_blocks,
-        vec![ContentBlock::Reaction {
-            target_external_id: "orig-guid-1".into(),
-            name: "heart".into(),
-        }]
-    );
 }
 
 #[test]

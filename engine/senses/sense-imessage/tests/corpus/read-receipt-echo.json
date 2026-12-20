@@ -1,0 +1,38 @@
+{
+  "note": "The same message sent again when it is read: no second turn.",
+  "webhook": {
+    "type": "updated-message",
+    "data": {
+      "guid": "orig-1",
+      "isFromMe": false,
+      "dateCreated": 1766275200000,
+      "handle": {
+        "address": "+1 (555) 010-0100"
+      },
+      "chats": [
+        {
+          "guid": "iMessage;-;+15550100",
+          "participants": [
+            {
+              "address": "+15550100"
+            }
+          ]
+        }
+      ],
+      "text": "see you at 6",
+      "attachments": [],
+      "associatedMessageGuid": null,
+      "associatedMessageType": null,
+      "dateEdited": null,
+      "dateRetracted": null,
+      "itemType": 0,
+      "groupActionType": 0,
+      "hasPayloadData": false,
+      "dateRead": 1766275300000
+    }
+  },
+  "expect": {
+    "outcome": "inbound",
+    "idempotency_key": "bb:msg:orig-1"
+  }
+}
