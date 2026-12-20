@@ -491,42 +491,88 @@ fn is_sqlite_busy(err: &ArcError) -> bool {
     )
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum OpenPhase {
+    Connect,
+    Synchronous,
+    ForeignKeys,
+    JournalRead,
+    WalSwitch,
+    VersionRead,
+    BeginImmediate,
+    VersionReread,
+    Migration,
+    Commit,
+    FinalVersionRead,
+}
+
+fn open_error(mut err: ArcError, phase: OpenPhase, attempts: u32, started: Instant) -> ArcError {
+    if is_sqlite_busy(&err)
+        && let ArcError::Sqlite(rusqlite::Error::SqliteFailure(code, detail)) = &mut err
+    {
+        let message = detail.get_or_insert_with(|| code.to_string());
+        *message = format!(
+            "{message} (open phase={phase:?}, attempts={attempts}, elapsed_ms={}, sqlite_code={})",
+            started.elapsed().as_millis(),
+            code.extended_code
+        );
+    }
+    err
+}
+
 /// Retry only lock contention during setup, including WAL upgrades that skip SQLite's busy handler.
-fn retry_on_busy<T>(
+fn retry_on_busy(
     conn: &mut Connection,
-    deadline: Instant,
-    mut op: impl FnMut(&mut Connection) -> Result<T>,
-) -> Result<T> {
+    started: Instant,
+    budget: Duration,
+    mut op: impl FnMut(&mut Connection, &mut OpenPhase) -> Result<()>,
+) -> Result<()> {
+    let deadline = started + budget;
     let mut backoff = OPEN_RETRY_INITIAL_BACKOFF;
+    let mut attempts = 0;
     loop {
+        attempts += 1;
+        let mut phase = OpenPhase::Connect;
         let remaining = deadline.saturating_duration_since(Instant::now());
         // Another opener can finish migrating and start writing records while we wait for
         // BEGIN IMMEDIATE. Leave time to reread user_version and skip the write lock.
         conn.busy_timeout(remaining.min(OPEN_RETRY_MAX_BACKOFF))?;
-        match op(conn) {
-            Ok(value) => return Ok(value),
-            Err(err) if is_sqlite_busy(&err) => {
-                let now = Instant::now();
-                if now >= deadline {
-                    return Err(err);
+        let err = match op(conn, &mut phase) {
+            Err(err) if is_sqlite_busy(&err) => err,
+            result => return result,
+        };
+        let now = Instant::now();
+        if now >= deadline {
+            // The migration may have committed and another writer taken over during the last
+            // BEGIN IMMEDIATE wait. Check the committed version once without waiting.
+            if phase == OpenPhase::BeginImmediate {
+                conn.busy_timeout(Duration::ZERO)?;
+                let version = schema::supported_version(conn)
+                    .map_err(|e| open_error(e, OpenPhase::FinalVersionRead, attempts, started))?;
+                if version == schema::SCHEMA_VERSION {
+                    return Ok(());
                 }
-                let sleep_for = backoff.min(deadline.saturating_duration_since(now));
-                std::thread::sleep(sleep_for);
-                backoff = (backoff * 2).min(OPEN_RETRY_MAX_BACKOFF);
             }
-            Err(err) => return Err(err),
+            return Err(open_error(err, phase, attempts, started));
         }
+        let sleep_for = backoff.min(deadline.saturating_duration_since(now));
+        std::thread::sleep(sleep_for);
+        backoff = (backoff * 2).min(OPEN_RETRY_MAX_BACKOFF);
     }
 }
 
-fn configure_connection(conn: &mut Connection) -> Result<()> {
+fn configure_connection(conn: &mut Connection, phase: &mut OpenPhase) -> Result<()> {
     // Setting synchronous reads the schema, so it can hit a lock before the first WAL query.
+    *phase = OpenPhase::Synchronous;
     conn.pragma_update(None, "synchronous", "FULL")?;
+    *phase = OpenPhase::ForeignKeys;
     conn.pragma_update(None, "foreign_keys", "ON")?;
+    *phase = OpenPhase::JournalRead;
     let current: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
     let mode = if current.eq_ignore_ascii_case("wal") {
         current
     } else {
+        *phase = OpenPhase::WalSwitch;
         conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?
     };
     if !mode.eq_ignore_ascii_case("wal") {
@@ -544,10 +590,16 @@ impl ArcStore {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| io_err(parent, e))?;
         }
-        let mut conn = Connection::open(path)?;
-        let deadline = Instant::now() + SQLITE_BUSY_TIMEOUT;
-        retry_on_busy(&mut conn, deadline, configure_connection)?;
-        retry_on_busy(&mut conn, deadline, schema::migrate)?;
+        let started = Instant::now();
+        let mut conn = Connection::open(path)
+            .map_err(|err| open_error(err.into(), OpenPhase::Connect, 1, started))?;
+        retry_on_busy(
+            &mut conn,
+            started,
+            SQLITE_BUSY_TIMEOUT,
+            configure_connection,
+        )?;
+        retry_on_busy(&mut conn, started, SQLITE_BUSY_TIMEOUT, schema::migrate)?;
         conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -772,28 +824,44 @@ mod tests {
 
     #[test]
     fn opening_rechecks_the_schema_while_the_next_writer_holds_the_lock() {
+        check_migration_handoff(SQLITE_BUSY_TIMEOUT);
+    }
+
+    #[test]
+    fn opening_recognizes_a_completed_migration_on_the_last_lock_attempt() {
+        check_migration_handoff(Duration::ZERO);
+    }
+
+    fn check_migration_handoff(budget: Duration) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ouro.db");
         let writer = Connection::open(&path).unwrap();
         writer
             .execute_batch("PRAGMA journal_mode = WAL; BEGIN IMMEDIATE;")
             .unwrap();
-        writer
-            .pragma_update(None, "user_version", schema::SCHEMA_VERSION)
-            .unwrap();
         let mut opener = Connection::open(&path).unwrap();
         let mut published = false;
-        retry_on_busy(&mut opener, Instant::now() + SQLITE_BUSY_TIMEOUT, |conn| {
-            let result = schema::migrate(conn);
+        retry_on_busy(&mut opener, Instant::now(), budget, |conn, phase| {
+            assert!(
+                !published || !budget.is_zero(),
+                "retried after the deadline"
+            );
+            let result = schema::migrate(conn, phase);
             if !published {
                 assert!(result.as_ref().is_err_and(is_sqlite_busy));
-                // Publish the migration between attempts, then keep the write lock for a new record.
-                writer.execute_batch("COMMIT; BEGIN IMMEDIATE;")?;
+                assert_eq!(*phase, OpenPhase::BeginImmediate);
+                // Commit the migration before the opener handles BUSY, then hold a new write lock.
+                writer.execute_batch("COMMIT")?;
+                drop(ArcStore::open(&path)?);
+                writer
+                    .execute_batch("BEGIN IMMEDIATE; INSERT INTO counters VALUES ('pending', 1)")?;
                 published = true;
             }
             result
         })
         .unwrap();
+        assert!(published);
+        assert!(!writer.is_autocommit());
         assert_eq!(
             schema::read_version(&opener).unwrap(),
             schema::SCHEMA_VERSION
@@ -802,13 +870,31 @@ mod tests {
 
     #[test]
     fn an_expired_open_returns_the_lock_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("ouro.db");
-        let holder = Connection::open(&path).unwrap();
-        holder.execute_batch("BEGIN EXCLUSIVE").unwrap();
-        let mut opener = Connection::open(&path).unwrap();
-        let err = retry_on_busy(&mut opener, Instant::now(), configure_connection).unwrap_err();
-        assert!(is_sqlite_busy(&err), "{err}");
+        for (lock, phase) in [
+            ("BEGIN EXCLUSIVE", "Synchronous"),
+            ("BEGIN; SELECT * FROM sqlite_schema", "WalSwitch"),
+            (
+                "PRAGMA journal_mode = WAL; BEGIN IMMEDIATE",
+                "BeginImmediate",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("private-name.db");
+            let holder = Connection::open(&path).unwrap();
+            holder.execute_batch(lock).unwrap();
+            let mut opener = Connection::open(&path).unwrap();
+            let started = Instant::now();
+            let err = retry_on_busy(&mut opener, started, Duration::ZERO, configure_connection)
+                .and_then(|()| retry_on_busy(&mut opener, started, Duration::ZERO, schema::migrate))
+                .unwrap_err();
+            assert!(is_sqlite_busy(&err), "{err}");
+            let detail = err.to_string();
+            assert!(detail.contains("database is locked"), "{detail}");
+            assert!(detail.contains(&format!("phase={phase}")), "{detail}");
+            assert!(detail.contains("attempts=1,"), "{detail}");
+            assert!(detail.contains("elapsed_ms="), "{detail}");
+            assert!(!detail.contains("private-name"), "{detail}");
+        }
     }
 
     #[test]
