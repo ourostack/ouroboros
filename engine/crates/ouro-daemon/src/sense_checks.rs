@@ -199,7 +199,7 @@ fn verdict(
             format!("sense-{id} isn't connected to the daemon, so nothing arrives or leaves here"),
             codes::SENSE_DISCONNECTED,
             format!(
-                "start sense-{id} again (its own process, such as its launchd job); it reconnects to the daemon's sense socket by itself"
+                "run `ouro-v2 doctor --fix`, which restarts sense-{id}'s launchd job; elsewhere, start sense-{id} again by hand. It reconnects to the daemon's sense socket by itself"
             ),
             RepairActor::AgentRunnable,
         );
