@@ -1,1 +1,1 @@
-When another process finishes setting up a database just as the lock wait ends, Ouro can open it without waiting for the next writer. If the database stays locked, the error now names the blocked step and reports the number of attempts and elapsed time.
+When another process finishes setting up a database just as the five-second lock wait ends, Ouro can open it without waiting for the next writer. If the database stays locked, the error names the blocked step and reports how many times Ouro ran that setup stage and how long opening took.
