@@ -1,0 +1,1 @@
+- No user-facing change. The voice-note transcription tests write their stand-in tools from a separate process, so a parallel test can no longer make running one fail with "Text file busy" on Linux.

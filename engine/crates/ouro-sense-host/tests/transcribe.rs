@@ -6,14 +6,43 @@
 use ouro_sense_host::transcribe::{
     Transcriber, Unavailable, VOICE_NOTE_PREFIX, WhisperCpp, voice_note_line,
 };
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 /// Writes an executable shell script.
+///
+/// The bytes are written by a short-lived `sh`, not by this process: the tests run in parallel
+/// threads, and a thread that forks while this process holds the script open for writing hands
+/// that descriptor to its child until the child execs, so running the script then fails on Linux
+/// with "Text file busy" (ETXTBSY).
 fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
-    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    let mut writer = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(r#"cat > "$1""#)
+        .arg("sh")
+        .arg(&path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let wrote = {
+        let mut stdin = writer.stdin.take().unwrap();
+        stdin.write_all(format!("#!/bin/sh\n{body}\n").as_bytes())
+    };
+    let out = writer.wait_with_output().unwrap();
+    wrote.unwrap();
+    assert!(
+        out.status.success(),
+        "writing {} failed ({}): {}",
+        path.display(),
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     path
 }
