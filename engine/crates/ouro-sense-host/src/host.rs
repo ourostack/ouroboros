@@ -419,6 +419,40 @@ fn failure_detail(redactor: &SecretRedactor, detail: &str) -> String {
     cut
 }
 
+/// How many recent 1:1 chats are checked for the owner's.
+const OWNER_CHAT_CANDIDATES: usize = 50;
+
+/// Whether a sense marked the chat a group in its `transport_meta`.
+fn is_group(meta: &Value) -> bool {
+    meta.get("is_group").and_then(Value::as_bool) == Some(true)
+}
+
+/// A few words on why a turn failed, for the owner: the HTTP status when the detail has one.
+fn short_reason(detail: &str, outage: bool) -> String {
+    let status = detail.match_indices("HTTP ").find_map(|(i, _)| {
+        let code: String = detail[i + 5..].chars().take(3).collect();
+        (code.len() == 3 && code.chars().all(|c| c.is_ascii_digit())).then_some(code)
+    });
+    if let Some(code) = status {
+        return format!("HTTP {code} from the model");
+    }
+    if outage {
+        return "model unreachable".into();
+    }
+    let line = detail.trim();
+    if line.is_empty() {
+        return "no reason given".into();
+    }
+    if line.chars().count() <= SHORT_REASON_CHARS {
+        return line.to_string();
+    }
+    let cut: String = line.chars().take(SHORT_REASON_CHARS).collect();
+    format!("{}\u{2026}", cut.trim_end())
+}
+
+/// The longest reason a failure notice to the owner quotes.
+const SHORT_REASON_CHARS: usize = 80;
+
 fn conv_key(transport: &str, conversation_id: &str) -> String {
     format!("{transport}:{conversation_id}")
 }
@@ -1735,6 +1769,12 @@ impl Host {
                 &format!("gave up after {} attempts", ctx.attempt),
             );
         }
+        if !self.is_owner_chat(ctx) {
+            // Only the owner hears that a turn failed, and only in their own chat: a group or
+            // anyone else never gets a notice in place of an answer.
+            self.tell_owner_of_failure(ctx, retryable, outage, abandoned, &detail);
+            return finished;
+        }
         let (dedupe, text) = if abandoned {
             // The person was told it would be picked up; say plainly that it will not be.
             (
@@ -1777,6 +1817,187 @@ impl Host {
             self.deliver_notice(ctx, OutboundKind::Message, None, &text);
         }
         finished
+    }
+
+    /// Whether the turn answers the owner in their own 1:1: a chat not marked a group whose
+    /// sender binds to a Family friend.
+    fn is_owner_chat(&self, ctx: &Ctx<'_>) -> bool {
+        ctx.sender.friend_trust == Trust::Family && !is_group(&ctx.job.params.transport_meta)
+    }
+
+    /// Tells the owner, once and briefly in their own 1:1 on the same sense, that a turn in
+    /// another chat failed. Repeats for the same chat collapse on the notice ladder, a pause
+    /// holds it like any unprompted note, and with no owner chat known nothing is sent.
+    fn tell_owner_of_failure(
+        &self,
+        ctx: &mut Ctx<'_>,
+        retryable: bool,
+        outage: bool,
+        abandoned: bool,
+        detail: &str,
+    ) {
+        let p = &ctx.job.params;
+        let failing = conv_key(&p.transport, &p.conversation_id);
+        let Some(owner_conversation) = self.owner_chat(&ctx.job.sense_id, &p.transport) else {
+            self.emit(
+                "failure_notice_withheld",
+                Level::Warn,
+                &[
+                    ("key", json!(ctx.job.key)),
+                    ("reason", json!("no_owner_chat")),
+                ],
+            );
+            self.alert(
+                "turn_failed_unreported",
+                &ctx.job.key,
+                &format!(
+                    "a turn in {} failed and no owner chat is known to tell: {detail}",
+                    self.chat_label(ctx)
+                ),
+            );
+            return;
+        };
+        if let Err(why) = self.check_unprompted(&ctx.job.sense_id) {
+            self.emit(
+                "failure_notice_withheld",
+                Level::Info,
+                &[("key", json!(ctx.job.key)), ("reason", json!(why))],
+            );
+            return;
+        }
+        let reason = short_reason(detail, outage);
+        let place = self.chat_label(ctx);
+        let text = if abandoned {
+            format!(
+                "A turn in {place} failed again ({reason}), so I've stopped trying and didn't answer there."
+            )
+        } else if outage {
+            format!(
+                "A turn in {place} couldn't reach my model ({reason}), so I haven't answered there yet; I'll retry when it's back."
+            )
+        } else if retryable {
+            format!(
+                "A turn in {place} hit a temporary snag ({reason}), so I haven't answered there yet; I'll retry shortly."
+            )
+        } else {
+            format!("A turn in {place} failed ({reason}), so I didn't answer there.")
+        };
+        let notice = Notice {
+            channel: conv_key(&p.transport, &owner_conversation),
+            dedupe_key: format!("away-failure:{failing}"),
+            text,
+        };
+        let Ok(NoticeOutcome::Sent { text, .. }) = self.inner.notices.admit(&notice, self.now())
+        else {
+            self.emit(
+                "failure_notice_withheld",
+                Level::Info,
+                &[("key", json!(ctx.job.key)), ("reason", json!("deduped"))],
+            );
+            return;
+        };
+        ctx.notices += 1;
+        let params = OutboundParams {
+            meta: SenseLink::blank_meta(),
+            idempotency_key: notice_key(&ctx.job.key, ctx.attempt, ctx.notices),
+            transport: p.transport.clone(),
+            conversation_id: owner_conversation,
+            thread_id: None,
+            in_reply_to: None,
+            kind: OutboundKind::Message,
+            stream_id: None,
+            text,
+            composed_ui: None,
+            attachments: Vec::new(),
+        };
+        let delivered = self.deliver_params(ctx.link, &params, None);
+        self.emit(
+            "failure_notice_to_owner",
+            Level::Info,
+            &[("key", json!(ctx.job.key)), ("delivered", json!(delivered))],
+        );
+    }
+
+    /// How a notice to the owner names the chat a turn failed in.
+    fn chat_label(&self, ctx: &Ctx<'_>) -> String {
+        let meta = &ctx.job.params.transport_meta;
+        if let Some(name) = meta
+            .get("chat_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+        {
+            return name.to_string();
+        }
+        if is_group(meta) {
+            return "a group chat".into();
+        }
+        let who = ctx
+            .sender
+            .display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .unwrap_or(&ctx.sender.external_id);
+        format!("my chat with {who}")
+    }
+
+    /// The owner's 1:1 on `transport`: the latest chat not marked a group, and not a relay,
+    /// whose sender binds to a Family friend.
+    fn owner_chat(&self, sense_id: &str, transport: &str) -> Option<String> {
+        if transport.contains('\0') {
+            return None;
+        }
+        let binding = self.inner.config.binding(sense_id)?;
+        let sql = format!(
+            "SELECT json_extract(payload, '$.params.conversation_id') AS conversation_id, \
+             json_extract(payload, '$.params.sender_external_id') AS sender, \
+             coalesce(json_extract(payload, '$.params.transport_meta.tenant_id'), \
+             json_extract(payload, '$.params.transport_meta.tenantId')) AS tenant, \
+             MAX(seq) AS last FROM inbound_journal WHERE transport = {transport} \
+             AND coalesce(json_extract(payload, '$.params.transport_meta.is_group'), 0) <> 1 \
+             AND json_extract(payload, '$.params.transport_meta.{meta}') IS NULL \
+             GROUP BY 1, 2 ORDER BY last DESC LIMIT {limit}",
+            transport = sql_text(transport),
+            meta = relay::RELAY_META,
+            limit = OWNER_CHAT_CANDIDATES,
+        );
+        let found = self.inner.store.query_readonly(
+            &sql,
+            QueryOptions {
+                max_rows: OWNER_CHAT_CANDIDATES,
+                max_bytes: DEFAULT_QUERY_MAX_BYTES,
+            },
+        );
+        let rows = match found {
+            Ok(r) => r.rows,
+            Err(e) => {
+                self.emit(
+                    "owner_chat_unavailable",
+                    Level::Warn,
+                    &[("error", json!(e.to_string()))],
+                );
+                return None;
+            }
+        };
+        rows.into_iter().find_map(|row| {
+            let conversation = row.get("conversation_id")?.as_str()?.to_string();
+            let sender = row.get("sender")?.as_str()?;
+            let tenant = row
+                .get("tenant")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|t| !t.is_empty());
+            let bound = identity::bind_in_tenant(
+                binding,
+                self.inner.friends.as_ref(),
+                transport,
+                sender,
+                tenant,
+            )
+            .ok()?;
+            (bound.friend_trust == Trust::Family).then_some(conversation)
+        })
     }
 
     /// Books the turn to be replayed once the wait after this attempt is over.
