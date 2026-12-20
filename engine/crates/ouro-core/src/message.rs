@@ -156,11 +156,32 @@ pub fn is_blank(text: &str) -> bool {
 /// without its result.
 pub const UNANSWERED_TOOL_CALL: &str = "(no result: this call was never answered)";
 
+/// The image types every provider takes; Anthropic and OpenAI refuse others (HEIC, say).
+const SENDABLE_IMAGE_TYPES: [&str; 4] = ["image/jpeg", "image/png", "image/gif", "image/webp"];
+
+/// The note sent in place of an image or file a provider would not take.
+pub(crate) fn media_note(mime_type: &str, alt_text: Option<&str>, why: &str) -> ContentBlock {
+    ContentBlock::text(format!(
+        "[{mime_type} left out: {}]",
+        alt_text.unwrap_or(why)
+    ))
+}
+
 /// The block as a provider may be sent it, or `None` when there is nothing to send: blank text
-/// and blank summaries go, a tool call's input is always a JSON object, and a tool result keeps
-/// its pairing with its call but never sends blank text.
+/// and blank summaries go, a tool call's input is always a JSON object, an image of a type
+/// providers refuse is a note, and a tool result keeps its pairing with its call but never
+/// sends blank text.
 fn sendable_block(block: &ContentBlock) -> Option<ContentBlock> {
     match block {
+        ContentBlock::Media {
+            mime_type,
+            alt_text,
+            ..
+        } if !SENDABLE_IMAGE_TYPES.contains(&mime_type.as_str()) => Some(media_note(
+            mime_type,
+            alt_text.as_deref(),
+            "providers do not take this type",
+        )),
         ContentBlock::Text { text, .. } | ContentBlock::CompactionSummary { text, .. }
             if is_blank(text) =>
         {
@@ -229,9 +250,17 @@ fn sendable_id(id: &str, seen: &mut HashSet<String>) -> String {
 /// (Anthropic answers one with HTTP 400 "text content blocks must contain non-whitespace
 /// text") and no message left with nothing in it. Every tool call is answered by the next user
 /// message, results first, under an id unique in the request: a call that never got a result
-/// gets [`UNANSWERED_TOOL_CALL`], and a result whose call is gone is sent as plain text. Each
-/// wire builder sends only this.
+/// gets [`UNANSWERED_TOOL_CALL`], and a result whose call is gone is sent as plain text.
+/// Thinking is kept only after the latest user message that is more than tool results: its
+/// signature is checked by the provider and model that made it, and a provider needs it only
+/// to continue a tool loop. Each wire builder sends only this.
 pub fn sendable_messages(messages: &[Message]) -> Vec<Message> {
+    let turn_start = messages.iter().rposition(|m| {
+        m.role == Role::User
+            && m.content
+                .iter()
+                .any(|b| !matches!(b, ContentBlock::ToolResult { .. }))
+    });
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     // The latest assistant message's calls still waiting for results: (stored id, sent id).
@@ -242,8 +271,12 @@ pub fn sendable_messages(messages: &[Message]) -> Vec<Message> {
             .map(|(_, sent)| ContentBlock::tool_result(sent, UNANSWERED_TOOL_CALL, true))
             .collect()
     };
-    for m in messages {
-        let mut content: Vec<ContentBlock> = m.content.iter().filter_map(sendable_block).collect();
+    for (i, m) in messages.iter().enumerate() {
+        let earlier_turn = turn_start.is_some_and(|t| i < t);
+        let mut content: Vec<ContentBlock> = (m.content.iter())
+            .filter(|b| !(earlier_turn && b.is_thinking()))
+            .filter_map(sendable_block)
+            .collect();
         match m.role {
             Role::Assistant => {
                 if !waiting.is_empty() {

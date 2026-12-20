@@ -333,12 +333,11 @@ fn repaired_block(block: &ContentBlock) -> Option<ContentBlock> {
             mime_type,
             alt_text,
             ..
-        } => Some(ContentBlock::text(format!(
-            "[{mime_type} left out: {}]",
-            alt_text
-                .as_deref()
-                .unwrap_or("the provider refused the request with it")
-        ))),
+        } => Some(crate::message::media_note(
+            mime_type,
+            alt_text.as_deref(),
+            "the provider refused the request with it",
+        )),
         ContentBlock::ToolResult {
             tool_use_id,
             content,

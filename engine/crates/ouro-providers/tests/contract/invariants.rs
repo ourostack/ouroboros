@@ -1,7 +1,8 @@
 //! What every provider requires of the messages it is sent, checked locally. Each rule here
 //! is one a live provider has enforced with HTTP 400: Anthropic refuses blank text, a
 //! `tool_use` with no `tool_result` right after it, a result with no call, an id outside
-//! `[A-Za-z0-9_-]` or used twice, and tool input that is not an object.
+//! `[A-Za-z0-9_-]` or used twice, tool input that is not an object, a thinking signature from
+//! another route, and an image that is not JPEG, PNG, GIF or WebP; OpenAI refuses such images too.
 
 use ouro_core::message::{ContentBlock, Message, Role, is_blank};
 use std::collections::HashSet;
@@ -29,9 +30,22 @@ pub fn violations(messages: &[Message]) -> Vec<String> {
             waiting.clear();
         }
         let mut results_done = false;
+        let later_text = messages[i + 1..].iter().any(|n| {
+            n.role == Role::User
+                && (n.content.iter()).any(|b| !matches!(b, ContentBlock::ToolResult { .. }))
+        });
         for (b, block) in m.content.iter().enumerate() {
             let at = format!("message {i} block {b}");
             match block {
+                b if b.is_thinking() && later_text => {
+                    out.push(format!("{at}: thinking from an earlier turn"));
+                }
+                ContentBlock::Media { mime_type, .. }
+                    if !["image/jpeg", "image/png", "image/gif", "image/webp"]
+                        .contains(&mime_type.as_str()) =>
+                {
+                    out.push(format!("{at}: image type {mime_type} providers refuse"));
+                }
                 ContentBlock::Text { text, .. } | ContentBlock::CompactionSummary { text, .. }
                     if is_blank(text) =>
                 {
