@@ -6959,7 +6959,7 @@ async function performSystemSetup(deps: OuroCliDeps): Promise<void> {
   // (e.g., first run after migration from old npx wrapper).
   if (deps.ensureCurrentVersionInstalled) {
     try {
-      deps.ensureCurrentVersionInstalled()
+      await deps.ensureCurrentVersionInstalled()
     } catch (error) {
       emitNervesEvent({
         level: "warn",

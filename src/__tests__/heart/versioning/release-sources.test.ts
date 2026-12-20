@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from "vitest"
 
 import {
   GITHUB_DOWNLOAD_BASE,
+  failureTail,
   GITHUB_RELEASES_API,
   githubTarballName,
   hasCustomNpmRegistryConfig,
@@ -311,24 +312,68 @@ describe("installRelease", () => {
     latestVersion: "0.1.0-alpha.896",
     answers: [{ source: "github" as const, version: "0.1.0-alpha.896", tarballUrl: "https://github.example/896.tgz" }],
   }
+  const home = () => fs.mkdtempSync(path.join(os.tmpdir(), "ouro-install-"))
+  /** A fake npm that writes a package into the --prefix it was given, after checking that folder started empty. */
+  const npm = (failures: Error[] = []) => vi.fn(async (_command: string, args: string[]) => {
+    const prefix = args[args.indexOf("--prefix") + 1]!
+    expect(fs.readdirSync(prefix)).toEqual([])
+    const failure = failures.shift()
+    fs.mkdirSync(path.join(prefix, "node_modules"), { recursive: true })
+    if (failure) throw failure
+    fs.writeFileSync(path.join(prefix, "node_modules", "installed-from"), args[3]!)
+    return ""
+  })
+  const installedFrom = (cliHome: string) => fs.readFileSync(path.join(cliHome, "versions", "0.1.0-alpha.896", "node_modules", "installed-from"), "utf8")
 
-  it("installs from the configured registry first", async () => {
-    const execFile = vi.fn(async () => "")
-    await expect(installRelease("0.1.0-alpha.896", lookup, "/home/a/.ouro-cli", { execFile })).resolves.toBe("npm-registry")
-    expect(execFile).toHaveBeenCalledWith("npm", ["install", "--prefix", "/home/a/.ouro-cli/versions/0.1.0-alpha.896", "@ouro.bot/cli@0.1.0-alpha.896"], { timeoutMs: 600_000 })
+  it("installs from the configured registry into a staging folder, then moves it into versions/", async () => {
+    const cliHome = home()
+    const execFile = npm()
+    await expect(installRelease("0.1.0-alpha.896", lookup, cliHome, { execFile })).resolves.toBe("npm-registry")
+    expect(execFile).toHaveBeenCalledWith("npm", ["install", "--prefix", expect.stringContaining(path.join(cliHome, "staging", "0.1.0-alpha.896-")), "@ouro.bot/cli@0.1.0-alpha.896"], { timeoutMs: 600_000 })
+    expect(installedFrom(cliHome)).toBe("@ouro.bot/cli@0.1.0-alpha.896")
+    expect(fs.readdirSync(path.join(cliHome, "staging"))).toEqual([])
   })
 
-  it("falls back to the GitHub tarball when the mirror lacks the version", async () => {
-    const execFile = vi.fn()
-      .mockRejectedValueOnce(new Error("npm install failed: No matching version found\nmore"))
-      .mockResolvedValueOnce("")
-    await expect(installRelease("0.1.0-alpha.896", lookup, "/h", { execFile })).resolves.toBe("github")
-    expect(execFile).toHaveBeenLastCalledWith("npm", ["install", "--prefix", "/h/versions/0.1.0-alpha.896", "https://github.example/896.tgz"], { timeoutMs: 600_000 })
+  it("never installs over a half-written tree an earlier attempt left in versions/", async () => {
+    const cliHome = home()
+    const leftover = path.join(cliHome, "versions", "0.1.0-alpha.896", "node_modules", "core-js")
+    fs.mkdirSync(leftover, { recursive: true })
+    await expect(installRelease("0.1.0-alpha.896", lookup, cliHome, { execFile: npm() })).resolves.toBe("npm-registry")
+    expect(fs.existsSync(leftover)).toBe(false)
+    expect(installedFrom(cliHome)).toBe("@ouro.bot/cli@0.1.0-alpha.896")
+  })
+
+  it("starts each source in an empty folder and leaves no failed attempt behind", async () => {
+    const cliHome = home()
+    const execFile = npm([new Error("npm install failed: No matching version found\nmore")])
+    await expect(installRelease("0.1.0-alpha.896", lookup, cliHome, { execFile })).resolves.toBe("github")
+    expect(execFile).toHaveBeenLastCalledWith("npm", ["install", "--prefix", expect.any(String), "https://github.example/896.tgz"], { timeoutMs: 600_000 })
+    expect(installedFrom(cliHome)).toBe("https://github.example/896.tgz")
+    expect(fs.readdirSync(path.join(cliHome, "staging"))).toEqual([])
+  })
+
+  it("clears staging folders older than any live install, and keeps newer ones", async () => {
+    const cliHome = home()
+    const abandoned = path.join(cliHome, "staging", "0.1.0-alpha.895-old")
+    const live = path.join(cliHome, "staging", "0.1.0-alpha.896-live")
+    for (const folder of [abandoned, live]) fs.mkdirSync(folder, { recursive: true })
+    const hourAgo = new Date(Date.now() - 60 * 60_000)
+    fs.utimesSync(abandoned, hourAgo, hourAgo)
+    await installRelease("0.1.0-alpha.896", lookup, cliHome, { execFile: npm() })
+    expect(fs.readdirSync(path.join(cliHome, "staging"))).toEqual(["0.1.0-alpha.896-live"])
+  })
+
+  it("passes over a staging entry another installer removed between listing and reading it", async () => {
+    const cliHome = home()
+    fs.mkdirSync(path.join(cliHome, "staging"))
+    fs.symlinkSync(path.join(cliHome, "gone"), path.join(cliHome, "staging", "0.1.0-alpha.896-moved"))
+    await expect(installRelease("0.1.0-alpha.896", lookup, cliHome, { execFile: npm() })).resolves.toBe("npm-registry")
+    expect(fs.readdirSync(path.join(cliHome, "staging"))).toEqual(["0.1.0-alpha.896-moved"])
   })
 
   it("installs only from GitHub when told to", async () => {
-    const execFile = vi.fn(async () => "")
-    await expect(installRelease("0.1.0-alpha.896", lookup, "/h", { execFile, githubOnly: true })).resolves.toBe("github")
+    const execFile = npm()
+    await expect(installRelease("0.1.0-alpha.896", lookup, home(), { execFile, githubOnly: true })).resolves.toBe("github")
     expect(execFile).toHaveBeenCalledTimes(1)
   })
 
@@ -336,46 +381,64 @@ describe("installRelease", () => {
     const bytes = Buffer.from("tarball bytes")
     const sha256 = createHash("sha256").update(bytes).digest("hex")
     const verifiedLookup = { ...lookup, answers: [{ ...lookup.answers[0]!, sha256 }] }
-    let installedFrom = ""
+    let tarball = ""
     const execFile = vi.fn(async (_command: string, args: string[]) => {
-      installedFrom = args[args.length - 1]!
-      expect(fs.readFileSync(installedFrom)).toEqual(bytes)
+      tarball = args[args.length - 1]!
+      expect(fs.readFileSync(tarball)).toEqual(bytes)
       return ""
     })
     const fetchBytes = vi.fn(async () => bytes)
-    await expect(installRelease("0.1.0-alpha.896", verifiedLookup, "/h", { execFile, fetchBytes, githubOnly: true })).resolves.toBe("github")
+    await expect(installRelease("0.1.0-alpha.896", verifiedLookup, home(), { execFile, fetchBytes, githubOnly: true })).resolves.toBe("github")
     expect(fetchBytes).toHaveBeenCalledWith("https://github.example/896.tgz", 600_000)
-    expect(path.basename(installedFrom)).toBe("896.tgz")
-    expect(fs.existsSync(installedFrom)).toBe(false)
+    expect(path.basename(tarball)).toBe("896.tgz")
+    expect(fs.existsSync(tarball)).toBe(false)
   })
 
   it("refuses a GitHub tarball whose bytes do not match the release's sha256", async () => {
     const verifiedLookup = { ...lookup, answers: [{ ...lookup.answers[0]!, sha256: "0".repeat(64) }] }
     const execFile = vi.fn(async () => "")
-    await expect(installRelease("0.1.0-alpha.896", verifiedLookup, "/h", { execFile, fetchBytes: async () => Buffer.from("tampered"), githubOnly: true }))
+    await expect(installRelease("0.1.0-alpha.896", verifiedLookup, home(), { execFile, fetchBytes: async () => Buffer.from("tampered"), githubOnly: true }))
       .rejects.toThrow(`does not match the release digest ${"0".repeat(64)}`)
-    await expect(installRelease("0.1.0-alpha.896", verifiedLookup, "/h", { execFile, githubOnly: true }))
+    await expect(installRelease("0.1.0-alpha.896", verifiedLookup, home(), { execFile, githubOnly: true }))
       .rejects.toThrow("github: cannot download the release to check its digest")
     expect(execFile).not.toHaveBeenCalled()
   })
 
+  it("keeps npm's code and path lines, which name the file an EEXIST collided on", async () => {
+    const execFile = vi.fn().mockRejectedValue(new Error([
+      "npm warn deprecated a@1",
+      "npm error code EEXIST",
+      "npm error path /h/versions/x/node_modules/.bin/ouro",
+      "npm error EEXIST: file already exists",
+      "npm error File exists: /h/versions/x/node_modules/.bin/ouro",
+      "npm error Remove the existing file and try again, or run npm",
+      "npm error with --force to overwrite files recklessly.",
+    ].join("\n")))
+    await expect(installRelease("0.1.0-alpha.896", { latestVersion: null, answers: [] }, home(), { execFile, githubOnly: false }))
+      .rejects.toThrow("npm-registry: npm error code EEXIST | npm error path /h/versions/x/node_modules/.bin/ouro | npm error File exists: /h/versions/x/node_modules/.bin/ouro | npm error Remove the existing file and try again, or run npm | npm error with --force to overwrite files recklessly.;")
+  })
+
+  it("strips terminal colours from a failure", () => {
+    expect(failureTail("\x1b[31mnpm error code E404\x1b[0m\nnpm error not found")).toBe("npm error code E404 | npm error not found")
+  })
+
   it("keeps the end of npm's output, not its leading deprecation warnings", async () => {
     const execFile = vi.fn().mockRejectedValue(new Error("npm warn deprecated a@1\nnpm warn deprecated b@2\nnpm error code ETIMEDOUT\nnpm error network request failed"))
-    await expect(installRelease("0.1.0-alpha.896", { latestVersion: null, answers: [] }, "/h", { execFile, githubOnly: false }))
+    await expect(installRelease("0.1.0-alpha.896", { latestVersion: null, answers: [] }, home(), { execFile, githubOnly: false }))
       .rejects.toThrow("npm-registry: npm error code ETIMEDOUT | npm error network request failed; npmjs: npm error code ETIMEDOUT | npm error network request failed")
   })
 
   it("falls back to the first line when npm printed only warnings", async () => {
     const execFile = vi.fn().mockRejectedValue(new Error("npm warn deprecated a@1\nnpm warn deprecated b@2"))
-    await expect(installRelease("0.1.0-alpha.896", { latestVersion: null, answers: [] }, "/h", { execFile }))
+    await expect(installRelease("0.1.0-alpha.896", { latestVersion: null, answers: [] }, home(), { execFile }))
       .rejects.toThrow("npm-registry: npm warn deprecated a@1; npmjs: npm warn deprecated a@1")
   })
 
   it("tries npmjs directly last and reports every failure", async () => {
     const execFile = vi.fn().mockRejectedValue(new Error("E404"))
-    await expect(installRelease("0.1.0-alpha.896", { latestVersion: "0.1.0-alpha.896", answers: [] }, "/h", { execFile }))
+    await expect(installRelease("0.1.0-alpha.896", { latestVersion: "0.1.0-alpha.896", answers: [] }, home(), { execFile }))
       .rejects.toThrow("could not install 0.1.0-alpha.896 from any source (npm-registry: E404; npmjs: E404)")
-    expect(execFile).toHaveBeenLastCalledWith("npm", ["install", "--prefix", "/h/versions/0.1.0-alpha.896", "@ouro.bot/cli@0.1.0-alpha.896", "--registry", NPMJS_REGISTRY], { timeoutMs: 600_000 })
+    expect(execFile).toHaveBeenLastCalledWith("npm", ["install", "--prefix", expect.any(String), "@ouro.bot/cli@0.1.0-alpha.896", "--registry", NPMJS_REGISTRY], { timeoutMs: 600_000 })
   })
 })
 

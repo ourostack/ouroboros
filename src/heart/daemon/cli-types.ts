@@ -211,7 +211,7 @@ export interface OuroCliDeps {
   promptSecret?: (question: string) => Promise<string>
   registerOuroBundleType?: () => Promise<unknown> | unknown
   installOuroCommand?: () => OuroPathInstallResult
-  ensureCurrentVersionInstalled?: () => void
+  ensureCurrentVersionInstalled?: () => void | Promise<void>
   syncGlobalOuroBotWrapper?: () => Promise<unknown> | unknown
   ensureSkillManagement?: () => Promise<void>
   prepareDaemonRuntimeReplacement?: () => Promise<void> | void

@@ -13,7 +13,7 @@ import { getAgentBundlesRoot, getAgentRoot, getRepoRoot, PROVIDER_CREDENTIALS, t
 import { emitNervesEvent } from "../../nerves/runtime"
 import { installOuroCommand as defaultInstallOuroCommand } from "../versioning/ouro-path-installer"
 import { registerOuroBundleUti as defaultRegisterOuroBundleUti } from "../versioning/ouro-uti"
-import { getCurrentVersion, getPreviousVersion, listInstalledVersions, installVersion, activateVersion, ensureLayout, getOuroCliHome, pruneOldVersions, validateInstalledVersionForActivation } from "../versioning/ouro-version-manager"
+import { getCurrentVersion, getPreviousVersion, listInstalledVersions, activateVersion, ensureLayout, getOuroCliHome, pruneOldVersions, validateInstalledVersionForActivation } from "../versioning/ouro-version-manager"
 import { CLI_UPDATE_CHECK_TIMEOUT_MS, CLI_UPDATE_DIST_TAG } from "../versioning/update-checker"
 import { ensureSkillManagement as defaultEnsureSkillManagement } from "./skill-management-installer"
 import {
@@ -937,7 +937,7 @@ export function createDefaultOuroCliDeps(socketPath = DEFAULT_DAEMON_SOCKET_PATH
     registerOuroBundleType: defaultRegisterOuroBundleUti,
     installOuroCommand: defaultInstallOuroCommand,
     /* v8 ignore start -- self-healing: ensures active symlink matches running runtime version @preserve */
-    ensureCurrentVersionInstalled: () => {
+    ensureCurrentVersionInstalled: async () => {
       const linkedVersion = getCurrentVersion({})
       const version = getPackageVersion()
       if (linkedVersion === version) return
@@ -945,7 +945,16 @@ export function createDefaultOuroCliDeps(socketPath = DEFAULT_DAEMON_SOCKET_PATH
       const cliHome = getOuroCliHome()
       const versionEntry = path.join(cliHome, "versions", version, "node_modules", "@ouro.bot", "cli", "dist", "heart", "daemon", "ouro-entry.js")
       if (!fs.existsSync(versionEntry)) {
-        installVersion(version, {})
+        // One installer at a time: while a self-update pass or `ouro up` holds the lock, it does the installing.
+        const release = acquireSelfUpdateLock(cliHome)
+        if (!release) return
+        const { installRelease } = await import("../versioning/release-sources")
+        const { releaseSourceDeps } = await import("../versioning/self-update-defaults")
+        try {
+          await installRelease(version, { latestVersion: null, answers: [] }, cliHome, releaseSourceDeps)
+        } finally {
+          release()
+        }
       }
       activateVersion(version, {})
       // Self-prune: every successful version activation cleans up old
