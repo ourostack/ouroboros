@@ -245,13 +245,24 @@ fn image_size(b: &[u8]) -> Option<(u32, u32)> {
     }
 }
 
-/// Why an image can't be sent as it is (its handle can't be loaded, or it breaks a provider's
-/// size limit), or `None` when it can. A base64 image is read for its pixel size.
+/// The image types every provider takes; Anthropic and OpenAI refuse others (HEIC, say).
+const SENDABLE_IMAGE_TYPES: [&str; 4] = ["image/jpeg", "image/png", "image/gif", "image/webp"];
+
+/// Why an image can't be sent as it is (its handle can't be loaded, its type isn't one every
+/// provider takes, or it breaks a provider's size limit), or `None` when it can. A base64
+/// image is read for its pixel size.
 fn unsendable_media(handle: &str, mime_type: &str, max_px: u32) -> Option<String> {
     use base64::Engine as _;
     let Some(source) = media_source(handle, mime_type) else {
         return Some("its handle can't be loaded".into());
     };
+    let mime = match source {
+        MediaSource::Base64 { mime, .. } => mime,
+        MediaSource::Url(_) => mime_type,
+    };
+    if !SENDABLE_IMAGE_TYPES.contains(&mime) {
+        return Some("providers take only JPEG, PNG, GIF and WebP".into());
+    }
     let MediaSource::Base64 { data, .. } = source else {
         return None;
     };
@@ -364,7 +375,9 @@ fn sendable_id(id: &str, seen: &mut HashSet<String>) -> String {
 /// Every tool call is answered by the next user message, results first, under an id unique in
 /// the request: a call that never got a result gets [`UNANSWERED_TOOL_CALL`], and a result
 /// whose call is gone is sent as plain text. An image that can't be loaded or that breaks a
-/// provider's limits goes as a short note. Each wire builder sends only this.
+/// provider's limits goes as a short note. Thinking is kept only after the latest user message
+/// that is more than tool results: its signature is checked by the provider and model that made
+/// it, and a provider needs it only to continue a tool loop. Each wire builder sends only this.
 pub fn sendable_messages(messages: &[Message]) -> Vec<Message> {
     sendable_with_sources(messages)
         .into_iter()
@@ -398,13 +411,18 @@ pub fn sendable_with_sources(messages: &[Message]) -> Vec<(Option<usize>, Messag
     } else {
         MAX_IMAGE_PX
     };
+    let turn_start = messages.iter().rposition(|m| {
+        m.role == Role::User
+            && m.removed.is_none()
+            && (m.content.iter()).any(|b| !matches!(b, ContentBlock::ToolResult { .. }))
+    });
     for (i, m) in messages.iter().enumerate() {
         if m.removed.is_some() {
             continue;
         }
-        let mut content: Vec<ContentBlock> = m
-            .content
-            .iter()
+        let earlier_turn = turn_start.is_some_and(|t| i < t);
+        let mut content: Vec<ContentBlock> = (m.content.iter())
+            .filter(|b| !(earlier_turn && b.is_thinking()))
             .filter_map(|b| sendable_block(b, max_px))
             .collect();
         match m.role {

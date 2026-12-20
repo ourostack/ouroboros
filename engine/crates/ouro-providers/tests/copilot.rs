@@ -271,7 +271,7 @@ fn integration_id_override_is_preserved() {
 }
 
 #[test]
-fn messages_route_replays_thinking_and_adds_version_header() {
+fn messages_route_replays_tool_loop_thinking_and_adds_version_header() {
     let (t, _, p) = setup();
     let mut r = req("claude-sonnet-4.5");
     r.messages = vec![
@@ -282,9 +282,9 @@ fn messages_route_replays_thinking_and_adds_version_header() {
                 thinking: "t".into(),
                 signature: Some("SIG".into()),
             },
-            ContentBlock::text("x"),
+            ContentBlock::tool_use("call_1", "lookup", serde_json::json!({})),
         ]),
-        Message::user_text("b"),
+        Message::user(vec![ContentBlock::tool_result("call_1", "b", false)]),
     ];
     events(&p, &r);
     let sent = t.last_request().unwrap();
