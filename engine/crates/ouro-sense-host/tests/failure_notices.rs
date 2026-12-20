@@ -474,3 +474,30 @@ fn with_two_possible_owners_there_is_no_owner_and_nothing_is_sent() {
     );
     client.shutdown();
 }
+
+#[test]
+fn a_recovery_turn_never_carries_an_oversized_message_whole() {
+    let (runner, seen) = recovering_seen(|_| TurnReply::Silent);
+    let rig = rig_with(runner, |_| {});
+    let (client, rec) = connected(&rig);
+    owner_writes_first(&rig, &client, &rec);
+
+    let huge = format!("please fail {}", "ledger row ".repeat(20_000));
+    client
+        .send_inbound(&inbound("chat-dm", "dm;-;bob", "bob-ext", "b1", &huge))
+        .unwrap();
+    wait_for("recovered", || {
+        rig.sink.events().iter().any(|e| e.name == "recovery_turn")
+    });
+    assert!(rig.host.wait_idle(T));
+    let seen = seen.lock().unwrap();
+    let (clean, brief) = seen.last().unwrap();
+    assert!(clean);
+    assert!(
+        brief.chars().count() < 3_500,
+        "{} chars",
+        brief.chars().count()
+    );
+    assert!(brief.contains("The message: please fail ledger row"));
+    client.shutdown();
+}

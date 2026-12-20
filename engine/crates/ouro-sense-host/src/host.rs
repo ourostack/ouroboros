@@ -410,6 +410,21 @@ const MAX_FAILURE_DETAIL_CHARS: usize = 500;
 /// How many of the agent's last messages to a chat a recovery turn is shown.
 const RECENT_SENDS: usize = 3;
 
+/// How much of the unanswered message, and of each recent send, a recovery turn is shown: an
+/// oversized message may be what failed, so the brief never carries it whole.
+const RECOVERY_QUOTE_CHARS: usize = 2_000;
+const RECOVERY_SEND_CHARS: usize = 300;
+
+/// `text` trimmed and cut to `max` characters with an ellipsis.
+fn clip(text: &str, max: usize) -> String {
+    let text = text.trim();
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let cut: String = text.chars().take(max).collect();
+    format!("{}\u{2026}", cut.trim_end())
+}
+
 /// The message a recovery turn starts from: what failed, where in the request the provider
 /// pointed if it said, what the failed turn was asked and what the agent last sent in the chat.
 fn recovery_brief(detail: &str, asked: &str, recent: &[(u64, String)], now_ms: u64) -> String {
@@ -427,7 +442,10 @@ fn recovery_brief(detail: &str, asked: &str, recent: &[(u64, String)], now_ms: u
     }
     match asked.trim() {
         "" => brief.push_str("The message isn't on record (it resumed an approval).\n"),
-        asked => brief.push_str(&format!("The message: {asked}\n")),
+        asked => brief.push_str(&format!(
+            "The message: {}\n",
+            clip(asked, RECOVERY_QUOTE_CHARS)
+        )),
     }
     if recent.is_empty() {
         brief.push_str("Nothing you sent in this chat is on record.\n");
@@ -440,7 +458,7 @@ fn recovery_brief(detail: &str, asked: &str, recent: &[(u64, String)], now_ms: u
                 m if m < 120 => format!("{m} min ago"),
                 m => format!("{} h ago", m / 60),
             };
-            brief.push_str(&format!("- {ago}: {}\n", text.trim()));
+            brief.push_str(&format!("- {ago}: {}\n", clip(text, RECOVERY_SEND_CHARS)));
         }
     }
     brief.push_str(
