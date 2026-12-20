@@ -72,7 +72,7 @@ fn probe_senses(data: &mut Value, probe: impl Fn(&str) -> Result<Value, String>)
             ));
             s["code"] = json!("sense_probe_failed");
             s["fix"] = json!(
-                "check the sense's credential (`ouro-v2 connect`) and its service's status, then run `ouro-v2 doctor --probe` again"
+                "run `ouro-v2 doctor --fix`, which asks the sense to repair its own wiring; if it stays red, check the sense's credential (`ouro-v2 connect`) and its service's status"
             );
             s["actor"] = json!("agent-runnable");
         }
@@ -499,7 +499,7 @@ mod tests {
         );
         assert_eq!(printed[2], "  mail    green  connected");
         assert!(
-            printed[3].starts_with("  a2a     red    its live round trip failed: relay refused. Fix (agent-runnable): check the sense's credential"),
+            printed[3].starts_with("  a2a     red    its live round trip failed: relay refused. Fix (agent-runnable): run `ouro-v2 doctor --fix`, which asks the sense"),
             "{printed:?}"
         );
         assert_eq!(printed[4], "  voice   green  connected");
