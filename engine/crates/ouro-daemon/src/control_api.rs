@@ -891,7 +891,7 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq) -> HttpResp {
                 &json!({
                     "ok": true,
                     "status": "ok",
-                    "engine": {"name": ENGINE_NAME, "version": ENGINE_VERSION},
+                    "engine": {"name": ENGINE_NAME, "version": ENGINE_VERSION, "commit": ouro_core::build::commit()},
                     "agent": state.daemon.bundle().agent.name,
                     "pid": std::process::id(),
                     "uptime_ms": now.saturating_sub(state.started_at_ms),

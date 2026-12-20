@@ -116,6 +116,9 @@ fn run() -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
+    if ouro_sense_sdk::version_asked("sense-telegram", env!("OURO_BUILD_COMMIT")) {
+        return ExitCode::SUCCESS;
+    }
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

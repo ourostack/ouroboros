@@ -22,3 +22,17 @@ pub use protocol::*;
 pub fn random_token_hex(bytes: usize) -> String {
     ouro_core::random_hex(&ouro_core::OsRng, bytes)
 }
+
+/// The first thing a sense binary's `main` does: records the commit it was built from (each
+/// heartbeat carries it to the daemon) and answers `--version` / `-V` with
+/// `<name> <version> (<commit>)`. `true` means it printed that and `main` should exit.
+pub fn version_asked(name: &str, commit: &'static str) -> bool {
+    ouro_core::build::set_commit(commit);
+    let asked = std::env::args()
+        .nth(1)
+        .is_some_and(|a| a == "--version" || a == "-V");
+    if asked {
+        println!("{}", ouro_core::build::describe(name));
+    }
+    asked
+}

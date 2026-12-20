@@ -4,7 +4,7 @@
 //! [`report`] is the one place the report is put together (the `doctor` command, chat's
 //! `/doctor` and `doctor --fix` all use it). [`lines`] reads only the report's JSON, so a report
 //! fetched from another machine prints the same lines: one per sense, one for the model lanes,
-//! one per piece of stuck work, and one for the bundle. Each red line says what is broken and
+//! one per piece of stuck work, one for the bundle and one for the build each binary runs. Each red line says what is broken and
 //! who fixes it.
 
 use ouro_daemon::{Daemon, imessage_health};
@@ -45,6 +45,13 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: 
             probe_senses(&mut data, |id| client.ask_sense(id, "probe"));
         }
     }
+    let health = crate::live_client_for(daemon.bundle().root()).and_then(|(_, c)| c.health().ok());
+    let running = crate::doctor_build::running(health.as_ref(), live);
+    let github: crate::doctor_build::Github = &crate::doctor_build::gh_api;
+    data["build"] = crate::doctor_build::verdict(&running, probe.then_some(github));
+    if data["build"]["ok"] == json!(false) {
+        data["ok"] = json!(false);
+    }
     data
 }
 
@@ -82,7 +89,7 @@ fn probe_senses(data: &mut Value, probe: impl Fn(&str) -> Result<Value, String>)
     }
 }
 
-/// One printed line: an area (a sense, `lanes`, `work`, `imessage` or `bundle`), green or red,
+/// One printed line: an area (a sense, `lanes`, `work`, `imessage`, `bundle` or `build`), green or red,
 /// what it says, and for red, the fix and who makes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Line {
@@ -297,6 +304,16 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
             says: format!("failing check(s): {}", failing.join(", ")),
             fix: Some("run `ouro-v2 doctor --json` and repair what its diagnostics name".into()),
             actor: Some("agent-runnable".into()),
+        });
+    }
+    let build = &data["build"];
+    if build.is_object() {
+        out.push(Line {
+            area: "build".into(),
+            ok: build["ok"] != json!(false),
+            says: text(&build["says"]),
+            fix: build["fix"].as_str().map(str::to_string),
+            actor: build["actor"].as_str().map(str::to_string),
         });
     }
     out

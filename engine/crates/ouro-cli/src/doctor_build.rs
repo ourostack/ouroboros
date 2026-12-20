@@ -1,0 +1,293 @@
+//! Doctor's `build` line: which commit each running binary was built from (this `ouro-v2`, the
+//! daemon, each connected sense), and under `--probe` whether that is on main. Lanes install
+//! their own builds over each other; this line says what a machine actually runs.
+
+use serde_json::{Value, json};
+use std::process::Command;
+
+/// Asks GitHub through `gh api <path> --jq <jq>`.
+pub(crate) type Github<'a> = &'a dyn Fn(&str, &str) -> Result<String, String>;
+
+const REPO: &str = crate::updater::DEFAULT_REPO;
+
+/// Runs `gh api`; tries `PATH` first, then Homebrew's places, since an ssh or launchd run may not
+/// have Homebrew on its `PATH`.
+pub(crate) fn gh_api(path: &str, jq: &str) -> Result<String, String> {
+    let mut missing = String::new();
+    for gh in ["gh", "/opt/homebrew/bin/gh", "/usr/local/bin/gh"] {
+        match Command::new(gh).args(["api", path, "--jq", jq]).output() {
+            Ok(o) if o.status.success() => {
+                return Ok(String::from_utf8_lossy(&o.stdout).trim().to_string());
+            }
+            Ok(o) => return Err(String::from_utf8_lossy(&o.stderr).trim().to_string()),
+            Err(e) => missing = e.to_string(),
+        }
+    }
+    Err(format!("couldn't run `gh`: {missing}"))
+}
+
+/// Each running binary and its commit: this `ouro-v2`, the daemon (from its `/v1/health`) and
+/// each connected sense (from its heartbeat, in `/v1/senses`). `unknown` for a binary built
+/// before builds carried their commit.
+pub(crate) fn running(health: Option<&Value>, senses: Option<&Value>) -> Vec<(String, String)> {
+    let mut out = vec![(
+        "ouro-v2".to_string(),
+        ouro_core::build::commit().to_string(),
+    )];
+    if let Some(h) = health {
+        out.push(("daemon".into(), commit_of(&h["engine"]["commit"])));
+    }
+    let empty = Vec::new();
+    let senses = senses
+        .and_then(|v| v["senses"].as_array())
+        .unwrap_or(&empty);
+    for s in senses.iter().filter(|s| s["connected"] == json!(true)) {
+        let id = s["id"].as_str().unwrap_or("?");
+        out.push((format!("sense-{id}"), commit_of(&s["health"]["commit"])));
+    }
+    out
+}
+
+fn commit_of(v: &Value) -> String {
+    v.as_str()
+        .filter(|c| !c.is_empty())
+        .unwrap_or("unknown")
+        .to_string()
+}
+
+fn short(commit: &str) -> &str {
+    commit.get(..9).unwrap_or(commit)
+}
+
+/// `a`, `a and b`, `a, b and c`, and whether that is one thing.
+fn names(bins: &[String]) -> (String, bool) {
+    let text = match bins {
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+        [] => String::new(),
+    };
+    (text, bins.len() == 1)
+}
+
+/// The `build` entry of the report. Without `github` it lists the commits; with it, each commit
+/// is compared with main and the newest v2 release: red when one is neither on main nor contains
+/// that release, or doesn't say its commit.
+pub(crate) fn verdict(running: &[(String, String)], github: Option<Github>) -> Value {
+    let mut groups: Vec<(&str, Vec<String>)> = Vec::new();
+    for (bin, commit) in running {
+        match groups.iter_mut().find(|g| g.0 == commit) {
+            Some(g) => g.1.push(bin.clone()),
+            None => groups.push((commit, vec![bin.clone()])),
+        }
+    }
+    let listed = json!(
+        running
+            .iter()
+            .map(|(b, c)| json!({"binary": b, "commit": c}))
+            .collect::<Vec<_>>()
+    );
+    let plain = || {
+        groups
+            .iter()
+            .map(|(c, bins)| {
+                let (who, one) = names(bins);
+                format!("{who} {} {}", if one { "runs" } else { "run" }, short(c))
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    let Some(gh) = github else {
+        return json!({"ok": true, "says": format!("{} (`--probe` compares them with main)", plain()), "running": listed});
+    };
+    let main = gh(&format!("repos/{REPO}/commits/main"), ".sha");
+    let tag = gh(
+        &format!("repos/{REPO}/releases?per_page=30"),
+        r#"[.[] | select(.tag_name | startswith("v2-"))][0].tag_name"#,
+    );
+    let (main, tag) = match (main, tag) {
+        (Ok(m), Ok(t)) => (m, t),
+        (Err(e), _) | (_, Err(e)) => {
+            return json!({"ok": true, "says": format!("{}; not compared with main: {e}", plain()), "running": listed});
+        }
+    };
+    let compare = |base: &str, head: &str| {
+        gh(
+            &format!("repos/{REPO}/compare/{base}...{head}"),
+            r#""\(.status) \(.ahead_by)""#,
+        )
+    };
+    let mut said = Vec::new();
+    let mut red = false;
+    for (commit, bins) in &groups {
+        let (who, one) = names(bins);
+        let (runs, says) = if one {
+            ("runs", "doesn't")
+        } else {
+            ("run", "don't")
+        };
+        let c = short(commit);
+        if *commit == "unknown" {
+            red = true;
+            said.push(format!(
+                "{who} {says} say what commit {} built from (built before builds carried it)",
+                if one { "it was" } else { "they were" }
+            ));
+            continue;
+        }
+        let to_main = compare(commit, &main);
+        let (status, behind) = match to_main.as_deref().map(|s| s.split_once(' ')) {
+            Ok(Some((s, n))) => (s.to_string(), n.parse::<u64>().unwrap_or(0)),
+            _ => ("unknown".into(), 0),
+        };
+        if matches!(status.as_str(), "identical" | "ahead") {
+            said.push(match behind {
+                0 => format!("{who} {runs} {c}, main's head"),
+                n => format!("{who} {runs} {c}, on main, {n} commit(s) behind"),
+            });
+            continue;
+        }
+        let has_tag = compare(&tag, commit)
+            .is_ok_and(|s| s.starts_with("identical ") || s.starts_with("ahead "));
+        if has_tag {
+            said.push(format!(
+                "{who} {runs} {c}, a branch build that contains {tag}"
+            ));
+        } else {
+            red = true;
+            said.push(format!(
+                "{who} {runs} {c}, which isn't on main and doesn't contain {tag}"
+            ));
+        }
+    }
+    let mut out = json!({"ok": !red, "says": said.join("; "), "running": listed, "main": main, "release": tag});
+    if red {
+        out["fix"] = json!(format!(
+            "install main {}: build ouro-v2 and every sense from it into ~/.local/bin, then restart the daemon and the senses",
+            short(&main)
+        ));
+        out["actor"] = json!("agent-runnable");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MAIN: &str = "1111111111111111111111111111111111111111";
+    const OLD: &str = "2222222222222222222222222222222222222222";
+    const BRANCH: &str = "3333333333333333333333333333333333333333";
+    const STRAY: &str = "4444444444444444444444444444444444444444";
+
+    fn github(path: &str, _jq: &str) -> Result<String, String> {
+        let compare = path.rsplit_once("compare/").map(|(_, c)| c);
+        Ok(match (path, compare) {
+            (p, _) if p.ends_with("commits/main") => MAIN.into(),
+            (p, _) if p.contains("releases") => "v2-alpha.21".into(),
+            (_, Some(c)) if c == format!("{MAIN}...{MAIN}") => "identical 0".into(),
+            (_, Some(c)) if c == format!("{OLD}...{MAIN}") => "ahead 12".into(),
+            (_, Some(c)) if c == format!("v2-alpha.21...{BRANCH}") => "ahead 2".into(),
+            (_, Some(_)) => "diverged 3".into(),
+            _ => return Err("HTTP 404: Not Found".into()),
+        })
+    }
+
+    fn run(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter()
+            .map(|(b, c)| (b.to_string(), c.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn running_lists_this_binary_the_daemon_and_each_connected_sense() {
+        let health = json!({"engine": {"commit": MAIN}});
+        let senses = json!({"senses": [
+            {"id": "teams", "connected": true, "health": {"commit": OLD}},
+            {"id": "mail", "connected": true, "health": {"status": "ready"}},
+            {"id": "voice", "connected": false},
+        ]});
+        let got = running(Some(&health), Some(&senses));
+        let bins: Vec<_> = got.iter().map(|(b, _)| b.as_str()).collect();
+        assert_eq!(bins, ["ouro-v2", "daemon", "sense-teams", "sense-mail"]);
+        assert_eq!(got[1].1, MAIN);
+        assert_eq!(got[3].1, "unknown");
+        assert_eq!(running(None, None).len(), 1);
+    }
+
+    #[test]
+    fn builds_on_main_or_carrying_the_release_are_green() {
+        let v = verdict(
+            &run(&[
+                ("ouro-v2", MAIN),
+                ("daemon", MAIN),
+                ("sense-a2a", OLD),
+                ("sense-ahp", BRANCH),
+            ]),
+            Some(&github),
+        );
+        assert_eq!(v["ok"], true, "{v}");
+        let says = v["says"].as_str().unwrap();
+        assert!(
+            says.contains("ouro-v2 and daemon run 111111111, main's head"),
+            "{says}"
+        );
+        assert!(
+            says.contains("sense-a2a runs 222222222, on main, 12 commit(s) behind"),
+            "{says}"
+        );
+        assert!(
+            says.contains("sense-ahp runs 333333333, a branch build that contains v2-alpha.21"),
+            "{says}"
+        );
+        assert!(v.get("fix").is_none());
+    }
+
+    #[test]
+    fn a_stray_or_unknown_build_is_red_and_the_fix_names_mains_commit() {
+        let v = verdict(
+            &run(&[
+                ("ouro-v2", MAIN),
+                ("daemon", STRAY),
+                ("sense-teams", "unknown"),
+                ("sense-ahp", "unknown"),
+            ]),
+            Some(&github),
+        );
+        assert_eq!(v["ok"], false);
+        let says = v["says"].as_str().unwrap();
+        assert!(
+            says.contains(
+                "daemon runs 444444444, which isn't on main and doesn't contain v2-alpha.21"
+            ),
+            "{says}"
+        );
+        assert!(
+            says.contains("sense-teams and sense-ahp don't say what commit they were built from"),
+            "{says}"
+        );
+        assert_eq!(
+            v["fix"].as_str().unwrap().split(':').next(),
+            Some("install main 111111111")
+        );
+        assert_eq!(v["actor"], "agent-runnable");
+    }
+
+    #[test]
+    fn without_github_it_lists_the_commits_and_stays_green() {
+        let v = verdict(&run(&[("ouro-v2", MAIN), ("daemon", "unknown")]), None);
+        assert_eq!(v["ok"], true);
+        assert_eq!(
+            v["says"],
+            "ouro-v2 runs 111111111; daemon runs unknown (`--probe` compares them with main)"
+        );
+        let unreachable = |_: &str, _: &str| -> Result<String, String> { Err("offline".into()) };
+        let v = verdict(&run(&[("ouro-v2", MAIN)]), Some(&unreachable));
+        assert_eq!(v["ok"], true);
+        assert!(
+            v["says"]
+                .as_str()
+                .unwrap()
+                .ends_with("not compared with main: offline")
+        );
+    }
+}

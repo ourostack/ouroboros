@@ -13,6 +13,7 @@ mod acp;
 pub mod ax;
 mod backup_cli;
 pub mod chat;
+mod doctor_build;
 mod doctor_fix;
 mod doctor_fleet;
 mod doctor_infra;
@@ -2439,10 +2440,7 @@ fn run_auth(p: &Parsed, daemon: &Daemon, stdin: &mut dyn Read) -> ExecResult {
 }
 
 pub fn cli_version() -> &'static str {
-    match option_env!("OURO_V2_VERSION") {
-        Some(v) if !v.is_empty() => v,
-        _ => env!("CARGO_PKG_VERSION"),
-    }
+    ouro_core::build::VERSION
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2724,7 +2722,8 @@ fn execute(
 
     if p.command == "version" {
         let version = cli_version();
-        let text = format!("{TOOL_NAME} {version}");
+        let commit = ouro_core::build::commit();
+        let text = ouro_core::build::describe(TOOL_NAME);
         let mut out = OutcomeBuilder::done("version", &text);
         out.postcondition = Postcondition {
             checked: true,
@@ -2734,6 +2733,7 @@ fn execute(
         out.data = Some(json!({
             "tool": TOOL_NAME,
             "version": version,
+            "commit": commit,
         }));
         return Ok(ExecResult::Outcome {
             outcome: Box::new(out),
@@ -4204,6 +4204,7 @@ pub fn run(args: &[String], stdin: &mut dyn Read) -> Output {
 /// Like [`run`], with the writer the `mcp-serve` and `acp-serve` commands speak their protocol
 /// on. A clean end of a served session prints nothing, so stdout carries only protocol bytes.
 pub fn run_with(args: &[String], stdin: &mut dyn Read, stdout: Stdout) -> Output {
+    ouro_core::build::set_commit(env!("OURO_BUILD_COMMIT"));
     let json_mode = args.iter().any(|a| a == "--json" || a == "--json=true");
     let parsed = match parse(args) {
         Ok(p) => p,
