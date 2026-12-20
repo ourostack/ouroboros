@@ -231,6 +231,7 @@ mod tests {
                 ],
                 id: None,
                 proactive_outbound: false,
+                removed: None,
             },
             Message {
                 role: Role::User,
@@ -243,6 +244,7 @@ mod tests {
                 }],
                 id: None,
                 proactive_outbound: false,
+                removed: None,
             },
             Message::assistant_text("Yes,\n booked for 7."),
             inbound("Ari", t0() - 60_000, "thanks"),

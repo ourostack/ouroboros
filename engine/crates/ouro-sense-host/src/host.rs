@@ -39,6 +39,7 @@ use ouro_arc::{
     TurnStart, TurnStatus,
 };
 use ouro_core::exec::{CancelToken, Clock, Trust};
+use ouro_core::message::{request_pointer, stored_item};
 use ouro_core::policy::ApprovalStage;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
@@ -453,9 +454,12 @@ fn recovery_brief(
     }
     if let Some(at) = request_pointer(detail) {
         brief.push_str(&format!(
-            "The provider pointed at `{at}` in the request it was sent (the stored history after \
-             trimming, in order).\n"
+            "The provider pointed at `{at}` in the request it was sent"
         ));
+        brief.push_str(&match stored_item(detail) {
+            Some(i) => format!(", which is item {i} of this chat's stored history.\n"),
+            None => " (the stored history after trimming, in order).\n".into(),
+        });
     }
     match asked.trim() {
         "" => brief.push_str("The message isn't on record (it resumed an approval).\n"),
@@ -482,6 +486,10 @@ fn recovery_brief(
         }
     }
     brief.push_str(
+        "\nIf an item of the stored history is what fails, `chat_history` shows it and removes \
+         it; once it is out, this chat's next message goes through normally.\n",
+    );
+    brief.push_str(
         "\nDecide what fits, in your own voice. Answer the message if it still needs one (your \
          reply is sent to this chat, so never quote the error there), or reply NO_REPLY to stay \
          quiet, which is usually right in a group or when the moment has passed. If your tools \
@@ -489,16 +497,6 @@ fn recovery_brief(
          report_friction.",
     );
     brief
-}
-
-/// Where in the request a provider's error points, such as `messages.12.content.0`.
-fn request_pointer(detail: &str) -> Option<&str> {
-    let start = detail.find("messages.")?;
-    let rest = &detail[start..];
-    let end = rest
-        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '_'))
-        .unwrap_or(rest.len());
-    Some(rest[..end].trim_end_matches('.')).filter(|p| p.len() > "messages.".len())
 }
 
 /// Why a turn failed, as stored and logged: secrets scrubbed, on one line, bounded.

@@ -312,7 +312,8 @@ fn recovering_seen(
             TurnReply::Failed {
                 retryable: false,
                 outage: false,
-                detail: "HTTP 400: messages.3.content.0: text content blocks must be non-empty"
+                detail: "turn failed: provider refused the request: [stored history item 7] HTTP \
+                         400: messages.3.content.0: text content blocks must be non-empty"
                     .into(),
             }
         } else if req.text.contains("snag") {
@@ -366,8 +367,11 @@ fn a_refused_turn_is_answered_by_a_recovery_turn_on_a_clean_context() {
     let (clean, brief) = seen.last().unwrap();
     assert!(clean, "the recovery turn leaves the stored history out");
     for part in [
-        "What failed: HTTP 400: messages.3.content.0",
-        "pointed at `messages.3.content.0`",
+        "What failed: turn failed: provider refused the request: [stored history item 7] HTTP 400",
+        "pointed at `messages.3.content.0` in the request it was sent, which is item 7 of this \
+         chat's stored history.",
+        "`chat_history` shows it and removes it; once it is out, this chat's next message goes \
+         through normally.",
         "> please fail",
         "just now: echo: hi",
         "NO_REPLY",

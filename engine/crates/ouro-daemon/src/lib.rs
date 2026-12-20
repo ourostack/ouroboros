@@ -3,6 +3,7 @@
 //! `ouro-mcp`/`acp`, provider failover + Copilot token exchange, OS keychain/vault credentials,
 //! debounced git-sync snapshot export, and the authenticated loopback HTTP/WebSocket Control API.
 
+mod chat_history;
 pub mod composed_ui;
 pub mod control_api;
 pub mod credentials;
@@ -71,7 +72,7 @@ use ouro_sense_host::host::Host;
 use ouro_sense_host::media::{DEFAULT_MAX_VLM_BYTES, StagedMedia, magic_matches};
 use ouro_sense_host::steer::{ActiveTurn, SteerError, SteerReceipt};
 use ouro_tools::plugins::load_hooks;
-use ouro_tools::{JobManager, SkillTools, with_subagents};
+use ouro_tools::{CompositeTools, JobManager, SkillTools, with_subagents};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
@@ -1269,6 +1270,7 @@ fn prepare_media_compacted_history<'a>(
                 .collect(),
             id: m.id.clone(),
             proactive_outbound: m.proactive_outbound,
+            removed: m.removed.clone(),
         })
         .collect();
     for reason in dropped {
@@ -1545,6 +1547,9 @@ struct TrimState {
     overflow_retries: u32,
     /// The prompt tokens the provider measured for the latest request (0 until one reports).
     last_prompt_tokens: Arc<AtomicU64>,
+    /// The message the latest request's refusal pointed at, and where it is in the loop's
+    /// history.
+    refused: Option<(Message, usize)>,
 }
 
 impl<'a> TrimmingExecutor<'a> {
@@ -1586,6 +1591,28 @@ impl<'a> TrimmingExecutor<'a> {
     /// The prompt tokens the provider measured for the turn's last request, if it reported any.
     fn measured_prompt_tokens(&self) -> Option<u64> {
         Some(self.state().last_prompt_tokens.load(Ordering::SeqCst)).filter(|n| *n > 0)
+    }
+
+    /// The message the turn's last request was refused for, if the provider pointed at one,
+    /// and where it is in the loop's history.
+    fn refused(&self) -> Option<(Message, usize)> {
+        self.state().refused.clone()
+    }
+
+    /// Notes which of `sent` (the loop's history from `first` on) a refusal points at.
+    fn note_refusal(
+        state: &mut TrimState,
+        sent: &[Message],
+        first: usize,
+        result: std::result::Result<ModelStream, ModelError>,
+    ) -> std::result::Result<ModelStream, ModelError> {
+        state.refused = match &result {
+            Err(ModelError::InvalidRequest(detail)) => ouro_core::message::pointed_message(detail)
+                .and_then(|n| ouro_core::message::sendable_with_sources(sent).get(n)?.0)
+                .map(|i| (sent[i].clone(), first + i)),
+            _ => None,
+        };
+        result
     }
 
     /// Adds what happened between the turn's steps to its report.
@@ -1647,7 +1674,11 @@ impl ModelExecutor for TrimmingExecutor<'_> {
         let measured = Arc::clone(&state.last_prompt_tokens);
         let overflow = match self.send(request, session.as_deref(), cancel, &measured) {
             Err(error) if is_context_overflow(&error) => error,
-            other => return other,
+            other => {
+                let sent = session.as_deref().unwrap_or(&request.messages);
+                let first = state.dropped;
+                return Self::note_refusal(&mut state, sent, first, other);
+            }
         };
         let mut working = session.unwrap_or_else(|| without_cache_marks(history.to_vec()));
         let keep_from = self.guard.start.saturating_sub(state.dropped);
@@ -1673,7 +1704,9 @@ impl ModelExecutor for TrimmingExecutor<'_> {
             .attr("error", overflow.to_string())
             .attr("messages_dropped", trim.messages_dropped),
         );
-        self.send(request, Some(&working), cancel, &measured)
+        let sent = self.send(request, Some(&working), cancel, &measured);
+        let first = state.dropped;
+        Self::note_refusal(&mut state, &working, first, sent)
     }
 }
 
@@ -4303,6 +4336,10 @@ impl Daemon {
         let loaded = self.load_history_with_generation(&req.session)?;
         let mut history = loaded.messages;
         let history_gen = Cell::new(loaded.generation);
+        let chat_history = Arc::new(chat_history::ChatHistory::new(
+            history.clone(),
+            Arc::clone(&self.redactor),
+        ));
         // A clean turn runs on nothing stored and is saved after it.
         let kept = if req.clean_context {
             std::mem::take(&mut history)
@@ -4310,16 +4347,22 @@ impl Daemon {
             Vec::new()
         };
         let stored = |turn: Cow<'_, [Message]>| -> Vec<Message> {
-            kept.iter().cloned().chain(turn.iter().cloned()).collect()
+            let mut saved: Vec<Message> =
+                kept.iter().cloned().chain(turn.iter().cloned()).collect();
+            chat_history.apply(&mut saved);
+            saved
         };
         let hooks = Arc::new(self.hooks()?);
         let mut evidence = self.turn_evidence(req);
-        let active_tools = self.tools_with_subagents(
-            shared,
-            &hooks,
-            self.subagent_turn_config(req, model_name, &evidence),
-            child_model,
-        );
+        let active_tools: Arc<dyn ToolExecutor> = Arc::new(CompositeTools::new(vec![
+            self.tools_with_subagents(
+                shared,
+                &hooks,
+                self.subagent_turn_config(req, model_name, &evidence),
+                child_model,
+            ),
+            Arc::clone(&chat_history) as Arc<dyn ToolExecutor>,
+        ]));
         let cfg = self.conversation_turn_config(req, model_name);
         let model = SessionMediaExecutor::new(
             model,
@@ -4421,7 +4464,9 @@ impl Daemon {
         let outcome = run_turn_observed(&deps, &cfg, &mut history, user_message, observer);
         ouro_core::turn::turn_end(&deps, &cfg, sense, &outcome);
         let undelivered = listing.as_mut().map_or(0, OwnTurnListing::settle);
-        let outcome = outcome?;
+        let before = kept.len() + trim.messages_dropped;
+        let outcome =
+            outcome.map_err(|e| self.name_refused_item(&req.session, e, &looped, before))?;
         let saved = stored(looped.saved(&history));
         let new_gen = self.save_history_cas(&req.session, &saved, history_gen.get())?;
         history_gen.set(new_gen);
@@ -4436,6 +4481,31 @@ impl Daemon {
         report.delivered = deliveries(history.get(turn_start..).unwrap_or_default());
         report.undelivered_guidance = undelivered;
         Ok(self.finish(&cfg, report))
+    }
+
+    /// `error` naming the stored history item a provider refused the request for, when it
+    /// pointed at one (`messages.N`), so a recovery turn can remove it (`chat_history`).
+    /// `before` is how many stored items come before the loop's history.
+    fn name_refused_item(
+        &self,
+        session: &str,
+        error: TurnError,
+        looped: &TrimmingExecutor<'_>,
+        before: usize,
+    ) -> TurnError {
+        let TurnError::Model(ModelError::InvalidRequest(detail)) = &error else {
+            return error;
+        };
+        let (Some((message, at)), Ok(history)) = (looped.refused(), self.load_history(session))
+        else {
+            return error;
+        };
+        match chat_history::locate(&history, &message, before + at) {
+            Some(item) => TurnError::Model(ModelError::InvalidRequest(
+                ouro_core::message::with_stored_item(detail, item),
+            )),
+            None => error,
+        }
     }
 
     /// Reports the turn's usage (`turn_usage`), cache reads and writes included, and lists the

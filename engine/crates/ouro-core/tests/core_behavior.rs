@@ -12242,3 +12242,30 @@ fn a_request_refused_again_after_repair_fails_the_turn() {
     ));
     assert_eq!(rig.model.seen.lock().unwrap().len(), 2);
 }
+
+#[test]
+fn each_sent_message_names_the_stored_message_it_was_sent_for() {
+    let mut removed = Message::user_text("refused every time");
+    removed.removed = Some("the provider refuses it".into());
+    let history = vec![
+        Message::user_text("hello"),
+        Message::assistant_text(" "),
+        removed,
+        Message::assistant(vec![ContentBlock::tool_use("t1", "search", json!({}))]),
+        Message::assistant_text("later"),
+    ];
+    let sent = sendable_with_sources(&history);
+    let sources: Vec<Option<usize>> = sent.iter().map(|(i, _)| *i).collect();
+    // The blank and the removed message go; the stranded call gets an answer of its own.
+    assert_eq!(sources, [Some(0), Some(3), None, Some(4)]);
+    assert_eq!(
+        sent.into_iter().map(|(_, m)| m).collect::<Vec<_>>(),
+        sendable_messages(&history)
+    );
+
+    let detail = with_stored_item("HTTP 400: messages.12.content.0: refused", 17);
+    assert_eq!(request_pointer(&detail), Some("messages.12.content.0"));
+    assert_eq!(pointed_message(&detail), Some(12));
+    assert_eq!(stored_item(&detail), Some(17));
+    assert_eq!(stored_item("HTTP 400: messages.12"), None);
+}
