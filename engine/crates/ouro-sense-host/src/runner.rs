@@ -66,23 +66,7 @@ pub struct ApprovalDecision {
     pub actor_trust: Trust,
 }
 
-pub use ouro_core::SILENT_REPLY;
-
-/// True when `text` is no answer at all: empty, whitespace, or [`SILENT_REPLY`] in any case.
-pub fn is_silent_reply(text: &str) -> bool {
-    let t = text.trim();
-    t.is_empty() || t.eq_ignore_ascii_case(SILENT_REPLY)
-}
-
-/// True while streamed `text` could still turn out to be [`SILENT_REPLY`], so a streaming sense
-/// holds it back instead of showing the sentinel as it is typed.
-pub fn may_become_silent(text: &str) -> bool {
-    let t = text.trim();
-    t.len() <= SILENT_REPLY.len()
-        && SILENT_REPLY
-            .get(..t.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(t))
-}
+pub use ouro_core::{SILENT_REPLY, is_silent_reply, may_become_silent};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TurnReply {
@@ -420,14 +404,32 @@ mod tests {
 
     #[test]
     fn silence_is_empty_text_or_the_sentinel_in_any_case() {
-        for text in ["", "  \n", "NO_REPLY", " no_reply\n", "No_Reply"] {
+        for text in [
+            "",
+            "  \n",
+            "NO_REPLY",
+            " no_reply\n",
+            "No_Reply",
+            "NO_REPLY.",
+            "NO_REPLY x",
+            "NO_REPLY needed",
+            "no_reply - nothing to add",
+            "NO_REPLY\n\n(thumbs up)",
+        ] {
             assert_eq!(
                 TurnReply::from_text(text.into()),
                 TurnReply::Silent,
                 "{text:?}"
             );
         }
-        for text in ["NO_REPLY needed", "no reply", "👍"] {
+        for text in [
+            "NO_REPLYING",
+            "NO_REPLY_X",
+            "NO_REPLY2",
+            "no reply",
+            "👍",
+            "Ok NO_REPLY",
+        ] {
             assert_eq!(
                 TurnReply::from_text(text.into()),
                 TurnReply::Text(text.into())
@@ -436,11 +438,22 @@ mod tests {
     }
 
     #[test]
-    fn streamed_text_may_become_silent_only_while_it_prefixes_the_sentinel() {
-        for text in ["", " ", "N", "no_", "  NO_REPL", "NO_REPLY", "NO_REPLY\n"] {
+    fn streamed_text_is_held_back_while_it_prefixes_the_sentinel_or_is_already_silent() {
+        for text in [
+            "",
+            " ",
+            "N",
+            "no_",
+            "  NO_REPL",
+            "NO_REPLY",
+            "NO_REPLY\n",
+            "NO_REPLY.",
+            "NO_REPLY x",
+            "NO_REPLY needed",
+        ] {
             assert!(may_become_silent(text), "{text:?}");
         }
-        for text in ["Nope", "NO_REPLY.", "NO_REPLY x", "👍", "x"] {
+        for text in ["Nope", "NO_REPLYING", "NO_REPLY_", "👍", "x"] {
             assert!(!may_become_silent(text), "{text:?}");
         }
     }
