@@ -217,6 +217,16 @@ fn cursor_of(seen: &[(String, String)]) -> Cursor {
     }
 }
 
+/// The agent's replies from `start` on, leaving out turns it kept silent (empty or NO_REPLY),
+/// so check_response never hands the caller the marker.
+fn fresh_replies(all: &[(String, String)], start: usize) -> Vec<String> {
+    all[start..]
+        .iter()
+        .filter(|(role, text)| role == "assistant" && !ouro_core::is_silent_reply(text))
+        .map(|(_, text)| text.clone())
+        .collect()
+}
+
 /// The first message check_response has not returned. Without a cursor, or when the history
 /// no longer matches it (trimming rewrote it), that is the first message after the last one
 /// the agent was sent.
@@ -504,11 +514,7 @@ impl V1Driver for V1Link {
     fn pending(&self) -> Result<Vec<String>, String> {
         let all = self.messages()?;
         let start = pending_start(&all, self.cursor().as_ref());
-        let fresh = all[start..]
-            .iter()
-            .filter(|(role, text)| role == "assistant" && !text.trim().is_empty())
-            .map(|(_, text)| text.clone())
-            .collect();
+        let fresh = fresh_replies(&all, start);
         self.mark_seen(&all)?;
         Ok(fresh)
     }
@@ -857,6 +863,21 @@ mod tests {
             Err(LinkError::Failed(d)) => assert!(d.contains("gave up after 3 attempts"), "{d}"),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn check_response_skips_replies_the_agent_kept_silent() {
+        let m = |r: &str, t: &str| (r.to_string(), t.to_string());
+        let all = vec![
+            m("user", "thanks"),
+            m("assistant", "NO_REPLY"),
+            m("assistant", "no_reply."),
+            m("assistant", " "),
+            m("user", "ship?"),
+            m("assistant", "shipped"),
+        ];
+        assert_eq!(fresh_replies(&all, 0), vec!["shipped".to_string()]);
+        assert!(fresh_replies(&all, 2).len() == 1);
     }
 
     #[test]
