@@ -94,9 +94,16 @@ fn the_rules_catch_each_kind_of_break() {
         Message::user(vec![]),
         Message::user(vec![ContentBlock::text(" ")]),
         Message::assistant(vec![call("a.b", json!(null)), call("a.b", json!({}))]),
-        Message::assistant(vec![call("c", json!({}))]),
+        Message::assistant(vec![
+            call("c", json!({})),
+            ContentBlock::RedactedThinking {
+                provider: "anthropic".into(),
+                data: "z".into(),
+            },
+        ]),
         Message::user(vec![
             ContentBlock::text("x"),
+            ContentBlock::media("data:image/heic;base64,AAAA", "image/heic", None),
             ContentBlock::tool_result("c", "\n", false),
             ContentBlock::tool_result("gone", "y", false),
             ContentBlock::tool_use("u", "lookup", json!({})),
@@ -123,6 +130,8 @@ fn the_rules_catch_each_kind_of_break() {
         "message 5 block 0: block type \"later\" no provider knows",
         "message 5 block 1: media handle that can't be loaded",
         "ends with unanswered tool calls [\"d\"]",
+        "message 3 block 1: thinking from an earlier turn",
+        "image type image/heic providers refuse",
     ] {
         assert!(
             found.contains(expected),
