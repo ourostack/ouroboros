@@ -55,6 +55,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -1475,11 +1476,25 @@ impl Host {
             }),
         };
         let mut stream = StreamState::default();
-        let reply = self.inner.runner.run(&req, &mut |d| {
-            // Once a barge-in cancels the turn, nothing more of it is shown.
-            if !cancel.is_cancelled() {
-                self.on_delta(ctx, &mut stream, d);
-            }
+        let (turn_done, renew_wait) = std::sync::mpsc::channel::<()>();
+        let renew_every = Duration::from_millis(self.inner.config.typing_renew_ms.max(1));
+        let reply = std::thread::scope(|scope| {
+            // Keeps the typing indicator up for the whole turn: senses drop it a while after
+            // its last start, and a turn of many tool calls can run far longer than that.
+            let (host, link, params) = (self, ctx.link, &job.params);
+            scope.spawn(move || {
+                while let Err(RecvTimeoutError::Timeout) = renew_wait.recv_timeout(renew_every) {
+                    host.typing(link, params, TypingState::Start);
+                }
+            });
+            let reply = self.inner.runner.run(&req, &mut |d| {
+                // Once a barge-in cancels the turn, nothing more of it is shown.
+                if !cancel.is_cancelled() {
+                    self.on_delta(ctx, &mut stream, d);
+                }
+            });
+            drop(turn_done);
+            reply
         });
         self.close_mailbox(ck);
         self.typing(ctx.link, &job.params, TypingState::Stop);
