@@ -12,6 +12,7 @@ fn doctor(home: &Path, args: &[&str]) -> (i32, String) {
         .arg("doctor")
         .args(args)
         .env("HOME", home)
+        .env("USERPROFILE", home)
         .env_remove("OURO_AGENT_HOME")
         .output()
         .unwrap();
