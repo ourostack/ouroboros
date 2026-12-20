@@ -1,0 +1,1 @@
+`ouro-v2 doctor --probe` no longer turns a sense red just because its binary is older than `sense.probe`. A sense that answers "method not found" is treated like one with no round trip to try, and its line stays as it was.

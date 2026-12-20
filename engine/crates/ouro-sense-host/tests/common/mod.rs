@@ -22,7 +22,8 @@ pub struct Recorder {
     pub paused: Mutex<Vec<bool>>,
     pub executed: Mutex<Vec<String>>,
     pub cancelled: Mutex<Vec<String>>,
-    /// What `sense.probe` answers; `None` keeps the SDK's "no round trip" default.
+    /// What `sense.probe` answers; `None` keeps the SDK's "no round trip" default, and an
+    /// error starting "unknown method" answers as a sense built before `sense.probe` would.
     pub probe: Mutex<Option<Result<String, String>>>,
 }
 
@@ -47,6 +48,9 @@ impl SenseHandler for Recorder {
     fn probe(&self) -> Result<String, RpcError> {
         match self.probe.lock().unwrap().clone() {
             Some(Ok(says)) => Ok(says),
+            Some(Err(why)) if why.starts_with("unknown method") => {
+                Err(RpcError::new(code::METHOD_NOT_FOUND, why))
+            }
             Some(Err(why)) => Err(RpcError::new(code::RETRYABLE, why)),
             None => Err(RpcError::new(code::UNSUPPORTED, "no round trip to try")),
         }

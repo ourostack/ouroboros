@@ -3695,7 +3695,12 @@ impl Host {
         };
         match link.request(method::PROBE, &serde_json::json!({}), PROBE_TIMEOUT) {
             Ok(v) => Ok(Some(v["says"].as_str().unwrap_or("answered").to_string())),
-            Err(LinkError::Rejected(e)) if e.code == code::UNSUPPORTED => Ok(None),
+            // A sense built before `sense.probe` existed doesn't know the method.
+            Err(LinkError::Rejected(e))
+                if e.code == code::UNSUPPORTED || e.code == code::METHOD_NOT_FOUND =>
+            {
+                Ok(None)
+            }
             Err(LinkError::Rejected(e)) => Err(e.message),
             Err(e) => Err(e.to_string()),
         }
