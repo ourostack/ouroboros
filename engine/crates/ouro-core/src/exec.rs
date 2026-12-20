@@ -1,7 +1,6 @@
 //! Lower-layer execution callbacks. Layers above implement these; layers below consume them,
 //! so no crate imports upward.
 
-use crate::keep_in_touch::KeepInTouch;
 use crate::message::{ContentBlock, Message, ToolDescriptor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -13,7 +12,6 @@ use std::time::{Duration, Instant};
 struct TurnSignals {
     cancelled: AtomicBool,
     steering: Mutex<Vec<String>>,
-    keep_in_touch: Mutex<Option<Arc<KeepInTouch>>>,
     parent: Option<Arc<TurnSignals>>,
 }
 
@@ -59,7 +57,6 @@ impl CancelToken {
         Self(Arc::new(TurnSignals {
             cancelled: AtomicBool::new(false),
             steering: Mutex::new(Vec::new()),
-            keep_in_touch: Mutex::new(None),
             parent: Some(Arc::clone(&self.0)),
         }))
     }
@@ -89,26 +86,6 @@ impl CancelToken {
     /// calls it after a turn returns to pick up guidance that arrived too late for that turn.
     pub fn take_steering(&self) -> Vec<String> {
         std::mem::take(&mut *self.steering())
-    }
-
-    /// Arms the keep-in-touch rule for the turn this token runs: the host that answers one
-    /// person on a chat sets it before the turn starts, and the turn loop holds work that would
-    /// leave that person waiting too long without a word (see [`KeepInTouch`]).
-    pub fn keep_in_touch(&self, rule: KeepInTouch) {
-        *self.keep_in_touch_slot() = Some(Arc::new(rule));
-    }
-
-    /// The keep-in-touch rule armed for this turn, if any.
-    pub fn keep_in_touch_rule(&self) -> Option<Arc<KeepInTouch>> {
-        self.keep_in_touch_slot().clone()
-    }
-
-    fn keep_in_touch_slot(&self) -> MutexGuard<'_, Option<Arc<KeepInTouch>>> {
-        self.0
-            .root()
-            .keep_in_touch
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn steering(&self) -> MutexGuard<'_, Vec<String>> {

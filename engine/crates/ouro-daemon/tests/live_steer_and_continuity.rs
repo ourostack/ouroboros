@@ -389,12 +389,15 @@ fn a_steer_reaches_a_sense_turn_before_its_next_step() {
     );
 
     w.gate.release();
-    // The model saw the guidance in its next step, and the booking it had planned never ran.
+    // The model saw the guidance in its next step, under the line saying how long Sam has
+    // waited, and the booking it had planned never ran.
     assert_eq!(
         w.outbox.wait_for(1),
         vec![(
             SAM_CHAT.to_string(),
-            "re-planned with: just compare prices, don't book".to_string()
+            "re-planned with: [Sam Rivera has waited 0 s for your reply; you have not written \
+             to them yet this turn.]\njust compare prices, don't book"
+                .to_string()
         )]
     );
     assert_eq!(w.model.call_count(), 2);

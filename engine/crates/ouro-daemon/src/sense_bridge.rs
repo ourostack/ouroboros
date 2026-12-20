@@ -13,9 +13,8 @@
 //! the turn never saw is the host's to requeue or report, so the daemon leaves it on the token.
 
 use crate::{Daemon, TurnRequest};
-use ouro_core::keep_in_touch::{KeepInTouch, KeepInTouchTiming};
 use ouro_core::telemetry::{EchoSink, Level, RedactingSink};
-use ouro_core::{CancelToken, ModelExecutor, OsRng, ToolCall, Trust, random_hex};
+use ouro_core::{CancelToken, ModelExecutor, OsRng, Trust, random_hex};
 use ouro_mind::LaneName;
 use ouro_sense_host::config::{HostConfig, SenseBinding, TransportBinding, token_digest};
 use ouro_sense_host::friends::BundleFriends;
@@ -116,9 +115,6 @@ impl TurnRunner for DaemonTurnRunner {
         turn.media = req.media.clone();
         turn.group = req.group.clone();
         turn.reply_to = req.reply_to.clone();
-        if let Some(rule) = keep_in_touch(req, self.daemon.clock().now_ms()) {
-            req.cancel.keep_in_touch(rule);
-        }
         match self.daemon.run_turn_unjournaled_arc_streaming(
             &turn,
             Arc::clone(&self.model),
@@ -187,54 +183,6 @@ impl TurnRunner for DaemonTurnRunner {
             checkpoint_already_claimed,
         }
     }
-}
-
-/// How long a person on each chat waits before the agent owes them a word, then between words
-/// (v1's numbers). Only chats where `send_message` reaches the person mid-turn are listed: mail
-/// and A2A send one reply per turn. `streams` marks the senses that show the model's text live
-/// as it is written (`streaming_edits` in their capabilities), where that text is already a word.
-const KEEP_IN_TOUCH: &[(&str, KeepInTouchTiming, bool)] = &[
-    ("imessage", CHAT_TIMING, false),
-    ("teams", CHAT_TIMING, true),
-    ("telegram", CHAT_TIMING, true),
-    (
-        "voice",
-        KeepInTouchTiming {
-            ack_after_ms: 5_000,
-            update_every_ms: 45_000,
-        },
-        false,
-    ),
-];
-
-const CHAT_TIMING: KeepInTouchTiming = KeepInTouchTiming {
-    ack_after_ms: 15_000,
-    update_every_ms: 5 * 60_000,
-};
-
-/// The keep-in-touch rule for a sense turn that answers one person directly: a chat in
-/// [`KEEP_IN_TOUCH`], not a group, where `send_message` reaches this conversation (`reply_to`)
-/// and the person's trust lets the agent use it. A word is a `send_message` to that
-/// conversation; a send anywhere else is work like any other call.
-fn keep_in_touch(req: &SenseTurnRequest, now_ms: u64) -> Option<KeepInTouch> {
-    let to = req.reply_to.as_ref()?;
-    if req.group.is_some() || req.sender.effective < Trust::Friend {
-        return None;
-    }
-    let (_, timing, streams) = KEEP_IN_TOUCH
-        .iter()
-        .find(|(sense, _, _)| *sense == to.sense)?;
-    let (sense, conversation_id) = (to.sense.clone(), to.conversation_id.clone());
-    let speaks = move |call: &ToolCall| {
-        let arg = |key: &str| call.input[key].as_str().map(str::trim);
-        call.name == "send_message"
-            && arg("sense") == Some(sense.as_str())
-            && arg("conversation_id") == Some(conversation_id.as_str())
-    };
-    Some(
-        KeepInTouch::new(&to.sense, *timing, now_ms, "send_message", speaks)
-            .streamed_text_reaches_them(*streams),
-    )
 }
 
 fn default_ceiling(sense_id: &str) -> Trust {
@@ -631,77 +579,4 @@ pub fn senses_snapshot(daemon: &Daemon, host: Option<&Host>) -> Value {
         "paused": paused,
         "senses": entries,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    #![allow(clippy::unwrap_used)]
-
-    use super::*;
-    use ouro_sense_host::identity::BoundSender;
-    use ouro_sense_host::runner::ReplyTo;
-
-    fn dm(sense: &str) -> SenseTurnRequest {
-        SenseTurnRequest {
-            session_id: format!("{sense}:chat-1"),
-            text: "hi".into(),
-            sender: BoundSender {
-                transport: sense.into(),
-                external_id: "sam".into(),
-                friend_id: None,
-                display_name: None,
-                friend_trust: Trust::Family,
-                ceiling: Trust::Family,
-                effective: Trust::Family,
-            },
-            attempt: 1,
-            cancel: CancelToken::new(),
-            media: Vec::new(),
-            group: None,
-            reply_to: Some(ReplyTo {
-                sense: sense.into(),
-                conversation_id: "chat-1".into(),
-                message_id: None,
-            }),
-        }
-    }
-
-    fn send(sense: &str, conversation_id: &str) -> ToolCall {
-        ToolCall {
-            id: "s1".into(),
-            name: "send_message".into(),
-            input: json!({"sense": sense, "conversation_id": conversation_id, "text": "on it"}),
-        }
-    }
-
-    #[test]
-    fn a_word_is_a_send_message_to_the_turns_own_conversation() {
-        let rule = keep_in_touch(&dm("teams"), 0).unwrap();
-        assert!(rule.speaks(&send("teams", "chat-1")));
-        assert!(rule.speaks(&send(" teams ", " chat-1 ")));
-        assert!(!rule.speaks(&send("teams", "chat-2")));
-        assert!(!rule.speaks(&send("telegram", "chat-1")));
-        let mut other = send("teams", "chat-1");
-        other.name = "shell".into();
-        assert!(!rule.speaks(&other));
-    }
-
-    #[test]
-    fn each_chat_gets_v1s_timing_and_voice_is_quicker() {
-        for sense in ["imessage", "teams", "telegram", "voice"] {
-            assert!(keep_in_touch(&dm(sense), 0).is_some(), "{sense}");
-        }
-        for sense in ["mail", "a2a", "cli"] {
-            assert!(keep_in_touch(&dm(sense), 0).is_none(), "{sense}");
-        }
-        let voice = format!("{:?}", keep_in_touch(&dm("voice"), 0).unwrap());
-        assert!(voice.contains("ack_after_ms: 5000"), "{voice}");
-        assert!(voice.contains("update_every_ms: 45000"), "{voice}");
-        let teams = format!("{:?}", keep_in_touch(&dm("teams"), 0).unwrap());
-        assert!(teams.contains("ack_after_ms: 15000"), "{teams}");
-        assert!(
-            teams.contains("streamed_text_reaches_them: true"),
-            "{teams}"
-        );
-    }
 }

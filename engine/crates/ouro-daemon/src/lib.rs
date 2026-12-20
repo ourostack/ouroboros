@@ -122,7 +122,40 @@ pub const ENGINE_VERSION: &str = match option_env!("OURO_V2_VERSION") {
 const MAX_TURN_ATTEMPTS: u32 = 3;
 const DEFAULT_SNAPSHOT_DEBOUNCE_MS: u64 = 2_000;
 const PAUSE_CONTROL_FLAG: &str = "paused";
-pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the psyche above. Use your tools to inspect, act, and verify before reporting results; keep durable memory in the desk record. When a message needs no answer (a closing \"👍\", \"thanks\" or \"sounds good\"), reply with exactly NO_REPLY and nothing is sent.";
+pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the psyche above. Use your tools to inspect, act, and verify before reporting results; keep durable memory in the desk record. When a message needs no answer (a closing \"👍\", \"thanks\" or \"sounds good\"), reply with exactly NO_REPLY and nothing is sent. When someone on a chat waits on you, say a word with send_message before work that will take more than a few seconds, and a short update now and then while it runs; each batch of tool results tells you how long they have waited.";
+
+/// Chats where `send_message` reaches the person while a turn is still working, and whether the
+/// text the model writes between tool calls shows up to them live (`streaming_edits`). Mail and
+/// A2A get one reply per turn, so they are not listed.
+const MID_TURN_CHATS: &[(&str, bool)] = &[
+    ("imessage", false),
+    ("teams", true),
+    ("telegram", true),
+    ("voice", false),
+];
+
+/// The person a turn answers one-to-one on a chat in [`MID_TURN_CHATS`], when they may be
+/// written to mid-turn: shown to the model as how long they have waited.
+fn waiting(req: &TurnRequest, now_ms: u64) -> Option<ouro_core::waiting::Waiting> {
+    let to = req.reply_to.as_ref()?;
+    if req.group.is_some() || req.trust < Trust::Friend {
+        return None;
+    }
+    let (_, streams) = MID_TURN_CHATS.iter().find(|(s, _)| *s == to.sense)?;
+    let who = req
+        .sender_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("The person");
+    Some(ouro_core::waiting::Waiting {
+        who: who.into(),
+        since_ms: now_ms,
+        sense: to.sense.clone(),
+        conversation_id: to.conversation_id.clone(),
+        streams: *streams,
+    })
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum DaemonError {
@@ -3891,6 +3924,7 @@ impl Daemon {
     fn conversation_turn_config(&self, req: &TurnRequest, model: &str) -> TurnConfig {
         let mut cfg = self.lane_turn_config(req, model);
         cfg.system = ouro_mind::prompt::assemble_cache_friendly(&self.prompt_input(&cfg)).system;
+        cfg.waiting = waiting(req, self.clock.now_ms());
         cfg
     }
 
@@ -5815,5 +5849,56 @@ mod approval_durability_tests {
                 "all concurrent callers must share one initialized SharedState and ArcStore"
             );
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod waiting_tests {
+    use super::*;
+    use ouro_sense_host::identity::GroupChat;
+    use ouro_sense_host::runner::ReplyTo;
+
+    fn dm(sense: &str) -> TurnRequest {
+        let mut req = TurnRequest::new(&format!("{sense}:chat-1"), "hi");
+        req.sender_name = Some(" Ari ".into());
+        req.reply_to = Some(ReplyTo {
+            sense: sense.into(),
+            conversation_id: "chat-1".into(),
+            message_id: None,
+        });
+        req
+    }
+
+    #[test]
+    fn a_one_to_one_chat_turn_shows_who_is_waiting() {
+        let w = waiting(&dm("teams"), 7).unwrap();
+        assert_eq!(
+            (w.who.as_str(), w.since_ms, w.conversation_id.as_str()),
+            ("Ari", 7, "chat-1")
+        );
+        assert!(w.streams);
+        assert!(!waiting(&dm("imessage"), 0).unwrap().streams);
+        assert!(waiting(&dm("voice"), 0).is_some());
+        let mut unnamed = dm("telegram");
+        unnamed.sender_name = None;
+        assert_eq!(waiting(&unnamed, 0).unwrap().who, "The person");
+    }
+
+    #[test]
+    fn mail_a2a_groups_strangers_and_turns_with_no_chat_show_no_one() {
+        for sense in ["mail", "a2a", "cli"] {
+            assert!(waiting(&dm(sense), 0).is_none(), "{sense}");
+        }
+        let mut group = dm("teams");
+        group.group = Some(GroupChat {
+            name: None,
+            participants: Vec::new(),
+        });
+        assert!(waiting(&group, 0).is_none());
+        let mut stranger = dm("teams");
+        stranger.trust = Trust::Acquaintance;
+        assert!(waiting(&stranger, 0).is_none());
+        assert!(waiting(&TurnRequest::new("s", "hi"), 0).is_none());
     }
 }

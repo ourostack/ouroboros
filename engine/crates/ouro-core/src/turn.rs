@@ -13,7 +13,6 @@ use crate::exec::{
     Trust, Usage, collect_response, collect_response_streaming, random_hex,
 };
 use crate::hooks::{HookEvent, HookOutcome, Hooks};
-use crate::keep_in_touch::Verdict;
 use crate::message::{
     ContentBlock, Effect, Message, Role, ToolDescriptor, apply_conversation_cache_checkpoint,
     sort_tool_descriptors,
@@ -26,6 +25,7 @@ use crate::policy::{
 };
 use crate::redact::SecretRedactor;
 use crate::telemetry::{Level, TelemetryEvent, TelemetrySink};
+use crate::waiting::Waiting;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
@@ -88,6 +88,9 @@ pub struct TurnConfig {
     pub max_tokens_continuations: u32,
     /// Most consecutive read-only tool calls run at the same time; 1 runs them one by one.
     pub max_parallel_reads: usize,
+    /// The person this turn answers on a chat, if any: each batch of tool results tells the
+    /// model how long they have waited (see [`Waiting`]).
+    pub waiting: Option<Waiting>,
 }
 
 impl TurnConfig {
@@ -110,6 +113,7 @@ impl TurnConfig {
             deadline_ms: None,
             max_tokens_continuations: 0,
             max_parallel_reads: DEFAULT_MAX_PARALLEL_READS,
+            waiting: None,
         }
     }
 }
@@ -5555,6 +5559,8 @@ fn drive(
     let mut continued = String::new();
     let mut continuing = false;
     let mut continuations = 0u32;
+    // When the agent last wrote to the person this turn answers (`cfg.waiting`).
+    let mut last_word_ms: Option<u64> = None;
     loop {
         if let Some(fence) = dctx.ownership_fence {
             fence.verify_still_owner()?;
@@ -5748,18 +5754,12 @@ fn drive(
         continuing = false;
         continued.clear();
         history.push(message);
-        let text_streamed = dctx.observer.on_delta.is_some() && !text.trim().is_empty();
-        if let Some(held) = keep_in_touch_hold(deps, cfg, &calls, text_streamed) {
-            // The person has waited long enough: nothing runs until the agent tells them
-            // something, in its own words.
-            history.push(Message::user(held));
-            commit_step(
-                history,
-                dctx.observer,
-                dctx.commit_history,
-                dctx.ownership_fence,
-            )?;
-            continue;
+        if let Some(w) = &cfg.waiting
+            && w.streams
+            && dctx.observer.on_delta.is_some()
+            && !text.trim().is_empty()
+        {
+            last_word_ms = Some(deps.clock.now_ms());
         }
         let assistant_message_index = history.len() - 1;
         let assistant_message_id = history.last().and_then(|m| m.id.as_deref());
@@ -5776,8 +5776,15 @@ fn drive(
             ownership_fence: dctx.ownership_fence,
         };
         match process_calls(deps, cfg, batch, &mut breaker).step {
-            Step::Done(results) | Step::Steered(results) => {
+            Step::Done(mut results) | Step::Steered(mut results) => {
                 ran_tool = true;
+                if let Some(w) = &cfg.waiting {
+                    let now = deps.clock.now_ms();
+                    if spoke_to(w, &calls, &results) {
+                        last_word_ms = Some(now);
+                    }
+                    results.push(ContentBlock::text(w.line(now, last_word_ms)));
+                }
                 history.push(Message::user(results));
                 commit_step(
                     history,
@@ -5834,64 +5841,14 @@ fn drive(
     }
 }
 
-/// Consults the turn's keep-in-touch rule, if its host armed one, on a fresh batch. Returns a
-/// refusal for every call when the batch is held; a release or a pass returns `None`.
-fn keep_in_touch_hold(
-    deps: &TurnDeps,
-    cfg: &TurnConfig,
-    calls: &[ToolCall],
-    text_streamed: bool,
-) -> Option<Vec<ContentBlock>> {
-    let rule = deps.cancel.keep_in_touch_rule()?;
-    match rule.check(calls, text_streamed, deps.clock.now_ms()) {
-        Verdict::Proceed => None,
-        Verdict::Hold { owed, quiet_ms } => {
-            deps.telemetry.emit(
-                event(deps, cfg, "keep_in_touch_held", Level::Info)
-                    .attr("sense", rule.sense())
-                    .attr("owed", owed.as_str())
-                    .attr("quiet_ms", quiet_ms)
-                    .attr("calls", calls.len()),
-            );
-            let why = rule.refusal(owed, quiet_ms);
-            Some(
-                calls
-                    .iter()
-                    .map(|call| ContentBlock::tool_result(&call.id, why.clone(), true))
-                    .collect(),
-            )
-        }
-        Verdict::Release {
-            owed,
-            quiet_ms,
-            holds,
-        } => {
-            deps.telemetry.emit(
-                event(deps, cfg, "keep_in_touch_released", Level::Warn)
-                    .attr("sense", rule.sense())
-                    .attr("reason", "repeated_holds")
-                    .attr("owed", owed.as_str())
-                    .attr("quiet_ms", quiet_ms)
-                    .attr("holds", holds),
-            );
-            None
-        }
-    }
-}
-
-/// Tells the turn's keep-in-touch rule how a call that speaks to the person went.
-fn keep_in_touch_settled(deps: &TurnDeps, cfg: &TurnConfig, call: &ToolCall, failed: bool) {
-    let Some(rule) = deps.cancel.keep_in_touch_rule() else {
-        return;
-    };
-    if rule.settled(call, !failed, deps.clock.now_ms()) {
-        deps.telemetry.emit(
-            event(deps, cfg, "keep_in_touch_released", Level::Warn)
-                .attr("sense", rule.sense())
-                .attr("reason", "word_not_delivered")
-                .attr("tool", call.name.as_str()),
-        );
-    }
+/// Whether a call in this batch delivered a message to the waiting person.
+fn spoke_to(w: &Waiting, calls: &[ToolCall], results: &[ContentBlock]) -> bool {
+    calls.iter().filter(|c| w.reaches_them(c)).any(|c| {
+        results.iter().any(|r| {
+            matches!(r, ContentBlock::ToolResult { tool_use_id, is_error, .. }
+                if *tool_use_id == c.id && !is_error)
+        })
+    })
 }
 
 enum Step {
@@ -6271,7 +6228,6 @@ fn process_calls(
             // redact model-visible output and mutate `is_error = true`: a succeeded side effect
             // whose output was redacted by a hook still executed and MUST record `Executed`.
             let raw_executor_failed = out.is_error;
-            keep_in_touch_settled(deps, cfg, &member.call, raw_executor_failed);
             let content = settle(deps, cfg, &member.call, out, &member.context, &mut results);
             if is_forced_member && let Some(approved) = group_forced {
                 forced_disposition = Some(if !approved {
