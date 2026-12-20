@@ -973,7 +973,7 @@ fn a_family_a2a_peer_runs_at_family_only_when_listed_and_the_bundle_allows_it() 
         let cfg = ouro_daemon::host_config_from_daemon(&daemon, vec![]);
         let friends = BundleFriends::new(&root);
         let mut sender = bind(cfg.binding("a2a").unwrap(), &friends, "a2a", peer).unwrap();
-        cap_unlisted_peer(&mut sender, &meta);
+        cap_unlisted_peer("a2a", &mut sender, &meta);
         sender.effective
     };
     let listed = json!({"peer": true});

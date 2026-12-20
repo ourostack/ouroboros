@@ -58,10 +58,14 @@ pub fn bind_in_tenant(
     })
 }
 
-/// A2A trusts a sender above Friend only when its sense vouches that the signer's DID is in its
-/// peers file (`transport_meta.peer`); any other A2A sender runs at Friend at most.
-pub fn cap_unlisted_peer(sender: &mut BoundSender, transport_meta: &serde_json::Value) {
-    if sender.transport == "a2a" && transport_meta.get("peer") != Some(&true.into()) {
+/// The A2A sense trusts a sender above Friend only when it vouches that the signer's DID is in
+/// its peers file (`transport_meta.peer`); any other A2A sender runs at Friend at most.
+pub fn cap_unlisted_peer(
+    sense_id: &str,
+    sender: &mut BoundSender,
+    transport_meta: &serde_json::Value,
+) {
+    if sense_id == "a2a" && transport_meta.get("peer") != Some(&true.into()) {
         sender.effective = sender.effective.min(Trust::Friend);
     }
 }
