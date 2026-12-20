@@ -8,16 +8,122 @@
 //! who fixes it.
 
 use ouro_daemon::{Daemon, imessage_health};
+use ouro_mind::{Diagnostic, RepairActor, Severity};
 use serde_json::{Value, json};
 
+pub(crate) fn build_label(build: &Value) -> String {
+    let version = build["version"].as_str().unwrap_or("unknown version");
+    let commit = build["commit"].as_str().unwrap_or("unknown");
+    let ancestry = match build["on_main"].as_bool() {
+        Some(true) => "on origin/main at build",
+        Some(false) => "not on origin/main at build",
+        None => "origin/main ancestry unknown",
+    };
+    let dirty = if build["dirty"] == true {
+        " + local changes"
+    } else {
+        ""
+    };
+    format!("{version} (commit {commit:.12}{dirty}; {ancestry})")
+}
+
+pub(crate) fn build_summary(data: &Value) -> String {
+    let cli = &data["cli_engine"];
+    if data["daemon_running"] != true {
+        return format!("daemon stopped; CLI {}", build_label(cli));
+    }
+    let running = &data["engine"];
+    let installed = &data["installed_engine"];
+    let mut line = format!("daemon {}", build_label(running));
+    if installed.is_null() {
+        line.push_str("; installed build unknown");
+    } else if installed != running {
+        line.push_str(&format!("; installed {}", build_label(installed)));
+    }
+    if cli != running && cli != installed {
+        line.push_str(&format!("; CLI {}", build_label(cli)));
+    }
+    line
+}
+
+const BUILD_CODE: &str = "daemon_build";
+
+fn check_build(data: &mut Value) {
+    let running = &data["engine"];
+    let installed = &data["installed_engine"];
+    let missing = data["missing_commits"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let release = |build: &Value| {
+        build["version"]
+            .as_str()
+            .filter(|v| v.starts_with("v2-"))
+            .and_then(crate::updater::parse_version)
+    };
+    let behind = missing.contains(&installed["commit"])
+        || matches!((release(running), release(installed)), (Some(a), Some(b)) if a < b);
+    if data["daemon_running"] != true || (!behind && running["on_main"] != false) {
+        return;
+    }
+    let mut message = build_summary(data);
+    if !missing.is_empty() {
+        let commits = missing
+            .iter()
+            .take(4)
+            .filter_map(Value::as_str)
+            .map(|sha| format!("{sha:.12}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        message.push_str(&format!("; daemon lacks {commits}"));
+        if missing.len() > 4 {
+            message.push_str(" and more (`ouro-v2 doctor --json` lists the known commits)");
+        }
+    } else if behind {
+        message.push_str("; daemon is behind the installed release");
+    }
+    let repair = if behind && installed["on_main"] != false {
+        "restart the daemon from the installed binary, then run `ouro-v2 doctor`"
+    } else {
+        "install a main build or run `ouro-v2 update` for a release, then restart the daemon"
+    };
+    data["ok"] = json!(false);
+    crate::doctor_fix::add_findings(
+        data,
+        &[Diagnostic::new(
+            Severity::Error,
+            BUILD_CODE,
+            message,
+            RepairActor::AgentRunnable,
+            repair,
+        )],
+    );
+}
+
 /// Every finding a doctor report can hold, gathered: bundle, lanes and their live `/models`
-/// offer, plugins, sandbox, launchd, each enabled sense (`live` is the running daemon's
-/// `GET /v1/senses`, `None` when no daemon runs) and stuck runtime work.
+/// offer, plugins, sandbox, launchd, the running build, each enabled sense and stuck work.
 /// With `probe`, each model in each lane's chain is also called once, live, and each green
 /// sense runs its own round trip ([`probe_senses`]).
-pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: bool) -> Value {
+pub(crate) fn report(daemon: &Daemon, agent: &str, probe: bool) -> Value {
     let mut data = daemon.doctor();
-    imessage_health::extend_doctor(daemon, live, &mut data);
+    let live = crate::live_client_for(daemon.bundle().root());
+    data["daemon_running"] = json!(live.is_some());
+    data["cli_engine"] = ouro_daemon::build::Build::current().info();
+    let senses = live.as_ref().and_then(|(_, client)| {
+        // A store error can stop /status while /health and /senses still answer.
+        if let Ok(mut status) = client.status() {
+            for field in ["engine", "installed_engine", "missing_commits"] {
+                data[field] = status[field].take();
+            }
+            return Some(status["senses"].take());
+        }
+        if let Ok(health) = client.health() {
+            data["engine"] = health["engine"].clone();
+        }
+        client.senses().ok()
+    });
+    imessage_health::extend_doctor(daemon, senses.as_ref(), &mut data);
+    check_build(&mut data);
     crate::launchd_check::extend_doctor(agent, daemon.bundle().root(), &mut data);
     let unoffered = daemon.model_offer_diagnostics();
     if !unoffered.is_empty() {
@@ -41,7 +147,7 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: 
             "lane": p.lane, "provider": p.provider, "model": p.model, "fallback": p.fallback,
             "answered_ms": p.answered.as_ref().ok(),
         })).collect::<Vec<_>>()});
-        if let Some((_, client)) = crate::live_client_for(daemon.bundle().root()) {
+        if let Some((_, client)) = live {
             probe_senses(&mut data, |id| client.ask_sense(id, "probe"));
         }
     }
@@ -248,6 +354,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     let is_other = |d: &&Value| {
         let code = text(&d["code"]);
         !sense_codes.contains(&code.as_str())
+            && code != BUILD_CODE
             && !code.starts_with("imessage_")
             && !RUNTIME_CODES.contains(&code.as_str())
             && code != "outbound_send_unresolved"
@@ -298,6 +405,11 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
             fix: Some("run `ouro-v2 doctor --json` and repair what its diagnostics name".into()),
             actor: Some("agent-runnable".into()),
         });
+    }
+    if let Some(finding) = diagnostics.iter().find(|d| d["code"] == BUILD_CODE) {
+        out.push(Line::red("build", finding));
+    } else if data["cli_engine"].is_object() {
+        out.push(Line::green("build", build_summary(data)));
     }
     out
 }
@@ -355,6 +467,44 @@ mod tests {
                 {"severity": "info", "code": "skill_note", "message": "m", "actor": "agent-runnable", "repair": ""},
             ],
         })
+    }
+
+    #[test]
+    fn doctor_orders_installed_release_tags_without_guessing_from_an_unrelated_cli() {
+        let mut report = json!({
+            "ok": true, "daemon_running": true,
+            "engine": {"version": "v2-alpha.9"},
+            "cli_engine": {"version": "v2-alpha.12", "on_main": false},
+        });
+        check_build(&mut report);
+        assert_eq!(report["ok"], true);
+        assert!(build_summary(&report).contains("commit unknown"));
+        report["installed_engine"] = json!({"version": "v2-alpha.10"});
+        check_build(&mut report);
+        assert_eq!(report["ok"], false);
+        let reds: Vec<_> = lines(&report).into_iter().filter(|l| !l.ok).collect();
+        assert_eq!(reds.len(), 1);
+        assert_eq!(reds[0].area, "build");
+        assert!(reds[0].says.contains("behind the installed release"));
+        assert!(reds[0].fix.as_deref().unwrap().contains("restart"));
+    }
+
+    #[test]
+    fn a_main_daemon_can_lack_a_fix_even_if_the_version_has_not_changed() {
+        let mut report = json!({
+            "ok": true, "daemon_running": true,
+            "engine": {"version": "0.1.0", "on_main": true, "commit": "before"},
+            "installed_engine": {"version": "0.1.0", "on_main": true, "commit": "after"},
+            "missing_commits": ["after"],
+        });
+        check_build(&mut report);
+        assert_eq!(report["ok"], false);
+        assert_eq!(report["summary"]["error"], 1);
+        assert!(
+            lines(&report)
+                .iter()
+                .any(|l| !l.ok && l.says.contains("daemon lacks after"))
+        );
     }
 
     #[test]

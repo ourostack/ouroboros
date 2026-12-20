@@ -3,6 +3,7 @@
 //! `ouro-mcp`/`acp`, provider failover + Copilot token exchange, OS keychain/vault credentials,
 //! debounced git-sync snapshot export, and the authenticated loopback HTTP/WebSocket Control API.
 
+pub mod build;
 pub mod composed_ui;
 pub mod control_api;
 pub mod credentials;
@@ -2301,7 +2302,7 @@ impl Daemon {
         Ok(json!({
             "status": status_label,
             "message": message,
-            "engine": {"name": ENGINE_NAME, "version": ENGINE_VERSION},
+            "engine": build::Build::current().info(),
             "agent": self.bundle().agent.name,
             "ready": ready,
             "paused": paused,

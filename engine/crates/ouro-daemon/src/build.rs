@@ -1,0 +1,121 @@
+//! The running image keeps its own identity after an atomic upgrade. Read the replacement's
+//! stamp as data: never run a binary found on disk to learn its version.
+use crate::ENGINE_NAME;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+
+#[derive(Default, Deserialize, PartialEq)]
+pub struct Build {
+    version: String,
+    pub commit: Option<String>,
+    pub main: Option<String>,
+    on_main: Option<bool>,
+    pub dirty: Option<bool>,
+    base: Option<String>,
+    history: Vec<String>,
+    missing: Vec<String>,
+}
+
+impl Build {
+    pub fn current() -> Self {
+        let stamp = concat!("\x1eouro-v2-build:", env!("OURO_ENGINE_BUILD"), "\x1e");
+        Self::parse(stamp.as_bytes()).unwrap_or_default()
+    }
+
+    fn parse(bytes: &[u8]) -> Option<Self> {
+        let body = bytes
+            .strip_prefix(b"\x1eouro-v2-build:")?
+            .strip_suffix(b"\x1e")?;
+        serde_json::from_slice(body).ok()
+    }
+
+    pub fn read(path: &Path) -> Option<Self> {
+        let file = File::open(path).ok()?;
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        let mut reader = BufReader::new(file.take(128 * 1024 * 1024));
+        let mut record = vec![0x1e];
+        while reader.read_until(0x1e, &mut record).ok()? > 0 {
+            if let Some(build) = Self::parse(&record) {
+                return Some(build);
+            }
+            record.truncate(1);
+        }
+        None
+    }
+
+    pub fn info(&self) -> Value {
+        json!({"name": ENGINE_NAME, "version": self.version, "commit": self.commit,
+               "main": self.main, "on_main": self.on_main, "dirty": self.dirty})
+    }
+
+    // Only name commits we can prove are missing, even away from a Git checkout.
+    fn missing_from(&self, running: &Build) -> &[String] {
+        let anchor = if running.on_main == Some(false)
+            && self.on_main == Some(true)
+            && !running
+                .commit
+                .as_ref()
+                .is_some_and(|c| self.history.contains(c))
+            && running
+                .main
+                .as_ref()
+                .is_some_and(|tip| self.history.contains(tip))
+        {
+            &running.base
+        } else {
+            &running.commit
+        };
+        anchor
+            .as_ref()
+            .and_then(|sha| self.history.iter().position(|c| c == sha))
+            .map_or(&[], |i| &self.history[..i])
+    }
+}
+
+/// Capture the launch path before an update can change what `current_exe` resolves to.
+pub(crate) struct Installation {
+    path: PathBuf,
+    started: std::fs::Metadata,
+}
+
+impl Installation {
+    pub(crate) fn capture() -> Option<Self> {
+        let path = std::env::current_exe().ok()?;
+        Some(Self {
+            started: path.metadata().ok()?,
+            path,
+        })
+    }
+
+    pub(crate) fn add_status(&self, data: &mut Value) {
+        let running = Build::current();
+        data["missing_commits"] = json!(running.missing);
+        let Ok(now) = self.path.symlink_metadata() else {
+            return;
+        };
+        if !now.is_file() {
+            return;
+        }
+        let same =
+            self.started.len() == now.len() && self.started.modified().ok() == now.modified().ok();
+        #[cfg(unix)]
+        let same = {
+            use std::os::unix::fs::MetadataExt;
+            same && self.started.ino() == now.ino() && self.started.dev() == now.dev()
+        };
+        if same {
+            data["installed_engine"] = data["engine"].clone();
+        } else if let Some(installed) = Build::read(&self.path) {
+            data["installed_engine"] = installed.info();
+            let missing = installed.missing_from(&running);
+            if !missing.is_empty() {
+                data["missing_commits"] = json!(missing);
+            }
+        }
+    }
+}

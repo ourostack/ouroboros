@@ -4,9 +4,7 @@
 
 use crate::outbound_record::SessionRecord;
 use crate::scheduler::{BackgroundScheduler, SchedulerConfig, SchedulerHandle};
-use crate::{
-    Daemon, DaemonError, ENGINE_NAME, ENGINE_VERSION, LaneExecutorRegistry, TurnReport, TurnRequest,
-};
+use crate::{Daemon, DaemonError, ENGINE_NAME, LaneExecutorRegistry, TurnReport, TurnRequest};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use ouro_arc::{DEFAULT_BACKUP_KEEP, MAX_BACKUP_KEEP, OnlineBackupReceipt};
@@ -190,6 +188,7 @@ impl Default for ControlConfig {
 
 struct ServerState {
     daemon: Arc<Daemon>,
+    installation: Option<crate::build::Installation>,
     lanes: LaneExecutorRegistry,
     sense_host: Option<Host>,
     sense_socket: Option<String>,
@@ -301,6 +300,7 @@ impl ControlServer {
         let scheduler_config = SchedulerConfig::from_bundle(daemon.bundle());
         let state = Arc::new(ServerState {
             daemon: Arc::clone(&daemon),
+            installation: crate::build::Installation::capture(),
             lanes: lanes.clone(),
             sense_host,
             sense_socket: sense_socket.clone(),
@@ -891,7 +891,7 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq) -> HttpResp {
                 &json!({
                     "ok": true,
                     "status": "ok",
-                    "engine": {"name": ENGINE_NAME, "version": ENGINE_VERSION},
+                    "engine": crate::build::Build::current().info(),
                     "agent": state.daemon.bundle().agent.name,
                     "pid": std::process::id(),
                     "uptime_ms": now.saturating_sub(state.started_at_ms),
@@ -902,6 +902,9 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq) -> HttpResp {
         ("GET", ["v1", "status"]) => match state.daemon.status_with_host(state.sense_host.as_ref())
         {
             Ok(mut data) => {
+                if let Some(installation) = &state.installation {
+                    installation.add_status(&mut data);
+                }
                 if let Some(obj) = data.as_object_mut() {
                     if let Some(sock) = &state.sense_socket {
                         obj.insert("sense_socket".into(), json!(sock));

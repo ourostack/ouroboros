@@ -234,7 +234,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "status",
         aliases: &[],
-        summary: "Show whether the daemon and bundle are ready and what the arc store holds",
+        summary: "Show which build is running, whether the daemon and bundle are ready and what the arc store holds",
         effect: AxEffect::Private,
         read_only: true,
         protocol: false,
@@ -292,7 +292,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "doctor",
         aliases: &[],
-        summary: "Say whether the agent is working for the people who talk to it: one green or red line per sense, its model lanes, stuck work and its bundle, each red line with its fix and who makes it; --all checks every agent in ~/.ouro-cli/fleet.json; --fix makes the safe bundle-hygiene repairs",
+        summary: "Say whether the agent is working for the people who talk to it: check the running build, senses, model lanes, stuck work and bundle, each red line with its fix and who makes it; --all checks every agent in ~/.ouro-cli/fleet.json; --fix makes the safe bundle-hygiene repairs",
         effect: AxEffect::Private,
         read_only: false,
         protocol: false,
@@ -959,7 +959,7 @@ pub fn help_json() -> Value {
         "global_flags": [
             {"name": "--json", "description": "Print one single-line JSON document on stdout instead of text."},
             {"name": "--help", "description": "Show command help."},
-            {"name": "--version", "description": "Print the ouro-v2 version."}
+            {"name": "--version", "description": "Print the version, commit and whether it was on origin/main at build time."}
         ],
         "commands": COMMANDS.iter().map(command_manifest).collect::<Vec<_>>(),
         "switches": [],
@@ -1556,11 +1556,6 @@ fn doctor_for_fleet(p: &Parsed) -> Option<std::result::Result<ExecResult, Usage>
         outcome: Box::new(outcome),
         text,
     }))
-}
-
-/// The running daemon's `GET /v1/senses`, or `None` when no daemon runs for this bundle.
-pub(crate) fn live_senses(bundle_root: &Path) -> Option<Value> {
-    live_client_for(bundle_root).and_then(|(_, client)| client.senses().ok())
 }
 
 /// A turn's outcome. Its follow-up commands name the bundle, so running one reaches the same agent.
@@ -2723,18 +2718,16 @@ fn execute(
     }
 
     if p.command == "version" {
-        let version = cli_version();
-        let text = format!("{TOOL_NAME} {version}");
+        let mut info = ouro_daemon::build::Build::current().info();
+        let text = format!("{TOOL_NAME} {}", doctor_report::build_label(&info));
         let mut out = OutcomeBuilder::done("version", &text);
         out.postcondition = Postcondition {
             checked: true,
             holds: Some(true),
             how: "reported compiled ouro-v2 version".into(),
         };
-        out.data = Some(json!({
-            "tool": TOOL_NAME,
-            "version": version,
-        }));
+        info["tool"] = json!(TOOL_NAME);
+        out.data = Some(info);
         return Ok(ExecResult::Outcome {
             outcome: Box::new(out),
             text,
@@ -3009,6 +3002,10 @@ fn execute(
                         imessage_health::self_healing_scorecard(&daemon, live_senses.as_ref());
                     if let Some(obj) = data.as_object_mut() {
                         obj.insert("daemon_running".into(), json!(daemon_running));
+                        obj.insert(
+                            "cli_engine".into(),
+                            ouro_daemon::build::Build::current().info(),
+                        );
                         obj.insert("self_healing".into(), healing.to_json());
                         obj.insert(
                             "lanes".into(),
@@ -3041,6 +3038,7 @@ fn execute(
                         }
                     );
                     let mut lines = vec![headline.clone()];
+                    lines.push(format!("  build: {}", doctor_report::build_summary(&data)));
                     for view in &lanes {
                         lines.push(format!(
                             "  {}: {}, effort {}, {} window (oldest messages drop past {})",
@@ -3138,8 +3136,7 @@ fn execute(
             doctor_fix::run(&daemon, agent, has(p, "dry-run"), has(p, "probe"))
         }
         "doctor" => {
-            let live = live_senses(daemon.bundle().root());
-            let mut data = doctor_report::report(&daemon, &agent, live.as_ref(), has(p, "probe"));
+            let mut data = doctor_report::report(&daemon, &agent, has(p, "probe"));
             let repairs = doctor_fix::extend_doctor(&daemon, &mut data);
             let lines = doctor_report::lines(&data);
             let red = lines.iter().filter(|l| !l.ok).count();

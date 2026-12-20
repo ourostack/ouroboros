@@ -292,8 +292,7 @@ fn check_member(m: &Member, home: Option<&Path>, mode: Mode) -> Vec<Line> {
         }
         return match ouro_daemon::Daemon::open(&root) {
             Ok(daemon) => {
-                let live = crate::live_senses(&root);
-                let data = doctor_report::report(&daemon, &m.agent, live.as_ref(), mode.probe);
+                let data = doctor_report::report(&daemon, &m.agent, mode.probe);
                 lines_of_outcome(m, &json!({"data": data}))
             }
             Err(e) => vec![red(

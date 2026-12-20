@@ -42,10 +42,13 @@ fn status_shows_each_lane_the_work_waiting_and_the_senses_at_a_glance() {
     let text = call(&["status", "--bundle", b], "");
     assert_eq!(text.exit, EXIT_DONE);
     let lines: Vec<&str> = text.stdout.lines().collect();
+    let version = call(&["--version"], "");
+    let label = version.stdout.trim().strip_prefix("ouro-v2 ").unwrap();
     assert_eq!(
         lines,
         [
             "agent plane: ready",
+            &format!("  build: daemon stopped; CLI {label}"),
             "  outward: anthropic/claude-opus-5, effort high, 400k window (oldest messages drop past 320k)",
             "  inner: synthetic/synthetic-1, effort provider default, 200k window (oldest messages drop past 160k)",
             "  work: 0 approval(s) waiting; 0 job(s) running",
@@ -62,6 +65,9 @@ fn status_shows_each_lane_the_work_waiting_and_the_senses_at_a_glance() {
     assert_eq!(v["data"]["lanes"]["outward"]["effort"], "high");
     assert_eq!(v["data"]["lanes"]["outward"]["context_window"], 400_000);
     assert_eq!(v["data"]["lanes"]["inner"]["model"], "synthetic-1");
+    assert_eq!(v["data"]["daemon_running"], false);
+    assert_eq!(v["data"]["engine"], v["data"]["cli_engine"]);
+    assert!(v["data"]["installed_engine"].is_null());
 }
 
 #[test]
