@@ -236,6 +236,9 @@ pub struct TurnRequest {
     /// Where `send_message` reaches this conversation mid-turn, rendered into `<turn_context>` as
     /// `reply_to:`.
     pub reply_to: Option<ouro_sense_host::runner::ReplyTo>,
+    /// Run without the session's stored history and append the turn's messages to it
+    /// (see `ouro_sense_host::runner::TurnRequest::clean_context`).
+    pub clean_context: bool,
 }
 
 impl TurnRequest {
@@ -252,6 +255,7 @@ impl TurnRequest {
             media: Vec::new(),
             group: None,
             reply_to: None,
+            clean_context: false,
         }
     }
 }
@@ -4302,6 +4306,15 @@ impl Daemon {
         let loaded = self.load_history_with_generation(&req.session)?;
         let mut history = loaded.messages;
         let history_gen = Cell::new(loaded.generation);
+        // A clean turn runs on nothing stored and is saved after it.
+        let kept = if req.clean_context {
+            std::mem::take(&mut history)
+        } else {
+            Vec::new()
+        };
+        let stored = |turn: Cow<'_, [Message]>| -> Vec<Message> {
+            kept.iter().cloned().chain(turn.iter().cloned()).collect()
+        };
         let hooks = Arc::new(self.hooks()?);
         let mut evidence = self.turn_evidence(req);
         let active_tools = self.tools_with_subagents(
@@ -4401,7 +4414,7 @@ impl Daemon {
             &rng,
         );
         let mut checkpoint = |history: &[Message]| {
-            self.checkpoint_history(&req.session, &looped.saved(history), &history_gen)
+            self.checkpoint_history(&req.session, &stored(looped.saved(history)), &history_gen)
         };
         let observer = TurnObserver {
             // Reborrowed so the observer's lifetime can be the local checkpoint's.
@@ -4412,10 +4425,13 @@ impl Daemon {
         ouro_core::turn::turn_end(&deps, &cfg, sense, &outcome);
         let undelivered = listing.as_mut().map_or(0, OwnTurnListing::settle);
         let outcome = outcome?;
-        let saved = looped.saved(&history);
+        let saved = stored(looped.saved(&history));
         let new_gen = self.save_history_cas(&req.session, &saved, history_gen.get())?;
         history_gen.set(new_gen);
-        self.save_measured_prompt_tokens(&req.session, looped.measured_prompt_tokens());
+        if !req.clean_context {
+            // A clean turn's prompt left the stored history out, so it measures none of it.
+            self.save_measured_prompt_tokens(&req.session, looped.measured_prompt_tokens());
+        }
         self.drain_outbound_records(&req.session);
         let mut report = self.render(key, outcome, trim.messages_dropped);
         looped.annotate(&mut report);

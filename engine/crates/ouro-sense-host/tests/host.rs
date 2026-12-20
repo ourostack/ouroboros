@@ -55,7 +55,7 @@ fn pause_works_while_the_provider_is_rate_limited() {
     // A real message now hits the 429; the person is told once, then deduped by the ladder.
     client.send_inbound(&dm("k2", "hello")).unwrap();
     wait_for("outage notice", || rec.texts().len() == 2);
-    assert!(rec.texts()[1].contains("can't reach my model"));
+    assert!(rec.texts()[1].contains("couldn't reach my model"));
     client.send_inbound(&dm("k3", "hello again")).unwrap();
     assert!(rig.host.wait_idle(T));
     assert_eq!(rec.texts().len(), 2, "second outage notice is suppressed");
@@ -1191,7 +1191,7 @@ fn an_outage_notice_never_takes_the_answer_slot_a_replay_needs() {
     wait_for("outage notice", || rec.texts().len() == 1);
     assert!(rig.host.wait_idle(T));
     let key = "chat:chat-dm:o1";
-    assert!(rec.texts()[0].contains("can't reach my model"));
+    assert!(rec.texts()[0].contains("couldn't reach my model"));
     let notice_key = rec.outbound.lock().unwrap()[0].idempotency_key.clone();
     assert_eq!(notice_key, format!("notice:{key}:1:1"));
     assert_eq!(turn_status(&rig, key), Some(TurnStatus::Pending));
@@ -1233,7 +1233,7 @@ fn a_failure_that_cannot_be_retried_settles_its_turn_once() {
     client.send_inbound(&dm("f1", "do the thing")).unwrap();
     wait_for("error notice", || rec.texts().len() == 1);
     assert!(rig.host.wait_idle(T));
-    assert!(rec.texts()[0].contains("couldn't finish"));
+    assert!(rec.texts()[0].contains("couldn't recover"));
     let turn = rig.store.turn_attempt("chat:chat-dm:f1").unwrap().unwrap();
     assert_eq!(turn.status, TurnStatus::Completed);
     // Why it failed is kept on the turn and in its event: scrubbed, on one line, bounded.
@@ -1260,7 +1260,11 @@ fn a_failure_that_cannot_be_retried_settles_its_turn_once() {
     let (client, rec2) = connected(&rig, text_caps());
     std::thread::sleep(Duration::from_millis(100));
     assert!(rig.host.wait_idle(T));
-    assert_eq!(runs.load(Ordering::SeqCst), 1, "never replayed");
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        2,
+        "one recovery turn, never replayed"
+    );
     assert!(rec2.texts().is_empty());
     client.shutdown();
 }

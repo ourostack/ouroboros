@@ -37,6 +37,9 @@ pub struct TurnRequest {
     /// The `send_message` arguments that reach this conversation mid-turn, set only when a send
     /// there lands in this same session (not a thread of it, not through another transport).
     pub reply_to: Option<ReplyTo>,
+    /// Run without the conversation's stored history, appending what the turn says to it: a
+    /// recovery turn after a failure starts clean in case something stored caused it.
+    pub clean_context: bool,
 }
 
 /// Where `send_message` reaches a turn's own conversation.
