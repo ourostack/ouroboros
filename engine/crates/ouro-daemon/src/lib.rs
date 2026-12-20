@@ -3939,8 +3939,27 @@ impl Daemon {
             ) {
                 push_line(&mut evidence, &self.redactor.redact(&continuity));
             }
+            if let Some(owed) = arc_ref.and_then(|arc| self.owed_for_owner(arc, friend_id)) {
+                push_line(&mut evidence, &self.redactor.redact(&owed));
+            }
         }
         evidence
+    }
+
+    /// For the owner's turns: the chats that have owed an answer for more than ten minutes
+    /// ([`ouro_sense_host::host::owed_orientation`]), so the owner's agent knows without
+    /// being asked. `None` for anyone else, or when nothing has waited that long.
+    fn owed_for_owner(&self, arc: &ArcStore, friend_id: &str) -> Option<String> {
+        use ouro_sense_host::friends::FriendDirectory;
+        let owner = ouro_sense_host::friends::BundleFriends::new(self.bundle().root()).owner()?;
+        if owner.id != friend_id {
+            return None;
+        }
+        let now = self.clock.now_ms();
+        let chats = arc
+            .owed_inbound(now.saturating_sub(ouro_sense_host::host::OWED_WINDOW_MS))
+            .ok()?;
+        ouro_sense_host::host::owed_orientation(&chats, now)
     }
 
     /// A turn config with the lane's settings and no system prompt yet.
