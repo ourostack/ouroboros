@@ -163,6 +163,19 @@ pub fn is_reconcilable_approval_reply(reply: &TurnReply) -> bool {
     is_unknown_approval_reply(reply) || is_already_claimed_approval_reply(reply)
 }
 
+/// Something the harness noticed and records in the agent's friction queue on its own, such as
+/// a chat whose turns keep failing. Its text is already scrubbed of secrets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrictionNote {
+    /// The session the friction happened in.
+    pub session_id: String,
+    pub component: String,
+    pub symptom: String,
+    /// Same fingerprint, same record: a repeat adds an occurrence.
+    pub fingerprint: String,
+    pub evidence: String,
+}
+
 /// Runs a turn for the host. The host steers and cancels a running turn through the
 /// [`CancelToken`] it passes (`TurnRequest::cancel`, or `cancel` on resume): a runner that hands
 /// that token to the turn loop gets live steering and barge-in with nothing more to do. Guidance
@@ -198,6 +211,10 @@ pub trait TurnRunner: Send + Sync {
             checkpoint_already_claimed,
         }
     }
+
+    /// Records `note` where the agent's `report_friction` tool writes. A runner with no friction
+    /// queue drops it.
+    fn report_friction(&self, _note: &FrictionNote) {}
 }
 
 /// Runs the `ouro_core` turn loop with per-conversation in-memory history.
