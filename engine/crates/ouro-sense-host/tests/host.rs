@@ -595,6 +595,12 @@ fn a_probe_reaches_a_connected_sense_and_its_unsupported_answer_is_no_answer() {
         rig.host.probe("voice"),
         Err("token endpoint answered 401".into())
     );
+    *rec.probe.lock().unwrap() = Some(Err("unknown method `sense.probe`".into()));
+    assert_eq!(
+        rig.host.probe("voice"),
+        Ok(None),
+        "a sense older than sense.probe"
+    );
     client.shutdown();
 }
 
