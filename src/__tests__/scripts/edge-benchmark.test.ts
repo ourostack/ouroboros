@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest"
+import { spawnSync } from "child_process"
 import * as path from "path"
 
-const bench = require(path.resolve(__dirname, "../../../.github/scripts/edge-benchmark.cjs"))
+const script = path.resolve(__dirname, "../../../.github/scripts/edge-benchmark.cjs")
+const bench = require(script)
 
 describe("edge-benchmark", () => {
   it("parses run and report flags, numbers as numbers", () => {
@@ -181,6 +183,8 @@ describe("edge-benchmark ratchet", () => {
       expect(baseline.cli.wallMs).toBe(170)
       expect(baseline.install.packages).toBe(44)
       expect(baseline.host).toEqual(linuxArm)
+      fs.writeFileSync(path.join(dir, "failed.json"), JSON.stringify({ errors: ["cli: failed"] }))
+      expect(bench.readBaseline(dir).errors).toEqual(["cli: failed"])
       expect(bench.ratchetViolations(run(linuxArm, { cli: { wallMs: 175 } }), baseline)).toEqual([])
       expect(bench.ratchetViolations(run(linuxArm, { cli: { wallMs: 300 } }), baseline).map((row: { key: string }) => row.key)).toEqual(["cli.wallMs"])
     } finally {
@@ -212,6 +216,47 @@ describe("edge-benchmark ratchet", () => {
     } finally {
       process.stdout.write = stdout
       process.exitCode = exitCode
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it("never accepts an incomplete comparison, but still reports a standalone run", () => {
+    const fs = require("fs") as typeof import("fs")
+    const os = require("os") as typeof import("os")
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "edge-report-"))
+    const write = (name: string, data: unknown) => {
+      const file = path.join(dir, name)
+      fs.writeFileSync(file, JSON.stringify(data))
+      return file
+    }
+    const complete = run(linuxArm, { cli: { wallMs: 190, modules: 500 } })
+    const good = write("good.json", complete)
+    const partial = write("partial.json", run(linuxArm, { cli: { modules: 500 } }))
+    const failed = write("failed.json", { ...complete, errors: ["stack: failed to start"] })
+    const empty = write("empty.json", run(linuxArm, {}))
+    const report = (...args: string[]) => spawnSync(process.execPath, [script, "report", ...args], { encoding: "utf8" })
+    try {
+      const standalone = report("--current", good)
+      expect(standalone.status).toBe(0)
+      expect(standalone.stdout).toContain("No baseline yet.")
+      expect(standalone.stdout).not.toContain("Ratchet:")
+      for (const [current, baseline, reason] of [
+        [good, path.join(dir, "missing.json"), "baseline"],
+        [empty, empty, "metrics"],
+        [good, partial, "wall time"],
+        [partial, good, "wall time"],
+        [failed, good, "stack: failed to start"],
+        [good, failed, "stack: failed to start"],
+      ]) {
+        const result = report("--current", current, "--baseline", baseline, "--gate", "on", "--accepted", "label")
+        expect(result.status, reason).toBe(1)
+        expect(result.stdout).toContain(reason)
+        expect(result.stdout).not.toContain("Ratchet: holds")
+      }
+      const hold = report("--current", good, "--baseline", good, "--gate", "on")
+      expect(hold.status).toBe(0)
+      expect(hold.stdout).toContain("Ratchet: holds")
+    } finally {
       fs.rmSync(dir, { recursive: true, force: true })
     }
   })

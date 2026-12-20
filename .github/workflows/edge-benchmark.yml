@@ -66,6 +66,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/pack/${{ matrix.side }}"
           npm pack --pack-destination "$RUNNER_TEMP/pack/${{ matrix.side }}"
+          test -s "$RUNNER_TEMP/pack/${{ matrix.side }}/"*.tgz
           git rev-parse --short HEAD > "$RUNNER_TEMP/pack/${{ matrix.side }}/commit"
 
       - name: Check for an engine-only pull request
@@ -128,6 +129,7 @@ jobs:
       - name: Measure
         run: |
           pack="$RUNNER_TEMP/pack"
+          test -s "$pack"/change/*.tgz
           bench=(node .github/scripts/edge-benchmark.cjs run --tarball "$(ls "$pack"/change/*.tgz)" --out "$RUNNER_TEMP/edge-benchmark.json")
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
             test -s "$pack"/base/*.tgz
