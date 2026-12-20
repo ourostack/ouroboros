@@ -491,9 +491,7 @@ fn is_sqlite_busy(err: &ArcError) -> bool {
     )
 }
 
-/// Retries an open-time SQLite operation when SQLite returns `SQLITE_BUSY`/`SQLITE_LOCKED`
-/// immediately without invoking `busy_timeout` (for example, the SHARED-to-EXCLUSIVE upgrade
-/// deadlock when two connections race to switch a new database into WAL mode).
+/// Retry only lock contention during setup, including WAL upgrades that skip SQLite's busy handler.
 fn retry_on_busy<T>(
     conn: &mut Connection,
     deadline: Instant,
@@ -502,7 +500,9 @@ fn retry_on_busy<T>(
     let mut backoff = OPEN_RETRY_INITIAL_BACKOFF;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        conn.busy_timeout(remaining.max(Duration::from_millis(1)))?;
+        // Another opener can finish migrating and start writing records while we wait for
+        // BEGIN IMMEDIATE. Leave time to reread user_version and skip the write lock.
+        conn.busy_timeout(remaining.min(OPEN_RETRY_MAX_BACKOFF))?;
         match op(conn) {
             Ok(value) => return Ok(value),
             Err(err) if is_sqlite_busy(&err) => {
@@ -519,7 +519,10 @@ fn retry_on_busy<T>(
     }
 }
 
-fn enable_wal_mode(conn: &mut Connection) -> Result<()> {
+fn configure_connection(conn: &mut Connection) -> Result<()> {
+    // Setting synchronous reads the schema, so it can hit a lock before the first WAL query.
+    conn.pragma_update(None, "synchronous", "FULL")?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
     let current: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
     let mode = if current.eq_ignore_ascii_case("wal") {
         current
@@ -542,11 +545,8 @@ impl ArcStore {
             std::fs::create_dir_all(parent).map_err(|e| io_err(parent, e))?;
         }
         let mut conn = Connection::open(path)?;
-        conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
-        conn.pragma_update(None, "synchronous", "FULL")?;
-        conn.pragma_update(None, "foreign_keys", "ON")?;
         let deadline = Instant::now() + SQLITE_BUSY_TIMEOUT;
-        retry_on_busy(&mut conn, deadline, enable_wal_mode)?;
+        retry_on_busy(&mut conn, deadline, configure_connection)?;
         retry_on_busy(&mut conn, deadline, schema::migrate)?;
         conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
         Ok(Self {
@@ -769,6 +769,47 @@ fn convert<T: DeserializeOwned>(kind: &str, r: Record) -> Result<Record<T>> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opening_rechecks_the_schema_while_the_next_writer_holds_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ouro.db");
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch("PRAGMA journal_mode = WAL; BEGIN IMMEDIATE;")
+            .unwrap();
+        writer
+            .pragma_update(None, "user_version", schema::SCHEMA_VERSION)
+            .unwrap();
+        let mut opener = Connection::open(&path).unwrap();
+        let mut published = false;
+        retry_on_busy(&mut opener, Instant::now() + SQLITE_BUSY_TIMEOUT, |conn| {
+            let result = schema::migrate(conn);
+            if !published {
+                assert!(result.as_ref().is_err_and(is_sqlite_busy));
+                // Publish the migration between attempts, then keep the write lock for a new record.
+                writer.execute_batch("COMMIT; BEGIN IMMEDIATE;")?;
+                published = true;
+            }
+            result
+        })
+        .unwrap();
+        assert_eq!(
+            schema::read_version(&opener).unwrap(),
+            schema::SCHEMA_VERSION
+        );
+    }
+
+    #[test]
+    fn an_expired_open_returns_the_lock_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ouro.db");
+        let holder = Connection::open(&path).unwrap();
+        holder.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let mut opener = Connection::open(&path).unwrap();
+        let err = retry_on_busy(&mut opener, Instant::now(), configure_connection).unwrap_err();
+        assert!(is_sqlite_busy(&err), "{err}");
+    }
 
     #[test]
     fn open_configures_sqlite_busy_timeout() {
