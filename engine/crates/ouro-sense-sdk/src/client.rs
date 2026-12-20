@@ -577,20 +577,10 @@ fn run_connection(shared: &Arc<Shared>, connection: Connection) -> ConnectionEnd
 }
 
 fn heartbeat_loop(shared: &Shared, conn: &Conn, stop: &(Mutex<bool>, Condvar), interval: Duration) {
-    let (flag, cv) = stop;
     loop {
-        let mut stopped = lock(flag);
-        if *stopped {
+        if !beat_due(stop, interval) {
             return;
         }
-        stopped = match cv.wait_timeout(stopped, interval) {
-            Ok((g, _)) => g,
-            Err(e) => e.into_inner().0,
-        };
-        if *stopped {
-            return;
-        }
-        drop(stopped);
         let report = {
             let st = lock(&shared.state);
             HealthReport {
@@ -605,6 +595,20 @@ fn heartbeat_loop(shared: &Shared, conn: &Conn, stop: &(Mutex<bool>, Condvar), i
         }
         shared.bump("heartbeats");
     }
+}
+
+/// Waits out one heartbeat interval. `false` once the heartbeat is told to stop.
+fn beat_due(stop: &(Mutex<bool>, Condvar), interval: Duration) -> bool {
+    let (flag, cv) = stop;
+    let stopped = lock(flag);
+    if *stopped {
+        return false;
+    }
+    let stopped = match cv.wait_timeout(stopped, interval) {
+        Ok((g, _)) => g,
+        Err(e) => e.into_inner().0,
+    };
+    !*stopped
 }
 
 fn parse<T: DeserializeOwned>(params: &Value) -> Result<T, RpcError> {
@@ -775,4 +779,57 @@ fn run_action(shared: &Arc<Shared>, conn: &Arc<Conn>, request: ActionRequest) {
 
 fn send_result(conn: &Conn, result: &ActionResult) {
     conn.send(&Frame::notification(method::ACTION_RESULT, result));
+}
+
+#[cfg(test)]
+mod heartbeat_tests {
+    use super::*;
+
+    const WAIT: Duration = Duration::from_secs(5);
+
+    fn waiting(interval: Duration) -> (Arc<(Mutex<bool>, Condvar)>, mpsc::Receiver<bool>) {
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let (tx, rx) = mpsc::channel();
+        let waiter = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let _ = tx.send(beat_due(&waiter, interval));
+        });
+        (stop, rx)
+    }
+
+    #[test]
+    fn a_wake_that_is_not_a_stop_does_not_bring_the_beat_forward() {
+        let (stop, beat) = waiting(Duration::from_secs(60));
+        // Wake the heartbeat again and again without stopping it, as a spurious wakeup would.
+        let until = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < until {
+            stop.1.notify_all();
+            assert!(
+                beat.try_recv().is_err(),
+                "a beat went out before its interval"
+            );
+            std::thread::yield_now();
+        }
+        assert!(
+            beat.try_recv().is_err(),
+            "a beat went out before its interval"
+        );
+
+        // A stop still ends the wait at once, with no beat.
+        *lock(&stop.0) = true;
+        stop.1.notify_all();
+        assert_eq!(beat.recv_timeout(WAIT), Ok(false));
+    }
+
+    #[test]
+    fn a_beat_is_due_once_its_interval_passes() {
+        let (_stop, beat) = waiting(Duration::from_millis(20));
+        assert_eq!(beat.recv_timeout(WAIT), Ok(true));
+    }
+
+    #[test]
+    fn a_stopped_heartbeat_never_waits() {
+        let stop = (Mutex::new(true), Condvar::new());
+        assert!(!beat_due(&stop, Duration::from_secs(60)));
+    }
 }

@@ -453,15 +453,9 @@ fn send_outbound(
     if !host.push(method::OUTBOUND, &out, Some(id)) {
         return Err("host.push returned false".into());
     }
-    match host.recv(Duration::from_secs(3)) {
-        Some(Frame::Response {
-            id: got_id,
-            outcome,
-        }) if got_id == id => Ok(outcome),
-        other => Err(format!(
-            "expected response frame for id {id}, got {other:?}"
-        )),
-    }
+    // Other frames the sense sends meanwhile, such as a `sense.health` beat, are kept for later.
+    host.recv_response(id, Duration::from_secs(3))
+        .ok_or_else(|| format!("no response frame for id {id} within 3s"))
 }
 
 #[test]
