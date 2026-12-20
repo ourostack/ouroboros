@@ -866,7 +866,7 @@ pub fn runtime_diagnostics(
             ),
             RepairActor::AgentRunnable,
             format!(
-                "fix what the error names (for a model the provider does not offer, `ouro-v2 doctor --bundle {root}` lists the ones it does and `ouro use` picks one), restart the daemon ({restart}), then ask the person to send the message again"
+                "fix what the error names (for a model the provider does not offer, `ouro-v2 doctor --bundle {root}` lists the ones it does and `ouro use` picks one), restart the daemon ({restart}). The messages stay owed: a daemon on a new build answers them on its own, and the next turn in that chat answers them with its own message; don't ask the person to send them again"
             ),
         ));
     }
