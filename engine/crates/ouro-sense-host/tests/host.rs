@@ -640,7 +640,7 @@ fn call_control_actions_need_a_trusted_approver_and_barge_in_cancels() {
         "held until authorized"
     );
 
-    let ids = ouro_sense_host::friends::StaticFriends(vec![common::friend(
+    let ids = ouro_sense_host::friends::StaticFriends(vec![common::owner_friend(
         "carol",
         Trust::Family,
         "phone",
@@ -1566,7 +1566,7 @@ fn wait_idle_waits_for_already_answered_recovery_to_emit_before_returning() {
     let host = Host::new(HostParts {
         config: common::config(dir.path()),
         store: store.clone(),
-        friends: Arc::new(StaticFriends(vec![common::friend(
+        friends: Arc::new(StaticFriends(vec![common::owner_friend(
             "alice",
             Trust::Family,
             "chat-dm",

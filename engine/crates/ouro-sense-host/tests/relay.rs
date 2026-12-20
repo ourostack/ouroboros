@@ -261,7 +261,7 @@ fn the_same_text_to_the_same_chat_goes_once_per_window() {
     let host = Host::new(HostParts {
         config: config(dir.path()),
         store,
-        friends: Arc::new(StaticFriends(vec![friend(
+        friends: Arc::new(StaticFriends(vec![owner_friend(
             "alice",
             Trust::Family,
             "chat-dm",

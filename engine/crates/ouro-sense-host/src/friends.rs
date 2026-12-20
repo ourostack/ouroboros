@@ -123,6 +123,27 @@ pub struct FriendRecord {
     pub trust_level: Trust,
     #[serde(default)]
     pub external_ids: Vec<ExternalId>,
+    /// `human` or `agent`, as the bundle's record says; absent on older records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+}
+
+impl FriendRecord {
+    /// Whether this record can be the owner: a Family human with an id on this machine's own
+    /// account (provider `local`).
+    fn could_own(&self) -> bool {
+        self.trust_level == Trust::Family
+            && self.kind.as_deref() == Some("human")
+            && self.external_ids.iter().any(|e| e.provider == "local")
+    }
+}
+
+/// The one friend who owns the agent among `records`: the only Family human with a `local`
+/// id. None when no record, or more than one person, qualifies.
+pub fn owner_of(records: impl IntoIterator<Item = FriendRecord>) -> Option<FriendRecord> {
+    let mut owners = records.into_iter().filter(FriendRecord::could_own);
+    let first = owners.next()?;
+    owners.all(|o| o.id == first.id).then_some(first)
 }
 
 pub trait FriendDirectory: Send + Sync {
@@ -135,6 +156,14 @@ pub trait FriendDirectory: Send + Sync {
 
     fn lookup(&self, transport: &str, external_id: &str) -> Option<FriendRecord> {
         self.lookup_in_tenant(transport, external_id, None)
+    }
+
+    /// Every record the directory holds.
+    fn records(&self) -> Vec<FriendRecord>;
+
+    /// The friend who owns the agent (see [`owner_of`]).
+    fn owner(&self) -> Option<FriendRecord> {
+        owner_of(self.records())
     }
 }
 
@@ -157,6 +186,10 @@ impl FriendDirectory for StaticFriends {
             })
             .cloned()
     }
+
+    fn records(&self) -> Vec<FriendRecord> {
+        self.0.clone()
+    }
 }
 
 /// Reads `<bundle>/friends/*.json` on every lookup so trust changes apply to the next message.
@@ -173,6 +206,24 @@ impl BundleFriends {
     }
 }
 
+impl BundleFriends {
+    /// Every readable record, in file-name order.
+    fn read_all(&self) -> Vec<FriendRecord> {
+        let Ok(dir) = std::fs::read_dir(&self.dir) else {
+            return Vec::new();
+        };
+        let mut entries: Vec<_> = dir.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        entries
+            .into_iter()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+            .filter_map(|p| std::fs::read_to_string(p).ok())
+            .filter_map(|text| serde_json::from_str::<FriendRecord>(&text).ok())
+            .collect()
+    }
+}
+
 impl FriendDirectory for BundleFriends {
     fn lookup_in_tenant(
         &self,
@@ -180,27 +231,15 @@ impl FriendDirectory for BundleFriends {
         external_id: &str,
         tenant: Option<&str>,
     ) -> Option<FriendRecord> {
-        let mut entries: Vec<_> = std::fs::read_dir(&self.dir).ok()?.flatten().collect();
-        entries.sort_by_key(|e| e.file_name());
-        for entry in entries {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            let Ok(text) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            let Ok(record) = serde_json::from_str::<FriendRecord>(&text) else {
-                continue;
-            };
-            if record
+        self.read_all().into_iter().find(|record| {
+            record
                 .external_ids
                 .iter()
                 .any(|e| e.matches(transport, external_id, tenant))
-            {
-                return Some(record);
-            }
-        }
-        None
+        })
+    }
+
+    fn records(&self) -> Vec<FriendRecord> {
+        self.read_all()
     }
 }

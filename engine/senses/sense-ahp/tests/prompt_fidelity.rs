@@ -189,6 +189,7 @@ impl Rig {
         )];
         let store = ArcStore::open_bundle(bundle.path()).unwrap();
         let friends = StaticFriends(vec![FriendRecord {
+            kind: None,
             id: "owner".into(),
             name: "Owner".into(),
             trust_level: Trust::Family,
