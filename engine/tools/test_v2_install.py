@@ -65,8 +65,9 @@ class LocalInstall(unittest.TestCase):
 
     def test_shallow_and_source_archive_builds_never_guess_ancestry_from_a_release_label(self):
         old = self.git("rev-parse", "HEAD")
+        fork = self.commit("fork point")
         self.commit("fix")
-        self.git("clone", "--quiet", "--depth=1", self.src.as_uri(), "../shallow")
+        self.git("clone", "--quiet", "--depth=2", self.src.as_uri(), "../shallow")
         self.src = self.root / "shallow"
         self.git("fetch", "--quiet", "--depth=1", "origin", old)
         self.git("checkout", "--quiet", old)
@@ -77,6 +78,11 @@ class LocalInstall(unittest.TestCase):
         self.assertEqual(data["commit"], old)
         self.assertIsNone(data["on_main"])
         self.assertEqual(self.install().returncode, 1)
+        self.git("checkout", "--quiet", fork)
+        self.commit("unmerged")
+        self.build()
+        data = json.loads(self.run_in_repo(self.built, "--version", "--json").stdout)["data"]
+        self.assertIs(data["on_main"], False, "both sides back to the fork are present")
         (self.src / ".git").rename(self.root / "saved-git")
         self.build()
         data = json.loads(self.run_in_repo(self.built, "--version", "--json").stdout)["data"]

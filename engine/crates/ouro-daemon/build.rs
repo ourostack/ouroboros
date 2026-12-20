@@ -26,6 +26,21 @@ fn watch(name: &str) {
     }
 }
 
+fn complete_range(commit: &str, tip: &str) -> bool {
+    if git(&["rev-parse", "--is-shallow-repository"]).as_deref() == Some("false") {
+        return true;
+    }
+    // A shallow boundary before the common history doesn't affect the answer. If either
+    // divergent side hits a parentless commit (or our walk limit), we can't prove a negative.
+    git(&[
+        "rev-list",
+        "--parents",
+        "--max-count=129",
+        &format!("{commit}...{tip}"),
+    ])
+    .is_some_and(|log| log.lines().count() < 129 && log.lines().all(|line| line.contains(' ')))
+}
+
 fn main() {
     println!("cargo:rerun-if-env-changed=OURO_V2_VERSION");
     for path in [
@@ -82,9 +97,7 @@ fn main() {
             base = bases.clone().filter(|s| s.lines().count() == 1);
             if base.as_ref() == Some(commit) {
                 on_main = Some(true);
-            } else if bases.is_some()
-                && git(&["rev-parse", "--is-shallow-repository"]).as_deref() == Some("false")
-            {
+            } else if bases.is_some() && complete_range(commit, tip) {
                 on_main = Some(false);
                 if let Some(log) = git(&["rev-list", "--max-count=64", &format!("{commit}..{tip}")])
                 {
@@ -102,7 +115,7 @@ fn main() {
     }
     if env::var("PROFILE").as_deref() == Ok("release") && (head != main || dirty == Some(true)) {
         println!(
-            "cargo:warning=This build is not the clean origin/main tip. Test it in target/; use `ouro-v2 update` to install a release."
+            "cargo:warning=This build isn't verified as the clean origin/main tip. Test it in target/; use `ouro-v2 update` to install a release."
         );
     }
     let build = json!({
