@@ -14,6 +14,7 @@ pub mod installation;
 pub mod mcp_bridge;
 pub mod mcp_client;
 pub mod memory_tools;
+pub mod now_board;
 pub mod obligations;
 pub mod outbound_record;
 pub mod providers;
@@ -22,6 +23,7 @@ pub mod schedule_tools;
 pub mod scheduler;
 pub mod sense_bridge;
 pub mod sense_checks;
+pub mod steering;
 pub mod synthetic;
 pub mod tools;
 pub mod upkeep;
@@ -83,6 +85,7 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use steering::Steering;
 
 pub use control_api::{
     ControlClient, ControlConfig, ControlServer, DaemonDescriptor, EventBus, read_descriptor,
@@ -517,7 +520,7 @@ impl TurnMailbox {
 }
 
 /// A turn running on a token the daemon made.
-struct OwnTurn {
+pub(crate) struct OwnTurn {
     token: CancelToken,
     transport: String,
     attempt: Option<u32>,
@@ -539,7 +542,7 @@ impl OwnTurnListing<'_> {
         if std::mem::replace(&mut self.settled, true) {
             return 0;
         }
-        self.daemon.own_turns().remove(&self.session);
+        self.daemon.steering.own().remove(&self.session);
         let missed = self.token.take_steering().len();
         if missed > 0 {
             self.daemon.sink.emit(
@@ -591,9 +594,9 @@ pub struct Daemon {
     sense_host: Arc<Mutex<Option<Host>>>,
     /// Per-session serialization locks across CLI, Control API, Sense Host, MCP, ACP, and Scheduler.
     session_locks: SessionLocks,
-    /// The turns running now on tokens the daemon made, by canonical session: what
-    /// [`Daemon::steer_turn`] reaches besides the sense host's turns.
-    own_turns: Mutex<HashMap<String, OwnTurn>>,
+    /// The turns running now, and how to steer one: [`Daemon::steer_turn`] and the
+    /// `steer_session` tool share it.
+    steering: Arc<Steering>,
     /// Per-lane executors for work the daemon starts on its own (`run_habit_now` inside a
     /// turn): installed by the control server, or adopted from the first live turn.
     lanes: Arc<Mutex<Option<LaneExecutorRegistry>>>,
@@ -754,7 +757,7 @@ fn record_session_id(bundle_root: &Path, session: &str) -> std::result::Result<(
 
 /// The canonical id of the session saved under file name `name`: the id recorded for it, when
 /// `name` is a hashed stand-in for one; otherwise `None`, and `name` is the id itself.
-fn recorded_session_id(bundle_root: &Path, name: &str) -> Option<String> {
+pub(crate) fn recorded_session_id(bundle_root: &Path, name: &str) -> Option<String> {
     // A stand-in is itself a plain file name ending in `-` and 8 lowercase hex digits.
     if sanitize(name) != name {
         return None;
@@ -1746,13 +1749,15 @@ impl Daemon {
             Arc::clone(&credentials),
             Arc::clone(&redactor),
         ));
+        let sink = Arc::new(MemorySink::default());
+        let sense_host = Arc::new(Mutex::new(None));
         Ok(Self {
             watcher: Mutex::new(BundleWatcher::new(bundle.clone())),
             versions: BundleVersion::new(bundle, extensions),
             workspace_root,
             clock,
             redactor,
-            sink: Arc::new(MemorySink::default()),
+            sink: Arc::clone(&sink),
             sandbox: OnceLock::new(),
             credentials,
             mcp_tools,
@@ -1761,9 +1766,9 @@ impl Daemon {
             policy: PolicyEngine::default(),
             state: OnceLock::new(),
             state_init: Mutex::new(()),
-            sense_host: Arc::new(Mutex::new(None)),
+            sense_host: Arc::clone(&sense_host),
             session_locks: Arc::new(Mutex::new(HashMap::new())),
-            own_turns: Mutex::new(HashMap::new()),
+            steering: Arc::new(Steering::new(sense_host, sink)),
             lanes: Arc::new(Mutex::new(None)),
             lane_lookup: Mutex::new(CredentialLookup::default()),
             habit_runner_slot: HabitRunnerSlot::new(),
@@ -2030,6 +2035,7 @@ impl Daemon {
                 mcp_tools: Arc::clone(&self.mcp_tools),
                 runtime_info: self.runtime_introspection(),
                 session_locks: Arc::clone(&self.session_locks),
+                steering: Some(Arc::clone(&self.steering)),
                 shell_config: self.bundle().agent.shell.clone(),
                 extra: self.extra_tools.clone(),
             },
@@ -3399,12 +3405,6 @@ impl Daemon {
         lock.try_lock().is_err()
     }
 
-    fn own_turns(&self) -> std::sync::MutexGuard<'_, HashMap<String, OwnTurn>> {
-        self.own_turns
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-    }
-
     /// The token a turn in `session` runs on. A daemon-made one is listed for steering until
     /// the returned listing is settled or dropped; the caller holds `session`'s lock throughout.
     fn open_mailbox(
@@ -3416,7 +3416,7 @@ impl Daemon {
             TurnMailbox::Caller(token) => (token, None),
             TurnMailbox::Own { transport, attempt } => {
                 let token = CancelToken::new();
-                self.own_turns().insert(
+                self.steering.own().insert(
                     session.to_string(),
                     OwnTurn {
                         token: token.clone(),
@@ -3436,33 +3436,11 @@ impl Daemon {
         }
     }
 
-    /// Every turn running now, oldest first: the sense host's conversations (as
-    /// [`Host::active_turns_snapshot`] lists them; `sense_host`, else the attached one) and the
-    /// turns the daemon runs itself, such as Control API messages and scheduled habits. Each
-    /// names the `session_id` that [`Self::steer_turn`] takes.
+    /// Every turn running now, oldest first: the sense host's conversations (`sense_host`, else
+    /// the attached one) and the turns the daemon runs itself, such as Control API messages and
+    /// scheduled habits. Each names the `session_id` that [`Self::steer_turn`] takes.
     pub fn active_turns(&self, sense_host: Option<&Host>) -> Vec<ActiveTurn> {
-        let attached = sense_host.is_none().then(|| self.sense_host()).flatten();
-        let mut turns = sense_host
-            .or(attached.as_ref())
-            .map(Host::active_turns_snapshot)
-            .unwrap_or_default();
-        turns.extend(self.own_turns().iter().map(|(session, turn)| ActiveTurn {
-            transport: turn.transport.clone(),
-            conversation_id: session.clone(),
-            session_id: session.clone(),
-            attempt: turn.attempt,
-            started_ms: turn.started_ms,
-            queued_count: 0,
-            steerable: !turn.token.is_cancelled(),
-        }));
-        turns.sort_by(|a, b| {
-            (a.started_ms, &a.transport, &a.session_id).cmp(&(
-                b.started_ms,
-                &b.transport,
-                &b.session_id,
-            ))
-        });
-        turns
+        self.steering.active(sense_host)
     }
 
     /// Queues `guidance` for the turn running in `session`: the turn sees it as the person's
@@ -3476,42 +3454,9 @@ impl Daemon {
         session: &str,
         guidance: &str,
     ) -> std::result::Result<SteerReceipt, SteerError> {
-        if guidance.trim().is_empty() {
-            return Err(SteerError::Blank);
-        }
-        let session = self.canonical_session(session).into_owned();
-        // A turn the daemon runs holds the session's lock, so a sense-host turn listed for the
-        // same session is still waiting behind it: the daemon's own turn is the running one.
-        let steered = self
-            .own_turns()
-            .get(&session)
-            .filter(|turn| !turn.token.is_cancelled())
-            .map(|turn| {
-                turn.token.steer(guidance);
-                turn.transport.clone()
-            });
-        if let Some(transport) = steered {
-            self.sink.emit(
-                TelemetryEvent::new("daemon", "turn_steered", Level::Info, self.clock.now_ms())
-                    .attr("session_id", session.as_str())
-                    .attr("transport", transport)
-                    .attr("count", 1),
-            );
-            return Ok(SteerReceipt {
-                session_id: session,
-            });
-        }
-        let attached = sense_host.is_none().then(|| self.sense_host()).flatten();
-        if let Some(host) = sense_host.or(attached.as_ref()) {
-            let running = host
-                .active_turns_snapshot()
-                .into_iter()
-                .find(|turn| turn.session_id == session && turn.steerable);
-            if let Some(turn) = running {
-                return host.steer_active_turn(&turn.transport, &turn.conversation_id, guidance);
-            }
-        }
-        Err(SteerError::NotSteerable(session))
+        let session = self.canonical_session(session);
+        self.steering
+            .steer(sense_host, &session, guidance, self.clock.now_ms())
     }
 
     fn history_path(&self, session: &str) -> PathBuf {
@@ -3916,20 +3861,20 @@ impl Daemon {
     /// never in `system`.
     fn turn_evidence(&self, req: &TurnRequest) -> String {
         let mut evidence = self.volatile_context(req);
-        if let Some(friend_id) = req
+        let opened_arc;
+        let arc_ref = match self.state.get() {
+            Some(s) => Some(s.arc.as_ref()),
+            None => {
+                opened_arc = self.open_arc_readonly().ok().flatten();
+                opened_arc.as_ref()
+            }
+        };
+        let friend = req
             .friend_id
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let opened_arc;
-            let arc_ref = match self.state.get() {
-                Some(s) => Some(s.arc.as_ref()),
-                None => {
-                    opened_arc = self.open_arc_readonly().ok().flatten();
-                    opened_arc.as_ref()
-                }
-            };
+            .filter(|s| !s.is_empty());
+        if let Some(friend_id) = friend {
             if let Some(continuity) = friend_context::build_turn_continuity_context(
                 self.bundle().root(),
                 arc_ref,
@@ -3941,6 +3886,23 @@ impl Daemon {
             }
             if let Some(owed) = arc_ref.and_then(|arc| self.owed_for_owner(arc, friend_id)) {
                 push_line(&mut evidence, &self.redactor.redact(&owed));
+            }
+        }
+        // A sub-agent works on its parent's task; the parent's turn carries the board.
+        if req.transport.as_deref() != Some("subagent")
+            && let Some(arc) = arc_ref
+        {
+            let session = self.canonical_session(&req.session);
+            let board = now_board::read_now_board(
+                arc,
+                self.bundle().root(),
+                &self.active_turns(None),
+                &session,
+                friend,
+                self.clock.now_ms(),
+            );
+            if let Some(text) = board.render() {
+                push_line(&mut evidence, &self.redactor.redact(&text));
             }
         }
         evidence

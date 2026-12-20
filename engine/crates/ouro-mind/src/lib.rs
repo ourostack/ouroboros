@@ -11,6 +11,7 @@ pub mod desk;
 pub mod diagnostics;
 mod fsutil;
 mod migration;
+pub mod now;
 pub mod prompt;
 pub mod scheduler_settings;
 pub mod testing;
