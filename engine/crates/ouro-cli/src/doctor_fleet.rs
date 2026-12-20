@@ -53,6 +53,15 @@ impl Member {
     }
 }
 
+/// The fleet's `infra` entries ([`crate::doctor_infra`]), none when the file has none.
+pub(crate) fn read_infra(path: &Path) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v["infra"].as_array().cloned())
+        .unwrap_or_default()
+}
+
 /// Where the fleet list lives.
 pub(crate) fn fleet_path(home: &Path) -> PathBuf {
     home.join(".ouro-cli").join("fleet.json")
@@ -278,15 +287,32 @@ fn check_member(m: &Member, home: Option<&Path>, probe: bool) -> Vec<Line> {
 }
 
 /// `fleet: all green` or `fleet: N of M agents red`, then `  agent  area  green|red  says`.
-pub(crate) fn render(results: &[(Member, Vec<Line>)]) -> Vec<String> {
-    let red_agents = results
+/// The row the `infra` lines sit under.
+const INFRA: &str = "infra";
+
+/// "all 3 agents green", or "2 of 3 agents red", then how the infra fared when there is any.
+fn headline(results: &[(Member, Vec<Line>)]) -> String {
+    let (infra, agents): (Vec<_>, Vec<_>) = results.iter().partition(|(m, _)| m.agent == INFRA);
+    let red = agents
         .iter()
         .filter(|(_, l)| l.iter().any(|l| !l.ok))
         .count();
-    let head = match red_agents {
-        0 => format!("fleet: all {} agents green", results.len()),
-        n => format!("fleet: {n} of {} agents red", results.len()),
+    let mut head = match red {
+        0 => format!("all {} agents green", agents.len()),
+        n => format!("{n} of {} agents red", agents.len()),
     };
+    if let Some((_, lines)) = infra.first() {
+        let red = lines.iter().filter(|l| !l.ok).count();
+        head += &match red {
+            0 => ", infra green".to_string(),
+            n => format!(", {n} of {} infra checks red", lines.len()),
+        };
+    }
+    head
+}
+
+pub(crate) fn render(results: &[(Member, Vec<Line>)]) -> Vec<String> {
+    let head = format!("fleet: {}", headline(results));
     let name_w = results
         .iter()
         .map(|(m, _)| m.agent.len())
@@ -343,13 +369,31 @@ pub(crate) fn check_all(
 /// The outcome for `doctor --all`, or `doctor --agent <name>` for one fleet member.
 /// With `tell`, that agent hears each line that turned red since it was last told
 /// ([`crate::doctor_tell`]); `data.told` says what was sent.
+/// `infra` entries add one `infra` row per service the agents depend on.
 pub(crate) fn outcome(
     members: &[Member],
+    infra: &[Value],
     home: Option<&Path>,
     probe: bool,
     tell: Option<&str>,
 ) -> (OutcomeBuilder, String) {
-    let results = check_all(members, home, probe);
+    let mut results = check_all(members, home, probe);
+    if !infra.is_empty() {
+        let lines = infra
+            .iter()
+            .map(|e| crate::doctor_infra::check(e, home))
+            .collect();
+        results.push((
+            Member {
+                agent: INFRA.into(),
+                ssh: None,
+                bundle: None,
+                binary: None,
+                v1: false,
+            },
+            lines,
+        ));
+    }
     let told = tell
         .map(|t| crate::doctor_tell::tell(t, members, &results, home.unwrap_or(Path::new("~"))));
     let red = results
@@ -357,11 +401,7 @@ pub(crate) fn outcome(
         .filter(|(_, l)| l.iter().any(|l| !l.ok))
         .count();
     let text = render(&results).join("\n");
-    let summary = if red == 0 {
-        format!("all {} agents green", results.len())
-    } else {
-        format!("{red} of {} agents red", results.len())
-    };
+    let summary = headline(&results);
     let mut out = OutcomeBuilder::done("doctor", &summary);
     out.target = Some(AxRef {
         kind: "fleet".into(),
@@ -404,6 +444,28 @@ mod tests {
             binary: None,
             v1: false,
         }
+    }
+
+    #[test]
+    fn infra_is_counted_apart_from_the_agents() {
+        let line = |ok| Line {
+            area: "a".into(),
+            ok,
+            says: "s".into(),
+            fix: None,
+            actor: None,
+        };
+        let results = vec![
+            (member("slugger", None), vec![line(true)]),
+            (member(INFRA, None), vec![line(true), line(false)]),
+        ];
+        assert_eq!(
+            headline(&results),
+            "all 1 agents green, 1 of 2 infra checks red"
+        );
+        assert_eq!(headline(&results[..1]), "all 1 agents green");
+        let results = vec![(member(INFRA, None), vec![line(true)])];
+        assert_eq!(headline(&results), "all 0 agents green, infra green");
     }
 
     #[test]
@@ -509,7 +571,7 @@ mod tests {
         .unwrap();
         std::fs::write(root.join("psyche/SOUL.md"), "hi").unwrap();
         m.bundle = Some(root.to_string_lossy().into_owned());
-        let (out, text) = outcome(&[m], None, false, None);
+        let (out, text) = outcome(&[m], &[], None, false, None);
         assert!(!out.findings, "{text}");
         assert_eq!(text.lines().next().unwrap(), "fleet: all 1 agents green");
         assert!(text.contains("  nobody  lanes   green"), "{text}");

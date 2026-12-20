@@ -28,6 +28,7 @@ zeroize.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+tiny_http = "0.12"
 
 [lints]
 workspace = true
