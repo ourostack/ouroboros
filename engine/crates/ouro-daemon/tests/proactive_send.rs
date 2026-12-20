@@ -290,9 +290,31 @@ impl World {
 
     /// The tool result as the model saw it (a long one is cut short).
     fn send_message_text(&self, session: &str, conversation_id: &str, text: &str) -> String {
+        self.send_message_text_at(session, conversation_id, text, Trust::Family)
+    }
+
+    /// [`Self::send_message`] from a session trusted at `trust`.
+    fn send_message_at(
+        &self,
+        session: &str,
+        conversation_id: &str,
+        text: &str,
+        trust: Trust,
+    ) -> Value {
+        let receipt = self.send_message_text_at(session, conversation_id, text, trust);
+        serde_json::from_str(&receipt).unwrap_or_else(|e| panic!("receipt {receipt:?}: {e}"))
+    }
+
+    fn send_message_text_at(
+        &self,
+        session: &str,
+        conversation_id: &str,
+        text: &str,
+        trust: Trust,
+    ) -> String {
         let call = json!({"sense": "imessage", "conversation_id": conversation_id, "text": text});
         let mut req = TurnRequest::new(session, &format!("/tool send_message {call}"));
-        req.trust = Trust::Family;
+        req.trust = trust;
         req.inbound_key = Some(self.next_key("turn"));
         let executor: Arc<dyn ModelExecutor> = self.model.clone();
         let report = self.daemon.run_turn_arc(&req, executor).unwrap();
@@ -606,30 +628,81 @@ fn a_retried_send_message_call_neither_sends_nor_records_twice() {
 }
 
 #[test]
-fn a_workers_message_to_a_chat_goes_to_the_turn_there_not_past_it() {
+fn a_workers_message_to_a_quiet_chat_is_sent_and_starts_no_turn_there() {
     let world = World::new();
     world.deliver_from(FAMILY_PHONE, "chat-9", "free for the npm sign-in?");
     world.outbox.wait_for(1);
 
     let worker = "mcp:friend-ari:worker-1";
-    let receipt = world.send_message(worker, "chat-9", "Here's the sign-in link: https://x/1");
+    let text = "Here's the sign-in link: https://x/1";
+    let receipt = world.send_message(worker, "chat-9", text);
+    assert!(receipt.get("handed").is_none(), "{receipt}");
+    assert!(receipt["message_id"].is_string(), "{receipt}");
+
+    // The person gets the worker's words as written, recorded in the chat like any other
+    // proactive send; no turn ran in the chat to (maybe fail to) say them.
+    let sent = world.outbox.sent();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!(sent[1], ("chat-9".to_string(), text.to_string()));
     assert_eq!(
-        receipt,
-        json!({"handed": true, "sense": "imessage", "conversation_id": "chat-9", "status": "started_turn"})
+        world.records("imessage:chat-9"),
+        vec![format!("[you sent this via send_message] {text}")]
+    );
+    let requests = world.model.requests.lock().unwrap();
+    assert!(
+        !requests.iter().any(|r| serde_json::to_string(&r.messages)
+            .unwrap()
+            .contains("handed to you by your session")),
+        "nothing was handed to a turn"
+    );
+}
+
+#[test]
+fn a_workers_message_joins_the_turn_running_in_the_chat() {
+    let world = World::new();
+    world.deliver_from(FAMILY_PHONE, "chat-12", &format!("{HOLD} {UPDATE} yes"));
+    world.model.wait_until_held();
+
+    let worker = "mcp:friend-ari:worker-2";
+    let link = "Sign in to npm: https://example.test/2";
+    let receipt = world.send_message(worker, "chat-12", link);
+    assert_eq!(receipt["handed"], true, "{receipt}");
+    assert_eq!(receipt["status"], "joined_running_turn", "{receipt}");
+    assert!(receipt.get("message_id").is_none(), "{receipt}");
+    assert!(
+        world.outbox.sent().is_empty(),
+        "nothing went out past the turn"
     );
 
-    // The person hears it once, from the chat's own turn, which read it as an item handed to
-    // it rather than as their words; nothing went out past that turn.
+    world.model.release();
     let sent = world.outbox.wait_for(2);
-    assert_eq!(sent.len(), 2, "{sent:?}");
-    assert_eq!(sent[1].0, "chat-9");
+    assert!(sent.iter().all(|(_, text)| text != link), "{sent:?}");
+    let requests = world.model.requests.lock().unwrap();
     assert!(
-        sent[1]
-            .1
-            .contains(&format!("handed to you by your session {worker}")),
-        "{sent:?}"
+        requests.iter().any(|r| serde_json::to_string(&r.messages)
+            .unwrap()
+            .contains(&format!("handed to you by your session {worker}"))),
+        "the running turn never read the hand-off"
     );
-    assert!(world.records("imessage:chat-9").is_empty());
+}
+
+#[test]
+fn a_less_trusted_workers_message_is_sent_beside_the_running_turn() {
+    let world = World::new();
+    world.deliver_from(FAMILY_PHONE, "chat-13", &format!("{HOLD} yes"));
+    world.model.wait_until_held();
+
+    let text = "Build finished.";
+    let receipt = world.send_message_at("mcp:friend-bo:worker-3", "chat-13", text, Trust::Friend);
+    assert!(receipt.get("handed").is_none(), "{receipt}");
+    assert!(receipt["message_id"].is_string(), "{receipt}");
+    assert_eq!(
+        world.outbox.sent(),
+        vec![("chat-13".to_string(), text.to_string())]
+    );
+
+    world.model.release();
+    world.outbox.wait_for(2);
 }
 
 #[test]
