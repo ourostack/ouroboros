@@ -600,11 +600,8 @@ fn heartbeat_loop(shared: &Shared, conn: &Conn, stop: &(Mutex<bool>, Condvar), i
 /// Waits out one heartbeat interval. `false` once the heartbeat is told to stop.
 fn beat_due(stop: &(Mutex<bool>, Condvar), interval: Duration) -> bool {
     let (flag, cv) = stop;
-    let stopped = lock(flag);
-    if *stopped {
-        return false;
-    }
-    let stopped = match cv.wait_timeout(stopped, interval) {
+    // A wakeup that is not a stop (a condvar may wake spuriously) goes back to waiting.
+    let stopped = match cv.wait_timeout_while(lock(flag), interval, |stopped| !*stopped) {
         Ok((g, _)) => g,
         Err(e) => e.into_inner().0,
     };
