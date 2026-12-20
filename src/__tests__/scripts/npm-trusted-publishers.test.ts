@@ -7,19 +7,13 @@ import { describe, expect, it } from "vitest"
 const {
   EXPECTED_REPOSITORY,
   EXPECTED_WORKFLOW,
-  buildRepairPlan,
-  collectTrustIds,
-  formatCommand,
-  isAuthRequired,
-  npmLoginCommand,
-  runRepair,
-  trustCreateCommand,
-  trustInteractiveAuthCommand,
-  trustListCommand,
-  trustOutputMatchesExpected,
+  probeTrust,
   raiseTrustAlarm,
+  runProbe,
+  runRepair,
   TRUST_ALARM_TITLE,
   validateTrustedPublisherLocalContract,
+  waitForApproval,
 } = require(path.resolve(__dirname, "../../../scripts/npm-trusted-publishers.cjs"))
 
 function makeRepoFixture(input: {
@@ -61,6 +55,7 @@ publish:
         const fallback = "11.6.4"
     - run: node scripts/npm-publish-idempotency.cjs publish "\${{ steps.cli-publish-tag.outputs.tag }}"
     - run: node ../../scripts/npm-publish-idempotency.cjs publish "\${{ steps.wrapper-publish-tag.outputs.tag }}"
+    - run: node scripts/npm-trusted-publishers.cjs probe --run-url "\${{ github.run_id }}"
     - name: Verify selected npm dist-tags
       run: echo "selected npm dist-tags verified"
 `)
@@ -126,6 +121,7 @@ publish:
       run: npm install -g npm@latest
     - run: node scripts/npm-publish-idempotency.cjs publish "\${{ steps.cli-publish-tag.outputs.tag }}"
     - run: node ../../scripts/npm-publish-idempotency.cjs publish "\${{ steps.wrapper-publish-tag.outputs.tag }}"
+    - run: node scripts/npm-trusted-publishers.cjs probe --run-url "\${{ github.run_id }}"
     - name: Verify selected npm dist-tags
       run: echo "selected npm dist-tags verified"
 `,
@@ -136,370 +132,92 @@ publish:
     expect(result.ok).toBe(false)
     expect(result.errors.join("\n")).toContain("must not self-mutate npm with npm@latest")
   })
+})
 
-  it("prints the exact npm trust commands instead of relying on npm UI edits", () => {
-    const plan = buildRepairPlan()
+describe("npm trusted-publisher repair", () => {
+  type Run = { status: number; stdout: string; stderr: string; output: string }
+  const ok = (stdout = ""): Run => ({ status: 0, stdout, stderr: "", output: stdout })
+  const otpNeeded = (n: number): Run => {
+    const stdout = JSON.stringify({ error: { code: "EOTP", authUrl: `https://www.npmjs.com/auth/cli/${n}`, doneUrl: `https://registry.npmjs.org/-/v1/done?authId=${n}` } })
+    return { status: 1, stdout, stderr: "npm error code EOTP", output: `${stdout}npm error code EOTP` }
+  }
+  const record = (id: string) => ok(JSON.stringify({ id, type: "github", file: "coverage.yml", repository: "ourostack/ouroboros", permissions: ["createPackage"] }))
 
-    expect(plan).toContain(EXPECTED_REPOSITORY)
-    expect(plan).toContain(EXPECTED_WORKFLOW)
-    expect(plan).toContain(formatCommand(trustListCommand("@ouro.bot/cli")))
-    expect(plan).toContain(formatCommand(trustCreateCommand("ouro.bot")))
-    expect(plan).toContain("--allow-publish")
-  })
-
-  it("detects whether npm trust JSON output matches the expected publisher", () => {
-    expect(trustOutputMatchesExpected({
-      id: "trusted-publisher-id",
-      provider: "github",
-      repository: "ourostack/ouroboros",
-      workflow: "coverage.yml",
-      allowedActions: ["npm publish"],
-    })).toBe(true)
-
-    expect(trustOutputMatchesExpected({
-      id: "trusted-publisher-id",
-      provider: "github",
-      repository: "ouroborosbot/ouroboros",
-      workflow: "coverage.yml",
-      allowedActions: ["npm publish"],
-    })).toBe(false)
-  })
-
-  it("recognises the publish permission in the shape npm trust list --json returns (2026-12-19)", () => {
-    const registryShape = {
-      id: "4fcf5e29-1663-4e8e-9927-5629f3a310a7",
-      type: "github",
-      file: "coverage.yml",
-      repository: "ourostack/ouroboros",
-      permissions: ["createPackage", "createStagedPackage"],
+  function fakeNpm(answers: Run[]) {
+    const calls: string[][] = []
+    const run = (args: string[]) => {
+      calls.push(args)
+      return answers.shift() ?? ok()
     }
-    expect(trustOutputMatchesExpected(registryShape)).toBe(true)
-    expect(trustOutputMatchesExpected({ ...registryShape, permissions: ["createStagedPackage"] })).toBe(false)
-    expect(trustOutputMatchesExpected({ ...registryShape, permissions: [] })).toBe(false)
-  })
+    return { run, calls }
+  }
 
-  it("collects trust relationship ids from nested npm trust JSON shapes", () => {
-    expect(Array.from(collectTrustIds({
-      trustedPublishers: [
-        { id: "first" },
-        { trustId: "second" },
-        { nested: { _id: "third" } },
-      ],
-    })).sort()).toEqual(["first", "second", "third"])
-  })
+  it("replaces each package's record even when it reads correctly, without a terminal, relaying npm's 2FA links", async () => {
+    const npm = fakeNpm([otpNeeded(1), record("old-cli"), ok(), ok(), record("old-wrapper"), ok(), ok()])
+    const logs: string[] = []
+    const approvals: string[] = []
+    await runRepair({ run: npm.run, approve: async (doneUrl: string) => (approvals.push(doneUrl), "otp-1"), log: (line: string) => logs.push(line) })
 
-  it("recognizes npm web proof errors as auth-required output", () => {
-    expect(isAuthRequired("npm error code EOTP\nOpen this URL: https://www.npmjs.com/auth/cli/test")).toBe(true)
-    expect(isAuthRequired("npm error code E401\nYou must be logged in to publish packages.")).toBe(true)
-    expect(isAuthRequired("404 package missing")).toBe(false)
-  })
-
-  it("uses interactive npm login before retrying trust repair when npm is logged out", () => {
-    const capturedCommands: string[][] = []
-    const interactiveCommands: string[][] = []
-
-    const expectedTrust = {
-      trustedPublishers: [
-        {
-          id: "expected-trust",
-          repository: EXPECTED_REPOSITORY,
-          workflow: EXPECTED_WORKFLOW,
-          allowedActions: ["npm publish"],
-        },
-      ],
-    }
-
-    const runCommandImpl = (args: string[]) => {
-      capturedCommands.push(args)
-
-      if (capturedCommands.length === 1) {
-        return {
-          status: 1,
-          stdout: "",
-          stderr: "npm error code E401\nYou must be logged in to publish packages.",
-          output: "npm error code E401\nYou must be logged in to publish packages.",
-        }
-      }
-
-      return {
-        status: 0,
-        stdout: JSON.stringify(expectedTrust),
-        stderr: "",
-        output: "",
-      }
-    }
-
-    const spawnSyncImpl = (command: string, args: string[]) => {
-      interactiveCommands.push([command, ...args])
-      return { status: 0 }
-    }
-
-    runRepair({
-      runCommandImpl,
-      spawnSyncImpl,
-      stdin: { isTTY: true },
-      stdout: { isTTY: true },
-    })
-
-    expect(interactiveCommands).toEqual([npmLoginCommand()])
-    expect(capturedCommands.filter((args) => args.join(" ").includes(" trust list @ouro.bot/cli "))).toHaveLength(2)
-  })
-
-  it("uses an interactive auth probe before retrying trust repair when npm requires web proof", () => {
-    const capturedCommands: string[][] = []
-    const interactiveCommands: string[][] = []
-
-    const oldTrust = {
-      trustedPublishers: [
-        {
-          id: "old-trust",
-          repository: "ouroborosbot/ouroboros",
-          workflow: "coverage.yml",
-          allowedActions: ["npm publish"],
-        },
-      ],
-    }
-    const expectedTrust = {
-      trustedPublishers: [
-        {
-          id: "expected-trust",
-          repository: EXPECTED_REPOSITORY,
-          workflow: EXPECTED_WORKFLOW,
-          allowedActions: ["npm publish"],
-        },
-      ],
-    }
-
-    const runCommandImpl = (args: string[]) => {
-      capturedCommands.push(args)
-      const joined = args.join(" ")
-      const packageName = args.includes("@ouro.bot/cli") ? "@ouro.bot/cli" : "ouro.bot"
-
-      if (capturedCommands.length === 1) {
-        return {
-          status: 1,
-          stdout: "",
-          stderr: "npm error code EOTP\nhttps://www.npmjs.com/auth/cli/test",
-          output: "npm error code EOTP\nhttps://www.npmjs.com/auth/cli/test",
-        }
-      }
-
-      if (joined.includes(" trust list ")) {
-        return {
-          status: 0,
-          stdout: JSON.stringify(packageName === "@ouro.bot/cli" ? oldTrust : expectedTrust),
-          stderr: "",
-          output: "",
-        }
-      }
-
-      return {
-        status: 0,
-        stdout: "",
-        stderr: "",
-        output: "",
-      }
-    }
-
-    const spawnSyncImpl = (command: string, args: string[]) => {
-      interactiveCommands.push([command, ...args])
-      return { status: 0 }
-    }
-
-    runRepair({
-      runCommandImpl,
-      spawnSyncImpl,
-      stdin: { isTTY: true },
-      stdout: { isTTY: true },
-    })
-
-    expect(interactiveCommands).toEqual([trustInteractiveAuthCommand("@ouro.bot/cli")])
-    expect(capturedCommands.filter((args) => args.join(" ").includes(" trust list @ouro.bot/cli "))).toHaveLength(2)
-    expect(capturedCommands.some((args) => args.includes("old-trust"))).toBe(true)
-    expect(capturedCommands.some((args) => args.join(" ").includes(" trust github @ouro.bot/cli "))).toBe(true)
-  })
-
-  it("uses another interactive auth probe when a trust mutation requires a fresh npm proof", () => {
-    const capturedCommands: string[][] = []
-    const interactiveCommands: string[][] = []
-    const failedOnce = new Set<string>()
-
-    const oldTrust = {
-      trustedPublishers: [
-        {
-          id: "old-trust",
-          repository: "ouroborosbot/ouroboros",
-          workflow: "coverage.yml",
-          allowedActions: ["npm publish"],
-        },
-      ],
-    }
-    const expectedTrust = {
-      trustedPublishers: [
-        {
-          id: "expected-trust",
-          repository: EXPECTED_REPOSITORY,
-          workflow: EXPECTED_WORKFLOW,
-          allowedActions: ["npm publish"],
-        },
-      ],
-    }
-
-    const runCommandImpl = (args: string[]) => {
-      capturedCommands.push(args)
-      const joined = args.join(" ")
-      const packageName = args.includes("@ouro.bot/cli") ? "@ouro.bot/cli" : "ouro.bot"
-
-      if (joined.includes(" trust list @ouro.bot/cli ") && !failedOnce.has("list-cli")) {
-        failedOnce.add("list-cli")
-        return {
-          status: 1,
-          stdout: "",
-          stderr: "npm error code EOTP\nhttps://www.npmjs.com/auth/cli/list",
-          output: "npm error code EOTP\nhttps://www.npmjs.com/auth/cli/list",
-        }
-      }
-
-      if (joined.includes(" trust revoke @ouro.bot/cli ") && !failedOnce.has("revoke-cli")) {
-        failedOnce.add("revoke-cli")
-        return {
-          status: 1,
-          stdout: "",
-          stderr: "npm error code EOTP\nhttps://www.npmjs.com/auth/cli/revoke",
-          output: "npm error code EOTP\nhttps://www.npmjs.com/auth/cli/revoke",
-        }
-      }
-
-      if (joined.includes(" trust list ")) {
-        return {
-          status: 0,
-          stdout: JSON.stringify(packageName === "@ouro.bot/cli" ? oldTrust : expectedTrust),
-          stderr: "",
-          output: "",
-        }
-      }
-
-      return {
-        status: 0,
-        stdout: "",
-        stderr: "",
-        output: "",
-      }
-    }
-
-    const spawnSyncImpl = (command: string, args: string[]) => {
-      interactiveCommands.push([command, ...args])
-      return { status: 0 }
-    }
-
-    runRepair({
-      runCommandImpl,
-      spawnSyncImpl,
-      stdin: { isTTY: true },
-      stdout: { isTTY: true },
-    })
-
-    expect(interactiveCommands).toEqual([
-      trustInteractiveAuthCommand("@ouro.bot/cli"),
-      trustInteractiveAuthCommand("@ouro.bot/cli"),
+    expect(approvals).toEqual(["https://registry.npmjs.org/-/v1/done?authId=1"])
+    expect(logs[0]).toBe('npm needs the npm owner\'s 2FA approval (tick "skip 2FA for 5 minutes" to cover the rest): https://www.npmjs.com/auth/cli/1')
+    const commands = npm.calls.map((args) => args.slice(3).join(" "))
+    expect(npm.calls[0].slice(0, 3)).toEqual(["npx", "--yes", "npm@11"])
+    expect(commands).toEqual([
+      "trust list @ouro.bot/cli --json --registry https://registry.npmjs.org",
+      "trust list @ouro.bot/cli --json --registry https://registry.npmjs.org --otp=otp-1",
+      "trust revoke @ouro.bot/cli --id old-cli --json --registry https://registry.npmjs.org",
+      `trust github @ouro.bot/cli --repo ${EXPECTED_REPOSITORY} --file ${EXPECTED_WORKFLOW} --allow-publish --yes --json --registry https://registry.npmjs.org`,
+      "trust list ouro.bot --json --registry https://registry.npmjs.org",
+      "trust revoke ouro.bot --id old-wrapper --json --registry https://registry.npmjs.org",
+      `trust github ouro.bot --repo ${EXPECTED_REPOSITORY} --file ${EXPECTED_WORKFLOW} --allow-publish --yes --json --registry https://registry.npmjs.org`,
     ])
-    expect(capturedCommands.filter((args) => args.join(" ").includes(" trust list @ouro.bot/cli "))).toHaveLength(2)
-    expect(capturedCommands.filter((args) => args.join(" ").includes(" trust revoke @ouro.bot/cli "))).toHaveLength(2)
-    expect(capturedCommands.some((args) => args.join(" ").includes(" trust github @ouro.bot/cli "))).toBe(true)
-  })
-
-  it("uses a fresh interactive auth probe when the proof process exits before npm accepts it", () => {
-    const capturedCommands: string[][] = []
-    const interactiveCommands: string[][] = []
-    let authAttempts = 0
-
-    const expectedTrust = {
-      trustedPublishers: [
-        {
-          id: "expected-trust",
-          repository: EXPECTED_REPOSITORY,
-          workflow: EXPECTED_WORKFLOW,
-          allowedActions: ["npm publish"],
-        },
-      ],
-    }
-
-    const runCommandImpl = (args: string[]) => {
-      capturedCommands.push(args)
-
-      if (capturedCommands.length === 1) {
-        return {
-          status: 1,
-          stdout: "",
-          stderr: "npm error code EOTP\nhttps://www.npmjs.com/auth/cli/test",
-          output: "npm error code EOTP\nhttps://www.npmjs.com/auth/cli/test",
-        }
-      }
-
-      return {
-        status: 0,
-        stdout: JSON.stringify(expectedTrust),
-        stderr: "",
-        output: "",
-      }
-    }
-
-    const spawnSyncImpl = (command: string, args: string[]) => {
-      interactiveCommands.push([command, ...args])
-      authAttempts += 1
-      return { status: authAttempts === 1 ? 1 : 0 }
-    }
-
-    runRepair({
-      runCommandImpl,
-      spawnSyncImpl,
-      stdin: { isTTY: true },
-      stdout: { isTTY: true },
-    })
-
-    expect(interactiveCommands).toEqual([
-      trustInteractiveAuthCommand("@ouro.bot/cli"),
-      trustInteractiveAuthCommand("@ouro.bot/cli"),
+    expect(logs.slice(1)).toEqual([
+      "@ouro.bot/cli: trusted publisher replaced (revoked old-cli), now ourostack/ouroboros coverage.yml",
+      "ouro.bot: trusted publisher replaced (revoked old-wrapper), now ourostack/ouroboros coverage.yml",
     ])
-    expect(capturedCommands.filter((args) => args.join(" ").includes(" trust list @ouro.bot/cli "))).toHaveLength(2)
   })
 
-  it("limits repeated interactive auth probes when npm keeps requiring web proof", () => {
-    const interactiveCommands: string[][] = []
+  it("creates a record where there is none", async () => {
+    const npm = fakeNpm([ok(""), ok(), ok(""), ok()])
+    const logs: string[] = []
+    await runRepair({ run: npm.run, approve: async () => "x", log: (line: string) => logs.push(line) })
+    expect(npm.calls.filter((args) => args[4] === "revoke")).toEqual([])
+    expect(logs[0]).toBe("@ouro.bot/cli: trusted publisher replaced (there was none), now ourostack/ouroboros coverage.yml")
+  })
 
-    expect(() => runRepair({
-      runCommandImpl: () => ({
-        status: 1,
-        stdout: "",
-        stderr: "npm error code EOTP\nhttps://www.npmjs.com/auth/cli/test",
-        output: "npm error code EOTP\nhttps://www.npmjs.com/auth/cli/test",
-      }),
-      spawnSyncImpl: (command: string, args: string[]) => {
-        interactiveCommands.push([command, ...args])
-        return { status: 0 }
+  it("says how to sign in when npm is signed out, and shows npm's own words for other failures", async () => {
+    const signedOut = fakeNpm([{ status: 1, stdout: "", stderr: "npm error code E401", output: "npm error code E401" }])
+    await expect(runRepair({ run: signedOut.run, approve: async () => "x", log: () => {} }))
+      .rejects.toThrow("npm is not signed in. Run npx npm@11 login --auth-type=web --registry https://registry.npmjs.org, send its link to the npm owner, then run this again.")
+    const broken = fakeNpm([{ status: 1, stdout: "", stderr: "npm error code E500", output: "npm error code E500" }])
+    await expect(runRepair({ run: broken.run, approve: async () => "x", log: () => {} }))
+      .rejects.toThrow("npm trust list @ouro.bot/cli failed:\nnpm error code E500")
+    const stubborn = fakeNpm([otpNeeded(1), otpNeeded(2), otpNeeded(3)])
+    await expect(runRepair({ run: stubborn.run, approve: async () => "x", log: () => {} }))
+      .rejects.toThrow("npm trust list @ouro.bot/cli still asks for 2FA after two approvals")
+  })
+
+  it("waits for the owner's approval as npm does and returns the one-time password", async () => {
+    const statuses = [202, 202, 200]
+    const seen: Array<{ url: string; auth: string }> = []
+    const otp = await waitForApproval("https://registry.npmjs.org/-/v1/done?authId=1", {
+      run: () => ok("session-token\n"),
+      fetchImpl: async (url: string, init: { headers: Record<string, string> }) => {
+        seen.push({ url, auth: init.headers.Authorization })
+        const status = statuses.shift()!
+        return { status, json: async () => ({ token: "otp-1" }) }
       },
-      stdin: { isTTY: true },
-      stdout: { isTTY: true },
-      maxInteractiveAuthAttempts: 2,
-    })).toThrow(/requires human npm login\/2FA/)
-
-    expect(interactiveCommands).toEqual([
-      trustInteractiveAuthCommand("@ouro.bot/cli"),
-      trustInteractiveAuthCommand("@ouro.bot/cli"),
-    ])
+      sleep: async () => {},
+    })
+    expect(otp).toBe("otp-1")
+    expect(seen).toHaveLength(3)
+    expect(seen[0]).toEqual({ url: "https://registry.npmjs.org/-/v1/done?authId=1", auth: "Bearer session-token" })
   })
 
-  it("keeps npm web proof human-required when repair is not running in a TTY", () => {
-    expect(() => runRepair({
-      runCommandImpl: () => ({
-        status: 1,
-        stdout: "",
-        stderr: "npm error code EOTP\nhttps://www.npmjs.com/auth/cli/test",
-        output: "npm error code EOTP\nhttps://www.npmjs.com/auth/cli/test",
-      }),
-      stdin: { isTTY: false },
-      stdout: { isTTY: false },
-    })).toThrow(/requires human npm login\/2FA/)
+  it("stops waiting on an npm error or when the owner never approves", async () => {
+    const options = (status: number) => ({ run: () => ok("t"), fetchImpl: async () => ({ status, json: async () => ({}) }), sleep: async () => {}, attempts: 2 })
+    await expect(waitForApproval("https://done", options(500))).rejects.toThrow("npm's approval check failed: HTTP 500")
+    await expect(waitForApproval("https://done", options(202))).rejects.toThrow("did not approve within")
   })
 })
 
@@ -525,7 +243,7 @@ describe("npm trusted-publisher alarm", () => {
     const body = create[create.indexOf("--body") + 1]
     expect(body).toContain(RUN)
     expect(body).toContain("npm run release:trust:repair")
-    expect(body).toContain("npm@latest login --auth-type=web")
+    expect(body).toContain("npm@11 login --auth-type=web")
     expect(body).toContain("Slugger")
   })
 
@@ -545,5 +263,65 @@ describe("npm trusted-publisher alarm", () => {
       : { status: 1, stdout: "", stderr: "HTTP 403", output: "HTTP 403" }
     expect(() => raiseTrustAlarm({ runUrl: RUN, gh: writeFails })).toThrow("gh issue create failed: HTTP 403")
     expect(() => raiseTrustAlarm({ runUrl: "", gh: fakeGh([]).gh })).toThrow("alarm needs --run-url")
+  })
+})
+
+describe("npm trusted-publisher probe", () => {
+  const ENV = { ACTIONS_ID_TOKEN_REQUEST_URL: "https://token.actions.example/id?x=1", ACTIONS_ID_TOKEN_REQUEST_TOKEN: "request-token" }
+  function fakeFetch(exchangeStatus: (url: string) => number, idStatus = 200) {
+    const calls: Array<{ url: string; init?: { method?: string; headers?: Record<string, string> } }> = []
+    const fetchImpl = async (url: URL | string, init?: { method?: string; headers?: Record<string, string> }) => {
+      calls.push({ url: String(url), init })
+      if (String(url).startsWith("https://token.actions.example/")) {
+        return { ok: idStatus === 200, status: idStatus, json: async () => ({ value: "github-id-token" }), text: async () => "" }
+      }
+      const status = exchangeStatus(String(url))
+      return { ok: status < 300, status, json: async () => ({}), text: async () => (status < 300 ? '{"token":"npm-token"}' : '{"message":"OIDC token exchange error"}') }
+    }
+    return { fetchImpl, calls }
+  }
+
+  it("swaps the job's OIDC token for an npm token for both packages, as npm publish does", async () => {
+    const fake = fakeFetch(() => 201)
+    const results = await probeTrust({ env: ENV, fetchImpl: fake.fetchImpl })
+    expect(results.map((r: { packageName: string; accepted: boolean }) => [r.packageName, r.accepted])).toEqual([["@ouro.bot/cli", true], ["ouro.bot", true]])
+    expect(fake.calls[0].url).toBe("https://token.actions.example/id?x=1&audience=npm%3Aregistry.npmjs.org")
+    expect(fake.calls[0].init?.headers).toEqual({ Authorization: "Bearer request-token" })
+    expect(fake.calls[1]).toEqual({
+      url: "https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/@ouro.bot%2fcli",
+      init: { method: "POST", headers: { Authorization: "Bearer github-id-token" } },
+    })
+    expect(fake.calls[2].url).toBe("https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/ouro.bot")
+  })
+
+  it("reports npm refusing a package's exchange with its status and message", async () => {
+    const fake = fakeFetch((url) => (url.endsWith("ouro.bot%2fcli") ? 403 : 201))
+    const [cli, wrapper] = await probeTrust({ env: ENV, fetchImpl: fake.fetchImpl })
+    expect(cli).toEqual({ packageName: "@ouro.bot/cli", status: 403, accepted: false, message: '{"message":"OIDC token exchange error"}' })
+    expect(wrapper.accepted).toBe(true)
+  })
+
+  it("fails without an alarm when the job has no OIDC token, GitHub refuses one, or npm itself errors", async () => {
+    await expect(probeTrust({ env: {}, fetchImpl: fakeFetch(() => 201).fetchImpl })).rejects.toThrow("permissions: id-token: write")
+    await expect(probeTrust({ env: ENV, fetchImpl: fakeFetch(() => 201, 500).fetchImpl })).rejects.toThrow("GitHub refused this job an OIDC token: HTTP 500")
+    await expect(probeTrust({ env: ENV, fetchImpl: fakeFetch(() => 503).fetchImpl })).rejects.toThrow("npm's token exchange for @ouro.bot/cli failed: HTTP 503")
+  })
+
+  it("passes quietly when npm accepts, and raises the alarm and fails when it refuses", async () => {
+    const alarms: string[] = []
+    const alarm = ({ runUrl }: { runUrl: string }) => {
+      alarms.push(runUrl)
+      return { action: "commented", issue: 2768 }
+    }
+    const accepted = async () => [{ packageName: "@ouro.bot/cli", status: 201, accepted: true, message: "" }]
+    expect(await runProbe("https://run/1", { probe: accepted, alarm })).toBe(0)
+    expect(alarms).toEqual([])
+
+    const refused = async () => [
+      { packageName: "@ouro.bot/cli", status: 403, accepted: false, message: "OIDC token exchange error" },
+      { packageName: "ouro.bot", status: 201, accepted: true, message: "" },
+    ]
+    expect(await runProbe("https://run/2", { probe: refused, alarm })).toBe(1)
+    expect(alarms).toEqual(["https://run/2"])
   })
 })

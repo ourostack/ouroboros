@@ -54,6 +54,7 @@ function validateTrustedPublisherLocalContract(options = {}) {
     'fallback = "11.6.4"',
     'node scripts/npm-publish-idempotency.cjs publish "${{ steps.cli-publish-tag.outputs.tag }}"',
     'node ../../scripts/npm-publish-idempotency.cjs publish "${{ steps.wrapper-publish-tag.outputs.tag }}"',
+    "node scripts/npm-trusted-publishers.cjs probe",
     "Verify selected npm dist-tags",
     "selected npm dist-tags verified",
   ]
@@ -92,155 +93,12 @@ function validateTrustedPublisherLocalContract(options = {}) {
   }
 }
 
-function shellQuote(value) {
-  return `'${value.replace(/'/g, "'\\''")}'`
-}
-
-function trustListCommand(packageName) {
-  return [
-    "npx",
-    "--yes",
-    "npm@latest",
-    "trust",
-    "list",
-    packageName,
-    "--json",
-    "--registry",
-    REGISTRY,
-  ]
-}
-
-function trustInteractiveAuthCommand(packageName) {
-  return [
-    "npx",
-    "--yes",
-    "npm@latest",
-    "trust",
-    "list",
-    packageName,
-    "--registry",
-    REGISTRY,
-  ]
-}
-
-function npmLoginCommand() {
-  return [
-    "npx",
-    "--yes",
-    "npm@latest",
-    "login",
-    "--registry",
-    REGISTRY,
-  ]
-}
-
-function trustCreateCommand(packageName) {
-  return [
-    "npx",
-    "--yes",
-    "npm@latest",
-    "trust",
-    "github",
-    packageName,
-    "--repo",
-    EXPECTED_REPOSITORY,
-    "--file",
-    EXPECTED_WORKFLOW,
-    "--allow-publish",
-    "--yes",
-    "--registry",
-    REGISTRY,
-  ]
-}
-
-function trustRevokeCommand(packageName, trustId) {
-  return [
-    "npx",
-    "--yes",
-    "npm@latest",
-    "trust",
-    "revoke",
-    packageName,
-    "--id",
-    trustId,
-    "--registry",
-    REGISTRY,
-  ]
-}
-
-function formatCommand(args) {
-  return args.map(shellQuote).join(" ")
-}
-
-function buildRepairPlan() {
-  const lines = [
-    "npm trusted publisher repair plan",
-    "",
-    `Expected GitHub Actions publisher: ${EXPECTED_REPOSITORY} ${EXPECTED_WORKFLOW}`,
-    "",
-    "For each package:",
-  ]
-
-  for (const packageConfig of TRUSTED_PUBLISHER_PACKAGES) {
-    const packageName = packageConfig.packageName
-    lines.push(
-      "",
-      `# ${packageName}`,
-      formatCommand(trustListCommand(packageName)),
-      "# If the listed trusted publisher is not the expected repository/workflow, revoke the listed id:",
-      formatCommand(trustRevokeCommand(packageName, "<trust-id>")),
-      "# Then create the expected trusted publisher:",
-      formatCommand(trustCreateCommand(packageName)),
-    )
-  }
-
-  lines.push(
-    "",
-    "These commands require npm package write access and npm 2FA/proof-of-presence.",
-    "They are intentionally not run by CI; CI uses OIDC only after this registry-side trust relationship exists.",
-  )
-
-  return lines.join("\n")
-}
-
-function collectTrustIds(value, ids = new Set()) {
-  if (!value || typeof value !== "object") {
-    return ids
-  }
-
-  for (const [key, child] of Object.entries(value)) {
-    if ((key === "id" || key === "trustId" || key === "_id") && typeof child === "string") {
-      ids.add(child)
-      continue
-    }
-    if (child && typeof child === "object") {
-      collectTrustIds(child, ids)
-    }
-  }
-
-  return ids
-}
-
-function trustOutputMatchesExpected(value) {
-  const serialized = JSON.stringify(value)
-  return serialized.includes(EXPECTED_REPOSITORY) &&
-    serialized.includes(EXPECTED_WORKFLOW) &&
-    // npm trust list --json names the publish permission "createPackage" ("createStagedPackage" alone is staged publishing only).
-    /allow(?:ed)?[-_ ]?publish|npm publish|publish|"createPackage"/i.test(serialized)
-}
-
-function parseTrustListOutput(output) {
-  try {
-    return JSON.parse(output)
-  } catch (error) {
-    throw new Error(`npm trust list returned non-JSON output: ${output.trim() || error.message}`)
-  }
-}
+// npm 11, not npm@latest: npm 12 says it does not support Node 22.22.0, which the agents' Macs run (2026-12-20).
+const NPM = ["npx", "--yes", "npm@11"]
+const LOGIN_HINT = `npx npm@11 login --auth-type=web --registry ${REGISTRY}`
 
 function runCommand(args) {
-  const result = spawnSync(args[0], args.slice(1), {
-    encoding: "utf8",
-  })
+  const result = spawnSync(args[0], args.slice(1), { encoding: "utf8", stdin: "ignore" })
   return {
     status: result.status ?? 1,
     stdout: result.stdout ?? "",
@@ -249,127 +107,57 @@ function runCommand(args) {
   }
 }
 
-function isAuthRequired(output) {
-  return /EOTP|one-time password|auth\/cli|E401|ENEEDAUTH|must be logged in|not logged in/i.test(output)
+/** The 2FA approval npm asks for, from its --json error: npm hides the link in its plain output. */
+function approvalRequest(stdout) {
+  try {
+    const { error } = JSON.parse(stdout)
+    return error?.code === "EOTP" && error.authUrl && error.doneUrl ? { authUrl: error.authUrl, doneUrl: error.doneUrl } : null
+  } catch {
+    return null
+  }
 }
 
-function isLoginRequired(output) {
-  return /E401|ENEEDAUTH|must be logged in|not logged in/i.test(output)
+/** Waits for the owner to approve, as npm itself does, and returns the one-time password npm hands back. */
+async function waitForApproval(doneUrl, { run = runCommand, fetchImpl = fetch, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), attempts = 300 } = {}) {
+  const token = run([...NPM, "config", "get", `//${new URL(REGISTRY).host}/:_authToken`]).stdout.trim()
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    const response = await fetchImpl(doneUrl, { headers: { Authorization: `Bearer ${token}` } })
+    if (response.status === 200) return (await response.json()).token
+    if (response.status !== 202) throw new Error(`npm's approval check failed: HTTP ${response.status}`)
+    await sleep(2000)
+  }
+  throw new Error(`the npm owner did not approve within ${(attempts * 2) / 60} minutes; run the repair again for a fresh link`)
 }
 
-function formatAuthRequired(packageName, output) {
-  return [
-    `npm trust repair for ${packageName} requires human npm login/2FA/proof-of-presence.`,
-    "Run this from an interactive terminal so npm can hold the login and browser proof flows open.",
-    "On the npm page, enable the short 2FA skip window when offered; the repair may need multiple trust mutations.",
-    "Then rerun:",
-    `  npm run release:trust:repair`,
-    "",
-    output.trim(),
-  ].filter(Boolean).join("\n")
-}
-
-function canUseInteractiveAuth(stdin = process.stdin, stdout = process.stdout) {
-  return Boolean(stdin?.isTTY && stdout?.isTTY)
-}
-
-function runInteractiveAuthProbe(packageName, spawnSyncImpl = spawnSync) {
-  console.log(`npm trust repair for ${packageName}: starting interactive npm auth proof`)
-  const args = trustInteractiveAuthCommand(packageName)
-  const result = spawnSyncImpl(args[0], args.slice(1), {
-    stdio: "inherit",
-  })
-  return result.status ?? 1
-}
-
-function runInteractiveLogin(spawnSyncImpl = spawnSync) {
-  console.log("npm trust repair: starting interactive npm login")
-  const args = npmLoginCommand()
-  const result = spawnSyncImpl(args[0], args.slice(1), {
-    stdio: "inherit",
-  })
-  return result.status ?? 1
-}
-
-function runRepair(options = {}) {
-  const runCommandImpl = options.runCommandImpl ?? runCommand
-  const spawnSyncImpl = options.spawnSyncImpl ?? spawnSync
-  const stdin = options.stdin ?? process.stdin
-  const stdout = options.stdout ?? process.stdout
-  const maxInteractiveAuthAttempts = options.maxInteractiveAuthAttempts ?? 3
-
-  function runTrustedCommand(packageName, args) {
-    let result = runCommandImpl(args)
-    let authAttempts = 0
-
-    while (
-      result.status !== 0 &&
-      isAuthRequired(result.output) &&
-      canUseInteractiveAuth(stdin, stdout) &&
-      authAttempts < maxInteractiveAuthAttempts
-    ) {
-      authAttempts += 1
-      const needsLogin = isLoginRequired(result.output)
-      const authStatus = needsLogin
-        ? runInteractiveLogin(spawnSyncImpl)
-        : runInteractiveAuthProbe(packageName, spawnSyncImpl)
-      if (authStatus !== 0) {
-        const output = needsLogin
-          ? "npm error code E401\ninteractive npm login failed"
-          : `npm error code EOTP\ninteractive npm auth proof failed for ${packageName}`
-        result = {
-          status: authStatus,
-          stdout: "",
-          stderr: output,
-          output,
-        }
+/**
+ * Replaces each package's trusted publisher with a fresh one for ourostack/ouroboros coverage.yml. It always replaces:
+ * twice npm refused a record that still read correctly, and a fresh one fixed it at once (#2458, #2768). Runs without a
+ * terminal. Each 2FA approval npm asks for is printed as one link for the npm owner; the repair waits for it.
+ */
+async function runRepair({ run = runCommand, approve = waitForApproval, log = console.log } = {}) {
+  async function npm(args) {
+    let otp = ""
+    for (let attempt = 0; attempt < 3; attempt++) {
+      // trust's subcommands only read the --otp=<code> form.
+      const result = run([...NPM, ...args, "--json", "--registry", REGISTRY, ...(otp ? [`--otp=${otp}`] : [])])
+      if (result.status === 0) return result.stdout
+      const request = approvalRequest(result.stdout)
+      if (request) {
+        log(`npm needs the npm owner's 2FA approval (tick "skip 2FA for 5 minutes" to cover the rest): ${request.authUrl}`)
+        otp = await approve(request.doneUrl)
         continue
       }
-
-      result = runCommandImpl(args)
+      if (/E401|ENEEDAUTH/.test(result.output)) throw new Error(`npm is not signed in. Run ${LOGIN_HINT}, send its link to the npm owner, then run this again.`)
+      throw new Error(`npm ${args.join(" ")} failed:\n${result.output.trim()}`)
     }
-
-    return result
+    throw new Error(`npm ${args.join(" ")} still asks for 2FA after two approvals`)
   }
 
-  for (const packageConfig of TRUSTED_PUBLISHER_PACKAGES) {
-    const packageName = packageConfig.packageName
-    console.log(`checking trusted publisher for ${packageName}`)
-    const listResult = runTrustedCommand(packageName, trustListCommand(packageName))
-
-    if (listResult.status !== 0) {
-      if (isAuthRequired(listResult.output)) {
-        throw new Error(formatAuthRequired(packageName, listResult.output))
-      }
-      throw new Error(`npm trust list failed for ${packageName}:\n${listResult.output.trim()}`)
-    }
-
-    const trustList = parseTrustListOutput(listResult.stdout)
-    if (trustOutputMatchesExpected(trustList)) {
-      console.log(`${packageName}: trusted publisher already matches ${EXPECTED_REPOSITORY} ${EXPECTED_WORKFLOW}`)
-      continue
-    }
-
-    const trustIds = Array.from(collectTrustIds(trustList))
-    for (const trustId of trustIds) {
-      console.log(`${packageName}: revoking mismatched trusted publisher ${trustId}`)
-      const revokeResult = runTrustedCommand(packageName, trustRevokeCommand(packageName, trustId))
-      if (revokeResult.status !== 0) {
-        if (isAuthRequired(revokeResult.output)) {
-          throw new Error(formatAuthRequired(packageName, revokeResult.output))
-        }
-        throw new Error(`npm trust revoke failed for ${packageName} (${trustId}):\n${revokeResult.output.trim()}`)
-      }
-    }
-
-    console.log(`${packageName}: creating trusted publisher ${EXPECTED_REPOSITORY} ${EXPECTED_WORKFLOW}`)
-    const createResult = runTrustedCommand(packageName, trustCreateCommand(packageName))
-    if (createResult.status !== 0) {
-      if (isAuthRequired(createResult.output)) {
-        throw new Error(formatAuthRequired(packageName, createResult.output))
-      }
-      throw new Error(`npm trust github failed for ${packageName}:\n${createResult.output.trim()}`)
-    }
+  for (const { packageName } of TRUSTED_PUBLISHER_PACKAGES) {
+    const ids = [...(await npm(["trust", "list", packageName])).matchAll(/"id":\s*"([^"]+)"/g)].map((match) => match[1])
+    for (const id of ids) await npm(["trust", "revoke", packageName, "--id", id])
+    await npm(["trust", "github", packageName, "--repo", EXPECTED_REPOSITORY, "--file", EXPECTED_WORKFLOW, "--allow-publish", "--yes"])
+    log(`${packageName}: trusted publisher replaced (${ids.length > 0 ? `revoked ${ids.join(", ")}` : "there was none"}), now ${EXPECTED_REPOSITORY} ${EXPECTED_WORKFLOW}`)
   }
 }
 
@@ -382,8 +170,8 @@ function trustAlarmBody(runUrl) {
     "npm no longer accepts this repository's GitHub Actions token for @ouro.bot/cli or ouro.bot, so nothing publishes until the trusted publisher on npmjs.com is repaired. Last time: #2458.",
     "",
     "Repair (an agent on the Mac does all of it; the owner only approves on the phone):",
-    "1. `npx npm@latest login --auth-type=web --registry https://registry.npmjs.org`. Hand the printed link to Slugger, who sends it to the npm owner.",
-    "2. `npm run release:trust:repair`. Each npm trust change asks for 2FA; send each approval link through Slugger the same way.",
+    "1. `npx npm@11 login --auth-type=web --registry https://registry.npmjs.org`. Hand the printed link to Slugger, who sends it to the npm owner.",
+    "2. `npm run release:trust:repair`. It replaces both trusted publishers and prints each 2FA approval link npm asks for; send each through Slugger the same way.",
     "3. Re-run the failed publish job, check `npm view @ouro.bot/cli version`, and close this issue.",
   ].join("\n")
 }
@@ -404,7 +192,55 @@ function raiseTrustAlarm({ runUrl, gh = (args) => runCommand(["gh", ...args]) })
   return { action: "opened" }
 }
 
-function runCli(argv = process.argv.slice(2)) {
+/**
+ * Swaps this job's GitHub OIDC token for an npm publish token, as `npm publish` does, for each package, and throws the npm
+ * token away. Run first in the publish job on every push to main, so a trusted publisher that npm dropped shows up on the
+ * next push, whether or not that push releases anything, and before anything is built (#2458, #2768).
+ */
+async function probeTrust({ env = process.env, fetchImpl = fetch } = {}) {
+  if (!env.ACTIONS_ID_TOKEN_REQUEST_URL || !env.ACTIONS_ID_TOKEN_REQUEST_TOKEN) {
+    throw new Error("probe needs GitHub Actions' OIDC token: run it in a job with `permissions: id-token: write`")
+  }
+  const idUrl = new URL(env.ACTIONS_ID_TOKEN_REQUEST_URL)
+  idUrl.searchParams.set("audience", `npm:${new URL(REGISTRY).hostname}`)
+  const id = await fetchImpl(idUrl, { headers: { Authorization: `Bearer ${env.ACTIONS_ID_TOKEN_REQUEST_TOKEN}` } })
+  if (!id.ok) throw new Error(`GitHub refused this job an OIDC token: HTTP ${id.status}`)
+  const { value: idToken } = await id.json()
+
+  const results = []
+  for (const { packageName } of TRUSTED_PUBLISHER_PACKAGES) {
+    const exchange = await fetchImpl(`${REGISTRY}/-/npm/v1/oidc/token/exchange/package/${packageName.replace("/", "%2f")}`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${idToken}` },
+    })
+    const body = await exchange.text()
+    // 401, 403 and 404 are npm saying no to this workflow; anything else is npm or the network failing.
+    if (!exchange.ok && ![401, 403, 404].includes(exchange.status)) {
+      throw new Error(`npm's token exchange for ${packageName} failed: HTTP ${exchange.status} ${body.slice(0, 300)}`)
+    }
+    results.push({ packageName, status: exchange.status, accepted: exchange.ok, message: exchange.ok ? "" : body.slice(0, 300) })
+  }
+  return results
+}
+
+async function runProbe(runUrl, { probe = probeTrust, alarm = raiseTrustAlarm } = {}) {
+  const results = await probe()
+  const refused = results.filter((result) => !result.accepted)
+  if (refused.length === 0) {
+    console.log(`npm trusted publishing: npm accepts this workflow's token for ${results.map((r) => r.packageName).join(" and ")}`)
+    return 0
+  }
+  console.error(
+    `npm trusted publishing: npm refused this workflow's token for ${refused.map((r) => r.packageName).join(" and ")}, so nothing can publish. ` +
+      "Repair: the steps in the alarm issue (npm run release:trust:repair, with the npm owner's 2FA approval).",
+  )
+  for (const result of refused) console.error(`${result.packageName}: HTTP ${result.status} ${result.message}`)
+  const raised = alarm({ runUrl })
+  console.error(`npm trusted-publisher alarm: ${raised.action}${raised.issue ? ` #${raised.issue}` : ""}`)
+  return 1
+}
+
+async function runCli(argv = process.argv.slice(2)) {
   const command = argv[0] ?? "check"
 
   if (command === "check") {
@@ -422,36 +258,33 @@ function runCli(argv = process.argv.slice(2)) {
     return 0
   }
 
-  if (command === "repair-plan") {
-    console.log(buildRepairPlan())
-    return 0
-  }
-
   if (command === "repair") {
-    runRepair()
-    console.log("npm trusted-publisher registry repair: pass")
+    await runRepair()
+    console.log("npm trusted-publisher repair: done. Re-run the failed publish job to publish.")
     return 0
   }
 
-  if (command === "alarm") {
+  if (command === "probe") {
     const at = argv.indexOf("--run-url")
-    const result = raiseTrustAlarm({ runUrl: at > 0 ? argv[at + 1] : "" })
-    console.log(`npm trusted-publisher alarm: ${result.action}${result.issue ? ` #${result.issue}` : ""}`)
-    return 0
+    if (at < 0 || !argv[at + 1]) throw new Error("probe needs --run-url <url of this run>, for the alarm issue")
+    return runProbe(argv[at + 1])
   }
 
   console.error(`unknown command: ${command}`)
-  console.error("usage: node scripts/npm-trusted-publishers.cjs [check|repair-plan|repair|alarm --run-url <url>]")
+  console.error("usage: node scripts/npm-trusted-publishers.cjs [check|repair|probe --run-url <url>]")
   return 1
 }
 
 if (require.main === module) {
-  try {
-    process.exitCode = runCli()
-  } catch (error) {
-    console.error(error instanceof Error ? error.message : String(error))
-    process.exitCode = 1
-  }
+  runCli().then(
+    (code) => {
+      process.exitCode = code
+    },
+    (error) => {
+      console.error(error instanceof Error ? error.message : String(error))
+      process.exitCode = 1
+    },
+  )
 }
 
 module.exports = {
@@ -461,18 +294,10 @@ module.exports = {
   REGISTRY,
   TRUSTED_PUBLISHER_PACKAGES,
   TRUST_ALARM_TITLE,
-  buildRepairPlan,
-  collectTrustIds,
-  formatCommand,
-  isAuthRequired,
-  isLoginRequired,
-  npmLoginCommand,
-  parseTrustListOutput,
+  probeTrust,
   raiseTrustAlarm,
+  runProbe,
   runRepair,
-  trustCreateCommand,
-  trustInteractiveAuthCommand,
-  trustListCommand,
-  trustOutputMatchesExpected,
   validateTrustedPublisherLocalContract,
+  waitForApproval,
 }

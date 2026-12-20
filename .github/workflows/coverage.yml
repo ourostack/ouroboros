@@ -10,6 +10,9 @@ on:
     branches:
       - main
   workflow_dispatch:
+  # Only trust-canary runs on the schedule; every other job skips it.
+  schedule:
+    - cron: "17 6 * * *"
 
 # A new push to a PR cancels that PR's older run. Every other run (main, which
 # publishes, merge queue builds and manual runs) gets its own group, so it is
@@ -29,6 +32,7 @@ jobs:
   # anywhere in src (tests included) or deploy/*.mjs, a type error, or a broken
   # changed test file, instead of at the end of the coverage gate.
   prepass:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -112,7 +116,7 @@ jobs:
   coverage-shard:
     needs: [yield]
     # A skipped yield (every push and merge queue build) must not skip the shards.
-    if: ${{ !cancelled() && (needs.yield.result == 'success' || needs.yield.result == 'skipped') }}
+    if: ${{ !cancelled() && (needs.yield.result == 'success' || needs.yield.result == 'skipped') && github.event_name != 'schedule' }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
@@ -151,6 +155,7 @@ jobs:
   # of after them. The `coverage` check needs this job and fails when it failed,
   # so all of it still gates; it just no longer adds to the time after the shards.
   static-checks:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -182,7 +187,7 @@ jobs:
     # Runs even when prepass or a shard fails, so the required `coverage` check
     # reports a failure instead of being skipped (a skipped required check
     # counts as passing).
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && github.event_name != 'schedule' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -235,6 +240,7 @@ jobs:
           if-no-files-found: ignore
 
   integration-hermetic:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -259,6 +265,7 @@ jobs:
   # two-container sandbox with a scripted provider (no model is called), and the
   # household fake's own Python tests. Pinned to ubuntu-24.04 for its Docker engine.
   integration-eval-sandbox:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -294,7 +301,7 @@ jobs:
     needs:
       - integration-hermetic
       - integration-eval-sandbox
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && github.event_name != 'schedule' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -307,6 +314,7 @@ jobs:
   # took 5 to 7 minutes and a pull request waits for it. `package-e2e` below is the
   # required check and stands for both.
   package-e2e-npm:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -331,6 +339,7 @@ jobs:
           npm run test:e2e:self-update
 
   package-e2e-image:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -562,7 +571,7 @@ jobs:
     needs:
       - package-e2e-npm
       - package-e2e-image
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && github.event_name != 'schedule' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -581,6 +590,24 @@ jobs:
   # that releases nothing (docs, tests, workflows) publishes nothing. Publishes run
   # one at a time, in push order, and none is dropped while it waits, so npm's
   # latest never moves back to an older version.
+  # Daily, so npm dropping the trusted publisher shows up on a quiet day too, before a release needs it. It must run
+  # in this file: npm trusts this workflow file only.
+  trust-canary:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+      issues: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+      - name: Check npm still trusts this workflow to publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/npm-trusted-publishers.cjs probe --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+
   publish:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
@@ -597,13 +624,21 @@ jobs:
     permissions:
       contents: read
       id-token: write
-      # Only for the trusted-publisher alarm below, which opens or comments on one issue.
+      # Only for the trusted-publisher alarm, which opens or comments on one issue.
       issues: write
     steps:
       - name: Checkout
         uses: actions/checkout@v6
         with:
           fetch-depth: 0
+
+      # On every push, releasing or not: swaps this job's token for an npm publish token and throws it away. When npm
+      # refuses (its trusted publisher for this workflow is gone or stale, #2458, #2768), it fails here, before anything
+      # is built, and opens one blocked issue with the repair, or comments on the open one.
+      - name: Check npm still trusts this workflow to publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/npm-trusted-publishers.cjs probe --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
 
       - name: Work out this push's release version
         id: release-version
@@ -690,7 +725,6 @@ jobs:
           echo "publishing @ouro.bot/cli with dist-tag ${TAG}"
 
       - name: Publish @ouro.bot/cli
-        id: cli-publish
         if: steps.release-version.outputs.release == 'true'
         run: node scripts/npm-publish-idempotency.cjs publish "${{ steps.cli-publish-tag.outputs.tag }}"
 
@@ -738,19 +772,10 @@ jobs:
           echo "publishing ouro.bot with dist-tag ${TAG}"
 
       - name: Publish ouro.bot
-        id: wrapper-publish
         if: steps.release-version.outputs.release == 'true' && steps.wrapper-check.outputs.should_publish == 'true'
         run: |
           cd packages/ouro.bot
           node ../../scripts/npm-publish-idempotency.cjs publish "${{ steps.wrapper-publish-tag.outputs.tag }}"
-
-      # npm refused the token exchange (OIDC 403): the trusted publisher on npmjs.com is missing or stale (#2458).
-      # Opens one blocked issue, or comments on the open one, so the drain starts the repair at once.
-      - name: Raise the npm trusted-publisher alarm
-        if: failure() && (steps.cli-publish.outputs.trust_refused == 'true' || steps.wrapper-publish.outputs.trust_refused == 'true')
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: node scripts/npm-trusted-publishers.cjs alarm --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
 
 
   # Waits out npm's registry propagation, then hands the exact published bytes to the
