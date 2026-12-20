@@ -1,6 +1,7 @@
 //! The build script every engine binary shares (`build = "../../build-commit.rs"`): it hands
 //! the git commit the binary is built from to `env!("OURO_BUILD_COMMIT")`, so `--version`, the
-//! sense heartbeat and `ouro-v2 doctor` can say what is running. Empty outside a git checkout.
+//! sense heartbeat and `ouro-v2 doctor` can say what is running. Without a git checkout (a
+//! container build) it takes the `OURO_BUILD_COMMIT` the build was given, else leaves it empty.
 
 use std::process::Command;
 
@@ -21,6 +22,9 @@ fn main() {
         println!("cargo:rerun-if-changed={common}/{branch}");
         println!("cargo:rerun-if-changed={common}/packed-refs");
     }
-    let commit = git(&["rev-parse", "HEAD"]).unwrap_or_default();
+    println!("cargo:rerun-if-env-changed=OURO_BUILD_COMMIT");
+    let commit = git(&["rev-parse", "HEAD"])
+        .or_else(|| std::env::var("OURO_BUILD_COMMIT").ok())
+        .unwrap_or_default();
     println!("cargo:rustc-env=OURO_BUILD_COMMIT={commit}");
 }
