@@ -295,7 +295,9 @@ pub fn map_http_error(status: u16, headers: &[(String, String)], body: &str) -> 
 /// rate-limit 403) is `RateLimited` with the wait the response asked for, 408 and 5xx (529
 /// overloaded included) are `Unavailable` carrying any `Retry-After`, and a spent quota is
 /// `QuotaExhausted`. A refused credential (401, other 403s), a request too large for the
-/// context window and any other 4xx are terminal, so no retry or failover is spent on them.
+/// context window and any other 4xx are terminal, so no retry or failover is spent on them. A
+/// 400 or 422 that is none of those is `InvalidRequest`: the provider refused what was sent, so
+/// the turn repairs the request once (see [`ouro_core::exec::ModelRequest::repaired`]).
 pub fn map_http_error_at(
     status: u16,
     headers: &[(String, String)],
@@ -331,6 +333,7 @@ pub fn map_http_error_at(
             "authentication or authorization rejected (HTTP {status}): {message}"
         )),
         408 | 500..=599 => ModelError::Unavailable(with_retry(format!("HTTP {status}: {message}"))),
+        400 | 422 => ModelError::InvalidRequest(format!("HTTP {status}: {message}")),
         _ => ModelError::Invalid(format!("HTTP {status}: {message}")),
     }
 }
@@ -381,7 +384,9 @@ pub fn map_stream_error(kind: &str, message: &str) -> ModelError {
         _ => {
             let mapped = map_http_error(400, &[], message);
             match mapped {
-                ModelError::Invalid(_) => ModelError::Invalid(format!("{kind}: {message}")),
+                ModelError::InvalidRequest(_) => {
+                    ModelError::InvalidRequest(format!("{kind}: {message}"))
+                }
                 other => other,
             }
         }
@@ -770,8 +775,14 @@ mod tests {
                 ModelError::Unavailable(_)
             ));
         }
+        for s in [400, 422] {
+            assert!(matches!(
+                map_http_error(s, &[], "bad"),
+                ModelError::InvalidRequest(_)
+            ));
+        }
         assert!(matches!(
-            map_http_error(400, &[], "bad"),
+            map_http_error(404, &[], "no route"),
             ModelError::Invalid(_)
         ));
     }
@@ -822,10 +833,10 @@ mod tests {
             map_stream_error("rate_limit_error", "x"),
             ModelError::RateLimited { .. }
         ));
-        assert!(matches!(
+        assert_eq!(
             map_stream_error("invalid_request_error", "nope"),
-            ModelError::Invalid(_)
-        ));
+            ModelError::InvalidRequest("invalid_request_error: nope".into())
+        );
     }
 
     #[test]

@@ -123,7 +123,7 @@ fn non_outage_errors_never_fail_over() {
     for err in [
         ModelError::Invalid("bad".into()),
         ModelError::ContextOverflow("big".into()),
-        ModelError::StaleThinkingSignature,
+        ModelError::InvalidRequest("HTTP 400: refused".into()),
         ModelError::Cancelled,
     ] {
         let a = Scripted::new(vec![Err(err.clone())]);

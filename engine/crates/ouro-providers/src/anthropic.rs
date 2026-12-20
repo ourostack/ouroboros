@@ -12,15 +12,13 @@ use crate::wire::{
 };
 use ouro_core::exec::{
     CancelToken, Clock, Effort, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream,
-    StopReason, SystemClock, Usage,
+    StopReason, Usage,
 };
-use ouro_core::message::{CacheControl, ContentBlock, Message, Role, strip_thinking};
-use ouro_core::telemetry::{Level, NullSink, TelemetryEvent, TelemetrySink};
+use ouro_core::message::{CacheControl, ContentBlock, Message, Role};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Provider label stamped on thinking blocks; only these are replayed to Anthropic.
 pub const THINKING_PROVIDER: &str = "anthropic";
@@ -67,69 +65,14 @@ impl fmt::Debug for AnthropicConfig {
     }
 }
 
-/// Records every stale-thinking retry: a telemetry event plus a queryable counter.
-pub struct RetryTrace {
-    count: AtomicU64,
-    sink: Arc<dyn TelemetrySink>,
-    clock: Arc<dyn Clock>,
-}
-
-impl RetryTrace {
-    pub fn new(sink: Arc<dyn TelemetrySink>, clock: Arc<dyn Clock>) -> Self {
-        Self {
-            count: AtomicU64::new(0),
-            sink,
-            clock,
-        }
-    }
-
-    pub fn count(&self) -> u64 {
-        self.count.load(Ordering::SeqCst)
-    }
-
-    pub(crate) fn record(&self, provider: &str, model: &str) {
-        self.count.fetch_add(1, Ordering::SeqCst);
-        self.sink.emit(
-            TelemetryEvent::new(
-                "providers",
-                "thinking_stripped_retry",
-                Level::Warn,
-                self.clock.now_ms(),
-            )
-            .attr("provider", provider)
-            .attr("model", model),
-        );
-    }
-}
-
-impl Default for RetryTrace {
-    fn default() -> Self {
-        Self::new(Arc::new(NullSink), Arc::new(SystemClock))
-    }
-}
-
 pub struct AnthropicProvider {
     config: AnthropicConfig,
     transport: Arc<dyn HttpTransport>,
-    trace: Arc<RetryTrace>,
 }
 
 impl AnthropicProvider {
     pub fn new(config: AnthropicConfig, transport: Arc<dyn HttpTransport>) -> Self {
-        Self {
-            config,
-            transport,
-            trace: Arc::new(RetryTrace::default()),
-        }
-    }
-
-    pub fn with_trace(mut self, trace: Arc<RetryTrace>) -> Self {
-        self.trace = trace;
-        self
-    }
-
-    pub fn stale_thinking_retries(&self) -> u64 {
-        self.trace.count()
+        Self { config, transport }
     }
 
     pub fn model_catalog(&self, clock: Arc<dyn Clock>) -> crate::catalog::ModelCatalog {
@@ -173,19 +116,8 @@ impl ModelExecutor for AnthropicProvider {
             &self.headers(),
             request,
             cancel,
-            &self.trace,
         )
     }
-}
-
-fn thinking_rejected(status: u16, body: &str) -> bool {
-    if status != 400 {
-        return false;
-    }
-    let b = body.to_ascii_lowercase();
-    b.contains("thinking")
-        && ((b.contains("invalid") && (b.contains("signature") || b.contains("redacted")))
-            || b.contains("cannot be modified"))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -218,9 +150,6 @@ fn attempt(
         let status = resp.status;
         let resp_headers = resp.headers.clone();
         let text = resp.read_body_capped(ERROR_BODY_LIMIT);
-        if thinking_rejected(status, &text) {
-            return Err(ModelError::StaleThinkingSignature);
-        }
         return Err(map_http_error(status, &resp_headers, &text));
     }
     Ok(DecodedStream::boxed(
@@ -247,15 +176,14 @@ fn add_beta(headers: &mut Vec<(String, String)>, beta: &str) {
     }
 }
 
-/// Sends the request; on a stale thinking signature retries exactly once with thinking
-/// blocks stripped from prior turns, recording the retry on `trace`.
+/// Sends the request. A refused one comes back as [`ModelError::InvalidRequest`] for the turn
+/// to repair and send once more (see [`ModelRequest::repaired`]).
 pub(crate) fn run(
     transport: &dyn HttpTransport,
     url: &str,
     headers: &[(String, String)],
     request: &ModelRequest,
     cancel: &CancelToken,
-    trace: &RetryTrace,
 ) -> Result<ModelStream, ModelError> {
     run_with_options(
         transport,
@@ -264,7 +192,6 @@ pub(crate) fn run(
         request,
         &AnthropicOptions::default(),
         cancel,
-        trace,
     )
 }
 
@@ -275,25 +202,11 @@ pub(crate) fn run_with_options(
     request: &ModelRequest,
     options: &AnthropicOptions,
     cancel: &CancelToken,
-    trace: &RetryTrace,
 ) -> Result<ModelStream, ModelError> {
     if cancel.is_cancelled() {
         return Err(ModelError::Cancelled);
     }
-    match attempt(transport, url, headers, request, options, cancel) {
-        Err(ModelError::StaleThinkingSignature)
-            if request
-                .messages
-                .iter()
-                .any(|m| m.content.iter().any(ContentBlock::is_thinking)) =>
-        {
-            trace.record(THINKING_PROVIDER, &request.model);
-            let mut stripped = request.clone();
-            stripped.messages = strip_thinking(&request.messages);
-            attempt(transport, url, headers, &stripped, options, cancel)
-        }
-        other => other,
-    }
+    attempt(transport, url, headers, request, options, cancel)
 }
 
 fn cache_json(cc: &CacheControl) -> Value {

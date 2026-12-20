@@ -1,6 +1,6 @@
 //! Builds a `Box<dyn ModelExecutor>` from one lane's provider settings.
 
-use crate::anthropic::{AnthropicConfig, AnthropicProvider, RetryTrace};
+use crate::anthropic::{AnthropicConfig, AnthropicProvider};
 use crate::catalog::ModelCatalog;
 use crate::chat::{AzureConfig, OpenAiCompatConfig, OpenAiCompatibleProvider};
 use crate::copilot::{CopilotConfig, CopilotProvider};
@@ -28,12 +28,9 @@ pub struct BuildContext {
 }
 
 pub fn build_executor(settings: ProviderSettings, ctx: &BuildContext) -> Box<dyn ModelExecutor> {
-    let trace = || Arc::new(RetryTrace::new(ctx.sink.clone(), ctx.clock.clone()));
     let transport = ctx.transport.clone();
     match settings {
-        ProviderSettings::Anthropic(c) => {
-            Box::new(AnthropicProvider::new(c, transport).with_trace(trace()))
-        }
+        ProviderSettings::Anthropic(c) => Box::new(AnthropicProvider::new(c, transport)),
         ProviderSettings::OpenAiCompatible(c) => {
             Box::new(OpenAiCompatibleProvider::new(c, transport))
         }
@@ -42,7 +39,7 @@ pub fn build_executor(settings: ProviderSettings, ctx: &BuildContext) -> Box<dyn
             Box::new(OpenAiResponsesProvider::new(c, transport))
         }
         ProviderSettings::Copilot(c) => {
-            Box::new(CopilotProvider::new(c, transport, ctx.clock.clone()).with_trace(trace()))
+            Box::new(CopilotProvider::new(c, transport, ctx.clock.clone()))
         }
     }
 }

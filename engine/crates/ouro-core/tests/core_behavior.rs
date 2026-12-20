@@ -16,6 +16,8 @@ use std::sync::{Arc, Mutex};
 struct Scripted {
     replies: Mutex<VecDeque<Vec<ModelEvent>>>,
     seen: Mutex<Vec<ModelRequest>>,
+    /// How many of the next calls the provider refuses as an invalid request.
+    refuse: Mutex<u32>,
 }
 
 impl Scripted {
@@ -23,6 +25,7 @@ impl Scripted {
         Self {
             replies: Mutex::new(replies.into()),
             seen: Mutex::default(),
+            refuse: Mutex::default(),
         }
     }
 }
@@ -30,6 +33,11 @@ impl Scripted {
 impl ModelExecutor for Scripted {
     fn complete(&self, req: &ModelRequest, _c: &CancelToken) -> Result<ModelStream, ModelError> {
         self.seen.lock().unwrap().push(req.clone());
+        let mut refuse = self.refuse.lock().unwrap();
+        if *refuse > 0 {
+            *refuse -= 1;
+            return Err(ModelError::InvalidRequest("HTTP 400: bad block".into()));
+        }
         let next = self.replies.lock().unwrap().pop_front().unwrap_or_else(|| {
             vec![
                 ModelEvent::TextDelta("(script exhausted)".into()),
@@ -739,10 +747,15 @@ fn ir_round_trips_thinking_cache_control_and_compaction_blocks() {
     ]);
     let round: Message = serde_json::from_str(&serde_json::to_string(&msg).unwrap()).unwrap();
     assert_eq!(round, msg);
-    let stripped = strip_thinking(&[msg]);
-    assert!(stripped[0].content.iter().all(|b| !b.is_thinking()));
-    assert_eq!(stripped[0].content.len(), 4);
-    assert!(estimate_tokens(&stripped) > 0);
+    let repaired = ModelRequest::new("l", "m", vec![msg]).repaired();
+    assert!(
+        repaired.messages[0]
+            .content
+            .iter()
+            .all(|b| !b.is_thinking())
+    );
+    assert_eq!(repaired.messages[0].content.len(), 4);
+    assert!(estimate_tokens(&repaired.messages) > 0);
 }
 
 fn subagent_runtime(replies: Vec<Vec<ModelEvent>>, clock: Arc<ManualClock>) -> SubagentRuntime {
@@ -12066,4 +12079,166 @@ fn silent_turn_is_stored_as_no_reply_never_blank_text() {
     assert_eq!(m.content, vec![call]);
     let m = response(vec![ContentBlock::text("hi\n")]).into_message();
     assert_eq!(m.content, vec![ContentBlock::text("hi\n")]);
+}
+
+/// A history that ends in a call still waiting on an approval when the person writes again.
+fn history_with_a_stranded_call() -> Vec<Message> {
+    vec![
+        Message::user_text("pay rent"),
+        Message::assistant(vec![ContentBlock::tool_use(
+            "toolu_1",
+            "send_money",
+            json!({"amount": 5}),
+        )]),
+        Message::user_text("never mind, what time is it?"),
+    ]
+}
+
+#[test]
+fn a_stored_call_without_its_result_is_answered_before_the_next_message() {
+    let sent = sendable_messages(&history_with_a_stranded_call());
+    assert_eq!(sent.len(), 3);
+    assert_eq!(
+        sent[2].content,
+        vec![
+            ContentBlock::tool_result("toolu_1", UNANSWERED_TOOL_CALL, true),
+            ContentBlock::text("never mind, what time is it?"),
+        ]
+    );
+    // At the very end, and between two assistant messages, the same answer is filled in.
+    let ending = &history_with_a_stranded_call()[..2];
+    assert_eq!(
+        sendable_messages(ending)[2].content,
+        vec![ContentBlock::tool_result(
+            "toolu_1",
+            UNANSWERED_TOOL_CALL,
+            true
+        )]
+    );
+    let back_to_back = vec![ending[1].clone(), Message::assistant_text("done")];
+    let sent = sendable_messages(&back_to_back);
+    assert_eq!(sent.len(), 3);
+    assert_eq!(sent[1].role, Role::User);
+}
+
+#[test]
+fn a_result_whose_call_is_gone_is_sent_as_text() {
+    let history = vec![
+        Message::user(vec![
+            ContentBlock::tool_result("gone", "42 rows", false),
+            ContentBlock::text("and?"),
+        ]),
+        Message::assistant_text("ok"),
+    ];
+    assert_eq!(
+        sendable_messages(&history)[0].content,
+        vec![ContentBlock::text("42 rows"), ContentBlock::text("and?")]
+    );
+}
+
+#[test]
+fn tool_call_ids_are_made_valid_and_unique_with_their_results() {
+    // A chat-completions provider numbers each step's calls from `call_0`, and some use dots.
+    let step = |id: &str| {
+        vec![
+            Message::assistant(vec![ContentBlock::tool_use(id, "read_file", json!({}))]),
+            Message::user(vec![ContentBlock::tool_result(id, "ok", false)]),
+        ]
+    };
+    let history: Vec<Message> = [step("call_0"), step("call_0"), step("functions.read:0")].concat();
+    let ids: Vec<(String, String)> = sendable_messages(&history)
+        .chunks(2)
+        .map(|pair| match (&pair[0].content[0], &pair[1].content[0]) {
+            (ContentBlock::ToolUse { id, .. }, ContentBlock::ToolResult { tool_use_id, .. }) => {
+                (id.clone(), tool_use_id.clone())
+            }
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            ("call_0".into(), "call_0".into()),
+            ("call_0_2".into(), "call_0_2".into()),
+            ("functions_read_0".into(), "functions_read_0".into()),
+        ]
+    );
+}
+
+#[test]
+fn tool_call_input_is_always_an_object() {
+    let sent = |input: Value| match &sendable_messages(&[Message::assistant(vec![
+        ContentBlock::tool_use("t", "x", input),
+    ])])[0]
+        .content[0]
+    {
+        ContentBlock::ToolUse { input, .. } => input.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(sent(Value::Null), json!({}));
+    assert_eq!(sent(json!("{\"a\":1}")), json!({"value": "{\"a\":1}"}));
+    assert_eq!(sent(json!([1])), json!({"value": [1]}));
+    assert_eq!(sent(json!({"a": 1})), json!({"a": 1}));
+}
+
+#[test]
+fn a_refused_request_is_sent_once_more_repaired() {
+    let rig = Rig::new(vec![say("it's noon")]);
+    *rig.model.refuse.lock().unwrap() = 1;
+    let mut cfg = cfg();
+    cfg.thinking = Some(ThinkingConfig {
+        adaptive: true,
+        budget_tokens: None,
+    });
+    let mut history = vec![
+        Message::user_text("look"),
+        Message::assistant(vec![
+            ContentBlock::Thinking {
+                provider: "anthropic".into(),
+                thinking: "hm".into(),
+                signature: Some("FROM-ANOTHER-MODEL==".into()),
+            },
+            ContentBlock::text("a cat"),
+        ]),
+        Message::user(vec![
+            ContentBlock::media("session-media:1", "image/png", Some("a cat".into())),
+            ContentBlock::text("time?"),
+        ]),
+    ];
+    let out = run_turn(&rig.deps(), &cfg, &mut history, Message::user_text("now?")).unwrap();
+    assert!(matches!(out, TurnOutcome::Completed { ref text, .. } if text == "it's noon"));
+    let seen = rig.model.seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert!(seen[0].thinking.is_some());
+    let repaired = &seen[1];
+    assert_eq!(repaired.thinking, None);
+    assert!(repaired.messages.iter().all(|m| {
+        m.content
+            .iter()
+            .all(|b| !b.is_thinking() && !matches!(b, ContentBlock::Media { .. }))
+    }));
+    assert_eq!(
+        repaired.messages[2].content[0],
+        ContentBlock::text("[image/png left out: a cat]")
+    );
+    assert!(
+        rig.sink
+            .names()
+            .contains(&"invalid_request_repaired".to_string())
+    );
+    // History keeps what was stored; only the request was repaired.
+    assert!(history[1].content[0].is_thinking());
+}
+
+#[test]
+fn a_request_refused_again_after_repair_fails_the_turn() {
+    let rig = Rig::new(vec![say("unreached")]);
+    *rig.model.refuse.lock().unwrap() = 2;
+    let mut history = Vec::new();
+    let err = run_turn(&rig.deps(), &cfg(), &mut history, Message::user_text("hi")).unwrap_err();
+    assert!(matches!(
+        err,
+        TurnError::Model(ModelError::InvalidRequest(_))
+    ));
+    assert_eq!(rig.model.seen.lock().unwrap().len(), 2);
 }

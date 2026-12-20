@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashSet;
 
 /// Anthropic-style cache breakpoint; adapters map it to each provider's native mechanism.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,15 +151,30 @@ pub fn is_blank(text: &str) -> bool {
     text.trim().is_empty()
 }
 
+/// What a provider is sent as the result of a stored tool call that never got one (a call
+/// left waiting on an approval when the person moved on, say): providers refuse a call
+/// without its result.
+pub const UNANSWERED_TOOL_CALL: &str = "(no result: this call was never answered)";
+
 /// The block as a provider may be sent it, or `None` when there is nothing to send: blank text
-/// and blank summaries go, and a tool result keeps its pairing with its call but never sends
-/// blank text.
+/// and blank summaries go, a tool call's input is always a JSON object, and a tool result keeps
+/// its pairing with its call but never sends blank text.
 fn sendable_block(block: &ContentBlock) -> Option<ContentBlock> {
     match block {
         ContentBlock::Text { text, .. } | ContentBlock::CompactionSummary { text, .. }
             if is_blank(text) =>
         {
             None
+        }
+        ContentBlock::ToolUse { id, name, input } if !input.is_object() => {
+            Some(ContentBlock::tool_use(
+                id,
+                name,
+                match input {
+                    Value::Null => serde_json::json!({}),
+                    other => serde_json::json!({ "value": other }),
+                },
+            ))
         }
         ContentBlock::ToolResult {
             tool_use_id,
@@ -181,22 +197,103 @@ fn sendable_block(block: &ContentBlock) -> Option<ContentBlock> {
     }
 }
 
-/// `messages` as every provider accepts them, whatever history stored: no blank text block
+/// `id` as every provider accepts a tool call id (`[A-Za-z0-9_-]+`), made unique in `seen`:
+/// some providers reuse ids such as `call_0` from one step to the next.
+fn sendable_id(id: &str, seen: &mut HashSet<String>) -> String {
+    let base: String = id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let base = if base.is_empty() {
+        "call".to_string()
+    } else {
+        base
+    };
+    let mut sent = base.clone();
+    for n in 2.. {
+        if seen.insert(sent.clone()) {
+            break;
+        }
+        sent = format!("{base}_{n}");
+    }
+    sent
+}
+
+/// `messages` as every provider accepts them, whatever history stored. No blank text block
 /// (Anthropic answers one with HTTP 400 "text content blocks must contain non-whitespace
-/// text"), and no message left with nothing in it. Each wire builder sends only this.
+/// text") and no message left with nothing in it. Every tool call is answered by the next user
+/// message, results first, under an id unique in the request: a call that never got a result
+/// gets [`UNANSWERED_TOOL_CALL`], and a result whose call is gone is sent as plain text. Each
+/// wire builder sends only this.
 pub fn sendable_messages(messages: &[Message]) -> Vec<Message> {
-    messages
-        .iter()
-        .filter_map(|m| {
-            let content: Vec<ContentBlock> = m.content.iter().filter_map(sendable_block).collect();
-            (!content.is_empty()).then(|| Message {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    // The latest assistant message's calls still waiting for results: (stored id, sent id).
+    let mut waiting: Vec<(String, String)> = Vec::new();
+    let unanswered = |waiting: &mut Vec<(String, String)>| -> Vec<ContentBlock> {
+        waiting
+            .drain(..)
+            .map(|(_, sent)| ContentBlock::tool_result(sent, UNANSWERED_TOOL_CALL, true))
+            .collect()
+    };
+    for m in messages {
+        let mut content: Vec<ContentBlock> = m.content.iter().filter_map(sendable_block).collect();
+        match m.role {
+            Role::Assistant => {
+                if !waiting.is_empty() {
+                    out.push(Message::user(unanswered(&mut waiting)));
+                }
+                for block in &mut content {
+                    if let ContentBlock::ToolUse { id, .. } = block {
+                        let sent = sendable_id(id, &mut seen);
+                        waiting.push((std::mem::replace(id, sent.clone()), sent));
+                    }
+                }
+            }
+            Role::User => {
+                let (mut results, mut rest) = (Vec::new(), Vec::new());
+                for mut block in content {
+                    let ContentBlock::ToolResult {
+                        tool_use_id,
+                        content,
+                        ..
+                    } = &mut block
+                    else {
+                        rest.push(block);
+                        continue;
+                    };
+                    match waiting.iter().position(|(stored, _)| stored == tool_use_id) {
+                        Some(i) => {
+                            *tool_use_id = waiting.remove(i).1;
+                            results.push(block);
+                        }
+                        None => rest.push(ContentBlock::text(std::mem::take(content))),
+                    }
+                }
+                results.extend(unanswered(&mut waiting));
+                results.append(&mut rest);
+                content = results;
+            }
+        }
+        if !content.is_empty() {
+            out.push(Message {
                 role: m.role,
                 content,
                 id: m.id.clone(),
                 proactive_outbound: m.proactive_outbound,
-            })
-        })
-        .collect()
+            });
+        }
+    }
+    if !waiting.is_empty() {
+        out.push(Message::user(unanswered(&mut waiting)));
+    }
+    out
 }
 
 fn is_false(value: &bool) -> bool {
@@ -333,25 +430,6 @@ pub fn apply_conversation_cache_checkpoint(
         }
     }
     None
-}
-
-/// Removes thinking blocks (used for the one-shot stale-signature retry).
-pub fn strip_thinking(messages: &[Message]) -> Vec<Message> {
-    messages
-        .iter()
-        .map(|m| Message {
-            role: m.role,
-            content: m
-                .content
-                .iter()
-                .filter(|b| !b.is_thinking())
-                .cloned()
-                .collect(),
-            id: m.id.clone(),
-            proactive_outbound: m.proactive_outbound,
-        })
-        .filter(|m| !m.content.is_empty())
-        .collect()
 }
 
 /// Sensible byte-equivalent budget for an inline image (~1,600 tokens) so raw base64 payloads

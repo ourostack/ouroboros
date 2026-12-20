@@ -5615,7 +5615,20 @@ fn drive(
         if let Some(fence) = dctx.ownership_fence {
             fence.verify_still_owner()?;
         }
-        let stream = match deps.model.complete(&request, deps.cancel) {
+        // A request the provider refuses outright fails the same way every time, so a stored
+        // block it no longer accepts would sink every later turn: send it repaired, once.
+        let sent = match deps.model.complete(&request, deps.cancel) {
+            Err(ModelError::InvalidRequest(why)) => {
+                deps.telemetry.emit(
+                    event(deps, cfg, "invalid_request_repaired", Level::Warn)
+                        .attr("step", breaker.steps())
+                        .attr("error", why),
+                );
+                deps.model.complete(&request.repaired(), deps.cancel)
+            }
+            other => other,
+        };
+        let stream = match sent {
             Ok(stream) => stream,
             Err(err) => {
                 if let Some(fence) = dctx.ownership_fence

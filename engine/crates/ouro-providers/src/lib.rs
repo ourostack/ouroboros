@@ -15,7 +15,7 @@ pub mod sse;
 pub mod transport;
 pub mod wire;
 
-pub use anthropic::{AnthropicConfig, AnthropicProvider, RetryTrace};
+pub use anthropic::{AnthropicConfig, AnthropicProvider};
 pub use catalog::{
     CatalogStatus, DiscoveryConfig, EndpointFamily, Field, FieldSource, ModelCatalog, ModelInfo,
     clamp_max_tokens, model_context_window, negotiate_effort,
