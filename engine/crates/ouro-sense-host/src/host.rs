@@ -4,8 +4,8 @@
 //! reconciles rather than guessing.
 //!
 //! A running turn can be steered: a follow-up from the same person joins it before its next
-//! model step instead of waiting behind it, and a barge-in cancels it at once (see
-//! [`crate::steer`]).
+//! model step instead of waiting behind it, unless its sense marks it to queue, and a barge-in
+//! cancels it at once (see [`crate::steer`]).
 //!
 //! A turn the model could not answer is replayed after a backoff wait while its sense stays
 //! connected, not only when the sense reconnects (see [`crate::outage_replay`]).
@@ -593,8 +593,8 @@ impl Host {
     /// Queues `message` as guidance for the turn running in a conversation: the turn sees it as
     /// the person's words before its next model step or consequential tool call, rather than
     /// after it ends. Guidance the turn never sees is reported as `steer_undelivered`, not run.
-    /// To steer with a message from a sense, set `transport_meta.mode` to
-    /// [`steer::STEER_MODE`] instead.
+    /// A sense steers with a message by sending it: a plain-text follow-up from the person
+    /// the turn answers steers it unless the sense marks it [`steer::QUEUE_MODE`].
     pub fn steer_active_turn(
         &self,
         transport: &str,
@@ -676,9 +676,11 @@ impl Host {
         }
         let mut transport_meta = json!({relay::RELAY_META: relay::meta(from, trust)});
         // A running turn has the person's trust, so only a sender trusted as much joins it.
-        if trust >= bound.effective {
-            transport_meta["mode"] = json!(steer::STEER_MODE);
-        }
+        transport_meta["mode"] = json!(if trust >= bound.effective {
+            steer::STEER_MODE
+        } else {
+            steer::QUEUE_MODE
+        });
         for field in [
             "tenant_id",
             "tenantId",

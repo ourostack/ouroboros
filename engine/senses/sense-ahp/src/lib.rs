@@ -24,7 +24,9 @@
 //!
 //! A steering message (`chat/pendingMessageSet` of kind steering) sent while a turn runs is
 //! handed to the host with `transport_meta.mode = "steer"` ([`STEER_MODE`]), so the host adds
-//! it to the running turn before its next model step. The host decides: plain text from the
+//! it to the running turn before its next model step. Every other prompt goes with
+//! `transport_meta.mode = "queue"` ([`QUEUE_MODE`]): the host steers with a follow-up that sets
+//! no mode, and a message the client queued must wait its turn. The host decides: plain text from the
 //! client the turn is answering steers it; anything else (an attachment, another client, a
 //! turn already ending) runs next as a turn of its own. The message stays the chat's pending
 //! `steeringMessage` until the host acknowledges it, and only then is it removed
@@ -76,7 +78,7 @@ mod util;
 
 pub use envelope::{
     Attachments, CleanPrompt, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS, MODEL_TEXT_META_KEY,
-    PeerEnvelope, PromptSource, STEER_MODE, Skipped, Stager, clean_prompt, inbound_for,
+    PeerEnvelope, PromptSource, QUEUE_MODE, STEER_MODE, Skipped, Stager, clean_prompt, inbound_for,
     parse_peer_envelope,
 };
 pub use error::{AhpError, PeerToolError, ServerError};
@@ -477,7 +479,11 @@ mod tests {
         assert_eq!(
             sent,
             vec![
-                (format!("ahp:{chat}:pending:s1"), None, true),
+                (
+                    format!("ahp:{chat}:pending:s1"),
+                    Some(QUEUE_MODE.to_string()),
+                    true
+                ),
                 (
                     format!("ahp:{chat}:pending:s2"),
                     Some(STEER_MODE.to_string()),

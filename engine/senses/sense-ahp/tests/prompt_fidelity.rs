@@ -523,12 +523,11 @@ fn a_steering_message_reaches_the_running_turn_before_its_next_step() {
     assert_eq!(sense_ahp::STEER_MODE, steer::STEER_MODE);
     assert_eq!(sent.transport_meta["mode"], steer::STEER_MODE);
     assert_eq!(steer::guidance(&sent).as_deref(), Some(heard));
-    assert!(
-        rig.journaled("t1")
-            .unwrap()
-            .transport_meta
-            .get("mode")
-            .is_none()
+    // The prompt the client sent as a turn of its own says so, in the host's terms.
+    assert_eq!(sense_ahp::QUEUE_MODE, steer::QUEUE_MODE);
+    assert_eq!(
+        rig.journaled("t1").unwrap().transport_meta["mode"],
+        steer::QUEUE_MODE
     );
     rig.shutdown();
 }
