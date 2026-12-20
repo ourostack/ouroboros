@@ -83,6 +83,10 @@ pub enum ContentBlock {
         model: Option<String>,
         text: String,
     },
+    /// A stored block this version can't read (a newer type after a rollback, say): kept and
+    /// saved back as it was, so the rest of the history still loads, and never sent.
+    #[serde(untagged)]
+    Unknown(Value),
 }
 
 impl ContentBlock {
@@ -156,37 +160,153 @@ pub fn is_blank(text: &str) -> bool {
 /// without its result.
 pub const UNANSWERED_TOOL_CALL: &str = "(no result: this call was never answered)";
 
+/// Where a media handle's bytes come from, once it is a base64 `data:` URL or an http(s) URL.
+pub enum MediaSource<'a> {
+    Base64 { mime: &'a str, data: &'a str },
+    Url(&'a str),
+}
+
+/// `handle` as a provider can be sent it, or `None` when it is neither a base64 `data:` URL
+/// nor an http(s) URL (an unresolved `media-123` or `session-media:` handle, say).
+pub fn media_source<'a>(handle: &'a str, mime_type: &'a str) -> Option<MediaSource<'a>> {
+    if handle.starts_with("https://") || handle.starts_with("http://") {
+        return Some(MediaSource::Url(handle));
+    }
+    let (mime, data) = handle
+        .strip_prefix("data:")?
+        .split_once(',')
+        .and_then(|(meta, data)| meta.strip_suffix(";base64").map(|m| (m, data)))
+        .filter(|(_, data)| !data.is_empty())?;
+    let mime = if mime.is_empty() { mime_type } else { mime };
+    Some(MediaSource::Base64 { mime, data })
+}
+
+/// What a provider is sent in place of an image or file it can't be sent, so the turn runs.
+pub fn media_note(mime_type: &str, alt_text: Option<&str>, reason: &str) -> ContentBlock {
+    ContentBlock::text(match alt_text.map(str::trim).filter(|a| !a.is_empty()) {
+        Some(alt) => format!("[{mime_type} left out, {reason}: {alt}]"),
+        None => format!("[{mime_type} left out, {reason}]"),
+    })
+}
+
+/// Anthropic's limits for one image, the strictest of the engine's providers
+/// (<https://platform.claude.com/docs/en/build-with-claude/vision#request-limits>): 10 MB
+/// base64-encoded, 8000x8000 px, and 3000 px a side on every platform once a request carries
+/// more than 20 images. Anthropic refuses the whole request when one image breaks them.
+const MAX_IMAGE_BASE64_BYTES: usize = 10_000_000;
+const MAX_IMAGE_PX: u32 = 8000;
+const MANY_IMAGES: usize = 20;
+const MAX_IMAGE_PX_MANY: u32 = 3000;
+/// How much of an image's base64 is read for its size: enough to pass a JPEG's metadata.
+const IMAGE_HEADER_BASE64: usize = 256 * 1024 / 3 * 4;
+
+/// `(width, height)` read from a PNG, GIF, WebP or JPEG header, or `None` for anything else.
+fn image_size(b: &[u8]) -> Option<(u32, u32)> {
+    let at = |i: usize, n: usize| b.get(i..i + n);
+    let be = |i, n| Some(at(i, n)?.iter().fold(0u32, |v, &x| v << 8 | u32::from(x)));
+    let le = |i, n| {
+        Some(
+            at(i, n)?
+                .iter()
+                .rev()
+                .fold(0u32, |v, &x| v << 8 | u32::from(x)),
+        )
+    };
+    if b.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some((be(16, 4)?, be(20, 4)?));
+    }
+    if b.starts_with(b"GIF8") {
+        return Some((le(6, 2)?, le(8, 2)?));
+    }
+    if b.starts_with(b"RIFF") && at(8, 4) == Some(b"WEBP") {
+        return match at(12, 4)? {
+            b"VP8X" => Some((le(24, 3)? + 1, le(27, 3)? + 1)),
+            b"VP8 " => Some((le(26, 2)? & 0x3fff, le(28, 2)? & 0x3fff)),
+            b"VP8L" => le(21, 4).map(|v| ((v & 0x3fff) + 1, (v >> 14 & 0x3fff) + 1)),
+            _ => None,
+        };
+    }
+    if !b.starts_with(b"\xff\xd8") {
+        return None;
+    }
+    let mut i = 2;
+    loop {
+        let &[0xff, marker] = at(i, 2)? else {
+            return None;
+        };
+        match marker {
+            0xc0..=0xcf if !matches!(marker, 0xc4 | 0xc8 | 0xcc) => {
+                return Some((be(i + 7, 2)?, be(i + 5, 2)?));
+            }
+            0xff => i += 1,
+            0x01 | 0xd0..=0xd7 => i += 2,
+            _ => i += 2 + be(i + 2, 2)? as usize,
+        }
+    }
+}
+
 /// The image types every provider takes; Anthropic and OpenAI refuse others (HEIC, say).
 const SENDABLE_IMAGE_TYPES: [&str; 4] = ["image/jpeg", "image/png", "image/gif", "image/webp"];
 
-/// The note sent in place of an image or file a provider would not take.
-pub(crate) fn media_note(mime_type: &str, alt_text: Option<&str>, why: &str) -> ContentBlock {
-    ContentBlock::text(format!(
-        "[{mime_type} left out: {}]",
-        alt_text.unwrap_or(why)
-    ))
+/// Why an image can't be sent as it is (its handle can't be loaded, its type isn't one every
+/// provider takes, or it breaks a provider's size limit), or `None` when it can. A base64
+/// image is read for its pixel size.
+fn unsendable_media(handle: &str, mime_type: &str, max_px: u32) -> Option<String> {
+    use base64::Engine as _;
+    let Some(source) = media_source(handle, mime_type) else {
+        return Some("its handle can't be loaded".into());
+    };
+    let mime = match source {
+        MediaSource::Base64 { mime, .. } => mime,
+        MediaSource::Url(_) => mime_type,
+    };
+    if !SENDABLE_IMAGE_TYPES.contains(&mime) {
+        return Some("providers take only JPEG, PNG, GIF and WebP".into());
+    }
+    let MediaSource::Base64 { data, .. } = source else {
+        return None;
+    };
+    if data.len() > MAX_IMAGE_BASE64_BYTES {
+        return Some(format!(
+            "it is over the {MAX_IMAGE_BASE64_BYTES} bytes of base64 a provider takes"
+        ));
+    }
+    let head = data.get(..IMAGE_HEADER_BASE64).unwrap_or(data);
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(head)
+        .ok()?;
+    let (w, h) = image_size(&bytes)?;
+    (w.max(h) > max_px).then(|| format!("{w}x{h} px is over the {max_px} px a provider takes"))
 }
 
-/// The block as a provider may be sent it, or `None` when there is nothing to send: blank text
-/// and blank summaries go, a tool call's input is always a JSON object, an image of a type
-/// providers refuse is a note, and a tool result keeps its pairing with its call but never
-/// sends blank text.
-fn sendable_block(block: &ContentBlock) -> Option<ContentBlock> {
+fn media_count(block: &ContentBlock) -> usize {
     match block {
-        ContentBlock::Media {
-            mime_type,
-            alt_text,
-            ..
-        } if !SENDABLE_IMAGE_TYPES.contains(&mime_type.as_str()) => Some(media_note(
-            mime_type,
-            alt_text.as_deref(),
-            "providers do not take this type",
-        )),
+        ContentBlock::Media { .. } => 1,
+        ContentBlock::ToolResult { media, .. } => media.iter().map(media_count).sum(),
+        _ => 0,
+    }
+}
+
+/// The block as a provider may be sent it, or `None` when there is nothing to send: blank text,
+/// blank summaries and blocks this version can't read go, an image a provider would refuse is a
+/// short note, a tool call's input is always a JSON object, and a tool result keeps its pairing
+/// with its call but never sends blank text. No image may be wider or taller than `max_px`.
+fn sendable_block(block: &ContentBlock, max_px: u32) -> Option<ContentBlock> {
+    match block {
         ContentBlock::Text { text, .. } | ContentBlock::CompactionSummary { text, .. }
             if is_blank(text) =>
         {
             None
         }
+        ContentBlock::Unknown(_) => None,
+        ContentBlock::Media {
+            handle,
+            mime_type,
+            alt_text,
+        } => Some(match unsendable_media(handle, mime_type, max_px) {
+            Some(reason) => media_note(mime_type, alt_text.as_deref(), &reason),
+            None => block.clone(),
+        }),
         ContentBlock::ToolUse { id, name, input } if !input.is_object() => {
             Some(ContentBlock::tool_use(
                 id,
@@ -212,7 +332,10 @@ fn sendable_block(block: &ContentBlock) -> Option<ContentBlock> {
             },
             is_error: *is_error,
             cache_control: cache_control.clone(),
-            media: media.iter().filter_map(sendable_block).collect(),
+            media: media
+                .iter()
+                .filter_map(|m| sendable_block(m, max_px))
+                .collect(),
         }),
         other => Some(other.clone()),
     }
@@ -251,10 +374,10 @@ fn sendable_id(id: &str, seen: &mut HashSet<String>) -> String {
 /// text"), no message left with nothing in it and no message marked [`Message::removed`].
 /// Every tool call is answered by the next user message, results first, under an id unique in
 /// the request: a call that never got a result gets [`UNANSWERED_TOOL_CALL`], and a result
-/// whose call is gone is sent as plain text. Thinking is kept only after the latest user
-/// message that is more than tool results: its signature is checked by the provider and model
-/// that made it, and a provider needs it only to continue a tool loop. Each wire builder sends
-/// only this.
+/// whose call is gone is sent as plain text. An image that can't be loaded or that breaks a
+/// provider's limits goes as a short note. Thinking is kept only after the latest user message
+/// that is more than tool results: its signature is checked by the provider and model that made
+/// it, and a provider needs it only to continue a tool loop. Each wire builder sends only this.
 pub fn sendable_messages(messages: &[Message]) -> Vec<Message> {
     sendable_with_sources(messages)
         .into_iter()
@@ -266,11 +389,6 @@ pub fn sendable_messages(messages: &[Message]) -> Vec<Message> {
 /// message added to answer calls left without results. A provider's `messages.N` names the
 /// `N`th of these.
 pub fn sendable_with_sources(messages: &[Message]) -> Vec<(Option<usize>, Message)> {
-    let turn_start = messages.iter().rposition(|m| {
-        m.role == Role::User
-            && m.removed.is_none()
-            && (m.content.iter()).any(|b| !matches!(b, ContentBlock::ToolResult { .. }))
-    });
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     // The latest assistant message's calls still waiting for results: (stored id, sent id).
@@ -282,6 +400,22 @@ pub fn sendable_with_sources(messages: &[Message]) -> Vec<(Option<usize>, Messag
             .collect();
         (None, Message::user(results))
     };
+    let images: usize = messages
+        .iter()
+        .filter(|m| m.removed.is_none())
+        .flat_map(|m| &m.content)
+        .map(media_count)
+        .sum();
+    let max_px = if images > MANY_IMAGES {
+        MAX_IMAGE_PX_MANY
+    } else {
+        MAX_IMAGE_PX
+    };
+    let turn_start = messages.iter().rposition(|m| {
+        m.role == Role::User
+            && m.removed.is_none()
+            && (m.content.iter()).any(|b| !matches!(b, ContentBlock::ToolResult { .. }))
+    });
     for (i, m) in messages.iter().enumerate() {
         if m.removed.is_some() {
             continue;
@@ -289,7 +423,7 @@ pub fn sendable_with_sources(messages: &[Message]) -> Vec<(Option<usize>, Messag
         let earlier_turn = turn_start.is_some_and(|t| i < t);
         let mut content: Vec<ContentBlock> = (m.content.iter())
             .filter(|b| !(earlier_turn && b.is_thinking()))
-            .filter_map(sendable_block)
+            .filter_map(|b| sendable_block(b, max_px))
             .collect();
         match m.role {
             Role::Assistant => {
@@ -574,6 +708,7 @@ fn estimate_block_bytes(b: &ContentBlock) -> usize {
         }
         ContentBlock::ToolReference { tool_name } => tool_name.len(),
         ContentBlock::CompactionSummary { text, .. } => text.len(),
+        ContentBlock::Unknown(value) => value.to_string().len(),
     }
 }
 
@@ -632,5 +767,41 @@ impl ToolDescriptor {
     pub fn deferred(mut self) -> Self {
         self.defer_loading = true;
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::image_size;
+
+    #[test]
+    fn reads_the_pixel_size_of_each_image_format() {
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend([0, 0, 0x1f, 0x41, 0, 0, 0, 10]);
+        assert_eq!(image_size(&png), Some((8001, 10)));
+        assert_eq!(image_size(b"GIF89a\x41\x1f\x0a\x00"), Some((8001, 10)));
+        let webp = |chunk: &[u8], rest: &[u8]| [b"RIFF\0\0\0\0WEBP", chunk, rest].concat();
+        let vp8x = webp(b"VP8X", b"\0\0\0\0\0\0\0\0\x40\x1f\0\x09\0\0");
+        assert_eq!(image_size(&vp8x), Some((8001, 10)));
+        let vp8 = webp(b"VP8 ", b"\0\0\0\0\0\0\0\x9d\x01\x2a\x41\x1f\x0a\x00");
+        assert_eq!(image_size(&vp8), Some((8001, 10)));
+        // VP8L packs width-1 and height-1 into 14 bits each.
+        let v: u32 = 8000 | 9 << 14;
+        let vp8l = webp(
+            b"VP8L",
+            &[&[0, 0, 0, 0, 0x2f][..], &v.to_le_bytes()].concat(),
+        );
+        assert_eq!(image_size(&vp8l), Some((8001, 10)));
+        assert_eq!(image_size(&webp(b"ALPH", b"")), None);
+        // A JPEG's size is in its first start-of-frame, after any metadata segments.
+        let jpeg = [
+            &b"\xff\xd8\xff\xe1\0\x04ab\xff\xff\xd0"[..],
+            b"\xff\xc4\0\x02\xff\xc0\0\x11\x08\0\x0a\x1f\x41",
+        ]
+        .concat();
+        assert_eq!(image_size(&jpeg), Some((8001, 10)));
+        assert_eq!(image_size(b"\xff\xd8\x00"), None);
+        assert_eq!(image_size(b"\xff\xd8\xff\xe1\0\xff"), None);
+        assert_eq!(image_size(b"not an image"), None);
     }
 }

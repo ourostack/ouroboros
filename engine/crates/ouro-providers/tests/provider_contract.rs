@@ -51,6 +51,9 @@ fn the_shapes_hold_what_they_are_named_for() {
         "null_tool_input",
         "string_tool_input",
         "blank_tool_result",
+        "unloadable_media_handle",
+        "image_over_ten_mb_of_base64",
+        "block_type_from_a_newer_version",
     ] {
         assert!(
             raw_broken.contains(&name),
@@ -105,6 +108,10 @@ fn the_rules_catch_each_kind_of_break() {
             ContentBlock::tool_result("gone", "y", false),
             ContentBlock::tool_use("u", "lookup", json!({})),
         ]),
+        Message::user(vec![
+            ContentBlock::Unknown(json!({"type": "later"})),
+            ContentBlock::media("media-1", "image/png", None),
+        ]),
         Message::assistant(vec![call("d", json!({}))]),
     ])
     .join("\n");
@@ -120,6 +127,8 @@ fn the_rules_catch_each_kind_of_break() {
         "\"gone\" answers no call",
         "tool call \"u\" in a user message",
         "message 4: tool calls [\"u\"] have no result in it",
+        "message 5 block 0: block type \"later\" no provider knows",
+        "message 5 block 1: media handle that can't be loaded",
         "ends with unanswered tool calls [\"d\"]",
         "message 3 block 1: thinking from an earlier turn",
         "image type image/heic providers refuse",

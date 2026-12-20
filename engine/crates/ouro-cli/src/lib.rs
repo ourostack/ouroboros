@@ -235,7 +235,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "status",
         aliases: &[],
-        summary: "Show whether the daemon and bundle are ready and what the arc store holds",
+        summary: "Show which build is running, whether the daemon and bundle are ready and what the arc store holds",
         effect: AxEffect::Private,
         read_only: true,
         protocol: false,
@@ -777,7 +777,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "update",
         aliases: &[],
-        summary: "Check for or install a SHA-256-verified ouro-v2 binary release from GitHub Releases",
+        summary: "Check for or install a SHA-256-verified GitHub release, or install a local build from the current origin/main tip",
         effect: AxEffect::Private,
         read_only: false,
         protocol: false,
@@ -790,6 +790,10 @@ const COMMANDS: &[Command] = &[
             Flag::str_opt(
                 "version",
                 "Specific v2-* release tag to check or install (e.g. v2-0.1.0)",
+            ),
+            Flag::bool_opt(
+                "from-main",
+                "Build and install the verified origin/main tip in isolation from a matching clean checkout. Requires --install-dir; excludes --check, --version and --repo",
             ),
             Flag::str_opt(
                 "install-dir",
@@ -1499,6 +1503,17 @@ pub(crate) fn live_client_for(
     let desc = read_descriptor(bundle_root)?;
     let client = ControlClient::from_descriptor(&desc);
     client.health().ok().map(|_| (desc, client))
+}
+
+fn live_status(client: &ControlClient) -> Result<Value, String> {
+    let mut status = client.status()?;
+    // Earlier daemons carried their commit only on /health.
+    if status["engine"]["commit"].is_null()
+        && let Ok(health) = client.health()
+    {
+        status["engine"]["commit"] = health["engine"]["commit"].clone();
+    }
+    Ok(status)
 }
 
 /// `doctor --all`, or `doctor --agent <name>` for an agent `fleet.json` says lives elsewhere (or
@@ -2443,6 +2458,82 @@ pub fn cli_version() -> &'static str {
     ouro_core::build::VERSION
 }
 
+fn update_word(value: &str) -> String {
+    #[cfg(windows)]
+    if value.contains('\'') {
+        return format!("'{}'", value.replace('\'', "''"));
+    }
+    memory_cli::shell_word(value)
+}
+
+fn update_command(p: &Parsed, version: Option<&str>) -> String {
+    let mut command = format!("{TOOL_NAME} update");
+    if let Some(tag) = version {
+        command.push_str(&format!(" --version {}", memory_cli::shell_word(tag)));
+    }
+    for name in ["repo", "install-dir"] {
+        if let Some(value) = flag(p, name) {
+            command.push_str(&format!(" --{name} {}", update_word(value)));
+        }
+    }
+    command
+}
+
+fn suggested_install(p: &Parsed, current: &str, latest: &str) -> String {
+    // Don't turn an empty-directory check into permission to downgrade a later install.
+    if current == updater::NOT_INSTALLED {
+        update_command(p, flag(p, "version"))
+    } else {
+        update_command(p, Some(latest))
+    }
+}
+
+fn install_main(p: &Parsed) -> Result<ExecResult, Usage> {
+    let Some(dir) = flag(p, "install-dir")
+        .filter(|_| !["check", "version", "repo"].iter().any(|key| has(p, key)))
+    else {
+        return Err(Usage {
+            thing: "--from-main".into(),
+            problem: "a local install needs a destination and takes no release options".into(),
+            fix: "run `ouro-v2 update --from-main --install-dir <directory>` from its checkout"
+                .into(),
+            valid: vec!["--install-dir".into()],
+        });
+    };
+    let (outcome, text) = match updater::install_main(Path::new(dir)) {
+        Ok((path, info)) => {
+            let text = format!(
+                "installed origin/main {} at {}. Restart the daemon to use it",
+                info["commit"].as_str().unwrap_or("unknown"),
+                path.display()
+            );
+            let mut out = OutcomeBuilder::done("update", &text);
+            out.data = Some(json!({
+                "engine": info, "install_dir": dir,
+                "installed_binaries": [path.file_name().and_then(|s| s.to_str())],
+            }));
+            out.postcondition = Postcondition {
+                checked: true, holds: Some(true),
+                how: "built in a fresh checkout, verified the inputs and current origin/main tip, then atomically replaced the binary".into(),
+            };
+            (out, text)
+        }
+        Err(problem) => {
+            let error = AxErrorShape {
+                code: "update_failed".into(), exit: EXIT_ERROR, thing: "--from-main".into(),
+                problem: format!("nothing installed: {problem}"),
+                fix: Some("rebuild from a clean, freshly fetched origin/main, or run `ouro-v2 update --check --json` and install data.latest_version with `ouro-v2 update --version <tag> --install-dir <directory>`".into()),
+                actor: Some("agent-runnable".into()), valid: None, detail: None,
+            };
+            (OutcomeBuilder::failed("update", error), String::new())
+        }
+    };
+    Ok(ExecResult::Outcome {
+        outcome: Box::new(outcome),
+        text,
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentResolveError {
     InvalidName {
@@ -2721,8 +2812,6 @@ fn execute(
     }
 
     if p.command == "version" {
-        let version = cli_version();
-        let commit = ouro_core::build::commit();
         let text = ouro_core::build::describe(TOOL_NAME);
         let mut out = OutcomeBuilder::done("version", &text);
         out.postcondition = Postcondition {
@@ -2730,11 +2819,9 @@ fn execute(
             holds: Some(true),
             how: "reported compiled ouro-v2 version".into(),
         };
-        out.data = Some(json!({
-            "tool": TOOL_NAME,
-            "version": version,
-            "commit": commit,
-        }));
+        let mut info = ouro_daemon::installation::current();
+        info["tool"] = json!(TOOL_NAME);
+        out.data = Some(info);
         return Ok(ExecResult::Outcome {
             outcome: Box::new(out),
             text,
@@ -2742,6 +2829,9 @@ fn execute(
     }
 
     if p.command == "update" {
+        if has(p, "from-main") {
+            return install_main(p);
+        }
         let repo = flag(p, "repo").unwrap_or(updater::DEFAULT_REPO);
         if let Err(problem) = updater::validate_repo(repo) {
             return Err(Usage {
@@ -2804,10 +2894,28 @@ fn execute(
         let transport = updater::HttpsReleaseTransport::new(cli_version());
         return Ok(match updater::run_update(&opts, &transport) {
             Ok(updater::UpdateResult::Check(rep)) => {
-                let text = if rep.update_available {
+                let local = !rep.current_version.starts_with("v2-");
+                let fresh = rep.current_version == updater::NOT_INSTALLED;
+                let install = suggested_install(p, &rep.current_version, &rep.latest_version);
+                let text = if fresh {
+                    format!(
+                        "not installed in the selected directory; {} available (sha256={}). Run `{install}`",
+                        rep.latest_version, rep.sha256
+                    )
+                } else if rep.update_available {
                     format!(
                         "update available: {} -> {} ({}, sha256={})",
                         rep.current_version, rep.latest_version, rep.asset, rep.sha256
+                    )
+                } else if rep.current_version == "unverified" {
+                    format!(
+                        "installed version unverified; to request this release, run `{install}` (sha256={})",
+                        rep.sha256
+                    )
+                } else if local {
+                    format!(
+                        "local build {}; to switch to the published release, run `{install}` (sha256={})",
+                        rep.current_version, rep.sha256
                     )
                 } else {
                     format!(
@@ -2827,10 +2935,14 @@ fn execute(
                     how: "queried GitHub Releases and SHA256SUMS.txt without modifying disk".into(),
                 };
                 out.data = Some(rep.to_json());
-                if rep.update_available {
+                if rep.update_available || local {
                     out.next = vec![next_step(
-                        format!("{TOOL_NAME} update --version {} --json", rep.latest_version),
-                        "download, verify SHA-256, and atomically install this release",
+                        format!("{install} --json"),
+                        if fresh && opts.requested_version.is_none() {
+                            "recheck the destination and install the latest verified release if needed"
+                        } else {
+                            "download, verify SHA-256, and atomically install this release"
+                        },
                     )];
                 }
                 ExecResult::Outcome {
@@ -2839,10 +2951,18 @@ fn execute(
                 }
             }
             Ok(updater::UpdateResult::UpToDate(rep)) => {
-                let text = format!(
-                    "already up to date: {} (latest {})",
-                    rep.current_version, rep.latest_version
-                );
+                let text = if rep.current_version.starts_with("v2-") {
+                    format!(
+                        "already up to date: {} (latest {})",
+                        rep.current_version, rep.latest_version
+                    )
+                } else {
+                    format!(
+                        "kept local build {}; to switch to a release, run `{}`",
+                        rep.current_version,
+                        update_command(p, Some(&rep.latest_version))
+                    )
+                };
                 let mut out = OutcomeBuilder::done("update", &text);
                 out.target = Some(AxRef {
                     kind: "release".into(),
@@ -2856,10 +2976,16 @@ fn execute(
                 }
             }
             Ok(updater::UpdateResult::Installed(ins)) => {
+                let change = if ins.current_version == updater::NOT_INSTALLED {
+                    format!("installed ouro-v2 {}", ins.latest_version)
+                } else {
+                    format!(
+                        "updated ouro-v2 {} -> {}",
+                        ins.current_version, ins.latest_version
+                    )
+                };
                 let text = format!(
-                    "updated ouro-v2 {} -> {} in {} ({} binary/binaries, sha256={})",
-                    ins.current_version,
-                    ins.latest_version,
+                    "{change} in {} ({} binary/binaries, sha256={})",
                     ins.install_dir.display(),
                     ins.installed_binaries.len(),
                     ins.sha256
@@ -2876,8 +3002,13 @@ fn execute(
                     how: "verified archive SHA-256 against SHA256SUMS.txt and atomically swapped binaries".into(),
                 };
                 out.data = Some(ins.to_json());
+                let binary = ins.install_dir.join(target.main_binary_name());
+                let invoke = if cfg!(windows) { "& " } else { "" };
                 out.next = vec![next_step(
-                    format!("{TOOL_NAME} --version"),
+                    format!(
+                        "{invoke}{} --version",
+                        update_word(&binary.to_string_lossy())
+                    ),
                     "confirm the installed binary version",
                 )];
                 ExecResult::Outcome {
@@ -2891,14 +3022,15 @@ fn execute(
                 } else {
                     "update_failed"
                 };
+                let check = update_command(p, flag(p, "version"));
                 let fix = if code == "checksum_mismatch" {
                     format!(
-                        "retry `{TOOL_NAME} update --check --json` or verify the release assets on https://github.com/{repo}/releases"
+                        "retry `{check} --check --json` or verify the release assets on https://github.com/{repo}/releases"
                     )
+                } else if problem.contains("unverified") {
+                    format!("run `{check} --check --json` and review the explicit install command")
                 } else {
-                    format!(
-                        "check network connectivity and retry `{TOOL_NAME} update --check --json`"
-                    )
+                    format!("check network connectivity and retry `{check} --check --json`")
                 };
                 let o = OutcomeBuilder::failed(
                     "update",
@@ -2992,7 +3124,7 @@ fn execute(
         "status" => {
             let live = live_client_for(daemon.bundle().root());
             let fetched = match &live {
-                Some((_, client)) => client.status().map(|v| (v, true)),
+                Some((_, client)) => live_status(client).map(|v| (v, true)),
                 None => daemon
                     .status()
                     .map(|v| (v, false))
@@ -3041,6 +3173,14 @@ fn execute(
                         }
                     );
                     let mut lines = vec![headline.clone()];
+                    if daemon_running {
+                        let build = doctor_build::report(Some(&data), None, None);
+                        lines.push(format!(
+                            "  build: {}",
+                            build["says"].as_str().unwrap_or_default()
+                        ));
+                        data["build"] = build;
+                    }
                     for view in &lanes {
                         lines.push(format!(
                             "  {}: {}, effort {}, {} window (oldest messages drop past {})",
@@ -4205,6 +4345,13 @@ pub fn run(args: &[String], stdin: &mut dyn Read) -> Output {
 /// on. A clean end of a served session prints nothing, so stdout carries only protocol bytes.
 pub fn run_with(args: &[String], stdin: &mut dyn Read, stdout: Stdout) -> Output {
     ouro_core::build::set_commit(env!("OURO_BUILD_COMMIT"));
+    ouro_daemon::installation::record(concat!(
+        "\x1eouro-v2-build:",
+        env!("OURO_BUILD_COMMIT"),
+        "|",
+        env!("OURO_BUILD_LINEAGE"),
+        "\x1e"
+    ));
     let json_mode = args.iter().any(|a| a == "--json" || a == "--json=true");
     let parsed = match parse(args) {
         Ok(p) => p,
@@ -4231,6 +4378,34 @@ pub fn run_with(args: &[String], stdin: &mut dyn Read, stdout: Stdout) -> Output
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn update_follow_up_keeps_the_selected_repo_and_install_directory() {
+        for dir in ["/opt/shared bin", r"C:\Program Files\Ouro"] {
+            let args = [
+                "update",
+                "--repo",
+                "owner/repo",
+                "--install-dir",
+                dir,
+                "--check",
+            ]
+            .map(str::to_owned);
+            let Ok(p) = parse(&args) else {
+                panic!("valid update options")
+            };
+            assert_eq!(
+                suggested_install(&p, updater::NOT_INSTALLED, "v2-alpha.20"),
+                format!("ouro-v2 update --repo owner/repo --install-dir '{dir}'")
+            );
+            assert_eq!(
+                update_command(&p, Some("v2-alpha.20")),
+                format!(
+                    "ouro-v2 update --version v2-alpha.20 --repo owner/repo --install-dir '{dir}'"
+                )
+            );
+        }
+    }
 
     #[test]
     fn read_bounded_stdin_accepts_valid_and_rejects_oversized_or_non_utf8() {
