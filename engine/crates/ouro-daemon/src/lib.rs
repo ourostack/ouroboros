@@ -2415,6 +2415,23 @@ impl Daemon {
         )
     }
 
+    /// Calls each model in each lane's chain once, live ([`providers::probe_lane_models`]): what
+    /// `doctor --probe` runs. Short timeouts keep a provider that hangs from holding it up.
+    pub fn probe_lane_models(&self) -> Vec<providers::LaneProbe> {
+        let transport = Arc::new(UreqTransport::new(&TransportConfig {
+            connect_timeout_ms: 5_000,
+            read_timeout_ms: 30_000,
+            ..TransportConfig::default()
+        }));
+        providers::probe_lane_models(
+            &self.bundle().agent,
+            &self.credentials,
+            transport,
+            self.clock(),
+            &self.redactor(),
+        )
+    }
+
     /// Logs each lane model its provider does not offer as a `model_not_offered` error, on
     /// stderr too (the daemon's log): what `up` checks at startup, off its own thread.
     pub fn log_unoffered_models(&self) {

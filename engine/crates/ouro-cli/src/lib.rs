@@ -299,6 +299,10 @@ const COMMANDS: &[Command] = &[
             BUNDLE,
             AGENT,
             Flag::bool_opt(
+                "probe",
+                "Also call each model in each lane's chain (its own and each providerFallback) once, live, with a one-line request",
+            ),
+            Flag::bool_opt(
                 "all",
                 "Check every agent in ~/.ouro-cli/fleet.json where it lives (this machine, or its own ouro-v2 doctor over ssh)",
             ),
@@ -1517,7 +1521,7 @@ fn doctor_for_fleet(p: &Parsed) -> Option<std::result::Result<ExecResult, Usage>
             .find(|m| m.agent == name && (m.ssh.is_some() || m.v1))?;
         vec![member]
     };
-    let (outcome, text) = doctor_fleet::outcome(&members, home.as_deref());
+    let (outcome, text) = doctor_fleet::outcome(&members, home.as_deref(), has(p, "probe"));
     Some(Ok(ExecResult::Outcome {
         outcome: Box::new(outcome),
         text,
@@ -3103,7 +3107,7 @@ fn execute(
         "doctor" if has(p, "fix") => doctor_fix::run(&daemon, agent, has(p, "dry-run")),
         "doctor" => {
             let live = live_senses(daemon.bundle().root());
-            let mut data = doctor_report::report(&daemon, &agent, live.as_ref());
+            let mut data = doctor_report::report(&daemon, &agent, live.as_ref(), has(p, "probe"));
             let repairs = doctor_fix::extend_doctor(&daemon, &mut data);
             let lines = doctor_report::lines(&data);
             let red = lines.iter().filter(|l| !l.ok).count();

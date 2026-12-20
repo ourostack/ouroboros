@@ -1304,6 +1304,71 @@ fn doctor_names_a_lane_model_its_provider_does_not_offer_and_fails_open_otherwis
     }
 }
 
+/// `doctor --probe`: each model in each lane's chain is called once; one both lanes use is
+/// called once; a model that can't answer, or has no credential, is named with its fix.
+#[test]
+fn a_live_lane_probe_calls_each_model_once_and_names_the_ones_that_do_not_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(
+        dir.path(),
+        &agent(json!({
+            "outward": {"provider": "github-copilot", "model": "m1"},
+            "inner": {"provider": "github-copilot", "model": "m1"},
+            "providerFallback": {"outward": [{"provider": "anthropic", "model": "claude-x"}]},
+        })),
+    );
+    let agent = Bundle::load(&root).unwrap().agent;
+    let creds = CredentialManager::new("probe-agent", Arc::new(SecretRedactor::new()))
+        .with_keychain(Arc::new(MemoryKeychain::new()));
+    creds
+        .store(
+            "github-copilot",
+            &json!({"token": "gho_probe_bearer_0123456789", "base_url": "https://copilot.example"})
+                .to_string(),
+        )
+        .unwrap();
+    let transport = Arc::new(FakeTransport::new());
+    let clock = Arc::new(ManualClock::new(1_000));
+    let probes = ouro_daemon::providers::probe_lane_models(
+        &agent,
+        &creds,
+        transport,
+        clock,
+        &SecretRedactor::new(),
+    );
+    let seen: Vec<(&str, &str, bool)> = probes
+        .iter()
+        .map(|p| (p.lane, p.model.as_str(), p.fallback))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("outward", "m1", false),
+            ("outward", "claude-x", true),
+            ("inner", "m1", false)
+        ]
+    );
+    assert!(probes.iter().all(|p| p.answered.is_err()), "{probes:?}");
+    assert_eq!(
+        probes[0].answered, probes[2].answered,
+        "one call for the shared model"
+    );
+    let d = ouro_daemon::providers::lane_probe_diagnostic(&probes[1]).unwrap();
+    assert_eq!(d.code, "lane_model_unanswered");
+    assert!(
+        d.message
+            .starts_with("the `outward` lane's fallback model `anthropic/claude-x` didn't answer"),
+        "{}",
+        d.message
+    );
+    assert!(!d.message.contains("gho_probe_bearer"), "{}", d.message);
+    let ok = ouro_daemon::providers::LaneProbe {
+        answered: Ok(5),
+        ..probes[0].clone()
+    };
+    assert!(ouro_daemon::providers::lane_probe_diagnostic(&ok).is_none());
+}
+
 #[test]
 fn doctor_and_the_startup_log_name_agent_json_keys_the_engine_does_not_read() {
     let dir = tempfile::tempdir().unwrap();
