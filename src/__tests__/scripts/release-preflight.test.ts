@@ -176,6 +176,8 @@ publish:
       run: node scripts/npm-publish-idempotency.cjs publish "\${{ steps.cli-publish-tag.outputs.tag }}"
     - name: Publish ouro.bot
       run: node ../../scripts/npm-publish-idempotency.cjs publish "\${{ steps.wrapper-publish-tag.outputs.tag }}"
+    - name: Check npm still trusts this workflow to publish
+      run: node scripts/npm-trusted-publishers.cjs probe --run-url "\${{ github.run_id }}"
     - name: Verify selected npm dist-tags
       run: echo "selected npm dist-tags verified"
 `
