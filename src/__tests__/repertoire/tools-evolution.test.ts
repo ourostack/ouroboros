@@ -44,7 +44,7 @@ function makeCase(overrides: Partial<Parameters<typeof createEvolutionCase>[1]> 
   return createEvolutionCase(agentRoot, {
     title: "Improve harness self-repair loop",
     problemStatement: "Ouro notices harness friction but loses the evidence before fixing it.",
-    desiredBehavior: "Ouro should capture evidence, decide under budget, delegate implementation, verify, and ratify.",
+    desiredBehavior: "Ouro should capture evidence, decide, delegate implementation, verify, and ratify.",
     origin: { kind: "runtime", label: "test harness", locator: "test://evolution" },
     ...overrides,
   })
@@ -134,8 +134,7 @@ describe("evolution tools", () => {
         id: openCase.id,
         title: "Open case",
         status: "noticed",
-        nextAction: "scope and budget the case",
-        budgetProfile: "conservative",
+        nextAction: "scope the case",
       },
     ])
   })
@@ -172,7 +171,6 @@ describe("evolution tools", () => {
       originKind: "desk",
       originLabel: "desk-plugin/semantic-search-fallback",
       originLocator: "/Users/owner/desk/desk-plugin/semantic-search-fallback/task.md",
-      budgetProfile: "capture",
       evidenceKind: "desk_doc",
       evidenceLocator: "desk-plugin/semantic-search-fallback/task.md",
       evidenceReason: "source backlog task",
@@ -184,7 +182,6 @@ describe("evolution tools", () => {
       title: "Desk plugin fallback is degraded",
       status: "noticed",
       origin: { kind: "desk", label: "desk-plugin/semantic-search-fallback" },
-      budget: { profile: "capture" },
       evidenceRefs: [
         {
           kind: "desk_doc",
@@ -227,7 +224,6 @@ describe("evolution tools", () => {
     })
 
     expect(result.case.evidenceRefs).toEqual([])
-    expect(result.case.budget.profile).toBe("conservative")
     expect(result.case).toMatchObject({
       frictionSignature: "runtime:self-observation",
       packetId: "packet-123",
@@ -270,15 +266,6 @@ describe("evolution tools", () => {
       originLabel: "l",
       originLocator: "x",
     })).toEqual({ ok: false, error: "invalid originKind: dream", code: "bad-argument" })
-    expect(await invoke("evolution_capture", {
-      title: "Bad budget",
-      problemStatement: "p",
-      desiredBehavior: "d",
-      originKind: "runtime",
-      originLabel: "l",
-      originLocator: "x",
-      budgetProfile: "infinite",
-    })).toEqual({ ok: false, error: "invalid budgetProfile: infinite", code: "bad-argument" })
   })
 
   it("evolution_capture validates partial and invalid evidence fields", async () => {
@@ -321,90 +308,64 @@ describe("evolution tools", () => {
     })).toEqual({ ok: false, error: "invalid evidenceRedaction: opaque", code: "bad-argument" })
   })
 
-  it("evolution_decide records an allowed decision for an action", async () => {
+  it("evolution_decide records a decision and its reason", async () => {
     const item = makeCase()
 
     const result = await invoke("evolution_decide", {
       caseId: item.id,
       decision: "delegate",
-      action: "spawn_coding",
       reason: "implementation is complex enough for a coding harness",
     })
 
-    expect(result).toMatchObject({ ok: true, action: "spawn_coding" })
+    expect(result).toMatchObject({ ok: true })
     expect(result.case.decision).toMatchObject({
       decision: "delegate",
       reason: "implementation is complex enough for a coding harness",
-      authorityMode: "allowed",
     })
   })
 
-  it("evolution_decide rejects invalid action names before recording", async () => {
-    const item = makeCase()
-
-    const result = await invoke("evolution_decide", {
-      caseId: item.id,
-      decision: "delegate",
-      action: "rewrite_soul",
-      reason: "not a real action",
-    })
-
-    expect(result).toEqual({ ok: false, error: "invalid action: rewrite_soul", code: "bad-argument" })
-    expect(readEvolutionCase(agentRoot, item.id)?.decision).toBeNull()
-  })
-
-  it("evolution_decide blocks sensitive actions that default to reviewer authority", async () => {
+  it("evolution_decide records a merge decision on a fresh case without a reviewer or budget gate", async () => {
     const item = makeCase()
 
     const result = await invoke("evolution_decide", {
       caseId: item.id,
       decision: "act",
-      action: "mutate_identity",
-      reason: "identity changes require reviewer approval",
+      action: "merge_pr",
+      reason: "checks are green, so merge it",
     })
 
-    expect(result).toMatchObject({
-      ok: false,
-      blocked: true,
-      caseId: item.id,
-      action: "mutate_identity",
-      code: "reviewer_required",
-      reason: "mutate_identity is reviewer_required",
-    })
-    expect(readEvolutionCase(agentRoot, item.id)?.decision).toBeNull()
+    expect(result).toMatchObject({ ok: true })
+    expect(readEvolutionCase(agentRoot, item.id)?.decision).toMatchObject({ decision: "act", reason: "checks are green, so merge it" })
   })
 
-  it("evolution_decide validates required fields and nonexistent cases", async () => {
+  it("evolution_decide validates required fields and refuses missing or finished cases", async () => {
     const item = makeCase()
 
     expect(await invoke("evolution_decide", {})).toEqual({ ok: false, error: "caseId is required", code: "bad-argument" })
     expect(await invoke("evolution_decide", {
       caseId: item.id,
-      action: "spawn_coding",
       reason: "missing decision",
     })).toEqual({ ok: false, error: "decision is required", code: "bad-argument" })
     expect(await invoke("evolution_decide", {
       caseId: item.id,
       decision: "levitate",
-      action: "spawn_coding",
       reason: "bad decision",
     })).toEqual({ ok: false, error: "invalid decision: levitate", code: "bad-argument" })
     expect(await invoke("evolution_decide", {
       caseId: item.id,
       decision: "delegate",
-      reason: "missing action",
-    })).toEqual({ ok: false, error: "action is required", code: "bad-argument" })
-    expect(await invoke("evolution_decide", {
-      caseId: item.id,
-      decision: "delegate",
-      action: "spawn_coding",
     })).toEqual({ ok: false, error: "reason is required", code: "bad-argument" })
     expect(await invoke("evolution_decide", {
       caseId: "evo-missing",
       decision: "delegate",
-      action: "spawn_coding",
       reason: "unknown case",
-    })).toMatchObject({ ok: false, blocked: true, code: "case_not_found" })
+    })).toEqual({ ok: false, error: "Evolution case not found: evo-missing", code: "case-not-found" })
+    deferEvolutionCase(agentRoot, item.id, { reason: "later" })
+    expect(await invoke("evolution_decide", {
+      caseId: item.id,
+      decision: "act",
+      reason: "finished case",
+    })).toEqual({ ok: false, error: "Evolution case is deferred", code: "case-finished" })
   })
 
   it("evolution_verify records verification evidence and advances passed cases to ratifying", async () => {
@@ -643,7 +604,7 @@ describe("evolution tools", () => {
   })
 
   it("getOpenEvolutionCasesForActiveWork returns compact summaries for non-terminal cases only", () => {
-    const open = makeCase({ title: "Visible case", budgetProfile: "trusted-local" })
+    const open = makeCase({ title: "Visible case" })
     const deferred = makeCase({ title: "Deferred case" })
     deferEvolutionCase(agentRoot, deferred.id, { reason: "wait for later" })
 
@@ -652,8 +613,7 @@ describe("evolution tools", () => {
         id: open.id,
         title: "Visible case",
         status: "noticed",
-        nextAction: "scope and budget the case",
-        budgetProfile: "trusted-local",
+        nextAction: "scope the case",
       },
     ])
   })

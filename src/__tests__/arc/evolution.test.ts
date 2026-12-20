@@ -7,11 +7,10 @@ import {
   addEvolutionEvidence,
   appendEvolutionTraceEvent,
   blockEvolutionCase,
+  checkEvolutionCaseOpen,
   closeEvolutionCase,
-  consumeEvolutionBudget,
   createEvolutionCase,
   deferEvolutionCase,
-  evaluateEvolutionAction,
   findOpenEvolutionCaseByFrictionSignature,
   listEvolutionCases,
   listOpenEvolutionCases,
@@ -19,11 +18,10 @@ import {
   readEvolutionCase,
   readEvolutionTrace,
   recordEvolutionDecision,
+  recordEvolutionDelegation,
   recordEvolutionDelivery,
   recordEvolutionRatification,
   recordEvolutionVerification,
-  setEvolutionAuthority,
-  setEvolutionBudget,
   summarizeOpenEvolutionCases,
 } from "../../arc/evolution"
 
@@ -76,7 +74,7 @@ afterEach(() => {
 })
 
 describe("evolution case store", () => {
-  it("creates a conservative case with bundle storage, trace event, and default authority", () => {
+  it("creates a case with bundle storage and a trace event, and no authority table or budget", () => {
     const agentRoot = makeAgentRoot()
     const now = vi.spyOn(Date.prototype, "toISOString")
     now.mockReturnValueOnce("2026-05-23T20:00:00.000Z")
@@ -87,13 +85,8 @@ describe("evolution case store", () => {
 
     expect(created.id).toMatch(/^evo-/)
     expect(created.status).toBe("noticed")
-    expect(created.budget.profile).toBe("conservative")
-    expect(created.budget.limits.codingSessions).toBe(1)
-    expect(created.budget.spent.codingSessions).toBe(0)
-    expect(created.authority.actions.spawn_coding).toBe("allowed")
-    expect(created.authority.actions.merge_pr).toBe("reviewer_required")
-    expect(created.authority.actions.mutate_identity).toBe("reviewer_required")
-    expect(created.authority.actions.mutate_credentials).toBe("human_required")
+    expect(created).not.toHaveProperty("budget")
+    expect(created).not.toHaveProperty("authority")
     expect(created.packetId).toBe("pkt-1")
     expect(created.obligationId).toBe("obl-1")
     expect(fs.existsSync(casePath(agentRoot, created.id))).toBe(true)
@@ -154,8 +147,7 @@ describe("evolution case store", () => {
         id: first.id,
         title: "Desk semantic fallback",
         status: "noticed",
-        nextAction: "scope and budget the case",
-        budgetProfile: "conservative",
+        nextAction: "scope the case",
       },
     ])
   })
@@ -204,7 +196,6 @@ describe("evolution case store", () => {
     recordEvolutionDecision(agentRoot, created.id, {
       decision: "delegate",
       reason: "Low-risk tooling repair",
-      authorityMode: "delegate_allowed",
     })
     recordEvolutionVerification(agentRoot, created.id, {
       status: "partial",
@@ -244,68 +235,41 @@ describe("evolution case store", () => {
     expect(ratified.ratification?.destination).toBe("desk_lesson")
   })
 
-  it("enforces coding-session budget and action authority before spending", () => {
+  it("records every delegation with no cap and refuses missing or finished cases", () => {
     const agentRoot = makeAgentRoot()
     const created = createEvolutionCase(agentRoot, baseCaseInput())
 
-    expect(evaluateEvolutionAction(agentRoot, created.id, "spawn_coding")).toMatchObject({
-      allowed: true,
-      code: "allowed",
-    })
-    const spent = consumeEvolutionBudget(agentRoot, created.id, "spawn_coding", {
-      target: "coding-001",
-      reason: "delegated implementation",
-    })
-    expect(spent.budget.spent.codingSessions).toBe(1)
-    expect(evaluateEvolutionAction(agentRoot, created.id, "spawn_coding")).toMatchObject({
-      allowed: false,
-      code: "budget_exhausted",
-    })
-    expect(() => consumeEvolutionBudget(agentRoot, created.id, "spawn_coding", {
-      target: "coding-002",
-      reason: "second worker",
-    })).toThrow(/budget/i)
+    expect(checkEvolutionCaseOpen(agentRoot, created.id)).toMatchObject({ open: true, code: "open" })
+    expect(checkEvolutionCaseOpen(agentRoot, "missing")).toMatchObject({ open: false, code: "case_not_found" })
+    recordEvolutionDelegation(agentRoot, created.id, { target: "coding-001", reason: "first coding session" })
+    const twice = recordEvolutionDelegation(agentRoot, created.id, { target: "coding-002", reason: "second coding session" })
+    expect(twice.delegationRefs).toEqual(["coding-001", "coding-002"])
+    expect(readEvolutionTrace(agentRoot, created.id).filter((event) => event.type === "delegated").map((event) => event.target))
+      .toEqual(["coding-001", "coding-002"])
 
-    setEvolutionAuthority(agentRoot, created.id, {
-      actions: { open_pr: "reviewer_required", merge_pr: "human_required" },
-      reason: "tighten authority",
-    })
-    expect(evaluateEvolutionAction(agentRoot, created.id, "open_pr")).toMatchObject({
-      allowed: false,
-      code: "reviewer_required",
-    })
-    expect(evaluateEvolutionAction(agentRoot, created.id, "merge_pr")).toMatchObject({
-      allowed: false,
-      code: "human_required",
-    })
+    deferEvolutionCase(agentRoot, created.id, { reason: "Waiting for desk plugin repair" })
+    expect(checkEvolutionCaseOpen(agentRoot, created.id)).toMatchObject({ open: false, code: "terminal_case" })
+    expect(() => recordEvolutionDelegation(agentRoot, created.id, { target: "coding-003", reason: "too late" })).toThrow(/deferred/)
+    expect(() => recordEvolutionDelegation(agentRoot, "missing", { target: "coding-004", reason: "no case" })).toThrow(/not found/)
   })
 
-  it("supports explicit capture budget and terminal close/block/defer transitions", () => {
+  it("reads cases written with the old authority and budget fields and budgeted status", () => {
     const agentRoot = makeAgentRoot()
-    const created = createEvolutionCase(agentRoot, {
-      ...baseCaseInput(),
-      budgetProfile: "capture",
-    })
+    const created = createEvolutionCase(agentRoot, baseCaseInput())
+    fs.writeFileSync(casePath(agentRoot, created.id), JSON.stringify({
+      ...created,
+      status: "budgeted",
+      authority: { actions: { merge_pr: "reviewer_required" }, updatedAt: created.createdAt, reason: "old gate" },
+      budget: { profile: "capture", limits: { codingSessions: 0 }, spent: { codingSessions: 0 }, updatedAt: created.createdAt, reason: "old budget" },
+    }), "utf-8")
 
-    expect(readEvolutionCase(agentRoot, created.id)?.budget.limits.codingSessions).toBe(0)
-    expect(evaluateEvolutionAction(agentRoot, created.id, "spawn_coding")).toMatchObject({
-      allowed: false,
-      code: "budget_exhausted",
-    })
-
-    const budgeted = setEvolutionBudget(agentRoot, created.id, {
-      profile: "trusted-local",
-      reason: "Operator granted a stronger local budget",
-    })
-    expect(budgeted.budget.profile).toBe("trusted-local")
-    expect(budgeted.budget.limits.codingSessions).toBe(2)
-
-    const deferred = deferEvolutionCase(agentRoot, created.id, { reason: "Waiting for desk plugin repair" })
-    expect(deferred.status).toBe("deferred")
-    expect(evaluateEvolutionAction(agentRoot, created.id, "spawn_coding")).toMatchObject({
-      allowed: false,
-      code: "terminal_case",
-    })
+    expect(summarizeOpenEvolutionCases(agentRoot)).toEqual([{
+      id: created.id,
+      title: "Desk semantic fallback",
+      status: "budgeted",
+      nextAction: "decide whether to delegate or ask",
+    }])
+    expect(recordEvolutionDelegation(agentRoot, created.id, { target: "coding-001", reason: "old gates are ignored" }).delegationRefs).toEqual(["coding-001"])
   })
 
   it("returns null or empty arrays for unreadable case and trace records", () => {
@@ -328,126 +292,10 @@ describe("evolution case store", () => {
     expect(readEvolutionTrace(agentRoot, created.id).map((event) => event.type)).toEqual(["noticed", "scoped"])
   })
 
-  it("spends each enforceable budget lane and preserves non-initial status on rebudget", () => {
-    const agentRoot = makeAgentRoot()
-    const created = createEvolutionCase(agentRoot, {
-      ...baseCaseInput(),
-      budgetProfile: "trusted-local",
-    })
-
-    setEvolutionAuthority(agentRoot, created.id, {
-      actions: { merge_pr: "allowed", release_publish: "allowed", install_local: "allowed" },
-      reason: "exercise every enforceable local lane",
-    })
-    consumeEvolutionBudget(agentRoot, created.id, "spawn_coding", {
-      target: "coding-001",
-      reason: "first coding session",
-    })
-    const afterPr = consumeEvolutionBudget(agentRoot, created.id, "open_pr", {
-      target: "https://github.com/ourostack/ouroboros/pull/1",
-      reason: "first PR attempt",
-    })
-    const afterMerge = consumeEvolutionBudget(agentRoot, created.id, "merge_pr", {
-      target: "https://github.com/ourostack/ouroboros/pull/1",
-      reason: "first merge attempt",
-    })
-    const releaseReady = readEvolutionCase(agentRoot, created.id)
-    if (!releaseReady) throw new Error("expected trusted-local case to exist")
-    fs.writeFileSync(casePath(agentRoot, created.id), JSON.stringify({
-      ...releaseReady,
-      budget: {
-        ...releaseReady.budget,
-        limits: {
-          ...releaseReady.budget.limits,
-          releaseInstallAttempts: 2,
-        },
-      },
-    }, null, 2), "utf-8")
-    const afterRelease = consumeEvolutionBudget(agentRoot, created.id, "release_publish", {
-      reason: "release attempt after explicit limit bump",
-    })
-    const afterInstall = consumeEvolutionBudget(agentRoot, created.id, "install_local", {
-      target: "local://ouro",
-      reason: "install attempt after release",
-    })
-
-    expect(afterPr.budget.spent.prAttempts).toBe(1)
-    expect(afterMerge.budget.spent.mergeAttempts).toBe(1)
-    expect(afterRelease.budget.spent.releaseInstallAttempts).toBe(1)
-    expect(afterInstall.budget.spent.releaseInstallAttempts).toBe(2)
-    expect(() => consumeEvolutionBudget(agentRoot, created.id, "release_publish", { reason: "release anyway" })).toThrow(/budget/i)
-
-    recordEvolutionDecision(agentRoot, created.id, {
-      decision: "delegate",
-      reason: "case is already in motion",
-      authorityMode: "delegate_allowed",
-    })
-    const verifying = recordEvolutionVerification(agentRoot, created.id, {
-      status: "failed",
-      checkedAt: "2026-05-23T20:40:00.000Z",
-      objective: "Exercise failed verification branch",
-      commands: ["npm test"],
-      evidenceRefs: ["log://failed-verification"],
-      residualRisk: "Implementation still needs repair",
-      missingChecks: ["full suite"],
-    })
-    const rebudgeted = setEvolutionBudget(agentRoot, verifying.id, {
-      profile: "conservative",
-      reason: "tighten budget after failed verification",
-    })
-
-    expect(verifying.status).toBe("verifying")
-    expect(rebudgeted.status).toBe("verifying")
-    expect(readEvolutionTrace(agentRoot, created.id).map((event) => event.type)).toContain("delegation_blocked")
-  })
-
-  it("requires authority, case existence, and ratification before terminal closure", () => {
+  it("requires ratification before terminal closure", () => {
     const agentRoot = makeAgentRoot()
     const created = createEvolutionCase(agentRoot, baseCaseInput())
 
-    expect(() => setEvolutionBudget(agentRoot, "missing", {
-      profile: "conservative",
-      reason: "cannot budget a missing case",
-    })).toThrow(/not found/i)
-    expect(evaluateEvolutionAction(agentRoot, created.id, "write_desk")).toMatchObject({
-      allowed: true,
-      code: "allowed",
-    })
-    const withoutExplicitAction = readEvolutionCase(agentRoot, created.id)
-    if (!withoutExplicitAction) throw new Error("expected evolution case fixture to exist")
-    const {
-      write_diary: _writeDiary,
-      mutate_credentials: _mutateCredentials,
-      ...actionsWithoutExplicitFallbacks
-    } = withoutExplicitAction.authority.actions
-    fs.writeFileSync(casePath(agentRoot, created.id), JSON.stringify({
-      ...withoutExplicitAction,
-      authority: {
-        ...withoutExplicitAction.authority,
-        actions: actionsWithoutExplicitFallbacks,
-      },
-    }, null, 2), "utf-8")
-    expect(evaluateEvolutionAction(agentRoot, created.id, "write_diary")).toMatchObject({
-      allowed: false,
-      code: "reviewer_required",
-    })
-    expect(evaluateEvolutionAction(agentRoot, created.id, "mutate_credentials")).toMatchObject({
-      allowed: false,
-      code: "human_required",
-    })
-
-    setEvolutionAuthority(agentRoot, created.id, {
-      actions: { commit: "blocked" },
-      reason: "operator explicitly blocked commits",
-    })
-    expect(evaluateEvolutionAction(agentRoot, "missing", "commit")).toMatchObject({
-      allowed: false,
-      code: "case_not_found",
-    })
-    expect(evaluateEvolutionAction(agentRoot, created.id, "commit")).toMatchObject({
-      allowed: false,
-      code: "blocked",
-    })
     expect(() => closeEvolutionCase(agentRoot, created.id, { reason: "too early" })).toThrow(/ratification/i)
 
     const ratified = recordEvolutionRatification(agentRoot, created.id, {
@@ -472,18 +320,17 @@ describe("evolution case store", () => {
     const agentRoot = makeAgentRoot()
     const created = createEvolutionCase(agentRoot, baseCaseInput())
     const expectedNextActionByStatus = new Map([
-      ["noticed", "scope and budget the case"],
-      ["capturing", "scope and budget the case"],
-      ["scoped", "set authority and budget"],
-      ["budgeted", "decide whether to delegate or ask"],
+      ["noticed", "scope the case"],
+      ["capturing", "scope the case"],
+      ["scoped", "decide whether to delegate or ask"],
       ["delegating", "monitor delegated coding work"],
       ["verifying", "verify against the original objective"],
-      ["waiting_for_merge", "review merge authority and PR state"],
+      ["waiting_for_merge", "check PR state and merge when green"],
       ["updating_runtime", "verify release or local install state"],
       ["ratifying", "land or record ratification"],
       ["evaluating", "record recurrence or improvement evidence"],
       ["closed", "no action"],
-      ["blocked", "resolve blocker or authority gap"],
+      ["blocked", "resolve the blocker"],
       ["deferred", "resume only when the deferral condition changes"],
     ] as const)
 
@@ -505,7 +352,6 @@ describe("evolution case store", () => {
           title: "Desk semantic fallback",
           status,
           nextAction,
-          budgetProfile: "conservative",
         }])
       if (status === "closed" || status === "blocked" || status === "deferred") {
         expect(listEvolutionCases(agentRoot).map((item) => ({ status: item.status, nextAction: summarizeOpenEvolutionCases(agentRoot)[0]?.nextAction }))[0]?.status).toBe(status)

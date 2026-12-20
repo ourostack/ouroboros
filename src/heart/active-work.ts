@@ -170,7 +170,7 @@ function liveEvolutionCases(cases: EvolutionCaseSummary[] | undefined): Evolutio
 }
 
 function formatEvolutionCaseLine(evolutionCase: EvolutionCaseSummary): string {
-  return `- [${evolutionCase.status}] ${evolutionCase.id}: ${evolutionCase.title}; next: ${evolutionCase.nextAction}; budget: ${evolutionCase.budgetProfile}`
+  return `- [${evolutionCase.status}] ${evolutionCase.id}: ${evolutionCase.title}; next: ${evolutionCase.nextAction}`
 }
 
 function formatEvolutionCheckpointLine(cases: EvolutionCaseSummary[]): string | null {

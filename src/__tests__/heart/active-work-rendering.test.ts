@@ -42,9 +42,8 @@ function makeEvolutionCase(overrides: Partial<EvolutionCaseSummary> = {}): Evolu
   return {
     id: "evo-001",
     title: "Teach Ouro to keep evolution work visible",
-    status: "budgeted",
-    nextAction: "delegate the harness patch under budget",
-    budgetProfile: "conservative",
+    status: "scoped",
+    nextAction: "delegate the harness patch",
     ...overrides,
   }
 }
@@ -473,9 +472,9 @@ describe("formatActiveWorkFrame (selfhood framing)", () => {
     }))
 
     expect(result).toContain("## evolution cases")
-    expect(result).toContain("- [budgeted] evo-001: Teach Ouro to keep evolution work visible")
-    expect(result).toContain("next: delegate the harness patch under budget")
-    expect(result).toContain("budget: conservative")
+    expect(result).toContain("- [scoped] evo-001: Teach Ouro to keep evolution work visible")
+    expect(result).toContain("next: delegate the harness patch")
+    expect(result).not.toContain("budget:")
     expect(result).toContain("## live coding work")
     expect(result).toContain("## return obligations")
     expect(result).not.toContain("Already ratified runtime lesson")
@@ -534,7 +533,7 @@ describe("formatActiveWorkFrame (selfhood framing)", () => {
       ],
     })
 
-    expect(formatActiveWorkFrame(frame)).toContain("- [verifying] evo-single: Teach Ouro to keep evolution work visible; next: record verification evidence; budget: conservative")
+    expect(formatActiveWorkFrame(frame)).toContain("- [verifying] evo-single: Teach Ouro to keep evolution work visible; next: record verification evidence")
     expect(formatLiveWorldStateCheckpoint(frame)).toContain("- evolution case: [verifying] evo-single Teach Ouro to keep evolution work visible; next record verification evidence")
     expect(formatLiveWorldStateCheckpoint(frame)).not.toContain("open cases)")
   })
@@ -543,7 +542,7 @@ describe("formatActiveWorkFrame (selfhood framing)", () => {
     const checkpoint = formatLiveWorldStateCheckpoint(makeFrame({
       evolutionCases: [
         makeEvolutionCase({ id: "evo-first", status: "capturing", nextAction: "capture the source packet" }),
-        makeEvolutionCase({ id: "evo-second", title: "Second live case", status: "scoped", nextAction: "choose a budget" }),
+        makeEvolutionCase({ id: "evo-second", title: "Second live case", status: "scoped", nextAction: "decide whether to delegate or ask" }),
       ],
     }))
 

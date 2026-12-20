@@ -1,8 +1,8 @@
 import { getAgentRoot } from "../heart/identity"
 import {
   closeEvolutionCase,
+  checkEvolutionCaseOpen,
   createEvolutionCase,
-  evaluateEvolutionAction,
   listOpenEvolutionCases,
   nextEvolutionActionForStatus,
   readEvolutionCase,
@@ -12,8 +12,6 @@ import {
   recordEvolutionRatification,
   recordEvolutionVerification,
   summarizeOpenEvolutionCases,
-  type EvolutionActionClass,
-  type EvolutionBudgetProfile,
   type EvolutionDeliveryState,
   type EvolutionEvidenceKind,
   type EvolutionEvidenceRef,
@@ -24,31 +22,7 @@ import {
 import { emitNervesEvent } from "../nerves/runtime"
 import type { ToolDefinition, ToolErrorCard, ToolHandler } from "./tools-base"
 
-const EVOLUTION_ACTIONS: ReadonlySet<EvolutionActionClass> = new Set([
-  "create_case",
-  "add_evidence",
-  "write_record",
-  "write_desk",
-  "write_diary",
-  "spawn_coding",
-  "create_branch",
-  "commit",
-  "open_pr",
-  "merge_pr",
-  "release_publish",
-  "install_local",
-  "mutate_shared_skill",
-  "mutate_identity",
-  "mutate_voice",
-  "mutate_credentials",
-  "mutate_provider_config",
-  "send_external_message",
-  "change_hosted_infra",
-  "ratify",
-])
-
 const ORIGIN_KINDS: ReadonlySet<EvolutionOrigin["kind"]> = new Set(["session", "mcp", "sense", "desk", "habit", "human", "coding", "runtime"])
-const BUDGET_PROFILES: ReadonlySet<EvolutionBudgetProfile> = new Set(["capture", "conservative", "trusted-local"])
 const EVIDENCE_KINDS: ReadonlySet<EvolutionEvidenceKind> = new Set([
   "session_event",
   "session_envelope",
@@ -206,7 +180,7 @@ const rawEvolutionToolDefinitions: ToolDefinition[] = [
       type: "function",
       function: {
         name: "evolution_status",
-        description: "list open evolution cases with their status, next action, and budget profile.",
+        description: "list open evolution cases with their status and next action.",
         parameters: {
           type: "object",
           properties: {},
@@ -266,7 +240,6 @@ const rawEvolutionToolDefinitions: ToolDefinition[] = [
             originKind: { type: "string" },
             originLabel: { type: "string" },
             originLocator: { type: "string" },
-            budgetProfile: { type: "string" },
             frictionSignature: { type: "string" },
             packetId: { type: "string" },
             obligationId: { type: "string" },
@@ -295,9 +268,6 @@ const rawEvolutionToolDefinitions: ToolDefinition[] = [
       if (!originLocator) return json({ ok: false, error: "originLocator is required", code: "bad-argument" })
       const originKind = parseEnum(originKindRaw, ORIGIN_KINDS, "originKind")
       if (typeof originKind === "string" && !ORIGIN_KINDS.has(originKind as EvolutionOrigin["kind"])) return json({ ok: false, error: originKind, code: "bad-argument" })
-      const budgetProfileRaw = optional(args, "budgetProfile") ?? "conservative"
-      const budgetProfile = parseEnum(budgetProfileRaw, BUDGET_PROFILES, "budgetProfile")
-      if (typeof budgetProfile === "string" && !BUDGET_PROFILES.has(budgetProfile as EvolutionBudgetProfile)) return json({ ok: false, error: budgetProfile, code: "bad-argument" })
       const evidence = buildEvidence(args)
       if (typeof evidence === "string") return json({ ok: false, error: evidence, code: "bad-argument" })
       const frictionSignature = optional(args, "frictionSignature")
@@ -308,7 +278,6 @@ const rawEvolutionToolDefinitions: ToolDefinition[] = [
         problemStatement,
         desiredBehavior,
         origin: { kind: originKind as EvolutionOrigin["kind"], label: originLabel, locator: originLocator },
-        budgetProfile: budgetProfile as EvolutionBudgetProfile,
         evidenceRefs: evidence ? [evidence] : [],
         ...(frictionSignature ? { frictionSignature } : {}),
         ...(packetId ? { packetId } : {}),
@@ -318,7 +287,7 @@ const rawEvolutionToolDefinitions: ToolDefinition[] = [
     },
     riskProfile: { mutates: "durable_state_write", risk: "high", reason: "creates durable evolution case and trace state" },
     ax: { id: "tool:evolution_capture", group: "turn-evolution", when: "Pick this when friction or a wished-for behavior in the harness should become a tracked case rather than a passing remark.", effect: "write", errors: [
-      { code: "bad-argument", means: "A required field is empty, or originKind, budgetProfile or an evidence field isn't an allowed value; error names it.", fix: "Fill in or correct the field error names; evidence needs all three of evidenceKind, evidenceLocator and evidenceReason." },
+      { code: "bad-argument", means: "A required field is empty, or originKind or an evidence field isn't an allowed value; error names it.", fix: "Fill in or correct the field error names; evidence needs all three of evidenceKind, evidenceLocator and evidenceReason." },
       ORIENTATION_HOLD_ERROR,
     ] },
   },
@@ -327,46 +296,40 @@ const rawEvolutionToolDefinitions: ToolDefinition[] = [
       type: "function",
       function: {
         name: "evolution_decide",
-        description: "record an evolution decision after checking the action against case authority and budget.",
+        description: "record what you decided to do about an open evolution case, and why.",
         parameters: {
           type: "object",
           properties: {
             caseId: { type: "string" },
             decision: { type: "string" },
-            action: { type: "string" },
             reason: { type: "string" },
           },
-          required: ["caseId", "decision", "action", "reason"],
+          required: ["caseId", "decision", "reason"],
         },
       },
     },
     handler: (args) => {
       const caseId = required(args, "caseId")
       const decisionRaw = required(args, "decision")
-      const actionRaw = required(args, "action")
       const reason = required(args, "reason")
       if (!caseId) return json({ ok: false, error: "caseId is required", code: "bad-argument" })
       if (!decisionRaw) return json({ ok: false, error: "decision is required", code: "bad-argument" })
       if (!DECISIONS.has(decisionRaw)) return json({ ok: false, error: `invalid decision: ${decisionRaw}`, code: "bad-argument" })
-      if (!actionRaw) return json({ ok: false, error: "action is required", code: "bad-argument" })
-      const action = parseEnum(actionRaw, EVOLUTION_ACTIONS, "action")
-      if (typeof action === "string" && !EVOLUTION_ACTIONS.has(action as EvolutionActionClass)) return json({ ok: false, error: action, code: "bad-argument" })
       if (!reason) return json({ ok: false, error: "reason is required", code: "bad-argument" })
       const agentRoot = getAgentRoot()
-      const gate = evaluateEvolutionAction(agentRoot, caseId, action as EvolutionActionClass)
-      if (!gate.allowed) {
-        return json({ ok: false, blocked: true, caseId, action, code: gate.code, reason: gate.reason })
-      }
+      const check = checkEvolutionCaseOpen(agentRoot, caseId)
+      if (!check.open) return json({ ok: false, error: check.reason, code: check.code === "case_not_found" ? "case-not-found" : "case-finished" })
       const item = recordEvolutionDecision(agentRoot, caseId, {
         decision: decisionRaw as "ignore" | "defer" | "record" | "ask" | "delegate" | "act" | "abandon",
         reason,
-        authorityMode: gate.code,
       })
-      return json({ ok: true, action, case: item })
+      return json({ ok: true, case: item })
     },
     riskProfile: { mutates: "durable_state_write", risk: "high", reason: "records durable evolution decision state" },
-    ax: { id: "tool:evolution_decide", group: "turn-evolution", when: "Pick this to choose what to do about a case, such as act, defer or ask, once its authority and budget allow it.", effect: "write", errors: [
-      { code: "bad-argument", means: "caseId, decision, action or reason is empty, or decision or action isn't an allowed value; error names it.", fix: "Fill in or correct the field error names; a reply with blocked: true instead carries the gate's own code and reason." },
+    ax: { id: "tool:evolution_decide", group: "turn-evolution", when: "Pick this to record what you chose to do about a case, such as act, delegate, defer or ask, and why.", effect: "write", errors: [
+      { code: "bad-argument", means: "caseId, decision or reason is empty, or decision isn't an allowed value; error names it.", fix: "Fill in or correct the field error names." },
+      { code: "case-not-found", means: "No evolution case has that id on this agent.", fix: "Call evolution_status for the open case ids, and use one of those." },
+      { code: "case-finished", means: "The case is already closed, blocked or deferred, so a new decision has nothing to act on.", fix: "Capture a new case with evolution_capture if the problem is back." },
       ORIENTATION_HOLD_ERROR,
     ] },
   },
@@ -539,6 +502,5 @@ export function getOpenEvolutionCasesForActiveWork(agentRoot = getAgentRoot()) {
     title: item.title,
     status: item.status,
     nextAction: nextEvolutionActionForStatus(item.status),
-    budgetProfile: item.budget.profile,
   }))
 }

@@ -6,7 +6,7 @@ import type { ToolContext, ToolDefinition } from "../tools-base"
 import { withCode } from "../tool-error-code"
 import { getAgentRoot } from "../../heart/identity"
 import { advanceObligation, createObligation, findPendingObligationForOrigin } from "../../arc/obligations"
-import { consumeEvolutionBudget, evaluateEvolutionAction, type EvolutionActionDecision } from "../../arc/evolution"
+import { appendEvolutionTraceEvent, checkEvolutionCaseOpen, recordEvolutionDelegation, type EvolutionCaseCheck } from "../../arc/evolution"
 import { emitNervesEvent } from "../../nerves/runtime"
 import { getCodingCompletionScrutiny } from "../../mind/scrutiny"
 import { CODING_BACKENDS } from "./router"
@@ -207,26 +207,18 @@ function buildCodingObligationContent(taskRef: string): string {
   return `finish ${taskRef} and bring the result back`
 }
 
-function blockedEvolutionSpawnResult(evolutionCaseId: string, decision: EvolutionActionDecision): string {
+function refuseEvolutionSpawn(agentRoot: string, evolutionCaseId: string, check: EvolutionCaseCheck): string {
+  if (check.code === "terminal_case") {
+    appendEvolutionTraceEvent(agentRoot, evolutionCaseId, { type: "delegation_blocked", reason: `coding_spawn refused: ${check.reason}` })
+  }
   return JSON.stringify({
     ok: false,
     blocked: true,
     action: "spawn_coding",
     evolutionCaseId,
-    code: decision.code,
-    reason: decision.reason,
+    code: check.code,
+    reason: check.reason,
   })
-}
-
-function recordBlockedEvolutionSpawn(agentRoot: string, evolutionCaseId: string, decision: EvolutionActionDecision): void {
-  if (decision.code === "case_not_found") return
-  try {
-    consumeEvolutionBudget(agentRoot, evolutionCaseId, "spawn_coding", {
-      reason: `coding_spawn blocked: ${decision.reason}`,
-    })
-  } catch {
-    // consumeEvolutionBudget records the block before throwing.
-  }
 }
 
 const codingSpawnTool: OpenAI.ChatCompletionTool = {
@@ -382,11 +374,8 @@ export const codingToolDefinitions: ToolDefinition[] = [
       }
 
       if (request.evolutionCaseId) {
-        const decision = evaluateEvolutionAction(getAgentRoot(), request.evolutionCaseId, "spawn_coding")
-        if (!decision.allowed) {
-          recordBlockedEvolutionSpawn(getAgentRoot(), request.evolutionCaseId, decision)
-          return blockedEvolutionSpawnResult(request.evolutionCaseId, decision)
-        }
+        const check = checkEvolutionCaseOpen(getAgentRoot(), request.evolutionCaseId)
+        if (!check.open) return refuseEvolutionSpawn(getAgentRoot(), request.evolutionCaseId, check)
       }
 
       if (request.originSession && !request.obligationId) {
@@ -409,7 +398,7 @@ export const codingToolDefinitions: ToolDefinition[] = [
 
       const session = await manager.spawnSession(request)
       if (request.evolutionCaseId) {
-        consumeEvolutionBudget(getAgentRoot(), request.evolutionCaseId, "spawn_coding", {
+        recordEvolutionDelegation(getAgentRoot(), request.evolutionCaseId, {
           target: session.id,
           reason: `coding session ${session.id} spawned`,
         })

@@ -3695,7 +3695,7 @@ describe("buildSystem with context", () => {
     expect(result).not.toContain("i can read and modify my own source code")
   })
 
-  it("buildSystem keeps sensitive evolution surfaces reviewer-gated and desk non-authoritative", async () => {
+  it("buildSystem keeps desk non-authoritative and puts no reviewer or human gate on evolution cases", async () => {
     setupReadFileSync()
     const { patchRuntimeConfig, resetConfigCache } = await import("../../heart/config")
     resetConfigCache()
@@ -3704,8 +3704,9 @@ describe("buildSystem with context", () => {
     resetPsycheCache()
     const result = flattenSystemPrompt(await buildSystem("cli"))
 
-    expect(result).toContain("identity, voice, provider config, outbound messages, and hosted infrastructure require reviewer-gated authority")
-    expect(result).toContain("credential mutation remains human-required")
+    expect(result).not.toContain("reviewer-gated authority")
+    expect(result).not.toContain("human-required")
+    expect(result).not.toContain("budget and authority")
     expect(result).toContain("desk is the cockpit and mirror, not runtime authority")
     expect(result).toContain("runtime truth lives in the evolution case and trace")
   })
