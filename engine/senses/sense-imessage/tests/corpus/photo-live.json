@@ -1,0 +1,51 @@
+{
+  "note": "A Live Photo: one HEIC attachment marked hasLivePhoto; its video is not a second attachment.",
+  "webhook": {
+    "type": "new-message",
+    "data": {
+      "guid": "live-1",
+      "isFromMe": false,
+      "dateCreated": 1766275200000,
+      "handle": {
+        "address": "+1 (555) 010-0100"
+      },
+      "chats": [
+        {
+          "guid": "iMessage;-;+15550100",
+          "participants": [
+            {
+              "address": "+15550100"
+            }
+          ]
+        }
+      ],
+      "text": "￼",
+      "attachments": [
+        {
+          "guid": "att-live",
+          "mimeType": "image/heic",
+          "transferName": "IMG_0526.HEIC",
+          "totalBytes": 1422,
+          "uti": "public.heic",
+          "hasLivePhoto": true
+        }
+      ],
+      "associatedMessageGuid": null,
+      "associatedMessageType": null,
+      "dateEdited": null,
+      "dateRetracted": null,
+      "itemType": 0,
+      "groupActionType": 0,
+      "hasPayloadData": false
+    }
+  },
+  "expect": {
+    "outcome": "inbound",
+    "attachments": [
+      [
+        "image/heic",
+        "IMG_0526.HEIC"
+      ]
+    ]
+  }
+}

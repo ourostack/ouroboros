@@ -1,0 +1,62 @@
+{
+  "note": "Two photos and a caption in one message.",
+  "webhook": {
+    "type": "new-message",
+    "data": {
+      "guid": "multi-1",
+      "isFromMe": false,
+      "dateCreated": 1766275200000,
+      "handle": {
+        "address": "+1 (555) 010-0100"
+      },
+      "chats": [
+        {
+          "guid": "iMessage;-;+15550100",
+          "participants": [
+            {
+              "address": "+15550100"
+            }
+          ]
+        }
+      ],
+      "text": "￼￼from the hike",
+      "attachments": [
+        {
+          "guid": "a1",
+          "mimeType": "image/jpeg",
+          "transferName": "IMG_0527.JPG",
+          "totalBytes": 2048,
+          "uti": "public.jpeg"
+        },
+        {
+          "guid": "a2",
+          "mimeType": "image/png",
+          "transferName": "Screenshot 2026-12-20 at 9.41.03 AM.png",
+          "totalBytes": 4096,
+          "uti": "public.png"
+        }
+      ],
+      "associatedMessageGuid": null,
+      "associatedMessageType": null,
+      "dateEdited": null,
+      "dateRetracted": null,
+      "itemType": 0,
+      "groupActionType": 0,
+      "hasPayloadData": false
+    }
+  },
+  "expect": {
+    "outcome": "inbound",
+    "text": "from the hike",
+    "attachments": [
+      [
+        "image/jpeg",
+        "IMG_0527.JPG"
+      ],
+      [
+        "image/png",
+        "Screenshot 2026-12-20 at 9.41.03 AM.png"
+      ]
+    ]
+  }
+}

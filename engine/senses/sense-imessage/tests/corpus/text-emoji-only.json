@@ -1,0 +1,37 @@
+{
+  "note": "A message that is only emoji, including a skin tone and a joined family.",
+  "webhook": {
+    "type": "new-message",
+    "data": {
+      "guid": "emoji-1",
+      "isFromMe": false,
+      "dateCreated": 1766275200000,
+      "handle": {
+        "address": "+1 (555) 010-0100"
+      },
+      "chats": [
+        {
+          "guid": "iMessage;-;+15550100",
+          "participants": [
+            {
+              "address": "+15550100"
+            }
+          ]
+        }
+      ],
+      "text": "😂👍🏽👨‍👩‍👧",
+      "attachments": [],
+      "associatedMessageGuid": null,
+      "associatedMessageType": null,
+      "dateEdited": null,
+      "dateRetracted": null,
+      "itemType": 0,
+      "groupActionType": 0,
+      "hasPayloadData": false
+    }
+  },
+  "expect": {
+    "outcome": "inbound",
+    "text": "😂👍🏽👨‍👩‍👧"
+  }
+}

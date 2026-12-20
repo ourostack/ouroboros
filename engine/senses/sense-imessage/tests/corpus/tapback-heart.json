@@ -1,0 +1,39 @@
+{
+  "note": "A classic tapback, as BlueBubbles names it.",
+  "webhook": {
+    "type": "new-message",
+    "data": {
+      "guid": "tb-1",
+      "isFromMe": false,
+      "dateCreated": 1766275200000,
+      "handle": {
+        "address": "+1 (555) 010-0100"
+      },
+      "chats": [
+        {
+          "guid": "iMessage;-;+15550100",
+          "participants": [
+            {
+              "address": "+15550100"
+            }
+          ]
+        }
+      ],
+      "text": "Loved “see you at 6”",
+      "attachments": [],
+      "associatedMessageGuid": "p:0/orig-1",
+      "associatedMessageType": "love",
+      "dateEdited": null,
+      "dateRetracted": null,
+      "itemType": 0,
+      "groupActionType": 0,
+      "hasPayloadData": false
+    }
+  },
+  "expect": {
+    "outcome": "inbound",
+    "reaction": "heart",
+    "sender": "+15550100100",
+    "target": "orig-1"
+  }
+}

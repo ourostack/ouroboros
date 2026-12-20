@@ -1,0 +1,44 @@
+{
+  "note": "A group renamed.",
+  "webhook": {
+    "type": "group-name-change",
+    "data": {
+      "guid": "grp-3",
+      "isFromMe": false,
+      "dateCreated": 1766275200000,
+      "handle": {
+        "address": "+1 (555) 010-0100"
+      },
+      "chats": [
+        {
+          "guid": "iMessage;+;chat123456789",
+          "displayName": "Dinner crew",
+          "participants": [
+            {
+              "address": "+15550100"
+            },
+            {
+              "address": "+15550101"
+            },
+            {
+              "address": "sam@example.com"
+            }
+          ]
+        }
+      ],
+      "text": null,
+      "attachments": [],
+      "associatedMessageGuid": null,
+      "associatedMessageType": null,
+      "dateEdited": null,
+      "dateRetracted": null,
+      "itemType": 2,
+      "groupActionType": 0,
+      "hasPayloadData": false,
+      "groupTitle": "Dinner crew 🍝"
+    }
+  },
+  "expect": {
+    "outcome": "ignored"
+  }
+}
