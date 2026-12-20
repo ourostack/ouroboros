@@ -66,9 +66,7 @@ pub struct ApprovalDecision {
     pub actor_trust: Trust,
 }
 
-/// The reply an agent gives to stay silent, for a message that needs no answer (a terminal
-/// "👍" or "thanks"). It is never sent: [`TurnReply::from_text`] reads it as silence.
-pub const SILENT_REPLY: &str = "NO_REPLY";
+pub use ouro_core::SILENT_REPLY;
 
 /// True when `text` is no answer at all: empty, whitespace, or [`SILENT_REPLY`] in any case.
 pub fn is_silent_reply(text: &str) -> bool {

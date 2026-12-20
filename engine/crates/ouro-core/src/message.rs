@@ -146,6 +146,10 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// The reply an agent gives to stay silent, for a message that needs no answer (a terminal
+/// "👍" or "thanks"). It is never sent, and history stores a silent turn as this text.
+pub const SILENT_REPLY: &str = "NO_REPLY";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Message {
     pub role: Role,

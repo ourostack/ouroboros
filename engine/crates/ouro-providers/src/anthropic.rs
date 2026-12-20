@@ -336,7 +336,7 @@ fn convert_message(
                 text,
                 cache_control,
             } => {
-                if !text.is_empty() {
+                if !text.trim().is_empty() {
                     blocks.push(text_block(text, keep_cc(cache_control).as_ref()));
                 }
             }
@@ -354,7 +354,7 @@ fn convert_message(
                     json!(content)
                 } else {
                     let mut parts = Vec::new();
-                    if !content.is_empty() {
+                    if !content.trim().is_empty() {
                         parts.push(json!({ "type": "text", "text": content }));
                     }
                     for mb in media {
@@ -362,7 +362,7 @@ fn convert_message(
                             ContentBlock::Media {
                                 handle, mime_type, ..
                             } => parts.push(image_block(handle, mime_type)?),
-                            ContentBlock::Text { text, .. } if !text.is_empty() => {
+                            ContentBlock::Text { text, .. } if !text.trim().is_empty() => {
                                 parts.push(json!({ "type": "text", "text": text }));
                             }
                             _ => {}
@@ -409,7 +409,7 @@ fn convert_message(
                 match target {
                     Some(result) => {
                         let mut parts = match result["content"].take() {
-                            Value::String(s) if !s.is_empty() => {
+                            Value::String(s) if !s.trim().is_empty() => {
                                 vec![json!({ "type": "text", "text": s })]
                             }
                             Value::Array(a) => a,
@@ -462,7 +462,7 @@ pub(crate) fn build_body_with_options(
                 ContentBlock::Text {
                     text,
                     cache_control,
-                } => cache_control.is_some() && !text.is_empty(),
+                } => cache_control.is_some() && !text.trim().is_empty(),
                 ContentBlock::ToolResult { cache_control, .. } => cache_control.is_some(),
                 _ => false,
             };
