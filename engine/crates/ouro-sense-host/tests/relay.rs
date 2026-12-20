@@ -39,6 +39,11 @@ fn chat_with_alice(rig: &Rig) -> (ouro_sense_sdk::SenseClient, Arc<Recorder>) {
     assert!(client.wait_connected(T));
     client.send_inbound(&dm("k1", "hi")).unwrap();
     assert!(rig.host.wait_idle(T));
+    assert_eq!(
+        rig.host.idle_counts(),
+        (0, 0),
+        "every hand-off let go of its slot"
+    );
     (client, rec)
 }
 
@@ -64,6 +69,11 @@ fn a_hand_off_to_a_quiet_chat_is_declined_and_leaves_nothing_behind() {
     assert_eq!(relayed, Relayed::NoRunningTurn);
     assert_eq!(relayed.status(), "no_running_turn");
     assert!(rig.host.wait_idle(T));
+    assert_eq!(
+        rig.host.idle_counts(),
+        (0, 0),
+        "every hand-off let go of its slot"
+    );
     assert_eq!(*heard.lock().unwrap(), vec!["hi".to_string()]);
     assert_eq!(rec.texts(), vec!["echo: hi".to_string()]);
     assert!(
@@ -148,6 +158,11 @@ fn a_hand_off_joins_the_turn_running_in_the_chat_and_goes_out_in_its_one_reply()
     assert_eq!(again, Relayed::AlreadyHanded);
     hold.release();
     assert!(rig.host.wait_idle(T));
+    assert_eq!(
+        rig.host.idle_counts(),
+        (0, 0),
+        "every hand-off let go of its slot"
+    );
 
     let words = framed(FROM, "approve this: https://x/2fa");
     assert_eq!(
@@ -197,6 +212,11 @@ fn a_less_trusted_sender_never_joins_the_persons_turn() {
     assert_eq!(relayed, Relayed::NoRunningTurn);
     hold.release();
     assert!(rig.host.wait_idle(T));
+    assert_eq!(
+        rig.host.idle_counts(),
+        (0, 0),
+        "every hand-off let go of its slot"
+    );
 
     assert_eq!(*seen.lock().unwrap(), vec!["hi", "is it done?"]);
     assert_eq!(rec.texts(), vec!["echo: hi", "echo: is it done?"]);
@@ -241,6 +261,11 @@ fn a_hand_off_never_waits_behind_a_turn_it_cannot_join() {
     assert_eq!(relayed, Relayed::NoRunningTurn);
     hold.release();
     assert!(rig.host.wait_idle(T));
+    assert_eq!(
+        rig.host.idle_counts(),
+        (0, 0),
+        "every hand-off let go of its slot"
+    );
 
     assert_eq!(*seen.lock().unwrap(), vec!["hi", "is it done?", "me too"]);
     assert_eq!(rec.texts().len(), 3);
