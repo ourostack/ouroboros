@@ -441,19 +441,6 @@ fn a_relay_that_fails_too_is_reported_with_both_rungs() {
     assert_eq!(queued.lock().unwrap().len(), 1);
 }
 
-#[test]
-fn an_unknown_peer_names_the_peers_file() {
-    let rig = Rig::new(Some("https://peer.example/a2a"), false, None);
-    let err = rig.handler.outbound(message(&did(), "k")).unwrap_err();
-    assert_eq!(err.code, code::TERMINAL);
-    assert!(
-        err.message
-            .contains("add it to the peers file (--peers-file"),
-        "{}",
-        err.message
-    );
-}
-
 /// The host's answer to request `id`.
 fn answer(host: &MockHost, id: u64) -> Result<Value, RpcError> {
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -572,6 +559,36 @@ fn two_senses_hold_a_threaded_conversation_and_each_reply_finds_its_way_back() {
     assert_eq!(delivered[0].attrs["state"], "TASK_STATE_SUBMITTED");
 
     alice.sense.stop();
+    bob.sense.stop();
+}
+
+#[test]
+fn a_contactless_sender_gets_no_reply_attempt_and_no_lost_reply() {
+    let (watchdog, bob) = (Agent::start(), Agent::start());
+    watchdog.sense.handler().register_peer(bob.contact());
+    watchdog.say(&bob.did(), None, "w-1", "fleet sync is behind");
+    assert_eq!(bob.heard()["sender_external_id"], watchdog.did().as_str());
+    // Bob's answer and notices are set down, not failed, so his host files no lost reply.
+    for key in ["out:t:1", "notice:t:1:1"] {
+        let receipt = bob.say(&watchdog.did(), None, key, "on it");
+        assert_eq!(receipt, format!("a2a-no-reply:{key}"));
+    }
+    let tried = watchdog
+        .host
+        .recv_method(method::INBOUND, Duration::from_millis(300));
+    assert!(tried.is_none(), "no reply was attempted: {tried:?}");
+    // A deliberate send there still fails, and says how to add a way back.
+    let err = bob
+        .sense
+        .handler()
+        .outbound(message(&watchdog.did(), "tool:x"))
+        .unwrap_err();
+    assert_eq!(err.code, code::TERMINAL);
+    assert!(
+        err.message
+            .contains("no url or relay contact: add it to the peers file")
+    );
+    watchdog.sense.stop();
     bob.sense.stop();
 }
 
