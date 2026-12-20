@@ -190,6 +190,7 @@ impl Default for ControlConfig {
 
 struct ServerState {
     daemon: Arc<Daemon>,
+    installation: Option<crate::installation::Installation>,
     lanes: LaneExecutorRegistry,
     sense_host: Option<Host>,
     sense_socket: Option<String>,
@@ -301,6 +302,7 @@ impl ControlServer {
         let scheduler_config = SchedulerConfig::from_bundle(daemon.bundle());
         let state = Arc::new(ServerState {
             daemon: Arc::clone(&daemon),
+            installation: crate::installation::Installation::capture(),
             lanes: lanes.clone(),
             sense_host,
             sense_socket: sense_socket.clone(),
@@ -902,6 +904,9 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq) -> HttpResp {
         ("GET", ["v1", "status"]) => match state.daemon.status_with_host(state.sense_host.as_ref())
         {
             Ok(mut data) => {
+                if let Some(installation) = &state.installation {
+                    installation.add_status(&mut data);
+                }
                 if let Some(obj) = data.as_object_mut() {
                     if let Some(sock) = &state.sense_socket {
                         obj.insert("sense_socket".into(), json!(sock));

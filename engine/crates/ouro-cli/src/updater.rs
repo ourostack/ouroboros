@@ -18,6 +18,9 @@ use std::process::Command;
 use std::time::Duration;
 use zeroize::Zeroizing;
 
+#[path = "../../../build-source.rs"]
+mod source;
+
 pub const DEFAULT_REPO: &str = "ourostack/ouroboros";
 const MAX_API_BYTES: usize = 4 * 1024 * 1024;
 const MAX_API_REDIRECTS: usize = 5;
@@ -1104,6 +1107,154 @@ pub fn default_install_dir() -> Result<PathBuf, String> {
         .ok_or_else(|| "cannot determine install directory from current executable path".into())
 }
 
+// Keep the lock file: unlinking it lets a later installer lock a different inode.
+fn install_lock(dir: &Path) -> Result<std::fs::File, String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(".ouro-v2-install.lock"))
+        .map_err(|e| e.to_string())?;
+    lock.try_lock().map_err(|e| {
+        format!("cannot lock the install directory; retry after other installs finish: {e}")
+    })?;
+    Ok(lock)
+}
+
+fn verify_main(commit: &str) -> Result<String, String> {
+    let root = source::git(Path::new("."), &["rev-parse", "--show-toplevel"])
+        .ok_or("run this from the source checkout")?;
+    let engine = Path::new(root.trim_end()).join("engine");
+    let url =
+        source::upstream(&engine).ok_or("origin must point to github.com/ourostack/ouroboros")?;
+    if source::git(&engine, &["rev-parse", "--verify", "HEAD"]).is_none_or(|s| s.trim() != commit)
+        || source::dirty(&engine) != Some(false)
+    {
+        return Err(format!(
+            "this checkout does not match clean build {commit:.12}"
+        ));
+    }
+    let remote = source::git(
+        &engine,
+        &["ls-remote", "--exit-code", &url, "refs/heads/main"],
+    )
+    .ok_or("could not verify the current origin/main tip")?;
+    if remote.split_whitespace().next() != Some(commit) {
+        return Err(format!("origin/main has moved since build {commit:.12}"));
+    }
+    Ok(url)
+}
+
+// The private checkout and output must be fresh before Cargo reads even the first manifest.
+fn snapshot_inputs(engine: &Path, commit: &str) -> Result<Vec<u8>, String> {
+    if source::git(engine, &["rev-parse", "--verify", "HEAD"]).is_none_or(|s| s.trim() != commit)
+        || source::dirty(engine) != Some(false)
+    {
+        return Err("the isolated checkout does not match the verified origin/main tip".into());
+    }
+    let mut args = vec!["ls-files", "-z", "--"];
+    args.extend_from_slice(source::INPUTS);
+    let names = source::git(engine, &args)
+        .filter(|s| !s.is_empty())
+        .ok_or("cannot list build inputs")?;
+    let mut digest = Sha256::new();
+    for name in names.split_terminator('\0') {
+        let path = engine.join(name);
+        let meta = path.symlink_metadata().map_err(|e| e.to_string())?;
+        if !meta.is_file() {
+            return Err(format!("unexpected build input: {name}"));
+        }
+        digest.update(name.as_bytes());
+        digest.update(meta.len().to_le_bytes());
+        let time = meta
+            .modified()
+            .map_err(|e| e.to_string())?
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?;
+        digest.update(time.as_nanos().to_le_bytes());
+        digest.update(std::fs::read(path).map_err(|e| e.to_string())?);
+    }
+    Ok(digest.finalize().to_vec())
+}
+
+/// Only the snapshot's output can be installed. The caller's build cache may predate its stamp.
+pub(crate) fn install_main(dir: &Path) -> Result<(PathBuf, Value), String> {
+    let build = ouro_daemon::installation::current();
+    let commit = ouro_core::build::commit();
+    if build["main"] != commit || build["on_main"] != true || build["dirty"] != false {
+        return Err(format!(
+            "{commit:.12} was not built from a clean origin/main tip"
+        ));
+    }
+    let _lock = install_lock(dir)?;
+    let url = verify_main(commit)?;
+    let snapshot = tempfile::tempdir().map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(snapshot.path(), std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| e.to_string())?;
+    }
+    source::git(
+        snapshot.path(),
+        &[
+            "clone",
+            "--quiet",
+            "--depth=64",
+            "--no-tags",
+            "--branch=main",
+            "--",
+            &url,
+            ".",
+        ],
+    )
+    .ok_or("could not check out origin/main for an isolated build")?;
+    let engine = snapshot.path().join("engine");
+    let inputs = snapshot_inputs(&engine, commit)?;
+    let output = snapshot.path().join("target");
+    let result = Command::new("cargo")
+        .current_dir(&engine)
+        .args([
+            "build",
+            "--release",
+            "--locked",
+            "--bin",
+            "ouro-v2",
+            "--target-dir",
+        ])
+        .arg(&output)
+        .env("CARGO_TARGET_DIR", &output)
+        .env("CARGO_BUILD_BUILD_DIR", &output)
+        .env_remove("OURO_V2_VERSION")
+        .output()
+        .map_err(|e| format!("could not start Cargo: {e}"))?;
+    if !result.status.success() {
+        return Err(format!(
+            "isolated `cargo build --release --locked --bin ouro-v2` failed ({})",
+            result.status
+        ));
+    }
+    let binary = format!("ouro-v2{}", std::env::consts::EXE_SUFFIX);
+    let staged = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+    std::fs::copy(output.join("release").join(&binary), staged.path())
+        .map_err(|e| e.to_string())?;
+    let candidate = ouro_daemon::installation::Record::read(staged.path())
+        .ok_or("could not verify the isolated build")?;
+    if candidate.commit != commit
+        || candidate.main.as_deref() != Some(commit)
+        || candidate.dirty != Some(false)
+        || snapshot_inputs(&engine, commit)? != inputs
+    {
+        return Err("the isolated build does not match its pre-compile snapshot".into());
+    }
+    verify_main(commit)?;
+    let target = dir.join(binary);
+    staged.persist(&target).map_err(|e| e.error.to_string())?;
+    Ok((target, candidate.info()))
+}
+
 /// Checks for (and optionally downloads, SHA-256-verifies, and atomically installs) an `ouro-v2`
 /// release from GitHub Releases using `transport`.
 pub fn run_update(
@@ -1114,6 +1265,19 @@ pub fn run_update(
     if let Some(tag) = &opts.requested_version {
         validate_tag(tag)?;
     }
+
+    // Select the release under the same lock as the swap. A slower, older response must
+    // never displace an install that finished while we were fetching it.
+    let installation = if opts.check_only {
+        None
+    } else {
+        let dir = match &opts.install_dir {
+            Some(dir) => dir.clone(),
+            None => default_install_dir()?,
+        };
+        let lock = install_lock(&dir)?;
+        Some((dir, lock))
+    };
 
     let api_url = match &opts.requested_version {
         Some(tag) => format!(
@@ -1153,24 +1317,13 @@ pub fn run_update(
         sha256: expected_sha256.clone(),
     };
 
-    if opts.check_only {
+    let Some((install_dir, _lock)) = installation else {
         return Ok(UpdateResult::Check(check_report));
-    }
+    };
 
     if !update_available && opts.requested_version.is_none() {
         return Ok(UpdateResult::UpToDate(check_report));
     }
-
-    let install_dir = match &opts.install_dir {
-        Some(dir) => dir.clone(),
-        None => default_install_dir()?,
-    };
-    std::fs::create_dir_all(&install_dir).map_err(|e| {
-        format!(
-            "cannot prepare install directory `{}`: {e}",
-            install_dir.display()
-        )
-    })?;
 
     let archive_bytes = transport.get_bytes(&archive_asset.download_url, MAX_ARCHIVE_BYTES)?;
     let verified_sha256 = verify_sha256(&archive_bytes, &expected_sha256)?;
@@ -1416,6 +1569,7 @@ mod tests {
     #[test]
     fn run_update_detects_short_v2_alpha_upgrade_and_up_to_date() {
         let target = current_target().unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let tag = "v2-alpha.7";
         let asset_name = target.archive_name(tag);
         let archive_bytes =
@@ -1445,6 +1599,10 @@ mod tests {
         ]);
 
         let mut json_map = BTreeMap::new();
+        json_map.insert(
+            format!("https://api.github.com/repos/{DEFAULT_REPO}/releases/tags/{tag}"),
+            releases[1].clone(),
+        );
         json_map.insert(api_url, releases);
         let mut bytes_map = BTreeMap::new();
         bytes_map.insert(sums_url, sums.as_bytes().to_vec());
@@ -1478,7 +1636,7 @@ mod tests {
                 repo: DEFAULT_REPO.into(),
                 requested_version: None,
                 check_only: false,
-                install_dir: None,
+                install_dir: Some(dir.path().to_owned()),
                 target,
             },
             &transport,
@@ -1489,6 +1647,27 @@ mod tests {
         };
         assert_eq!(rep.latest_version, "v2-alpha.7");
         assert!(!rep.update_available);
+
+        let mut local = UpdateOptions {
+            current_version: "0.1.0".into(),
+            repo: DEFAULT_REPO.into(),
+            requested_version: None,
+            check_only: false,
+            install_dir: Some(dir.path().to_owned()),
+            target,
+        };
+        let UpdateResult::UpToDate(kept) = run_update(&local, &transport).unwrap() else {
+            panic!("the ordinary updater must not downgrade a local build");
+        };
+        local.requested_version = Some(kept.latest_version);
+        assert!(matches!(
+            run_update(&local, &transport).unwrap(),
+            UpdateResult::Installed(_)
+        ));
+        assert_eq!(
+            std::fs::read(dir.path().join(target.main_binary_name())).unwrap(),
+            b"#!/bin/sh\necho alpha7\n"
+        );
     }
 
     #[test]
@@ -1568,6 +1747,23 @@ mod tests {
         assert!(rep.update_available);
         assert_eq!(rep.sha256, good_sha);
         assert_eq!(std::fs::read(&main_bin_path).unwrap(), b"old-ouro-v2");
+
+        let guard = install_lock(install_dir.path()).unwrap();
+        let blocked = run_update(
+            &UpdateOptions {
+                current_version: "v2-0.1.0-alpha.1".into(),
+                repo: DEFAULT_REPO.into(),
+                requested_version: None,
+                check_only: false,
+                install_dir: Some(install_dir.path().to_path_buf()),
+                target,
+            },
+            &transport,
+        )
+        .unwrap_err();
+        assert!(blocked.contains("cannot lock"), "{blocked}");
+        assert_eq!(std::fs::read(&main_bin_path).unwrap(), b"old-ouro-v2");
+        drop(guard);
 
         // 2. Tampered archive is rejected fail-closed BEFORE touching install_dir!
         let mut tampered = archive_bytes.clone();

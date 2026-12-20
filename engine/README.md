@@ -71,6 +71,27 @@ cargo build --release --locked --bin ouro-v2
 ./target/release/ouro-v2 help --json
 ```
 
+### Install a shared binary
+
+Test a branch in `target/`. To install from source, run this in `engine/` from a clean checkout at the freshly fetched `origin/main` tip. Choose the directory where your daemon starts `ouro-v2`:
+
+```bash
+cargo run --locked --bin ouro-v2 -- \
+  update --from-main --install-dir "$HOME/.local/bin"
+```
+
+The installer verifies `github.com/ourostack/ouroboros` as the source. It builds a fresh copy of that commit in a private directory and rechecks the inputs and remote tip before replacing `ouro-v2`. Only one installer can update a directory at a time.
+
+`ouro-v2 update` upgrades a release. To switch from a local build to a release, run `ouro-v2 update --check --json`, then `ouro-v2 update --version <tag> --install-dir <directory>` with the `v2-*` tag in `data.latest_version`. A local `0.1.0` sorts above `v2-alpha.*`, so an automatic update can leave it in place.
+
+### Check what is running
+
+Restart the daemon after installing. `ouro-v2 --version` identifies the CLI. `ouro-v2 status` and `ouro-v2 doctor` compare the running daemon with the binary now at its launch path.
+
+`doctor` flags off-main builds and older running code, naming commits it can prove are missing. If neither release tags nor the last 64 first-parent commits establish which build is newer, it asks you to compare them before restarting.
+
+`data.on_main` in `--version --json` reports ancestry at build time. It is `null` when Git history cannot answer. Use `ouro-v2 doctor --probe` to compare with main today.
+
 ### Everyday `ouro-v2` commands
 
 ```bash

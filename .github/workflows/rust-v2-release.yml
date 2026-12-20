@@ -103,8 +103,7 @@ jobs:
           for b in "${BINS[@]}"; do
             test -x "./target/release/$b"
           done
-          ./target/release/ouro-v2 --version | tee "$RUNNER_TEMP/version.txt"
-          grep -qx 'ouro-v2 v2-dryrun' "$RUNNER_TEMP/version.txt"
+          ./target/release/ouro-v2 --version --json | python3 -c 'import json,os,sys; d=json.load(sys.stdin)["data"]; assert d["version"]=="v2-dryrun" and d["commit"]==os.environ["GITHUB_SHA"]'
           ./target/release/ouro-v2 help --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["tool"]=="ouro-v2"'
 
       # A synthetic week in an agent's life against the release binaries just built;
@@ -168,9 +167,7 @@ jobs:
             -t ouro-v2:dryrun \
             engine
 
-          VER_OUT=$(docker run --rm ouro-v2:dryrun --version)
-          echo "Container --version: $VER_OUT"
-          test "$VER_OUT" = "ouro-v2 v2-dryrun"
+          docker run --rm ouro-v2:dryrun --version --json | python3 -c 'import json,sys; d=json.load(sys.stdin)["data"]; assert d["version"]=="v2-dryrun" and d["commit"]=="unknown" and d["on_main"] is None'
 
           docker run --rm ouro-v2:dryrun help --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["tool"]=="ouro-v2"'
 
@@ -258,6 +255,9 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          # Published tags need enough history to prove ancestry, including older tags.
+          fetch-depth: ${{ github.event_name == 'push' && '0' || '1' }}
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -297,13 +297,13 @@ jobs:
 
       - name: Smoke-verify binaries
         working-directory: engine
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
         run: |
           BINS=(ouro-v2 sense-ahp sense-teams sense-imessage sense-telegram sense-mail sense-voice sense-a2a)
           BIN="target/${{ matrix.target }}/release/ouro-v2${{ matrix.ext }}"
           if [ "${{ matrix.smoke }}" = "true" ]; then
-            OUT=$("./$BIN" --version | tr -d '\r')
-            echo "Version output: $OUT"
-            test "$OUT" = "ouro-v2 ${{ needs.resolve-version.outputs.version }}"
+            "./$BIN" --version --json | python -c 'import json,os,sys; d=json.load(sys.stdin)["data"]; assert d["version"]==os.environ["VERSION"] and d["commit"]==os.environ["GITHUB_SHA"]; assert os.environ["GITHUB_EVENT_NAME"]!="push" or (d["on_main"] is True and d["dirty"] is False)'
             "./$BIN" help --json | python -c 'import json,sys; d=json.load(sys.stdin); assert d["tool"]=="ouro-v2"'
             for b in "${BINS[@]}"; do
               test -f "target/${{ matrix.target }}/release/${b}${{ matrix.ext }}"
@@ -387,9 +387,8 @@ jobs:
             -t "ouro-v2:${VERSION}-${{ matrix.arch }}" \
             engine
 
-          VER_OUT=$(docker run --rm "ouro-v2:${VERSION}-${{ matrix.arch }}" --version)
-          echo "Container --version: $VER_OUT"
-          test "$VER_OUT" = "ouro-v2 $VERSION"
+          docker run --rm "ouro-v2:${VERSION}-${{ matrix.arch }}" --version --json |
+            python3 -c 'import json,sys; d=json.load(sys.stdin)["data"]; assert d["version"]==sys.argv[1] and d["commit"]=="unknown" and d["on_main"] is None' "$VERSION"
 
           EXPOSED=$(docker image inspect "ouro-v2:${VERSION}-${{ matrix.arch }}" --format '{{json .Config.ExposedPorts}}')
           test "$EXPOSED" = "null" -o "$EXPOSED" = "{}"

@@ -235,7 +235,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "status",
         aliases: &[],
-        summary: "Show whether the daemon and bundle are ready and what the arc store holds",
+        summary: "Show which build is running, whether the daemon and bundle are ready and what the arc store holds",
         effect: AxEffect::Private,
         read_only: true,
         protocol: false,
@@ -777,7 +777,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "update",
         aliases: &[],
-        summary: "Check for or install a SHA-256-verified ouro-v2 binary release from GitHub Releases",
+        summary: "Check for or install a SHA-256-verified GitHub release, or install a local build from the current origin/main tip",
         effect: AxEffect::Private,
         read_only: false,
         protocol: false,
@@ -790,6 +790,10 @@ const COMMANDS: &[Command] = &[
             Flag::str_opt(
                 "version",
                 "Specific v2-* release tag to check or install (e.g. v2-0.1.0)",
+            ),
+            Flag::bool_opt(
+                "from-main",
+                "Build and install the verified origin/main tip in isolation from a matching clean checkout. Requires --install-dir; excludes --check, --version and --repo",
             ),
             Flag::str_opt(
                 "install-dir",
@@ -1499,6 +1503,17 @@ pub(crate) fn live_client_for(
     let desc = read_descriptor(bundle_root)?;
     let client = ControlClient::from_descriptor(&desc);
     client.health().ok().map(|_| (desc, client))
+}
+
+fn live_status(client: &ControlClient) -> Result<Value, String> {
+    let mut status = client.status()?;
+    // Earlier daemons carried their commit only on /health.
+    if status["engine"]["commit"].is_null()
+        && let Ok(health) = client.health()
+    {
+        status["engine"]["commit"] = health["engine"]["commit"].clone();
+    }
+    Ok(status)
 }
 
 /// `doctor --all`, or `doctor --agent <name>` for an agent `fleet.json` says lives elsewhere (or
@@ -2443,6 +2458,52 @@ pub fn cli_version() -> &'static str {
     ouro_core::build::VERSION
 }
 
+fn install_main(p: &Parsed) -> Result<ExecResult, Usage> {
+    let Some(dir) = flag(p, "install-dir")
+        .filter(|_| !["check", "version", "repo"].iter().any(|key| has(p, key)))
+    else {
+        return Err(Usage {
+            thing: "--from-main".into(),
+            problem: "a local install needs a destination and takes no release options".into(),
+            fix: "run `ouro-v2 update --from-main --install-dir <directory>` from its checkout"
+                .into(),
+            valid: vec!["--install-dir".into()],
+        });
+    };
+    let (outcome, text) = match updater::install_main(Path::new(dir)) {
+        Ok((path, info)) => {
+            let text = format!(
+                "installed origin/main {} at {}. Restart the daemon to use it",
+                info["commit"].as_str().unwrap_or("unknown"),
+                path.display()
+            );
+            let mut out = OutcomeBuilder::done("update", &text);
+            out.data = Some(json!({
+                "engine": info, "install_dir": dir,
+                "installed_binaries": [path.file_name().and_then(|s| s.to_str())],
+            }));
+            out.postcondition = Postcondition {
+                checked: true, holds: Some(true),
+                how: "built in a fresh checkout, verified the inputs and current origin/main tip, then atomically replaced the binary".into(),
+            };
+            (out, text)
+        }
+        Err(problem) => {
+            let error = AxErrorShape {
+                code: "update_failed".into(), exit: EXIT_ERROR, thing: "--from-main".into(),
+                problem: format!("nothing installed: {problem}"),
+                fix: Some("rebuild from a clean, freshly fetched origin/main, or run `ouro-v2 update --check --json` and install data.latest_version with `ouro-v2 update --version <tag> --install-dir <directory>`".into()),
+                actor: Some("agent-runnable".into()), valid: None, detail: None,
+            };
+            (OutcomeBuilder::failed("update", error), String::new())
+        }
+    };
+    Ok(ExecResult::Outcome {
+        outcome: Box::new(outcome),
+        text,
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentResolveError {
     InvalidName {
@@ -2721,8 +2782,6 @@ fn execute(
     }
 
     if p.command == "version" {
-        let version = cli_version();
-        let commit = ouro_core::build::commit();
         let text = ouro_core::build::describe(TOOL_NAME);
         let mut out = OutcomeBuilder::done("version", &text);
         out.postcondition = Postcondition {
@@ -2730,11 +2789,9 @@ fn execute(
             holds: Some(true),
             how: "reported compiled ouro-v2 version".into(),
         };
-        out.data = Some(json!({
-            "tool": TOOL_NAME,
-            "version": version,
-            "commit": commit,
-        }));
+        let mut info = ouro_daemon::installation::current();
+        info["tool"] = json!(TOOL_NAME);
+        out.data = Some(info);
         return Ok(ExecResult::Outcome {
             outcome: Box::new(out),
             text,
@@ -2742,6 +2799,9 @@ fn execute(
     }
 
     if p.command == "update" {
+        if has(p, "from-main") {
+            return install_main(p);
+        }
         let repo = flag(p, "repo").unwrap_or(updater::DEFAULT_REPO);
         if let Err(problem) = updater::validate_repo(repo) {
             return Err(Usage {
@@ -2804,10 +2864,16 @@ fn execute(
         let transport = updater::HttpsReleaseTransport::new(cli_version());
         return Ok(match updater::run_update(&opts, &transport) {
             Ok(updater::UpdateResult::Check(rep)) => {
+                let local = !rep.current_version.starts_with("v2-");
                 let text = if rep.update_available {
                     format!(
                         "update available: {} -> {} ({}, sha256={})",
                         rep.current_version, rep.latest_version, rep.asset, rep.sha256
+                    )
+                } else if local {
+                    format!(
+                        "local build {}; to switch to the published release, run `{TOOL_NAME} update --version {}` (sha256={})",
+                        rep.current_version, rep.latest_version, rep.sha256
                     )
                 } else {
                     format!(
@@ -2827,7 +2893,7 @@ fn execute(
                     how: "queried GitHub Releases and SHA256SUMS.txt without modifying disk".into(),
                 };
                 out.data = Some(rep.to_json());
-                if rep.update_available {
+                if rep.update_available || local {
                     out.next = vec![next_step(
                         format!("{TOOL_NAME} update --version {} --json", rep.latest_version),
                         "download, verify SHA-256, and atomically install this release",
@@ -2839,10 +2905,17 @@ fn execute(
                 }
             }
             Ok(updater::UpdateResult::UpToDate(rep)) => {
-                let text = format!(
-                    "already up to date: {} (latest {})",
-                    rep.current_version, rep.latest_version
-                );
+                let text = if rep.current_version.starts_with("v2-") {
+                    format!(
+                        "already up to date: {} (latest {})",
+                        rep.current_version, rep.latest_version
+                    )
+                } else {
+                    format!(
+                        "kept local build {}; to switch to a release, run `{TOOL_NAME} update --version {}`",
+                        rep.current_version, rep.latest_version
+                    )
+                };
                 let mut out = OutcomeBuilder::done("update", &text);
                 out.target = Some(AxRef {
                     kind: "release".into(),
@@ -2992,7 +3065,7 @@ fn execute(
         "status" => {
             let live = live_client_for(daemon.bundle().root());
             let fetched = match &live {
-                Some((_, client)) => client.status().map(|v| (v, true)),
+                Some((_, client)) => live_status(client).map(|v| (v, true)),
                 None => daemon
                     .status()
                     .map(|v| (v, false))
@@ -3041,6 +3114,14 @@ fn execute(
                         }
                     );
                     let mut lines = vec![headline.clone()];
+                    if daemon_running {
+                        let build = doctor_build::report(Some(&data), None, None);
+                        lines.push(format!(
+                            "  build: {}",
+                            build["says"].as_str().unwrap_or_default()
+                        ));
+                        data["build"] = build;
+                    }
                     for view in &lanes {
                         lines.push(format!(
                             "  {}: {}, effort {}, {} window (oldest messages drop past {})",
@@ -4205,6 +4286,13 @@ pub fn run(args: &[String], stdin: &mut dyn Read) -> Output {
 /// on. A clean end of a served session prints nothing, so stdout carries only protocol bytes.
 pub fn run_with(args: &[String], stdin: &mut dyn Read, stdout: Stdout) -> Output {
     ouro_core::build::set_commit(env!("OURO_BUILD_COMMIT"));
+    ouro_daemon::installation::record(concat!(
+        "\x1eouro-v2-build:",
+        env!("OURO_BUILD_COMMIT"),
+        "|",
+        env!("OURO_BUILD_LINEAGE"),
+        "\x1e"
+    ));
     let json_mode = args.iter().any(|a| a == "--json" || a == "--json=true");
     let parsed = match parse(args) {
         Ok(p) => p,

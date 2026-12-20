@@ -15,7 +15,7 @@ WORKDIR /src
 ENV RUSTFLAGS="-C debuginfo=0" \
     OURO_V2_VERSION="${VERSION}"
 
-COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY Cargo.toml Cargo.lock rust-toolchain.toml build-commit.rs build-source.rs ./
 COPY crates ./crates
 COPY senses ./senses
 
