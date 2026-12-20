@@ -74,10 +74,10 @@ cargo build --release --locked --bin ouro-v2
 Test a branch in `target/`. To install a local build, run this in `engine/` from a clean checkout at the freshly fetched `origin/main` tip. Choose the directory where your daemon starts `ouro-v2`:
 
 ```bash
-cargo run --release --locked --bin ouro-v2 -- update --from-main --install-dir "$HOME/.local/bin"
+cargo run --locked --bin ouro-v2 -- update --from-main --install-dir "$HOME/.local/bin"
 ```
 
-The installer checks that `origin` points to `github.com/ourostack/ouroboros`, the remote tip still matches, and the engine files match the clean checkout that built the binary. If you changed or restored files, rebuild before installing. Only one installer can update a directory at a time.
+The installer checks that `origin` points to `github.com/ourostack/ouroboros` and your clean checkout matches the remote tip. It checks out that commit in a private directory, records its inputs before Cargo starts and builds a release binary with fresh output. It checks the inputs and remote tip again before replacing `ouro-v2`. Only one installer can update a directory at a time.
 
 `ouro-v2 update` upgrades a release. To switch from a local build to a published release, run `ouro-v2 update --check --json`, then `ouro-v2 update --version <tag> --install-dir <directory>` with the `v2-*` tag in `data.latest_version`. A local version like `0.1.0` sorts above `v2-alpha.*`, so an automatic update can leave it in place. Restart the daemon after installing.
 

@@ -31,7 +31,7 @@ class LocalInstall(unittest.TestCase):
         self.installed.parent.mkdir()
         self.target = ENGINE / "target/install-tests"
         self.built = self.target / "debug/ouro-v2"
-        self.env = dict(os.environ, HOME=str(self.root), GIT_CONFIG_GLOBAL=os.devnull,
+        self.env = dict(os.environ, HOME=str(self.root), TMPDIR=str(self.root), GIT_CONFIG_GLOBAL=os.devnull,
                         GIT_CEILING_DIRECTORIES=str(self.root),
                         GIT_SSH=str(ssh), GIT_SSH_VARIANT="ssh", GIT_ALLOW_PROTOCOL="ssh:file",
                         GIT_CONFIG_NOSYSTEM="1", CARGO_HOME=os.getenv("CARGO_HOME", str(Path.home() / ".cargo")),
@@ -55,7 +55,7 @@ class LocalInstall(unittest.TestCase):
     def run_in_repo(self, *args, check=True):
         env = self.env if args[0] == "git" or "update" in args else dict(self.env, PATH="")
         return subprocess.run(args, cwd=self.src, env=env, check=check,
-                              capture_output=True, text=True, timeout=30)
+                              capture_output=True, text=True, timeout=600 if "update" in args else 30)
 
     def git(self, *args):
         return self.run_in_repo("git", *args).stdout.strip()
@@ -117,6 +117,19 @@ class LocalInstall(unittest.TestCase):
         self.git("switch", "--quiet", "main")
         self.build()
         old = self.git("rev-parse", "HEAD")
+        # Cargo reads package metadata before running the daemon build script. Have the
+        # fixture restore the manifest at that exact boundary, before the clean stamp.
+        crates = self.src / "engine/crates"
+        stamp = crates / "ouro-daemon/build.rs"
+        stamp.write_text(stamp.read_text().replace("fn main() {", """fn main() {
+            let saved = Path::new("../../../.git/saved-manifest");
+            if saved.exists() { std::fs::rename(saved, "../ouro-cli/Cargo.toml").unwrap(); }
+        """, 1))
+        entry = crates / "ouro-cli/src/main.rs"
+        entry.write_text(entry.read_text().replace("fn main() {", """fn main() {
+            eprint!("{}", env!("CARGO_PKG_DESCRIPTION"));
+        """, 1))
+        self.git("add", "engine/crates")
         tip = self.commit("fix")
         # Leave both HEAD and the local tracking ref stale; the remote has moved.
         self.git("checkout", "--quiet", old)
@@ -125,7 +138,13 @@ class LocalInstall(unittest.TestCase):
         self.assertEqual(self.installed.read_bytes(), b"current")
         self.git("fetch", "--quiet", "origin")
         self.git("checkout", "--quiet", tip)
+        manifest = crates / "ouro-cli/Cargo.toml"
+        shutil.copy2(manifest, self.src / ".git/saved-manifest")
+        manifest.write_text(manifest.read_text().replace("[package]", '[package]\ndescription = "stale input"', 1))
         self.build()
+        caller = self.run_in_repo(self.built, "--version", "--json")
+        self.assertIn("stale input", caller.stderr)
+        self.assertIs(json.loads(caller.stdout)["data"]["dirty"], False)
         with (self.installed.parent / ".ouro-v2-install.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.assertIn("cannot lock", self.install().stderr)
@@ -133,7 +152,9 @@ class LocalInstall(unittest.TestCase):
         result = self.install("--json")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["data"]["installed_binaries"], ["ouro-v2"])
-        data = json.loads(self.run_in_repo(self.installed, "--version", "--json").stdout)["data"]
+        installed = self.run_in_repo(self.installed, "--version", "--json")
+        self.assertNotIn("stale input", installed.stderr, "never publish the caller's cached output")
+        data = json.loads(installed.stdout)["data"]
         self.assertEqual(data["commit"], tip)
         self.assertTrue(data["on_main"])
         for origin in (".", "git@github.com:fork/ouroboros.git", "https://github.com/ourostack/ouroboros.git.bad"):

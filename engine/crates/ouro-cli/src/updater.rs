@@ -1120,22 +1120,56 @@ fn install_lock(dir: &Path) -> Result<std::fs::File, String> {
     Ok(lock)
 }
 
-/// Install the calling build, not whatever a later checkout left in `target/release`.
-pub(crate) fn install_main(dir: &Path) -> Result<PathBuf, String> {
+/// Only the snapshot's output can be installed. The caller's build cache may predate its stamp.
+pub(crate) fn install_main(dir: &Path) -> Result<(PathBuf, Value), String> {
     use ouro_daemon::build::Build;
     let build = Build::current();
-    build.local_commit()?;
+    let commit = build.local_commit()?;
     let _lock = install_lock(dir)?;
+    let snapshot = tempfile::tempdir().map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(snapshot.path(), std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| e.to_string())?;
+    }
+    let inputs = build.checkout_main(snapshot.path())?;
+    let output = snapshot.path().join("target");
+    let result = Command::new("cargo")
+        .current_dir(snapshot.path().join("engine"))
+        .args([
+            "build",
+            "--release",
+            "--locked",
+            "--bin",
+            "ouro-v2",
+            "--target-dir",
+        ])
+        .arg(&output)
+        .env("CARGO_TARGET_DIR", &output)
+        .env("CARGO_BUILD_BUILD_DIR", &output)
+        .env_remove("OURO_V2_VERSION")
+        .output()
+        .map_err(|e| format!("could not start Cargo: {e}"))?;
+    if !result.status.success() {
+        return Err(format!(
+            "isolated `cargo build --release --locked --bin ouro-v2` failed ({})",
+            result.status
+        ));
+    }
+    let binary = format!("ouro-v2{}", std::env::consts::EXE_SUFFIX);
     let staged = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
-    let source = std::env::current_exe().map_err(|e| e.to_string())?;
-    std::fs::copy(source, staged.path()).map_err(|e| e.to_string())?;
-    if Build::read(staged.path()).as_ref() != Some(&build) {
-        return Err("the source binary changed while staging the install".into());
+    std::fs::copy(output.join("release").join(&binary), staged.path())
+        .map_err(|e| e.to_string())?;
+    let candidate = Build::read(staged.path()).ok_or("could not verify the isolated build")?;
+    if candidate.local_commit()? != commit || !candidate.matches_snapshot(snapshot.path(), &inputs)
+    {
+        return Err("the isolated build does not match its pre-compile snapshot".into());
     }
     build.verify_main()?;
-    let target = dir.join(format!("ouro-v2{}", std::env::consts::EXE_SUFFIX));
+    let target = dir.join(binary);
     staged.persist(&target).map_err(|e| e.error.to_string())?;
-    Ok(target)
+    Ok((target, candidate.info()))
 }
 
 /// Checks for (and optionally downloads, SHA-256-verifies, and atomically installs) an `ouro-v2`

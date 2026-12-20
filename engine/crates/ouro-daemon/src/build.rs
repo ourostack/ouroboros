@@ -72,7 +72,7 @@ impl Build {
     }
 
     /// Check the live upstream and the working tree containing the caller, not a build path.
-    pub fn verify_main(&self) -> Result<(), String> {
+    pub fn verify_main(&self) -> Result<String, String> {
         let commit = self.local_commit()?;
         let root = source::git(Path::new("."), &["rev-parse", "--show-toplevel"])
             .ok_or("run this from the source checkout")?;
@@ -96,7 +96,43 @@ impl Build {
                 "the checkout no longer matches the clean inputs for {commit:.12}"
             ));
         }
-        Ok(())
+        Ok(url)
+    }
+
+    /// Cargo can read a changed manifest before `build.rs` ever runs. Capture the expected
+    /// inputs in a private checkout before starting Cargo, independently of the caller's stamp.
+    pub fn checkout_main(&self, root: &Path) -> Result<String, String> {
+        let url = self.verify_main()?;
+        source::git(
+            root,
+            &[
+                "clone",
+                "--quiet",
+                "--depth=64",
+                "--no-tags",
+                "--branch=main",
+                "--",
+                &url,
+                ".",
+            ],
+        )
+        .ok_or("could not check out origin/main for an isolated build")?;
+        let engine = root.join("engine");
+        let commit = self.local_commit()?;
+        if source::git(&engine, &["rev-parse", "--verify", "HEAD"])
+            .is_none_or(|s| s.trim() != commit)
+            || source::dirty(&engine) != Some(false)
+        {
+            return Err("the isolated checkout does not match the verified origin/main tip".into());
+        }
+        source::inputs(&engine).ok_or_else(|| "could not read the isolated build inputs".into())
+    }
+
+    pub fn matches_snapshot(&self, root: &Path, inputs: &str) -> bool {
+        let engine = root.join("engine");
+        self.inputs.as_deref() == Some(inputs)
+            && source::inputs(&engine) == self.inputs
+            && source::dirty(&engine) == Some(false)
     }
 
     // Only name commits we can prove are missing, even away from a Git checkout.

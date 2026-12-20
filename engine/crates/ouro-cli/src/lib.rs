@@ -792,7 +792,7 @@ const COMMANDS: &[Command] = &[
             ),
             Flag::bool_opt(
                 "from-main",
-                "Install this clean build from its source checkout after checking origin/main. Requires --install-dir; excludes --check, --version and --repo",
+                "Build and install the verified origin/main tip in isolation from a matching clean checkout. Requires --install-dir; excludes --check, --version and --repo",
             ),
             Flag::str_opt(
                 "install-dir",
@@ -2454,8 +2454,7 @@ fn install_main(p: &Parsed) -> Result<ExecResult, Usage> {
         });
     };
     let (outcome, text) = match updater::install_main(Path::new(dir)) {
-        Ok(path) => {
-            let info = ouro_daemon::build::Build::current().info();
+        Ok((path, info)) => {
             let text = format!(
                 "installed {} at {}. Restart the daemon to use it",
                 doctor_report::build_label(&info),
@@ -2470,7 +2469,7 @@ fn install_main(p: &Parsed) -> Result<ExecResult, Usage> {
             out.postcondition = Postcondition {
                 checked: true,
                 holds: Some(true),
-                how: "verified the staged build against the current origin/main tip and atomically replaced the binary".into(),
+                how: "built in a fresh checkout, verified the staged binary against its original inputs and the current origin/main tip, then atomically replaced the binary".into(),
             };
             (out, text)
         }
