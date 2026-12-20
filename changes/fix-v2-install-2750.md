@@ -1,0 +1,1 @@
+`ouro-v2 update --from-main --install-dir <directory>` checks that a local build comes from the current `origin/main` tip before replacing your binary. `--version`, `status` and `doctor` show the build commit and main ancestry. `doctor` flags a daemon running off-main or behind its installed replacement and names the missing commits it can verify.

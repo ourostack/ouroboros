@@ -1,0 +1,188 @@
+"""Drive the real binary against a private origin, installation and foreground daemon."""
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import time
+import unittest
+
+
+ENGINE = Path(__file__).resolve().parents[1]
+
+
+class LocalInstall(unittest.TestCase):
+    def setUp(self):
+        (ENGINE / "target").mkdir(exist_ok=True)
+        scratch = tempfile.TemporaryDirectory(dir=ENGINE / "target")
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.src = self.root / "src"
+        self.src.mkdir()
+        self.installed = self.root / "bin" / "ouro-v2"
+        self.installed.parent.mkdir()
+        self.target = ENGINE / "target/install-tests"
+        self.built = self.target / "debug/ouro-v2"
+        self.env = dict(os.environ, HOME=str(self.root), GIT_CONFIG_GLOBAL=os.devnull,
+                        GIT_CEILING_DIRECTORIES=str(self.root),
+                        GIT_CONFIG_NOSYSTEM="1", CARGO_HOME=os.getenv("CARGO_HOME", str(Path.home() / ".cargo")),
+                        RUSTUP_HOME=os.getenv("RUSTUP_HOME", str(Path.home() / ".rustup")))
+        for var in ("OURO_AGENT_HOME", "OURO_V2_VERSION", "GIT_DIR", "GIT_WORK_TREE"):
+            self.env.pop(var, None)
+        self.git("init", "--quiet", "-b", "main")
+        self.git("config", "user.name", "Test")
+        self.git("config", "user.email", "test@example.invalid")
+        self.git("remote", "add", "origin", ".")
+        for name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml"):
+            shutil.copy(ENGINE / name, self.src)
+        for name in ("crates", "senses"):
+            shutil.copytree(ENGINE / name, self.src / name)
+        self.git("add", ".")
+        self.commit("base")
+        self.git("fetch", "--quiet", "origin")
+
+    def run_in_repo(self, *args, check=True):
+        env = self.env if args[0] == "git" or "update" in args else dict(self.env, PATH="")
+        return subprocess.run(args, cwd=self.src, env=env, check=check,
+                              capture_output=True, text=True, timeout=30)
+
+    def git(self, *args):
+        return self.run_in_repo("git", *args).stdout.strip()
+
+    def commit(self, message):
+        self.git("commit", "--quiet", "--allow-empty", "-m", message)
+        return self.git("rev-parse", "HEAD")
+
+    def build(self):
+        subprocess.run(["cargo", "build", "--quiet", "--locked", "--bin", "ouro-v2",
+                        "--target-dir", self.target], check=True, cwd=self.src, env=self.env)
+
+    def install(self, *flags):
+        return self.run_in_repo(self.built, "update", "--from-main", "--install-dir",
+                                self.installed.parent, *flags, check=False)
+
+    def test_shallow_and_source_archive_builds_never_guess_ancestry_from_a_release_label(self):
+        old = self.git("rev-parse", "HEAD")
+        self.commit("fix")
+        self.git("clone", "--quiet", "--depth=1", self.src.as_uri(), "../shallow")
+        self.src = self.root / "shallow"
+        self.git("fetch", "--quiet", "--depth=1", "origin", old)
+        self.git("checkout", "--quiet", old)
+        self.env["OURO_V2_VERSION"] = "v2-alpha.42"
+        self.build()
+        data = json.loads(self.run_in_repo(self.built, "--version", "--json").stdout)["data"]
+        self.assertEqual(data["version"], "v2-alpha.42")
+        self.assertEqual(data["commit"], old)
+        self.assertIsNone(data["on_main"])
+        self.assertEqual(self.install().returncode, 1)
+        (self.src / ".git").rename(self.root / "saved-git")
+        self.build()
+        data = json.loads(self.run_in_repo(self.built, "--version", "--json").stdout)["data"]
+        self.assertIsNone(data["commit"])
+        self.assertIsNone(data["on_main"])
+        self.assertEqual(self.install().returncode, 1)
+        self.assertFalse(self.installed.exists())
+
+    def test_only_the_fresh_main_tip_can_replace_an_install(self):
+        self.installed.write_bytes(b"current")
+        self.git("switch", "--quiet", "-c", "topic")
+        self.commit("unmerged")
+        self.build()
+        refusal = self.install()
+        self.assertEqual(refusal.returncode, 1, refusal.stderr)
+        self.assertIn("origin/main", refusal.stderr)
+        print(refusal.stderr.strip())
+        self.assertEqual(json.loads(self.install("--json").stdout)["error"]["code"], "update_failed")
+        self.assertEqual(self.installed.read_bytes(), b"current")
+        self.git("switch", "--quiet", "main")
+        self.build()
+        old = self.git("rev-parse", "HEAD")
+        tip = self.commit("fix")
+        # Leave both HEAD and the local tracking ref stale; the remote has moved.
+        self.git("checkout", "--quiet", old)
+        self.git("update-ref", "refs/remotes/origin/main", old)
+        self.assertEqual(self.install().returncode, 1)
+        self.assertEqual(self.installed.read_bytes(), b"current")
+        self.git("fetch", "--quiet", "origin")
+        self.git("checkout", "--quiet", tip)
+        self.build()
+        result = self.install("--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["data"]["installed_binaries"], ["ouro-v2"])
+        data = json.loads(self.run_in_repo(self.installed, "--version", "--json").stdout)["data"]
+        self.assertEqual(data["commit"], tip)
+        self.assertTrue(data["on_main"])
+        with (self.src / "crates/ouro-cli/src/main.rs").open("a") as src:
+            src.write("\n// local change\n")
+        self.build()
+        self.assertEqual(self.install().returncode, 1)
+        self.assertFalse(json.loads(self.run_in_repo(self.installed, "-V", "--json").stdout)["data"]["dirty"])
+
+    def test_doctor_compares_the_daemon_with_its_replacement_even_from_a_third_cli(self):
+        self.git("switch", "--quiet", "-c", "topic")
+        branch = self.commit("unmerged")
+        self.git("switch", "--quiet", "main")
+        fix = self.commit("fix")
+        self.git("fetch", "--quiet", "origin")
+        self.git("switch", "--quiet", "topic")
+        self.build()
+        shutil.copy(self.built, self.installed)
+        self.git("switch", "--quiet", "main")
+        self.build()
+        self.start_daemon()
+        before = self.run_in_repo(self.built, "doctor", "--bundle", "../lab.ouro", "--json", check=False)
+        self.assertEqual(before.returncode, 3)
+        self.assertEqual(json.loads(before.stdout)["data"]["missing_commits"], [fix])
+        # Reproduce an atomic update: the daemon still runs the previous image.
+        staged = self.installed.with_suffix(".new")
+        shutil.copy(self.built, staged)
+        staged.replace(self.installed)
+        other = self.commit("another change")
+        self.build()
+        for action, code in (("doctor", 3), ("status", 0)):
+            args = (self.built, action, "--bundle", "../lab.ouro")
+            result = self.run_in_repo(*args, check=False)
+            self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+            self.assertIn(branch[:10], result.stdout)
+            self.assertIn(fix[:10], result.stdout)
+            if action == "doctor":
+                print(result.stdout.strip())
+            obj = json.loads(self.run_in_repo(*args, "--json", check=False).stdout)["data"]
+            self.assertEqual(obj["engine"]["commit"], branch)
+            self.assertEqual(obj["installed_engine"]["commit"], fix)
+            self.assertEqual(obj["cli_engine"]["commit"], other)
+            if action == "doctor":
+                self.assertEqual(obj["missing_commits"], [fix])
+                self.assertFalse(obj["ok"])
+
+    def start_daemon(self):
+        bundle = self.root / "lab.ouro"
+        (bundle / "psyche").mkdir(parents=True)
+        lane = {"provider": "synthetic", "model": "m1"}
+        (bundle / "agent.json").write_text(json.dumps({"name": "lab", "outward": lane,
+                                                      "inner": lane, "senses": {"cli": {"enabled": True}}}))
+        (bundle / "psyche/SOUL.md").write_text("I answer.")
+        child = subprocess.Popen([self.installed, "up", "--bundle", "../lab.ouro", "--synthetic",
+                                  "--foreground", "--sense-socket", "../lab.sock"],
+                                 cwd=self.src, env=dict(self.env, PATH=""), stdout=subprocess.DEVNULL)
+
+        def stop():
+            if child.poll() is None:
+                child.terminate()
+                try:
+                    child.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait()
+        self.addCleanup(stop)
+        deadline = time.monotonic() + 10
+        while not (bundle / "state/daemon.json").exists():
+            self.assertIsNone(child.poll(), "daemon exited during startup")
+            self.assertLess(time.monotonic(), deadline, "daemon did not start")
+            time.sleep(0.05)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -71,6 +71,16 @@ cargo build --release --locked --bin ouro-v2
 ./target/release/ouro-v2 help --json
 ```
 
+Test a branch in `target/`. To install a local build, run this in `engine/` from a clean checkout at the freshly fetched `origin/main` tip. Choose the directory where your daemon starts `ouro-v2`:
+
+```bash
+cargo run --release --locked --bin ouro-v2 -- update --from-main --install-dir "$HOME/.local/bin"
+```
+
+The installer checks the staged build against the remote tip before replacing `ouro-v2`. For a published `v2-*` release, use `ouro-v2 update`. Restart the daemon after either install.
+
+`ouro-v2 --version` identifies the CLI. `status` and `doctor` distinguish the running daemon from the binary now at its launch path. `doctor` flags off-main builds and older running code, listing recent commits it can prove are missing. `on_main` in `--json` reports ancestry at build time, not freshness today. It is `null` when Git history cannot answer, including in a source archive or the Docker build context.
+
 ### Everyday `ouro-v2` commands
 
 ```bash

@@ -1104,6 +1104,49 @@ pub fn default_install_dir() -> Result<PathBuf, String> {
         .ok_or_else(|| "cannot determine install directory from current executable path".into())
 }
 
+/// Install the calling build, not whatever a later checkout left in `target/release`.
+/// Even a clean build of yesterday's main can undo a fix installed today.
+pub(crate) fn install_main(dir: &Path) -> Result<PathBuf, String> {
+    use ouro_daemon::build::Build;
+    let build = Build::current();
+    let commit = build
+        .commit
+        .as_deref()
+        .ok_or("this build has no Git commit")?;
+    if build.main.as_deref() != Some(commit) || build.dirty != Some(false) {
+        return Err(format!(
+            "{commit:.12} was not built from a clean origin/main tip"
+        ));
+    }
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| String::from_utf8(out.stdout).ok())
+    };
+    if git(&["rev-parse", "--verify", "HEAD"]).is_none_or(|s| s.trim() != commit) {
+        return Err(format!("this checkout does not match build {commit:.12}"));
+    }
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let staged = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+    let source = std::env::current_exe().map_err(|e| e.to_string())?;
+    std::fs::copy(source, staged.path()).map_err(|e| e.to_string())?;
+    if Build::read(staged.path()).as_ref() != Some(&build) {
+        return Err("the source binary changed while staging the install".into());
+    }
+    let remote = git(&["ls-remote", "--exit-code", "origin", "refs/heads/main"])
+        .ok_or("could not verify the current origin/main tip")?;
+    if remote.split_whitespace().next() != Some(commit) {
+        return Err(format!("origin/main has moved since build {commit:.12}"));
+    }
+    let target = dir.join(format!("ouro-v2{}", std::env::consts::EXE_SUFFIX));
+    staged.persist(&target).map_err(|e| e.error.to_string())?;
+    Ok(target)
+}
+
 /// Checks for (and optionally downloads, SHA-256-verifies, and atomically installs) an `ouro-v2`
 /// release from GitHub Releases using `transport`.
 pub fn run_update(

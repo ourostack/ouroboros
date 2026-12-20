@@ -776,7 +776,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "update",
         aliases: &[],
-        summary: "Check for or install a SHA-256-verified ouro-v2 binary release from GitHub Releases",
+        summary: "Check for or install a SHA-256-verified GitHub release, or install a local build from the current origin/main tip",
         effect: AxEffect::Private,
         read_only: false,
         protocol: false,
@@ -789,6 +789,10 @@ const COMMANDS: &[Command] = &[
             Flag::str_opt(
                 "version",
                 "Specific v2-* release tag to check or install (e.g. v2-0.1.0)",
+            ),
+            Flag::bool_opt(
+                "from-main",
+                "Install this clean build from its source checkout after checking origin/main. Requires --install-dir; excludes --check, --version and --repo",
             ),
             Flag::str_opt(
                 "install-dir",
@@ -2434,10 +2438,60 @@ fn run_auth(p: &Parsed, daemon: &Daemon, stdin: &mut dyn Read) -> ExecResult {
 }
 
 pub fn cli_version() -> &'static str {
-    match option_env!("OURO_V2_VERSION") {
-        Some(v) if !v.is_empty() => v,
-        _ => env!("CARGO_PKG_VERSION"),
-    }
+    ouro_daemon::ENGINE_VERSION
+}
+
+fn install_main(p: &Parsed) -> Result<ExecResult, Usage> {
+    let Some(dir) = flag(p, "install-dir")
+        .filter(|_| !["check", "version", "repo"].iter().any(|key| has(p, key)))
+    else {
+        return Err(Usage {
+            thing: "--from-main".into(),
+            problem: "a local install needs a destination and takes no release options".into(),
+            fix: "run `ouro-v2 update --from-main --install-dir <directory>` from its checkout"
+                .into(),
+            valid: vec!["--install-dir".into()],
+        });
+    };
+    let (outcome, text) = match updater::install_main(Path::new(dir)) {
+        Ok(path) => {
+            let info = ouro_daemon::build::Build::current().info();
+            let text = format!(
+                "installed {} at {}. Restart the daemon to use it",
+                doctor_report::build_label(&info),
+                path.display()
+            );
+            let mut out = OutcomeBuilder::done("update", &text);
+            out.data = Some(json!({
+                "engine": info,
+                "install_dir": dir,
+                "installed_binaries": [path.file_name().and_then(|s| s.to_str())],
+            }));
+            out.postcondition = Postcondition {
+                checked: true,
+                holds: Some(true),
+                how: "verified the staged build against the current origin/main tip and atomically replaced the binary".into(),
+            };
+            (out, text)
+        }
+        Err(problem) => {
+            let error = AxErrorShape {
+                code: "update_failed".into(),
+                exit: EXIT_ERROR,
+                thing: "--from-main".into(),
+                problem: format!("nothing installed: {problem}"),
+                fix: Some("rebuild from a clean, freshly fetched origin/main or run `ouro-v2 update` for a release".into()),
+                actor: Some("agent-runnable".into()),
+                valid: None,
+                detail: None,
+            };
+            (OutcomeBuilder::failed("update", error), String::new())
+        }
+    };
+    Ok(ExecResult::Outcome {
+        outcome: Box::new(outcome),
+        text,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2735,6 +2789,9 @@ fn execute(
     }
 
     if p.command == "update" {
+        if has(p, "from-main") {
+            return install_main(p);
+        }
         let repo = flag(p, "repo").unwrap_or(updater::DEFAULT_REPO);
         if let Err(problem) = updater::validate_repo(repo) {
             return Err(Usage {
