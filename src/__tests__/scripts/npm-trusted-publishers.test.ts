@@ -153,12 +153,15 @@ describe("npm trusted-publisher repair", () => {
   }
 
   it("replaces each package's record even when it reads correctly, without a terminal, relaying npm's 2FA links", async () => {
-    const npm = fakeNpm([otpNeeded(1), record("old-cli"), ok(), ok(), record("old-wrapper"), ok(), ok()])
+    // As real npm does, `trust github --json` prints the new record before its EOTP error.
+    const createNeedsApproval = otpNeeded(2)
+    createNeedsApproval.stdout = `{\n  "package": "ouro.bot",\n  "file": "coverage.yml"\n}\n${createNeedsApproval.stdout}`
+    const npm = fakeNpm([otpNeeded(1), record("old-cli"), ok(), ok(), record("old-wrapper"), ok(), createNeedsApproval, ok()])
     const logs: string[] = []
     const approvals: string[] = []
-    await runRepair({ run: npm.run, approve: async (doneUrl: string) => (approvals.push(doneUrl), "otp-1"), log: (line: string) => logs.push(line) })
+    await runRepair({ run: npm.run, approve: async (doneUrl: string) => (approvals.push(doneUrl), `otp-${approvals.length}`), log: (line: string) => logs.push(line) })
 
-    expect(approvals).toEqual(["https://registry.npmjs.org/-/v1/done?authId=1"])
+    expect(approvals).toEqual(["https://registry.npmjs.org/-/v1/done?authId=1", "https://registry.npmjs.org/-/v1/done?authId=2"])
     expect(logs[0]).toBe('npm needs the npm owner\'s 2FA approval (tick "skip 2FA for 5 minutes" to cover the rest): https://www.npmjs.com/auth/cli/1')
     const commands = npm.calls.map((args) => args.slice(3).join(" "))
     expect(npm.calls[0].slice(0, 3)).toEqual(["npx", "--yes", "npm@11"])
@@ -170,8 +173,9 @@ describe("npm trusted-publisher repair", () => {
       "trust list ouro.bot --json --registry https://registry.npmjs.org",
       "trust revoke ouro.bot --id old-wrapper --json --registry https://registry.npmjs.org",
       `trust github ouro.bot --repo ${EXPECTED_REPOSITORY} --file ${EXPECTED_WORKFLOW} --allow-publish --yes --json --registry https://registry.npmjs.org`,
+      `trust github ouro.bot --repo ${EXPECTED_REPOSITORY} --file ${EXPECTED_WORKFLOW} --allow-publish --yes --json --registry https://registry.npmjs.org --otp=otp-2`,
     ])
-    expect(logs.slice(1)).toEqual([
+    expect(logs.filter((line) => !line.startsWith("npm needs"))).toEqual([
       "@ouro.bot/cli: trusted publisher replaced (revoked old-cli), now ourostack/ouroboros coverage.yml",
       "ouro.bot: trusted publisher replaced (revoked old-wrapper), now ourostack/ouroboros coverage.yml",
     ])
@@ -193,8 +197,10 @@ describe("npm trusted-publisher repair", () => {
     await expect(runRepair({ run: broken.run, approve: async () => "x", log: () => {} }))
       .rejects.toThrow("npm trust list @ouro.bot/cli failed:\nnpm error code E500")
     const stubborn = fakeNpm([otpNeeded(1), otpNeeded(2), otpNeeded(3)])
-    await expect(runRepair({ run: stubborn.run, approve: async () => "x", log: () => {} }))
+    let approvals = 0
+    await expect(runRepair({ run: stubborn.run, approve: async () => (approvals++, "x"), log: () => {} }))
       .rejects.toThrow("npm trust list @ouro.bot/cli still asks for 2FA after two approvals")
+    expect(approvals).toBe(2)
   })
 
   it("waits for the owner's approval as npm does and returns the one-time password", async () => {
