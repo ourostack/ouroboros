@@ -546,6 +546,26 @@ fn an_inbound_journaled_before_a_crash_is_replayed_for_its_sense_only() {
     voice.shutdown();
 }
 
+/// `doctor --probe` asks a connected sense for its round trip; one with none, or one not
+/// connected, has nothing to say.
+#[test]
+fn a_probe_reaches_a_connected_sense_and_its_unsupported_answer_is_no_answer() {
+    let rig = rig_with(echo_runner(), |_| {});
+    assert_eq!(rig.host.probe("voice"), Ok(None), "not connected");
+    let (client, rec) = connect(&rig.host, "voice", "tok-voice", text_caps());
+    assert!(client.wait_connected(T));
+    wait_for("link", || rig.host.is_connected("voice"));
+    assert_eq!(rig.host.probe("voice"), Ok(None), "no round trip to try");
+    *rec.probe.lock().unwrap() = Some(Ok("token refreshed".into()));
+    assert_eq!(rig.host.probe("voice"), Ok(Some("token refreshed".into())));
+    *rec.probe.lock().unwrap() = Some(Err("token endpoint answered 401".into()));
+    assert_eq!(
+        rig.host.probe("voice"),
+        Err("token endpoint answered 401".into())
+    );
+    client.shutdown();
+}
+
 #[test]
 fn call_control_actions_need_a_trusted_approver_and_barge_in_cancels() {
     let rig = rig_with(echo_runner(), |_| {});

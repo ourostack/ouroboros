@@ -197,6 +197,23 @@ fn outbound_request_reaches_handler_and_replies_with_receipt() {
 }
 
 #[test]
+fn a_sense_without_a_round_trip_answers_probe_unsupported() {
+    let (host, _c, _h, client, _s) = start("secret", Limits::default(), true);
+    assert!(client.wait_connected(T));
+    let mut v = json!({});
+    host.stamp(&mut v, &host.meta());
+    assert!(host.push_raw(method::PROBE, v, Some(5)));
+    let Frame::Response { id, outcome } = host.recv(T).unwrap() else {
+        panic!("expected response")
+    };
+    assert_eq!(id, 5);
+    assert_eq!(
+        outcome.unwrap_err().code,
+        ouro_sense_sdk::protocol::code::UNSUPPORTED
+    );
+}
+
+#[test]
 fn replayed_and_foreign_nonce_frames_are_dropped() {
     let (host, _c, handler, client, _s) = start("secret", Limits::default(), true);
     assert!(client.wait_connected(T));

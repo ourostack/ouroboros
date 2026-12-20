@@ -11,7 +11,7 @@ use crate::protocol::{
 use crate::transport::{Connection, Connector, FrameReader, FrameWriter, ReadError, lock};
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -115,6 +115,12 @@ pub trait SenseHandler: Send + Sync + 'static {
     }
 
     fn cancel_action(&self, _request_id: &str) {}
+
+    /// A live round trip to the plugin's service that messages no person (`doctor --probe`),
+    /// answering in plain words what it proved. Senses without one keep this default.
+    fn probe(&self) -> Result<String, RpcError> {
+        Err(RpcError::new(code::UNSUPPORTED, "no round trip to try"))
+    }
 
     fn shutdown(&self, _reason: &str) {}
 }
@@ -691,6 +697,7 @@ fn handle_request(shared: &Shared, name: &str, params: &Value) -> Result<Value, 
             }
             to_value(shared.handler.reaction(p))
         }
+        method::PROBE => shared.handler.probe().map(|says| json!({ "says": says })),
         other => Err(RpcError::new(
             code::METHOD_NOT_FOUND,
             format!("unknown method `{other}`"),

@@ -69,6 +69,8 @@ use decisions::{
 };
 
 const SEND_TIMEOUT: Duration = Duration::from_secs(15);
+/// A probe may refresh a credential over the network, so it gets longer than a send.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long the same text to the same chat counts as a repeat, and is not sent again.
 pub const REPEAT_WINDOW_MS: u64 = 10 * 60 * 1000;
 const ACTION_ACTION_TTL_MS: u64 = 60_000;
@@ -3679,6 +3681,21 @@ impl Host {
                     .flatten()
             })
             .any(|rec| rec.receipt.is_some())
+    }
+
+    /// Asks a connected sense for its live round trip (`sense.probe`): `Ok(Some(what it
+    /// proved))`, `Ok(None)` when it has none (or isn't connected, which doctor already says),
+    /// or `Err(why it failed)`.
+    pub fn probe(&self, sense_id: &str) -> Result<Option<String>, String> {
+        let Ok(link) = self.link_for(sense_id) else {
+            return Ok(None);
+        };
+        match link.request(method::PROBE, &serde_json::json!({}), PROBE_TIMEOUT) {
+            Ok(v) => Ok(Some(v["says"].as_str().unwrap_or("answered").to_string())),
+            Err(LinkError::Rejected(e)) if e.code == code::UNSUPPORTED => Ok(None),
+            Err(LinkError::Rejected(e)) => Err(e.message),
+            Err(e) => Err(e.to_string()),
+        }
     }
 
     // ---- call control --------------------------------------------------------------------

@@ -1158,6 +1158,16 @@ fn sense_socket_proactive_send_message_tool_and_control_api_work_end_to_end() {
         .unwrap();
     assert_eq!(disc_code, 503);
 
+    // `doctor --probe`: a sense with no round trip, or one not connected, says nothing.
+    assert_eq!(
+        client.probe_sense("teams").unwrap(),
+        json!({"ok": true, "says": null})
+    );
+    assert_eq!(
+        client.probe_sense("imessage").unwrap(),
+        json!({"ok": true, "says": null})
+    );
+
     // POST /v1/actions/delegate runs subagent inside the live daemon.
     let del = client
         .action("delegate", &json!({"task": "check live delegate"}))

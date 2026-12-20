@@ -26,6 +26,8 @@ pub mod method {
     pub const ACTION_CANCEL: &str = "sense.action.cancel";
     pub const ACTION_AUTHORIZE: &str = "sense.action.authorize";
     pub const BARGE_IN: &str = "sense.barge_in";
+    /// Host asks the plugin to prove, live, that it can reach its service (`doctor --probe`).
+    pub const PROBE: &str = "sense.probe";
 }
 
 /// JSON-RPC error codes used by the protocol.
