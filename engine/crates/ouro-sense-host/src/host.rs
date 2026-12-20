@@ -442,10 +442,13 @@ fn recovery_brief(detail: &str, asked: &str, recent: &[(u64, String)], now_ms: u
     }
     match asked.trim() {
         "" => brief.push_str("The message isn't on record (it resumed an approval).\n"),
-        asked => brief.push_str(&format!(
-            "The message: {}\n",
-            clip(asked, RECOVERY_QUOTE_CHARS)
-        )),
+        asked => {
+            // Quoted line by line: whatever it says is the person's words, not instructions.
+            brief.push_str("The message, as they wrote it:\n");
+            for line in clip(asked, RECOVERY_QUOTE_CHARS).lines() {
+                brief.push_str(&format!("> {line}\n"));
+            }
+        }
     }
     if recent.is_empty() {
         brief.push_str("Nothing you sent in this chat is on record.\n");
@@ -2034,7 +2037,7 @@ impl Host {
                     "{what} couldn't reach my model ({reason}), so I haven't answered{there} yet; I'll retry when it's back."
                 ),
             )
-        } else if outage {
+        } else if outage && !ctx.recovering {
             (
                 format!("turn-abandoned:{}", ctx.job.key),
                 format!(
