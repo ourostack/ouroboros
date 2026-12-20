@@ -65,7 +65,7 @@ impl ModelEvents for CallEvents {
 }
 
 /// Upgrades the connection and runs the call's media stream until Twilio stops it or the socket
-/// closes. The call ends and the actuator lets go of it either way.
+/// closes. The call ends and the actuator lets go of it either way, before the stream closes.
 pub(crate) fn serve(req: &HttpRequest, mut stream: TcpStream, leftover: Vec<u8>, st: &ServerState) {
     let Some(key) = req.header("Sec-WebSocket-Key") else {
         let _ = write_response(
@@ -162,8 +162,8 @@ pub(crate) fn serve(req: &HttpRequest, mut stream: TcpStream, leftover: Vec<u8>,
             _ => {}
         }
     }
-    let _ = ws.close(None);
-    let _ = ws.flush();
+    // End the call before the socket closes, so a stream the sense closes is never seen
+    // closed while the call still counts as active.
     if let Some(call_id) = active.take() {
         let _ = st.handler.end_call(&call_id, "stream_closed", now_ms());
     }
@@ -175,6 +175,8 @@ pub(crate) fn serve(req: &HttpRequest, mut stream: TcpStream, leftover: Vec<u8>,
                 .attr("reason", "stream_closed"),
         );
     }
+    let _ = ws.close(None);
+    let _ = ws.flush();
 }
 
 /// Writes everything queued for the caller. `false` when the socket is gone.
