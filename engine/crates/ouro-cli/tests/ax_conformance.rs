@@ -344,6 +344,20 @@ fn every_standard_command_emits_valid_single_line_ax_outcome() {
     assert_eq!(v["state"], "refused");
     assert_eq!(v["error"]["code"], "usage");
 
+    let mixed = call(&[
+        "update",
+        "--from-main",
+        "--install-dir",
+        b,
+        "--check",
+        "--json",
+    ]);
+    assert_eq!(mixed.exit, EXIT_USAGE);
+    assert_eq!(assert_valid_ax_outcome(&mixed)["error"]["code"], "usage");
+    let unspecified = call(&["update", "--from-main"]);
+    assert_eq!(unspecified.exit, EXIT_USAGE);
+    assert_one_line_error_with_fix(&unspecified);
+
     // 11. down (when not running -> clean idempotent outcome)
     let down = call(&["down", "--bundle", b, "--json"]);
     assert_eq!(down.exit, EXIT_DONE);

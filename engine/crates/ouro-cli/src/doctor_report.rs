@@ -45,10 +45,10 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: 
             probe_senses(&mut data, |id| client.ask_sense(id, "probe"));
         }
     }
-    let health = crate::live_client_for(daemon.bundle().root()).and_then(|(_, c)| c.health().ok());
-    let running = crate::doctor_build::running(health.as_ref(), live);
+    let status = crate::live_client_for(daemon.bundle().root())
+        .and_then(|(_, c)| crate::live_status(&c).ok().or_else(|| c.health().ok()));
     let github: crate::doctor_build::Github = &crate::doctor_build::gh_api;
-    data["build"] = crate::doctor_build::verdict(&running, probe.then_some(github));
+    data["build"] = crate::doctor_build::report(status.as_ref(), live, probe.then_some(github));
     if data["build"]["ok"] == json!(false) {
         data["ok"] = json!(false);
     }

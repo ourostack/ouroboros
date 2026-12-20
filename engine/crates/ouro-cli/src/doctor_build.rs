@@ -59,6 +59,99 @@ fn short(commit: &str) -> &str {
     commit.get(..9).unwrap_or(commit)
 }
 
+const RELEASE_REPAIR: &str = "run `ouro-v2 update --check --json`, install data.latest_version with `ouro-v2 update --version <tag> --install-dir <daemon directory>`, then restart the daemon and senses";
+
+/// Extend the existing running-build verdict with evidence from the daemon's launch path.
+/// An unrelated invoking CLI is never evidence that the daemon needs a restart.
+pub(crate) fn report(
+    status: Option<&Value>,
+    senses: Option<&Value>,
+    github: Option<Github>,
+) -> Value {
+    let mut out = verdict(&running(status, senses), github);
+    let Some(status) = status else { return out };
+    let daemon = &status["engine"];
+    let installed = &status["installed_engine"];
+    let unverified = !installed.is_object() || status["installed_build_unknown"] == true;
+    let missing = status["missing_commits"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    out["installed"] = installed.clone();
+    out["installed_verified"] = json!(!unverified);
+    out["missing_commits"] = json!(missing);
+    out["daemon_on_main_at_build"] = daemon["on_main"].clone();
+    let mut says = out["says"].as_str().unwrap_or_default().to_owned();
+    if let Some(on_main) = daemon["on_main"].as_bool() {
+        says.push_str(if on_main {
+            "; daemon commit on main at build"
+        } else {
+            "; daemon commit not on main at build"
+        });
+    }
+    if installed.is_object() && installed["commit"] != daemon["commit"] {
+        says.push_str(&format!(
+            "; installed {}",
+            short(&commit_of(&installed["commit"]))
+        ));
+    }
+    let release = |b: &Value| {
+        b["version"]
+            .as_str()
+            .filter(|v| v.starts_with("v2-"))
+            .and_then(crate::updater::parse_version)
+    };
+    let order = release(daemon)
+        .zip(release(installed))
+        .map(|(a, b)| a.cmp(&b));
+    let behind = missing.contains(&installed["commit"]) || order == Some(std::cmp::Ordering::Less);
+    let unknown = unverified
+        || (installed.is_object()
+            && !behind
+            && order != Some(std::cmp::Ordering::Greater)
+            && status["installed_commit_in_daemon"] != true
+            && (installed["commit"] != daemon["commit"]
+                || installed["version"] != daemon["version"]));
+    if !missing.is_empty() {
+        let commits = missing
+            .iter()
+            .take(4)
+            .filter_map(Value::as_str)
+            .map(short)
+            .collect::<Vec<_>>()
+            .join(", ");
+        says.push_str(&format!("; daemon lacks {commits}"));
+        if missing.len() > 4 {
+            says.push_str(" and more (`ouro-v2 doctor --json` lists the known commits)");
+        }
+    } else if behind {
+        says.push_str("; daemon is behind the installed release");
+    }
+    if unverified {
+        says.push_str(if status["installed_build_unknown"] == true {
+            "; installed build unverified: the launch file is missing or unreadable"
+        } else {
+            "; installed build unverified: the daemon didn't report it"
+        });
+    } else if unknown {
+        says.push_str("; can't tell which build is newer");
+    }
+    out["says"] = json!(says);
+    let off_main = daemon["on_main"] == false && !out["main"].is_string();
+    if out["ok"] == true && (behind || unknown || off_main) {
+        out["ok"] = json!(false);
+        out["actor"] = json!("agent-runnable");
+        out["fix"] = json!(if behind && installed["on_main"] != false {
+            "restart the daemon from the installed binary, then run `ouro-v2 doctor`"
+        } else if unknown && !off_main && installed["commit"].is_string() {
+            "compare the commits in a full checkout before restarting: `git log --oneline <running>...<installed>`"
+        } else {
+            RELEASE_REPAIR
+        });
+    }
+    out
+}
+
 /// `a`, `a and b`, `a, b and c`, and whether that is one thing.
 fn names(bins: &[String]) -> (String, bool) {
     let text = match bins {
@@ -97,7 +190,7 @@ pub(crate) fn verdict(running: &[(String, String)], github: Option<Github>) -> V
             .join("; ")
     };
     let Some(gh) = github else {
-        return json!({"ok": true, "says": format!("{} (`--probe` compares them with main)", plain()), "running": listed});
+        return json!({"ok": true, "says": format!("{} (`ouro-v2 doctor --probe` compares them with main)", plain()), "running": listed});
     };
     let main = gh(&format!("repos/{REPO}/commits/main"), ".sha");
     let tag = gh(
@@ -162,7 +255,7 @@ pub(crate) fn verdict(running: &[(String, String)], github: Option<Github>) -> V
     let mut out = json!({"ok": !red, "says": said.join("; "), "running": listed, "main": main, "release": tag});
     if red {
         out["fix"] = json!(format!(
-            "install main {}: build ouro-v2 and every sense from it into ~/.local/bin, then restart the daemon and the senses",
+            "install main {}: use `ouro-v2 update --from-main --install-dir <daemon directory>` for the daemon, or for a published release {RELEASE_REPAIR}",
             short(&main)
         ));
         out["actor"] = json!("agent-runnable");
@@ -278,7 +371,7 @@ mod tests {
         assert_eq!(v["ok"], true);
         assert_eq!(
             v["says"],
-            "ouro-v2 runs 111111111; daemon runs unknown (`--probe` compares them with main)"
+            "ouro-v2 runs 111111111; daemon runs unknown (`ouro-v2 doctor --probe` compares them with main)"
         );
         let unreachable = |_: &str, _: &str| -> Result<String, String> { Err("offline".into()) };
         let v = verdict(&run(&[("ouro-v2", MAIN)]), Some(&unreachable));
@@ -289,5 +382,42 @@ mod tests {
                 .unwrap()
                 .ends_with("not compared with main: offline")
         );
+    }
+
+    #[test]
+    fn a_release_and_a_local_build_outside_the_history_window_have_no_assumed_order() {
+        let status = json!({
+            "engine":{"commit": OLD, "version":"0.1.0", "on_main":true},
+            "installed_engine":{"commit": MAIN, "version":"v2-alpha.20", "on_main":true},
+        });
+        let result = report(Some(&status), None, None);
+        assert_eq!(result["ok"], false);
+        assert!(
+            result["says"]
+                .as_str()
+                .unwrap()
+                .contains("can't tell which build is newer")
+        );
+        assert_eq!(result["missing_commits"], json!([]));
+    }
+
+    #[test]
+    fn an_old_daemon_cannot_claim_a_verified_install_or_be_mistaken_for_a_newer_cli() {
+        let mut status = json!({"engine":{"version":"v2-alpha.17", "commit": OLD}});
+        let legacy = report(Some(&status), None, None);
+        assert_eq!(legacy["ok"], false);
+        assert_eq!(legacy["installed_verified"], false);
+        assert!(legacy["says"].as_str().unwrap().contains("unverified"));
+        status["installed_build_unknown"] = json!(true);
+        let missing = report(Some(&status), None, None);
+        assert_eq!(missing["ok"], false);
+        assert!(missing["says"].as_str().unwrap().contains("launch file"));
+        status["installed_build_unknown"] = json!(false);
+        status["installed_engine"] = status["engine"].clone();
+        assert_eq!(report(Some(&status), None, None)["ok"], true);
+        status["installed_engine"] = json!({"version":"v2-alpha.18","commit": MAIN});
+        let result = report(Some(&status), None, None);
+        assert_eq!(result["ok"], false);
+        assert!(result["fix"].as_str().unwrap().contains("restart"));
     }
 }

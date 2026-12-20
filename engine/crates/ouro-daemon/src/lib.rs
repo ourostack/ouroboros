@@ -10,6 +10,7 @@ pub mod credentials;
 pub mod friction;
 pub mod friend_context;
 pub mod imessage_health;
+pub mod installation;
 pub mod mcp_bridge;
 pub mod mcp_client;
 pub mod memory_tools;
@@ -2336,7 +2337,7 @@ impl Daemon {
         Ok(json!({
             "status": status_label,
             "message": message,
-            "engine": {"name": ENGINE_NAME, "version": ENGINE_VERSION},
+            "engine": installation::current(),
             "agent": self.bundle().agent.name,
             "ready": ready,
             "paused": paused,
