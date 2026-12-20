@@ -283,31 +283,50 @@ impl TwilioPeer {
             "media": {"payload": STANDARD.encode(mulaw)}}));
     }
 
+    fn acknowledge_mark(&mut self, host: &MockHost) {
+        let mark = self.heard.last().unwrap().clone();
+        assert_eq!(mark["event"], "mark");
+        self.send(&mark);
+        // The keypad event follows the mark on the same stream. Once the host sees it,
+        // the sense has handled the mark, so the next reply must work on the first try.
+        self.send(&json!({"event": "dtmf", "streamSid": "MZ1", "dtmf": {"digit": "1"}}));
+        assert_eq!(inbound_text(host), "[DTMF 1]");
+    }
+
     /// Reads until `done` holds for what the caller has heard so far. `false` if the socket
     /// closes first or time runs out.
     fn hear_until(&mut self, done: impl FnMut(&[Value]) -> bool) -> bool {
         self.hear_within(WAIT, done)
     }
 
-    fn hear_within(&mut self, wait: Duration, mut done: impl FnMut(&[Value]) -> bool) -> bool {
+    fn hear_within(&mut self, wait: Duration, done: impl FnMut(&[Value]) -> bool) -> bool {
         let deadline = Instant::now() + wait;
-        while Instant::now() < deadline {
+        self.hear_while(|_| Instant::now() < deadline, done)
+    }
+
+    fn hear_while(
+        &mut self,
+        mut may_read: impl FnMut(&[Value]) -> bool,
+        mut done: impl FnMut(&[Value]) -> bool,
+    ) -> bool {
+        while may_read(&self.heard) {
             if done(&self.heard) {
                 return true;
             }
             match self.ws.read() {
                 Ok(Message::Text(t)) => self.heard.push(serde_json::from_str(t.as_str()).unwrap()),
-                Ok(Message::Close(_)) => return done(&self.heard),
+                Ok(Message::Close(_)) => break,
                 Ok(_) => {}
                 Err(tungstenite::Error::Io(e))
                     if matches!(
                         e.kind(),
                         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                     ) => {}
-                Err(_) => return done(&self.heard),
+                Err(e) => panic!("the caller could not read the media stream: {e}"),
             }
         }
-        false
+        // The last read can deliver the mark just as the deadline expires.
+        done(&self.heard)
     }
 
     /// Whether the sense closed the stream.
@@ -335,6 +354,12 @@ impl TwilioPeer {
 
 fn of_event<'a>(heard: &'a [Value], event: &str) -> Vec<&'a Value> {
     heard.iter().filter(|f| f["event"] == event).collect()
+}
+
+fn heard_mark(heard: &[Value], name: &str) -> bool {
+    heard
+        .iter()
+        .any(|m| m["event"] == "mark" && m["streamSid"] == "MZ1" && m["mark"]["name"] == name)
 }
 
 fn bridge_config(cloud: SocketAddr) -> BridgeConfig {
@@ -642,20 +667,18 @@ fn a_call_is_heard_answered_interrupted_and_ended_through_twilio_and_realtime() 
         "{}",
         held.message
     );
-    caller.send(&json!({"event": "mark", "streamSid": "MZ1", "mark": {"name": "resp:speak-1"}}));
+    caller.acknowledge_mark(&host);
 
     // The next reply plays, and the caller talks over it: the reply stops on the caller's line
     // (`clear`) and in the model (`response.cancel`), and the host hears the barge-in. Audio
     // the model still sends for the cancelled reply never reaches the caller.
     cloud.hold_next_reply.store(true, Ordering::SeqCst);
-    assert!(wait_until(WAIT, || {
-        assert!(host.push(
-            method::OUTBOUND,
-            &outbound(&host, "CA1", "speak-2", "Anything else?"),
-            Some(3)
-        ));
-        recv_response(&host, 3, WAIT).is_ok()
-    }));
+    assert!(host.push(
+        method::OUTBOUND,
+        &outbound(&host, "CA1", "speak-2", "Anything else?"),
+        Some(3)
+    ));
+    assert!(recv_response(&host, 3, WAIT).is_ok());
     let heard_before = caller.heard.len();
     assert!(caller.hear_until(|h| of_event(&h[heard_before..], "media").len() == 1));
     for frame in voiced_frames(12, 12_000.0) {
@@ -722,17 +745,52 @@ fn a_call_is_heard_answered_interrupted_and_ended_through_twilio_and_realtime() 
         &outbound(&host, "CA1", "speak-3", "Let me check."),
         Some(4)
     ));
-    assert!(recv_response(&host, 4, WAIT).is_ok());
-    assert!(caller.hear_until(|h| {
-        of_event(h, "mark")
-            .iter()
-            .any(|m| m["mark"]["name"] == "resp:speak-3")
-    }));
+    assert_eq!(
+        recv_response(&host, 4, WAIT).unwrap()["external_message_id"],
+        "resp:speak-3"
+    );
+    // A refusal has no audio. End the read budget on its first frame, just as if the
+    // deadline passed between reading the mark and checking what the caller heard.
+    let before_refusal = caller.heard.len();
+    let deadline = Instant::now() + WAIT;
+    let marked = caller.hear_while(
+        |h| h.len() == before_refusal && Instant::now() < deadline,
+        |h| heard_mark(&h[before_refusal..], "resp:speak-3"),
+    );
     assert!(
-        telemetry
-            .events()
+        cloud
+            .frames_of("response.create")
             .iter()
-            .any(|e| e.name == "model_error" && e.attrs["detail"] == "refused")
+            .any(|f| f["event_id"] == "resp:speak-3"),
+        "the model never received resp:speak-3"
+    );
+    assert!(
+        telemetry.events().iter().any(|e| e.name == "model_error"
+            && e.attrs["call_id"] == "CA1"
+            && e.attrs["detail"] == "refused"),
+        "the bridge never reported the refusal: {:?}",
+        telemetry.names()
+    );
+    assert!(
+        marked,
+        "expected the refusal mark for resp:speak-3, heard {:?}",
+        &caller.heard[before_refusal..]
+    );
+    caller.acknowledge_mark(&host);
+    assert!(host.push(
+        method::OUTBOUND,
+        &outbound(&host, "CA1", "speak-4", "What day?"),
+        Some(6)
+    ));
+    assert_eq!(
+        recv_response(&host, 6, WAIT).unwrap()["external_message_id"],
+        "resp:speak-4"
+    );
+    let heard_before = caller.heard.len();
+    assert!(caller.hear_until(|h| heard_mark(&h[heard_before..], "resp:speak-4")));
+    assert_eq!(
+        of_event(&caller.heard[heard_before..], "media")[0]["media"]["payload"],
+        reply_audio(4)
     );
 
     // DTMF plays as keypad tones on the caller's line.
