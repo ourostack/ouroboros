@@ -365,7 +365,7 @@ fn a_refused_turn_is_answered_by_a_recovery_turn_on_a_clean_context() {
     for part in [
         "What failed: HTTP 400: messages.3.content.0",
         "pointed at `messages.3.content.0`",
-        "The message: please fail",
+        "> please fail",
         "just now: echo: hi",
         "NO_REPLY",
     ] {
@@ -498,6 +498,33 @@ fn a_recovery_turn_never_carries_an_oversized_message_whole() {
         "{} chars",
         brief.chars().count()
     );
-    assert!(brief.contains("The message: please fail ledger row"));
+    assert!(brief.contains("> please fail ledger row"));
+    client.shutdown();
+}
+
+#[test]
+fn a_recovery_that_cannot_reach_the_model_says_it_could_not_recover() {
+    let rig = rig_with(
+        recovering(|_| TurnReply::Failed {
+            retryable: true,
+            outage: true,
+            detail: "provider unreachable".into(),
+        }),
+        |_| {},
+    );
+    let (client, rec) = connected(&rig);
+    owner_writes_first(&rig, &client, &rec);
+
+    client
+        .send_inbound(&group_message("g1", "please fail", Some("Test Group")))
+        .unwrap();
+    wait_for("owner told", || sent_to(&rec, OWNER_CHAT).len() == 2);
+    assert!(rig.host.wait_idle(T));
+    assert!(sent_to(&rec, GROUP).is_empty());
+    assert_eq!(
+        sent_to(&rec, OWNER_CHAT)[1],
+        "A turn in Test Group failed (model unreachable) and I couldn't recover, so I didn't \
+         answer there."
+    );
     client.shutdown();
 }
