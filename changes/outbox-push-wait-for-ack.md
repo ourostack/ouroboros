@@ -1,0 +1,1 @@
+- No user-facing change. A test of pushing a peer's A2A outbox now waits for the sender to remove the delivered reply, instead of assuming it is gone once the peer has heard it, which made it fail now and then.
