@@ -192,6 +192,8 @@ pub struct A2AHandler {
     paused: AtomicBool,
     receipts: Mutex<HashMap<String, DeliveryReceipt>>,
     health: Arc<A2AHealth>,
+    /// The address peers reach this sense at, once it serves it.
+    public_url: std::sync::OnceLock<String>,
 }
 
 impl A2AHandler {
@@ -223,7 +225,13 @@ impl A2AHandler {
             paused: AtomicBool::new(false),
             receipts: Mutex::new(HashMap::new()),
             health,
+            public_url: std::sync::OnceLock::new(),
         }
+    }
+
+    /// The address peers reach this sense at; set once at start.
+    pub fn set_public_url(&self, url: &str) {
+        let _ = self.public_url.set(url.into());
     }
 
     pub fn register_peer(&self, peer: PeerEndpoint) {
@@ -300,6 +308,35 @@ fn register_credential(health: &A2AHealth, peer: &PeerEndpoint) {
 }
 
 impl SenseHandler for A2AHandler {
+    /// Fetches this sense's own agent card from its public address, the way a peer does, and
+    /// checks it names this sense's `did`.
+    fn probe(&self) -> Result<String, RpcError> {
+        let Some(public) = self.public_url.get() else {
+            return Err(RpcError::new(code::UNSUPPORTED, "not serving yet"));
+        };
+        let url = url::Url::parse(public).map_err(|e| {
+            RpcError::new(code::TERMINAL, format!("bad public URL `{public}`: {e}"))
+        })?;
+        let (did, _) = crate::server::discover_peer_card(&self.agent, &url).map_err(|e| {
+            RpcError::new(
+                code::RETRYABLE,
+                format!("peers can't reach this sense: {e}"),
+            )
+        })?;
+        if did == self.identity.did {
+            Ok(format!(
+                "peers reach this sense: its agent card at {public} answers"
+            ))
+        } else {
+            Err(RpcError::new(
+                code::TERMINAL,
+                format!(
+                    "{public} serves another agent's card ({did}), so peers reach someone else"
+                ),
+            ))
+        }
+    }
+
     fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
         if let Some(r) = lock(&self.receipts).get(&p.idempotency_key).cloned() {
             return Ok(r);
@@ -526,6 +563,7 @@ impl A2ASense {
             Arc::clone(&shutdown),
             Arc::clone(&telemetry),
         ));
+        handler.set_public_url(&cfg.public_url);
         let health = handler.health();
         health.register_secret(sense_token);
         let client = Arc::new(SenseClient::start(
