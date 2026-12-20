@@ -1125,3 +1125,102 @@ fn a_clean_context_turn_sends_no_stored_history_and_appends_to_it() {
         stored.len() + 3
     );
 }
+
+/// Refuses any request whose stored history still sends "POISON", pointing at it the way
+/// Anthropic does (`messages.N` of the request as sent). A recovery turn removes the item its
+/// brief names with `chat_history`, then answers.
+fn poison_refusing_model() -> Arc<Scripted> {
+    Scripted::new(|_, request| {
+        let sent = request.sendable().messages;
+        if let Some(n) = sent.iter().position(|m| m.text().contains("POISON")) {
+            return Err(ModelError::InvalidRequest(format!(
+                "HTTP 400: messages.{n}.content.0: this block is refused"
+            )));
+        }
+        let last = sent.last().unwrap();
+        let brief = spoken(last);
+        if let Some(rest) = brief.split("[stored history item ").nth(1) {
+            let item: u64 = rest[..rest.find(']').unwrap()].parse().unwrap();
+            return stream(vec![
+                Ok(ModelEvent::Block(ContentBlock::tool_use(
+                    "drop-1",
+                    "chat_history",
+                    json!({"remove": item, "why": "the provider refuses it"}),
+                ))),
+                Ok(ModelEvent::Stop(StopReason::ToolUse)),
+            ]);
+        }
+        reply("All set.", Usage::default())
+    })
+}
+
+#[test]
+fn a_refused_stored_item_is_named_removed_by_the_recovery_turn_and_the_next_turn_goes_through() {
+    let dir = tempfile::tempdir().unwrap();
+    // Trimming drops the oldest stored messages before the turn, and the blank assistant
+    // message is never sent, so the provider's `messages.N` is not the stored item's number.
+    let root = bundle(
+        dir.path(),
+        json!({"context": {"maxTokens": 20_000, "contextMargin": 20}}),
+    );
+    let mut stored = [earlier_turns(12_000), earlier_turns(12_000)].concat();
+    stored.extend([
+        Message::user_text("Batch 7?"),
+        Message::assistant_text(" "),
+        Message::user_text("Here is the POISON block."),
+        Message::assistant_text("Noted."),
+    ]);
+    let poison = stored.len() - 2;
+    seed_history(&root, "ledger", &stored);
+    let (d, _) = daemon(&root);
+    let model = poison_refusing_model();
+
+    let failed = d
+        .run_turn(&turn("ledger", "Batch 8?", "k1"), model.as_ref())
+        .unwrap_err()
+        .to_string();
+    let dropped = attr(&events(&d, "context_trimmed")[0], "messages_dropped")
+        .as_u64()
+        .unwrap() as usize;
+    assert!(dropped > 0, "trimming is in play");
+    let sent_at = poison - dropped - 1;
+    assert!(
+        failed.contains(&format!(
+            "[stored history item {poison}] HTTP 400: messages.{sent_at}.content.0"
+        )),
+        "{failed}"
+    );
+
+    // The recovery turn, as the sense host runs it, removes the item the error names.
+    let mut recovery = turn("ledger", &format!("[harness: recovery] {failed}"), "k1-r");
+    recovery.clean_context = true;
+    assert_completed(&d.run_turn(&recovery, model.as_ref()).unwrap());
+    let saved = saved_history(&root, "ledger");
+    assert_eq!(
+        saved[poison].removed.as_deref(),
+        Some("the provider refuses it")
+    );
+    assert_eq!(
+        saved[poison].text(),
+        "Here is the POISON block.",
+        "kept as it was"
+    );
+    let result = saved
+        .iter()
+        .flat_map(|m| &m.content)
+        .find_map(|b| match b {
+            ContentBlock::ToolResult { content, .. } => Some(content.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        result.starts_with(&format!("Removed item {poison}.")),
+        "{result}"
+    );
+
+    let next = d
+        .run_turn(&turn("ledger", "Batch 9?", "k2"), model.as_ref())
+        .unwrap();
+    assert_completed(&next);
+    assert_eq!(next.text, "All set.");
+}

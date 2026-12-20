@@ -227,27 +227,41 @@ fn sendable_id(id: &str, seen: &mut HashSet<String>) -> String {
 
 /// `messages` as every provider accepts them, whatever history stored. No blank text block
 /// (Anthropic answers one with HTTP 400 "text content blocks must contain non-whitespace
-/// text") and no message left with nothing in it. Every tool call is answered by the next user
-/// message, results first, under an id unique in the request: a call that never got a result
-/// gets [`UNANSWERED_TOOL_CALL`], and a result whose call is gone is sent as plain text. Each
-/// wire builder sends only this.
+/// text"), no message left with nothing in it and no message marked [`Message::removed`].
+/// Every tool call is answered by the next user message, results first, under an id unique in
+/// the request: a call that never got a result gets [`UNANSWERED_TOOL_CALL`], and a result
+/// whose call is gone is sent as plain text. Each wire builder sends only this.
 pub fn sendable_messages(messages: &[Message]) -> Vec<Message> {
+    sendable_with_sources(messages)
+        .into_iter()
+        .map(|(_, m)| m)
+        .collect()
+}
+
+/// [`sendable_messages`], each with the index in `messages` it was sent for: `None` for a
+/// message added to answer calls left without results. A provider's `messages.N` names the
+/// `N`th of these.
+pub fn sendable_with_sources(messages: &[Message]) -> Vec<(Option<usize>, Message)> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     // The latest assistant message's calls still waiting for results: (stored id, sent id).
     let mut waiting: Vec<(String, String)> = Vec::new();
-    let unanswered = |waiting: &mut Vec<(String, String)>| -> Vec<ContentBlock> {
-        waiting
+    let unanswered = |waiting: &mut Vec<(String, String)>| -> (Option<usize>, Message) {
+        let results = waiting
             .drain(..)
             .map(|(_, sent)| ContentBlock::tool_result(sent, UNANSWERED_TOOL_CALL, true))
-            .collect()
+            .collect();
+        (None, Message::user(results))
     };
-    for m in messages {
+    for (i, m) in messages.iter().enumerate() {
+        if m.removed.is_some() {
+            continue;
+        }
         let mut content: Vec<ContentBlock> = m.content.iter().filter_map(sendable_block).collect();
         match m.role {
             Role::Assistant => {
                 if !waiting.is_empty() {
-                    out.push(Message::user(unanswered(&mut waiting)));
+                    out.push(unanswered(&mut waiting));
                 }
                 for block in &mut content {
                     if let ContentBlock::ToolUse { id, .. } = block {
@@ -276,24 +290,59 @@ pub fn sendable_messages(messages: &[Message]) -> Vec<Message> {
                         None => rest.push(ContentBlock::text(std::mem::take(content))),
                     }
                 }
-                results.extend(unanswered(&mut waiting));
+                if !waiting.is_empty() {
+                    results.extend(unanswered(&mut waiting).1.content);
+                }
                 results.append(&mut rest);
                 content = results;
             }
         }
         if !content.is_empty() {
-            out.push(Message {
-                role: m.role,
-                content,
-                id: m.id.clone(),
-                proactive_outbound: m.proactive_outbound,
-            });
+            out.push((
+                Some(i),
+                Message {
+                    role: m.role,
+                    content,
+                    id: m.id.clone(),
+                    proactive_outbound: m.proactive_outbound,
+                    removed: None,
+                },
+            ));
         }
     }
     if !waiting.is_empty() {
-        out.push(Message::user(unanswered(&mut waiting)));
+        out.push(unanswered(&mut waiting));
     }
     out
+}
+
+/// Where in the request a provider's error points, such as `messages.12.content.0`.
+pub fn request_pointer(detail: &str) -> Option<&str> {
+    let start = detail.find("messages.")?;
+    let rest = &detail[start..];
+    let end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '_'))
+        .unwrap_or(rest.len());
+    Some(rest[..end].trim_end_matches('.')).filter(|p| p.len() > "messages.".len())
+}
+
+/// The sent message a provider's error points at: `N` of `messages.N`.
+pub fn pointed_message(detail: &str) -> Option<usize> {
+    request_pointer(detail)?.split('.').nth(1)?.parse().ok()
+}
+
+const STORED_ITEM: &str = "[stored history item ";
+
+/// `detail` saying that the message the provider pointed at is item `index` of the stored
+/// history, as the daemon writes it on a refusal so a recovery can name the item.
+pub fn with_stored_item(detail: &str, index: usize) -> String {
+    format!("{STORED_ITEM}{index}] {detail}")
+}
+
+/// The stored history item a refusal's `detail` names (see [`with_stored_item`]).
+pub fn stored_item(detail: &str) -> Option<usize> {
+    let rest = &detail[detail.find(STORED_ITEM)? + STORED_ITEM.len()..];
+    rest[..rest.find(']')?].parse().ok()
 }
 
 fn is_false(value: &bool) -> bool {
@@ -344,6 +393,11 @@ pub struct Message {
     /// and never treated by approval recovery as a completed turn assistant reply.
     #[serde(default, skip_serializing_if = "is_false")]
     pub proactive_outbound: bool,
+    /// Why this message was taken out of the conversation, when it was (`chat_history`): it
+    /// stays in history, as it was, and is never sent to a provider again. Clearing it puts the
+    /// message back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed: Option<String>,
 }
 
 impl Message {
@@ -353,6 +407,7 @@ impl Message {
             content: vec![ContentBlock::text(text)],
             id: None,
             proactive_outbound: false,
+            removed: None,
         }
     }
 
@@ -362,6 +417,7 @@ impl Message {
             content: vec![ContentBlock::text(text)],
             id: None,
             proactive_outbound: false,
+            removed: None,
         }
     }
 
@@ -371,6 +427,7 @@ impl Message {
             content,
             id: None,
             proactive_outbound: false,
+            removed: None,
         }
     }
 
@@ -380,6 +437,7 @@ impl Message {
             content,
             id: None,
             proactive_outbound: false,
+            removed: None,
         }
     }
 
