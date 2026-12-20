@@ -1,6 +1,7 @@
 //! The running image keeps its own identity after an atomic upgrade. Read the replacement's
 //! stamp as data: never run a binary found on disk to learn its version.
 use crate::ENGINE_NAME;
+use crate::source;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::fs::File;
@@ -17,6 +18,7 @@ pub struct Build {
     base: Option<String>,
     history: Vec<String>,
     missing: Vec<String>,
+    inputs: Option<String>,
 }
 
 impl Build {
@@ -51,6 +53,50 @@ impl Build {
     pub fn info(&self) -> Value {
         json!({"name": ENGINE_NAME, "version": self.version, "commit": self.commit,
                "main": self.main, "on_main": self.on_main, "dirty": self.dirty})
+    }
+
+    pub fn local_commit(&self) -> Result<&str, String> {
+        let commit = self
+            .commit
+            .as_deref()
+            .ok_or("this build has no Git commit")?;
+        if self.main.as_deref() != Some(commit) || self.dirty != Some(false) {
+            return Err(format!(
+                "{commit:.12} was not built from a clean origin/main tip"
+            ));
+        }
+        if self.inputs.is_none() {
+            return Err("no local source receipt; rebuild from a clean origin/main tip".into());
+        }
+        Ok(commit)
+    }
+
+    /// Check the live upstream and the working tree containing the caller, not a build path.
+    pub fn verify_main(&self) -> Result<(), String> {
+        let commit = self.local_commit()?;
+        let root = source::git(Path::new("."), &["rev-parse", "--show-toplevel"])
+            .ok_or("run this from the source checkout")?;
+        let engine = Path::new(root.trim_end()).join("engine");
+        let url = source::upstream(&engine)
+            .ok_or("origin must point to github.com/ourostack/ouroboros")?;
+        let remote = source::git(
+            &engine,
+            &["ls-remote", "--exit-code", &url, "refs/heads/main"],
+        )
+        .ok_or("could not verify the current origin/main tip")?;
+        if remote.split_whitespace().next() != Some(commit) {
+            return Err(format!("origin/main has moved since build {commit:.12}"));
+        }
+        if source::git(&engine, &["rev-parse", "--verify", "HEAD"])
+            .is_none_or(|s| s.trim() != commit)
+            || source::dirty(&engine) != Some(false)
+            || self.inputs != source::inputs(&engine)
+        {
+            return Err(format!(
+                "the checkout no longer matches the clean inputs for {commit:.12}"
+            ));
+        }
+        Ok(())
     }
 
     // Only name commits we can prove are missing, even away from a Git checkout.

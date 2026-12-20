@@ -1104,44 +1104,35 @@ pub fn default_install_dir() -> Result<PathBuf, String> {
         .ok_or_else(|| "cannot determine install directory from current executable path".into())
 }
 
+// Keep the lock file: unlinking it lets a later installer lock a different inode.
+fn install_lock(dir: &Path) -> Result<std::fs::File, String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(".ouro-v2-install.lock"))
+        .map_err(|e| e.to_string())?;
+    lock.try_lock().map_err(|e| {
+        format!("cannot lock the install directory; retry after other installs finish: {e}")
+    })?;
+    Ok(lock)
+}
+
 /// Install the calling build, not whatever a later checkout left in `target/release`.
-/// Even a clean build of yesterday's main can undo a fix installed today.
 pub(crate) fn install_main(dir: &Path) -> Result<PathBuf, String> {
     use ouro_daemon::build::Build;
     let build = Build::current();
-    let commit = build
-        .commit
-        .as_deref()
-        .ok_or("this build has no Git commit")?;
-    if build.main.as_deref() != Some(commit) || build.dirty != Some(false) {
-        return Err(format!(
-            "{commit:.12} was not built from a clean origin/main tip"
-        ));
-    }
-    let git = |args: &[&str]| {
-        Command::new("git")
-            .args(args)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .output()
-            .ok()
-            .filter(|out| out.status.success())
-            .and_then(|out| String::from_utf8(out.stdout).ok())
-    };
-    if git(&["rev-parse", "--verify", "HEAD"]).is_none_or(|s| s.trim() != commit) {
-        return Err(format!("this checkout does not match build {commit:.12}"));
-    }
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    build.local_commit()?;
+    let _lock = install_lock(dir)?;
     let staged = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
     let source = std::env::current_exe().map_err(|e| e.to_string())?;
     std::fs::copy(source, staged.path()).map_err(|e| e.to_string())?;
     if Build::read(staged.path()).as_ref() != Some(&build) {
         return Err("the source binary changed while staging the install".into());
     }
-    let remote = git(&["ls-remote", "--exit-code", "origin", "refs/heads/main"])
-        .ok_or("could not verify the current origin/main tip")?;
-    if remote.split_whitespace().next() != Some(commit) {
-        return Err(format!("origin/main has moved since build {commit:.12}"));
-    }
+    build.verify_main()?;
     let target = dir.join(format!("ouro-v2{}", std::env::consts::EXE_SUFFIX));
     staged.persist(&target).map_err(|e| e.error.to_string())?;
     Ok(target)
@@ -1157,6 +1148,19 @@ pub fn run_update(
     if let Some(tag) = &opts.requested_version {
         validate_tag(tag)?;
     }
+
+    // Select the release under the same lock as the swap. A slower, older response must
+    // never displace an install that finished while we were fetching it.
+    let installation = if opts.check_only {
+        None
+    } else {
+        let dir = match &opts.install_dir {
+            Some(dir) => dir.clone(),
+            None => default_install_dir()?,
+        };
+        let lock = install_lock(&dir)?;
+        Some((dir, lock))
+    };
 
     let api_url = match &opts.requested_version {
         Some(tag) => format!(
@@ -1196,24 +1200,13 @@ pub fn run_update(
         sha256: expected_sha256.clone(),
     };
 
-    if opts.check_only {
+    let Some((install_dir, _lock)) = installation else {
         return Ok(UpdateResult::Check(check_report));
-    }
+    };
 
     if !update_available && opts.requested_version.is_none() {
         return Ok(UpdateResult::UpToDate(check_report));
     }
-
-    let install_dir = match &opts.install_dir {
-        Some(dir) => dir.clone(),
-        None => default_install_dir()?,
-    };
-    std::fs::create_dir_all(&install_dir).map_err(|e| {
-        format!(
-            "cannot prepare install directory `{}`: {e}",
-            install_dir.display()
-        )
-    })?;
 
     let archive_bytes = transport.get_bytes(&archive_asset.download_url, MAX_ARCHIVE_BYTES)?;
     let verified_sha256 = verify_sha256(&archive_bytes, &expected_sha256)?;
@@ -1459,6 +1452,7 @@ mod tests {
     #[test]
     fn run_update_detects_short_v2_alpha_upgrade_and_up_to_date() {
         let target = current_target().unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let tag = "v2-alpha.7";
         let asset_name = target.archive_name(tag);
         let archive_bytes =
@@ -1488,6 +1482,10 @@ mod tests {
         ]);
 
         let mut json_map = BTreeMap::new();
+        json_map.insert(
+            format!("https://api.github.com/repos/{DEFAULT_REPO}/releases/tags/{tag}"),
+            releases[1].clone(),
+        );
         json_map.insert(api_url, releases);
         let mut bytes_map = BTreeMap::new();
         bytes_map.insert(sums_url, sums.as_bytes().to_vec());
@@ -1521,7 +1519,7 @@ mod tests {
                 repo: DEFAULT_REPO.into(),
                 requested_version: None,
                 check_only: false,
-                install_dir: None,
+                install_dir: Some(dir.path().to_owned()),
                 target,
             },
             &transport,
@@ -1532,6 +1530,27 @@ mod tests {
         };
         assert_eq!(rep.latest_version, "v2-alpha.7");
         assert!(!rep.update_available);
+
+        let mut local = UpdateOptions {
+            current_version: "0.1.0".into(),
+            repo: DEFAULT_REPO.into(),
+            requested_version: None,
+            check_only: false,
+            install_dir: Some(dir.path().to_owned()),
+            target,
+        };
+        let UpdateResult::UpToDate(kept) = run_update(&local, &transport).unwrap() else {
+            panic!("the ordinary updater must not downgrade a local build");
+        };
+        local.requested_version = Some(kept.latest_version);
+        assert!(matches!(
+            run_update(&local, &transport).unwrap(),
+            UpdateResult::Installed(_)
+        ));
+        assert_eq!(
+            std::fs::read(dir.path().join(target.main_binary_name())).unwrap(),
+            b"#!/bin/sh\necho alpha7\n"
+        );
     }
 
     #[test]
@@ -1611,6 +1630,23 @@ mod tests {
         assert!(rep.update_available);
         assert_eq!(rep.sha256, good_sha);
         assert_eq!(std::fs::read(&main_bin_path).unwrap(), b"old-ouro-v2");
+
+        let guard = install_lock(install_dir.path()).unwrap();
+        let blocked = run_update(
+            &UpdateOptions {
+                current_version: "v2-0.1.0-alpha.1".into(),
+                repo: DEFAULT_REPO.into(),
+                requested_version: None,
+                check_only: false,
+                install_dir: Some(install_dir.path().to_path_buf()),
+                target,
+            },
+            &transport,
+        )
+        .unwrap_err();
+        assert!(blocked.contains("cannot lock"), "{blocked}");
+        assert_eq!(std::fs::read(&main_bin_path).unwrap(), b"old-ouro-v2");
+        drop(guard);
 
         // 2. Tampered archive is rejected fail-closed BEFORE touching install_dir!
         let mut tampered = archive_bytes.clone();

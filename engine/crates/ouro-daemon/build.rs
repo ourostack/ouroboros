@@ -1,16 +1,12 @@
 //! Stamp the engine shared by the CLI and daemon. Builds never fetch or assume a tag is on main.
 use serde_json::json;
-use std::{env, path::Path, process::Command};
+use std::{env, path::Path};
+
+#[path = "src/source.rs"]
+mod source;
 
 fn git(args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
-        .args(["--no-optional-locks", "--no-replace-objects"])
-        .args(args)
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    source::git(Path::new("."), args).map(|s| s.trim().to_owned())
 }
 
 fn watch(name: &str) {
@@ -43,14 +39,12 @@ fn complete_range(commit: &str, tip: &str) -> bool {
 
 fn main() {
     println!("cargo:rerun-if-env-changed=OURO_V2_VERSION");
-    for path in [
-        "build.rs",
-        "../../Cargo.toml",
-        "../../Cargo.lock",
-        "../../crates",
-        "../../senses",
-    ] {
-        println!("cargo:rerun-if-changed={path}");
+    let engine = Path::new("../..");
+    for input in source::INPUTS {
+        let path = engine.join(input);
+        if path.exists() {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
     }
     let version = env::var("OURO_V2_VERSION")
         .ok()
@@ -71,6 +65,7 @@ fn main() {
         for name in [
             "HEAD",
             "index",
+            "config",
             "packed-refs",
             "shallow",
             "refs/remotes/origin/main",
@@ -80,18 +75,10 @@ fn main() {
         if let Some(branch) = git(&["symbolic-ref", "-q", "HEAD"]) {
             watch(&branch);
         }
-        dirty = git(&[
-            "status",
-            "--porcelain",
-            "--untracked-files=normal",
-            "--",
-            "../../Cargo.toml",
-            "../../Cargo.lock",
-            "../../crates",
-            "../../senses",
-        ])
-        .map(|s| !s.is_empty());
-        main = git(&["rev-parse", "--verify", "refs/remotes/origin/main^{commit}"]);
+        dirty = source::dirty(engine);
+        if source::upstream(engine).is_some() {
+            main = git(&["rev-parse", "--verify", "refs/remotes/origin/main^{commit}"]);
+        }
         if let Some(tip) = &main {
             let bases = git(&["merge-base", "--all", commit, tip]);
             base = bases.clone().filter(|s| s.lines().count() == 1);
@@ -115,12 +102,20 @@ fn main() {
     }
     if env::var("PROFILE").as_deref() == Ok("release") && (head != main || dirty == Some(true)) {
         println!(
-            "cargo:warning=This build isn't verified as the clean origin/main tip. Test it in target/; use `ouro-v2 update` to install a release."
+            "cargo:warning=This build isn't verified as the clean origin/main tip. Test it in target/; install a published release with `ouro-v2 update --version <v2-tag>`."
         );
     }
+    let inputs = if head == main
+        && dirty == Some(false)
+        && env::var("OURO_V2_VERSION").unwrap_or_default().is_empty()
+    {
+        source::inputs(engine)
+    } else {
+        None
+    };
     let build = json!({
         "version": version, "commit": head, "on_main": on_main, "main": main,
-        "dirty": dirty, "base": base, "history": history, "missing": missing,
+        "dirty": dirty, "base": base, "history": history, "missing": missing, "inputs": inputs,
     });
     println!("cargo:rustc-env=OURO_ENGINE_BUILD={build}");
 }

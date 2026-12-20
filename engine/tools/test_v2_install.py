@@ -1,5 +1,6 @@
 """Drive the real binary against a private origin, installation and foreground daemon."""
 
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import unittest
 
 
 ENGINE = Path(__file__).resolve().parents[1]
+UPSTREAM = "git@github.com:ourostack/ouroboros.git"
 
 
 class LocalInstall(unittest.TestCase):
@@ -21,24 +23,31 @@ class LocalInstall(unittest.TestCase):
         self.root = Path(scratch.name)
         self.src = self.root / "src"
         self.src.mkdir()
+        # The URL goes through the real Git client, but the transport serves only this fixture.
+        ssh = self.root / "fixture-ssh"
+        ssh.write_text('#!/bin/sh\nexec git upload-pack "$HOME/src"\n')
+        ssh.chmod(0o700)
         self.installed = self.root / "bin" / "ouro-v2"
         self.installed.parent.mkdir()
         self.target = ENGINE / "target/install-tests"
         self.built = self.target / "debug/ouro-v2"
         self.env = dict(os.environ, HOME=str(self.root), GIT_CONFIG_GLOBAL=os.devnull,
                         GIT_CEILING_DIRECTORIES=str(self.root),
+                        GIT_SSH=str(ssh), GIT_SSH_VARIANT="ssh", GIT_ALLOW_PROTOCOL="ssh:file",
                         GIT_CONFIG_NOSYSTEM="1", CARGO_HOME=os.getenv("CARGO_HOME", str(Path.home() / ".cargo")),
                         RUSTUP_HOME=os.getenv("RUSTUP_HOME", str(Path.home() / ".rustup")))
-        for var in ("OURO_AGENT_HOME", "OURO_V2_VERSION", "GIT_DIR", "GIT_WORK_TREE"):
+        for var in ("OURO_AGENT_HOME", "OURO_V2_VERSION", "GIT_DIR", "GIT_WORK_TREE", "GIT_SSH_COMMAND"):
             self.env.pop(var, None)
         self.git("init", "--quiet", "-b", "main")
         self.git("config", "user.name", "Test")
         self.git("config", "user.email", "test@example.invalid")
-        self.git("remote", "add", "origin", ".")
+        self.git("remote", "add", "origin", UPSTREAM)
+        engine = self.src / "engine"
+        engine.mkdir()
         for name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml"):
-            shutil.copy(ENGINE / name, self.src)
+            shutil.copy(ENGINE / name, engine)
         for name in ("crates", "senses"):
-            shutil.copytree(ENGINE / name, self.src / name)
+            shutil.copytree(ENGINE / name, engine / name)
         self.git("add", ".")
         self.commit("base")
         self.git("fetch", "--quiet", "origin")
@@ -57,7 +66,7 @@ class LocalInstall(unittest.TestCase):
 
     def build(self):
         subprocess.run(["cargo", "build", "--quiet", "--locked", "--bin", "ouro-v2",
-                        "--target-dir", self.target], check=True, cwd=self.src, env=self.env)
+                        "--target-dir", self.target], check=True, cwd=self.src / "engine", env=self.env)
 
     def install(self, *flags):
         return self.run_in_repo(self.built, "update", "--from-main", "--install-dir",
@@ -70,6 +79,9 @@ class LocalInstall(unittest.TestCase):
         self.git("clone", "--quiet", "--depth=2", self.src.as_uri(), "../shallow")
         self.src = self.root / "shallow"
         self.git("fetch", "--quiet", "--depth=1", "origin", old)
+        self.git("remote", "set-url", "origin", UPSTREAM)
+        self.git("config", "user.name", "Test")
+        self.git("config", "user.email", "test@example.invalid")
         self.git("checkout", "--quiet", old)
         self.env["OURO_V2_VERSION"] = "v2-alpha.42"
         self.build()
@@ -114,13 +126,36 @@ class LocalInstall(unittest.TestCase):
         self.git("fetch", "--quiet", "origin")
         self.git("checkout", "--quiet", tip)
         self.build()
+        with (self.installed.parent / ".ouro-v2-install.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertIn("cannot lock", self.install().stderr)
+            self.assertEqual(self.installed.read_bytes(), b"current")
         result = self.install("--json")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["data"]["installed_binaries"], ["ouro-v2"])
         data = json.loads(self.run_in_repo(self.installed, "--version", "--json").stdout)["data"]
         self.assertEqual(data["commit"], tip)
         self.assertTrue(data["on_main"])
-        with (self.src / "crates/ouro-cli/src/main.rs").open("a") as src:
+        for origin in (".", "git@github.com:fork/ouroboros.git", "https://github.com/ourostack/ouroboros.git.bad"):
+            self.git("remote", "set-url", "origin", origin)
+            refused = self.install()
+            self.assertIn("ourostack/ouroboros", refused.stderr)
+            self.assertEqual(refused.returncode, 1)
+        self.git("remote", "set-url", "origin", UPSTREAM)
+        # No intervening rebuild: an old clean stamp is not sufficient.
+        untracked = self.src / "engine/crates/ouro-cli/src/new.rs"
+        untracked.write_text("// not in the commit\n")
+        self.assertEqual(self.install().returncode, 1)
+        untracked.unlink()
+        source = self.src / "engine/crates/ouro-cli/src/main.rs"
+        with source.open("a") as src:
+            src.write("\n// local change\n")
+        self.assertEqual(self.install().returncode, 1)
+        self.git("restore", "engine/crates/ouro-cli/src/main.rs")
+        # An edit during compilation can be reverted after it was linked.
+        os.utime(source, (time.time() + 2,) * 2)
+        self.assertEqual(self.install().returncode, 1)
+        with source.open("a") as src:
             src.write("\n// local change\n")
         self.build()
         self.assertEqual(self.install().returncode, 1)
