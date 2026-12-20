@@ -283,6 +283,27 @@ impl ModelRequest {
             effort: None,
         }
     }
+
+    /// This request as every provider accepts it, whatever history stored: blank system blocks
+    /// and blank message text are left out (see [`crate::message::sendable_messages`]). Every
+    /// wire builder builds from this, so a blank block never reaches a provider.
+    pub fn sendable(&self) -> ModelRequest {
+        ModelRequest {
+            system: self
+                .system
+                .iter()
+                .filter(|s| !crate::message::is_blank(&s.text))
+                .cloned()
+                .collect(),
+            messages: crate::message::sendable_messages(&self.messages),
+            lane: self.lane.clone(),
+            model: self.model.clone(),
+            tools: self.tools.clone(),
+            max_tokens: self.max_tokens,
+            thinking: self.thinking.clone(),
+            effort: self.effort,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

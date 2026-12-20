@@ -363,13 +363,9 @@ fn convert_message(m: &Message, out: &mut Vec<Value>) -> Result<(), ModelError> 
 }
 
 pub fn build_body(req: &ModelRequest, options: &ChatOptions) -> Result<Value, ModelError> {
+    let req = &req.sendable();
     let mut messages = Vec::new();
-    let system: Vec<&str> = req
-        .system
-        .iter()
-        .map(|s| s.text.as_str())
-        .filter(|t| !t.is_empty())
-        .collect();
+    let system: Vec<&str> = req.system.iter().map(|s| s.text.as_str()).collect();
     if !system.is_empty() {
         messages.push(json!({ "role": "system", "content": system.join("\n\n") }));
     }

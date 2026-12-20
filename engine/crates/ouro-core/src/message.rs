@@ -142,6 +142,63 @@ impl ContentBlock {
     }
 }
 
+/// What a provider is sent for a tool result with no text, since providers refuse blank text.
+pub const EMPTY_TOOL_RESULT: &str = "(no output)";
+
+/// Whether `text` is blank: empty or only whitespace. Providers refuse blank text blocks.
+pub fn is_blank(text: &str) -> bool {
+    text.trim().is_empty()
+}
+
+/// The block as a provider may be sent it, or `None` when there is nothing to send: blank text
+/// and blank summaries go, and a tool result keeps its pairing with its call but never sends
+/// blank text.
+fn sendable_block(block: &ContentBlock) -> Option<ContentBlock> {
+    match block {
+        ContentBlock::Text { text, .. } | ContentBlock::CompactionSummary { text, .. }
+            if is_blank(text) =>
+        {
+            None
+        }
+        ContentBlock::ToolResult {
+            tool_use_id,
+            content,
+            is_error,
+            cache_control,
+            media,
+        } => Some(ContentBlock::ToolResult {
+            tool_use_id: tool_use_id.clone(),
+            content: if is_blank(content) {
+                EMPTY_TOOL_RESULT.to_string()
+            } else {
+                content.clone()
+            },
+            is_error: *is_error,
+            cache_control: cache_control.clone(),
+            media: media.iter().filter_map(sendable_block).collect(),
+        }),
+        other => Some(other.clone()),
+    }
+}
+
+/// `messages` as every provider accepts them, whatever history stored: no blank text block
+/// (Anthropic answers one with HTTP 400 "text content blocks must contain non-whitespace
+/// text"), and no message left with nothing in it. Each wire builder sends only this.
+pub fn sendable_messages(messages: &[Message]) -> Vec<Message> {
+    messages
+        .iter()
+        .filter_map(|m| {
+            let content: Vec<ContentBlock> = m.content.iter().filter_map(sendable_block).collect();
+            (!content.is_empty()).then(|| Message {
+                role: m.role,
+                content,
+                id: m.id.clone(),
+                proactive_outbound: m.proactive_outbound,
+            })
+        })
+        .collect()
+}
+
 fn is_false(value: &bool) -> bool {
     !*value
 }

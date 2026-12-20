@@ -335,11 +335,7 @@ fn convert_message(
             ContentBlock::Text {
                 text,
                 cache_control,
-            } => {
-                if !text.trim().is_empty() {
-                    blocks.push(text_block(text, keep_cc(cache_control).as_ref()));
-                }
-            }
+            } => blocks.push(text_block(text, keep_cc(cache_control).as_ref())),
             ContentBlock::ToolUse { id, name, input } => {
                 blocks.push(json!({ "type": "tool_use", "id": id, "name": name, "input": input }));
             }
@@ -353,26 +349,19 @@ fn convert_message(
                 let wire_content = if media.is_empty() {
                     json!(content)
                 } else {
-                    let mut parts = Vec::new();
-                    if !content.trim().is_empty() {
-                        parts.push(json!({ "type": "text", "text": content }));
-                    }
+                    let mut parts = vec![json!({ "type": "text", "text": content })];
                     for mb in media {
                         match mb {
                             ContentBlock::Media {
                                 handle, mime_type, ..
                             } => parts.push(image_block(handle, mime_type)?),
-                            ContentBlock::Text { text, .. } if !text.trim().is_empty() => {
+                            ContentBlock::Text { text, .. } => {
                                 parts.push(json!({ "type": "text", "text": text }));
                             }
                             _ => {}
                         }
                     }
-                    if parts.is_empty() {
-                        json!(content)
-                    } else {
-                        Value::Array(parts)
-                    }
+                    Value::Array(parts)
                 };
                 let mut b = json!({
                     "type": "tool_result",
@@ -447,22 +436,20 @@ pub(crate) fn build_body_with_options(
     req: &ModelRequest,
     options: &AnthropicOptions,
 ) -> Result<Value, ModelError> {
+    let req = &req.sendable();
     let effective_max_tokens =
         clamp_max_tokens(req.max_tokens, &req.model, options.max_output_tokens_limit);
     let system_bps = req
         .system
         .iter()
-        .filter(|s| s.cache_control.is_some() && !s.text.is_empty())
+        .filter(|s| s.cache_control.is_some())
         .count();
     let tool_bp = usize::from(!req.tools.is_empty());
     let mut message_bps = Vec::new();
     for (mi, m) in req.messages.iter().enumerate() {
         for (bi, b) in m.content.iter().enumerate() {
             let has = match b {
-                ContentBlock::Text {
-                    text,
-                    cache_control,
-                } => cache_control.is_some() && !text.trim().is_empty(),
+                ContentBlock::Text { cache_control, .. } => cache_control.is_some(),
                 ContentBlock::ToolResult { cache_control, .. } => cache_control.is_some(),
                 _ => false,
             };
@@ -491,7 +478,6 @@ pub(crate) fn build_body_with_options(
     let system: Vec<Value> = req
         .system
         .iter()
-        .filter(|s| !s.text.is_empty())
         .map(|s| text_block(&s.text, s.cache_control.as_ref()))
         .collect();
     if !system.is_empty() {
