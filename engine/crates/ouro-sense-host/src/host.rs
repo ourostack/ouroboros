@@ -19,7 +19,7 @@ use crate::auth::Authenticator;
 use crate::compose;
 use crate::config::HostConfig;
 use crate::control::{self, CONTROL_MIN_TRUST, ControlIntent};
-use crate::friends::FriendDirectory;
+use crate::friends::{FriendDirectory, FriendRecord};
 use crate::identity::{self, BoundSender};
 use crate::link::{LinkError, SenseLink, lock};
 use crate::media::{self, AttachmentError, OutboundFile, OutboundMedia, ReadScope, StagedMedia};
@@ -71,6 +71,9 @@ use decisions::{
 const SEND_TIMEOUT: Duration = Duration::from_secs(15);
 /// A probe may refresh a credential over the network, so it gets longer than a send.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How many heartbeat intervals a plugin may send nothing before the host drops its link
+/// (60 s at the default 15 s heartbeat).
+const SILENT_BEATS: u32 = 4;
 /// How long the same text to the same chat counts as a repeat, and is not sent again.
 pub const REPEAT_WINDOW_MS: u64 = 10 * 60 * 1000;
 const ACTION_ACTION_TTL_MS: u64 = 60_000;
@@ -236,18 +239,21 @@ impl Conv {
     /// message would be the one it follows up); otherwise onto the back of the queue. Returns
     /// whether it steered.
     fn admit(&mut self, job: Job, ck: &str) -> bool {
-        let waiting = self.queue.iter().any(|q| self.turn.same_voice(q, ck));
-        let steers = job.steer.is_some() && !waiting && self.turn.same_voice(&job, ck);
-        match self.turn.open_mailbox().filter(|_| steers) {
-            Some(mailbox) => {
-                mailbox.push(job);
-                true
-            }
-            None => {
-                self.queue.push_back(job);
-                false
-            }
+        if self.joinable(&job, ck)
+            && let Some(mailbox) = self.turn.open_mailbox()
+        {
+            mailbox.push(job);
+            return true;
         }
+        self.queue.push_back(job);
+        false
+    }
+
+    /// Whether `job` would go into the running turn as guidance rather than wait behind it.
+    fn joinable(&self, job: &Job, ck: &str) -> bool {
+        let waiting = self.queue.iter().any(|q| self.turn.same_voice(q, ck));
+        let open = (self.turn.mailbox.as_ref()).is_some_and(|m| !m.token.is_cancelled());
+        job.steer.is_some() && !waiting && self.turn.same_voice(job, ck) && open
     }
 
     /// Opens the mailbox for a turn whose model loop is about to run in `session_id`, and takes
@@ -415,6 +421,47 @@ fn failure_detail(redactor: &SecretRedactor, detail: &str) -> String {
     cut.push_str("...");
     cut
 }
+
+/// Whether the turn answers the owner in their own 1:1: a chat not marked a group whose
+/// sender binds to the owner's friend record.
+fn is_owner_chat(ctx: &Ctx<'_>, owner: Option<&FriendRecord>) -> bool {
+    owner.is_some_and(|o| ctx.sender.friend_id.as_deref() == Some(o.id.as_str()))
+        && !is_group(&ctx.job.params.transport_meta)
+}
+
+/// How many recent 1:1 chats are checked for the owner's.
+const OWNER_CHAT_CANDIDATES: usize = 50;
+
+/// Whether a sense marked the chat a group in its `transport_meta`.
+fn is_group(meta: &Value) -> bool {
+    meta.get("is_group").and_then(Value::as_bool) == Some(true)
+}
+
+/// A few words on why a turn failed, for the owner: the HTTP status when the detail has one.
+fn short_reason(detail: &str, outage: bool) -> String {
+    let status = detail.match_indices("HTTP ").find_map(|(i, _)| {
+        let code: String = detail[i + 5..].chars().take(3).collect();
+        (code.len() == 3 && code.chars().all(|c| c.is_ascii_digit())).then_some(code)
+    });
+    if let Some(code) = status {
+        return format!("HTTP {code} from the model");
+    }
+    if outage {
+        return "model unreachable".into();
+    }
+    let line = detail.trim();
+    if line.is_empty() {
+        return "no reason given".into();
+    }
+    if line.chars().count() <= SHORT_REASON_CHARS {
+        return line.to_string();
+    }
+    let cut: String = line.chars().take(SHORT_REASON_CHARS).collect();
+    format!("{}\u{2026}", cut.trim_end())
+}
+
+/// The longest reason a failure notice to the owner quotes.
+const SHORT_REASON_CHARS: usize = 80;
 
 fn conv_key(transport: &str, conversation_id: &str) -> String {
     format!("{transport}:{conversation_id}")
@@ -629,11 +676,13 @@ impl Host {
         Ok(SteerReceipt { session_id })
     }
 
-    /// Hands `text` to the turn in a chat, for the agent to tell the person there in its own
-    /// words, instead of sending it past that turn (see [`relay`]). `from` is the session it
-    /// came from, trusted at `trust`, and `key` makes a retry of the same hand-off a no-op.
-    /// Refused when outbound messaging is paused, the sense is not connected, or no friend has
-    /// written in the chat yet, since its turns answer the person who did.
+    /// Hands `text` to the turn running in a chat, for the agent to tell the person there in
+    /// its own words, instead of sending it past that turn (see [`relay`]). `from` is the
+    /// session it came from, trusted at `trust`, and `key` makes a retry of the same hand-off a
+    /// no-op. When no turn there can take it, answers [`Relayed::NoRunningTurn`] having
+    /// journaled nothing, and the caller sends it. Refused when outbound messaging is paused,
+    /// the sense is not connected, or no friend has written in the chat yet, since its turns
+    /// answer the person who did.
     pub fn relay(
         &self,
         sense_id: &str,
@@ -677,13 +726,12 @@ impl Host {
         if self.inner.queued.load(Ordering::SeqCst) >= self.inner.config.max_queued_turns {
             return Err("too many turns queued; try again shortly".into());
         }
-        let mut transport_meta = json!({relay::RELAY_META: relay::meta(from, trust)});
         // A running turn has the person's trust, so only a sender trusted as much joins it.
-        transport_meta["mode"] = json!(if trust >= bound.effective {
-            steer::STEER_MODE
-        } else {
-            steer::QUEUE_MODE
-        });
+        if trust < bound.effective {
+            return Ok(self.relay_declined(sense_id, "sender_trust"));
+        }
+        let mut transport_meta = json!({relay::RELAY_META: relay::meta(from, trust)});
+        transport_meta["mode"] = json!(steer::STEER_MODE);
         for field in [
             "tenant_id",
             "tenantId",
@@ -709,13 +757,10 @@ impl Host {
             attachments: Vec::new(),
             transport_meta,
         };
-        let relayed = match self
-            .admit(&link.sense_id, params, None)
-            .map_err(|e| format!("could not journal the hand-off: {e}"))?
-        {
-            (Some(_), Some(relayed)) => relayed,
-            _ => return Ok(Relayed::AlreadyHanded),
-        };
+        let relayed = self.join_running_turn(&link.sense_id, params)?;
+        if relayed == Relayed::NoRunningTurn {
+            return Ok(self.relay_declined(sense_id, "no_running_turn"));
+        }
         self.emit(
             "relay_handed",
             Level::Info,
@@ -725,6 +770,78 @@ impl Host {
             ],
         );
         Ok(relayed)
+    }
+
+    /// Puts a relayed item into the turn running in its chat, journaling it only once that turn
+    /// is known to take it: the check and the hand-off happen under one lock, so the item never
+    /// ends up waiting behind a turn or starting one of its own.
+    fn join_running_turn(&self, sense_id: &str, p: InboundParams) -> Result<Relayed, String> {
+        let key = format!("{sense_id}:{}:{}", p.transport, p.idempotency_key);
+        let handed_before = self
+            .inner
+            .store
+            .turn_attempt(&key)
+            .map_err(|e| format!("could not read the hand-off journal: {e}"))?
+            .is_some();
+        if handed_before || !lock(&self.inner.active_keys).insert(key.clone()) {
+            return Ok(Relayed::AlreadyHanded);
+        }
+        let ck = conv_key(&p.transport, &p.conversation_id);
+        let transport = p.transport.clone();
+        let payload = json!({
+            "sense_id": sense_id,
+            "key": key,
+            "params": p,
+            "bound_approval": Option::<InboundApprovalBinding>::None,
+        });
+        let job = Job {
+            sense_id: sense_id.to_string(),
+            key: key.clone(),
+            steer: self.steer_guidance(&p),
+            params: p,
+            bound_approval: IngressApprovalContext::NoneOpen,
+        };
+        let joined = {
+            let mut convs = lock(&self.inner.convs);
+            match convs.get_mut(&ck).filter(|conv| conv.joinable(&job, &ck)) {
+                None => Ok(Relayed::NoRunningTurn),
+                Some(conv) => {
+                    let recorded = self.inner.store.record_inbound(
+                        &InboundEvent {
+                            transport: &transport,
+                            idempotency_key: &key,
+                            payload: &payload,
+                        },
+                        self.now(),
+                    );
+                    match recorded {
+                        Ok(InboundOutcome::Fresh { .. }) => {
+                            self.inner.queued.fetch_add(1, Ordering::SeqCst);
+                            conv.admit(job, &ck);
+                            Ok(Relayed::JoinedRunningTurn)
+                        }
+                        Ok(_) => Ok(Relayed::AlreadyHanded),
+                        Err(e) => Err(format!("could not journal the hand-off: {e}")),
+                    }
+                }
+            }
+        };
+        if joined != Ok(Relayed::JoinedRunningTurn) {
+            lock(&self.inner.active_keys).remove(&key);
+        } else {
+            self.emit_steered(&transport, 1);
+        }
+        joined
+    }
+
+    /// Reports a hand-off no turn could take, so its caller sends it instead.
+    fn relay_declined(&self, sense_id: &str, reason: &str) -> Relayed {
+        self.emit(
+            "relay_declined",
+            Level::Info,
+            &[("sense_id", json!(sense_id)), ("reason", json!(reason))],
+        );
+        Relayed::NoRunningTurn
     }
 
     /// The last message someone wrote in a chat (not one the agent relayed into it): its
@@ -910,7 +1027,9 @@ impl Host {
                 host.execute_recovery(&link, retries, replays);
             });
         }
+        self.watch_silence(&link);
         while let Ok(Some(frame)) = frames.next_frame() {
+            link.heard();
             self.on_frame(&link, frame);
         }
         link.close();
@@ -927,6 +1046,32 @@ impl Host {
             Level::Info,
             &[("sense_id", json!(hello.sense_id))],
         );
+    }
+
+    /// Drops a link whose plugin has sent nothing, not even a heartbeat, for [`SILENT_BEATS`]
+    /// heartbeat intervals: a hung plugin (stopped, deadlocked) then reads as disconnected, the
+    /// way a dead one does, instead of connected and answering nothing.
+    fn watch_silence(&self, link: &Arc<SenseLink>) {
+        let beat = Duration::from_millis(link.limits.heartbeat_interval_ms.max(1));
+        let limit = beat * SILENT_BEATS;
+        let (host, link) = (self.clone(), Arc::clone(link));
+        std::thread::spawn(move || {
+            while link.is_open() {
+                std::thread::sleep(beat.min(Duration::from_secs(1)));
+                let silent = link.silent_for();
+                if silent > limit && link.is_open() {
+                    host.emit(
+                        "silent",
+                        Level::Warn,
+                        &[
+                            ("sense_id", json!(link.sense_id)),
+                            ("silent_ms", json!(silent.as_millis() as u64)),
+                        ],
+                    );
+                    link.close();
+                }
+            }
+        });
     }
 
     fn new_nonce(&self, _sense_id: &str) -> String {
@@ -998,7 +1143,7 @@ impl Host {
         }
         let bound_approval =
             self.capture_approval_binding(&conv_key(&p.transport, &p.conversation_id));
-        let (seq, _) = self
+        let seq = self
             .admit(&link.sense_id, p, bound_approval)
             .map_err(|e| RpcError::new(code::INTERNAL_ERROR, e))?;
         Ok(InboundAck {
@@ -1009,13 +1154,13 @@ impl Host {
     }
 
     /// Journals an inbound item and, the first time, admits it to its conversation. Returns its
-    /// journal sequence (`None` for one journaled before) and what happened to it.
+    /// journal sequence (`None` for one journaled before).
     fn admit(
         &self,
         sense_id: &str,
         p: InboundParams,
         bound_approval: Option<InboundApprovalBinding>,
-    ) -> Result<(Option<u64>, Option<Relayed>), String> {
+    ) -> Result<Option<u64>, String> {
         let key = format!("{sense_id}:{}:{}", p.transport, p.idempotency_key);
         let payload = json!({
             "sense_id": sense_id,
@@ -1036,10 +1181,10 @@ impl Host {
             )
             .map_err(|e| e.to_string())?;
         let InboundOutcome::Fresh { seq } = outcome else {
-            return Ok((None, None));
+            return Ok(None);
         };
         let steer = self.steer_guidance(&p);
-        let admitted = self.enqueue(Job {
+        self.enqueue(Job {
             sense_id: sense_id.to_string(),
             key,
             params: p,
@@ -1049,7 +1194,7 @@ impl Host {
                 None => IngressApprovalContext::NoneOpen,
             },
         });
-        Ok((Some(seq), admitted))
+        Ok(Some(seq))
     }
 
     fn capture_approval_binding(&self, ck: &str) -> Option<InboundApprovalBinding> {
@@ -1062,11 +1207,10 @@ impl Host {
             })
     }
 
-    /// Admits a job to its conversation and says what happened to it, or `None` when the same
-    /// job is already in flight.
-    fn enqueue(&self, job: Job) -> Option<Relayed> {
+    /// Admits a job to its conversation, unless the same job is already in flight.
+    fn enqueue(&self, job: Job) {
         if !lock(&self.inner.active_keys).insert(job.key.clone()) {
-            return None;
+            return;
         }
         let ck = conv_key(&job.params.transport, &job.params.conversation_id);
         let transport = job.params.transport.clone();
@@ -1086,15 +1230,10 @@ impl Host {
             self.emit_steered(&transport, 1);
         }
         let Some(job) = start else {
-            return Some(if steered {
-                Relayed::JoinedRunningTurn
-            } else {
-                Relayed::QueuedBehindTurn
-            });
+            return;
         };
         let host = self.clone();
         std::thread::spawn(move || host.drain(&ck, job));
-        Some(Relayed::StartedTurn)
     }
 
     /// One worker per conversation: FIFO, so a conversation never has two turns in flight.
@@ -1524,6 +1663,10 @@ impl Host {
     }
 
     fn on_delta(&self, ctx: &Ctx<'_>, stream: &mut StreamState, delta: &str) {
+        // Core streams the cut-off marker as its own piece; it is for agents, not people.
+        if delta.trim_start() == ouro_core::turn::TRUNCATION_MARKER {
+            return;
+        }
         stream.buffer.push_str(delta);
         // Hold back what may yet be the silence sentinel, so it is never shown as it is typed.
         if !ctx.link.capabilities.streaming_edits
@@ -1664,6 +1807,13 @@ impl Host {
                 &format!("gave up after {} attempts", ctx.attempt),
             );
         }
+        let owner = self.inner.friends.owner();
+        if !is_owner_chat(ctx, owner.as_ref()) {
+            // Only the owner hears that a turn failed, and only in their own chat: a group or
+            // anyone else never gets a notice in place of an answer.
+            self.tell_owner_of_failure(ctx, owner.as_ref(), retryable, outage, abandoned, &detail);
+            return finished;
+        }
         let (dedupe, text) = if abandoned {
             // The person was told it would be picked up; say plainly that it will not be.
             (
@@ -1706,6 +1856,184 @@ impl Host {
             self.deliver_notice(ctx, OutboundKind::Message, None, &text);
         }
         finished
+    }
+
+    /// Tells the owner, once and briefly in their own 1:1 on the same sense, that a turn in
+    /// another chat failed. Repeats for the same chat collapse on the notice ladder, a pause
+    /// holds it like any unprompted note, and with no owner chat known nothing is sent.
+    fn tell_owner_of_failure(
+        &self,
+        ctx: &mut Ctx<'_>,
+        owner: Option<&FriendRecord>,
+        retryable: bool,
+        outage: bool,
+        abandoned: bool,
+        detail: &str,
+    ) {
+        let p = &ctx.job.params;
+        let failing = conv_key(&p.transport, &p.conversation_id);
+        let owner_conversation =
+            owner.and_then(|o| self.owner_chat(&ctx.job.sense_id, &p.transport, &o.id));
+        let Some(owner_conversation) = owner_conversation else {
+            self.emit(
+                "failure_notice_withheld",
+                Level::Warn,
+                &[
+                    ("key", json!(ctx.job.key)),
+                    ("reason", json!("no_owner_chat")),
+                ],
+            );
+            self.alert(
+                "turn_failed_unreported",
+                &ctx.job.key,
+                &format!(
+                    "a turn in {} failed and no owner chat is known to tell: {detail}",
+                    self.chat_label(ctx)
+                ),
+            );
+            return;
+        };
+        if let Err(why) = self.check_unprompted(&ctx.job.sense_id) {
+            self.emit(
+                "failure_notice_withheld",
+                Level::Info,
+                &[("key", json!(ctx.job.key)), ("reason", json!(why))],
+            );
+            return;
+        }
+        let reason = short_reason(detail, outage);
+        let place = self.chat_label(ctx);
+        let text = if abandoned {
+            format!(
+                "A turn in {place} failed again ({reason}), so I've stopped trying and didn't answer there."
+            )
+        } else if outage {
+            format!(
+                "A turn in {place} couldn't reach my model ({reason}), so I haven't answered there yet; I'll retry when it's back."
+            )
+        } else if retryable {
+            format!(
+                "A turn in {place} hit a temporary snag ({reason}), so I haven't answered there yet; I'll retry shortly."
+            )
+        } else {
+            format!("A turn in {place} failed ({reason}), so I didn't answer there.")
+        };
+        let notice = Notice {
+            channel: conv_key(&p.transport, &owner_conversation),
+            dedupe_key: format!("away-failure:{failing}"),
+            text,
+        };
+        let Ok(NoticeOutcome::Sent { text, .. }) = self.inner.notices.admit(&notice, self.now())
+        else {
+            self.emit(
+                "failure_notice_withheld",
+                Level::Info,
+                &[("key", json!(ctx.job.key)), ("reason", json!("deduped"))],
+            );
+            return;
+        };
+        ctx.notices += 1;
+        let params = OutboundParams {
+            meta: SenseLink::blank_meta(),
+            idempotency_key: notice_key(&ctx.job.key, ctx.attempt, ctx.notices),
+            transport: p.transport.clone(),
+            conversation_id: owner_conversation,
+            thread_id: None,
+            in_reply_to: None,
+            kind: OutboundKind::Message,
+            stream_id: None,
+            text,
+            composed_ui: None,
+            attachments: Vec::new(),
+        };
+        let delivered = self.deliver_params(ctx.link, &params, None);
+        self.emit(
+            "failure_notice_to_owner",
+            Level::Info,
+            &[("key", json!(ctx.job.key)), ("delivered", json!(delivered))],
+        );
+    }
+
+    /// How a notice to the owner names the chat a turn failed in.
+    fn chat_label(&self, ctx: &Ctx<'_>) -> String {
+        let meta = &ctx.job.params.transport_meta;
+        if let Some(name) = meta
+            .get("chat_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+        {
+            return name.to_string();
+        }
+        if is_group(meta) {
+            return "a group chat".into();
+        }
+        let who = ctx
+            .sender
+            .display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .unwrap_or(&ctx.sender.external_id);
+        format!("my chat with {who}")
+    }
+
+    /// The owner's 1:1 on `transport`: the latest chat not marked a group, and not a relay,
+    /// whose sender binds to the owner's friend record (`owner_id`).
+    fn owner_chat(&self, sense_id: &str, transport: &str, owner_id: &str) -> Option<String> {
+        if transport.contains('\0') {
+            return None;
+        }
+        let binding = self.inner.config.binding(sense_id)?;
+        let sql = format!(
+            "SELECT json_extract(payload, '$.params.conversation_id') AS conversation_id, \
+             json_extract(payload, '$.params.sender_external_id') AS sender, \
+             coalesce(json_extract(payload, '$.params.transport_meta.tenant_id'), \
+             json_extract(payload, '$.params.transport_meta.tenantId')) AS tenant, \
+             MAX(seq) AS last FROM inbound_journal WHERE transport = {transport} \
+             AND coalesce(json_extract(payload, '$.params.transport_meta.is_group'), 0) <> 1 \
+             AND json_extract(payload, '$.params.transport_meta.{meta}') IS NULL \
+             GROUP BY 1, 2 ORDER BY last DESC LIMIT {limit}",
+            transport = sql_text(transport),
+            meta = relay::RELAY_META,
+            limit = OWNER_CHAT_CANDIDATES,
+        );
+        let found = self.inner.store.query_readonly(
+            &sql,
+            QueryOptions {
+                max_rows: OWNER_CHAT_CANDIDATES,
+                max_bytes: DEFAULT_QUERY_MAX_BYTES,
+            },
+        );
+        let rows = match found {
+            Ok(r) => r.rows,
+            Err(e) => {
+                self.emit(
+                    "owner_chat_unavailable",
+                    Level::Warn,
+                    &[("error", json!(e.to_string()))],
+                );
+                return None;
+            }
+        };
+        rows.into_iter().find_map(|row| {
+            let conversation = row.get("conversation_id")?.as_str()?.to_string();
+            let sender = row.get("sender")?.as_str()?;
+            let tenant = row
+                .get("tenant")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|t| !t.is_empty());
+            let bound = identity::bind_in_tenant(
+                binding,
+                self.inner.friends.as_ref(),
+                transport,
+                sender,
+                tenant,
+            )
+            .ok()?;
+            (bound.friend_id.as_deref() == Some(owner_id)).then_some(conversation)
+        })
     }
 
     /// Books the turn to be replayed once the wait after this attempt is over.

@@ -188,6 +188,7 @@ fn teams_senders_match_migrated_aad_records_within_their_tenant() {
     .unwrap();
     let bundle = BundleFriends::new(dir.path());
     let fixed = StaticFriends(vec![FriendRecord {
+        kind: None,
         id: "f3".into(),
         name: "Kim".into(),
         trust_level: Trust::Friend,
@@ -311,6 +312,7 @@ fn migrated_v1_provider_aliases_and_tenant_scoping_fail_closed() {
     let bundle = BundleFriends::new(dir.path());
     let static_dir = StaticFriends(vec![
         FriendRecord {
+            kind: None,
             id: "friend-owner".into(),
             name: "Owner".into(),
             trust_level: Trust::Family,
@@ -338,6 +340,7 @@ fn migrated_v1_provider_aliases_and_tenant_scoping_fail_closed() {
             ],
         },
         FriendRecord {
+            kind: None,
             id: "friend-peer".into(),
             name: "Peer".into(),
             trust_level: Trust::Friend,
@@ -726,4 +729,46 @@ fn group_chat_resolves_participants_through_bundle_friends() {
         group_chat(&friends, "imessage", None, &json!({"is_group": true})),
         Some(GroupChat::default())
     );
+}
+
+#[test]
+fn the_owner_is_the_one_family_human_with_a_local_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let friends_dir = dir.path().join("friends");
+    std::fs::create_dir_all(&friends_dir).unwrap();
+    let write = |file: &str, v: serde_json::Value| {
+        std::fs::write(friends_dir.join(file), serde_json::to_vec(&v).unwrap()).unwrap();
+    };
+    let record = |id: &str, kind: &str, trust: &str, providers: &[&str]| {
+        serde_json::json!({
+            "id": id,
+            "name": id,
+            "kind": kind,
+            "trustLevel": trust,
+            "externalIds": providers
+                .iter()
+                .map(|p| serde_json::json!({"provider": p, "externalId": format!("{id}-{p}")}))
+                .collect::<Vec<_>>(),
+        })
+    };
+    let bundle = BundleFriends::new(dir.path());
+    assert_eq!(bundle.owner(), None, "no records, no owner");
+
+    write(
+        "a.json",
+        record("owner", "human", "family", &["local", "imessage-handle"]),
+    );
+    write(
+        "b.json",
+        record("sibling", "human", "family", &["imessage-handle"]),
+    );
+    write("c.json", record("peer", "agent", "family", &["local"]));
+    write("d.json", record("pal", "human", "friend", &["local"]));
+    write("e.json", serde_json::json!("not a record"));
+    std::fs::write(friends_dir.join("notes.txt"), "ignored").unwrap();
+    assert_eq!(bundle.owner().map(|f| f.id), Some("owner".into()));
+    assert_eq!(bundle.records().len(), 4);
+
+    write("f.json", record("other", "human", "family", &["local"]));
+    assert_eq!(bundle.owner(), None, "two possible owners means no owner");
 }

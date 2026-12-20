@@ -184,24 +184,30 @@ fn read_result(r: ReadReply) -> ToolCallResult {
 
 /// A finished turn as v1 answered it: the agent's reply text.
 fn turn_reply(turn: TurnResult) -> ToolCallResult {
-    let mut text = turn.text.clone();
-    if text.trim().is_empty() {
-        text = match turn.status.as_str() {
-            "in_progress" => "The agent is still working on this message from an earlier \
-                              attempt; it will not run twice. Call check_response for the reply."
-                .into(),
-            _ => "(empty response)".into(),
-        };
-    }
+    // A reply that is only the NO_REPLY marker (or nothing) is never handed back as the reply.
+    let empty = ouro_core::is_silent_reply(&turn.text);
+    let reply = if empty { "" } else { turn.text.as_str() };
+    let silent = empty && turn.status != "in_progress" && turn.approval.is_none();
+    let mut text = if silent {
+        "(no reply: the agent chose not to answer this message)".to_string()
+    } else if empty && turn.status == "in_progress" {
+        "The agent is still working on this message from an earlier attempt; it will not run \
+         twice. Call check_response for the reply."
+            .to_string()
+    } else {
+        reply.to_string()
+    };
     if turn.approval.is_some() {
         text.push_str(
             "\n\n[approval required: the agent paused for its human's approval; it continues \
              once they decide in its approval surface]",
         );
     }
+    let text = text.trim_start().to_string();
     ToolCallResult::text(text).with_structured(json!({
         "status": turn.status,
-        "text": turn.text,
+        "text": reply,
+        "silent": silent,
         "approval": turn.approval,
     }))
 }
@@ -601,12 +607,29 @@ mod tests {
         })));
         let t = text(&call(&b, "send_message", json!({"message": "again"})));
         assert!(t.contains("Call check_response"), "{t}");
+    }
 
-        let b = backend(Scripted::answering(done("")));
-        assert_eq!(
-            text(&call(&b, "send_message", json!({"message": "x"}))),
-            "(empty response)"
+    #[test]
+    fn a_silent_reply_says_the_agent_chose_not_to_answer_and_never_returns_the_marker() {
+        for reply in ["", "NO_REPLY", "no_reply.", "NO_REPLY nothing to add"] {
+            let b = backend(Scripted::answering(done(reply)));
+            let out = call(&b, "send_message", json!({"message": "thanks!"}));
+            assert_ne!(out["isError"], true, "{out}");
+            let t = text(&out);
+            assert_eq!(
+                t, "(no reply: the agent chose not to answer this message)",
+                "{reply:?}"
+            );
+            assert_eq!(out["structuredContent"]["text"], "", "{reply:?}");
+            assert_eq!(out["structuredContent"]["silent"], true, "{reply:?}");
+        }
+        let out = call(
+            &backend(Scripted::answering(done("NO_REPLYING is a word"))),
+            "send_message",
+            json!({"message": "x"}),
         );
+        assert_eq!(text(&out), "NO_REPLYING is a word");
+        assert_eq!(out["structuredContent"]["silent"], false);
     }
 
     #[test]

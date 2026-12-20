@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest"
+import { spawnSync } from "child_process"
 import * as path from "path"
 
-const bench = require(path.resolve(__dirname, "../../../.github/scripts/edge-benchmark.cjs"))
+const script = path.resolve(__dirname, "../../../.github/scripts/edge-benchmark.cjs")
+const bench = require(script)
 
 describe("edge-benchmark", () => {
   it("parses run and report flags, numbers as numbers", () => {
@@ -181,6 +183,8 @@ describe("edge-benchmark ratchet", () => {
       expect(baseline.cli.wallMs).toBe(170)
       expect(baseline.install.packages).toBe(44)
       expect(baseline.host).toEqual(linuxArm)
+      fs.writeFileSync(path.join(dir, "failed.json"), JSON.stringify({ errors: ["cli: failed"] }))
+      expect(bench.readBaseline(dir).errors).toEqual(["cli: failed"])
       expect(bench.ratchetViolations(run(linuxArm, { cli: { wallMs: 175 } }), baseline)).toEqual([])
       expect(bench.ratchetViolations(run(linuxArm, { cli: { wallMs: 300 } }), baseline).map((row: { key: string }) => row.key)).toEqual(["cli.wallMs"])
     } finally {
@@ -215,12 +219,71 @@ describe("edge-benchmark ratchet", () => {
       fs.rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  it("never accepts an incomplete comparison, but still reports a standalone run", () => {
+    const fs = require("fs") as typeof import("fs")
+    const os = require("os") as typeof import("os")
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "edge-report-"))
+    const write = (name: string, data: unknown) => {
+      const file = path.join(dir, name)
+      fs.writeFileSync(file, JSON.stringify(data))
+      return file
+    }
+    const complete = run(linuxArm, { cli: { wallMs: 190, modules: 500 } })
+    const good = write("good.json", complete)
+    const partial = write("partial.json", run(linuxArm, { cli: { modules: 500 } }))
+    const failed = write("failed.json", { ...complete, errors: ["stack: failed to start"] })
+    const empty = write("empty.json", run(linuxArm, {}))
+    const report = (...args: string[]) => spawnSync(process.execPath, [script, "report", ...args], { encoding: "utf8" })
+    try {
+      const standalone = report("--current", good)
+      expect(standalone.status).toBe(0)
+      expect(standalone.stdout).toContain("No baseline yet.")
+      expect(standalone.stdout).not.toContain("Ratchet:")
+      for (const [current, baseline, reason] of [
+        [good, path.join(dir, "missing.json"), "baseline"],
+        [empty, empty, "metrics"],
+        [good, partial, "wall time"],
+        [partial, good, "wall time"],
+        [failed, good, "stack: failed to start"],
+        [good, failed, "stack: failed to start"],
+      ]) {
+        const result = report("--current", current, "--baseline", baseline, "--gate", "on", "--accepted", "label")
+        expect(result.status, reason).toBe(1)
+        expect(result.stdout).toContain(reason)
+        expect(result.stdout).not.toContain("Ratchet: holds")
+      }
+      const hold = report("--current", good, "--baseline", good, "--gate", "on")
+      expect(hold.status).toBe(0)
+      expect(hold.stdout).toContain("Ratchet: holds")
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })
 
 describe("edge-benchmark same-runner baseline", () => {
   const fs = require("fs") as typeof import("fs")
   const os = require("os") as typeof import("os")
   const linuxArm = { platform: "linux", arch: "arm64" }
+
+  it("only considers engine changes with optional change notes for skipping measurement", () => {
+    const engine = "engine/crates/core/src/lib.rs\0engine/tests/fixture.json\0"
+    const note = "changes/fix.md\0"
+    expect(bench.engineOnlyChange(2, engine)).toBe(true)
+    expect(bench.engineOnlyChange(3, note + engine)).toBe(true)
+    expect(bench.engineOnlyChange(1, note)).toBe(false)
+    for (const other of ["src/heart/daemon/ouro-entry.ts", ".github/scripts/edge-benchmark.cjs", "changes/README.md", "changes/sub/file.md"]) {
+      expect(bench.engineOnlyChange(4, `${note}${engine}${other}\0`)).toBe(false)
+    }
+  })
+
+  it("keeps measurement on missing or partial diffs, even if all visible paths are under engine", () => {
+    expect(bench.engineOnlyChange(0, "")).toBe(false)
+    expect(bench.engineOnlyChange(undefined, "engine/lib.rs\0")).toBe(false)
+    expect(bench.engineOnlyChange(2, "engine/lib.rs\0")).toBe(false)
+    expect(bench.engineOnlyChange(1, "engine/lib")).toBe(false)
+  })
 
   /** A package root whose `ouro --version` busy-waits `delayMs`, then logs its name, standing in for a built harness. */
   const fakeRoot = (dir: string, name: string, delayMs: number, log: string) => {

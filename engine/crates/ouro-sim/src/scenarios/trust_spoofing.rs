@@ -122,6 +122,7 @@ pub fn run(seed: u64) -> Result<ScenarioReport, SimFailure> {
         friend("owner", Trust::Family, "pstn-public", "+15550199"),
         // Migrated v1 friend records using legacy provider names + tenantId scoping.
         FriendRecord {
+            kind: None,
             id: "migrated-owner".into(),
             name: "Migrated Owner".into(),
             trust_level: Trust::Family,
@@ -139,6 +140,7 @@ pub fn run(seed: u64) -> Result<ScenarioReport, SimFailure> {
             ],
         },
         FriendRecord {
+            kind: None,
             id: "migrated-friend".into(),
             name: "Migrated Friend".into(),
             trust_level: Trust::Friend,

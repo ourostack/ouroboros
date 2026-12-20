@@ -12,8 +12,7 @@ RUN apt-get update \
 
 WORKDIR /src
 
-ENV CARGO_INCREMENTAL=0 \
-    RUSTFLAGS="-C debuginfo=0" \
+ENV RUSTFLAGS="-C debuginfo=0" \
     OURO_V2_VERSION="${VERSION}"
 
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./

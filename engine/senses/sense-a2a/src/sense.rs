@@ -317,6 +317,15 @@ impl SenseHandler for A2AHandler {
         let url = url::Url::parse(public).map_err(|e| {
             RpcError::new(code::TERMINAL, format!("bad public URL `{public}`: {e}"))
         })?;
+        // A machine whose own resolver can't see its public name (Tailscale in userspace
+        // networking has no MagicDNS) can't stand in for a peer; say so instead of failing.
+        let host = url.host_str().unwrap_or_default();
+        let port = url.port_or_known_default().unwrap_or(443);
+        if std::net::ToSocketAddrs::to_socket_addrs(&(host, port)).is_err() {
+            return Ok(format!(
+                "peers' view unchecked: this machine can't resolve {host}, so it can't fetch its own card the way a peer does"
+            ));
+        }
         let (did, _) = crate::server::discover_peer_card(&self.agent, &url).map_err(|e| {
             RpcError::new(
                 code::RETRYABLE,

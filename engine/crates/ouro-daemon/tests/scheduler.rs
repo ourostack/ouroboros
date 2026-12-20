@@ -1205,3 +1205,82 @@ fn control_server_autostarts_background_scheduler_and_stops_cleanly_on_drop() {
         drop_start.elapsed()
     );
 }
+
+/// A follow-up into a chat sees what was last said there, so it does not say it again.
+#[test]
+fn a_scheduled_task_into_a_chat_sees_the_recent_exchange_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "followup-agent", json!({}));
+    let t0 = parse_iso8601_utc_ms("2026-12-10T08:00:00Z").unwrap();
+    let clock = Arc::new(ManualClock::new(t0));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+
+    // Ari asks in the group at 08:00 and the agent answers there.
+    let mut ask = TurnRequest::new("teams:conv-group", "Is dinner booked for Friday?");
+    ask.transport = Some("teams".into());
+    ask.sender_name = Some("Ari".into());
+    daemon.run_turn(&ask, &SyntheticModel).unwrap();
+
+    // An hour later a follow-up about the same thing comes due for that chat, and a reminder
+    // comes due for a chat nobody has written in.
+    clock.advance(3_600_000);
+    let store = daemon.arc_store().unwrap();
+    for (id, conv, one_shot) in [
+        ("fu-dinner", "conv-group", false),
+        ("rem-new", "conv-new", true),
+    ] {
+        store
+            .create_scheduled_task(&ScheduledTask {
+                id: id.into(),
+                title: "Dinner follow-up".into(),
+                prompt: "Check whether dinner on Friday is booked and tell the group.".into(),
+                schedule: format_iso8601_utc(t0),
+                next_run_ms: Some(t0 + 3_600_000),
+                last_run_ms: None,
+                enabled: true,
+                one_shot,
+                target_sense: Some("teams".into()),
+                target_conversation_id: Some(conv.into()),
+                created_by_session: None,
+                status: "active".into(),
+                claim_token: None,
+                claimed_at_ms: None,
+                created_at_ms: Some(t0),
+                trust: Some("family".into()),
+            })
+            .unwrap();
+    }
+
+    let model = Arc::new(RecordingModel::new());
+    let scheduler = BackgroundScheduler::new(
+        Arc::clone(&daemon),
+        Arc::clone(&model) as Arc<dyn ModelExecutor>,
+        SchedulerConfig::default(),
+    );
+    scheduler.tick();
+
+    let prompts = model.prompts();
+    let followup = prompts
+        .iter()
+        .find(|p| p.contains("(id: fu-dinner)"))
+        .expect("the follow-up ran");
+    assert!(
+        followup.contains(
+            "- 60 min ago (2026-12-10T08:00:00Z), Ari: Is dinner booked for Friday?\n\
+             - 60 min ago (2026-12-10T08:00:00Z), you: synthetic reply: Is dinner booked for Friday?"
+        ),
+        "{followup}"
+    );
+    assert!(followup.contains("NO_REPLY"), "{followup}");
+    let reminder = prompts
+        .iter()
+        .find(|p| p.contains("(id: rem-new)"))
+        .expect("the reminder ran");
+    assert!(
+        reminder.contains(
+            "Recent exchange in this chat (teams:conv-new): nothing has been said there yet."
+        ),
+        "{reminder}"
+    );
+    assert!(reminder.contains("cancel_scheduled_task"), "{reminder}");
+}

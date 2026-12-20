@@ -558,6 +558,19 @@ fn the_probe_fetches_its_own_card_from_its_public_address() {
             .contains("serves another agent's card (did:key:someone-else)")
     );
 
+    let unnamed = A2AHandler::new(
+        me.clone(),
+        HashMap::new(),
+        None,
+        Arc::new(ShutdownSignal::default()),
+        Arc::new(NullSink),
+    );
+    unnamed.set_public_url("https://no-such-host.invalid:18921");
+    assert_eq!(
+        unnamed.probe().unwrap(),
+        "peers' view unchecked: this machine can't resolve no-such-host.invalid, so it can't fetch its own card the way a peer does"
+    );
+
     let gone = A2AHandler::new(
         me,
         HashMap::new(),

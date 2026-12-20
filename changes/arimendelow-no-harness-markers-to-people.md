@@ -1,0 +1,5 @@
+An agent that decides not to answer no longer leaks its `NO_REPLY` marker into the chat when it adds punctuation or a few words after it (`NO_REPLY.`, `NO_REPLY nothing to add`). Any reply that starts with the marker followed by the end of the text, a space or punctuation is treated as silence, and a streaming chat holds it back from the first letter. A word that only begins with the marker, such as `NO_REPLYING`, is still sent as an answer.
+
+`send_message` over MCP no longer hands back `NO_REPLY` as the agent's reply. When the agent chose not to answer, the reply reads "(no reply: the agent chose not to answer this message)", the structured result has empty `text` and `silent: true`, and `check_response` skips silent turns.
+
+When a reply is cut off at the output token limit, people in a chat now see only what the agent wrote, without the trailing "[reply cut off: it reached the output token limit]". Agents reading the turn, such as a parent agent reading a sub-agent's result, still get the marker, and the turn is still reported as `completed_truncated`.

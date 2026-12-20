@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -48,6 +48,9 @@ pub struct SenseLink {
     next_id: AtomicU64,
     pending: Mutex<HashMap<u64, PendingRequest>>,
     open: AtomicBool,
+    born: Instant,
+    /// When the plugin last sent a frame, in ms since `born`.
+    heard_ms: AtomicU64,
 }
 
 impl SenseLink {
@@ -69,7 +72,22 @@ impl SenseLink {
             next_id: AtomicU64::new(1),
             pending: Mutex::new(HashMap::new()),
             open: AtomicBool::new(true),
+            born: Instant::now(),
+            heard_ms: AtomicU64::new(0),
         }
+    }
+
+    /// Notes that the plugin just sent a frame.
+    pub(crate) fn heard(&self) {
+        let ms = u64::try_from(self.born.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.heard_ms.store(ms, Ordering::SeqCst);
+    }
+
+    /// How long since the plugin last sent a frame (or connected).
+    pub(crate) fn silent_for(&self) -> Duration {
+        self.born
+            .elapsed()
+            .saturating_sub(Duration::from_millis(self.heard_ms.load(Ordering::SeqCst)))
     }
 
     pub fn nonce(&self) -> &str {

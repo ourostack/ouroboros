@@ -1,0 +1,1 @@
+- A sense that hangs (stopped, deadlocked) now shows as disconnected after it sends nothing for four heartbeats (60 seconds), instead of staying "connected" forever. `ouro-v2 doctor` then turns its line red, and `ouro-v2 doctor --fix` restarts it, as it already does for a sense that crashed. This holds for every sense, since the daemon's shared sense host does it.

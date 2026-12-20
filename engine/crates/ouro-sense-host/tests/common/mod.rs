@@ -13,7 +13,12 @@ use ouro_sense_sdk::*;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-pub const T: Duration = Duration::from_secs(5);
+/// How long a test waits for the host before failing. It returns as soon as the condition
+/// holds, so it only bounds a broken run. It must outlast the host's own longest wait inside a
+/// turn, a send waiting up to 15 s for the sense's receipt (`SEND_TIMEOUT`): on a slow runner
+/// (Windows CI runs this suite ~20x slower than a laptop) a turn legitimately stays queued that
+/// long, and a shorter bound fails a correct host (#2757).
+pub const T: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub struct Recorder {
@@ -84,6 +89,7 @@ pub fn wait_for(what: &str, cond: impl Fn() -> bool) {
 
 pub fn friend(id: &str, trust: Trust, transport: &str, ext: &str) -> FriendRecord {
     FriendRecord {
+        kind: Some("human".into()),
         id: id.into(),
         name: id.into(),
         trust_level: trust,
@@ -133,20 +139,46 @@ pub fn config(dir: &std::path::Path) -> HostConfig {
     c
 }
 
-pub fn rig_with(runner: Arc<dyn TurnRunner>, tweak: impl FnOnce(&mut HostConfig)) -> Rig {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(dir.path().join("staging")).unwrap();
-    let store = ArcStore::open_bundle(dir.path()).unwrap();
-    let mut cfg = config(dir.path());
-    tweak(&mut cfg);
-    let friends = StaticFriends(vec![
-        friend("alice", Trust::Family, "chat-dm", "alice-ext"),
+/// [`friend`] with an id on this machine's own account (`local`): at Family trust, the owner.
+pub fn owner_friend(id: &str, trust: Trust, transport: &str, ext: &str) -> FriendRecord {
+    let mut f = friend(id, trust, transport, ext);
+    f.external_ids.push(ExternalId {
+        provider: "local".into(),
+        external_id: id.into(),
+        tenant_id: None,
+    });
+    f
+}
+
+/// The rig's friends. alice is the owner: the one Family human with an id on this machine's
+/// own account (`local`). erin is Family too, but not the owner.
+pub fn friends() -> Vec<FriendRecord> {
+    vec![
+        owner_friend("alice", Trust::Family, "chat-dm", "alice-ext"),
         friend("alice", Trust::Family, "chat-public", "alice-ext"),
         friend("bob", Trust::Friend, "chat-dm", "bob-ext"),
         friend("carol", Trust::Family, "phone", "+15550100"),
         friend("dana", Trust::Family, "imessage", "dana-ext"),
         friend("butler", Trust::Family, "a2a", "did:key:butler"),
-    ]);
+        friend("erin", Trust::Family, "chat-dm", "erin-ext"),
+    ]
+}
+
+pub fn rig_with(runner: Arc<dyn TurnRunner>, tweak: impl FnOnce(&mut HostConfig)) -> Rig {
+    rig_with_friends(runner, tweak, friends())
+}
+
+pub fn rig_with_friends(
+    runner: Arc<dyn TurnRunner>,
+    tweak: impl FnOnce(&mut HostConfig),
+    friends: Vec<FriendRecord>,
+) -> Rig {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("staging")).unwrap();
+    let store = ArcStore::open_bundle(dir.path()).unwrap();
+    let mut cfg = config(dir.path());
+    tweak(&mut cfg);
+    let friends = StaticFriends(friends);
     let sink = Arc::new(MemorySink::default());
     let host = Host::new(HostParts {
         config: cfg,

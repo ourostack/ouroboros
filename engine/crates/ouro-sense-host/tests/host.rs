@@ -467,6 +467,72 @@ fn a_no_reply_turn_sends_nothing_even_while_streaming_and_still_completes() {
     client.shutdown();
 }
 
+#[test]
+fn a_sentinel_followed_by_words_or_punctuation_sends_nothing_while_streaming() {
+    let rig = rig_with(
+        FnRunner::new(|_, on_delta| {
+            let text = "NO_REPLY. Nothing to add.";
+            for piece in [&text[..5], &text[5..9], &text[9..]] {
+                on_delta(piece);
+            }
+            TurnReply::from_text(text.into())
+        }),
+        |_| {},
+    );
+    let caps = Capabilities {
+        streaming_edits: true,
+        ..Capabilities::default()
+    };
+    let (client, rec) = connected(&rig, caps);
+    client.send_inbound(&dm("ack-2", "thanks!")).unwrap();
+    wait_for("turn completed", || {
+        turn_status(&rig, "chat:chat-dm:ack-2") == Some(TurnStatus::Completed)
+    });
+    assert!(
+        rec.outbound.lock().unwrap().is_empty(),
+        "silence sends nothing"
+    );
+    client.shutdown();
+}
+
+#[test]
+fn a_cut_off_reply_streams_and_lands_without_the_harness_marker() {
+    let rig = rig_with(
+        FnRunner::new(|_, on_delta| {
+            // What core streams and returns for a reply cut off at the output token limit.
+            let tail = format!("\n\n{}", ouro_core::turn::TRUNCATION_MARKER);
+            on_delta("The answer is");
+            on_delta(&tail);
+            TurnReply::from_text(format!("The answer is{tail}"))
+        }),
+        |_| {},
+    );
+    let caps = Capabilities {
+        streaming_edits: true,
+        ..Capabilities::default()
+    };
+    let (client, rec) = connected(&rig, caps);
+    client
+        .send_inbound(&dm("long-1", "explain it all"))
+        .unwrap();
+    assert!(rig.host.wait_idle(T));
+    let outs: Vec<_> = rec
+        .outbound
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|o| (o.kind, o.text.clone()))
+        .collect();
+    assert_eq!(
+        outs,
+        vec![
+            (OutboundKind::StreamStart, "The answer is".into()),
+            (OutboundKind::StreamFinal, "The answer is".into()),
+        ]
+    );
+    client.shutdown();
+}
+
 fn seed_attempted(rig: &Rig, key: &str, transport: &str, supports: bool) {
     let params = OutboundParams {
         in_reply_to: None,
@@ -640,7 +706,7 @@ fn call_control_actions_need_a_trusted_approver_and_barge_in_cancels() {
         "held until authorized"
     );
 
-    let ids = ouro_sense_host::friends::StaticFriends(vec![common::friend(
+    let ids = ouro_sense_host::friends::StaticFriends(vec![common::owner_friend(
         "carol",
         Trust::Family,
         "phone",
@@ -1566,7 +1632,7 @@ fn wait_idle_waits_for_already_answered_recovery_to_emit_before_returning() {
     let host = Host::new(HostParts {
         config: common::config(dir.path()),
         store: store.clone(),
-        friends: Arc::new(StaticFriends(vec![common::friend(
+        friends: Arc::new(StaticFriends(vec![common::owner_friend(
             "alice",
             Trust::Family,
             "chat-dm",
@@ -1785,4 +1851,37 @@ fn typing_is_renewed_for_as_long_as_a_turn_runs() {
     assert_eq!(states.last(), Some(&TypingState::Stop));
     assert_eq!(rec.texts(), vec!["done".to_string()]);
     client.shutdown();
+}
+
+#[test]
+fn a_sense_that_goes_silent_is_dropped_and_one_that_beats_stays() {
+    use ouro_sense_sdk::transport::{FrameWriter, duplex};
+    let rig = rig_with(echo_runner(), |c| c.limits.heartbeat_interval_ms = 30);
+
+    // A plugin that handshakes and then sends nothing, as a stopped or hung process does.
+    let (mut plugin, host_end) = duplex();
+    let h = rig.host.clone();
+    std::thread::spawn(move || h.serve_connection(host_end));
+    let mut out = FrameWriter::new(std::mem::replace(&mut plugin.writer, Box::new(Vec::new())));
+    out.send(&hello("voice", "tok-voice")).unwrap();
+    let start = std::time::Instant::now();
+    while !rig.host.is_connected("voice") && start.elapsed() < T {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(rig.host.is_connected("voice"));
+    while rig.host.is_connected("voice") && start.elapsed() < T {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !rig.host.is_connected("voice"),
+        "a silent sense stays connected"
+    );
+    assert!(rig.sink.names().iter().any(|n| n.ends_with("silent")));
+
+    // The SDK's heartbeat, at the host's interval, keeps a quiet sense connected.
+    let (client, _) = connect(&rig.host, "chat", "tok-chat", text_caps());
+    assert!(client.wait_connected(T));
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(rig.host.is_connected("chat"));
+    drop(plugin);
 }

@@ -44,6 +44,7 @@ use ouro_providers::{
 use ouro_sandbox::{NetworkScope, Sandbox, SandboxSpec};
 use ouro_sense_host::host::Host;
 use ouro_sense_host::media::{AttachmentError, MediaError, OutboundFile, OutboundMedia, ReadScope};
+use ouro_sense_host::relay::Relayed;
 use ouro_tools::plugins::{Lockfile, Plugin, PluginStore, load_pinned};
 use ouro_tools::skills::{Skill, SkillRegistry, SkillTools, load_bundle_skills_lenient};
 use ouro_tools::{
@@ -112,7 +113,7 @@ impl AttachmentReads {
 /// Most files one `send_message` call attaches.
 const MAX_ATTACHMENTS: usize = 10;
 /// Sessions a worker talks to the agent in over MCP (`mcp:<who>:<key>`, see `ouro-cli`'s
-/// `serve_v1`). Their messages to a chat go to the turn there (see `Host::relay`).
+/// `serve_v1`). Their messages to a chat join the turn running there, if any (see `Host::relay`).
 const WORKER_SESSION_PREFIX: &str = "mcp:";
 
 fn trust_label(trust: Trust) -> &'static str {
@@ -255,8 +256,10 @@ impl DaemonTools {
             .map_err(|e| attachment_refusal(&e))?;
         let idempotency_key =
             self.send_message_key(&ctx.session_id, call_id, &to, text, &attachments);
-        // One voice per chat: a worker's message to a chat goes to the turn there, not past it.
-        // Files can't be handed over, so a message with files is sent as before.
+        // One voice per chat: a worker's message to a chat where a turn is running joins that
+        // turn rather than landing beside its reply. With no turn there to take it, it is sent
+        // directly below, never left to a turn that might fail. Files can't be handed over, so
+        // a message with files is always sent directly.
         if ctx.session_id.starts_with(WORKER_SESSION_PREFIX) && attachments.is_empty() {
             let relayed = host.relay(
                 sense,
@@ -266,13 +269,16 @@ impl DaemonTools {
                 ctx.trust,
                 &idempotency_key,
             )?;
-            return Ok(json!({
-                "handed": true,
-                "sense": sense,
-                "conversation_id": conversation_id,
-                "status": relayed.status(),
-            })
-            .to_string());
+            if relayed != Relayed::NoRunningTurn {
+                return Ok(json!({
+                    "handed": true,
+                    "sense": sense,
+                    "conversation_id": conversation_id,
+                    "status": relayed.status(),
+                    "note": "not sent separately: the turn running in this chat took it as guidance for its reply",
+                })
+                .to_string());
+            }
         }
         let mut recorder = OutboundRecorder::new(
             &self.bundle_root,
@@ -833,7 +839,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "send_message",
-                "Send a message to a conversation through a connected sense. Files go before the text, by absolute path: images, PDF, plain text, audio or MP4, up to 25 MiB each and 10 per message, on a sense that sends files. With `in_reply_to` it answers one earlier message inline; then end your turn with NO_REPLY so it isn't answered twice. The same text to the same chat within 10 minutes is refused. From a worker's session (`mcp:`), a message to a chat goes to the turn in that chat instead, and the receipt says `handed` with a `status`; otherwise it gives `message_id` and the files sent.",
+                "Send a message to a conversation through a connected sense. Files go before the text, by absolute path: images, PDF, plain text, audio or MP4, up to 25 MiB each and 10 per message, on a sense that sends files. With `in_reply_to` it answers one earlier message inline; then end your turn with NO_REPLY so it isn't answered twice. The same text to the same chat within 10 minutes is refused. From a worker's session (`mcp:`), a text to a chat with a running turn goes to that turn, and the receipt says `handed`; otherwise the receipt gives `message_id` and the files sent.",
                 json!({
                     "type": "object",
                     "required": ["sense", "conversation_id"],

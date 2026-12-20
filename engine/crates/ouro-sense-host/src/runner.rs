@@ -12,8 +12,8 @@ use ouro_core::policy::{ApprovalAnswer, ApprovalError, ApprovalStore, PolicyEngi
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::TelemetrySink;
 use ouro_core::turn::{
-    ApprovalDisposition, TurnConfig, TurnDeps, TurnError, TurnObserver, TurnOutcome,
-    resume_turn_durable, run_turn_streaming,
+    ApprovalDisposition, TRUNCATION_MARKER, TurnConfig, TurnDeps, TurnError, TurnObserver,
+    TurnOutcome, resume_turn_durable, run_turn_streaming,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -66,23 +66,7 @@ pub struct ApprovalDecision {
     pub actor_trust: Trust,
 }
 
-pub use ouro_core::SILENT_REPLY;
-
-/// True when `text` is no answer at all: empty, whitespace, or [`SILENT_REPLY`] in any case.
-pub fn is_silent_reply(text: &str) -> bool {
-    let t = text.trim();
-    t.is_empty() || t.eq_ignore_ascii_case(SILENT_REPLY)
-}
-
-/// True while streamed `text` could still turn out to be [`SILENT_REPLY`], so a streaming sense
-/// holds it back instead of showing the sentinel as it is typed.
-pub fn may_become_silent(text: &str) -> bool {
-    let t = text.trim();
-    t.len() <= SILENT_REPLY.len()
-        && SILENT_REPLY
-            .get(..t.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(t))
-}
+pub use ouro_core::{SILENT_REPLY, is_silent_reply, may_become_silent};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TurnReply {
@@ -98,8 +82,13 @@ pub enum TurnReply {
 }
 
 impl TurnReply {
-    /// A finished turn's text as a reply: [`TurnReply::Silent`] when it says nothing.
+    /// A finished turn's text as a reply: [`TurnReply::Silent`] when it says nothing. The
+    /// cut-off marker is for agents reading the turn; people see only what the agent wrote.
     pub fn from_text(text: String) -> Self {
+        let text = match text.strip_suffix(TRUNCATION_MARKER) {
+            Some(head) => head.trim_end().to_string(),
+            None => text,
+        };
         if is_silent_reply(&text) {
             Self::Silent
         } else {
@@ -420,14 +409,32 @@ mod tests {
 
     #[test]
     fn silence_is_empty_text_or_the_sentinel_in_any_case() {
-        for text in ["", "  \n", "NO_REPLY", " no_reply\n", "No_Reply"] {
+        for text in [
+            "",
+            "  \n",
+            "NO_REPLY",
+            " no_reply\n",
+            "No_Reply",
+            "NO_REPLY.",
+            "NO_REPLY x",
+            "NO_REPLY needed",
+            "no_reply - nothing to add",
+            "NO_REPLY\n\n(thumbs up)",
+        ] {
             assert_eq!(
                 TurnReply::from_text(text.into()),
                 TurnReply::Silent,
                 "{text:?}"
             );
         }
-        for text in ["NO_REPLY needed", "no reply", "👍"] {
+        for text in [
+            "NO_REPLYING",
+            "NO_REPLY_X",
+            "NO_REPLY2",
+            "no reply",
+            "👍",
+            "Ok NO_REPLY",
+        ] {
             assert_eq!(
                 TurnReply::from_text(text.into()),
                 TurnReply::Text(text.into())
@@ -436,11 +443,35 @@ mod tests {
     }
 
     #[test]
-    fn streamed_text_may_become_silent_only_while_it_prefixes_the_sentinel() {
-        for text in ["", " ", "N", "no_", "  NO_REPL", "NO_REPLY", "NO_REPLY\n"] {
+    fn a_cut_off_reply_reaches_people_without_the_harness_marker() {
+        use ouro_core::turn::TRUNCATION_MARKER;
+        assert_eq!(
+            TurnReply::from_text(format!("The answer is\n\n{TRUNCATION_MARKER}")),
+            TurnReply::Text("The answer is".into())
+        );
+        assert_eq!(
+            TurnReply::from_text(TRUNCATION_MARKER.into()),
+            TurnReply::Silent
+        );
+    }
+
+    #[test]
+    fn streamed_text_is_held_back_while_it_prefixes_the_sentinel_or_is_already_silent() {
+        for text in [
+            "",
+            " ",
+            "N",
+            "no_",
+            "  NO_REPL",
+            "NO_REPLY",
+            "NO_REPLY\n",
+            "NO_REPLY.",
+            "NO_REPLY x",
+            "NO_REPLY needed",
+        ] {
             assert!(may_become_silent(text), "{text:?}");
         }
-        for text in ["Nope", "NO_REPLY.", "NO_REPLY x", "👍", "x"] {
+        for text in ["Nope", "NO_REPLYING", "NO_REPLY_", "👍", "x"] {
             assert!(!may_become_silent(text), "{text:?}");
         }
     }
