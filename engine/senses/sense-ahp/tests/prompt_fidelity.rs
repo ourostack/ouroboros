@@ -579,9 +579,10 @@ fn a_picture_with_no_words_is_staged_checked_by_the_host_and_seen_by_the_model()
     assert_eq!(picture.original, files[0].canonicalize().unwrap());
     // The model was told about it: the turn's only words are the host's note for it.
     let note = format!(
-        "[attachment {} \"whiteboard.png\" image/png {} bytes]",
+        "[attachment {} \"whiteboard.png\" image/png {} bytes at {}]",
         picture.handle,
-        PNG.len()
+        PNG.len(),
+        picture.original.display()
     );
     assert_eq!(req.text.trim(), note);
     assert_eq!(model.call_count(), 1);
@@ -619,15 +620,15 @@ fn an_attachment_that_cannot_be_used_is_refused_alone_and_noted_with_words() {
     let model = echo_model();
     let rig = Rig::start(Arc::new(core_runner(model.clone(), Arc::new(NoTools))));
     let mut app = Ws::client(rig.addr());
-    let archive = inline_file("notes.zip", "application/zip", b"PK\x03\x04synthetic");
+    let archive = inline_file("fake.png", "image/png", b"not a picture");
 
     // Alone, it is refused with the reason, and nothing reaches the host.
     let r = app.dispatch(1, prompt("t1", "", std::slice::from_ref(&archive)));
     let error = r["error"]["message"].as_str().unwrap_or_default();
     assert!(
         error.contains(
-            "the prompt has no text and none of its attachments can be used: \"notes.zip\" its \
-             type application/zip is not supported"
+            "the prompt has no text and none of its attachments can be used: \"fake.png\" its \
+             content is not the image/png it claims to be"
         ),
         "{r}"
     );
@@ -641,14 +642,14 @@ fn an_attachment_that_cannot_be_used_is_refused_alone_and_noted_with_words() {
     let seen = model.requests()[0].messages.last().unwrap().text();
     assert_eq!(
         seen,
-        "can you open this?\n[attachment \"notes.zip\" not forwarded: its type \
-         application/zip is not supported]"
+        "can you open this?\n[attachment \"fake.png\" could not be received: its content \
+         is not the image/png it claims to be]"
     );
     let sent = rig.journaled("t2").unwrap();
     assert!(sent.attachments.is_empty());
     assert_eq!(
         sent.transport_meta["attachment_errors"][0]["reason"],
-        "its type application/zip is not supported"
+        "its content is not the image/png it claims to be"
     );
     assert!(!rig.staging().exists(), "nothing was staged");
     rig.shutdown();

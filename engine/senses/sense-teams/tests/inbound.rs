@@ -169,12 +169,15 @@ fn typing_and_conversation_updates_are_ignored_but_acknowledged() {
 }
 
 #[test]
-fn attachments_are_staged_with_cap_and_allowlist() {
+fn attachments_of_any_type_are_staged_within_the_cap() {
     let fake = Fake::start();
     fake.serve_file("/files/report.pdf", b"%PDF-synthetic");
     fake.serve_file("/files/tool.exe", b"MZ");
     fake.serve_file("/files/big.png", &[0u8; 4096]);
-    fake.serve_file("/v3/attachments/img1/views/original", b"\x89PNGsynthetic");
+    fake.serve_file(
+        "/v3/attachments/img1/views/original",
+        b"\x89PNG\r\n\x1a\nsynthetic",
+    );
     let r = rig(&[], true, 1024);
     let mut act = message(&fake.url, "att1", "see files");
     act["attachments"] = json!([
@@ -195,7 +198,7 @@ fn attachments_are_staged_with_cap_and_allowlist() {
         .iter()
         .map(|a| a.name.clone().unwrap())
         .collect();
-    assert_eq!(names, ["report.pdf", "shot.png"]);
+    assert_eq!(names, ["report.pdf", "tool.exe", "shot.png"]);
     let pdf = &p.attachments[0];
     assert_eq!(pdf.handle, "attachment:teams:att1-0");
     assert_eq!(pdf.mime, "application/pdf");
@@ -204,15 +207,9 @@ fn attachments_are_staged_with_cap_and_allowlist() {
     assert!(path.starts_with(r.staging.path().to_str().unwrap()));
     assert_eq!(std::fs::read(&path).unwrap(), b"%PDF-synthetic");
     let errors = p.transport_meta["attachment_errors"].as_array().unwrap();
-    assert_eq!(errors.len(), 2);
+    assert_eq!(errors.len(), 1);
     assert!(
         errors[0]["reason"]
-            .as_str()
-            .unwrap()
-            .contains("not allowed")
-    );
-    assert!(
-        errors[1]["reason"]
             .as_str()
             .unwrap()
             .contains("larger than")
@@ -498,7 +495,10 @@ fn inline_images_stage_wildcard_mimes_magic_bytes_html_img_and_401_retry() {
     // Disguised executable rejected cleanly into attachment_errors.
     let errs = p.transport_meta["attachment_errors"].as_array().unwrap();
     assert_eq!(errs.len(), 1);
-    assert!(errs[0]["reason"].as_str().unwrap().contains("not allowed"));
+    assert_eq!(
+        errs[0]["reason"],
+        "its content is not the image/* it claims to be"
+    );
     // 401 triggered a single token refresh.
     assert_eq!(tokens.0.load(Ordering::SeqCst), 2);
 }

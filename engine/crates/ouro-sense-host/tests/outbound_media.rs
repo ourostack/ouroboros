@@ -608,7 +608,10 @@ fn sniffing_knows_the_formats_senses_send() {
         (ftyp(b"hevc"), Some("image/heic")),
         (ftyp(b"M4A "), Some("audio/mp4")),
         (ftyp(b"isom"), Some("video/mp4")),
-        (ftyp(b"qt  "), None),
+        (ftyp(b"qt  "), Some("video/quicktime")),
+        (ftyp(b"3gp4"), Some("video/3gpp")),
+        (ftyp(b"avif"), None),
+        (b"\x1a\x45\xdf\xa3\x01\0\0\0".to_vec(), Some("video/webm")),
         (b"ID3\x04\0\0".to_vec(), Some("audio/mpeg")),
         (b"plain".to_vec(), None),
     ];

@@ -27,13 +27,18 @@ pub fn sniff_mime(head: &[u8]) -> Option<&'static str> {
     if head.len() >= 12 && &head[4..8] == b"ftyp" {
         // An ISO media file says what it holds by its brand: an iPhone voice note is `M4A `.
         return match &head[8..12] {
-            b"heic" | b"heix" | b"hevc" | b"hevx" | b"heim" | b"heis" | b"mif1" | b"msf1" => {
-                Some("image/heic")
-            }
+            b"heic" | b"heix" | b"hevc" | b"hevx" | b"heim" | b"heis" | b"hevm" | b"hevs"
+            | b"mif1" | b"msf1" => Some("image/heic"),
             b"M4A " | b"M4B " | b"M4P " => Some("audio/mp4"),
             b"isom" | b"iso2" | b"mp41" | b"mp42" | b"avc1" | b"M4V " => Some("video/mp4"),
+            // An iPhone video is QuickTime.
+            b"qt  " => Some("video/quicktime"),
+            b"3gp4" | b"3gp5" | b"3gp6" | b"3g2a" => Some("video/3gpp"),
             _ => None,
         };
+    }
+    if head.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        return Some("video/webm");
     }
     if head.starts_with(b"caff") {
         return Some("audio/x-caf");
@@ -83,6 +88,10 @@ pub fn mime_for_extension(ext: &str) -> Option<&'static str> {
             "amr" => "audio/amr",
             "wav" => "audio/wav",
             "mp4" | "m4v" => "video/mp4",
+            "mov" => "video/quicktime",
+            "webm" => "video/webm",
+            "3gp" | "3g2" => "video/3gpp",
+            "vcf" => "text/vcard",
             _ => return None,
         },
     )
@@ -106,6 +115,10 @@ pub fn extension_for_mime(mime: &str) -> &'static str {
         "audio/amr" => "amr",
         "audio/wav" => "wav",
         "video/mp4" => "mp4",
+        "video/quicktime" => "mov",
+        "video/webm" => "webm",
+        "video/3gpp" => "3gp",
+        "text/vcard" => "vcf",
         _ => "bin",
     }
 }

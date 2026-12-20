@@ -83,7 +83,8 @@ impl IMessageConfig {
             webhook_secret: webhook_secret.into(),
             staging_dir,
             allow_loopback_http: is_loopback_http_url(server_url),
-            max_attachment_bytes: 10 * 1024 * 1024,
+            // A minute of iPhone video is tens of megabytes.
+            max_attachment_bytes: 100 * 1024 * 1024,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             outbound: OutboundConfig::default(),
         }

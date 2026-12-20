@@ -22,10 +22,20 @@ pub trait Transcriber: Send + Sync + fmt::Debug {
 
 /// The line the turn carries for one voice note, whatever happened to its transcript.
 pub fn voice_note_line(result: &Result<String, String>) -> String {
+    transcript_line("voice note", result)
+}
+
+/// The line the turn carries for the speech in `what` (a voice note, a video's sound).
+pub fn transcript_line(what: &str, result: &Result<String, String>) -> String {
     match result {
-        Ok(text) if !text.trim().is_empty() => format!("{VOICE_NOTE_PREFIX}{}", text.trim()),
-        Ok(_) => "[voice note: no speech heard]".into(),
-        Err(why) => format!("[voice note: no transcript, {why}]"),
+        Ok(text) if !text.trim().is_empty() => {
+            format!(
+                "{what} (machine transcript; may mishear words): {}",
+                text.trim()
+            )
+        }
+        Ok(_) => format!("[{what}: no speech heard]"),
+        Err(why) => format!("[{what}: no transcript, {why}]"),
     }
 }
 
@@ -45,6 +55,16 @@ const MODELS: [&str; 2] = ["ggml-large-v3-turbo-q5_0.bin", "ggml-base.en.bin"];
 /// Where tools are looked for besides `PATH`, which a launchd job may not carry.
 const TOOL_DIRS: [&str; 3] = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"];
 
+/// `PATH`'s folders, then [`TOOL_DIRS`].
+pub(crate) fn tool_dirs() -> Vec<PathBuf> {
+    std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+        .unwrap_or_default()
+        .into_iter()
+        .chain(TOOL_DIRS.iter().map(PathBuf::from))
+        .collect()
+}
+
 #[derive(Debug, Clone)]
 pub struct WhisperCpp {
     pub whisper_cli: PathBuf,
@@ -58,14 +78,7 @@ impl WhisperCpp {
     /// Finds `whisper-cli`, a converter and a model (in the first of `model_dirs` holding one),
     /// or says which is missing.
     pub fn discover(model_dirs: &[PathBuf]) -> Result<Self, String> {
-        let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
-            .map(|p| std::env::split_paths(&p).collect())
-            .unwrap_or_default();
-        let dirs: Vec<PathBuf> = path_dirs
-            .into_iter()
-            .chain(TOOL_DIRS.iter().map(PathBuf::from))
-            .collect();
-        Self::discover_in(model_dirs, &dirs)
+        Self::discover_in(model_dirs, &tool_dirs())
     }
 
     /// [`Self::discover`] looking for tools only in `tool_dirs`.
@@ -156,11 +169,11 @@ impl Transcriber for WhisperCpp {
 }
 
 /// What went wrong running a tool, and whether it was stopped at the timeout.
-struct Failure(String, bool);
+pub(crate) struct Failure(pub(crate) String, bool);
 
 /// Runs `program` to the end or `timeout`, its output in files (a pipe that fills would stall
 /// it). Returns what it printed, or what went wrong in a few words.
-fn run(
+pub(crate) fn run(
     program: &Path,
     args: &[OsString],
     timeout: Duration,
