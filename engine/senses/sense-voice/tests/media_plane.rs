@@ -10,7 +10,7 @@ use base64::engine::general_purpose::STANDARD;
 use ouro_sense_sdk::testing::MockHost;
 use ouro_sense_sdk::{
     ActionAuthorize, ActionName, ActionRequest, Decision, Frame, Limits, MemorySink, NullSink,
-    OutboundKind, OutboundParams, code, method, now_ms,
+    OutboundKind, OutboundParams, RpcError, code, method, now_ms,
 };
 use ouro_voice_sense::control::{dtmf_mulaw, voice_action_capabilities};
 use ouro_voice_sense::reconnect::ReconnectConfig;
@@ -20,13 +20,13 @@ use sense_voice::bridge::{
 use sense_voice::http::{Incoming, read_request, write_response};
 use sense_voice::media_stream::websocket_accept;
 use sense_voice::twilio::compute_twilio_signature;
-use sense_voice::{CallControlSink, UnconfiguredCallControl, VoiceConfig, VoiceSense};
+use sense_voice::{CallControlSink, CallLeg, UnconfiguredCallControl, VoiceConfig, VoiceSense};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use support::{recv_response, voiced_frames, wait_until};
@@ -312,7 +312,11 @@ impl TwilioPeer {
 
     /// Whether the sense closed the stream.
     fn closed(&mut self) -> bool {
-        let deadline = Instant::now() + WAIT;
+        self.closed_within(WAIT)
+    }
+
+    fn closed_within(&mut self, wait: Duration) -> bool {
+        let deadline = Instant::now() + wait;
         while Instant::now() < deadline {
             match self.ws.read() {
                 Ok(Message::Close(_)) => return true,
@@ -930,6 +934,78 @@ fn a_model_that_cannot_be_reached_ends_the_call_instead_of_leaving_dead_air() {
             .any(|e| e.name == "media_attach_failed" && e.attrs["call_id"] == "CA4")
     );
     assert_eq!(sense.handler().active_calls(), 0);
+    sense.stop();
+}
+
+/// An actuator whose `detach` says it was entered, then holds the stream's thread there until
+/// the test lets it go, so the test can look at the call mid-teardown.
+struct HeldDetach {
+    entered: Mutex<Sender<String>>,
+    release: Mutex<Receiver<()>>,
+}
+
+impl CallControlSink for HeldDetach {
+    fn media_actuator(&self) -> Option<&str> {
+        Some("held-detach")
+    }
+    fn attach(&self, _leg: CallLeg) -> Result<(), RpcError> {
+        Ok(())
+    }
+    fn detach(&self, call_id: &str) {
+        let _ = self.entered.lock().unwrap().send(call_id.into());
+        let _ = self.release.lock().unwrap().recv_timeout(WAIT);
+    }
+    fn speak(&self, _: &str, _: &str, _: &str) -> Result<(), RpcError> {
+        Ok(())
+    }
+    fn forward_caller_audio(
+        &self,
+        _: &str,
+        _: &ouro_voice_sense::reconnect::AudioChunk,
+    ) -> Result<(), RpcError> {
+        Ok(())
+    }
+    fn cancel_response(&self, _: &str, _: &Value, _: Option<&Value>) -> Result<(), RpcError> {
+        Ok(())
+    }
+    fn send_dtmf(&self, _: &str, _: &str) -> Result<(), RpcError> {
+        Ok(())
+    }
+    fn transfer_call(&self, _: &str, _: &str, _: bool) -> Result<(), RpcError> {
+        Ok(())
+    }
+    fn hangup(&self, _: &str, _: &str) -> Result<(), RpcError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn the_sense_ends_a_call_before_it_closes_the_stream() {
+    let (entered_tx, entered) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    let control = Arc::new(HeldDetach {
+        entered: Mutex::new(entered_tx),
+        release: Mutex::new(release_rx),
+    });
+    let (_host, sense, _audio) = start_sense(control, Arc::new(MemorySink::default()));
+    let mut caller = dial_in(sense.local_addr().unwrap(), "CA6");
+    assert!(wait_until(WAIT, || sense.handler().active_calls() == 1));
+
+    // A second `start` without a token is refused, so the sense closes the stream itself
+    // while the call is still registered and attached.
+    caller.send(&json!({"event": "start", "start": {"callSid": "CA6", "streamSid": "MZ1"}}));
+    assert_eq!(entered.recv_timeout(WAIT).unwrap(), "CA6");
+
+    // Teardown is under way and held at `detach`: the call is already over, and the caller
+    // has not been told the stream closed.
+    assert_eq!(sense.handler().active_calls(), 0);
+    assert!(
+        !caller.closed_within(Duration::from_millis(250)),
+        "the stream closed before the call's teardown finished"
+    );
+
+    release.send(()).unwrap();
+    assert!(caller.closed());
     sense.stop();
 }
 
