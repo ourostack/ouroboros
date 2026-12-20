@@ -7,13 +7,13 @@
 pub mod breaker;
 pub mod exec;
 pub mod hooks;
-pub mod keep_in_touch;
 pub mod message;
 pub mod policy;
 pub mod redact;
 pub mod subagent;
 pub mod telemetry;
 pub mod turn;
+pub mod waiting;
 
 pub use exec::*;
 pub use message::*;
