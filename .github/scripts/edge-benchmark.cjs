@@ -24,6 +24,7 @@ const http = require("http")
 const os = require("os")
 const path = require("path")
 const { spawn, spawnSync } = require("child_process")
+const { isChangeNotePath } = require("../../scripts/release-paths.cjs")
 
 const PRELOAD = path.join(__dirname, "edge-benchmark-preload.cjs")
 const CLI_RUNNER = path.join(__dirname, "edge-benchmark-cli.cjs")
@@ -32,6 +33,20 @@ const VAULT_EMAIL = "edgebench@ouro.bot"
 const VAULT_SECRET = "Benchmark1!"
 const MODEL = "claude-sonnet-4.6"
 const FAKES = new Set(["bw", "security", "secret-tool"])
+
+// Compare the exact trees pack uses. A rename out of the CLI must expose its deleted path too.
+function mergeDiff() {
+  if (spawnSync("git", ["rev-parse", "--verify", "HEAD^2"]).status !== 0) return ""
+  const diff = spawnSync("git", ["diff", "--name-only", "-z", "--no-renames", "--ignore-submodules=none", "HEAD^1", "HEAD", "--"], { encoding: "utf8" })
+  return diff.status === 0 ? diff.stdout : ""
+}
+
+function engineOnlyChange(changedFiles, diff = mergeDiff()) {
+  if (!diff.endsWith("\0")) return false
+  const paths = diff.slice(0, -1).split("\0")
+  const inEngine = (file) => file.startsWith("engine/")
+  return paths.length === changedFiles && paths.some(inEngine) && paths.every((file) => inEngine(file) || isChangeNotePath(file))
+}
 
 // ── pure helpers (unit-tested) ─────────────────────────────────────────────
 
@@ -927,4 +942,4 @@ if (require.main === module) {
   })
 }
 
-module.exports = { SOCKET_POLL_MS, parseArgs, interleaveOrder, runSides, measureCli, unixSocketPath, median, medianBaseline, readBaseline, parsePsTable, processRole, treePids, procField, latestSnapshots, topPackages, compare, renderReport, formatValue, metricValue, METRICS, ratchetLimit, ratchetViolations, renderRatchet, report }
+module.exports = { SOCKET_POLL_MS, engineOnlyChange, parseArgs, interleaveOrder, runSides, measureCli, unixSocketPath, median, medianBaseline, readBaseline, parsePsTable, processRole, treePids, procField, latestSnapshots, topPackages, compare, renderReport, formatValue, metricValue, METRICS, ratchetLimit, ratchetViolations, renderRatchet, report }
