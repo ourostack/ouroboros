@@ -199,11 +199,10 @@ describe("npm trusted-publisher repair", () => {
 
   it("waits for the owner's approval as npm does and returns the one-time password", async () => {
     const statuses = [202, 202, 200]
-    const seen: Array<{ url: string; auth: string }> = []
+    const seen: string[] = []
     const otp = await waitForApproval("https://registry.npmjs.org/-/v1/done?authId=1", {
-      run: () => ok("session-token\n"),
-      fetchImpl: async (url: string, init: { headers: Record<string, string> }) => {
-        seen.push({ url, auth: init.headers.Authorization })
+      fetchImpl: async (url: string) => {
+        seen.push(url)
         const status = statuses.shift()!
         return { status, json: async () => ({ token: "otp-1" }) }
       },
@@ -211,11 +210,11 @@ describe("npm trusted-publisher repair", () => {
     })
     expect(otp).toBe("otp-1")
     expect(seen).toHaveLength(3)
-    expect(seen[0]).toEqual({ url: "https://registry.npmjs.org/-/v1/done?authId=1", auth: "Bearer session-token" })
+    expect(seen[0]).toBe("https://registry.npmjs.org/-/v1/done?authId=1")
   })
 
   it("stops waiting on an npm error or when the owner never approves", async () => {
-    const options = (status: number) => ({ run: () => ok("t"), fetchImpl: async () => ({ status, json: async () => ({}) }), sleep: async () => {}, attempts: 2 })
+    const options = (status: number) => ({ fetchImpl: async () => ({ status, json: async () => ({}) }), sleep: async () => {}, attempts: 2 })
     await expect(waitForApproval("https://done", options(500))).rejects.toThrow("npm's approval check failed: HTTP 500")
     await expect(waitForApproval("https://done", options(202))).rejects.toThrow("did not approve within")
   })

@@ -117,11 +117,13 @@ function approvalRequest(stdout) {
   }
 }
 
-/** Waits for the owner to approve, as npm itself does, and returns the one-time password npm hands back. */
-async function waitForApproval(doneUrl, { run = runCommand, fetchImpl = fetch, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), attempts = 300 } = {}) {
-  const token = run([...NPM, "config", "get", `//${new URL(REGISTRY).host}/:_authToken`]).stdout.trim()
+/**
+ * Waits for the owner to approve, as npm itself does, and returns the one-time password npm hands back. The done URL's
+ * id is its only key: it answers the same with or without the session token (checked 2026-12-20).
+ */
+async function waitForApproval(doneUrl, { fetchImpl = fetch, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), attempts = 300 } = {}) {
   for (let attempt = 0; attempt < attempts; attempt++) {
-    const response = await fetchImpl(doneUrl, { headers: { Authorization: `Bearer ${token}` } })
+    const response = await fetchImpl(doneUrl)
     if (response.status === 200) return (await response.json()).token
     if (response.status !== 202) throw new Error(`npm's approval check failed: HTTP ${response.status}`)
     await sleep(2000)
