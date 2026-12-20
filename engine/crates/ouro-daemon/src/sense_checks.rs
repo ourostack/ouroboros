@@ -245,14 +245,18 @@ fn verdict(
         .last_inbound_ms
         .filter(|&t| activity.last_reply_ms.is_none_or(|r| r < t))
         .map(|t| now_ms.saturating_sub(t));
-    if CHAT_SENSES.contains(&id) && waited.is_some_and(|w| w >= UNANSWERED_AFTER_MS) {
-        let turn = match activity.latest_turn.as_deref() {
-            Some("running") => "its turn is still running",
-            Some("pending") => "its turn is still waiting to run",
-            Some("abandoned") => "its turn failed and was given up on",
-            Some("completed") => "its turn finished without a reply",
-            _ => "no turn started for it",
-        };
+    // A completed turn is an answer, even a deliberately silent one (`NO_REPLY`).
+    let turn = match activity.latest_turn.as_deref() {
+        Some("completed") => None,
+        Some("running") => Some("its turn is still running"),
+        Some("pending") => Some("its turn is still waiting to run"),
+        Some("abandoned") => Some("its turn failed and was given up on"),
+        _ => Some("no turn started for it"),
+    };
+    if let Some(turn) = turn
+        && CHAT_SENSES.contains(&id)
+        && waited.is_some_and(|w| w >= UNANSWERED_AFTER_MS)
+    {
         return red(
             format!(
                 "the latest message came in {} ago and has no reply; {turn}",
@@ -303,14 +307,16 @@ pub fn read_activity(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
         return SenseActivity::default();
     }
     let cutoff = now_ms.saturating_sub(SEND_UNCONFIRMED_AFTER_MS);
-    let ours = format!(
-        "action = 'sense.outbound' AND (idempotency_key LIKE 'out:{id}:%' \
-         OR idempotency_key LIKE 'tool:send_message:{id}:%')"
-    );
+    // Keys carry the sense id (`<id>:<transport>:...` in, `out:<id>:...` out); a payload's
+    // `transport` need not be the id (sense-voice says `voice_pstn`). `send_message` keys name
+    // the calling session, not where the message went, so only the host's own sends count.
+    let like = id.replace('_', "\\_");
+    let ours =
+        format!("action = 'sense.outbound' AND idempotency_key LIKE 'out:{like}:%' ESCAPE '\\'");
     let sql = format!(
         "WITH latest AS ( \
            SELECT idempotency_key AS k, received_at_ms AS at FROM inbound_journal \
-           WHERE transport = '{id}' AND NOT EXISTS ( \
+           WHERE idempotency_key LIKE '{like}:%' ESCAPE '\\' AND NOT EXISTS ( \
              SELECT 1 FROM json_each(COALESCE(json_extract(payload, '$.params.content_blocks'), '[]')) \
              WHERE json_extract(value, '$.kind') IN ('reaction', 'approval_answer')) \
            ORDER BY seq DESC LIMIT 1 \
@@ -378,12 +384,12 @@ mod tests {
         (ArcStore::open(&db).unwrap(), db)
     }
 
-    fn inbound(arc: &ArcStore, sense: &str, key: &str, kind: &str, at: u64) {
-        let payload = json!({"sense_id": sense, "key": key,
+    fn inbound(arc: &ArcStore, transport: &str, key: &str, kind: &str, at: u64) {
+        let payload = json!({"key": key,
             "params": {"content_blocks": [{"kind": kind, "text": "hi"}]}});
         arc.record_inbound(
             &InboundEvent {
-                transport: sense,
+                transport,
                 idempotency_key: key,
                 payload: &payload,
             },
@@ -458,12 +464,26 @@ mod tests {
                    "a2a": {"enabled": true}, "mail": {"enabled": false}}),
         );
         let (arc, db) = store(&b);
-        inbound(&arc, "imessage", "im:1", "text", NOW - 30 * MIN);
-        reply(&arc, "tool:send_message:imessage:x:1", NOW - 29 * MIN, true);
+        inbound(
+            &arc,
+            "imessage",
+            "imessage:imessage:1",
+            "text",
+            NOW - 30 * MIN,
+        );
+        reply(&arc, "out:imessage:imessage:1", NOW - 29 * MIN, true);
+        // A send_message key names the session that called it, not where it went: not counted.
+        reply(&arc, "tool:send_message:imessage:x:1", NOW - 2 * MIN, true);
         // A heart on the reply wants no answer.
-        inbound(&arc, "imessage", "im:2", "reaction", NOW - 20 * MIN);
+        inbound(
+            &arc,
+            "imessage",
+            "imessage:imessage:2",
+            "reaction",
+            NOW - 20 * MIN,
+        );
         // Another agent's FYI needs no answer either.
-        inbound(&arc, "a2a", "a2a:1", "text", NOW - 60 * MIN);
+        inbound(&arc, "a2a", "a2a:a2a:1", "text", NOW - 60 * MIN);
         let l = live(json!([connected("imessage"), connected("a2a")]), false);
 
         let verdicts = run(&b, &db, Some(&l));
@@ -481,6 +501,54 @@ mod tests {
         assert_eq!(
             verdicts[1].says,
             "connected; last message 30 min ago, last reply 29 min ago"
+        );
+    }
+
+    #[test]
+    fn a_turn_that_chose_silence_is_answered_and_keys_not_transports_name_the_sense() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = bundle(
+            dir.path(),
+            json!({"teams": {"enabled": true}, "voice": {"enabled": true},
+                   "a_b": {"enabled": true}}),
+        );
+        let (arc, db) = store(&b);
+        // "thanks!" in a group chat: the turn completed with NO_REPLY, and that is an answer.
+        inbound(&arc, "teams", "teams:teams:thanks", "text", NOW - 40 * MIN);
+        arc.begin_turn("teams:teams:thanks", 3, NOW - 40 * MIN)
+            .unwrap();
+        arc.complete_turn("teams:teams:thanks").unwrap();
+        // sense-voice records its calls under the transport `voice_pstn`.
+        inbound(
+            &arc,
+            "voice_pstn",
+            "voice:voice_pstn:call",
+            "text",
+            NOW - 5 * MIN,
+        );
+        // `_` in a sense id is not a LIKE wildcard: aXb's message is not a_b's.
+        inbound(&arc, "aXb", "aXb:aXb:1", "text", NOW - 5 * MIN);
+        let l = live(
+            json!([connected("teams"), connected("voice"), connected("a_b")]),
+            false,
+        );
+
+        let verdicts = run(&b, &db, Some(&l));
+        let says: Vec<(&str, &str)> = verdicts
+            .iter()
+            .map(|v| (v.sense.as_str(), v.says.as_str()))
+            .collect();
+        assert!(verdicts.iter().all(SenseVerdict::ok), "{says:?}");
+        assert_eq!(
+            says,
+            [
+                ("a_b", "connected; nothing in or out yet"),
+                (
+                    "teams",
+                    "connected; last message 40 min ago, no replies yet"
+                ),
+                ("voice", "connected; last message 5 min ago, no replies yet"),
+            ]
         );
     }
 

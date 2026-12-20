@@ -80,6 +80,13 @@ const RUNTIME_CODES: [&str; 5] = [
     imessage_health::codes::RUNTIME_STATE_UNREADABLE,
 ];
 
+/// Lane findings that mean turns can't run on the lane as written.
+const LANE_RED_CODES: [&str; 3] = [
+    "model_not_offered",
+    "lane_missing",
+    "provider_model_missing",
+];
+
 /// The report's lines, read from its JSON alone.
 pub(crate) fn lines(data: &Value) -> Vec<Line> {
     let empty = Vec::new();
@@ -117,28 +124,36 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
         let l = &data["lanes"][name];
         format!("{name} {}/{}", text(&l["provider"]), text(&l["model"]))
     };
+    // Red only when turns can't run on the lane as written; a lane option that falls back to its
+    // default (`lane_option_invalid`) or an old key name is a note to tidy.
     let lane_red: Vec<&Value> = diagnostics
         .iter()
         .filter(finding)
         .filter(|d| {
             let code = text(&d["code"]);
-            code == "model_not_offered"
-                || code.starts_with("lane_")
-                || code.starts_with("provider_")
+            LANE_RED_CODES.contains(&code.as_str())
+                || (d["severity"] == "error"
+                    && (code.starts_with("lane_") || code.starts_with("provider_")))
         })
         .collect();
+    let says_incomplete = lane_red.iter().any(|d| {
+        matches!(
+            d["code"].as_str(),
+            Some("lane_missing" | "provider_model_missing")
+        )
+    });
     let incomplete = ["outward", "inner"]
         .into_iter()
         .filter(|l| data["lanes"][l]["complete"] == json!(false))
         .collect::<Vec<_>>();
-    if lane_red.is_empty() && incomplete.is_empty() {
+    if lane_red.is_empty() && incomplete.is_empty() && data["lanes"].is_object() {
         out.push(Line::green(
             "lanes",
             format!("{}, {}", lane("outward"), lane("inner")),
         ));
     } else {
         out.extend(lane_red.iter().map(|d| Line::red("lanes", d)));
-        for l in incomplete.into_iter().filter(|_| lane_red.is_empty()) {
+        for l in incomplete.into_iter().filter(|_| !says_incomplete) {
             out.push(Line {
                 area: "lanes".into(),
                 ok: false,
@@ -151,10 +166,13 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
         }
     }
 
+    // A send with no receipt is already red on its sense's line; one problem, one red line.
+    let sends_on_a_sense = sense_codes.contains(&"sense_sends_unconfirmed");
     let work: Vec<&Value> = diagnostics
         .iter()
         .filter(finding)
         .filter(|d| RUNTIME_CODES.contains(&d["code"].as_str().unwrap_or_default()))
+        .filter(|d| !(sends_on_a_sense && d["code"] == "outbound_send_unresolved"))
         .collect();
     if work.is_empty() {
         out.push(Line::green("work", "nothing stuck"));
@@ -166,6 +184,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
         !sense_codes.contains(&code.as_str())
             && !code.starts_with("imessage_")
             && !RUNTIME_CODES.contains(&code.as_str())
+            && code != "outbound_send_unresolved"
             && !lane_red.iter().any(|l| l["code"] == d["code"])
     };
     let errors: Vec<&Value> = diagnostics
@@ -227,20 +246,23 @@ pub(crate) fn render(agent: &str, lines: &[Line]) -> Vec<String> {
     };
     let width = lines.iter().map(|l| l.area.len()).max().unwrap_or(0);
     let mut out = vec![head];
-    for l in lines {
-        let mut row = format!(
-            "  {:<width$}  {:<5}  {}",
-            l.area,
-            if l.ok { "green" } else { "red" },
-            l.says.trim_end_matches('.')
-        );
-        if let Some(fix) = &l.fix {
-            let actor = l.actor.as_deref().unwrap_or("agent-runnable");
-            row.push_str(&format!(". Fix ({actor}): {fix}"));
-        }
-        out.push(row);
-    }
+    out.extend(lines.iter().map(|l| format!("  {}", row(l, width))));
     out
+}
+
+/// One line's text: `area  green|red  says[. Fix (actor): fix]`, the area padded to `width`.
+pub(crate) fn row(l: &Line, width: usize) -> String {
+    let mut row = format!(
+        "{:<width$}  {:<5}  {}",
+        l.area,
+        if l.ok { "green" } else { "red" },
+        l.says.trim_end_matches('.')
+    );
+    if let Some(fix) = &l.fix {
+        let actor = l.actor.as_deref().unwrap_or("agent-runnable");
+        row.push_str(&format!(". Fix ({actor}): {fix}"));
+    }
+    row
 }
 
 #[cfg(test)]
@@ -316,10 +338,52 @@ mod tests {
             {"severity": "error", "code": "launchd_job_missing", "message": "no launchd job", "actor": "agent-runnable", "repair": "install it"},
         ]);
         let printed = render("slugger", &lines(&d));
-        assert_eq!(printed.len(), 4);
+        assert_eq!(printed.len(), 5, "{printed:?}");
         assert!(printed[1].starts_with("  lanes   red    m9 is not offered"));
-        assert_eq!(printed[2], "  work    green  nothing stuck");
-        assert!(printed[3].starts_with("  bundle  red    no launchd job"));
+        assert!(printed[2].contains("the inner lane names no provider and model"));
+        assert_eq!(printed[3], "  work    green  nothing stuck");
+        assert!(printed[4].starts_with("  bundle  red    no launchd job"));
+    }
+
+    #[test]
+    fn one_stuck_send_is_one_red_line_and_a_defaulted_lane_option_is_a_note() {
+        let mut d = data();
+        d["senses"] = json!([{"sense": "a2a", "ok": false, "code": "sense_sends_unconfirmed",
+            "says": "1 reply was sent with no delivery receipt", "fix": "f", "actor": "agent-runnable"}]);
+        d["checks"] = json!([]);
+        d["diagnostics"] = json!([
+            {"severity": "warning", "code": "sense_sends_unconfirmed", "message": "a2a: x"},
+            {"severity": "warning", "code": "outbound_send_unresolved", "message": "1 send"},
+            {"severity": "warning", "code": "lane_option_invalid", "message": "using default"},
+        ]);
+        let printed = render("a", &lines(&d));
+        assert_eq!(printed[0], "a: 1 red", "{printed:?}");
+        assert_eq!(printed[3], "  work    green  nothing stuck");
+        assert_eq!(
+            printed[4],
+            "  bundle  green  loads; 1 note(s) to tidy (`ouro-v2 doctor --json` lists them)"
+        );
+
+        d["senses"] = json!([]);
+        d["lanes"]["inner"]["complete"] = json!(false);
+        d["diagnostics"] = json!([
+            {"severity": "warning", "code": "lane_option_invalid", "message": "using default"},
+        ]);
+        let printed = render("a", &lines(&d));
+        assert!(
+            printed[1].contains("the inner lane names no provider and model"),
+            "{printed:?}"
+        );
+        d["diagnostics"] = json!([
+            {"severity": "error", "code": "lane_missing", "message": "inner lane is missing", "repair": "set it"},
+        ]);
+        let printed = render("a", &lines(&d));
+        assert_eq!(
+            printed.len(),
+            4,
+            "the incomplete lane is said once: {printed:?}"
+        );
+        assert!(printed[1].starts_with("  lanes   red    inner lane is missing"));
     }
 
     #[test]
