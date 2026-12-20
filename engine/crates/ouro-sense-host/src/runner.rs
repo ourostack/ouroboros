@@ -12,8 +12,8 @@ use ouro_core::policy::{ApprovalAnswer, ApprovalError, ApprovalStore, PolicyEngi
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::TelemetrySink;
 use ouro_core::turn::{
-    ApprovalDisposition, TurnConfig, TurnDeps, TurnError, TurnObserver, TurnOutcome,
-    resume_turn_durable, run_turn_streaming,
+    ApprovalDisposition, TRUNCATION_MARKER, TurnConfig, TurnDeps, TurnError, TurnObserver,
+    TurnOutcome, resume_turn_durable, run_turn_streaming,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -82,8 +82,13 @@ pub enum TurnReply {
 }
 
 impl TurnReply {
-    /// A finished turn's text as a reply: [`TurnReply::Silent`] when it says nothing.
+    /// A finished turn's text as a reply: [`TurnReply::Silent`] when it says nothing. The
+    /// cut-off marker is for agents reading the turn; people see only what the agent wrote.
     pub fn from_text(text: String) -> Self {
+        let text = match text.strip_suffix(TRUNCATION_MARKER) {
+            Some(head) => head.trim_end().to_string(),
+            None => text,
+        };
         if is_silent_reply(&text) {
             Self::Silent
         } else {
@@ -435,6 +440,19 @@ mod tests {
                 TurnReply::Text(text.into())
             );
         }
+    }
+
+    #[test]
+    fn a_cut_off_reply_reaches_people_without_the_harness_marker() {
+        use ouro_core::turn::TRUNCATION_MARKER;
+        assert_eq!(
+            TurnReply::from_text(format!("The answer is\n\n{TRUNCATION_MARKER}")),
+            TurnReply::Text("The answer is".into())
+        );
+        assert_eq!(
+            TurnReply::from_text(TRUNCATION_MARKER.into()),
+            TurnReply::Silent
+        );
     }
 
     #[test]

@@ -467,6 +467,72 @@ fn a_no_reply_turn_sends_nothing_even_while_streaming_and_still_completes() {
     client.shutdown();
 }
 
+#[test]
+fn a_sentinel_followed_by_words_or_punctuation_sends_nothing_while_streaming() {
+    let rig = rig_with(
+        FnRunner::new(|_, on_delta| {
+            let text = "NO_REPLY. Nothing to add.";
+            for piece in [&text[..5], &text[5..9], &text[9..]] {
+                on_delta(piece);
+            }
+            TurnReply::from_text(text.into())
+        }),
+        |_| {},
+    );
+    let caps = Capabilities {
+        streaming_edits: true,
+        ..Capabilities::default()
+    };
+    let (client, rec) = connected(&rig, caps);
+    client.send_inbound(&dm("ack-2", "thanks!")).unwrap();
+    wait_for("turn completed", || {
+        turn_status(&rig, "chat:chat-dm:ack-2") == Some(TurnStatus::Completed)
+    });
+    assert!(
+        rec.outbound.lock().unwrap().is_empty(),
+        "silence sends nothing"
+    );
+    client.shutdown();
+}
+
+#[test]
+fn a_cut_off_reply_streams_and_lands_without_the_harness_marker() {
+    let rig = rig_with(
+        FnRunner::new(|_, on_delta| {
+            // What core streams and returns for a reply cut off at the output token limit.
+            let tail = format!("\n\n{}", ouro_core::turn::TRUNCATION_MARKER);
+            on_delta("The answer is");
+            on_delta(&tail);
+            TurnReply::from_text(format!("The answer is{tail}"))
+        }),
+        |_| {},
+    );
+    let caps = Capabilities {
+        streaming_edits: true,
+        ..Capabilities::default()
+    };
+    let (client, rec) = connected(&rig, caps);
+    client
+        .send_inbound(&dm("long-1", "explain it all"))
+        .unwrap();
+    assert!(rig.host.wait_idle(T));
+    let outs: Vec<_> = rec
+        .outbound
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|o| (o.kind, o.text.clone()))
+        .collect();
+    assert_eq!(
+        outs,
+        vec![
+            (OutboundKind::StreamStart, "The answer is".into()),
+            (OutboundKind::StreamFinal, "The answer is".into()),
+        ]
+    );
+    client.shutdown();
+}
+
 fn seed_attempted(rig: &Rig, key: &str, transport: &str, supports: bool) {
     let params = OutboundParams {
         in_reply_to: None,

@@ -39,7 +39,7 @@ const BOUNDED_STEP_ORIENTATION_THRESHOLD: u32 = 24;
 pub const DEFAULT_MAX_PARALLEL_READS: usize = 8;
 
 /// Ends a reply that stopped at the output token limit, so a cut-off answer never reads as
-/// complete.
+/// complete to an agent reading it. Senses leave it off what people see.
 pub const TRUNCATION_MARKER: &str = "[reply cut off: it reached the output token limit]";
 
 /// Sent as the user's next message when a cut-off reply is continued.
