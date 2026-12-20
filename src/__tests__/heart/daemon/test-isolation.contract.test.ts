@@ -121,6 +121,10 @@ const RM_RECURSIVE_ALLOWLIST: Array<{ file: string; why: string }> = [
     why: "CLI version pruning: removes stale ~/.ouro-cli/versions/<version>/node_modules trees during `ouro up`. Not agent-callable — runs inside the version manager's retention GC.",
   },
   {
+    file: "src/heart/versioning/release-sources.ts",
+    why: "CLI release install: npm installs into its own mkdtemp folder under ~/.ouro-cli/staging/, which replaces ~/.ouro-cli/versions/<version> on success and is removed on failure, and abandoned staging folders are swept. Not agent-callable — runs inside self-update and `ouro up`.",
+  },
+  {
     file: "src/repertoire/desk-mcp.ts",
     why: "Desk runtime copy: replaces a half-made ~/.cache/ouroboros/desk/<tree> copy and clears its own <tree>.partial-<pid> staging folder, so an installed Desk can run outside node_modules. Only paths under that cache, named by a 40-hex tree. Not agent-callable — runs when the daemon lists an agent's MCP servers.",
   },
