@@ -172,6 +172,7 @@ pub(crate) fn merge(report: &mut Value, ran: bool, found: &[Diagnostic]) {
 
 /// The label of the job that runs `sense-<id>` for the bundle at `bundle`, from each job's
 /// `(label, arguments)`: its program is `sense-<id>` and its `--sense-socket` is the bundle's.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn sense_job<'a>(
     jobs: &'a [(String, Vec<String>)],
     bundle: &Path,
