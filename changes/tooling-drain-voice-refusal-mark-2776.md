@@ -1,0 +1,1 @@
+Tests only: the fake caller now checks the last frame it read even if its deadline expired during the read. The voice test also checks that after the caller acknowledges a refused reply, the next reply plays on the first try.
