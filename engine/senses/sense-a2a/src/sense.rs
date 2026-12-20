@@ -9,7 +9,8 @@
 //!
 //! Every message the sense tries to deliver is counted for `GET /health` ([`crate::health`]):
 //! one its peer or the peer's relay inbox took clears the run of failures, and one neither
-//! took (an unknown peer, a refusal, no answer and no relay) extends it.
+//! took (a refusal, no answer and no relay) extends it. An answer to a sender with no way back
+//! is not tried, so it counts as neither.
 
 use crate::SENSE_ID;
 use crate::crypto::{
@@ -124,17 +125,9 @@ fn judge_result(result: &Value) -> Direct {
     }
 }
 
+/// A2A carries whole messages only: no threads, typing, edits or media.
 pub fn capabilities() -> Capabilities {
-    Capabilities {
-        threading: false,
-        typing: false,
-        reactions: false,
-        streaming_edits: false,
-        media_upload: false,
-        voice_realtime: false,
-        composed_ui: false,
-        actions: vec![],
-    }
+    Capabilities::default()
 }
 
 #[derive(Default)]
@@ -309,9 +302,19 @@ impl SenseHandler for A2AHandler {
         if self.paused.load(Ordering::SeqCst) {
             return Err(RpcError::new(code::RETRYABLE, "a2a sense is paused"));
         }
-        if !matches!(p.kind, OutboundKind::Message | OutboundKind::StreamFinal) {
+        // A sender with no peers-file entry (a watchdog that only notifies) left no way back, so
+        // it expects no answer: the turn's answer and the host's notices (`out:`, `notice:`) are
+        // set down here, never tried and never reported lost. A deliberate send still fails.
+        let answer =
+            p.idempotency_key.starts_with("out:") || p.idempotency_key.starts_with("notice:");
+        let skip = match p.kind {
+            _ if answer && !lock(&self.peers).contains_key(&p.conversation_id) => "no-reply",
+            OutboundKind::Message | OutboundKind::StreamFinal => "",
+            _ => "stream-skip",
+        };
+        if !skip.is_empty() {
             return Ok(DeliveryReceipt {
-                external_message_id: format!("a2a-stream-skip:{}", p.idempotency_key),
+                external_message_id: format!("a2a-{skip}:{}", p.idempotency_key),
                 delivered_at: now_ms(),
             });
         }
@@ -339,14 +342,10 @@ impl A2AHandler {
             .get(&p.conversation_id)
             .cloned()
             .ok_or_else(|| {
-                RpcError::new(
-                    code::TERMINAL,
-                    format!(
-                        "unknown A2A peer `{}`: add it to the peers file (--peers-file, or \
-                         <state>/senses/a2a/peers.json) with its url or relay contact",
-                        p.conversation_id
-                    ),
-                )
+                let who = &p.conversation_id;
+                let to = "the peers file (--peers-file, or <state>/senses/a2a/peers.json)";
+                let why = format!("A2A peer `{who}` has no url or relay contact: add it to {to}");
+                RpcError::new(code::TERMINAL, why)
             })?;
         let ed_pub = decode_did_key(&peer.peer_did).ok_or_else(|| {
             RpcError::new(code::TERMINAL, "peer DID is not a valid Ed25519 did:key")
