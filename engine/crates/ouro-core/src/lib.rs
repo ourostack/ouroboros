@@ -5,6 +5,7 @@
 //! sub-agent deadlines already depend on deterministic time and entropy.
 
 pub mod breaker;
+pub mod build;
 pub mod exec;
 pub mod hooks;
 pub mod message;

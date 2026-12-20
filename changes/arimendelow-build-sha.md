@@ -1,0 +1,2 @@
+- `ouro-v2 --version` and each sense's `--version` now print the git commit they were built from, for example `ouro-v2 0.1.0 (51537db4d…)`.
+- `ouro-v2 doctor` has a `build` line saying which commit this `ouro-v2`, the running daemon and each connected sense were built from. With `--probe` it compares each with main: it is red when a binary is neither on main nor contains the newest v2 release, or is too old to say its commit, and the fix names the main commit to install.

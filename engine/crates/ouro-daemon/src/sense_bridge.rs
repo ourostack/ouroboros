@@ -546,6 +546,7 @@ pub fn senses_snapshot(daemon: &Daemon, host: Option<&Host>) -> Value {
             json!({
                 "status": h.status,
                 "detail": h.detail,
+                "commit": h.commit,
             })
         });
         let status = if let Some(h) = &health_report {

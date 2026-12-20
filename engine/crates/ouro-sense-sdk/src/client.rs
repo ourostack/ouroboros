@@ -594,6 +594,7 @@ fn heartbeat_loop(shared: &Shared, conn: &Conn, stop: &(Mutex<bool>, Condvar), i
                 detail: st.detail.clone(),
                 inflight: st.inflight,
                 counters: lock(&shared.counters).clone(),
+                commit: ouro_core::build::commit().into(),
             }
         };
         if !conn.send(&Frame::notification(method::HEALTH, &report)) {

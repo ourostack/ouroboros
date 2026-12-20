@@ -1027,7 +1027,10 @@ fn daemon_descriptor_names_its_process_where_v1_looks() {
 fn version_flag_reports_version_in_text_and_json_without_bundle() {
     let text = call(&["--version"]);
     assert_eq!(text.exit, EXIT_DONE);
-    assert_eq!(text.stdout.trim(), format!("ouro-v2 {}", cli_version()));
+    assert_eq!(
+        text.stdout.trim(),
+        format!("ouro-v2 {} ({})", cli_version(), env!("OURO_BUILD_COMMIT"))
+    );
     assert!(text.stderr.is_empty());
 
     let short = call(&["-V"]);
@@ -1041,6 +1044,7 @@ fn version_flag_reports_version_in_text_and_json_without_bundle() {
     assert_eq!(v["action"], "version");
     assert_eq!(v["data"]["tool"], "ouro-v2");
     assert_eq!(v["data"]["version"], cli_version());
+    assert_eq!(v["data"]["commit"], env!("OURO_BUILD_COMMIT"));
 }
 
 #[test]

@@ -289,6 +289,9 @@ pub struct HealthReport {
     pub inflight: u32,
     #[serde(default)]
     pub counters: std::collections::BTreeMap<String, u64>,
+    /// The git commit the sense binary was built from; empty from a sense built before this.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub commit: String,
 }
 
 /// Replay protection carried by every host-to-plugin frame.

@@ -116,10 +116,7 @@ pub use synthetic::{SYNTHETIC_PROVIDER, SyntheticModel};
 pub use tools::{DaemonTools, RuntimeIntrospection};
 
 pub const ENGINE_NAME: &str = "ouroboros-v2";
-pub const ENGINE_VERSION: &str = match option_env!("OURO_V2_VERSION") {
-    Some(v) if !v.is_empty() => v,
-    _ => env!("CARGO_PKG_VERSION"),
-};
+pub const ENGINE_VERSION: &str = ouro_core::build::VERSION;
 
 const MAX_TURN_ATTEMPTS: u32 = 3;
 const DEFAULT_SNAPSHOT_DEBOUNCE_MS: u64 = 2_000;
