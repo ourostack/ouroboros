@@ -87,6 +87,10 @@ pub struct HostConfig {
     /// Scrubs why a turn failed before it is stored or logged. The daemon passes its own, which
     /// also knows the vault's values.
     pub redactor: Arc<SecretRedactor>,
+    /// How often a running turn renews its typing indicator. Senses drop one a while after its
+    /// last start (Teams, iMessage and Telegram after two minutes) in case the host dies, so
+    /// this stays under that or a long turn looks like the agent stopped answering.
+    pub typing_renew_ms: u64,
 }
 
 impl HostConfig {
@@ -106,6 +110,7 @@ impl HostConfig {
             outbound_resend_window_ms: 600_000,
             turn_replay_window_ms: 1_800_000,
             redactor: Arc::new(SecretRedactor::new()),
+            typing_renew_ms: 60_000,
         }
     }
 

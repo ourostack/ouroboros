@@ -1677,3 +1677,38 @@ fn voice_notes_reach_the_model_with_their_transcript_and_never_go_missing() {
     );
     client.shutdown();
 }
+
+#[test]
+fn typing_is_renewed_for_as_long_as_a_turn_runs() {
+    // A sense drops its typing indicator a while after the last Start, in case the host dies
+    // mid-turn, so a long turn must keep renewing it or the person sees nothing and thinks the
+    // agent stopped answering.
+    let rig = rig_with(
+        FnRunner::new(|_, _| {
+            std::thread::sleep(Duration::from_millis(400));
+            TurnReply::Text("done".into())
+        }),
+        |c| c.typing_renew_ms = 50,
+    );
+    let caps = Capabilities {
+        typing: true,
+        ..text_caps()
+    };
+    let (client, rec) = connected(&rig, caps);
+    client.send_inbound(&dm("long", "take your time")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    wait_for("typing stop", || {
+        rec.typing.lock().unwrap().last() == Some(&TypingState::Stop)
+    });
+    let states = rec.typing.lock().unwrap().clone();
+    let starts = states.iter().filter(|s| **s == TypingState::Start).count();
+    assert!(starts >= 3, "typing renewed while the turn ran: {states:?}");
+    assert_eq!(
+        states.iter().filter(|s| **s == TypingState::Stop).count(),
+        1,
+        "{states:?}"
+    );
+    assert_eq!(states.last(), Some(&TypingState::Stop));
+    assert_eq!(rec.texts(), vec!["done".to_string()]);
+    client.shutdown();
+}
