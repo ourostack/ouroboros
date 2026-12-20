@@ -327,6 +327,13 @@ fn the_sweep_resends_a_recent_stuck_answer_and_gives_up_a_stale_one_telling_the_
     let (rig, turns) = rig_and_turns();
     let sense = Scripted::new(|_, _| Ok(()));
     let client = connect_scripted(&rig, sense.clone());
+    // Connected is not recovered: the connect's recovery (and its owed replay) runs on, and the
+    // sweep leaves every row to it until it is done.
+    assert!(
+        rig.host.wait_idle(T),
+        "connect recovery never finished: (queued, recovering) = {:?}",
+        rig.host.idle_counts()
+    );
     let now = now_ms();
     stuck_answer(&rig, "out:chat-dm:recent:1", now - 60_000);
     stuck_answer(&rig, "out:chat-dm:stale:1", now - 3_600_000);
