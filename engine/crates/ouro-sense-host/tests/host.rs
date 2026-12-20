@@ -1786,3 +1786,36 @@ fn typing_is_renewed_for_as_long_as_a_turn_runs() {
     assert_eq!(rec.texts(), vec!["done".to_string()]);
     client.shutdown();
 }
+
+#[test]
+fn a_sense_that_goes_silent_is_dropped_and_one_that_beats_stays() {
+    use ouro_sense_sdk::transport::{FrameWriter, duplex};
+    let rig = rig_with(echo_runner(), |c| c.limits.heartbeat_interval_ms = 30);
+
+    // A plugin that handshakes and then sends nothing, as a stopped or hung process does.
+    let (mut plugin, host_end) = duplex();
+    let h = rig.host.clone();
+    std::thread::spawn(move || h.serve_connection(host_end));
+    let mut out = FrameWriter::new(std::mem::replace(&mut plugin.writer, Box::new(Vec::new())));
+    out.send(&hello("voice", "tok-voice")).unwrap();
+    let start = std::time::Instant::now();
+    while !rig.host.is_connected("voice") && start.elapsed() < T {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(rig.host.is_connected("voice"));
+    while rig.host.is_connected("voice") && start.elapsed() < T {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !rig.host.is_connected("voice"),
+        "a silent sense stays connected"
+    );
+    assert!(rig.sink.names().iter().any(|n| n.ends_with("silent")));
+
+    // The SDK's heartbeat, at the host's interval, keeps a quiet sense connected.
+    let (client, _) = connect(&rig.host, "chat", "tok-chat", text_caps());
+    assert!(client.wait_connected(T));
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(rig.host.is_connected("chat"));
+    drop(plugin);
+}

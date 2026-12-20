@@ -71,6 +71,9 @@ use decisions::{
 const SEND_TIMEOUT: Duration = Duration::from_secs(15);
 /// A probe may refresh a credential over the network, so it gets longer than a send.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How many heartbeat intervals a plugin may send nothing before the host drops its link
+/// (60 s at the default 15 s heartbeat).
+const SILENT_BEATS: u32 = 4;
 /// How long the same text to the same chat counts as a repeat, and is not sent again.
 pub const REPEAT_WINDOW_MS: u64 = 10 * 60 * 1000;
 const ACTION_ACTION_TTL_MS: u64 = 60_000;
@@ -910,7 +913,9 @@ impl Host {
                 host.execute_recovery(&link, retries, replays);
             });
         }
+        self.watch_silence(&link);
         while let Ok(Some(frame)) = frames.next_frame() {
+            link.heard();
             self.on_frame(&link, frame);
         }
         link.close();
@@ -927,6 +932,32 @@ impl Host {
             Level::Info,
             &[("sense_id", json!(hello.sense_id))],
         );
+    }
+
+    /// Drops a link whose plugin has sent nothing, not even a heartbeat, for [`SILENT_BEATS`]
+    /// heartbeat intervals: a hung plugin (stopped, deadlocked) then reads as disconnected, the
+    /// way a dead one does, instead of connected and answering nothing.
+    fn watch_silence(&self, link: &Arc<SenseLink>) {
+        let beat = Duration::from_millis(link.limits.heartbeat_interval_ms.max(1));
+        let limit = beat * SILENT_BEATS;
+        let (host, link) = (self.clone(), Arc::clone(link));
+        std::thread::spawn(move || {
+            while link.is_open() {
+                std::thread::sleep(beat.min(Duration::from_secs(1)));
+                let silent = link.silent_for();
+                if silent > limit && link.is_open() {
+                    host.emit(
+                        "silent",
+                        Level::Warn,
+                        &[
+                            ("sense_id", json!(link.sense_id)),
+                            ("silent_ms", json!(silent.as_millis() as u64)),
+                        ],
+                    );
+                    link.close();
+                }
+            }
+        });
     }
 
     fn new_nonce(&self, _sense_id: &str) -> String {
