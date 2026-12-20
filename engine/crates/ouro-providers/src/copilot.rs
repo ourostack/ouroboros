@@ -3,7 +3,7 @@
 //! direct Copilot API bearer tokens and automatic GitHub OAuth -> Copilot API token exchange
 //! with an in-memory TTL cache (never written to disk).
 
-use crate::anthropic::{self, AnthropicOptions, RetryTrace};
+use crate::anthropic::{self, AnthropicOptions};
 use crate::catalog::{
     DiscoveryConfig, EndpointFamily, FieldSource, ModelCatalog, ModelInfo, negotiate_effort,
 };
@@ -366,7 +366,6 @@ pub struct CopilotProvider {
     transport: Arc<dyn HttpTransport>,
     clock: Arc<dyn Clock>,
     catalog: ModelCatalog,
-    trace: Arc<RetryTrace>,
     session: Mutex<Option<CachedSession>>,
 }
 
@@ -395,14 +394,8 @@ impl CopilotProvider {
             transport,
             clock,
             catalog,
-            trace: Arc::new(RetryTrace::default()),
             session: Mutex::new(None),
         }
-    }
-
-    pub fn with_trace(mut self, trace: Arc<RetryTrace>) -> Self {
-        self.trace = trace;
-        self
     }
 
     pub fn with_catalog(mut self, catalog: ModelCatalog) -> Self {
@@ -651,7 +644,6 @@ impl CopilotProvider {
                         supported_efforts: info.supported_reasoning_efforts.clone(),
                     },
                     cancel,
-                    &self.trace,
                 )
             }
         }
@@ -742,7 +734,7 @@ impl CopilotProvider {
 fn is_model_unavailable(err: &ModelError) -> bool {
     match err {
         ModelError::UnsupportedModel(_) => true,
-        ModelError::Invalid(msg) => {
+        ModelError::Invalid(msg) | ModelError::InvalidRequest(msg) => {
             let lower = msg.to_ascii_lowercase();
             lower.contains("model_deprecated") || lower.contains("deprecated")
         }

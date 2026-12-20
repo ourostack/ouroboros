@@ -304,6 +304,49 @@ impl ModelRequest {
             effort: self.effort,
         }
     }
+
+    /// This request with what providers most often refuse taken out, sent once when one refuses
+    /// the request itself ([`ModelError::InvalidRequest`]): no thinking blocks and no thinking
+    /// asked for (a signature from another model or provider, or a tool call it expected
+    /// thinking before), and each image or file as a short note instead.
+    pub fn repaired(&self) -> ModelRequest {
+        let messages = self
+            .messages
+            .iter()
+            .map(|m| Message {
+                content: m.content.iter().filter_map(repaired_block).collect(),
+                ..m.clone()
+            })
+            .collect();
+        ModelRequest {
+            messages,
+            thinking: None,
+            ..self.clone()
+        }
+    }
+}
+
+fn repaired_block(block: &ContentBlock) -> Option<ContentBlock> {
+    match block {
+        b if b.is_thinking() => None,
+        ContentBlock::Media {
+            mime_type,
+            alt_text,
+            ..
+        } => Some(ContentBlock::text(format!(
+            "[{mime_type} left out: {}]",
+            alt_text
+                .as_deref()
+                .unwrap_or("the provider refused the request with it")
+        ))),
+        ContentBlock::ToolResult {
+            tool_use_id,
+            content,
+            is_error,
+            ..
+        } => Some(ContentBlock::tool_result(tool_use_id, content, *is_error)),
+        other => Some(other.clone()),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -326,8 +369,11 @@ pub enum ModelError {
     Unavailable(String),
     #[error("context window exceeded: {0}")]
     ContextOverflow(String),
-    #[error("provider rejected a stale thinking signature")]
-    StaleThinkingSignature,
+    /// The provider refused this request's content as invalid (HTTP 400 or 422): something in
+    /// what was sent, such as a stored block it no longer accepts. Sending the same request
+    /// again fails the same way; [`ModelRequest::repaired`] is what to send once instead.
+    #[error("provider refused the request: {0}")]
+    InvalidRequest(String),
     /// The provider does not offer the requested model (unknown, unsupported or retired): no
     /// retry fixes it, but another provider on the lane may offer what this one does not.
     #[error("model not offered by the provider: {0}")]

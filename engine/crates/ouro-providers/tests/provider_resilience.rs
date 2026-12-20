@@ -479,7 +479,7 @@ fn policy_retries_only_what_a_wait_can_fix() {
         ModelError::Invalid("authentication or authorization rejected (HTTP 401): no".into()),
         ModelError::ContextOverflow("too long".into()),
         ModelError::QuotaExhausted("HTTP 402: pay up".into()),
-        ModelError::StaleThinkingSignature,
+        ModelError::InvalidRequest("HTTP 400: refused".into()),
         ModelError::Cancelled,
     ] {
         assert_eq!(
@@ -1593,9 +1593,13 @@ fn a_model_the_provider_does_not_offer_is_unsupported_fails_over_and_is_no_outag
         assert!(!e.is_outage() && e.fails_over(), "{e:?}");
         assert_eq!(retry_after_hint_ms(&e), None);
     }
-    // Any other 400 or 404 stays an invalid request, which never fails over.
-    for e in [at(400, "messages: field required"), at(404, "Not Found")] {
-        assert!(matches!(e, ModelError::Invalid(_)), "{e:?}");
-        assert!(!e.fails_over());
-    }
+    // Any other 400 is a refused request and any other 404 is invalid: neither fails over.
+    let refused = at(400, "messages: field required");
+    assert!(
+        matches!(refused, ModelError::InvalidRequest(_)),
+        "{refused:?}"
+    );
+    let missing = at(404, "Not Found");
+    assert!(matches!(missing, ModelError::Invalid(_)), "{missing:?}");
+    assert!(!refused.fails_over() && !missing.fails_over());
 }

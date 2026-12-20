@@ -4,12 +4,10 @@ mod common;
 
 use common::*;
 use ouro_core::exec::{
-    CancelToken, Effort, ManualClock, ModelError, ModelEvent, StopReason, SystemBlock,
-    ThinkingConfig, Usage,
+    CancelToken, Effort, ModelError, ModelEvent, StopReason, SystemBlock, ThinkingConfig, Usage,
 };
 use ouro_core::message::{CacheControl, ContentBlock, Message, ToolDescriptor};
-use ouro_core::telemetry::MemorySink;
-use ouro_providers::{AnthropicConfig, AnthropicProvider, FakeResponse, FakeTransport, RetryTrace};
+use ouro_providers::{AnthropicConfig, AnthropicProvider, FakeResponse, FakeTransport};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -372,57 +370,19 @@ fn stale_400() -> FakeResponse {
 }
 
 #[test]
-fn stale_signature_retries_once_with_thinking_stripped_and_traces() {
-    let t = Arc::new(FakeTransport::new());
-    t.push(stale_400());
-    t.push(FakeResponse::sse(STREAM));
-    let sink = Arc::new(MemorySink::default());
-    let trace = Arc::new(RetryTrace::new(sink.clone(), Arc::new(ManualClock::new(5))));
-    let p = provider(&t).with_trace(trace);
-    let mut r = req("claude-test");
-    r.messages = replay_history();
-    let ev = events(&p, &r);
-    assert_eq!(ev.last(), Some(&ModelEvent::Stop(StopReason::ToolUse)));
-    assert_eq!(t.request_count(), 2);
-    let first = body(&t, 0);
-    let second = body(&t, 1);
-    assert!(first.to_string().contains("SIG=="));
-    assert!(!second.to_string().contains("SIG=="));
-    assert!(!second.to_string().contains("REDACTED=="));
-    assert_eq!(
-        second["messages"][1]["content"],
-        json!([{"type":"tool_use","id":"t1","name":"search","input":{"q":"x"}}])
-    );
-    assert_eq!(p.stale_thinking_retries(), 1);
-    assert_eq!(sink.names(), ["thinking_stripped_retry"]);
-    assert_eq!(sink.events()[0].ts_ms, 5);
-}
-
-#[test]
-fn stale_signature_retry_happens_only_once() {
-    let t = Arc::new(FakeTransport::new());
-    t.push(stale_400());
-    t.push(stale_400());
-    t.push(FakeResponse::sse(STREAM));
-    let p = provider(&t);
-    let mut r = req("claude-test");
-    r.messages = replay_history();
-    assert_eq!(fail(&p, &r), ModelError::StaleThinkingSignature);
-    assert_eq!(t.request_count(), 2);
-    assert_eq!(p.stale_thinking_retries(), 1);
-}
-
-#[test]
-fn stale_error_without_thinking_history_is_not_retried() {
+fn a_refused_request_comes_back_for_the_turn_to_repair() {
     let t = Arc::new(FakeTransport::new());
     t.push(stale_400());
     let p = provider(&t);
+    let mut r = req("claude-test");
+    r.messages = replay_history();
     assert_eq!(
-        fail(&p, &req("claude-test")),
-        ModelError::StaleThinkingSignature
+        fail(&p, &r),
+        ModelError::InvalidRequest(
+            "HTTP 400: messages.1.content.0: Invalid `signature` in `thinking` block".into()
+        )
     );
     assert_eq!(t.request_count(), 1);
-    assert_eq!(p.stale_thinking_retries(), 0);
 }
 
 #[test]

@@ -379,7 +379,7 @@ fn a_rate_limit_a_refusal_or_a_quota_is_never_an_overflow() {
     let quota = http(400, "insufficient_quota: the context window costs credits");
     assert!(matches!(quota, ModelError::QuotaExhausted(_)), "{quota:?}");
     let other = http(400, "invalid tool schema");
-    assert!(matches!(other, ModelError::Invalid(_)), "{other:?}");
+    assert!(matches!(other, ModelError::InvalidRequest(_)), "{other:?}");
     assert!(!is_context_overflow(&other));
 }
 
@@ -403,7 +403,7 @@ fn in_stream_errors_are_classified_by_their_code_then_their_words() {
     ));
     assert!(matches!(
         map_stream_error("invalid_request_error", "unknown field"),
-        ModelError::Invalid(_)
+        ModelError::InvalidRequest(_)
     ));
 }
 

@@ -219,7 +219,7 @@ fn error_kind(error: &ModelError) -> &'static str {
         ModelError::QuotaExhausted(_) => "quota_exhausted",
         ModelError::Unavailable(_) => "unavailable",
         ModelError::ContextOverflow(_) => "context_overflow",
-        ModelError::StaleThinkingSignature => "stale_thinking_signature",
+        ModelError::InvalidRequest(_) => "invalid_request",
         ModelError::UnsupportedModel(_) => "unsupported_model",
         ModelError::Invalid(_) => "invalid",
         ModelError::Cancelled => "cancelled",
