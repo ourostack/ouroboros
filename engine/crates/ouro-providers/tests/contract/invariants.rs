@@ -1,9 +1,10 @@
 //! What every provider requires of the messages it is sent, checked locally. Each rule here
 //! is one a live provider has enforced with HTTP 400: Anthropic refuses blank text, a
 //! `tool_use` with no `tool_result` right after it, a result with no call, an id outside
-//! `[A-Za-z0-9_-]` or used twice, and tool input that is not an object.
+//! `[A-Za-z0-9_-]` or used twice, tool input that is not an object, an image over 10 MB of
+//! base64, and a block type or media handle it does not know.
 
-use ouro_core::message::{ContentBlock, Message, Role, is_blank};
+use ouro_core::message::{ContentBlock, Message, Role, is_blank, media_source};
 use std::collections::HashSet;
 
 fn valid_id(id: &str) -> bool {
@@ -36,6 +37,20 @@ pub fn violations(messages: &[Message]) -> Vec<String> {
                     if is_blank(text) =>
                 {
                     out.push(format!("{at}: blank text"));
+                }
+                ContentBlock::Unknown(value) => {
+                    out.push(format!(
+                        "{at}: block type {} no provider knows",
+                        value["type"]
+                    ));
+                }
+                ContentBlock::Media {
+                    handle, mime_type, ..
+                } if media_source(handle, mime_type).is_none() => {
+                    out.push(format!("{at}: media handle that can't be loaded"));
+                }
+                ContentBlock::Media { handle, .. } if handle.len() > 10_000_000 => {
+                    out.push(format!("{at}: image over 10 MB of base64"));
                 }
                 ContentBlock::ToolUse { id, input, .. } => {
                     if m.role != Role::Assistant {

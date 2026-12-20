@@ -301,8 +301,11 @@ fn convert_message(
             ContentBlock::RedactedThinking { provider, data } if provider == THINKING_PROVIDER => {
                 blocks.push(json!({ "type": "redacted_thinking", "data": data }));
             }
-            // Unsigned or foreign-provider thinking cannot be replayed to Anthropic.
-            ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. } => {}
+            // Unsigned or foreign-provider thinking cannot be replayed to Anthropic, and
+            // `sendable()` has already taken out blocks this version can't read.
+            ContentBlock::Thinking { .. }
+            | ContentBlock::RedactedThinking { .. }
+            | ContentBlock::Unknown(_) => {}
             ContentBlock::Media {
                 handle, mime_type, ..
             } => blocks.push(image_block(handle, mime_type)?),
