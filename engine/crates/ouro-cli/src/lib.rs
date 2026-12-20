@@ -1486,7 +1486,9 @@ fn model_for(
     }
 }
 
-fn live_client_for(bundle_root: &Path) -> Option<(ouro_daemon::DaemonDescriptor, ControlClient)> {
+pub(crate) fn live_client_for(
+    bundle_root: &Path,
+) -> Option<(ouro_daemon::DaemonDescriptor, ControlClient)> {
     let desc = read_descriptor(bundle_root)?;
     let client = ControlClient::from_descriptor(&desc);
     client.health().ok().map(|_| (desc, client))

@@ -621,6 +621,18 @@ fn human_size(bytes: u64) -> String {
 }
 
 impl SenseHandler for TeamsHandler {
+    fn probe(&self) -> Result<String, RpcError> {
+        self.api
+            .refresh_credential()
+            .map(|()| "bot credential refreshed OK".to_string())
+            .map_err(|e| {
+                RpcError::new(
+                    code::RETRYABLE,
+                    format!("bot credential refresh failed: {e}"),
+                )
+            })
+    }
+
     fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
         if let Some(r) = self.cached(&p.idempotency_key) {
             return Ok(r);
@@ -740,6 +752,51 @@ mod tests {
             Arc::new(NullSink),
             Arc::new(ShutdownSignal::default()),
         )
+    }
+
+    /// Tokens that count invalidations and fail once told to.
+    #[derive(Default)]
+    struct Flaky {
+        invalidated: std::sync::atomic::AtomicUsize,
+        fail: std::sync::atomic::AtomicBool,
+    }
+
+    impl crate::token::TokenProvider for Flaky {
+        fn token(&self) -> Result<String, String> {
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                Err("token endpoint answered 401".into())
+            } else {
+                Ok("t".into())
+            }
+        }
+        fn invalidate(&self) {
+            self.invalidated
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// `doctor --probe`: a fresh token, past the cache, proves the bot's credential.
+    #[test]
+    fn a_probe_refreshes_the_bot_credential_past_its_cache() {
+        let tokens = Arc::new(Flaky::default());
+        let h = TeamsHandler::new(
+            Arc::new(Hub::new()),
+            Arc::new(BotApi::new(tokens.clone(), true)),
+            OutboundConfig::default(),
+            Arc::new(NullSink),
+            Arc::new(ShutdownSignal::default()),
+        );
+        assert_eq!(h.probe().unwrap(), "bot credential refreshed OK");
+        assert_eq!(
+            tokens.invalidated.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        tokens.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        let e = h.probe().unwrap_err();
+        assert_eq!(
+            e.message,
+            "bot credential refresh failed: token endpoint answered 401"
+        );
     }
 
     fn params(kind: OutboundKind, key: &str, ui: Option<ComposedUi>) -> OutboundParams {

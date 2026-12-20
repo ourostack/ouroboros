@@ -28,6 +28,12 @@ pub struct BotApi {
 }
 
 impl BotApi {
+    /// Fetches a fresh bot token, skipping the cache: proves the app id and secret still work.
+    pub fn refresh_credential(&self) -> Result<(), String> {
+        self.tokens.invalidate();
+        self.tokens.token().map(drop)
+    }
+
     pub fn new(tokens: Arc<dyn TokenProvider>, allow_loopback_http: bool) -> Self {
         Self::with_send_health(tokens, allow_loopback_http, Arc::new(SendHealth::new()))
     }

@@ -22,6 +22,8 @@ pub struct Recorder {
     pub paused: Mutex<Vec<bool>>,
     pub executed: Mutex<Vec<String>>,
     pub cancelled: Mutex<Vec<String>>,
+    /// What `sense.probe` answers; `None` keeps the SDK's "no round trip" default.
+    pub probe: Mutex<Option<Result<String, String>>>,
 }
 
 impl SenseHandler for Recorder {
@@ -41,6 +43,13 @@ impl SenseHandler for Recorder {
     fn execute_action(&self, r: &ActionRequest) -> ActionResult {
         self.executed.lock().unwrap().push(r.request_id.clone());
         ActionResult::ok(&r.request_id, serde_json::json!({"done": true}))
+    }
+    fn probe(&self) -> Result<String, RpcError> {
+        match self.probe.lock().unwrap().clone() {
+            Some(Ok(says)) => Ok(says),
+            Some(Err(why)) => Err(RpcError::new(code::RETRYABLE, why)),
+            None => Err(RpcError::new(code::UNSUPPORTED, "no round trip to try")),
+        }
     }
     fn cancel_action(&self, id: &str) {
         self.cancelled.lock().unwrap().push(id.into());

@@ -1084,6 +1084,21 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq) -> HttpResp {
             "OK",
             &state.daemon.senses_snapshot(state.sense_host.as_ref()),
         ),
+        ("POST", ["v1", "senses", id, "probe"]) => {
+            let host = state
+                .sense_host
+                .clone()
+                .or_else(|| state.daemon.sense_host());
+            let answer = host.map_or(Ok(None), |h| h.probe(&percent_decode(id)));
+            HttpResp::json(
+                200,
+                "OK",
+                &match answer {
+                    Ok(says) => json!({"ok": true, "says": says}),
+                    Err(error) => json!({"ok": false, "error": error}),
+                },
+            )
+        }
         ("POST", ["v1", "senses", id, "send"]) => {
             let sense_id = percent_decode(id);
             let body = match parse_json_body(&req.body) {
@@ -2257,6 +2272,15 @@ impl ControlClient {
 
     pub fn senses(&self) -> std::result::Result<Value, String> {
         expect_200(self.get("/v1/senses"))
+    }
+
+    /// The sense's live round trip (`doctor --probe`): `{ok, says}` (`says` null when it has
+    /// none) or `{ok: false, error}`.
+    pub fn probe_sense(&self, sense_id: &str) -> std::result::Result<Value, String> {
+        expect_200(self.post(
+            &format!("/v1/senses/{}/probe", percent_encode_segment(sense_id)),
+            &json!({}),
+        ))
     }
 
     pub fn send_sense_message(

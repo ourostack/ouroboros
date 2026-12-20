@@ -13,7 +13,8 @@ use serde_json::{Value, json};
 /// Every finding a doctor report can hold, gathered: bundle, lanes and their live `/models`
 /// offer, plugins, sandbox, launchd, each enabled sense (`live` is the running daemon's
 /// `GET /v1/senses`, `None` when no daemon runs) and stuck runtime work.
-/// With `probe`, each model in each lane's chain is also called once, live.
+/// With `probe`, each model in each lane's chain is also called once, live, and each green
+/// sense runs its own round trip ([`probe_senses`]).
 pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: bool) -> Value {
     let mut data = daemon.doctor();
     imessage_health::extend_doctor(daemon, live, &mut data);
@@ -40,8 +41,45 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: 
             "lane": p.lane, "provider": p.provider, "model": p.model, "fallback": p.fallback,
             "answered_ms": p.answered.as_ref().ok(),
         })).collect::<Vec<_>>()});
+        if let Some((_, client)) = crate::live_client_for(daemon.bundle().root()) {
+            probe_senses(&mut data, |id| client.probe_sense(id));
+        }
     }
     data
+}
+
+/// Asks each green sense for its live round trip (`sense.probe`; a Teams bot credential
+/// refresh, for one) and adds the answer to its line; one that fails turns it red. A sense with
+/// no round trip keeps its line as it was.
+fn probe_senses(data: &mut Value, probe: impl Fn(&str) -> Result<Value, String>) {
+    let Some(senses) = data["senses"].as_array_mut() else {
+        return;
+    };
+    let mut failed = false;
+    for s in senses.iter_mut().filter(|s| s["ok"] == json!(true)) {
+        // A daemon too old to know `sense.probe`, or one that stopped, can't be asked.
+        let Ok(answer) = probe(&text(&s["sense"])) else {
+            continue;
+        };
+        if let Some(says) = answer["says"].as_str() {
+            s["says"] = json!(format!("{}; {says}", text(&s["says"])));
+        } else if answer["ok"] == json!(false) {
+            failed = true;
+            s["ok"] = json!(false);
+            s["says"] = json!(format!(
+                "its live round trip failed: {}",
+                text(&answer["error"])
+            ));
+            s["code"] = json!("sense_probe_failed");
+            s["fix"] = json!(
+                "check the sense's credential (`ouro-v2 connect`) and its service's status, then run `ouro-v2 doctor --probe` again"
+            );
+            s["actor"] = json!("agent-runnable");
+        }
+    }
+    if failed {
+        data["ok"] = json!(false);
+    }
 }
 
 /// One printed line: an area (a sense, `lanes`, `work`, `imessage` or `bundle`), green or red,
@@ -435,6 +473,37 @@ mod tests {
         assert!(
             printed[1].starts_with("  lanes   red    the `outward` lane's fallback model `x/y`")
         );
+    }
+
+    #[test]
+    fn a_sense_probe_adds_what_it_proved_or_turns_the_line_red() {
+        let mut d = data();
+        d["senses"] = json!([
+            {"sense": "teams", "ok": true, "says": "connected"},
+            {"sense": "mail", "ok": true, "says": "connected"},
+            {"sense": "a2a", "ok": true, "says": "connected"},
+            {"sense": "voice", "ok": true, "says": "connected"},
+            {"sense": "sms", "ok": false, "says": "disconnected"},
+        ]);
+        probe_senses(&mut d, |id| match id {
+            "teams" => Ok(json!({"ok": true, "says": "bot credential refreshed OK"})),
+            "mail" => Ok(json!({"ok": true, "says": null})),
+            "voice" => Err("404 from an older daemon".into()),
+            "a2a" => Ok(json!({"ok": false, "error": "relay refused"})),
+            other => panic!("{other} is red; it isn't probed"),
+        });
+        let printed = render("a", &lines(&d));
+        assert_eq!(
+            printed[1],
+            "  teams   green  connected; bot credential refreshed OK"
+        );
+        assert_eq!(printed[2], "  mail    green  connected");
+        assert!(
+            printed[3].starts_with("  a2a     red    its live round trip failed: relay refused. Fix (agent-runnable): check the sense's credential"),
+            "{printed:?}"
+        );
+        assert_eq!(printed[4], "  voice   green  connected");
+        assert_eq!(d["ok"], json!(false));
     }
 
     #[test]
