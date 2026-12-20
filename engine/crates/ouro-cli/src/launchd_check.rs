@@ -170,6 +170,81 @@ pub(crate) fn merge(report: &mut Value, ran: bool, found: &[Diagnostic]) {
     }
 }
 
+/// The label of the job that runs `sense-<id>` for the bundle at `bundle`, from each job's
+/// `(label, arguments)`: its program is `sense-<id>` and its `--sense-socket` is the bundle's.
+pub(crate) fn sense_job<'a>(
+    jobs: &'a [(String, Vec<String>)],
+    bundle: &Path,
+    id: &str,
+) -> Option<&'a str> {
+    let program = format!("sense-{id}");
+    let socket = bundle.join("state").join("sense.sock");
+    jobs.iter()
+        .find(|(_, args)| {
+            args.first()
+                .and_then(|p| Path::new(p).file_name())
+                .is_some_and(|n| n.to_string_lossy() == program)
+                && args
+                    .windows(2)
+                    .any(|w| w[0] == "--sense-socket" && Path::new(&w[1]) == socket)
+        })
+        .map(|(label, _)| label.as_str())
+}
+
+/// Restarts the launchd job that runs `sense-<id>` for `bundle` and names it.
+#[cfg(target_os = "macos")]
+pub(crate) fn restart_sense(bundle: &Path, id: &str) -> Result<String, String> {
+    use std::process::Command;
+    let home = std::env::var_os("HOME").ok_or("HOME isn't set")?;
+    let jobs: Vec<(String, Vec<String>)> =
+        std::fs::read_dir(Path::new(&home).join("Library/LaunchAgents"))
+            .map_err(|e| format!("can't read ~/Library/LaunchAgents: {e}"))?
+            .filter_map(Result::ok)
+            .filter_map(|e| {
+                let out = Command::new("plutil")
+                    .args(["-convert", "json", "-o", "-"])
+                    .arg(e.path())
+                    .output()
+                    .ok()?;
+                let text = String::from_utf8_lossy(&out.stdout);
+                let label = serde_json::from_str::<Value>(&text).ok()?["Label"]
+                    .as_str()?
+                    .to_string();
+                Some((label, plist_arguments(&text)?))
+            })
+            .collect();
+    let label = sense_job(&jobs, bundle, id)
+        .ok_or_else(|| format!("no launchd job runs sense-{id} for this bundle"))?;
+    let uid = Command::new("id")
+        .arg("-u")
+        .output()
+        .map_err(|e| e.to_string())?;
+    let target = format!(
+        "gui/{}/{label}",
+        String::from_utf8_lossy(&uid.stdout).trim()
+    );
+    let out = Command::new("launchctl")
+        .args(["kickstart", "-k", &target])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(format!("restarted its launchd job {label}"))
+    } else {
+        Err(format!(
+            "`launchctl kickstart -k {target}` failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+/// launchd is macOS only.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn restart_sense(_bundle: &Path, id: &str) -> Result<String, String> {
+    Err(format!(
+        "restarting sense-{id} needs launchd (macOS); start it again by hand"
+    ))
+}
+
 /// Reads this Mac's launchd jobs for `agent` and adds what is wrong to `report`.
 #[cfg(target_os = "macos")]
 pub(crate) fn extend_doctor(agent: &str, bundle: &Path, report: &mut Value) {
@@ -290,6 +365,35 @@ mod tests {
         assert_eq!(plist_arguments(r#"{"Label":"x","Program":"/x"}"#), None);
         assert_eq!(plist_arguments(r#"{"ProgramArguments":[1]}"#), None);
         assert_eq!(plist_arguments("not json"), None);
+    }
+
+    #[test]
+    fn a_sense_job_is_found_by_its_program_and_its_bundle_socket() {
+        let args = |program: &str, socket: &str| {
+            vec![
+                format!("/x/{program}"),
+                "--sense-socket".to_string(),
+                socket.to_string(),
+            ]
+        };
+        let jobs = vec![
+            (
+                "other".to_string(),
+                args("sense-imessage", "/b/other.ouro/state/sense.sock"),
+            ),
+            (
+                "a2a".to_string(),
+                args("sense-a2a", "/b/me.ouro/state/sense.sock"),
+            ),
+            (
+                "mine".to_string(),
+                args("sense-imessage", "/b/me.ouro/state/sense.sock"),
+            ),
+        ];
+        let me = Path::new("/b/me.ouro");
+        assert_eq!(sense_job(&jobs, me, "imessage"), Some("mine"));
+        assert_eq!(sense_job(&jobs, me, "a2a"), Some("a2a"));
+        assert_eq!(sense_job(&jobs, me, "teams"), None);
     }
 
     #[test]

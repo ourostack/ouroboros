@@ -583,21 +583,37 @@ fn an_inbound_journaled_before_a_crash_is_replayed_for_its_sense_only() {
 #[test]
 fn a_probe_reaches_a_connected_sense_and_its_unsupported_answer_is_no_answer() {
     let rig = rig_with(echo_runner(), |_| {});
-    assert_eq!(rig.host.probe("voice"), Ok(None), "not connected");
+    assert_eq!(
+        rig.host.ask("voice", method::PROBE),
+        Ok(None),
+        "not connected"
+    );
     let (client, rec) = connect(&rig.host, "voice", "tok-voice", text_caps());
     assert!(client.wait_connected(T));
     wait_for("link", || rig.host.is_connected("voice"));
-    assert_eq!(rig.host.probe("voice"), Ok(None), "no round trip to try");
+    assert_eq!(
+        rig.host.ask("voice", method::PROBE),
+        Ok(None),
+        "no round trip to try"
+    );
+    assert_eq!(
+        rig.host.ask("voice", method::REPAIR),
+        Ok(None),
+        "nothing to repair"
+    );
     *rec.probe.lock().unwrap() = Some(Ok("token refreshed".into()));
-    assert_eq!(rig.host.probe("voice"), Ok(Some("token refreshed".into())));
+    assert_eq!(
+        rig.host.ask("voice", method::PROBE),
+        Ok(Some("token refreshed".into()))
+    );
     *rec.probe.lock().unwrap() = Some(Err("token endpoint answered 401".into()));
     assert_eq!(
-        rig.host.probe("voice"),
+        rig.host.ask("voice", method::PROBE),
         Err("token endpoint answered 401".into())
     );
     *rec.probe.lock().unwrap() = Some(Err("unknown method `sense.probe`".into()));
     assert_eq!(
-        rig.host.probe("voice"),
+        rig.host.ask("voice", method::PROBE),
         Ok(None),
         "a sense older than sense.probe"
     );

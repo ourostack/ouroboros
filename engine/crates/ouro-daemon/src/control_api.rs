@@ -1084,12 +1084,13 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq) -> HttpResp {
             "OK",
             &state.daemon.senses_snapshot(state.sense_host.as_ref()),
         ),
-        ("POST", ["v1", "senses", id, "probe"]) => {
+        ("POST", ["v1", "senses", id, verb @ ("probe" | "repair")]) => {
             let host = state
                 .sense_host
                 .clone()
                 .or_else(|| state.daemon.sense_host());
-            let answer = host.map_or(Ok(None), |h| h.probe(&percent_decode(id)));
+            let method = format!("sense.{verb}");
+            let answer = host.map_or(Ok(None), |h| h.ask(&percent_decode(id), &method));
             HttpResp::json(
                 200,
                 "OK",
@@ -2274,11 +2275,12 @@ impl ControlClient {
         expect_200(self.get("/v1/senses"))
     }
 
-    /// The sense's live round trip (`doctor --probe`): `{ok, says}` (`says` null when it has
-    /// none) or `{ok: false, error}`.
-    pub fn probe_sense(&self, sense_id: &str) -> std::result::Result<Value, String> {
+    /// The sense's live round trip (`verb` "probe", for `doctor --probe`) or its own repair
+    /// ("repair", for `doctor --fix`): `{ok, says}` (`says` null when it has none) or
+    /// `{ok: false, error}`.
+    pub fn ask_sense(&self, sense_id: &str, verb: &str) -> std::result::Result<Value, String> {
         expect_200(self.post(
-            &format!("/v1/senses/{}/probe", percent_encode_segment(sense_id)),
+            &format!("/v1/senses/{}/{verb}", percent_encode_segment(sense_id)),
             &json!({}),
         ))
     }

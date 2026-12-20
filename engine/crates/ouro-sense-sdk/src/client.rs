@@ -122,6 +122,12 @@ pub trait SenseHandler: Send + Sync + 'static {
         Err(RpcError::new(code::UNSUPPORTED, "no round trip to try"))
     }
 
+    /// Puts right the plugin's own wiring to its service and says what it found or did
+    /// (`doctor --fix`); safe to run when nothing is wrong. Senses without one keep this default.
+    fn repair(&self) -> Result<String, RpcError> {
+        Err(RpcError::new(code::UNSUPPORTED, "nothing to repair"))
+    }
+
     fn shutdown(&self, _reason: &str) {}
 }
 
@@ -699,6 +705,7 @@ fn handle_request(shared: &Shared, name: &str, params: &Value) -> Result<Value, 
             to_value(shared.handler.reaction(p))
         }
         method::PROBE => shared.handler.probe().map(|says| json!({ "says": says })),
+        method::REPAIR => shared.handler.repair().map(|says| json!({ "says": says })),
         other => Err(RpcError::new(
             code::METHOD_NOT_FOUND,
             format!("unknown method `{other}`"),

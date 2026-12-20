@@ -99,6 +99,18 @@ pub struct IMessageSense {
     upkeep: Option<std::thread::JoinHandle<()>>,
 }
 
+/// The address BlueBubbles posts to: the webhook server's, on loopback when it listens on every
+/// interface, with the shared secret.
+fn webhook_url(addr: SocketAddr, secret: &str) -> String {
+    let host = if addr.ip().is_unspecified() {
+        SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), addr.port())
+    } else {
+        addr
+    };
+    let secret: String = url::form_urlencoded::byte_serialize(secret.as_bytes()).collect();
+    format!("http://{host}/webhook?secret={secret}")
+}
+
 impl IMessageSense {
     pub fn start(
         cfg: IMessageConfig,
@@ -145,6 +157,7 @@ impl IMessageSense {
             telemetry,
         ));
         let server = WebhookServer::start(&cfg.listen, webhook, Arc::clone(&send_health))?;
+        handler.set_webhook_url(webhook_url(server.local_addr(), &cfg.webhook_secret));
         let upkeep = {
             let handler = Arc::clone(&handler);
             let shutdown = Arc::clone(&shutdown);
@@ -206,5 +219,22 @@ impl IMessageSense {
         if let Ok(client) = Arc::try_unwrap(self.client) {
             client.shutdown();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn bluebubbles_posts_to_loopback_with_the_secret_encoded() {
+        let any: std::net::SocketAddr = "0.0.0.0:18790".parse().unwrap();
+        assert_eq!(
+            super::webhook_url(any, "a b&c"),
+            "http://127.0.0.1:18790/webhook?secret=a+b%26c"
+        );
+        let one: std::net::SocketAddr = "127.0.0.1:9".parse().unwrap();
+        assert_eq!(
+            super::webhook_url(one, "s"),
+            "http://127.0.0.1:9/webhook?secret=s"
+        );
     }
 }

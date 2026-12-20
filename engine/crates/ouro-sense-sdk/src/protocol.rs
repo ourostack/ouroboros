@@ -28,6 +28,9 @@ pub mod method {
     pub const BARGE_IN: &str = "sense.barge_in";
     /// Host asks the plugin to prove, live, that it can reach its service (`doctor --probe`).
     pub const PROBE: &str = "sense.probe";
+    /// Host asks the plugin to put right its own wiring to its service, such as a webhook the
+    /// service no longer calls (`doctor --fix`).
+    pub const REPAIR: &str = "sense.repair";
 }
 
 /// JSON-RPC error codes used by the protocol.

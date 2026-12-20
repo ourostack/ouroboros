@@ -1211,13 +1211,16 @@ fn sense_socket_proactive_send_message_tool_and_control_api_work_end_to_end() {
         .unwrap();
     assert_eq!(disc_code, 503);
 
-    // `doctor --probe`: a sense with no round trip, or one not connected, says nothing.
+    // `doctor --probe` and `--fix`: a sense with no round trip or repair, or one not
+    // connected, says nothing.
+    for verb in ["probe", "repair"] {
+        assert_eq!(
+            client.ask_sense("teams", verb).unwrap(),
+            json!({"ok": true, "says": null})
+        );
+    }
     assert_eq!(
-        client.probe_sense("teams").unwrap(),
-        json!({"ok": true, "says": null})
-    );
-    assert_eq!(
-        client.probe_sense("imessage").unwrap(),
+        client.ask_sense("imessage", "probe").unwrap(),
         json!({"ok": true, "says": null})
     );
 

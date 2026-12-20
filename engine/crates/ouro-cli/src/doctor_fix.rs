@@ -696,9 +696,9 @@ fn left_note(skipped: &[Value]) -> String {
     }
 }
 
-fn doctor_report(daemon: &Daemon, scan: &Scan, agent: &str) -> Value {
+fn doctor_report(daemon: &Daemon, scan: &Scan, agent: &str, probe: bool) -> Value {
     let live = crate::live_senses(daemon.bundle().root());
-    let mut data = crate::doctor_report::report(daemon, agent, live.as_ref(), false);
+    let mut data = crate::doctor_report::report(daemon, agent, live.as_ref(), probe);
     add_findings(&mut data, &scan.diagnostics);
     data
 }
@@ -716,12 +716,96 @@ fn outcome_for(agent: String, mut out: OutcomeBuilder, text: Vec<String>) -> Exe
 }
 
 /// `ouro-v2 doctor --fix`, or with `dry_run` the plan for it, which writes nothing.
-pub(crate) fn run(daemon: &Daemon, agent: String, dry_run: bool) -> ExecResult {
+/// How long a restarted sense has to connect to the daemon again.
+const RECONNECT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// The repairs each sense gets, on this machine's running daemon ([`repairs`]).
+fn repair_senses(daemon: &Daemon) -> Vec<Value> {
+    let root = daemon.bundle().root();
+    let Some((_, client)) = crate::live_client_for(root) else {
+        return Vec::new();
+    };
+    let live = client.senses().ok();
+    repairs(
+        &ouro_daemon::sense_checks::check_senses(daemon, live.as_ref()),
+        |id| client.ask_sense(id, "repair"),
+        |id| crate::launchd_check::restart_sense(root, id),
+        |id| wait_connected(&client, id),
+    )
+}
+
+/// One that has dropped off the daemon has its launchd job restarted (`restart`) and is given
+/// time to reconnect (`back`); each connected one is asked to put right its own wiring (`ask`,
+/// `sense.repair`: a BlueBubbles webhook for iMessage). One receipt per sense that said or did
+/// something.
+fn repairs(
+    verdicts: &[ouro_daemon::sense_checks::SenseVerdict],
+    ask: impl Fn(&str) -> Result<Value, String>,
+    restart: impl Fn(&str) -> Result<String, String>,
+    back: impl Fn(&str) -> bool,
+) -> Vec<Value> {
+    use ouro_daemon::sense_checks::codes;
+    let receipt =
+        |sense: &str, ok: bool, did: String| json!({"sense": sense, "ok": ok, "did": did});
+    let mut out = Vec::new();
+    for v in verdicts {
+        let code = v.problem.as_ref().map(|p| p.code);
+        if code == Some(codes::SENSE_DISCONNECTED) {
+            out.push(match restart(&v.sense) {
+                Ok(did) if back(&v.sense) => {
+                    receipt(&v.sense, true, format!("{did}; it reconnected"))
+                }
+                Ok(did) => receipt(&v.sense, false, format!("{did}; it hasn't reconnected yet")),
+                Err(why) => receipt(&v.sense, false, why),
+            });
+        } else if !matches!(code, Some(codes::SENSE_PAUSED | codes::DAEMON_NOT_RUNNING)) {
+            match ask(&v.sense) {
+                Ok(a) if a["ok"] == json!(true) => {
+                    if let Some(did) = a["says"].as_str() {
+                        out.push(receipt(&v.sense, true, did.into()));
+                    }
+                }
+                Ok(a) => out.push(receipt(
+                    &v.sense,
+                    false,
+                    format!(
+                        "repair failed: {}",
+                        a["error"].as_str().unwrap_or("no reason")
+                    ),
+                )),
+                // A daemon older than `sense.repair`.
+                Err(_) => {}
+            }
+        }
+    }
+    out
+}
+
+/// Whether `id` connects to the daemon within [`RECONNECT`].
+fn wait_connected(client: &ouro_daemon::control_api::ControlClient, id: &str) -> bool {
+    let until = std::time::Instant::now() + RECONNECT;
+    while std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let live = client.senses().unwrap_or_default();
+        let up = live["senses"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|s| s["id"].as_str() == Some(id) && s["connected"] == json!(true));
+        if up {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn run(daemon: &Daemon, agent: String, dry_run: bool, probe: bool) -> ExecResult {
     let root = daemon.bundle().root().to_path_buf();
     let scan = Scan::of(&root);
     if dry_run {
         return plan(daemon, agent, &scan);
     }
+    let senses = repair_senses(daemon);
 
     let mut applied: Vec<&Repair> = Vec::new();
     let mut failed: Vec<Value> = Vec::new();
@@ -764,7 +848,7 @@ pub(crate) fn run(daemon: &Daemon, agent: String, dry_run: bool) -> ExecResult {
         held
     });
 
-    let data_report = doctor_report(&reloaded, &after, &agent);
+    let data_report = doctor_report(&reloaded, &after, &agent, probe);
     let skipped = skipped_manual(&after, &data_report);
     let ok = data_report["ok"] == json!(true);
     let mut data = data_report;
@@ -775,6 +859,7 @@ pub(crate) fn run(daemon: &Daemon, agent: String, dry_run: bool) -> ExecResult {
         "planned": [],
         "failed": failed,
         "skipped_manual": skipped,
+        "senses": senses,
     });
 
     let mut text = Vec::new();
@@ -833,6 +918,13 @@ pub(crate) fn run(daemon: &Daemon, agent: String, dry_run: bool) -> ExecResult {
         out
     };
     text.extend(applied.iter().map(|r| format!("  {}", r.describe(true))));
+    text.extend(senses.iter().map(|s| {
+        format!(
+            "  sense {}: {}",
+            s["sense"].as_str().unwrap_or_default(),
+            s["did"].as_str().unwrap_or_default()
+        )
+    }));
     text.extend(skipped_lines(&skipped));
     out.next = if skipped.is_empty() {
         vec![next_step(
@@ -856,7 +948,7 @@ fn failure(repair: &Repair, error: &str) -> Value {
 }
 
 fn plan(daemon: &Daemon, agent: String, scan: &Scan) -> ExecResult {
-    let mut data = doctor_report(daemon, scan, &agent);
+    let mut data = doctor_report(daemon, scan, &agent, false);
     let skipped = skipped_manual(scan, &data);
     let ok = data["ok"] == json!(true);
     let planned: Vec<Value> = scan.repairs.iter().map(Repair::to_json).collect();
@@ -918,6 +1010,59 @@ fn plan(daemon: &Daemon, agent: String, scan: &Scan) -> ExecResult {
 #[cfg(test)]
 mod tests {
     use super::{first_heading, loader_reads_frontmatter, quote};
+
+    /// A sense off the daemon is restarted; a connected one is asked to repair itself, and
+    /// says what it did, says nothing, or fails; a paused one, and an older daemon, are left be.
+    #[test]
+    fn each_sense_gets_its_repair_and_a_receipt() {
+        use ouro_daemon::sense_checks::{Problem, SenseVerdict, codes};
+        use serde_json::json;
+        let v = |sense: &str, code: Option<&'static str>| SenseVerdict {
+            sense: sense.into(),
+            says: String::new(),
+            problem: code.map(|code| Problem {
+                code,
+                fix: String::new(),
+                actor: ouro_mind::RepairActor::AgentRunnable,
+            }),
+            activity: Default::default(),
+        };
+        let verdicts = [
+            v("imessage", None),
+            v("teams", Some(codes::SENSE_DISCONNECTED)),
+            v("voice", Some(codes::SENSE_DISCONNECTED)),
+            v("a2a", Some(codes::SENSE_DISCONNECTED)),
+            v("mail", Some(codes::SENSE_MESSAGE_UNANSWERED)),
+            v("cli", None),
+            v("old", None),
+            v("quiet", Some(codes::SENSE_PAUSED)),
+        ];
+        let got = super::repairs(
+            &verdicts,
+            |id| match id {
+                "imessage" => Ok(json!({"ok": true, "says": "webhook registered again"})),
+                "mail" => Ok(json!({"ok": false, "error": "401"})),
+                "cli" => Ok(json!({"ok": true, "says": null})),
+                "old" => Err("404".into()),
+                other => panic!("{other} isn't asked"),
+            },
+            |id| match id {
+                "a2a" => Err("no launchd job runs sense-a2a for this bundle".into()),
+                _ => Ok(format!("restarted bot.ouro.sense-{id}")),
+            },
+            |id| id == "teams",
+        );
+        assert_eq!(
+            got,
+            vec![
+                json!({"sense": "imessage", "ok": true, "did": "webhook registered again"}),
+                json!({"sense": "teams", "ok": true, "did": "restarted bot.ouro.sense-teams; it reconnected"}),
+                json!({"sense": "voice", "ok": false, "did": "restarted bot.ouro.sense-voice; it hasn't reconnected yet"}),
+                json!({"sense": "a2a", "ok": false, "did": "no launchd job runs sense-a2a for this bundle"}),
+                json!({"sense": "mail", "ok": false, "did": "repair failed: 401"}),
+            ]
+        );
+    }
 
     #[test]
     fn the_title_is_the_first_level_one_heading_outside_code() {

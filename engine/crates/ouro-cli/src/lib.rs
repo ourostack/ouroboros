@@ -1546,7 +1546,10 @@ fn doctor_for_fleet(p: &Parsed) -> Option<std::result::Result<ExecResult, Usage>
         &members,
         &infra,
         home.as_deref(),
-        has(p, "probe"),
+        doctor_fleet::Mode {
+            probe: has(p, "probe"),
+            fix: has(p, "fix"),
+        },
         flag(p, "tell"),
     );
     Some(Ok(ExecResult::Outcome {
@@ -2935,7 +2938,7 @@ fn execute(
     }
 
     if p.command == "doctor"
-        && !has(p, "fix")
+        && !has(p, "dry-run")
         && flag(p, "bundle").is_none()
         && let Some(result) = doctor_for_fleet(p)
     {
@@ -3131,7 +3134,9 @@ fn execute(
         }
         "up" => run_up(p, daemon, lane, stdin),
         "down" => run_down(&daemon),
-        "doctor" if has(p, "fix") => doctor_fix::run(&daemon, agent, has(p, "dry-run")),
+        "doctor" if has(p, "fix") => {
+            doctor_fix::run(&daemon, agent, has(p, "dry-run"), has(p, "probe"))
+        }
         "doctor" => {
             let live = live_senses(daemon.bundle().root());
             let mut data = doctor_report::report(&daemon, &agent, live.as_ref(), has(p, "probe"));

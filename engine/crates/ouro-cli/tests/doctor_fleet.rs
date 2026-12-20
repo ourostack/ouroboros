@@ -77,6 +77,17 @@ fn all_checks_each_agent_where_it_lives() {
     let (code, text) = doctor(h, &["--agent", "here"]);
     assert_eq!(code, 0, "{text}");
     assert!(text.starts_with("here: all green"), "{text}");
+
+    // --all --fix runs each agent's own `doctor --fix`: here, this binary on the bundle, which
+    // makes its safe repairs and reports the same lines.
+    let (code, text) = doctor(h, &["--all", "--fix"]);
+    assert_eq!(code, 3, "{text}");
+    assert!(
+        text.lines()
+            .any(|l| l == "  here  lanes   green  outward synthetic/m1, inner synthetic/m1"),
+        "{text}"
+    );
+    assert!(root.join("state/media").is_dir(), "the local fix ran");
 }
 
 /// The scheduled run: `--tell` names who hears the red lines, and with no daemon to hear them
