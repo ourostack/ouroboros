@@ -107,14 +107,14 @@ function runCommand(args) {
   }
 }
 
-/** The 2FA approval npm asks for, from its --json error: npm hides the link in its plain output. */
+/**
+ * The 2FA approval npm asks for, from its --json error: npm hides the link in its plain output. Searched for, not parsed:
+ * `trust github --json` prints the new record before the error, so stdout holds two JSON documents.
+ */
 function approvalRequest(stdout) {
-  try {
-    const { error } = JSON.parse(stdout)
-    return error?.code === "EOTP" && error.authUrl && error.doneUrl ? { authUrl: error.authUrl, doneUrl: error.doneUrl } : null
-  } catch {
-    return null
-  }
+  const authUrl = /"authUrl":\s*"([^"]+)"/.exec(stdout)?.[1]
+  const doneUrl = /"doneUrl":\s*"([^"]+)"/.exec(stdout)?.[1]
+  return /"code":\s*"EOTP"/.test(stdout) && authUrl && doneUrl ? { authUrl, doneUrl } : null
 }
 
 /**
@@ -144,11 +144,13 @@ async function runRepair({ run = runCommand, approve = waitForApproval, log = co
       const result = run([...NPM, ...args, "--json", "--registry", REGISTRY, ...(otp ? [`--otp=${otp}`] : [])])
       if (result.status === 0) return result.stdout
       const request = approvalRequest(result.stdout)
-      if (request) {
+      // A third approval could never be used, so don't ask the owner for one.
+      if (request && attempt < 2) {
         log(`npm needs the npm owner's 2FA approval (tick "skip 2FA for 5 minutes" to cover the rest): ${request.authUrl}`)
         otp = await approve(request.doneUrl)
         continue
       }
+      if (request) break
       if (/E401|ENEEDAUTH/.test(result.output)) throw new Error(`npm is not signed in. Run ${LOGIN_HINT}, send its link to the npm owner, then run this again.`)
       throw new Error(`npm ${args.join(" ")} failed:\n${result.output.trim()}`)
     }
@@ -167,7 +169,7 @@ const TRUST_ALARM_TITLE = "npm trusted publishing refused the publish job's toke
 
 function trustAlarmBody(runUrl) {
   return [
-    `The publish job's npm trusted-publishing token exchange came back 403: ${runUrl}`,
+    `npm refused this workflow's trusted-publishing token exchange: ${runUrl}`,
     "",
     "npm no longer accepts this repository's GitHub Actions token for @ouro.bot/cli or ouro.bot, so nothing publishes until the trusted publisher on npmjs.com is repaired. Last time: #2458.",
     "",
