@@ -14,6 +14,7 @@ pub mod ax;
 mod backup_cli;
 pub mod chat;
 mod doctor_fix;
+mod doctor_fleet;
 mod doctor_report;
 mod launchd_check;
 mod memory_cli;
@@ -289,13 +290,18 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "doctor",
         aliases: &[],
-        summary: "Check the bundle, lanes, plugins, sandbox, live senses, and stuck runtime work and name who repairs each finding; --fix makes the safe bundle-hygiene repairs",
+        summary: "Say whether the agent is working for the people who talk to it: one green or red line per sense, its model lanes, stuck work and its bundle, each red line with its fix and who makes it; --all checks every agent in ~/.ouro-cli/fleet.json; --fix makes the safe bundle-hygiene repairs",
         effect: AxEffect::Private,
         read_only: false,
         protocol: false,
         args: &[],
         flags: &[
             BUNDLE,
+            AGENT,
+            Flag::bool_opt(
+                "all",
+                "Check every agent in ~/.ouro-cli/fleet.json where it lives (this machine, or its own ouro-v2 doctor over ssh)",
+            ),
             Flag::bool_opt(
                 "fix",
                 "Make the safe bundle-hygiene repairs: create state/media and state/senses, make them and the sense tokens private (Unix), and add paused frontmatter to habit files that have none; data.fix lists each repair and every finding left",
@@ -1480,6 +1486,42 @@ fn live_client_for(bundle_root: &Path) -> Option<(ouro_daemon::DaemonDescriptor,
     let desc = read_descriptor(bundle_root)?;
     let client = ControlClient::from_descriptor(&desc);
     client.health().ok().map(|_| (desc, client))
+}
+
+/// `doctor --all`, or `doctor --agent <name>` for an agent `fleet.json` says lives elsewhere (or
+/// on v1). `None` hands the command back to the ordinary one-bundle doctor.
+fn doctor_for_fleet(p: &Parsed) -> Option<std::result::Result<ExecResult, Usage>> {
+    let home = user_home_dir();
+    let path = doctor_fleet::fleet_path(home.as_deref().unwrap_or(Path::new("~")));
+    let fleet = doctor_fleet::read_fleet(&path);
+    let members = if has(p, "all") {
+        match fleet {
+            Ok(members) => members,
+            Err(problem) => {
+                return Some(Err(Usage {
+                    thing: "--all".into(),
+                    problem,
+                    fix: format!(
+                        "write {} listing each agent and where it lives, like {{\"agents\": [{{\"agent\": \"slugger\"}}, {{\"agent\": \"ouroboros\", \"ssh\": \"aris-mac-mini\"}}]}}",
+                        path.display()
+                    ),
+                    valid: vec!["--all".into(), "--agent <name>".into()],
+                }));
+            }
+        }
+    } else {
+        let name = flag(p, "agent")?;
+        let member = fleet
+            .ok()?
+            .into_iter()
+            .find(|m| m.agent == name && (m.ssh.is_some() || m.v1))?;
+        vec![member]
+    };
+    let (outcome, text) = doctor_fleet::outcome(&members, home.as_deref());
+    Some(Ok(ExecResult::Outcome {
+        outcome: Box::new(outcome),
+        text,
+    }))
 }
 
 /// The running daemon's `GET /v1/senses`, or `None` when no daemon runs for this bundle.
@@ -2859,6 +2901,14 @@ fn execute(
             ),
             valid: vec!["--fix".into(), "--fix --dry-run".into()],
         });
+    }
+
+    if p.command == "doctor"
+        && !has(p, "fix")
+        && flag(p, "bundle").is_none()
+        && let Some(result) = doctor_for_fleet(p)
+    {
+        return result;
     }
 
     // A backup is checked anywhere, before it is restored: no bundle needed.
