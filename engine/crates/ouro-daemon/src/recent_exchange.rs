@@ -1,0 +1,295 @@
+//! What was last said in a chat, as a few plain lines a prompt can carry.
+//!
+//! A turn that runs outside a chat but speaks into it (a scheduled task or a reminder) cannot see
+//! that chat's history, so it can say again what the agent already said there. [`recent_exchange`]
+//! reads the chat's stored session history without changing it and renders the last few messages
+//! each way: who said it, when, and the trimmed text. Only plain text is shown: the harness's
+//! `<turn_context>` blocks, tool calls, tool results, thinking and summaries are left out, and the
+//! result goes through the secret redactor. It is orientation, not a gate: nothing is held back.
+
+use crate::{Daemon, read_session_history, session_history_path};
+use ouro_arc::ArcStore;
+use ouro_core::{ContentBlock, Message, Role};
+use ouro_mind::prompt::{neutralize_turn_context_tags, turn_context_of};
+use ouro_sense_host::runner::is_silent_reply;
+use std::path::Path;
+
+/// How many of the latest messages the person (or people) sent are shown.
+pub const RECENT_INBOUND: usize = 3;
+/// How many of the latest messages the agent sent are shown.
+pub const RECENT_OUTBOUND: usize = 3;
+/// The most characters of one message that are shown; longer ones are cut and end in `…`.
+pub const RECENT_TEXT_CHARS: usize = 280;
+
+/// One message in the chat, in the order it was said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Said {
+    from_agent: bool,
+    who: String,
+    at_ms: Option<u64>,
+    text: String,
+}
+
+/// The recent exchange in the chat whose turns run in `session` (`{sense}:{conversation_id}`),
+/// rendered at `now_ms` and redacted. History that can't be read is said in one line.
+pub fn recent_exchange(daemon: &Daemon, session: &str, now_ms: u64) -> String {
+    let history = daemon
+        .arc_store()
+        .map_err(|e| e.to_string())
+        .and_then(|arc| chat_history(&arc, daemon.bundle().root(), session));
+    let text = match history {
+        Ok(messages) => render_recent_exchange(session, &messages, now_ms),
+        Err(error) => format!("Recent exchange in this chat ({session}): unreadable ({error})."),
+    };
+    daemon.redactor().redact(&text)
+}
+
+/// The chat's stored history, read without changing anything: the SQLite copy when there is
+/// one (a legacy copy is at worst a little behind), otherwise the on-disk mirror.
+fn chat_history(arc: &ArcStore, bundle_root: &Path, session: &str) -> Result<Vec<Message>, String> {
+    match arc
+        .session_history_blob_with_generation(session)
+        .map_err(|e| e.to_string())?
+    {
+        Some(stored) => serde_json::from_str(&stored.body).map_err(|e| e.to_string()),
+        None => read_session_history(&session_history_path(bundle_root, session)),
+    }
+}
+
+/// The last [`RECENT_INBOUND`] messages from others and [`RECENT_OUTBOUND`] from the agent in
+/// `messages`, oldest first, each `- <when>, <who>: <text>`. Times come from each user turn's
+/// `time_utc:` evidence; the agent's reply carries the time of the turn it answered.
+pub fn render_recent_exchange(session: &str, messages: &[Message], now_ms: u64) -> String {
+    let said = plain_messages(messages);
+    let keep = |from_agent: bool, n: usize| -> Vec<usize> {
+        let mut idx: Vec<usize> = (0..said.len())
+            .filter(|&i| said[i].from_agent == from_agent)
+            .collect();
+        idx.drain(..idx.len().saturating_sub(n));
+        idx
+    };
+    let mut shown = keep(false, RECENT_INBOUND);
+    shown.extend(keep(true, RECENT_OUTBOUND));
+    shown.sort_unstable();
+    if shown.is_empty() {
+        return format!(
+            "Recent exchange in this chat ({session}): nothing has been said there yet."
+        );
+    }
+    let mut out = format!("Recent exchange in this chat ({session}), oldest first:");
+    for i in shown {
+        let s = &said[i];
+        let when = match s.at_ms {
+            Some(at) => format!(
+                "{} ago ({})",
+                crate::sense_checks::age(now_ms.saturating_sub(at)),
+                crate::format_utc_iso8601(at)
+            ),
+            None => "time not recorded".to_string(),
+        };
+        out.push_str(&format!("\n- {when}, {}: {}", s.who, s.text));
+    }
+    out
+}
+
+/// Every plain-text message in `messages`, in order, with who said it and when.
+fn plain_messages(messages: &[Message]) -> Vec<Said> {
+    let mut out = Vec::new();
+    let mut turn_at: Option<u64> = None;
+    for m in messages {
+        let context = turn_context_of(m);
+        let skip = usize::from(context.is_some());
+        if m.content.iter().any(|b| {
+            matches!(
+                b,
+                ContentBlock::ToolResult { .. } | ContentBlock::CompactionSummary { .. }
+            )
+        }) {
+            continue;
+        }
+        let text: Vec<&str> = m
+            .content
+            .iter()
+            .skip(skip)
+            .filter_map(|b| match b {
+                ContentBlock::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        let text = one_line(&text.join(" "));
+        match m.role {
+            Role::User => {
+                let evidence = context.map(evidence_of).unwrap_or_default();
+                turn_at = evidence.0;
+                if !text.is_empty() {
+                    out.push(Said {
+                        from_agent: false,
+                        who: evidence.1.unwrap_or_else(|| "them".to_string()),
+                        at_ms: turn_at,
+                        text,
+                    });
+                }
+            }
+            Role::Assistant if !is_silent_reply(&text) => {
+                let (who, at_ms) = if m.proactive_outbound {
+                    // Recorded as `[you sent this via <how>] <text>`, outside any turn here.
+                    ("you (sent on your own)".to_string(), None)
+                } else {
+                    ("you".to_string(), turn_at)
+                };
+                out.push(Said {
+                    from_agent: true,
+                    who,
+                    at_ms,
+                    text,
+                });
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The `time_utc:` and `sender:` lines of a `<turn_context>` block.
+fn evidence_of(block: &str) -> (Option<u64>, Option<String>) {
+    let line = |key: &str| {
+        block
+            .lines()
+            .find_map(|l| l.strip_prefix(key))
+            .map(str::trim)
+    };
+    let at = line("time_utc:").and_then(|t| ouro_arc::parse_iso8601_utc_ms(t).ok());
+    let who = line("sender:")
+        .map(|s| s.split(" (friend_id:").next().unwrap_or(s).trim())
+        .filter(|s| !s.is_empty() && *s != "unknown" && !s.starts_with("friend_id:"))
+        .map(str::to_string);
+    (at, who)
+}
+
+/// `text` on one line, whitespace collapsed, look-alike harness tags made inert, and cut to
+/// [`RECENT_TEXT_CHARS`] characters.
+fn one_line(text: &str) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let flat = neutralize_turn_context_tags(&flat).into_owned();
+    if flat.chars().count() <= RECENT_TEXT_CHARS {
+        return flat;
+    }
+    let mut cut: String = flat.chars().take(RECENT_TEXT_CHARS - 1).collect();
+    cut.push('…');
+    cut
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use ouro_mind::prompt::attach_turn_context;
+
+    fn t0() -> u64 {
+        ouro_arc::parse_iso8601_utc_ms("2025-12-10T09:00:00Z").unwrap()
+    }
+
+    fn inbound(sender: &str, at_ms: u64, text: &str) -> Message {
+        let evidence = format!(
+            "time_utc: {}\nsense: teams\nsender: {sender} (friend_id: f-1)\ntrust: Friend",
+            crate::format_utc_iso8601(at_ms)
+        );
+        attach_turn_context(&Message::user_text(text), &evidence)
+    }
+
+    #[test]
+    fn reads_the_mirror_when_sqlite_has_nothing_and_says_when_it_is_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open_bundle(dir.path()).unwrap();
+        assert_eq!(
+            chat_history(&arc, dir.path(), "teams:c").unwrap(),
+            Vec::new()
+        );
+        let path = session_history_path(dir.path(), "teams:c");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "not json").unwrap();
+        assert!(chat_history(&arc, dir.path(), "teams:c").is_err());
+    }
+
+    #[test]
+    fn says_so_when_nothing_has_been_said() {
+        assert_eq!(
+            render_recent_exchange("teams:c", &[], t0()),
+            "Recent exchange in this chat (teams:c): nothing has been said there yet."
+        );
+    }
+
+    #[test]
+    fn shows_who_said_what_and_when_and_leaves_out_harness_content() {
+        let history = vec![
+            inbound("Ari", t0() - 3_600_000, "Is dinner booked?"),
+            Message {
+                role: Role::Assistant,
+                content: vec![
+                    ContentBlock::text("Checking."),
+                    ContentBlock::tool_use("t1", "search", serde_json::json!({})),
+                ],
+                id: None,
+                proactive_outbound: false,
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "t1".into(),
+                    content: "secret tool output".into(),
+                    is_error: false,
+                    cache_control: None,
+                    media: Vec::new(),
+                }],
+                id: None,
+                proactive_outbound: false,
+            },
+            Message::assistant_text("Yes,\n booked for 7."),
+            inbound("Ari", t0() - 60_000, "thanks"),
+            Message::assistant_text("NO_REPLY"),
+            Message::assistant_text("[you sent this via send_message] Dinner is at 7.")
+                .with_proactive_outbound(),
+        ];
+        let text = render_recent_exchange("teams:c", &history, t0());
+        assert_eq!(
+            text,
+            "Recent exchange in this chat (teams:c), oldest first:\n\
+             - 60 min ago (2025-12-10T08:00:00Z), Ari: Is dinner booked?\n\
+             - 60 min ago (2025-12-10T08:00:00Z), you: Checking.\n\
+             - 60 min ago (2025-12-10T08:00:00Z), you: Yes, booked for 7.\n\
+             - 60 s ago (2025-12-10T08:59:00Z), Ari: thanks\n\
+             - time not recorded, you (sent on your own): [you sent this via send_message] Dinner is at 7."
+        );
+        assert!(!text.contains("turn_context") && !text.contains("secret tool output"));
+    }
+
+    #[test]
+    fn bounds_how_many_messages_and_how_much_of_each() {
+        let mut history = Vec::new();
+        for i in 0..20u64 {
+            history.push(inbound(
+                "Ari",
+                t0() - (20 - i) * 60_000,
+                &format!("ask {i}"),
+            ));
+            history.push(Message::assistant_text(format!(
+                "answer {i} {}",
+                "x".repeat(1_000)
+            )));
+        }
+        history.push(Message::user_text("no evidence here"));
+        let text = render_recent_exchange("teams:c", &history, t0());
+        let lines: Vec<&str> = text.lines().skip(1).collect();
+        assert_eq!(lines.len(), RECENT_INBOUND + RECENT_OUTBOUND);
+        assert!(lines[0].contains("you: answer 17"));
+        assert!(lines[1].contains("Ari: ask 18"));
+        assert!(lines[5].ends_with("time not recorded, them: no evidence here"));
+        assert!(!text.contains("answer 16"));
+        for line in &lines {
+            let said = line.split_once(": ").unwrap().1;
+            assert!(said.chars().count() <= RECENT_TEXT_CHARS + 20, "{line}");
+        }
+        assert!(text.contains('…'));
+        assert!(text.chars().count() < 2_400);
+    }
+}

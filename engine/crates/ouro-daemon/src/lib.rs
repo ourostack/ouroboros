@@ -15,6 +15,7 @@ pub mod memory_tools;
 pub mod obligations;
 pub mod outbound_record;
 pub mod providers;
+pub mod recent_exchange;
 pub mod schedule_tools;
 pub mod scheduler;
 pub mod sense_bridge;
