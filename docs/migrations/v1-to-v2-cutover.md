@@ -254,7 +254,7 @@ In v1, `ourostack/shepherd`'s `src/peer.mjs` maintained a synthetic app session 
 ### Post-Gate Retirement Steps
 
 1. Disable `senses.app-sessions` and `senses.shepherd` polling/relay entries in `agent.json` (`agent-runnable`).
-2. Confirm `sense-ahp` is connected in `ouro-v2 senses --json` and that `ouro-v2 doctor` passes `ahp_sense_health` (`agent-runnable`).
+2. Confirm `sense-ahp` is connected in `ouro-v2 senses --json` and that `ouro-v2 doctor` prints its `ahp` line green (`agent-runnable`).
 3. Archive the old `"Ouroboros"` Haiku relay session (`peer.mjs` `IDENTITY_NAME = 'Ouroboros'`, `IDENTITY_MODEL = 'claude-haiku-4.5'`) so no further Haiku relay turns or 10-second REST polling calls occur (`agent-runnable`).
 4. Keep `ourostack/shepherd` installed solely as an external ops helper for `ourostack/housesitter` where needed — Ouroboros no longer calls `shepherd` for peer messaging.
 

@@ -21,7 +21,7 @@ use crate::ax::{
     TOOL_NAME, next_step,
 };
 use ouro_arc::is_operational_habit_file;
-use ouro_daemon::{Daemon, imessage_health};
+use ouro_daemon::Daemon;
 use ouro_mind::diagnostics::codes::HABIT_FRONTMATTER_MISSING;
 use ouro_mind::{Diagnostic, RepairActor, Severity};
 use serde_json::{Value, json};
@@ -697,9 +697,8 @@ fn left_note(skipped: &[Value]) -> String {
 }
 
 fn doctor_report(daemon: &Daemon, scan: &Scan, agent: &str) -> Value {
-    let mut data = daemon.doctor();
-    imessage_health::extend_doctor(daemon, &mut data);
-    crate::launchd_check::extend_doctor(agent, daemon.bundle().root(), &mut data);
+    let live = crate::live_senses(daemon.bundle().root());
+    let mut data = crate::doctor_report::report(daemon, agent, live.as_ref());
     add_findings(&mut data, &scan.diagnostics);
     data
 }

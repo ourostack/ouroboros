@@ -29,7 +29,7 @@ use ouro_core::{
 };
 use ouro_daemon::control_api::{TurnStream, TurnStreamEvent};
 use ouro_daemon::tools::SUBAGENT_ARC_KIND;
-use ouro_daemon::{ControlClient, Daemon, TurnRequest, imessage_health};
+use ouro_daemon::{ControlClient, Daemon, TurnRequest};
 use ouro_mind::{ContextBudget, LaneName};
 use ouro_providers::catalog::model_supports_effort;
 use ouro_providers::model_context_window;
@@ -2940,14 +2940,16 @@ impl<'e> Chat<'e> {
     fn doctor<'s>(&mut self, scope: &'s Scope<'s, 'e>) {
         let daemon = self.daemon;
         let checked = self.busy(scope, "checking", move || {
-            let mut data = daemon.doctor();
-            imessage_health::extend_doctor(daemon, &mut data);
-            data
+            let agent = daemon.bundle().agent.name.clone();
+            let live = crate::live_senses(daemon.bundle().root());
+            let data = crate::doctor_report::report(daemon, &agent, live.as_ref());
+            (agent, data)
         });
         match checked {
-            Ok(data) => {
-                let (healthy, lines) = doctor_lines(&data);
-                for line in lines {
+            Ok((agent, data)) => {
+                let lines = crate::doctor_report::lines(&data);
+                let healthy = lines.iter().all(|l| l.ok);
+                for line in crate::doctor_report::render(&agent, &lines) {
                     self.out.line(line);
                 }
                 self.command(json!({
@@ -3114,83 +3116,6 @@ fn running_children(bundle_root: &Path) -> Result<usize, String> {
         .iter()
         .filter(|r| r.body["state"].as_str() == Some("running"))
         .count())
-}
-
-/// `/doctor`'s report: whether every check passed, and the lines that say so.
-fn doctor_lines(data: &Value) -> (bool, Vec<String>) {
-    let checks = data["checks"].as_array().cloned().unwrap_or_default();
-    let failing: Vec<String> = checks
-        .iter()
-        .filter(|c| c["ok"] != json!(true))
-        .filter_map(|c| c["check"].as_str().map(str::to_string))
-        .collect();
-    let healing = &data["self_healing"];
-    let healing = if healing.is_null() {
-        "not checked".to_string()
-    } else if healing["healthy"] == json!(true) {
-        "ok".to_string()
-    } else {
-        let breaches: Vec<String> = healing["breaches"]
-            .as_array()
-            .map(|b| {
-                b.iter()
-                    .filter_map(Value::as_str)
-                    .map(|c| c.replace('_', " "))
-                    .collect()
-            })
-            .unwrap_or_default();
-        if breaches.is_empty() {
-            "needs attention".to_string()
-        } else {
-            breaches.join(", ")
-        }
-    };
-    let count = |k: &str| {
-        data.pointer(&format!("/summary/{k}"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0)
-    };
-    let mut lines = Vec::new();
-    if failing.is_empty() {
-        lines.push(format!(
-            "doctor: all {} checks pass; self-healing {healing}",
-            checks.len()
-        ));
-    } else {
-        lines.push(format!(
-            "doctor: {} of {} checks fail ({} error(s), {} warning(s)): {}",
-            failing.len(),
-            checks.len(),
-            count("error"),
-            count("warning"),
-            failing.join(", ")
-        ));
-        lines.push(format!("  self-healing: {healing}"));
-    }
-    let findings: Vec<&Value> = data["diagnostics"]
-        .as_array()
-        .map(|d| {
-            d.iter()
-                .filter(|d| matches!(d["severity"].as_str(), Some("error" | "warning")))
-                .collect()
-        })
-        .unwrap_or_default();
-    for d in findings.iter().take(5) {
-        let sev = d["severity"].as_str().unwrap_or("warning");
-        let code = d["code"].as_str().unwrap_or("finding");
-        let msg = d["message"].as_str().unwrap_or("");
-        match d["repair"].as_str().filter(|r| !r.is_empty()) {
-            Some(fix) => lines.push(format!("  [{sev}] {code}: {msg} Fix: {fix}")),
-            None => lines.push(format!("  [{sev}] {code}: {msg}")),
-        }
-    }
-    if findings.len() > 5 {
-        lines.push(format!(
-            "  … and {} more; `ouro-v2 doctor` lists them all",
-            findings.len() - 5
-        ));
-    }
-    (failing.is_empty(), lines)
 }
 
 /// Leaving with a turn paused on an approval would strand it silently, so say so.
@@ -3378,7 +3303,7 @@ should-not-run
             "approvals: none pending",
             "usage: /approve <approval-id>; `/approvals` lists the ones waiting",
             "no approval `nope` is waiting; `/approvals` lists the ones that are",
-            "doctor: ",
+            "  work    green  nothing stuck",
             "did you mean `/status`",
             "goodbye.",
         ] {
@@ -3703,53 +3628,6 @@ should-not-run
         std::fs::write(&db, "not a database").unwrap();
         assert!(running_children(dir.path()).is_err());
     }
-    #[test]
-    fn doctor_reports_fit_on_a_few_lines() {
-        let healthy = json!({"checks": [{"check": "bundle", "ok": true}],
-            "self_healing": {"healthy": true}, "diagnostics": []});
-        assert_eq!(
-            doctor_lines(&healthy),
-            (
-                true,
-                vec!["doctor: all 1 checks pass; self-healing ok".to_string()]
-            )
-        );
-        let finding = |i: usize| {
-            json!({"severity": if i.is_multiple_of(2) { "error" } else { "warning" }, "code": format!("c{i}"),
-                "message": "broken.", "repair": if i == 0 { "run x" } else { "" }})
-        };
-        let mut findings: Vec<Value> = (0..7).map(finding).collect();
-        findings.push(json!({"severity": "info", "code": "fyi", "message": "fine"}));
-        let sick = json!({
-            "checks": [{"check": "bundle", "ok": true}, {"check": "lanes", "ok": false},
-                {"check": "senses", "ok": false}],
-            "summary": {"error": 4, "warning": 3},
-            "self_healing": {"healthy": false, "breaches": ["stale_lease", "orphan_child"]},
-            "diagnostics": findings,
-        });
-        let (ok, lines) = doctor_lines(&sick);
-        assert!(!ok);
-        assert_eq!(
-            lines[0],
-            "doctor: 2 of 3 checks fail (4 error(s), 3 warning(s)): lanes, senses"
-        );
-        assert_eq!(lines[1], "  self-healing: stale lease, orphan child");
-        assert_eq!(lines[2], "  [error] c0: broken. Fix: run x");
-        assert_eq!(lines[3], "  [warning] c1: broken.");
-        assert_eq!(lines.len(), 8);
-        assert_eq!(lines[7], "  … and 2 more; `ouro-v2 doctor` lists them all");
-        let unknown = json!({"checks": [{"check": "x", "ok": false}],
-            "self_healing": {"healthy": false}});
-        assert_eq!(
-            doctor_lines(&unknown).1[1],
-            "  self-healing: needs attention"
-        );
-        assert_eq!(
-            doctor_lines(&json!({"checks": []})).1[0],
-            "doctor: all 0 checks pass; self-healing not checked"
-        );
-    }
-
     #[test]
     fn control_api_paths_and_errors_read_cleanly() {
         assert_eq!(encode_segment("chat-1"), "chat-1");

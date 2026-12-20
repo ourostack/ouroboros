@@ -18,6 +18,7 @@ pub mod providers;
 pub mod schedule_tools;
 pub mod scheduler;
 pub mod sense_bridge;
+pub mod sense_checks;
 pub mod synthetic;
 pub mod tools;
 pub mod upkeep;

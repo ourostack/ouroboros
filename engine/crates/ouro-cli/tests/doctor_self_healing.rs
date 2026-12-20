@@ -1,8 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-//! `ouro-v2 doctor` and `ouro-v2 status` through the real entry point: sense-ahp's loopback
-//! `/health` (healthy, refusing frames, cut off from the daemon, unreachable, no fixed address)
-//! and the counts-only runtime self-healing scorecard read from `state/ouro.db` (stuck sense
-//! turns, sends with no receipt, habits failing repeatedly), with no private text in its JSON.
+//! `ouro-v2 doctor` and `ouro-v2 status` through the real entry point: one line per enabled
+//! sense (red, with its fix and who makes it, when nothing answers there), and the counts-only
+//! runtime self-healing scorecard read from `state/ouro.db` (stuck sense turns, sends with no
+//! receipt, habits failing repeatedly), with no private text in its JSON.
 
 use ouro_arc::{
     ArcStore, HabitReceipt, InboundEvent, KIND_HABITS, SideEffectAttempt, bundle_db_path,
@@ -10,10 +10,9 @@ use ouro_arc::{
 use ouro_cli::{EXIT_DONE, EXIT_FINDINGS, Output, run};
 use ouro_daemon::imessage_health::codes;
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Cursor, Write};
-use std::net::TcpListener;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const PLANTED: &str = "PLANTED-PRIVATE-TEXT";
 const MIN: u64 = 60_000;
@@ -65,74 +64,6 @@ fn now_ms() -> u64 {
     .unwrap()
 }
 
-/// A loopback `/health` that answers every request with `body` until `serves` requests are
-/// answered or a few seconds pass. Joining it returns how many requests it answered.
-fn spawn_health(
-    status: &'static str,
-    body: Value,
-    serves: usize,
-) -> (u16, std::thread::JoinHandle<usize>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    listener.set_nonblocking(true).unwrap();
-    let body = body.to_string();
-    let handle = std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut served = 0;
-        while served < serves && Instant::now() < deadline {
-            let Ok((mut stream, _)) = listener.accept() else {
-                std::thread::sleep(Duration::from_millis(5));
-                continue;
-            };
-            stream.set_nonblocking(false).unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut request = String::new();
-            reader.read_line(&mut request).unwrap();
-            assert!(request.starts_with("GET /health "), "{request}");
-            loop {
-                let mut line = String::new();
-                if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
-                    break;
-                }
-            }
-            let response = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            stream.write_all(response.as_bytes()).unwrap();
-            stream.flush().unwrap();
-            served += 1;
-        }
-        served
-    });
-    (port, handle)
-}
-
-fn ahp_report(ok: bool, host_connected: bool, failed_frames: u64, problem: Option<&str>) -> Value {
-    json!({
-        "ok": ok,
-        "connected": true,
-        "clients": 1,
-        "host_connected": host_connected,
-        "active_sessions": 1,
-        "last_turn_ms": 1_765_584_000_000_u64,
-        "failed_frames": failed_frames,
-        "paused": false,
-        "problem": problem,
-    })
-}
-
-fn ahp_bundle(dir: &Path, name: &str, port: u16) -> PathBuf {
-    bundle(
-        dir,
-        name,
-        json!({
-            "cli": {"enabled": true},
-            "ahp": {"enabled": true, "listen": format!("127.0.0.1:{port}")},
-        }),
-    )
-}
-
 fn diagnostic<'a>(doctor: &'a Value, code: &str) -> &'a Value {
     doctor["data"]["diagnostics"]
         .as_array()
@@ -161,223 +92,41 @@ fn codes_of(doctor: &Value) -> Vec<String> {
 }
 
 #[test]
-fn a_healthy_ahp_sense_passes_doctor_and_shows_its_counts_in_status() {
+fn doctor_prints_one_line_per_sense_and_says_who_fixes_a_red_one() {
     let dir = tempfile::tempdir().unwrap();
-    let (port, server) = spawn_health("200 OK", ahp_report(true, true, 0, None), 3);
-    let root = ahp_bundle(dir.path(), "calm", port);
+    let root = bundle(
+        dir.path(),
+        "teamsy",
+        json!({"cli": {"enabled": true}, "teams": {"enabled": true}}),
+    );
     let b = root.to_str().unwrap();
-
-    let doctor = call(&["doctor", "--bundle", b, "--json"]);
-    assert_eq!(doctor.exit, EXIT_DONE, "{}", doctor.stdout);
-    let v = json_of(&doctor);
-    assert_eq!(v["data"]["ok"], true);
-    assert_eq!(check(&v, "ahp_sense_health"), Some(true));
-    assert_eq!(check(&v, "runtime_self_healing"), Some(true));
-    assert_eq!(v["data"]["summary"]["warning"], 0);
-    assert_eq!(v["data"]["ahp_health"]["reachable"], true);
-    assert_eq!(
-        v["data"]["ahp_health"]["url"],
-        format!("http://127.0.0.1:{port}/health")
-    );
-    let healing = &v["data"]["self_healing"];
-    assert_eq!(healing["schema"], "ouro.self_healing.v1");
-    assert_eq!(healing["healthy"], true);
-    assert_eq!(healing["breaches"], json!([]));
-    assert_eq!(healing["incomplete_turns"]["count"], 0);
-    assert_eq!(
-        healing["senses"]["ahp"],
-        json!({
-            "probed": true,
-            "reachable": true,
-            "ok": true,
-            "host_connected": true,
-            "clients": 1,
-            "active_sessions": 1,
-            "failed_frames": 0,
-        })
-    );
-    assert!(
-        v["postcondition"]["how"]
-            .as_str()
-            .unwrap()
-            .contains("sense-ahp"),
-        "{}",
-        v["postcondition"]
-    );
-
-    let status = call(&["status", "--bundle", b, "--json"]);
-    assert_eq!(status.exit, EXIT_DONE, "{}", status.stdout);
-    let s = json_of(&status);
-    assert_eq!(s["data"]["self_healing"]["healthy"], true);
-    assert_eq!(s["data"]["self_healing"]["senses"]["ahp"]["clients"], 1);
-
-    let text = call(&["status", "--bundle", b]);
-    assert!(
-        !text.stdout.contains("self-healing"),
-        "a healthy status stays quiet: {}",
-        text.stdout
-    );
-    assert_eq!(
-        server.join().unwrap(),
-        3,
-        "doctor and each status probe sense-ahp once"
-    );
-}
-
-#[test]
-fn doctor_warns_when_sense_ahp_loses_the_daemon_and_refuses_frames() {
-    let dir = tempfile::tempdir().unwrap();
-    let report = ahp_report(false, false, 3, Some("not connected to the Ouroboros host"));
-    let (port, server) = spawn_health("503 Service Unavailable", report, 1);
-    let root = ahp_bundle(dir.path(), "cut-off", port);
-    let b = root.to_str().unwrap();
-
-    let doctor = call(&["doctor", "--bundle", b, "--json"]);
-    assert_eq!(server.join().unwrap(), 1, "doctor probes sense-ahp once");
-    assert_eq!(doctor.exit, EXIT_FINDINGS, "{}", doctor.stdout);
-    let v = json_of(&doctor);
-    assert_eq!(v["data"]["ok"], false);
-    assert_eq!(check(&v, "ahp_sense_health"), Some(false));
-    assert_eq!(check(&v, "runtime_self_healing"), Some(true));
-
-    let cut_off = diagnostic(&v, codes::AHP_SENSE_DISCONNECTED);
-    assert_eq!(cut_off["severity"], "warning");
-    assert_eq!(cut_off["actor"], "agent-runnable");
-    let repair = cut_off["repair"].as_str().unwrap();
-    assert!(
-        repair.contains(&format!("ouro-v2 up --bundle {b}")),
-        "{repair}"
-    );
-    assert!(
-        repair.contains(&format!("--listen 127.0.0.1:{port}")),
-        "{repair}"
-    );
-    // Built with `join` so the expected path carries the platform's separator.
-    let socket = root.join("state").join("sense.sock");
-    assert!(
-        repair.contains(&format!("--sense-socket {}", socket.display())),
-        "{repair}"
-    );
-
-    let frames = diagnostic(&v, codes::AHP_FRAMES_FAILING);
-    assert_eq!(frames["actor"], "agent-runnable");
-    assert!(
-        frames["message"]
-            .as_str()
-            .unwrap()
-            .contains("refused 3 message(s)"),
-        "{frames}"
-    );
-    assert!(
-        !codes_of(&v).contains(&codes::AHP_SENSE_UNHEALTHY.to_string()),
-        "a sense cut off from the daemon is reported once, as disconnected"
-    );
-    assert_eq!(
-        v["data"]["self_healing"]["breaches"],
-        json!([codes::AHP_SENSE_DISCONNECTED, codes::AHP_FRAMES_FAILING])
-    );
-    assert_eq!(
-        v["data"]["self_healing"]["senses"]["ahp"]["failed_frames"],
-        3
-    );
-    assert_eq!(v["data"]["summary"]["warning"], 2);
-}
-
-#[test]
-fn doctor_warns_when_nothing_answers_at_the_ahp_address() {
-    let dir = tempfile::tempdir().unwrap();
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let root = ahp_bundle(dir.path(), "silent", port);
-    let b = root.to_str().unwrap();
-
-    let doctor = call(&["doctor", "--bundle", b, "--json"]);
-    assert_eq!(doctor.exit, EXIT_FINDINGS, "{}", doctor.stdout);
-    let v = json_of(&doctor);
-    assert_eq!(check(&v, "ahp_sense_health"), Some(false));
-    let unreachable = diagnostic(&v, codes::AHP_SENSE_UNREACHABLE);
-    assert!(
-        unreachable["message"]
-            .as_str()
-            .unwrap()
-            .contains("could not connect"),
-        "{unreachable}"
-    );
-    let state_file = root
-        .join("state")
-        .join("senses")
-        .join("ahp")
-        .join("state.json");
-    assert!(
-        unreachable["repair"]
-            .as_str()
-            .unwrap()
-            .contains(&format!("--state-file {}", state_file.display())),
-        "{unreachable}"
-    );
-    assert_eq!(v["data"]["ahp_health"]["reachable"], false);
-    assert_eq!(
-        v["data"]["self_healing"]["senses"]["ahp"],
-        json!({"probed": true, "reachable": false})
-    );
 
     let text = call(&["doctor", "--bundle", b]);
-    assert_eq!(text.exit, EXIT_FINDINGS);
-    assert!(
-        text.stdout
-            .contains("[warning] ahp_sense_unreachable: sense-ahp did not answer"),
+    assert_eq!(text.exit, EXIT_FINDINGS, "{}", text.stdout);
+    let lines: Vec<&str> = text.stdout.lines().collect();
+    assert_eq!(lines[0], "teamsy: 1 red", "{}", text.stdout);
+    assert_eq!(
+        lines[1],
+        "  teams   red    the daemon isn't running, so nothing is answering here. Fix (agent-runnable): run `ouro-v2 up` (or start the agent's launchd job) and check again",
         "{}",
         text.stdout
     );
-}
-
-#[test]
-fn an_ahp_sense_with_no_fixed_address_gets_an_info_and_a_disabled_one_nothing() {
-    let dir = tempfile::tempdir().unwrap();
-    let bare = bundle(
-        dir.path(),
-        "bare",
-        json!({"cli": {"enabled": true}, "ahp": {"enabled": true}}),
-    );
-    let doctor = call(&["doctor", "--bundle", bare.to_str().unwrap(), "--json"]);
     assert_eq!(
-        doctor.exit, EXIT_DONE,
-        "an Info is not a finding: {}",
-        doctor.stdout
+        lines[2],
+        "  lanes   green  outward synthetic/m1, inner synthetic/m1"
     );
-    let v = json_of(&doctor);
-    let info = diagnostic(&v, codes::AHP_HEALTH_UNCONFIGURED);
-    assert_eq!(info["severity"], "info");
-    assert!(
-        info["repair"]
-            .as_str()
-            .unwrap()
-            .contains("senses.ahp.listen"),
-        "{info}"
-    );
-    assert_eq!(check(&v, "ahp_sense_health"), None);
-    assert_eq!(v["data"]["ahp_health"], json!({"probed": false}));
-    assert_eq!(
-        v["data"]["self_healing"]["senses"]["ahp"],
-        json!({"probed": false})
-    );
+    assert_eq!(lines[3], "  work    green  nothing stuck");
+    assert!(lines[4].starts_with("  bundle  green"), "{}", text.stdout);
 
-    let off = bundle(
-        dir.path(),
-        "off",
-        json!({"cli": {"enabled": true}, "ahp": {"enabled": false, "listen": "127.0.0.1:9"}}),
-    );
-    let v = json_of(&call(&[
-        "doctor",
-        "--bundle",
-        off.to_str().unwrap(),
-        "--json",
-    ]));
-    assert!(v["data"].get("ahp_health").is_none(), "{v}");
-    assert_eq!(v["data"]["self_healing"]["senses"]["ahp"], Value::Null);
+    let v = json_of(&call(&["doctor", "--bundle", b, "--json"]));
+    assert_eq!(v["data"]["ok"], false);
+    assert_eq!(check(&v, "senses_answering"), Some(false));
+    let teams = &v["data"]["senses"][0];
+    assert_eq!(teams["sense"], "teams");
+    assert_eq!(teams["code"], "daemon_not_running");
+    assert_eq!(teams["actor"], "agent-runnable");
+    assert_eq!(v["data"]["lines"][0]["area"], "teams");
+    assert_eq!(v["data"]["self_healing"]["senses"]["teams"]["ok"], false);
 }
 
 /// A store holding one stuck sense turn, one fresh one, one send with no receipt, a habit whose
@@ -583,7 +332,8 @@ fn a_fresh_bundle_reads_as_healthy_with_every_counter_at_zero() {
     assert_eq!(healing["unresolved_outbound_sends"]["count"], 0);
     assert_eq!(healing["repeated_habit_failures"]["count"], 0);
     assert_eq!(healing["rejected_webhooks"], Value::Null);
-    assert_eq!(healing["senses"], json!({"imessage": null, "ahp": null}));
+    assert_eq!(healing["senses"], json!({}));
+    assert_eq!(healing["imessage_probe"], Value::Null);
 
     let s = json_of(&call(&["status", "--bundle", b, "--json"]));
     assert_eq!(s["data"]["self_healing"]["healthy"], true);

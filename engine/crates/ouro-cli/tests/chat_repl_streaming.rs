@@ -1189,22 +1189,19 @@ fn doctor_fits_the_bundle_check_on_a_few_lines() {
     let summary = run_chat(&backend, opts, &mut script, Some(&mut out));
     let text = String::from_utf8(out).unwrap();
     let lines: Vec<&str> = text.lines().collect();
-    assert!(lines[0].starts_with("doctor: "), "{text}");
-    assert!(lines.len() <= 8, "a scorecard, not a dump: {text}");
+    let red = text.lines().filter(|l| l.contains("  red  ")).count();
+    let head = if red == 0 {
+        "all green".to_string()
+    } else {
+        format!("{red} red")
+    };
+    assert!(lines[0].ends_with(&head), "{text}");
+    assert!(lines.len() <= 8, "one line per area, not a dump: {text}");
+    assert!(lines.iter().any(|l| l.starts_with("  lanes ")), "{text}");
     let entry = &summary.transcript[0];
     assert_eq!(entry["command"], "/doctor");
     assert_eq!(entry["ok"], true);
-    let checks = entry["data"]["checks"].as_array().unwrap();
-    let failing = checks.iter().filter(|c| c["ok"] != json!(true)).count();
-    assert_eq!(entry["healthy"], json!(failing == 0));
-    if failing == 0 {
-        assert!(lines[0].starts_with(&format!("doctor: all {} checks pass", checks.len())));
-    } else {
-        assert!(lines[0].starts_with(&format!(
-            "doctor: {failing} of {} checks fail",
-            checks.len()
-        )));
-    }
+    assert_eq!(entry["healthy"], json!(red == 0));
 }
 
 #[test]

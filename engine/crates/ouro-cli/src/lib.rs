@@ -14,6 +14,7 @@ pub mod ax;
 mod backup_cli;
 pub mod chat;
 mod doctor_fix;
+mod doctor_report;
 mod launchd_check;
 mod memory_cli;
 mod serve;
@@ -1481,6 +1482,11 @@ fn live_client_for(bundle_root: &Path) -> Option<(ouro_daemon::DaemonDescriptor,
     client.health().ok().map(|_| (desc, client))
 }
 
+/// The running daemon's `GET /v1/senses`, or `None` when no daemon runs for this bundle.
+pub(crate) fn live_senses(bundle_root: &Path) -> Option<Value> {
+    live_client_for(bundle_root).and_then(|(_, client)| client.senses().ok())
+}
+
 /// A turn's outcome. Its follow-up commands name the bundle, so running one reaches the same agent.
 fn turn_outcome(action: &str, root: &Path, session: &str, r: &Value) -> OutcomeBuilder {
     let status = r["status"].as_str().unwrap_or("completed");
@@ -2914,7 +2920,9 @@ fn execute(
                         chat::LaneView::of(&daemon, LaneName::Outward),
                         chat::LaneView::of(&daemon, LaneName::Inner),
                     ];
-                    let healing = imessage_health::self_healing_scorecard(&daemon);
+                    let live_senses = daemon_running.then(|| data["senses"].clone());
+                    let healing =
+                        imessage_health::self_healing_scorecard(&daemon, live_senses.as_ref());
                     if let Some(obj) = data.as_object_mut() {
                         obj.insert("daemon_running".into(), json!(daemon_running));
                         obj.insert("self_healing".into(), healing.to_json());
@@ -3044,40 +3052,20 @@ fn execute(
         "down" => run_down(&daemon),
         "doctor" if has(p, "fix") => doctor_fix::run(&daemon, agent, has(p, "dry-run")),
         "doctor" => {
-            let mut data = daemon.doctor();
-            imessage_health::extend_doctor(&daemon, &mut data);
-            launchd_check::extend_doctor(&agent, daemon.bundle().root(), &mut data);
+            let live = live_senses(daemon.bundle().root());
+            let mut data = doctor_report::report(&daemon, &agent, live.as_ref());
             let repairs = doctor_fix::extend_doctor(&daemon, &mut data);
-            let unoffered = daemon.model_offer_diagnostics();
-            if !unoffered.is_empty() {
-                data["ok"] = json!(false);
-            }
-            doctor_fix::add_findings(&mut data, &unoffered);
-            let ok = data["ok"] == json!(true);
+            let lines = doctor_report::lines(&data);
+            let red = lines.iter().filter(|l| !l.ok).count();
+            data["ok"] = json!(red == 0);
+            data["lines"] = Value::Array(lines.iter().map(doctor_report::Line::to_json).collect());
+            let ok = red == 0;
             let summary = if ok {
-                "no problems found".to_string()
+                "all green".to_string()
             } else {
-                "problems found".to_string()
+                format!("{red} red")
             };
-            let text = if ok {
-                summary.clone()
-            } else {
-                let mut lines = vec![summary.clone()];
-                if let Some(diags) = data["diagnostics"].as_array() {
-                    for d in diags {
-                        let sev = d["severity"].as_str().unwrap_or("warning");
-                        let code = d["code"].as_str().unwrap_or("finding");
-                        let msg = d["message"].as_str().unwrap_or("");
-                        let repair = d["repair"].as_str().unwrap_or("");
-                        if repair.is_empty() {
-                            lines.push(format!("  [{sev}] {code}: {msg}"));
-                        } else {
-                            lines.push(format!("  [{sev}] {code}: {msg} Fix: {repair}"));
-                        }
-                    }
-                }
-                lines.join("\n")
-            };
+            let text = doctor_report::render(&agent, &lines).join("\n");
             let text = if repairs > 0 {
                 format!(
                     "{text}\n  {} ready: `{TOOL_NAME} doctor --fix --dry-run` lists them, `{TOOL_NAME} doctor --fix` makes them",
@@ -3096,7 +3084,7 @@ fn execute(
             out.postcondition = Postcondition {
                 checked: true,
                 holds: Some(true),
-                how: "completed bundle manifest, provider lane, live lane-model offer (each provider's /models, skipped when unreachable), plugin, sense health (sense-imessage and sense-ahp /health), sandbox, runtime self-healing (stuck turns, recently failed turns, unresolved sends, failing habits), and state folder and sense-token permission checks"
+                how: "checked each enabled sense against the running daemon (connected, the health it reports) and state/ouro.db (last message, last delivered reply, sends with no receipt), the provider lanes and their live /models offer (skipped when unreachable), the bundle, plugins, sandbox, launchd, stuck runtime work (turns, sends, habits), and state folder and sense-token permissions"
                     .into(),
             };
             out.data = Some(data);

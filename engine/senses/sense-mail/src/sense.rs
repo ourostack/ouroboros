@@ -361,6 +361,7 @@ impl MailSense {
             handler,
             Arc::clone(&telemetry),
         ));
+        health.publish_to(&client);
         let seen = Arc::new(Mutex::new(SeenRing::new(8192)));
         let poller = if !cfg.poll_interval.is_zero() {
             let client_p = Arc::clone(&client);

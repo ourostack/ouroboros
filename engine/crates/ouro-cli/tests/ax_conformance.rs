@@ -185,12 +185,13 @@ fn every_standard_command_emits_valid_single_line_ax_outcome() {
     assert_eq!(v["action"], "status");
     assert_eq!(v["state"], "done");
 
-    // 2. doctor (healthy -> exit 0)
+    // 2. doctor: teams is enabled and no daemon runs, so nothing answers there (red, exit 1)
     let doc = call(&["doctor", "--bundle", b, "--json"]);
-    assert_eq!(doc.exit, EXIT_DONE);
+    assert_eq!(doc.exit, EXIT_FINDINGS);
     let v = assert_valid_ax_outcome(&doc);
     assert_eq!(v["action"], "doctor");
-    assert_eq!(v["data"]["ok"], true);
+    assert_eq!(v["data"]["ok"], false);
+    assert_eq!(v["data"]["senses"][0]["code"], "daemon_not_running");
 
     // 3. bundle inspect
     let insp = call(&["bundle", "inspect", "--bundle", b, "--json"]);

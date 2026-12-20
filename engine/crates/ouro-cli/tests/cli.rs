@@ -256,7 +256,8 @@ fn doctor_checks_live_imessage_health_for_healthy_rejected_webhooks_and_send_fai
 
     let dir = tempfile::tempdir().unwrap();
 
-    // 1. Healthy /health -> exit 0, imessage_sense_health ok, zero warnings.
+    // 1. Healthy /health -> imessage_sense_health ok. No daemon runs in these tests, so the
+    // sense's own line is red for that (one warning) and nothing else is.
     let (healthy_port, h1) = spawn_health_server(
         200,
         "OK",
@@ -276,10 +277,11 @@ fn doctor_checks_live_imessage_health_for_healthy_rejected_webhooks_and_send_fai
         "--json",
     ]);
     h1.join().unwrap();
-    assert_eq!(out1.exit, EXIT_DONE);
+    assert_eq!(out1.exit, EXIT_FINDINGS);
     let v1 = json_of(&out1);
-    assert_eq!(v1["data"]["ok"], true);
-    assert_eq!(v1["data"]["summary"]["warning"], 0);
+    assert_eq!(v1["data"]["ok"], false);
+    assert_eq!(v1["data"]["summary"]["warning"], 1);
+    assert_eq!(v1["data"]["senses"][0]["code"], "daemon_not_running");
     assert!(
         v1["data"]["checks"]
             .as_array()
@@ -312,7 +314,7 @@ fn doctor_checks_live_imessage_health_for_healthy_rejected_webhooks_and_send_fai
     assert_eq!(out2.exit, EXIT_FINDINGS);
     let v2 = json_of(&out2);
     assert_eq!(v2["data"]["ok"], false);
-    assert_eq!(v2["data"]["summary"]["warning"], 1);
+    assert_eq!(v2["data"]["summary"]["warning"], 2);
     let diag2 = v2["data"]["diagnostics"]
         .as_array()
         .unwrap()
@@ -355,7 +357,7 @@ fn doctor_checks_live_imessage_health_for_healthy_rejected_webhooks_and_send_fai
     assert_eq!(out3.exit, EXIT_FINDINGS);
     let v3 = json_of(&out3);
     assert_eq!(v3["data"]["ok"], false);
-    assert_eq!(v3["data"]["summary"]["warning"], 1);
+    assert_eq!(v3["data"]["summary"]["warning"], 2);
     let diag3 = v3["data"]["diagnostics"]
         .as_array()
         .unwrap()
