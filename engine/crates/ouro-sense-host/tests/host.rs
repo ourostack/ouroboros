@@ -108,6 +108,38 @@ fn trust_ceiling_limits_control_and_unbound_transport_is_refused() {
 }
 
 #[test]
+fn an_a2a_sender_passes_friend_only_as_a_peer_the_sense_vouches_for() {
+    let rig = rig_with(
+        FnRunner::new(|req, _| TurnReply::Text(format!("{:?}", req.sender.effective))),
+        |c| {
+            c.senses.push(SenseBinding::new(
+                "a2a",
+                "tok-a2a",
+                vec![TransportBinding {
+                    transport: "a2a".into(),
+                    trust_ceiling: Trust::Family,
+                }],
+                true,
+            ))
+        },
+    );
+    let (client, rec) = connect(&rig.host, "a2a", "tok-a2a", text_caps());
+    assert!(client.wait_connected(T));
+
+    let mut listed = inbound("a2a", "did:key:butler", "did:key:butler", "a1", "hi");
+    listed.transport_meta = json!({"peer": true});
+    client.send_inbound(&listed).unwrap();
+    wait_for("listed reply", || rec.texts().len() == 1);
+    assert_eq!(rec.texts()[0], "Family");
+
+    let unlisted = inbound("a2a", "did:key:butler", "did:key:butler", "a2", "hi");
+    client.send_inbound(&unlisted).unwrap();
+    wait_for("unlisted reply", || rec.texts().len() == 2);
+    assert_eq!(rec.texts()[1], "Friend");
+    client.shutdown();
+}
+
+#[test]
 fn wrong_token_never_connects() {
     let rig = rig_with(echo_runner(), |_| {});
     let (client, _rec) = connect(&rig.host, "chat", "not-the-token", text_caps());

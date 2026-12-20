@@ -1,0 +1,1 @@
+A v2 agent can now trust an A2A peer as family. Set `senses.a2a.maxPeerTrust` to `"family"` in `agent.json`, and a peer listed in the A2A peers file with a family friend record gets family turns, so it can use the owner's shell and tools (`gh`, `orca`). Without the setting, and for any signer that isn't in the peers file, peer turns stay at Friend as before.

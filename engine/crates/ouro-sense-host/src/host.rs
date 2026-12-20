@@ -661,7 +661,7 @@ impl Host {
             .config
             .binding(sense_id)
             .ok_or_else(|| format!("sense `{sense_id}` is not configured"))?;
-        let bound = identity::bind_in_tenant(
+        let mut bound = identity::bind_in_tenant(
             binding,
             self.inner.friends.as_ref(),
             &transport,
@@ -671,6 +671,7 @@ impl Host {
         .map_err(|e| {
             format!("the last person who wrote in `{conversation_id}` can't be answered: {e}")
         })?;
+        identity::cap_unlisted_peer(&mut bound, &person.transport_meta);
         if self.inner.queued.load(Ordering::SeqCst) >= self.inner.config.max_queued_turns {
             return Err("too many turns queued; try again shortly".into());
         }
@@ -1225,6 +1226,7 @@ impl Host {
             return self.inner.store.complete_turn(&job.key).is_ok();
         };
         let mut sender = sender;
+        identity::cap_unlisted_peer(&mut sender, &p.transport_meta);
         if let Some(cap) = relay::trust_cap(&p.transport_meta) {
             sender.effective = sender.effective.min(cap);
         }

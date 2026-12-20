@@ -36,3 +36,12 @@ Then restart the agent's A2A sense (or the daemon). At start the sense registers
 - **Registration lost**: if the relay stops accepting the agent's inbox credential, the sense logs `channel.a2a_relay_unauthorized` and stops polling. Set a new `a2a.relay.inviteToken` and restart.
 
 Check what is set with `ouro vault config status --agent <agent> --scope machine`.
+
+## How much a peer is trusted (v2)
+
+A peer's turn runs at the trust level in its friend record, but never above Friend unless both of these hold:
+
+- the peer's DID is in the A2A sense's peers file (`<state>/senses/a2a/peers.json`, or `--peers-file`), and
+- the agent's `agent.json` raises the cap, for example `"senses": {"a2a": {"enabled": true, "maxPeerTrust": "family"}}`.
+
+A signed message from a DID that is not in the peers file always runs at Friend at most, whatever its friend record says. Without `maxPeerTrust` every peer stays at Friend at most.

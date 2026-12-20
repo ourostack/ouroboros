@@ -132,6 +132,7 @@ pub fn rig_with(runner: Arc<dyn TurnRunner>, tweak: impl FnOnce(&mut HostConfig)
         friend("bob", Trust::Friend, "chat-dm", "bob-ext"),
         friend("carol", Trust::Family, "phone", "+15550100"),
         friend("dana", Trust::Family, "imessage", "dana-ext"),
+        friend("butler", Trust::Family, "a2a", "did:key:butler"),
     ]);
     let sink = Arc::new(MemorySink::default());
     let host = Host::new(HostParts {

@@ -233,6 +233,11 @@ impl A2AHandler {
         self.health.set_registered_peers(peers.len());
     }
 
+    /// Whether `did` is in the peers file.
+    pub fn knows(&self, did: &str) -> bool {
+        lock(&self.peers).contains_key(did)
+    }
+
     /// The counters `GET /health` reports: this handler's sends and peer count.
     pub fn health(&self) -> &Arc<A2AHealth> {
         &self.health
@@ -521,7 +526,7 @@ impl A2ASense {
             Arc::clone(&shutdown),
             Arc::clone(&telemetry),
         ));
-        let health = Arc::clone(handler.health());
+        let health = handler.health();
         health.register_secret(sense_token);
         let client = Arc::new(SenseClient::start(
             ClientConfig::new(SENSE_ID, sense_token, capabilities()),
@@ -539,7 +544,7 @@ impl A2ASense {
             rate_limit: cfg.rate_limit,
             client: Arc::clone(&client),
             telemetry,
-            health,
+            handler: Arc::clone(&handler),
         })?;
         Ok(Self {
             client,
