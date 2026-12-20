@@ -271,3 +271,76 @@ fn an_abandoned_group_turn_tells_the_owner_it_stopped() {
     );
     client.shutdown();
 }
+
+#[test]
+fn another_family_members_failure_is_told_to_the_owner_not_them() {
+    let rig = rig_with(failing_on_fail(), |_| {});
+    let (client, rec) = connected(&rig);
+    owner_writes_first(&rig, &client, &rec);
+
+    client
+        .send_inbound(&inbound("chat-dm", "dm;-;erin", "erin-ext", "e1", "fail"))
+        .unwrap();
+    wait_for("owner told", || sent_to(&rec, OWNER_CHAT).len() == 2);
+    assert!(rig.host.wait_idle(T));
+    assert!(sent_to(&rec, "dm;-;erin").is_empty(), "erin hears nothing");
+    assert_eq!(
+        sent_to(&rec, OWNER_CHAT)[1],
+        "A turn in my chat with erin failed (HTTP 400 from the model), so I didn't answer there."
+    );
+    client.shutdown();
+}
+
+#[test]
+fn a_group_failure_reaches_the_owner_even_when_another_family_chat_is_more_recent() {
+    let rig = rig_with(failing_on_fail(), |_| {});
+    let (client, rec) = connected(&rig);
+    owner_writes_first(&rig, &client, &rec);
+    client
+        .send_inbound(&inbound("chat-dm", "dm;-;erin", "erin-ext", "e1", "hello"))
+        .unwrap();
+    wait_for("erin answered", || rec.texts().len() == 2);
+    assert!(rig.host.wait_idle(T));
+
+    client
+        .send_inbound(&group_message("g1", "fail", Some("Test Group")))
+        .unwrap();
+    wait_for("owner told", || sent_to(&rec, OWNER_CHAT).len() == 2);
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(
+        sent_to(&rec, "dm;-;erin").len(),
+        1,
+        "only erin's own answer"
+    );
+    assert!(sent_to(&rec, GROUP).is_empty());
+    client.shutdown();
+}
+
+#[test]
+fn with_two_possible_owners_there_is_no_owner_and_nothing_is_sent() {
+    let mut friends = friends();
+    friends[6]
+        .external_ids
+        .push(ouro_sense_host::friends::ExternalId {
+            provider: "local".into(),
+            external_id: "erin".into(),
+            tenant_id: None,
+        });
+    let rig = rig_with_friends(failing_on_fail(), |_| {}, friends);
+    let (client, rec) = connected(&rig);
+    owner_writes_first(&rig, &client, &rec);
+
+    // Not even alice's own chat gets a notice: no one is the owner.
+    client
+        .send_inbound(&inbound("chat-dm", OWNER_CHAT, "alice-ext", "o2", "fail"))
+        .unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rec.texts().len(), 1, "only alice's earlier answer");
+    assert!(
+        rig.host
+            .take_alerts()
+            .iter()
+            .any(|a| a.kind == "turn_failed_unreported")
+    );
+    client.shutdown();
+}

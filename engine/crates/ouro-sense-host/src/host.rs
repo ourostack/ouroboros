@@ -19,7 +19,7 @@ use crate::auth::Authenticator;
 use crate::compose;
 use crate::config::HostConfig;
 use crate::control::{self, CONTROL_MIN_TRUST, ControlIntent};
-use crate::friends::FriendDirectory;
+use crate::friends::{FriendDirectory, FriendRecord};
 use crate::identity::{self, BoundSender};
 use crate::link::{LinkError, SenseLink, lock};
 use crate::media::{self, AttachmentError, OutboundFile, OutboundMedia, ReadScope, StagedMedia};
@@ -417,6 +417,13 @@ fn failure_detail(redactor: &SecretRedactor, detail: &str) -> String {
     let mut cut: String = line.chars().take(MAX_FAILURE_DETAIL_CHARS - 3).collect();
     cut.push_str("...");
     cut
+}
+
+/// Whether the turn answers the owner in their own 1:1: a chat not marked a group whose
+/// sender binds to the owner's friend record.
+fn is_owner_chat(ctx: &Ctx<'_>, owner: Option<&FriendRecord>) -> bool {
+    owner.is_some_and(|o| ctx.sender.friend_id.as_deref() == Some(o.id.as_str()))
+        && !is_group(&ctx.job.params.transport_meta)
 }
 
 /// How many recent 1:1 chats are checked for the owner's.
@@ -1769,10 +1776,11 @@ impl Host {
                 &format!("gave up after {} attempts", ctx.attempt),
             );
         }
-        if !self.is_owner_chat(ctx) {
+        let owner = self.inner.friends.owner();
+        if !is_owner_chat(ctx, owner.as_ref()) {
             // Only the owner hears that a turn failed, and only in their own chat: a group or
             // anyone else never gets a notice in place of an answer.
-            self.tell_owner_of_failure(ctx, retryable, outage, abandoned, &detail);
+            self.tell_owner_of_failure(ctx, owner.as_ref(), retryable, outage, abandoned, &detail);
             return finished;
         }
         let (dedupe, text) = if abandoned {
@@ -1819,18 +1827,13 @@ impl Host {
         finished
     }
 
-    /// Whether the turn answers the owner in their own 1:1: a chat not marked a group whose
-    /// sender binds to a Family friend.
-    fn is_owner_chat(&self, ctx: &Ctx<'_>) -> bool {
-        ctx.sender.friend_trust == Trust::Family && !is_group(&ctx.job.params.transport_meta)
-    }
-
     /// Tells the owner, once and briefly in their own 1:1 on the same sense, that a turn in
     /// another chat failed. Repeats for the same chat collapse on the notice ladder, a pause
     /// holds it like any unprompted note, and with no owner chat known nothing is sent.
     fn tell_owner_of_failure(
         &self,
         ctx: &mut Ctx<'_>,
+        owner: Option<&FriendRecord>,
         retryable: bool,
         outage: bool,
         abandoned: bool,
@@ -1838,7 +1841,9 @@ impl Host {
     ) {
         let p = &ctx.job.params;
         let failing = conv_key(&p.transport, &p.conversation_id);
-        let Some(owner_conversation) = self.owner_chat(&ctx.job.sense_id, &p.transport) else {
+        let owner_conversation =
+            owner.and_then(|o| self.owner_chat(&ctx.job.sense_id, &p.transport, &o.id));
+        let Some(owner_conversation) = owner_conversation else {
             self.emit(
                 "failure_notice_withheld",
                 Level::Warn,
@@ -1943,8 +1948,8 @@ impl Host {
     }
 
     /// The owner's 1:1 on `transport`: the latest chat not marked a group, and not a relay,
-    /// whose sender binds to a Family friend.
-    fn owner_chat(&self, sense_id: &str, transport: &str) -> Option<String> {
+    /// whose sender binds to the owner's friend record (`owner_id`).
+    fn owner_chat(&self, sense_id: &str, transport: &str, owner_id: &str) -> Option<String> {
         if transport.contains('\0') {
             return None;
         }
@@ -1996,7 +2001,7 @@ impl Host {
                 tenant,
             )
             .ok()?;
-            (bound.friend_trust == Trust::Family).then_some(conversation)
+            (bound.friend_id.as_deref() == Some(owner_id)).then_some(conversation)
         })
     }
 

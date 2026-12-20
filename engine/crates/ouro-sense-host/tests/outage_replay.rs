@@ -110,7 +110,7 @@ fn rig(
     let host = Host::new(HostParts {
         config: cfg,
         store: store.clone(),
-        friends: Arc::new(StaticFriends(vec![friend(
+        friends: Arc::new(StaticFriends(vec![owner_friend(
             "alice",
             Trust::Family,
             "chat-dm",

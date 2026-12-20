@@ -57,7 +57,7 @@ fn host_on(dir: &Path, clock: &Arc<ManualClock>, runner: Arc<dyn TurnRunner>) ->
     let host = Host::new(HostParts {
         config: cfg,
         store: store.clone(),
-        friends: Arc::new(StaticFriends(vec![friend(
+        friends: Arc::new(StaticFriends(vec![owner_friend(
             "alice",
             Trust::Family,
             "chat-dm",
@@ -1617,7 +1617,7 @@ fn host_on_with_attempts(
     let host = Host::new(HostParts {
         config: cfg,
         store: store.clone(),
-        friends: Arc::new(StaticFriends(vec![friend(
+        friends: Arc::new(StaticFriends(vec![owner_friend(
             "alice",
             Trust::Family,
             "chat-dm",
@@ -5746,7 +5746,7 @@ fn transient_snapshot_read_error_after_unknown_or_already_claimed_retries_cleanl
         let host = Host::new(HostParts {
             config: host_cfg,
             store: shared_host_store.clone(),
-            friends: Arc::new(StaticFriends(vec![friend(
+            friends: Arc::new(StaticFriends(vec![owner_friend(
                 "alice",
                 Trust::Family,
                 "chat-dm",

@@ -65,6 +65,7 @@ pub fn fail_err<E: std::fmt::Display>(
 
 pub fn friend(id: &str, trust: Trust, transport: &str, ext: &str) -> FriendRecord {
     FriendRecord {
+        kind: None,
         id: id.into(),
         name: id.into(),
         trust_level: trust,
