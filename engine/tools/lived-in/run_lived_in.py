@@ -52,6 +52,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 ENGINE_DIR = Path(__file__).resolve().parents[2]
 REPO_DIR = ENGINE_DIR.parent
+# A two-second QuickTime clip with sound, as an iPhone sends video.
+MOV = (ENGINE_DIR / "crates/ouro-sense-host/tests/fixtures/IMG_0524.mov").read_bytes()
 BINARIES = ("ouro-v2", "sense-imessage", "sense-ahp", "sense-a2a")
 BUILD_COMMAND = ("cargo build --manifest-path engine/Cargo.toml "
                  + " ".join(f"--bin {name}" for name in BINARIES))
@@ -89,7 +91,8 @@ SEND_HOLD_LIMIT_SECONDS = 10.0
 SETTLE_SECONDS = 15.0
 MAX_SOCKET_PATH_BYTES = 100
 STREAM_TEMP_PREFIX = "ouro:stream:"
-REJECTION_NOTE = "could not be used:"
+# How the host says it could not use an attachment, now and in builds before it took every type.
+REJECTION_NOTES = ("could not be used:", "[attachment rejected")
 HABIT_ID = "lived-in-check"
 HABIT_PROMPT = "[Habit: Lived-in check"
 HABIT_TOKEN = "lived-in-habit-ok"
@@ -2593,10 +2596,14 @@ def scenario_d(ctx: Context) -> ScenarioResult:
     with World("D", ctx) as w:
         w.model.add_rule("photo", when_user_says(text), Reply(text=answer))
         w.bb.serve_attachment("li-d-att-1", png, "image/png")
+        # An iPhone sends video as QuickTime: it must arrive, never be refused for its type.
+        w.bb.serve_attachment("li-d-att-2", MOV, "video/quicktime")
         w.start()
         w.deliver("li-d-1", text, attachments=[{
             "guid": "li-d-att-1", "mimeType": "image/png",
-            "transferName": "whiteboard.png", "totalBytes": len(png)}])
+            "transferName": "whiteboard.png", "totalBytes": len(png)}, {
+            "guid": "li-d-att-2", "mimeType": "video/quicktime",
+            "transferName": "IMG_0524.mov", "totalBytes": len(MOV)}])
         replied = w.wait_reply("li-d-1", answer)
         asked = w.model.asked(text)
         request = asked[-1] if asked else None
@@ -2605,8 +2612,16 @@ def scenario_d(ctx: Context) -> ScenarioResult:
                         if p.is_file() and p.read_bytes() == png) if w.staging_dir.is_dir() else []
         notes = [line for t in (request.all_texts() if request else []) for line in t.splitlines()
                  if "[attachment" in line]
-        rejected = [n for n in notes if REJECTION_NOTE in n]
+        rejected = [n for n in notes if any(mark in n for mark in REJECTION_NOTES)]
         saw_image = bool(request) and expected_url in request.image_urls()
+        video_notes = [n for n in notes if '"IMG_0524.mov" video/quicktime' in n and n not in rejected]
+        images = request.image_urls() if request else []
+        texts = request.all_texts() if request else []
+        # The host draws a contact sheet with ffmpeg; without it, the model is told why not.
+        if shutil.which("ffmpeg") and shutil.which("ffprobe"):
+            sheet = len(images) == 2 and any("a contact sheet of 9 frames" in t for t in texts)
+        else:
+            sheet = any("[video: no picture of it" in t for t in texts)
         r.metrics.update({
             "staged_files": staged,
             "attachment_notes": notes,
@@ -2619,6 +2634,12 @@ def scenario_d(ctx: Context) -> ScenarioResult:
         r.check("model_received_image", saw_image,
                 "the prompt carries the photo as an image" if saw_image
                 else "the prompt has no image of the photo")
+        r.check("video_arrived", bool(video_notes),
+                f"the model was told {video_notes!r}" if video_notes
+                else "the prompt says nothing of the video")
+        r.check("video_shown", sheet,
+                f"{len(images)} image(s) in the prompt, the video's among them" if sheet
+                else f"no contact sheet of the video ({len(images)} image(s))")
         r.check("no_rejection_note", request is not None and not rejected,
                 "no rejection note" if request is not None and not rejected
                 else (f"the model was told {rejected!r}" if rejected else "the model was never asked"))
@@ -4683,7 +4704,7 @@ TITLES = {
     "A": "A stalled edit never leaves the recipient a cut-off reply",
     "B": "A restart never sends a reply twice",
     "C": "An inline reply stays in the conversation the next message sees",
-    "D": "A photo reaches the model as a validated image",
+    "D": "A photo and an iPhone video reach the model as images",
     "E": "Proactive messages are part of the conversation the reply sees",
     "F": "A Family-trust habit runs a shell command cleanly and records a receipt",
     "G": "A sense connecting mid-habit never fails the habit",
