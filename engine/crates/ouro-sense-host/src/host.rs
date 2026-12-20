@@ -68,7 +68,9 @@ use decisions::{
     approval_digest_in_params, payload_carries_approval_digest, stored_payload_matches_approval,
 };
 
-const SEND_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long an outbound request can wait for the sense and its receipt callback.
+#[doc(hidden)]
+pub const SEND_TIMEOUT: Duration = Duration::from_secs(15);
 /// A probe may refresh a credential over the network, so it gets longer than a send.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long the same text to the same chat counts as a repeat, and is not sent again.

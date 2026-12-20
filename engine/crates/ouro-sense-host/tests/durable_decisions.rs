@@ -26,7 +26,7 @@ use ouro_core::turn::{
     TurnOutcome, resume_turn_durable, resume_turn_observed, run_turn_observed,
 };
 use ouro_sense_host::friends::StaticFriends;
-use ouro_sense_host::host::{Host, HostParts};
+use ouro_sense_host::host::{Host, HostParts, SEND_TIMEOUT};
 use ouro_sense_host::runner::{
     ApprovalDecision, ApprovalPrompt, ResumeReply, TurnReply, TurnRequest, TurnRunner,
 };
@@ -308,6 +308,32 @@ fn turn_key(key: &str) -> String {
 fn turn(rig: &Rig, key: &str) -> (TurnStatus, u32) {
     let t = rig.store.turn_attempt(&turn_key(key)).unwrap().unwrap();
     (t.status, t.attempts)
+}
+
+/// These turns make one send. The worker journals the decision before sending and still
+/// has to settle the turn after the receipt callback. Keep its usual allowance for that work.
+#[track_caller]
+fn wait_for_delivery(rig: &Rig, key: &str, turn_budget: Duration) {
+    assert!(
+        rig.host.wait_idle(turn_budget + SEND_TIMEOUT),
+        "waiting for {key}; {}",
+        idle_report(rig)
+    );
+    // An uncertain send also releases the worker. Only a receipt for this key proves delivery.
+    assert!(
+        rig.store
+            .get_side_effect(key)
+            .unwrap()
+            .is_some_and(|r| r.receipt.is_some()),
+        "host went idle without a receipt for {key}"
+    );
+}
+
+#[track_caller]
+fn request_deploy(rig: &Rig, client: &SenseClient) {
+    client.send_inbound(&dm("m1", "ship v7")).unwrap();
+    wait_for_delivery(rig, &format!("out:{}:1", turn_key("m1")), T);
+    assert_eq!(turn(rig, "m1"), (TurnStatus::Completed, 1));
 }
 
 /// The idempotency keys of everything sent, in order.
@@ -695,8 +721,7 @@ fn approve_through_an_outage(how: Approve) {
         ..Capabilities::default()
     };
     let (client, rec) = connected_with(&rig, caps);
-    client.send_inbound(&dm("m1", "ship v7")).unwrap();
-    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    request_deploy(&rig, &client);
     let card = rec.outbound.lock().unwrap()[0].composed_ui.clone().unwrap();
     assert_eq!(card.body, "Run `deploy`");
     assert_eq!(runner.tool_runs(), 0);
@@ -715,7 +740,7 @@ fn approve_through_an_outage(how: Approve) {
         Approve::Typed => dm("m2", "1"),
     };
     client.send_inbound(&answer).unwrap();
-    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    wait_for_delivery(&rig, &format!("notice:{}:1:1", turn_key("m2")), T);
     assert_eq!(runner.tool_runs(), 1);
     assert_eq!(turn(&rig, "m2"), (TurnStatus::Pending, 1));
     assert_eq!(rec.texts()[1], OUTAGE_NOTICE);
@@ -723,7 +748,7 @@ fn approve_through_an_outage(how: Approve) {
     runner.model.set_down(false);
     clock.advance(15_000);
     assert_eq!(rig.host.poll_outage_replays(), 1);
-    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    wait_for_delivery(&rig, &format!("out:{}:1", turn_key("m2")), T);
 
     assert_eq!(
         runner.tool_runs(),
@@ -858,6 +883,71 @@ fn deploy_prompt() -> ApprovalPrompt {
         min_trust: Trust::Friend,
         expires_at_ms: START_MS + 15 * 60 * 1000,
     }
+}
+
+#[test]
+fn seeing_the_approval_card_does_not_mean_its_receipt_has_settled() {
+    struct HeldReceipt {
+        recorder: Arc<Recorder>,
+        seen: mpsc::Sender<()>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl SenseHandler for HeldReceipt {
+        fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            let receipt = self.recorder.outbound(p)?;
+            self.seen.send(()).unwrap();
+            self.release.lock().unwrap().recv_timeout(T).unwrap();
+            Ok(receipt)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let rig = host_on(dir.path(), &clock, approval_runner());
+    let rec = Arc::new(Recorder::default());
+    let (seen, card) = mpsc::channel();
+    let (release, held) = mpsc::channel();
+    let sense = Arc::new(HeldReceipt {
+        recorder: rec.clone(),
+        seen,
+        release: Mutex::new(held),
+    });
+    let client = connect_custom(&rig.host, "chat", "tok-chat", text_caps(), sense);
+    watch_sense(&rig, &rec);
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    let key = format!("out:{}:1", turn_key("m1"));
+    std::thread::scope(|scope| {
+        // The same SDK reader handles the card and the inbound acknowledgement, in either order.
+        let inbound = scope.spawn(|| client.send_inbound(&dm("m1", "deploy it")));
+        card.recv_timeout(T + SEND_TIMEOUT).unwrap();
+        assert_eq!(keys(&rec), [key.as_str()]);
+        assert_eq!(rig.host.idle_counts(), (1, 0));
+        assert_eq!(turn(&rig, "m1"), (TurnStatus::Running, 1));
+        let attempt = rig.store.get_side_effect(&key).unwrap().unwrap();
+        assert!(attempt.receipt.is_none());
+
+        // Exhaust the ordinary turn budget with the receipt still held. The delivery wait
+        // must allow the in-flight request to finish without retrying the turn.
+        let short_wait = scope.spawn(|| {
+            let idle = rig.host.wait_idle(Duration::from_millis(20));
+            release.send(()).unwrap();
+            idle
+        });
+        wait_for_delivery(&rig, &key, Duration::ZERO);
+        assert!(!short_wait.join().unwrap());
+        inbound.join().unwrap().unwrap();
+    });
+    assert_eq!(turn(&rig, "m1"), (TurnStatus::Completed, 1));
+    assert_eq!(keys(&rec), [key]);
+    assert_eq!(
+        rig.store
+            .side_effect_payload("decisions:delivered:cp1")
+            .unwrap()
+            .unwrap()["digest"],
+        "dig1"
+    );
+    stop(rig, client);
 }
 
 #[test]
@@ -1346,8 +1436,7 @@ fn crash_after_checkpoint_consumed(how: Approve) {
     let first = host_on(dir.path(), &clock, runner1.clone());
     let (client, rec) = connected_with(&first, caps.clone());
 
-    client.send_inbound(&dm("m1", "ship v7")).unwrap();
-    assert!(first.host.wait_idle(T), "{}", idle_report(&first));
+    request_deploy(&first, &client);
     let card = rec.outbound.lock().unwrap()[0].composed_ui.clone().unwrap();
     let pending = first.store.list_approvals(None).unwrap();
     assert_eq!(pending.len(), 1);
@@ -1462,8 +1551,7 @@ fn a_crash_during_post_tool_model_call_recovers_from_executed_checkpoint_without
     let first = host_on(dir.path(), &clock, runner1.clone());
     let (client, rec) = connected(&first);
 
-    client.send_inbound(&dm("m1", "ship v7")).unwrap();
-    assert!(first.host.wait_idle(T), "{}", idle_report(&first));
+    request_deploy(&first, &client);
     let cp_id = first.store.list_approvals(None).unwrap()[0].id.clone();
 
     client.send_inbound(&dm("m2", "1")).unwrap();
@@ -1541,8 +1629,7 @@ fn a_crash_before_tool_execution_resumes_and_executes_approved_tool_once() {
     let first = host_on(dir.path(), &clock, runner1.clone());
     let (client, rec) = connected(&first);
 
-    client.send_inbound(&dm("m1", "ship v7")).unwrap();
-    assert!(first.host.wait_idle(T), "{}", idle_report(&first));
+    request_deploy(&first, &client);
     let cp_id = first.store.list_approvals(None).unwrap()[0].id.clone();
 
     client.send_inbound(&dm("m2", "1")).unwrap();
@@ -2563,8 +2650,7 @@ fn executing_crash_and_outage_replays_interrupted_unknown_and_retains_on_history
     let first = host_on_with_attempts(dir.path(), &clock, runner1, 5);
     let (client, _rec) = connected(&first);
 
-    client.send_inbound(&dm("m1", "ship v7")).unwrap();
-    assert!(first.host.wait_idle(T), "{}", idle_report(&first));
+    request_deploy(&first, &client);
     let cp_id = first.store.list_approvals(None).unwrap()[0].id.clone();
 
     client.send_inbound(&dm("m2", "1")).unwrap();
@@ -2717,8 +2803,7 @@ fn legacy_unbound_journal_typed_reply_fails_closed_while_digest_button_succeeds(
     let first = host_on(dir.path(), &clock, runner1);
     let (client, rec) = connected_with(&first, caps.clone());
 
-    client.send_inbound(&dm("m1", "ship v7")).unwrap();
-    assert!(first.host.wait_idle(T), "{}", idle_report(&first));
+    request_deploy(&first, &client);
     let card = rec.outbound.lock().unwrap()[0].composed_ui.clone().unwrap();
     let cp_id = first.store.list_approvals(None).unwrap()[0].id.clone();
     assert_eq!(tool.runs.load(Ordering::SeqCst), 0);
@@ -2987,8 +3072,7 @@ fn cross_process_cli_interrupted_recovery_persists_shared_disposition_for_sense_
     let first = host_on_with_attempts(dir.path(), &clock, runner1.clone(), 5);
     let (client, _rec) = connected(&first);
 
-    client.send_inbound(&dm("m1", "ship v7")).unwrap();
-    assert!(first.host.wait_idle(T), "{}", idle_report(&first));
+    request_deploy(&first, &client);
     let cp = first.store.list_approvals(None).unwrap()[0].clone();
     let cp_id = cp.id.clone();
 
