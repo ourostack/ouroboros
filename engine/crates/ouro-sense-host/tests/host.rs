@@ -1860,7 +1860,9 @@ fn typing_is_renewed_for_as_long_as_a_turn_runs() {
 #[test]
 fn a_sense_that_goes_silent_is_dropped_and_one_that_beats_stays() {
     use ouro_sense_sdk::transport::{FrameWriter, duplex};
-    let rig = rig_with(echo_runner(), |c| c.limits.heartbeat_interval_ms = 30);
+    // 100 ms beats: a silent sense drops after 400 ms, slack enough that a loaded CI runner
+    // stalling the SDK's heartbeat thread for a moment never drops the one that beats.
+    let rig = rig_with(echo_runner(), |c| c.limits.heartbeat_interval_ms = 100);
 
     // A plugin that handshakes and then sends nothing, as a stopped or hung process does.
     let (mut plugin, host_end) = duplex();
@@ -1885,7 +1887,7 @@ fn a_sense_that_goes_silent_is_dropped_and_one_that_beats_stays() {
     // The SDK's heartbeat, at the host's interval, keeps a quiet sense connected.
     let (client, _) = connect(&rig.host, "chat", "tok-chat", text_caps());
     assert!(client.wait_connected(T));
-    std::thread::sleep(Duration::from_millis(400));
+    std::thread::sleep(Duration::from_millis(1_000));
     assert!(rig.host.is_connected("chat"));
     drop(plugin);
 }
