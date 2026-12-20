@@ -177,6 +177,10 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
+      - name: Check a local install and a running daemon across builds
+        if: matrix.os == 'ubuntu-latest'
+        run: python3 -u tools/test_v2_install.py -v
+
       - name: Acyclic layer & public lockfile check
         if: matrix.os == 'ubuntu-latest'
         run: |
