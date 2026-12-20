@@ -196,16 +196,20 @@ pub fn run(seed: u64) -> Result<ScenarioReport, SimFailure> {
     )?;
 
     // Send ordinary owner messages during 100% 429 outage -> outage notice sent once, then deduped.
+    // Each is marked to queue so it runs as its own turn: a follow-up with no mode would steer
+    // the turn already running, and this checks one provider call per message.
     let burst = rng.gen_range(2, 5);
     for i in 0..burst {
+        let mut msg = inbound(
+            "chat-dm",
+            "c-owner",
+            "owner-ext",
+            &format!("msg-{seed}-{i}"),
+            &format!("status check {i}"),
+        );
+        msg.transport_meta = serde_json::json!({"mode": ouro_sense_host::steer::QUEUE_MODE});
         client
-            .send_inbound(&inbound(
-                "chat-dm",
-                "c-owner",
-                "owner-ext",
-                &format!("msg-{seed}-{i}"),
-                &format!("status check {i}"),
-            ))
+            .send_inbound(&msg)
             .map_err(|e| fail_err(seed, SCENARIO, "send owner msg during 429", e))?;
     }
     check(
