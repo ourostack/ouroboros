@@ -11,7 +11,7 @@ use ouro_sense_sdk::transport::{Connection, Connector, FrameReader, FrameWriter,
 use ouro_sense_sdk::{
     ClientError, Frame, HandshakeResult, InboundParams, Limits, NullSink, RpcError, code, method,
 };
-use sense_ahp::{AhpSense, AhpSenseConfig, STEER_MODE};
+use sense_ahp::{AhpSense, AhpSenseConfig, QUEUE_MODE, STEER_MODE};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io;
@@ -540,8 +540,8 @@ fn a_steering_message_still_pending_when_its_turn_ends_runs_as_the_next_turn() {
     assert_eq!(started["message"]["text"], STEER);
     let (_, sent) = host.next_inbound();
     assert_eq!(sent.idempotency_key, pending_key("s1"));
-    assert!(
-        sent.transport_meta.get("mode").is_none(),
+    assert_eq!(
+        sent.transport_meta["mode"], QUEUE_MODE,
         "it runs as a turn of its own, not as steering"
     );
 
@@ -563,7 +563,7 @@ fn a_steering_message_still_pending_when_its_turn_ends_runs_as_the_next_turn() {
     assert_eq!(seen.last().unwrap()["queuedMessageId"], "s2");
     let (_, sent) = host.next_inbound();
     assert_eq!(sent.idempotency_key, pending_key("s2"));
-    assert!(sent.transport_meta.get("mode").is_none());
+    assert_eq!(sent.transport_meta["mode"], QUEUE_MODE);
     sense.shutdown();
 }
 
@@ -700,7 +700,7 @@ fn a_replaced_or_removed_steering_message_is_neither_sent_nor_run_later() {
         next,
         [
             (pending_key("s3"), json!(STEER_MODE)),
-            (prompt_key("t2"), Value::Null)
+            (prompt_key("t2"), json!(QUEUE_MODE))
         ]
     );
     // The only removals were the app's own: none for s1, which the host took after s2

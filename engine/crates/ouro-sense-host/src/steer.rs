@@ -6,12 +6,15 @@
 //! guidance on it with `steer`, and the turn loop delivers that guidance as the person's words
 //! (see `ouro_core::turn`). The host owns everything around it:
 //!
-//! * A sense asks for steering per message with `transport_meta.mode = "steer"` (see
-//!   [`STEER_MODE`]). The host honours it only for plain text ([`guidance`]) from the same
-//!   person, through the same sense, in the same session as the running turn, and only when
-//!   nothing else from them is still waiting: a person's messages are never reordered, so a
-//!   follow-up always steers the turn answering their latest message. Anything else waits its
-//!   turn as before.
+//! * A follow-up steers by default: a sense needs to set nothing, so a person's next message on
+//!   Teams, iMessage or any other chat reaches the turn still working on their last one. A
+//!   sense keeps a message out of the running turn with `transport_meta.mode = "queue"`
+//!   ([`QUEUE_MODE`]), as sense-ahp does for messages its client queued rather than sent as
+//!   steering; `"steer"` ([`STEER_MODE`]) asks for the default outright. The host steers only
+//!   with plain text ([`guidance`]) from the same person, through the same sense, in the same
+//!   session as the running turn, and only when nothing else from them is still waiting: a
+//!   person's messages are never reordered, so a follow-up always steers the turn answering
+//!   their latest message. Anything else waits its turn as before.
 //! * A host caller steers with [`crate::host::Host::steer_active_turn`].
 //! * Guidance a turn never saw is not lost. A message runs next, as its own turn; guidance a
 //!   host caller sent is reported as `steer_undelivered`.
@@ -25,18 +28,26 @@ use ouro_sense_sdk::{ContentBlock, InboundParams};
 use serde::Serialize;
 use serde_json::Value;
 
-/// The `transport_meta.mode` a sense sets to ask that an inbound message steer the turn already
-/// running in its conversation, rather than wait behind it.
+/// The `transport_meta.mode` a sense sets to ask outright that an inbound message steer the turn
+/// already running in its conversation, rather than wait behind it. A message with no mode
+/// steers the same way.
 pub const STEER_MODE: &str = "steer";
 
-/// The words an inbound message steers with, when it asks to and its content can steer: plain
+/// The `transport_meta.mode` a sense sets to keep an inbound message out of the running turn:
+/// it waits behind that turn and runs as a turn of its own.
+pub const QUEUE_MODE: &str = "queue";
+
+/// The words an inbound message steers with, when its sense lets it (no mode, or
+/// [`STEER_MODE`]; [`QUEUE_MODE`] or any other mode waits) and its content can steer: plain
 /// text that is not blank, with no attachments, reactions or approval answers (those have their
 /// own handling and need a turn of their own) and not a control phrase. `None` means the
 /// message runs as its own turn. Whether a running turn takes it is decided when it arrives.
 pub fn guidance(p: &InboundParams) -> Option<String> {
-    if p.transport_meta.get("mode").and_then(Value::as_str) != Some(STEER_MODE)
-        || !p.attachments.is_empty()
-    {
+    let may_steer = match p.transport_meta.get("mode") {
+        None | Some(Value::Null) => true,
+        Some(mode) => mode.as_str() == Some(STEER_MODE),
+    };
+    if !may_steer || !p.attachments.is_empty() {
         return None;
     }
     let mut lines = Vec::with_capacity(p.content_blocks.len());

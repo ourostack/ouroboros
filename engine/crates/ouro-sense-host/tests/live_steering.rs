@@ -20,7 +20,7 @@ use ouro_mind::testing::ScriptedModel;
 use ouro_sense_host::runner::{
     ApprovalDecision, ApprovalPrompt, CoreTurnRunner, TurnReply, TurnRequest, TurnRunner,
 };
-use ouro_sense_host::steer::{self, ActiveTurn, STEER_MODE, SteerError, SteerReceipt};
+use ouro_sense_host::steer::{self, ActiveTurn, QUEUE_MODE, STEER_MODE, SteerError, SteerReceipt};
 use ouro_sense_sdk::*;
 use serde_json::{Value, json};
 use std::sync::{Arc, Condvar, Mutex};
@@ -100,9 +100,15 @@ fn dm(key: &str, text: &str) -> InboundParams {
     inbound("chat-dm", "c1", "alice-ext", key, text)
 }
 
-/// `p`, asking to steer the turn running in its conversation.
+/// `p`, asking outright to steer the turn running in its conversation, as sense-ahp does.
 fn steering(mut p: InboundParams) -> InboundParams {
     p.transport_meta = json!({"mode": STEER_MODE});
+    p
+}
+
+/// `p`, asking to wait for a turn of its own rather than steer the running one.
+fn queued(mut p: InboundParams) -> InboundParams {
+    p.transport_meta = json!({"mode": QUEUE_MODE});
     p
 }
 
@@ -256,6 +262,66 @@ fn a_follow_up_reaches_the_running_turn_before_its_next_step() {
     assert_eq!(status(&rig, "chat:chat-dm:k1"), Some(TurnStatus::Completed));
     assert_eq!(status(&rig, "chat:chat-dm:k2"), Some(TurnStatus::Completed));
     assert!(rig.host.active_turns_snapshot().is_empty());
+    client.shutdown();
+}
+
+#[test]
+fn a_plain_follow_up_steers_by_default_and_one_marked_queue_waits_its_turn() {
+    let gate = Arc::new(Gate::default());
+    let g = gate.clone();
+    let log = Arc::new(Mutex::new(Vec::<(String, Vec<String>)>::new()));
+    let l = log.clone();
+    let rig = rig_with(
+        Scripted::new(move |req, _| {
+            if req.text == "can you check the flights" {
+                g.pass();
+            }
+            // Stands in for the turn loop, which takes guidance before each step.
+            let taken = req.cancel.take_steering();
+            l.lock().unwrap().push((req.text.clone(), taken));
+            TurnReply::Silent
+        }),
+        |_| {},
+    );
+    let (client, _rec) = connected(&rig, text_caps());
+
+    client
+        .send_inbound(&dm("f1", "can you check the flights"))
+        .unwrap();
+    gate.wait_reached(1);
+    // A chat sense (Teams, iMessage, Telegram) sets no mode: the person's follow-up reaches
+    // the turn already working on their last message.
+    client
+        .send_inbound(&dm("f2", "if we have access, anyway"))
+        .unwrap();
+    assert_eq!(counts(&host_events(&rig, "turn_steered")), vec![json!(1)]);
+    // A sense that marks a message `queue` keeps it for a turn of its own.
+    client
+        .send_inbound(&queued(dm("f3", "then book the hotel")))
+        .unwrap();
+    assert_eq!(
+        snapshot(&rig),
+        vec![turn("chat-dm", "c1", "chat-dm:c1", Some(1), 1, true)]
+    );
+
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![
+            (
+                "can you check the flights".to_string(),
+                vec!["if we have access, anyway".to_string()]
+            ),
+            ("then book the hotel".to_string(), vec![]),
+        ]
+    );
+    for key in ["f1", "f2", "f3"] {
+        assert_eq!(
+            status(&rig, &format!("chat:chat-dm:{key}")),
+            Some(TurnStatus::Completed)
+        );
+    }
     client.shutdown();
 }
 
@@ -438,8 +504,8 @@ fn the_snapshot_shows_each_conversations_turn_and_queue_and_empties_when_done() 
 
     client.send_inbound(&dm("a1", "one")).unwrap();
     c1.wait_reached(1);
-    client.send_inbound(&dm("a2", "two")).unwrap();
-    client.send_inbound(&dm("a3", "three")).unwrap();
+    client.send_inbound(&queued(dm("a2", "two"))).unwrap();
+    client.send_inbound(&queued(dm("a3", "three"))).unwrap();
     let mut threaded = inbound("chat-dm", "c2", "bob-ext", "b1", "hi");
     threaded.thread_id = Some("t9".into());
     client.send_inbound(&threaded).unwrap();
@@ -509,13 +575,13 @@ fn only_the_same_person_in_the_same_session_steers_and_never_out_of_order() {
     let mut aside = steering(dm("e3", "thread aside"));
     aside.thread_id = Some("t2".into());
     client.send_inbound(&aside).unwrap();
-    // Her follow-up in the same session does.
+    // Her follow-up in the same session does, with no mode set.
+    client.send_inbound(&dm("e4", "also check prices")).unwrap();
+    // A message marked to queue waits its turn, and her follow-up to it steers the turn that
+    // answers it, not this one.
     client
-        .send_inbound(&steering(dm("e4", "also check prices")))
+        .send_inbound(&queued(dm("e5", "new question")))
         .unwrap();
-    // A message that does not ask to steer waits its turn, and her follow-up to it steers the
-    // turn that answers it, not this one.
-    client.send_inbound(&dm("e5", "new question")).unwrap();
     client
         .send_inbound(&steering(dm("e6", "about the new question")))
         .unwrap();
@@ -597,7 +663,7 @@ fn a_host_caller_steers_the_running_turn_and_hears_when_it_cannot() {
     gate.release();
 
     // Guidance that comes in after a turn's last step is reported, never run as a turn.
-    client.send_inbound(&dm("h2", "wrap up")).unwrap();
+    client.send_inbound(&queued(dm("h2", "wrap up"))).unwrap();
     gate.wait_reached(2);
     rig.host
         .steer_active_turn("chat-dm", "c1", "one more thing")
@@ -702,15 +768,24 @@ fn an_approval_answer_never_steers_and_a_resumed_turn_can_be_steered_and_talked_
 }
 
 #[test]
-fn only_plain_words_that_ask_to_steer_can_steer() {
+fn only_plain_words_a_sense_lets_steer_can_steer() {
     let words = |text: &str| steer::guidance(&steering(dm("u", text)));
     assert_eq!(words("also check prices"), Some("also check prices".into()));
 
-    // Without the hint, or with another mode, a message waits its turn.
-    assert_eq!(steer::guidance(&dm("u", "also check prices")), None);
-    let mut queued = dm("u", "also check prices");
-    queued.transport_meta = json!({"mode": "queue"});
-    assert_eq!(steer::guidance(&queued), None);
+    // With no mode a message steers too; marked to queue, or with any other mode, it waits
+    // its turn.
+    assert_eq!(
+        steer::guidance(&dm("u", "also check prices")),
+        Some("also check prices".into())
+    );
+    assert_eq!(QUEUE_MODE, "queue");
+    assert_eq!(steer::guidance(&queued(dm("u", "also check prices"))), None);
+    let mut other = dm("u", "also check prices");
+    other.transport_meta = json!({"mode": "batch"});
+    assert_eq!(steer::guidance(&other), None);
+    let mut null = dm("u", "also check prices");
+    null.transport_meta = json!({"mode": null});
+    assert_eq!(steer::guidance(&null), Some("also check prices".into()));
 
     // Several text blocks read as lines.
     let mut lines = steering(dm("u", "first"));

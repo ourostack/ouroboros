@@ -30,6 +30,7 @@ use ouro_sense_host::host::{Host, HostParts};
 use ouro_sense_host::runner::{
     ApprovalDecision, ApprovalPrompt, ResumeReply, TurnReply, TurnRequest, TurnRunner,
 };
+use ouro_sense_host::steer::QUEUE_MODE;
 use ouro_sense_sdk::*;
 use serde_json::{Value, json};
 use std::cell::RefCell;
@@ -2126,7 +2127,10 @@ fn typed_reply_sent_before_any_approval_card_existed_never_approves_later_card()
 
     client.send_inbound(&dm("m1", "ship chain")).unwrap();
     model.wait_entered();
-    client.send_inbound(&dm("m2", "1")).unwrap();
+    // Marked to queue, the "1" waits behind the turn that goes on to open Card A.
+    let mut one = dm("m2", "1");
+    one.transport_meta = json!({"mode": QUEUE_MODE});
+    client.send_inbound(&one).unwrap();
     model.release();
     assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
 
@@ -2146,6 +2150,36 @@ fn typed_reply_sent_before_any_approval_card_existed_never_approves_later_card()
         "{:?}",
         rec.texts()
     );
+    stop(rig, client);
+}
+
+#[test]
+fn typed_reply_that_steers_before_any_card_existed_approves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let model = ChainModel::new(Some("ship"));
+    let tools = Arc::new(ChainTools::default());
+    let store = ArcStore::open_bundle(dir.path()).unwrap();
+    let runner = ChainDiskRunner::new(store, sessions, model.clone(), tools.clone(), clock.clone());
+    let rig = host_on(dir.path(), &clock, runner);
+    let (client, _rec) = connected(&rig);
+
+    client.send_inbound(&dm("m1", "ship chain")).unwrap();
+    model.wait_entered();
+    // With no mode, the "1" reaches the running turn as the person's words, before its
+    // consequential step: it is guidance, never an answer to a card opened after it.
+    client.send_inbound(&dm("m2", "1")).unwrap();
+    assert_eq!(host_events(&rig, "turn_steered").len(), 1);
+    model.release();
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+
+    assert_eq!(tools.a_runs.load(Ordering::SeqCst), 0);
+    assert_eq!(tools.b_runs.load(Ordering::SeqCst), 0);
+    let remaining = rig.store.list_approvals(None).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert!(remaining[0].stage.is_pending());
+    assert!(host_events(&rig, "approval_binding_mismatch").is_empty());
     stop(rig, client);
 }
 

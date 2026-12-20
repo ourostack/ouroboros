@@ -16,6 +16,10 @@ use std::path::{Path, PathBuf};
 /// conversation with this message, instead of queuing it as a turn of its own. It is the
 /// host's contract (`ouro_sense_host::steer::STEER_MODE`), so it must not change on its own.
 pub const STEER_MODE: &str = "steer";
+/// The `transport_meta.mode` that keeps a message out of the running turn: the host steers
+/// with a follow-up that sets no mode, so every prompt that is not steering says so. It is the
+/// host's contract (`ouro_sense_host::steer::QUEUE_MODE`), so it must not change on its own.
+pub const QUEUE_MODE: &str = "queue";
 /// The largest attachment staged, in bytes: the host's default media limit.
 pub const MAX_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
 /// How many attachments of one message are staged; the rest are noted as not forwarded.
@@ -178,7 +182,8 @@ pub struct PromptSource<'a> {
     pub pending: bool,
     /// A steering message sent while the chat's turn runs: the inbound asks the host to add it
     /// to that turn ([`STEER_MODE`]). The host still runs it as its own turn when it cannot
-    /// steer, for example when it carries an attachment or the turn is already ending.
+    /// steer, for example when it carries an attachment or the turn is already ending. Any
+    /// other prompt is marked [`QUEUE_MODE`], since the client chose to queue it.
     pub steer: bool,
     pub sent_at: u64,
 }
@@ -229,9 +234,8 @@ pub fn inbound_for(
     }
     let mut meta = json!({ "ahp": ahp });
     if let Some(obj) = meta.as_object_mut() {
-        if source.steer {
-            obj.insert("mode".into(), json!(STEER_MODE));
-        }
+        let mode = if source.steer { STEER_MODE } else { QUEUE_MODE };
+        obj.insert("mode".into(), json!(mode));
         if !attachments.skipped.is_empty() {
             let errors = attachments
                 .skipped
@@ -789,10 +793,11 @@ mod tests {
         );
         assert_eq!(p.transport_meta["ahp"]["peer"]["sender_title"], "Peer");
         assert_eq!(p.transport_meta["ahp"]["client_seq"], 4);
-        assert!(
-            p.transport_meta.get("mode").is_none(),
+        assert_eq!(
+            p.transport_meta["mode"], QUEUE_MODE,
             "a prompt is not steering"
         );
+        assert_eq!(QUEUE_MODE, "queue");
         assert!(p.attachments.is_empty());
 
         let pending = inbound_for(
@@ -802,7 +807,7 @@ mod tests {
         );
         assert_eq!(pending.idempotency_key, "ahp:ahp-chat:/c1:pending:q1");
         assert!(pending.transport_meta["ahp"].get("peer").is_none());
-        assert!(pending.transport_meta.get("mode").is_none());
+        assert_eq!(pending.transport_meta["mode"], QUEUE_MODE);
     }
 
     #[test]
