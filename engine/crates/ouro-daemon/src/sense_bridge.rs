@@ -13,7 +13,7 @@
 //! the turn never saw is the host's to requeue or report, so the daemon leaves it on the token.
 
 use crate::{Daemon, TurnRequest};
-use ouro_core::telemetry::{EchoSink, Level, RedactingSink};
+use ouro_core::telemetry::{EchoSink, Level, RedactingSink, TelemetryEvent, TelemetrySink};
 use ouro_core::{CancelToken, ModelExecutor, OsRng, Trust, random_hex};
 use ouro_mind::LaneName;
 use ouro_sense_host::config::{HostConfig, SenseBinding, TransportBinding, token_digest};
@@ -21,8 +21,8 @@ use ouro_sense_host::friends::BundleFriends;
 use ouro_sense_host::host::{Host, HostParts};
 use ouro_sense_host::media::MediaPolicy;
 use ouro_sense_host::runner::{
-    ApprovalDecision, ApprovalPrompt, ResumeReply, TurnReply, TurnRequest as SenseTurnRequest,
-    TurnRunner,
+    ApprovalDecision, ApprovalPrompt, FrictionNote, ResumeReply, TurnReply,
+    TurnRequest as SenseTurnRequest, TurnRunner,
 };
 use ouro_sense_host::transcribe::{Transcriber, Unavailable, WhisperCpp};
 use serde_json::{Value, json};
@@ -182,6 +182,27 @@ impl TurnRunner for DaemonTurnRunner {
             checkpoint_retired: outcome.checkpoint_retired,
             checkpoint_unknown,
             checkpoint_already_claimed,
+        }
+    }
+
+    /// Writes `note` to `desk/_friction/` as a `high` report, as `report_friction` would.
+    fn report_friction(&self, note: &FrictionNote) {
+        let report = crate::friction::Report {
+            component: note.component.clone(),
+            severity: "high".into(),
+            symptom: note.symptom.clone(),
+            fingerprint: Some(note.fingerprint.clone()),
+            evidence: Some(note.evidence.clone()),
+            suggested_fix: None,
+        };
+        let root = self.daemon.bundle().root();
+        let now = self.daemon.clock.now_ms();
+        if let Err(error) = crate::friction::record(root, report, &note.session_id, now) {
+            self.daemon.sink.emit(
+                TelemetryEvent::new("daemon", "sense_friction_failed", Level::Warn, now)
+                    .attr("session_id", note.session_id.as_str())
+                    .attr("error", error.as_str()),
+            );
         }
     }
 }

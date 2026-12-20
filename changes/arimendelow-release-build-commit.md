@@ -1,0 +1,1 @@
+- The v2 release builds again: the container build copies the shared build script and is given the commit, and the release's version checks expect `--version` to end with the build commit.

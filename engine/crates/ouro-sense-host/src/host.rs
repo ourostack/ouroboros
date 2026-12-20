@@ -27,7 +27,7 @@ use crate::notice::{Notice, NoticeOutcome, NoticeRouter};
 use crate::outage_replay::{Booking, Replays};
 use crate::relay::{self, Relayed};
 use crate::runner::{
-    ApprovalDecision, ApprovalPrompt, ReplyTo, TurnReply, TurnRequest, TurnRunner,
+    ApprovalDecision, ApprovalPrompt, FrictionNote, ReplyTo, TurnReply, TurnRequest, TurnRunner,
     is_already_claimed_approval_reply,
 };
 use crate::steer::{self, ActiveTurn, SteerError, SteerReceipt};
@@ -407,6 +407,12 @@ impl Drop for RecoveryGuard {
 /// The longest failure detail kept on a turn or put in its log line.
 const MAX_FAILURE_DETAIL_CHARS: usize = 500;
 
+/// Failed turns in a row after which a chat is flagged: the owner hears of it and a friction
+/// record is written, once per streak. One failure can be a fluke and two a coincidence; a
+/// third with nothing answered in between says the chat itself is stuck (often on something in
+/// its stored history), the same bound one turn gets for its own attempts.
+const FAILURE_STREAK: u32 = 3;
+
 /// How many of the agent's last messages to a chat a recovery turn is shown.
 const RECENT_SENDS: usize = 3;
 
@@ -427,13 +433,24 @@ fn clip(text: &str, max: usize) -> String {
 
 /// The message a recovery turn starts from: what failed, where in the request the provider
 /// pointed if it said, what the failed turn was asked and what the agent last sent in the chat.
-fn recovery_brief(detail: &str, asked: &str, recent: &[(u64, String)], now_ms: u64) -> String {
+fn recovery_brief(
+    detail: &str,
+    streak: u32,
+    asked: &str,
+    recent: &[(u64, String)],
+    now_ms: u64,
+) -> String {
     let mut brief = String::from(
         "[harness: recovery] Your turn answering the message below failed, so nothing was sent \
          for it. This turn leaves the chat's stored history out, in case something in it caused \
          the failure; what you say now is added back to it.\n\n",
     );
     brief.push_str(&format!("What failed: {detail}\n"));
+    if streak > 1 {
+        brief.push_str(&format!(
+            "This chat has failed {streak} turns in a row, counting this one.\n"
+        ));
+    }
     if let Some(at) = request_pointer(detail) {
         brief.push_str(&format!(
             "The provider pointed at `{at}` in the request it was sent (the stored history after \
@@ -1903,9 +1920,13 @@ impl Host {
             return finished;
         }
         if !outage {
+            let streak = self.failure_streak(&ctx.job.params);
+            if streak == FAILURE_STREAK {
+                self.flag_failure_streak(ctx, owner.as_ref(), streak, &detail);
+            }
             // Settled without an answer: a recovery turn decides what to do about it, in the
             // agent's own words. If it fails too, `on_failure` runs again with `recovering`.
-            self.recover(ctx, &detail);
+            self.recover(ctx, &detail, streak);
             return finished;
         }
         self.tell_owner_of_failure(ctx, owner.as_ref(), true, false, &detail);
@@ -1917,11 +1938,11 @@ impl Host {
     /// caused the failure) and its message says what failed, what was asked and what the agent
     /// last sent there. The agent decides: answer in its own words (delivered as the turn's
     /// answer), stay quiet with NO_REPLY, tell its owner or record friction with its tools.
-    fn recover(&self, ctx: &mut Ctx<'_>, detail: &str) {
+    fn recover(&self, ctx: &mut Ctx<'_>, detail: &str, streak: u32) {
         let p = &ctx.job.params;
         let ck = conv_key(&p.transport, &p.conversation_id);
         let recent = self.recent_sends(&p.transport, &p.conversation_id);
-        let brief = recovery_brief(detail, &ctx.asked, &recent, self.now());
+        let brief = recovery_brief(detail, streak, &ctx.asked, &recent, self.now());
         self.emit(
             "recovery_turn",
             Level::Warn,
@@ -1930,6 +1951,85 @@ impl Host {
         ctx.recovering = true;
         let session_id = ctx.session_id.clone();
         self.run_model(ctx, &ck, &session_id, brief, Vec::new());
+    }
+
+    /// How many turns in a row the chat `p` came from has failed, counting one failing now: its
+    /// settled turns back to the last that answered. It is read from the turn journal (a turn
+    /// that failed keeps its error, even once a recovery turn answered for it), so it survives
+    /// a restart. Turns still waiting for a replay don't count yet.
+    fn failure_streak(&self, p: &InboundParams) -> u32 {
+        if [&p.transport, &p.conversation_id]
+            .iter()
+            .any(|v| v.contains('\0'))
+        {
+            return 0;
+        }
+        let sql = format!(
+            "WITH chat AS (SELECT i.seq, t.status, t.last_error FROM inbound_journal i \
+             JOIN turn_attempts t ON t.inbound_key = i.idempotency_key \
+             WHERE i.transport = {transport} \
+             AND json_extract(i.payload, '$.params.conversation_id') = {conversation} \
+             AND t.attempts > 0) \
+             SELECT count(*) AS n FROM chat \
+             WHERE (status = 'abandoned' OR (status <> 'pending' AND last_error IS NOT NULL)) \
+             AND seq > coalesce((SELECT max(seq) FROM chat \
+             WHERE status = 'completed' AND last_error IS NULL), 0)",
+            transport = sql_text(&p.transport),
+            conversation = sql_text(&p.conversation_id),
+        );
+        let found = self.inner.store.query_readonly(
+            &sql,
+            QueryOptions {
+                max_rows: 1,
+                max_bytes: DEFAULT_QUERY_MAX_BYTES,
+            },
+        );
+        found
+            .ok()
+            .and_then(|r| r.rows.first()?.get("n")?.as_u64())
+            .map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX))
+    }
+
+    /// A chat has failed `streak` turns in a row: a friction record says so, and the owner
+    /// hears it once, privately. Nothing goes to the chat itself.
+    fn flag_failure_streak(
+        &self,
+        ctx: &mut Ctx<'_>,
+        owner: Option<&FriendRecord>,
+        streak: u32,
+        detail: &str,
+    ) {
+        let p = &ctx.job.params;
+        let failing = conv_key(&p.transport, &p.conversation_id);
+        let label = self.chat_label(ctx);
+        let chat_digest = digest_of(&json!(failing));
+        self.emit(
+            "failure_streak",
+            Level::Warn,
+            &[("key", json!(ctx.job.key)), ("streak", json!(streak))],
+        );
+        self.inner.runner.report_friction(&FrictionNote {
+            session_id: ctx.session_id.clone(),
+            component: "sense-host".into(),
+            symptom: format!("{label} failed {streak} turns in a row"),
+            fingerprint: format!("failure-streak-{}", &chat_digest[..12]),
+            evidence: format!("chat {failing}; last error: {detail}"),
+        });
+        let reason = short_reason(detail, false);
+        self.tell_owner(ctx, owner, detail, |own_chat, label| {
+            let whose = if own_chat {
+                "My turns in our chat have".to_string()
+            } else {
+                format!("Turns in {label} have")
+            };
+            (
+                format!("failure-streak:{failing}"),
+                format!(
+                    "{whose} failed {streak} times in a row (last: {reason}); something in its \
+                     history may keep breaking them."
+                ),
+            )
+        });
     }
 
     /// The last [`RECENT_SENDS`] messages the agent delivered to a conversation, newest first:
@@ -1988,6 +2088,54 @@ impl Host {
     ) {
         let p = &ctx.job.params;
         let failing = conv_key(&p.transport, &p.conversation_id);
+        let reason = short_reason(detail, outage);
+        let (recovering, key) = (ctx.recovering, ctx.job.key.clone());
+        self.tell_owner(ctx, owner, detail, |own_chat, label| {
+            // In the owner's own chat the notice speaks of "my answer"; elsewhere it names the chat.
+            let (what, there) = if own_chat {
+                ("My answer".to_string(), "")
+            } else {
+                (format!("A turn in {label}"), " there")
+            };
+            // One outage notice covers every chat it holds up; giving up is told once per turn;
+            // a failed recovery once per chat while the ladder holds.
+            if will_retry {
+                (
+                    "provider-outage".to_string(),
+                    format!(
+                        "{what} couldn't reach my model ({reason}), so I haven't answered{there} yet; I'll retry when it's back."
+                    ),
+                )
+            } else if outage && !recovering {
+                (
+                    format!("turn-abandoned:{key}"),
+                    format!(
+                        "{what} still couldn't reach my model ({reason}), so I've stopped trying and didn't answer{there}."
+                    ),
+                )
+            } else {
+                (
+                    format!("away-failure:{failing}"),
+                    format!(
+                        "{what} failed ({reason}) and I couldn't recover, so I didn't answer{there}."
+                    ),
+                )
+            }
+        });
+    }
+
+    /// Sends the owner one notice about the chat `ctx` is in, in their own 1:1 on the same
+    /// sense: `notice` gets whether that is the owner's own chat and the chat's name, and
+    /// returns the notice's dedupe key and text. With no owner chat known an alert carrying
+    /// `detail` is raised instead.
+    fn tell_owner(
+        &self,
+        ctx: &mut Ctx<'_>,
+        owner: Option<&FriendRecord>,
+        detail: &str,
+        notice: impl FnOnce(bool, &str) -> (String, String),
+    ) {
+        let p = &ctx.job.params;
         let owner_conversation =
             owner.and_then(|o| self.owner_chat(&ctx.job.sense_id, &p.transport, &o.id));
         let Some(owner_conversation) = owner_conversation else {
@@ -2021,37 +2169,7 @@ impl Host {
             );
             return;
         }
-        let reason = short_reason(detail, outage);
-        // In the owner's own chat the notice speaks of "my answer"; elsewhere it names the chat.
-        let (what, there) = if own_chat {
-            ("My answer".to_string(), "")
-        } else {
-            (format!("A turn in {}", self.chat_label(ctx)), " there")
-        };
-        // One outage notice covers every chat it holds up; giving up is told once per turn; a
-        // failed recovery once per chat while the ladder holds.
-        let (dedupe_key, text) = if will_retry {
-            (
-                "provider-outage".to_string(),
-                format!(
-                    "{what} couldn't reach my model ({reason}), so I haven't answered{there} yet; I'll retry when it's back."
-                ),
-            )
-        } else if outage && !ctx.recovering {
-            (
-                format!("turn-abandoned:{}", ctx.job.key),
-                format!(
-                    "{what} still couldn't reach my model ({reason}), so I've stopped trying and didn't answer{there}."
-                ),
-            )
-        } else {
-            (
-                format!("away-failure:{failing}"),
-                format!(
-                    "{what} failed ({reason}) and I couldn't recover, so I didn't answer{there}."
-                ),
-            )
-        };
+        let (dedupe_key, text) = notice(own_chat, &self.chat_label(ctx));
         let notice = Notice {
             channel: conv_key(&p.transport, &owner_conversation),
             dedupe_key,

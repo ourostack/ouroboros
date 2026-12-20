@@ -7,7 +7,7 @@ use ouro_sense_host::config::{HostConfig, SenseBinding, TransportBinding};
 use ouro_sense_host::friends::{ExternalId, FriendRecord, StaticFriends};
 use ouro_sense_host::host::{Host, HostParts};
 use ouro_sense_host::media::MediaPolicy;
-use ouro_sense_host::runner::{ApprovalDecision, TurnReply, TurnRequest, TurnRunner};
+use ouro_sense_host::runner::{ApprovalDecision, FrictionNote, TurnReply, TurnRequest, TurnRunner};
 use ouro_sense_sdk::transport::{Connection, duplex};
 use ouro_sense_sdk::*;
 use std::sync::{Arc, Mutex};
@@ -175,6 +175,22 @@ pub fn rig_with_friends(
 ) -> Rig {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("staging")).unwrap();
+    rig_in(dir, runner, tweak, friends)
+}
+
+/// A new host on `rig`'s bundle, as after a restart: the store is opened again from disk.
+pub fn reopen(rig: Rig, runner: Arc<dyn TurnRunner>) -> Rig {
+    let Rig { dir, host, .. } = rig;
+    drop(host);
+    rig_in(dir, runner, |_| {}, friends())
+}
+
+fn rig_in(
+    dir: tempfile::TempDir,
+    runner: Arc<dyn TurnRunner>,
+    tweak: impl FnOnce(&mut HostConfig),
+    friends: Vec<FriendRecord>,
+) -> Rig {
     let store = ArcStore::open_bundle(dir.path()).unwrap();
     let mut cfg = config(dir.path());
     tweak(&mut cfg);
@@ -245,6 +261,8 @@ type ResumeFn = dyn Fn(&ApprovalDecision) -> TurnReply + Send + Sync;
 pub struct FnRunner {
     pub run: Box<RunFn>,
     pub resume: Box<ResumeFn>,
+    /// What the host recorded as friction.
+    pub friction: Mutex<Vec<FrictionNote>>,
 }
 
 impl FnRunner {
@@ -254,6 +272,7 @@ impl FnRunner {
         Arc::new(Self {
             run: Box::new(run),
             resume: Box::new(|_| TurnReply::Silent),
+            friction: Mutex::default(),
         })
     }
 }
@@ -264,6 +283,9 @@ impl TurnRunner for FnRunner {
     }
     fn resume(&self, _s: &str, d: &ApprovalDecision, _c: &CancelToken) -> TurnReply {
         (self.resume)(d)
+    }
+    fn report_friction(&self, note: &FrictionNote) {
+        self.friction.lock().unwrap().push(note.clone());
     }
 }
 
