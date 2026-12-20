@@ -28,6 +28,7 @@ on:
     paths:
       - ".github/workflows/rust-v2-release.yml"
       - "engine/Dockerfile.v2"
+      - "engine/build-commit.rs"
       - "engine/.dockerignore"
       - "engine/tools/package-release.py"
       - "engine/tools/lived-in/**"
@@ -104,7 +105,7 @@ jobs:
             test -x "./target/release/$b"
           done
           ./target/release/ouro-v2 --version | tee "$RUNNER_TEMP/version.txt"
-          grep -qx 'ouro-v2 v2-dryrun' "$RUNNER_TEMP/version.txt"
+          grep -qx "ouro-v2 v2-dryrun ($(git rev-parse HEAD))" "$RUNNER_TEMP/version.txt"
           ./target/release/ouro-v2 help --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["tool"]=="ouro-v2"'
 
       # A synthetic week in an agent's life against the release binaries just built;
@@ -164,13 +165,14 @@ jobs:
         run: |
           docker build \
             --build-arg VERSION=v2-dryrun \
+            --build-arg "COMMIT=$(git rev-parse HEAD)" \
             -f engine/Dockerfile.v2 \
             -t ouro-v2:dryrun \
             engine
 
           VER_OUT=$(docker run --rm ouro-v2:dryrun --version)
           echo "Container --version: $VER_OUT"
-          test "$VER_OUT" = "ouro-v2 v2-dryrun"
+          test "$VER_OUT" = "ouro-v2 v2-dryrun ($(git rev-parse HEAD))"
 
           docker run --rm ouro-v2:dryrun help --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["tool"]=="ouro-v2"'
 
@@ -303,7 +305,7 @@ jobs:
           if [ "${{ matrix.smoke }}" = "true" ]; then
             OUT=$("./$BIN" --version | tr -d '\r')
             echo "Version output: $OUT"
-            test "$OUT" = "ouro-v2 ${{ needs.resolve-version.outputs.version }}"
+            test "$OUT" = "ouro-v2 ${{ needs.resolve-version.outputs.version }} ($(git rev-parse HEAD))"
             "./$BIN" help --json | python -c 'import json,sys; d=json.load(sys.stdin); assert d["tool"]=="ouro-v2"'
             for b in "${BINS[@]}"; do
               test -f "target/${{ matrix.target }}/release/${b}${{ matrix.ext }}"
@@ -383,13 +385,14 @@ jobs:
           VERSION="${{ needs.resolve-version.outputs.version }}"
           docker build \
             --build-arg "VERSION=$VERSION" \
+            --build-arg "COMMIT=$(git rev-parse HEAD)" \
             -f engine/Dockerfile.v2 \
             -t "ouro-v2:${VERSION}-${{ matrix.arch }}" \
             engine
 
           VER_OUT=$(docker run --rm "ouro-v2:${VERSION}-${{ matrix.arch }}" --version)
           echo "Container --version: $VER_OUT"
-          test "$VER_OUT" = "ouro-v2 $VERSION"
+          test "$VER_OUT" = "ouro-v2 $VERSION ($(git rev-parse HEAD))"
 
           EXPOSED=$(docker image inspect "ouro-v2:${VERSION}-${{ matrix.arch }}" --format '{{json .Config.ExposedPorts}}')
           test "$EXPOSED" = "null" -o "$EXPOSED" = "{}"

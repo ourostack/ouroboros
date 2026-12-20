@@ -1,0 +1,279 @@
+//! `chat_history`: the agent's one way to see this chat's stored history by item and take out an
+//! item that keeps the conversation failing (a block a provider refuses every time). A removed
+//! item stays in history, as it was, marked [`Message::removed`] with why, so history stays true
+//! and the removal can be undone (`restore`); it is never sent to a provider again.
+//!
+//! Each turn gets its own: it reads the stored history as the turn loaded it, and its edits
+//! reach the store with the turn's own CAS-guarded checkpoints and save ([`ChatHistory::apply`]),
+//! so they never race the turn that made them.
+
+use ouro_core::redact::SecretRedactor;
+use ouro_core::{ContentBlock, Effect, Message, Role, ToolCall, ToolContext, ToolDescriptor};
+use ouro_core::{ToolExecutor, ToolOutcome};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
+
+pub const NAME: &str = "chat_history";
+/// Items shown on each side of the one asked about.
+const AROUND: usize = 2;
+const PREVIEW_CHARS: usize = 160;
+
+pub struct ChatHistory {
+    /// The stored history as the turn loaded it; its indexes are the items' numbers.
+    stored: Vec<Message>,
+    /// Item number to its new mark: `Some(why)` removes it, `None` puts it back.
+    edits: Mutex<BTreeMap<usize, Option<String>>>,
+    redactor: Arc<SecretRedactor>,
+}
+
+impl ChatHistory {
+    pub fn new(stored: Vec<Message>, redactor: Arc<SecretRedactor>) -> Self {
+        Self {
+            stored,
+            edits: Mutex::default(),
+            redactor,
+        }
+    }
+
+    fn edits(&self) -> std::sync::MutexGuard<'_, BTreeMap<usize, Option<String>>> {
+        self.edits.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Marks in `history`, the history about to be saved, each item this turn removed or put
+    /// back. An item is found where it was stored, or else (an earlier trim moved it) as the
+    /// same message nearest there; one trimmed away since needs nothing.
+    pub fn apply(&self, history: &mut [Message]) {
+        for (&item, mark) in self.edits().iter() {
+            if let Some(at) = locate(history, &self.stored[item], item) {
+                history[at].removed = mark.clone();
+            }
+        }
+    }
+
+    /// `item` with this turn's edits.
+    fn current(&self, item: usize) -> Option<String> {
+        match self.edits().get(&item) {
+            Some(mark) => mark.clone(),
+            None => self.stored[item].removed.clone(),
+        }
+    }
+
+    fn line(&self, item: usize) -> String {
+        let m = &self.stored[item];
+        let role = match m.role {
+            Role::User => "user",
+            Role::Assistant => "assistant",
+        };
+        let removed = self
+            .current(item)
+            .map(|why| format!(" [removed: {why}]"))
+            .unwrap_or_default();
+        format!("{item} {role}{removed}: {}", self.preview(m))
+    }
+
+    fn preview(&self, m: &Message) -> String {
+        let text = m
+            .content
+            .iter()
+            .map(|b| match b {
+                ContentBlock::Text { text, .. } => text.clone(),
+                ContentBlock::ToolUse { name, input, .. } => format!("[call {name} {input}]"),
+                ContentBlock::ToolResult { content, .. } => format!("[result {content}]"),
+                ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. } => {
+                    "[thinking]".into()
+                }
+                ContentBlock::Media { mime_type, .. } => format!("[{mime_type}]"),
+                ContentBlock::ToolReference { tool_name } => format!("[tool {tool_name}]"),
+                ContentBlock::CompactionSummary { text, .. } => format!("[summary {text}]"),
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let text = self
+            .redactor
+            .redact(&text.split_whitespace().collect::<Vec<_>>().join(" "));
+        match text.char_indices().nth(PREVIEW_CHARS) {
+            Some((cut, _)) => format!("{}\u{2026}", &text[..cut]),
+            None if text.is_empty() => "(empty)".into(),
+            None => text,
+        }
+    }
+
+    /// The items around `item`, one per line.
+    fn around(&self, item: usize) -> String {
+        let last = self.stored.len() - 1;
+        (item.saturating_sub(AROUND)..=(item + AROUND).min(last))
+            .map(|i| self.line(i))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn item(&self, input: &Value, key: &str) -> Result<Option<usize>, String> {
+        let Some(value) = input.get(key).filter(|v| !v.is_null()) else {
+            return Ok(None);
+        };
+        let count = self.stored.len();
+        let range = match count {
+            0 => "it has no items".to_string(),
+            n => format!("its items are 0 to {}", n - 1),
+        };
+        match value.as_u64().and_then(|n| usize::try_from(n).ok()) {
+            Some(n) if n < count => Ok(Some(n)),
+            _ => Err(format!(
+                "`{key}` {value} isn't an item of this chat's stored history: {range}. Nothing \
+                 changed."
+            )),
+        }
+    }
+
+    fn run(&self, input: &Value) -> Result<String, String> {
+        let remove = self.item(input, "remove")?;
+        let restore = self.item(input, "restore")?;
+        let around = self.item(input, "around")?;
+        let why = input
+            .get("why")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("removed by the agent");
+        let said = match (remove, restore) {
+            (Some(_), Some(_)) => return Err("Give `remove` or `restore`, not both.".into()),
+            (Some(item), None) => {
+                self.edits().insert(item, Some(why.to_string()));
+                format!(
+                    "Removed item {item}. It stays in this chat's history, marked removed, and \
+                     is no longer sent to the model, from this chat's next turn on. `restore` \
+                     puts it back.\n"
+                )
+            }
+            (None, Some(item)) => {
+                self.edits().insert(item, None);
+                format!("Put item {item} back: it is sent again from this chat's next turn on.\n")
+            }
+            (None, None) => String::new(),
+        };
+        let Some(at) = remove
+            .or(restore)
+            .or(around)
+            .or(self.stored.len().checked_sub(1))
+        else {
+            return Ok("This chat has no stored history.".into());
+        };
+        Ok(format!(
+            "{said}This chat's stored history has {} items. Around item {at}:\n{}",
+            self.stored.len(),
+            self.around(at)
+        ))
+    }
+}
+
+/// Where `message` is in `history`: at `near` when it is there, or else the same message
+/// nearest `near`. A removal mark doesn't count.
+pub fn locate(history: &[Message], message: &Message, near: usize) -> Option<usize> {
+    let same = |m: &Message| m.role == message.role && m.content == message.content;
+    if history.get(near).is_some_and(same) {
+        return Some(near);
+    }
+    (0..history.len())
+        .filter(|&i| same(&history[i]))
+        .min_by_key(|&i| i.abs_diff(near))
+}
+
+impl ToolExecutor for ChatHistory {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        vec![
+            ToolDescriptor::new(
+                NAME,
+                "This chat's stored history, by item number: shows the items around one, and removes an item that keeps the chat failing (such as one a provider refuses) or puts a removed one back. A removed item stays in history, marked removed, and is no longer sent to the model. With no arguments, shows the latest items.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "around": {"type": "integer", "minimum": 0, "description": "Item to show, with the items next to it."},
+                        "remove": {"type": "integer", "minimum": 0, "description": "Item to remove."},
+                        "restore": {"type": "integer", "minimum": 0, "description": "Removed item to put back."},
+                        "why": {"type": "string", "description": "Why the item is removed, kept with it."}
+                    }
+                }),
+            )
+            .with_effect(Effect::Write, false),
+        ]
+    }
+
+    fn execute(&self, call: &ToolCall, _ctx: &ToolContext) -> ToolOutcome {
+        match self.run(&call.input) {
+            Ok(text) => ToolOutcome::ok(text),
+            Err(text) => ToolOutcome::error(text),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tool(stored: Vec<Message>) -> ChatHistory {
+        ChatHistory::new(stored, Arc::new(SecretRedactor::new()))
+    }
+
+    fn stored() -> Vec<Message> {
+        vec![
+            Message::user_text("hello"),
+            Message::assistant_text("hi"),
+            Message::user_text("the refused one"),
+            Message::assistant_text("ok"),
+        ]
+    }
+
+    #[test]
+    fn an_item_out_of_range_is_refused_and_nothing_changes() {
+        let t = tool(stored());
+        let err = t.run(&json!({"remove": 4})).unwrap_err();
+        assert_eq!(
+            err,
+            "`remove` 4 isn't an item of this chat's stored history: its items are 0 to 3. \
+             Nothing changed."
+        );
+        assert!(t.run(&json!({"around": -1})).is_err());
+        assert!(
+            tool(Vec::new())
+                .run(&json!({"remove": 0}))
+                .unwrap_err()
+                .contains("it has no items")
+        );
+        assert_eq!(
+            tool(Vec::new()).run(&json!({})).unwrap(),
+            "This chat has no stored history."
+        );
+        let mut saved = stored();
+        t.apply(&mut saved);
+        assert_eq!(saved, stored());
+    }
+
+    #[test]
+    fn a_removal_shows_what_it_removed_and_is_kept_with_the_item_until_restored() {
+        let t = tool(stored());
+        let said = t.run(&json!({"remove": 2, "why": "refused"})).unwrap();
+        assert!(said.starts_with("Removed item 2."), "{said}");
+        assert!(
+            said.contains("2 user [removed: refused]: the refused one"),
+            "{said}"
+        );
+        assert!(
+            said.contains("0 user: hello") && said.contains("3 assistant: ok"),
+            "{said}"
+        );
+        assert!(t.run(&json!({"remove": 1, "restore": 2})).is_err());
+
+        // A trim since moved it: it is found as the same message.
+        let mut saved = stored()[1..].to_vec();
+        t.apply(&mut saved);
+        assert_eq!(saved[1].removed.as_deref(), Some("refused"));
+        assert_eq!(saved[1].text(), "the refused one");
+
+        let said = t.run(&json!({"restore": 2})).unwrap();
+        assert!(said.contains("2 user: the refused one"), "{said}");
+        t.apply(&mut saved);
+        assert_eq!(saved[1].removed, None);
+        assert!(t.run(&json!({})).unwrap().contains("Around item 3:"));
+    }
+}

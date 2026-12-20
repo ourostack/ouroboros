@@ -95,7 +95,7 @@ fn a_failed_group_turn_tells_the_owner_in_their_chat_and_says_nothing_in_the_gro
 }
 
 #[test]
-fn repeated_failures_in_the_same_group_tell_the_owner_once() {
+fn repeated_failures_in_the_same_group_tell_the_owner_once_and_flag_the_streak() {
     let rig = rig_with(failing_on_fail(), |_| {});
     let (client, rec) = connected(&rig);
     owner_writes_first(&rig, &client, &rec);
@@ -111,7 +111,10 @@ fn repeated_failures_in_the_same_group_tell_the_owner_once() {
         sent_to(&rec, OWNER_CHAT)[1..],
         [
             "A turn in a group chat failed (HTTP 400 from the model) and I couldn't recover, so I \
-          didn't answer there."
+          didn't answer there.",
+            // The third failure in a row is a streak, told once on its own.
+            "Turns in a group chat have failed 3 times in a row (last: HTTP 400 from the model); \
+          something in its history may keep breaking them."
         ]
     );
     client.shutdown();
@@ -309,7 +312,8 @@ fn recovering_seen(
             TurnReply::Failed {
                 retryable: false,
                 outage: false,
-                detail: "HTTP 400: messages.3.content.0: text content blocks must be non-empty"
+                detail: "turn failed: provider refused the request: [stored history item 7] HTTP \
+                         400: messages.3.content.0: text content blocks must be non-empty"
                     .into(),
             }
         } else if req.text.contains("snag") {
@@ -363,8 +367,11 @@ fn a_refused_turn_is_answered_by_a_recovery_turn_on_a_clean_context() {
     let (clean, brief) = seen.last().unwrap();
     assert!(clean, "the recovery turn leaves the stored history out");
     for part in [
-        "What failed: HTTP 400: messages.3.content.0",
-        "pointed at `messages.3.content.0`",
+        "What failed: turn failed: provider refused the request: [stored history item 7] HTTP 400",
+        "pointed at `messages.3.content.0` in the request it was sent, which is item 7 of this \
+         chat's stored history.",
+        "`chat_history` shows it and removes it; once it is out, this chat's next message goes \
+         through normally.",
         "> please fail",
         "just now: echo: hi",
         "NO_REPLY",
@@ -526,5 +533,110 @@ fn a_recovery_that_cannot_reach_the_model_says_it_could_not_recover() {
         "A turn in Test Group failed (model unreachable) and I couldn't recover, so I didn't \
          answer there."
     );
+    client.shutdown();
+}
+
+/// A recovery turn that stays quiet, so only what the harness itself says reaches anyone.
+fn quiet_failures() -> (Arc<FnRunner>, Seen) {
+    recovering_seen(|_| TurnReply::Silent)
+}
+
+fn fail_in_group(rig: &Rig, client: &SenseClient, key: &str) {
+    client
+        .send_inbound(&group_message(key, "please fail", Some("Test Group")))
+        .unwrap();
+    assert!(rig.host.wait_idle(T));
+}
+
+const STREAK_NOTE: &str = "Turns in Test Group have failed 3 times in a row (last: HTTP 400 \
+                           from the model); something in its history may keep breaking them.";
+
+#[test]
+fn a_chat_failing_three_turns_in_a_row_records_friction_and_tells_the_owner_once() {
+    let (runner, seen) = quiet_failures();
+    let rig = rig_with(runner.clone(), |_| {});
+    let (client, rec) = connected(&rig);
+    owner_writes_first(&rig, &client, &rec);
+
+    for key in ["g1", "g2", "g3", "g4"] {
+        fail_in_group(&rig, &client, key);
+    }
+    assert!(sent_to(&rec, GROUP).is_empty(), "nothing in the group");
+    assert_eq!(
+        sent_to(&rec, OWNER_CHAT)[1..],
+        [STREAK_NOTE],
+        "one heads-up"
+    );
+    let friction = runner.friction.lock().unwrap().clone();
+    assert_eq!(friction.len(), 1, "{friction:?}");
+    assert_eq!(friction[0].component, "sense-host");
+    assert!(
+        friction[0].symptom.contains("3 turns in a row"),
+        "{friction:?}"
+    );
+    assert!(friction[0].evidence.contains("chat-dm:group;+;abc123"));
+    assert!(
+        friction[0]
+            .evidence
+            .contains("HTTP 400: messages.3.content.0")
+    );
+
+    let briefs: Vec<String> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(clean, _)| *clean)
+        .map(|(_, b)| b.clone())
+        .collect();
+    assert!(!briefs[0].contains("in a row"), "{}", briefs[0]);
+    assert!(briefs[1].contains("This chat has failed 2 turns in a row"));
+    assert!(briefs[3].contains("This chat has failed 4 turns in a row"));
+    client.shutdown();
+}
+
+#[test]
+fn a_turn_that_answers_ends_the_streak() {
+    let (runner, seen) = quiet_failures();
+    let rig = rig_with(runner.clone(), |_| {});
+    let (client, rec) = connected(&rig);
+    owner_writes_first(&rig, &client, &rec);
+
+    fail_in_group(&rig, &client, "g1");
+    fail_in_group(&rig, &client, "g2");
+    client
+        .send_inbound(&group_message("g3", "hello", Some("Test Group")))
+        .unwrap();
+    wait_for("answered", || sent_to(&rec, GROUP).len() == 1);
+    assert!(rig.host.wait_idle(T));
+    fail_in_group(&rig, &client, "g4");
+    fail_in_group(&rig, &client, "g5");
+
+    assert!(runner.friction.lock().unwrap().is_empty());
+    assert_eq!(sent_to(&rec, OWNER_CHAT).len(), 1, "no heads-up");
+    let seen = seen.lock().unwrap();
+    let (_, brief) = seen.last().unwrap();
+    assert!(
+        brief.contains("This chat has failed 2 turns in a row"),
+        "{brief}"
+    );
+    client.shutdown();
+}
+
+#[test]
+fn the_streak_survives_a_restart() {
+    let (runner, _) = quiet_failures();
+    let rig = rig_with(runner.clone(), |_| {});
+    let (client, rec) = connected(&rig);
+    owner_writes_first(&rig, &client, &rec);
+    fail_in_group(&rig, &client, "g1");
+    fail_in_group(&rig, &client, "g2");
+    client.shutdown();
+
+    let (runner, _) = quiet_failures();
+    let rig = reopen(rig, runner.clone());
+    let (client, rec) = connected(&rig);
+    fail_in_group(&rig, &client, "g3");
+    assert_eq!(runner.friction.lock().unwrap().len(), 1);
+    assert_eq!(sent_to(&rec, OWNER_CHAT), [STREAK_NOTE]);
     client.shutdown();
 }

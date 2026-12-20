@@ -20,7 +20,7 @@ use ouro_mind::{Bundle, LaneName};
 use ouro_providers::{FakeResponse, FakeTransport, ProviderSettings};
 use ouro_sense_host::identity::{BoundSender, GroupChat, Participant};
 use ouro_sense_host::runner::{
-    ReplyTo, SILENT_REPLY, TurnReply, TurnRequest as SenseTurnRequest, TurnRunner,
+    FrictionNote, ReplyTo, SILENT_REPLY, TurnReply, TurnRequest as SenseTurnRequest, TurnRunner,
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -1411,4 +1411,30 @@ fn doctor_and_the_startup_log_name_agent_json_keys_the_engine_does_not_read() {
             .unwrap()
             .contains("softCompactionRatio")
     );
+}
+
+#[test]
+fn sense_bridge_writes_the_hosts_friction_where_report_friction_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(dir.path(), &agent(json!({})));
+    let daemon = Arc::new(Daemon::open(&root).unwrap());
+    let runner = DaemonTurnRunner::new(
+        Arc::clone(&daemon),
+        CapturingSynthetic::new() as Arc<dyn ModelExecutor>,
+        LaneName::Outward,
+    );
+    let note = FrictionNote {
+        session_id: "imessage:any;+;group-1".into(),
+        component: "sense-host".into(),
+        symptom: "Turns in Trip failed 3 turns in a row".into(),
+        fingerprint: "failure-streak-0123456789ab".into(),
+        evidence: "chat imessage:any;+;group-1; last error: HTTP 400".into(),
+    };
+    runner.report_friction(&note);
+    runner.report_friction(&note);
+    let path = root.join("desk/_friction/failure-streak-0123456789ab.json");
+    let record: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    assert_eq!(record["severity"], "high");
+    assert_eq!(record["occurrences"], 2, "the same chat adds to one record");
+    assert_eq!(record["evidence"][0], note.evidence.as_str());
 }
