@@ -1,0 +1,1 @@
+- A sense's health heartbeat now goes out once per agreed interval. A wakeup that was not a stop used to send a beat early.
