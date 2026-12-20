@@ -332,6 +332,25 @@ impl BlueBubblesApi {
         })
     }
 
+    /// The URLs BlueBubbles posts its events to.
+    pub fn webhooks(&self) -> Result<Vec<String>, RpcError> {
+        let path = "api/v1/webhook";
+        let url = self.endpoint(path)?;
+        let body = handle_json_response(path, self.agent.get(&url).call(), &self.password)?;
+        Ok(body["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|h| h["url"].as_str().map(str::to_string))
+            .collect())
+    }
+
+    /// Asks BlueBubbles to post every event to `url`.
+    pub fn register_webhook(&self, url: &str) -> Result<(), RpcError> {
+        self.post_json("api/v1/webhook", &json!({"url": url, "events": ["*"]}))
+            .map(drop)
+    }
+
     pub fn check_health(&self) -> Result<(), RpcError> {
         let path = "api/v1/server/info";
         let url = self.endpoint(path)?;

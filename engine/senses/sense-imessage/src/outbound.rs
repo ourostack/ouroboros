@@ -159,6 +159,8 @@ pub struct IMessageHandler {
     receipts: Mutex<BoundedMap<DeliveryReceipt>>,
     streams: Mutex<HashMap<String, Arc<Mutex<Stream>>>>,
     typing: Mutex<TypingBook>,
+    /// The address BlueBubbles must post to (with its secret), once the webhook server listens.
+    webhook_url: std::sync::OnceLock<String>,
 }
 
 impl IMessageHandler {
@@ -177,7 +179,21 @@ impl IMessageHandler {
             receipts: Mutex::new(BoundedMap::new(4096)),
             streams: Mutex::new(HashMap::new()),
             typing: Mutex::new(TypingBook::default()),
+            webhook_url: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Where this sense listens for BlueBubbles' events, secret included; set once at start.
+    pub fn set_webhook_url(&self, url: String) {
+        let _ = self.webhook_url.set(url);
+    }
+
+    /// Whether BlueBubbles posts to this sense's webhook (`None` before it listens).
+    fn webhook_registered(&self) -> Result<Option<bool>, RpcError> {
+        let Some(url) = self.webhook_url.get() else {
+            return Ok(None);
+        };
+        Ok(Some(self.api.webhooks()?.iter().any(|u| u == url)))
     }
 
     pub fn send_health(&self) -> Arc<crate::health::SendHealth> {
@@ -788,6 +804,29 @@ impl SenseHandler for IMessageHandler {
         }
     }
 
+    /// BlueBubbles answers, and posts its events to this sense.
+    fn probe(&self) -> Result<String, RpcError> {
+        match self.webhook_registered()? {
+            Some(false) => Err(RpcError::new(
+                code::TERMINAL,
+                "BlueBubbles answers but doesn't post to this sense's webhook, so no message arrives; `ouro-v2 doctor --fix` registers it again",
+            )),
+            _ => Ok("BlueBubbles answers and posts to this sense's webhook".into()),
+        }
+    }
+
+    /// Registers this sense's webhook with BlueBubbles again when it is missing, as it went
+    /// missing when BlueBubbles kept posting to an old address.
+    fn repair(&self) -> Result<String, RpcError> {
+        let url = match self.webhook_registered()? {
+            None => return Ok("not listening yet, so nothing to register".into()),
+            Some(true) => return Ok("BlueBubbles webhook already registered".into()),
+            Some(false) => self.webhook_url.get().cloned().unwrap_or_default(),
+        };
+        self.api.register_webhook(&url)?;
+        Ok("BlueBubbles webhook was missing; registered it again".into())
+    }
+
     fn shutdown(&self, _reason: &str) {
         self.stop_all_typing();
         self.flush_all();
@@ -894,6 +933,58 @@ mod tests {
             composed_ui: ui,
             attachments: vec![],
         }
+    }
+
+    /// The webhook BlueBubbles had lost after the v1-to-v2 cutover: the probe says no message
+    /// arrives, the repair registers it once, and a second repair finds it in place.
+    #[test]
+    fn a_missing_webhook_fails_the_probe_and_the_repair_registers_it_once() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.server_addr().to_ip().unwrap());
+        let hooks = Arc::new(Mutex::new(vec![
+            "http://127.0.0.1:1/bluebubbles-webhook".to_string(),
+        ]));
+        let book = Arc::clone(&hooks);
+        std::thread::spawn(move || {
+            for mut req in server.incoming_requests() {
+                let mut body = String::new();
+                let _ = req.as_reader().read_to_string(&mut body);
+                if *req.method() == tiny_http::Method::Post {
+                    let hook: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+                    assert_eq!(hook["events"], json!(["*"]));
+                    lock(&book).push(hook["url"].as_str().unwrap_or_default().into());
+                }
+                let data: Vec<_> = lock(&book).iter().map(|u| json!({"url": u})).collect();
+                let reply = json!({"status": 200, "data": data}).to_string();
+                let _ = req.respond(tiny_http::Response::from_string(reply));
+            }
+        });
+        let h = handler(&url);
+        assert_eq!(
+            h.repair().unwrap(),
+            "not listening yet, so nothing to register"
+        );
+        let ours = "http://127.0.0.1:18790/webhook?secret=s3";
+        h.set_webhook_url(ours.into());
+        assert!(
+            h.probe()
+                .unwrap_err()
+                .message
+                .contains("no message arrives")
+        );
+        assert_eq!(
+            h.repair().unwrap(),
+            "BlueBubbles webhook was missing; registered it again"
+        );
+        assert_eq!(
+            h.probe().unwrap(),
+            "BlueBubbles answers and posts to this sense's webhook"
+        );
+        assert_eq!(
+            h.repair().unwrap(),
+            "BlueBubbles webhook already registered"
+        );
+        assert_eq!(lock(&hooks).iter().filter(|u| *u == ours).count(), 1);
     }
 
     #[test]

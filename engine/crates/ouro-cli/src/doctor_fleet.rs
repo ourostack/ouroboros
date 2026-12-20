@@ -122,18 +122,39 @@ fn remote_path(path: &str) -> String {
 }
 
 /// The command a remote member's doctor runs as, on its own machine.
-pub(crate) fn remote_command(m: &Member, probe: bool) -> String {
+/// What each member's doctor is asked to do beyond reading: `--probe`'s live round trips and
+/// `--fix`'s repairs.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Mode {
+    pub probe: bool,
+    pub fix: bool,
+}
+
+impl Mode {
+    fn flags(self) -> Vec<&'static str> {
+        [(self.probe, "--probe"), (self.fix, "--fix")]
+            .into_iter()
+            .filter_map(|(on, f)| on.then_some(f))
+            .collect()
+    }
+}
+
+pub(crate) fn remote_command(m: &Member, mode: Mode) -> String {
     let bundle = m
         .bundle
         .clone()
         .unwrap_or_else(|| format!("~/AgentBundles/{}.ouro", m.agent));
     let binary = m.binary.as_deref().unwrap_or(DEFAULT_REMOTE_BINARY);
-    format!(
-        "{} doctor --bundle {} --json{}",
+    let mut command = format!(
+        "{} doctor --bundle {} --json",
         remote_path(binary),
-        remote_path(&bundle),
-        if probe { " --probe" } else { "" }
-    )
+        remote_path(&bundle)
+    );
+    for f in mode.flags() {
+        command += " ";
+        command += f;
+    }
+    command
 }
 
 fn red(area: &str, says: String, fix: String) -> Line {
@@ -228,7 +249,10 @@ fn run_with_limit(program: &str, args: &[String], limit: Duration) -> Result<Str
 }
 
 /// One member's lines: from this machine's bundle, over ssh, or the v1 line.
-fn check_member(m: &Member, home: Option<&Path>, probe: bool) -> Vec<Line> {
+/// One member's lines: read in this process when it lives here, or from its own
+/// `ouro-v2 doctor --json` over ssh. `--fix` here runs this binary's own doctor on the bundle,
+/// as it would run there, so a local and a remote agent get the same repairs.
+fn check_member(m: &Member, home: Option<&Path>, mode: Mode) -> Vec<Line> {
     if m.v1 {
         let host = m.ssh.as_deref().unwrap_or("this machine");
         return vec![red(
@@ -242,10 +266,34 @@ fn check_member(m: &Member, home: Option<&Path>, probe: bool) -> Vec<Line> {
     }
     let Some(host) = &m.ssh else {
         let root = m.local_root(home);
+        if mode.fix {
+            let mut args = vec!["doctor".to_string(), "--bundle".into()];
+            args.push(root.to_string_lossy().into_owned());
+            args.push("--json".into());
+            args.extend(mode.flags().into_iter().map(String::from));
+            let me = std::env::current_exe().unwrap_or_else(|_| "ouro-v2".into());
+            return match run_with_limit(
+                &me.to_string_lossy(),
+                &args,
+                Duration::from_secs(REMOTE_SECONDS),
+            )
+            .and_then(|out| serde_json::from_str::<Value>(out.trim()).map_err(|e| e.to_string()))
+            {
+                Ok(outcome) => lines_of_outcome(m, &outcome),
+                Err(why) => vec![red(
+                    "doctor",
+                    format!("doctor --fix couldn't run for {}: {why}", m.agent),
+                    format!(
+                        "run `ouro-v2 doctor --bundle {} --fix` and read what it prints",
+                        root.display()
+                    ),
+                )],
+            };
+        }
         return match ouro_daemon::Daemon::open(&root) {
             Ok(daemon) => {
                 let live = crate::live_senses(&root);
-                let data = doctor_report::report(&daemon, &m.agent, live.as_ref(), probe);
+                let data = doctor_report::report(&daemon, &m.agent, live.as_ref(), mode.probe);
                 lines_of_outcome(m, &json!({"data": data}))
             }
             Err(e) => vec![red(
@@ -261,7 +309,7 @@ fn check_member(m: &Member, home: Option<&Path>, probe: bool) -> Vec<Line> {
         "-o".into(),
         "ConnectTimeout=10".into(),
         host.clone(),
-        remote_command(m, probe),
+        remote_command(m, mode),
     ];
     match run_with_limit("ssh", &args, Duration::from_secs(REMOTE_SECONDS)) {
         Ok(out) => match serde_json::from_str::<Value>(out.trim()) {
@@ -271,7 +319,7 @@ fn check_member(m: &Member, home: Option<&Path>, probe: bool) -> Vec<Line> {
                 format!("{host} answered with something that isn't doctor's JSON: {e}"),
                 format!(
                     "run `ssh {host} {}` and read what it prints",
-                    remote_command(m, probe)
+                    remote_command(m, mode)
                 ),
             )],
         },
@@ -340,12 +388,12 @@ pub(crate) fn render(results: &[(Member, Vec<Line>)]) -> Vec<String> {
 pub(crate) fn check_all(
     members: &[Member],
     home: Option<&Path>,
-    probe: bool,
+    mode: Mode,
 ) -> Vec<(Member, Vec<Line>)> {
     std::thread::scope(|scope| {
         let handles: Vec<_> = members
             .iter()
-            .map(|m| scope.spawn(move || (m.clone(), check_member(m, home, probe))))
+            .map(|m| scope.spawn(move || (m.clone(), check_member(m, home, mode))))
             .collect();
         handles
             .into_iter()
@@ -374,10 +422,10 @@ pub(crate) fn outcome(
     members: &[Member],
     infra: &[Value],
     home: Option<&Path>,
-    probe: bool,
+    mode: Mode,
     tell: Option<&str>,
 ) -> (OutcomeBuilder, String) {
-    let mut results = check_all(members, home, probe);
+    let mut results = check_all(members, home, mode);
     if !infra.is_empty() {
         let lines = infra
             .iter()
@@ -486,8 +534,14 @@ mod tests {
         assert_eq!(fleet[0], member("slugger", None));
         assert!(fleet[2].v1);
         assert_eq!(
-            remote_command(&fleet[1], true),
-            "'/opt/o v2' doctor --bundle ~/'AgentBundles/ouroboros.ouro' --json --probe"
+            remote_command(
+                &fleet[1],
+                Mode {
+                    probe: true,
+                    fix: true
+                }
+            ),
+            "'/opt/o v2' doctor --bundle ~/'AgentBundles/ouroboros.ouro' --json --probe --fix"
         );
         std::fs::write(&path, r#"{"agents": [{"agent": "x; rm -rf ~"}]}"#).unwrap();
         assert!(
@@ -507,7 +561,7 @@ mod tests {
     fn v1_unreachable_and_old_doctors_are_honest_red_lines() {
         let mut butler = member("butler", Some("sanctuary"));
         butler.v1 = true;
-        let lines = check_member(&butler, None, false);
+        let lines = check_member(&butler, None, Mode::default());
         assert_eq!(lines.len(), 1);
         assert_eq!(
             lines[0].says,
@@ -515,7 +569,7 @@ mod tests {
         );
 
         let gone = member("ghost", Some("no-such-host.invalid"));
-        let lines = check_member(&gone, None, false);
+        let lines = check_member(&gone, None, Mode::default());
         assert_eq!(lines[0].area, "doctor");
         assert!(
             lines[0]
@@ -542,7 +596,7 @@ mod tests {
                     b
                 },
                 None,
-                false,
+                Mode::default(),
             ),
         )]);
         assert_eq!(printed[0], "fleet: 1 of 1 agents red");
@@ -556,7 +610,7 @@ mod tests {
     fn a_local_member_is_read_from_its_bundle() {
         let dir = tempfile::tempdir().unwrap();
         let mut m = member("nobody", None);
-        let lines = check_member(&m, Some(dir.path()), false);
+        let lines = check_member(&m, Some(dir.path()), Mode::default());
         assert_eq!(lines[0].area, "bundle");
         assert!(lines[0].says.starts_with("can't open"));
         let root = dir.path().join("me.ouro");
@@ -571,7 +625,7 @@ mod tests {
         .unwrap();
         std::fs::write(root.join("psyche/SOUL.md"), "hi").unwrap();
         m.bundle = Some(root.to_string_lossy().into_owned());
-        let (out, text) = outcome(&[m], &[], None, false, None);
+        let (out, text) = outcome(&[m], &[], None, Mode::default(), None);
         assert!(!out.findings, "{text}");
         assert_eq!(text.lines().next().unwrap(), "fleet: all 1 agents green");
         assert!(text.contains("  nobody  lanes   green"), "{text}");

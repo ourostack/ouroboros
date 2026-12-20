@@ -42,7 +42,7 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: 
             "answered_ms": p.answered.as_ref().ok(),
         })).collect::<Vec<_>>()});
         if let Some((_, client)) = crate::live_client_for(daemon.bundle().root()) {
-            probe_senses(&mut data, |id| client.probe_sense(id));
+            probe_senses(&mut data, |id| client.ask_sense(id, "probe"));
         }
     }
     data
