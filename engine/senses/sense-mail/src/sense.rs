@@ -477,6 +477,11 @@ fn poll_once(
         }
         Err(e) => {
             health.record_poll_failure();
+            telemetry.emit(
+                TelemetryEvent::new("sense_mail", "poll_failed", Level::Warn, now_ms())
+                    .attr("adapter", adapter.name())
+                    .attr("error", e.message.as_str()),
+            );
             return Err(e);
         }
     };

@@ -1,7 +1,7 @@
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use ouro_sense_sdk::testing::MockHost;
-use ouro_sense_sdk::{Frame, Limits, NullSink, method};
+use ouro_sense_sdk::{Frame, Limits, MemorySink, NullSink, method};
 use rsa::Pkcs1v15Encrypt;
 use rsa::pkcs8::DecodePublicKey;
 use sense_mail::adapters::{
@@ -361,8 +361,10 @@ fn mail_sense_work_substrate_encrypted_roundtrip_to_mock_host() {
         }]
     })
     .to_string();
+    let (path_tx, path_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         if let Ok(req) = server.recv() {
+            let _ = path_tx.send(req.url().to_string());
             let _ = req.respond(tiny_http::Response::from_string(body));
         }
     });
@@ -411,6 +413,8 @@ fn mail_sense_work_substrate_encrypted_roundtrip_to_mock_host() {
     .unwrap();
     assert!(sense.client().wait_connected(Duration::from_secs(3)));
     assert_eq!(sense.poll_now().unwrap(), 1);
+    // The mail worker's read door (ouro-work-substrate apps/mail-worker/src/control.ts).
+    assert_eq!(path_rx.recv().unwrap(), "/v1/mail/assistant/messages");
 
     let frame = host
         .recv_method(method::INBOUND, Duration::from_secs(2))
@@ -427,6 +431,73 @@ fn mail_sense_work_substrate_encrypted_roundtrip_to_mock_host() {
             .contains("Decrypted body text")
     );
     sense.stop();
+}
+
+#[test]
+fn mail_sense_logs_why_a_read_failed() {
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let addr = server.server_addr().to_ip().unwrap();
+    std::thread::spawn(move || {
+        if let Ok(req) = server.recv() {
+            let body = r#"{"ok":false,"error":"not   found"}"#;
+            let _ = req.respond(tiny_http::Response::from_string(body).with_status_code(404));
+        }
+    });
+    let (_host, connector) = MockHost::new("tok-mail", Limits::default(), true);
+    let adapter = Arc::new(
+        WorkSubstrateAdapter::new(WorkSubstrateConfig {
+            base_url: format!("http://{addr}"),
+            bearer_token: "substrate-tok".into(),
+            agent_id: "assistant".into(),
+            allow_loopback_http: true,
+            timeout: Duration::from_secs(5),
+        })
+        .unwrap(),
+    );
+    let cfg = MailSenseConfig {
+        resolved_mailbox: sample_mailbox("k1", ""),
+        sender_policies: vec![],
+        private_keys: BTreeMap::new(),
+        autonomy_policy: None,
+        poll_interval: Duration::ZERO,
+        embedded_smtp_enabled: false,
+        threads_file: None,
+    };
+    let sink = Arc::new(MemorySink::default());
+    let sense =
+        MailSense::start(cfg, "tok-mail", Arc::new(connector), adapter, sink.clone()).unwrap();
+    let err = sense.poll_now().unwrap_err();
+    let reason =
+        format!("work-substrate read http://{addr}/v1/mail/assistant/messages HTTP 404: not found");
+    assert_eq!(err.message, reason);
+    let failed = sink
+        .events()
+        .into_iter()
+        .find(|e| e.name == "poll_failed")
+        .unwrap();
+    assert_eq!(failed.attrs["error"], reason);
+    assert_eq!(failed.attrs["adapter"], "ouro-work-substrate");
+    assert!(!format!("{:?}", sink.events()).contains("substrate-tok"));
+    sense.stop();
+
+    // Nothing listening: retryable, and the log names the door it could not reach.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let unreachable = WorkSubstrateAdapter::new(WorkSubstrateConfig {
+        base_url: format!("http://{closed}"),
+        bearer_token: "substrate-tok".into(),
+        agent_id: "assistant".into(),
+        allow_loopback_http: true,
+        timeout: Duration::from_secs(2),
+    })
+    .unwrap();
+    let err = unreachable.poll_inbound().unwrap_err();
+    assert_eq!(err.code, ouro_sense_sdk::code::RETRYABLE);
+    assert!(err.message.starts_with(&format!(
+        "work-substrate read http://{closed}/v1/mail/assistant/messages unreachable: "
+    )));
 }
 
 #[test]
@@ -825,7 +896,7 @@ fn work_substrate_send_outbound_classifies_http_errors_and_surfaces_detail() {
     })
     .unwrap();
     let err = adapter.send_outbound(&sample_req).unwrap_err();
-    assert_eq!(err.code, code::RETRYABLE);
+    assert_eq!(err.code, ouro_sense_sdk::code::RETRYABLE);
     assert_eq!(err.message, "work-substrate send failed");
 }
 
