@@ -1524,6 +1524,10 @@ impl Host {
     }
 
     fn on_delta(&self, ctx: &Ctx<'_>, stream: &mut StreamState, delta: &str) {
+        // Core streams the cut-off marker as its own piece; it is for agents, not people.
+        if delta.trim_start() == ouro_core::turn::TRUNCATION_MARKER {
+            return;
+        }
         stream.buffer.push_str(delta);
         // Hold back what may yet be the silence sentinel, so it is never shown as it is typed.
         if !ctx.link.capabilities.streaming_edits
