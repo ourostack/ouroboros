@@ -481,12 +481,13 @@ impl std::fmt::Debug for ArcStore {
 }
 
 fn is_sqlite_busy(err: &ArcError) -> bool {
-    let (ArcError::Sqlite(source) | ArcError::OpenBusy { source, .. }) = err else {
-        return false;
-    };
     matches!(
-        source.sqlite_error_code(),
-        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+        err,
+        ArcError::Sqlite(rusqlite::Error::SqliteFailure(inner, _))
+            if matches!(
+                inner.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
     )
 }
 
@@ -507,19 +508,22 @@ pub(crate) enum OpenPhase {
     Commit(u32),
 }
 
-fn open_error(err: ArcError, phase: OpenPhase, passes: u32, started: Instant) -> ArcError {
-    if is_sqlite_busy(&err)
-        && let ArcError::Sqlite(source @ rusqlite::Error::SqliteFailure(code, _)) = err
+fn report_busy(
+    err: &ArcError,
+    phase: OpenPhase,
+    passes: u32,
+    started: Instant,
+    report: impl FnOnce(String),
+) {
+    if is_sqlite_busy(err)
+        && let ArcError::Sqlite(rusqlite::Error::SqliteFailure(code, _)) = err
     {
-        return ArcError::OpenBusy {
-            phase: format!("{phase:?}"),
-            passes,
-            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            sqlite_code: code.extended_code,
-            source,
-        };
+        report(format!(
+            "open phase={phase:?}, passes={passes}, elapsed_ms={}, sqlite_code={}",
+            started.elapsed().as_millis(),
+            code.extended_code
+        ));
     }
-    err
 }
 
 /// Retry only lock contention during setup, including WAL upgrades that skip SQLite's busy handler.
@@ -527,6 +531,7 @@ fn retry_on_busy(
     conn: &mut Connection,
     started: Instant,
     budget: Duration,
+    report: impl FnOnce(String),
     mut op: impl FnMut(&mut Connection, &mut OpenPhase) -> Result<()>,
 ) -> Result<()> {
     // SQLite grants each statement its own timeout. Only the outer loop may wait so
@@ -559,7 +564,8 @@ fn retry_on_busy(
                 _ => {}
             }
         }
-        return Err(open_error(err, phase, passes, started));
+        report_busy(&err, phase, passes, started, report);
+        return Err(err);
     }
 }
 
@@ -589,19 +595,35 @@ fn configure_connection(conn: &mut Connection, phase: &mut OpenPhase) -> Result<
 impl ArcStore {
     /// Opens (creating and migrating if needed) the database at `path`.
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with_busy_report(path, |_| {})
+    }
+
+    /// Like [`Self::open`], reporting setup context once only if a lock prevents opening.
+    #[doc(hidden)]
+    pub fn open_with_busy_report(path: &Path, report: impl FnMut(String)) -> Result<Self> {
+        Self::open_with_budget(path, SQLITE_BUSY_TIMEOUT, report)
+    }
+
+    fn open_with_budget(
+        path: &Path,
+        budget: Duration,
+        mut report: impl FnMut(String),
+    ) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| io_err(parent, e))?;
         }
         let started = Instant::now();
         let mut conn = Connection::open(path)
-            .map_err(|err| open_error(err.into(), OpenPhase::Connect, 1, started))?;
+            .map_err(ArcError::from)
+            .inspect_err(|err| report_busy(err, OpenPhase::Connect, 1, started, &mut report))?;
         retry_on_busy(
             &mut conn,
             started,
-            SQLITE_BUSY_TIMEOUT,
+            budget,
+            &mut report,
             configure_connection,
         )?;
-        retry_on_busy(&mut conn, started, SQLITE_BUSY_TIMEOUT, schema::migrate)?;
+        retry_on_busy(&mut conn, started, budget, report, schema::migrate)?;
         conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -843,26 +865,34 @@ mod tests {
             .unwrap();
         let mut opener = Connection::open(&path).unwrap();
         let mut published = false;
-        retry_on_busy(&mut opener, Instant::now(), budget, |conn, phase| {
-            assert!(
-                !published || !budget.is_zero(),
-                "retried after the deadline"
-            );
-            let result = schema::migrate(conn, phase);
-            if !published {
-                assert!(result.as_ref().is_err_and(is_sqlite_busy));
-                assert_eq!(*phase, OpenPhase::BeginImmediate);
-                let wait_ms: u32 = conn.pragma_query_value(None, "busy_timeout", |r| r.get(0))?;
-                assert_eq!(wait_ms, 0, "each statement would get its own wait");
-                // Commit the migration before the opener handles BUSY, then hold a new write lock.
-                writer.execute_batch("COMMIT")?;
-                drop(ArcStore::open(&path)?);
-                writer
-                    .execute_batch("BEGIN IMMEDIATE; INSERT INTO counters VALUES ('pending', 1)")?;
-                published = true;
-            }
-            result
-        })
+        retry_on_busy(
+            &mut opener,
+            Instant::now(),
+            budget,
+            |_| panic!("reported a recovered lock"),
+            |conn, phase| {
+                assert!(
+                    !published || !budget.is_zero(),
+                    "retried after the deadline"
+                );
+                let result = schema::migrate(conn, phase);
+                if !published {
+                    assert!(result.as_ref().is_err_and(is_sqlite_busy));
+                    assert_eq!(*phase, OpenPhase::BeginImmediate);
+                    let wait_ms: u32 =
+                        conn.pragma_query_value(None, "busy_timeout", |r| r.get(0))?;
+                    assert_eq!(wait_ms, 0, "each statement would get its own wait");
+                    // Commit the migration before the opener handles BUSY, then hold a new write lock.
+                    writer.execute_batch("COMMIT")?;
+                    drop(ArcStore::open(&path)?);
+                    writer.execute_batch(
+                        "BEGIN IMMEDIATE; INSERT INTO counters VALUES ('pending', 1)",
+                    )?;
+                    published = true;
+                }
+                result
+            },
+        )
         .unwrap();
         assert!(published);
         assert!(!writer.is_autocommit());
@@ -880,10 +910,12 @@ mod tests {
             let writer = Connection::open(&path).unwrap();
             writer.execute_batch("BEGIN IMMEDIATE").unwrap();
             let mut opener = Connection::open(&path).unwrap();
+            let mut report = None;
             let err = retry_on_busy(
                 &mut opener,
                 Instant::now(),
                 Duration::ZERO,
+                |detail| report = Some(detail),
                 |conn, phase| {
                     let result = schema::migrate(conn, phase);
                     assert!(result.as_ref().is_err_and(is_sqlite_busy));
@@ -905,8 +937,10 @@ mod tests {
             .unwrap_err();
             if newer {
                 assert!(matches!(err, ArcError::SchemaTooNew { found: 99, .. }));
+                assert!(report.is_none());
             } else {
-                assert!(err.to_string().contains("phase=BeginImmediate"), "{err}");
+                assert!(matches!(err, ArcError::Sqlite(_)));
+                assert!(report.unwrap().contains("phase=BeginImmediate"));
             }
         }
     }
@@ -920,10 +954,18 @@ mod tests {
             .execute_batch("BEGIN; SELECT * FROM sqlite_schema")
             .unwrap();
         let mut opener = Connection::open(&path).unwrap();
-        let err = retry_on_busy(&mut opener, Instant::now(), Duration::ZERO, schema::migrate)
-            .unwrap_err();
+        let mut report = String::new();
+        let err = retry_on_busy(
+            &mut opener,
+            Instant::now(),
+            Duration::ZERO,
+            |detail| report = detail,
+            schema::migrate,
+        )
+        .unwrap_err();
         let target = format!("phase=Commit({})", schema::SCHEMA_VERSION);
-        assert!(err.to_string().contains(&target), "{err}");
+        assert!(matches!(err, ArcError::Sqlite(_)));
+        assert!(report.contains(&target), "{report}");
         assert!(opener.is_autocommit());
         assert_eq!(schema::read_version(&opener).unwrap(), 0);
     }
@@ -942,26 +984,26 @@ mod tests {
             let path = dir.path().join("private-name.db");
             let holder = Connection::open(&path).unwrap();
             holder.execute_batch(lock).unwrap();
-            let mut opener = Connection::open(&path).unwrap();
-            let started = Instant::now();
-            let err = retry_on_busy(&mut opener, started, Duration::ZERO, configure_connection)
-                .and_then(|()| retry_on_busy(&mut opener, started, Duration::ZERO, schema::migrate))
-                .unwrap_err();
+            let mut reports = Vec::new();
+            let err =
+                ArcStore::open_with_budget(&path, Duration::ZERO, |detail| reports.push(detail))
+                    .unwrap_err();
             assert!(is_sqlite_busy(&err), "{err}");
-            let sqlite = std::error::Error::source(&err)
-                .unwrap()
-                .downcast_ref::<rusqlite::Error>()
-                .unwrap();
+            assert_eq!(err.to_string(), "sqlite: database is locked");
+            let ArcError::Sqlite(sqlite) = err else {
+                panic!("changed the SQLite error variant")
+            };
             assert_eq!(
                 sqlite.sqlite_error().unwrap().extended_code,
                 rusqlite::ffi::SQLITE_BUSY
             );
             assert_eq!(sqlite.to_string(), "database is locked");
-            let detail = err.to_string();
-            assert!(detail.contains("database is locked"), "{detail}");
+            assert_eq!(reports.len(), 1);
+            let detail = &reports[0];
             assert!(detail.contains(&format!("phase={phase}")), "{detail}");
             assert!(detail.contains("passes=1,"), "{detail}");
             assert!(detail.contains("elapsed_ms="), "{detail}");
+            assert!(detail.contains("sqlite_code=5"), "{detail}");
             assert!(!detail.contains("private-name"), "{detail}");
         }
     }

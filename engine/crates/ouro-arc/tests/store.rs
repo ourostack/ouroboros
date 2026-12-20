@@ -314,9 +314,13 @@ fn concurrent_open_on_fresh_database_never_fails_with_database_is_locked() {
             let db = db.clone();
             let barrier = Arc::clone(&barrier);
             handles.push(std::thread::spawn(move || {
+                let mut context = String::new();
                 barrier.wait();
-                let store = ArcStore::open(&db).unwrap_or_else(|e| {
-                    panic!("round {round} thread {idx} failed to open fresh db: {e}")
+                let store = ArcStore::open_with_busy_report(&db, |report| {
+                    context = format!(" ({report})");
+                })
+                .unwrap_or_else(|e| {
+                    panic!("round {round} thread {idx} failed to open fresh db: {e}{context}")
                 });
                 assert_eq!(store.schema_version().unwrap(), ouro_arc::SCHEMA_VERSION);
                 store

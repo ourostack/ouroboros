@@ -6,16 +6,6 @@ use std::path::PathBuf;
 pub enum ArcError {
     #[error("sqlite: {0}")]
     Sqlite(#[from] rusqlite::Error),
-    #[error(
-        "sqlite: {source} (open phase={phase}, passes={passes}, elapsed_ms={elapsed_ms}, sqlite_code={sqlite_code})"
-    )]
-    OpenBusy {
-        phase: String,
-        passes: u32,
-        elapsed_ms: u64,
-        sqlite_code: i32,
-        source: rusqlite::Error,
-    },
     #[error("io error at {}: {source}", path.display())]
     Io {
         path: PathBuf,
