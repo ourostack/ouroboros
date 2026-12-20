@@ -27,6 +27,7 @@
 
 use crate::LaneExecutorRegistry;
 use crate::control_api::EventBus;
+use crate::recent_exchange::recent_exchange;
 use crate::schedule_tools::{HabitRunOutcome, HabitRunner};
 use crate::{
     Daemon, DaemonError, Result, STATIC_INSTRUCTIONS, SYNTHETIC_PROVIDER, SessionMediaExecutor,
@@ -497,6 +498,14 @@ fn reminder_target(task: &ScheduledTask) -> Option<(&str, &str)> {
     (!sense.is_empty() && !conversation.is_empty()).then_some((sense, conversation))
 }
 
+/// The session a task's target chat runs its turns in, `{sense}:{conversation_id}`.
+fn task_target_session(task: &ScheduledTask) -> Option<String> {
+    match (&task.target_sense, &task.target_conversation_id) {
+        (Some(sense), Some(conv)) => Some(format!("{sense}:{conv}")),
+        _ => None,
+    }
+}
+
 /// Which run of a reminder this is: one more than the runs its receipts record. A store that
 /// can't be read counts as the last attempt, so retries stay bounded.
 fn reminder_attempt(arc: &ArcStore, task_id: &str) -> std::result::Result<u32, String> {
@@ -521,7 +530,15 @@ enum ReminderVerdict {
     Undelivered { why: String, diagnostic: String },
 }
 
-fn build_scheduled_task_prompt(task: &ScheduledTask, now_ms: u64, attempt: u32) -> String {
+/// The prompt a scheduled task runs with. `recent` is the recent exchange in its target chat
+/// ([`crate::recent_exchange::recent_exchange`]), shown so the run sees what was already said
+/// there; the run decides what that means.
+fn build_scheduled_task_prompt(
+    task: &ScheduledTask,
+    now_ms: u64,
+    attempt: u32,
+    recent: Option<&str>,
+) -> String {
     let target_line = match (&task.target_sense, &task.target_conversation_id) {
         (Some(sense), Some(conv)) if reminder_target(task).is_some() => {
             let retry_line = if attempt > 1 {
@@ -547,10 +564,21 @@ fn build_scheduled_task_prompt(task: &ScheduledTask, now_ms: u64, attempt: u32) 
         ),
         _ => String::new(),
     };
+    let recent_lines = match recent {
+        Some(recent) if reminder_target(task).is_some() => format!(
+            "{recent}\nIf that already covers this reminder, don't send it again: call \
+             `cancel_scheduled_task` with id `{}`.\n",
+            task.id
+        ),
+        Some(recent) => format!(
+            "{recent}\nIf that already covers this, don't send it again: end with NO_REPLY.\n"
+        ),
+        None => String::new(),
+    };
     format!(
         "[Scheduled Task: {} (id: {})]\n\
          Triggered at (UTC): {}\n\
-         {target_line}\n\
+         {target_line}{recent_lines}\n\
          {}",
         task.title,
         task.id,
@@ -741,11 +769,11 @@ impl BackgroundScheduler {
         if self.daemon.is_session_busy(run_session) {
             return Some(run_session.to_string());
         }
-        if let (Some(sense), Some(conv)) = (&task.target_sense, &task.target_conversation_id) {
-            let target_session = format!("{sense}:{conv}");
-            if target_session != run_session && self.daemon.is_session_busy(&target_session) {
-                return Some(target_session);
-            }
+        if let Some(target_session) = task_target_session(task)
+            && target_session != run_session
+            && self.daemon.is_session_busy(&target_session)
+        {
+            return Some(target_session);
         }
         if let Some(creator) = &task.created_by_session
             && creator != run_session
@@ -1063,7 +1091,10 @@ impl BackgroundScheduler {
             } else {
                 1
             };
-            let prompt = build_scheduled_task_prompt(&claimed.task, now_ms, attempt);
+            let recent = task_target_session(&claimed.task)
+                .map(|chat| recent_exchange(&self.daemon, &chat, now_ms));
+            let prompt =
+                build_scheduled_task_prompt(&claimed.task, now_ms, attempt, recent.as_deref());
             let mut req = TurnRequest::new(&run_session, &prompt);
             req.lane = scheduler_lane(&self.daemon);
             req.trust = resolve_task_trust(&claimed.task);
