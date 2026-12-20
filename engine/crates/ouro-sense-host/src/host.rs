@@ -236,18 +236,21 @@ impl Conv {
     /// message would be the one it follows up); otherwise onto the back of the queue. Returns
     /// whether it steered.
     fn admit(&mut self, job: Job, ck: &str) -> bool {
-        let waiting = self.queue.iter().any(|q| self.turn.same_voice(q, ck));
-        let steers = job.steer.is_some() && !waiting && self.turn.same_voice(&job, ck);
-        match self.turn.open_mailbox().filter(|_| steers) {
-            Some(mailbox) => {
-                mailbox.push(job);
-                true
-            }
-            None => {
-                self.queue.push_back(job);
-                false
-            }
+        if self.joinable(&job, ck)
+            && let Some(mailbox) = self.turn.open_mailbox()
+        {
+            mailbox.push(job);
+            return true;
         }
+        self.queue.push_back(job);
+        false
+    }
+
+    /// Whether `job` would go into the running turn as guidance rather than wait behind it.
+    fn joinable(&self, job: &Job, ck: &str) -> bool {
+        let waiting = self.queue.iter().any(|q| self.turn.same_voice(q, ck));
+        let open = (self.turn.mailbox.as_ref()).is_some_and(|m| !m.token.is_cancelled());
+        job.steer.is_some() && !waiting && self.turn.same_voice(job, ck) && open
     }
 
     /// Opens the mailbox for a turn whose model loop is about to run in `session_id`, and takes
@@ -629,11 +632,13 @@ impl Host {
         Ok(SteerReceipt { session_id })
     }
 
-    /// Hands `text` to the turn in a chat, for the agent to tell the person there in its own
-    /// words, instead of sending it past that turn (see [`relay`]). `from` is the session it
-    /// came from, trusted at `trust`, and `key` makes a retry of the same hand-off a no-op.
-    /// Refused when outbound messaging is paused, the sense is not connected, or no friend has
-    /// written in the chat yet, since its turns answer the person who did.
+    /// Hands `text` to the turn running in a chat, for the agent to tell the person there in
+    /// its own words, instead of sending it past that turn (see [`relay`]). `from` is the
+    /// session it came from, trusted at `trust`, and `key` makes a retry of the same hand-off a
+    /// no-op. When no turn there can take it, answers [`Relayed::NoRunningTurn`] having
+    /// journaled nothing, and the caller sends it. Refused when outbound messaging is paused,
+    /// the sense is not connected, or no friend has written in the chat yet, since its turns
+    /// answer the person who did.
     pub fn relay(
         &self,
         sense_id: &str,
@@ -677,13 +682,12 @@ impl Host {
         if self.inner.queued.load(Ordering::SeqCst) >= self.inner.config.max_queued_turns {
             return Err("too many turns queued; try again shortly".into());
         }
-        let mut transport_meta = json!({relay::RELAY_META: relay::meta(from, trust)});
         // A running turn has the person's trust, so only a sender trusted as much joins it.
-        transport_meta["mode"] = json!(if trust >= bound.effective {
-            steer::STEER_MODE
-        } else {
-            steer::QUEUE_MODE
-        });
+        if trust < bound.effective {
+            return Ok(self.relay_declined(sense_id, "sender_trust"));
+        }
+        let mut transport_meta = json!({relay::RELAY_META: relay::meta(from, trust)});
+        transport_meta["mode"] = json!(steer::STEER_MODE);
         for field in [
             "tenant_id",
             "tenantId",
@@ -709,13 +713,10 @@ impl Host {
             attachments: Vec::new(),
             transport_meta,
         };
-        let relayed = match self
-            .admit(&link.sense_id, params, None)
-            .map_err(|e| format!("could not journal the hand-off: {e}"))?
-        {
-            (Some(_), Some(relayed)) => relayed,
-            _ => return Ok(Relayed::AlreadyHanded),
-        };
+        let relayed = self.join_running_turn(&link.sense_id, params)?;
+        if relayed == Relayed::NoRunningTurn {
+            return Ok(self.relay_declined(sense_id, "no_running_turn"));
+        }
         self.emit(
             "relay_handed",
             Level::Info,
@@ -725,6 +726,78 @@ impl Host {
             ],
         );
         Ok(relayed)
+    }
+
+    /// Puts a relayed item into the turn running in its chat, journaling it only once that turn
+    /// is known to take it: the check and the hand-off happen under one lock, so the item never
+    /// ends up waiting behind a turn or starting one of its own.
+    fn join_running_turn(&self, sense_id: &str, p: InboundParams) -> Result<Relayed, String> {
+        let key = format!("{sense_id}:{}:{}", p.transport, p.idempotency_key);
+        let handed_before = self
+            .inner
+            .store
+            .turn_attempt(&key)
+            .map_err(|e| format!("could not read the hand-off journal: {e}"))?
+            .is_some();
+        if handed_before || !lock(&self.inner.active_keys).insert(key.clone()) {
+            return Ok(Relayed::AlreadyHanded);
+        }
+        let ck = conv_key(&p.transport, &p.conversation_id);
+        let transport = p.transport.clone();
+        let payload = json!({
+            "sense_id": sense_id,
+            "key": key,
+            "params": p,
+            "bound_approval": Option::<InboundApprovalBinding>::None,
+        });
+        let job = Job {
+            sense_id: sense_id.to_string(),
+            key: key.clone(),
+            steer: self.steer_guidance(&p),
+            params: p,
+            bound_approval: IngressApprovalContext::NoneOpen,
+        };
+        let joined = {
+            let mut convs = lock(&self.inner.convs);
+            match convs.get_mut(&ck).filter(|conv| conv.joinable(&job, &ck)) {
+                None => Ok(Relayed::NoRunningTurn),
+                Some(conv) => {
+                    let recorded = self.inner.store.record_inbound(
+                        &InboundEvent {
+                            transport: &transport,
+                            idempotency_key: &key,
+                            payload: &payload,
+                        },
+                        self.now(),
+                    );
+                    match recorded {
+                        Ok(InboundOutcome::Fresh { .. }) => {
+                            self.inner.queued.fetch_add(1, Ordering::SeqCst);
+                            conv.admit(job, &ck);
+                            Ok(Relayed::JoinedRunningTurn)
+                        }
+                        Ok(_) => Ok(Relayed::AlreadyHanded),
+                        Err(e) => Err(format!("could not journal the hand-off: {e}")),
+                    }
+                }
+            }
+        };
+        if joined != Ok(Relayed::JoinedRunningTurn) {
+            lock(&self.inner.active_keys).remove(&key);
+        } else {
+            self.emit_steered(&transport, 1);
+        }
+        joined
+    }
+
+    /// Reports a hand-off no turn could take, so its caller sends it instead.
+    fn relay_declined(&self, sense_id: &str, reason: &str) -> Relayed {
+        self.emit(
+            "relay_declined",
+            Level::Info,
+            &[("sense_id", json!(sense_id)), ("reason", json!(reason))],
+        );
+        Relayed::NoRunningTurn
     }
 
     /// The last message someone wrote in a chat (not one the agent relayed into it): its
@@ -998,7 +1071,7 @@ impl Host {
         }
         let bound_approval =
             self.capture_approval_binding(&conv_key(&p.transport, &p.conversation_id));
-        let (seq, _) = self
+        let seq = self
             .admit(&link.sense_id, p, bound_approval)
             .map_err(|e| RpcError::new(code::INTERNAL_ERROR, e))?;
         Ok(InboundAck {
@@ -1009,13 +1082,13 @@ impl Host {
     }
 
     /// Journals an inbound item and, the first time, admits it to its conversation. Returns its
-    /// journal sequence (`None` for one journaled before) and what happened to it.
+    /// journal sequence (`None` for one journaled before).
     fn admit(
         &self,
         sense_id: &str,
         p: InboundParams,
         bound_approval: Option<InboundApprovalBinding>,
-    ) -> Result<(Option<u64>, Option<Relayed>), String> {
+    ) -> Result<Option<u64>, String> {
         let key = format!("{sense_id}:{}:{}", p.transport, p.idempotency_key);
         let payload = json!({
             "sense_id": sense_id,
@@ -1036,10 +1109,10 @@ impl Host {
             )
             .map_err(|e| e.to_string())?;
         let InboundOutcome::Fresh { seq } = outcome else {
-            return Ok((None, None));
+            return Ok(None);
         };
         let steer = self.steer_guidance(&p);
-        let admitted = self.enqueue(Job {
+        self.enqueue(Job {
             sense_id: sense_id.to_string(),
             key,
             params: p,
@@ -1049,7 +1122,7 @@ impl Host {
                 None => IngressApprovalContext::NoneOpen,
             },
         });
-        Ok((Some(seq), admitted))
+        Ok(Some(seq))
     }
 
     fn capture_approval_binding(&self, ck: &str) -> Option<InboundApprovalBinding> {
@@ -1062,11 +1135,10 @@ impl Host {
             })
     }
 
-    /// Admits a job to its conversation and says what happened to it, or `None` when the same
-    /// job is already in flight.
-    fn enqueue(&self, job: Job) -> Option<Relayed> {
+    /// Admits a job to its conversation, unless the same job is already in flight.
+    fn enqueue(&self, job: Job) {
         if !lock(&self.inner.active_keys).insert(job.key.clone()) {
-            return None;
+            return;
         }
         let ck = conv_key(&job.params.transport, &job.params.conversation_id);
         let transport = job.params.transport.clone();
@@ -1086,15 +1158,10 @@ impl Host {
             self.emit_steered(&transport, 1);
         }
         let Some(job) = start else {
-            return Some(if steered {
-                Relayed::JoinedRunningTurn
-            } else {
-                Relayed::QueuedBehindTurn
-            });
+            return;
         };
         let host = self.clone();
         std::thread::spawn(move || host.drain(&ck, job));
-        Some(Relayed::StartedTurn)
     }
 
     /// One worker per conversation: FIFO, so a conversation never has two turns in flight.

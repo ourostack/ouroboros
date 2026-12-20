@@ -1,20 +1,21 @@
-//! One voice per chat: a message another of the agent's sessions wants a person to get is
-//! handed to the turn in that person's chat, never sent past it.
+//! One voice per chat, where it matters: a message another of the agent's sessions wants a
+//! person to get joins the turn running in that person's chat, so the two don't talk past
+//! each other.
 //!
-//! A worker talking to the agent over MCP runs its turns in its own session. When such a turn
-//! sends to a person's chat directly, two turns speak in that chat at once, neither knowing
-//! what the other said: the person gets the same news twice, in an order that makes no sense.
-//! [`crate::host::Host::relay`] instead puts the message in the chat as an item for the agent:
+//! A worker talking to the agent over MCP runs its turns in its own session. When a turn is
+//! running in the chat it sends to, a direct send lands beside that turn's reply, neither
+//! knowing what the other said. [`crate::host::Host::relay`] instead gives the message to that
+//! turn as guidance before its next step, so its reply covers it.
 //!
-//! - A turn running there takes it as guidance before its next step, so its reply covers it.
-//! - Otherwise it starts a turn there (or waits behind the one starting), whose reply is the
-//!   one message the person gets.
+//! When no turn there can take it (none is running, the running turn answers someone else or
+//! has stopped taking guidance, or the sender is trusted below the person it answers), relay
+//! declines with [`Relayed::NoRunningTurn`] and journals nothing, and the caller sends the
+//! message itself. It never starts a turn or waits behind one: the worker's words would then
+//! depend on a turn that might fail, and the worker would be told they were delivered.
 //!
-//! The item is journaled like an inbound message, so it survives a restart, and it is marked
-//! `transport_meta.relay`, so it never answers an approval card or runs a control
-//! phrase, whatever it says. Its turn runs with the lower of the person's trust and the
-//! sending session's, and it joins a running turn only when the sender is trusted as much as
-//! the person that turn answers.
+//! A joined item is journaled like an inbound message and settles with the turn that took it.
+//! It is marked `transport_meta.relay`, so it never answers an approval card or runs a control
+//! phrase, whatever it says.
 
 use ouro_core::exec::Trust;
 use serde_json::{Value, json};
@@ -27,10 +28,8 @@ pub const RELAY_META: &str = "relay";
 pub enum Relayed {
     /// The chat's running turn took it before its next step.
     JoinedRunningTurn,
-    /// It waits behind the chat's current turn and runs next, as its own turn.
-    QueuedBehindTurn,
-    /// It started a turn in the chat.
-    StartedTurn,
+    /// No turn in the chat could take it; nothing was journaled, so the caller sends it.
+    NoRunningTurn,
     /// The same item was handed over before; nothing new happened.
     AlreadyHanded,
 }
@@ -39,8 +38,7 @@ impl Relayed {
     pub fn status(&self) -> &'static str {
         match self {
             Self::JoinedRunningTurn => "joined_running_turn",
-            Self::QueuedBehindTurn => "queued_behind_turn",
-            Self::StartedTurn => "started_turn",
+            Self::NoRunningTurn => "no_running_turn",
             Self::AlreadyHanded => "already_handed",
         }
     }
@@ -84,19 +82,13 @@ mod tests {
     fn statuses_name_what_happened() {
         let all = [
             Relayed::JoinedRunningTurn,
-            Relayed::QueuedBehindTurn,
-            Relayed::StartedTurn,
+            Relayed::NoRunningTurn,
             Relayed::AlreadyHanded,
         ];
         let names: Vec<_> = all.iter().map(Relayed::status).collect();
         assert_eq!(
             names,
-            [
-                "joined_running_turn",
-                "queued_behind_turn",
-                "started_turn",
-                "already_handed"
-            ]
+            ["joined_running_turn", "no_running_turn", "already_handed"]
         );
     }
 
