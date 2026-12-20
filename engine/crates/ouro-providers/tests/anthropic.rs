@@ -339,7 +339,7 @@ fn defer_loading_and_tool_reference_and_more_than_eight_tools() {
 }
 
 #[test]
-fn media_becomes_image_block_and_unresolved_handle_errors() {
+fn media_becomes_image_block_and_an_unresolved_handle_a_note() {
     let t = Arc::new(FakeTransport::new());
     t.push(FakeResponse::sse(STREAM));
     let mut r = req("claude-test");
@@ -358,7 +358,12 @@ fn media_becomes_image_block_and_unresolved_handle_errors() {
         mime_type: "image/png".into(),
         alt_text: None,
     }])];
-    assert!(matches!(fail(&provider(&t), &r), ModelError::Invalid(_)));
+    t.push(FakeResponse::sse(STREAM));
+    events(&provider(&t), &r);
+    assert_eq!(
+        body(&t, 1)["messages"][0]["content"][0],
+        json!({"type":"text","text":"[image/png left out, its handle can't be loaded]"})
+    );
 }
 
 fn stale_400() -> FakeResponse {

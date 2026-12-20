@@ -1,30 +1,19 @@
 //! Media handles are resolved by the caller into `data:` URLs or `https://` URLs before a
-//! request reaches a provider; anything else is an explicit error, never silently dropped.
+//! request reaches a provider; `ModelRequest::sendable()` sends anything else as a short note.
 
 use ouro_core::exec::ModelError;
 use ouro_core::message::{ContentBlock, Message};
+pub use ouro_core::message::{MediaSource as MediaRef, media_source};
 
-pub enum MediaRef<'a> {
-    Base64 { mime: &'a str, data: &'a str },
-    Url(&'a str),
-}
-
+/// `handle` as a provider can be sent it. `ModelRequest::sendable()` has already turned any
+/// other handle into a note, so the error is only for a request built around it.
 pub fn resolve<'a>(handle: &'a str, mime_type: &'a str) -> Result<MediaRef<'a>, ModelError> {
-    if let Some(rest) = handle.strip_prefix("data:") {
-        if let Some((mime, data)) = rest
-            .split_once(',')
-            .and_then(|(meta, data)| meta.strip_suffix(";base64").map(|m| (m, data)))
-            && !data.is_empty()
-        {
-            let mime = if mime.is_empty() { mime_type } else { mime };
-            return Ok(MediaRef::Base64 { mime, data });
-        }
-    } else if handle.starts_with("https://") || handle.starts_with("http://") {
-        return Ok(MediaRef::Url(handle));
-    }
-    Err(ModelError::Invalid(
-        "media handle is not a base64 data: URL or http(s) URL; resolve it before sending".into(),
-    ))
+    media_source(handle, mime_type).ok_or_else(|| {
+        ModelError::Invalid(
+            "media handle is not a base64 data: URL or http(s) URL; resolve it before sending"
+                .into(),
+        )
+    })
 }
 
 fn block_has_media(block: &ContentBlock) -> bool {

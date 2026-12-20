@@ -190,6 +190,36 @@ pub fn shapes() -> Vec<Shape> {
             ])],
         ),
         shape(
+            "unloadable_media_handle",
+            vec![Message::user(vec![
+                image("media-123", "image/png"),
+                ContentBlock::text("synthetic: what is this?"),
+            ])],
+        ),
+        shape(
+            "image_over_ten_mb_of_base64",
+            vec![Message::user(vec![
+                image(
+                    &format!("data:image/png;base64,{}", "A".repeat(10_000_004)),
+                    "image/png",
+                ),
+                ContentBlock::text("synthetic: what is this?"),
+            ])],
+        ),
+        shape(
+            "block_type_from_a_newer_version",
+            vec![
+                Message::user(vec![
+                    ContentBlock::Unknown(json!({"type": "synthetic_future_block"})),
+                    ContentBlock::text("synthetic question"),
+                ]),
+                Message::assistant(vec![ContentBlock::Unknown(
+                    json!({"type": "synthetic_future_block"}),
+                )]),
+                user("synthetic follow-up"),
+            ],
+        ),
+        shape(
             "blank_tool_result",
             vec![
                 user("synthetic request"),

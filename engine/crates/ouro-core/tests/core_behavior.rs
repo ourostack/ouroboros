@@ -12219,7 +12219,7 @@ fn a_refused_request_is_sent_once_more_repaired() {
     }));
     assert_eq!(
         repaired.messages[2].content[0],
-        ContentBlock::text("[image/png left out: a cat]")
+        ContentBlock::text("[image/png left out, the provider refused the request with it: a cat]")
     );
     assert!(
         rig.sink
@@ -12268,4 +12268,103 @@ fn each_sent_message_names_the_stored_message_it_was_sent_for() {
     assert_eq!(pointed_message(&detail), Some(12));
     assert_eq!(stored_item(&detail), Some(17));
     assert_eq!(stored_item("HTTP 400: messages.12"), None);
+}
+
+/// What `sendable_messages` sends for one user message holding `blocks`.
+fn sent_user(blocks: Vec<ContentBlock>) -> Vec<ContentBlock> {
+    sendable_messages(&[Message::user(blocks)])[0]
+        .content
+        .clone()
+}
+
+/// A synthetic PNG header for an image `width` px wide and 10 px high.
+fn png_header(width: u32) -> String {
+    match width {
+        8001 => "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAH0EAAAAKCAYAAAA=",
+        3001 => "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAC7kAAAAKCAYAAAA=",
+        _ => unreachable!(),
+    }
+    .into()
+}
+
+#[test]
+fn media_that_cannot_be_loaded_is_sent_as_a_note() {
+    let image = |handle: &str| ContentBlock::media(handle, "image/png", Some("a chart".into()));
+    let note = ContentBlock::text("[image/png left out, its handle can't be loaded: a chart]");
+    assert_eq!(
+        sent_user(vec![
+            image("media-123"),
+            ContentBlock::text("what is this?")
+        ]),
+        vec![note.clone(), ContentBlock::text("what is this?")]
+    );
+    assert_eq!(sent_user(vec![image("data:image/png,raw")])[0], note);
+    let sent = sendable_messages(&[
+        Message::assistant(vec![ContentBlock::tool_use("t", "shot", json!({}))]),
+        Message::user(vec![ContentBlock::tool_result_with_media(
+            "t",
+            "ok",
+            false,
+            vec![image("session-media:gone")],
+        )]),
+    ]);
+    let ContentBlock::ToolResult { media, .. } = &sent[1].content[0] else {
+        panic!("{sent:?}");
+    };
+    assert_eq!(media, &vec![note]);
+    // Loadable handles go as they are.
+    for handle in ["data:image/png;base64,AAAA", "https://x.test/a.png"] {
+        assert_eq!(sent_user(vec![image(handle)]), vec![image(handle)]);
+    }
+}
+
+#[test]
+fn an_image_over_the_provider_limits_is_sent_as_a_note() {
+    let image = |handle: String| ContentBlock::media(handle, "image/png", None);
+    let big = format!("data:image/png;base64,{}", "A".repeat(10_000_004));
+    assert_eq!(
+        sent_user(vec![image(big)]),
+        vec![ContentBlock::text(
+            "[image/png left out, it is over the 10000000 bytes of base64 a provider takes]"
+        )]
+    );
+    assert_eq!(
+        sent_user(vec![image(png_header(8001))]),
+        vec![ContentBlock::text(
+            "[image/png left out, 8001x10 px is over the 8000 px a provider takes]"
+        )]
+    );
+    assert_eq!(
+        sent_user(vec![image(png_header(3001))]),
+        vec![image(png_header(3001))]
+    );
+    // Past 20 images in a request, each must fit 3000 px.
+    let mut many = vec![image(png_header(3001))];
+    many.extend((0..20).map(|_| image("https://x.test/a.png".into())));
+    assert_eq!(
+        sent_user(many)[0],
+        ContentBlock::text("[image/png left out, 3001x10 px is over the 3000 px a provider takes]")
+    );
+}
+
+#[test]
+fn a_block_type_this_version_does_not_know_still_loads_and_is_never_sent() {
+    let stored = json!([
+        {"role": "user", "content": [
+            {"type": "text", "text": "hi"},
+            {"type": "future_block", "payload": {"x": 1}}
+        ]},
+        {"role": "assistant", "content": [{"type": "future_block"}]},
+        {"role": "user", "content": [{"type": "text", "text": "still here?"}]}
+    ]);
+    let history: Vec<Message> = serde_json::from_value(stored.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&history).unwrap(), stored);
+    let sent = sendable_messages(&history);
+    assert_eq!(
+        sent.iter().map(|m| m.content.clone()).collect::<Vec<_>>(),
+        vec![
+            vec![ContentBlock::text("hi")],
+            vec![ContentBlock::text("still here?")]
+        ]
+    );
 }

@@ -86,6 +86,7 @@ impl ChatHistory {
                 ContentBlock::Media { mime_type, .. } => format!("[{mime_type}]"),
                 ContentBlock::ToolReference { tool_name } => format!("[tool {tool_name}]"),
                 ContentBlock::CompactionSummary { text, .. } => format!("[summary {text}]"),
+                ContentBlock::Unknown(value) => format!("[unknown block {}]", value["type"]),
             })
             .collect::<Vec<_>>()
             .join(" ");
@@ -275,5 +276,14 @@ mod tests {
         t.apply(&mut saved);
         assert_eq!(saved[1].removed, None);
         assert!(t.run(&json!({})).unwrap().contains("Around item 3:"));
+    }
+
+    #[test]
+    fn a_block_type_this_version_does_not_know_is_named_by_its_type() {
+        let t = tool(vec![Message::user(vec![ContentBlock::Unknown(
+            json!({"type": "later"}),
+        )])]);
+        let said = t.run(&json!({})).unwrap();
+        assert!(said.contains("0 user: [unknown block \"later\"]"), "{said}");
     }
 }
