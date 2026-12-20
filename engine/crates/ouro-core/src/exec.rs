@@ -1,7 +1,7 @@
 //! Lower-layer execution callbacks. Layers above implement these; layers below consume them,
 //! so no crate imports upward.
 
-use crate::message::{ContentBlock, Message, ToolDescriptor};
+use crate::message::{ContentBlock, Message, SILENT_REPLY, ToolDescriptor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -361,8 +361,22 @@ impl ModelResponse {
             .collect()
     }
 
+    /// The turn as history stores it. Whitespace-only text is dropped (providers reject it), and
+    /// a turn left with neither text nor a tool call is stored as [`SILENT_REPLY`], so a silent
+    /// turn still replays as valid text.
     pub fn into_message(self) -> Message {
-        Message::assistant(self.blocks)
+        let mut blocks: Vec<ContentBlock> = self
+            .blocks
+            .into_iter()
+            .filter(|b| !matches!(b, ContentBlock::Text { text, .. } if text.trim().is_empty()))
+            .collect();
+        if !blocks
+            .iter()
+            .any(|b| matches!(b, ContentBlock::Text { .. } | ContentBlock::ToolUse { .. }))
+        {
+            blocks.push(ContentBlock::text(SILENT_REPLY));
+        }
+        Message::assistant(blocks)
     }
 }
 

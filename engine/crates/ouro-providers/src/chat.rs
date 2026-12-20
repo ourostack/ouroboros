@@ -252,7 +252,7 @@ fn user_parts(
     let mut parts = Vec::new();
     for b in blocks {
         match b {
-            ContentBlock::Text { text, .. } if !text.is_empty() => {
+            ContentBlock::Text { text, .. } if !text.trim().is_empty() => {
                 parts.push(json!({ "type": "text", "text": text }));
             }
             ContentBlock::Media {
@@ -281,7 +281,7 @@ fn user_parts(
                 parts.push(json!({ "type": "text", "text": label }));
                 parts.push(image_url_part(handle, mime_type)?);
             }
-            ContentBlock::Text { text, .. } if !text.is_empty() => {
+            ContentBlock::Text { text, .. } if !text.trim().is_empty() => {
                 parts.push(json!({ "type": "text", "text": text }));
             }
             _ => {}
@@ -346,12 +346,12 @@ fn convert_message(m: &Message, out: &mut Vec<Value>) -> Result<(), ModelError> 
                     })
                 })
                 .collect();
-            if text.is_empty() && calls.is_empty() {
+            if text.trim().is_empty() && calls.is_empty() {
                 return Ok(());
             }
             let mut msg = json!({
                 "role": "assistant",
-                "content": if text.is_empty() { Value::Null } else { Value::String(text) },
+                "content": if text.trim().is_empty() { Value::Null } else { Value::String(text) },
             });
             if !calls.is_empty() {
                 msg["tool_calls"] = Value::Array(calls);

@@ -12045,3 +12045,25 @@ fn echo_sink_logs_warnings_and_worse_as_scrubbed_json_lines_and_passes_every_eve
     );
     assert!(Level::Debug < Level::Info && Level::Warn < Level::Error);
 }
+
+#[test]
+fn silent_turn_is_stored_as_no_reply_never_blank_text() {
+    let response = |blocks: Vec<ContentBlock>| ModelResponse {
+        blocks,
+        usage: Usage::default(),
+        stop: StopReason::EndTurn,
+    };
+    for blocks in [
+        vec![],
+        vec![ContentBlock::text("\n")],
+        vec![ContentBlock::text(" \t")],
+    ] {
+        let m = response(blocks).into_message();
+        assert_eq!(m.content, vec![ContentBlock::text(SILENT_REPLY)]);
+    }
+    let call = ContentBlock::tool_use("1", "t", json!({}));
+    let m = response(vec![ContentBlock::text("\n"), call.clone()]).into_message();
+    assert_eq!(m.content, vec![call]);
+    let m = response(vec![ContentBlock::text("hi\n")]).into_message();
+    assert_eq!(m.content, vec![ContentBlock::text("hi\n")]);
+}

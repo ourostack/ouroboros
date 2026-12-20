@@ -180,14 +180,14 @@ pub(crate) fn build_body_with_limit(
                                         parts.push(json!({ "type": "input_text", "text": label }));
                                         parts.push(json!({ "type": "input_image", "image_url": url }));
                                     }
-                                    ContentBlock::Text { text, .. } if !text.is_empty() => {
+                                    ContentBlock::Text { text, .. } if !text.trim().is_empty() => {
                                         parts.push(json!({ "type": "input_text", "text": text }));
                                     }
                                     _ => {}
                                 }
                             }
                         }
-                        ContentBlock::Text { text, .. } if !text.is_empty() => {
+                        ContentBlock::Text { text, .. } if !text.trim().is_empty() => {
                             parts.push(json!({ "type": "input_text", "text": text }));
                         }
                         ContentBlock::Media {
@@ -215,7 +215,7 @@ pub(crate) fn build_body_with_limit(
             }
             Role::Assistant => {
                 let text = m.text();
-                if !text.is_empty() {
+                if !text.trim().is_empty() {
                     input.push(json!({
                         "type": "message",
                         "role": "assistant",
