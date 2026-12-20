@@ -1,0 +1,1 @@
+An image in a type the model can't read, such as an iPhone's HEIC photo, is now sent to the model as a short note ("[image/heic left out, it isn't a type the model reads]") instead of being refused. Before, the provider refused the whole request and the turn had to retry with every image stripped. Only JPEG, PNG, GIF and WebP images are sent as images.

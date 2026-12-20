@@ -194,6 +194,9 @@ pub fn media_note(mime_type: &str, alt_text: Option<&str>, reason: &str) -> Cont
 /// base64-encoded, 8000x8000 px, and 3000 px a side on every platform once a request carries
 /// more than 20 images. Anthropic refuses the whole request when one image breaks them.
 const MAX_IMAGE_BASE64_BYTES: usize = 10_000_000;
+/// The image types every provider in the engine takes; Anthropic and the Responses API both
+/// refuse any other (`image/heic`, `image/tiff`, ...) with a 400 for the whole request.
+pub const SENDABLE_IMAGE_TYPES: [&str; 4] = ["image/jpeg", "image/png", "image/gif", "image/webp"];
 const MAX_IMAGE_PX: u32 = 8000;
 const MANY_IMAGES: usize = 20;
 const MAX_IMAGE_PX_MANY: u32 = 3000;
@@ -245,10 +248,13 @@ fn image_size(b: &[u8]) -> Option<(u32, u32)> {
     }
 }
 
-/// Why an image can't be sent as it is (its handle can't be loaded, or it breaks a provider's
-/// size limit), or `None` when it can. A base64 image is read for its pixel size.
+/// Why an image can't be sent as it is (a type no provider reads, a handle that can't be
+/// loaded, or a provider's size limit broken), or `None` when it can. A base64 image is read for its pixel size.
 fn unsendable_media(handle: &str, mime_type: &str, max_px: u32) -> Option<String> {
     use base64::Engine as _;
+    if mime_type.starts_with("image/") && !SENDABLE_IMAGE_TYPES.contains(&mime_type) {
+        return Some("it isn't a type the model reads".into());
+    }
     let Some(source) = media_source(handle, mime_type) else {
         return Some("its handle can't be loaded".into());
     };

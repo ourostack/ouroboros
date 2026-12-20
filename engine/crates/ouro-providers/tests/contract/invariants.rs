@@ -49,6 +49,13 @@ pub fn violations(messages: &[Message]) -> Vec<String> {
                 } if media_source(handle, mime_type).is_none() => {
                     out.push(format!("{at}: media handle that can't be loaded"));
                 }
+                ContentBlock::Media { mime_type, .. }
+                    if mime_type.starts_with("image/")
+                        && !ouro_core::message::SENDABLE_IMAGE_TYPES
+                            .contains(&mime_type.as_str()) =>
+                {
+                    out.push(format!("{at}: image type {mime_type} no provider takes"));
+                }
                 ContentBlock::Media { handle, .. } if handle.len() > 10_000_000 => {
                     out.push(format!("{at}: image over 10 MB of base64"));
                 }
