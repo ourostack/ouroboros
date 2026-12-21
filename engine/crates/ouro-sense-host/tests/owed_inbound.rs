@@ -389,10 +389,17 @@ fn a_stale_owed_message_is_left_to_the_agents_judgment() {
         "{brief}"
     );
     assert!(sent_to(&rec, GROUP).is_empty(), "it chose to stay quiet");
+    assert_eq!(owed(&d).len(), 1, "choosing silence is not an answer");
+    send(&d, &client, &in_group("e2", "ephy-ext", "Still there?"));
     assert!(
-        owed(&d).is_empty(),
-        "a decision to stay quiet settles it too"
+        seen.lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .text
+            .contains("Lunch today?")
     );
+    assert_eq!(owed(&d).len(), 1, "a later silent turn still owes it");
     stop(d, client);
 }
 
