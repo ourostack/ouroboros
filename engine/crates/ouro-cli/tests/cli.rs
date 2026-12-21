@@ -1133,6 +1133,28 @@ fn up_binds_sense_socket_and_mcp_serve_proxies_to_live_daemon() {
         "completed"
     );
 
+    // The live daemon counted each MCP tool the client called.
+    let usage_out = Command::new(exe)
+        .args(["ax", "usage", "--bundle", b, "--json"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let usage: Value = serde_json::from_slice(&usage_out.stdout).unwrap();
+    for tool in [
+        "ouro_status",
+        "ouro_obligations",
+        "send_message",
+        "ouro_delegate",
+    ] {
+        let calls = usage["data"]["surfaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["kind"] == "mcp" && s["name"] == tool)
+            .map(|s| s["calls"].clone());
+        assert_eq!(calls, Some(json!(1)), "{tool}: {usage}");
+    }
+
     let down_out = Command::new(exe)
         .args(["down", "--bundle", b, "--json"])
         .stdin(Stdio::null())

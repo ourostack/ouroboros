@@ -33,7 +33,7 @@ use ouro_arc::{ArcStore, ExportOptions, bundle_db_path};
 use ouro_core::policy::ApprovalAnswer;
 use ouro_core::{ModelExecutor, OsRng, Trust, random_hex};
 use ouro_daemon::credentials::{CredentialLookup, CredentialSource};
-use ouro_daemon::surface_usage::{Surface, usage_report};
+use ouro_daemon::surface_usage::{Surface, ledger_since, usage_from_counters, usage_report};
 use ouro_daemon::{
     ControlClient, ControlConfig, ControlServer, Daemon, DaemonError, SYNTHETIC_PROVIDER,
     SchedulerConfig, SenseSocketServer, SyntheticModel, TurnRequest, build_sense_host,
@@ -3482,21 +3482,50 @@ fn execute(
                 kind: "cli".into(),
                 name: c.name.into(),
             }));
+            declared.extend(daemon.extensions().skills.list().map(|s| Surface {
+                kind: "skill".into(),
+                name: s.name.clone(),
+            }));
+            declared.extend(
+                daemon
+                    .prompt_sections()
+                    .into_iter()
+                    .map(|(name, _)| Surface {
+                        kind: "prompt".into(),
+                        name,
+                    }),
+            );
             let db_path = bundle_db_path(daemon.bundle().root());
+            let now_ms = daemon.clock().now_ms();
+            declared.extend(
+                serve::mcp_tool_names(Arc::new(daemon))
+                    .into_iter()
+                    .map(|name| Surface {
+                        kind: "mcp".into(),
+                        name,
+                    }),
+            );
             let report = if db_path.is_file() {
                 ArcStore::open(&db_path).and_then(|store| {
-                    usage_report(&store, daemon.clock().now_ms(), days, &declared)
+                    Ok((
+                        usage_report(&store, now_ms, days, &declared)?,
+                        ledger_since(&store)?,
+                    ))
                 })
             } else {
-                Ok(Vec::new())
+                Ok((
+                    usage_from_counters(Vec::new(), now_ms, days, &declared),
+                    None,
+                ))
             };
             match report {
-                Ok(surfaces) => {
+                Ok((surfaces, since)) => {
                     let unused = surfaces.iter().filter(|u| u.calls == 0).count();
                     let failing = surfaces.iter().filter(|u| u.errors > 0).count();
                     let text = format!(
-                        "ax usage {agent}: {} surface(s) over {days} day(s); {unused} unused, {failing} with errors",
-                        surfaces.len()
+                        "ax usage {agent}: {} surface(s) over {days} day(s), counted since {}; {unused} unused, {failing} with errors",
+                        surfaces.len(),
+                        since.as_deref().unwrap_or("never")
                     );
                     let mut out = OutcomeBuilder::done("ax usage", &text);
                     out.target = Some(AxRef {
@@ -3509,7 +3538,7 @@ fn execute(
                         holds: Some(true),
                         how: "read the usage ledger in state/ouro.db and joined it with the declared tools and commands".into(),
                     };
-                    out.data = Some(json!({ "days": days, "surfaces": surfaces }));
+                    out.data = Some(json!({ "days": days, "since": since, "surfaces": surfaces }));
                     ExecResult::Outcome {
                         outcome: Box::new(out),
                         text,

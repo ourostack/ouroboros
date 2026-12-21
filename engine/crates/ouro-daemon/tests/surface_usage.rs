@@ -2,7 +2,9 @@
 
 use ouro_arc::ArcStore;
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
-use ouro_daemon::surface_usage::{LedgerSink, Surface, UsageLedger, usage_report};
+use ouro_daemon::surface_usage::{
+    LedgerSink, Surface, UsageLedger, ledger_since, usage_from_counters, usage_report,
+};
 use std::sync::Arc;
 
 const DAY: u64 = 86_400_000;
@@ -132,4 +134,41 @@ fn a_daemon_records_the_tool_calls_its_turns_report() {
     let report = usage_report(&store, T0, 30, &[]).unwrap();
     assert_eq!(report.len(), 1);
     assert_eq!((report[0].name.as_str(), report[0].calls), ("read_file", 1));
+}
+
+#[test]
+fn a_use_that_reports_bytes_shows_its_mean_size() {
+    let (_dir, store) = store();
+    let sink = LedgerSink::default();
+    sink.attach(UsageLedger::new(Arc::clone(&store)));
+    for bytes in [100u64, 300] {
+        sink.emit(
+            TelemetryEvent::new("daemon", "surface_use", Level::Debug, T0)
+                .attr("session_id", "s1")
+                .attr("kind", "prompt")
+                .attr("surface", "psyche/SOUL.md")
+                .attr("ok", true)
+                .attr("bytes", bytes),
+        );
+    }
+    let report = usage_report(&store, T0, 30, &[]).unwrap();
+    assert_eq!(report[0].name, "psyche-SOUL.md");
+    assert_eq!((report[0].calls, report[0].mean_bytes), (2, Some(200)));
+}
+
+#[test]
+fn the_ledger_says_the_first_day_it_has() {
+    let (_dir, store) = store();
+    assert_eq!(ledger_since(&store).unwrap(), None);
+    let ledger = UsageLedger::new(Arc::clone(&store));
+    ledger.record(T0 + 3 * DAY, &surface("tool", "shell"), "s", true);
+    ledger.record(T0 + 5 * DAY, &surface("cli", "status"), "s", true);
+    assert_eq!(ledger_since(&store).unwrap().as_deref(), Some("2026-12-23"));
+}
+
+#[test]
+fn with_no_ledger_every_declared_surface_shows_at_zero() {
+    let report = usage_from_counters(Vec::new(), T0, 30, &[surface("skill", "a skill")]);
+    assert_eq!(report.len(), 1);
+    assert_eq!((report[0].name.as_str(), report[0].calls), ("a-skill", 0));
 }

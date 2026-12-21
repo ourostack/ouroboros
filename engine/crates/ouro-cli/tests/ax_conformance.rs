@@ -279,6 +279,7 @@ fn every_standard_command_emits_valid_single_line_ax_outcome() {
     let v = assert_valid_ax_outcome(&usage);
     assert_eq!(v["action"], "ax usage");
     assert_eq!(v["data"]["days"], 7);
+    assert!(v["data"]["since"].is_string(), "the first day counted: {v}");
     let surfaces = v["data"]["surfaces"].as_array().unwrap();
     let shell = surfaces.iter().find(|s| s["name"] == "shell").unwrap();
     assert_eq!(
@@ -297,6 +298,20 @@ fn every_standard_command_emits_valid_single_line_ax_outcome() {
             .any(|s| s["kind"] == "cli" && s["name"] == "ax-usage"),
         "CLI commands are declared surfaces too: {v}"
     );
+    assert!(
+        surfaces
+            .iter()
+            .any(|s| s["kind"] == "mcp" && s["name"] == "ouro_status" && s["calls"] == 0),
+        "the tools mcp-serve offers are declared surfaces too: {v}"
+    );
+    for (kind, name) in [("skill", "skill-management"), ("prompt", "instructions")] {
+        assert!(
+            surfaces
+                .iter()
+                .any(|s| s["kind"] == kind && s["name"] == name && s["calls"] == 0),
+            "{kind} {name} is a declared surface too: {v}"
+        );
+    }
     // With no daemon running, the CLI never writes the database to count itself.
     let compact = surfaces
         .iter()
