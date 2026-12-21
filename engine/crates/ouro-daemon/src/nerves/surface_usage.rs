@@ -125,7 +125,7 @@ impl UsageLedger {
 }
 
 /// Counter names allow `[A-Za-z0-9_.-]` in a name part; anything else becomes `-`.
-fn counter_word(raw: &str) -> String {
+pub fn counter_word(raw: &str) -> String {
     let word: String = raw
         .chars()
         .map(|c| {

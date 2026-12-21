@@ -260,6 +260,12 @@ fn every_standard_command_emits_valid_single_line_ax_outcome() {
     assert_one_line_error_with_fix(&bad_cmp);
 
     // 4c. ax usage: the live census, with declared tools nobody used at 0
+    std::fs::create_dir_all(root.join("experiments")).unwrap();
+    std::fs::write(
+        root.join("experiments/terse-shell.json"),
+        r#"{"tool":"shell","variants":{"terse":{"description":"Run a command."}}}"#,
+    )
+    .unwrap();
     {
         let store = std::sync::Arc::new(ouro_arc::ArcStore::open_bundle(&root).unwrap());
         let ledger = ouro_daemon::nerves::surface_usage::UsageLedger::new(store);
@@ -304,7 +310,12 @@ fn every_standard_command_emits_valid_single_line_ax_outcome() {
             .any(|s| s["kind"] == "mcp" && s["name"] == "ouro_status" && s["calls"] == 0),
         "the tools mcp-serve offers are declared surfaces too: {v}"
     );
-    for (kind, name) in [("skill", "skill-management"), ("prompt", "instructions")] {
+    for (kind, name) in [
+        ("skill", "skill-management"),
+        ("prompt", "instructions"),
+        ("experiment", "terse-shell.control"),
+        ("experiment", "terse-shell.terse"),
+    ] {
         assert!(
             surfaces
                 .iter()

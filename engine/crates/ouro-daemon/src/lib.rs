@@ -27,7 +27,7 @@ pub mod tools;
 pub mod upkeep;
 
 use hands::{chat_history, outbound_record};
-use nerves::{imessage_health, surface_usage};
+use nerves::{experiments, imessage_health, surface_usage};
 
 use crate::composed_ui::{ViewSnapshot, build_view};
 use crate::credentials::{CredentialLookup, CredentialManager};
@@ -4502,16 +4502,20 @@ impl Daemon {
             saved
         };
         let hooks = Arc::new(self.hooks()?);
-        let active_tools: Arc<dyn ToolExecutor> = Arc::new(CompositeTools::new(vec![
-            rest.clone(),
-            self.tools_with_subagents(
-                shared,
-                &hooks,
-                self.subagent_turn_config(req, model_name, &evidence),
-                child_model,
-            ),
-            Arc::clone(&chat_history) as Arc<dyn ToolExecutor>,
-        ]));
+        let active_tools = self.with_experiments(
+            shared,
+            &req.session,
+            Arc::new(CompositeTools::new(vec![
+                rest.clone(),
+                self.tools_with_subagents(
+                    shared,
+                    &hooks,
+                    self.subagent_turn_config(req, model_name, &evidence),
+                    child_model,
+                ),
+                Arc::clone(&chat_history) as Arc<dyn ToolExecutor>,
+            ])),
+        );
         let cfg = self.conversation_turn_config(req, model_name);
         let model = SessionMediaExecutor::new(
             model,
@@ -4820,6 +4824,38 @@ impl Daemon {
 
     /// The daemon's tools, answering `list_skills` and `load_skill` from the newest bundle
     /// version when its skills changed after the tools were built.
+    /// `tools` with the arms of the bundle's experiments `session` gets
+    /// ([`experiments::ExperimentTools`]); `tools` itself when the bundle runs none.
+    fn with_experiments(
+        &self,
+        shared: &SharedState,
+        session: &str,
+        tools: Arc<dyn ToolExecutor>,
+    ) -> Arc<dyn ToolExecutor> {
+        let (declared, problems) = experiments::load(self.bundle().root());
+        for problem in problems {
+            self.sink.emit(
+                TelemetryEvent::new(
+                    "daemon",
+                    "experiment_invalid",
+                    Level::Warn,
+                    self.clock.now_ms(),
+                )
+                .attr("problem", problem),
+            );
+        }
+        let picks = experiments::picks(declared, session, &shared.arc, self.clock.now_ms());
+        if picks.is_empty() {
+            return tools;
+        }
+        Arc::new(experiments::ExperimentTools {
+            inner: tools,
+            picks,
+            sink: Arc::clone(&self.sink),
+            clock: Arc::clone(&self.clock),
+        })
+    }
+
     fn live_tools(&self, shared: &SharedState) -> Arc<dyn ToolExecutor> {
         let version = self.versions.latest();
         Arc::new(LiveSkills {
@@ -4933,15 +4969,19 @@ impl Daemon {
             &history,
             &mut evidence,
         ));
-        let active_tools: Arc<dyn ToolExecutor> = Arc::new(CompositeTools::new(vec![
-            rest.clone(),
-            self.tools_with_subagents(
-                shared,
-                &hooks,
-                self.subagent_turn_config(req, &model_name, &evidence),
-                child_model,
-            ),
-        ]));
+        let active_tools = self.with_experiments(
+            shared,
+            &req.session,
+            Arc::new(CompositeTools::new(vec![
+                rest.clone(),
+                self.tools_with_subagents(
+                    shared,
+                    &hooks,
+                    self.subagent_turn_config(req, &model_name, &evidence),
+                    child_model,
+                ),
+            ])),
+        );
         // The resumed turn goes on under the evidence its own user message already carries.
         let cfg = self.conversation_turn_config(req, &model_name);
         let model = SessionMediaExecutor::new(

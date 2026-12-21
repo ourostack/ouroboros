@@ -3484,6 +3484,12 @@ fn execute(
                 kind: "cli".into(),
                 name: c.name.into(),
             }));
+            declared.extend(
+                ouro_daemon::nerves::experiments::load(daemon.bundle().root())
+                    .0
+                    .iter()
+                    .flat_map(|e| e.surfaces()),
+            );
             declared.extend(daemon.extensions().skills.list().map(|s| Surface {
                 kind: "skill".into(),
                 name: s.name.clone(),
