@@ -874,8 +874,10 @@ impl BackgroundScheduler {
             let up = quiet_of
                 .held_for(&task, urgency != TaskUrgency::Now, now_ms)
                 .is_some_and(|(_, up)| up);
+            // Someone back is never held for: a task waiting for its first run goes out now; one
+            // already run (a reminder retrying) keeps its backoff, outside quiet hours' hold.
             let (event, until_ms) = if up {
-                if due {
+                if due || !crate::local_time::QuietOf::may_hold(&task) {
                     continue;
                 }
                 ("released_awake", now_ms)
