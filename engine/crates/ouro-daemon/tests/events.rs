@@ -516,3 +516,122 @@ fn the_relay_thread_pulls_until_stopped_and_backs_off_after_a_failure() {
     *lock.lock().unwrap() = true;
     cvar.notify_all();
 }
+
+fn netmap(peers: &[(&str, bool)]) -> String {
+    let peers: Vec<Value> = peers
+        .iter()
+        .map(|(name, online)| json!({"Name": format!("{name}.tailnet.ts.net."), "Online": online}))
+        .collect();
+    serde_json::to_string_pretty(&json!({"Version": "1", "NetMap": {"Peers": peers}})).unwrap()
+}
+
+#[test]
+fn a_tailscale_peer_going_online_or_offline_is_one_event_line() {
+    use ouro_daemon::senses::events::{hear_tailscale, peer_changes};
+    let mut known = std::collections::BTreeMap::new();
+    let first: Value = serde_json::from_str(&netmap(&[("mini", false), ("laptop", true)])).unwrap();
+    assert!(peer_changes(&mut known, &first).is_empty());
+    assert!(peer_changes(&mut known, &json!({"Engine": {}})).is_empty());
+    let odd = json!({"NetMap": {"Peers": [{"Name": "", "Online": true}, {"Name": "x"}]}});
+    assert!(peer_changes(&mut known, &odd).is_empty());
+
+    let w = world(None);
+    let stream = format!(
+        "Connected.\n{}\n{}\n{}\n",
+        netmap(&[("mini", false), ("laptop", true)]),
+        "{\"Version\": \"1\", \"Engine\": {\"RBytes\": 1}}",
+        netmap(&[("mini", true), ("laptop", true)])
+    );
+    hear_tailscale(&w.daemon, stream.as_bytes()).unwrap();
+    let log = events_log_path(&w.root);
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap(),
+        "tailscale mini online\n"
+    );
+    // The state is kept: a flip while the watcher was down is heard from the next netmap.
+    let again = format!(
+        "Connected.\n{}\n",
+        netmap(&[("mini", false), ("laptop", true)])
+    );
+    hear_tailscale(&w.daemon, again.as_bytes()).unwrap();
+    assert!(
+        std::fs::read_to_string(&log)
+            .unwrap()
+            .ends_with("tailscale mini offline\n")
+    );
+    assert!(hear_tailscale(&w.daemon, "Connected.\n{nope".as_bytes()).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn the_tailscale_watcher_runs_the_command_until_stopped() {
+    use ouro_daemon::senses::events::{spawn_tailscale, tailscale_command};
+    assert_eq!(tailscale_command(&world(None).daemon), None);
+    let on = world(Some(json!({"enabled": true, "tailscale": true})));
+    assert_eq!(tailscale_command(&on.daemon).as_deref(), Some("tailscale"));
+    let off = world(Some(json!({"enabled": true, "tailscale": false})));
+    assert_eq!(tailscale_command(&off.daemon), None);
+
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("tailscale");
+    let maps = dir.path().join("maps");
+    std::fs::write(
+        &maps,
+        format!(
+            "Connected.\n{}\n{}\n",
+            netmap(&[("mini", false)]),
+            netmap(&[("mini", true)])
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n[ \"$*\" = \"debug watch-ipn --initial\" ] || exit 2\ncat '{}'\nexec sleep 30\n",
+            maps.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let w = world(Some(json!({"enabled": true, "tailscale": script})));
+    let stop = Arc::new((Mutex::new(false), Condvar::new()));
+    spawn_tailscale(Arc::clone(&w.daemon), Arc::clone(&stop));
+    spawn_tailscale(world(None).daemon, Arc::clone(&stop));
+    // A command that can't start is reported and tried again later.
+    let missing = world(Some(
+        json!({"enabled": true, "tailscale": dir.path().join("nope")}),
+    ));
+    spawn_tailscale(Arc::clone(&missing.daemon), Arc::clone(&stop));
+    // Output it can't read, then an exit: reported, and started again after a pause.
+    let broken = dir.path().join("broken");
+    std::fs::write(&broken, "#!/bin/sh\nprintf 'Connected.\\n{nope'\n").unwrap();
+    std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let bad = world(Some(json!({"enabled": true, "tailscale": broken})));
+    let bad_daemon = Arc::clone(&bad.daemon);
+    spawn_tailscale(bad_daemon, Arc::clone(&stop));
+    let log = events_log_path(&w.root);
+    let end = Instant::now() + Duration::from_secs(20);
+    while !std::fs::read_to_string(&log).is_ok_and(|t| t.contains("online")) && Instant::now() < end
+    {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap(),
+        "tailscale mini online\n"
+    );
+    let failed = || {
+        bad.daemon
+            .telemetry()
+            .iter()
+            .any(|e| e.name == "events_tailscale_failed")
+    };
+    while !failed() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(failed());
+    let (lock, cvar) = &*stop;
+    *lock.lock().unwrap() = true;
+    cvar.notify_all();
+    std::thread::sleep(Duration::from_millis(800));
+}
