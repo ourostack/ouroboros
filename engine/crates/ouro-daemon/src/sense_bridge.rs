@@ -243,10 +243,13 @@ impl TurnRunner for DaemonTurnRunner {
     }
 }
 
+/// Built-in transport ceiling when `agent.json` sets no `trust_ceiling`.
+/// A2A envelopes are signed and sealed by the sender's DID, so the peer's
+/// friend record decides its trust; mail and phone senders can be spoofed.
 fn default_ceiling(sense_id: &str) -> Trust {
     match sense_id {
         "voice" | "pstn" => Trust::Acquaintance,
-        "a2a" | "mail" => Trust::Friend,
+        "mail" => Trust::Friend,
         _ => Trust::Family,
     }
 }
@@ -649,6 +652,16 @@ pub fn senses_snapshot(daemon: &Daemon, host: Option<&Host>) -> Value {
 #[cfg(test)]
 mod observation_tests {
     use super::*;
+
+    #[test]
+    fn a2a_follows_the_friend_record_and_spoofable_senses_stay_capped() {
+        let a2a = default_ceiling("a2a");
+        assert_eq!(ouro_core::exec::effective_trust(Trust::Family, a2a), Trust::Family);
+        assert_eq!(ouro_core::exec::effective_trust(Trust::Friend, a2a), Trust::Friend);
+        assert_eq!(default_ceiling("mail"), Trust::Friend);
+        assert_eq!(default_ceiling("voice"), Trust::Acquaintance);
+        assert_eq!(default_ceiling("pstn"), Trust::Acquaintance);
+    }
 
     #[test]
     fn silence_is_observed_once_and_a_confirmed_tapback_is_not_plain_silence() {
