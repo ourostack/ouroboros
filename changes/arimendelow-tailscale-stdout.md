@@ -1,0 +1,1 @@
+The tailnet watcher (`senses.events.tailscale`) now actually hears peers go online and offline. Tailscale prints its `Connected.` line on stderr, not stdout, so the watcher was dropping the first line of real JSON, failing to read the stream and restarting every five seconds without writing anything.

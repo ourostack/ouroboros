@@ -383,9 +383,14 @@ fn peers_path(bundle_root: &Path) -> PathBuf {
 pub fn hear_tailscale(daemon: &Daemon, from: impl std::io::Read) -> std::io::Result<()> {
     let root = daemon.bundle().root();
     let mut reader = std::io::BufReader::new(from);
-    // The command says "Connected." before its JSON messages.
+    // Tailscale says "Connected." on stderr before its JSON messages; a first line that isn't
+    // JSON is dropped wherever it shows up.
     let mut first = String::new();
     std::io::BufRead::read_line(&mut reader, &mut first)?;
+    if !first.trim_start().starts_with('{') {
+        first.clear();
+    }
+    let reader = std::io::Read::chain(std::io::Cursor::new(first), reader);
     let mut known: BTreeMap<String, bool> = std::fs::read_to_string(peers_path(root))
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
