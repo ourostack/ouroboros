@@ -731,13 +731,13 @@ dependencies = [
  "base64",
  "ouro-arc",
  "ouro-core",
+ "ouro-hands",
  "ouro-mcp",
  "ouro-mind",
  "ouro-providers",
  "ouro-sandbox",
  "ouro-sense-host",
  "ouro-sense-sdk",
- "ouro-hands",
  "rusqlite",
  "serde",
  "serde_json",
@@ -764,6 +764,23 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
+]
+
+[[package]]
+name = "ouro-hands"
+version = "0.1.0"
+dependencies = [
+ "ouro-arc",
+ "ouro-core",
+ "ouro-sandbox",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "ureq",
+ "url",
 ]
 
 [[package]]
@@ -855,23 +872,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
-]
-
-[[package]]
-name = "ouro-hands"
-version = "0.1.0"
-dependencies = [
- "ouro-arc",
- "ouro-core",
- "ouro-sandbox",
- "regex",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror",
- "ureq",
- "url",
 ]
 
 [[package]]
