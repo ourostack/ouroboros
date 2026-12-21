@@ -1,0 +1,1 @@
+- The npm trust healer now names the repository on every `gh` call, so it works when launchd starts it outside a checkout.

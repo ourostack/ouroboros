@@ -293,7 +293,8 @@ function signInNpm(browser, { start = (args) => spawn(args[0], args.slice(1), { 
  * closes the alarm when that passes. With no open alarm it does nothing, unless forced.
  */
 async function heal({
-  gh = (args) => runCommand(["gh", ...args]),
+  // launchd starts it in /, where gh can't tell the repository from the folder.
+  gh = (args) => runCommand(["gh", ...args, "--repo", EXPECTED_REPOSITORY]),
   openBrowser = () => require("./npm-owner-browser.cjs").openOwnerBrowser(),
   signIn = signInNpm,
   repair = runRepair,
