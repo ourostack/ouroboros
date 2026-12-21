@@ -369,14 +369,32 @@ pub fn peer_changes(known: &mut BTreeMap<String, bool>, message: &Value) -> Vec<
     lines
 }
 
-/// Where the peers' last known online state is kept, so a peer that came back while the daemon
-/// was down is still heard.
-fn peers_path(bundle_root: &Path) -> PathBuf {
-    bundle_root
-        .join("state")
-        .join("events")
-        .join("tailscale-peers.json")
+/// What a watch last saw, kept in `state/events/<name>.json`, so a daemon restart neither repeats
+/// a change nor misses one that happened while it was down.
+pub(crate) fn remembered<T: serde::de::DeserializeOwned + Default>(root: &Path, name: &str) -> T {
+    std::fs::read_to_string(remembered_path(root, name))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
 }
+
+/// Keeps what a watch saw, for [`remembered`].
+pub(crate) fn remember(
+    root: &Path,
+    name: &str,
+    seen: &impl serde::Serialize,
+) -> std::io::Result<()> {
+    let path = remembered_path(root, name);
+    std::fs::create_dir_all(path.parent().unwrap_or(root))?;
+    std::fs::write(path, serde_json::to_string(seen)?)
+}
+
+fn remembered_path(root: &Path, name: &str) -> PathBuf {
+    root.join("state/events").join(format!("{name}.json"))
+}
+
+/// The tailnet watch's name for what it remembers: each peer's last online state.
+pub(crate) const TAILNET: &str = "tailscale-peers";
 
 /// Reads `tailscale debug watch-ipn` output from `from` until it ends, writing a line to the
 /// events log for each peer that goes online or offline.
@@ -391,18 +409,14 @@ pub fn hear_tailscale(daemon: &Daemon, from: impl std::io::Read) -> std::io::Res
         first.clear();
     }
     let reader = std::io::Read::chain(std::io::Cursor::new(first), reader);
-    let mut known: BTreeMap<String, bool> = std::fs::read_to_string(peers_path(root))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default();
+    let mut known: BTreeMap<String, bool> = remembered(root, TAILNET);
     for message in serde_json::Deserializer::from_reader(reader).into_iter::<Value>() {
         let message = message.map_err(std::io::Error::other)?;
         let before = known.clone();
         let lines = peer_changes(&mut known, &message);
         append(root, &lines)?;
         if known != before {
-            let text = serde_json::to_string(&known).map_err(std::io::Error::other)?;
-            std::fs::write(peers_path(root), text)?;
+            remember(root, TAILNET, &known)?;
         }
     }
     Ok(())
