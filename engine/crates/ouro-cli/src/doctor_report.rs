@@ -7,7 +7,7 @@
 //! one per piece of stuck work, one for the bundle and one for the build each binary runs. Each red line says what is broken and
 //! who fixes it.
 
-use ouro_daemon::{Daemon, imessage_health};
+use ouro_daemon::{Daemon, nerves::imessage_health};
 use serde_json::{Value, json};
 
 /// Every finding a doctor report can hold, gathered: bundle, lanes and their live `/models`

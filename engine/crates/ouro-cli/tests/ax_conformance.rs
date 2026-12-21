@@ -262,12 +262,12 @@ fn every_standard_command_emits_valid_single_line_ax_outcome() {
     // 4c. ax usage: the live census, with declared tools nobody used at 0
     {
         let store = std::sync::Arc::new(ouro_arc::ArcStore::open_bundle(&root).unwrap());
-        let ledger = ouro_daemon::surface_usage::UsageLedger::new(store);
+        let ledger = ouro_daemon::nerves::surface_usage::UsageLedger::new(store);
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_millis() as u64;
-        let shell = ouro_daemon::surface_usage::Surface {
+        let shell = ouro_daemon::nerves::surface_usage::Surface {
             kind: "tool".into(),
             name: "shell".into(),
         };

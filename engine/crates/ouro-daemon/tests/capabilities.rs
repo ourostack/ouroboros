@@ -4,7 +4,7 @@ use ouro_core::policy::{PolicyDecision, PolicyEngine};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{Effect, ManualClock, ToolCall, ToolContext, ToolExecutor, Trust};
 use ouro_daemon::credentials::{CredentialManager, MemoryVaultBackend, VaultSecretBackend};
-use ouro_daemon::mcp_client::{
+use ouro_daemon::hands::mcp_client::{
     McpClientTools, McpEntryTransport, McpServerEntry, classify_tool_effect,
 };
 use ouro_daemon::{Daemon, DaemonTools, ENGINE_VERSION, SyntheticModel, TurnRequest};

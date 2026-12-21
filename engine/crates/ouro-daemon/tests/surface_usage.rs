@@ -2,7 +2,7 @@
 
 use ouro_arc::ArcStore;
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
-use ouro_daemon::surface_usage::{
+use ouro_daemon::nerves::surface_usage::{
     LedgerSink, Surface, UsageLedger, ledger_since, usage_from_counters, usage_report,
 };
 use std::sync::Arc;

@@ -82,7 +82,7 @@ pub fn render_recent_exchange(session: &str, messages: &[Message], now_ms: u64) 
         let when = match s.at_ms {
             Some(at) => format!(
                 "{} ago ({})",
-                crate::sense_checks::age(now_ms.saturating_sub(at)),
+                crate::nerves::sense_checks::age(now_ms.saturating_sub(at)),
                 crate::format_utc_iso8601(at)
             ),
             None => "time not recorded".to_string(),

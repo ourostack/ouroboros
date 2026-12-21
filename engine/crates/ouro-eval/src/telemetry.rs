@@ -13,8 +13,8 @@
 
 use ouro_arc::{ArcError, ArcStore};
 use ouro_core::redact::SecretRedactor;
-use ouro_daemon::imessage_health::{SelfHealingScorecard, codes};
-use ouro_daemon::sense_checks::codes as sense_codes;
+use ouro_daemon::nerves::imessage_health::{SelfHealingScorecard, codes};
+use ouro_daemon::nerves::sense_checks::codes as sense_codes;
 use ouro_mind::RepairActor;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -423,7 +423,7 @@ impl CountsOnlyLedger {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use ouro_daemon::imessage_health::{
+    use ouro_daemon::nerves::imessage_health::{
         IMessageLive, RuntimeCounters, SelfHealingThresholds, SendCounters, SenseCheck, StateDb,
         TurnCounters,
     };
