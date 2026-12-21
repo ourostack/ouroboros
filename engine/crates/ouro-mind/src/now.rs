@@ -48,16 +48,27 @@ pub struct Due {
     pub overdue: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rested {
+    pub chat: String,
+    pub reason: String,
+    pub ago_ms: u64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NowBoard {
     pub working: Vec<Working>,
     pub sent: Vec<Sent>,
+    pub rested: Vec<Rested>,
     pub due: Vec<Due>,
 }
 
 impl NowBoard {
     pub fn is_empty(&self) -> bool {
-        self.working.is_empty() && self.sent.is_empty() && self.due.is_empty()
+        self.working.is_empty()
+            && self.sent.is_empty()
+            && self.rested.is_empty()
+            && self.due.is_empty()
     }
 
     /// The board as turn-context lines, or `None` when there is nothing on it.
@@ -91,6 +102,14 @@ impl NowBoard {
                 clean(&s.chat),
                 clean(&s.by),
                 quote(&s.text)
+            ));
+        }
+        for r in self.rested.iter().take(MAX_SENT) {
+            out.push(format!(
+                "- rested in {} {} ago: {}",
+                clean(&r.chat),
+                ago(r.ago_ms),
+                quote(&r.reason)
             ));
         }
         for d in self.due.iter().take(MAX_DUE) {
@@ -146,6 +165,7 @@ mod tests {
     #[test]
     fn renders_each_kind_in_one_bounded_line() {
         let board = NowBoard {
+            rested: vec![],
             working: vec![Working {
                 session: "imessage:g1".into(),
                 chat: "imessage group \"Book club\"".into(),

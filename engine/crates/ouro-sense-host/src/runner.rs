@@ -185,6 +185,15 @@ pub trait TurnRunner: Send + Sync {
     /// `on_delta` receives text as it is produced; a runner that cannot stream just returns
     /// the final text.
     fn run(&self, req: &TurnRequest, on_delta: &mut dyn FnMut(&str)) -> TurnReply;
+    /// The journal key ties decisions and optional side effects to this inbound across retries.
+    fn run_inbound(
+        &self,
+        req: &TurnRequest,
+        _key: &str,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> TurnReply {
+        self.run(req, on_delta)
+    }
     fn resume(
         &self,
         session_id: &str,

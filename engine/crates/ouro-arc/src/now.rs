@@ -19,6 +19,13 @@ pub struct LastSend {
     pub at_ms: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastRest {
+    pub session: String,
+    pub reason: String,
+    pub at_ms: u64,
+}
+
 /// An inbound message whose turn is marked running, newest first.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunningInbound {
@@ -61,6 +68,32 @@ WHERE transport = ?1 AND json_extract(payload, '$.params.conversation_id') = ?2
 ORDER BY seq DESC LIMIT 1";
 
 impl ArcStore {
+    /// Newest rest per session, newest first. A reaction never appears among text sends.
+    pub fn last_rests(&self, since_ms: u64) -> Result<Vec<LastRest>> {
+        let since = to_i64(since_ms, "since_ms")?;
+        self.read_transaction(|tx| {
+            let mut stmt = tx.conn().prepare(
+                "SELECT json_extract(receipt, '$.session'), json_extract(receipt, '$.reason'), attempted_at_ms \
+                 FROM side_effect_journal WHERE action = 'rest' AND status = 'receipt' \
+                 AND attempted_at_ms >= ?1 ORDER BY attempted_at_ms DESC, rowid DESC"
+            )?;
+            let mut seen = std::collections::HashSet::new();
+            let mut rests = Vec::new();
+            let mut rows = stmt.query(params![since])?;
+            while let Some(row) = rows.next()? {
+                let session: String = row.get(0)?;
+                if seen.insert(session.clone()) {
+                    rests.push(LastRest {
+                        session,
+                        reason: row.get(1)?,
+                        at_ms: u64::try_from(row.get::<_, i64>(2)?).unwrap_or(0),
+                    });
+                }
+            }
+            Ok(rests)
+        })
+    }
+
     /// The newest delivered message in each chat sent to since `since_ms`, newest first.
     pub fn last_sends(&self, since_ms: u64) -> Result<Vec<LastSend>> {
         let since = to_i64(since_ms, "since_ms")?;

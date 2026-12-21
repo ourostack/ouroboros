@@ -3,7 +3,7 @@
 //!
 //! A message is owed when its turn failed (abandoned, or settled with an error) and no answer
 //! reached its chat: no answer of its own landed, no recovery turn settled it, and no later turn
-//! in the same chat finished cleanly. A later clean turn counts as answering what came before,
+//! in the same chat finished with an answer. A later speaking turn counts as answering what came before,
 //! because the sense host shows a chat's owed messages to every turn it runs there. Only turns
 //! received since a cut-off are read, so an old failure never haunts a chat forever.
 //!
@@ -20,8 +20,7 @@ use serde_json::Value;
 /// is never itself owed; when it finishes cleanly it answers the chat's owed messages.
 pub const OWED_REPLAY_PREFIX: &str = "owed:";
 
-/// The flag that marks a failed turn as settled by its recovery turn, which answered or chose
-/// to stay quiet.
+/// The flag that marks a failed turn as settled by an answer from its recovery turn.
 fn settled_flag(inbound_key: &str) -> String {
     format!("owed-settled:{inbound_key}")
 }
@@ -79,6 +78,7 @@ answered AS (
   SELECT tr, conv, max(seq) AS s FROM chat
   WHERE settled OR replied
      OR (status = 'completed' AND last_error IS NULL AND attempts > 0
+         AND NOT EXISTS (SELECT 1 FROM control_flags f WHERE f.name = 'unanswered:' || k AND f.value = 1)
          AND (words OR substr(k, 1, 5) = 'owed:'))
   GROUP BY tr, conv
 )
@@ -149,8 +149,12 @@ impl ArcStore {
             .unwrap_or_default())
     }
 
-    /// Marks the failed turn `inbound_key` as settled by its recovery turn, which answered or
-    /// chose to stay quiet: it, and what its chat owed before it, is owed no longer.
+    /// A silent turn completed successfully, but did not answer earlier messages.
+    pub fn mark_unanswered(&self, inbound_key: &str, now_ms: u64) -> Result<()> {
+        self.set_flag(&format!("unanswered:{inbound_key}"), true, now_ms)
+    }
+
+    /// Marks the failed turn `inbound_key` as settled by its recovery turn's answer.
     pub fn settle_owed(&self, inbound_key: &str, now_ms: u64) -> Result<()> {
         self.set_flag(&settled_flag(inbound_key), true, now_ms)
     }

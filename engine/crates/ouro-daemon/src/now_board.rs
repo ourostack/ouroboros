@@ -8,7 +8,7 @@
 
 use crate::obligations::{DUE_SOON_MS, PROMISE_KINDS, due_ms};
 use ouro_arc::{ArcStore, day_from_ms, lifecycle_open, record_due_ms, record_time_ms};
-use ouro_mind::now::{Due, NowBoard, Sent, Working};
+use ouro_mind::now::{Due, NowBoard, Rested, Sent, Working};
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
 use ouro_sense_host::steer::ActiveTurn;
 use serde_json::Value;
@@ -75,6 +75,18 @@ pub fn read_now_board(
     NowBoard {
         working,
         sent,
+        rested: arc
+            .last_rests(now_ms.saturating_sub(SENT_WINDOW_MS))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| r.session != current_session)
+            .take(ouro_mind::now::MAX_SENT)
+            .map(|r| Rested {
+                chat: labels.session(&r.session),
+                reason: r.reason,
+                ago_ms: now_ms.saturating_sub(r.at_ms),
+            })
+            .collect(),
         due: due_promises(arc, friend_id, now_ms),
     }
 }

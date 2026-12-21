@@ -760,6 +760,9 @@ impl Hooks {
             }
             HookEvent::PostToolUse => {
                 map.insert("tool_name".into(), json!(subject));
+                if let Some(chat) = input.get("chat") {
+                    map.insert("chat".into(), chat.clone());
+                }
                 let args = input.get("args").cloned().unwrap_or(Value::Null);
                 map.insert("tool_input".into(), args);
                 map.insert(

@@ -97,6 +97,9 @@ fn plain_messages(messages: &[Message]) -> Vec<Said> {
     let mut out = Vec::new();
     let mut turn_at: Option<u64> = None;
     for m in messages {
+        if m.removed.is_some() || !m.tool_uses().is_empty() {
+            continue;
+        }
         let context = turn_context_of(m);
         let skip = usize::from(context.is_some());
         if m.content.iter().any(|b| {
@@ -148,6 +151,101 @@ fn plain_messages(messages: &[Message]) -> Vec<Said> {
         }
     }
     out
+}
+
+/// A cue for judgment, never a speaking rule. Only a named addressee distinguishes a
+/// question for one member from a question open to the room.
+pub(crate) fn turn_taking(
+    history: &[Message],
+    req: &crate::TurnRequest,
+    agent: &str,
+    now: u64,
+) -> (String, Vec<String>) {
+    let mut said = plain_messages(history);
+    if !req.clean_context && !req.message.trim().is_empty() {
+        said.push(Said {
+            from_agent: false,
+            who: one_line(req.sender_name.as_deref().unwrap_or("someone")),
+            at_ms: Some(now),
+            text: one_line(&req.message),
+        });
+    }
+    let mut questions = Vec::new();
+    let mut unanswered = 0;
+    for s in &said {
+        if s.from_agent {
+            questions
+                .retain(|(_, target): &(&Said, &str)| *target != "you" && *target != "the room");
+            unanswered += 1;
+            continue;
+        }
+        unanswered = 0;
+        questions.retain(|(ask, target)| {
+            !target.eq_ignore_ascii_case(&s.who) && (*target != "the room" || ask.who == s.who)
+        });
+        if !s.text.contains(['?', '？']) {
+            continue;
+        }
+        let addressed = |name: &str| {
+            let name = name.trim().to_lowercase();
+            let text = s.text.to_lowercase();
+            !name.is_empty()
+                && text.match_indices(&name).any(|(i, _)| {
+                    let before = text[..i].trim();
+                    let after = &text[i + name.len()..];
+                    (before.is_empty() || before.ends_with('@') || before == "hey" || after == "?")
+                        && !after.starts_with(char::is_alphanumeric)
+                })
+        };
+        let target = if req.group.is_none() || addressed(agent) {
+            "you"
+        } else {
+            req.group
+                .iter()
+                .flat_map(|g| &g.participants)
+                .map(|p| {
+                    p.friend
+                        .as_ref()
+                        .map_or(p.handle.as_str(), |(name, _)| name.as_str())
+                })
+                .find(|name| addressed(name))
+                .unwrap_or("the room")
+        };
+        questions.push((s, target));
+    }
+    let owed: Vec<String> = questions
+        .iter()
+        .filter(|(_, target)| *target == "you")
+        .map(|(s, _)| format!("{}: {}", s.who, s.text))
+        .collect();
+    if req.group.is_none() {
+        return (String::new(), owed);
+    }
+    let whose = questions.last().map_or_else(
+        || "no open question".to_string(),
+        |(s, target)| {
+            let age = s
+                .at_ms
+                .map(|at| format!(" {} ago", crate::sense_checks::age(now.saturating_sub(at))))
+                .unwrap_or_default();
+            let cue = match *target {
+                "you" => ": owed",
+                "the room" => "",
+                _ => "; not you",
+            };
+            format!("{} asked {}{age}{cue}", s.who, one_line(target))
+        },
+    );
+    let recent = &said[said.len().saturating_sub(20)..];
+    let yours = recent.iter().filter(|s| s.from_agent).count();
+    (
+        format!(
+            "whose turn (estimate): {whose}\nrhythm: you said {yours} of last {}; {unanswered} of yours went unanswered; {} owed by you. You're a member of the group. Give the person asked room to answer; join when you have something to add.",
+            recent.len(),
+            owed.len()
+        ),
+        owed,
+    )
 }
 
 /// The `time_utc:` and `sender:` lines of a `<turn_context>` block.

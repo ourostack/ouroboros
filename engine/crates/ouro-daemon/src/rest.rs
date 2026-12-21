@@ -1,0 +1,191 @@
+//! A per-turn tool: only the host can supply a tapback destination.
+
+use crate::{Daemon, TurnRequest, push_line, recent_exchange};
+use ouro_arc::ArcStore;
+use ouro_core::redact::SecretRedactor;
+use ouro_core::{
+    Clock, Effect, Message, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
+};
+use ouro_mind::prompt::neutralize_turn_context_tags;
+use ouro_sense_host::host::{Host, OWED_WINDOW_MS};
+use ouro_sense_host::runner::ReplyTo;
+use serde_json::json;
+use std::sync::Arc;
+
+pub(crate) struct Rest {
+    key: String,
+    store: Arc<ArcStore>,
+    redactor: Arc<SecretRedactor>,
+    clock: Arc<dyn Clock>,
+    host: Option<Host>,
+    reply: Option<ReplyTo>,
+    owed: String,
+}
+
+impl Rest {
+    pub(crate) fn new(
+        daemon: &Daemon,
+        store: Arc<ArcStore>,
+        req: &TurnRequest,
+        key: &str,
+        history: &[Message],
+        evidence: &mut String,
+    ) -> Self {
+        let now = daemon.clock.now_ms();
+        let mut owed = Vec::new();
+        if req.group.is_some() || req.reply_to.is_some() {
+            let (rhythm, questions) =
+                recent_exchange::turn_taking(history, req, &daemon.bundle().agent.name, now);
+            if !rhythm.is_empty() {
+                push_line(evidence, &daemon.redactor.redact(&rhythm));
+            }
+            owed = questions;
+        }
+        if let Some(to) = &req.reply_to {
+            let transport = req.transport.as_deref().unwrap_or(&to.sense);
+            if let Ok(messages) = store.owed_in_chat(
+                transport,
+                &to.conversation_id,
+                now.saturating_sub(OWED_WINDOW_MS),
+            ) {
+                for m in messages {
+                    let p = &m.payload["params"];
+                    let text = p["content_blocks"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|b| b["text"].as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let who = p["sender_external_id"].as_str().unwrap_or("someone");
+                    let text = if text.trim().is_empty() {
+                        "[attachment]"
+                    } else {
+                        &text
+                    };
+                    owed.push(format!("{who}: {text}"));
+                }
+            }
+        }
+        let owed = if owed.is_empty() {
+            String::new()
+        } else {
+            let flat = owed
+                .iter()
+                .rev()
+                .take(3)
+                .map(|s| {
+                    s.split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .chars()
+                        .take(180)
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            let line = format!(
+                "still owed ({}): {}",
+                owed.len(),
+                daemon.redactor.redact(&neutralize_turn_context_tags(&flat))
+            );
+            push_line(evidence, &line);
+            line
+        };
+        if req.session == "habit:heartbeat" {
+            push_line(
+                evidence,
+                "If nothing surprising needs attention, rest with a reason rather than inventing work.",
+            );
+        }
+        Self {
+            key: key.into(),
+            store,
+            redactor: daemon.redactor.clone(),
+            clock: daemon.clock.clone(),
+            host: daemon.sense_host(),
+            reply: req.reply_to.clone().filter(|_| req.trust >= Trust::Friend),
+            owed,
+        }
+    }
+
+    fn react(&self, name: &str, trust: Trust) -> Result<(), String> {
+        if trust < Trust::Friend {
+            return Err("a tapback needs Friend trust".into());
+        }
+        let to = self.reply.as_ref().ok_or("no message to react to")?;
+        self.host
+            .as_ref()
+            .ok_or("no sense connected")?
+            .react_to_message(to, name, &self.key)
+    }
+}
+
+impl ToolExecutor for Rest {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        vec![ToolDescriptor::new(
+            "rest",
+            "End the turn without a message. Call alone with a short reason when listening, someone else was asked, or the conversation is settled. You can still rest when you owe an answer; it stays visible. Optionally react to this message on a supported chat (Friend trust).",
+            json!({"type":"object","required":["reason"],"additionalProperties":false,
+                "properties":{
+                    "reason":{"type":"string","minLength":1,"maxLength":160,"description":"Why stay quiet? For example: already answered."},
+                    "react":{"type":"string","description":"Optional tapback, such as heart, thumbs_up or laugh. No text fallback."}
+                }}),
+        ).with_effect(if self.reply.is_some() { Effect::Write } else { Effect::Read }, false)]
+    }
+
+    fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+        let Some(reason) = call.input["reason"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.chars().count() <= 160)
+        else {
+            return ToolOutcome::error("Call rest with a reason of 1 to 160 characters.");
+        };
+        if call.input.as_object().is_some_and(|args| {
+            args.keys()
+                .any(|k| !matches!(k.as_str(), "reason" | "react"))
+        }) {
+            return ToolOutcome::error(
+                "Use only reason and optional react. A tapback can only reach this message.",
+            );
+        }
+        let reason = self
+            .redactor
+            .redact(&reason.split_whitespace().collect::<Vec<_>>().join(" "));
+        let mut result = format!("rested: {reason}");
+        let mut receipt = json!({"session":ctx.session_id, "reason":reason});
+        if let Some(value) = call.input.get("react") {
+            let Some(name) = value
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= 64)
+            else {
+                return ToolOutcome::error(
+                    "Use a short reaction name such as heart, or omit react.",
+                );
+            };
+            receipt["react"] = json!(self.redactor.redact(name));
+            match self.react(name, ctx.trust) {
+                Ok(()) => {
+                    receipt["reacted"] = json!(true);
+                    result.push_str(&format!("; reacted with {name}"));
+                }
+                Err(e) => {
+                    receipt["reacted"] = json!(false);
+                    result.push_str(&format!("; tapback not sent or unconfirmed: {e}"));
+                }
+            }
+        }
+        if let Err(e) = self
+            .store
+            .record_rest(&self.key, &receipt, self.clock.now_ms())
+        {
+            return ToolOutcome::error(format!("Could not record rest: {e}"));
+        }
+        if !self.owed.is_empty() {
+            result.push_str(&format!("; {}", self.owed));
+        }
+        ToolOutcome::ok(result)
+    }
+}
