@@ -81,7 +81,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -217,6 +217,27 @@ impl DaemonError {
 }
 
 pub type Result<T> = std::result::Result<T, DaemonError>;
+
+/// The habit every agent has unless its bundle defines `habits/ax-review.md`: a weekly review of
+/// its own surfaces' usage that ships fixes ([`surface_usage`]). `counting_since` (a UTC day)
+/// stands as its last run, so the first review comes a week after counting began.
+const AX_REVIEW_FILE: &str = "ax-review.md";
+
+fn ax_review_habit(agent: &str, counting_since: &str) -> HabitInput {
+    let frontmatter: BTreeMap<String, String> = [("title", "AX review"), ("cadence", "weekly")]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    HabitInput {
+        file: AX_REVIEW_FILE.into(),
+        title: "AX review".into(),
+        cadence: Some("weekly".into()),
+        last_run: Some(format!("{counting_since}T00:00:00Z")),
+        status: None,
+        frontmatter,
+        body: include_str!("ax_review.md").replace("{agent}", agent),
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct TurnRequest {
@@ -2102,13 +2123,14 @@ impl Daemon {
             .ok_or_else(|| DaemonError::ControlApi("daemon state initialization race".into()))
     }
 
-    /// Copies the bundle's valid `habits/*.md` definitions into the store the scheduler reads, and
+    /// Copies the bundle's valid `habits/*.md` definitions, and the built-in AX review unless the
+    /// bundle has its own `habits/ax-review.md`, into the store the scheduler reads, and
     /// retires each habit synced from a file that is gone or no longer defines a habit
     /// ([`scheduler::retire_removed_habits`]), so it stops running. Habits saved any other way
     /// stay as they are.
     fn sync_habit_store(&self, state: &SharedState, bundle: &Bundle) {
         let store = &state.arc;
-        let habits: Vec<HabitInput> = bundle
+        let mut habits: Vec<HabitInput> = bundle
             .habits
             .iter()
             .map(|h| HabitInput {
@@ -2121,6 +2143,14 @@ impl Daemon {
                 body: h.body.clone(),
             })
             .collect();
+        if !habits.iter().any(|h| h.file == AX_REVIEW_FILE) {
+            // Its first review falls a week after the ledger started counting.
+            let counting_since = surface_usage::ledger_since(store)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| ouro_arc::day_from_ms(self.clock.now_ms()));
+            habits.push(ax_review_habit(&bundle.agent.name, &counting_since));
+        }
         let failed = |e: ouro_arc::ArcError| {
             self.sink.emit(
                 TelemetryEvent::new(
