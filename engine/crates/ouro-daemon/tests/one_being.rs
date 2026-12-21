@@ -200,7 +200,7 @@ fn retried_inbound_reuses_the_decision_but_separate_unkeyed_turns_do_not() {
     let d = Daemon::open(&root).unwrap();
     let model = Recording(Mutex::new(Vec::new()));
     let mut req = TurnRequest::new("acp:one", r#"/tool rest {"reason":"listening"}"#);
-    let run = |r| {
+    let run = |r: &TurnRequest| {
         d.run_turn_unjournaled(r, &model, CancelToken::new())
             .unwrap()
     };
@@ -212,6 +212,17 @@ fn retried_inbound_reuses_the_decision_but_separate_unkeyed_turns_do_not() {
     req.inbound_key = Some(next.inbound_key.clone());
     let again = run(&req);
     assert!(ouro_core::is_silent_reply(&again.text));
+    let store = d.arc_store().unwrap();
+    store.record_rest("interrupted", &json!({"session":"acp:two","call_id":"last","reason":"listening","result":"rested: listening"}), T1430).unwrap();
+    let mut recovery = TurnRequest::new("acp:two", "Thanks!");
+    recovery.inbound_key = Some("interrupted".into());
+    assert!(ouro_core::is_silent_reply(&run(&recovery).text));
+    let history: Vec<Message> =
+        serde_json::from_str(&store.session_history_blob("acp:two").unwrap().unwrap()).unwrap();
+    assert_eq!(history[1].tool_uses()[0].0, "last");
+    assert!(
+        matches!(&history[2].content[0], ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == "last")
+    );
     assert_eq!(model.0.lock().unwrap().len(), 2);
 }
 
