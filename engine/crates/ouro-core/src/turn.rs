@@ -232,6 +232,15 @@ pub type OnHistoryCommit<'a> =
 /// [`ApprovalStage::Executing`] lease is still alive. Defaults to [`is_os_pid_alive`].
 pub type PidLiveness<'a> = &'a dyn Fn(u32) -> bool;
 
+/// This machine's stable id, from `~/.ouro-cli/machine.json`; never writes it.
+pub fn read_local_machine_id() -> Option<String> {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+    let path = std::path::Path::new(&home).join(".ouro-cli/machine.json");
+    let val: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    let id = val.get("machineId").or_else(|| val.get("machine_id"))?;
+    Some(id.as_str()?.trim().to_string()).filter(|s| !s.is_empty())
+}
+
 /// Returns a stable host identifier for the current machine, cached for the life of the process.
 pub fn local_host_id() -> &'static str {
     static HOST: OnceLock<String> = OnceLock::new();

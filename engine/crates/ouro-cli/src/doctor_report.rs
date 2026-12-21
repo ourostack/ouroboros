@@ -45,7 +45,9 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: 
             probe_senses(&mut data, |id| client.ask_sense(id, "probe"));
         }
     }
-    if let Some(peers) = ouro_daemon::senses::peers::report(daemon) {
+    let here = ouro_core::turn::read_local_machine_id();
+    use ouro_daemon::senses::peers;
+    if let Some(peers) = peers::report(daemon, here.as_deref(), &peers::probe_card) {
         if !peers_line(&peers).ok {
             data["ok"] = json!(false);
         }
@@ -136,55 +138,78 @@ impl Line {
 }
 
 /// The `peers` line: the A2A peers this agent watches on other machines. Red when one is dark,
-/// or when every peer is on this machine, since then nobody elsewhere notices this one go dark.
+/// or when none is known to be on another machine, since then nobody elsewhere may notice this
+/// one go dark. A peer's card says which machine it is on; its URL can be a local proxy.
 fn peers_line(peers: &Value) -> Line {
     let empty = Vec::new();
     let list = peers["peers"].as_array().unwrap_or(&empty);
-    let named = |p: &Value| format!("{} on {}", text(&p["name"]), text(&p["host"]));
-    let dark: Vec<String> = list
-        .iter()
-        .filter(|p| p["dark"] == json!(true))
-        .map(named)
-        .collect();
-    if let Some(first) = list.iter().find(|p| p["dark"] == json!(true)) {
-        let host = text(&first["host"]);
-        return Line {
-            area: "peers".into(),
-            ok: false,
-            says: format!(
-                "dark: {}; its agent card hasn't answered for 3 minutes or more",
-                dark.join(", ")
-            ),
-            fix: Some(format!(
-                "check `{host}` is up (`tailscale ping {host}`); if Housesitter keeps it, `housesitter status {host}` shows its screen and the recovery step"
-            )),
-            actor: Some("agent-runnable".into()),
-        };
-    }
-    let elsewhere = |p: &&Value| {
-        !matches!(
-            p["host"].as_str(),
-            Some("127.0.0.1" | "localhost" | "[::1]")
-        )
+    let local_url = |p: &Value| {
+        let host = p["host"].as_str();
+        matches!(host, Some("127.0.0.1" | "localhost" | "[::1]"))
     };
+    // A card with no machine id (an older build) leaves only the URL, and only a URL that names
+    // another host says anything.
+    let elsewhere = |p: &Value| {
+        let by_url = (p["error"].is_null() && !local_url(p)).then_some(true);
+        p["elsewhere"].as_bool().or(by_url)
+    };
+    let named = |p: &Value| match (local_url(p), elsewhere(p)) {
+        (true, Some(true)) => format!("{} on another machine", text(&p["name"])),
+        (true, Some(false)) => format!("{} on this machine", text(&p["name"])),
+        (true, None) => text(&p["name"]),
+        (false, _) => format!("{} on {}", text(&p["name"]), text(&p["host"])),
+    };
+    let join = |l: Vec<String>| l.join(", ");
+    let red = |says: String, fix: String| Line {
+        area: "peers".into(),
+        ok: false,
+        says,
+        fix: Some(fix),
+        actor: Some("agent-runnable".into()),
+    };
+    let dark: Vec<&Value> = list.iter().filter(|p| p["dark"] == json!(true)).collect();
+    if let Some(first) = dark.first() {
+        let host = text(&first["host"]);
+        return red(
+            format!(
+                "dark: {}; its agent card hasn't answered for 3 minutes or more",
+                join(dark.iter().map(|p| named(p)).collect())
+            ),
+            if local_url(first) {
+                "check the agent, or the proxy to it, behind its `url` in `state/senses/a2a/peers.json`".into()
+            } else {
+                format!(
+                    "check `{host}` is up (`tailscale ping {host}`); if Housesitter keeps it, `housesitter status {host}` shows its screen and the recovery step"
+                )
+            },
+        );
+    }
     if list.is_empty() {
         return Line::green("peers", "no A2A peers yet, so none to watch");
     }
-    if !list.iter().any(|p| elsewhere(&p)) {
-        return Line {
-            area: "peers".into(),
-            ok: false,
-            says: "no A2A peer on another machine, so no agent on another machine notices if this one goes dark".into(),
-            fix: Some("add an agent on another machine, with its `url`, to `state/senses/a2a/peers.json`, and have it list this agent too".into()),
-            actor: Some("agent-runnable".into()),
-        };
+    let (silent, answered): (Vec<&Value>, Vec<&Value>) =
+        list.iter().partition(|p| p["error"].is_string());
+    let mut unsure: Vec<String> = silent
+        .iter()
+        .map(|p| format!("{} didn't answer ({})", named(p), text(&p["error"])))
+        .collect();
+    if answered.iter().any(|p| elsewhere(p) == Some(true)) {
+        let watching = join(answered.iter().map(|p| named(p)).collect());
+        unsure.insert(0, format!("watching {watching}"));
+        return Line::green("peers", unsure.join("; "));
     }
-    Line::green(
-        "peers",
-        format!(
-            "watching {}",
-            list.iter().map(named).collect::<Vec<_>>().join(", ")
-        ),
+    let unplaced = answered.iter().filter(|p| elsewhere(p).is_none());
+    unsure
+        .extend(unplaced.map(|p| format!("{} answered without a machine id to compare", named(p))));
+    if !unsure.is_empty() {
+        return red(
+            format!("can't tell if any A2A peer is on another machine: {}", unsure.join("; ")),
+            "for a peer that didn't answer, check it is up and its `url` in `state/senses/a2a/peers.json` reaches it; for one without a machine id, run `ouro-v2 update` on its machine and check `~/.ouro-cli/machine.json` exists on both".into(),
+        );
+    }
+    red(
+        "no A2A peer on another machine, so no agent on another machine notices if this one goes dark".into(),
+        "add an agent on another machine, with its `url`, to `state/senses/a2a/peers.json`, and have it list this agent too".into(),
     )
 }
 
@@ -627,9 +652,46 @@ mod tests {
         );
         assert_eq!(dark.actor.as_deref(), Some("agent-runnable"));
 
-        let local = with(json!([{"name": "me", "host": "127.0.0.1", "dark": false}]));
+        let one = |elsewhere: Value, error: Value| {
+            with(
+                json!([{"name": "Slugger", "host": "127.0.0.1", "dark": false,
+                "elsewhere": elsewhere, "error": error}]),
+            )
+        };
+        let proxied = one(json!(true), json!(null));
+        assert!(proxied.ok);
+        assert_eq!(proxied.says, "watching Slugger on another machine");
+        let local = one(json!(false), json!(null));
         assert!(!local.ok);
         assert!(local.says.contains("no agent on another machine notices"));
+        let silent = one(json!(null), json!("connection refused"));
+        assert!(!silent.ok);
+        assert_eq!(
+            silent.says,
+            "can't tell if any A2A peer is on another machine: Slugger didn't answer (connection refused)"
+        );
+        let old = one(json!(null), json!(null));
+        assert!(!old.ok);
+        assert!(
+            old.says
+                .ends_with("Slugger answered without a machine id to compare")
+        );
+        let mixed = with(json!([
+            {"name": "Slugger", "host": "127.0.0.1", "dark": false, "elsewhere": true},
+            {"name": "Butler", "host": "sanctuary", "dark": false, "error": "timed out"},
+        ]));
+        assert!(mixed.ok);
+        assert_eq!(
+            mixed.says,
+            "watching Slugger on another machine; Butler on sanctuary didn't answer (timed out)"
+        );
+        let own_name = with(json!([
+            {"name": "me", "host": "this-mac", "dark": false, "elsewhere": false},
+        ]));
+        assert!(!own_name.ok, "a tailnet name can be this machine's own");
+        let proxy_dark = with(json!([{"name": "Slugger", "host": "127.0.0.1", "dark": true}]));
+        assert!(proxy_dark.says.starts_with("dark: Slugger;"));
+        assert!(proxy_dark.fix.unwrap().contains("the proxy to it"));
         assert!(
             with(json!([])).ok,
             "an agent with no peers yet is not a fleet on one machine"

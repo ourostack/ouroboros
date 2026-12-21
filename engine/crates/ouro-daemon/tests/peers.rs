@@ -7,7 +7,7 @@ use ouro_arc::{events_log_path, parse_iso8601_utc_ms};
 use ouro_core::ManualClock;
 use ouro_daemon::Daemon;
 use ouro_daemon::senses::peers::{
-    DARK_AFTER, Peer, Seen, check, dark_prompt, observe, peers, probe_card, spawn,
+    DARK_AFTER, Peer, Seen, check, dark_prompt, observe, peers, probe_card, report, spawn,
 };
 use serde_json::json;
 use std::cell::Cell;
@@ -59,11 +59,13 @@ fn the_peers_with_a_url_are_watched_at_their_card() {
         vec![
             Peer {
                 name: "Ouroboros".into(),
+                did: "did:key:z6MkA".into(),
                 card_url: format!("{MINI}/.well-known/agent-card.json"),
                 host: "aris-mac-mini".into(),
             },
             Peer {
                 name: "The-Butler".into(),
+                did: "did:key:z6MkB".into(),
                 card_url: "https://sanctuary.tail.ts.net:18941/.well-known/agent-card.json".into(),
                 host: "sanctuary".into(),
             },
@@ -85,6 +87,7 @@ fn the_peers_with_a_url_are_watched_at_their_card() {
 fn a_peer_is_dark_after_three_misses_and_back_when_it_answers() {
     let peer = Peer {
         name: "Ouroboros".into(),
+        did: "did:key:z6MkA".into(),
         card_url: MINI.into(),
         host: "aris-mac-mini".into(),
     };
@@ -112,6 +115,7 @@ fn a_peer_is_dark_after_three_misses_and_back_when_it_answers() {
 fn the_dark_prompt_tells_a_dead_agent_from_a_gone_machine() {
     let peer = Peer {
         name: "Ouroboros".into(),
+        did: "did:key:z6MkA".into(),
         card_url: MINI.into(),
         host: "aris-mac-mini".into(),
     };
@@ -144,11 +148,11 @@ fn a_dark_peer_wakes_the_agent_once_and_its_return_is_heard() {
     ));
     let daemon = Daemon::open(&root).unwrap().with_clock(clock);
     let mini_up = Cell::new(false);
-    let probe = |url: &str| {
-        if url.contains("aris-mac-mini") && !mini_up.get() {
+    let probe = |peer: &Peer| {
+        if peer.host.contains("aris-mac-mini") && !mini_up.get() {
             Err("connection timed out".to_string())
         } else {
-            Ok(())
+            Ok(json!({}))
         }
     };
     std::fs::create_dir_all(root.join("state/events")).unwrap();
@@ -210,7 +214,7 @@ fn a_bundle_without_peers_writes_nothing() {
     let root = bundle(dir.path(), None);
     let daemon = Daemon::open(&root).unwrap();
     assert!(
-        check(&daemon, &|_: &str| Err("unused".into()))
+        check(&daemon, &|_: &Peer| Err("unused".into()))
             .unwrap()
             .is_empty()
     );
@@ -227,61 +231,84 @@ fn the_watch_stops_when_told() {
     stop.1.notify_all();
 }
 
-#[test]
-fn the_card_probe_needs_an_answer() {
+/// Serves `card` to one request on a loopback port, as a local proxy to a peer does.
+fn serve_once(card: serde_json::Value) -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let server = std::thread::spawn(move || {
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
         use std::io::{Read, Write};
         let (mut conn, _) = listener.accept().unwrap();
         let _ = conn.read(&mut [0; 1024]).unwrap();
-        conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
-            .unwrap();
+        let body = card.to_string();
+        write!(
+            conn,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
     });
-    assert_eq!(
-        probe_card(&format!(
-            "http://127.0.0.1:{port}/.well-known/agent-card.json"
-        )),
-        Ok(())
-    );
-    server.join().unwrap();
-    assert!(
-        probe_card(&format!(
-            "http://127.0.0.1:{port}/.well-known/agent-card.json"
-        ))
-        .is_err()
-    );
+    url
 }
 
-#[test]
-fn doctor_sees_the_watched_peers_only_with_the_a2a_sense_on() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = bundle(dir.path(), Some(two_peers()));
-    assert_eq!(
-        ouro_daemon::senses::peers::report(&Daemon::open(&root).unwrap()),
-        None
-    );
+fn a2a_daemon(dir: &Path, peers: serde_json::Value) -> Daemon {
+    let root = bundle(dir, Some(peers));
     let cfg = root.join("agent.json");
     let mut agent: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
     agent["senses"]["a2a"] = json!({"enabled": true});
     std::fs::write(&cfg, agent.to_string()).unwrap();
-    let daemon = Daemon::open(&root).unwrap();
+    Daemon::open(&root).unwrap()
+}
+
+#[test]
+fn doctor_places_a_peer_by_its_card_not_its_url() {
+    let card = |did: &str, machine: &str| {
+        serve_once(json!({"did": did, "metadata": {"ouro": {"machineId": machine}}}))
+    };
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let gone = format!("http://{}", closed.local_addr().unwrap());
+    drop(closed);
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = a2a_daemon(
+        dir.path(),
+        json!([
+            {"name": "proxied", "did": "did:key:a", "url": card("did:key:a", "machine_there")},
+            {"name": "local", "did": "did:key:b", "url": card("did:key:b", "machine_here")},
+            {"name": "old", "did": "did:key:c", "url": serve_once(json!({"did": "did:key:c"}))},
+            {"name": "impostor", "did": "did:key:d", "url": card("did:key:x", "machine_there")},
+            {"name": "gone", "did": "did:key:e", "url": gone},
+        ]),
+    );
+    let got = report(&daemon, Some("machine_here"), &probe_card).unwrap();
+    let peers = got["peers"].as_array().unwrap();
+    let elsewhere: Vec<_> = peers.iter().map(|p| p["elsewhere"].as_bool()).collect();
+    assert_eq!(elsewhere, [Some(true), Some(false), None, None, None]);
+    let answered: Vec<_> = peers.iter().map(|p| p["error"].is_null()).collect();
+    assert_eq!(answered, [true, true, true, false, false]);
+    assert_eq!(peers[3]["error"], "another agent answers there (did:key:x)");
+}
+
+#[test]
+fn doctor_sees_the_watched_peers_only_with_the_a2a_sense_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let probe = |peer: &Peer| {
+        if peer.host == "sanctuary" {
+            Ok(json!({}))
+        } else {
+            Err("down".into())
+        }
+    };
+    let off = Daemon::open(bundle(dir.path(), Some(two_peers()))).unwrap();
+    assert_eq!(report(&off, None, &probe), None);
+    let daemon = a2a_daemon(dir.path(), two_peers());
     for _ in 0..DARK_AFTER {
-        check(&daemon, &|url: &str| {
-            if url.contains("sanctuary") {
-                Ok(())
-            } else {
-                Err("down".into())
-            }
-        })
-        .unwrap();
+        check(&daemon, &probe).unwrap();
     }
     assert_eq!(
-        ouro_daemon::senses::peers::report(&daemon),
+        report(&daemon, None, &probe),
         Some(json!({"peers": [
-            {"name": "Ouroboros", "host": "aris-mac-mini", "dark": true},
-            {"name": "The-Butler", "host": "sanctuary", "dark": false},
+            {"name": "Ouroboros", "host": "aris-mac-mini", "dark": true, "elsewhere": null, "error": null},
+            {"name": "The-Butler", "host": "sanctuary", "dark": false, "elsewhere": null, "error": null},
         ]}))
     );
 }
