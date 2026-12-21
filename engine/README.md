@@ -128,7 +128,8 @@ ouro-v2 lease move studio --agent me            # move it by hand
 - **What it needs:** ssh both ways without a password, git access to the bundle's `origin` from every machine, this build on both, and the agent's vault or provider sign-in on the standby. `join` checks each one and says what is missing.
 - **Which machine runs it:** `ouro-v2 up --foreground`, which launchd keeps running on every machine, asks for the lease before it opens the bundle. The lease is the ref `refs/ouro/lease` on the bundle's git remote, moved only by compare-and-swap. A standby has no daemon, so no sense, habit or write happens there.
 - **Settings** are in `agent.json` under `presence`: `machines` (home first; the order is the preference), `takeoverSeconds` (180) and `handbackSeconds` (300). A machine's `cannot` names the senses, MCP servers and other work it can't do, with the reason: they are off while it runs the agent, and the agent is told.
-- **What can go wrong:** a machine that can't reach the git remote keeps running the agent if it already was, so an outage there takes nothing down. If it can't reach any standby either, a standby may take over while it still runs, until it sees the lease again. The database it had by then is kept in `state/superseded/`.
+- **What can go wrong:** a machine that can't reach the git remote keeps running the agent if it already was, so an outage there takes nothing down. If it can't reach any standby either, a standby may take over while it still runs, until it sees the lease again. What it had that the others lack is kept in `state/superseded/` when it comes back.
+- **Stopping it for good:** `ouro-v2 down` on the machine that runs it only moves it: a standby takes over three minutes later. Stop it on the standbys first.
 
 ### Run via distroless container
 

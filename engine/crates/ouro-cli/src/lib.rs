@@ -823,10 +823,6 @@ const COMMANDS: &[Command] = &[
             Flag::str_opt("as", "This machine's name, as the other one reaches it over ssh (default: its short hostname)"),
             Flag::str_opt("cannot", "Senses, MCP servers and other work this machine can't do for the agent, each with its reason: \"teams=no Teams sign-in here; github=no work account\""),
             Flag::bool_opt("no-service", "Leave out the launchd job; run `up --foreground` under your own service manager"),
-            SYNTHETIC,
-            CRED_FILE,
-            CRED_STDIN,
-            ALLOW_ENV,
         ],
         refusals: &["join_failed"],
         example: "ouro-v2 lease join --agent me --from mac-mini --json",
@@ -1903,8 +1899,9 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         let mut moving = None;
         while !server.is_stopped() {
             // Another machine holds the lease now: finish the turns under way, then stop.
-            if lost.load(Ordering::SeqCst)
-                && (moving.get_or_insert_with(Instant::now).elapsed() > lease::FINISH
+            let finish = lost.load(Ordering::SeqCst);
+            if finish > 0
+                && (moving.get_or_insert_with(Instant::now).elapsed().as_secs() > finish
                     || daemon.active_turns(sense_host.as_deref()).is_empty())
             {
                 break;
@@ -3185,7 +3182,7 @@ fn execute(
         }
         Err(Err(usage)) => return Err(usage),
     };
-    if let Some(answer) = lease::before(p, &bundle_dir) {
+    if let Some(answer) = lease::before(p, &bundle_dir, stdin) {
         return Ok(answer);
     }
     let daemon = match Daemon::open(&bundle_dir) {

@@ -124,6 +124,8 @@ pub struct Role {
     pub home: String,
     /// The handover this machine last served under, so its state is not replaced on a restart.
     pub served: u64,
+    /// The latest handover this machine has seen.
+    pub saw: u64,
     /// When this machine's copy was last level with the holder.
     pub synced_at_ms: u64,
     /// What is in the way, when something is.

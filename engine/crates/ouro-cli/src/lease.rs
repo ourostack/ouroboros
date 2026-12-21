@@ -10,11 +10,13 @@
 //! - **Sync.** A standby pulls from the holder over ssh every third of `takeoverSeconds`: a
 //!   checked backup of the live database, then the rest of the bundle with rsync.
 //! - **Takeover.** When the holder has been silent for `takeoverSeconds`, a standby with a copy
-//!   takes the lease. Silent means both that no pull worked and that the ref has not moved: a
-//!   holder some standby has stopped pulling from moves the ref itself, so a standby that is only
-//!   cut off from the holder's network leaves it alone.
+//!   takes the lease, if the agent's model can start there. Silent means both that its daemon did
+//!   not answer and that the ref has not moved: a holder some standby has stopped pulling from
+//!   moves the ref itself, so a standby that can't reach it, or can't copy, leaves it alone.
 //! - **One last pull.** A new holder first waits for the old one to stop and pulls its final
 //!   state. When the old machine can't be reached it goes on with the copy it has.
+//! - **Serving.** The last step before the agent starts is one more swap that marks the lease
+//!   served. A machine that lost the lease while it was copying fails there.
 //! - **Handback.** A machine nearer the top of the list takes the agent back once it has stayed
 //!   in sync for `handbackSeconds`.
 //!
@@ -26,11 +28,12 @@ use crate::ax::{
     AxErrorShape, AxRef, EXIT_ERROR, OutcomeBuilder, Postcondition, TOOL_NAME, error_line,
     next_step,
 };
-use crate::{COMMANDS, ExecResult, Parsed, Usage, arg, flag, has, model_for, user_home_dir};
+use crate::{
+    COMMANDS, ExecResult, Parsed, Usage, arg, flag, has, model_for, parse_lane, user_home_dir,
+};
 use ouro_arc::{bundle_db_path, format_iso8601_utc};
 use ouro_core::{Clock, OsRng, SystemClock, random_hex};
 use ouro_daemon::{Daemon, heart::scheduler::read_local_machine_id};
-use ouro_mind::LaneName;
 use ouro_mind::lease::{Machine, Role, Roster};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -40,7 +43,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const REF: &str = "refs/ouro/lease";
@@ -57,7 +60,11 @@ const LONG: Duration = Duration::from_secs(15 * 60);
 /// How long a new holder waits for the old one to finish its turns and stop.
 const DRAIN: Duration = Duration::from_secs(180);
 /// How long the old holder lets its turns run before it stops.
-pub(crate) const FINISH: Duration = Duration::from_secs(120);
+const FINISH: Duration = Duration::from_secs(120);
+/// The same after the holder was silent, when the new one waits for it only briefly.
+const FINISH_SILENT: Duration = Duration::from_secs(15);
+/// How long a new holder tries to copy the last state from a machine that answers.
+const COPY: Duration = Duration::from_secs(10 * 60);
 /// What stays on its own machine: the live database (sent as a checked backup instead), sockets,
 /// this machine's role, its logs, its processes and the copies it keeps.
 const LOCAL: [&str; 12] = [
@@ -117,10 +124,14 @@ fn run(mut command: Command, stdin: Option<&str>, limit: Duration) -> Result<Str
         return Ok(read(&mut out));
     }
     let said = read(&mut err);
-    let last = said.lines().rev().find(|l| !l.trim().is_empty());
+    let said = said.trim();
     Err(format!(
         "{name}: {}",
-        last.map_or_else(|| status.to_string(), |l| l.trim().into())
+        if said.is_empty() {
+            status.to_string()
+        } else {
+            said.into()
+        }
     ))
 }
 
@@ -152,9 +163,14 @@ fn rsync(from: String, to: &Path, more: &[String]) -> Result<(), String> {
     c.args(more).arg(from).arg(to);
     match run(c, None, LONG) {
         // A file the agent removed while it was being copied; the next pull settles it.
-        Err(why) if !why.contains("vanished") => Err(why),
+        Err(why) if !why.lines().all(gone) => Err(why),
         _ => Ok(()),
     }
+}
+
+/// Whether a line rsync printed only says that a file is no longer there.
+fn gone(line: &str) -> bool {
+    line.contains("vanished") || line.contains("No such file or directory")
 }
 
 fn now_ms() -> u64 {
@@ -169,7 +185,12 @@ struct Lease {
     /// Counts handovers.
     epoch: u64,
     machine: String,
+    /// Whether `machine` has started the agent under this handover.
+    served: bool,
+    /// The machine that served last before this handover: it has the newest state until then.
     from: Option<String>,
+    /// The machine before was silent, so nobody could wait for it.
+    silent: bool,
     at_ms: u64,
     why: String,
 }
@@ -199,7 +220,9 @@ fn read_lease(root: &Path) -> Result<Option<Lease>, String> {
         oid: oid.into(),
         epoch: v["epoch"].as_u64().unwrap_or(0),
         machine: machine.into(),
+        served: v["served"] == json!(true),
         from: v["from"].as_str().map(str::to_string),
+        silent: v["silent"] == json!(true),
         at_ms: v["at_ms"].as_u64().unwrap_or(0),
         why: v["why"].as_str().unwrap_or_default().into(),
     }))
@@ -208,8 +231,8 @@ fn read_lease(root: &Path) -> Result<Option<Lease>, String> {
 /// Puts `next` in place of `seen`. Fails, changing nothing, when the ref has moved since.
 fn swap(root: &Path, seen: Option<&Lease>, next: &Lease) -> Result<(), String> {
     let body = json!({
-        "epoch": next.epoch, "machine": next.machine, "from": next.from,
-        "at_ms": next.at_ms, "why": next.why, "beat_ms": now_ms(),
+        "epoch": next.epoch, "machine": next.machine, "served": next.served,
+        "from": next.from, "silent": next.silent, "at_ms": next.at_ms, "why": next.why, "beat_ms": now_ms(),
     });
     let tree = git(root, &["mktree"], Some(""))?;
     let commit = git(root, &["commit-tree", &tree, "-m", &body.to_string()], None)?;
@@ -229,7 +252,29 @@ fn swap(root: &Path, seen: Option<&Lease>, next: &Lease) -> Result<(), String> {
 }
 
 /// Hands the lease to `to`.
-fn hand_over(root: &Path, seen: Option<&Lease>, to: &Machine, why: &str) -> Result<(), String> {
+fn hand_over(
+    root: &Path,
+    seen: Option<&Lease>,
+    to: &Machine,
+    why: &str,
+    silent: bool,
+) -> Result<(), String> {
+    // A planned move only needs the same handover: the holder may have beaten since. A takeover
+    // needs the very commit it saw, so one beat from the holder stops it.
+    let fresh = match seen {
+        Some(seen) if !silent => {
+            read_lease(root)?.filter(|l| l.epoch == seen.epoch && l.machine == seen.machine)
+        }
+        _ => None,
+    };
+    let seen = fresh.as_ref().or(seen);
+    let newest = seen.and_then(|l| {
+        if l.served {
+            Some(l.machine.clone())
+        } else {
+            l.from.clone()
+        }
+    });
     swap(
         root,
         seen,
@@ -237,7 +282,9 @@ fn hand_over(root: &Path, seen: Option<&Lease>, to: &Machine, why: &str) -> Resu
             oid: String::new(),
             epoch: seen.map_or(1, |l| l.epoch + 1),
             machine: to.id.clone(),
-            from: seen.map(|l| l.machine.clone()).filter(|m| *m != to.id),
+            served: false,
+            from: newest.filter(|m| *m != to.id),
+            silent,
             at_ms: now_ms(),
             why: why.into(),
         },
@@ -272,10 +319,13 @@ impl Here {
         &self.roster.machines[self.at]
     }
 
-    fn machine(&self, id: &str) -> Result<&Machine, String> {
-        let at = self.roster.position(id);
-        at.map(|i| &self.roster.machines[i])
-            .ok_or_else(|| format!("the lease names {id}, which is not in presence.machines"))
+    fn machine(&self, id: &str) -> Option<&Machine> {
+        self.roster.position(id).map(|i| &self.roster.machines[i])
+    }
+
+    /// The machine's name, or its id when the roster no longer has it.
+    fn name<'a>(&'a self, id: &'a str) -> &'a str {
+        self.machine(id).map_or(id, |m| &m.name)
     }
 
     fn others(&self) -> impl Iterator<Item = &Machine> {
@@ -292,27 +342,100 @@ impl Here {
         Duration::from_millis((self.roster.takeover_seconds * 1000 / share).max(200))
     }
 
-    fn role(&self, holder: &Machine) -> Role {
-        Role {
+    /// Changes this machine's role file.
+    fn note(&self, runs_on: &str, change: impl FnOnce(&mut Role)) -> Result<(), String> {
+        let mut role = Role {
             machine: self.me().name.clone(),
-            runs_on: holder.name.clone(),
+            runs_on: runs_on.into(),
             home: self.roster.machines[0].name.clone(),
             cannot: self.me().cannot.clone(),
             ..Role::read(&self.root)
-        }
+        };
+        change(&mut role);
+        write_role(&self.root, &role)
     }
 
-    /// Records that this machine runs the agent under `lease`.
-    fn serve(&self, lease: &Lease) -> Result<(), String> {
-        Role {
-            holder: true,
-            served: lease.epoch,
-            synced_at_ms: 0,
-            problem: None,
-            ..self.role(self.me())
-        }
-        .write(&self.root)
-        .map_err(|e| format!("cannot write state/lease.json: {e}"))
+    /// Takes the lease for this machine, once `can_start` says the agent would run here.
+    fn take(
+        &self,
+        seen: &Lease,
+        why: &str,
+        silent: bool,
+        can_start: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<(), String> {
+        can_start().map_err(|e| format!("this machine would take over, but {e}"))?;
+        // Written before the swap: after a power cut during a git outage, the old holder reads
+        // here that the lease may have moved on.
+        self.note(self.name(&seen.machine), |r| r.saw = seen.epoch + 1)?;
+        hand_over(&self.root, Some(seen), self.me(), why, silent)
+    }
+
+    /// Marks the lease served and records it here. Fails when the lease moved on meanwhile.
+    fn serve(&self, epoch: u64) -> Result<(), String> {
+        let now = read_lease(&self.root)?
+            .filter(|l| l.machine == self.me().id && l.epoch == epoch)
+            .ok_or("another machine took the lease")?;
+        swap(
+            &self.root,
+            Some(&now),
+            &Lease {
+                served: true,
+                ..now.clone()
+            },
+        )?;
+        self.note(&self.me().name, |r| {
+            r.holder = true;
+            r.served = epoch;
+            r.saw = epoch;
+            r.synced_at_ms = 0;
+            r.problem = None;
+        })
+    }
+
+    /// Runs `work` while beating the lease, so no other standby takes this machine for silent.
+    fn beating<T>(&self, epoch: u64, work: impl FnOnce() -> T) -> T {
+        let done = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let mut last = Instant::now();
+                while !done.load(Ordering::SeqCst) {
+                    if last.elapsed() > self.tick(6) {
+                        if let Ok(Some(now)) = read_lease(&self.root)
+                            && now.machine == self.me().id
+                            && now.epoch == epoch
+                        {
+                            let _ = swap(&self.root, Some(&now), &now);
+                        }
+                        last = Instant::now();
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            });
+            let result = work();
+            done.store(true, Ordering::SeqCst);
+            result
+        })
+    }
+
+    /// A machine's role and how many seconds ago its copy was level, by its own clock.
+    fn role_of(&self, m: &Machine) -> Result<(Role, Option<u64>), String> {
+        let (role, now) = if m.id == self.me().id {
+            (Role::read(&self.root), now_ms() / 1000)
+        } else {
+            let said = self.ask(m, "cat \"$B/state/lease.json\" && echo && date +%s", SHORT)?;
+            let (role, now) = said
+                .trim()
+                .rsplit_once('\n')
+                .ok_or("it has no state/lease.json")?;
+            (
+                serde_json::from_str::<Role>(role).map_err(|e| format!("state/lease.json: {e}"))?,
+                now.trim()
+                    .parse()
+                    .map_err(|_| "it did not say its time".to_string())?,
+            )
+        };
+        let level = (role.synced_at_ms > 0).then(|| now.saturating_sub(role.synced_at_ms / 1000));
+        Ok((role, level))
     }
 
     /// When `machine` last pulled this machine's state, for the holder.
@@ -332,72 +455,116 @@ impl Here {
     }
 }
 
+/// Why a pull did not happen.
 enum Pull {
-    /// The holder's daemon is in the other state: down for a routine pull, up for a last one.
+    /// The other machine did not answer.
+    Silent(String),
+    /// Its daemon is in the other state: down for a routine pull, up for a last one.
     Not(&'static str),
-    Failed(String),
+    /// It answered, and the copy failed.
+    Copy(String),
 }
 
 impl std::fmt::Display for Pull {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Not(what) => write!(f, "its daemon is {what}"),
-            Self::Failed(why) => f.write_str(why),
+            Self::Silent(why) | Self::Copy(why) => f.write_str(why),
         }
-    }
-}
-
-impl From<String> for Pull {
-    fn from(why: String) -> Self {
-        Self::Failed(why)
     }
 }
 
 /// Makes this machine's copy level with `from`: a routine pull from a running holder, or with
 /// `last` the final one, once its daemon has stopped.
 fn pull(here: &Here, from: &Machine, last: bool) -> Result<(), Pull> {
-    let root = &here.root;
     let data = |text: &str| -> Result<Value, String> {
         let v: Value = serde_json::from_str(text.trim())
             .map_err(|_| format!("{} answered without JSON", from.name))?;
         Ok(v["data"].clone())
     };
-    let mark = format!(
-        "mkdir -p \"$B/state/pulled\" && touch \"$B/state/pulled/{}\" && ",
-        here.me().id
-    );
-    let status = "\"$O\" status --bundle \"$B\" --json";
-    let up =
-        data(&here.ask(from, &format!("{mark}{status}"), SHORT)?)?["daemon_running"] == json!(true);
+    let status = here
+        .ask(from, "\"$O\" status --bundle \"$B\" --json", SHORT)
+        .and_then(|t| data(&t))
+        .map_err(Pull::Silent)?;
+    let up = status["daemon_running"] == json!(true);
     if up == last {
         return Err(Pull::Not(if up { "still running" } else { "not running" }));
     }
-    let backup = "rm -f \"$B/state/replica.db\" && \"$O\" backup --bundle \"$B\" --out \"$B/state/replica.db\" --json";
-    let receipt = data(&here.ask(from, backup, LONG)?)?;
-    let mut more = vec!["--delete".to_string()];
-    more.extend(LOCAL.iter().map(|path| format!("--exclude={path}")));
-    rsync(format!("{}:{}/", from.ssh, from.bundle), root, &more)?;
-    if receipt["db_present"] == json!(true) {
-        let copy = root.join("state/replica.db");
-        rsync(
-            format!("{}:{}/state/replica.db", from.ssh, from.bundle),
-            &copy,
-            &[],
-        )?;
-        replace_database(root, &copy, receipt["sha256"].as_str().unwrap_or_default())?;
+    let copy = || -> Result<(), String> {
+        let root = &here.root;
+        // What this machine wrote as the holder and may never have sent is kept, not overwritten.
+        let role = Role::read(root);
+        let superseded = root.join("state/superseded");
+        let keep = (role.synced_at_ms == 0 && role.served > 0)
+            .then(|| superseded.join(format!("{:06}/{}", role.served, now_ms())));
+        let backup = "rm -f \"$B/state/replica.db\" && \"$O\" backup --bundle \"$B\" --out \"$B/state/replica.db\" --json";
+        let receipt = data(&here.ask(from, backup, LONG)?)?;
+        let mut more = vec!["--delete".to_string()];
+        more.extend(LOCAL.iter().map(|path| format!("--exclude={path}")));
+        if let Some(keep) = &keep {
+            fs::create_dir_all(keep).map_err(|e| format!("{}: {e}", keep.display()))?;
+            more.push("--backup".into());
+            more.push(format!("--backup-dir={}", keep.display()));
+        }
+        rsync(format!("{}:{}/", from.ssh, from.bundle), root, &more)?;
+        if receipt["db_present"] == json!(true) {
+            let copy = root.join("state/replica.db");
+            rsync(
+                format!("{}:{}/state/replica.db", from.ssh, from.bundle),
+                &copy,
+                &[],
+            )?;
+            replace_database(
+                root,
+                &copy,
+                receipt["sha256"].as_str().unwrap_or_default(),
+                keep.as_deref(),
+            )?;
+        }
+        here.note(&from.name, |r| {
+            r.synced_at_ms = now_ms();
+            r.problem = None;
+        })?;
+        if keep.is_some() {
+            keep_newest(&superseded, 3);
+        }
+        // Tells the holder that this machine is level, so it need not beat for it.
+        let mark = format!(
+            "mkdir -p \"$B/state/pulled\" && touch \"$B/state/pulled/{}\"",
+            here.me().id
+        );
+        here.ask(from, &mark, SHORT).map(drop)
+    };
+    copy().map_err(Pull::Copy)
+}
+
+/// Leaves the `count` folders in `dir` whose names sort last.
+fn keep_newest(dir: &Path, count: usize) {
+    let mut all: Vec<PathBuf> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|f| f.path())
+        .collect();
+    all.sort();
+    for old in all.iter().rev().skip(count) {
+        let _ = fs::remove_dir_all(old);
     }
-    Role {
-        synced_at_ms: now_ms(),
-        problem: None,
-        ..here.role(from)
-    }
-    .write(root)
-    .map_err(|e| Pull::Failed(format!("cannot write state/lease.json: {e}")))
+}
+
+fn write_role(root: &Path, role: &Role) -> Result<(), String> {
+    role.write(root)
+        .map_err(|e| format!("cannot write state/lease.json: {e}"))
 }
 
 /// Puts the checked `copy` in place of `state/ouro.db`. No daemon runs here, so nothing has it
-/// open. A database this machine wrote as the holder is moved to `state/superseded/` first.
-fn replace_database(root: &Path, copy: &Path, sha256: &str) -> Result<(), String> {
+/// open. The database it replaces goes to `keep` when there is one.
+fn replace_database(
+    root: &Path,
+    copy: &Path,
+    sha256: &str,
+    keep: Option<&Path>,
+) -> Result<(), String> {
     let put = || -> std::io::Result<()> {
         let mut hasher = Sha256::new();
         std::io::copy(&mut fs::File::open(copy)?, &mut hasher)?;
@@ -415,13 +582,10 @@ fn replace_database(root: &Path, copy: &Path, sha256: &str) -> Result<(), String
         let beside = |suffix: &str| PathBuf::from(format!("{}{suffix}", live.display()));
         let incoming = beside(".incoming");
         fs::copy(copy, &incoming)?;
-        if Role::read(root).synced_at_ms == 0 && live.exists() {
-            let kept = root.join("state/superseded");
-            let _ = fs::remove_dir_all(&kept);
-            fs::create_dir_all(&kept)?;
-            for suffix in ["-wal", "-shm", ""] {
+        if let Some(keep) = keep.filter(|_| live.exists()) {
+            for suffix in ["", "-wal"] {
                 if beside(suffix).exists() {
-                    fs::rename(beside(suffix), kept.join(format!("ouro.db{suffix}")))?;
+                    fs::copy(beside(suffix), keep.join(format!("ouro.db{suffix}")))?;
                 }
             }
         }
@@ -435,42 +599,49 @@ fn replace_database(root: &Path, copy: &Path, sha256: &str) -> Result<(), String
     put().map_err(|e| format!("could not take in the holder's database: {e}"))
 }
 
-/// The new holder's last pull from `from`. Beats the lease while it waits, so no other standby
-/// takes this machine for silent. An error means the lease is gone.
-fn take_in(here: &Here, lease: &mut Lease, from: &Machine) -> Result<(), String> {
+/// The new holder's last pull from `from`. An error means the lease is gone.
+fn take_in(here: &Here, epoch: u64, from: &Machine) -> Result<(), String> {
     let started = Instant::now();
     let mut missed = 0;
     loop {
-        match pull(here, from, true) {
+        let on_with_copy = match here.beating(epoch, || pull(here, from, true)) {
             Ok(()) => return Ok(()),
-            Err(Pull::Not(_)) if started.elapsed() > DRAIN => {
-                say(&format!(
-                    "{} did not stop by itself; stopping it",
-                    from.name
-                ));
-                let _ = here.ask(from, "\"$O\" down --bundle \"$B\" --json", SHORT);
-                missed += 1;
+            // It answers and still runs the agent: never start beside it.
+            Err(Pull::Not(_)) => {
+                missed = 0;
+                if started.elapsed() > DRAIN {
+                    say(&format!(
+                        "{} did not stop by itself; stopping it",
+                        from.name
+                    ));
+                    let _ = here.ask(from, "\"$O\" down --bundle \"$B\" --json", SHORT);
+                }
+                false
             }
-            Err(Pull::Not(_)) => {}
-            Err(Pull::Failed(why)) => {
-                say(&format!("last pull from {}: {why}", from.name));
-                missed += 1;
+            Err(Pull::Copy(why)) => {
+                missed = 0;
+                say(&format!("last copy from {}: {why}", from.name));
+                started.elapsed() > COPY
             }
-        }
-        // Long enough for an old holder that is only cut off from here to look at the ref and stop.
-        if missed >= 3 && started.elapsed() > here.tick(4) {
+            // Three in a row, over long enough for an old holder that is only cut off from here
+            // to look at the ref and stop.
+            Err(Pull::Silent(why)) => {
+                missed += 1;
+                say(&format!("last copy from {}: {why}", from.name));
+                missed >= 3 && started.elapsed() > here.tick(6) + FINISH_SILENT.min(here.tick(6))
+            }
+        };
+        if on_with_copy {
             say(&format!(
-                "{} can't be reached; going on with this machine's copy",
+                "going on with this machine's copy; what {} had since stays there, in state/superseded once it is back",
                 from.name
             ));
             return Ok(());
         }
-        if let Some(now) = read_lease(&here.root).ok().flatten() {
-            if now.machine != lease.machine || now.epoch != lease.epoch {
-                return Err("another machine took the lease".into());
-            }
-            let _ = swap(&here.root, Some(&now), &now);
-            *lease = now;
+        if let Ok(now) = read_lease(&here.root)
+            && !now.is_some_and(|l| l.machine == here.me().id && l.epoch == epoch)
+        {
+            return Err("another machine took the lease".into());
         }
         std::thread::sleep(here.tick(60));
     }
@@ -489,195 +660,248 @@ fn stands_by(root: &Path) -> bool {
     Role::path(root).exists() && !Role::read(root).holder
 }
 
+/// Whether this machine may start an agent whose `agent.json` lists no other machine. One that was
+/// never replicated always may. Otherwise another machine may still be running it.
+fn alone(root: &Path) -> Result<(), String> {
+    if !Role::path(root).exists() {
+        return Ok(());
+    }
+    let id = read_local_machine_id().unwrap_or_default();
+    match read_lease(root) {
+        Ok(Some(l)) if l.machine == id => Ok(()),
+        Ok(Some(l)) => Err(format!(
+            "agent.json lists no other machine, but {} holds the lease",
+            l.machine
+        )),
+        _ if Role::read(root).holder => Ok(()),
+        _ => Err("this is a standby's copy, and its agent.json lists no other machine".into()),
+    }
+}
+
+/// What a standby does after one look at the lease.
+enum Next {
+    Serve,
+    LookAgain,
+    Wait(Option<String>),
+}
+
 /// Returns once this machine may run the agent: at once when the agent has no other machine,
 /// otherwise when this machine holds the lease and has the newest state it can get.
-fn wait_for_lease(root: &Path) -> Result<(), String> {
+fn wait_for_lease(
+    root: &Path,
+    can_start: &mut dyn FnMut() -> Result<(), String>,
+) -> Result<(), String> {
+    let readable =
+        |text: String| serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')).is_ok();
+    if !fs::read_to_string(root.join("agent.json")).is_ok_and(readable) {
+        // Opening the bundle fails on this next, and says why.
+        return Ok(());
+    }
     let Some(mut here) = Here::open(root)? else {
-        // A standby's copy never starts by itself, even when its agent.json names no machines.
-        return if stands_by(root) {
-            Err("this is a standby's copy, and its agent.json lists no other machine".into())
-        } else {
-            Ok(())
-        };
+        return alone(root);
     };
-    let mut role = Role::read(root);
-    let held = role.holder;
-    role.holder = false;
-    role.write(root)
-        .map_err(|e| format!("cannot write state/lease.json: {e}"))?;
+    here.note(&Role::read(root).runs_on, |r| r.holder = false)?;
+    let mut watch = Watch {
+        seen: String::new(),
+        alive: Instant::now(),
+        level_since: None,
+    };
     let mut said = String::new();
-    // The last sign of life from the holder, and since when every pull has worked.
-    let (mut seen, mut alive) = (String::new(), Instant::now());
-    let mut level_since: Option<Instant> = None;
     loop {
-        let problem = match read_lease(root) {
-            Ok(None) if here.at == 0 => hand_over(root, None, here.me(), "first start")
-                .err()
-                .or_else(|| Some(String::new())),
-            Ok(None) => Some(format!(
-                "no machine holds the lease yet; start the agent on {} first",
-                here.roster.machines[0].name
-            )),
-            Ok(Some(mut lease)) if lease.machine == here.me().id => {
-                let from = lease
-                    .from
-                    .clone()
-                    .filter(|_| Role::read(root).served != lease.epoch);
-                let taken = match from.as_deref().map(|id| here.machine(id)) {
-                    Some(Ok(from)) => take_in(&here, &mut lease, from),
-                    _ => Ok(()),
-                };
-                match taken {
-                    Ok(()) => {
-                        // The last pull may have brought a newer agent.json.
-                        here = Here::open(root)?.unwrap_or(here);
-                        here.serve(&lease)?;
-                        say(&format!(
-                            "{} runs the agent ({})",
-                            here.me().name,
-                            lease.why
-                        ));
-                        return Ok(());
-                    }
-                    Err(why) => Some(why),
-                }
-            }
-            Ok(Some(lease)) => match here.machine(&lease.machine) {
-                Err(why) => Some(why),
-                Ok(holder) => {
-                    if seen != lease.oid {
-                        seen.clone_from(&lease.oid);
-                        alive = Instant::now();
-                    }
-                    let why = match pull(&here, holder, false) {
-                        Ok(()) => {
-                            alive = Instant::now();
-                            let since = *level_since.get_or_insert(alive);
-                            let nearer = here.roster.position(&lease.machine) > Some(here.at);
-                            (nearer && since.elapsed().as_secs() >= here.roster.handback_seconds)
-                                .then(|| format!("{} is back and in sync", here.me().name))
-                        }
-                        Err(why) => {
-                            level_since = None;
-                            let quiet = alive.elapsed().as_secs() >= here.roster.takeover_seconds;
-                            let problem = format!("can't pull from {}: {why}", holder.name);
-                            if !quiet || Role::read(root).synced_at_ms == 0 {
-                                note(&here, holder, &problem, &mut said);
-                                None
-                            } else {
-                                Some(format!(
-                                    "{} has been silent for {} s: {why}",
-                                    holder.name,
-                                    alive.elapsed().as_secs()
-                                ))
-                            }
-                        }
-                    };
-                    match why {
-                        // Won or lost, the next look at the ref says who runs the agent.
-                        Some(why) => {
-                            say(&why);
-                            let _ =
-                                hand_over(root, Some(&lease), here.me(), &why).map_err(|e| say(&e));
-                            Some(String::new())
-                        }
-                        None => None,
-                    }
-                }
-            },
-            // The git remote is out. A machine that was running the agent goes on if every other
-            // one says it is standing by.
-            Err(why) => {
-                let stands_by = |m: &Machine| {
-                    here.ask(m, "cat \"$B/state/lease.json\"", SHORT)
-                        .ok()
-                        .and_then(|t| serde_json::from_str::<Role>(&t).ok())
-                        .is_some_and(|r| !r.holder)
-                };
-                if held && here.others().all(stands_by) {
-                    role.holder = true;
-                    role.write(root)
-                        .map_err(|e| format!("cannot write state/lease.json: {e}"))?;
-                    say(&format!(
-                        "the lease can't be read ({why}); every other machine stands by, so this one goes on"
-                    ));
-                    return Ok(());
-                }
-                Some(format!("can't read the lease: {why}"))
-            }
+        let problem = match look(&here, &mut watch, can_start) {
+            Next::Serve => return Ok(()),
+            Next::LookAgain => continue,
+            Next::Wait(problem) => problem,
         };
-        match problem {
-            Some(p) if p.is_empty() => continue,
-            Some(p) => note(&here, here.me(), &p, &mut said),
-            None => {}
+        if let Some(problem) = problem {
+            here.note(&Role::read(root).runs_on, |r| {
+                r.problem = Some(problem.clone())
+            })?;
+            if said != problem {
+                say(&problem);
+                said = problem;
+            }
         }
         std::thread::sleep(here.tick(3));
-        // The roster itself is synced; keep the last good one while a new one can't be read.
-        if let Ok(Some(now)) = Here::open(root) {
-            here = now;
+        // The roster is synced too. A machine it no longer lists stops standing by; one that
+        // can't read it goes on with the last it could.
+        match Here::open(root) {
+            Ok(Some(now)) => here = now,
+            Ok(None) => return Err("agent.json no longer lists other machines".into()),
+            Err(why) if Roster::read(root).is_ok() => return Err(why),
+            Err(_) => {}
         }
     }
 }
 
-/// Keeps `problem` in `state/lease.json`, and logs it once.
-fn note(here: &Here, holder: &Machine, problem: &str, said: &mut String) {
-    let role = Role::read(&here.root);
-    let _ = Role {
-        problem: Some(problem.into()),
-        runs_on: if holder.id == here.me().id {
-            role.runs_on.clone()
-        } else {
-            holder.name.clone()
-        },
-        ..here.role(holder)
+/// What a standby remembers between looks.
+struct Watch {
+    /// The ref's commit at the last look.
+    seen: String,
+    /// The holder's last sign of life.
+    alive: Instant,
+    /// Since when every pull has worked.
+    level_since: Option<Instant>,
+}
+
+fn look(here: &Here, watch: &mut Watch, can_start: &mut dyn FnMut() -> Result<(), String>) -> Next {
+    let root = &here.root;
+    let role = Role::read(root);
+    let lease = match read_lease(root) {
+        Ok(Some(lease)) => lease,
+        Ok(None) if here.at == 0 => {
+            return match hand_over(root, None, here.me(), "first start", false) {
+                Ok(()) => Next::LookAgain,
+                Err(why) => Next::Wait(Some(why)),
+            };
+        }
+        Ok(None) => {
+            return Next::Wait(Some(format!(
+                "no machine holds the lease yet; start the agent on {} first",
+                here.roster.machines[0].name
+            )));
+        }
+        Err(why) => return without_git(here, &role, &why),
+    };
+    let _ = here.note(here.name(&lease.machine), |r| r.saw = lease.epoch);
+    if lease.machine == here.me().id {
+        let from = lease.from.as_deref().filter(|_| !lease.served);
+        if let Some(from) = from.and_then(|id| here.machine(id))
+            && let Err(why) = take_in(here, lease.epoch, from)
+        {
+            return Next::Wait(Some(why));
+        }
+        // The last pull may have brought a newer agent.json.
+        let now = Here::open(root).ok().flatten();
+        return match now.as_ref().unwrap_or(here).serve(lease.epoch) {
+            Ok(()) => {
+                say(&format!(
+                    "{} runs the agent ({})",
+                    here.me().name,
+                    lease.why
+                ));
+                Next::Serve
+            }
+            Err(why) => Next::Wait(Some(why)),
+        };
     }
-    .write(&here.root);
-    if said != problem {
-        say(problem);
-        problem.clone_into(said);
+
+    if watch.seen != lease.oid {
+        watch.seen.clone_from(&lease.oid);
+        watch.alive = Instant::now();
+    }
+    let holder = here.name(&lease.machine);
+    let pulled = match here.machine(&lease.machine) {
+        Some(m) => pull(here, m, false),
+        None => Err(Pull::Silent("it is not in presence.machines".into())),
+    };
+    let (why, silent) = match pulled {
+        Ok(()) => {
+            watch.alive = Instant::now();
+            let since = *watch.level_since.get_or_insert(watch.alive);
+            let nearer = here.roster.position(&lease.machine) > Some(here.at);
+            if !nearer || since.elapsed().as_secs() < here.roster.handback_seconds {
+                return Next::Wait(None);
+            }
+            (format!("{} is back and in sync", here.me().name), false)
+        }
+        Err(why) => {
+            watch.level_since = None;
+            let problem = format!("can't pull from {holder}: {why}");
+            if matches!(why, Pull::Copy(_)) {
+                watch.alive = Instant::now();
+            }
+            // A machine that has not been level since it last served lets a level one go first.
+            let turns = if role.synced_at_ms > 0 { 1 } else { 2 };
+            let quiet = watch.alive.elapsed().as_secs();
+            if quiet < turns * here.roster.takeover_seconds
+                || (role.synced_at_ms == 0 && role.served == 0)
+            {
+                return Next::Wait(Some(problem));
+            }
+            (
+                format!("{holder} has been silent for {quiet} s: {why}"),
+                true,
+            )
+        }
+    };
+    say(&why);
+    // Won or lost, the next look at the ref says who runs the agent.
+    match here.take(&lease, &why, silent, can_start) {
+        Ok(()) => Next::LookAgain,
+        Err(why) => Next::Wait(Some(why)),
     }
 }
 
-/// The holder's watch: `true` in the returned flag means the agent now runs elsewhere and this
-/// daemon must stop. Beats the lease while a standby is not pulling. It also takes the first
-/// lease of an agent that gets its second machine while it runs.
-pub(crate) fn watch(root: &Path) -> Arc<AtomicBool> {
-    let lost = Arc::new(AtomicBool::new(false));
+/// The git remote is out. The machine that served last goes on when every other one answers that
+/// it stands by and has seen no later handover.
+fn without_git(here: &Here, role: &Role, why: &str) -> Next {
+    let earlier = |m: &Machine| {
+        here.role_of(m)
+            .is_ok_and(|(r, _)| !r.holder && r.served.max(r.saw) <= role.served)
+    };
+    let last = role.served > 0 && role.saw <= role.served;
+    if last && here.others().all(earlier) && here.note(&here.me().name, |r| r.holder = true).is_ok()
+    {
+        say(&format!(
+            "the lease can't be read ({why}); every other machine stands by, so this one goes on"
+        ));
+        return Next::Serve;
+    }
+    Next::Wait(Some(format!("can't read the lease: {why}")))
+}
+
+/// The holder's watch. The returned number stays 0 while this machine holds the lease; after that
+/// it is how many seconds the turns under way have to finish. Beats the lease while a standby is
+/// not level, and takes the first lease of an agent that gets its second machine while it runs.
+pub(crate) fn watch(root: &Path) -> Arc<AtomicU64> {
+    let lost = Arc::new(AtomicU64::new(0));
     let (root, flag) = (root.to_path_buf(), Arc::clone(&lost));
     std::thread::spawn(move || {
+        let mut missed = false;
         loop {
             let here = Here::open(&root).ok().flatten();
-            let wait = here.as_ref().map_or(Duration::from_secs(5), |h| h.tick(6));
+            let wait = match &here {
+                Some(h) if missed => h.tick(90),
+                Some(h) => h.tick(6),
+                None => Duration::from_secs(5),
+            };
             // Short sleeps by the wall clock, so a machine that was asleep looks at once.
-            let due = now_ms() + wait.as_millis() as u64;
-            while now_ms() < due {
-                std::thread::sleep(wait.min(Duration::from_secs(2)));
+            let start = now_ms();
+            while (start..start + wait.as_millis() as u64).contains(&now_ms()) {
+                std::thread::sleep(wait.min(Duration::from_secs(1)));
             }
-            let Some(here) = here else { continue };
-            match read_lease(&root) {
-                Ok(None) => {
-                    if hand_over(&root, None, here.me(), "it was running here").is_ok()
-                        && let Ok(Some(lease)) = read_lease(&root)
-                    {
-                        let _ = here.serve(&lease);
-                    }
-                }
-                Ok(Some(lease)) if lease.machine != here.me().id => {
+            if here.is_none() && !Role::path(&root).exists() {
+                continue;
+            }
+            let me = read_local_machine_id().unwrap_or_default();
+            let lease = read_lease(&root);
+            missed = lease.is_err();
+            match (lease, here) {
+                (Ok(Some(lease)), here) if lease.machine != me => {
                     let to = here
-                        .machine(&lease.machine)
-                        .map_or(lease.machine.as_str(), |m| &m.name);
+                        .as_ref()
+                        .map_or(lease.machine.as_str(), |h| h.name(&lease.machine));
                     say(&format!("the agent moves to {to} ({})", lease.why));
-                    flag.store(true, Ordering::SeqCst);
+                    let finish = if lease.silent { FINISH_SILENT } else { FINISH };
+                    flag.store(finish.as_secs(), Ordering::SeqCst);
                     return;
                 }
-                Ok(Some(lease)) => {
-                    let away =
-                        |m: &Machine| here.pulled_ago(m).is_none_or(|ago| ago > here.tick(2));
-                    if here.others().any(away) {
+                (Ok(Some(lease)), here) => {
+                    let level = |h: &Here| {
+                        h.others()
+                            .all(|m| h.pulled_ago(m).is_some_and(|ago| ago <= h.tick(2)))
+                    };
+                    if !here.as_ref().is_some_and(level) {
                         let _ = swap(&root, Some(&lease), &lease);
                     }
                 }
-                Err(_) => {}
+                (Ok(None), Some(here))
+                    if hand_over(&root, None, here.me(), "it was running here", false).is_ok() =>
+                {
+                    let _ = here.serve(1);
+                }
+                _ => {}
             }
         }
     });
@@ -724,16 +948,33 @@ fn ago(seconds: u64) -> String {
     }
 }
 
+/// Whether the agent's model would start here. A credential on stdin can be read only once, so it
+/// is left for the start itself.
+fn can_start(p: &Parsed, root: &Path, stdin: &mut dyn Read) -> Result<(), String> {
+    if has(p, "credential-stdin") {
+        return Ok(());
+    }
+    let daemon = Daemon::open(root).map_err(|e| format!("its bundle does not open here: {e}"))?;
+    model_for(p, &daemon, parse_lane(p), stdin)
+        .map(drop)
+        .map_err(|out| {
+            format!(
+                "its model can't start here: {}",
+                out.error.map_or(out.summary, |e| e.problem)
+            )
+        })
+}
+
 /// What a command does on a machine of a replicated agent before its bundle is opened: the lease
 /// commands answer here, `up` waits for the lease, and a standby refuses anything that would
 /// write its copy or speak as the agent. `None` lets the command go on.
-pub(crate) fn before(p: &Parsed, root: &Path) -> Option<ExecResult> {
+pub(crate) fn before(p: &Parsed, root: &Path, stdin: &mut dyn Read) -> Option<ExecResult> {
     let command = p.command.as_str();
     match command {
         "lease" => return Some(show(root)),
         "lease move" => return Some(move_to(p, root)),
         "up" if has(p, "foreground") => {
-            return wait_for_lease(root).err().map(|why| {
+            return wait_for_lease(root, &mut || can_start(p, root, stdin)).err().map(|why| {
                 failed("up", "lease_unavailable", why, format!("run `{TOOL_NAME} lease join --agent <name> --from <ssh-host>` on this machine, or fix presence.machines in agent.json"))
             });
         }
@@ -809,14 +1050,11 @@ fn show(root: &Path) -> ExecResult {
         .iter()
         .enumerate()
         .map(|(i, m)| {
-            let role = if i == here.at {
-                Ok(Role::read(root))
-            } else {
-                here.ask(m, "cat \"$B/state/lease.json\"", SHORT)
-                    .and_then(|t| serde_json::from_str::<Role>(&t).map_err(|e| e.to_string()))
-            };
             let holds = holder == Some(m.id.as_str());
-            let level = role.as_ref().ok().filter(|r| r.synced_at_ms > 0).map(|r| now_ms().saturating_sub(r.synced_at_ms) / 1000);
+            let (role, level) = match here.role_of(m) {
+                Ok((role, level)) => (Ok(role), level),
+                Err(why) => (Err(why), None),
+            };
             let is_ready = !holds && level.is_some_and(|s| s <= here.roster.takeover_seconds);
             ready += usize::from(is_ready);
             let state = match (&role, holds) {
@@ -838,9 +1076,7 @@ fn show(root: &Path) -> ExecResult {
                 "problem": role.as_ref().err().cloned().or_else(|| role.as_ref().ok().and_then(|r| r.problem.clone()))})
         })
         .collect();
-    let runs = holder
-        .and_then(|id| here.machine(id).ok())
-        .map_or("no machine yet", |m| &m.name);
+    let runs = holder.map_or("no machine yet", |id| here.name(id));
     let summary = if ready > 0 {
         format!("The agent runs on {runs}; {ready} standby ready to take over.")
     } else {
@@ -906,38 +1142,30 @@ fn move_to(p: &Parsed, root: &Path) -> ExecResult {
             );
         }
     };
+    let epoch = lease.epoch + u64::from(lease.machine != to.id);
     if lease.machine != to.id {
-        let role = if at == here.at {
-            Ok(Role::read(root))
-        } else {
-            here.ask(to, "cat \"$B/state/lease.json\"", SHORT)
-                .and_then(|t| serde_json::from_str::<Role>(&t).map_err(|e| e.to_string()))
+        let recent = |(_, level): (Role, Option<u64>)| {
+            level.is_some_and(|s| s <= 2 * here.roster.takeover_seconds)
         };
-        let level =
-            role.map(|r| r.synced_at_ms + 2 * here.roster.takeover_seconds * 1000 > now_ms());
-        if level != Ok(true) {
+        // The machine that served last before a handover nobody has served has the newest state.
+        let newest = !lease.served && lease.from.as_ref() == Some(&to.id);
+        if !newest && !here.role_of(to).is_ok_and(recent) {
             return fail(
                 format!("{} has no recent copy of the agent's state", to.name),
                 "see `ouro-v2 lease` for what is in the way there",
             );
         }
-        if let Err(why) = hand_over(root, Some(&lease), to, "moved by hand") {
+        if let Err(why) = hand_over(root, Some(&lease), to, "moved by hand", false) {
             return fail(why, "run `ouro-v2 lease`, then try again");
         }
     }
     // Done once the new machine says it runs the agent.
     let started = Instant::now();
     let holds = loop {
-        let role = if at == here.at {
-            Role::read(root)
-        } else {
-            here.ask(to, "cat \"$B/state/lease.json\"", SHORT)
-                .ok()
-                .and_then(|t| serde_json::from_str(&t).ok())
-                .unwrap_or_default()
-        };
-        if role.holder || started.elapsed() > DRAIN + SHORT {
-            break role.holder;
+        let runs = |(r, _): (Role, _)| r.holder && r.served >= epoch;
+        let holds = here.role_of(to).is_ok_and(runs);
+        if holds || started.elapsed() > DRAIN + SHORT {
+            break holds;
         }
         std::thread::sleep(Duration::from_secs(1));
     };
@@ -1041,8 +1269,11 @@ fn enlist(agent: &mut Value, holder: &Value, me: &Value) -> Result<(), String> {
     for new in [holder, me] {
         match list.iter_mut().find(|m| m["machineId"] == new["machineId"]) {
             Some(known) => {
+                // The ssh name in use stays: every machine reaches it by that one.
                 for (key, value) in new.as_object().into_iter().flatten() {
-                    known[key] = value.clone();
+                    if key != "ssh" || known["ssh"].is_null() {
+                        known[key] = value.clone();
+                    }
                 }
             }
             None => list.push(new.clone()),
@@ -1122,6 +1353,28 @@ fn join_steps(
             "name the machine the agent runs on now".into(),
         ));
     }
+    // Only the holder's agent.json counts; a standby's is overwritten by its next pull.
+    let role = there(&format!(
+        "cat {bundle}/state/lease.json 2>/dev/null || true"
+    ))
+    .unwrap_or_default();
+    if let Ok(role) = serde_json::from_str::<Role>(&role)
+        && !role.holder
+    {
+        return Err((
+            format!(
+                "{from} is a standby itself; the agent runs on {}",
+                role.runs_on
+            ),
+            "pass the machine it runs on as --from".into(),
+        ));
+    }
+    if Role::read(&root).holder {
+        return Err((
+            "this machine runs the agent now".into(),
+            format!("move it first: `{TOOL_NAME} lease move <machine> --agent {agent}`"),
+        ));
+    }
     // The other machine has to reach this one too, or it could never come back.
     let back = there(&format!(
         "ssh {} {me} cat .ouro-cli/machine.json",
@@ -1152,7 +1405,8 @@ fn join_steps(
             .write(&root)
             .map_err(|e| (e.to_string(), "make ~/AgentBundles writable".into()))?;
     }
-    if !Role::read(&root).holder {
+    // One that ran the agent before may have state it never sent; standing by keeps that first.
+    if Role::read(&root).served == 0 {
         let mut more = vec!["--delete".to_string()];
         more.extend(LOCAL.iter().map(|path| format!("--exclude={path}")));
         rsync(format!("{from}:{bundle}/"), &root, &more)
@@ -1167,7 +1421,7 @@ fn join_steps(
             "fix the bundle on the machine it runs on".into(),
         )
     })?;
-    if let Err(out) = model_for(p, &daemon, LaneName::Outward, stdin) {
+    if let Err(out) = model_for(p, &daemon, parse_lane(p), stdin) {
         let why = out.error.map(|e| e.problem).unwrap_or(out.summary);
         return Err((
             format!("the agent can't think here: {why}"),
@@ -1195,9 +1449,10 @@ fn join_steps(
             .unwrap_or((entry, "not available on this machine"));
         cannot.insert(what.trim().into(), why.trim().into());
     }
-    for sense in unserved(&value, &home, &root) {
+    let unset = unserved(&value, &home, &root);
+    for sense in &unset {
         cannot
-            .entry(sense)
+            .entry(sense.clone())
             .or_insert_with(|| format!("no sense process for it is set up on {me}"));
     }
     enlist(
@@ -1263,6 +1518,15 @@ fn join_steps(
         out.next.push(next_step(
             format!("ssh {from} ouro-v2 up --foreground"),
             "the agent there has not taken the lease: restart its daemon on this build",
+        ));
+    }
+    if !unset.is_empty() {
+        out.next.push(next_step(
+            format!("{TOOL_NAME} lease join --agent {agent} --from {from}"),
+            format!(
+                "run again once this machine has the sense process for {}",
+                unset.join(", ")
+            ),
         ));
     }
     if !matches!(job, Ok(Some(_))) {

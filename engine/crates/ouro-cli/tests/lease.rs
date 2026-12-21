@@ -97,6 +97,45 @@ impl World {
         world
     }
 
+    /// The agent on mini, with studio joined and level.
+    fn pair() -> Self {
+        let mut w = Self::new();
+        w.start("mini");
+        w.wait("the agent on mini", || {
+        let bundle = w.bundle("mini");
+        w.call("mini", &["status", "--bundle", bundle.to_str().unwrap()])["data"]["daemon_running"]
+            == json!(true)
+    });
+
+        // The new machine reads what it needs from the old one, and says what it can't serve.
+        let joined = w.call(
+            "studio",
+            &[
+                "lease",
+                "join",
+                "--agent",
+                "twin",
+                "--from",
+                "mini",
+                "--as",
+                "studio",
+                "--no-service",
+            ],
+        );
+        assert_eq!(joined["state"], "done", "{joined}");
+        assert!(joined["data"]["cannot"]["teams"].is_string(), "{joined}");
+        assert!(
+            !fs::read_to_string(w.bundle("mini").join("agent.json"))
+                .unwrap()
+                .contains("owners")
+        );
+
+        w.wait("mini holding the lease", || w.holds("mini"));
+        w.start("studio");
+        w.wait("the first copy", || w.standby_ready());
+        w
+    }
+
     fn bundle(&self, machine: &str) -> PathBuf {
         self.dir.path().join(machine).join("AgentBundles/twin.ouro")
     }
@@ -215,41 +254,9 @@ impl World {
 
 #[test]
 fn a_standby_takes_over_with_current_memory_and_hands_back() {
-    let mut w = World::new();
-    w.start("mini");
-    w.wait("the agent on mini", || {
-        let bundle = w.bundle("mini");
-        w.call("mini", &["status", "--bundle", bundle.to_str().unwrap()])["data"]["daemon_running"]
-            == json!(true)
-    });
-
-    // The new machine reads what it needs from the old one, and says what it can't serve.
-    let joined = w.call(
-        "studio",
-        &[
-            "lease",
-            "join",
-            "--agent",
-            "twin",
-            "--from",
-            "mini",
-            "--as",
-            "studio",
-            "--synthetic",
-            "--no-service",
-        ],
-    );
-    assert_eq!(joined["state"], "done", "{joined}");
-    assert!(joined["data"]["cannot"]["teams"].is_string(), "{joined}");
-    assert!(
-        !fs::read_to_string(w.bundle("mini").join("agent.json"))
-            .unwrap()
-            .contains("owners")
-    );
+    let mut w = World::pair();
 
     // While mini runs, studio stands by: it has no daemon and refuses to speak as the agent.
-    w.wait("mini holding the lease", || w.holds("mini"));
-    w.start("studio");
     w.remember("mini", "tangerine");
     w.wait("the copy to have the new fact", || {
         w.knows("studio", "tangerine")
@@ -276,10 +283,76 @@ fn a_standby_takes_over_with_current_memory_and_hands_back() {
     w.wait("mini to take the agent back", || w.holds("mini"));
     assert!(!w.holds("studio"));
     assert!(w.knows("mini", "tangerine") && w.knows("mini", "persimmon"));
-    assert!(w.bundle("mini").join("state/superseded/ouro.db").exists());
+    // What it had when the plug was pulled is kept, under the handover it served.
+    sh(&w.bundle("mini"), "ls state/superseded/000001/*/ouro.db");
 
     // And by hand.
     w.wait("studio's copy", || w.standby_ready());
     let moved = w.call("mini", &["lease", "move", "studio", "--agent", "twin"]);
     assert_eq!(moved["postcondition"]["holds"], json!(true), "{moved}");
+}
+
+#[test]
+fn a_standby_that_cannot_copy_leaves_a_healthy_holder_alone() {
+    let w = World::pair();
+    // The backup on mini fails: `rm -f` does not remove a folder.
+    let blocked = w.bundle("mini").join("state/replica.db");
+    let _ = fs::remove_file(&blocked);
+    fs::create_dir_all(blocked.join("x")).unwrap();
+    w.wait("studio to say it can't copy", || {
+        fs::read_to_string(w.bundle("studio").join("state/lease.json"))
+            .is_ok_and(|t| t.contains("can't pull from mini"))
+    });
+    std::thread::sleep(Duration::from_secs(8));
+    assert!(w.holds("mini") && !w.holds("studio"));
+}
+
+#[test]
+fn the_last_holder_takes_the_agent_back_when_the_next_one_never_starts() {
+    let mut w = World::pair();
+    w.plug_out("studio", 1);
+    fs::remove_file(w.dir.path().join("studio/down")).unwrap();
+    let mut moving = w
+        .ouro(
+            "mini",
+            &["lease", "move", "studio", "--agent", "twin", "--json"],
+        )
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    w.wait("mini to stop", || !w.holds("mini"));
+    w.wait("mini to take the agent back", || w.holds("mini"));
+    let _ = moving.kill();
+    let _ = moving.wait();
+}
+
+#[test]
+fn two_machines_never_both_start_when_the_lease_cannot_be_read() {
+    let mut w = World::pair();
+    w.plug_out("mini", 0);
+    w.wait("studio to take over", || w.holds("studio"));
+    w.plug_out("studio", 1);
+
+    // Power comes back everywhere, the git remote does not.
+    let remote = w.dir.path().join("remote.git");
+    fs::rename(&remote, w.dir.path().join("away.git")).unwrap();
+    for m in ["mini", "studio"] {
+        fs::remove_file(w.dir.path().join(m).join("down")).unwrap();
+        w.start(m);
+    }
+    w.wait("the last holder to go on", || w.holds("studio"));
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(!w.holds("mini"));
+
+    // And a roster cut down to one machine does not start a second copy either.
+    w.plug_out("mini", 2);
+    fs::rename(w.dir.path().join("away.git"), &remote).unwrap();
+    fs::remove_file(w.dir.path().join("mini/down")).unwrap();
+    let path = w.bundle("mini").join("agent.json");
+    let mut agent: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    agent["presence"] = json!({});
+    fs::write(&path, agent.to_string()).unwrap();
+    w.start("mini");
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(!w.holds("mini") && w.holds("studio"));
 }
