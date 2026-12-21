@@ -116,13 +116,17 @@ impl TurnRunner for DaemonTurnRunner {
         turn.group = req.group.clone();
         turn.reply_to = req.reply_to.clone();
         turn.clean_context = req.clean_context;
+        self.daemon.observe_turn(&turn, None);
         match self.daemon.run_turn_unjournaled_arc_streaming(
             &turn,
             Arc::clone(&self.model),
             req.cancel.clone(),
             on_delta,
         ) {
-            Ok(report) => reply_from_report(report),
+            Ok(report) => {
+                self.daemon.observe_turn(&turn, Some(&report));
+                reply_from_report(report)
+            }
             Err(err) => reply_from_error(err),
         }
     }

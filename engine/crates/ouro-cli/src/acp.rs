@@ -209,6 +209,8 @@ impl AcpDriver {
                     name: server.name().to_string(),
                     transport,
                     require_approval: true,
+                    // A client's own servers don't borrow the agent's model.
+                    sampling: false,
                 })
             })
             .collect()

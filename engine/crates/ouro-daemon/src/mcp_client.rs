@@ -34,8 +34,8 @@ use crate::credentials::CredentialManager;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust};
 use ouro_mcp::{
-    Client, ClientOptions, DefaultHandler, HttpTransport, HttpTransportOptions, McpError,
-    StdioTransport, Tool, ToolResult, Transport,
+    Client, ClientHandler, ClientOptions, DefaultHandler, HttpTransport, HttpTransportOptions,
+    McpError, StdioTransport, Tool, ToolResult, Transport,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -136,6 +136,9 @@ pub struct McpServerEntry {
     pub name: String,
     pub transport: McpEntryTransport,
     pub require_approval: bool,
+    /// `"sampling": true`: the server may ask the agent's own model to think for it
+    /// (`sampling/createMessage`), answered by the sampler the daemon installs. Off by default.
+    pub sampling: bool,
 }
 
 /// Classifies an MCP tool's `(Effect, confirm)` pair from its MCP annotations and per-server
@@ -489,6 +492,8 @@ pub struct McpClientTools {
     /// the same moment restart it once.
     restart_locks: Vec<Mutex<()>>,
     inner: Mutex<InnerState>,
+    /// Answers `sampling/createMessage` for servers configured with `"sampling": true`.
+    sampler: Option<Arc<dyn ClientHandler>>,
 }
 
 fn parse_string_array(value: Option<&Value>) -> Result<Vec<String>, String> {
@@ -575,6 +580,14 @@ pub fn load_bundle_mcp_entries(bundle_root: &Path) -> (Vec<McpServerEntry>, Vec<
                 continue;
             }
         };
+        let sampling = match obj.get("sampling") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => {
+                diagnostics.push(format!("mcpServers.{name}: `sampling` must be a boolean"));
+                continue;
+            }
+        };
         let kind = obj.get("type").and_then(Value::as_str);
         if let Some(command) = obj
             .get("command")
@@ -621,6 +634,7 @@ pub fn load_bundle_mcp_entries(bundle_root: &Path) -> (Vec<McpServerEntry>, Vec<
                     cwd,
                 },
                 require_approval,
+                sampling,
             });
         } else if let Some(url) = obj
             .get("url")
@@ -655,6 +669,7 @@ pub fn load_bundle_mcp_entries(bundle_root: &Path) -> (Vec<McpServerEntry>, Vec<
                     headers,
                 },
                 require_approval,
+                sampling,
             });
         } else {
             diagnostics.push(format!(
@@ -1572,14 +1587,20 @@ fn connect_entry(
     credentials: &CredentialManager,
     redactor: &SecretRedactor,
     timeout: Duration,
+    sampler: Option<&Arc<dyn ClientHandler>>,
 ) -> ConnectOutcome {
     let mut notes = Vec::new();
+    let handler: Arc<dyn ClientHandler> = match sampler {
+        Some(sampler) if entry.sampling => Arc::clone(sampler),
+        _ => Arc::new(DefaultHandler),
+    };
     let result = open_connection(
         bundle_root,
         entry,
         credentials,
         redactor,
         timeout,
+        handler,
         &mut notes,
     );
     ConnectOutcome { result, notes }
@@ -1591,6 +1612,7 @@ fn open_connection(
     credentials: &CredentialManager,
     redactor: &SecretRedactor,
     timeout: Duration,
+    handler: Arc<dyn ClientHandler>,
     notes: &mut Vec<String>,
 ) -> Result<Connection, StartFailure> {
     let (transport, stdio): (Box<dyn Transport>, Option<Arc<StdioTransport>>) = match &entry
@@ -1632,7 +1654,7 @@ fn open_connection(
         request_timeout: timeout,
         roots: Vec::new(),
     };
-    let started = Client::connect(transport, Arc::new(DefaultHandler), options)
+    let started = Client::connect(transport, handler, options)
         .map(Arc::new)
         .and_then(|client| match client.tools() {
             Ok(tools) => Ok((client, tools)),
@@ -1928,7 +1950,14 @@ impl McpClientTools {
                 config_diagnostics,
                 runtime_diagnostics: Vec::new(),
             }),
+            sampler: None,
         }
+    }
+
+    /// Installs the handler that answers sampling for servers configured with `"sampling": true`.
+    pub fn with_sampler(mut self, sampler: Arc<dyn ClientHandler>) -> Self {
+        self.sampler = Some(sampler);
+        self
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
@@ -2055,6 +2084,7 @@ impl McpClientTools {
             &self.credentials,
             &self.redactor,
             self.timeout,
+            self.sampler.as_ref(),
         );
         let mut result = first.result;
         let mut recent_restarts = VecDeque::new();
@@ -2082,6 +2112,7 @@ impl McpClientTools {
                 &self.credentials,
                 &self.redactor,
                 self.timeout,
+                self.sampler.as_ref(),
             );
             recovered_from = std::mem::replace(&mut result, next.result).err();
         }
@@ -2203,6 +2234,7 @@ impl McpClientTools {
             &self.credentials,
             &self.redactor,
             self.timeout,
+            self.sampler.as_ref(),
         );
         let revival = Revival::of(&entry);
         let mut inner = self.lock_inner();
@@ -2456,6 +2488,42 @@ impl Drop for McpClientTools {
     }
 }
 
+impl McpClientTools {
+    /// Calls one tool on one configured server from the daemon itself, outside any model turn,
+    /// with the owner's trust. `None` when no server by that name is configured; otherwise the
+    /// tool's JSON result, or why the call failed (including a result the tool marked an error).
+    pub fn call(&self, server: &str, tool: &str, args: Value) -> Option<Result<Value, String>> {
+        if !self
+            .lock_inner()
+            .slots
+            .iter()
+            .any(|slot| slot.entry.name == server)
+        {
+            return None;
+        }
+        let outcome = self.execute(
+            &ToolCall {
+                id: format!("daemon-{server}-{tool}"),
+                name: exposed_name(server, tool),
+                input: args,
+            },
+            &ToolContext {
+                bundle_id: String::new(),
+                session_id: String::new(),
+                trust: Trust::Family,
+                approved: false,
+                subagent_depth: 0,
+            },
+        );
+        let parsed = serde_json::from_str::<Value>(&outcome.content);
+        Some(match (outcome.is_error, parsed) {
+            (false, Ok(value)) => Ok(value),
+            (false, Err(_)) => Ok(Value::String(outcome.content)),
+            (true, _) => Err(outcome.content),
+        })
+    }
+}
+
 impl ToolExecutor for McpClientTools {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
         self.ensure_connected();
@@ -2622,6 +2690,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_server_may_opt_in_to_sampling_and_is_off_by_default() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("agent.json"),
+            r#"{"mcpServers": {
+                "friends": {"command": "npx", "args": ["-y", "@ouro.bot/friends"], "sampling": true},
+                "plain": {"command": "x"},
+                "wrong": {"command": "x", "sampling": "yes"}
+            }}"#,
+        )
+        .unwrap();
+        let (entries, diagnostics) = load_bundle_mcp_entries(tmp.path());
+        let sampling: Vec<(&str, bool)> = entries
+            .iter()
+            .map(|e| (e.name.as_str(), e.sampling))
+            .collect();
+        assert_eq!(sampling, vec![("friends", true), ("plain", false)]);
+        assert_eq!(
+            diagnostics,
+            vec!["mcpServers.wrong: `sampling` must be a boolean".to_string()]
+        );
+    }
+
+    #[test]
     fn resolve_stdio_cwd_defaults_to_bundle_root_and_expands_tilde() {
         let tmp = tempfile::tempdir().unwrap();
         let bundle = tmp.path().join("agent.ouro");
@@ -2698,6 +2790,7 @@ mod tests {
                 cwd: None,
             },
             require_approval: false,
+            sampling: false,
         });
         let window = Duration::from_secs(60);
         let t0 = Instant::now();
@@ -2717,6 +2810,7 @@ mod tests {
             name: "mock".into(),
             transport,
             require_approval,
+            sampling: false,
         }
     }
 

@@ -9,6 +9,7 @@ pub mod control_api;
 pub mod credentials;
 pub mod friction;
 pub mod friend_context;
+pub mod friends_living;
 pub mod imessage_health;
 pub mod installation;
 pub mod mcp_bridge;
@@ -19,6 +20,7 @@ pub mod obligations;
 pub mod outbound_record;
 pub mod providers;
 pub mod recent_exchange;
+pub mod sampling;
 pub mod schedule_tools;
 pub mod scheduler;
 pub mod sense_bridge;
@@ -1756,6 +1758,19 @@ fn report(key: &str, status: &str, text: &str) -> TurnReport {
     }
 }
 
+/// Answers sampling for bundle MCP servers configured with `"sampling": true`, on the inner lane's
+/// model (the outward lane's when the inner lane names none).
+fn lane_sampler(
+    bundle: &Bundle,
+    lanes: &Arc<Mutex<Option<LaneExecutorRegistry>>>,
+) -> Arc<dyn ouro_mcp::ClientHandler> {
+    let model = [LaneName::Inner, LaneName::Outward]
+        .into_iter()
+        .find_map(|lane| bundle.agent.lane(lane).model.clone())
+        .unwrap_or_default();
+    Arc::new(sampling::LaneSampler::new(Arc::clone(lanes), model))
+}
+
 impl Daemon {
     pub fn open(bundle_dir: impl AsRef<Path>) -> Result<Self> {
         let bundle = Bundle::load(bundle_dir)?;
@@ -1767,11 +1782,15 @@ impl Daemon {
             bundle.agent.name.clone(),
             Arc::clone(&redactor),
         ));
-        let mcp_tools = Arc::new(McpClientTools::from_bundle(
-            bundle.root(),
-            Arc::clone(&credentials),
-            Arc::clone(&redactor),
-        ));
+        let lanes = Arc::new(Mutex::new(None));
+        let mcp_tools = Arc::new(
+            McpClientTools::from_bundle(
+                bundle.root(),
+                Arc::clone(&credentials),
+                Arc::clone(&redactor),
+            )
+            .with_sampler(lane_sampler(&bundle, &lanes)),
+        );
         let sink = Arc::new(surface_usage::LedgerSink::default());
         let sense_host = Arc::new(Mutex::new(None));
         Ok(Self {
@@ -1792,7 +1811,7 @@ impl Daemon {
             sense_host: Arc::clone(&sense_host),
             session_locks: Arc::new(Mutex::new(HashMap::new())),
             steering: Arc::new(Steering::new(sense_host, sink)),
-            lanes: Arc::new(Mutex::new(None)),
+            lanes,
             lane_lookup: Mutex::new(CredentialLookup::default()),
             habit_runner_slot: HabitRunnerSlot::new(),
         })
@@ -1907,11 +1926,14 @@ impl Daemon {
 
     pub fn with_credentials(mut self, credentials: Arc<CredentialManager>) -> Self {
         self.credentials = Arc::clone(&credentials);
-        self.mcp_tools = Arc::new(McpClientTools::from_bundle(
-            self.bundle().root(),
-            credentials,
-            Arc::clone(&self.redactor),
-        ));
+        self.mcp_tools = Arc::new(
+            McpClientTools::from_bundle(
+                self.bundle().root(),
+                credentials,
+                Arc::clone(&self.redactor),
+            )
+            .with_sampler(lane_sampler(self.bundle(), &self.lanes)),
+        );
         self
     }
 
@@ -3912,6 +3934,9 @@ impl Daemon {
                 push_line(&mut evidence, &self.redactor.redact(&owed));
             }
         }
+        if let Some(text) = self.social_picture(req) {
+            push_line(&mut evidence, &self.redactor.redact(&text));
+        }
         // A sub-agent works on its parent's task; the parent's turn carries the board.
         if req.transport.as_deref() != Some("subagent")
             && let Some(arc) = arc_ref
@@ -3930,6 +3955,34 @@ impl Daemon {
             }
         }
         evidence
+    }
+
+    /// friends' picture of the room this turn happened in, when the bundle runs a `friends` server.
+    fn social_picture(&self, req: &TurnRequest) -> Option<String> {
+        let room = friends_living::room_of(req)?;
+        let args = json!({ "room": room, "self": self.bundle().agent.name });
+        let result = self
+            .mcp_tools
+            .call(friends_living::FRIENDS_SERVER, "perceive", args)?
+            .ok()?;
+        friends_living::picture(&result)
+    }
+
+    /// Tells friends what happened in a sense turn's room: the person's message before the turn
+    /// (`report` is `None`), or what the agent delivered after it. Best effort: a friends server
+    /// that is down or refuses never holds up a turn.
+    pub fn observe_turn(&self, req: &TurnRequest, report: Option<&TurnReport>) {
+        let args = match report {
+            None => friends_living::inbound_observation(req),
+            Some(report) => {
+                friends_living::outbound_observation(req, &report.text, &report.delivered)
+            }
+        };
+        if let Some(args) = args {
+            let _ = self
+                .mcp_tools
+                .call(friends_living::FRIENDS_SERVER, "observe", args);
+        }
     }
 
     /// For the owner's turns: the chats that have owed an answer for more than ten minutes
