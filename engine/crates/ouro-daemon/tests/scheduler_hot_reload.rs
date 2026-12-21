@@ -551,3 +551,31 @@ fn a_scheduler_given_its_own_settings_keeps_them_whatever_agent_json_says() {
     assert_eq!(shown.status_json(night)["quiet_hours"], Value::Null);
     assert!(events(&daemon, "scheduler", "settings_reloaded").is_empty());
 }
+
+#[test]
+fn every_agent_reviews_its_surfaces_weekly_unless_its_bundle_says_otherwise() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), None);
+    let (_clock, daemon) = open(&root, at("2026-12-20T12:00:00Z"));
+    let review = stored_habit(&daemon, "ax-review").expect("a built-in AX review habit");
+    assert_eq!(review["cadence"], "weekly");
+    assert_eq!(extract_habit_status(&review), "active");
+    // A new agent has nothing to review yet: the first review comes a week after counting began.
+    assert_eq!(review["lastRun"], "2026-12-20T00:00:00Z");
+    let body = review["body"].as_str().unwrap();
+    assert!(
+        body.contains("ouro-v2 ax usage --agent steady --days 30 --json"),
+        "{body}"
+    );
+
+    // The bundle's own habits/ax-review.md replaces it, so an agent can pause or reword it.
+    write_file(
+        &root,
+        "habits/ax-review.md",
+        &habit("paused", "weekly", "My review."),
+    );
+    let (_clock, daemon) = open(&root, at("2026-12-20T12:00:00Z"));
+    let review = stored_habit(&daemon, "ax-review").unwrap();
+    assert_eq!(extract_habit_status(&review), "paused");
+    assert_eq!(review["body"].as_str().unwrap().trim(), "My review.");
+}

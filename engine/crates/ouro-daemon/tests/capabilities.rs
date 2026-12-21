@@ -694,8 +694,15 @@ fn daemon_end_to_end_skills_sense_status_arc_query_friction_habits_and_runtime_v
     let (habits_raw, habits_err) = last_tool_result_from_sessions(&root);
     assert!(!habits_err, "{habits_raw}");
     let habits_json: Value = serde_json::from_str(&habits_raw).unwrap();
-    assert_eq!(habits_json["row_count"], 1, "{habits_json}");
-    assert_eq!(habits_json["rows"][0]["id"], "daily-brief");
+    // The bundle's habit beside the built-in AX review every agent has.
+    assert_eq!(habits_json["row_count"], 2, "{habits_json}");
+    let ids: Vec<&str> = habits_json["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["id"].as_str())
+        .collect();
+    assert_eq!(ids, ["ax-review", "daily-brief"]);
 
     clock.advance(10);
     d.run_turn(
@@ -712,7 +719,7 @@ fn daemon_end_to_end_skills_sense_status_arc_query_friction_habits_and_runtime_v
         write_raw.contains("refused") || write_raw.contains("read-only"),
         "{write_raw}"
     );
-    assert_eq!(d.arc_store().unwrap().list("habits").unwrap().len(), 1);
+    assert_eq!(d.arc_store().unwrap().list("habits").unwrap().len(), 2);
 
     // 4. sense_status reports live session sense, trust, lanes, MCP diagnostics, skills, and DB stats!
     clock.advance(10);
@@ -736,7 +743,7 @@ fn daemon_end_to_end_skills_sense_status_arc_query_friction_habits_and_runtime_v
             .unwrap()
             .is_empty()
     );
-    assert_eq!(status_json["database"]["tables"]["habits"], 1);
+    assert_eq!(status_json["database"]["tables"]["habits"], 2);
 
     // 5. report_friction records deduplicated entries in desk/_friction/ and redacts secrets!
     d.redactor()

@@ -829,7 +829,14 @@ fn all_four_schedule_tools_trust_validation_cancel_and_run_habit_now_work_end_to
     let listed: Value = serde_json::from_str(&l_out).unwrap();
     assert_eq!(listed["budget"]["daily_cap"], 5);
     assert_eq!(listed["budget"]["remaining_today"], 5);
-    assert_eq!(listed["habits"][0]["id"], "daily-brief");
+    assert!(
+        listed["habits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["id"] == "daily-brief"),
+        "{listed}"
+    );
 
     // 2. Validation errors on `schedule_task` (multiple selectors, past timestamp, impossible cron, half target).
     for bad_call in [
@@ -944,10 +951,13 @@ fn all_four_schedule_tools_trust_validation_cancel_and_run_habit_now_work_end_to
     assert_eq!(after_json["budget"]["remaining_today"], 4);
     // Only the active cron task appears when include_completed=false (cancelled task filtered out).
     assert_eq!(after_json["scheduled_tasks"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        after_json["habits"][0]["last_receipt"]["habit_id"],
-        "daily-brief"
-    );
+    let brief = after_json["habits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["id"] == "daily-brief")
+        .unwrap();
+    assert_eq!(brief["last_receipt"]["habit_id"], "daily-brief");
 
     // Unknown habit id returns clean error.
     clock.advance(10);
