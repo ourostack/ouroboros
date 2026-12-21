@@ -272,6 +272,6 @@ describe("tool registry contract", () => {
     expect(names).toContain("failure_reports");
 
     // Exact count: 111 tools
-    expect(names).toHaveLength(111);
+    expect(names).toHaveLength(112);
   });
 });
