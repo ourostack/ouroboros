@@ -235,3 +235,36 @@ fn the_card_probe_needs_an_answer() {
         .is_err()
     );
 }
+
+#[test]
+fn doctor_sees_the_watched_peers_only_with_the_a2a_sense_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), Some(two_peers()));
+    assert_eq!(
+        ouro_daemon::senses::peers::report(&Daemon::open(&root).unwrap()),
+        None
+    );
+    let cfg = root.join("agent.json");
+    let mut agent: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    agent["senses"]["a2a"] = json!({"enabled": true});
+    std::fs::write(&cfg, agent.to_string()).unwrap();
+    let daemon = Daemon::open(&root).unwrap();
+    for _ in 0..DARK_AFTER {
+        check(&daemon, &|url: &str| {
+            if url.contains("sanctuary") {
+                Ok(())
+            } else {
+                Err("down".into())
+            }
+        })
+        .unwrap();
+    }
+    assert_eq!(
+        ouro_daemon::senses::peers::report(&daemon),
+        Some(json!({"peers": [
+            {"name": "Ouroboros", "host": "aris-mac-mini", "dark": true},
+            {"name": "The-Butler", "host": "sanctuary", "dark": false},
+        ]}))
+    );
+}

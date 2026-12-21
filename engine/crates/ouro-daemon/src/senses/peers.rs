@@ -213,3 +213,27 @@ pub fn spawn(daemon: Arc<Daemon>, stop: Arc<(Mutex<bool>, Condvar)>) {
             }
         });
 }
+
+/// What doctor shows: each watched peer, its machine and whether it is dark now, from what the
+/// watch last saw. `None` when the A2A sense is off, since then there are no peers to watch.
+pub fn report(daemon: &Daemon) -> Option<Value> {
+    let root = daemon.bundle().root();
+    daemon
+        .bundle()
+        .agent
+        .senses
+        .get("a2a")
+        .filter(|s| s.enabled)?;
+    let known: BTreeMap<String, Seen> = std::fs::read_to_string(seen_path(root))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    let list: Vec<Value> = peers(root)
+        .into_iter()
+        .map(|p| {
+            let dark = known.get(&p.name).is_some_and(|s| s.dark);
+            serde_json::json!({"name": p.name, "host": p.host, "dark": dark})
+        })
+        .collect();
+    Some(serde_json::json!({ "peers": list }))
+}
