@@ -58,7 +58,10 @@ pub use habits::{
 pub use import::{
     Diagnostic, IMPORTER_VERSION, ImportReceipt, RECEIPT_NAME, find_v1_locks, import_v1_arc,
 };
-pub use jobs::{JobRecord, JobStatus, NewJob};
+pub use jobs::{
+    JobMonitor, JobRecord, JobStatus, KIND_JOB_MONITORS, MonitorEnd, MonitorWake, NewJob,
+    TASK_WATCHING, WakeOn,
+};
 pub use journals::{
     AttemptOutcome, InboundEvent, InboundOutcome, ReconcileResult, RecoveryDecision, ReplayTurn,
     SideEffectAttempt, SideEffectRecord, SideEffectRecovery, SideEffectStatus,

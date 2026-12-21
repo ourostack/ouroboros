@@ -78,6 +78,11 @@ impl JobManager {
         }
     }
 
+    /// The store the jobs are registered in.
+    pub fn store(&self) -> &ArcStore {
+        &self.store
+    }
+
     fn alive(&self, job: &JobRecord) -> bool {
         match inspect_process(job.pid) {
             Some(info) => {

@@ -808,6 +808,7 @@ dependencies = [
  "ouro-sandbox",
  "ouro-sense-host",
  "ouro-sense-sdk",
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",

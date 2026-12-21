@@ -13,6 +13,7 @@ ouro-mind.workspace = true
 ouro-providers.workspace = true
 ouro-sandbox.workspace = true
 ouro-hands.workspace = true
+regex.workspace = true
 ouro-mcp.workspace = true
 ouro-sense-host.workspace = true
 ouro-sense-sdk.workspace = true

@@ -60,6 +60,8 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 pub const DEFAULT_SCHEDULER_TICK: Duration = Duration::from_secs(30);
+/// How often the scheduler thread reads job monitors between ticks.
+const MONITOR_SCAN_INTERVAL: Duration = Duration::from_secs(1);
 const DEFAULT_MAX_RUNS_PER_TICK: usize = 8;
 const MAX_SUMMARY_CHARS: usize = 1_000;
 /// Runs a reminder with a delivery target gets before it is reported as undelivered.
@@ -284,6 +286,8 @@ pub struct TickReport {
     pub deferred_quiet_hours: usize,
     /// Held tasks sent on early because the person they wait for has written.
     pub released_awake: usize,
+    /// Tasks whose job monitor fired ([`crate::heart::monitors`]).
+    pub monitors_fired: Vec<String>,
 }
 
 /// Moves a task's next run to `next(the task as stored now)` in one generation-checked write.
@@ -434,7 +438,7 @@ pub(crate) fn report_is_paid_turn(report: &TurnReport) -> bool {
     )
 }
 
-fn resolve_task_trust(task: &ScheduledTask) -> Trust {
+pub(crate) fn resolve_task_trust(task: &ScheduledTask) -> Trust {
     match task.trust.as_deref() {
         Some("family") => Trust::Family,
         Some("friend") => Trust::Friend,
@@ -555,6 +559,7 @@ fn build_scheduled_task_prompt(
     now_ms: u64,
     attempt: u32,
     recent: Option<&str>,
+    monitor: &str,
 ) -> String {
     let target_line = match (&task.target_sense, &task.target_conversation_id) {
         (Some(sense), Some(conv)) if reminder_target(task).is_some() => {
@@ -595,7 +600,7 @@ fn build_scheduled_task_prompt(
     format!(
         "[Scheduled Task: {} (id: {})]\n\
          Triggered at (UTC): {}\n\
-         {target_line}{recent_lines}\n\
+         {monitor}{target_line}{recent_lines}\n\
          {}",
         task.title,
         task.id,
@@ -925,8 +930,13 @@ impl BackgroundScheduler {
     pub fn tick(&self) -> TickReport {
         self.daemon.refresh_bundle();
         self.sweep_state();
-        let settings = self.settings_now(self.daemon.clock().now_ms());
-        self.run_due(settings.quiet_hours)
+        let now_ms = self.daemon.clock().now_ms();
+        let settings = self.settings_now(now_ms);
+        let monitors = crate::heart::monitors::scan(&self.daemon, now_ms);
+        let mut report = self.run_due(settings.quiet_hours);
+        report.monitors_fired = monitors.fired;
+        report.errors.extend(monitors.errors);
+        report
     }
 
     /// At most once an hour, deletes week-old shell overflow logs and cuts oversized log files
@@ -1133,8 +1143,23 @@ impl BackgroundScheduler {
             };
             let recent = task_target_session(&claimed.task)
                 .map(|chat| recent_exchange(&self.daemon, &chat, now_ms));
-            let prompt =
-                build_scheduled_task_prompt(&claimed.task, now_ms, attempt, recent.as_deref());
+            let monitor = crate::heart::monitors::of(&arc, &claimed.task.id)
+                .and_then(|m| {
+                    let wake = m.wake.as_ref()?;
+                    Some(crate::heart::monitors::wake_lines(
+                        &m,
+                        wake,
+                        &claimed.task.id,
+                    ))
+                })
+                .unwrap_or_default();
+            let prompt = build_scheduled_task_prompt(
+                &claimed.task,
+                now_ms,
+                attempt,
+                recent.as_deref(),
+                &monitor,
+            );
             let mut req = TurnRequest::new(&run_session, &prompt);
             req.lane = scheduler_lane(&self.daemon);
             req.trust = resolve_task_trust(&claimed.task);
@@ -1647,19 +1672,31 @@ impl BackgroundScheduler {
                     }
                     let _ = self.tick();
                 }
+                // Job monitors are read every `scan` between ticks, and a monitor that fires
+                // ticks at once, so its wake doesn't wait for the next tick.
+                let scan = interval.min(MONITOR_SCAN_INTERVAL);
+                let mut since_tick = Duration::ZERO;
                 loop {
                     let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
                     if *guard {
                         return;
                     }
                     let (guard, _) = cvar
-                        .wait_timeout(guard, interval)
+                        .wait_timeout(guard, scan)
                         .unwrap_or_else(PoisonError::into_inner);
                     if *guard {
                         return;
                     }
                     drop(guard);
-                    let _ = self.tick();
+                    since_tick += scan;
+                    let now_ms = self.daemon.clock().now_ms();
+                    let fired = !crate::heart::monitors::scan(&self.daemon, now_ms)
+                        .fired
+                        .is_empty();
+                    if fired || since_tick >= interval {
+                        since_tick = Duration::ZERO;
+                        let _ = self.tick();
+                    }
                 }
             })
             .ok();

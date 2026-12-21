@@ -7,7 +7,8 @@ use crate::jobs::JobManager;
 use ouro_core::policy::OwnerExecution;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
-    CancelToken, Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
+    CancelToken, Clock, Effect, SystemClock, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
+    ToolOutcome, Trust,
 };
 use ouro_sandbox::{CommandSpec, NetworkScope, Sandbox, SandboxSpec};
 use serde_json::{Value, json};
@@ -96,6 +97,7 @@ pub struct ShellTools {
     redactor: Arc<SecretRedactor>,
     overflow_dir: Option<PathBuf>,
     cancel: CancelToken,
+    clock: Arc<dyn Clock>,
 }
 
 impl ShellTools {
@@ -118,6 +120,7 @@ impl ShellTools {
             redactor: Arc::new(SecretRedactor::new()),
             overflow_dir: None,
             cancel: CancelToken::new(),
+            clock: Arc::new(SystemClock),
         }
     }
 
@@ -138,6 +141,12 @@ impl ShellTools {
     /// Where oversized output is saved in full.
     pub fn with_overflow_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.overflow_dir = Some(dir.into());
+        self
+    }
+
+    /// The clock a monitored job's expiry is counted from.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
         self
     }
 
@@ -254,7 +263,14 @@ impl ShellTools {
 
     /// Runs a `shell` call. A foreground command that fails, times out or is cancelled through
     /// `cancel` is an error result that still carries every field of the structured body.
-    fn run(&self, a: &Value, trust: Trust, cancel: &CancelToken) -> Result<ToolOutcome, String> {
+    fn run(
+        &self,
+        a: &Value,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> Result<ToolOutcome, String> {
+        let trust = ctx.trust;
+        let monitor = crate::monitor::Request::parse(a)?;
         let command = a
             .get("command")
             .and_then(Value::as_str)
@@ -275,6 +291,23 @@ impl ShellTools {
             let cap = self.spec.limits.timeout_ms.max(MAX_SHELL_TIMEOUT_MS);
             spec = spec.timeout_ms(ms.clamp(1, cap));
         }
+        if let Some(monitor) = monitor {
+            let id = self
+                .jobs
+                .start(&spec, command, &cwd)
+                .map_err(|e| e.to_string())?;
+            let cwd = cwd.to_string_lossy();
+            let now_ms = self.clock.now_ms();
+            return match monitor.register(self.jobs.store(), ctx, now_ms, &id, command, &cwd) {
+                Ok(body) => Ok(ToolOutcome::ok(body.to_string())),
+                Err(e) => {
+                    let _ = self.jobs.kill(&id);
+                    Err(format!(
+                        "the job could not be watched, so it was stopped: {e}"
+                    ))
+                }
+            };
+        }
         if a.get("background")
             .and_then(Value::as_bool)
             .unwrap_or(false)
@@ -286,7 +319,7 @@ impl ShellTools {
             return Ok(ToolOutcome::ok(
                 json!({
                     "job_id": id,
-                    "note": "running in the background; poll with job_status, stop with job_kill"
+                    "note": "running in the background; check it with job_status, stop it with job_kill, or start it with wake_on to be woken instead"
                 })
                 .to_string(),
             ));
@@ -421,7 +454,7 @@ impl ToolExecutor for ShellTools {
             }
         });
         let mut shell_description = format!(
-            "Run a shell command in the sandboxed workspace. In the foreground it returns exit code, stdout and stderr; output over {} per stream is cut and saved in the file `full_output` names. With background true it returns a job_id that survives restarts. Optional cwd and timeout_ms (at most 600000). Network access and writes outside the workspace are denied unless agent.json allows them.",
+            "Run a shell command in the sandboxed workspace. In the foreground it returns exit code, stdout and stderr; output over {} per stream is cut and saved in the file `full_output` names. With background true it returns a job_id that survives restarts. With wake_on it runs in the background and wakes you when it exits or prints a matching line, spending no turn while it waits: use it instead of polling. Optional cwd and timeout_ms (at most 600000). Network access and writes outside the workspace are denied unless agent.json allows them.",
             size(self.spec.limits.max_capture_bytes)
         );
         if let Some(note) = self.owner_execution_note() {
@@ -438,7 +471,15 @@ impl ToolExecutor for ShellTools {
                         "command": {"type": "string", "description": "Shell command line to run inside the sandboxed workspace."},
                         "cwd": {"type": "string", "description": "Optional working directory relative to the workspace root."},
                         "timeout_ms": {"type": "integer", "minimum": 1, "maximum": MAX_SHELL_TIMEOUT_MS, "description": "Optional execution timeout in milliseconds (clamped up to 600000)."},
-                        "background": {"type": "boolean", "description": "Set true to launch a persistent background job tracked by `ouro-arc` (default false)."}
+                        "background": {"type": "boolean", "description": "Set true to launch a persistent background job tracked by `ouro-arc` (default false)."},
+                        "wake_on": {"type": "string", "enum": ["exit", "line"], "description": "Run it in the background and wake you with a turn when it exits (`exit`) or a line of its output matches `match` (`line`). No turn is spent while it waits. Make the command block until the thing happens: `until ping -c1 -t2 host; do sleep 60; done`, `gh run watch 123`, `tail -f app.log | grep --line-buffered ERROR`. It stops the job after the first wake unless `max_wakes` says more, and wakes you once more if the job expires or crashes."},
+                        "match": {"type": "string", "description": "With `wake_on: line`, the regex a line of output must match."},
+                        "prompt": {"type": "string", "description": "What to do when it wakes you. The wake also carries the exit code, the matched lines and the end of the output."},
+                        "max_wakes": {"type": "integer", "minimum": 1, "maximum": 100, "description": "How many times it may wake you (default 1). After the last wake the job is stopped."},
+                        "debounce_seconds": {"type": "integer", "minimum": 0, "maximum": 3600, "description": "With `line`: wait this long after a match to gather the burst into one wake (default 0)."},
+                        "expires_in_minutes": {"type": "integer", "minimum": 1, "maximum": 43200, "description": "Stop the job and tell you it expired after this long (default 1440, one day)."},
+                        "target_sense": {"type": "string", "description": "Optional sense to report the wake in, paired with `target_conversation_id`."},
+                        "target_conversation_id": {"type": "string", "description": "Optional conversation to report the wake in, paired with `target_sense`."}
                     }
                 }),
             )
@@ -476,7 +517,7 @@ impl ToolExecutor for ShellTools {
                         ctx.trust
                     ))
                 } else {
-                    self.run(&call.input, ctx.trust, cancel)
+                    self.run(&call.input, ctx, cancel)
                 }
             }
             "job_status" => Self::job_id(&call.input).and_then(|id| {

@@ -1,0 +1,186 @@
+//! `shell` with `wake_on`: a background job the daemon watches with no model turn, waking the
+//! agent when the job exits or a line of its output matches. The job is an ordinary background
+//! job ([`crate::jobs::JobManager`]), so it survives daemon restarts. The wake is a one-shot
+//! scheduled task, kept in status [`TASK_WATCHING`] until the monitor fires, with the
+//! [`JobMonitor`] beside it under the task's id. So `list_scheduled_tasks` shows it,
+//! `cancel_scheduled_task` stops it, and a wake reaches a chat, waits out a busy turn and leaves
+//! a receipt as any scheduled task does. The daemon's scheduler reads the job and fires the wake.
+
+use ouro_arc::{
+    ArcStore, JobMonitor, KIND_JOB_MONITORS, KIND_SCHEDULED_TASKS, ScheduledTask, TASK_WATCHING,
+    WakeOn, format_iso8601_utc,
+};
+use ouro_core::{OsRng, ToolContext, Trust, random_hex};
+use serde_json::{Value, json};
+
+const DEFAULT_EXPIRES_MINUTES: u64 = 24 * 60;
+const MAX_EXPIRES_MINUTES: u64 = 30 * 24 * 60;
+const MAX_WAKES: u64 = 100;
+const MAX_DEBOUNCE_SECONDS: u64 = 3_600;
+
+/// What `shell`'s `wake_on` asks for, before the job starts.
+pub(crate) struct Request {
+    wake_on: WakeOn,
+    pattern: Option<String>,
+    prompt: String,
+    expires_ms: u64,
+    max_wakes: u32,
+    debounce_ms: u64,
+    target: Option<(String, String)>,
+}
+
+fn text<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
+    input
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn number(input: &Value, key: &str, default: u64, min: u64, max: u64) -> Result<u64, String> {
+    match input.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => v
+            .as_u64()
+            .filter(|n| (min..=max).contains(n))
+            .ok_or_else(|| format!("`{key}` must be an integer from {min} to {max}")),
+    }
+}
+
+impl Request {
+    /// The monitor `input` asks for, or `None` without `wake_on`.
+    pub(crate) fn parse(input: &Value) -> Result<Option<Self>, String> {
+        let wake_on = match text(input, "wake_on") {
+            None => return Ok(None),
+            Some("exit") => WakeOn::Exit,
+            Some("line") => WakeOn::Line,
+            Some(other) => return Err(format!("`wake_on` is `exit` or `line`, not `{other}`")),
+        };
+        let pattern = text(input, "match").map(str::to_string);
+        match (wake_on, &pattern) {
+            (WakeOn::Line, None) => {
+                return Err("`wake_on: line` needs `match`, a regex a line must match".into());
+            }
+            (WakeOn::Line, Some(p)) => {
+                regex::Regex::new(p).map_err(|e| format!("`match` is not a regex: {e}"))?;
+            }
+            (WakeOn::Exit, Some(_)) => {
+                return Err("`match` goes with `wake_on: line`; `exit` wakes on any exit".into());
+            }
+            (WakeOn::Exit, None) => {}
+        }
+        let target = match (
+            text(input, "target_sense"),
+            text(input, "target_conversation_id"),
+        ) {
+            (Some(s), Some(c)) => Some((s.to_string(), c.to_string())),
+            (None, None) => None,
+            _ => {
+                return Err("`target_sense` and `target_conversation_id` go together".into());
+            }
+        };
+        Ok(Some(Self {
+            wake_on,
+            pattern,
+            prompt: text(input, "prompt")
+                .unwrap_or("Your background job woke you. Act on what it found.")
+                .to_string(),
+            expires_ms: number(
+                input,
+                "expires_in_minutes",
+                DEFAULT_EXPIRES_MINUTES,
+                1,
+                MAX_EXPIRES_MINUTES,
+            )? * 60_000,
+            max_wakes: u32::try_from(number(input, "max_wakes", 1, 1, MAX_WAKES)?).unwrap_or(1),
+            debounce_ms: number(input, "debounce_seconds", 0, 0, MAX_DEBOUNCE_SECONDS)? * 1_000,
+            target,
+        }))
+    }
+
+    /// Keeps the wake for job `job_id` (running `command` in `cwd`) as a watching scheduled task
+    /// and its monitor, together or not at all, and returns what the agent is told.
+    pub(crate) fn register(
+        self,
+        store: &ArcStore,
+        ctx: &ToolContext,
+        now_ms: u64,
+        job_id: &str,
+        command: &str,
+        cwd: &str,
+    ) -> Result<Value, String> {
+        let id = format!("monitor-{now_ms}-{}", random_hex(&OsRng, 4));
+        let expires_at_ms = now_ms.saturating_add(self.expires_ms);
+        let until = match (&self.wake_on, &self.pattern) {
+            (WakeOn::Line, Some(p)) => format!("a line matches `{p}`"),
+            _ => "it exits".to_string(),
+        };
+        let (target_sense, target_conversation_id) = self.target.clone().unzip();
+        let task = ScheduledTask {
+            id: id.clone(),
+            title: format!("Monitor {job_id}: wake when {until}"),
+            prompt: self.prompt,
+            schedule: format!("when {until}"),
+            next_run_ms: None,
+            last_run_ms: None,
+            enabled: true,
+            one_shot: true,
+            target_sense,
+            target_conversation_id,
+            created_by_session: Some(ctx.session_id.clone()),
+            status: TASK_WATCHING.into(),
+            claim_token: None,
+            claimed_at_ms: None,
+            created_at_ms: Some(now_ms),
+            trust: Some(
+                if ctx.trust == Trust::Family {
+                    "family"
+                } else {
+                    "friend"
+                }
+                .into(),
+            ),
+        };
+        let monitor = JobMonitor {
+            job_id: job_id.to_string(),
+            command: command.to_string(),
+            cwd: cwd.to_string(),
+            wake_on: self.wake_on,
+            pattern: self.pattern,
+            expires_at_ms,
+            max_wakes: self.max_wakes,
+            debounce_ms: self.debounce_ms,
+            wakes: 0,
+            offset: 0,
+            matched: Vec::new(),
+            matched_since_ms: None,
+            ended: None,
+            relaunches: 0,
+            wake: None,
+            done: false,
+        };
+        let task_body = serde_json::to_value(&task).map_err(|e| e.to_string())?;
+        let monitor_body = serde_json::to_value(&monitor).map_err(|e| e.to_string())?;
+        store
+            .transaction(|tx| {
+                tx.put_record(KIND_SCHEDULED_TASKS, &id, &task_body)?;
+                tx.put_record(KIND_JOB_MONITORS, &id, &monitor_body)?;
+                Ok(())
+            })
+            .map_err(|e| e.to_string())?;
+        let times = match self.max_wakes {
+            1 => "once, then stops the job".to_string(),
+            n => format!("up to {n} times"),
+        };
+        Ok(json!({
+            "job_id": job_id,
+            "monitor_id": id,
+            "note": format!(
+                "running in the background with no model turn; wakes you when {until} ({times}), \
+                 or at {} when it expires. list_scheduled_tasks shows it; \
+                 cancel_scheduled_task `{id}` stops it and the job.",
+                format_iso8601_utc(expires_at_ms)
+            ),
+        }))
+    }
+}
