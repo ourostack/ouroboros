@@ -106,9 +106,11 @@ pub fn dark_prompt(peer: &Peer, why: &str) -> String {
          You are on another machine, so bringing it back may be yours. Check whether {host} is \
          up (`tailscale ping {host}`, ssh). If Housesitter keeps it, `housesitter status {host}` \
          shows its screen and any recovery already running; take the next recovery step from \
-         there, and don't start a second one. Work the dark machine was doing waits until it is \
-         back or another machine takes it over. If you can't bring it back, tell your owner \
-         what you tried. `a2a {name} back {host}` lands in the events log when it answers again.",
+         there, and don't start a second one. Its lanes' work is not lost with it: it lives on \
+         their pushed branches and their desk cards. If {host} stays dark, take the unfinished \
+         ones over here: `gh pr list --author @me --state open` and the open desk cards show \
+         them, and each continues in a new worktree on its branch with a lane given its card. \
+         If you can't bring {host} back, tell your owner what you tried. `a2a {name} back {host}` lands in the events log when it answers again.",
         name = peer.name,
         host = peer.host,
         mins = DARK_AFTER as u64 * CHECK_EVERY.as_secs() / 60,
