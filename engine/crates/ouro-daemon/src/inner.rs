@@ -231,6 +231,7 @@ mod tests {
             })
         );
         assert_eq!(parse_df("garbage"), None);
-        assert!(disk_of(Path::new("/")).is_some());
+        // `df` is a Unix tool; elsewhere the body sense goes without the disk line.
+        assert_eq!(disk_of(Path::new("/")).is_some(), cfg!(unix));
     }
 }
