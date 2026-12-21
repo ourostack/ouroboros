@@ -2049,6 +2049,68 @@ mod tests {
         assert!(!is_github_api_host("https://api.github.com.evil.example/"));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn release_lookup_uses_signed_in_gh_before_anonymous_rate_limit() {
+        use std::os::unix::fs::PermissionsExt;
+        use tiny_http::{Response, Server};
+
+        // Isolate PATH and credentials from the developer and the other tests.
+        if std::env::var_os("OURO_TEST_GH").is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            let gh = dir.path().join("gh");
+            std::fs::write(
+                &gh,
+                r#"#!/bin/sh
+test "$GH_PROMPT_DISABLED" = 1 || exit 1
+case "$*" in
+  'api --hostname github.com /repos/ourostack/ouroboros/releases/tags/v2-alpha.29') echo '{"tag_name":"v2-alpha.29"}' ;;
+  'api --hostname github.com /repos/ourostack/ouroboros/releases?per_page=50') echo '[{"tag_name":"v2-alpha.29"}]' ;;
+  *) exit 1 ;;
+esac
+"#,
+            )
+            .unwrap();
+            std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env("PATH", dir.path())
+                .env("OURO_TEST_GH", "1")
+                .env("GH_HOST", "custom.invalid")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", server.server_addr());
+        std::thread::spawn(move || {
+            for req in server.incoming_requests() {
+                req.respond(Response::empty(403)).unwrap();
+            }
+        });
+        let mut transport = HttpsReleaseTransport::new("v2-alpha.28");
+        transport.allow_http_in_tests = true;
+        transport.api_origin_override = Some(origin.clone());
+        let releases = format!("{origin}/repos/{DEFAULT_REPO}/releases");
+        for (suffix, requested) in [
+            ("/tags/v2-alpha.29", Some("v2-alpha.29")),
+            ("?per_page=50", None),
+        ] {
+            let json = transport.get_json(&format!("{releases}{suffix}")).unwrap();
+            assert_eq!(
+                select_release(&json, requested).unwrap().tag_name,
+                "v2-alpha.29"
+            );
+        }
+    }
+
     #[test]
     fn https_transport_attaches_token_only_to_api_host_never_leaks_on_redirect_and_hints_on_403() {
         use std::io::{BufRead, BufReader, Write};
