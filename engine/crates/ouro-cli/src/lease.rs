@@ -68,6 +68,7 @@ const COPY: Duration = Duration::from_secs(10 * 60);
 /// What stays on its own machine: the live database (sent as a checked backup instead), sockets,
 /// this machine's role, its logs, its processes and the copies it keeps.
 const LOCAL: [&str; 12] = [
+    // First: `keep_own` keeps this one.
     "/state/ouro.db*",
     "/state/replica.db*",
     "/state/lease.json*",
@@ -296,6 +297,9 @@ struct Here {
     roster: Roster,
     /// This machine's place in the roster.
     at: usize,
+    /// Machines an earlier roster listed. A holder that was just taken off it is still pulled
+    /// from, until a listed machine has taken over.
+    known: Vec<Machine>,
 }
 
 impl Here {
@@ -312,6 +316,7 @@ impl Here {
             root: root.to_path_buf(),
             roster,
             at,
+            known: Vec::new(),
         }))
     }
 
@@ -320,7 +325,11 @@ impl Here {
     }
 
     fn machine(&self, id: &str) -> Option<&Machine> {
-        self.roster.position(id).map(|i| &self.roster.machines[i])
+        self.roster
+            .machines
+            .iter()
+            .chain(&self.known)
+            .find(|m| m.id == id || m.name == id)
     }
 
     /// The machine's name, or its id when the roster no longer has it.
@@ -375,14 +384,18 @@ impl Here {
         let now = read_lease(&self.root)?
             .filter(|l| l.machine == self.me().id && l.epoch == epoch)
             .ok_or("another machine took the lease")?;
-        swap(
-            &self.root,
-            Some(&now),
-            &Lease {
-                served: true,
-                ..now.clone()
-            },
-        )?;
+        // Starting again under the same handover leaves the ref as it is: a daemon that keeps
+        // failing to start must look silent.
+        if !now.served {
+            swap(
+                &self.root,
+                Some(&now),
+                &Lease {
+                    served: true,
+                    ..now.clone()
+                },
+            )?;
+        }
         self.note(&self.me().name, |r| {
             r.holder = true;
             r.served = epoch;
@@ -502,9 +515,8 @@ fn pull(here: &Here, from: &Machine, last: bool) -> Result<(), Pull> {
         let mut more = vec!["--delete".to_string()];
         more.extend(LOCAL.iter().map(|path| format!("--exclude={path}")));
         if let Some(keep) = &keep {
-            fs::create_dir_all(keep).map_err(|e| format!("{}: {e}", keep.display()))?;
-            more.push("--backup".into());
-            more.push(format!("--backup-dir={}", keep.display()));
+            keep_own(root, keep)
+                .map_err(|e| format!("can't keep this machine's own state: {e}"))?;
         }
         rsync(format!("{}:{}/", from.ssh, from.bundle), root, &more)?;
         if receipt["db_present"] == json!(true) {
@@ -514,12 +526,7 @@ fn pull(here: &Here, from: &Machine, last: bool) -> Result<(), Pull> {
                 &copy,
                 &[],
             )?;
-            replace_database(
-                root,
-                &copy,
-                receipt["sha256"].as_str().unwrap_or_default(),
-                keep.as_deref(),
-            )?;
+            replace_database(root, &copy, receipt["sha256"].as_str().unwrap_or_default())?;
         }
         here.note(&from.name, |r| {
             r.synced_at_ms = now_ms();
@@ -536,6 +543,34 @@ fn pull(here: &Here, from: &Machine, last: bool) -> Result<(), Pull> {
         here.ask(from, &mark, SHORT).map(drop)
     };
     copy().map_err(Pull::Copy)
+}
+
+/// Copies what this machine wrote as the holder to `keep`: the bundle and its database, without
+/// the rest of [`LOCAL`]. `fs::copy` clones on APFS, so this takes little time or space there.
+fn keep_own(root: &Path, keep: &Path) -> std::io::Result<()> {
+    let skip = |rel: &str| {
+        LOCAL.iter().skip(1).any(|l| match l.strip_suffix('*') {
+            Some(start) => rel.starts_with(start),
+            None => rel == *l,
+        })
+    };
+    let mut folders = vec![String::new()];
+    while let Some(folder) = folders.pop() {
+        fs::create_dir_all(keep.join(folder.trim_start_matches('/')))?;
+        for entry in fs::read_dir(root.join(folder.trim_start_matches('/')))? {
+            let entry = entry?;
+            let rel = format!("{folder}/{}", entry.file_name().to_string_lossy());
+            let kind = entry.file_type()?;
+            if skip(&rel) {
+                continue;
+            } else if kind.is_dir() {
+                folders.push(rel);
+            } else if kind.is_file() {
+                fs::copy(entry.path(), keep.join(rel.trim_start_matches('/')))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Leaves the `count` folders in `dir` whose names sort last.
@@ -558,13 +593,8 @@ fn write_role(root: &Path, role: &Role) -> Result<(), String> {
 }
 
 /// Puts the checked `copy` in place of `state/ouro.db`. No daemon runs here, so nothing has it
-/// open. The database it replaces goes to `keep` when there is one.
-fn replace_database(
-    root: &Path,
-    copy: &Path,
-    sha256: &str,
-    keep: Option<&Path>,
-) -> Result<(), String> {
+/// open.
+fn replace_database(root: &Path, copy: &Path, sha256: &str) -> Result<(), String> {
     let put = || -> std::io::Result<()> {
         let mut hasher = Sha256::new();
         std::io::copy(&mut fs::File::open(copy)?, &mut hasher)?;
@@ -582,13 +612,6 @@ fn replace_database(
         let beside = |suffix: &str| PathBuf::from(format!("{}{suffix}", live.display()));
         let incoming = beside(".incoming");
         fs::copy(copy, &incoming)?;
-        if let Some(keep) = keep.filter(|_| live.exists()) {
-            for suffix in ["", "-wal"] {
-                if beside(suffix).exists() {
-                    fs::copy(beside(suffix), keep.join(format!("ouro.db{suffix}")))?;
-                }
-            }
-        }
         for suffix in ["-wal", "-shm"] {
             if beside(suffix).exists() {
                 fs::remove_file(beside(suffix))?;
@@ -600,8 +623,17 @@ fn replace_database(
 }
 
 /// The new holder's last pull from `from`. An error means the lease is gone.
-fn take_in(here: &Here, epoch: u64, from: &Machine) -> Result<(), String> {
+fn take_in(here: &Here, lease: &Lease, from: &Machine) -> Result<(), String> {
+    let epoch = lease.epoch;
     let started = Instant::now();
+    // As long as an old holder that is only cut off from here needs to look at the ref and stop.
+    let look = here.tick(6);
+    let stopped = look
+        + if lease.silent {
+            FINISH_SILENT.min(look / 2)
+        } else {
+            FINISH.min(look * 4)
+        };
     let mut missed = 0;
     loop {
         let on_with_copy = match here.beating(epoch, || pull(here, from, true)) {
@@ -623,12 +655,10 @@ fn take_in(here: &Here, epoch: u64, from: &Machine) -> Result<(), String> {
                 say(&format!("last copy from {}: {why}", from.name));
                 started.elapsed() > COPY
             }
-            // Three in a row, over long enough for an old holder that is only cut off from here
-            // to look at the ref and stop.
             Err(Pull::Silent(why)) => {
                 missed += 1;
                 say(&format!("last copy from {}: {why}", from.name));
-                missed >= 3 && started.elapsed() > here.tick(6) + FINISH_SILENT.min(here.tick(6))
+                missed >= 3 && started.elapsed() > stopped
             }
         };
         if on_with_copy {
@@ -726,7 +756,13 @@ fn wait_for_lease(
         // The roster is synced too. A machine it no longer lists stops standing by; one that
         // can't read it goes on with the last it could.
         match Here::open(root) {
-            Ok(Some(now)) => here = now,
+            Ok(Some(now)) => {
+                let known = std::mem::take(&mut here.known);
+                let was = std::mem::replace(&mut here, now).roster.machines;
+                here.known = known;
+                here.known.retain(|k| !was.contains(k));
+                here.known.extend(was);
+            }
             Ok(None) => return Err("agent.json no longer lists other machines".into()),
             Err(why) if Roster::read(root).is_ok() => return Err(why),
             Err(_) => {}
@@ -767,9 +803,12 @@ fn look(here: &Here, watch: &mut Watch, can_start: &mut dyn FnMut() -> Result<()
     if lease.machine == here.me().id {
         let from = lease.from.as_deref().filter(|_| !lease.served);
         if let Some(from) = from.and_then(|id| here.machine(id))
-            && let Err(why) = take_in(here, lease.epoch, from)
+            && let Err(why) = take_in(here, &lease, from)
         {
             return Next::Wait(Some(why));
+        }
+        if let Err(why) = can_start() {
+            return Next::Wait(Some(format!("this machine holds the lease, but {why}")));
         }
         // The last pull may have brought a newer agent.json.
         let now = Here::open(root).ok().flatten();
@@ -799,11 +838,17 @@ fn look(here: &Here, watch: &mut Watch, can_start: &mut dyn FnMut() -> Result<()
         Ok(()) => {
             watch.alive = Instant::now();
             let since = *watch.level_since.get_or_insert(watch.alive);
-            let nearer = here.roster.position(&lease.machine) > Some(here.at);
+            let nearer = here
+                .roster
+                .position(&lease.machine)
+                .is_none_or(|at| at > here.at);
             if !nearer || since.elapsed().as_secs() < here.roster.handback_seconds {
                 return Next::Wait(None);
             }
-            (format!("{} is back and in sync", here.me().name), false)
+            (
+                format!("{} is in sync and comes before {holder}", here.me().name),
+                false,
+            )
         }
         Err(why) => {
             watch.level_since = None;
@@ -885,14 +930,18 @@ pub(crate) fn watch(root: &Path) -> Arc<AtomicU64> {
                     say(&format!("the agent moves to {to} ({})", lease.why));
                     let finish = if lease.silent { FINISH_SILENT } else { FINISH };
                     flag.store(finish.as_secs(), Ordering::SeqCst);
-                    return;
+                    // The daemon stops by itself. One that hangs is ended.
+                    std::thread::sleep(finish + Duration::from_secs(10));
+                    say("the daemon did not stop; ending it");
+                    std::process::exit(EXIT_ERROR);
                 }
                 (Ok(Some(lease)), here) => {
                     let level = |h: &Here| {
                         h.others()
                             .all(|m| h.pulled_ago(m).is_some_and(|ago| ago <= h.tick(2)))
                     };
-                    if !here.as_ref().is_some_and(level) {
+                    // A daemon that no longer answers must look silent, or nobody replaces it.
+                    if here.is_some_and(|h| !level(&h)) && crate::live_client_for(&root).is_some() {
                         let _ = swap(&root, Some(&lease), &lease);
                     }
                 }
@@ -1266,12 +1315,12 @@ fn enlist(agent: &mut Value, holder: &Value, me: &Value) -> Result<(), String> {
         .or_insert_with(|| json!([]))
         .as_array_mut()
         .ok_or("agent.json `presence.machines` is not a list")?;
-    for new in [holder, me] {
+    for (new, checked) in [(holder, false), (me, true)] {
         match list.iter_mut().find(|m| m["machineId"] == new["machineId"]) {
             Some(known) => {
-                // The ssh name in use stays: every machine reaches it by that one.
+                // The holder's ssh name in use stays: every machine reaches it by that one.
                 for (key, value) in new.as_object().into_iter().flatten() {
-                    if key != "ssh" || known["ssh"].is_null() {
+                    if checked || key != "ssh" || known["ssh"].is_null() {
                         known[key] = value.clone();
                     }
                 }

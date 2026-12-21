@@ -274,6 +274,8 @@ fn a_standby_takes_over_with_current_memory_and_hands_back() {
     w.wait("studio to take over", || w.holds("studio"));
     assert!(w.knows("studio", "tangerine"));
     w.remember("studio", "persimmon");
+    // Written on mini and never sent.
+    fs::write(w.bundle("mini").join("unsent.md"), "tamarind").unwrap();
     let shown = w.call("studio", &["lease", "--agent", "twin"]);
     assert_eq!(shown["data"]["runs_on"], "studio", "{shown}");
 
@@ -284,7 +286,10 @@ fn a_standby_takes_over_with_current_memory_and_hands_back() {
     assert!(!w.holds("studio"));
     assert!(w.knows("mini", "tangerine") && w.knows("mini", "persimmon"));
     // What it had when the plug was pulled is kept, under the handover it served.
-    sh(&w.bundle("mini"), "ls state/superseded/000001/*/ouro.db");
+    sh(
+        &w.bundle("mini"),
+        "ls state/superseded/000001/*/state/ouro.db state/superseded/000001/*/unsent.md",
+    );
 
     // And by hand.
     w.wait("studio's copy", || w.standby_ready());
@@ -355,4 +360,34 @@ fn two_machines_never_both_start_when_the_lease_cannot_be_read() {
     w.start("mini");
     std::thread::sleep(Duration::from_secs(4));
     assert!(!w.holds("mini") && w.holds("studio"));
+}
+
+#[test]
+fn a_holder_that_cannot_start_again_is_replaced() {
+    let mut w = World::pair();
+    // Something is in the way of its socket: every start fails, and launchd starts it again.
+    w.plug_out("mini", 0);
+    let socket = w.bundle("mini").join("state/sense.sock");
+    let _ = fs::remove_file(&socket);
+    fs::create_dir_all(socket.join("x")).unwrap();
+    fs::remove_file(w.dir.path().join("mini/down")).unwrap();
+    w.start("mini");
+    w.wait("studio to take over", || w.holds("studio"));
+}
+
+#[test]
+fn taking_the_holder_off_the_roster_moves_the_agent_with_its_last_state() {
+    let w = World::pair();
+    let path = w.bundle("mini").join("agent.json");
+    let mut agent: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    let machines = agent["presence"]["machines"].as_array_mut().unwrap();
+    let mut third = machines[0].clone();
+    third["machineId"] = json!("machine_3");
+    third["name"] = json!("attic");
+    machines.push(third);
+    machines.remove(0);
+    fs::write(&path, agent.to_string()).unwrap();
+    w.remember("mini", "quince");
+    w.wait("studio to take the agent", || w.holds("studio"));
+    assert!(!w.holds("mini") && w.knows("studio", "quince"));
 }
