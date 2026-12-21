@@ -10,7 +10,7 @@
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use ouro_arc::ArcStore;
-use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
+use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use serde_json::Value;
 use std::path::Path;
 
@@ -218,7 +218,17 @@ pub(crate) struct QuietOf<'a> {
     friends: BundleFriends,
     root: &'a Path,
     owner: Option<Quiet>,
+    owner_record: Option<FriendRecord>,
+    /// When each person came back after a quiet spell lately, read once per person.
+    returns: std::cell::RefCell<std::collections::HashMap<String, Vec<u64>>>,
 }
+
+/// How long someone has been silent when a message from them shows they are back (awake, or
+/// back from away) rather than still talking.
+pub(crate) const AWAY_MS: u64 = 3 * 60 * 60 * 1000;
+/// How long after someone comes back a task held for them may be due and still go out then:
+/// about a night.
+pub(crate) const NIGHT_MS: u64 = 12 * 60 * 60 * 1000;
 
 impl<'a> QuietOf<'a> {
     pub(crate) fn new(
@@ -227,10 +237,11 @@ impl<'a> QuietOf<'a> {
         configured: Option<ouro_mind::QuietHours>,
     ) -> Self {
         let friends = BundleFriends::new(root);
+        let owner_record = friends.owner();
         // The owner's own setting in agent.json wins over a rhythm the agent may have inferred.
         let owner = configured.map(Quiet::Fixed).or_else(|| {
-            friends
-                .owner()
+            owner_record
+                .as_ref()
                 .and_then(|o| Quiet::of(&rhythm(root, &o.id), true))
         });
         Self {
@@ -238,23 +249,87 @@ impl<'a> QuietOf<'a> {
             friends,
             root,
             owner,
+            owner_record,
+            returns: Default::default(),
         }
     }
 
     pub(crate) fn of(&self, task: &ouro_arc::ScheduledTask) -> Option<Quiet> {
-        let person = task
-            .target_sense
-            .as_deref()
-            .zip(task.target_conversation_id.as_deref())
-            .and_then(
-                |(sense, conv)| match self.arc.chat_identity(sense, conv).ok()? {
-                    (None, Some(ext)) => self.friends.lookup(sense, &ext),
-                    _ => None,
-                },
-            );
-        person
+        self.target(task)
             .and_then(|p| Quiet::of(&rhythm(self.root, &p.id), false))
             .or_else(|| self.owner.clone())
+    }
+
+    /// The person the 1:1 chat `task` reports to reaches.
+    fn target(&self, task: &ouro_arc::ScheduledTask) -> Option<FriendRecord> {
+        let (sense, conv) = task
+            .target_sense
+            .as_deref()
+            .zip(task.target_conversation_id.as_deref())?;
+        match self.arc.chat_identity(sense, conv).ok()? {
+            (None, Some(ext)) => self.friends.lookup(sense, &ext),
+            _ => None,
+        }
+    }
+
+    /// Whether `task` could be held for someone, before its urgency is read: one-shot, live and
+    /// not yet run, so a reminder retrying on its backoff never is.
+    pub(crate) fn may_hold(task: &ouro_arc::ScheduledTask) -> bool {
+        task.one_shot && task.enabled && task.status == "active" && task.last_run_ms.is_none()
+    }
+
+    /// Who a task that [`Self::may_hold`] and `waits` (urgency `today` or `batch`) is held for:
+    /// the person its 1:1 chat reaches, or the owner when it names no chat, when it is due
+    /// within the next [`NIGHT_MS`]. Also whether it goes out now: they came back (wrote after
+    /// [`AWAY_MS`] of silence) after it was made, and it is due within [`NIGHT_MS`] of that.
+    /// `None` when it isn't held for anyone.
+    pub(crate) fn held_for(
+        &self,
+        task: &ouro_arc::ScheduledTask,
+        waits: bool,
+        now_ms: u64,
+    ) -> Option<(FriendRecord, bool)> {
+        if !Self::may_hold(task) || !waits {
+            return None;
+        }
+        let person = match task.target_sense {
+            Some(_) => self.target(task)?,
+            None => self.owner_record.clone()?,
+        };
+        let (made, next) = (task.created_at_ms?, task.next_run_ms?);
+        if next > now_ms.saturating_add(NIGHT_MS) {
+            return None;
+        }
+        let mut returns = self.returns.borrow_mut();
+        let back = returns
+            .entry(person.id.clone())
+            .or_insert_with(|| self.came_back(&person, now_ms));
+        let up = back
+            .iter()
+            .any(|at| *at > made && next <= at.saturating_add(NIGHT_MS));
+        Some((person, up))
+    }
+
+    /// When `person` wrote after [`AWAY_MS`] of silence, in the window a held task could still
+    /// be waiting on: the last [`NIGHT_MS`].
+    fn came_back(&self, person: &FriendRecord, now_ms: u64) -> Vec<u64> {
+        let since = now_ms.saturating_sub(NIGHT_MS + AWAY_MS);
+        let mut times = self
+            .arc
+            .messages_since(&person.id, since, |transport, sender, tenant| {
+                person
+                    .external_ids
+                    .iter()
+                    .any(|e| e.matches(transport, sender, tenant))
+            })
+            .unwrap_or_default();
+        times.push(since);
+        times.sort_unstable();
+        times
+            .windows(2)
+            .filter(|w| w[1] - w[0] >= AWAY_MS)
+            .map(|w| w[1])
+            .collect()
     }
 }
 

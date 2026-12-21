@@ -811,3 +811,211 @@ fn tasks_are_scheduled_in_a_persons_time_and_wait_out_their_own_quiet_hours() {
     assert_eq!(report.tasks_ran, vec![ids[1].clone()], "{report:?}");
     assert_eq!(next_run(&daemon, &ids[0]), Some(at("2026-12-10T15:00:00Z")));
 }
+
+/// Sam writes on iMessage at `at_ms`, in the 1:1 chat `chat-sam`.
+fn sam_writes(daemon: &Daemon, key: &str, at_ms: u64) {
+    daemon
+        .arc_store()
+        .unwrap()
+        .record_inbound(
+            &ouro_arc::InboundEvent {
+                transport: "imessage",
+                idempotency_key: key,
+                payload: &json!({"params": {"conversation_id": "chat-sam",
+                    "sender_external_id": SAM_PHONE, "transport_meta": {"is_group": false},
+                    "content_blocks": [{"kind": "text", "text": "??"}]}}),
+            },
+            at_ms,
+        )
+        .unwrap();
+}
+
+/// The now board a turn in an unrelated session sees.
+fn board(daemon: &Daemon, root: &Path, now_ms: u64) -> String {
+    ouro_daemon::proprioception::now_board::read_now_board(
+        &daemon.arc_store().unwrap(),
+        root,
+        &[],
+        "cli",
+        None,
+        now_ms,
+    )
+    .render()
+    .unwrap_or_default()
+}
+
+#[test]
+fn a_message_held_for_someone_asleep_goes_out_the_moment_they_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), json!({}));
+    write_file(
+        &root,
+        "friends/_rhythms/friend-sam.json",
+        &json!({"schemaVersion": 1, "friendId": "friend-sam",
+                "timeZone": "America/Los_Angeles", "quietHours": {"start": 22, "end": 7}})
+        .to_string(),
+    );
+    // 07:00Z is 11pm for Sam. Sam wrote an hour ago, which made chat-sam their 1:1 chat.
+    let (clock, daemon) = open(&root, at("2026-12-10T07:00:00Z"));
+    sam_writes(&daemon, "imessage:sam-1", at("2026-12-10T06:00:00Z"));
+
+    // The morning news is held for Sam at a fixed time, 9am Sam's time, as an agent would; a
+    // reminder tied to that time, and a batch message to a chat with no known person, are not.
+    let morning = |title: &str, chat: &str, urgency: &str| {
+        schedule(
+            &daemon,
+            &root,
+            &clock,
+            json!({"title": title, "prompt": format!("Send {title}."),
+                   "run_at": "2026-12-10T17:00:00Z", "urgency": urgency,
+                   "target_sense": "imessage", "target_conversation_id": chat}),
+        )
+        .unwrap()
+    };
+    let news = morning("the morning news", "chat-sam", "batch");
+    let alarm = morning("the 9am alarm", "chat-sam", "now");
+    let other = morning("the other digest", "chat-other", "batch");
+    // A message for the weekend waits for its own day, whoever writes before then: it isn't
+    // held for anyone tonight.
+    let weekend = schedule(
+        &daemon,
+        &root,
+        &clock,
+        json!({"title": "the weekend plan", "prompt": "Send the weekend plan.",
+               "run_at": "2026-12-12T17:00:00Z", "urgency": "today",
+               "target_sense": "imessage", "target_conversation_id": "chat-sam"}),
+    )
+    .unwrap();
+    assert_eq!(
+        news["held_for"],
+        "Sam Rivera: goes out when they're back (writing after 3h or more of silence), or at \
+         next_run_utc"
+    );
+    for not_held in [&alarm, &other, &weekend] {
+        assert!(not_held.get("held_for").is_none(), "{not_held}");
+    }
+    let waiting = board(&daemon, &root, clock.now_ms());
+    assert!(
+        waiting.contains(
+            "- held for Sam Rivera: 1 item (the morning news); they go out when Sam Rivera is \
+             back, or at their time"
+        ),
+        "{waiting}"
+    );
+
+    // Sam says good night a minute later, in the same conversation: that is not coming back,
+    // and nothing moves overnight.
+    let model = CountingModel::new();
+    let scheduler = make_scheduler(&daemon, &model, SchedulerConfig::default());
+    sam_writes(&daemon, "imessage:sam-night", at("2026-12-10T07:01:00Z"));
+    advance_to(&clock, at("2026-12-10T07:01:30Z"));
+    let good_night = scheduler.tick();
+    assert!(
+        good_night.tasks_ran.is_empty() && good_night.released_awake == 0,
+        "{good_night:?}"
+    );
+    advance_to(&clock, at("2026-12-10T09:00:00Z"));
+    let night = scheduler.tick();
+    assert!(
+        night.tasks_ran.is_empty() && night.released_awake == 0,
+        "{night:?}"
+    );
+
+    // Sam wakes early, at 5:16am, still inside their quiet hours, and writes "??". The next
+    // tick sends the news at once; the alarm, the other digest and the weekend plan keep their
+    // time.
+    let woke = at("2026-12-10T13:16:00Z");
+    advance_to(&clock, woke);
+    sam_writes(&daemon, "imessage:sam-2", woke);
+    let answering = board(&daemon, &root, woke);
+    assert!(
+        answering.contains(
+            "- held for Sam Rivera: 1 item (the morning news); going out now that Sam Rivera is \
+             back"
+        ),
+        "{answering}"
+    );
+    advance_to(&clock, woke + 30_000);
+    let up = scheduler.tick();
+    assert_eq!(up.released_awake, 1, "{up:?}");
+    assert_eq!(up.deferred_quiet_hours, 0, "{up:?}");
+    assert_eq!(up.tasks_ran, vec![task_id(&news)], "{up:?}");
+    let released = events(&daemon, "scheduler", "released_awake");
+    assert_eq!(released.len(), 1);
+    assert_eq!(released[0].attrs["task_id"], json!(task_id(&news)));
+    assert_eq!(released[0].attrs["deferred_until_ms"], json!(woke + 30_000));
+    let at_nine = at("2026-12-10T17:00:00Z");
+    assert_eq!(next_run(&daemon, &task_id(&alarm)), Some(at_nine));
+    assert_eq!(next_run(&daemon, &task_id(&other)), Some(at_nine));
+    assert_eq!(
+        next_run(&daemon, &task_id(&weekend)),
+        Some(at("2026-12-12T17:00:00Z"))
+    );
+    let after = board(&daemon, &root, clock.now_ms());
+    assert!(
+        !after.contains("held for"),
+        "nothing is held once the news is out: {after}"
+    );
+    assert!(
+        model
+            .prompts()
+            .iter()
+            .any(|p| p.contains("Send the morning news."))
+    );
+}
+
+#[test]
+fn a_task_with_no_chat_is_held_for_the_owner_and_goes_out_when_they_write_in_quiet_hours() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), json!({}));
+    write_file(
+        &root,
+        "friends/friend-ari.json",
+        &json!({"id": "friend-ari", "name": "Ari", "trustLevel": "family", "kind": "human",
+                "externalIds": [{"provider": "local", "externalId": "ari"},
+                                {"provider": "imessage", "externalId": "+15550100002"}]})
+        .to_string(),
+    );
+    let (clock, daemon) = open(&root, at("2026-12-10T23:00:00Z"));
+    // A batch task with no target chat is held for the owner and their quiet hours.
+    let store = daemon.arc_store().unwrap();
+    let mut task = stored_task("morning-batch", true, at("2026-12-11T09:05:00Z"));
+    task.created_at_ms = Some(at("2026-12-10T23:00:00Z"));
+    store.create_scheduled_task(&task).unwrap();
+    store
+        .put_record(
+            KIND_TASK_URGENCY,
+            "morning-batch",
+            &json!({"task_id": "morning-batch", "urgency": "today"}),
+        )
+        .unwrap();
+    assert!(
+        board(&daemon, &root, clock.now_ms())
+            .contains("- held for Ari: 1 item (morning-batch); they go out when Ari is back"),
+    );
+
+    // At 06:30, inside the owner's quiet hours, Ari writes: the task runs now and the quiet
+    // hours that would otherwise hold it until 07:00 don't.
+    let woke = at("2026-12-11T06:30:00Z");
+    advance_to(&clock, woke);
+    store
+        .record_inbound(
+            &ouro_arc::InboundEvent {
+                transport: "imessage",
+                idempotency_key: "imessage:ari-1",
+                payload: &json!({"params": {"conversation_id": "chat-ari",
+                    "sender_external_id": "+15550100002",
+                    "content_blocks": [{"kind": "text", "text": "morning"}]}}),
+            },
+            woke,
+        )
+        .unwrap();
+    let model = CountingModel::new();
+    let up = make_scheduler(&daemon, &model, overnight()).tick();
+    assert_eq!(up.tasks_ran, vec!["morning-batch".to_string()], "{up:?}");
+    assert_eq!(
+        (up.released_awake, up.deferred_quiet_hours),
+        (1, 0),
+        "{up:?}"
+    );
+}
