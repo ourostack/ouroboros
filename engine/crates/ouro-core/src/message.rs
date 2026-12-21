@@ -427,6 +427,9 @@ pub fn sendable_with_sources(messages: &[Message]) -> Vec<(Option<usize>, Messag
             .collect();
         match m.role {
             Role::Assistant => {
+                if !crate::turn::is_proactive_outbound_message(m) {
+                    keep_only_said(&mut content, false);
+                }
                 if !waiting.is_empty() {
                     out.push(unanswered(&mut waiting));
                 }
@@ -536,6 +539,50 @@ pub fn is_silent_reply(text: &str) -> bool {
                 .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_'))
 }
 
+/// `content`'s text blocks, joined.
+pub(crate) fn text_of(content: &[ContentBlock]) -> String {
+    content
+        .iter()
+        .filter_map(|b| match b {
+            ContentBlock::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// How a delivered send's record begins in history. Only the send path writes it
+/// (`outbound_record`); in the agent's own text it is a look-alike.
+const SEND_MARKER: &str = "[you sent this";
+
+/// Leaves only what the agent said in its own `content`. A silent reply is just
+/// [`SILENT_REPLY`] (nothing, beside tool calls), whatever was written after it, unless the text
+/// `continues` a cut-off reply. A look-alike of the send marker, in any letter case, is made to
+/// say that it is no send record.
+pub(crate) fn keep_only_said(content: &mut Vec<ContentBlock>, continues: bool) {
+    let whole = text_of(content);
+    if !continues && !whole.trim().is_empty() && is_silent_reply(&whole) {
+        let mut said = (content.iter()).any(|b| matches!(b, ContentBlock::ToolUse { .. }));
+        content.retain_mut(|b| match b {
+            // The kept block is changed in place, so a cache breakpoint on it stays.
+            ContentBlock::Text { text, .. } => {
+                *text = SILENT_REPLY.to_string();
+                !std::mem::replace(&mut said, true)
+            }
+            _ => true,
+        });
+        return;
+    }
+    for block in content {
+        if let ContentBlock::Text { text, .. } = block {
+            // ASCII lowercasing keeps every byte offset. Last first, so earlier ones hold.
+            let lower = text.to_ascii_lowercase();
+            for (i, _) in lower.rmatch_indices(SEND_MARKER) {
+                text.insert_str(i + 1, "not a send record: ");
+            }
+        }
+    }
+}
+
 /// True while streamed `text` could still turn out silent (see [`is_silent_reply`]), so a
 /// streaming sense holds it back instead of showing the sentinel as it is typed.
 pub fn may_become_silent(text: &str) -> bool {
@@ -620,14 +667,7 @@ impl Message {
 
     /// Concatenated text blocks.
     pub fn text(&self) -> String {
-        self.content
-            .iter()
-            .filter_map(|b| match b {
-                ContentBlock::Text { text, .. } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("")
+        text_of(&self.content)
     }
 
     pub fn tool_uses(&self) -> Vec<(&str, &str, &Value)> {
