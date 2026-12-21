@@ -10,14 +10,14 @@
 //! It is on whenever the bundle has an A2A peers file; there is nothing to set.
 
 use crate::Daemon;
-use crate::senses::events::append;
+use crate::senses::events::{TAILNET, append, remember, remembered};
 use ouro_arc::ScheduledTask;
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::{OsRng, random_hex};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -25,6 +25,8 @@ use std::time::Duration;
 pub const CHECK_EVERY: Duration = Duration::from_secs(60);
 /// Missed checks in a row before a peer is dark: about three minutes.
 pub const DARK_AFTER: u32 = 3;
+/// What this watch remembers, beside the tailnet watch's.
+const A2A: &str = "a2a-peers";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A peer the watch can ask: its name for people, its card URL and the machine it runs on.
@@ -99,27 +101,36 @@ pub fn observe(seen: &mut Seen, peer: &Peer, answered: bool) -> Option<String> {
     None
 }
 
-/// What the agent is told when `peer` goes dark.
-pub fn dark_prompt(peer: &Peer, why: &str) -> String {
+/// What the agent is told when `peer` goes dark. `tailnet` is what the tailnet watch last saw of
+/// its machine (`None` without one), which tells a dead agent from a machine that is gone.
+pub fn dark_prompt(peer: &Peer, why: &str, tailnet: Option<bool>) -> String {
+    let host = &peer.host;
+    let housesitter = format!(
+        "If Housesitter keeps it, `housesitter status {host}` shows its screen and any recovery \
+         already running; take the next step from there and don't start a second one."
+    );
+    let triage = match tailnet {
+        Some(true) => format!(
+            "{host} is still on the tailnet, so the machine is up and its agent is not: ssh in \
+             and restart the agent's daemon. If ssh doesn't answer either: {housesitter}"
+        ),
+        Some(false) => format!(
+            "{host} is off the tailnet too, so the machine is down or frozen. {housesitter}"
+        ),
+        None => format!("Check whether {host} is up (`tailscale ping {host}`, ssh). {housesitter}"),
+    };
     format!(
         "{name}, your A2A peer on {host}, has not answered for {mins} minutes ({url}: {why}). \
-         You are on another machine, so bringing it back may be yours. Check whether {host} is \
-         up (`tailscale ping {host}`, ssh). If Housesitter keeps it, `housesitter status {host}` \
-         shows its screen and any recovery already running; take the next recovery step from \
-         there, and don't start a second one. Its lanes' work is not lost with it: it lives on \
-         their pushed branches and their desk cards. If {host} stays dark, take the unfinished \
-         ones over here: `gh pr list --author @me --state open` and the open desk cards show \
-         them, and each continues in a new worktree on its branch with a lane given its card. \
-         If you can't bring {host} back, tell your owner what you tried. `a2a {name} back {host}` lands in the events log when it answers again.",
+         You are on another machine, so bringing it back may be yours. {triage} Its lanes' work \
+         lives on their pushed branches and desk cards, not on {host}: if it stays dark, take \
+         the unfinished ones over here (`gh pr list --author @me --state open` and the open desk \
+         cards), each in a new worktree on its branch with a lane given its card. If you can't \
+         bring {host} back, tell your owner what you tried. `a2a {name} back {host}` lands in the \
+         events log when it answers again.",
         name = peer.name,
-        host = peer.host,
         mins = DARK_AFTER as u64 * CHECK_EVERY.as_secs() / 60,
         url = peer.card_url,
     )
-}
-
-fn seen_path(bundle_root: &Path) -> PathBuf {
-    bundle_root.join("state/events/a2a-peers.json")
 }
 
 /// Checks every peer once with `probe` (`Ok` when its card answered), writes the lines for
@@ -130,11 +141,8 @@ pub fn check(
     probe: &dyn Fn(&str) -> Result<(), String>,
 ) -> std::io::Result<Vec<String>> {
     let root = daemon.bundle().root();
-    let path = seen_path(root);
-    let mut known: BTreeMap<String, Seen> = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default();
+    let mut known: BTreeMap<String, Seen> = remembered(root, A2A);
+    let tailnet: BTreeMap<String, bool> = remembered(root, TAILNET);
     let before = known.clone();
     let mut lines = Vec::new();
     for peer in peers(root) {
@@ -144,24 +152,24 @@ pub fn check(
             continue;
         };
         if seen.dark {
-            wake(daemon, &peer, &result.err().unwrap_or_default())?;
+            let why = result.err().unwrap_or_default();
+            wake(daemon, &peer, &why, tailnet.get(&peer.host).copied())?;
         }
         lines.push(line);
     }
     append(root, &lines)?;
     if known != before {
-        std::fs::create_dir_all(path.parent().unwrap_or(root))?;
-        std::fs::write(&path, serde_json::to_string(&known)?)?;
+        remember(root, A2A, &known)?;
     }
     Ok(lines)
 }
 
-fn wake(daemon: &Daemon, peer: &Peer, why: &str) -> std::io::Result<()> {
+fn wake(daemon: &Daemon, peer: &Peer, why: &str, tailnet: Option<bool>) -> std::io::Result<()> {
     let now_ms = daemon.clock().now_ms();
     let task = ScheduledTask {
         id: format!("task-{now_ms}-{}", random_hex(&OsRng, 4)),
         title: format!("{} on {} is dark", peer.name, peer.host),
-        prompt: dark_prompt(peer, &daemon.redactor().redact(why)),
+        prompt: dark_prompt(peer, &daemon.redactor().redact(why), tailnet),
         schedule: ouro_arc::format_iso8601_utc(now_ms),
         next_run_ms: Some(now_ms),
         last_run_ms: None,
@@ -224,10 +232,7 @@ pub fn report(daemon: &Daemon) -> Option<Value> {
         .senses
         .get("a2a")
         .filter(|s| s.enabled)?;
-    let known: BTreeMap<String, Seen> = std::fs::read_to_string(seen_path(root))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default();
+    let known: BTreeMap<String, Seen> = remembered(root, A2A);
     let list: Vec<Value> = peers(root)
         .into_iter()
         .map(|p| {

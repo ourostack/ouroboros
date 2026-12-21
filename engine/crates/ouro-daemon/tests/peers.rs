@@ -109,23 +109,30 @@ fn a_peer_is_dark_after_three_misses_and_back_when_it_answers() {
 }
 
 #[test]
-fn the_dark_prompt_names_the_machine_and_how_to_bring_it_back() {
+fn the_dark_prompt_tells_a_dead_agent_from_a_gone_machine() {
     let peer = Peer {
         name: "Ouroboros".into(),
         card_url: MINI.into(),
         host: "aris-mac-mini".into(),
     };
-    let text = dark_prompt(&peer, "timed out");
-    for want in [
-        "Ouroboros, your A2A peer on aris-mac-mini, has not answered for 3 minutes",
-        "timed out",
-        "`housesitter status aris-mac-mini`",
-        "don't start a second one",
-        "take the unfinished ones over here: `gh pr list --author @me --state open`",
-        "`a2a Ouroboros back aris-mac-mini`",
-    ] {
-        assert!(text.contains(want), "missing {want:?} in {text}");
+    let up = dark_prompt(&peer, "timed out", Some(true));
+    let gone = dark_prompt(&peer, "timed out", Some(false));
+    let unknown = dark_prompt(&peer, "timed out", None);
+    for text in [&up, &gone, &unknown] {
+        for want in [
+            "Ouroboros, your A2A peer on aris-mac-mini, has not answered for 3 minutes",
+            "timed out",
+            "`housesitter status aris-mac-mini`",
+            "don't start a second one",
+            "`gh pr list --author @me --state open`",
+            "`a2a Ouroboros back aris-mac-mini`",
+        ] {
+            assert!(text.contains(want), "missing {want:?} in {text}");
+        }
     }
+    assert!(up.contains("still on the tailnet, so the machine is up and its agent is not: ssh in"));
+    assert!(gone.contains("off the tailnet too, so the machine is down or frozen"));
+    assert!(unknown.contains("`tailscale ping aris-mac-mini`"));
 }
 
 #[test]
@@ -144,6 +151,12 @@ fn a_dark_peer_wakes_the_agent_once_and_its_return_is_heard() {
             Ok(())
         }
     };
+    std::fs::create_dir_all(root.join("state/events")).unwrap();
+    std::fs::write(
+        root.join("state/events/tailscale-peers.json"),
+        r#"{"aris-mac-mini":false}"#,
+    )
+    .unwrap();
     for _ in 1..DARK_AFTER {
         assert!(check(&daemon, &probe).unwrap().is_empty());
     }
@@ -161,6 +174,10 @@ fn a_dark_peer_wakes_the_agent_once_and_its_return_is_heard() {
         Some(parse_iso8601_utc_ms("2026-12-21T08:10:00Z").unwrap())
     );
     assert!(task.prompt.contains("connection timed out"));
+    assert!(
+        task.prompt.contains("off the tailnet too"),
+        "the wake reads the tailnet watch"
+    );
 
     // A daemon that starts again reads what was seen: no second wake while it stays dark.
     let again = Daemon::open(&root).unwrap();
