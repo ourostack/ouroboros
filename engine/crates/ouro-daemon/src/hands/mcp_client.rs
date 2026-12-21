@@ -2489,16 +2489,19 @@ impl Drop for McpClientTools {
 }
 
 impl McpClientTools {
+    /// Whether the bundle configures a server by this name.
+    pub fn has_server(&self, server: &str) -> bool {
+        self.lock_inner()
+            .slots
+            .iter()
+            .any(|slot| slot.entry.name == server)
+    }
+
     /// Calls one tool on one configured server from the daemon itself, outside any model turn,
     /// with the owner's trust. `None` when no server by that name is configured; otherwise the
     /// tool's JSON result, or why the call failed (including a result the tool marked an error).
     pub fn call(&self, server: &str, tool: &str, args: Value) -> Option<Result<Value, String>> {
-        if !self
-            .lock_inner()
-            .slots
-            .iter()
-            .any(|slot| slot.entry.name == server)
-        {
+        if !self.has_server(server) {
             return None;
         }
         let outcome = self.execute(
