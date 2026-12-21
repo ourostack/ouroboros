@@ -727,6 +727,13 @@ fn group_chat_resolves_participants_through_bundle_friends() {
         None
     );
     assert_eq!(group_chat(&friends, "imessage", None, &json!({})), None);
+    for (transport, meta) in [
+        ("telegram", json!({"chat_type":"supergroup"})),
+        ("teams", json!({"conversation_type":"groupChat"})),
+    ] {
+        assert!(group_chat(&friends, transport, None, &meta).is_some());
+        assert!(group_chat(&friends, "imessage", None, &meta).is_none());
+    }
     assert_eq!(
         group_chat(&friends, "imessage", None, &json!({"is_group": true})),
         Some(GroupChat::default())

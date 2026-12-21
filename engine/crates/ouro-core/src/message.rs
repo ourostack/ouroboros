@@ -517,7 +517,7 @@ fn is_false(value: &bool) -> bool {
 }
 
 /// The reply an agent gives to stay silent, for a message that needs no answer (a terminal
-/// "👍" or "thanks"). It is never sent, and history stores a silent turn as this text.
+/// "👍" or "thanks"). It is never sent. Hosts with the `rest` tool record a call and result.
 pub const SILENT_REPLY: &str = "NO_REPLY";
 
 /// True when `text` is no answer at all: empty, whitespace, or [`SILENT_REPLY`] in any case,

@@ -159,18 +159,6 @@ fn plain_messages(
                         text,
                     });
                 }
-
-                /// Owed messages arrive quoted before the new message. They are listed separately from
-                /// the journal and must never be attributed to the person who just spoke.
-                fn spoken(text: &str) -> &str {
-                    if text.starts_with("[harness: recovery]") {
-                        return "";
-                    }
-                    if text.starts_with("[harness: owed]") {
-                        return text.split_once("\n\n").map_or("", |(_, body)| body);
-                    }
-                    text
-                }
             }
             Role::Assistant if !is_silent_reply(&text) => {
                 let (who, at_ms) = if m.proactive_outbound {
@@ -190,6 +178,18 @@ fn plain_messages(
         }
     }
     out
+}
+
+/// Owed messages arrive quoted before the new message. They are listed separately from
+/// the journal and must never be attributed to the person who just spoke.
+fn spoken(text: &str) -> &str {
+    if text.starts_with("[harness: recovery]") {
+        return "";
+    }
+    if text.starts_with("[harness: owed]") {
+        return text.split_once("\n\n").map_or("", |(_, body)| body);
+    }
+    text
 }
 
 /// A cue for judgment, never a speaking rule. Only a named addressee distinguishes a

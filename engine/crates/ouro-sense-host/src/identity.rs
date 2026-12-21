@@ -102,15 +102,15 @@ pub fn group_chat(
     tenant: Option<&str>,
     meta: &serde_json::Value,
 ) -> Option<GroupChat> {
-    if meta.get("is_group").and_then(serde_json::Value::as_bool) != Some(true)
-        && !(transport == "telegram"
-            && matches!(meta["chat_type"].as_str(), Some("group" | "supergroup")))
-        && !(transport == "teams"
-            && matches!(
-                meta["conversation_type"].as_str(),
-                Some("groupChat" | "channel")
-            ))
-    {
+    let native_group = match transport {
+        "telegram" => matches!(meta["chat_type"].as_str(), Some("group" | "supergroup")),
+        "teams" => matches!(
+            meta["conversation_type"].as_str(),
+            Some("groupChat" | "channel")
+        ),
+        _ => false,
+    };
+    if !meta["is_group"].as_bool().unwrap_or(native_group) {
         return None;
     }
     let mut participants: Vec<Participant> = Vec::new();

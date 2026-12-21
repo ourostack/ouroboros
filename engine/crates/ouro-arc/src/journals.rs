@@ -950,7 +950,7 @@ impl ArcStore {
             let attempt = SideEffectAttempt {
                 idempotency_key: &key,
                 action: "rest",
-                digest: &choice.to_string(),
+                digest: &crate::util::sha256_hex(&serde_json::to_vec(choice)?),
                 supports_idempotency: true,
                 can_reconcile: false,
             };
