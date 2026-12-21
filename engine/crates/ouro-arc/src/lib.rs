@@ -60,10 +60,9 @@ pub use import::{
 };
 pub use jobs::{JobRecord, JobStatus, NewJob};
 pub use journals::{
-    AttemptOutcome, InboundEvent, InboundOutcome, OperatorResolution, ReconcileResult,
-    RecoveryDecision, ReplayTurn, SideEffectAttempt, SideEffectRecord, SideEffectRecovery,
-    SideEffectStatus, SideEffectWithPayloadOutcome, TurnAttempt, TurnRecovery, TurnStart,
-    TurnStatus,
+    AttemptOutcome, InboundEvent, InboundOutcome, ReconcileResult, RecoveryDecision, ReplayTurn,
+    SideEffectAttempt, SideEffectRecord, SideEffectRecovery, SideEffectStatus,
+    SideEffectWithPayloadOutcome, TurnAttempt, TurnRecovery, TurnStart, TurnStatus,
 };
 pub use now::{LastRest, LastSend, RunningInbound};
 pub use owed::{OWED_REPLAY_PREFIX, OwedChat, OwedMessage};

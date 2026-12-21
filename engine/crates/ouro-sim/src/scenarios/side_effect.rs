@@ -21,8 +21,8 @@ use crate::scenarios::{
 };
 use crate::{Scenario, ScenarioReport, SimFailure};
 use ouro_arc::{
-    ArcError, ArcStore, AttemptOutcome, OperatorResolution, ReconcileResult, RecoveryDecision,
-    SideEffectAttempt, SideEffectStatus, TurnStatus,
+    ArcError, ArcStore, AttemptOutcome, ReconcileResult, RecoveryDecision, SideEffectAttempt,
+    SideEffectStatus, TurnStatus,
 };
 use ouro_core::exec::{Clock, ManualClock, Trust};
 use ouro_core::telemetry::NullSink;
@@ -759,24 +759,20 @@ pub fn run_with_ledger(seed: u64) -> Result<(ScenarioReport, RecoveryLedger), Si
                 || format!("got {st:?}"),
                 &mut checks,
             )?;
-            let op = if rng.gen_bool(1, 2) {
-                OperatorResolution::Delivered(json!({"confirmed_by": "operator"}))
-            } else {
-                OperatorResolution::NotDelivered
-            };
-            let resolved = store
-                .resolve_unknown(&rec_key, op.clone(), clock.now_ms())
-                .map_err(|e| fail_err(seed, SCENARIO, "operator resolve unknown", e))?;
-            let expected_status = match op {
-                OperatorResolution::Delivered(_) => SideEffectStatus::Receipt,
-                OperatorResolution::NotDelivered => SideEffectStatus::Cleared,
-            };
+            let later = clock.now_ms() + 1;
+            let given_up = store
+                .give_up_unknown(later, later)
+                .map_err(|e| fail_err(seed, SCENARIO, "give up unknown", e))?;
+            let st = store
+                .get_side_effect(&rec_key)
+                .map_err(|e| fail_err(seed, SCENARIO, "read given-up side effect", e))?
+                .map(|r| r.status);
             check(
                 seed,
                 SCENARIO,
-                resolved == expected_status,
-                "operator resolution settles Unknown side effect cleanly",
-                || format!("expected {expected_status:?}, got {resolved:?}"),
+                given_up >= 1 && st == Some(SideEffectStatus::Cleared),
+                "a stale Unknown side effect is given up and cleared",
+                || format!("gave up {given_up}, status {st:?}"),
                 &mut checks,
             )?;
         }

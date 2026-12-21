@@ -225,12 +225,6 @@ pub enum ReconcileResult {
     Inconclusive,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum OperatorResolution {
-    Delivered(Value),
-    NotDelivered,
-}
-
 fn side_effect_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SideEffectRow> {
     Ok((
         r.get(0)?,
@@ -968,33 +962,30 @@ impl ArcStore {
         })
     }
 
-    /// The operator (or approving friend) settles an `unknown` record.
-    pub fn resolve_unknown(
-        &self,
-        key: &str,
-        resolution: OperatorResolution,
-        now_ms: u64,
-    ) -> Result<SideEffectStatus> {
+    /// Gives up on every send whose delivery has been `unknown` since before `before_ms`: no
+    /// receipt came and nothing reconciles it, so it is cleared and flown as
+    /// `side_effect.given_up`. Returns how many.
+    pub fn give_up_unknown(&self, before_ms: u64, now_ms: u64) -> Result<usize> {
+        let before = to_i64(before_ms, "before_ms")?;
         self.transaction(|tx| {
-            let rec = require_side_effect(tx, key)?;
-            if rec.status != SideEffectStatus::Unknown {
-                return Err(not_allowed(
-                    key,
-                    &rec,
-                    "only `unknown` records need operator resolution",
-                ));
+            let keys: Vec<String> = tx
+                .conn()
+                .prepare(
+                    "SELECT idempotency_key FROM side_effect_journal \
+                     WHERE status = 'unknown' AND resolved_at_ms < ?1",
+                )?
+                .query_map(params![before], |r| r.get(0))?
+                .collect::<std::result::Result<_, _>>()?;
+            for key in &keys {
+                set_side_effect(tx, key, SideEffectStatus::Cleared, None, now_ms)?;
+                flight(
+                    tx,
+                    now_ms,
+                    "side_effect.given_up",
+                    &require_side_effect(tx, key)?,
+                )?;
             }
-            let (status, name, receipt) = match &resolution {
-                OperatorResolution::Delivered(r) => {
-                    (SideEffectStatus::Receipt, "side_effect.receipt", Some(r))
-                }
-                OperatorResolution::NotDelivered => {
-                    (SideEffectStatus::Cleared, "side_effect.cleared", None)
-                }
-            };
-            set_side_effect(tx, key, status, receipt, now_ms)?;
-            flight(tx, now_ms, name, &require_side_effect(tx, key)?)?;
-            Ok(status)
+            Ok(keys.len())
         })
     }
 

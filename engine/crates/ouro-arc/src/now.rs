@@ -128,8 +128,8 @@ impl ArcStore {
         })
     }
 
-    /// How many turns started since `since_ms` were abandoned, and how many sends' outcomes are
-    /// still unknown.
+    /// How many turns started since `since_ms` were abandoned, and how many sends became
+    /// unknown since then.
     pub fn failing_counts(&self, since_ms: u64) -> Result<(u64, u64)> {
         let since = to_i64(since_ms, "since_ms")?;
         self.transaction(|tx| {
@@ -140,8 +140,8 @@ impl ArcStore {
                 |r| r.get(0),
             )?;
             let unknown: i64 = c.query_row(
-                "SELECT count(*) FROM side_effect_journal WHERE status = 'unknown'",
-                [],
+                "SELECT count(*) FROM side_effect_journal WHERE status = 'unknown' AND resolved_at_ms >= ?1",
+                params![since],
                 |r| r.get(0),
             )?;
             Ok((
