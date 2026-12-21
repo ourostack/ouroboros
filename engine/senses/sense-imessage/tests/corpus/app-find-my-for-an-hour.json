@@ -1,0 +1,111 @@
+{
+  "note": "Location shared for an hour while standing still.",
+  "webhook": {
+    "type": "new-message",
+    "data": {
+      "guid": "findmy-2",
+      "isFromMe": false,
+      "dateCreated": 1797849985626,
+      "handle": {
+        "address": "+1 (555) 010-0100"
+      },
+      "chats": [
+        {
+          "guid": "iMessage;-;+15550100",
+          "participants": [
+            {
+              "address": "+15550100"
+            }
+          ]
+        }
+      ],
+      "text": "�",
+      "attachments": [],
+      "associatedMessageGuid": null,
+      "associatedMessageType": null,
+      "dateEdited": null,
+      "dateRetracted": null,
+      "itemType": 0,
+      "groupActionType": 0,
+      "balloonBundleId": "com.apple.messages.MSMessageExtensionBalloonPlugin:0000000000:com.apple.findmy.FindMyMessagesApp",
+      "hasPayloadData": true,
+      "payloadData": [
+        {
+          "$version": 100000,
+          "$archiver": "NSKeyedArchiver",
+          "$top": {
+            "root": {
+              "UID": 1
+            }
+          },
+          "$objects": [
+            "$null",
+            {
+              "NS.keys": [
+                {
+                  "UID": 2
+                },
+                {
+                  "UID": 3
+                },
+                {
+                  "UID": 4
+                }
+              ],
+              "NS.objects": [
+                {
+                  "UID": 5
+                },
+                {
+                  "UID": 6
+                },
+                {
+                  "UID": 7
+                }
+              ],
+              "$class": {
+                "UID": 10
+              }
+            },
+            "an",
+            "ldtext",
+            "URL",
+            "Find My",
+            "Started Sharing Location",
+            {
+              "NS.base": {
+                "UID": 0
+              },
+              "NS.relative": {
+                "UID": 8
+              },
+              "$class": {
+                "UID": 9
+              }
+            },
+            "?FindMyMessagePayloadVersionKey=v0&FindMyMessagePayloadZippedDataKey=VVDLTgQhEPyVDWeH8BoBb16MB0/+AWHQJTKwAmOim/l3G3bWHTl0uquaqoIzqn52pZr5hB4OiupRMKlGzNTdAX34OAF6RuVosuvdtGRTfYp9SNE9pyW3fl1h35ennOZX97mAIqBvJhR3YZoOItsZehGtqOu4HYp2OsV1/y7T4OirN+El2VsEC/7FPVoLuew3QAQWjyn7nxSrCTuCY8GBM6H6ukztNZxgCsiXy9Xbf7sSSyDKybnmP7StkOL79eJAGcOEaMKA2P8flVoqobUSWI3AXdJtqYK5OUvMubj/M9nnX9df",
+            {
+              "$classname": "NSURL",
+              "$classes": [
+                "NSURL",
+                "NSObject"
+              ]
+            },
+            {
+              "$classname": "NSDictionary",
+              "$classes": [
+                "NSDictionary",
+                "NSObject"
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "expect": {
+    "outcome": "inbound",
+    "text": "[shared location: 37.3347,-122.0090 ±3m, at 2026-12-21T10:46:25Z; sharing for an hour]",
+    "attachments": []
+  }
+}

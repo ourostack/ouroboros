@@ -1668,3 +1668,111 @@ fn voice_notes_stage_as_audio_with_one_true_extension() {
             .ends_with("-attachment.caf")
     );
 }
+
+#[test]
+fn an_app_message_without_its_archive_fetches_it_once_and_fails_open() {
+    use sense_imessage::{BlueBubblesApi, BlueBubblesConfig};
+    use sense_imessage::{Webhook, WebhookConfig};
+
+    // BlueBubbles gives the Find My archive for `loc` and fails every other lookup.
+    let fixture: Value =
+        serde_json::from_str(include_str!("corpus/app-find-my-location.json")).unwrap();
+    let archive = fixture["webhook"]["data"]["payloadData"].clone();
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let addr = server.server_addr().to_ip().unwrap();
+    let lookups: Arc<Mutex<Vec<String>>> = Arc::default();
+    let seen = Arc::clone(&lookups);
+    std::thread::spawn(move || {
+        for req in server.incoming_requests() {
+            let url = req.url().to_string();
+            seen.lock().unwrap().push(url.clone());
+            let (status, body) = if url.starts_with("/api/v1/message/loc?") {
+                (
+                    200,
+                    json!({"status": 200, "data": {"payloadData": archive}}),
+                )
+            } else {
+                (500, json!({"status": 500, "error": {"message": "boom"}}))
+            };
+            let reply = tiny_http::Response::from_string(body.to_string())
+                .with_status_code(tiny_http::StatusCode(status));
+            let _ = req.respond(reply);
+        }
+    });
+    let api = Arc::new(
+        BlueBubblesApi::new(BlueBubblesConfig {
+            base_url: format!("http://{addr}"),
+            password: "bb-pass".into(),
+            allow_loopback_http: true,
+            timeout: Duration::from_secs(5),
+        })
+        .unwrap(),
+    );
+    let telemetry = Arc::new(ouro_sense_sdk::MemorySink::default());
+    let sink = Arc::new(Forwarded::default());
+    let staging = tempfile::tempdir().unwrap();
+    let webhook = Webhook::new(
+        WebhookConfig {
+            secret: "s".into(),
+            staging_dir: staging.path().to_path_buf(),
+            max_attachment_bytes: 1024,
+        },
+        api,
+        Arc::clone(&sink) as Arc<dyn sense_imessage::InboundSink>,
+        Arc::clone(&telemetry) as Arc<dyn ouro_sense_sdk::TelemetrySink>,
+    );
+    let post = |guid: &str, bundle: &str| {
+        let body = json!({"type": "new-message", "data": {
+            "guid": guid, "isFromMe": false, "text": "\u{fffd}",
+            "handle": {"address": "+15550100"},
+            "chats": [{"guid": "iMessage;-;+15550100"}],
+            "balloonBundleId": bundle, "hasPayloadData": true,
+        }});
+        webhook
+            .handle(Some("s"), body.to_string().as_bytes())
+            .status
+    };
+    let find_my = "com.apple.messages.MSMessageExtensionBalloonPlugin:0000000000:com.apple.findmy.FindMyMessagesApp";
+    assert_eq!(post("loc", find_my), 200);
+    assert_eq!(post("gone", find_my), 200, "a failed lookup never drops it");
+    assert_eq!(post("link", "com.apple.messages.URLBalloonProvider"), 200);
+
+    let lookups = lookups.lock().unwrap().clone();
+    assert_eq!(lookups.len(), 2, "app messages only: {lookups:?}");
+    assert!(lookups[0].contains("with=payloadData"), "{lookups:?}");
+    let texts: Vec<String> = sink
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|p| match &p.content_blocks[..] {
+            [ouro_sense_sdk::ContentBlock::Text { text }] => text.clone(),
+            other => format!("{other:?}"),
+        })
+        .collect();
+    assert!(
+        texts[0].starts_with("[shared location: 37.3347,-122.0090"),
+        "{texts:?}"
+    );
+    assert_eq!(
+        texts[1],
+        "[com.apple.findmy.FindMyMessagesApp message: its contents can't be read here]"
+    );
+    assert_eq!(
+        texts.len(),
+        2,
+        "a link preview's placeholder alone is no turn"
+    );
+    let failed: Vec<_> = telemetry
+        .events()
+        .into_iter()
+        .filter(|e| e.name == "app_payload_failed")
+        .collect();
+    assert_eq!(failed.len(), 1);
+    assert!(
+        !failed[0].attrs["error"]
+            .as_str()
+            .unwrap()
+            .contains("bb-pass")
+    );
+}

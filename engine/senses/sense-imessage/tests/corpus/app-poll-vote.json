@@ -1,0 +1,119 @@
+{
+  "note": "A poll vote: nothing in the archive says what it is.",
+  "webhook": {
+    "type": "new-message",
+    "data": {
+      "guid": "poll-1",
+      "isFromMe": false,
+      "dateCreated": 1797849985626,
+      "handle": {
+        "address": "+1 (555) 010-0100"
+      },
+      "chats": [
+        {
+          "guid": "iMessage;-;+15550100",
+          "participants": [
+            {
+              "address": "+15550100"
+            }
+          ]
+        }
+      ],
+      "text": " ",
+      "attachments": [],
+      "associatedMessageGuid": null,
+      "associatedMessageType": null,
+      "dateEdited": null,
+      "dateRetracted": null,
+      "itemType": 0,
+      "groupActionType": 0,
+      "balloonBundleId": "com.apple.messages.MSMessageExtensionBalloonPlugin:0000000000:com.apple.messages.Polls",
+      "hasPayloadData": true,
+      "payloadData": [
+        {
+          "$version": 100000,
+          "$archiver": "NSKeyedArchiver",
+          "$top": {
+            "root": {
+              "UID": 1
+            }
+          },
+          "$objects": [
+            "$null",
+            {
+              "NS.keys": [
+                {
+                  "UID": 2
+                },
+                {
+                  "UID": 3
+                },
+                {
+                  "UID": 4
+                }
+              ],
+              "NS.objects": [
+                {
+                  "UID": 5
+                },
+                {
+                  "UID": 6
+                },
+                {
+                  "UID": 9
+                }
+              ],
+              "$class": {
+                "UID": 10
+              }
+            },
+            "sessionIdentifier",
+            "URL",
+            "an",
+            {
+              "NS.uuidbytes": {
+                "type": "Buffer",
+                "data": [
+                  1,
+                  2
+                ]
+              }
+            },
+            {
+              "NS.base": {
+                "UID": 0
+              },
+              "NS.relative": {
+                "UID": 7
+              },
+              "$class": {
+                "UID": 8
+              }
+            },
+            "data:,eyJ2ZXJzaW9uIjoxfQ",
+            {
+              "$classname": "NSURL",
+              "$classes": [
+                "NSURL",
+                "NSObject"
+              ]
+            },
+            "Polls",
+            {
+              "$classname": "NSDictionary",
+              "$classes": [
+                "NSDictionary",
+                "NSObject"
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "expect": {
+    "outcome": "inbound",
+    "text": "[Polls message: its contents can't be read here]",
+    "attachments": []
+  }
+}

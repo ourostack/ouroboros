@@ -1,0 +1,150 @@
+{
+  "note": "A Wallet pass with no summary line: its captions instead.",
+  "webhook": {
+    "type": "new-message",
+    "data": {
+      "guid": "pass-1",
+      "isFromMe": false,
+      "dateCreated": 1797849985626,
+      "handle": {
+        "address": "+1 (555) 010-0100"
+      },
+      "chats": [
+        {
+          "guid": "iMessage;-;+15550100",
+          "participants": [
+            {
+              "address": "+15550100"
+            }
+          ]
+        }
+      ],
+      "text": "�",
+      "attachments": [],
+      "associatedMessageGuid": null,
+      "associatedMessageType": null,
+      "dateEdited": null,
+      "dateRetracted": null,
+      "itemType": 0,
+      "groupActionType": 0,
+      "balloonBundleId": "com.apple.messages.MSMessageExtensionBalloonPlugin:0000000000:com.apple.PassbookUIService.PassbookMessagesExtension",
+      "hasPayloadData": true,
+      "payloadData": [
+        {
+          "$version": 100000,
+          "$archiver": "NSKeyedArchiver",
+          "$top": {
+            "root": {
+              "UID": 1
+            }
+          },
+          "$objects": [
+            "$null",
+            {
+              "NS.keys": [
+                {
+                  "UID": 2
+                },
+                {
+                  "UID": 3
+                },
+                {
+                  "UID": 4
+                }
+              ],
+              "NS.objects": [
+                {
+                  "UID": 5
+                },
+                {
+                  "UID": 6
+                },
+                {
+                  "UID": 9
+                }
+              ],
+              "$class": {
+                "UID": 17
+              }
+            },
+            "an",
+            "URL",
+            "userInfo",
+            "Wallet Pass",
+            {
+              "NS.base": {
+                "UID": 0
+              },
+              "NS.relative": {
+                "UID": 7
+              },
+              "$class": {
+                "UID": 8
+              }
+            },
+            "data:application/vnd.apple.pksim;base64,CAEY",
+            {
+              "$classname": "NSURL",
+              "$classes": [
+                "NSURL",
+                "NSObject"
+              ]
+            },
+            {
+              "NS.keys": [
+                {
+                  "UID": 10
+                },
+                {
+                  "UID": 11
+                },
+                {
+                  "UID": 12
+                }
+              ],
+              "NS.objects": [
+                {
+                  "UID": 13
+                },
+                {
+                  "UID": 14
+                },
+                {
+                  "UID": 15
+                }
+              ],
+              "$class": {
+                "UID": 16
+              }
+            },
+            "caption",
+            "subcaption",
+            "image-title",
+            "Example Air",
+            "EX 123 • Flight Status",
+            "",
+            {
+              "$classname": "NSDictionary",
+              "$classes": [
+                "NSDictionary",
+                "NSObject"
+              ]
+            },
+            {
+              "$classname": "NSDictionary",
+              "$classes": [
+                "NSDictionary",
+                "NSObject"
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "expect": {
+    "outcome": "inbound",
+    "text": "[Wallet Pass: Example Air, EX 123 • Flight Status]",
+    "attachments": []
+  }
+}

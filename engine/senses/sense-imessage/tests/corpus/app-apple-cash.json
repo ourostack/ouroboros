@@ -1,0 +1,174 @@
+{
+  "note": "An Apple Cash request: the app's own summary line.",
+  "webhook": {
+    "type": "new-message",
+    "data": {
+      "guid": "cash-1",
+      "isFromMe": false,
+      "dateCreated": 1797849985626,
+      "handle": {
+        "address": "+1 (555) 010-0100"
+      },
+      "chats": [
+        {
+          "guid": "iMessage;-;+15550100",
+          "participants": [
+            {
+              "address": "+15550100"
+            }
+          ]
+        }
+      ],
+      "text": "�￼",
+      "attachments": [],
+      "associatedMessageGuid": null,
+      "associatedMessageType": null,
+      "dateEdited": null,
+      "dateRetracted": null,
+      "itemType": 0,
+      "groupActionType": 0,
+      "balloonBundleId": "com.apple.messages.MSMessageExtensionBalloonPlugin:0000000000:com.apple.PassbookUIService.PeerPaymentMessagesExtension",
+      "hasPayloadData": true,
+      "payloadData": [
+        {
+          "$version": 100000,
+          "$archiver": "NSKeyedArchiver",
+          "$top": {
+            "root": {
+              "UID": 1
+            }
+          },
+          "$objects": [
+            "$null",
+            {
+              "NS.keys": [
+                {
+                  "UID": 2
+                },
+                {
+                  "UID": 3
+                },
+                {
+                  "UID": 4
+                },
+                {
+                  "UID": 5
+                },
+                {
+                  "UID": 6
+                },
+                {
+                  "UID": 7
+                }
+              ],
+              "NS.objects": [
+                {
+                  "UID": 8
+                },
+                {
+                  "UID": 9
+                },
+                {
+                  "UID": 10
+                },
+                {
+                  "UID": 11
+                },
+                {
+                  "UID": 14
+                },
+                {
+                  "UID": 15
+                }
+              ],
+              "$class": {
+                "UID": 21
+              }
+            },
+            "an",
+            "ai",
+            "ldtext",
+            "URL",
+            "layoutClass",
+            "userInfo",
+            "Apple Cash",
+            {
+              "type": "Buffer",
+              "data": [
+                255,
+                216,
+                255,
+                224
+              ]
+            },
+            "Requested $12 with Apple Cash.",
+            {
+              "NS.base": {
+                "UID": 0
+              },
+              "NS.relative": {
+                "UID": 12
+              },
+              "$class": {
+                "UID": 13
+              }
+            },
+            "data:application/vnd.apple.pkppm;base64,CAESJA",
+            {
+              "$classname": "NSURL",
+              "$classes": [
+                "NSURL",
+                "NSObject"
+              ]
+            },
+            "MSMessageTemplateLayout",
+            {
+              "NS.keys": [
+                {
+                  "UID": 16
+                },
+                {
+                  "UID": 17
+                }
+              ],
+              "NS.objects": [
+                {
+                  "UID": 18
+                },
+                {
+                  "UID": 19
+                }
+              ],
+              "$class": {
+                "UID": 20
+              }
+            },
+            "caption",
+            "subcaption",
+            "Apple Cash",
+            "$12 Request",
+            {
+              "$classname": "NSDictionary",
+              "$classes": [
+                "NSDictionary",
+                "NSObject"
+              ]
+            },
+            {
+              "$classname": "NSDictionary",
+              "$classes": [
+                "NSDictionary",
+                "NSObject"
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "expect": {
+    "outcome": "inbound",
+    "text": "[Apple Cash: Requested $12 with Apple Cash.]",
+    "attachments": []
+  }
+}

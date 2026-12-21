@@ -1,0 +1,150 @@
+{
+  "note": "A shared iCloud Photos link: the summary and the link.",
+  "webhook": {
+    "type": "new-message",
+    "data": {
+      "guid": "photos-1",
+      "isFromMe": false,
+      "dateCreated": 1797849985626,
+      "handle": {
+        "address": "+1 (555) 010-0100"
+      },
+      "chats": [
+        {
+          "guid": "iMessage;-;+15550100",
+          "participants": [
+            {
+              "address": "+15550100"
+            }
+          ]
+        }
+      ],
+      "text": "�",
+      "attachments": [],
+      "associatedMessageGuid": null,
+      "associatedMessageType": null,
+      "dateEdited": null,
+      "dateRetracted": null,
+      "itemType": 0,
+      "groupActionType": 0,
+      "balloonBundleId": "com.apple.messages.MSMessageExtensionBalloonPlugin:0000000000:com.apple.mobileslideshow.PhotosMessagesApp",
+      "hasPayloadData": true,
+      "payloadData": [
+        {
+          "$version": 100000,
+          "$archiver": "NSKeyedArchiver",
+          "$top": {
+            "root": {
+              "UID": 1
+            }
+          },
+          "$objects": [
+            "$null",
+            {
+              "NS.keys": [
+                {
+                  "UID": 2
+                },
+                {
+                  "UID": 3
+                },
+                {
+                  "UID": 4
+                },
+                {
+                  "UID": 5
+                }
+              ],
+              "NS.objects": [
+                {
+                  "UID": 6
+                },
+                {
+                  "UID": 7
+                },
+                {
+                  "UID": 8
+                },
+                {
+                  "UID": 11
+                }
+              ],
+              "$class": {
+                "UID": 17
+              }
+            },
+            "an",
+            "ldtext",
+            "URL",
+            "userInfo",
+            "Photos",
+            "Today - 13 Photos",
+            {
+              "NS.base": {
+                "UID": 0
+              },
+              "NS.relative": {
+                "UID": 9
+              },
+              "$class": {
+                "UID": 10
+              }
+            },
+            "https://share.icloud.com/photos/0example",
+            {
+              "$classname": "NSURL",
+              "$classes": [
+                "NSURL",
+                "NSObject"
+              ]
+            },
+            {
+              "NS.keys": [
+                {
+                  "UID": 12
+                },
+                {
+                  "UID": 13
+                }
+              ],
+              "NS.objects": [
+                {
+                  "UID": 14
+                },
+                {
+                  "UID": 15
+                }
+              ],
+              "$class": {
+                "UID": 16
+              }
+            },
+            "caption",
+            "subcaption",
+            "Today",
+            "13 Photos",
+            {
+              "$classname": "NSDictionary",
+              "$classes": [
+                "NSDictionary",
+                "NSObject"
+              ]
+            },
+            {
+              "$classname": "NSDictionary",
+              "$classes": [
+                "NSDictionary",
+                "NSObject"
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "expect": {
+    "outcome": "inbound",
+    "text": "[Photos: Today - 13 Photos https://share.icloud.com/photos/0example]",
+    "attachments": []
+  }
+}

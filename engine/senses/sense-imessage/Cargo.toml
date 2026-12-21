@@ -16,6 +16,9 @@ name = "sense-imessage"
 path = "src/main.rs"
 
 [dependencies]
+base64.workspace = true
+jiff.workspace = true
+miniz_oxide = "0.8"
 ouro-sense-sdk.workspace = true
 ouro-chat-sense.workspace = true
 serde.workspace = true
