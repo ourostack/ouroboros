@@ -727,7 +727,7 @@ fn repair_senses(daemon: &Daemon) -> Vec<Value> {
     };
     let live = client.senses().ok();
     repairs(
-        &ouro_daemon::sense_checks::check_senses(daemon, live.as_ref()),
+        &ouro_daemon::nerves::sense_checks::check_senses(daemon, live.as_ref()),
         |id| client.ask_sense(id, "repair"),
         |id| crate::launchd_check::restart_sense(root, id),
         |id| wait_connected(&client, id),
@@ -739,12 +739,12 @@ fn repair_senses(daemon: &Daemon) -> Vec<Value> {
 /// `sense.repair`: a BlueBubbles webhook for iMessage). One receipt per sense that said or did
 /// something.
 fn repairs(
-    verdicts: &[ouro_daemon::sense_checks::SenseVerdict],
+    verdicts: &[ouro_daemon::nerves::sense_checks::SenseVerdict],
     ask: impl Fn(&str) -> Result<Value, String>,
     restart: impl Fn(&str) -> Result<String, String>,
     back: impl Fn(&str) -> bool,
 ) -> Vec<Value> {
-    use ouro_daemon::sense_checks::codes;
+    use ouro_daemon::nerves::sense_checks::codes;
     let receipt =
         |sense: &str, ok: bool, did: String| json!({"sense": sense, "ok": ok, "did": did});
     let mut out = Vec::new();
@@ -1015,7 +1015,7 @@ mod tests {
     /// says what it did, says nothing, or fails; a paused one, and an older daemon, are left be.
     #[test]
     fn each_sense_gets_its_repair_and_a_receipt() {
-        use ouro_daemon::sense_checks::{Problem, SenseVerdict, codes};
+        use ouro_daemon::nerves::sense_checks::{Problem, SenseVerdict, codes};
         use serde_json::json;
         let v = |sense: &str, code: Option<&'static str>| SenseVerdict {
             sense: sense.into(),

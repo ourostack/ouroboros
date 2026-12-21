@@ -32,7 +32,7 @@
 
 use ouro_core::policy::ApprovalAnswer;
 use ouro_core::{CancelToken, ModelExecutor, Trust};
-use ouro_daemon::mcp_client::{
+use ouro_daemon::hands::mcp_client::{
     McpEntryTransport, McpServerEntry, exposed_name, load_bundle_mcp_entries,
 };
 use ouro_daemon::{Daemon, McpClientTools, TurnReport, TurnRequest};

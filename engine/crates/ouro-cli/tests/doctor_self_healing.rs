@@ -8,7 +8,7 @@ use ouro_arc::{
     ArcStore, HabitReceipt, InboundEvent, KIND_HABITS, SideEffectAttempt, bundle_db_path,
 };
 use ouro_cli::{EXIT_DONE, EXIT_FINDINGS, Output, run};
-use ouro_daemon::imessage_health::codes;
+use ouro_daemon::nerves::imessage_health::codes;
 use serde_json::{Value, json};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};

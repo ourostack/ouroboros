@@ -4,7 +4,7 @@
 //! so one session can tap another's running turn on the shoulder.
 
 use crate::OwnTurn;
-use crate::surface_usage::LedgerSink;
+use crate::nerves::surface_usage::LedgerSink;
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_host::host::Host;
 use ouro_sense_host::steer::{ActiveTurn, SteerError, SteerReceipt};

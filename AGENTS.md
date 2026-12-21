@@ -100,6 +100,10 @@ These emerged from real architectural decisions, competitive analysis, and exten
 
 ## Working On The Harness
 
+### Anatomy
+
+The code is laid out like the creature: senses in, mind between, hands out. Put new code in the organ whose job it does and name it for that job; [`ARCHITECTURE.md`](ARCHITECTURE.md#anatomy) maps each organ to its crates and folders. The names describe; they never gate.
+
 ### MCP Workflow And Dev Tool Integration
 
 Agents can be connected to developer tools (Claude Code, Codex) via the MCP bridge. This is particularly useful during harness development:

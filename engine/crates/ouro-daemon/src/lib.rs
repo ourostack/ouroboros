@@ -3,37 +3,34 @@
 //! `ouro-mcp`/`acp`, provider failover + Copilot token exchange, OS keychain/vault credentials,
 //! debounced git-sync snapshot export, and the authenticated loopback HTTP/WebSocket Control API.
 
-mod chat_history;
 pub mod composed_ui;
 pub mod control_api;
 pub mod credentials;
-pub mod friction;
 pub mod friend_context;
 pub mod friends_living;
-pub mod imessage_health;
+pub mod hands;
 pub mod installation;
 pub mod mcp_bridge;
-pub mod mcp_client;
-pub mod memory_tools;
+pub mod nerves;
 pub mod now_board;
 pub mod obligations;
-pub mod outbound_record;
 pub mod providers;
 pub mod recent_exchange;
 pub mod sampling;
 pub mod schedule_tools;
 pub mod scheduler;
 pub mod sense_bridge;
-pub mod sense_checks;
 pub mod steering;
-pub mod surface_usage;
 pub mod synthetic;
 pub mod tools;
 pub mod upkeep;
 
+use hands::{chat_history, outbound_record};
+use nerves::{imessage_health, surface_usage};
+
 use crate::composed_ui::{ViewSnapshot, build_view};
 use crate::credentials::{CredentialLookup, CredentialManager};
-use crate::outbound_record::OutboundRecorder;
+use crate::hands::outbound_record::OutboundRecorder;
 use crate::providers::LaneExecutor;
 use crate::schedule_tools::HabitRunnerSlot;
 use crate::scheduler::LiveHabitRunner;
@@ -99,11 +96,11 @@ pub use credentials::{
     MemoryVaultBackend, OsKeychain, ResolvedCredential, VaultSecretBackend,
 };
 pub use friend_context::{MAX_FRIEND_CONTEXT_CHARS, build_friend_context};
+pub use hands::mcp_client::McpClientTools;
+pub use hands::memory_tools::MemoryTools;
 pub use mcp_bridge::{
     DaemonMcpDriver, bind_mcp_http, build_mcp_server, serve_acp_stdio, serve_mcp_stdio,
 };
-pub use mcp_client::McpClientTools;
-pub use memory_tools::MemoryTools;
 pub use providers::{
     DeferredLaneExecutor, LaneExecutorRegistry, build_lane_executor, lanes_share_executor,
     model_offer_diagnostics, parse_lane_fallbacks, provider_settings,

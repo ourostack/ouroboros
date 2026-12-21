@@ -8,7 +8,9 @@
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{ToolCall, ToolContext, ToolExecutor, ToolOutcome, Trust};
 use ouro_daemon::credentials::CredentialManager;
-use ouro_daemon::mcp_client::{McpClientTools, McpEntryTransport, McpServerEntry, RestartPolicy};
+use ouro_daemon::hands::mcp_client::{
+    McpClientTools, McpEntryTransport, McpServerEntry, RestartPolicy,
+};
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};

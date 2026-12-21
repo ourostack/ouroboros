@@ -2,7 +2,7 @@
 //! for `ouro-daemon`, serving Ouro Actions, Ouro Composed UI JSON trees (`structuredContent.ouro`),
 //! live `WS /v1/events`, and the typed [`ControlClient`] used by `ouro-cli` and companion apps.
 
-use crate::outbound_record::SessionRecord;
+use crate::hands::outbound_record::SessionRecord;
 use crate::scheduler::{BackgroundScheduler, SchedulerConfig, SchedulerHandle};
 use crate::{
     Daemon, DaemonError, ENGINE_NAME, ENGINE_VERSION, LaneExecutorRegistry, TurnReport, TurnRequest,
@@ -2754,7 +2754,7 @@ mod tests {
         client.record_use("cli", "status", true, "cli").unwrap();
         client.record_use("cli", "status", false, "cli").unwrap();
         let store = daemon.arc_store().unwrap();
-        let report = crate::surface_usage::usage_report(
+        let report = crate::nerves::surface_usage::usage_report(
             &store,
             ouro_core::Clock::now_ms(clock.as_ref()),
             1,

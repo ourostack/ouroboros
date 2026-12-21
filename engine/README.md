@@ -24,7 +24,7 @@ Measured on Linux `x86_64` release builds (`lto = "thin"`, `strip = true`, `pani
 
 ## Workspace Layout (22 Crates, Layers 0–5)
 
-Dependencies flow strictly downward and are enforced on every pull request by [`tools/check-dag.py`](tools/check-dag.py). Sense plugins speak **Sense Protocol v1** only and can never import `ouro-core`, `ouro-arc`, `ouro-mind`, `ouro-providers`, or `ouro-daemon`.
+Most crates belong to one organ of the agent (senses in, mind between, hands out); `ouro-core`, `ouro-sandbox`, `ouro-daemon` and `ouro-cli` hold them together. See [Anatomy](../ARCHITECTURE.md#anatomy). Dependencies flow strictly downward and are enforced on every pull request by [`tools/check-dag.py`](tools/check-dag.py). Sense plugins speak **Sense Protocol v1** only and can never import `ouro-core`, `ouro-arc`, `ouro-mind`, `ouro-providers`, or `ouro-daemon`.
 
 ### Core, Runtime & Verification Crates (`crates/`, 15 crates)
 
@@ -36,7 +36,7 @@ Dependencies flow strictly downward and are enforced on every pull request by [`
 | 1 | `ouro-mind` | `.ouro` bundle manifest validation, `psyche/` prompt assembly with explicit cache breakpoints, `desk/_record/` diary & notes, mandatory `beforeTrim` memory flush + LLM summarizing compaction with mechanical non-LLM outage fallback |
 | 1 | `ouro-providers` | Provider-native streaming adapters (Anthropic, GitHub Copilot, OpenAI/Codex, Azure, MiniMax, generic OpenAI-compatible), dynamic `/models` discovery, adaptive thinking replay, `defer_loading`, `AccountPool`, opt-in `providerFallback` |
 | 2 | `ouro-mcp` | MCP `2025-11-25` client & server (`stdio`, Streamable HTTP + SSE, `ui://` MCP App Views, OAuth 2.1 PKCE, vault secret injection), ACP server (`acp-serve`), Desk MCP lifecycle |
-| 2 | `ouro-hands` | Sandboxed shell & restart-surviving background jobs, path-contained filesystem tools, sub-agent tool front-ends, Agent Plugins 1.0 loader with mandatory 40-char commit SHA + `ouro-plugin-tree/1` SHA-256 tree pinning, embedded `skill-management` skill |
+| 2 | `ouro-hands` | The hands: sandboxed shell & restart-surviving background jobs, path-contained filesystem tools, sub-agent tool front-ends, Agent Plugins 1.0 loader with mandatory 40-char commit SHA + `ouro-plugin-tree/1` SHA-256 tree pinning, embedded `skill-management` skill |
 | 3 | `ouro-sense-sdk` | Sense Protocol v1 client transport (Unix socket, Windows named pipe, stdio), authenticated handshake, replay protection, heartbeats, backpressure, authorize-before-execute gate |
 | 3 | `ouro-chat-sense` | Shared DRY chat adapter primitives (threading, typing keepalives, Markdown-safe chunking, reactions, throttled streaming edits with guaranteed finalization) |
 | 3 | `ouro-voice-sense` | Shared DRY realtime voice primitives (calibrated `response.cancel` barge-in, socket-drop reconnect + audio buffering, host-owned PSTN caller-ID trust ceiling, SSRF-safe audio fetch, path-confined authenticated media serving, post-call summaries) |

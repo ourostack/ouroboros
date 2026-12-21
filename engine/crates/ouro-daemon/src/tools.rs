@@ -15,9 +15,9 @@ use crate::ENGINE_NAME;
 use crate::ENGINE_VERSION;
 use crate::SessionLocks;
 use crate::credentials::{CredentialLookup, CredentialManager};
-use crate::mcp_client::McpClientTools;
-use crate::memory_tools::MemoryTools;
-use crate::outbound_record::OutboundRecorder;
+use crate::hands::mcp_client::McpClientTools;
+use crate::hands::memory_tools::MemoryTools;
+use crate::hands::outbound_record::OutboundRecorder;
 use crate::schedule_tools::{HabitRunnerSlot, ScheduleTools};
 use crate::steering::Steering;
 use child_registry::{ChildRegistry, ended};
@@ -699,7 +699,7 @@ impl DaemonTools {
                 "entries": sense_entries,
             },
             "mcp_servers": mcp_snapshot,
-            "friction": crate::friction::Backlog::scan(&self.bundle_root).summary(),
+            "friction": crate::nerves::friction::Backlog::scan(&self.bundle_root).summary(),
             "extensions": {
                 "plugins_count": self.runtime_info.plugins.len(),
                 "plugins": self.runtime_info.plugins,
@@ -730,9 +730,9 @@ impl DaemonTools {
         let component = text("component").ok_or("`component` (non-empty string) is required")?;
         let severity = text("severity")
             .map(str::to_ascii_lowercase)
-            .filter(|s| crate::friction::severity_rank(s).is_some())
+            .filter(|s| crate::nerves::friction::severity_rank(s).is_some())
             .ok_or("`severity` must be one of `low`, `medium`, `high`, or `critical`")?;
-        let report = crate::friction::Report {
+        let report = crate::nerves::friction::Report {
             component: self.redactor.redact(component),
             severity,
             symptom: self
@@ -746,7 +746,7 @@ impl DaemonTools {
             suggested_fix: text("suggested_fix").map(|s| self.redactor.redact(s)),
         };
         let now = self.clock.now_ms();
-        crate::friction::record(&self.bundle_root, report, &ctx.session_id, now)
+        crate::nerves::friction::record(&self.bundle_root, report, &ctx.session_id, now)
             .map(|v| v.to_string())
     }
 
@@ -783,7 +783,7 @@ impl DaemonTools {
                     .to_string()
             })?;
         let resolution = self.redactor.redact(resolution);
-        crate::friction::close(
+        crate::nerves::friction::close(
             &self.bundle_root,
             &fingerprints,
             status,

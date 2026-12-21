@@ -2,6 +2,26 @@
 
 This document describes the runtime architecture of Ouroboros across the **shipping TypeScript v1 runtime (`src/`)** and the **clean-sheet Rust v2 engine (`engine/`)** currently coexisting on `main`.
 
+## Anatomy
+
+An Ouroboros agent is built like a creature, and the code is laid out the same way, so a part's name says its job. Senses in, mind between, hands out.
+
+| Organ | Its one job | v2 (`engine/`) | v1 (`src/`) |
+|---|---|---|---|
+| **senses** | What comes in: messages, calls, mail, events | `ouro-sense-sdk`, `ouro-sense-host`, `ouro-chat-sense`, `ouro-voice-sense`, `engine/senses/*` | `senses/` |
+| **mind** | Thinking: the prompt, the context, the turn | `ouro-mind`, `ouro-providers`, the turn loop in `ouro-core` | `mind/` (prompt, context); the turn loop and providers are in `heart/` |
+| **psyche** | Who the agent is | the bundle's `psyche/`, assembled by `ouro-mind` | the bundle's `psyche/` |
+| **arc** | What it remembers and what it owes | `ouro-arc` | `arc/` |
+| **hands** | Everything it does to the world: tools, skills, shell, files, web, sends | `ouro-hands`; the MCP client in `ouro-mcp`; `ouro-daemon/src/hands/` and `tools.rs` for tools that need the running daemon | `repertoire/` |
+| **heart** | The beat, and only the beat: habits, reminders, scheduling, upkeep | `ouro-daemon`'s `scheduler`, `schedule_tools`, `upkeep` and `obligations` (the promise sweep) | `heart/habits/` |
+| **nerves** | Pain and signal, felt early: friction reports, errors, sense health checks, usage counts | `ouro-daemon/src/nerves/`; flight events in `ouro-arc` | `nerves/` |
+| **reflexes** | Checks that catch a problem before the mind has to think | While running: `LoopBreaker` (`ouro-core`), the policy and approval gate, the non-LLM `/pause` (`ouro-sense-host`). Before merge: `ouro-sim`, `ouro-eval`, `engine/tools/check-dag.py`, the `provider-contract.yml` and `trust-canary` canaries | the nerves audit, `npm test` |
+| **proprioception** | Its sense of its own body: which of its sessions are running and who is waiting | the Now board every turn carries (`ouro-arc` and `ouro-mind` `now.rs`, `ouro-daemon/src/now_board.rs`) and `steering.rs`, which lets one session tap another's running turn | — |
+
+`ouro-daemon` is what is left once the organs are named: it opens a bundle, joins the organs, keeps credentials and serves the doors (the Control API, and MCP and ACP through `ouro-mcp`). `ouro-cli` is the `ouro-v2` command. `ouro-core` and `ouro-sandbox` are the bones every organ stands on: message types, the turn loop, policy and the sandbox. v1's `heart/` also holds its turn loop, providers, daemon, MCP server and terminal UI; v2 keeps the heart to the beat.
+
+The names describe; they never gate. `check-dag.py` checks which crate may depend on which, never an organ's name.
+
 ## Two-Engine Transition (v1 TypeScript → v2 Rust)
 
 | Aspect | v1 TypeScript (`src/`, `@ouro.bot/cli`) | v2 Rust (`engine/`, `ouro-v2`) |
@@ -393,7 +413,7 @@ Top-level repo layout:
 
 - `engine/` — the Rust v2 multi-crate workspace (22 crates: 15 core/SDK/CLI/verification crates + 7 isolated senses, plus native Apple/Windows Ouro HX companions in `engine/apps/` and `Dockerfile.v2`)
 - `plugins/` — pinned Agent Plugins 1.0 catalog (`marketplace.json`, `ouroboros-agent`, and extracted vertical packages)
-- `src/` — the shipping v1 TypeScript harness code (`arc`, `heart`, `mind`, `repertoire`, `senses`, `nerves`)
+- `src/` — the shipping v1 TypeScript harness code (`arc`, `heart`, `mind`, `repertoire`, `senses`, `nerves`; see [Anatomy](#anatomy))
 - `actions/` — Ouro Actions single-source door declarations and generated manifests
 - `SerpentGuide.ouro/` & `RepairGuide.ouro/` — packaged specialist bundles for `ouro hatch` and repair flows
 - `skills/` — harness-level skills shipped with the repo

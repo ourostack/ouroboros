@@ -5,7 +5,7 @@
 
 use ouro_core::redact::SecretRedactor;
 use ouro_daemon::credentials::CredentialManager;
-use ouro_daemon::mcp_client::{McpClientTools, McpEntryTransport, McpServerEntry};
+use ouro_daemon::hands::mcp_client::{McpClientTools, McpEntryTransport, McpServerEntry};
 use ouro_mcp::{ClientHandler, RpcError};
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};

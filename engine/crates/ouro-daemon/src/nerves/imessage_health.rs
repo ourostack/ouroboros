@@ -6,7 +6,7 @@
 //!   inbound webhook rejections (`rejected_webhooks > 0`) or outbound send failures
 //!   (`consecutive_send_failures > 0`) into secret-redacted `Warning` diagnostics with concrete
 //!   repair instructions.
-//! - **Every other enabled sense** is judged once, in [`crate::sense_checks`], from what the
+//! - **Every other enabled sense** is judged once, in [`crate::nerves::sense_checks`], from what the
 //!   running daemon knows (connected, the health the sense reports with each heartbeat) and from
 //!   `state/ouro.db` (its last message in, its last delivered reply, sends with no receipt). No
 //!   sense needs an address in `agent.json` for doctor to see it.
@@ -17,7 +17,7 @@
 //!   repair. The scorecard's JSON holds numbers only: no message text, error text or payload.
 
 use crate::Daemon;
-use crate::sense_checks::{SenseVerdict, check_senses, codes as sense_codes};
+use crate::nerves::sense_checks::{SenseVerdict, check_senses, codes as sense_codes};
 use ouro_arc::{QueryOptions, bundle_db_path, query_readonly_sql};
 use ouro_core::redact::SecretRedactor;
 use ouro_mind::{Bundle, Diagnostic, RepairActor, SenseConfig, Severity};
@@ -996,7 +996,7 @@ pub struct SelfHealingScorecard {
     pub thresholds: SelfHealingThresholds,
     pub runtime: RuntimeCounters,
     pub imessage: SenseCheck<IMessageLive>,
-    /// Each enabled sense's verdict ([`crate::sense_checks`]).
+    /// Each enabled sense's verdict ([`crate::nerves::sense_checks`]).
     pub senses: Vec<SenseVerdict>,
     /// One entry per code at `Warning` or worse among the diagnostics, in the order raised.
     pub breaches: Vec<Breach>,
@@ -1939,7 +1939,7 @@ mod tests {
         let teams = SenseVerdict {
             sense: "teams".into(),
             says: "could not connect to 127.0.0.1".into(),
-            problem: Some(crate::sense_checks::Problem {
+            problem: Some(crate::nerves::sense_checks::Problem {
                 code: sense_codes::SENSE_DISCONNECTED,
                 fix: "start it".into(),
                 actor: RepairActor::AgentRunnable,

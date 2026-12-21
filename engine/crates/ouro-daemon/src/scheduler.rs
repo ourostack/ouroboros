@@ -1656,7 +1656,7 @@ pub(crate) struct LiveHabitRunner {
     pub(crate) store: Arc<ArcStore>,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) redactor: Arc<SecretRedactor>,
-    pub(crate) sink: Arc<crate::surface_usage::LedgerSink>,
+    pub(crate) sink: Arc<crate::nerves::surface_usage::LedgerSink>,
     pub(crate) policy: PolicyEngine,
     pub(crate) session_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     pub(crate) lanes: Arc<Mutex<Option<LaneExecutorRegistry>>>,

@@ -33,11 +33,13 @@ use ouro_arc::{ArcStore, ExportOptions, bundle_db_path};
 use ouro_core::policy::ApprovalAnswer;
 use ouro_core::{ModelExecutor, OsRng, Trust, random_hex};
 use ouro_daemon::credentials::{CredentialLookup, CredentialSource};
-use ouro_daemon::surface_usage::{Surface, ledger_since, usage_from_counters, usage_report};
+use ouro_daemon::nerves::surface_usage::{
+    Surface, ledger_since, usage_from_counters, usage_report,
+};
 use ouro_daemon::{
     ControlClient, ControlConfig, ControlServer, Daemon, DaemonError, SYNTHETIC_PROVIDER,
     SchedulerConfig, SenseSocketServer, SyntheticModel, TurnRequest, build_sense_host,
-    default_sense_socket_path, imessage_health, read_descriptor, remove_descriptor,
+    default_sense_socket_path, nerves::imessage_health, read_descriptor, remove_descriptor,
 };
 use ouro_mind::LaneName;
 use serde_json::{Value, json};
