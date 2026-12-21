@@ -121,6 +121,7 @@ fn the_dark_prompt_names_the_machine_and_how_to_bring_it_back() {
         "timed out",
         "`housesitter status aris-mac-mini`",
         "don't start a second one",
+        "take the unfinished ones over here: `gh pr list --author @me --state open`",
         "`a2a Ouroboros back aris-mac-mini`",
     ] {
         assert!(text.contains(want), "missing {want:?} in {text}");
