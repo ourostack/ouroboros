@@ -1,0 +1,38 @@
+{
+  "note": "An iOS 18 emoji tapback, sent as a numeric code.",
+  "webhook": {
+    "type": "new-message",
+    "data": {
+      "guid": "tb-2",
+      "isFromMe": false,
+      "dateCreated": 1766275200000,
+      "handle": {
+        "address": "+1 (555) 010-0100"
+      },
+      "chats": [
+        {
+          "guid": "iMessage;-;+15550100",
+          "participants": [
+            {
+              "address": "+15550100"
+            }
+          ]
+        }
+      ],
+      "text": "Reacted 🌮 to “tacos?”",
+      "attachments": [],
+      "associatedMessageGuid": "p:0/orig-1",
+      "associatedMessageType": 2006,
+      "dateEdited": null,
+      "dateRetracted": null,
+      "itemType": 0,
+      "groupActionType": 0,
+      "hasPayloadData": false,
+      "associatedMessageEmoji": "🌮"
+    }
+  },
+  "expect": {
+    "outcome": "inbound",
+    "reaction": "🌮"
+  }
+}

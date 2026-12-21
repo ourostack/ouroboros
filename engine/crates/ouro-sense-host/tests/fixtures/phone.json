@@ -1,0 +1,18 @@
+{
+  "note": "What an iPhone sends, as the phone names it, and how the model must get it. `picture`: shown as an image (directly or as a preview). `heard`: its sound transcribed. `told`: named to the model as an attachment it can open. Nothing here may be refused. Add a file and a line; no test code.",
+  "files": [
+    {"file": "IMG_0524.mov", "mime": "video/quicktime", "expect": ["picture", "heard"], "why": "iPhone video, QuickTime HEVC"},
+    {"file": "IMG_0525.heic", "mime": "image/heic", "expect": ["picture"], "why": "iPhone photo"},
+    {"file": "IMG_0526.HEIC", "mime": "image/heic", "expect": ["picture"], "why": "Live Photo still"},
+    {"file": "IMG_0526.MOV", "mime": "video/quicktime", "expect": ["picture", "heard"], "why": "Live Photo motion, when a sense passes it on"},
+    {"file": "RPReplay_Final1766275200.MP4", "mime": "video/mp4", "expect": ["picture", "heard"], "why": "screen recording"},
+    {"file": "IMG_0527.JPG", "mime": "image/jpeg", "expect": ["picture"], "why": "photo saved as JPEG"},
+    {"file": "Screenshot 2026-12-20 at 9.41.03 AM.png", "mime": "image/png", "expect": ["picture"], "why": "screenshot"},
+    {"file": "giphy.gif", "mime": "image/gif", "expect": ["picture"], "why": "GIF from the keyboard"},
+    {"file": "Audio Message.caf", "mime": "audio/x-caf", "expect": ["heard"], "why": "voice message recorded in Messages (Opus in CAF)"},
+    {"file": "New Recording 12.m4a", "mime": "audio/x-m4a", "expect": ["heard"], "why": "Voice Memos recording, named as the phone names it"},
+    {"file": "Lease.pdf", "mime": "application/pdf", "expect": ["told"], "why": "PDF"},
+    {"file": "Sam Rivera.vcf", "mime": "text/vcard", "expect": ["told"], "why": "shared contact card"},
+    {"file": "Notes.txt", "mime": "text/plain", "expect": ["told"], "why": "text file from Notes or Files"}
+  ]
+}

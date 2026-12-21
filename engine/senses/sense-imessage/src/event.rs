@@ -14,6 +14,11 @@
 //! `threadOriginatorGuid` marks an inline reply (as v1 did): BlueBubbles' `replyToGuid` is not
 //! read, so an ordinary message is never taken for a reply. A sticker or other non-tapback
 //! message attached to an earlier one (`associatedMessageGuid`) names that message the same way.
+//!
+//! An edit (`updated-message` with `dateEdited`) is a new turn keyed by the edit and marked
+//! `transport_meta.edited`; an unsend starts no turn; every event that is not a message (typing,
+//! group renames, people joining or leaving) is ignored, never refused. `tests/corpus/` holds
+//! real-world webhooks and what each must become.
 
 use crate::TRANSPORT;
 use ouro_sense_sdk::{AttachmentRef, ContentBlock, InboundParams};
@@ -45,10 +50,9 @@ pub fn parse_webhook_event(body: &Value, now_ms: u64) -> Result<ParsedEvent, Str
         .trim();
     match event_type {
         "new-message" | "updated-message" => {}
-        "typing-indicator" | "chat-read-status-changed" | "message-send-error" => {
-            return Ok(ParsedEvent::Ignored("non_message_event"));
-        }
-        other => return Err(format!("unsupported BlueBubbles event type `{other}`")),
+        // Typing, read state, group renames and people joining or leaving: nothing to answer.
+        // Refusing them would only make BlueBubbles log a 400 for every group change.
+        _ => return Ok(ParsedEvent::Ignored("non_message_event")),
     }
     let data = body
         .get("data")
@@ -57,6 +61,15 @@ pub fn parse_webhook_event(body: &Value, now_ms: u64) -> Result<ParsedEvent, Str
     if data.get("isFromMe").and_then(Value::as_bool) == Some(true) {
         return Ok(ParsedEvent::Ignored("from_me_echo"));
     }
+    // An unsend takes words back and adds none, so it starts no turn.
+    if data.get("dateRetracted").and_then(Value::as_u64).is_some() {
+        return Ok(ParsedEvent::Ignored("unsent"));
+    }
+    // An edit comes as the same message again with `dateEdited`: a new turn, keyed by the edit,
+    // so it is not taken for a read or delivered echo of the original.
+    let edited_at = (event_type == "updated-message")
+        .then(|| data.get("dateEdited").and_then(Value::as_u64))
+        .flatten();
     let guid = data
         .get("guid")
         .and_then(Value::as_str)
@@ -181,6 +194,9 @@ pub fn parse_webhook_event(body: &Value, now_ms: u64) -> Result<ParsedEvent, Str
         "is_group": is_group,
         "participants": participants,
     });
+    if edited_at.is_some() {
+        transport_meta["edited"] = json!(true);
+    }
     let replied_to = thread_id.clone().or_else(|| {
         data.get("associatedMessageGuid")
             .and_then(Value::as_str)
@@ -196,7 +212,10 @@ pub fn parse_webhook_event(body: &Value, now_ms: u64) -> Result<ParsedEvent, Str
         params: Box::new(InboundParams {
             // One key for `new-message` and its read/delivered `updated-message` echoes, as for
             // tapbacks above, so an echo never starts a second turn.
-            idempotency_key: format!("bb:msg:{guid}"),
+            idempotency_key: edited_at.map_or_else(
+                || format!("bb:msg:{guid}"),
+                |at| format!("bb:edit:{guid}:{at}"),
+            ),
             transport: TRANSPORT.into(),
             conversation_id: chat_guid,
             thread_id,
