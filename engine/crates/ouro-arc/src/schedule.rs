@@ -1165,7 +1165,7 @@ impl ArcStore {
         })
     }
 
-    /// Releases a claim without running (used when a target interactive session is busy so the
+    /// Releases a claim without running (used when the run's own session is busy so the
     /// task remains eligible on the next scheduler tick).
     pub fn release_scheduled_task_claim(&self, claimed: &ClaimedScheduledTask) -> Result<bool> {
         self.transaction(|tx| {

@@ -724,7 +724,7 @@ fn habit_paid_turns_per_day_defers_recurring_habits_allows_one_shots_and_resets_
 }
 
 #[test]
-fn per_session_lock_prevents_colliding_with_active_interactive_turns() {
+fn a_recurring_task_runs_while_the_chat_that_made_it_is_busy_and_only_its_own_session_holds_it() {
     let dir = tempfile::tempdir().unwrap();
     let root = make_bundle(dir.path(), "lock-agent", json!({}));
     write_file(
@@ -735,18 +735,18 @@ fn per_session_lock_prevents_colliding_with_active_interactive_turns() {
 
     let t0 = parse_iso8601_utc_ms("2026-12-10T09:00:00Z").unwrap();
     let clock = Arc::new(ManualClock::new(t0));
-    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
     let store = daemon.arc_store().unwrap();
     store
         .create_scheduled_task(&ScheduledTask {
-            id: "rem-busy".into(),
-            title: "Ping busy chat".into(),
-            prompt: "Say hello".into(),
-            schedule: format_iso8601_utc(t0),
+            id: "watchdog".into(),
+            title: "Watchdog".into(),
+            prompt: "Check the app is up".into(),
+            schedule: "15m".into(),
             next_run_ms: Some(t0),
             last_run_ms: None,
             enabled: true,
-            one_shot: true,
+            one_shot: false,
             target_sense: Some("teams".into()),
             target_conversation_id: Some("conv-active".into()),
             created_by_session: Some("teams:conv-active".into()),
@@ -765,31 +765,39 @@ fn per_session_lock_prevents_colliding_with_active_interactive_turns() {
         SchedulerConfig::default(),
     );
 
-    // Hold both the interactive target session lock AND the habit's own session lock.
-    let target_lock = daemon.session_lock("teams:conv-active");
+    // The long turn that made the task still holds its chat, which is also the task's target.
+    let chat_lock = daemon.session_lock("teams:conv-active");
     let habit_lock = daemon.session_lock("habit:morning");
-    let g1 = target_lock.lock().unwrap();
-    let g2 = habit_lock.lock().unwrap();
+    let _chat = chat_lock.lock().unwrap();
+    let habit = habit_lock.lock().unwrap();
 
+    let first = scheduler.tick();
+    assert_eq!(first.tasks_ran, vec!["watchdog"]);
+    assert_eq!(first.skipped_session_busy, 1, "only the habit waits");
+    assert!(first.habits_ran.is_empty());
+    let ran = store.get_scheduled_task("watchdog").unwrap().unwrap().body;
+    assert_eq!(ran.last_run_ms, Some(t0));
+    assert_eq!(ran.next_run_ms, Some(t0 + 15 * 60_000));
+
+    // A run waits only for its own session, and its claim is released meanwhile.
+    clock.advance(15 * 60_000);
+    let task_lock = daemon.session_lock("scheduled:watchdog");
+    let own = task_lock.lock().unwrap();
     let busy = scheduler.tick();
     assert_eq!(busy.skipped_session_busy, 2);
     assert!(busy.tasks_ran.is_empty());
-    assert!(busy.habits_ran.is_empty());
-    assert_eq!(model.count(), 0);
-    // Task claim was cleanly released back to active/enabled!
-    let still_active = store.get_scheduled_task("rem-busy").unwrap().unwrap().body;
-    assert!(still_active.enabled);
-    assert_eq!(still_active.status, "active");
+    assert_eq!(model.count(), 1);
+    let released = store.get_scheduled_task("watchdog").unwrap().unwrap().body;
+    assert!(released.enabled);
+    assert_eq!(released.status, "active");
 
-    drop(g1);
-    drop(g2);
-
-    // Once locks release, the very next tick runs both cleanly.
+    drop(own);
+    drop(habit);
     let free = scheduler.tick();
     assert_eq!(free.skipped_session_busy, 0);
-    assert_eq!(free.tasks_ran, vec!["rem-busy"]);
+    assert_eq!(free.tasks_ran, vec!["watchdog"]);
     assert_eq!(free.habits_ran, vec!["morning"]);
-    assert_eq!(model.count(), 2);
+    assert_eq!(model.count(), 3);
 }
 
 #[test]
