@@ -22,7 +22,7 @@ use ouro_voice_sense::floor::{
 use ouro_voice_sense::reconnect::{AudioChunk, LinkState, RealtimeSessionManager, ReconnectConfig};
 use ouro_voice_sense::summary::{CallSummary, SpeakerRole, TranscriptRecorder};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -200,6 +200,8 @@ pub struct ActiveCallState {
     /// Held while this call's caller audio is taken from the link and handed to the actuator,
     /// so live frames and a reconnect replay reach the model in order.
     audio_turn: Arc<Mutex<()>>,
+    /// Order speech dispatch and hangup without blocking audio or other calls.
+    speech_turn: Arc<Mutex<()>>,
     /// Whether the actuator is currently refusing this call's caller audio.
     caller_audio_failing: bool,
 }
@@ -238,6 +240,8 @@ pub struct VoiceHandler {
     telemetry: Arc<dyn TelemetrySink>,
     shutdown: Arc<ShutdownSignal>,
     calls: Mutex<HashMap<String, ActiveCallState>>,
+    // Late turns can outlive their summaries. Keep only recent call IDs, never the audio.
+    ended: Mutex<VecDeque<String>>,
     summaries: Mutex<Vec<CallSummary>>,
 }
 
@@ -260,6 +264,7 @@ impl VoiceHandler {
             telemetry,
             shutdown,
             calls: Mutex::new(HashMap::new()),
+            ended: Mutex::new(VecDeque::new()),
             summaries: Mutex::new(Vec::new()),
         }
     }
@@ -360,6 +365,7 @@ impl VoiceHandler {
             link: RealtimeSessionManager::new(self.reconnect),
             transcript: TranscriptRecorder::new(call_id, transport, caller_external_id, now),
             audio_turn: Arc::new(Mutex::new(())),
+            speech_turn: Arc::new(Mutex::new(())),
             caller_audio_failing: false,
         };
         lock(&self.calls).insert(call_id.into(), state);
@@ -509,7 +515,21 @@ impl VoiceHandler {
     }
 
     pub fn end_call(&self, call_id: &str, reason: &str, now: u64) -> Option<CallSummary> {
-        let mut call = lock(&self.calls).remove(call_id)?;
+        let turn = self.speech_turn(call_id).ok()?;
+        let _dispatch = lock(&turn);
+        self.finish_call(call_id, reason, now)
+    }
+
+    fn finish_call(&self, call_id: &str, reason: &str, now: u64) -> Option<CallSummary> {
+        let mut call = {
+            // Publish the hangup before a waiting reply can see the call disappear.
+            let mut calls = lock(&self.calls);
+            let call = calls.remove(call_id)?;
+            let mut ended = lock(&self.ended);
+            ended.push_front(call_id.into());
+            ended.truncate(512);
+            call
+        };
         let teardown = call.floor.request_hangup(reason);
         if let Some(frame) = &teardown.cancel_frame {
             let _ = self.stop_speech(call_id, frame, teardown.twilio_clear_frame.as_ref());
@@ -531,6 +551,15 @@ impl VoiceHandler {
             .map(|c| Arc::clone(&c.audio_turn))
     }
 
+    fn speech_turn(&self, call_id: &str) -> Result<Arc<Mutex<()>>, RpcError> {
+        let calls = lock(&self.calls);
+        match calls.get(call_id) {
+            Some(call) => Ok(Arc::clone(&call.speech_turn)),
+            None if lock(&self.ended).iter().any(|id| id == call_id) => Err(RpcError::call_ended()),
+            None => Err(RpcError::new(code::TERMINAL, "unknown voice call")),
+        }
+    }
+
     /// Plays `text` on the call through the floor gate that every reply passes. The transcript
     /// records it only once the actuator has started playing it. If the actuator fails, the
     /// floor is handed back so a reply that never played does not hold up the next one.
@@ -544,11 +573,11 @@ impl VoiceHandler {
         if !self.is_media_live() {
             return Err(media_unavailable("voice speech"));
         }
+        let turn = self.speech_turn(call_id)?;
+        let _dispatch = lock(&turn);
         {
             let mut calls = lock(&self.calls);
-            let call = calls
-                .get_mut(call_id)
-                .ok_or_else(|| RpcError::new(code::TERMINAL, "unknown or ended voice call"))?;
+            let call = calls.get_mut(call_id).ok_or_else(RpcError::call_ended)?;
             let gate = call.floor.gate_response_create(response_id);
             if !gate.allowed {
                 return Ok(Speech::Held(gate));
@@ -732,6 +761,10 @@ impl SenseHandler for VoiceHandler {
             }
             VoiceControlCommand::VoiceEndCall { call_id, reason } => {
                 let why = reason.as_deref().unwrap_or("voice_end_call");
+                let Ok(turn) = self.speech_turn(&call_id) else {
+                    return unknown_call();
+                };
+                let _dispatch = lock(&turn);
                 if !lock(&self.calls).contains_key(&call_id) {
                     return unknown_call();
                 }
@@ -740,7 +773,7 @@ impl SenseHandler for VoiceHandler {
                 if let Err(e) = self.control.hangup(&call_id, why) {
                     return ActionResult::error(&req.request_id, e);
                 }
-                let summary = self.end_call(&call_id, why, now_ms());
+                let summary = self.finish_call(&call_id, why, now_ms());
                 self.telemetry.emit(
                     TelemetryEvent::new("sense_voice", "call_ended", Level::Info, now_ms())
                         .attr("call_id", call_id.as_str())

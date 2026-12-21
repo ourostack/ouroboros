@@ -23,6 +23,7 @@ pub const T: Duration = Duration::from_secs(30);
 #[derive(Default)]
 pub struct Recorder {
     pub outbound: Mutex<Vec<OutboundParams>>,
+    pub refusal: Mutex<Option<RpcError>>,
     pub typing: Mutex<Vec<TypingState>>,
     pub paused: Mutex<Vec<bool>>,
     pub executed: Mutex<Vec<String>>,
@@ -35,6 +36,9 @@ pub struct Recorder {
 impl SenseHandler for Recorder {
     fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
         self.outbound.lock().unwrap().push(p);
+        if let Some(error) = self.refusal.lock().unwrap().clone() {
+            return Err(error);
+        }
         Ok(DeliveryReceipt {
             external_message_id: "ext-1".into(),
             delivered_at: 1,

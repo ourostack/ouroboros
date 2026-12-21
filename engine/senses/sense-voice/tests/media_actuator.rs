@@ -635,6 +635,19 @@ fn with_a_loopback_leg_caller_audio_reaches_the_model_and_barge_in_stops_playbac
     assert_eq!(summary.caller_utterances, 2);
     assert_eq!(summary.assistant_utterances, 3);
 
+    // The last turn finishes after hangup, even after the summary was collected.
+    let late = outbound(&host, "CA900", "speak-4", "Goodbye.");
+    assert!(host.push(method::OUTBOUND, &late, Some(85)));
+    let ended = recv_response(&host, 85, WAIT).unwrap_err();
+    assert_eq!(ended.code, code::TERMINAL);
+    assert_eq!(ended.data.unwrap()["reason"], "call_ended");
+    assert!(ended.message.contains("call ended"));
+    assert_eq!(leg.events(), events);
+
+    let unknown = outbound(&host, "never-registered", "other", "Hello?");
+    assert!(host.push(method::OUTBOUND, &unknown, Some(86)));
+    assert_eq!(recv_response(&host, 86, WAIT).unwrap_err().data, None);
+
     sense.stop();
 }
 

@@ -236,9 +236,13 @@ fn verdict(
                 }
             ),
             codes::SENSE_SENDS_UNCONFIRMED,
-            format!(
-                "read sense-{id}'s log for the failed sends, fix the cause, and resend what didn't arrive"
-            ),
+            if id == "voice" {
+                "check sense-voice's log to see whether the reply played during the call".into()
+            } else {
+                format!(
+                    "read sense-{id}'s log for the failed sends, fix the cause, and resend what didn't arrive"
+                )
+            },
             RepairActor::AgentRunnable,
         );
     }

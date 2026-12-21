@@ -76,6 +76,23 @@ impl RpcError {
     pub fn is_retryable(&self) -> bool {
         self.code == code::RETRYABLE || self.code == code::BACKPRESSURE
     }
+
+    /// Voice knows the call ended before this attempt reached the speaker.
+    pub fn call_ended() -> Self {
+        Self {
+            code: code::TERMINAL,
+            message: "The call ended before the reply could be spoken.".into(),
+            data: Some(json!({"reason": "call_ended"})),
+        }
+    }
+
+    pub fn is_call_ended(&self) -> bool {
+        self.code == code::TERMINAL
+            && self
+                .data
+                .as_ref()
+                .is_some_and(|data| data["reason"] == "call_ended")
+    }
 }
 
 impl std::fmt::Display for RpcError {
