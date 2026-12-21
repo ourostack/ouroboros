@@ -103,7 +103,7 @@ pub use heart::schedule_tools::{
 };
 pub use heart::scheduler::{
     BackgroundScheduler, DEFAULT_SCHEDULER_TICK, SchedulerConfig, SchedulerHandle, TickReport,
-    read_local_machine_id, resolve_habit_trust, run_habit_now_on_daemon, scheduler_lane,
+    resolve_habit_trust, run_habit_now_on_daemon, scheduler_lane,
 };
 pub use mcp_bridge::{
     DaemonMcpDriver, bind_mcp_http, build_mcp_server, serve_acp_stdio, serve_mcp_stdio,

@@ -385,22 +385,6 @@ pub(crate) fn retire_removed_habits(
     })
 }
 
-/// Reads the stable local machine ID from `~/.ouro-cli/machine.json` without mutating disk.
-pub fn read_local_machine_id() -> Option<String> {
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)?;
-    let path = home.join(".ouro-cli").join("machine.json");
-    let text = std::fs::read_to_string(path).ok()?;
-    let val: Value = serde_json::from_str(&text).ok()?;
-    val.get("machineId")
-        .or_else(|| val.get("machine_id"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-}
-
 /// Selects the execution lane for background habits and scheduled tasks: `inner` when configured,
 /// falling back to `outward` if `inner` is unconfigured.
 pub fn scheduler_lane(daemon: &Daemon) -> LaneName {

@@ -29,10 +29,11 @@ pub const DARK_AFTER: u32 = 3;
 const A2A: &str = "a2a-peers";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// A peer the watch can ask: its name for people, its card URL and the machine it runs on.
+/// A peer the watch can ask: its name for people, its DID, its card URL and that URL's host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Peer {
     pub name: String,
+    pub did: String,
     pub card_url: String,
     pub host: String,
 }
@@ -71,7 +72,10 @@ pub fn peers(bundle_root: &Path) -> Vec<Peer> {
                 Err(_) => host.split('.').next().filter(|h| !h.is_empty())?,
             }
             .to_string();
-            let did = p.get("did").and_then(Value::as_str).unwrap_or_default();
+            let did = ["did", "peerDid", "peer_did"]
+                .iter()
+                .find_map(|k| p.get(*k).and_then(Value::as_str))?
+                .trim();
             let name = p
                 .get("name")
                 .and_then(Value::as_str)
@@ -79,6 +83,7 @@ pub fn peers(bundle_root: &Path) -> Vec<Peer> {
                 .unwrap_or(did);
             Some(Peer {
                 name: name.split_whitespace().collect::<Vec<_>>().join("-"),
+                did: did.to_string(),
                 card_url: format!("{scheme}://{authority}/.well-known/agent-card.json"),
                 host,
             })
@@ -138,7 +143,7 @@ pub fn dark_prompt(peer: &Peer, why: &str, tailnet: Option<bool>) -> String {
 /// the lines written.
 pub fn check(
     daemon: &Daemon,
-    probe: &dyn Fn(&str) -> Result<(), String>,
+    probe: &dyn Fn(&Peer) -> Result<Value, String>,
 ) -> std::io::Result<Vec<String>> {
     let root = daemon.bundle().root();
     let mut known: BTreeMap<String, Seen> = remembered(root, A2A);
@@ -146,7 +151,7 @@ pub fn check(
     let before = known.clone();
     let mut lines = Vec::new();
     for peer in peers(root) {
-        let result = probe(&peer.card_url);
+        let result = probe(&peer);
         let seen = known.entry(peer.name.clone()).or_default();
         let Some(line) = observe(seen, &peer, result.is_ok()) else {
             continue;
@@ -196,13 +201,16 @@ fn wake(daemon: &Daemon, peer: &Peer, why: &str, tailnet: Option<bool>) -> std::
     Ok(())
 }
 
-/// Asks for a peer's agent card: `Ok` when it answers with a success.
-pub fn probe_card(url: &str) -> Result<(), String> {
-    ureq::get(url)
-        .timeout(PROBE_TIMEOUT)
-        .call()
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+/// Fetches a peer's agent card. A card that names another agent's DID is not this peer's answer.
+pub fn probe_card(peer: &Peer) -> Result<Value, String> {
+    let answer = ureq::get(&peer.card_url).timeout(PROBE_TIMEOUT).call();
+    let text = answer.map_err(|e| e.to_string())?.into_string();
+    let card: Value = serde_json::from_str(&text.map_err(|e| e.to_string())?)
+        .map_err(|e| format!("its agent card is not JSON: {e}"))?;
+    match card["did"].as_str() {
+        Some(did) if did != peer.did => Err(format!("another agent answers there ({did})")),
+        _ => Ok(card),
+    }
 }
 
 /// Checks the peers every [`CHECK_EVERY`] on a thread of its own until `stop` is set.
@@ -222,9 +230,15 @@ pub fn spawn(daemon: Arc<Daemon>, stop: Arc<(Mutex<bool>, Condvar)>) {
         });
 }
 
-/// What doctor shows: each watched peer, its machine and whether it is dark now, from what the
-/// watch last saw. `None` when the A2A sense is off, since then there are no peers to watch.
-pub fn report(daemon: &Daemon) -> Option<Value> {
+/// What doctor shows: each watched peer, whether the watch has it dark, and from its card,
+/// fetched now, whether its machine is another than `here` (this machine's id). `elsewhere` is
+/// null when the card can't settle that, and `error` says why a peer didn't answer. `None` when
+/// the A2A sense is off, since then there are no peers to watch.
+pub fn report(
+    daemon: &Daemon,
+    here: Option<&str>,
+    probe: &dyn Fn(&Peer) -> Result<Value, String>,
+) -> Option<Value> {
     let root = daemon.bundle().root();
     daemon
         .bundle()
@@ -237,7 +251,14 @@ pub fn report(daemon: &Daemon) -> Option<Value> {
         .into_iter()
         .map(|p| {
             let dark = known.get(&p.name).is_some_and(|s| s.dark);
-            serde_json::json!({"name": p.name, "host": p.host, "dark": dark})
+            let card = if dark { Ok(Value::Null) } else { probe(&p) };
+            let there = card.as_ref().ok();
+            let there = there.and_then(|c| c["metadata"]["ouro"]["machineId"].as_str());
+            serde_json::json!({
+                "name": p.name, "host": p.host, "dark": dark,
+                "elsewhere": there.zip(here).map(|(there, here)| there != here),
+                "error": card.err().map(|e| daemon.redactor().redact(&e)),
+            })
         })
         .collect();
     Some(serde_json::json!({ "peers": list }))

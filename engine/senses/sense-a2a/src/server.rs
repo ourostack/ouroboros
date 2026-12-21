@@ -339,7 +339,9 @@ fn serve_one(mut req: tiny_http::Request, ctx: &ServerContext) {
                 "capabilities": {"streaming": false, "pushNotifications": false},
                 "defaultInputModes": ["application/json"],
                 "defaultOutputModes": ["application/json"],
-                "skills": []
+                "skills": [],
+                // Which machine this agent runs on, whatever address a peer reaches it at.
+                "metadata": {"ouro": {"machineId": ouro_sense_sdk::read_local_machine_id()}}
             });
             respond_json(req, 200, &card);
             return;
