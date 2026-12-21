@@ -239,3 +239,85 @@ impl ArcStore {
         })
     }
 }
+
+/// Kind of the generic records that hold job monitors, each kept under the id of the scheduled
+/// task it wakes.
+pub const KIND_JOB_MONITORS: &str = "job_monitors";
+/// Status of a scheduled task that waits for its job monitor to fire. Only `active` tasks are
+/// claimed, so a daemon that doesn't know monitors leaves it alone.
+pub const TASK_WATCHING: &str = "watching";
+
+/// What wakes the agent from a monitored background job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WakeOn {
+    /// The job exits.
+    Exit,
+    /// A line of its output matches `pattern`.
+    Line,
+}
+
+/// A background job the daemon watches with no model turn, waking the agent through a scheduled
+/// task when its condition holds.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct JobMonitor {
+    pub job_id: String,
+    pub command: String,
+    pub cwd: String,
+    pub wake_on: WakeOn,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<String>,
+    pub expires_at_ms: u64,
+    pub max_wakes: u32,
+    #[serde(default)]
+    pub debounce_ms: u64,
+    /// Wakes fired so far.
+    #[serde(default)]
+    pub wakes: u32,
+    /// How far into the job's log lines have been read.
+    #[serde(default)]
+    pub offset: u64,
+    /// Matching lines not yet woken for, the latest kept.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matched: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_since_ms: Option<u64>,
+    /// How the job ended, once it has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<MonitorEnd>,
+    /// Times the command was started again after its process vanished.
+    #[serde(default)]
+    pub relaunches: u32,
+    /// The wake whose turn is queued or running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake: Option<MonitorWake>,
+    /// True once the monitor has nothing left to do.
+    #[serde(default)]
+    pub done: bool,
+}
+
+/// How a monitored job ended.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MonitorEnd {
+    /// `exited`, `expired` (stopped at its expiry), `crashed` (vanished and could not be started
+    /// again) or `stopped` (killed by the agent or a person).
+    pub reason: String,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+}
+
+/// One wake of a monitor: why, and what it saw.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MonitorWake {
+    /// `matched`, or the reason the job ended.
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<String>,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub tail: String,
+    /// True when the monitor stops after this wake.
+    pub last: bool,
+    pub at_ms: u64,
+}

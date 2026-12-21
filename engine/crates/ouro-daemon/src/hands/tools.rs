@@ -1599,7 +1599,8 @@ pub fn build_base_tools_with_credentials(
         Arc::clone(&jobs),
     )
     .with_overflow_dir(overflow_dir)
-    .with_redactor(Arc::clone(&spec.redactor));
+    .with_redactor(Arc::clone(&spec.redactor))
+    .with_clock(Arc::clone(&spec.clock));
     if spec.shell_config != ShellConfig::default() {
         shell = shell.with_family_profile(family_shell_profile(&spec.shell_config));
     }

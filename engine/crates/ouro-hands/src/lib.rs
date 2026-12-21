@@ -7,6 +7,7 @@ pub mod fs;
 mod grep;
 pub mod hackamore;
 pub mod jobs;
+mod monitor;
 pub mod patch;
 pub mod plugins;
 pub mod search;

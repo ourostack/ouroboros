@@ -1,0 +1,365 @@
+//! Job monitors: a background job started with `shell`'s `wake_on`, watched here with no model
+//! turn ([`scan`]). The scheduler scans every second, and when a monitor fires it ticks at once,
+//! so the wake runs within about a second of the job exiting or printing a matching line.
+//!
+//! Each monitor wakes the agent through its one-shot scheduled task, kept in status
+//! [`TASK_WATCHING`] until it fires: the scan makes the task `active` and due now, and the
+//! scheduler runs it like any other, so a wake reaches its chat, waits while that chat (or the
+//! session that started it) is busy and leaves a receipt. A match that lands while a wake is
+//! queued or running is kept, and wakes the agent again once that turn ends, if wakes are left.
+//! After its last wake (by default the first) the job's process group is stopped. A job still
+//! running at its expiry is stopped, and the agent hears it expired. A job whose process vanished
+//! without exiting (a reboot) is started again, up to [`MAX_RELAUNCHES`] times, and after that
+//! the agent hears it crashed. A job the agent or a person killed ends its monitor quietly.
+//! Everything a monitor knows is in `ouro.db`, and the job outlives a daemon restart, so a
+//! restarted daemon reads on from where the last one stopped.
+
+use crate::Daemon;
+use ouro_arc::{
+    ArcStore, JobMonitor, JobRecord, JobStatus, KIND_JOB_MONITORS, KIND_SCHEDULED_TASKS,
+    MonitorEnd, MonitorWake, ScheduledTask, TASK_WATCHING, WakeOn, bundle_db_path,
+    format_iso8601_utc,
+};
+use ouro_core::telemetry::{Level, TelemetryEvent};
+use ouro_core::{OsRng, ToolCall, random_hex};
+use ouro_hands::JobManager;
+use serde_json::{Value, json};
+use std::io::{Read, Seek, SeekFrom};
+
+/// Times a job whose process vanished is started again before its monitor reports a crash.
+pub const MAX_RELAUNCHES: u32 = 3;
+/// Most log bytes read per monitor per scan.
+const MAX_READ_BYTES: u64 = 64 * 1024;
+/// Matching lines a wake carries: the latest.
+const MAX_MATCHED: usize = 20;
+/// How much of the job's output a wake carries.
+const TAIL_BYTES: usize = 1_500;
+
+/// What one [`scan`] did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Scan {
+    /// Ids of the tasks woken.
+    pub fired: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+/// Reads every live monitor's job once and wakes the tasks whose condition holds.
+pub fn scan(daemon: &Daemon, now_ms: u64) -> Scan {
+    let scan = scan_all(daemon, now_ms).unwrap_or_else(|e| Scan {
+        fired: Vec::new(),
+        errors: vec![e.to_string()],
+    });
+    if !scan.fired.is_empty() {
+        daemon.mark_snapshots_dirty();
+    }
+    scan
+}
+
+fn scan_all(daemon: &Daemon, now_ms: u64) -> crate::Result<Scan> {
+    let mut scan = Scan::default();
+    if !bundle_db_path(daemon.bundle().root()).exists() {
+        return Ok(scan);
+    }
+    let (arc, jobs) = (daemon.arc_store()?, daemon.job_manager()?);
+    for rec in arc.list(KIND_JOB_MONITORS)? {
+        let stepped = match serde_json::from_value::<JobMonitor>(rec.body) {
+            Ok(monitor) if monitor.done => Ok(()),
+            Ok(monitor) => step(
+                daemon,
+                &arc,
+                &jobs,
+                &rec.id,
+                rec.generation,
+                monitor,
+                now_ms,
+                &mut scan,
+            ),
+            Err(e) => Err(e.to_string()),
+        };
+        if let Err(e) = stepped {
+            scan.errors.push(format!("job monitor `{}`: {e}", rec.id));
+        }
+    }
+    Ok(scan)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step(
+    daemon: &Daemon,
+    arc: &ArcStore,
+    jobs: &JobManager,
+    id: &str,
+    generation: u64,
+    mut monitor: JobMonitor,
+    now_ms: u64,
+    scan: &mut Scan,
+) -> Result<(), String> {
+    let kept = monitor.clone();
+    let Some(task_rec) = arc.get_scheduled_task(id).map_err(|e| e.to_string())? else {
+        // Its task was deleted: nothing is left to wake.
+        let _ = jobs.kill(&monitor.job_id);
+        monitor.done = true;
+        return save(arc, id, generation, &monitor, None).map_err(|e| e.to_string());
+    };
+    let mut task = task_rec.body.clone();
+    if task.status == "cancelled" {
+        let _ = jobs.kill(&monitor.job_id);
+        monitor.done = true;
+    } else {
+        follow_job(daemon, jobs, &mut monitor, &task, now_ms);
+        // The turn of the last wake has ended (any status but queued or running).
+        let woke = !matches!(task.status.as_str(), TASK_WATCHING | "active" | "running");
+        if woke && let Some(wake) = monitor.wake.take() {
+            if wake.last {
+                monitor.done = true;
+            } else {
+                task.status = TASK_WATCHING.into();
+                task.enabled = true;
+                task.next_run_ms = None;
+            }
+        }
+        if task.status == TASK_WATCHING && monitor.wake.is_none() && !monitor.done {
+            match next_wake(&mut monitor, now_ms) {
+                Some(mut wake) => {
+                    let job = jobs.status(&monitor.job_id).ok();
+                    if wake.last && job.as_ref().is_some_and(|j| j.status == JobStatus::Running) {
+                        let _ = jobs.kill(&monitor.job_id);
+                    }
+                    wake.tail = job.map_or_else(String::new, |j| {
+                        daemon.redactor().redact(&jobs.log_tail(&j, TAIL_BYTES))
+                    });
+                    daemon.telemetry_sink().emit(
+                        TelemetryEvent::new("scheduler", "monitor_fired", Level::Info, now_ms)
+                            .attr("task_id", id)
+                            .attr("job_id", monitor.job_id.as_str())
+                            .attr("reason", wake.reason.as_str())
+                            .attr("wakes", monitor.wakes)
+                            .attr("last", wake.last),
+                    );
+                    monitor.wake = Some(wake);
+                    task.status = "active".into();
+                    task.enabled = true;
+                    task.next_run_ms = Some(now_ms);
+                    scan.fired.push(id.to_string());
+                }
+                // Killed by the agent or a person, with nothing matched to tell: end quietly.
+                None if monitor.ended.is_some() => {
+                    monitor.done = true;
+                    task.status = "cancelled".into();
+                    task.enabled = false;
+                }
+                None => {}
+            }
+        }
+    }
+    if monitor == kept && task == task_rec.body {
+        return Ok(());
+    }
+    let task = (task != task_rec.body).then_some((task_rec.generation, &task));
+    save(arc, id, generation, &monitor, task).map_err(|e| e.to_string())
+}
+
+/// Reads the job's new output, and notes how it ended once it has: stopping it at its expiry,
+/// and starting it again when its process vanished.
+fn follow_job(
+    daemon: &Daemon,
+    jobs: &JobManager,
+    monitor: &mut JobMonitor,
+    task: &ScheduledTask,
+    now_ms: u64,
+) {
+    if monitor.ended.is_some() {
+        return;
+    }
+    let job = jobs.status(&monitor.job_id).ok();
+    if monitor.wake_on == WakeOn::Line
+        && let Some(job) = &job
+    {
+        let _ = read_lines(daemon, monitor, job, now_ms);
+    }
+    let end = |reason: &str, exit_code| {
+        Some(MonitorEnd {
+            reason: reason.into(),
+            exit_code,
+        })
+    };
+    match job.as_ref().map(|j| (j.status, j.exit_code)) {
+        Some((JobStatus::Running, _)) if now_ms >= monitor.expires_at_ms => {
+            let _ = jobs.kill(&monitor.job_id);
+            monitor.ended = end("expired", None);
+        }
+        Some((JobStatus::Running, _)) => {}
+        Some((JobStatus::Exited, code)) => monitor.ended = end("exited", code),
+        Some((JobStatus::Killed, _)) => monitor.ended = end("stopped", None),
+        Some((JobStatus::Dead, _)) | None => {
+            let relaunched = (monitor.relaunches < MAX_RELAUNCHES
+                && now_ms < monitor.expires_at_ms)
+                .then(|| relaunch(daemon, monitor, task))
+                .flatten();
+            match relaunched {
+                Some(job_id) => {
+                    daemon.telemetry_sink().emit(
+                        TelemetryEvent::new("scheduler", "monitor_relaunched", Level::Warn, now_ms)
+                            .attr("task_id", task.id.as_str())
+                            .attr("vanished_job_id", monitor.job_id.as_str())
+                            .attr("job_id", job_id.as_str()),
+                    );
+                    monitor.job_id = job_id;
+                    monitor.offset = 0;
+                    monitor.relaunches += 1;
+                }
+                None => monitor.ended = end("crashed", None),
+            }
+        }
+    }
+}
+
+/// Starts the monitor's command again as a background job through the `shell` tool, with the
+/// task's trust, returning the new job's id.
+fn relaunch(daemon: &Daemon, monitor: &JobMonitor, task: &ScheduledTask) -> Option<String> {
+    let call = ToolCall {
+        id: format!("monitor-relaunch-{}", random_hex(&OsRng, 4)),
+        name: "shell".into(),
+        input: json!({"command": monitor.command, "cwd": monitor.cwd, "background": true}),
+    };
+    let session = format!("scheduled:{}", task.id);
+    let trust = crate::heart::scheduler::resolve_task_trust(task);
+    let outcome = daemon.run_tool_unattended(&session, trust, &call).ok()?;
+    let body: Value = serde_json::from_str(&outcome.content).ok()?;
+    body.get("job_id")?.as_str().map(str::to_string)
+}
+
+/// Reads the whole lines the job has written since the last scan (all of it once the job has
+/// ended), keeping each that matches the monitor's pattern. A log that can't be read is read
+/// again next scan.
+fn read_lines(
+    daemon: &Daemon,
+    monitor: &mut JobMonitor,
+    job: &JobRecord,
+    now_ms: u64,
+) -> Option<()> {
+    let pattern = regex::Regex::new(monitor.pattern.as_deref()?).ok()?;
+    let mut file = std::fs::File::open(&job.log_path).ok()?;
+    file.seek(SeekFrom::Start(monitor.offset)).ok()?;
+    let mut buf = Vec::new();
+    file.take(MAX_READ_BYTES).read_to_end(&mut buf).ok()?;
+    let finished = job.status != JobStatus::Running;
+    let whole = match buf.iter().rposition(|b| *b == b'\n') {
+        _ if finished || buf.len() as u64 == MAX_READ_BYTES => buf.len(),
+        Some(at) => at + 1,
+        None => 0,
+    };
+    let redactor = daemon.redactor();
+    for line in String::from_utf8_lossy(&buf[..whole]).lines() {
+        if pattern.is_match(line) {
+            monitor.matched.push(redactor.redact(line.trim_end()));
+            monitor.matched_since_ms.get_or_insert(now_ms);
+        }
+    }
+    let over = monitor.matched.len().saturating_sub(MAX_MATCHED);
+    monitor.matched.drain(..over);
+    monitor.offset += whole as u64;
+    Some(())
+}
+
+/// The wake the monitor owes now, if any, counting it. Matched lines wake once the debounce
+/// has passed since the first (at once when the job has ended); otherwise the job's end wakes,
+/// unless it was stopped by hand.
+fn next_wake(monitor: &mut JobMonitor, now_ms: u64) -> Option<MonitorWake> {
+    let settled = monitor
+        .matched_since_ms
+        .is_some_and(|since| now_ms >= since.saturating_add(monitor.debounce_ms));
+    let ended = monitor.ended.clone();
+    let reason = if !monitor.matched.is_empty() && (settled || ended.is_some()) {
+        "matched".to_string()
+    } else {
+        ended
+            .as_ref()
+            .filter(|e| e.reason != "stopped")?
+            .reason
+            .clone()
+    };
+    monitor.wakes += 1;
+    monitor.matched_since_ms = None;
+    Some(MonitorWake {
+        reason,
+        lines: std::mem::take(&mut monitor.matched),
+        exit_code: ended.as_ref().and_then(|e| e.exit_code),
+        tail: String::new(),
+        last: ended.is_some() || monitor.wakes >= monitor.max_wakes,
+        at_ms: now_ms,
+    })
+}
+
+/// Keeps `monitor` (expected at `generation`) and, when given, its task (expected at its
+/// generation) in one transaction.
+fn save(
+    arc: &ArcStore,
+    id: &str,
+    generation: u64,
+    monitor: &JobMonitor,
+    task: Option<(u64, &ScheduledTask)>,
+) -> ouro_arc::Result<()> {
+    arc.transaction(|tx| {
+        tx.cas_update(
+            KIND_JOB_MONITORS,
+            id,
+            generation,
+            &serde_json::to_value(monitor)?,
+        )?;
+        if let Some((task_generation, task)) = task {
+            tx.cas_update(
+                KIND_SCHEDULED_TASKS,
+                id,
+                task_generation,
+                &serde_json::to_value(task)?,
+            )?;
+        }
+        Ok(())
+    })
+}
+
+/// The monitor kept for scheduled task `id`, if it has one.
+pub(crate) fn of(arc: &ArcStore, id: &str) -> Option<JobMonitor> {
+    let rec = arc.get_record(KIND_JOB_MONITORS, id).ok()??;
+    serde_json::from_value(rec.body).ok()
+}
+
+/// What a woken task's prompt says about the wake.
+pub(crate) fn wake_lines(monitor: &JobMonitor, wake: &MonitorWake, task_id: &str) -> String {
+    let why = match wake.reason.as_str() {
+        "matched" => "a line matched".to_string(),
+        "exited" => {
+            let code = wake.exit_code.map(|c| format!(" with code {c}"));
+            format!("it exited{}", code.unwrap_or_default())
+        }
+        "expired" => "it expired, so it was stopped before its condition held".to_string(),
+        // `crashed`: a job stopped by hand never wakes.
+        _ => format!(
+            "its process vanished and could not be started again after {} tries",
+            monitor.relaunches
+        ),
+    };
+    let mut text = format!(
+        "Monitor: background job `{}` running `{}` woke you: {why}.\n",
+        monitor.job_id, monitor.command
+    );
+    if !wake.lines.is_empty() {
+        text.push_str(&format!("Matched lines:\n{}\n", wake.lines.join("\n")));
+    }
+    if !wake.tail.trim().is_empty() {
+        text.push_str(&format!("End of its output:\n{}\n", wake.tail.trim_end()));
+    }
+    if wake.last {
+        text.push_str("The monitor is finished and its job stopped.\n");
+    } else {
+        text.push_str(&format!(
+            "It keeps watching: {} of {} wakes used, until {}. To stop it, call \
+             `cancel_scheduled_task` with id `{task_id}`.\n",
+            monitor.wakes,
+            monitor.max_wakes,
+            format_iso8601_utc(monitor.expires_at_ms)
+        ));
+    }
+    text
+}

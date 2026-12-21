@@ -2229,6 +2229,44 @@ impl Daemon {
         Ok(Arc::clone(&self.ensure_state()?.jobs))
     }
 
+    /// Runs one tool call on its own, outside any turn and with no model, as `trust` in
+    /// `session`. It meets the policy a turn's call would: one the policy would hold for
+    /// approval is refused, since no one is there to approve it.
+    pub(crate) fn run_tool_unattended(
+        &self,
+        session: &str,
+        trust: Trust,
+        call: &ouro_core::ToolCall,
+    ) -> Result<ouro_core::ToolOutcome> {
+        let tools = &self.ensure_state()?.base_tools;
+        let desc = tools
+            .descriptors()
+            .into_iter()
+            .find(|d| d.name == call.name);
+        let decision = self
+            .policy
+            .evaluate(desc.as_ref(), call, trust, self.clock.now_ms());
+        let refused = match decision {
+            ouro_core::policy::PolicyDecision::Allow => None,
+            ouro_core::policy::PolicyDecision::RequireApproval => Some(format!(
+                "`{}` needs approval, and no one is here to give it",
+                call.name
+            )),
+            ouro_core::policy::PolicyDecision::Deny(why) => Some(why),
+        };
+        if let Some(why) = refused {
+            return Ok(ouro_core::ToolOutcome::error(why));
+        }
+        let ctx = ToolContext {
+            bundle_id: self.bundle().agent.name.clone(),
+            session_id: session.into(),
+            trust,
+            approved: false,
+            subagent_depth: 0,
+        };
+        Ok(tools.execute(call, &ctx))
+    }
+
     /// Returns the sorted tool descriptors available to turns in this daemon.
     pub fn tool_descriptors(&self) -> Result<Vec<ouro_core::ToolDescriptor>> {
         let mut descs = self.ensure_state()?.base_tools.descriptors();

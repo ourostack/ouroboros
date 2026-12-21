@@ -84,13 +84,28 @@ pub struct ScheduleTools {
     bundle_root: Option<std::path::PathBuf>,
 }
 
-fn trust_str(trust: Trust) -> &'static str {
-    match trust {
-        Trust::Stranger => "stranger",
-        Trust::Acquaintance => "acquaintance",
-        Trust::Friend => "friend",
-        Trust::Family => "family",
+fn trust_str(trust: Trust) -> String {
+    crate::format_trust(trust).to_ascii_lowercase()
+}
+
+/// `input[key]` as trimmed text, `None` when missing or blank.
+fn text<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
+    input
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Refuses `tool` to a turn below Friend trust.
+fn need_friend(tool: &str, ctx: &ToolContext) -> Result<(), String> {
+    if ctx.trust < Trust::Friend {
+        return Err(format!(
+            "`{tool}` requires Friend or Family trust; effective trust is {:?}",
+            ctx.trust
+        ));
     }
+    Ok(())
 }
 
 impl ScheduleTools {
@@ -143,40 +158,25 @@ impl ScheduleTools {
         self
     }
 
+    /// `payload` as text, with secrets scrubbed.
+    fn scrub(&self, payload: &Value) -> String {
+        let scrubbed = self.redactor.redact_value(payload);
+        self.redactor.redact(&scrubbed.to_string())
+    }
+
     fn schedule_task(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
-        if ctx.trust < Trust::Friend {
-            return Err(format!(
-                "`schedule_task` requires Friend or Family trust; effective trust is {:?}",
-                ctx.trust
-            ));
-        }
-        let title = input
-            .get("title")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        need_friend("schedule_task", ctx)?;
+        let title = text(input, "title")
             .ok_or_else(|| "`title` (non-empty string) is required".to_string())?;
-        let prompt = input
-            .get("prompt")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        let prompt = text(input, "prompt")
             .ok_or_else(|| "`prompt` (non-empty string) is required".to_string())?;
 
-        let run_at = input
-            .get("run_at")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let run_at = text(input, "run_at");
         let in_minutes_val = input
             .get("in_minutes")
             .or_else(|| input.get("delay_minutes"));
         let every_minutes_val = input.get("every_minutes");
-        let cron_str = input
-            .get("cron")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let cron_str = text(input, "cron");
 
         let has_in_minutes = in_minutes_val.is_some_and(|v| !v.is_null());
         let has_every_minutes = every_minutes_val.is_some_and(|v| !v.is_null());
@@ -197,18 +197,8 @@ impl ScheduleTools {
             );
         }
 
-        let target_sense = input
-            .get("target_sense")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let target_conversation_id = input
-            .get("target_conversation_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+        let target_sense = text(input, "target_sense").map(str::to_string);
+        let target_conversation_id = text(input, "target_conversation_id").map(str::to_string);
         if target_sense.is_some() != target_conversation_id.is_some() {
             return Err(
                 "`target_sense` and `target_conversation_id` must be provided together".into(),
@@ -309,7 +299,7 @@ impl ScheduleTools {
             claim_token: None,
             claimed_at_ms: None,
             created_at_ms: Some(now_ms),
-            trust: Some(trust_str(ctx.trust).into()),
+            trust: Some(trust_str(ctx.trust)),
         };
 
         // The task and the urgency it was given are kept together or not at all.
@@ -353,8 +343,7 @@ impl ScheduleTools {
                 person.name
             ));
         }
-        let scrubbed = self.redactor.redact_value(&payload);
-        Ok(self.redactor.redact(&scrubbed.to_string()))
+        Ok(self.scrub(&payload))
     }
 
     fn list_scheduled_tasks(&self, input: &Value) -> Result<String, String> {
@@ -379,7 +368,8 @@ impl ScheduleTools {
             .map_err(|e| e.to_string())?;
         let mut scheduled_tasks = Vec::new();
         for task in all_tasks {
-            let is_active = task.enabled && matches!(task.status.as_str(), "active" | "running");
+            let is_active =
+                task.enabled && matches!(task.status.as_str(), "active" | "running" | "watching");
             if !include_completed && !is_active {
                 continue;
             }
@@ -404,6 +394,7 @@ impl ScheduleTools {
                 "target_conversation_id": task.target_conversation_id,
                 "created_by_session": task.created_by_session,
                 "last_receipt": last_receipt,
+                "monitor": crate::heart::monitors::of(&self.store, &task.id),
             }));
         }
 
@@ -449,23 +440,13 @@ impl ScheduleTools {
             "scheduled_tasks": scheduled_tasks,
             "habits": habits,
         });
-        let scrubbed = self.redactor.redact_value(&payload);
-        Ok(self.redactor.redact(&scrubbed.to_string()))
+        Ok(self.scrub(&payload))
     }
 
     fn cancel_scheduled_task(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
-        if ctx.trust < Trust::Friend {
-            return Err(format!(
-                "`cancel_scheduled_task` requires Friend or Family trust; effective trust is {:?}",
-                ctx.trust
-            ));
-        }
-        let id = input
-            .get("id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "`id` (non-empty string) is required".to_string())?;
+        need_friend("cancel_scheduled_task", ctx)?;
+        let id =
+            text(input, "id").ok_or_else(|| "`id` (non-empty string) is required".to_string())?;
         let task = self
             .store
             .cancel_scheduled_task(id)
@@ -477,8 +458,7 @@ impl ScheduleTools {
             "cancelled": true,
             "task": task,
         });
-        let scrubbed = self.redactor.redact_value(&payload);
-        Ok(self.redactor.redact(&scrubbed.to_string()))
+        Ok(self.scrub(&payload))
     }
 
     /// A built-in habit (one with no file of its own, such as the AX review or friends' reflect
@@ -517,12 +497,8 @@ impl ScheduleTools {
                 trust_str(ctx.trust)
             ));
         }
-        let id = input
-            .get("id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "`id` (non-empty string) is required".to_string())?;
+        let id =
+            text(input, "id").ok_or_else(|| "`id` (non-empty string) is required".to_string())?;
         let root = self
             .bundle_root
             .as_ref()
@@ -611,18 +587,9 @@ impl ScheduleTools {
     }
 
     fn run_habit_now(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
-        if ctx.trust < Trust::Friend {
-            return Err(format!(
-                "`run_habit_now` requires Friend or Family trust; effective trust is {:?}",
-                ctx.trust
-            ));
-        }
-        let id = input
-            .get("id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "`id` (non-empty string) is required".to_string())?;
+        need_friend("run_habit_now", ctx)?;
+        let id =
+            text(input, "id").ok_or_else(|| "`id` (non-empty string) is required".to_string())?;
         if ctx.session_id == format!("habit:{id}") || ctx.subagent_depth >= 2 {
             return Err(format!(
                 "refusing recursive trigger of habit `{id}` from session `{}`",
@@ -660,8 +627,7 @@ impl ScheduleTools {
             "summary": outcome.summary,
             "receipt": outcome.receipt,
         });
-        let scrubbed = self.redactor.redact_value(&payload);
-        Ok(self.redactor.redact(&scrubbed.to_string()))
+        Ok(self.scrub(&payload))
     }
 }
 
@@ -691,7 +657,7 @@ impl ToolExecutor for ScheduleTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "list_scheduled_tasks",
-                "List scheduled tasks and habits with each one's next run, urgency and latest receipt, the pause flag and today's remaining habit turns. include_completed defaults to true.",
+                "List scheduled tasks and habits with each one's next run, urgency and latest receipt, the pause flag and today's remaining habit turns. Monitors (`shell` with wake_on) are tasks with status `watching` and a `monitor` saying what they wait for. include_completed defaults to true.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -702,7 +668,7 @@ impl ToolExecutor for ScheduleTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "cancel_scheduled_task",
-                "Cancel a scheduled task by id so it doesn't run again. Habit files under `habits/` are not touched.",
+                "Cancel a scheduled task by id so it doesn't run again; cancelling a monitor also stops its job. Habit files under `habits/` are not touched.",
                 json!({
                     "type": "object",
                     "required": ["id"],
