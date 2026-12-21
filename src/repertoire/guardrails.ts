@@ -610,6 +610,8 @@ function checkWriteTrustGuardrails(toolName: string, args: Record<string, string
 // Credential write tools: family only
 const CREDENTIAL_FAMILY_TOOLS = new Set([
   "credential_generate_password", "credential_store", "credential_delete", "vault_setup",
+  // Logins a person shared with the agent, passwords included: family only
+  "shared_login",
   // User profile tools: family only
   "user_profile_store", "user_profile_get", "user_profile_delete",
   // Payment tools: family only

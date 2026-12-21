@@ -7,6 +7,9 @@
  * HKDF-stretched master key, then /api/sync and AES-256-CBC + HMAC-SHA256 decryption of each item.
  * It also creates, updates and trashes login items (POST/PUT /api/ciphers), re-encrypting only the
  * name, notes and login and replaying every other encrypted field from the last sync unchanged.
+ * Opt in to `organizations` to read only the items of the organizations the account belongs to
+ * instead: each organization key is unwrapped with the account's RSA private key (RSA-OAEP), and
+ * `apiKey` logs in with the account's personal API key, so new-device verification never stops it.
  * Anything this client does not handle (Argon2id, two-step login, other cipher types) raises
  * NativeVaultUnsupportedError so the caller can fall back to `bw`.
  */
@@ -25,6 +28,8 @@ export interface NativeVaultItem {
   login?: { username?: string; password?: string; uris?: Array<{ uri: string }> }
   notes?: string | null
   revisionDate?: string
+  /** Set only on organization items, which only an `organizations` read returns. */
+  organizationId?: string
 }
 
 /** The vault uses something this reader does not implement; `bw` may still read it. */
@@ -84,6 +89,8 @@ export const NATIVE_VAULT_ITEMS_FRESH_MS = 30_000
 /** A rejected secret is not retried against the server for this long, as the bw path does. */
 export const NATIVE_VAULT_LOGIN_FAILURE_RETRY_MS = 5 * 60_000
 const TOKEN_EXPIRY_MARGIN_MS = 60_000
+/** Bitwarden's cloud refuses a login that does not name its client and version; Vaultwarden ignores them. */
+const CLIENT_HEADERS = { "bitwarden-client-name": "cli", "bitwarden-client-version": "2026.3.0" }
 
 type Json = Record<string, unknown>
 
@@ -146,22 +153,58 @@ function decryptKey(value: string, key: Buffer, what: string): Buffer {
   return decrypted
 }
 
-/** Decrypt the personal, non-deleted items of a sync response; items in organizations are left out. */
-export function decryptSyncItems(sync: unknown, userKey: Buffer): { items: NativeVaultItem[]; skipped: number; unreadable: number; raw: Map<string, Json> } {
+/**
+ * The 64-byte keys of the organizations in a sync's profile, by organization id. The account's
+ * private key (a type-2 string under the user key) unwraps each organization key (type 4,
+ * RSA-OAEP with SHA-1, or type 3 with SHA-256). An organization whose key is missing is left out.
+ */
+export function decryptOrganizationKeys(sync: unknown, userKey: Buffer): Map<string, Buffer> {
+  const profile = field(sync, "profile")
+  const organizations = field(profile, "organizations")
+  const keys = new Map<string, Buffer>()
+  if (!Array.isArray(organizations) || organizations.length === 0) return keys
+  const protectedPrivateKey = stringField(profile, "privateKey")
+  if (!protectedPrivateKey) throw new Error("vault sync returned organizations but no private key")
+  const privateKey = crypto.createPrivateKey({ key: decryptCipherString(protectedPrivateKey, userKey), format: "der", type: "pkcs8" })
+  for (const organization of organizations) {
+    const id = stringField(organization, "id")
+    const wrapped = stringField(organization, "key")
+    if (!id || !wrapped) continue
+    const dot = wrapped.indexOf(".")
+    const type = dot > 0 ? wrapped.slice(0, dot) : ""
+    if (type !== "4" && type !== "3") throw new NativeVaultUnsupportedError(`organization keys of type ${type || "unknown"}`)
+    const orgKey = crypto.privateDecrypt(
+      { key: privateKey, padding: crypto.constants.RSA_PKCS1_OAEP_PADDING, oaepHash: type === "4" ? "sha1" : "sha256" },
+      Buffer.from(wrapped.slice(dot + 1), "base64"),
+    )
+    if (orgKey.length !== 64) throw new NativeVaultUnsupportedError(`a ${orgKey.length}-byte organization key`)
+    keys.set(id, orgKey)
+  }
+  return keys
+}
+
+/**
+ * Decrypt the non-deleted items of a sync response. By default only the personal items: items in
+ * organizations are left out. With `organizations`, only the items of the account's organizations.
+ */
+export function decryptSyncItems(sync: unknown, userKey: Buffer, options: { organizations?: boolean } = {}): { items: NativeVaultItem[]; skipped: number; unreadable: number; raw: Map<string, Json> } {
   const ciphers = field(sync, "ciphers")
   if (!Array.isArray(ciphers)) throw new Error("vault sync returned no item list")
+  const orgKeys = options.organizations ? decryptOrganizationKeys(sync, userKey) : null
   const items: NativeVaultItem[] = []
   const raw = new Map<string, Json>()
   let skipped = 0
   let unreadable = 0
   for (const cipher of ciphers) {
-    if (field(cipher, "organizationId") || field(cipher, "deletedDate")) {
+    const organizationId = stringField(cipher, "organizationId")
+    const baseKey = orgKeys ? (organizationId ? orgKeys.get(organizationId) : undefined) : organizationId ? undefined : userKey
+    if (!baseKey || field(cipher, "deletedDate")) {
       skipped += 1
       continue
     }
     try {
       const itemKeyString = stringField(cipher, "key")
-      const key = itemKeyString ? decryptKey(itemKeyString, userKey, "item key") : userKey
+      const key = itemKeyString ? decryptKey(itemKeyString, baseKey, "item key") : baseKey
       const login = field(cipher, "login")
       const uris = field(login, "uris")
       raw.set(String(field(cipher, "id")), cipher as Json)
@@ -181,6 +224,7 @@ export function decryptSyncItems(sync: unknown, userKey: Buffer): { items: Nativ
           : {}),
         notes: decryptText(field(cipher, "notes"), key) ?? null,
         revisionDate: stringField(cipher, "revisionDate"),
+        ...(orgKeys ? { organizationId } : {}),
       })
     } catch (error) {
       if (error instanceof NativeVaultUnsupportedError) throw error
@@ -221,6 +265,14 @@ function tokenUserId(accessToken: string): string | null {
 /** The fields of an item that a write keeps as they are: still encrypted, so never decrypted here. */
 const PRESERVED_CIPHER_FIELDS = ["folderId", "favorite", "reprompt", "fields", "passwordHistory"] as const
 
+/** How a reader logs in and which items it reads. The default is the agent's own vault. */
+export interface NativeVaultReaderOptions {
+  /** Log in with the account's personal API key (client_credentials) instead of the master password hash. */
+  apiKey?: { clientId: string; clientSecret: string }
+  /** Read only the items of the account's organizations, never its personal items. */
+  organizations?: boolean
+}
+
 export class NativeVaultReader {
   private readonly serverUrl: string
   private keys: { hash: string; stretched: Buffer } | null = null
@@ -233,6 +285,7 @@ export class NativeVaultReader {
     private readonly email: string,
     private readonly masterPassword: string,
     private readonly deps: NativeVaultReaderDeps = defaultDeps,
+    private readonly options: NativeVaultReaderOptions = {},
   ) {
     this.serverUrl = serverUrl.replace(/\/+$/, "")
   }
@@ -259,7 +312,7 @@ export class NativeVaultReader {
       sync = await this.requestSync(session)
       if (sync === null) throw new Error("vault sync rejected a fresh access token (HTTP 401)")
     }
-    const { items, skipped, unreadable, raw } = decryptSyncItems(sync, session.userKey)
+    const { items, skipped, unreadable, raw } = decryptSyncItems(sync, session.userKey, { organizations: this.options.organizations })
     this.cache = { items, raw, at: this.deps.now() }
     emitNervesEvent({
       component: "repertoire",
@@ -348,21 +401,20 @@ export class NativeVaultReader {
     if (this.loginFailure && this.deps.now() - this.loginFailure.at < NATIVE_VAULT_LOGIN_FAILURE_RETRY_MS) throw this.loginFailure.error
     this.loginFailure = null
     const keys = this.keys ?? (this.keys = await this.deriveKeys())
-    const body = new URLSearchParams({
-      grant_type: "password",
-      username: this.email,
-      password: keys.hash,
-      scope: "api offline_access",
-      client_id: "cli",
+    const apiKey = this.options.apiKey
+    const device = {
       deviceType: deviceType(this.deps.platform),
       deviceIdentifier: deviceIdentifier(this.email, this.serverUrl, this.deps.hostname()),
       deviceName: "ouro",
-    })
+    }
+    const body = new URLSearchParams(apiKey
+      ? { grant_type: "client_credentials", scope: "api", client_id: apiKey.clientId, client_secret: apiKey.clientSecret, ...device }
+      : { grant_type: "password", username: this.email, password: keys.hash, scope: "api offline_access", client_id: "cli", ...device })
     const response = await this.request("/identity/connect/token", {
       method: "POST",
       headers: {
         "content-type": "application/x-www-form-urlencoded",
-        "auth-email": Buffer.from(this.email).toString("base64url"),
+        ...(apiKey ? {} : { "auth-email": Buffer.from(this.email).toString("base64url") }),
       },
       body: body.toString(),
     })
@@ -371,7 +423,9 @@ export class NativeVaultReader {
       if (field(token, "twoFactorProviders") || field(token, "twoFactorProviders2")) throw new NativeVaultUnsupportedError("two-step login")
       const message = stringField(field(token, "errorModel"), "message") ?? stringField(token, "error_description") ?? stringField(token, "error") ?? ""
       if (/device/i.test(message)) throw new NativeVaultUnsupportedError("new-device verification")
-      const error = response.status === 400 && (stringField(token, "error") === "invalid_grant" || /username or password is incorrect/i.test(message))
+      const error = apiKey && response.status === 400 && stringField(token, "error") === "invalid_client"
+        ? new Error(`vault login for ${this.email} failed: the saved API key (client_id and client_secret) was rejected`)
+        : response.status === 400 && (stringField(token, "error") === "invalid_grant" || /username or password is incorrect/i.test(message))
         ? new Error(`vault login for ${this.email} failed: username or password is incorrect (the saved vault unlock secret was rejected)`)
         : new Error(`vault login for ${this.email} failed: HTTP ${response.status}${message ? ` ${message}` : ""}`)
       if (response.status === 400) this.loginFailure = { error, at: this.deps.now() }
@@ -381,7 +435,14 @@ export class NativeVaultReader {
     const protectedKey = stringField(token, "key")
     if (!accessToken || !protectedKey) throw new Error("vault login returned no access token or user key")
     const expiresIn = Number(field(token, "expires_in"))
-    const userKey = decryptKey(protectedKey, keys.stretched, "user key")
+    let userKey: Buffer
+    try {
+      userKey = decryptKey(protectedKey, keys.stretched, "user key")
+    } catch (error) {
+      // A password login proves the password first; an API-key login does not, so say which secret is wrong.
+      if (!apiKey || error instanceof NativeVaultUnsupportedError) throw error
+      throw new Error(`vault login for ${this.email} succeeded with the API key, but the saved master password does not decrypt the account's key`)
+    }
     const userId = tokenUserId(accessToken)
     this.session = { accessToken, expiresAt: this.deps.now() + (Number.isFinite(expiresIn) && expiresIn > 0 ? expiresIn : 3600) * 1000, userKey, userId }
     return this.session
@@ -417,7 +478,7 @@ export class NativeVaultReader {
   private async request(pathname: string, init: VaultHttpRequest): Promise<VaultHttpResponse> {
     const endpoint = pathname.split("?")[0]
     try {
-      return await this.deps.request(`${this.serverUrl}${pathname}`, init)
+      return await this.deps.request(`${this.serverUrl}${pathname}`, { ...init, headers: { ...CLIENT_HEADERS, "device-type": deviceType(this.deps.platform), ...init.headers } })
     } catch (error) {
       // Worded so the store's transient-error check retries it.
       if (error instanceof Error && error.name === "TimeoutError") throw new Error(`vault request to ${endpoint} timed out`)

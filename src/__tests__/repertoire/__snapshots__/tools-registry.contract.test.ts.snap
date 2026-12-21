@@ -85,6 +85,7 @@ exports[`tool registry contract > tool surface area snapshot 1`] = `
   "send_result",
   "session_summary",
   "set_reasoning_effort",
+  "shared_login",
   "shell",
   "shell_status",
   "shell_tail",

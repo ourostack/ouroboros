@@ -21,6 +21,7 @@ import { configToolDefinitions } from "./tools-config";
 import { codingToolDefinitions } from "./coding/tools"
 import { credentialToolDefinitions } from "./tools-credential"
 import { vaultToolDefinitions } from "./tools-vault"
+import { sharedLoginToolDefinitions } from "./tools-shared-logins"
 import { travelToolDefinitions } from "./tools-travel";
 import { userProfileToolDefinitions } from "./tools-user-profile";
 import { stripeToolDefinitions } from "./tools-stripe";
@@ -391,6 +392,7 @@ export const baseToolDefinitions: ToolDefinition[] = [
   ...codingToolDefinitions,
   ...credentialToolDefinitions,
   ...vaultToolDefinitions,
+  ...sharedLoginToolDefinitions,
   ...travelToolDefinitions,
   ...userProfileToolDefinitions,
   ...stripeToolDefinitions,
