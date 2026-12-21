@@ -28,7 +28,7 @@ use ouro_core::{
     ModelRequest, ModelStream, Trust, estimate_tokens,
 };
 use ouro_daemon::control_api::{TurnStream, TurnStreamEvent};
-use ouro_daemon::tools::SUBAGENT_ARC_KIND;
+use ouro_daemon::hands::tools::SUBAGENT_ARC_KIND;
 use ouro_daemon::{ControlClient, Daemon, TurnRequest};
 use ouro_mind::{ContextBudget, LaneName};
 use ouro_providers::catalog::model_supports_effort;

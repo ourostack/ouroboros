@@ -1,4 +1,4 @@
-//! How promises keep themselves ([docs/design/obligations.md](../../../../docs/design/obligations.md)).
+//! How promises keep themselves ([docs/design/obligations.md](../../../../../docs/design/obligations.md)).
 //!
 //! A promise is an `obligations` record, outward or inner, opened on purpose with
 //! `track_promise`. Every promise is due: by its `dueAt`, else [`DEFAULT_DUE_MS`] after it last

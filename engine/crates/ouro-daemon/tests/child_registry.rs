@@ -12,7 +12,7 @@ use ouro_core::{
     CancelToken, ContentBlock, Effect, ModelError, ModelEvent, ModelExecutor, ModelRequest,
     ModelStream, Role, StopReason, Usage,
 };
-use ouro_daemon::tools::SUBAGENT_ARC_KIND;
+use ouro_daemon::hands::tools::SUBAGENT_ARC_KIND;
 use ouro_daemon::{Daemon, SyntheticModel, TurnRequest};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};

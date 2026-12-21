@@ -18,8 +18,8 @@ use crate::credentials::{CredentialLookup, CredentialManager};
 use crate::hands::mcp_client::McpClientTools;
 use crate::hands::memory_tools::MemoryTools;
 use crate::hands::outbound_record::OutboundRecorder;
-use crate::schedule_tools::{HabitRunnerSlot, ScheduleTools};
-use crate::steering::Steering;
+use crate::heart::schedule_tools::{HabitRunnerSlot, ScheduleTools};
+use crate::proprioception::steering::Steering;
 use child_registry::{ChildRegistry, ended};
 use ouro_arc::{
     ArcStore, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, KIND_CARES, KIND_COMMITMENTS,
@@ -368,7 +368,7 @@ impl DaemonTools {
         let limit = input["limit"].as_u64().unwrap_or(5).clamp(1, 20) as u32;
         let now = self.clock.now_ms();
         let conv = session.split_once(':').map_or(session.as_str(), |(_, c)| c);
-        let labels = crate::now_board::Labels::new(store, &self.bundle_root);
+        let labels = crate::proprioception::now_board::Labels::new(store, &self.bundle_root);
         let sends: Vec<Value> = store
             .sends_to(conv, now.saturating_sub(PEEK_WINDOW_MS), limit)
             .map_err(|e| e.to_string())?

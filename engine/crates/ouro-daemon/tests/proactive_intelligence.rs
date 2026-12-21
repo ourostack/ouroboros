@@ -11,7 +11,7 @@ use ouro_core::{
     CancelToken, Clock, ManualClock, ModelError, ModelExecutor, ModelRequest, ModelStream, Role,
     Trust,
 };
-use ouro_daemon::scheduler::{KIND_TASK_URGENCY, QuietHours, TaskUrgency};
+use ouro_daemon::heart::scheduler::{KIND_TASK_URGENCY, QuietHours, TaskUrgency};
 use ouro_daemon::{BackgroundScheduler, Daemon, SchedulerConfig, SyntheticModel, TurnRequest};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};

@@ -2,7 +2,7 @@
 //! `state/` stays bounded with no archive: week-old shell overflow logs are deleted, and a log
 //! file past 5 MB is cut to its newest whole lines, in place.
 
-use ouro_daemon::upkeep::{LOG_KEEP_BYTES, LOG_MAX_BYTES, OVERFLOW_MAX_AGE, Swept, sweep};
+use ouro_daemon::heart::upkeep::{LOG_KEEP_BYTES, LOG_MAX_BYTES, OVERFLOW_MAX_AGE, Swept, sweep};
 use std::fs::{self, File};
 use std::io::Write;
 use std::time::{Duration, SystemTime};

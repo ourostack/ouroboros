@@ -8,7 +8,7 @@
 - The daemon's hourly upkeep sweep (`ouro_daemon::obligations::sweep`, run by the scheduler) closes each promise, outward or inner, still open 7 days past due. It is stored the way `track_promise cancel` stores it, with the note `lapsed: still open a week after it was due on <date>`, and gets a diary line such as `- 2026-12-19T12:00:00Z closed unkept promise [obligation:<id>], due 2026-12-11: Send Sam the deck`. The same sweep deletes promises closed more than 30 days ago, timed from the latest of their close and change times.
 - To push a date back, cancel the promise and open it again with the new `due`.
 
-The numbers live in `engine/crates/ouro-daemon/src/obligations.rs`.
+The numbers live in `engine/crates/ouro-daemon/src/heart/obligations.rs`.
 
 ## Why
 

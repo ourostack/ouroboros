@@ -13,7 +13,7 @@ use ouro_core::{
     ModelStream, StopReason, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome,
     Trust, Usage,
 };
-use ouro_daemon::tools::SUBAGENT_ARC_KIND;
+use ouro_daemon::hands::tools::SUBAGENT_ARC_KIND;
 use ouro_daemon::{ControlClient, ControlConfig, ControlServer, Daemon, SyntheticModel};
 use ouro_mind::LaneName;
 use serde_json::{Value, json};

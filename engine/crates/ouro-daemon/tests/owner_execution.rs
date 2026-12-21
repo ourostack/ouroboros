@@ -57,9 +57,9 @@ fn the_bundle_grant_becomes_the_shell_profile() {
         owner_execution: OwnerExecution::FULL,
         ..ShellConfig::default()
     };
-    let profile = ouro_daemon::tools::family_shell_profile(&config);
+    let profile = ouro_daemon::hands::tools::family_shell_profile(&config);
     assert_eq!(profile.owner_execution, OwnerExecution::FULL);
-    let strict = ouro_daemon::tools::family_shell_profile(&ShellConfig::default());
+    let strict = ouro_daemon::hands::tools::family_shell_profile(&ShellConfig::default());
     assert!(strict.owner_execution.is_sandboxed());
 }
 

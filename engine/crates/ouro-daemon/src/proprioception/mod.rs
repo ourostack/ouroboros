@@ -1,0 +1,7 @@
+//! Proprioception: the agent's sense of its own body. Which of its sessions and turns are
+//! running and how to reach one (the now board, steering), and the heartbeat's body sense of
+//! what is waiting, failing or due (`inner`).
+
+pub mod inner;
+pub mod now_board;
+pub mod steering;

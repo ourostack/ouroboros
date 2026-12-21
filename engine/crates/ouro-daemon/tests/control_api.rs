@@ -8,7 +8,7 @@ use ouro_daemon::composed_ui::{CANONICAL_VIEWS, validate_composed_tree};
 use ouro_daemon::credentials::{
     CredentialLookup, CredentialManager, CredentialSource, MemoryKeychain, MemoryVaultBackend,
 };
-use ouro_daemon::tools::{DaemonSubagentSpawner, SUBAGENT_ARC_KIND};
+use ouro_daemon::hands::tools::{DaemonSubagentSpawner, SUBAGENT_ARC_KIND};
 use ouro_daemon::{
     ControlConfig, ControlServer, Daemon, DaemonMcpDriver, SyntheticModel, TurnRequest,
     build_mcp_server, build_sense_host, parse_lane_fallbacks, read_descriptor,

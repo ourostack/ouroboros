@@ -482,19 +482,22 @@ fn format_open_item(hit: &MemoryHit, max_chars: usize, now_ms: u64) -> String {
     )
 }
 
-/// When an open promise is due ([`crate::obligations::due_ms`]); `None` for other kinds.
+/// When an open promise is due ([`crate::heart::obligations::due_ms`]); `None` for other kinds.
 fn promise_due_ms(hit: &MemoryHit) -> Option<u64> {
-    crate::obligations::PROMISE_KINDS
+    crate::heart::obligations::PROMISE_KINDS
         .contains(&hit.kind.as_str())
         .then(|| {
-            crate::obligations::due_ms(hit.due_at_ms, Some(hit.updated_at_ms).filter(|t| *t > 0))
+            crate::heart::obligations::due_ms(
+                hit.due_at_ms,
+                Some(hit.updated_at_ms).filter(|t| *t > 0),
+            )
         })
         .flatten()
 }
 
 /// The open items linked to this person, soonest due first, with whether there may be more than
 /// were read and how many promises were left out because they are not due within
-/// [`crate::obligations::DUE_SOON_MS`] of `now_ms`. Promises are read on their own, filtered
+/// [`crate::heart::obligations::DUE_SOON_MS`] of `now_ms`. Promises are read on their own, filtered
 /// before the read cap, so newer items never crowd out an older promise that is due.
 fn open_items(
     store: &ArcStore,
@@ -503,7 +506,7 @@ fn open_items(
     now_ms: u64,
 ) -> (Vec<MemoryHit>, bool, usize) {
     // With no clock (`now_ms` 0, as [`build_friend_context`] has) every open item is listed.
-    let soon = now_ms.saturating_add(crate::obligations::DUE_SOON_MS);
+    let soon = now_ms.saturating_add(crate::heart::obligations::DUE_SOON_MS);
     let later = std::cell::Cell::new(0usize);
     let keep = |hit: &MemoryHit| {
         if hit.open != Some(true) || !roster.links(identity, hit) {
@@ -517,7 +520,7 @@ fn open_items(
     };
     let (promise_kinds, other_kinds): (Vec<&str>, Vec<&str>) = OPEN_ITEM_KINDS
         .iter()
-        .partition(|k| crate::obligations::PROMISE_KINDS.contains(k));
+        .partition(|k| crate::heart::obligations::PROMISE_KINDS.contains(k));
     let mut items = Vec::new();
     let mut maybe_more = false;
     for kinds in [promise_kinds, other_kinds] {
