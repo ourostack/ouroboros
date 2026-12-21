@@ -65,8 +65,9 @@ const FINISH: Duration = Duration::from_secs(120);
 const FINISH_SILENT: Duration = Duration::from_secs(15);
 /// How long a new holder tries to copy the last state from a machine that answers.
 const COPY: Duration = Duration::from_secs(10 * 60);
-/// Sets `$P` to the pid the daemon wrote and succeeds while that is still an agent's process.
-const HOLDER_PID: &str = r#"P=$(sed -n 's/.*"pid": *\([0-9][0-9]*\).*/\1/p' "$B/state/daemon.json" 2>/dev/null | head -1); [ -n "$P" ] && ps -p "$P" -o command= | grep -q "up --foreground""#;
+/// Succeeds while the pid the daemon wrote is still this agent's process, and leaves it in `$P`.
+/// Run again, it checks that same `$P`: a daemon that stops removes the file the pid comes from.
+const HOLDER_PID: &str = r#"P=${P:-$(sed -n 's/.*"pid": *\([0-9][0-9]*\).*/\1/p' "$B/state/daemon.json" 2>/dev/null | head -1)}; [ -n "$P" ] && ps -ww -p "$P" -o command= | grep "up --foreground" | grep -qE "[ /]$(basename "$B" .ouro)(\.ouro/?)?( |$)""#;
 /// What stays on its own machine: the live database (sent as a checked backup instead), sockets,
 /// this machine's role, its logs, its processes and the copies it keeps.
 const LOCAL: [&str; 12] = [
@@ -497,17 +498,20 @@ fn pull(here: &Here, from: &Machine, last: bool) -> Result<(), Pull> {
             .map_err(|_| format!("{} answered without JSON", from.name))?;
         Ok(v["data"].clone())
     };
+    // One that hangs doesn't answer, but its process may still write and speak.
+    if last
+        && here
+            .ask(from, &format!("{HOLDER_PID} && echo up || true"), SHORT)
+            .map_err(Pull::Silent)?
+            .contains("up")
+    {
+        return Err(Pull::Not("still running"));
+    }
     let status = here
         .ask(from, "\"$O\" status --bundle \"$B\" --json", SHORT)
         .and_then(|t| data(&t))
         .map_err(Pull::Silent)?;
-    // One that hangs doesn't answer, but its process may still write and speak.
-    let up = status["daemon_running"] == json!(true)
-        || last
-            && here
-                .ask(from, &format!("{HOLDER_PID} && echo up || true"), SHORT)
-                .map_err(Pull::Silent)?
-                .contains("up");
+    let up = status["daemon_running"] == json!(true);
     if up == last {
         return Err(Pull::Not(if up { "still running" } else { "not running" }));
     }
@@ -657,14 +661,15 @@ fn take_in(here: &Here, lease: &Lease, from: &Machine) -> Result<(), String> {
             // It answers and still runs the agent: never start beside it.
             Err(Pull::Not(_)) => {
                 missed = 0;
-                if started.elapsed() > DRAIN {
+                // One that was silent is hung, and has had its time to stop.
+                if started.elapsed() > if lease.silent { stopped } else { DRAIN } {
                     say(&format!(
                         "{} did not stop by itself; stopping it",
                         from.name
                     ));
                     let _ = here.ask(
                         from,
-                        &format!("\"$O\" down --bundle \"$B\" --json; {HOLDER_PID} && kill -9 $P"),
+                        &format!("{HOLDER_PID} && kill $P && sleep 5; {HOLDER_PID} && kill -9 $P"),
                         SHORT,
                     );
                 }

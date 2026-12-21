@@ -23,6 +23,12 @@ impl Drop for World {
             let _ = d.kill();
             let _ = d.wait();
         }
+        // The shells are gone, so nothing starts these again.
+        for machine in ["mini", "studio"] {
+            if let Ok(pid) = fs::read_to_string(self.dir.path().join(machine).join("pid")) {
+                let _ = Command::new("kill").args(["-9", pid.trim()]).output();
+            }
+        }
     }
 }
 
@@ -207,7 +213,7 @@ impl World {
     fn wait(&self, what: &str, done: impl Fn() -> bool) {
         let started = Instant::now();
         while !done() {
-            if started.elapsed() > Duration::from_secs(60) {
+            if started.elapsed() > Duration::from_secs(120) {
                 let log = |m: &str| {
                     fs::read_to_string(self.dir.path().join(format!("{m}.log"))).unwrap_or_default()
                 };
@@ -373,6 +379,17 @@ fn a_holder_that_cannot_start_again_is_replaced() {
     fs::remove_file(w.dir.path().join("mini/down")).unwrap();
     w.start("mini");
     w.wait("studio to take over", || w.holds("studio"));
+}
+
+#[test]
+fn a_hung_holder_is_ended_before_the_next_one_starts() {
+    let w = World::pair();
+    let pid = fs::read_to_string(w.dir.path().join("mini/pid")).unwrap();
+    let pid = pid.trim();
+    sh(w.dir.path(), &format!("kill -STOP {pid}"));
+    w.wait("studio to take over", || w.holds("studio"));
+    let alive = Command::new("kill").args(["-0", pid]).output().unwrap();
+    assert!(!alive.status.success(), "mini's hung daemon is still there");
 }
 
 #[test]
