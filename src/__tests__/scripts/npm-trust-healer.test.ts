@@ -119,12 +119,17 @@ describe("npm trust healer", () => {
     comments: [{ body: "Refused again: https://github.com/ourostack/ouroboros/actions/runs/222" }, ...comments],
   })
 
-  function fakeGh(issues: unknown[], { watchStatus = 0 } = {}) {
+  const checkStep = (conclusion: string) => ({ name: "Check npm still trusts this workflow to publish", status: "completed", conclusion })
+  function fakeGh(issues: unknown[], { check = "success", rerunFails = [] as string[], views = [] as unknown[] } = {}) {
     const calls: string[][] = []
     const gh = (args: string[]) => {
       calls.push(args)
       if (args[0] === "issue" && args[1] === "list") return { status: 0, stdout: JSON.stringify(issues), output: "" }
-      if (args[0] === "run" && args[1] === "watch") return { status: watchStatus, stdout: "", output: "run failed" }
+      if (args[0] === "run" && args[1] === "rerun") return { status: rerunFails.includes(args[2]) ? 1 : 0, stdout: "", output: "" }
+      if (args[0] === "run" && args[1] === "view") {
+        const view = views.length ? views.shift() : { jobs: [{ steps: [checkStep(check)] }] }
+        return view === "gh down" ? { status: 1, stdout: "", output: "down" } : { status: 0, stdout: JSON.stringify(view), output: "" }
+      }
       return { status: 0, stdout: "", output: "" }
     }
     return { gh, calls }
@@ -162,15 +167,43 @@ describe("npm trust healer", () => {
     expect(browser.approved).toEqual(["https://www.npmjs.com/auth/cli/9"])
     expect(browser.closed()).toBe(1)
     expect(fs.existsSync(scratch)).toBe(false)
-    expect(calls.slice(1).map((args) => args.slice(0, 3))).toEqual([["run", "rerun", "222"], ["run", "watch", "222"], ["issue", "close", "7"]])
-    expect(logs.at(-1)).toBe("npm trusted publishing: repaired, the re-run of 222 passed, alarm #7 closed")
+    expect(calls.slice(1).map((args) => args.slice(0, 3))).toEqual([
+      ["run", "rerun", "111"], ["run", "rerun", "222"], ["run", "view", "111"], ["run", "view", "222"], ["issue", "close", "7"],
+    ])
+    expect(logs.at(-1)).toBe("npm trusted publishing: repaired, npm accepted the re-run of 111, 222, alarm #7 closed")
   })
 
-  it("says on the alarm when the re-run still fails", async () => {
-    const { gh, calls } = fakeGh([alarm()], { watchStatus: 1 })
-    await expect(heal({ gh, openBrowser: fakeBrowser().open, signIn: async () => {}, repair: async () => {}, pause: noWait, log: () => {} }))
-      .rejects.toThrow("the re-run of 222 failed after the repair")
-    expect(calls.at(-1)!.slice(0, 3)).toEqual(["issue", "comment", "7"])
+  it("waits for the re-run's trust check, not the whole run", async () => {
+    const queued = { jobs: [{ steps: [{ name: "Check npm still trusts this workflow to publish", status: "queued" }] }] }
+    const { gh, calls } = fakeGh([alarm()], { rerunFails: ["111"], views: ["gh down", queued, { jobs: [{ steps: [checkStep("success")] }, { steps: [{ name: "test", status: "completed", conclusion: "failure" }] }] }] })
+    await expect(heal({ gh, openBrowser: fakeBrowser().open, signIn: async () => {}, repair: async () => {}, pause: noWait, log: () => {} })).resolves.toBe(0)
+    expect(calls.filter((args) => args[1] === "view")).toHaveLength(3)
+    expect(calls.at(-1)!.slice(0, 3)).toEqual(["issue", "close", "7"])
+  })
+
+  it("says on the alarm when npm still refuses after the repair, and closes when nothing can be re-run", async () => {
+    const refused = fakeGh([alarm()], { check: "failure" })
+    await expect(heal({ gh: refused.gh, openBrowser: fakeBrowser().open, signIn: async () => {}, repair: async () => {}, pause: noWait, log: () => {} }))
+      .rejects.toThrow("npm still refused after the repair (re-runs 111, 222)")
+    expect(refused.calls.at(-1)![4]).toContain("trust check: failure, failure")
+
+    const unfinished = fakeGh([alarm()], { views: Array(120).fill({ jobs: [] }) })
+    await expect(heal({ gh: unfinished.gh, openBrowser: fakeBrowser().open, signIn: async () => {}, repair: async () => {}, pause: noWait, log: () => {} }))
+      .rejects.toThrow("npm still refused")
+    expect(unfinished.calls.at(-1)![4]).toContain("did not finish")
+
+    const stale = fakeGh([alarm()], { rerunFails: ["111", "222"] })
+    await expect(heal({ gh: stale.gh, openBrowser: fakeBrowser().open, signIn: async () => {}, repair: async () => {}, pause: noWait, log: () => {} })).resolves.toBe(0)
+    expect(stale.calls.at(-1)!.slice(0, 3)).toEqual(["issue", "close", "7"])
+    expect(stale.calls.at(-1)![4]).toContain("No refused run could be re-run (111, 222)")
+  })
+
+  it("stops a repair that runs past its deadline", async () => {
+    const { gh } = fakeGh([alarm()])
+    const browser = fakeBrowser()
+    await expect(heal({ gh, openBrowser: browser.open, signIn: () => new Promise(() => {}), deadlineMs: 5, log: () => {} }))
+      .rejects.toThrow("the repair took more than")
+    expect(browser.closed()).toBe(1)
   })
 
   it("says why on the alarm once when it can't repair, and leaves nothing signed in", async () => {
@@ -183,12 +216,13 @@ describe("npm trust healer", () => {
     expect(comment.slice(0, 3)).toEqual(["issue", "comment", "7"])
     expect(comment[4]).toContain(reason)
 
-    const again = fakeGh([alarm([{ body: comment[4] }])])
+    // The same reason with a different link is not news.
+    const again = fakeGh([alarm([{ body: comment[4].replace(reason, `${reason} https://www.npmjs.com/auth/cli/0123456789abcdef0123`) }])])
     await expect(heal({ gh: again.gh, openBrowser: fakeBrowser().open, signIn, log: () => {} })).rejects.toThrow(reason)
     expect(again.calls).toHaveLength(1)
   })
 
-  it("repairs with no alarm when forced, and refuses an alarm that names no run", async () => {
+  it("repairs with no alarm when forced, and closes an alarm that names no run", async () => {
     const forced = fakeGh([])
     const repair = vi.fn(async () => {})
     await expect(heal({ gh: forced.gh, openBrowser: fakeBrowser().open, signIn: async () => {}, repair, force: true, log: () => {} })).resolves.toBe(0)
@@ -196,7 +230,8 @@ describe("npm trust healer", () => {
     expect(forced.calls).toHaveLength(1)
 
     const runless = fakeGh([{ ...alarm(), body: "no link", comments: [] }])
-    await expect(heal({ gh: runless.gh, openBrowser: fakeBrowser().open, signIn: async () => {}, repair, log: () => {} })).rejects.toThrow("names no run")
+    await expect(heal({ gh: runless.gh, openBrowser: fakeBrowser().open, signIn: async () => {}, repair, log: () => {} })).resolves.toBe(0)
+    expect(runless.calls.at(-1)![4]).toContain("No refused run could be re-run (none named)")
 
     const broken = (args: string[]) => ({ status: 1, stdout: "", output: `gh ${args[0]} down` })
     await expect(heal({ gh: broken, log: () => {} })).rejects.toThrow("gh issue list failed: gh issue down")
@@ -213,7 +248,8 @@ describe("npm CLI sign-in through the owner's browser", () => {
     const { child, start } = fakeLogin()
     const approved: string[] = []
     const signedIn = signInNpm({ approve: async (url: string) => { approved.push(url) } }, { start })
-    child.stdout.emit("data", "Login at:\nhttps://www.npmjs.com/login?next=/login/cli/abc\n")
+    child.stdout.emit("data", "Login at:\nhttps://www.npmjs.com/login?next=/login/cli/a")
+    child.stdout.emit("data", "bc\n")
     child.stderr.emit("data", "Press ENTER... https://www.npmjs.com/login?next=/login/cli/abc\n")
     child.emit("close", 0)
     await signedIn
@@ -232,6 +268,15 @@ describe("npm CLI sign-in through the owner's browser", () => {
     browserFails.child.stdout.emit("data", "https://www.npmjs.com/login?next=/login/cli/x\n")
     await expect(refused).rejects.toThrow("bot check")
     expect(browserFails.child.kill).toHaveBeenCalled()
+
+    const missing = fakeLogin()
+    const unstarted = signInNpm({ approve: async () => {} }, { start: missing.start })
+    missing.child.emit("error", new Error("spawn npx ENOENT"))
+    await expect(unstarted).rejects.toThrow("could not start npm login: spawn npx ENOENT")
+
+    const silent = fakeLogin()
+    await expect(signInNpm({ approve: async () => {} }, { start: silent.start, timeoutMs: 5 })).rejects.toThrow("npm login did not finish")
+    expect(silent.child.kill).toHaveBeenCalled()
   })
 })
 
@@ -259,11 +304,15 @@ describe("npm trust healer install", () => {
     expect(plist).toContain("<string>/opt/homebrew/bin:/usr/bin</string>")
   })
 
-  it("keeps an existing clone and reports a launchctl failure", () => {
+  it("keeps an existing clone, retries launchd's brief refusal and reports a lasting one", () => {
+    let refusals = 1
+    const flaky = (args: string[]) => ({ status: args[1] === "bootstrap" && refusals-- > 0 ? 5 : 0, output: "Bootstrap failed: 5" })
+    expect(installHealer({ home: "/h", run: flaky, write: () => {}, exists: () => true, pathEnv: "/usr/bin", uid: 1 }).dir).toBe("/h/.ouro-cli/npm-trust-healer")
+
     const runs: string[][] = []
     const run = (args: string[]) => (runs.push(args), { status: args[1] === "bootstrap" ? 5 : 0, output: "Bootstrap failed: 5" })
     expect(() => installHealer({ home: "/h", run, write: () => {}, exists: () => true, pathEnv: "/usr/bin", uid: 1 }))
       .toThrow("launchctl bootstrap gui/1 /h/Library/LaunchAgents/bot.ouro.npm-trust-healer.plist failed: Bootstrap failed: 5")
-    expect(runs.map((args) => args[0])).toEqual(["launchctl", "launchctl"])
+    expect(runs.map((args) => args[0])).toEqual(["launchctl", "launchctl", "sleep", "launchctl", "sleep", "launchctl"])
   })
 })
