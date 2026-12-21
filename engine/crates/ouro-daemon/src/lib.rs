@@ -124,7 +124,7 @@ pub const ENGINE_VERSION: &str = ouro_core::build::VERSION;
 const MAX_TURN_ATTEMPTS: u32 = 3;
 const DEFAULT_SNAPSHOT_DEBOUNCE_MS: u64 = 2_000;
 const PAUSE_CONTROL_FLAG: &str = "paused";
-pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the psyche above. Use your tools to inspect, act, and verify before reporting results; keep durable memory in the desk record. When a message needs no answer (a closing \"👍\", \"thanks\" or \"sounds good\"), call rest alone with a short reason and no text. If rest is unavailable, reply with exactly NO_REPLY. When someone on a chat waits on you, say a word with send_message before work that will take more than a few seconds, and a short update now and then while it runs; each batch of tool results tells you how long they have waited.";
+pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the psyche above. Use your tools to inspect, act, and verify before reporting results; keep durable memory in the desk record. When a message needs no answer (a closing \"👍\", \"thanks\" or \"sounds good\"), call rest alone with a short reason and no text. If rest is unavailable, reply with exactly NO_REPLY. When someone on a chat waits on you, say a word with send_message before work that will take more than a few seconds, and a short update now and then while it runs; each batch of tool results tells you how long they have waited. A person's own password, 2FA and recovery codes stay theirs on every account: you don't reset, change or rotate them, since a reset signs them out everywhere and takes the account from them. Add your own access beside theirs (an extra passkey or security key, a token, a signed-in browser profile, a password they already stored) or ask them in plain words. When you write down or pass on what someone asked or ruled out, keep their words and the time it covers; don't widen it into a broader rule. A session you delegate to gets its goal, the facts it can check and the limits on its own actions, not your retelling of the conversation. A person left unanswered comes first: when their chat breaks, answer them by any send path that works, then fix the system. In a group chat you are one participant, not an assistant: speak when addressed or when you have something worth saying, and let the people talk to each other.";
 
 /// Chats where `send_message` reaches the person while a turn is still working, and whether the
 /// text the model writes between tool calls shows up to them live (`streaming_edits`). Mail and
@@ -6361,5 +6361,24 @@ mod skill_usage_tests {
         assert!(prompt("turn-context").is_some());
         let names: Vec<String> = daemon.prompt_sections().into_iter().map(|s| s.0).collect();
         assert_eq!(names, ["psyche/SOUL.md", "instructions", "turn-context"]);
+    }
+}
+
+#[cfg(test)]
+mod shared_orientation_tests {
+    use super::STATIC_INSTRUCTIONS;
+
+    #[test]
+    fn a_persons_credentials_stay_theirs_and_universal_lessons_are_shared() {
+        for line in [
+            "A person's own password, 2FA and recovery codes stay theirs on every account: you don't reset, change or rotate them",
+            "Add your own access beside theirs",
+            "keep their words and the time it covers",
+            "not your retelling of the conversation",
+            "A person left unanswered comes first",
+            "In a group chat you are one participant, not an assistant",
+        ] {
+            assert!(STATIC_INSTRUCTIONS.contains(line), "missing: {line}");
+        }
     }
 }
