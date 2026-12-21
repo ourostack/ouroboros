@@ -288,7 +288,7 @@ fn a_standby_takes_over_with_current_memory_and_hands_back() {
     // What it had when the plug was pulled is kept, under the handover it served.
     sh(
         &w.bundle("mini"),
-        "ls state/superseded/000001/*/state/ouro.db state/superseded/000001/*/unsent.md",
+        "ls state/superseded/000001/state/ouro.db state/superseded/000001/unsent.md",
     );
 
     // And by hand.
@@ -381,10 +381,6 @@ fn taking_the_holder_off_the_roster_moves_the_agent_with_its_last_state() {
     let path = w.bundle("mini").join("agent.json");
     let mut agent: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
     let machines = agent["presence"]["machines"].as_array_mut().unwrap();
-    let mut third = machines[0].clone();
-    third["machineId"] = json!("machine_3");
-    third["name"] = json!("attic");
-    machines.push(third);
     machines.remove(0);
     fs::write(&path, agent.to_string()).unwrap();
     w.remember("mini", "quince");

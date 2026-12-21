@@ -65,6 +65,8 @@ const FINISH: Duration = Duration::from_secs(120);
 const FINISH_SILENT: Duration = Duration::from_secs(15);
 /// How long a new holder tries to copy the last state from a machine that answers.
 const COPY: Duration = Duration::from_secs(10 * 60);
+/// Sets `$P` to the pid the daemon wrote and succeeds while that is still an agent's process.
+const HOLDER_PID: &str = r#"P=$(sed -n 's/.*"pid": *\([0-9][0-9]*\).*/\1/p' "$B/state/daemon.json" 2>/dev/null | head -1); [ -n "$P" ] && ps -p "$P" -o command= | grep -q "up --foreground""#;
 /// What stays on its own machine: the live database (sent as a checked backup instead), sockets,
 /// this machine's role, its logs, its processes and the copies it keeps.
 const LOCAL: [&str; 12] = [
@@ -297,8 +299,8 @@ struct Here {
     roster: Roster,
     /// This machine's place in the roster.
     at: usize,
-    /// Machines an earlier roster listed. A holder that was just taken off it is still pulled
-    /// from, until a listed machine has taken over.
+    /// Every machine a roster here has listed, the newest entry of each. A holder that was just
+    /// taken off the roster is still pulled from, until a listed machine has taken over.
     known: Vec<Machine>,
 }
 
@@ -312,11 +314,14 @@ impl Here {
         let at = roster.position(&id).ok_or_else(|| {
             "this machine is not one of the agent's presence.machines".to_string()
         })?;
+        let mut known = Role::read(root).known;
+        known.retain(|k| roster.position(&k.id).is_none());
+        known.extend(roster.machines.iter().cloned());
         Ok(Some(Self {
             root: root.to_path_buf(),
             roster,
             at,
-            known: Vec::new(),
+            known,
         }))
     }
 
@@ -325,11 +330,7 @@ impl Here {
     }
 
     fn machine(&self, id: &str) -> Option<&Machine> {
-        self.roster
-            .machines
-            .iter()
-            .chain(&self.known)
-            .find(|m| m.id == id || m.name == id)
+        self.known.iter().find(|m| m.id == id || m.name == id)
     }
 
     /// The machine's name, or its id when the roster no longer has it.
@@ -358,6 +359,7 @@ impl Here {
             runs_on: runs_on.into(),
             home: self.roster.machines[0].name.clone(),
             cannot: self.me().cannot.clone(),
+            known: self.known.clone(),
             ..Role::read(&self.root)
         };
         change(&mut role);
@@ -499,7 +501,13 @@ fn pull(here: &Here, from: &Machine, last: bool) -> Result<(), Pull> {
         .ask(from, "\"$O\" status --bundle \"$B\" --json", SHORT)
         .and_then(|t| data(&t))
         .map_err(Pull::Silent)?;
-    let up = status["daemon_running"] == json!(true);
+    // One that hangs doesn't answer, but its process may still write and speak.
+    let up = status["daemon_running"] == json!(true)
+        || last
+            && here
+                .ask(from, &format!("{HOLDER_PID} && echo up || true"), SHORT)
+                .map_err(Pull::Silent)?
+                .contains("up");
     if up == last {
         return Err(Pull::Not(if up { "still running" } else { "not running" }));
     }
@@ -508,16 +516,15 @@ fn pull(here: &Here, from: &Machine, last: bool) -> Result<(), Pull> {
         // What this machine wrote as the holder and may never have sent is kept, not overwritten.
         let role = Role::read(root);
         let superseded = root.join("state/superseded");
-        let keep = (role.synced_at_ms == 0 && role.served > 0)
-            .then(|| superseded.join(format!("{:06}/{}", role.served, now_ms())));
+        if role.synced_at_ms == 0 && role.served > 0 {
+            keep_own(root, &superseded.join(format!("{:06}", role.served)))
+                .map_err(|e| format!("can't keep this machine's own state: {e}"))?;
+            keep_newest(&superseded, 3);
+        }
         let backup = "rm -f \"$B/state/replica.db\" && \"$O\" backup --bundle \"$B\" --out \"$B/state/replica.db\" --json";
         let receipt = data(&here.ask(from, backup, LONG)?)?;
         let mut more = vec!["--delete".to_string()];
         more.extend(LOCAL.iter().map(|path| format!("--exclude={path}")));
-        if let Some(keep) = &keep {
-            keep_own(root, keep)
-                .map_err(|e| format!("can't keep this machine's own state: {e}"))?;
-        }
         rsync(format!("{}:{}/", from.ssh, from.bundle), root, &more)?;
         if receipt["db_present"] == json!(true) {
             let copy = root.join("state/replica.db");
@@ -532,9 +539,6 @@ fn pull(here: &Here, from: &Machine, last: bool) -> Result<(), Pull> {
             r.synced_at_ms = now_ms();
             r.problem = None;
         })?;
-        if keep.is_some() {
-            keep_newest(&superseded, 3);
-        }
         // Tells the holder that this machine is level, so it need not beat for it.
         let mark = format!(
             "mkdir -p \"$B/state/pulled\" && touch \"$B/state/pulled/{}\"",
@@ -546,8 +550,15 @@ fn pull(here: &Here, from: &Machine, last: bool) -> Result<(), Pull> {
 }
 
 /// Copies what this machine wrote as the holder to `keep`: the bundle and its database, without
-/// the rest of [`LOCAL`]. `fs::copy` clones on APFS, so this takes little time or space there.
+/// the rest of [`LOCAL`]. Does nothing when `keep` is there already. `fs::copy` clones on APFS, so this takes little time or space there.
 fn keep_own(root: &Path, keep: &Path) -> std::io::Result<()> {
+    if keep.exists() {
+        return Ok(());
+    }
+    let partial = keep.with_extension("partial");
+    if partial.exists() {
+        fs::remove_dir_all(&partial)?;
+    }
     let skip = |rel: &str| {
         LOCAL.iter().skip(1).any(|l| match l.strip_suffix('*') {
             Some(start) => rel.starts_with(start),
@@ -556,7 +567,7 @@ fn keep_own(root: &Path, keep: &Path) -> std::io::Result<()> {
     };
     let mut folders = vec![String::new()];
     while let Some(folder) = folders.pop() {
-        fs::create_dir_all(keep.join(folder.trim_start_matches('/')))?;
+        fs::create_dir_all(partial.join(folder.trim_start_matches('/')))?;
         for entry in fs::read_dir(root.join(folder.trim_start_matches('/')))? {
             let entry = entry?;
             let rel = format!("{folder}/{}", entry.file_name().to_string_lossy());
@@ -566,11 +577,16 @@ fn keep_own(root: &Path, keep: &Path) -> std::io::Result<()> {
             } else if kind.is_dir() {
                 folders.push(rel);
             } else if kind.is_file() {
-                fs::copy(entry.path(), keep.join(rel.trim_start_matches('/')))?;
+                match fs::copy(entry.path(), partial.join(rel.trim_start_matches('/'))) {
+                    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                        say(&format!("could not keep {rel}: {e}"));
+                    }
+                    copied => drop(copied?),
+                }
             }
         }
     }
-    Ok(())
+    fs::rename(partial, keep)
 }
 
 /// Leaves the `count` folders in `dir` whose names sort last.
@@ -646,7 +662,11 @@ fn take_in(here: &Here, lease: &Lease, from: &Machine) -> Result<(), String> {
                         "{} did not stop by itself; stopping it",
                         from.name
                     ));
-                    let _ = here.ask(from, "\"$O\" down --bundle \"$B\" --json", SHORT);
+                    let _ = here.ask(
+                        from,
+                        &format!("\"$O\" down --bundle \"$B\" --json; {HOLDER_PID} && kill -9 $P"),
+                        SHORT,
+                    );
                 }
                 false
             }
@@ -756,14 +776,8 @@ fn wait_for_lease(
         // The roster is synced too. A machine it no longer lists stops standing by; one that
         // can't read it goes on with the last it could.
         match Here::open(root) {
-            Ok(Some(now)) => {
-                let known = std::mem::take(&mut here.known);
-                let was = std::mem::replace(&mut here, now).roster.machines;
-                here.known = known;
-                here.known.retain(|k| !was.contains(k));
-                here.known.extend(was);
-            }
-            Ok(None) => return Err("agent.json no longer lists other machines".into()),
+            Ok(Some(now)) => here = now,
+            Ok(None) => return Err("agent.json no longer lists any machines".into()),
             Err(why) if Roster::read(root).is_ok() => return Err(why),
             Err(_) => {}
         }
@@ -801,14 +815,14 @@ fn look(here: &Here, watch: &mut Watch, can_start: &mut dyn FnMut() -> Result<()
     };
     let _ = here.note(here.name(&lease.machine), |r| r.saw = lease.epoch);
     if lease.machine == here.me().id {
+        if let Err(why) = can_start() {
+            return Next::Wait(Some(format!("this machine holds the lease, but {why}")));
+        }
         let from = lease.from.as_deref().filter(|_| !lease.served);
         if let Some(from) = from.and_then(|id| here.machine(id))
             && let Err(why) = take_in(here, &lease, from)
         {
             return Next::Wait(Some(why));
-        }
-        if let Err(why) = can_start() {
-            return Next::Wait(Some(format!("this machine holds the lease, but {why}")));
         }
         // The last pull may have brought a newer agent.json.
         let now = Here::open(root).ok().flatten();
@@ -961,6 +975,9 @@ pub(crate) fn watch(root: &Path) -> Arc<AtomicU64> {
 /// agent runs on one machine.
 pub(crate) fn standbys(root: &Path) -> Option<Value> {
     let here = Here::open(root).ok()??;
+    if here.roster.machines.len() < 2 {
+        return None;
+    }
     let list: Vec<Value> = here
         .others()
         .map(|m| {

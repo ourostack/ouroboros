@@ -10,7 +10,7 @@
 //! ]}}
 //! ```
 //!
-//! With two or more machines that have an `ssh` name, the agent is replicated: one machine holds
+//! With machines that have an `ssh` name, the agent is replicated: one machine holds
 //! the lease and runs it, the others stand by with a copy of its state. `cannot` names the senses
 //! and MCP servers a machine can't serve, and any other work it can't do, each with the reason;
 //! while that machine holds the lease they are off and the agent is told so.
@@ -25,7 +25,7 @@ const DEFAULT_TAKEOVER_SECONDS: u64 = 180;
 const DEFAULT_HANDBACK_SECONDS: u64 = 300;
 
 /// One machine that may run the agent.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Machine {
     pub id: String,
     pub name: String,
@@ -49,7 +49,7 @@ pub struct Roster {
 }
 
 impl Roster {
-    /// The roster in `<root>/agent.json`; `None` when the agent runs on one machine.
+    /// The roster in `<root>/agent.json`; `None` when it lists none, as for most agents.
     pub fn read(root: &Path) -> Result<Option<Self>, String> {
         let path = root.join("agent.json");
         let text = std::fs::read_to_string(&path)
@@ -96,7 +96,7 @@ impl Roster {
         }
         let seconds =
             |key: &str, default| presence[key].as_u64().filter(|s| *s > 0).unwrap_or(default);
-        Ok((machines.len() > 1).then(|| Self {
+        Ok((!machines.is_empty()).then(|| Self {
             machines,
             takeover_seconds: seconds("takeoverSeconds", DEFAULT_TAKEOVER_SECONDS),
             handback_seconds: seconds("handbackSeconds", DEFAULT_HANDBACK_SECONDS),
@@ -131,6 +131,8 @@ pub struct Role {
     /// What is in the way, when something is.
     pub problem: Option<String>,
     pub cannot: BTreeMap<String, String>,
+    /// Every machine the roster has listed here, so one just taken off it can still be reached.
+    pub known: Vec<Machine>,
 }
 
 impl Role {
@@ -188,9 +190,9 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn an_agent_is_replicated_once_two_machines_have_an_ssh_name() {
+    fn an_agent_is_replicated_once_its_machines_have_an_ssh_name() {
         let one = json!({"presence": {"machines": [
-            {"machineId": "a", "name": "mini", "ssh": "mini"}, {"machineId": "b", "name": "laptop"}]}});
+            {"machineId": "a", "name": "mini"}, {"machineId": "b", "name": "laptop"}]}});
         assert_eq!(Roster::parse(&one, "x.ouro").unwrap(), None);
         let two = json!({"presence": {"machines": [
             {"machineId": "a", "name": "mini", "ssh": "mini"},
