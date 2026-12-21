@@ -11,7 +11,8 @@
 //!    while still allowing local one-shot user reminders to fire.
 //! 3. `habitPaidTurnsPerDay` daily cap defers recurring habits until the next UTC day and logs a
 //!    telemetry event while never silently dropping user one-shot reminders.
-//! 4. Per-session lock checks avoid colliding with active interactive turns.
+//! 4. A run waits only for its own session (`scheduled:<id>`, `habit:<id>`), never for the chat
+//!    that made it or the one it writes to: a send there reaches a turn already running.
 //!
 //! Each tick first picks up edits to the bundle, as a turn does when it starts, so the scheduler
 //! never runs on a stale copy when no chat turn came between. A habit paused or edited in
@@ -791,25 +792,6 @@ impl BackgroundScheduler {
         }
     }
 
-    fn task_busy_session(&self, task: &ScheduledTask, run_session: &str) -> Option<String> {
-        if self.daemon.is_session_busy(run_session) {
-            return Some(run_session.to_string());
-        }
-        if let Some(target_session) = task_target_session(task)
-            && target_session != run_session
-            && self.daemon.is_session_busy(&target_session)
-        {
-            return Some(target_session);
-        }
-        if let Some(creator) = &task.created_by_session
-            && creator != run_session
-            && self.daemon.is_session_busy(creator)
-        {
-            return Some(creator.clone());
-        }
-        None
-    }
-
     /// The quiet hours this tick runs on. A scheduler started from
     /// `agent.json` takes them from the bundle as it is now, which the tick has just reloaded,
     /// keeps them for status and logs `scheduler.settings_reloaded` when they changed.
@@ -1120,20 +1102,7 @@ impl BackgroundScheduler {
                 }
             };
 
-            // Invariant 4: per-session lock check (never collide with active interactive turns).
             let run_session = format!("scheduled:{}", claimed.task.id);
-            if let Some(busy_sess) = self.task_busy_session(&claimed.task, &run_session) {
-                let _ = arc.release_scheduled_task_claim(&claimed);
-                skipped_task_ids.push(claimed.task.id.clone());
-                report.skipped_session_busy += 1;
-                self.emit(
-                    TelemetryEvent::new("scheduler", "session_busy", Level::Debug, now_ms)
-                        .attr("task_id", claimed.task.id.as_str())
-                        .attr("session_id", busy_sess),
-                );
-                continue;
-            }
-
             let occurrence_ms = claimed.previous_next_run_ms.unwrap_or(now_ms);
             let target = reminder_target(&claimed.task)
                 .map(|(sense, conv)| (sense.to_string(), conv.to_string()));
@@ -1192,10 +1161,16 @@ impl BackgroundScheduler {
                         .map(str::to_string);
                     (r.status, r.steps, summary, paid, r.delivered, waiting_on)
                 }
+                // Invariant 4: the run's own session is still in a turn.
                 Ok(None) => {
                     let _ = arc.release_scheduled_task_claim(&claimed);
                     skipped_task_ids.push(claimed.task.id.clone());
                     report.skipped_session_busy += 1;
+                    self.emit(
+                        TelemetryEvent::new("scheduler", "session_busy", Level::Debug, now_ms)
+                            .attr("task_id", claimed.task.id.as_str())
+                            .attr("session_id", run_session.as_str()),
+                    );
                     continue;
                 }
                 Err(e) => {
