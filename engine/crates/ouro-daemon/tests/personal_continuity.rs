@@ -3,7 +3,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use ouro_arc::{ArcStore, KIND_CARES, KIND_INTENTIONS, KIND_OBLIGATIONS};
+use ouro_arc::{ArcStore, KIND_CARES, KIND_INTENTIONS, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
     CancelToken, Clock, ManualClock, ModelError, ModelExecutor, ModelRequest, ModelStream,
@@ -279,6 +279,49 @@ fn closed_promises_and_concerns_never_resurface_as_open() {
         "cancelled: Jordan booked it already"
     );
     assert_eq!(rec.body["origin"]["friendId"], "friend-jordan");
+
+    // An inner-lane promise closes the same way, by id or by its citation.
+    let inner = |id: &str| {
+        h.store
+            .put_record(
+                KIND_OBLIGATIONS_INNER,
+                id,
+                &json!({"content": "Close the report lane", "status": "pending",
+                        "createdAt": "2026-12-01T00:00:00Z", "dueAt": "2026-12-02"}),
+            )
+            .unwrap();
+    };
+    inner("close-lane");
+    inner("check-deploy");
+    let closed = h.ok(
+        "track_promise",
+        json!({"action": "done", "id": "close-lane", "note": "lane finished"}),
+    );
+    assert!(
+        closed["closed"]
+            .as_str()
+            .unwrap()
+            .starts_with("[inner-obligation:close-lane"),
+        "{closed}"
+    );
+    h.ok(
+        "track_promise",
+        json!({"action": "cancel", "id": "[inner-obligation:check-deploy status=pending]"}),
+    );
+    for id in ["close-lane", "check-deploy"] {
+        let rec = h
+            .store
+            .get_record(KIND_OBLIGATIONS_INNER, id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec.body["status"], "fulfilled", "{id}");
+    }
+    let rec = h
+        .store
+        .get_record(KIND_OBLIGATIONS_INNER, "check-deploy")
+        .unwrap()
+        .unwrap();
+    assert!(rec.body["cancelledAt"].is_string());
 
     // Closing again changes nothing and says so.
     let again = h.ok("track_promise", json!({"action": "done", "id": kept}));

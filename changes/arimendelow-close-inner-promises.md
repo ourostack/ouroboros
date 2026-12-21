@@ -1,0 +1,1 @@
+- `track_promise` now closes the agent's own inner promises as well as promises to people: `done` or `cancel` takes either kind of id, or an `[inner-obligation:<id> ...]` citation. Before, an inner promise could never be closed, so it showed as overdue on the now board on every turn.

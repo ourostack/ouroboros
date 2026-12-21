@@ -10,8 +10,9 @@ use crate::friend_context::{
     FriendIdentity, FriendRoster, cite, cite_tag, kind_from_label, kind_label,
 };
 use ouro_arc::{
-    ArcError, ArcStore, DEFAULT_MEMORY_LIMIT, KIND_OBLIGATIONS, MAX_MEMORY_LIMIT, MEMORY_KINDS,
-    MemoryHit, MemorySearchOptions, day_from_ms, format_iso8601_utc, parse_iso8601_utc_ms,
+    ArcError, ArcStore, DEFAULT_MEMORY_LIMIT, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER,
+    MAX_MEMORY_LIMIT, MEMORY_KINDS, MemoryHit, MemorySearchOptions, day_from_ms,
+    format_iso8601_utc, parse_iso8601_utc_ms,
 };
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
@@ -169,7 +170,7 @@ fn parse_promise_ref(raw: &str) -> Result<String, String> {
         .trim_end_matches(']');
     let id = match token.split_once(':') {
         Some((label, rest)) => match kind_from_label(label) {
-            Some(KIND_OBLIGATIONS) => rest,
+            Some(KIND_OBLIGATIONS | KIND_OBLIGATIONS_INNER) => rest,
             Some(kind) => {
                 return Err(format!(
                     "`{raw}` cites a {} record, not a promise; track_promise closes obligations only",
@@ -441,22 +442,30 @@ impl MemoryTools {
         )?)?;
         let note = optional_str(input, "note")?;
         let now_ms = self.clock.now_ms();
-        let record = self
-            .store
-            .get_record(KIND_OBLIGATIONS, &id)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| {
-                format!(
-                    "no promise has id `{id}`; recall_memory with status `open` lists open promises \
-                     and their ids"
-                )
-            })?;
+        // Outward and inner promises close the same way; an id names one in either lane.
+        let mut found = None;
+        for kind in crate::obligations::PROMISE_KINDS {
+            if let Some(record) = self
+                .store
+                .get_record(kind, &id)
+                .map_err(|e| e.to_string())?
+            {
+                found = Some((kind, record));
+                break;
+            }
+        }
+        let (kind, record) = found.ok_or_else(|| {
+            format!(
+                "no promise has id `{id}`; recall_memory with status `open` lists open promises \
+                 and their ids"
+            )
+        })?;
         let current = self
             .store
             .recall_memory(
                 None,
                 &MemorySearchOptions {
-                    kinds: vec![KIND_OBLIGATIONS.to_string()],
+                    kinds: vec![kind.to_string()],
                     limit: 1,
                     now_ms,
                 },
@@ -489,7 +498,7 @@ impl MemoryTools {
             .map(|hit| hit.title.clone())
             .unwrap_or_else(|| id.clone());
         self.store
-            .cas_update(KIND_OBLIGATIONS, &id, record.generation, &body)
+            .cas_update(kind, &id, record.generation, &body)
             .map_err(|e| match e {
                 ArcError::Conflict { .. } => {
                     format!("promise `{id}` changed while closing it; call track_promise again")
@@ -499,7 +508,7 @@ impl MemoryTools {
         self.after_write();
 
         let payload = json!({
-            "closed": cite_tag(KIND_OBLIGATIONS, &id, Some("fulfilled"), Some(false), now_ms),
+            "closed": cite_tag(kind, &id, Some("fulfilled"), Some(false), now_ms),
             "as": if cancel { "cancelled" } else { "done" },
             "id": id,
             "promise": title,
@@ -563,7 +572,7 @@ impl ToolExecutor for MemoryTools {
                         "friend": {"type": "string", "description": "For `open`: who the promise is to, as a friend id, a `transport:handle`, or a name only one friend has."},
                         "promise": {"type": "string", "description": "For `open`: what I promised, in a sentence."},
                         "due": {"type": "string", "description": "For `open`: when it is due, as an ISO date or UTC date-time (default 14 days from now)."},
-                        "id": {"type": "string", "description": "For `done` and `cancel`: the promise id or its `[obligation:<id> ...]` citation."},
+                        "id": {"type": "string", "description": "For `done` and `cancel`: the promise id or its citation, `[obligation:<id> ...]` or, for your own inner promises, `[inner-obligation:<id> ...]`."},
                         "note": {"type": "string", "description": "For `done` and `cancel`: how it was kept, or why it no longer applies."}
                     }
                 }),
