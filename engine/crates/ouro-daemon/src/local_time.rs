@@ -112,9 +112,13 @@ pub(crate) fn set_zone(
             },
         ));
     }
-    file["timeZone"] = time_zone.into();
-    file["timeZoneBasis"] = basis.into();
-    file["timeZoneSource"] = source.into();
+    // A guess that agrees with a stated zone leaves it stated.
+    if !(basis == "inferred" && file["timeZoneBasis"] == "stated") {
+        file["timeZone"] = time_zone.into();
+        file["timeZoneBasis"] = basis.into();
+        file["timeZoneSource"] = source.into();
+    }
+    let mut kept_quiet = false;
     if let Some((start, end)) = quiet_hours {
         if start > 23 || end > 23 || start == end {
             return Err(
@@ -123,7 +127,9 @@ pub(crate) fn set_zone(
                     .into(),
             );
         }
-        if !(basis == "inferred" && file["quietHoursBasis"] == "stated") {
+        if basis == "inferred" && file["quietHoursBasis"] == "stated" {
+            kept_quiet = true;
+        } else {
             file["quietHours"] = serde_json::json!({"start": start, "end": end});
             file["quietHoursBasis"] = basis.into();
             file["quietHoursSource"] = source.into();
@@ -133,17 +139,25 @@ pub(crate) fn set_zone(
     file["updatedAt"] = ts.to_string().into();
     let dir = path.parent().ok_or("no rhythm folder")?;
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    let tmp = dir.join(format!(".{friend_id}.json.tmp"));
+    let tmp = dir.join(format!(".{friend_id}.{}.{now_ms}.tmp", std::process::id()));
     std::fs::write(&tmp, format!("{file:#}\n")).map_err(|e| format!("cannot write: {e}"))?;
     std::fs::rename(&tmp, &path).map_err(|e| format!("cannot replace the rhythm file: {e}"))?;
     let r = rhythm(bundle_root, friend_id);
-    Ok(serde_json::json!({
+    let mut out = serde_json::json!({
         "friend": name,
-        "time_zone": time_zone,
-        "basis": basis,
+        "time_zone": file["timeZone"],
+        "basis": file["timeZoneBasis"],
         "quiet_hours": file.get("quietHours"),
         "their_time_now": clock(now_ms, &r, false).map(|c| c.line(&format!("{name}'s"))),
-    }))
+    });
+    if kept_quiet {
+        out["note"] = format!(
+            "{name} stated their quiet hours, so those stay; pass `source: \"person\"` if they \
+             told you new ones"
+        )
+        .into();
+    }
+    Ok(out)
 }
 
 /// Whose quiet hours hold a task: a person's own, in their zone (daylight saving and all), or
@@ -198,7 +212,7 @@ impl Quiet {
 }
 
 /// Whose quiet hours a scheduled task keeps: the person its 1:1 chat reaches, if their rhythm
-/// has quiet hours; otherwise the owner's rhythm, then the owner's `scheduler.quietHours`.
+/// has quiet hours; otherwise the owner's `scheduler.quietHours`, then the owner's rhythm.
 pub(crate) struct QuietOf<'a> {
     arc: &'a ArcStore,
     friends: BundleFriends,
@@ -213,10 +227,12 @@ impl<'a> QuietOf<'a> {
         configured: Option<ouro_mind::QuietHours>,
     ) -> Self {
         let friends = BundleFriends::new(root);
-        let owner = friends
-            .owner()
-            .and_then(|o| Quiet::of(&rhythm(root, &o.id), true))
-            .or(configured.map(Quiet::Fixed));
+        // The owner's own setting in agent.json wins over a rhythm the agent may have inferred.
+        let owner = configured.map(Quiet::Fixed).or_else(|| {
+            friends
+                .owner()
+                .and_then(|o| Quiet::of(&rhythm(root, &o.id), true))
+        });
         Self {
             arc,
             friends,

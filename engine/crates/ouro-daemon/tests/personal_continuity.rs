@@ -665,6 +665,7 @@ fn daemon_turns_route_the_tools_and_carry_open_promises_until_closed() {
                 group: None,
                 reply_to: None,
                 clean_context: false,
+                inbound_key: None,
             },
             &mut |_| {},
         );

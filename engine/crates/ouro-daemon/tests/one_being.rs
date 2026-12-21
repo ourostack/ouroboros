@@ -641,6 +641,21 @@ fn the_agent_sets_a_persons_time_zone_and_its_guess_yields_to_what_they_say() {
         Trust::Friend,
     );
     assert!(out.contains("Europe/London"), "{out}");
+    // A guess that agrees, with new quiet hours, keeps both stated.
+    let out = tool(
+        json!({"time_zone": "Europe/London", "quiet_hours": {"start": 21, "end": 8}}),
+        Trust::Friend,
+    );
+    assert!(
+        out.contains("stated their quiet hours, so those stay"),
+        "{out}"
+    );
+    let file: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join("friends/_rhythms/friend-sam.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(file["timeZoneBasis"], "stated");
+    assert_eq!(file["quietHours"], json!({"start": 23, "end": 6}));
     let out = tool(json!({"time_zone": "America/New_York"}), Trust::Friend);
     assert!(
         out.contains("Sam's zone is Europe/London, which they stated"),

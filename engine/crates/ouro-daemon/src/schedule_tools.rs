@@ -240,6 +240,7 @@ impl ScheduleTools {
         let zoned_cron = zone
             .as_ref()
             .zip(cron_str)
+            .filter(|(_, c)| !c.trim_start().starts_with("CRON_TZ="))
             .map(|((tz, _), c)| format!("CRON_TZ={} {c}", tz.iana_name().unwrap_or("UTC")));
         let cron_str = zoned_cron.as_deref().or(cron_str);
         let (schedule, next_run_ms, one_shot) = if let Some(ts) = run_at {
@@ -638,7 +639,7 @@ impl ToolExecutor for ScheduleTools {
                         "time_zone": {"type": "string", "description": "Optional: read `run_at` and `cron` as local time here: an IANA zone (`Europe/London`) or a friend's id or name for their time (\"9am Sam's time\" is `run_at: \"9am\", time_zone: \"Sam\"`). `run_at` is then `HH:MM` or `9am` (next occurrence) or `2026-12-21T09:00`."},
                         "target_sense": {"type": "string", "description": "Optional connected sense id (for example `teams`, `imessage`, `mail`) paired with `target_conversation_id` for proactive delivery."},
                         "target_conversation_id": {"type": "string", "description": "Optional destination conversation, chat, or peer id paired with `target_sense`."},
-                        "urgency": {"type": "string", "enum": ["now", "today", "batch"], "description": "Optional: whether this may wait out the owner's quiet hours. `now` runs on time regardless (default for one-shot reminders); `today` waits only when quiet hours end the same day; `batch` waits until they end (default for recurring tasks). Has no effect when no quiet hours are set."}
+                        "urgency": {"type": "string", "enum": ["now", "today", "batch"], "description": "Optional: whether this may wait out quiet hours (those of the person a 1:1 target chat reaches, else the owner's). `now` runs on time regardless (default for one-shot reminders); `today` waits only when quiet hours end the same day; `batch` waits until they end (default for recurring tasks). Has no effect when no quiet hours are known."}
                     }
                 }),
             )

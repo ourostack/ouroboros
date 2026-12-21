@@ -550,18 +550,23 @@ impl CronExpr {
             u64::try_from(ms).ok()
         };
         let mut candidate = self.next_after_utc(naive(local_after)?)?;
-        for _ in 0..4 {
+        for _ in 0..8 {
             let local = as_utc(candidate)?
                 .to_zoned_datetime(TimeZone::UTC)
                 .datetime();
-            let real = tz
-                .to_zoned_datetime(local)
-                .ok()?
-                .timestamp()
-                .as_millisecond();
-            let real = u64::try_from(real).ok()?;
-            if real > after_ms {
-                return Some(real);
+            let ambiguous = tz.to_ambiguous_zoned_datetime(local);
+            // When clocks go back a local time happens twice: either reading may be the next one
+            // after `after_ms`. A time skipped going forward runs just after the jump.
+            let readings = if matches!(ambiguous.offset(), jiff::tz::AmbiguousOffset::Fold { .. }) {
+                vec![ambiguous.clone().earlier(), ambiguous.later()]
+            } else {
+                vec![ambiguous.compatible()]
+            };
+            for reading in readings.into_iter().flatten() {
+                let real = u64::try_from(reading.timestamp().as_millisecond()).ok()?;
+                if real > after_ms {
+                    return Some(real);
+                }
             }
             candidate = self.next_after_utc(candidate)?;
         }
@@ -1477,6 +1482,17 @@ mod tests {
         assert_eq!(
             skipped.next_after(at("2026-03-08T00:00:00Z")),
             Some(at("2026-03-08T10:30:00Z"))
+        );
+        // Clocks go back at 2am on 1 November: from the second 1:05am (PST, 09:05Z), the next
+        // five-minute mark is 1:10am PST, not a time already past in the first hour.
+        let often = CronExpr::parse("CRON_TZ=America/Los_Angeles */5 * * * *").unwrap();
+        assert_eq!(
+            often.next_after(at("2026-11-01T09:05:00Z")),
+            Some(at("2026-11-01T09:10:00Z"))
+        );
+        assert_eq!(
+            often.next_after(at("2026-11-01T08:05:00Z")),
+            Some(at("2026-11-01T08:10:00Z"))
         );
         assert!(CronExpr::parse("CRON_TZ=Mars/Olympus 0 9 * * *").is_err());
         assert!(ScheduleExpr::parse("CRON_TZ=Europe/London 0 4 * * *").is_ok());
