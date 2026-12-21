@@ -294,6 +294,7 @@ impl ControlServer {
             daemon.attach_sense_host(host.clone());
         }
         daemon.set_lane_executors(lanes.clone());
+        daemon.abandon_interrupted_turns()?;
         let started_at_ms = daemon.clock().now_ms();
         let stop = Arc::new(AtomicBool::new(false));
         let events = Arc::new(EventBus::new());
@@ -2571,6 +2572,38 @@ mod tests {
         )
         .unwrap();
         (root, clock, daemon, server)
+    }
+
+    #[test]
+    fn starting_settles_a_turn_the_last_run_left_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("keeper.ouro");
+        write_bundle(&root);
+        let daemon = Arc::new(Daemon::open(&root).unwrap());
+        let arc = daemon.arc_store().unwrap();
+        let payload = json!({"session": "habit:heartbeat"});
+        arc.record_inbound(
+            &ouro_arc::InboundEvent {
+                transport: "habit",
+                idempotency_key: "habit:heartbeat:1",
+                payload: &payload,
+            },
+            T0,
+        )
+        .unwrap();
+        arc.begin_turn("habit:heartbeat:1", 3, T0).unwrap();
+        let _server = ControlServer::start(
+            Arc::clone(&daemon),
+            Arc::new(SyntheticModel),
+            None,
+            ControlConfig {
+                write_descriptor: false,
+                ..ControlConfig::default()
+            },
+        )
+        .unwrap();
+        let turn = arc.turn_attempt("habit:heartbeat:1").unwrap().unwrap();
+        assert_eq!(turn.status, ouro_arc::TurnStatus::Abandoned);
     }
 
     fn backups(root: &Path) -> PathBuf {

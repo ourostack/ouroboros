@@ -118,7 +118,7 @@ impl ModelExecutor for RecordingModel {
             .strip_prefix(context.unwrap_or_default())
             .unwrap_or(&text)
             .to_string();
-        if prompt.starts_with("Diagnose the repeated") {
+        if prompt.starts_with("Diagnose incident") {
             let mut tools: Vec<_> = request.tools.iter().map(|t| t.name.as_str()).collect();
             tools.sort_unstable();
             assert_eq!(tools, ["arc_query", "sense_status"]);
@@ -1225,11 +1225,28 @@ fn only_an_owned_inner_heartbeat_can_spend_one_available_turn_on_a_fix() {
     assert_eq!(
         prompts
             .iter()
-            .filter(|p| p.contains("Diagnose the repeated"))
+            .filter(|p| p.contains("Diagnose incident"))
             .count(),
         2
     );
     assert!(prompts.iter().all(|p| !p.contains("untrusted text")));
+    // The repair gets its evidence: times and count in the task, the report as data.
+    let first = format!("first at {}", ouro_arc::format_iso8601_utc(now));
+    assert!(
+        prompts
+            .iter()
+            .any(|p| p.contains("2 Teams reports") && p.contains(&first))
+    );
+    let arc = daemon.arc_store().unwrap();
+    let incidents: Vec<_> = arc
+        .flight_events("2026-12-10")
+        .unwrap()
+        .into_iter()
+        .filter(|e| e["event"] == "body.incident")
+        .collect();
+    assert_eq!(incidents.len(), 2);
+    assert_eq!(incidents[1]["report"]["symptom"], "untrusted text");
+    assert_eq!(incidents[1]["first_seen_ms"], now);
     assert!(model.lanes().iter().all(|l| l == "inner"));
     assert!(
         model

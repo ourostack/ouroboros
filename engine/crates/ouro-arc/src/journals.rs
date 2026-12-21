@@ -510,6 +510,24 @@ impl ArcStore {
         self.recover_incomplete_where(max_attempts, |_| true)
     }
 
+    /// Daemon start: a turn no sense replays (a habit, MCP or CLI turn) that is still
+    /// `running` was cut off by the previous run and will never settle. Marks each one
+    /// `abandoned` with `reason` and returns their keys. Sense turns are left to sense recovery.
+    pub fn abandon_interrupted_turns(&self, reason: &str) -> Result<Vec<String>> {
+        self.transaction(|tx| {
+            let mut stmt = tx.conn().prepare(
+                "UPDATE turn_attempts SET status = 'abandoned', last_error = ?1, \
+                 generation = generation + 1 WHERE status = 'running' AND inbound_key IN \
+                 (SELECT idempotency_key FROM inbound_journal \
+                  WHERE json_extract(payload, '$.sense_id') IS NULL) RETURNING inbound_key",
+            )?;
+            let keys = stmt
+                .query_map(params![reason], |r| r.get(0))?
+                .collect::<std::result::Result<Vec<String>, _>>()?;
+            Ok(keys)
+        })
+    }
+
     /// [`Self::recover_incomplete`] over only the turns `claim` accepts, decided before any
     /// state changes. A turn it declines (one still live, or another sense's) is left exactly
     /// as it is, so the worker running it can still settle it.
