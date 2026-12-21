@@ -93,25 +93,13 @@ fn synthetic_speech_over_playback_barges_in_after_160_ms_while_hiss_and_clicks_n
 
     // Two seconds of line hiss under the reply never interrupts it.
     for frame in hiss_frames(100, 400) {
-        assert!(
-            floor
-                .on_caller_mulaw_frame(&frame, FRAME_MS, "turn-hiss")
-                .is_none()
-        );
+        assert!(floor.on_caller_mulaw_frame(&frame, FRAME_MS).is_none());
     }
     // One loud 20 ms click, then 140 ms of near-silence, never interrupts it either.
     let click = voiced_frames(1, 30_000.0);
-    assert!(
-        floor
-            .on_caller_mulaw_frame(&click[0], FRAME_MS, "turn-click")
-            .is_none()
-    );
+    assert!(floor.on_caller_mulaw_frame(&click[0], FRAME_MS).is_none());
     for frame in hiss_frames(7, 50) {
-        assert!(
-            floor
-                .on_caller_mulaw_frame(&frame, FRAME_MS, "turn-click")
-                .is_none()
-        );
+        assert!(floor.on_caller_mulaw_frame(&frame, FRAME_MS).is_none());
     }
     assert_eq!(floor.active_response_id(), Some("resp-1"));
     assert_eq!(floor.phase(), VoiceFloorPhase::Speaking);
@@ -124,7 +112,7 @@ fn synthetic_speech_over_playback_barges_in_after_160_ms_while_hiss_and_clicks_n
         .enumerate()
         .find_map(|(i, frame)| {
             floor
-                .on_caller_mulaw_frame(frame, FRAME_MS, "turn-speech")
+                .on_caller_mulaw_frame(frame, FRAME_MS)
                 .map(|c| (i + 1, c))
         })
         .expect("sustained caller speech must barge in");
@@ -157,7 +145,7 @@ fn synthetic_speech_over_playback_barges_in_after_160_ms_while_hiss_and_clicks_n
 fn host_response_cancel_after_barge_in_keeps_the_floor_with_the_talking_caller() {
     let mut floor = speaking_floor("CA-HOST", "resp-1");
     let cancel = floor
-        .on_calibrated_caller_speech("turn-2", 0.3)
+        .on_calibrated_caller_speech(0.3)
         .expect("caller speech over a reply barges in");
     assert_eq!(cancel.response_id.as_deref(), Some("resp-1"));
 
@@ -173,7 +161,7 @@ fn host_response_cancel_after_barge_in_keeps_the_floor_with_the_talking_caller()
     );
 
     // Once the caller's words are transcribed, the assistant may answer.
-    floor.on_caller_transcript_final("turn-2");
+    floor.on_caller_transcript_final();
     assert!(floor.gate_response_create("resp-answer").allowed);
 }
 
@@ -212,7 +200,7 @@ fn cancelling_another_response_leaves_the_playing_reply_holding_the_floor() {
 
 #[test]
 fn synthetic_caller_audio_reaches_the_model_leg_intact_across_a_socket_drop() {
-    let mut link = RealtimeSessionManager::new(ReconnectConfig::default(), 0);
+    let mut link = RealtimeSessionManager::new(ReconnectConfig::default());
     let audio = voiced_frames(50, 9_000.0);
     let mut model_heard: Vec<u8> = Vec::new();
     let mut seqs = Vec::new();
@@ -222,7 +210,7 @@ fn synthetic_caller_audio_reaches_the_model_leg_intact_across_a_socket_drop() {
             assert!(link.on_socket_drop(now).is_some());
         }
         if i == 35 {
-            for chunk in link.on_reconnected(now) {
+            for chunk in link.on_reconnected() {
                 seqs.push(chunk.seq);
                 model_heard.extend(chunk.bytes);
             }

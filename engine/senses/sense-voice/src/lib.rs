@@ -1,7 +1,8 @@
 //! Voice sense (`sense-voice`): phone calls over Twilio Media Streams, with OpenAI Realtime as
 //! the call's ears and voice, built strictly on `ouro-sense-sdk` and `ouro-voice-sense`.
 //!
-//! Wires typed Sense Protocol host->plugin call-control frames (`voice_pass`, `voice_send_dtmf`,
+//! Places calls (`voice_place_call`) that land on the same media path as incoming ones, wires
+//! typed Sense Protocol host->plugin call-control frames (`voice_pass`, `voice_send_dtmf`,
 //! `voice_end_call`, `response.cancel`), enforces PSTN caller-ID trust ceilings and single-use
 //! call admission tokens, serves audio artifacts strictly path-confined with per-call HMAC auth,
 //! and produces post-call transcript summaries.
@@ -13,6 +14,7 @@
 //! `unavailable`.
 
 pub mod bridge;
+pub mod dial;
 pub mod handler;
 pub mod http;
 pub mod media_stream;
@@ -127,6 +129,7 @@ impl VoiceSense {
         let pending = Arc::new(PendingCallRegistry::new(512));
         let shutdown = Arc::new(ShutdownSignal::default());
         let handler = Arc::new(VoiceHandler::new(
+            &cfg.public_base_url,
             cfg.barge_in,
             cfg.reconnect,
             control,

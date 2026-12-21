@@ -59,7 +59,7 @@ impl ModelEvents for CallEvents {
 
     fn on_link_restored(&self, call_id: &str) {
         if let Some(handler) = self.handler.upgrade() {
-            handler.on_realtime_reconnected(call_id, now_ms());
+            handler.on_realtime_reconnected(call_id);
         }
     }
 }

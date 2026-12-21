@@ -308,7 +308,7 @@ fn without_a_media_actuator_calls_are_refused_and_every_voice_effect_is_unavaila
     // Caller audio has nowhere to go. That is reported once, not once per 20 ms frame.
     for frame in voiced_frames(3, 2_000.0) {
         assert_eq!(
-            handler.on_inbound_mulaw("CA-DIRECT", &frame, 20, "turn-1", now_ms()),
+            handler.on_inbound_mulaw("CA-DIRECT", &frame, 20, now_ms()),
             None
         );
     }
@@ -592,6 +592,7 @@ fn with_a_loopback_leg_caller_audio_reaches_the_model_and_barge_in_stops_playbac
 fn caller_audio_during_a_realtime_socket_drop_reaches_the_model_in_order_after_reconnect() {
     let leg = Arc::new(RecordingCallControl::default());
     let handler = VoiceHandler::new(
+        "https://voice.example.test",
         BargeInConfig::default(),
         ReconnectConfig::default(),
         Arc::clone(&leg) as Arc<dyn CallControlSink>,
@@ -611,12 +612,9 @@ fn caller_audio_during_a_realtime_socket_drop_reaches_the_model_in_order_after_r
         }
         if i == 20 {
             assert_eq!(leg.caller_audio("CA-DROP").len(), 10);
-            assert_eq!(handler.on_realtime_reconnected("CA-DROP", now), 10);
+            assert_eq!(handler.on_realtime_reconnected("CA-DROP"), 10);
         }
-        assert_eq!(
-            handler.on_inbound_mulaw("CA-DROP", frame, 20, "turn-1", now),
-            None
-        );
+        assert_eq!(handler.on_inbound_mulaw("CA-DROP", frame, 20, now), None);
     }
 
     let heard = leg.caller_audio("CA-DROP");

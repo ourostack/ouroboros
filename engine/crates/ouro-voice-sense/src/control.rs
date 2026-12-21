@@ -1,5 +1,6 @@
-//! Typed call-control action parsing and validation (`voice_pass`, `voice_send_dtmf`,
-//! `voice_end_call`, `response.cancel`) bridged from Sense Protocol `ActionRequest` frames.
+//! Typed call-control action parsing and validation (`voice_place_call`, `voice_pass`,
+//! `voice_send_dtmf`, `voice_end_call`, `response.cancel`) bridged from Sense Protocol
+//! `ActionRequest` frames.
 
 use ouro_sense_sdk::{ActionName, ActionRequest, RpcError, code};
 use serde::{Deserialize, Serialize};
@@ -10,6 +11,14 @@ pub const MAX_DTMF_LEN: usize = 32;
 /// Validated call-control commands that a voice sense plugin executes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VoiceControlCommand {
+    /// Dial `to` (E.164) and, once answered, hold the call on the same media path an incoming
+    /// call takes. `purpose` is why the agent is calling, handed to the turn the answer starts;
+    /// `key` makes a retried request reuse the call it already placed.
+    VoicePlaceCall {
+        to: String,
+        purpose: Option<String>,
+        key: Option<String>,
+    },
     /// Hand the live call off to a human destination (consequential: requires host authorization).
     VoicePass {
         call_id: String,
@@ -106,6 +115,31 @@ pub fn dtmf_mulaw(digits: &str) -> Vec<u8> {
     out
 }
 
+/// Validates a phone number in E.164 form: `+`, a non-zero digit, then 7 to 14 more digits.
+pub fn validate_e164(number: &str) -> Result<String, RpcError> {
+    let n = number.trim();
+    let digits = n.strip_prefix('+').unwrap_or("");
+    if (8..=15).contains(&digits.len())
+        && !digits.starts_with('0')
+        && digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        Ok(n.to_string())
+    } else {
+        Err(RpcError::new(
+            code::INVALID_PARAMS,
+            format!("`to` must be a phone number in E.164 form, like +15551234567; got `{n}`"),
+        ))
+    }
+}
+
+fn optional_str(args: &Value, key: &str) -> Option<String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 fn require_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, RpcError> {
     args.get(key)
         .and_then(Value::as_str)
@@ -117,16 +151,15 @@ fn require_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, RpcError> {
 /// Decodes a Sense Protocol [`ActionRequest`] into a validated [`VoiceControlCommand`].
 pub fn decode_control_request(req: &ActionRequest) -> Result<VoiceControlCommand, RpcError> {
     match req.action {
+        ActionName::VoicePlaceCall => Ok(VoiceControlCommand::VoicePlaceCall {
+            to: validate_e164(require_str(&req.args, "to")?)?,
+            purpose: optional_str(&req.args, "purpose"),
+            key: optional_str(&req.args, "key"),
+        }),
         ActionName::VoicePass => {
             let call_id = require_str(&req.args, "call_id")?.to_string();
             let target = require_str(&req.args, "target")?.to_string();
-            let reason = req
-                .args
-                .get("reason")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
+            let reason = optional_str(&req.args, "reason");
             let warm_transfer = req
                 .args
                 .get("warm_transfer")
@@ -146,24 +179,12 @@ pub fn decode_control_request(req: &ActionRequest) -> Result<VoiceControlCommand
         }
         ActionName::VoiceEndCall => {
             let call_id = require_str(&req.args, "call_id")?.to_string();
-            let reason = req
-                .args
-                .get("reason")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
+            let reason = optional_str(&req.args, "reason");
             Ok(VoiceControlCommand::VoiceEndCall { call_id, reason })
         }
         ActionName::ResponseCancel => {
             let call_id = require_str(&req.args, "call_id")?.to_string();
-            let response_id = req
-                .args
-                .get("response_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
+            let response_id = optional_str(&req.args, "response_id");
             Ok(VoiceControlCommand::ResponseCancel {
                 call_id,
                 response_id,
@@ -179,6 +200,7 @@ pub fn decode_control_request(req: &ActionRequest) -> Result<VoiceControlCommand
 /// Capabilities list every voice sense plugin declares for host-to-plugin call control.
 pub fn voice_action_capabilities() -> Vec<String> {
     vec![
+        ActionName::VoicePlaceCall.as_str().into(),
         ActionName::VoicePass.as_str().into(),
         ActionName::VoiceSendDtmf.as_str().into(),
         ActionName::VoiceEndCall.as_str().into(),

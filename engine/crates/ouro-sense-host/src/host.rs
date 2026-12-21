@@ -676,6 +676,13 @@ impl Host {
             .is_some_and(|l| l.is_open())
     }
 
+    /// Whether the connected sense declared `action` at its handshake.
+    pub fn offers(&self, sense_id: &str, action: ActionName) -> bool {
+        lock(&self.inner.links).get(sense_id).is_some_and(|l| {
+            l.is_open() && l.capabilities.actions.iter().any(|a| a == action.as_str())
+        })
+    }
+
     /// Blocks until every accepted turn and in-flight recovery pass has finished (for tests and
     /// orderly shutdown).
     pub fn wait_idle(&self, timeout: Duration) -> bool {

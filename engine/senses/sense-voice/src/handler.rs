@@ -1,13 +1,14 @@
 //! `VoiceHandler` (`SenseHandler`): manages live calls, routes outbound spoken replies through
 //! `VoiceFloorController`, handles socket-drop reconnect + audio buffering via
-//! `RealtimeSessionManager`, and executes typed host->plugin call-control frames (`voice_pass`,
-//! `voice_send_dtmf`, `voice_end_call`, `response.cancel`).
+//! `RealtimeSessionManager`, and executes typed host->plugin call-control frames
+//! (`voice_place_call`, `voice_pass`, `voice_send_dtmf`, `voice_end_call`, `response.cancel`).
 //!
 //! Every effect on a call goes through its media actuator, a [`CallControlSink`]. Without a
 //! live one ([`UnconfiguredCallControl`]) speech, caller audio and call control fail with an
 //! explicit `unavailable` error: the handler reports a reply as delivered, or an action as done,
 //! only when the actuator did it.
 
+use crate::dial::{Dialer, OUTCOME_WAIT, PlacedCall};
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::{
     ActionRequest, ActionResult, DeliveryReceipt, OutboundParams, RpcError, SenseHandler, code,
@@ -115,6 +116,16 @@ pub trait CallControlSink: Send + Sync {
         clear_frame: Option<&Value>,
     ) -> Result<(), RpcError>;
     fn send_dtmf(&self, call_id: &str, digits: &str) -> Result<(), RpcError>;
+    /// Dials `to`. Once answered, Twilio fetches `answer_url` (the sense's `/incoming`), so the
+    /// call takes the incoming path; its final status goes to `status_url`.
+    fn place_call(
+        &self,
+        _to: &str,
+        _answer_url: &str,
+        _status_url: &str,
+    ) -> Result<PlacedCall, RpcError> {
+        Err(media_unavailable("voice_place_call"))
+    }
     fn transfer_call(
         &self,
         call_id: &str,
@@ -219,6 +230,8 @@ enum Speech {
 }
 
 pub struct VoiceHandler {
+    public_base_url: String,
+    dialer: Dialer,
     barge_in: BargeInConfig,
     reconnect: ReconnectConfig,
     control: Arc<dyn CallControlSink>,
@@ -229,7 +242,9 @@ pub struct VoiceHandler {
 }
 
 impl VoiceHandler {
+    /// A handler for a sense Twilio reaches at `public_base_url`.
     pub fn new(
+        public_base_url: &str,
         barge_in: BargeInConfig,
         reconnect: ReconnectConfig,
         control: Arc<dyn CallControlSink>,
@@ -237,6 +252,8 @@ impl VoiceHandler {
         shutdown: Arc<ShutdownSignal>,
     ) -> Self {
         Self {
+            public_base_url: public_base_url.trim_end_matches('/').into(),
+            dialer: Dialer::default(),
             barge_in,
             reconnect,
             control,
@@ -259,6 +276,42 @@ impl VoiceHandler {
     /// Why there is no live media actuator.
     pub fn unconfigured_reason(&self) -> String {
         self.control.unconfigured_reason()
+    }
+
+    /// The calls this sense placed.
+    pub fn dialer(&self) -> &Dialer {
+        &self.dialer
+    }
+
+    /// Dials `to`, or finds the call request `key` already placed, and waits for it to be
+    /// answered or to fail.
+    fn place_call(
+        &self,
+        to: &str,
+        purpose: Option<String>,
+        key: Option<String>,
+    ) -> Result<Value, RpcError> {
+        let call_sid = match key.as_deref().and_then(|k| self.dialer.placed_for(k)) {
+            Some(sid) => sid,
+            None => {
+                let base = &self.public_base_url;
+                let placed = self.control.place_call(
+                    to,
+                    &format!("{base}/incoming"),
+                    &format!("{base}/call-status"),
+                )?;
+                let sid = placed.call_sid.clone();
+                self.dialer.record(placed, to, purpose, key, now_ms());
+                self.telemetry.emit(
+                    TelemetryEvent::new("sense_voice", "call_placed", Level::Info, now_ms())
+                        .attr("call_id", sid.as_str()),
+                );
+                sid
+            }
+        };
+        self.dialer
+            .wait_outcome(&call_sid, OUTCOME_WAIT)
+            .ok_or_else(|| RpcError::new(code::TERMINAL, "the placed call was forgotten"))
     }
 
     /// Hands an admitted call's media stream to the actuator.
@@ -294,7 +347,7 @@ impl VoiceHandler {
             transport: transport.into(),
             caller_external_id: caller_external_id.into(),
             floor,
-            link: RealtimeSessionManager::new(self.reconnect, now),
+            link: RealtimeSessionManager::new(self.reconnect),
             transcript: TranscriptRecorder::new(call_id, transport, caller_external_id, now),
             audio_turn: Arc::new(Mutex::new(())),
             caller_audio_failing: false,
@@ -322,7 +375,6 @@ impl VoiceHandler {
         call_id: &str,
         samples: &[u8],
         frame_ms: u64,
-        turn_id: &str,
         now: u64,
     ) -> Option<BargeInCancel> {
         let turn = self.audio_turn(call_id)?;
@@ -331,7 +383,7 @@ impl VoiceHandler {
             let mut calls = lock(&self.calls);
             let call = calls.get_mut(call_id)?;
             let chunk = call.link.on_inbound_audio(samples.to_vec(), frame_ms, now);
-            let cancel = call.floor.on_caller_mulaw_frame(samples, frame_ms, turn_id);
+            let cancel = call.floor.on_caller_mulaw_frame(samples, frame_ms);
             (chunk, cancel)
         };
         if let Some(cancel) = &cancel {
@@ -349,16 +401,11 @@ impl VoiceHandler {
 
     /// Caller speech the Realtime server already detected (`speech_started`): a reply in
     /// progress stops at once.
-    pub fn on_calibrated_speech(
-        &self,
-        call_id: &str,
-        turn_id: &str,
-        energy: f64,
-    ) -> Option<BargeInCancel> {
+    pub fn on_calibrated_speech(&self, call_id: &str, energy: f64) -> Option<BargeInCancel> {
         let cancel = lock(&self.calls)
             .get_mut(call_id)?
             .floor
-            .on_calibrated_caller_speech(turn_id, energy)?;
+            .on_calibrated_caller_speech(energy)?;
         let _ = self.stop_speech(
             call_id,
             &cancel.realtime_cancel_frame,
@@ -367,9 +414,9 @@ impl VoiceHandler {
         Some(cancel)
     }
 
-    pub fn on_caller_transcript(&self, call_id: &str, turn_id: &str, text: &str, now: u64) {
+    pub fn on_caller_transcript(&self, call_id: &str, text: &str, now: u64) {
         if let Some(call) = lock(&self.calls).get_mut(call_id) {
-            call.floor.on_caller_transcript_final(turn_id);
+            call.floor.on_caller_transcript_final();
             call.transcript
                 .record(SpeakerRole::Caller, text, now, false);
         }
@@ -425,12 +472,6 @@ impl VoiceHandler {
         }
     }
 
-    pub fn on_upstream_activity(&self, call_id: &str, now: u64) {
-        if let Some(call) = lock(&self.calls).get_mut(call_id) {
-            call.link.on_upstream_frame(now);
-        }
-    }
-
     /// Handles a transient Realtime/SIP socket drop without killing the phone call.
     pub fn on_realtime_socket_drop(&self, call_id: &str, now: u64) -> Option<LinkState> {
         let mut calls = lock(&self.calls);
@@ -442,14 +483,14 @@ impl VoiceHandler {
     /// Marks the replacement Realtime/SIP socket connected and replays the caller audio buffered
     /// during the drop to the model, in order, ahead of any newer audio. Returns how many
     /// buffered chunks reached the model.
-    pub fn on_realtime_reconnected(&self, call_id: &str, now: u64) -> usize {
+    pub fn on_realtime_reconnected(&self, call_id: &str) -> usize {
         let Some(turn) = self.audio_turn(call_id) else {
             return 0;
         };
         let _in_order = lock(&turn);
         let buffered = lock(&self.calls)
             .get_mut(call_id)
-            .map(|c| c.link.on_reconnected(now))
+            .map(|c| c.link.on_reconnected())
             .unwrap_or_default();
         buffered
             .iter()
@@ -622,6 +663,12 @@ impl SenseHandler for VoiceHandler {
             )
         };
         match cmd {
+            VoiceControlCommand::VoicePlaceCall { to, purpose, key } => {
+                match self.place_call(&to, purpose, key) {
+                    Ok(placed) => ActionResult::ok(&req.request_id, placed),
+                    Err(e) => ActionResult::error(&req.request_id, e),
+                }
+            }
             VoiceControlCommand::ResponseCancel {
                 call_id,
                 response_id,

@@ -85,7 +85,7 @@ pub fn parse_form_urlencoded(body: &[u8]) -> BTreeMap<String, String> {
     map
 }
 
-fn escape_xml(s: &str) -> String {
+pub(crate) fn escape_xml(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -100,8 +100,17 @@ pub fn stream_failure_twiml() -> String {
     )
 }
 
+/// Whether a verified `/incoming` webhook is for a call the sense placed: Twilio fetches the
+/// same `/incoming` when the person called picks up, marked `Direction=outbound-api`.
+pub fn is_outbound(params: &BTreeMap<String, String>) -> bool {
+    params
+        .get("Direction")
+        .is_some_and(|d| d.starts_with("outbound"))
+}
+
 /// Admits a verified `/incoming` Twilio webhook: records identity server-side, mints a
-/// single-use `OuroToken`, and returns TwiML connecting the call to `/media-stream`.
+/// single-use `OuroToken`, and returns TwiML connecting the call to `/media-stream`. On a call
+/// the sense placed, the other party is the number it dialed (`To`), not its own (`From`).
 pub fn admit_incoming_call(
     cfg: &VoiceConfig,
     pending: &PendingCallRegistry,
@@ -119,13 +128,18 @@ pub fn admit_incoming_call(
     else {
         return stream_failure_twiml();
     };
+    let (direction, them, us) = if is_outbound(params) {
+        (CallDirection::Outbound, "To", "From")
+    } else {
+        (CallDirection::Inbound, "From", "To")
+    };
     let caller = params
-        .get("From")
+        .get(them)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "unknown".into());
     let line = params
-        .get("To")
+        .get(us)
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
 
@@ -134,7 +148,7 @@ pub fn admit_incoming_call(
         purpose: CallTokenPurpose::Stream,
         agent_id: cfg.agent_id.clone(),
         call_id: call_sid.into(),
-        direction: CallDirection::Inbound,
+        direction,
         expires_at_ms,
         nonce: nonce.into(),
     };
@@ -147,7 +161,7 @@ pub fn admit_incoming_call(
             agent_id: cfg.agent_id.clone(),
             caller_external_id: caller,
             dialed_line: line,
-            direction: CallDirection::Inbound,
+            direction,
             nonce: nonce.into(),
             expires_at_ms,
         })
@@ -247,16 +261,21 @@ pub fn handle_media_stream_frame(
                 now,
             );
             *active_call_id = Some(rec.call_id.clone());
+            let placed = (rec.direction == CallDirection::Outbound)
+                .then(|| handler.dialer().answered(&rec.call_id))
+                .flatten();
             if let Some(c) = client {
                 let _ = c.send_inbound(&caller_inbound(
                     &rec.call_id,
                     &rec.caller_external_id,
                     format!("voice:connected:{}", rec.call_id),
-                    "[call connected]".into(),
+                    connected_text(placed.as_ref()),
                     now,
                     json!({
                         "call_id": rec.call_id,
                         "dialed_line": rec.dialed_line,
+                        "direction": if placed.is_some() { "outbound" } else { "inbound" },
+                        "purpose": placed.and_then(|(_, purpose)| purpose),
                         "pstn_trust_ceiling": PSTN_CALLER_ID_MAX_TRUST,
                     }),
                 ));
@@ -278,8 +297,7 @@ pub fn handle_media_stream_frame(
             let Ok(mulaw) = STANDARD.decode(payload_b64) else {
                 return MediaFrameOutcome::Noop;
             };
-            let turn_id = format!("turn-{now}");
-            if let Some(cancel) = handler.on_inbound_mulaw(call_id, &mulaw, 20, &turn_id, now) {
+            if let Some(cancel) = handler.on_inbound_mulaw(call_id, &mulaw, 20, now) {
                 if let Some(c) = client {
                     let _ = c.send_barge_in(&cancel.host_event);
                 }
@@ -345,6 +363,24 @@ pub fn handle_media_stream_frame(
             MediaFrameOutcome::Ended { call_id }
         }
         _ => MediaFrameOutcome::Noop,
+    }
+}
+
+/// What the agent hears when a call connects. On a call it placed, the person who picked up is
+/// waiting for it to talk, so it is told to speak first and say who it is: whoever answers
+/// does not know who is calling, and the voice only says what the agent writes.
+fn connected_text(placed: Option<&(String, Option<String>)>) -> String {
+    match placed {
+        None => "[call connected]".into(),
+        Some((to, purpose)) => {
+            let why = purpose
+                .as_deref()
+                .map(|p| format!(" You called to: {p}"))
+                .unwrap_or_default();
+            format!(
+                "[call connected: you called {to} and they picked up. Speak first: say who you are and why you're calling.{why}]"
+            )
+        }
     }
 }
 
