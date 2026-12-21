@@ -4012,6 +4012,7 @@ impl Daemon {
                 &report.status,
                 &report.text,
                 &report.delivered,
+                report.rest.as_ref(),
             ),
         };
         if let Some(args) = args {

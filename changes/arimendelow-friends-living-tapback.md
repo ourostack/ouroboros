@@ -1,0 +1,1 @@
+- When the agent chooses to stay quiet with `rest`, friends now keeps the reason it gave. A tapback the agent sent is recorded as its reaction to the message, so friends' picture of the room shows it.
