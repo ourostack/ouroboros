@@ -956,6 +956,22 @@ fn a_message_held_for_someone_asleep_goes_out_the_moment_they_write() {
         !after.contains("held for"),
         "nothing is held once the news is out: {after}"
     );
+
+    // The synthetic model never sends, so the news retries on its backoff, and Sam being up,
+    // the retry isn't held until their quiet hours end.
+    let retry = next_run(&daemon, &task_id(&news)).unwrap();
+    assert!(
+        retry > woke + 30_000 && retry < at("2026-12-10T15:00:00Z"),
+        "{retry}"
+    );
+    advance_to(&clock, retry);
+    let again = scheduler.tick();
+    assert_eq!(again.tasks_ran, vec![task_id(&news)], "{again:?}");
+    assert_eq!(
+        (again.released_awake, again.deferred_quiet_hours),
+        (0, 0),
+        "{again:?}"
+    );
     assert!(
         model
             .prompts()

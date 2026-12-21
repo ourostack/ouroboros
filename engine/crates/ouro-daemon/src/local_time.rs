@@ -272,13 +272,17 @@ impl<'a> QuietOf<'a> {
         }
     }
 
-    /// Whether `task` could be held for someone, before its urgency is read: one-shot, live and
-    /// not yet run, so a reminder retrying on its backoff never is.
+    /// Whether `task` is still waiting for its first run, so it can be shown as held or brought
+    /// forward: one-shot, live and not yet run. A reminder retrying keeps its backoff.
     pub(crate) fn may_hold(task: &ouro_arc::ScheduledTask) -> bool {
-        task.one_shot && task.enabled && task.status == "active" && task.last_run_ms.is_none()
+        Self::live_one_shot(task) && task.last_run_ms.is_none()
     }
 
-    /// Who a task that [`Self::may_hold`] and `waits` (urgency `today` or `batch`) is held for:
+    fn live_one_shot(task: &ouro_arc::ScheduledTask) -> bool {
+        task.one_shot && task.enabled && task.status == "active"
+    }
+
+    /// Who a live one-shot task that `waits` (urgency `today` or `batch`) is held for:
     /// the person its 1:1 chat reaches, or the owner when it names no chat, when it is due
     /// within the next [`NIGHT_MS`]. Also whether it goes out now: they came back (wrote after
     /// [`AWAY_MS`] of silence) after it was made, and it is due within [`NIGHT_MS`] of that.
@@ -289,7 +293,7 @@ impl<'a> QuietOf<'a> {
         waits: bool,
         now_ms: u64,
     ) -> Option<(FriendRecord, bool)> {
-        if !Self::may_hold(task) || !waits {
+        if !Self::live_one_shot(task) || !waits {
             return None;
         }
         let person = match task.target_sense {
