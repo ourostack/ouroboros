@@ -23,7 +23,9 @@
 //! ([`SchedulerConfig::from_bundle`], which `ControlServer` starts its scheduler with), and each
 //! tick reads the block again, so an edit to it takes effect without a restart. Quiet hours
 //! ([`SchedulerConfig::quiet_hours`], `scheduler.quietHours`) hold a due task that can wait, by
-//! its [`TaskUrgency`], until they end, and log `scheduler.deferred_quiet_hours`.
+//! its [`TaskUrgency`], until they end, and log `scheduler.deferred_quiet_hours`. A one-shot
+//! task that may wait is held for a person, and goes out as soon as they write after it was
+//! made, whatever its time or their quiet hours, logging `scheduler.released_awake`.
 
 use crate::LaneExecutorRegistry;
 use crate::control_api::EventBus;
@@ -280,12 +282,19 @@ pub struct TickReport {
     pub errors: Vec<String>,
     /// Due tasks held until quiet hours end.
     pub deferred_quiet_hours: usize,
+    /// Held tasks sent on early because the person they wait for has written.
+    pub released_awake: usize,
 }
 
-/// Moves a due task's next run to `until_ms` in one generation-checked write. Unlike
-/// [`ArcStore::defer_scheduled_task`], which only defers recurring tasks, it holds one-shot
-/// reminders too. Returns `false`, changing nothing, when the task is gone or no longer active.
-fn hold_task_until(arc: &ArcStore, id: &str, until_ms: u64) -> ouro_arc::Result<bool> {
+/// Moves a task's next run to `next(the task as stored now)` in one generation-checked write.
+/// Unlike [`ArcStore::defer_scheduled_task`], which only defers recurring tasks, it holds one-shot
+/// reminders too. Returns `false`, changing nothing, when the task is gone or no longer active,
+/// or `next` gives `None`.
+fn move_task(
+    arc: &ArcStore,
+    id: &str,
+    next: impl Fn(&ScheduledTask) -> Option<u64>,
+) -> ouro_arc::Result<bool> {
     arc.transaction(|tx| {
         let Some(record) = tx.get_record(KIND_SCHEDULED_TASKS, id)? else {
             return Ok(false);
@@ -294,7 +303,10 @@ fn hold_task_until(arc: &ArcStore, id: &str, until_ms: u64) -> ouro_arc::Result<
         if !task.enabled || task.status != "active" {
             return Ok(false);
         }
-        task.next_run_ms = Some(task.next_run_ms.map_or(until_ms, |next| next.max(until_ms)));
+        let Some(next) = next(&task) else {
+            return Ok(false);
+        };
+        task.next_run_ms = Some(next);
         tx.cas_update(
             KIND_SCHEDULED_TASKS,
             id,
@@ -818,8 +830,11 @@ impl BackgroundScheduler {
     }
 
     /// Holds each due task whose urgency lets it wait until the quiet hours `now_ms` falls in
-    /// end: those of the person its chat reaches, else the owner's, logging `scheduler.deferred_quiet_hours`. A recurring task is held only on the
-    /// machine that owns habits, the only one that runs it.
+    /// end: those of the person its chat reaches, else the owner's, logging
+    /// `scheduler.deferred_quiet_hours`. A recurring task is held only on the machine that owns
+    /// habits, the only one that runs it. A one-shot task that may wait is held for a person
+    /// ([`crate::local_time::QuietOf::held_for`]): once they have written since it was made it is
+    /// never held, and one set for later is moved to now, logging `scheduler.released_awake`.
     fn hold_for_quiet_hours(
         &self,
         arc: &ArcStore,
@@ -838,10 +853,14 @@ impl BackgroundScheduler {
             }
         };
         for task in tasks {
-            let due = task.enabled
-                && task.status == "active"
-                && task.next_run_ms.is_some_and(|next| next <= now_ms);
-            if !due || (!task.one_shot && !owns_recurring) {
+            let active = task.enabled && task.status == "active";
+            let Some(next) = task.next_run_ms.filter(|_| active) else {
+                continue;
+            };
+            let due = next <= now_ms;
+            if !task.one_shot && !(owns_recurring && due)
+                || !due && !crate::local_time::QuietOf::may_hold(&task)
+            {
                 continue;
             }
             // An urgency that can't be read holds nothing: the task runs at its time, as before.
@@ -852,27 +871,44 @@ impl BackgroundScheduler {
                     continue;
                 }
             };
-            let end = quiet_of.of(&task).and_then(|q| q.end_after(now_ms));
-            let Some(until_ms) = urgency.hold(end) else {
-                continue;
+            let up = quiet_of
+                .held_for(&task, urgency != TaskUrgency::Now, now_ms)
+                .is_some_and(|(_, up)| up);
+            let (event, until_ms) = if up {
+                if due {
+                    continue;
+                }
+                ("released_awake", now_ms)
+            } else {
+                let end = quiet_of.of(&task).and_then(|q| q.end_after(now_ms));
+                match urgency.hold(end) {
+                    Some(until_ms) if due => ("deferred_quiet_hours", until_ms),
+                    _ => continue,
+                }
             };
-            match hold_task_until(arc, &task.id, until_ms) {
+            // A hold never brings a run forward. A release does, unless the task has run since it
+            // was listed: a reminder retrying keeps its backoff.
+            let moved = move_task(arc, &task.id, |now| match now.next_run_ms {
+                _ if up => crate::local_time::QuietOf::may_hold(now).then_some(until_ms),
+                Some(next) => Some(next.max(until_ms)),
+                None => Some(until_ms),
+            });
+            match moved {
                 Ok(true) => {
-                    report.deferred_quiet_hours += 1;
+                    if up {
+                        report.released_awake += 1;
+                    } else {
+                        report.deferred_quiet_hours += 1;
+                    }
                     self.emit(
-                        TelemetryEvent::new(
-                            "scheduler",
-                            "deferred_quiet_hours",
-                            Level::Info,
-                            now_ms,
-                        )
-                        .attr("task_id", task.id.as_str())
-                        .attr("urgency", urgency.as_str())
-                        .attr("one_shot", task.one_shot)
-                        .attr("deferred_until_ms", until_ms),
+                        TelemetryEvent::new("scheduler", event, Level::Info, now_ms)
+                            .attr("task_id", task.id.as_str())
+                            .attr("urgency", urgency.as_str())
+                            .attr("one_shot", task.one_shot)
+                            .attr("deferred_until_ms", until_ms),
                     );
                 }
-                // Claimed, cancelled or deleted since it was listed: nothing to hold.
+                // Claimed, cancelled or deleted since it was listed: nothing to move.
                 Ok(false) => {}
                 Err(e) => report.errors.push(e.to_string()),
             }

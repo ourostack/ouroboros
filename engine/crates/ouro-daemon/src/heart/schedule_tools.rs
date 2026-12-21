@@ -340,6 +340,19 @@ impl ScheduleTools {
             payload["next_run_local"] =
                 json!(crate::local_time::local_label(tz, next_run_ms, whose));
         }
+        let held = self.bundle_root.as_deref().and_then(|root| {
+            crate::local_time::QuietOf::new(&self.store, root, None).held_for(
+                &task,
+                urgency != TaskUrgency::Now,
+                now_ms,
+            )
+        });
+        if let Some((person, _)) = held {
+            payload["held_for"] = json!(format!(
+                "{}: goes out when they're back (writing after 3h or more of silence), or at next_run_utc",
+                person.name
+            ));
+        }
         let scrubbed = self.redactor.redact_value(&payload);
         Ok(self.redactor.redact(&scrubbed.to_string()))
     }
@@ -657,7 +670,7 @@ impl ToolExecutor for ScheduleTools {
         vec![
             ToolDescriptor::new(
                 "schedule_task",
-                "Schedule a reminder or a recurring task that wakes you later. Needs title, prompt and one of run_at (ISO-8601 UTC), in_minutes, every_minutes or cron (5-field, UTC). With time_zone, run_at and cron are that zone's local time (`9am`, daylight saving and all). Optional target_sense and target_conversation_id say where to report. urgency decides quiet hours: `now` (the default for one-shot) runs on time, `today` waits only if they end today, `batch` (the default for recurring) waits until they end.",
+                "Schedule a reminder or recurring task that wakes you later. Needs title, prompt and one of run_at (ISO-8601 UTC), in_minutes, every_minutes or cron (5-field, UTC). With time_zone, run_at and cron are that zone's local time (`9am`, daylight saving and all). Optional target_sense and target_conversation_id say where to report. urgency decides quiet hours: `now` (one-shot default) runs on time, `today` waits only if they end today, `batch` (recurring default) waits until they end. To hold a message for someone asleep, make it one-shot `batch` at the latest time: it goes out once they're back.",
                 json!({
                     "type": "object",
                     "required": ["title", "prompt"],
@@ -671,7 +684,7 @@ impl ToolExecutor for ScheduleTools {
                         "time_zone": {"type": "string", "description": "Optional: read `run_at` and `cron` as local time here: an IANA zone (`Europe/London`) or a friend's id or name for their time (\"9am Sam's time\" is `run_at: \"9am\", time_zone: \"Sam\"`). `run_at` is then `HH:MM` or `9am` (next occurrence) or `2026-12-21T09:00`."},
                         "target_sense": {"type": "string", "description": "Optional connected sense id (for example `teams`, `imessage`, `mail`) paired with `target_conversation_id` for proactive delivery."},
                         "target_conversation_id": {"type": "string", "description": "Optional destination conversation, chat, or peer id paired with `target_sense`."},
-                        "urgency": {"type": "string", "enum": ["now", "today", "batch"], "description": "Optional: whether this may wait out quiet hours (those of the person a 1:1 target chat reaches, else the owner's). `now` runs on time regardless (default for one-shot reminders); `today` waits only when quiet hours end the same day; `batch` waits until they end (default for recurring tasks). Has no effect when no quiet hours are known."}
+                        "urgency": {"type": "string", "enum": ["now", "today", "batch"], "description": "Optional: whether this may wait out quiet hours (those of the person a 1:1 target chat reaches, else the owner's). `now` runs on time regardless (default for one-shot reminders); `today` waits only when quiet hours end the same day; `batch` waits until they end (default for recurring tasks). A one-shot `today` or `batch` task is held for that person (your owner when there is no target chat): once they write after 3h or more of silence it goes out then, if it is due within 12h. Use `now` for anything tied to its time."}
                     }
                 }),
             )
