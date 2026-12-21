@@ -941,6 +941,37 @@ fn auto_minted_sense_tokens_and_explicit_token_sha256_are_honored() {
 }
 
 #[test]
+fn the_voice_sense_is_bound_to_the_transport_its_calls_arrive_on() {
+    use ouro_core::Trust;
+    use ouro_sense_host::friends::BundleFriends;
+    use ouro_sense_host::identity::bind;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("caller.ouro");
+    write_file(&root, ".gitignore", "state/\n");
+    write_file(
+        &root,
+        "agent.json",
+        &json!({
+            "name": "caller",
+            "outward": {"provider": "synthetic", "model": "synthetic-1"},
+            "inner": {"provider": "synthetic", "model": "synthetic-1"},
+            "senses": {"voice": {"enabled": true}}
+        })
+        .to_string(),
+    );
+    write_file(&root, "psyche/SOUL.md", "Pick up the phone.");
+    let daemon = Daemon::open(&root).unwrap();
+    let cfg = ouro_daemon::host_config_from_daemon(&daemon, vec![]);
+    let voice = cfg.binding("voice").unwrap();
+    let friends = BundleFriends::new(&root);
+    // sense-voice reports every call as `voice_pstn`; caller ID never rises past Acquaintance.
+    let caller = bind(voice, &friends, "voice_pstn", "+15550142").unwrap();
+    assert_eq!(caller.ceiling, Trust::Acquaintance);
+    assert!(bind(voice, &friends, "voice", "+15550142").is_err());
+}
+
+#[test]
 fn a_family_a2a_peer_runs_at_family_only_when_listed_and_the_bundle_allows_it() {
     use ouro_core::Trust;
     use ouro_sense_host::friends::BundleFriends;

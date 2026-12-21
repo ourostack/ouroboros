@@ -11,8 +11,8 @@
 use crate::dial::{Dialer, OUTCOME_WAIT, PlacedCall};
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::{
-    ActionRequest, ActionResult, DeliveryReceipt, OutboundParams, RpcError, SenseHandler, code,
-    now_ms,
+    ActionRequest, ActionResult, DeliveryReceipt, InboundParams, OutboundParams, RpcError,
+    SenseClient, SenseHandler, code, now_ms,
 };
 use ouro_voice_sense::control::{VoiceControlCommand, decode_control_request};
 use ouro_voice_sense::floor::{
@@ -309,6 +309,19 @@ impl VoiceHandler {
         self.dialer
             .wait_outcome(&call_sid, deadline)
             .ok_or_else(|| RpcError::new(code::TERMINAL, "the placed call was forgotten"))
+    }
+
+    /// Sends a caller's words (or the call's connection) to the host as an inbound turn. A
+    /// refusal is logged, never dropped: a call the mind never hears is a broken call.
+    pub fn deliver(&self, client: &SenseClient, params: &InboundParams) {
+        if let Err(error) = client.send_inbound(params) {
+            self.telemetry.emit(
+                TelemetryEvent::new("sense_voice", "inbound_refused", Level::Error, now_ms())
+                    .attr("call_id", params.conversation_id.as_str())
+                    .attr("transport", params.transport.as_str())
+                    .attr("error", error.to_string()),
+            );
+        }
     }
 
     /// Hands an admitted call's media stream to the actuator.
