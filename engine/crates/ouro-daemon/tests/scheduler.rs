@@ -1066,6 +1066,42 @@ fn habits_run_with_family_trust_by_default_and_honor_an_explicit_downgrade() {
 }
 
 #[test]
+fn a_manual_heartbeat_can_end_in_one_recorded_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "quiet-agent", json!({}));
+    write_file(
+        &root,
+        "habits/heartbeat.md",
+        "---\ntitle: Heartbeat\ncadence: daily\nstatus: active\n---\nCheck in.\n",
+    );
+    let d = Daemon::open(&root).unwrap();
+    let model = Arc::new(ouro_mind::testing::ScriptedModel::new(Box::new(
+        |request, _| {
+            if request.lane == "inner" {
+                assert!(request.tools.iter().any(|t| t.name == "rest"));
+                return Ok(vec![
+                    ModelEvent::TextDelta("NO_REPLY".into()),
+                    ModelEvent::Stop(StopReason::EndTurn),
+                ]);
+            }
+            let events = SyntheticModel.complete(request, &CancelToken::new())?;
+            events.collect()
+        },
+    )));
+    let mut req = TurnRequest::new("manual", r#"/tool run_habit_now {"id":"heartbeat"}"#);
+    req.trust = Trust::Family;
+    d.run_turn_arc(&req, model).unwrap();
+    let store = d.arc_store().unwrap();
+    let history = store
+        .session_history_blob("habit:heartbeat")
+        .unwrap()
+        .unwrap();
+    let messages: Vec<ouro_core::Message> = serde_json::from_str(&history).unwrap();
+    assert_eq!(messages[1].tool_uses()[0].1, "rest");
+    assert_eq!(store.last_rests(0).unwrap()[0].session, "habit:heartbeat");
+}
+
+#[test]
 fn a_turn_cannot_trigger_a_habit_that_runs_with_more_trust_than_it_has() {
     let dir = tempfile::tempdir().unwrap();
     let root = make_bundle(dir.path(), "habit-guard-agent", json!({}));

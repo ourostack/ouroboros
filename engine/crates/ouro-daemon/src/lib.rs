@@ -4038,9 +4038,15 @@ impl Daemon {
         let mut cfg = self.lane_turn_config(req, model);
         cfg.system = ouro_mind::prompt::assemble_cache_friendly(&self.prompt_input(&cfg)).system;
         cfg.waiting = waiting(req, self.clock.now_ms());
+        cfg.rest_enabled = true;
         cfg.chat = req.reply_to.as_ref().map(|to| json!({
             "sense": to.sense, "conversation_id": to.conversation_id, "message_id": to.message_id,
-        }));
+        })).or_else(|| {
+            let (sense, chat) = req.session.split_once(':')?;
+            let (id, thread) = chat.split_once('#').map_or((chat, None), |(id, t)| (id, Some(t)));
+            (req.transport.as_deref() == Some(sense) || matches!(sense, "imessage" | "telegram" | "teams"))
+                .then(|| json!({"sense":sense,"conversation_id":id,"thread_id":thread}))
+        });
         let now = self.clock.now_ms();
         for (section, bytes) in self.prompt_sections() {
             self.sink.emit(
@@ -4164,10 +4170,13 @@ impl Daemon {
         }
         let session_lock = self.session_lock(&req.session);
         let _guard = session_lock.lock().unwrap_or_else(PoisonError::into_inner);
-        let key = req
-            .inbound_key
-            .clone()
-            .unwrap_or_else(|| format!("sense:{}", sanitize(&req.session)));
+        let key = req.inbound_key.clone().unwrap_or_else(|| {
+            format!(
+                "sense:{}:{}",
+                sanitize(&req.session),
+                random_hex(&OsRng, 12)
+            )
+        });
         let result = self.attempt(
             req,
             &model_name,
@@ -4427,6 +4436,11 @@ impl Daemon {
         let loaded = self.load_history_with_generation(&req.session)?;
         let mut history = loaded.messages;
         let history_gen = Cell::new(loaded.generation);
+        if req.inbound_key.is_some()
+            && rest::Rest::recover(self, &shared.arc, req, key, &mut history, loaded.generation)?
+        {
+            return Ok(report(key, "completed", ouro_core::SILENT_REPLY));
+        }
         let mut evidence = self.turn_evidence(req);
         let rest = rest::Rest::new(self, shared.arc.clone(), req, key, &history, &mut evidence);
         let chat_history = Arc::new(chat_history::ChatHistory::new(

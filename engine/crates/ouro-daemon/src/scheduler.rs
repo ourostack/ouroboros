@@ -476,11 +476,16 @@ pub(crate) fn build_habit_prompt(
     let cadence_line = cadence
         .map(|c| format!("Cadence: {c}\n"))
         .unwrap_or_default();
+    let quiet = if habit_id == "heartbeat" {
+        "\nIf nothing surprising needs attention, call rest with a reason rather than inventing work."
+    } else {
+        ""
+    };
     format!(
         "[Habit: {title} (id: {habit_id})]\n\
          {cadence_line}\
          Triggered at (UTC): {}\n\n\
-         {}",
+         {}{quiet}",
         format_iso8601_utc(now_ms),
         body.trim()
     )
@@ -1724,6 +1729,14 @@ impl HabitRunner for LiveHabitRunner {
             .ok_or_else(|| "daemon toolset is no longer active".to_string())?;
 
         let session = format!("habit:{habit_id}");
+        let rest = crate::rest::Rest::local(
+            self.store.clone(),
+            self.clock.clone(),
+            self.redactor.clone(),
+            format!("habit-manual:{habit_id}:{}", random_hex(&OsRng, 12)),
+        );
+        let tools: Arc<dyn ToolExecutor> =
+            Arc::new(ouro_hands::CompositeTools::new(vec![Arc::new(rest), tools]));
         let lock = self.lock_for(&session);
         let Ok(_guard) = lock.try_lock() else {
             return Err(format!("habit `{habit_id}` is already running"));
@@ -1765,6 +1778,7 @@ impl HabitRunner for LiveHabitRunner {
             &model_name,
         );
         cfg.trust = trust;
+        cfg.rest_enabled = true;
         if let Some(mt) = lane_cfg.max_tokens {
             cfg.max_tokens = mt;
         }

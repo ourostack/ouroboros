@@ -4,7 +4,8 @@ use crate::{Daemon, TurnRequest, push_line, recent_exchange};
 use ouro_arc::ArcStore;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
-    Clock, Effect, Message, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
+    Clock, ContentBlock, Effect, Message, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
+    ToolOutcome, Trust,
 };
 use ouro_mind::prompt::neutralize_turn_context_tags;
 use ouro_sense_host::host::{Host, OWED_WINDOW_MS};
@@ -23,6 +24,62 @@ pub(crate) struct Rest {
 }
 
 impl Rest {
+    /// A crash after the receipt but before the history checkpoint must not rerun the
+    /// model, hook or reaction. Repair only a missing pair under the session's normal CAS.
+    pub(crate) fn recover(
+        daemon: &Daemon,
+        store: &ArcStore,
+        req: &TurnRequest,
+        key: &str,
+        history: &mut Vec<Message>,
+        generation: u64,
+    ) -> crate::Result<bool> {
+        let Some(row) = store.get_side_effect(&format!("rest:{key}"))? else {
+            return Ok(false);
+        };
+        let Some(receipt) = row.receipt.filter(|r| r["session"] == req.session) else {
+            return Ok(false);
+        };
+        let (Some(id), Some(result)) = (receipt["call_id"].as_str(), receipt["result"].as_str())
+        else {
+            return Ok(false);
+        };
+        if !history.windows(2).any(|pair| {
+            pair[0].tool_uses().iter().any(|(call, name, _)| *name == "rest" && *call == id)
+                && pair[1].content.iter().any(|b| matches!(b, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == id))
+        }) {
+            let mut args = json!({"reason":receipt["reason"]});
+            if let Some(react) = receipt.get("react") {
+                args["react"] = react.clone();
+            }
+            let user = daemon.build_user_message(req);
+            if history.last() != Some(&user) {
+                history.push(user);
+            }
+            history.push(Message::assistant(vec![ContentBlock::tool_use(id, "rest", args)]));
+            history.push(Message::user(vec![ContentBlock::tool_result(id, result, false)]));
+            daemon.save_history_cas(&req.session, history, generation)?;
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn local(
+        store: Arc<ArcStore>,
+        clock: Arc<dyn Clock>,
+        redactor: Arc<SecretRedactor>,
+        key: String,
+    ) -> Self {
+        Self {
+            store,
+            clock,
+            redactor,
+            key,
+            host: None,
+            reply: None,
+            owed: String::new(),
+        }
+    }
+
     pub(crate) fn new(
         daemon: &Daemon,
         store: Arc<ArcStore>,
@@ -92,20 +149,16 @@ impl Rest {
             push_line(evidence, &line);
             line
         };
-        if req.session == "habit:heartbeat" {
-            push_line(
-                evidence,
-                "If nothing surprising needs attention, rest with a reason rather than inventing work.",
-            );
-        }
         Self {
-            key: key.into(),
-            store,
-            redactor: daemon.redactor.clone(),
-            clock: daemon.clock.clone(),
             host: daemon.sense_host(),
             reply: req.reply_to.clone().filter(|_| req.trust >= Trust::Friend),
             owed,
+            ..Self::local(
+                store,
+                daemon.clock.clone(),
+                daemon.redactor.clone(),
+                key.into(),
+            )
         }
     }
 
@@ -177,14 +230,17 @@ impl ToolExecutor for Rest {
                 }
             }
         }
+        if !self.owed.is_empty() {
+            receipt["owed"] = json!(self.owed);
+            result.push_str(&format!("; {}", self.owed));
+        }
+        receipt["call_id"] = json!(call.id);
+        receipt["result"] = json!(self.redactor.redact(&result));
         if let Err(e) = self
             .store
             .record_rest(&self.key, &receipt, self.clock.now_ms())
         {
             return ToolOutcome::error(format!("Could not record rest: {e}"));
-        }
-        if !self.owed.is_empty() {
-            result.push_str(&format!("; {}", self.owed));
         }
         ToolOutcome::ok(result)
     }
