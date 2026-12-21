@@ -424,13 +424,7 @@ pub struct ModelResponse {
 
 impl ModelResponse {
     pub fn text(&self) -> String {
-        self.blocks
-            .iter()
-            .filter_map(|b| match b {
-                ContentBlock::Text { text, .. } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect()
+        crate::message::text_of(&self.blocks)
     }
 
     /// The turn as history stores it. Whitespace-only text is dropped (providers reject it), and

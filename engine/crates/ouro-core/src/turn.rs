@@ -5351,7 +5351,7 @@ fn is_legacy_proactive_outbound(msg: &Message) -> bool {
     rest.find(']').is_some_and(|end| end > 0)
 }
 
-fn is_proactive_outbound_message(msg: &Message) -> bool {
+pub(crate) fn is_proactive_outbound_message(msg: &Message) -> bool {
     msg.role == Role::Assistant
         && !msg.has_tool_use()
         && (msg.proactive_outbound || is_legacy_proactive_outbound(msg))
@@ -5683,7 +5683,7 @@ fn drive(
             }
             None => collect_response(stream),
         };
-        let response = match response_res {
+        let mut response = match response_res {
             Ok(resp) => resp,
             Err(err) => {
                 if let Some(fence) = dctx.ownership_fence
@@ -5703,21 +5703,22 @@ fn drive(
                 .attr("step", breaker.steps())
                 .attr("output_tokens", response.usage.output_tokens),
         );
-        let stop = response.stop.clone();
+        crate::message::keep_only_said(&mut response.blocks, continuing);
         let text = response.text();
+        // A deliberate marker, never a blank response: that one is retried below.
+        let silent = !continuing && !text.trim().is_empty() && crate::is_silent_reply(&text);
+        // Text after the marker was dropped, so a silent reply cut off there isn't continued.
+        let stop = if silent {
+            StopReason::EndTurn
+        } else {
+            response.stop.clone()
+        };
         let mut message = response.into_message();
         if message.id.is_none() {
             message.id = Some(format!("step_{}", random_hex(deps.rng, 8)));
         }
-        // Only a deliberate marker becomes a call. Preserve the blank-response retry below.
         let can_rest = cfg.rest_enabled;
-        if can_rest
-            && !continuing
-            && stop == StopReason::EndTurn
-            && !text.trim().is_empty()
-            && crate::is_silent_reply(&text)
-            && message.tool_uses().is_empty()
-        {
+        if can_rest && silent && message.tool_uses().is_empty() {
             message
                 .content
                 .retain(|b| !matches!(b, ContentBlock::Text { .. }));
