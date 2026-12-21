@@ -148,6 +148,7 @@ fn rest_ends_the_turn_and_other_sessions_can_see_why() {
     let model = Recording(Mutex::new(Vec::new()));
     let report = d.run_turn(&req, &model).unwrap();
     assert_eq!(model.0.lock().unwrap().len(), 1, "no second model call");
+    assert_eq!(report.to_json()["rest"]["reason"], "already answered");
     assert_eq!(report.status, "completed");
     assert!(ouro_core::is_silent_reply(&report.text) && report.delivered.is_empty());
     let arc = d.arc_store().unwrap();
@@ -373,6 +374,10 @@ fn rest_hook_receives_the_bound_chat_and_the_decision_even_without_a_tapback_tra
     });
     let report = d.run_turn(&req, &SyntheticModel).unwrap();
     assert!(ouro_core::is_silent_reply(&report.text));
+    assert!(
+        report.to_json()["rest"]["react"].is_null(),
+        "no tapback was delivered"
+    );
     let hook: serde_json::Value = serde_json::from_slice(&std::fs::read(log).unwrap()).unwrap();
     assert_eq!(hook["session_id"], "imessage:club");
     assert_eq!(hook["chat"]["conversation_id"], "club");

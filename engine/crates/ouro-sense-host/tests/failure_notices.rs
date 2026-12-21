@@ -306,9 +306,11 @@ fn recovering_seen(
         kept.lock()
             .unwrap()
             .push((req.clean_context, req.text.clone()));
+        // A silent recovery leaves quoted failures above the next real message.
+        let latest = req.text.rsplit("\n\n").next().unwrap_or_default();
         if req.clean_context {
             recover(&req.text)
-        } else if req.text.contains("fail") {
+        } else if latest.contains("fail") {
             TurnReply::Failed {
                 retryable: false,
                 outage: false,
@@ -316,7 +318,7 @@ fn recovering_seen(
                          400: messages.3.content.0: text content blocks must be non-empty"
                     .into(),
             }
-        } else if req.text.contains("snag") {
+        } else if latest.contains("snag") {
             TurnReply::Failed {
                 retryable: true,
                 outage: false,
@@ -400,6 +402,8 @@ fn a_group_recovery_that_stays_quiet_sends_nothing() {
     });
     assert!(rig.host.wait_idle(T));
     assert!(sent_to(&rec, GROUP).is_empty(), "nothing in the group");
+    let owed = rig.store.owed_in_chat("chat-dm", GROUP, 0).unwrap();
+    assert_eq!(owed.len(), 1, "a silent recovery keeps the original debt");
     assert_eq!(
         sent_to(&rec, OWNER_CHAT).len(),
         1,

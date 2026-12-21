@@ -430,6 +430,15 @@ impl Hooks {
         self.entries.iter().any(|e| e.spec.event == event)
     }
 
+    /// A command can report an event externally; a static hook cannot.
+    pub fn has_command(&self, event: HookEvent, subject: &str) -> bool {
+        self.entries.iter().any(|e| {
+            e.spec.event == event
+                && e.matcher.matches(subject)
+                && matches!(&e.spec.action, HookAction::Command { .. })
+        })
+    }
+
     /// What loading skipped, such as an event Ouro does not have or a hook type it cannot run.
     pub fn notes(&self) -> &[String] {
         &self.notes

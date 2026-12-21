@@ -274,7 +274,7 @@ pub(crate) fn turn_taking(
         |(s, target)| {
             let age = s
                 .at_ms
-                .map(|at| format!(" {} ago", crate::sense_checks::age(now.saturating_sub(at))))
+                .map(|at| format!(" {} ago", ouro_mind::now::ago(now.saturating_sub(at))))
                 .unwrap_or_default();
             let cue = match *target {
                 "you" => ": owed",

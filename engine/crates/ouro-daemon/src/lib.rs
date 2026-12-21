@@ -106,6 +106,7 @@ pub use providers::{
     DeferredLaneExecutor, LaneExecutorRegistry, build_lane_executor, lanes_share_executor,
     model_offer_diagnostics, parse_lane_fallbacks, provider_settings,
 };
+pub use rest::RestDecision;
 pub use schedule_tools::{
     HabitRunOutcome as ScheduledHabitRunOutcome, HabitRunner as DaemonHabitRunnerTrait,
     ScheduleTools,
@@ -287,6 +288,8 @@ pub struct TurnReport {
     pub events: Vec<String>,
     /// Messages this turn delivered with `send_message`, each confirmed by the tool's receipt.
     pub delivered: Vec<Delivered>,
+    /// Present only for a deliberate, recorded rest, including the legacy marker.
+    pub rest: Option<RestDecision>,
     /// Guidance [`Daemon::steer_turn`] queued after the turn's last step, so the turn never saw
     /// it (also reported as `steer_undelivered`): send it as a message. Always 0 for a turn on a
     /// caller's token, such as the sense host's, which settles its own.
@@ -311,6 +314,7 @@ impl TurnReport {
             "inbound_key": self.inbound_key,
             "events": self.events,
             "delivered": self.delivered.iter().map(Delivered::to_json).collect::<Vec<_>>(),
+            "rest": self.rest,
             "undelivered_guidance": self.undelivered_guidance,
         })
     }
@@ -1752,6 +1756,7 @@ fn report(key: &str, status: &str, text: &str) -> TurnReport {
         inbound_key: key.into(),
         events: Vec::new(),
         delivered: Vec::new(),
+        rest: None,
         undelivered_guidance: 0,
     }
 }
@@ -4442,7 +4447,14 @@ impl Daemon {
             return Ok(report(key, "completed", ouro_core::SILENT_REPLY));
         }
         let mut evidence = self.turn_evidence(req);
-        let rest = rest::Rest::new(self, shared.arc.clone(), req, key, &history, &mut evidence);
+        let rest = Arc::new(rest::Rest::new(
+            self,
+            shared.arc.clone(),
+            req,
+            key,
+            &history,
+            &mut evidence,
+        ));
         let chat_history = Arc::new(chat_history::ChatHistory::new(
             history.clone(),
             Arc::clone(&self.redactor),
@@ -4461,7 +4473,7 @@ impl Daemon {
         };
         let hooks = Arc::new(self.hooks()?);
         let active_tools: Arc<dyn ToolExecutor> = Arc::new(CompositeTools::new(vec![
-            Arc::new(rest),
+            rest.clone(),
             self.tools_with_subagents(
                 shared,
                 &hooks,
@@ -4586,6 +4598,7 @@ impl Daemon {
         looped.annotate(&mut report);
         // The loop's own history keeps every message of the turn, trimmed or not.
         report.delivered = deliveries(history.get(turn_start..).unwrap_or_default());
+        report.rest = rest.decision(&hooks);
         report.undelivered_guidance = undelivered;
         Ok(self.finish(&cfg, report))
     }
@@ -4882,16 +4895,16 @@ impl Daemon {
             Err(err) => return early_err(err),
         };
         let mut evidence = self.turn_evidence(req);
-        let rest = rest::Rest::new(
+        let rest = Arc::new(rest::Rest::new(
             self,
             shared.arc.clone(),
             req,
             &answer.checkpoint_id,
             &history,
             &mut evidence,
-        );
+        ));
         let active_tools: Arc<dyn ToolExecutor> = Arc::new(CompositeTools::new(vec![
-            Arc::new(rest),
+            rest.clone(),
             self.tools_with_subagents(
                 shared,
                 &hooks,
@@ -5000,6 +5013,7 @@ impl Daemon {
         let mut report = self.render("resume", outcome, 0);
         looped.annotate(&mut report);
         report.delivered = deliveries(history.get(turn_start..).unwrap_or_default());
+        report.rest = rest.decision(&hooks);
         report.undelivered_guidance = undelivered;
         DaemonResumeOutcome {
             disposition,
