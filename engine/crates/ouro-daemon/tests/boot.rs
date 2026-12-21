@@ -1136,6 +1136,19 @@ fn a_no_reply_answer_is_silence_the_agent_was_told_about() {
         runner.run(&turn("what does NO_REPLY mean?"), &mut |_| {}),
         TurnReply::Text("It's NO_REPLY, my word for silence.".into())
     );
+    let next = &model.requests()[1].messages;
+    let [(id, name, args)] = next[1].tool_uses()[..] else {
+        panic!("{next:?}")
+    };
+    assert_eq!(name, "rest");
+    assert!(
+        args["reason"]
+            .as_str()
+            .is_some_and(|r| !r.trim().is_empty())
+    );
+    assert!(
+        matches!(&next[2].content[0], ContentBlock::ToolResult { tool_use_id, is_error: false, .. } if tool_use_id == id)
+    );
     let system = &model.requests()[0].system[0].text;
     assert!(
         system.contains(&format!("reply with exactly {SILENT_REPLY}")),

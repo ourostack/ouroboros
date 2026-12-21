@@ -14,7 +14,8 @@
 
 use ouro_arc::{InboundEvent, SideEffectAttempt};
 use ouro_core::{
-    CancelToken, Clock, ManualClock, ModelError, ModelExecutor, ModelRequest, ModelStream, Trust,
+    CancelToken, Clock, ContentBlock, ManualClock, Message, ModelError, ModelExecutor,
+    ModelRequest, ModelStream, Trust,
 };
 use ouro_daemon::{Daemon, SyntheticModel, TurnRequest};
 use ouro_mind::prompt::{TURN_CONTEXT_CLOSE, turn_context_of};
@@ -132,6 +133,64 @@ impl ModelExecutor for Recording {
 fn turn_context(req: &ModelRequest) -> String {
     let block = req.messages.iter().rev().find_map(turn_context_of).unwrap();
     block.strip_suffix(TURN_CONTEXT_CLOSE).unwrap().to_string()
+}
+
+#[test]
+fn rest_ends_the_turn_and_other_sessions_can_see_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    inbound(&d, "E1", GROUP, SAM, Some("Book club"), "thanks");
+    let session = format!("imessage:{GROUP}");
+    let mut req = TurnRequest::new(&session, r#"/tool rest {"reason":"already answered"}"#);
+    req.transport = Some("imessage".into());
+    let model = Recording(Mutex::new(Vec::new()));
+    let report = d.run_turn(&req, &model).unwrap();
+    assert_eq!(model.0.lock().unwrap().len(), 1, "no second model call");
+    assert_eq!(report.status, "completed");
+    assert!(ouro_core::is_silent_reply(&report.text) && report.delivered.is_empty());
+    let arc = d.arc_store().unwrap();
+    let saved = arc.session_history_blob(&session).unwrap().unwrap();
+    let history: Vec<Message> = serde_json::from_str(&saved).unwrap();
+    let [(id, tool, args)] = history[1].tool_uses()[..] else {
+        panic!("{history:?}")
+    };
+    assert_eq!(
+        (tool, args),
+        ("rest", &json!({"reason":"already answered"}))
+    );
+    assert!(
+        matches!(&history[2].content[..], [ContentBlock::ToolResult {tool_use_id, content, is_error: false, ..}] if tool_use_id == id && content.contains("already answered"))
+    );
+    assert_eq!(history.len(), 3);
+    let journal = arc
+        .get_side_effect(&format!("rest:{}", report.inbound_key))
+        .unwrap()
+        .unwrap();
+    assert_eq!(journal.receipt.unwrap()["reason"], "already answered");
+
+    clock.advance(2 * MIN);
+    let mut peek = TurnRequest::new(
+        "imessage:chat-owner",
+        &format!("/tool peek_session {}", json!({"session": session})),
+    );
+    peek.trust = Trust::Family;
+    let model = Recording(Mutex::new(Vec::new()));
+    d.run_turn(&peek, &model).unwrap();
+    let seen = model.0.lock().unwrap();
+    let board = turn_context(&seen[0]);
+    assert!(
+        board.contains("rested in imessage group \"Book club\" 2m ago: already answered"),
+        "{board}"
+    );
+    let ContentBlock::ToolResult { content, .. } = &seen[1].messages.last().unwrap().content[0]
+    else {
+        panic!()
+    };
+    let result: serde_json::Value = serde_json::from_str(content).unwrap();
+    assert_eq!(result["last_rest"]["reason"], "already answered");
+    assert_eq!(result["sent_last_24h_newest_first"], json!([]));
 }
 
 #[test]
