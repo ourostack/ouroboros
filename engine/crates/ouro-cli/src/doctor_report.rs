@@ -45,6 +45,12 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: 
             probe_senses(&mut data, |id| client.ask_sense(id, "probe"));
         }
     }
+    if let Some(peers) = ouro_daemon::senses::peers::report(daemon) {
+        if !peers_line(&peers).ok {
+            data["ok"] = json!(false);
+        }
+        data["peers"] = peers;
+    }
     let status = crate::live_client_for(daemon.bundle().root())
         .and_then(|(_, c)| crate::live_status(&c).ok().or_else(|| c.health().ok()));
     let github: crate::doctor_build::Github = &crate::doctor_build::gh_api;
@@ -127,6 +133,56 @@ impl Line {
     pub fn to_json(&self) -> Value {
         json!({"area": self.area, "ok": self.ok, "says": self.says, "fix": self.fix, "actor": self.actor})
     }
+}
+
+/// The `peers` line: the A2A peers this agent watches on other machines. Red when one is dark,
+/// or when there is none, since then nobody on another machine notices this one go dark.
+fn peers_line(peers: &Value) -> Line {
+    let empty = Vec::new();
+    let list = peers["peers"].as_array().unwrap_or(&empty);
+    let named = |p: &Value| format!("{} on {}", text(&p["name"]), text(&p["host"]));
+    let dark: Vec<String> = list
+        .iter()
+        .filter(|p| p["dark"] == json!(true))
+        .map(named)
+        .collect();
+    if let Some(first) = list.iter().find(|p| p["dark"] == json!(true)) {
+        let host = text(&first["host"]);
+        return Line {
+            area: "peers".into(),
+            ok: false,
+            says: format!(
+                "dark: {}; its agent card hasn't answered for 3 minutes or more",
+                dark.join(", ")
+            ),
+            fix: Some(format!(
+                "check `{host}` is up (`tailscale ping {host}`); if Housesitter keeps it, `housesitter status {host}` shows its screen and the recovery step"
+            )),
+            actor: Some("agent-runnable".into()),
+        };
+    }
+    let elsewhere = |p: &&Value| {
+        !matches!(
+            p["host"].as_str(),
+            Some("127.0.0.1" | "localhost" | "[::1]")
+        )
+    };
+    if !list.iter().any(|p| elsewhere(&p)) {
+        return Line {
+            area: "peers".into(),
+            ok: false,
+            says: "no A2A peer on another machine, so no agent on another machine notices if this one goes dark".into(),
+            fix: Some("add an agent on another machine, with its `url`, to `state/senses/a2a/peers.json`, and have it list this agent too".into()),
+            actor: Some("agent-runnable".into()),
+        };
+    }
+    Line::green(
+        "peers",
+        format!(
+            "watching {}",
+            list.iter().map(named).collect::<Vec<_>>().join(", ")
+        ),
+    )
 }
 
 fn text(v: &Value) -> String {
@@ -237,6 +293,10 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
                 actor: Some("agent-runnable".into()),
             });
         }
+    }
+
+    if data["peers"].is_object() {
+        out.push(peers_line(&data["peers"]));
     }
 
     // A send with no receipt is already red on its sense's line; one problem, one red line.
@@ -532,5 +592,49 @@ mod tests {
         let printed = render("butler", &lines(&d));
         assert_eq!(printed[0], "butler: all green");
         assert_eq!(printed[3], "  bundle  green  loads cleanly");
+    }
+
+    #[test]
+    fn the_peers_line_is_red_when_one_is_dark_or_none_is_on_another_machine() {
+        let with = |peers: Value| {
+            let mut d = data();
+            d["peers"] = json!({"peers": peers});
+            lines(&d).into_iter().find(|l| l.area == "peers").unwrap()
+        };
+        let ok = with(json!([
+            {"name": "Ouroboros", "host": "aris-mac-mini", "dark": false},
+            {"name": "Butler", "host": "sanctuary", "dark": false},
+        ]));
+        assert!(ok.ok);
+        assert_eq!(
+            ok.says,
+            "watching Ouroboros on aris-mac-mini, Butler on sanctuary"
+        );
+
+        let dark = with(json!([
+            {"name": "Ouroboros", "host": "aris-mac-mini", "dark": true},
+            {"name": "Butler", "host": "sanctuary", "dark": false},
+        ]));
+        assert!(!dark.ok);
+        assert!(dark.says.starts_with("dark: Ouroboros on aris-mac-mini;"));
+        assert!(
+            dark.fix
+                .unwrap()
+                .contains("`housesitter status aris-mac-mini`")
+        );
+        assert_eq!(dark.actor.as_deref(), Some("agent-runnable"));
+
+        for alone in [
+            json!([]),
+            json!([{"name": "me", "host": "127.0.0.1", "dark": false}]),
+        ] {
+            let line = with(alone);
+            assert!(!line.ok);
+            assert!(line.says.contains("no agent on another machine notices"));
+        }
+        assert!(
+            !lines(&data()).iter().any(|l| l.area == "peers"),
+            "no line without the A2A sense"
+        );
     }
 }
