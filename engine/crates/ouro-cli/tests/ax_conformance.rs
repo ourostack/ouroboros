@@ -134,6 +134,7 @@ fn help_json_conforms_to_ouro_ax_catalog_schema() {
         "bundle inspect",
         "migrate-arc",
         "db compact",
+        "ax usage",
         "senses",
         "approvals",
         "mcp-serve",
@@ -257,6 +258,54 @@ fn every_standard_command_emits_valid_single_line_ax_outcome() {
     let bad_cmp = call(&["db", "compact", "--bundle", b, "--retain-days", "nope"]);
     assert_eq!(bad_cmp.exit, EXIT_USAGE);
     assert_one_line_error_with_fix(&bad_cmp);
+
+    // 4c. ax usage: the live census, with declared tools nobody used at 0
+    {
+        let store = std::sync::Arc::new(ouro_arc::ArcStore::open_bundle(&root).unwrap());
+        let ledger = ouro_daemon::surface_usage::UsageLedger::new(store);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let shell = ouro_daemon::surface_usage::Surface {
+            kind: "tool".into(),
+            name: "shell".into(),
+        };
+        ledger.record(now, &shell, "s1", false);
+        ledger.record(now + 1, &shell, "s1", true);
+    }
+    let usage = call(&["ax", "usage", "--bundle", b, "--days", "7", "--json"]);
+    assert_eq!(usage.exit, EXIT_DONE);
+    let v = assert_valid_ax_outcome(&usage);
+    assert_eq!(v["action"], "ax usage");
+    assert_eq!(v["data"]["days"], 7);
+    let surfaces = v["data"]["surfaces"].as_array().unwrap();
+    let shell = surfaces.iter().find(|s| s["name"] == "shell").unwrap();
+    assert_eq!(
+        (shell["calls"].clone(), shell["errors"].clone()),
+        (json!(2), json!(1))
+    );
+    assert!(
+        surfaces
+            .iter()
+            .any(|s| s["kind"] == "tool" && s["calls"] == 0),
+        "declared tools nobody used must show at 0: {v}"
+    );
+    assert!(
+        surfaces
+            .iter()
+            .any(|s| s["kind"] == "cli" && s["name"] == "ax-usage"),
+        "CLI commands are declared surfaces too: {v}"
+    );
+    // With no daemon running, the CLI never writes the database to count itself.
+    let compact = surfaces
+        .iter()
+        .find(|s| s["kind"] == "cli" && s["name"] == "db-compact")
+        .unwrap();
+    assert_eq!(compact["calls"], 0, "{v}");
+    let bad_usage = call(&["ax", "usage", "--bundle", b, "--days", "soon"]);
+    assert_eq!(bad_usage.exit, EXIT_USAGE);
+    assert_one_line_error_with_fix(&bad_usage);
 
     // 5. senses (read, --pause, --resume)
     let sen = call(&["senses", "--bundle", b, "--json"]);
@@ -551,6 +600,23 @@ fn binary_up_status_senses_run_turn_and_down_lifecycle_over_loopback_api() {
     assert!(paused.status.success());
     let p_json: Value = serde_json::from_slice(&paused.stdout).unwrap();
     assert_eq!(p_json["data"]["paused"], true);
+
+    // Each command the CLI ran was counted by the live daemon, including `ax usage` itself.
+    let usage = run_bin(&["ax", "usage", "--bundle", b, "--json"]);
+    assert!(usage.status.success());
+    let usage_json: Value = serde_json::from_slice(&usage.stdout).unwrap();
+    let counted = |name: &str| {
+        usage_json["data"]["surfaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["kind"] == "cli" && s["name"] == name)
+            .map(|s| s["calls"].as_u64().unwrap())
+            .unwrap_or(0)
+    };
+    assert_eq!(counted("status"), 1, "{usage_json}");
+    assert_eq!(counted("run-turn"), 1, "{usage_json}");
+    assert!(counted("senses") >= 1, "{usage_json}");
 
     // `down` cleanly shuts down daemon and flushes snapshots!
     let down = run_bin(&["down", "--bundle", b, "--json"]);

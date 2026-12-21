@@ -24,6 +24,7 @@ pub mod scheduler;
 pub mod sense_bridge;
 pub mod sense_checks;
 pub mod steering;
+pub mod surface_usage;
 pub mod synthetic;
 pub mod tools;
 pub mod upkeep;
@@ -52,7 +53,7 @@ use ouro_core::redact::SecretRedactor;
 use ouro_core::subagent::{
     DEFAULT_SUBAGENT_MAX_STEPS, DEFAULT_SUBAGENT_MAX_TOKENS, DEFAULT_SUBAGENT_TIMEOUT_MS,
 };
-use ouro_core::telemetry::{EchoSink, Level, MemorySink, TelemetryEvent, TelemetrySink};
+use ouro_core::telemetry::{EchoSink, Level, TelemetryEvent, TelemetrySink};
 use ouro_core::turn::{
     ApprovalDisposition, HistoryCommitError, HistoryOwnershipFence, TurnConfig, TurnDeps,
     TurnError, TurnObserver, TurnOutcome, resume_turn_durable, run_turn_observed,
@@ -575,7 +576,7 @@ pub struct Daemon {
     workspace_root: PathBuf,
     clock: Arc<dyn Clock>,
     redactor: Arc<SecretRedactor>,
-    sink: Arc<MemorySink>,
+    sink: Arc<surface_usage::LedgerSink>,
     /// Probed lazily on first tool/doctor use so cold daemon boot stays fast.
     sandbox: OnceLock<Arc<Sandbox>>,
     credentials: Arc<CredentialManager>,
@@ -1749,7 +1750,7 @@ impl Daemon {
             Arc::clone(&credentials),
             Arc::clone(&redactor),
         ));
-        let sink = Arc::new(MemorySink::default());
+        let sink = Arc::new(surface_usage::LedgerSink::default());
         let sense_host = Arc::new(Mutex::new(None));
         Ok(Self {
             watcher: Mutex::new(BundleWatcher::new(bundle.clone())),
@@ -2003,6 +2004,8 @@ impl Daemon {
             return Ok(s);
         }
         let arc = Arc::new(ArcStore::open_bundle(self.bundle().root())?);
+        self.sink
+            .attach(surface_usage::UsageLedger::new(Arc::clone(&arc)));
         // Refresh `bundle-meta.json` `runtimeVersion` non-destructively.
         let _ = update_bundle_runtime_version(self.bundle().root(), ENGINE_VERSION);
 

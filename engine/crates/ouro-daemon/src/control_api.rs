@@ -1024,6 +1024,42 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq) -> HttpResp {
             let session = state.daemon.canonical_session(&asked).into_owned();
             HttpResp::json(200, "OK", &cancel_turn(state, &session))
         }
+        ("POST", ["v1", "usage"]) => {
+            let body = match parse_json_body(&req.body) {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let text = |k: &str| {
+                body.get(k)
+                    .and_then(Value::as_str)
+                    .filter(|v| !v.is_empty())
+            };
+            let (Some(kind), Some(surface), Some(ok)) = (
+                text("kind"),
+                text("surface"),
+                body.get("ok").and_then(Value::as_bool),
+            ) else {
+                return HttpResp::err(
+                    400,
+                    "Bad Request",
+                    "invalid_usage",
+                    "a surface use needs `kind` and `surface` (non-empty strings) and `ok` (true or false); `session` is optional",
+                );
+            };
+            state.daemon.telemetry_sink().emit(
+                TelemetryEvent::new(
+                    "control",
+                    "surface_use",
+                    Level::Debug,
+                    state.daemon.clock().now_ms(),
+                )
+                .attr("kind", kind)
+                .attr("surface", surface)
+                .attr("ok", ok)
+                .attr("session_id", text("session").unwrap_or("")),
+            );
+            HttpResp::json(200, "OK", &json!({"ok": true}))
+        }
         ("POST", ["v1", "backup"]) => {
             let body = match parse_json_body(&req.body) {
                 Ok(b) => b,
@@ -2272,6 +2308,20 @@ impl ControlClient {
         expect_200(self.post_turn("/v1/backup", &body))
     }
 
+    /// Counts one use of an agent-facing surface in the daemon's usage ledger.
+    pub fn record_use(
+        &self,
+        kind: &str,
+        surface: &str,
+        ok: bool,
+        session: &str,
+    ) -> std::result::Result<Value, String> {
+        expect_200(self.post(
+            "/v1/usage",
+            &json!({"kind": kind, "surface": surface, "ok": ok, "session": session}),
+        ))
+    }
+
     pub fn obligations(&self) -> std::result::Result<Value, String> {
         expect_200(self.get("/v1/obligations"))
     }
@@ -2694,6 +2744,32 @@ mod tests {
         }
         assert!(!backups(&root).exists());
         server.shutdown();
+    }
+
+    #[test]
+    fn a_surface_use_posted_by_the_cli_lands_in_the_usage_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_root, clock, daemon, server) = serve(dir.path());
+        let client = server.client();
+        client.record_use("cli", "status", true, "cli").unwrap();
+        client.record_use("cli", "status", false, "cli").unwrap();
+        let store = daemon.arc_store().unwrap();
+        let report = crate::surface_usage::usage_report(
+            &store,
+            ouro_core::Clock::now_ms(clock.as_ref()),
+            1,
+            &[],
+        )
+        .unwrap();
+        let status = report.iter().find(|u| u.name == "status").unwrap();
+        assert_eq!(
+            (status.kind.as_str(), status.calls, status.errors),
+            ("cli", 2, 1)
+        );
+
+        let (code, reply) = client.post("/v1/usage", &json!({"kind": "cli"})).unwrap();
+        assert_eq!(code, 400, "{reply}");
+        assert_eq!(reply["error"]["code"], "invalid_usage");
     }
 
     #[test]

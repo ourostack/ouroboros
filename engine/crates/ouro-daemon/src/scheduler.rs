@@ -43,7 +43,7 @@ use ouro_arc::{
 use ouro_core::hooks::Hooks;
 use ouro_core::policy::PolicyEngine;
 use ouro_core::redact::SecretRedactor;
-use ouro_core::telemetry::{Level, MemorySink, TelemetryEvent, TelemetrySink};
+use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_core::turn::{TurnConfig, TurnDeps, TurnObserver, TurnOutcome, run_turn_observed};
 use ouro_core::{
     CancelToken, Clock, Message, ModelExecutor, OsRng, SystemBlock, ToolExecutor, Trust, random_hex,
@@ -1656,7 +1656,7 @@ pub(crate) struct LiveHabitRunner {
     pub(crate) store: Arc<ArcStore>,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) redactor: Arc<SecretRedactor>,
-    pub(crate) sink: Arc<MemorySink>,
+    pub(crate) sink: Arc<crate::surface_usage::LedgerSink>,
     pub(crate) policy: PolicyEngine,
     pub(crate) session_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     pub(crate) lanes: Arc<Mutex<Option<LaneExecutorRegistry>>>,

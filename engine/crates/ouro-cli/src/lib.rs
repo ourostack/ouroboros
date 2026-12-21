@@ -33,6 +33,7 @@ use ouro_arc::{ArcStore, ExportOptions, bundle_db_path};
 use ouro_core::policy::ApprovalAnswer;
 use ouro_core::{ModelExecutor, OsRng, Trust, random_hex};
 use ouro_daemon::credentials::{CredentialLookup, CredentialSource};
+use ouro_daemon::surface_usage::{Surface, usage_report};
 use ouro_daemon::{
     ControlClient, ControlConfig, ControlServer, Daemon, DaemonError, SYNTHETIC_PROVIDER,
     SchedulerConfig, SenseSocketServer, SyntheticModel, TurnRequest, build_sense_host,
@@ -384,6 +385,22 @@ const COMMANDS: &[Command] = &[
         ],
         refusals: &["bundle_unreadable", "arc_store_error"],
         example: "ouro-v2 migrate-arc --export --prune-stale --json",
+    },
+    Command {
+        name: "ax usage",
+        aliases: &[],
+        summary: "Show how this agent used each of its surfaces (tools, MCP tools, CLI commands, skills, prompt sections): calls, errors, retries, abandonments and time to success, least-used first",
+        effect: AxEffect::Private,
+        read_only: true,
+        protocol: false,
+        args: &[],
+        flags: &[
+            BUNDLE,
+            AGENT,
+            Flag::str_opt("days", "Days of usage to count, today included (default: 30)"),
+        ],
+        refusals: &["bundle_unreadable", "arc_store_error"],
+        example: "ouro-v2 ax usage --agent me --days 30 --json",
     },
     Command {
         name: "db compact",
@@ -3436,6 +3453,97 @@ fn execute(
                 }
             }
         },
+        "ax usage" => {
+            let days: u64 = match flag(p, "days") {
+                None => 30,
+                Some(raw) => raw
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|d| *d > 0)
+                    .ok_or_else(|| Usage {
+                        thing: "--days".into(),
+                        problem: format!("`{raw}` is not a whole number of days above 0"),
+                        fix: format!(
+                            "pass a number of days, e.g. `{TOOL_NAME} ax usage --days 30 --json`"
+                        ),
+                        valid: vec!["7".into(), "30".into(), "90".into()],
+                    })?,
+            };
+            let mut declared: Vec<Surface> = daemon
+                .tool_descriptors()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|d| Surface {
+                    kind: "tool".into(),
+                    name: d.name,
+                })
+                .collect();
+            declared.extend(COMMANDS.iter().map(|c| Surface {
+                kind: "cli".into(),
+                name: c.name.into(),
+            }));
+            let db_path = bundle_db_path(daemon.bundle().root());
+            let report = if db_path.is_file() {
+                ArcStore::open(&db_path).and_then(|store| {
+                    usage_report(&store, daemon.clock().now_ms(), days, &declared)
+                })
+            } else {
+                Ok(Vec::new())
+            };
+            match report {
+                Ok(surfaces) => {
+                    let unused = surfaces.iter().filter(|u| u.calls == 0).count();
+                    let failing = surfaces.iter().filter(|u| u.errors > 0).count();
+                    let text = format!(
+                        "ax usage {agent}: {} surface(s) over {days} day(s); {unused} unused, {failing} with errors",
+                        surfaces.len()
+                    );
+                    let mut out = OutcomeBuilder::done("ax usage", &text);
+                    out.target = Some(AxRef {
+                        kind: "bundle".into(),
+                        id: agent,
+                        name: None,
+                    });
+                    out.postcondition = Postcondition {
+                        checked: true,
+                        holds: Some(true),
+                        how: "read the usage ledger in state/ouro.db and joined it with the declared tools and commands".into(),
+                    };
+                    out.data = Some(json!({ "days": days, "surfaces": surfaces }));
+                    ExecResult::Outcome {
+                        outcome: Box::new(out),
+                        text,
+                    }
+                }
+                Err(e) => {
+                    let o = OutcomeBuilder::failed(
+                        "ax usage",
+                        AxErrorShape {
+                            code: "arc_store_error".into(),
+                            exit: EXIT_ERROR,
+                            thing: "ax usage".into(),
+                            problem: e.to_string(),
+                            fix: Some(format!(
+                                "check `{}` opens with `{TOOL_NAME} doctor --json`, then retry",
+                                db_path.display()
+                            )),
+                            actor: Some("agent-runnable".into()),
+                            valid: None,
+                            detail: None,
+                        },
+                    );
+                    let text = o
+                        .error
+                        .as_ref()
+                        .map(|s| error_line(TOOL_NAME, s))
+                        .unwrap_or_default();
+                    ExecResult::Outcome {
+                        outcome: Box::new(o),
+                        text,
+                    }
+                }
+            }
+        }
         "db compact" => {
             let retain_days: u32 = match flag(p, "retain-days") {
                 None => 30,
@@ -4357,7 +4465,7 @@ pub fn run_with(args: &[String], stdin: &mut dyn Read, stdout: Stdout) -> Output
         Ok(p) => p,
         Err(u) => return usage_output(u, json_mode),
     };
-    match execute(&parsed, stdin, stdout) {
+    let out = match execute(&parsed, stdin, stdout) {
         Ok(ExecResult::ProtocolDone) => Output {
             stdout: String::new(),
             stderr: String::new(),
@@ -4370,7 +4478,31 @@ pub fn run_with(args: &[String], stdin: &mut dyn Read, stdout: Stdout) -> Output
         },
         Ok(ExecResult::Outcome { outcome, text }) => render_outcome(&outcome, text, parsed.json),
         Err(u) => usage_output(u, parsed.json),
+    };
+    record_cli_use(&parsed, out.exit);
+    out
+}
+
+/// Counts this command in the bundle's usage ledger (`ouro-v2 ax usage`): a refusal or
+/// failure is an error; a command that ran and reported findings worked. The running daemon
+/// is the ledger's one writer, so with no daemon up the use goes uncounted and the CLI never
+/// writes the database itself.
+fn record_cli_use(p: &Parsed, exit: i32) {
+    if p.command == "help" {
+        return;
     }
+    let Some(desc) = resolve_bundle_dir(p)
+        .ok()
+        .and_then(|dir| read_descriptor(&dir))
+    else {
+        return;
+    };
+    let _ = ControlClient::from_descriptor(&desc).record_use(
+        "cli",
+        &p.command,
+        matches!(exit, EXIT_DONE | EXIT_FINDINGS),
+        "cli",
+    );
 }
 
 #[cfg(test)]
