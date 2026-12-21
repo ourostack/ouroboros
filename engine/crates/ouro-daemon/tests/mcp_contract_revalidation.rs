@@ -375,6 +375,7 @@ fn mock_entry(
             cwd: None,
         },
         require_approval,
+        sampling: false,
     }
 }
 

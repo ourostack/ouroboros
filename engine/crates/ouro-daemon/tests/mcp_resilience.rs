@@ -176,6 +176,7 @@ fn mock_entry(name: &str, dir: &Path, mode: &str) -> McpServerEntry {
             cwd: None,
         },
         require_approval: false,
+        sampling: false,
     }
 }
 

@@ -140,6 +140,12 @@ Key runtime guarantees:
   - `readOnlyHint: true` → `(Effect::Read, confirm: false)` (still requires `Trust::Friend` at execution).
   - `destructiveHint: true` (when not read-only) → `(Effect::Consequential, confirm: requireApproval)` (defaults `requireApproval` to `false` so Friend/Family can use routine browser/workspace MCP tools without approval spam; set `"requireApproval": true` per server to require digest-bound human approval).
   - Unannotated / non-destructive → `(Effect::Write, confirm: false)`.
+- **Sampling (`"sampling": true`, off by default):** A server with this key may send `sampling/createMessage` to think with the agent's own model, without holding a provider or key of its own. Ouro answers it on the inner lane's model, at low effort when the request's `intelligencePriority` is below 0.5, and caps `maxTokens` at 8,000. Servers without the key are refused.
+- **Living relationships (a server named `friends`):** When the bundle runs [@ouro.bot/friends](https://github.com/ourostack/friends) as `friends`, each sense turn is observed (the person's message before the turn, and what the agent delivered after it), and the turn's context carries friends' `perceive` picture of the room: who's here and their local time, whose turn it is, and the agent's impressions of each person. Give it `"sampling": true` so `reflect` can think with the agent's model:
+
+  ```json
+  "friends": {"command": "npx", "args": ["-y", "@ouro.bot/friends", "--dir", "friends"], "sampling": true}
+  ```
 
 ### Serving MCP & ACP
 
