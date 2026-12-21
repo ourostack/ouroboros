@@ -196,6 +196,7 @@ impl Relay {
         let token_file = match sense.settings.get("tokenFile").and_then(Value::as_str) {
             Some(path) => PathBuf::from(path),
             None => std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
                 .map(PathBuf::from)?
                 .join(".ouro-cli/v2")
                 .join(&agent.name)
