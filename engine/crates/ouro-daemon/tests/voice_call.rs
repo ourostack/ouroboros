@@ -4,14 +4,17 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use ouro_arc::{SideEffectStatus, TurnStatus};
 use ouro_core::{ModelExecutor, Trust};
+use ouro_daemon::nerves::sense_checks::check_senses;
 use ouro_daemon::{Daemon, SyntheticModel, TurnRequest, build_sense_host, ensure_sense_token};
 use ouro_mind::LaneName;
 use ouro_sense_host::host::Host;
 use ouro_sense_sdk::transport::{Connection, duplex};
 use ouro_sense_sdk::{
-    ActionName, ActionRequest, ActionResult, Capabilities, ClientConfig, DeliveryReceipt, NullSink,
-    OutboundParams, RpcError, SenseClient, SenseHandler, code,
+    ActionName, ActionRequest, ActionResult, Capabilities, ClientConfig, ContentBlock,
+    DeliveryReceipt, InboundParams, NullSink, OutboundParams, RpcError, SenseClient, SenseHandler,
+    code,
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -31,11 +34,12 @@ fn write(root: &Path, rel: &str, text: &str) {
 struct Phone {
     asked: Mutex<Vec<Value>>,
     answer: Mutex<Result<Value, RpcError>>,
+    refusal: Mutex<RpcError>,
 }
 
 impl SenseHandler for Phone {
     fn outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
-        Err(RpcError::new(code::UNSUPPORTED, "not in this test"))
+        Err(self.refusal.lock().unwrap().clone())
     }
 
     fn execute_action(&self, req: &ActionRequest) -> ActionResult {
@@ -106,6 +110,7 @@ impl World {
         let phone = Arc::new(Phone {
             asked: Mutex::new(Vec::new()),
             answer: Mutex::new(Ok(json!({}))),
+            refusal: Mutex::new(RpcError::new(code::UNSUPPORTED, "not in this test")),
         });
         let actions = actions.iter().map(|a| a.as_str().to_string()).collect();
         let plugin = connect(&host, &token, Arc::clone(&phone), actions);
@@ -174,6 +179,77 @@ fn tool_results(v: &Value, out: &mut Vec<(bool, String)>) {
         Value::Array(items) => items.iter().for_each(|x| tool_results(x, out)),
         _ => {}
     }
+}
+
+#[test]
+fn a_reply_after_hangup_is_resolved_without_a_receipt_or_a_resend() {
+    let w = World::new(&[]);
+    let host = w.daemon.sense_host().unwrap();
+    let live = json!({"senses": [{"id": "voice", "connected": true}]});
+    let reply = |id: &str, refusal: RpcError| {
+        *w.phone.refusal.lock().unwrap() = refusal;
+        w.plugin
+            .as_ref()
+            .unwrap()
+            .send_inbound(&InboundParams {
+                idempotency_key: id.into(),
+                transport: "voice_pstn".into(),
+                conversation_id: id.into(),
+                thread_id: None,
+                sender_external_id: "caller".into(),
+                sent_at: 1,
+                content_blocks: vec![ContentBlock::Text { text: "Hi".into() }],
+                attachments: vec![],
+                transport_meta: Value::Null,
+            })
+            .unwrap();
+        assert!(host.wait_idle(WAIT));
+        let key = format!("voice:voice_pstn:{id}");
+        let store = host.store();
+        assert_eq!(
+            store.turn_attempt(&key).unwrap().unwrap().status,
+            TurnStatus::Completed
+        );
+        store
+            .get_side_effect(&format!("out:{key}:1"))
+            .unwrap()
+            .unwrap()
+    };
+
+    let mut ended = RpcError::new(
+        code::TERMINAL,
+        "The call ended before the reply could be spoken.",
+    );
+    ended.data = Some(json!({"reason": "call_ended"}));
+    let row = reply("late", ended.clone());
+    assert_eq!(row.status, SideEffectStatus::Cleared);
+    assert_eq!(row.attempts, 1);
+    assert!(row.resolved_at_ms.is_some() && row.receipt.is_none());
+    assert!(host.take_alerts().is_empty());
+    let voice = &check_senses(&w.daemon, Some(&live))[0];
+    assert!(voice.ok(), "{voice:?}");
+    assert_eq!(voice.activity.last_reply_ms, None);
+    assert_eq!(voice.activity.unconfirmed_sends, 0);
+
+    for _ in 0..2 {
+        let error = host
+            .send_proactive("voice", "late", "Bye", "direct")
+            .unwrap_err();
+        assert!(error.contains("call ended"), "{error}");
+    }
+    let direct = host.store().get_side_effect("direct").unwrap().unwrap();
+    assert_eq!(direct.status, SideEffectStatus::Cleared);
+    assert_eq!(direct.attempts, 1);
+    assert!(direct.receipt.is_none());
+
+    // Identical wording without the sense's explicit evidence is still ambiguous.
+    ended.data = None;
+    assert_eq!(reply("uncertain", ended).status, SideEffectStatus::Unknown);
+    let voice = &check_senses(&w.daemon, Some(&live))[0];
+    assert_eq!(voice.activity.unconfirmed_sends, 1);
+    let problem = voice.problem.as_ref().unwrap();
+    assert_eq!(problem.code, "sense_sends_unconfirmed");
+    assert!(!problem.fix.contains("resend"), "{}", problem.fix);
 }
 
 #[test]

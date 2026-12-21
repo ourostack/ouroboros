@@ -309,6 +309,48 @@ fn approval_runner() -> Arc<FnRunner> {
 }
 
 #[test]
+fn only_voice_can_confirm_a_hangup() {
+    let rig = rig_with(echo_runner(), |_| {});
+    let (client, rec) = connected(&rig, text_caps());
+    *rec.refusal.lock().unwrap() = Some(RpcError::call_ended());
+    client.send_inbound(&dm("unrelated", "Hello")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let row = rig
+        .store
+        .get_side_effect("out:chat:chat-dm:unrelated:1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status, SideEffectStatus::Unknown);
+    client.shutdown();
+}
+
+#[test]
+fn a_spoken_approval_after_hangup_is_neither_delivered_nor_retried() {
+    let rig = rig_with(approval_runner(), |_| {});
+    let (client, rec) = connect(&rig.host, "voice", "tok-voice", text_caps());
+    assert!(client.wait_connected(T));
+    *rec.refusal.lock().unwrap() = Some(RpcError::call_ended());
+    let msg = inbound("phone", "ended", "+15550100", "approval", "deploy it");
+    client.send_inbound(&msg).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let row = rig
+        .store
+        .get_side_effect("out:voice:phone:approval:1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status, SideEffectStatus::Cleared);
+    assert!(row.receipt.is_none());
+    assert!(
+        rig.store
+            .side_effect_payload("decisions:delivered:cp1")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(rec.texts().len(), 1);
+    client.shutdown();
+}
+
+#[test]
 fn composed_ui_degrades_to_numbered_text_and_back_to_a_card() {
     let rig = rig_with(approval_runner(), |_| {});
     let (client, rec) = connected(&rig, text_caps());
@@ -1096,6 +1138,38 @@ fn counting_runner(
     let r = runs.clone();
     let runner = FnRunner::new(move |req, _| reply(r.fetch_add(1, Ordering::SeqCst), &req.text));
     (runner, runs)
+}
+
+#[test]
+fn a_crash_after_a_hangup_refusal_does_not_replay_the_call() {
+    let (runner, runs) = counting_runner(|_, _| TurnReply::Text("Too late".into()));
+    let rig = rig_with(runner, |_| {});
+    let msg = inbound("phone", "c1", "+15550100", "late", "Goodbye");
+    let key = journal_turn(&rig, "voice", &msg);
+    rig.store.begin_turn(&key, 1, now_ms()).unwrap();
+    let out = format!("out:{key}:1");
+    seed_attempted(&rig, &out, "phone", false);
+    rig.store
+        .record_refusal(&out, Some(&key), now_ms())
+        .unwrap();
+    assert_eq!(turn_status(&rig, &key), Some(TurnStatus::Completed));
+    let recovery = rig.store.recover_incomplete(1).unwrap();
+    assert!(recovery.abandoned.is_empty() && recovery.replay.is_empty());
+
+    let (client, rec) = connect(&rig.host, "voice", "tok-voice", text_caps());
+    assert!(client.wait_connected(T));
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
+    assert!(rec.texts().is_empty());
+    assert!(
+        rig.store
+            .get_side_effect(&out)
+            .unwrap()
+            .unwrap()
+            .receipt
+            .is_none()
+    );
+    client.shutdown();
 }
 
 #[test]

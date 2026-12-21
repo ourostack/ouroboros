@@ -1,0 +1,1 @@
+When a call ends before a reply can play, Voice records that the reply didn’t reach the caller. `ouro-v2 doctor` still flags uncertain voice replies and points you to the call log instead of asking you to resend.

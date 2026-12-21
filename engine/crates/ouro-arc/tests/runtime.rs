@@ -272,6 +272,34 @@ fn attempt<'a>(key: &'a str, idem: bool, reconcile: bool) -> SideEffectAttempt<'
 }
 
 #[test]
+fn a_refused_retry_cannot_rule_out_an_earlier_delivery() {
+    let b = bundle();
+    let s = store_in(b.path());
+    let payload = json!({"params": {"conversation_id": "ended", "content_blocks": [{"kind":"text","text":"Hi"}]}});
+    s.record_inbound(&inbound("call", &payload), 98).unwrap();
+    s.begin_turn("call", 1, 99).unwrap();
+    s.begin_side_effect(&attempt("reply", true, false), 100)
+        .unwrap();
+    // Recovery reaches the model's attempt limit before the outbound retry runs.
+    assert_eq!(s.recover_incomplete(1).unwrap().abandoned, ["call"]);
+    assert_eq!(s.owed_inbound(0).unwrap().len(), 1);
+    s.retry_with_same_key("reply", 101).unwrap();
+    assert_eq!(
+        s.record_refusal("reply", Some("call"), 102).unwrap(),
+        SideEffectStatus::Unknown
+    );
+    assert!(s.owed_inbound(0).unwrap().is_empty());
+    assert!(s.recover_side_effects(103).unwrap().is_empty());
+    s.record_receipt("reply", &json!({"id": "late"}), 104)
+        .unwrap();
+    assert!(s.record_refusal("reply", None, 105).is_err());
+    assert_eq!(
+        s.get_side_effect("reply").unwrap().unwrap().status,
+        SideEffectStatus::Receipt
+    );
+}
+
+#[test]
 fn attempted_without_receipt_is_never_blindly_retried() {
     let b = bundle();
     let s = store_in(b.path());

@@ -110,7 +110,7 @@ pub enum SideEffectStatus {
     Attempted,
     Receipt,
     Unknown,
-    /// Reconciliation or the operator confirmed the effect did not happen; re-attempt is safe.
+    /// The target, reconciliation or the operator confirmed the effect did not happen.
     Cleared,
 }
 
@@ -334,6 +334,15 @@ fn require_side_effect(tx: &Tx<'_>, key: &str) -> Result<SideEffectRecord> {
         kind: "side_effect_journal".into(),
         id: key.into(),
     })
+}
+
+// A cleared effect normally permits another attempt. A target's terminal refusal does not.
+fn terminal_refusal(tx: &Tx<'_>, key: &str) -> Result<bool> {
+    Ok(tx.conn().query_row(
+        "SELECT EXISTS(SELECT 1 FROM control_flags WHERE name = ?1 AND value = 1)",
+        [format!("refused:{key}")],
+        |row| row.get(0),
+    )?)
 }
 
 fn not_allowed(key: &str, rec: &SideEffectRecord, wanted: &str) -> ArcError {
@@ -621,7 +630,10 @@ impl ArcStore {
                         Some(rec) if rec.digest != a.digest => Err(ArcError::DigestMismatch {
                             key: a.idempotency_key.into(),
                         }),
-                        Some(rec) if rec.status == SideEffectStatus::Cleared => {
+                        Some(rec)
+                            if rec.status == SideEffectStatus::Cleared
+                                && !terminal_refusal(tx, a.idempotency_key)? =>
+                        {
                             if stored.payload != *payload {
                                 return Ok(SideEffectWithPayloadOutcome::PayloadConflict {
                                     stored,
@@ -681,7 +693,10 @@ impl ArcStore {
                     Some(rec) if rec.digest != a.digest => Err(ArcError::DigestMismatch {
                         key: a.idempotency_key.into(),
                     }),
-                    Some(rec) if rec.status == SideEffectStatus::Cleared => {
+                    Some(rec)
+                        if rec.status == SideEffectStatus::Cleared
+                            && !terminal_refusal(tx, a.idempotency_key)? =>
+                    {
                         let inserted = insert_side_effect_payload_with_approval(
                             tx,
                             a.idempotency_key,
@@ -809,6 +824,50 @@ impl ArcStore {
                     "only `attempted` records can be quarantined",
                 )),
             }
+        })
+    }
+
+    /// The target permanently refused this attempt before doing anything. Finish the
+    /// reply's turn in the same transaction so recovery cannot replay it after a crash.
+    /// A refusal on a retry cannot settle whether an earlier attempt landed.
+    pub fn record_refusal(
+        &self,
+        key: &str,
+        turn_key: Option<&str>,
+        now_ms: u64,
+    ) -> Result<SideEffectStatus> {
+        self.transaction(|tx| {
+            let rec = require_side_effect(tx, key)?;
+            if rec.status != SideEffectStatus::Attempted {
+                return Err(not_allowed(key, &rec, "only an attempt can be refused"));
+            }
+            let (status, name) = if rec.attempts == 1 {
+                (SideEffectStatus::Cleared, "side_effect.cleared")
+            } else {
+                (SideEffectStatus::Unknown, "side_effect.unknown")
+            };
+            set_side_effect(tx, key, status, None, now_ms)?;
+            let mark = |name: String| -> Result<()> {
+                tx.conn().execute(
+                    "INSERT OR REPLACE INTO control_flags (name, value, changed_at_ms) VALUES (?1, 1, ?2)",
+                    params![name, to_i64(now_ms, "now_ms")?],
+                )?;
+                Ok(())
+            };
+            mark(format!("refused:{key}"))?;
+            if let Some(inbound) = turn_key
+                && let Some(turn) = load_turn(tx, inbound)?
+            {
+                // Recovery may have exhausted the turn before retrying its send.
+                if turn.status == TurnStatus::Abandoned || turn.last_error.is_some() {
+                    mark(crate::owed::settled_flag(inbound))?;
+                }
+                if matches!(turn.status, TurnStatus::Running | TurnStatus::Pending) {
+                    set_turn(tx, inbound, TurnStatus::Completed, turn.attempts, None, None)?;
+                }
+            }
+            flight(tx, now_ms, name, &rec)?;
+            Ok(status)
         })
     }
 
@@ -1014,7 +1073,10 @@ fn begin_side_effect_in_tx(
         Some(rec) if rec.digest != a.digest => Err(ArcError::DigestMismatch {
             key: a.idempotency_key.into(),
         }),
-        Some(rec) if rec.status == SideEffectStatus::Cleared => {
+        Some(rec)
+            if rec.status == SideEffectStatus::Cleared
+                && !terminal_refusal(tx, a.idempotency_key)? =>
+        {
             let attempt = rec.attempts + 1;
             tx.conn().execute(
                 "UPDATE side_effect_journal SET status = 'attempted', attempts = ?1, \

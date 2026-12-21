@@ -21,7 +21,7 @@ use serde_json::Value;
 pub const OWED_REPLAY_PREFIX: &str = "owed:";
 
 /// The flag that marks a failed turn as settled by an answer from its recovery turn.
-fn settled_flag(inbound_key: &str) -> String {
+pub(crate) fn settled_flag(inbound_key: &str) -> String {
     format!("owed-settled:{inbound_key}")
 }
 

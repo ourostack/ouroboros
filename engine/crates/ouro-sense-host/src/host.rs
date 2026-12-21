@@ -1570,7 +1570,12 @@ impl Host {
             recovery_failed: false,
             preface: None,
         };
-        self.run_job(&mut ctx) && self.inner.store.complete_turn(&job.key).is_ok()
+        let store = &self.inner.store;
+        // A hangup refusal already completed the turn alongside its journal entry,
+        // even when an approval had to return false to keep its card undelivered.
+        (self.run_job(&mut ctx) && store.complete_turn(&job.key).is_ok())
+            || (job.sense_id == "voice"
+                && matches!(store.turn_attempt(&job.key), Ok(Some(t)) if t.status == TurnStatus::Completed))
     }
 
     /// Returns whether the turn is finished (false leaves it incomplete for replay).
@@ -3478,6 +3483,17 @@ impl Host {
                 Ok(()) => return true,
                 Err(e) => e,
             };
+            let turn = key
+                .strip_prefix("out:")
+                .and_then(|s| s.rsplit_once(':'))
+                .filter(|(k, n)| {
+                    (k.starts_with("voice:") || owed::is_owed_replay(k)) && n.parse::<u32>().is_ok()
+                })
+                .map(|(k, _)| k);
+            if self.settle_ended_call(link, key, turn, &error, approval.is_some()) {
+                // Only a receipt can make a spoken approval eligible for an answer.
+                return approval.is_none();
+            }
             let refused = match &error {
                 LinkError::Rejected(e) => Some(e),
                 LinkError::Disconnected | LinkError::Timeout => None,
@@ -3528,6 +3544,33 @@ impl Host {
                 }
             };
         }
+    }
+
+    /// A hangup before speech settles this attempt without a receipt, a fallback
+    /// message or a note asking the agent to say it again on a dead line.
+    fn settle_ended_call(
+        &self,
+        link: &SenseLink,
+        key: &str,
+        turn: Option<&str>,
+        error: &LinkError,
+        verified_approval: bool,
+    ) -> bool {
+        if link.sense_id != "voice"
+            || !matches!(error, LinkError::Rejected(e) if e.is_call_ended())
+            || (!verified_approval && !self.plain_answer(key))
+        {
+            return false;
+        }
+        let Ok(status) = self.inner.store.record_refusal(key, turn, self.now()) else {
+            return false;
+        };
+        self.emit(
+            "outbound_call_ended",
+            Level::Info,
+            &[("key", json!(key)), ("status", json!(status.as_str()))],
+        );
+        true
     }
 
     /// Whether `key`'s stored payload is known to carry no approval.
@@ -3931,6 +3974,9 @@ impl Host {
                 if let Some(receipt) = record.receipt {
                     return Ok(receipt_message_id(&receipt, idempotency_key));
                 }
+                if record.status == SideEffectStatus::Cleared && sense_id == "voice" {
+                    return Err(RpcError::call_ended().message);
+                }
                 return Err(format!(
                     "outbound `{idempotency_key}` already attempted without receipt; refusing duplicate send"
                 ));
@@ -3969,6 +4015,9 @@ impl Host {
                 Ok(msg_id)
             }
             Err(e) => {
+                if self.settle_ended_call(link, idempotency_key, None, &e, false) {
+                    return Err(format!("sense `{sense_id}` failed to deliver: {e}"));
+                }
                 // The agent hears of the failure and decides what to do next, so recovery must
                 // never send this later on its own. It may have partly gone out: unknown.
                 let _ = store.quarantine_side_effect(idempotency_key, self.now());
