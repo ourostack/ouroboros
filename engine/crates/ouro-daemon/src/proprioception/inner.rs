@@ -225,7 +225,9 @@ fn read_body(
 ) -> ouro_arc::Result<String> {
     let running = active.iter().filter(|t| t.session_id != session).count()
         + arc.list_jobs(Some(JobStatus::Running))?.len();
-    let (abandoned, unknown) = arc.failing_counts(now.saturating_sub(24 * HOUR_MS))?;
+    let day_ago = now.saturating_sub(24 * HOUR_MS);
+    arc.give_up_unknown(day_ago, now)?;
+    let (abandoned, unknown) = arc.failing_counts(day_ago)?;
     let chats = arc.owed_inbound(now.saturating_sub(OWED_WINDOW_MS))?;
     let streaks = fix::streaks(arc, root, &chats)?;
     let mut due = Vec::new();
@@ -424,7 +426,7 @@ impl Reading {
                     &mut last.unknown,
                     unknown,
                     "failing",
-                    "unknown deliveries",
+                    "unconfirmed sends in 24h",
                     "check side_effect_journal with arc_query before retrying",
                 ),
                 (
@@ -523,5 +525,37 @@ mod tests {
         let arc = ArcStore::open(&root.join("body.db")).unwrap();
         assert_eq!(arc.counter("inner.noticed.disk").unwrap(), 3);
         assert_eq!(arc.counter("inner.noticed.token").unwrap(), 2);
+    }
+
+    #[test]
+    fn only_a_send_that_became_unknown_in_the_last_day_shows_and_a_stale_one_is_given_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open(&dir.path().join("body.db")).unwrap();
+        let blind = |key: &str, at: u64| {
+            let attempt = ouro_arc::SideEffectAttempt {
+                idempotency_key: key,
+                action: "sense.outbound",
+                digest: "d",
+                supports_idempotency: false,
+                can_reconcile: false,
+            };
+            arc.begin_side_effect(&attempt, at).unwrap();
+            arc.recover_side_effects(at).unwrap();
+        };
+        let read = |now| sense(&arc, dir.path(), &[], "habit:heartbeat", None, None, now);
+        let day = 24 * HOUR_MS;
+        blind("stale", 1);
+        for now in [day + 2, day + 3] {
+            let body = read(now);
+            assert!(!body.contains("unconfirmed sends"), "{body}");
+        }
+        assert_eq!(
+            arc.get_side_effect("stale").unwrap().unwrap().status,
+            ouro_arc::SideEffectStatus::Cleared
+        );
+        blind("fresh", day + 4);
+        read(day + 5);
+        let body = read(day + 6);
+        assert!(body.contains("1 unconfirmed sends in 24h"), "{body}");
     }
 }

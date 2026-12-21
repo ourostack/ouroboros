@@ -388,15 +388,15 @@ fn attempted_without_receipt_is_never_blindly_retried() {
             .is_err()
     );
 
-    // The operator settles the unknown one.
+    // An unknown send counts only while fresh; once stale it is given up for good.
+    assert_eq!(s.failing_counts(100).unwrap().1, 1);
+    assert_eq!(s.failing_counts(207).unwrap().1, 0);
+    assert_eq!(s.give_up_unknown(100, 207).unwrap(), 0);
+    assert_eq!(s.give_up_unknown(207, 207).unwrap(), 1);
+    assert_eq!(s.give_up_unknown(208, 208).unwrap(), 0);
     assert_eq!(
-        s.resolve_unknown("blind", OperatorResolution::NotDelivered, 207)
-            .unwrap(),
+        s.get_side_effect("blind").unwrap().unwrap().status,
         SideEffectStatus::Cleared
-    );
-    assert!(
-        s.resolve_unknown("blind", OperatorResolution::NotDelivered, 208)
-            .is_err()
     );
     s.record_receipt("idem", &json!({"ok": true}), 209).unwrap();
     s.record_receipt("idem", &json!({"ok": true}), 210).unwrap();
@@ -416,6 +416,7 @@ fn attempted_without_receipt_is_never_blindly_retried() {
     assert!(names.contains(&"side_effect.unknown".to_string()));
     assert!(names.contains(&"side_effect.receipt".to_string()));
     assert!(names.contains(&"side_effect.cleared".to_string()));
+    assert!(names.contains(&"side_effect.given_up".to_string()));
 }
 
 #[test]
