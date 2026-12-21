@@ -4,7 +4,8 @@
 //! so one session can tap another's running turn on the shoulder.
 
 use crate::OwnTurn;
-use ouro_core::telemetry::{Level, MemorySink, TelemetryEvent, TelemetrySink};
+use crate::surface_usage::LedgerSink;
+use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_host::host::Host;
 use ouro_sense_host::steer::{ActiveTurn, SteerError, SteerReceipt};
 use std::collections::HashMap;
@@ -14,11 +15,11 @@ pub struct Steering {
     /// The turns running on tokens the daemon made, by canonical session.
     own: Mutex<HashMap<String, OwnTurn>>,
     sense_host: Arc<Mutex<Option<Host>>>,
-    sink: Arc<MemorySink>,
+    sink: Arc<LedgerSink>,
 }
 
 impl Steering {
-    pub(crate) fn new(sense_host: Arc<Mutex<Option<Host>>>, sink: Arc<MemorySink>) -> Self {
+    pub(crate) fn new(sense_host: Arc<Mutex<Option<Host>>>, sink: Arc<LedgerSink>) -> Self {
         Self {
             own: Mutex::new(HashMap::new()),
             sense_host,

@@ -1145,12 +1145,20 @@ impl ArcStore {
     }
 
     pub fn counters(&self) -> Result<Vec<(String, u64)>> {
+        self.counters_with_prefix("")
+    }
+
+    /// Counters whose names start with `prefix`, in name order.
+    pub fn counters_with_prefix(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
         self.transaction(|tx| {
-            let mut stmt = tx
-                .conn()
-                .prepare("SELECT name, value FROM counters ORDER BY name")?;
+            let mut stmt = tx.conn().prepare(
+                "SELECT name, value FROM counters WHERE substr(name, 1, length(?1)) = ?1 \
+                 ORDER BY name",
+            )?;
             let rows = stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+                .query_map(params![prefix], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             let mut out = Vec::with_capacity(rows.len());
             for (name, v) in rows {
@@ -1158,6 +1166,18 @@ impl ArcStore {
                 out.push((name, v));
             }
             Ok(out)
+        })
+    }
+
+    /// Deletes counters that start with `prefix` and sort before `below`; returns how many.
+    /// Day-bucketed counters (`<prefix>YYYY-MM-DD:...`) prune by age this way.
+    pub fn prune_counters(&self, prefix: &str, below: &str) -> Result<u64> {
+        self.transaction(|tx| {
+            let n = tx.conn().execute(
+                "DELETE FROM counters WHERE substr(name, 1, length(?1)) = ?1 AND name < ?2",
+                params![prefix, below],
+            )?;
+            Ok(n as u64)
         })
     }
 }

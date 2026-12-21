@@ -291,6 +291,30 @@ fn counters_are_counts_only() {
 }
 
 #[test]
+fn counters_read_and_prune_by_prefix() {
+    let b = bundle();
+    let s = store_in(b.path());
+    s.incr_counter("use:2026-01-01:tool:a:calls", 2).unwrap();
+    s.incr_counter("use:2026-02-01:tool:a:calls", 3).unwrap();
+    s.incr_counter("turns.completed", 1).unwrap();
+    assert_eq!(
+        s.counters_with_prefix("use:").unwrap(),
+        vec![
+            ("use:2026-01-01:tool:a:calls".to_string(), 2),
+            ("use:2026-02-01:tool:a:calls".to_string(), 3),
+        ]
+    );
+    assert_eq!(s.prune_counters("use:", "use:2026-02-01").unwrap(), 1);
+    assert_eq!(
+        s.counters().unwrap(),
+        vec![
+            ("turns.completed".to_string(), 1),
+            ("use:2026-02-01:tool:a:calls".to_string(), 3),
+        ]
+    );
+}
+
+#[test]
 fn day_from_ms_is_utc_calendar() {
     assert_eq!(ouro_arc::day_from_ms(0), "1970-01-01");
     assert_eq!(ouro_arc::day_from_ms(1_709_164_800_000), "2024-02-29");
