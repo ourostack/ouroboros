@@ -296,6 +296,9 @@ pub struct CronExpr {
     months: u16,
     dow: u8,
     dow_wildcard: bool,
+    /// With a `CRON_TZ=<IANA zone>` prefix, the fields are that zone's local time, daylight
+    /// saving and all; without one, UTC.
+    tz: Option<jiff::tz::TimeZone>,
 }
 
 fn month_name(tok: &str) -> Option<u8> {
@@ -430,7 +433,20 @@ fn parse_cron_field(
 impl CronExpr {
     /// Parses a 5-field UTC cron expression (`min hour dom month dow`) or standard `@` macro.
     pub fn parse(raw: &str) -> Result<Self> {
-        let trimmed = raw.trim();
+        let whole = raw.trim();
+        let (tz, trimmed) = match whole.strip_prefix("CRON_TZ=") {
+            Some(rest) => {
+                let (zone, fields) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+                let tz = jiff::tz::TimeZone::get(zone).map_err(|_| ArcError::Invalid {
+                    what: "cron expression",
+                    detail: format!(
+                        "`{zone}` in `{raw}` isn't an IANA time zone (like `America/Los_Angeles`)"
+                    ),
+                })?;
+                (Some(tz), fields.trim())
+            }
+            None => (None, whole),
+        };
         let expanded = match trimmed.to_ascii_lowercase().as_str() {
             "@hourly" => "0 * * * *",
             "@daily" | "@midnight" => "0 0 * * *",
@@ -465,7 +481,8 @@ impl CronExpr {
             .map_err(|e| map_err("dow", e))?;
 
         Ok(Self {
-            raw: trimmed.to_string(),
+            raw: whole.to_string(),
+            tz,
             minutes,
             hours: hours as u32,
             dom: dom as u32,
@@ -510,9 +527,53 @@ impl CronExpr {
             && (self.minutes & (1u64 << dt.minute)) != 0
     }
 
-    /// Computes the earliest UTC millisecond strictly after `after_ms` matching this expression.
-    /// Returns `None` for impossible dates (e.g., February 31).
+    /// Computes the earliest UTC millisecond strictly after `after_ms` matching this expression,
+    /// in its zone's local time when it has one. A local time skipped by a daylight-saving jump
+    /// runs just after the jump. Returns `None` for impossible dates (e.g., February 31).
     pub fn next_after(&self, after_ms: u64) -> Option<u64> {
+        let Some(tz) = &self.tz else {
+            return self.next_after_utc(after_ms);
+        };
+        use jiff::Timestamp;
+        use jiff::tz::TimeZone;
+        // Local wall-clock times are searched as if they were UTC, then placed in the zone.
+        let as_utc = |ms: u64| -> Option<Timestamp> {
+            Timestamp::from_millisecond(i64::try_from(ms).ok()?).ok()
+        };
+        let local_after = as_utc(after_ms)?.to_zoned_datetime(tz.clone()).datetime();
+        let naive = |dt: jiff::civil::DateTime| -> Option<u64> {
+            let ms = dt
+                .to_zoned_datetime(TimeZone::UTC)
+                .ok()?
+                .timestamp()
+                .as_millisecond();
+            u64::try_from(ms).ok()
+        };
+        let mut candidate = self.next_after_utc(naive(local_after)?)?;
+        for _ in 0..8 {
+            let local = as_utc(candidate)?
+                .to_zoned_datetime(TimeZone::UTC)
+                .datetime();
+            let ambiguous = tz.to_ambiguous_zoned_datetime(local);
+            // When clocks go back a local time happens twice: either reading may be the next one
+            // after `after_ms`. A time skipped going forward runs just after the jump.
+            let readings = if matches!(ambiguous.offset(), jiff::tz::AmbiguousOffset::Fold { .. }) {
+                vec![ambiguous.clone().earlier(), ambiguous.later()]
+            } else {
+                vec![ambiguous.compatible()]
+            };
+            for reading in readings.into_iter().flatten() {
+                let real = u64::try_from(reading.timestamp().as_millisecond()).ok()?;
+                if real > after_ms {
+                    return Some(real);
+                }
+            }
+            candidate = self.next_after_utc(candidate)?;
+        }
+        None
+    }
+
+    fn next_after_utc(&self, after_ms: u64) -> Option<u64> {
         let start_min_ms = (after_ms / MS_PER_MINUTE)
             .checked_add(1)?
             .checked_mul(MS_PER_MINUTE)?;
@@ -686,13 +747,16 @@ impl ScheduleExpr {
                 raw: format_iso8601_utc(run_at_ms),
             });
         }
-        if trimmed.starts_with('@') || trimmed.split_whitespace().count() == 5 {
+        if trimmed.starts_with('@')
+            || trimmed.starts_with("CRON_TZ=")
+            || trimmed.split_whitespace().count() == 5
+        {
             return Ok(Self::Cron(CronExpr::parse(trimmed)?));
         }
         Err(ArcError::Invalid {
             what: "schedule",
             detail: format!(
-                "`{raw}`: expected ISO-8601 UTC timestamp, interval (e.g. `30m`, `2h`, `1d`, `daily`), or 5-field UTC cron (`min hour dom month dow`)"
+                "`{raw}`: expected ISO-8601 UTC timestamp, interval (e.g. `30m`, `2h`, `1d`, `daily`), or 5-field cron (`min hour dom month dow`, UTC, or local with a `CRON_TZ=<IANA zone> ` prefix)"
             ),
         })
     }
@@ -772,6 +836,45 @@ pub fn extract_habit_schedule_str(body: &Value) -> Option<String> {
         }
     }
     None
+}
+
+/// A habit that has never run looks this far back for activity to settle on.
+const ACTIVITY_LOOKBACK_MS: u64 = MS_PER_DAY;
+
+/// When a habit last ran and when it is next due.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HabitDue {
+    pub last_ms: Option<u64>,
+    /// `None` when the habit is paused, has no rhythm, or waits for activity that hasn't come.
+    pub next_ms: Option<u64>,
+    pub cadence: Option<String>,
+    /// How long people must have been quiet after messaging the agent before it runs.
+    pub after_activity_ms: Option<u64>,
+    /// The cadence is set but doesn't parse.
+    pub invalid_cadence: bool,
+}
+
+impl HabitDue {
+    /// The habit's rhythm in words, for its prompt: `30m`, `after 10m quiet`, or both.
+    pub fn rhythm(&self) -> Option<String> {
+        let quiet = self
+            .after_activity_ms
+            .map(|ms| format!("after {}m quiet", ms.div_ceil(MS_PER_MINUTE)));
+        match (self.cadence.clone(), quiet) {
+            (Some(c), Some(q)) => Some(format!("{c}, and {q}")),
+            (a, b) => a.or(b),
+        }
+    }
+}
+
+/// Extracts `after_activity` / `afterActivity` (a duration such as `10m`) from a synced habit body.
+pub fn extract_habit_after_activity_ms(body: &Value) -> Option<u64> {
+    ["after_activity", "afterActivity"].iter().find_map(|k| {
+        body.get(*k)
+            .or_else(|| body.get("frontmatter").and_then(|fm| fm.get(*k)))
+            .and_then(Value::as_str)
+            .and_then(|v| parse_interval_ms(v.trim()))
+    })
 }
 
 /// Returns the effective habit status (`"active"` when omitted).
@@ -1283,6 +1386,66 @@ impl ArcStore {
         Ok(self.list_habit_receipts(Some(habit_id))?.into_iter().next())
     }
 
+    /// When a habit last ran and when it runs next, from its record's `cadence`,
+    /// `after_activity` and `status`, its receipts, and the time people last messaged the agent.
+    pub fn habit_due(&self, rec: &Record, now_ms: u64) -> HabitDue {
+        let receipt_last = self
+            .latest_habit_receipt(&rec.id)
+            .ok()
+            .flatten()
+            .map(|r| r.ran_at_ms);
+        let last_ms = receipt_last.max(extract_habit_last_run_ms(&rec.body));
+        let cadence = extract_habit_schedule_str(&rec.body);
+        let after_activity_ms = extract_habit_after_activity_ms(&rec.body);
+        let mut due = HabitDue {
+            last_ms,
+            next_ms: None,
+            cadence,
+            after_activity_ms,
+            invalid_cadence: false,
+        };
+        if !extract_habit_status(&rec.body).eq_ignore_ascii_case("active") {
+            return due;
+        }
+        let on_cadence = due
+            .cadence
+            .as_deref()
+            .and_then(|c| match ScheduleExpr::parse(c) {
+                Ok(expr) => expr.habit_next_run_ms(last_ms, now_ms),
+                Err(_) => {
+                    due.invalid_cadence = true;
+                    None
+                }
+            });
+        let after_activity = after_activity_ms.and_then(|quiet| {
+            let since = last_ms.unwrap_or(now_ms.saturating_sub(ACTIVITY_LOOKBACK_MS));
+            self.last_activity_ms(since)
+                .ok()
+                .flatten()
+                .map(|at| at.saturating_add(quiet))
+        });
+        due.next_ms = match (on_cadence, after_activity) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        due
+    }
+
+    /// When a person (or another agent) last messaged the agent after `since_ms`: inbound on any
+    /// transport but the agent's own habits, scheduled tasks and sub-agents.
+    pub fn last_activity_ms(&self, since_ms: u64) -> Result<Option<u64>> {
+        let since = crate::util::to_i64(since_ms, "since_ms")?;
+        self.transaction(|tx| {
+            let at: Option<i64> = tx.conn().query_row(
+                "SELECT max(received_at_ms) FROM inbound_journal WHERE received_at_ms > ?1 \
+                 AND transport NOT IN ('habit', 'scheduler', 'subagent')",
+                rusqlite::params![since],
+                |r| r.get(0),
+            )?;
+            Ok(at.and_then(|v| u64::try_from(v).ok()))
+        })
+    }
+
     /// Counts paid habit/scheduled turns recorded on the given UTC day (`YYYY-MM-DD`).
     pub fn count_paid_habit_turns_for_day(&self, day_utc: &str) -> Result<u32> {
         let count = self
@@ -1299,6 +1462,42 @@ impl ArcStore {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_zoned_cron_keeps_local_time_across_daylight_saving() {
+        let at = |s: &str| parse_iso8601_utc_ms(s).unwrap();
+        let nine_la = CronExpr::parse("CRON_TZ=America/Los_Angeles 0 9 * * *").unwrap();
+        assert_eq!(nine_la.as_str(), "CRON_TZ=America/Los_Angeles 0 9 * * *");
+        // 9am PST is 17:00Z; after the 8 March jump, 9am PDT is 16:00Z.
+        assert_eq!(
+            nine_la.next_after(at("2026-03-07T00:00:00Z")),
+            Some(at("2026-03-07T17:00:00Z"))
+        );
+        assert_eq!(
+            nine_la.next_after(at("2026-03-07T18:00:00Z")),
+            Some(at("2026-03-08T16:00:00Z"))
+        );
+        // 2:30am doesn't exist on 8 March in Los Angeles: it runs just after the jump.
+        let skipped = CronExpr::parse("CRON_TZ=America/Los_Angeles 30 2 * * *").unwrap();
+        assert_eq!(
+            skipped.next_after(at("2026-03-08T00:00:00Z")),
+            Some(at("2026-03-08T10:30:00Z"))
+        );
+        // Clocks go back at 2am on 1 November: from the second 1:05am (PST, 09:05Z), the next
+        // five-minute mark is 1:10am PST, not a time already past in the first hour.
+        let often = CronExpr::parse("CRON_TZ=America/Los_Angeles */5 * * * *").unwrap();
+        assert_eq!(
+            often.next_after(at("2026-11-01T09:05:00Z")),
+            Some(at("2026-11-01T09:10:00Z"))
+        );
+        assert_eq!(
+            often.next_after(at("2026-11-01T08:05:00Z")),
+            Some(at("2026-11-01T08:10:00Z"))
+        );
+        assert!(CronExpr::parse("CRON_TZ=Mars/Olympus 0 9 * * *").is_err());
+        assert!(ScheduleExpr::parse("CRON_TZ=Europe/London 0 4 * * *").is_ok());
+    }
+
     use super::*;
     use serde_json::json;
 
