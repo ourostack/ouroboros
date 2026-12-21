@@ -623,6 +623,10 @@ fn an_owed_turn_is_shown_what_the_agent_already_sent_the_chat_since() {
         "{brief}"
     );
     assert!(sent_to(&rec, GROUP).is_empty());
-    assert!(owed(&d).is_empty());
+    assert_eq!(
+        owed(&d),
+        vec![(GROUP.into(), 1)],
+        "a proactive send alone does not confirm which question was answered"
+    );
     stop(d, client);
 }

@@ -91,6 +91,8 @@ pub struct TurnConfig {
     /// The person this turn answers on a chat, if any: each batch of tool results tells the
     /// model how long they have waited (see [`Waiting`]).
     pub waiting: Option<Waiting>,
+    /// The address bound by the host, never taken from the model's tool input.
+    pub chat: Option<serde_json::Value>,
 }
 
 impl TurnConfig {
@@ -114,6 +116,7 @@ impl TurnConfig {
             max_tokens_continuations: 0,
             max_parallel_reads: DEFAULT_MAX_PARALLEL_READS,
             waiting: None,
+            chat: None,
         }
     }
 }
@@ -1406,7 +1409,7 @@ pub fn resume_turn_durable_with_liveness(
                 ApprovalDisposition::Denied
             });
             match call_step.step {
-                Step::Done(results) | Step::Steered(results) => {
+                Step::Done(results) | Step::Steered(results) | Step::Rested(results) => {
                     let next_stage = ApprovalStage::executed(
                         answer.approved,
                         results.clone(),
@@ -5686,6 +5689,24 @@ fn drive(
         if message.id.is_none() {
             message.id = Some(format!("step_{}", random_hex(deps.rng, 8)));
         }
+        // Only a deliberate marker becomes a call. Preserve the blank-response retry below.
+        let can_rest = request.tools.iter().any(|t| t.name == "rest");
+        if can_rest
+            && !continuing
+            && stop == StopReason::EndTurn
+            && !text.trim().is_empty()
+            && crate::is_silent_reply(&text)
+            && message.tool_uses().is_empty()
+        {
+            message
+                .content
+                .retain(|b| !matches!(b, ContentBlock::Text { .. }));
+            message.content.push(ContentBlock::tool_use(
+                format!("rest_{}", random_hex(deps.rng, 8)),
+                "rest",
+                serde_json::json!({"reason":"NO_REPLY"}),
+            ));
+        }
         let calls: Vec<ToolCall> = message
             .tool_uses()
             .into_iter()
@@ -5767,6 +5788,23 @@ fn drive(
         continuing = false;
         continued.clear();
         history.push(message);
+        if can_rest && calls.len() > 1 && calls.iter().any(|c| c.name == "rest") {
+            let mut results = vec![];
+            skipped(
+                &calls,
+                0,
+                &mut results,
+                "call rest alone to end the turn, or omit it to keep working",
+            );
+            history.push(Message::user(results));
+            commit_step(
+                history,
+                dctx.observer,
+                dctx.commit_history,
+                dctx.ownership_fence,
+            )?;
+            continue;
+        }
         if let Some(w) = &cfg.waiting
             && w.streams
             && dctx.observer.on_delta.is_some()
@@ -5789,6 +5827,21 @@ fn drive(
             ownership_fence: dctx.ownership_fence,
         };
         match process_calls(deps, cfg, batch, &mut breaker).step {
+            Step::Rested(results) => {
+                history.push(Message::user(results));
+                commit_step(
+                    history,
+                    dctx.observer,
+                    dctx.commit_history,
+                    dctx.ownership_fence,
+                )?;
+                return Ok(TurnOutcome::Completed {
+                    text: crate::SILENT_REPLY.into(),
+                    steps: breaker.steps(),
+                    usage: *usage,
+                    truncated: false,
+                });
+            }
             Step::Done(mut results) | Step::Steered(mut results) => {
                 ran_tool = true;
                 if let Some(w) = &cfg.waiting {
@@ -5866,6 +5919,7 @@ fn spoke_to(w: &Waiting, calls: &[ToolCall], results: &[ContentBlock]) -> bool {
 
 enum Step {
     Done(Vec<ContentBlock>),
+    Rested(Vec<ContentBlock>),
     /// Guidance arrived before a consequential call ran; that call and the ones after it were
     /// skipped so the model can re-plan with the guidance.
     Steered(Vec<ContentBlock>),
@@ -6044,13 +6098,12 @@ fn settle(
         mut media,
     } = out;
     let mut content = deps.redactor.redact(&content);
-    let post = run_hooks(
-        deps,
-        cfg,
-        HookEvent::PostToolUse,
-        &call.name,
-        &serde_json::json!({ "args": call.input, "content": content, "is_error": is_error }),
-    );
+    let mut input =
+        serde_json::json!({ "args": call.input, "content": content, "is_error": is_error });
+    if let Some(chat) = &cfg.chat {
+        input["chat"] = chat.clone();
+    }
+    let post = run_hooks(deps, cfg, HookEvent::PostToolUse, &call.name, &input);
     if let Some(reason) = post.blocked {
         content = format!("blocked by hook: {reason}");
         is_error = true;
@@ -6242,6 +6295,13 @@ fn process_calls(
             // whose output was redacted by a hook still executed and MUST record `Executed`.
             let raw_executor_failed = out.is_error;
             let content = settle(deps, cfg, &member.call, out, &member.context, &mut results);
+            // Redacting the receipt in a post hook doesn't undo a successful rest or tapback.
+            if calls.len() == 1 && member.call.name == "rest" && !raw_executor_failed {
+                return CallStep {
+                    step: Step::Rested(results),
+                    forced_disposition,
+                };
+            }
             if is_forced_member && let Some(approved) = group_forced {
                 forced_disposition = Some(if !approved {
                     ApprovalDisposition::Denied

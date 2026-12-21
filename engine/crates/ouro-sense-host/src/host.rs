@@ -47,8 +47,8 @@ use ouro_sense_sdk::transport::{FrameReader, FrameWriter};
 use ouro_sense_sdk::{
     ActionAuthorize, ActionCancel, ActionName, ActionRequest, ActionResult, AttachmentRef, BargeIn,
     ComposedUi, ContentBlock, Decision, DeliveryReceipt, Frame, HandshakeParams, HandshakeResult,
-    HealthReport, InboundAck, InboundParams, OutboundKind, OutboundParams, PauseParams, RpcError,
-    TypingParams, TypingState, UiAction, UiFact, UiStyle, code, method,
+    HealthReport, InboundAck, InboundParams, OutboundKind, OutboundParams, PauseParams,
+    ReactionParams, RpcError, TypingParams, TypingState, UiAction, UiFact, UiStyle, code, method,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1852,7 +1852,7 @@ impl Host {
                     host.typing(link, params, TypingState::Start);
                 }
             });
-            let reply = self.inner.runner.run(&req, &mut |d| {
+            let reply = self.inner.runner.run_inbound(&req, &job.key, &mut |d| {
                 // Once a barge-in cancels the turn, nothing more of it is shown.
                 if !cancel.is_cancelled() {
                     self.on_delta(ctx, &mut stream, d);
@@ -1910,7 +1910,7 @@ impl Host {
         reply: TurnReply,
         stream: Option<StreamState>,
     ) -> bool {
-        let stream_id = stream.and_then(|s| s.id);
+        let stream_id = stream.as_ref().and_then(|s| s.id.clone());
         match reply {
             TurnReply::Text(t) => {
                 let kind = if stream_id.is_some() {
@@ -1921,11 +1921,14 @@ impl Host {
                 self.deliver(ctx, kind, stream_id, &t, None)
             }
             TurnReply::Silent => {
-                if let Some(id) = stream_id {
-                    // Never leave a started stream unfinished.
-                    return self.deliver(ctx, OutboundKind::StreamFinal, Some(id), "", None);
+                if let (Some(id), Some(started)) = (stream_id, stream) {
+                    // Close an already visible update without sending an empty answer.
+                    self.deliver_notice(ctx, OutboundKind::StreamFinal, Some(id), &started.buffer);
                 }
-                true
+                self.inner
+                    .store
+                    .mark_unanswered(&ctx.job.key, self.now())
+                    .is_ok()
             }
             TurnReply::NeedsApproval(prompt) => {
                 let ui = approval_card(&prompt);
@@ -2088,8 +2091,7 @@ impl Host {
         ctx.recovering = true;
         let session_id = ctx.session_id.clone();
         let finished = self.run_model(ctx, &ck, &session_id, brief, Vec::new());
-        if finished && !ctx.recovery_failed {
-            // It answered, or chose to stay quiet: the chat owes nothing up to here.
+        if finished && !ctx.recovery_failed && ctx.sent > 0 {
             if let Err(e) = self.inner.store.settle_owed(&ctx.job.key, self.now()) {
                 self.emit(
                     "owed_settle_failed",
@@ -3788,8 +3790,60 @@ impl Host {
         Some((message_id, now.saturating_sub(at)))
     }
 
-    /// Refuses a message the agent sends unprompted while its outbound, or the sense's, is
-    /// paused.
+    /// A tapback only targets the host-bound message, never a destination from tool input.
+    /// Never retry an unconfirmed reaction: some transports toggle it on a second call.
+    pub fn react_to_message(&self, to: &ReplyTo, name: &str, inbound: &str) -> Result<(), String> {
+        let target = to
+            .message_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+            .ok_or("no message id")?;
+        self.check_unprompted(&to.sense)?;
+        let link = self.link_for(&to.sense).map_err(|e| e.to_string())?;
+        if !link.capabilities.reactions {
+            return Err("this sense does not support reactions".into());
+        }
+        let key = format!("reaction:{inbound}");
+        let p = ReactionParams {
+            meta: SenseLink::blank_meta(),
+            idempotency_key: key.clone(),
+            transport: self.unprompted_transport(&to.sense),
+            conversation_id: to.conversation_id.clone(),
+            target_external_id: target.into(),
+            name: name.into(),
+        };
+        let digest = digest_of(&json!(p));
+        let store = &self.inner.store;
+        let attempt = store
+            .begin_side_effect(
+                &SideEffectAttempt {
+                    idempotency_key: &key,
+                    action: method::REACTION,
+                    digest: &digest,
+                    supports_idempotency: false,
+                    can_reconcile: false,
+                },
+                self.now(),
+            )
+            .map_err(|e| e.to_string())?;
+        if let ouro_arc::AttemptOutcome::Existing(record) = attempt {
+            return record
+                .receipt
+                .map(|_| ())
+                .ok_or_else(|| "previous delivery unconfirmed".into());
+        }
+        match link.request(method::REACTION, &p, SEND_TIMEOUT) {
+            Ok(receipt) => store
+                .record_receipt(&key, &receipt, self.now())
+                .map_err(|e| e.to_string()),
+            Err(e) => {
+                let _ = store.quarantine_side_effect(&key, self.now());
+                Err(format!("delivery unconfirmed: {e}"))
+            }
+        }
+    }
+
+    /// Refuses an outbound action while the host or the sense is paused.
     fn check_unprompted(&self, sense_id: &str) -> Result<(), String> {
         if self.inner.notices.is_paused().unwrap_or(false) {
             return Err("outbound messaging is paused".into());

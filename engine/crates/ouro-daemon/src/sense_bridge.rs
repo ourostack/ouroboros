@@ -106,7 +106,17 @@ fn reply_from_error(err: crate::DaemonError) -> TurnReply {
 
 impl TurnRunner for DaemonTurnRunner {
     fn run(&self, req: &SenseTurnRequest, on_delta: &mut dyn FnMut(&str)) -> TurnReply {
+        self.run_inbound(req, &format!("sense:{}", random_hex(&OsRng, 12)), on_delta)
+    }
+
+    fn run_inbound(
+        &self,
+        req: &SenseTurnRequest,
+        key: &str,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> TurnReply {
         let mut turn = TurnRequest::new(&req.session_id, &req.text);
+        turn.inbound_key = Some(key.into());
         turn.lane = self.lane;
         turn.trust = req.sender.effective;
         turn.transport = Some(req.sender.transport.clone());
@@ -124,7 +134,19 @@ impl TurnRunner for DaemonTurnRunner {
             on_delta,
         ) {
             Ok(report) => {
-                self.daemon.observe_turn(&turn, Some(&report));
+                // Only report speech to the room here. Rest has its own postToolUse event;
+                // a silent result could also be a tapback, cancellation or empty model output.
+                if matches!(report.status.as_str(), "completed" | "completed_truncated")
+                    && (!ouro_core::is_silent_reply(&report.text)
+                        || turn.reply_to.as_ref().is_some_and(|to| {
+                            report
+                                .delivered
+                                .iter()
+                                .any(|d| d.is_to(&to.sense, &to.conversation_id))
+                        }))
+                {
+                    self.daemon.observe_turn(&turn, Some(&report));
+                }
                 reply_from_report(report)
             }
             Err(err) => reply_from_error(err),

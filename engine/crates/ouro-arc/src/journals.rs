@@ -943,6 +943,30 @@ impl ArcStore {
         self.transaction(|tx| load_side_effect(tx, key))
     }
 
+    /// A rest is a local decision. It has no outstanding delivery for recovery to retry.
+    pub fn record_rest(&self, inbound: &str, choice: &Value, now_ms: u64) -> Result<()> {
+        let key = format!("rest:{inbound}");
+        self.transaction(|tx| {
+            let attempt = SideEffectAttempt {
+                idempotency_key: &key,
+                action: "rest",
+                digest: &choice.to_string(),
+                supports_idempotency: true,
+                can_reconcile: false,
+            };
+            if let AttemptOutcome::Started { .. } = begin_side_effect_in_tx(tx, &attempt, now_ms)? {
+                set_side_effect(tx, &key, SideEffectStatus::Receipt, Some(choice), now_ms)?;
+                flight(
+                    tx,
+                    now_ms,
+                    "side_effect.receipt",
+                    &require_side_effect(tx, &key)?,
+                )?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn list_side_effects(
         &self,
         status: Option<SideEffectStatus>,

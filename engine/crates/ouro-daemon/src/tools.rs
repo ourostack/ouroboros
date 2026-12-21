@@ -316,11 +316,16 @@ impl DaemonTools {
                 .find(|t| t.session_id == session)
                 .map(|t| json!({"for_s": now.saturating_sub(t.started_ms) / 1000, "steerable": t.steerable}))
         });
-        let _ = ctx;
+        let last_rest = store.last_rests(now.saturating_sub(PEEK_WINDOW_MS))
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|r| r.session == session)
+            .map(|r| json!({"at": crate::format_utc_iso8601(r.at_ms), "reason": self.redactor.redact(&r.reason)}));
         Ok(json!({
             "session": session,
             "chat": labels.session(&session),
             "running": running,
+            "last_rest": last_rest,
             "sent_last_24h_newest_first": sends,
         })
         .to_string())
@@ -1006,7 +1011,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "peek_session",
-                "See what another of your sessions' chats was sent in the last day, newest first, which session sent each, and whether a turn is running there now. Family trust.",
+                "See what another chat was sent in the last day, newest first, which session sent each, why it last rested and whether a turn is running there now. Family trust.",
                 json!({
                     "type": "object",
                     "required": ["session"],

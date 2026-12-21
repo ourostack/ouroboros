@@ -1,0 +1,1 @@
+In v2, an agent can rest with a reason and optionally react to the current message. Other sessions see why it stayed quiet. Group chats show who was asked and how often the agent spoke. Rest leaves unanswered questions visible.

@@ -20,6 +20,7 @@ pub mod obligations;
 pub mod outbound_record;
 pub mod providers;
 pub mod recent_exchange;
+mod rest;
 pub mod sampling;
 pub mod schedule_tools;
 pub mod scheduler;
@@ -129,7 +130,7 @@ pub const ENGINE_VERSION: &str = ouro_core::build::VERSION;
 const MAX_TURN_ATTEMPTS: u32 = 3;
 const DEFAULT_SNAPSHOT_DEBOUNCE_MS: u64 = 2_000;
 const PAUSE_CONTROL_FLAG: &str = "paused";
-pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the psyche above. Use your tools to inspect, act, and verify before reporting results; keep durable memory in the desk record. When a message needs no answer (a closing \"👍\", \"thanks\" or \"sounds good\"), reply with exactly NO_REPLY and nothing is sent. When someone on a chat waits on you, say a word with send_message before work that will take more than a few seconds, and a short update now and then while it runs; each batch of tool results tells you how long they have waited.";
+pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the psyche above. Use your tools to inspect, act, and verify before reporting results; keep durable memory in the desk record. When a message needs no answer (a closing \"👍\", \"thanks\" or \"sounds good\"), call rest alone with a short reason and no text. If rest is unavailable, reply with exactly NO_REPLY. When someone on a chat waits on you, say a word with send_message before work that will take more than a few seconds, and a short update now and then while it runs; each batch of tool results tells you how long they have waited.";
 
 /// Chats where `send_message` reaches the person while a turn is still working, and whether the
 /// text the model writes between tool calls shows up to them live (`streaming_edits`). Mail and
@@ -4037,6 +4038,9 @@ impl Daemon {
         let mut cfg = self.lane_turn_config(req, model);
         cfg.system = ouro_mind::prompt::assemble_cache_friendly(&self.prompt_input(&cfg)).system;
         cfg.waiting = waiting(req, self.clock.now_ms());
+        cfg.chat = req.reply_to.as_ref().map(|to| json!({
+            "sense": to.sense, "conversation_id": to.conversation_id, "message_id": to.message_id,
+        }));
         let now = self.clock.now_ms();
         for (section, bytes) in self.prompt_sections() {
             self.sink.emit(
@@ -4423,6 +4427,8 @@ impl Daemon {
         let loaded = self.load_history_with_generation(&req.session)?;
         let mut history = loaded.messages;
         let history_gen = Cell::new(loaded.generation);
+        let mut evidence = self.turn_evidence(req);
+        let rest = rest::Rest::new(self, shared.arc.clone(), req, key, &history, &mut evidence);
         let chat_history = Arc::new(chat_history::ChatHistory::new(
             history.clone(),
             Arc::clone(&self.redactor),
@@ -4440,8 +4446,8 @@ impl Daemon {
             saved
         };
         let hooks = Arc::new(self.hooks()?);
-        let mut evidence = self.turn_evidence(req);
         let active_tools: Arc<dyn ToolExecutor> = Arc::new(CompositeTools::new(vec![
+            Arc::new(rest),
             self.tools_with_subagents(
                 shared,
                 &hooks,
@@ -4861,13 +4867,24 @@ impl Daemon {
             Ok(hooks) => Arc::new(hooks),
             Err(err) => return early_err(err),
         };
-        let evidence = self.turn_evidence(req);
-        let active_tools = self.tools_with_subagents(
-            shared,
-            &hooks,
-            self.subagent_turn_config(req, &model_name, &evidence),
-            child_model,
+        let mut evidence = self.turn_evidence(req);
+        let rest = rest::Rest::new(
+            self,
+            shared.arc.clone(),
+            req,
+            &answer.checkpoint_id,
+            &history,
+            &mut evidence,
         );
+        let active_tools: Arc<dyn ToolExecutor> = Arc::new(CompositeTools::new(vec![
+            Arc::new(rest),
+            self.tools_with_subagents(
+                shared,
+                &hooks,
+                self.subagent_turn_config(req, &model_name, &evidence),
+                child_model,
+            ),
+        ]));
         // The resumed turn goes on under the evidence its own user message already carries.
         let cfg = self.conversation_turn_config(req, &model_name);
         let model = SessionMediaExecutor::new(
