@@ -24,7 +24,7 @@ use ouro_voice_sense::summary::{CallSummary, SpeakerRole, TranscriptRecorder};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -283,34 +283,31 @@ impl VoiceHandler {
         &self.dialer
     }
 
-    /// Dials `to`, or finds the call request `key` already placed, and waits for it to be
-    /// answered or to fail.
+    /// Dials `to`, or reuses the call request `key` already placed (or one to `to` still
+    /// ringing), and waits for it to be answered or to fail. Dialing counts against the wait.
     fn place_call(
         &self,
         to: &str,
         purpose: Option<String>,
         key: Option<String>,
     ) -> Result<Value, RpcError> {
-        let call_sid = match key.as_deref().and_then(|k| self.dialer.placed_for(k)) {
-            Some(sid) => sid,
-            None => {
-                let base = &self.public_base_url;
-                let placed = self.control.place_call(
-                    to,
-                    &format!("{base}/incoming"),
-                    &format!("{base}/call-status"),
-                )?;
-                let sid = placed.call_sid.clone();
-                self.dialer.record(placed, to, purpose, key, now_ms());
-                self.telemetry.emit(
-                    TelemetryEvent::new("sense_voice", "call_placed", Level::Info, now_ms())
-                        .attr("call_id", sid.as_str()),
-                );
-                sid
-            }
-        };
+        let deadline = Instant::now() + OUTCOME_WAIT;
+        let base = &self.public_base_url;
+        let (call_sid, dialed) = self.dialer.place(to, purpose, key, now_ms(), || {
+            self.control.place_call(
+                to,
+                &format!("{base}/incoming"),
+                &format!("{base}/call-status"),
+            )
+        })?;
+        if dialed {
+            self.telemetry.emit(
+                TelemetryEvent::new("sense_voice", "call_placed", Level::Info, now_ms())
+                    .attr("call_id", call_sid.as_str()),
+            );
+        }
         self.dialer
-            .wait_outcome(&call_sid, OUTCOME_WAIT)
+            .wait_outcome(&call_sid, deadline)
             .ok_or_else(|| RpcError::new(code::TERMINAL, "the placed call was forgotten"))
     }
 

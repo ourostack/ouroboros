@@ -480,7 +480,6 @@ impl DaemonTools {
         format!("tool:{tool}:{session_id}:{call_id}:{short}")
     }
 
-    /// The sense host, for a send through `sense`.
     /// Phones `to` through the voice sense and waits to hear whether they picked up. The call
     /// itself runs as its own session, which the receipt names.
     fn voice_call(
@@ -519,14 +518,15 @@ impl DaemonTools {
             .map_err(|e| e.to_string())?;
         let result = host
             .wait_action_result(&request, VOICE_CALL_WAIT)
-            .ok_or("the voice sense didn't say within a minute whether the call went through; it may still be ringing")?;
+            .ok_or("the voice sense didn't say within a minute whether the call went through; it may still be ringing, so don't call again: if they pick up, the call starts its own session")?;
         match (result.status, result.result) {
             (ActionStatus::Ok, Some(mut call)) => {
                 let outcome = call["outcome"].as_str().unwrap_or("").to_string();
                 let id = call["call_id"].as_str().unwrap_or("").to_string();
                 call["note"] = json!(match outcome.as_str() {
-                    "answered" => format!("they picked up; the call is its own session (`voice_pstn:{id}`), which has been told to speak first"),
-                    "ringing" => "still ringing when the wait ran out; if they pick up, the call starts its own session".into(),
+                    "answered" => format!("they (or their voicemail) picked up; the call is its own session (`voice_pstn:{id}`), which has been told to speak first"),
+                    "ringing" => "still ringing when the wait ran out, so don't call again: if they pick up, the call starts its own session".into(),
+                    "hung-up" => "they picked up but hung up before anything was said".into(),
                     _ => "they didn't pick up; nothing was said".into(),
                 });
                 Ok(call.to_string())
@@ -538,6 +538,7 @@ impl DaemonTools {
         }
     }
 
+    /// The sense host, for a send through `sense`.
     fn connected_host(&self, sense: &str) -> Result<Host, String> {
         self.sense_host
             .lock()
@@ -1057,7 +1058,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "voice_call",
-                "Phone someone through the voice sense, in your own voice, from your own number. Waits up to about a minute to learn whether they picked up and returns `outcome`: `answered`, `no-answer`, `busy`, `failed`, `canceled`, or `ringing` if it still was. When they answer, the call is its own session (named in the receipt): its first turn says who you called and why, and you speak first, so say who you are. Family trust.",
+                "Phone someone through the voice sense, in your own voice, from your own number. Waits up to about a minute to learn whether they picked up and returns `outcome`: `answered` (voicemail counts), `no-answer`, `busy`, `failed`, `canceled`, `hung-up`, or `ringing` if it still was; calling the same number again while it rings reuses that call. When they answer, the call is its own session (named in the receipt): its first turn says who you called and why, and you speak first, so say who you are. Family trust.",
                 json!({
                     "type": "object",
                     "required": ["to"],
