@@ -1,0 +1,1 @@
+- The bundled Bitwarden CLI now uses patched versions of `parse5` and `papaparse`, which clears two high-severity denial-of-service advisories (GHSA-wp8c-jm64-5g84, GHSA-2m3w-6mh6-8j3w).
