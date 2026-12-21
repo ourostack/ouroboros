@@ -446,13 +446,13 @@ pub(crate) fn sender_lines(
             )
         }
     }];
-    if let (Some(arc), Some(p)) = (arc, &sender) {
-        if let Ok(Some(at)) = last_wrote(arc, p, inbound_key) {
-            lines.push(format!(
-                "previous_message: {name} last wrote {}",
-                ago(now_ms.saturating_sub(at))
-            ));
-        }
+    if let (Some(arc), Some(p)) = (arc, &sender)
+        && let Ok(Some(at)) = last_wrote(arc, p, inbound_key)
+    {
+        lines.push(format!(
+            "previous_message: {name} last wrote {}",
+            ago(now_ms.saturating_sub(at))
+        ));
     }
     lines
 }
