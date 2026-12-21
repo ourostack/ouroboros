@@ -296,6 +296,7 @@ describe("evolution case store", () => {
     const agentRoot = makeAgentRoot()
     const created = createEvolutionCase(agentRoot, baseCaseInput())
 
+    expect(() => recordEvolutionDecision(agentRoot, "missing", { decision: "act", reason: "no such case" })).toThrow(/not found/i)
     expect(() => closeEvolutionCase(agentRoot, created.id, { reason: "too early" })).toThrow(/ratification/i)
 
     const ratified = recordEvolutionRatification(agentRoot, created.id, {
