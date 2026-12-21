@@ -1,0 +1,1 @@
+- friends now sees the agent's ordinary replies in a chat, not only messages sent with `send_message`, so its room picture knows when the agent has answered. A turn where the agent chose to say nothing is recorded as rest.
