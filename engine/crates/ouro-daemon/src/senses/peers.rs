@@ -1,0 +1,213 @@
+//! Peers watch peers: every agent checks that the A2A peers in its peers file still answer, so
+//! a machine that goes dark is noticed within minutes by an agent on another machine, not only
+//! by checks that run on the dark machine itself.
+//!
+//! Each minute it asks every peer with a `url` for its agent card. A peer that misses
+//! [`DARK_AFTER`] checks in a row is dark: the events log gets `a2a <peer> dark <host>`, and the
+//! agent is woken at once by a one-shot scheduled task that names the machine and how to bring
+//! it back. When the peer answers again the log gets `a2a <peer> back <host>`. What it last saw
+//! is kept in `state/events/a2a-peers.json`, so a restart neither repeats a wake nor misses one.
+//! It is on whenever the bundle has an A2A peers file; there is nothing to set.
+
+use crate::Daemon;
+use crate::senses::events::append;
+use ouro_arc::ScheduledTask;
+use ouro_core::telemetry::{Level, TelemetryEvent};
+use ouro_core::{OsRng, random_hex};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+/// How often each peer is asked.
+pub const CHECK_EVERY: Duration = Duration::from_secs(60);
+/// Missed checks in a row before a peer is dark: about three minutes.
+pub const DARK_AFTER: u32 = 3;
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A peer the watch can ask: its name for people, its card URL and the machine it runs on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Peer {
+    pub name: String,
+    pub card_url: String,
+    pub host: String,
+}
+
+/// What the watch last saw of one peer.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Seen {
+    pub misses: u32,
+    pub dark: bool,
+}
+
+/// The peers in `<state>/senses/a2a/peers.json` that have a direct `url`. A peer reached only
+/// through a relay has no machine of its own to check.
+pub fn peers(bundle_root: &Path) -> Vec<Peer> {
+    let path = bundle_root.join("state/senses/a2a/peers.json");
+    let Some(value) = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+    else {
+        return Vec::new();
+    };
+    let list = value.get("peers").unwrap_or(&value);
+    list.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| {
+            let raw = ["url", "directUrl", "direct_url"]
+                .iter()
+                .find_map(|k| p.get(*k).and_then(Value::as_str))?;
+            let (scheme, rest) = raw.trim().split_once("://")?;
+            let authority = rest.split(['/', '?', '#']).next()?;
+            let host = authority.rsplit_once(':').map_or(authority, |(h, _)| h);
+            // A tailnet or LAN name is shortened to the machine's own name; an address is kept.
+            let host = match host.parse::<std::net::IpAddr>() {
+                Ok(_) => host,
+                Err(_) => host.split('.').next().filter(|h| !h.is_empty())?,
+            }
+            .to_string();
+            let did = p.get("did").and_then(Value::as_str).unwrap_or_default();
+            let name = p
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or(did);
+            Some(Peer {
+                name: name.split_whitespace().collect::<Vec<_>>().join("-"),
+                card_url: format!("{scheme}://{authority}/.well-known/agent-card.json"),
+                host,
+            })
+        })
+        .collect()
+}
+
+/// The event line for one check of `peer`, if its state flipped, updating `seen`.
+pub fn observe(seen: &mut Seen, peer: &Peer, answered: bool) -> Option<String> {
+    if answered {
+        let was_dark = seen.dark;
+        *seen = Seen::default();
+        return was_dark.then(|| format!("a2a {} back {}", peer.name, peer.host));
+    }
+    seen.misses = seen.misses.saturating_add(1);
+    if seen.misses >= DARK_AFTER && !seen.dark {
+        seen.dark = true;
+        return Some(format!("a2a {} dark {}", peer.name, peer.host));
+    }
+    None
+}
+
+/// What the agent is told when `peer` goes dark.
+pub fn dark_prompt(peer: &Peer, why: &str) -> String {
+    format!(
+        "{name}, your A2A peer on {host}, has not answered for {mins} minutes ({url}: {why}). \
+         You are on another machine, so bringing it back may be yours. Check whether {host} is \
+         up (`tailscale ping {host}`, ssh). If Housesitter keeps it, `housesitter status {host}` \
+         shows its screen and any recovery already running; take the next recovery step from \
+         there, and don't start a second one. Work the dark machine was doing waits until it is \
+         back or another machine takes it over. If you can't bring it back, tell your owner \
+         what you tried. `a2a {name} back {host}` lands in the events log when it answers again.",
+        name = peer.name,
+        host = peer.host,
+        mins = DARK_AFTER as u64 * CHECK_EVERY.as_secs() / 60,
+        url = peer.card_url,
+    )
+}
+
+fn seen_path(bundle_root: &Path) -> PathBuf {
+    bundle_root.join("state/events/a2a-peers.json")
+}
+
+/// Checks every peer once with `probe` (`Ok` when its card answered), writes the lines for
+/// those that flipped, wakes the agent for each that went dark and keeps what it saw. Returns
+/// the lines written.
+pub fn check(
+    daemon: &Daemon,
+    probe: &dyn Fn(&str) -> Result<(), String>,
+) -> std::io::Result<Vec<String>> {
+    let root = daemon.bundle().root();
+    let path = seen_path(root);
+    let mut known: BTreeMap<String, Seen> = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    let before = known.clone();
+    let mut lines = Vec::new();
+    for peer in peers(root) {
+        let result = probe(&peer.card_url);
+        let seen = known.entry(peer.name.clone()).or_default();
+        let Some(line) = observe(seen, &peer, result.is_ok()) else {
+            continue;
+        };
+        if seen.dark {
+            wake(daemon, &peer, &result.err().unwrap_or_default())?;
+        }
+        lines.push(line);
+    }
+    append(root, &lines)?;
+    if known != before {
+        std::fs::create_dir_all(path.parent().unwrap_or(root))?;
+        std::fs::write(&path, serde_json::to_string(&known)?)?;
+    }
+    Ok(lines)
+}
+
+fn wake(daemon: &Daemon, peer: &Peer, why: &str) -> std::io::Result<()> {
+    let now_ms = daemon.clock().now_ms();
+    let task = ScheduledTask {
+        id: format!("task-{now_ms}-{}", random_hex(&OsRng, 4)),
+        title: format!("{} on {} is dark", peer.name, peer.host),
+        prompt: dark_prompt(peer, &daemon.redactor().redact(why)),
+        schedule: ouro_arc::format_iso8601_utc(now_ms),
+        next_run_ms: Some(now_ms),
+        last_run_ms: None,
+        enabled: true,
+        one_shot: true,
+        target_sense: None,
+        target_conversation_id: None,
+        created_by_session: None,
+        status: "active".into(),
+        claim_token: None,
+        claimed_at_ms: None,
+        created_at_ms: Some(now_ms),
+        trust: Some("family".into()),
+    };
+    let arc = daemon.arc_store().map_err(std::io::Error::other)?;
+    arc.create_scheduled_task(&task)
+        .map_err(std::io::Error::other)?;
+    daemon.mark_snapshots_dirty();
+    daemon.telemetry_sink().emit(
+        TelemetryEvent::new("senses", "a2a_peer_dark", Level::Warn, now_ms)
+            .attr("peer", peer.name.clone())
+            .attr("host", peer.host.clone()),
+    );
+    Ok(())
+}
+
+/// Asks for a peer's agent card: `Ok` when it answers with a success.
+pub fn probe_card(url: &str) -> Result<(), String> {
+    ureq::get(url)
+        .timeout(PROBE_TIMEOUT)
+        .call()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// Checks the peers every [`CHECK_EVERY`] on a thread of its own until `stop` is set.
+pub fn spawn(daemon: Arc<Daemon>, stop: Arc<(Mutex<bool>, Condvar)>) {
+    let _ = std::thread::Builder::new()
+        .name("ouro-peer-watch".into())
+        .spawn(move || {
+            while !crate::senses::events::wait_stopped(&stop, CHECK_EVERY) {
+                if let Err(error) = check(&daemon, &probe_card) {
+                    let now_ms = daemon.clock().now_ms();
+                    daemon.telemetry_sink().emit(
+                        TelemetryEvent::new("senses", "a2a_peer_watch_failed", Level::Warn, now_ms)
+                            .attr("error", error.to_string()),
+                    );
+                }
+            }
+        });
+}
