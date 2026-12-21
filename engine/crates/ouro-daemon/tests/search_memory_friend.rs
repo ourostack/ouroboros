@@ -339,6 +339,7 @@ fn friend_context_auto_surfaces_in_turn_context_without_breaking_prompt_cache() 
         group: None,
         reply_to: None,
         clean_context: false,
+        inbound_key: None,
     };
     let reply1 = runner.run(&sense_req_ari, &mut |_| {});
     assert!(matches!(reply1, TurnReply::Text(_)));
@@ -363,6 +364,7 @@ fn friend_context_auto_surfaces_in_turn_context_without_breaking_prompt_cache() 
         group: None,
         reply_to: None,
         clean_context: false,
+        inbound_key: None,
     };
     let reply2 = runner.run(&sense_req_other, &mut |_| {});
     assert!(matches!(reply2, TurnReply::Text(_)));

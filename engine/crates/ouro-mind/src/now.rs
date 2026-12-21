@@ -11,6 +11,8 @@ pub const MAX_WORKING: usize = 3;
 pub const MAX_SENT: usize = 4;
 /// Most promises shown.
 pub const MAX_DUE: usize = 3;
+/// Most people whose local time is shown.
+pub const MAX_PEOPLE: usize = 3;
 /// Most characters of quoted text on one line; longer text is cut and ends in `…`.
 pub const QUOTE_CHARS: usize = 120;
 
@@ -53,6 +55,8 @@ pub struct NowBoard {
     pub working: Vec<Working>,
     pub sent: Vec<Sent>,
     pub due: Vec<Due>,
+    /// The people the board mentions, in their own time: `Sam: Sun 20 Dec 6:30am, morning, ...`.
+    pub people: Vec<String>,
 }
 
 impl NowBoard {
@@ -101,6 +105,9 @@ impl NowBoard {
                 quote(&d.title),
                 clean(&d.id)
             ));
+        }
+        for p in self.people.iter().take(MAX_PEOPLE) {
+            out.push(format!("- {}", clean(p)));
         }
         Some(out.join("\n"))
     }
@@ -173,6 +180,7 @@ mod tests {
                     overdue: true,
                 },
             ],
+            people: Vec::new(),
         };
         let text = board.render().unwrap();
         let lines: Vec<&str> = text.lines().collect();

@@ -95,6 +95,54 @@ impl ArcStore {
         })
     }
 
+    /// How many turns started since `since_ms` were abandoned, and how many sends' outcomes are
+    /// still unknown.
+    pub fn failing_counts(&self, since_ms: u64) -> Result<(u64, u64)> {
+        let since = to_i64(since_ms, "since_ms")?;
+        self.transaction(|tx| {
+            let c = tx.conn();
+            let abandoned: i64 = c.query_row(
+                "SELECT count(*) FROM turn_attempts WHERE status = 'abandoned' AND last_started_ms >= ?1",
+                params![since],
+                |r| r.get(0),
+            )?;
+            let unknown: i64 = c.query_row(
+                "SELECT count(*) FROM side_effect_journal WHERE status = 'unknown'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((
+                u64::try_from(abandoned).unwrap_or(0),
+                u64::try_from(unknown).unwrap_or(0),
+            ))
+        })
+    }
+
+    /// When this person last wrote, in any chat, before `before_key` (the inbound being
+    /// answered): by journal order, so a message queued behind this turn doesn't count, and only
+    /// messages with text or attachments, so a reaction doesn't. `matches(transport, sender,
+    /// tenant)` says whether a sender is this person.
+    pub fn previous_message_ms(
+        &self,
+        friend_id: &str,
+        before_key: Option<&str>,
+        matches: impl Fn(&str, &str, Option<&str>) -> bool,
+    ) -> Result<Option<u64>> {
+        self.transaction(|tx| {
+            let mut stmt = tx.conn().prepare(PREVIOUS_MESSAGE_SQL)?;
+            let mut rows = stmt.query(params![before_key, friend_id])?;
+            while let Some(row) = rows.next()? {
+                let tagged = row.get::<_, Option<String>>(2)?.is_some();
+                let sender = row.get::<_, Option<String>>(3)?.unwrap_or_default();
+                let tenant = row.get::<_, Option<String>>(4)?;
+                if tagged || matches(&row.get::<_, String>(1)?, &sender, tenant.as_deref()) {
+                    return Ok(u64::try_from(row.get::<_, i64>(0)?).ok());
+                }
+            }
+            Ok(None)
+        })
+    }
+
     /// Inbound messages whose turns are marked running and started since `since_ms`.
     pub fn running_inbound(&self, since_ms: u64) -> Result<Vec<RunningInbound>> {
         let since = to_i64(since_ms, "since_ms")?;
@@ -147,3 +195,20 @@ fn send_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LastSend> {
         at_ms: u64::try_from(r.get::<_, i64>(4)?).unwrap_or(0),
     })
 }
+
+const PREVIOUS_MESSAGE_SQL: &str = "SELECT received_at_ms, transport,
+        json_extract(payload, '$.friend_id'), json_extract(payload, '$.params.sender_external_id'),
+        coalesce(json_extract(payload, '$.params.transport_meta.tenant_id'),
+                 json_extract(payload, '$.params.transport_meta.tenantId'))
+    FROM inbound_journal
+    WHERE seq < coalesce((SELECT seq FROM inbound_journal WHERE idempotency_key = ?1),
+                         9223372036854775807)
+      AND idempotency_key NOT LIKE 'owed:%'
+      AND (json_extract(payload, '$.friend_id') = ?2 OR (
+          json_extract(payload, '$.friend_id') IS NULL
+          AND json_type(payload, '$.params.sender_external_id') = 'text'
+          AND json_type(payload, '$.params.transport_meta.relay') IS NULL
+          AND (json_array_length(payload, '$.params.attachments') > 0
+               OR EXISTS (SELECT 1 FROM json_each(payload, '$.params.content_blocks') b
+                          WHERE json_extract(b.value, '$.kind') = 'text'))))
+    ORDER BY seq DESC";

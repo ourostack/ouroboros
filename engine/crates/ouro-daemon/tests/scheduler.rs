@@ -796,6 +796,12 @@ fn all_four_schedule_tools_trust_validation_cancel_and_run_habit_now_work_end_to
         "habits/daily-brief.md",
         "---\ntitle: Daily Brief\ncadence: daily\nstatus: active\ntrust: friend\n---\nSummarize obligations.\n",
     );
+    // Repeated friction, so the habit's inner turn has something in its body sense.
+    write_file(
+        &root,
+        "desk/_friction/flaky-send.json",
+        r#"{"fingerprint":"flaky-send","component":"teams","symptom":"send timed out","occurrences":2}"#,
+    );
 
     let t0 = parse_iso8601_utc_ms("2026-12-10T10:00:00Z").unwrap();
     let clock = Arc::new(ManualClock::new(t0));
@@ -917,6 +923,20 @@ fn all_four_schedule_tools_trust_validation_cancel_and_run_habit_now_work_end_to
     assert_eq!(run_json["ran"], true);
     assert_eq!(run_json["habit_id"], "daily-brief");
     assert_eq!(run_json["status"], "completed");
+    // The habit started from inside a turn runs on the inner lane and feels its body too.
+    let habit_evidence: Vec<String> = model
+        .prompts()
+        .iter()
+        .zip(model.evidence.lock().unwrap().iter())
+        .filter(|(p, _)| p.starts_with("[Habit: "))
+        .map(|(_, e)| e.clone())
+        .collect();
+    assert!(
+        habit_evidence
+            .iter()
+            .all(|e| e.contains("- repeated friction: teams: send timed out (reported 2 times)")),
+        "{habit_evidence:?}"
+    );
     assert_eq!(run_json["receipt"]["paid_turn"], true);
     assert!(
         run_json["summary"]
@@ -1283,4 +1303,136 @@ fn a_scheduled_task_into_a_chat_sees_the_recent_exchange_there() {
         "{reminder}"
     );
     assert!(reminder.contains("cancel_scheduled_task"), "{reminder}");
+}
+
+/// A person messages the agent on a sense.
+fn person_says(daemon: &Daemon, id: &str, text: &str) {
+    let payload = json!({"sense_id": "teams", "params": {"conversation_id": "c1",
+        "transport": "teams", "content_blocks": [{"kind": "text", "text": text}]}});
+    daemon
+        .arc_store()
+        .unwrap()
+        .record_inbound(
+            &ouro_arc::InboundEvent {
+                transport: "teams",
+                idempotency_key: &format!("teams:{id}"),
+                payload: &payload,
+            },
+            daemon.clock().now_ms(),
+        )
+        .unwrap();
+}
+
+#[test]
+fn a_habit_runs_once_after_people_go_quiet_and_not_on_its_own_turns() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "dreamer", json!({}));
+    write_file(
+        &root,
+        "habits/dream.md",
+        "---\ntitle: Dream\nafter_activity: 10m\nstatus: active\n---\nFile what just happened.\n",
+    );
+    let t0 = parse_iso8601_utc_ms("2026-12-10T08:00:00Z").unwrap();
+    let clock = Arc::new(ManualClock::new(t0));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+    let model = Arc::new(RecordingModel::new());
+    let scheduler = BackgroundScheduler::new(
+        Arc::clone(&daemon),
+        Arc::clone(&model) as Arc<dyn ModelExecutor>,
+        SchedulerConfig::default(),
+    );
+    // Nothing has happened, so nothing to settle on.
+    assert!(scheduler.tick().habits_ran.is_empty());
+
+    // A conversation: it runs only once people have been quiet for 10 minutes.
+    person_says(&daemon, "m1", "hi");
+    clock.advance(5 * 60_000);
+    person_says(&daemon, "m2", "one more thing");
+    clock.advance(9 * 60_000);
+    assert!(scheduler.tick().habits_ran.is_empty());
+    clock.advance(60_000);
+    assert_eq!(scheduler.tick().habits_ran, vec!["dream"]);
+    assert!(
+        model.prompts()[0].contains("Rhythm: after 10m quiet (yours to change with tune_habit)"),
+        "{:?}",
+        model.prompts()
+    );
+
+    // Its own turn isn't activity, so it doesn't run again until someone speaks.
+    clock.advance(60 * 60_000);
+    assert!(scheduler.tick().habits_ran.is_empty());
+    person_says(&daemon, "m3", "back again");
+    clock.advance(10 * 60_000);
+    assert_eq!(scheduler.tick().habits_ran, vec!["dream"]);
+    assert_eq!(model.count(), 2);
+}
+
+#[test]
+fn the_agent_tunes_its_own_habits_rhythm() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "tuner", json!({}));
+    write_file(
+        &root,
+        "habits/heartbeat.md",
+        "---\ntitle: Heartbeat\ncadence: 30m\nstatus: active\n---\nKeep the work moving.\n",
+    );
+    let t0 = parse_iso8601_utc_ms("2026-12-10T08:00:00Z").unwrap();
+    let clock = Arc::new(ManualClock::new(t0));
+    let daemon = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    let model = Arc::new(RecordingModel::new());
+    let tune = |input: Value, trust: Trust| {
+        clock.advance(1);
+        let mut req = TurnRequest::new("owner", &format!("/tool tune_habit {input}"));
+        req.trust = trust;
+        daemon
+            .run_turn_arc(&req, Arc::clone(&model) as Arc<dyn ModelExecutor>)
+            .unwrap();
+        let (raw, err) = last_tool_result_for_session(&root, "owner");
+        (raw, err)
+    };
+
+    let (raw, err) = tune(
+        json!({"id": "heartbeat", "cadence": "2h", "after_activity": "5m"}),
+        Trust::Family,
+    );
+    assert!(!err, "{raw}");
+    let out: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(out["rhythm"], "2h, and after 5m quiet");
+    assert_eq!(out["next_run"], "2026-12-10T08:00:00Z");
+    let file = std::fs::read_to_string(root.join("habits/heartbeat.md")).unwrap();
+    assert!(
+        file.starts_with(
+            "---\ntitle: Heartbeat\ncadence: 2h\nstatus: active\nafter_activity: 5m\n---\n"
+        ),
+        "{file}"
+    );
+    assert!(file.ends_with("Keep the work moving.\n"), "{file}");
+
+    let (raw, err) = tune(
+        json!({"id": "heartbeat", "cadence": "fortnightly"}),
+        Trust::Family,
+    );
+    assert!(err && raw.contains("isn't a rhythm"), "{raw}");
+    let (raw, err) = tune(json!({"id": "dream", "status": "paused"}), Trust::Family);
+    assert!(err && raw.contains("your habits: heartbeat"), "{raw}");
+
+    let (raw, _) = tune(
+        json!({"id": "heartbeat", "status": "paused"}),
+        Trust::Family,
+    );
+    assert!(raw.contains("\"next_run\":\"paused"), "{raw}");
+    let (raw, _) = tune(
+        json!({"id": "heartbeat", "status": "active", "cadence": ""}),
+        Trust::Family,
+    );
+    let out: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(out["rhythm"], "after 5m quiet");
+    // The owner's own messages here are activity: it runs 5 minutes after they go quiet.
+    assert_eq!(out["next_run"], "2026-12-10T08:05:00Z");
+
+    let (raw, err) = tune(
+        json!({"id": "heartbeat", "status": "paused"}),
+        Trust::Friend,
+    );
+    assert!(err && raw.contains("needs Family trust"), "{raw}");
 }

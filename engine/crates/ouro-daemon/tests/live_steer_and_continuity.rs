@@ -671,6 +671,7 @@ impl Conversation {
                 group: None,
                 reply_to: None,
                 clean_context: false,
+                inbound_key: None,
             },
             &mut |_| {},
         );
