@@ -187,6 +187,44 @@ fn recover_incomplete_replays_under_bound_and_abandons_at_bound() {
 }
 
 #[test]
+fn a_new_run_abandons_the_turns_only_it_could_settle() {
+    let b = bundle();
+    let s = store_in(b.path());
+    for (i, (k, payload)) in [
+        ("habit-cut-off", json!({"session": "habit:heartbeat"})),
+        ("sense-cut-off", json!({"sense_id": "teams"})),
+        ("habit-waiting", json!({"session": "habit:heartbeat"})),
+        ("habit-done", json!({"session": "habit:heartbeat"})),
+    ]
+    .iter()
+    .enumerate()
+    {
+        s.record_inbound(&inbound(k, payload), i as u64).unwrap();
+    }
+    for k in ["habit-cut-off", "sense-cut-off", "habit-done"] {
+        s.begin_turn(k, 2, 10).unwrap();
+    }
+    s.complete_turn("habit-done").unwrap();
+    assert_eq!(
+        s.abandon_interrupted_turns("cut off").unwrap(),
+        ["habit-cut-off"]
+    );
+    let turn = s.turn_attempt("habit-cut-off").unwrap().unwrap();
+    assert_eq!(
+        (turn.status, turn.last_error.as_deref()),
+        (TurnStatus::Abandoned, Some("cut off"))
+    );
+    for (k, status) in [
+        ("sense-cut-off", TurnStatus::Running),
+        ("habit-waiting", TurnStatus::Pending),
+        ("habit-done", TurnStatus::Completed),
+    ] {
+        assert_eq!(s.turn_attempt(k).unwrap().unwrap().status, status, "{k}");
+    }
+    assert!(s.abandon_interrupted_turns("again").unwrap().is_empty());
+}
+
+#[test]
 fn scoped_recovery_leaves_declined_turns_exactly_as_they_were() {
     let b = bundle();
     let s = store_in(b.path());
