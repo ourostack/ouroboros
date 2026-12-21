@@ -10,7 +10,11 @@
 //! After its last wake (by default the first) the job's process group is stopped. A job still
 //! running at its expiry is stopped, and the agent hears it expired. A job whose process vanished
 //! without exiting (a reboot) is started again, up to [`MAX_RELAUNCHES`] times, and after that
-//! the agent hears it crashed. A job the agent or a person killed ends its monitor quietly.
+//! the agent hears it crashed: the same command, which already passed the turn's hooks and
+//! policy when it was first started, run again under the policy alone. A job the agent or a
+//! person killed through its job tools ends its monitor quietly. A wake whose turn failed, or was
+//! cut off by a restart, runs again, up to [`MAX_WAKE_ATTEMPTS`] times. Nothing is scanned while
+//! the daemon is paused.
 //! Everything a monitor knows is in `ouro.db`, and the job outlives a daemon restart, so a
 //! restarted daemon reads on from where the last one stopped.
 
@@ -28,8 +32,12 @@ use std::io::{Read, Seek, SeekFrom};
 
 /// Times a job whose process vanished is started again before its monitor reports a crash.
 pub const MAX_RELAUNCHES: u32 = 3;
-/// Most log bytes read per monitor per scan.
-const MAX_READ_BYTES: u64 = 64 * 1024;
+/// Most log bytes read per monitor per scan; a faster job is read on over the next scans.
+const MAX_READ_BYTES: u64 = 8 * 1024 * 1024;
+/// A line longer than this with no newline yet is read as it stands.
+const MAX_LINE_BYTES: usize = 64 * 1024;
+/// Times a wake whose turn failed or was cut off by a restart is run again.
+const MAX_WAKE_ATTEMPTS: u32 = 3;
 /// Matching lines a wake carries: the latest.
 const MAX_MATCHED: usize = 20;
 /// How much of the job's output a wake carries.
@@ -57,17 +65,22 @@ pub fn scan(daemon: &Daemon, now_ms: u64) -> Scan {
 
 fn scan_all(daemon: &Daemon, now_ms: u64) -> crate::Result<Scan> {
     let mut scan = Scan::default();
-    if !bundle_db_path(daemon.bundle().root()).exists() {
+    if daemon.is_paused() || !bundle_db_path(daemon.bundle().root()).exists() {
         return Ok(scan);
     }
-    let (arc, jobs) = (daemon.arc_store()?, daemon.job_manager()?);
+    let state = daemon.ensure_state()?;
+    let _scanning = state
+        .monitor_scan
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (arc, jobs) = (&*state.arc, &*state.jobs);
     for rec in arc.list(KIND_JOB_MONITORS)? {
         let stepped = match serde_json::from_value::<JobMonitor>(rec.body) {
             Ok(monitor) if monitor.done => Ok(()),
             Ok(monitor) => step(
                 daemon,
-                &arc,
-                &jobs,
+                arc,
+                jobs,
                 &rec.id,
                 rec.generation,
                 monitor,
@@ -106,10 +119,24 @@ fn step(
         let _ = jobs.kill(&monitor.job_id);
         monitor.done = true;
     } else {
-        follow_job(daemon, jobs, &mut monitor, &task, now_ms);
-        // The turn of the last wake has ended (any status but queued or running).
+        let caught_up = follow_job(daemon, jobs, &mut monitor, &task, now_ms);
+        // The turn of the last wake has ended (any status but queued or running). One cut off
+        // by a restart runs again, and so does a failed one with no chat to deliver to: a
+        // reminder with a chat runs again on its own.
+        let cut_off = task.status == "interrupted"
+            || (task.status == "failed"
+                && crate::heart::scheduler::reminder_target(&task).is_none());
         let woke = !matches!(task.status.as_str(), TASK_WATCHING | "active" | "running");
-        if woke && let Some(wake) = monitor.wake.take() {
+        if woke
+            && cut_off
+            && let Some(wake) = monitor.wake.as_mut()
+            && wake.attempts + 1 < MAX_WAKE_ATTEMPTS
+        {
+            wake.attempts += 1;
+            task.status = "active".into();
+            task.enabled = true;
+            task.next_run_ms = Some(now_ms.saturating_add(60_000 * u64::from(wake.attempts)));
+        } else if woke && let Some(wake) = monitor.wake.take() {
             if wake.last {
                 monitor.done = true;
             } else {
@@ -118,7 +145,9 @@ fn step(
                 task.next_run_ms = None;
             }
         }
-        if task.status == TASK_WATCHING && monitor.wake.is_none() && !monitor.done {
+        // An ended job's output is read to its end before it wakes, so no match is lost.
+        let ready = caught_up || monitor.ended.is_none();
+        if task.status == TASK_WATCHING && monitor.wake.is_none() && !monitor.done && ready {
             match next_wake(&mut monitor, now_ms) {
                 Some(mut wake) => {
                     let job = jobs.status(&monitor.job_id).ok();
@@ -160,22 +189,26 @@ fn step(
 }
 
 /// Reads the job's new output, and notes how it ended once it has: stopping it at its expiry,
-/// and starting it again when its process vanished.
+/// and starting it again when its process vanished. Says whether its output has been read to
+/// the end. A job whose status can't be read now is read again next scan.
 fn follow_job(
     daemon: &Daemon,
     jobs: &JobManager,
     monitor: &mut JobMonitor,
     task: &ScheduledTask,
     now_ms: u64,
-) {
+) -> bool {
+    let job = match jobs.status(&monitor.job_id) {
+        Ok(job) => Some(job),
+        Err(ouro_hands::JobError::Unknown(_)) => None,
+        Err(_) => return false,
+    };
+    let caught_up = match &job {
+        Some(job) if monitor.wake_on == WakeOn::Line => read_lines(daemon, monitor, job, now_ms),
+        _ => true,
+    };
     if monitor.ended.is_some() {
-        return;
-    }
-    let job = jobs.status(&monitor.job_id).ok();
-    if monitor.wake_on == WakeOn::Line
-        && let Some(job) = &job
-    {
-        let _ = read_lines(daemon, monitor, job, now_ms);
+        return caught_up;
     }
     let end = |reason: &str, exit_code| {
         Some(MonitorEnd {
@@ -212,6 +245,7 @@ fn follow_job(
             }
         }
     }
+    caught_up
 }
 
 /// Starts the monitor's command again as a background job through the `shell` tool, with the
@@ -230,23 +264,20 @@ fn relaunch(daemon: &Daemon, monitor: &JobMonitor, task: &ScheduledTask) -> Opti
 }
 
 /// Reads the whole lines the job has written since the last scan (all of it once the job has
-/// ended), keeping each that matches the monitor's pattern. A log that can't be read is read
-/// again next scan.
-fn read_lines(
-    daemon: &Daemon,
-    monitor: &mut JobMonitor,
-    job: &JobRecord,
-    now_ms: u64,
-) -> Option<()> {
-    let pattern = regex::Regex::new(monitor.pattern.as_deref()?).ok()?;
-    let mut file = std::fs::File::open(&job.log_path).ok()?;
-    file.seek(SeekFrom::Start(monitor.offset)).ok()?;
-    let mut buf = Vec::new();
-    file.take(MAX_READ_BYTES).read_to_end(&mut buf).ok()?;
-    let finished = job.status != JobStatus::Running;
+/// ended), keeping each that matches the monitor's pattern, and says whether it read to the
+/// end. A log that can't be read counts as read.
+fn read_lines(daemon: &Daemon, monitor: &mut JobMonitor, job: &JobRecord, now_ms: u64) -> bool {
+    let Some(buf) = read_from(job.log_path.as_ref(), monitor.offset) else {
+        return true;
+    };
+    let Ok(pattern) = regex::Regex::new(monitor.pattern.as_deref().unwrap_or_default()) else {
+        return true;
+    };
+    let caught_up = (buf.len() as u64) < MAX_READ_BYTES;
     let whole = match buf.iter().rposition(|b| *b == b'\n') {
-        _ if finished || buf.len() as u64 == MAX_READ_BYTES => buf.len(),
+        _ if caught_up && job.status != JobStatus::Running => buf.len(),
         Some(at) => at + 1,
+        None if buf.len() >= MAX_LINE_BYTES => buf.len(),
         None => 0,
     };
     let redactor = daemon.redactor();
@@ -259,7 +290,16 @@ fn read_lines(
     let over = monitor.matched.len().saturating_sub(MAX_MATCHED);
     monitor.matched.drain(..over);
     monitor.offset += whole as u64;
-    Some(())
+    caught_up
+}
+
+/// Up to [`MAX_READ_BYTES`] of the file at `path` from `offset`.
+fn read_from(path: &std::path::Path, offset: u64) -> Option<Vec<u8>> {
+    let mut file = std::fs::File::open(path).ok()?;
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut buf = Vec::new();
+    file.take(MAX_READ_BYTES).read_to_end(&mut buf).ok()?;
+    Some(buf)
 }
 
 /// The wake the monitor owes now, if any, counting it. Matched lines wake once the debounce
@@ -288,6 +328,7 @@ fn next_wake(monitor: &mut JobMonitor, now_ms: u64) -> Option<MonitorWake> {
         tail: String::new(),
         last: ended.is_some() || monitor.wakes >= monitor.max_wakes,
         at_ms: now_ms,
+        attempts: 0,
     })
 }
 

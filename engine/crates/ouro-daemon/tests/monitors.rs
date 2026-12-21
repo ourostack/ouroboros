@@ -590,3 +590,129 @@ fn a_friend_can_point_a_monitor_at_a_chat_and_the_wake_is_told_to_deliver_there(
     );
     assert!(prompt.contains("it exited with code 0"), "{prompt}");
 }
+
+#[test]
+fn each_wake_of_a_monitor_with_a_chat_is_delivered_afresh_not_as_a_late_retry() {
+    let w = world();
+    let mut req = TurnRequest::new(
+        "teams:conv-ari",
+        r#"/tool shell {"command":"echo PING 1; while [ ! -f go ]; do sleep 0.1; done; echo PING 2; sleep 60","wake_on":"line","match":"^PING","max_wakes":2,"target_sense":"teams","target_conversation_id":"conv-ari"}"#,
+    );
+    req.trust = Trust::Friend;
+    w.daemon
+        .run_turn_arc(&req, Arc::new(SyntheticModel))
+        .unwrap();
+    let Some(rec) = w.arc().list(KIND_JOB_MONITORS).unwrap().into_iter().next() else {
+        return;
+    };
+    let id = rec.id;
+    w.wait_output(&id, "PING 1");
+    // The synthetic model never sends, so the first wake runs its three delivery attempts.
+    for _ in 0..3 {
+        w.clock.advance(600_000);
+        w.scheduler.tick();
+    }
+    let prompts = w.model.all();
+    assert!(
+        prompts.iter().any(|p| p.contains("attempt 3 of 3")),
+        "{prompts:?}"
+    );
+    w.touch("go");
+    w.wait_output(&id, "PING 2");
+    w.clock.advance(1_000);
+    assert_eq!(w.scheduler.tick().monitors_fired, vec![id.clone()]);
+    let prompt = w.model.all().pop().unwrap();
+    assert!(prompt.contains("PING 2"), "{prompt}");
+    assert!(!prompt.contains("attempt"), "{prompt}");
+}
+
+#[test]
+fn a_match_after_a_flood_of_output_is_found_even_once_the_job_has_exited() {
+    let w = world();
+    let Some(id) = w.monitor(
+        "head -c 9000000 /dev/zero | tr '\\0' x; echo; echo FOUND it; exit 0",
+        json!({"wake_on": "line", "match": "^FOUND"}),
+    ) else {
+        return;
+    };
+    assert!(wait_for(|| w.job(&id).status == JobStatus::Exited));
+    let now = w.daemon.clock().now_ms();
+    // The first scan reads only part of the log, so the job's end waits for the rest.
+    assert!(scan(&w.daemon, now).fired.is_empty());
+    assert!(w.record(&id).ended.is_some());
+    assert_eq!(scan(&w.daemon, now).fired, vec![id.clone()]);
+    let wake = w.record(&id).wake.unwrap();
+    assert_eq!(
+        (wake.reason.as_str(), wake.lines),
+        ("matched", vec!["FOUND it".to_string()])
+    );
+}
+
+#[test]
+fn a_wake_cut_off_by_a_restart_runs_again_a_few_times() {
+    let w = world();
+    let Some(id) = w.monitor("exit 0", json!({"wake_on": "exit"})) else {
+        return;
+    };
+    assert!(wait_for(|| w.job(&id).status == JobStatus::Exited));
+    let now = w.daemon.clock().now_ms();
+    assert_eq!(scan(&w.daemon, now).fired, vec![id.clone()]);
+    let cut_off = |w: &World| {
+        let rec = w.arc().get_scheduled_task(&id).unwrap().unwrap();
+        let mut task = rec.body;
+        task.status = "interrupted".into();
+        w.arc()
+            .cas_update(
+                KIND_SCHEDULED_TASKS,
+                &id,
+                rec.generation,
+                &serde_json::to_value(&task).unwrap(),
+            )
+            .unwrap();
+    };
+    for attempt in 1..=2 {
+        cut_off(&w);
+        assert!(scan(&w.daemon, now).fired.is_empty());
+        let task = w.arc().get_scheduled_task(&id).unwrap().unwrap().body;
+        assert_eq!(task.status, "active");
+        assert_eq!(task.next_run_ms, Some(now + 60_000 * attempt));
+        assert_eq!(
+            w.record(&id).wake.unwrap().attempts,
+            u32::try_from(attempt).unwrap()
+        );
+    }
+    cut_off(&w);
+    scan(&w.daemon, now);
+    assert!(w.record(&id).done);
+}
+
+#[test]
+fn a_paused_daemon_scans_nothing_and_a_job_it_cannot_read_is_left_alone() {
+    let w = world();
+    let Some(id) = w.monitor("exit 0", json!({"wake_on": "exit"})) else {
+        return;
+    };
+    assert!(wait_for(|| w.job(&id).status == JobStatus::Exited));
+    let now = w.daemon.clock().now_ms();
+    w.daemon.set_paused(true).unwrap();
+    assert!(scan(&w.daemon, now).fired.is_empty());
+    w.daemon.set_paused(false).unwrap();
+
+    // A job record that can't be read right now is neither relaunched nor ended.
+    let db = rusqlite::Connection::open(ouro_arc::bundle_db_path(&w.root)).unwrap();
+    let job_id = w.record(&id).job_id;
+    let pid: i64 = db
+        .query_row("SELECT pid FROM jobs WHERE job_id = ?1", [&job_id], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let set = |pid: i64| {
+        db.execute("UPDATE jobs SET pid = ?1 WHERE job_id = ?2", (pid, &job_id))
+            .unwrap();
+    };
+    set(-1);
+    assert_eq!(scan(&w.daemon, now), Default::default());
+    assert!(w.record(&id).ended.is_none());
+    set(pid);
+    assert_eq!(scan(&w.daemon, now).fired, vec![id]);
+}
