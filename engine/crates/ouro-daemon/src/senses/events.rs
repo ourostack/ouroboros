@@ -466,7 +466,7 @@ fn tailscale_failed(daemon: &Daemon, error: &str) {
 }
 
 /// Waits up to `wait` for `stop`, saying whether it was set.
-fn wait_stopped(stop: &(Mutex<bool>, Condvar), wait: Duration) -> bool {
+pub(crate) fn wait_stopped(stop: &(Mutex<bool>, Condvar), wait: Duration) -> bool {
     let (lock, cvar) = stop;
     let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
     let (guard, _) = cvar

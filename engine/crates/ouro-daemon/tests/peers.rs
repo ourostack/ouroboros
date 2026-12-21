@@ -1,0 +1,236 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+//! Peers watch peers: an A2A peer that stops answering is dark after three missed checks, the
+//! agent is woken once with the machine and how to bring it back, and the peer's return is one
+//! event line.
+
+use ouro_arc::{events_log_path, parse_iso8601_utc_ms};
+use ouro_core::ManualClock;
+use ouro_daemon::Daemon;
+use ouro_daemon::senses::peers::{
+    DARK_AFTER, Peer, Seen, check, dark_prompt, observe, peers, probe_card, spawn,
+};
+use serde_json::json;
+use std::cell::Cell;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+
+fn bundle(dir: &Path, peers: Option<serde_json::Value>) -> PathBuf {
+    let root = dir.join("watcher.ouro");
+    std::fs::create_dir_all(root.join("psyche")).unwrap();
+    std::fs::write(root.join(".gitignore"), "state/\n").unwrap();
+    std::fs::write(
+        root.join("agent.json"),
+        json!({
+            "name": "watcher",
+            "outward": {"provider": "synthetic", "model": "synthetic-outward"},
+            "inner": {"provider": "synthetic", "model": "synthetic-inner"},
+            "senses": {"cli": {"enabled": true}},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(root.join("psyche/SOUL.md"), "Helpful.").unwrap();
+    if let Some(peers) = peers {
+        let dir = root.join("state/senses/a2a");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("peers.json"), peers.to_string()).unwrap();
+    }
+    root
+}
+
+const MINI: &str = "https://aris-mac-mini.tail.ts.net:18921";
+
+fn two_peers() -> serde_json::Value {
+    json!({"peers": [
+        {"name": "Ouroboros", "did": "did:key:z6MkA", "url": MINI},
+        {"name": "The Butler", "did": "did:key:z6MkB", "url": "https://sanctuary.tail.ts.net:18941/a2a"},
+        {"did": "did:key:z6MkC", "relayHandle": "c", "relaySendCredential": "secret"},
+        {"did": "did:key:z6MkD", "url": "not a url"},
+    ]})
+}
+
+#[test]
+fn the_peers_with_a_url_are_watched_at_their_card() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), Some(two_peers()));
+    let got = peers(&root);
+    assert_eq!(
+        got,
+        vec![
+            Peer {
+                name: "Ouroboros".into(),
+                card_url: format!("{MINI}/.well-known/agent-card.json"),
+                host: "aris-mac-mini".into(),
+            },
+            Peer {
+                name: "The-Butler".into(),
+                card_url: "https://sanctuary.tail.ts.net:18941/.well-known/agent-card.json".into(),
+                host: "sanctuary".into(),
+            },
+        ]
+    );
+    // A bare list and a peer named only by its DID work too; no peers file means no peers.
+    let other = tempfile::tempdir().unwrap();
+    let bare = bundle(
+        other.path(),
+        Some(json!([{"did": "did:key:z6MkE", "url": "http://127.0.0.1:9/a2a"}])),
+    );
+    assert_eq!(peers(&bare)[0].name, "did:key:z6MkE");
+    assert_eq!(peers(&bare)[0].host, "127.0.0.1");
+    let none = tempfile::tempdir().unwrap();
+    assert!(peers(&bundle(none.path(), None)).is_empty());
+}
+
+#[test]
+fn a_peer_is_dark_after_three_misses_and_back_when_it_answers() {
+    let peer = Peer {
+        name: "Ouroboros".into(),
+        card_url: MINI.into(),
+        host: "aris-mac-mini".into(),
+    };
+    let mut seen = Seen::default();
+    for _ in 1..DARK_AFTER {
+        assert_eq!(observe(&mut seen, &peer, false), None);
+    }
+    assert_eq!(
+        observe(&mut seen, &peer, false).as_deref(),
+        Some("a2a Ouroboros dark aris-mac-mini")
+    );
+    assert_eq!(observe(&mut seen, &peer, false), None, "dark is said once");
+    assert_eq!(
+        observe(&mut seen, &peer, true).as_deref(),
+        Some("a2a Ouroboros back aris-mac-mini")
+    );
+    assert_eq!(observe(&mut seen, &peer, true), None);
+    assert_eq!(seen, Seen::default());
+    // One miss and an answer is no event.
+    assert_eq!(observe(&mut seen, &peer, false), None);
+    assert_eq!(observe(&mut seen, &peer, true), None);
+}
+
+#[test]
+fn the_dark_prompt_names_the_machine_and_how_to_bring_it_back() {
+    let peer = Peer {
+        name: "Ouroboros".into(),
+        card_url: MINI.into(),
+        host: "aris-mac-mini".into(),
+    };
+    let text = dark_prompt(&peer, "timed out");
+    for want in [
+        "Ouroboros, your A2A peer on aris-mac-mini, has not answered for 3 minutes",
+        "timed out",
+        "`housesitter status aris-mac-mini`",
+        "don't start a second one",
+        "`a2a Ouroboros back aris-mac-mini`",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in {text}");
+    }
+}
+
+#[test]
+fn a_dark_peer_wakes_the_agent_once_and_its_return_is_heard() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), Some(two_peers()));
+    let clock = Arc::new(ManualClock::new(
+        parse_iso8601_utc_ms("2026-12-21T08:10:00Z").unwrap(),
+    ));
+    let daemon = Daemon::open(&root).unwrap().with_clock(clock);
+    let mini_up = Cell::new(false);
+    let probe = |url: &str| {
+        if url.contains("aris-mac-mini") && !mini_up.get() {
+            Err("connection timed out".to_string())
+        } else {
+            Ok(())
+        }
+    };
+    for _ in 1..DARK_AFTER {
+        assert!(check(&daemon, &probe).unwrap().is_empty());
+    }
+    assert_eq!(
+        check(&daemon, &probe).unwrap(),
+        vec!["a2a Ouroboros dark aris-mac-mini"]
+    );
+    let tasks = daemon.arc_store().unwrap().list_scheduled_tasks().unwrap();
+    assert_eq!(tasks.len(), 1);
+    let task = &tasks[0];
+    assert_eq!(task.title, "Ouroboros on aris-mac-mini is dark");
+    assert!(task.one_shot && task.enabled && task.status == "active");
+    assert_eq!(
+        task.next_run_ms,
+        Some(parse_iso8601_utc_ms("2026-12-21T08:10:00Z").unwrap())
+    );
+    assert!(task.prompt.contains("connection timed out"));
+
+    // A daemon that starts again reads what was seen: no second wake while it stays dark.
+    let again = Daemon::open(&root).unwrap();
+    assert!(check(&again, &probe).unwrap().is_empty());
+    assert_eq!(
+        again
+            .arc_store()
+            .unwrap()
+            .list_scheduled_tasks()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    mini_up.set(true);
+    assert_eq!(
+        check(&again, &probe).unwrap(),
+        vec!["a2a Ouroboros back aris-mac-mini"]
+    );
+    let log = std::fs::read_to_string(events_log_path(&root)).unwrap();
+    assert_eq!(
+        log,
+        "a2a Ouroboros dark aris-mac-mini\na2a Ouroboros back aris-mac-mini\n"
+    );
+}
+
+#[test]
+fn a_bundle_without_peers_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), None);
+    let daemon = Daemon::open(&root).unwrap();
+    assert!(
+        check(&daemon, &|_: &str| Err("unused".into()))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!root.join("state/events/a2a-peers.json").exists());
+}
+
+#[test]
+fn the_watch_stops_when_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Arc::new(Daemon::open(bundle(dir.path(), Some(two_peers()))).unwrap());
+    let stop = Arc::new((Mutex::new(false), Condvar::new()));
+    spawn(Arc::clone(&daemon), Arc::clone(&stop));
+    *stop.0.lock().unwrap() = true;
+    stop.1.notify_all();
+}
+
+#[test]
+fn the_card_probe_needs_an_answer() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let (mut conn, _) = listener.accept().unwrap();
+        let _ = conn.read(&mut [0; 1024]).unwrap();
+        conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+            .unwrap();
+    });
+    assert_eq!(
+        probe_card(&format!(
+            "http://127.0.0.1:{port}/.well-known/agent-card.json"
+        )),
+        Ok(())
+    );
+    server.join().unwrap();
+    assert!(
+        probe_card(&format!(
+            "http://127.0.0.1:{port}/.well-known/agent-card.json"
+        ))
+        .is_err()
+    );
+}
