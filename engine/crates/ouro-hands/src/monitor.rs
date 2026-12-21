@@ -5,6 +5,9 @@
 //! [`JobMonitor`] beside it under the task's id. So `list_scheduled_tasks` shows it,
 //! `cancel_scheduled_task` stops it, and a wake reaches a chat, waits out a busy turn and leaves
 //! a receipt as any scheduled task does. The daemon's scheduler reads the job and fires the wake.
+//!
+//! `schedule_task` with `on_event` makes the same monitor with no job: it reads the events log
+//! ([`ouro_arc::events_log_path`]) from the end, and wakes when an event's line matches.
 
 use ouro_arc::{
     ArcStore, JobMonitor, KIND_JOB_MONITORS, KIND_SCHEDULED_TASKS, ScheduledTask, TASK_WATCHING,
@@ -18,8 +21,8 @@ const MAX_EXPIRES_MINUTES: u64 = 30 * 24 * 60;
 const MAX_WAKES: u64 = 100;
 const MAX_DEBOUNCE_SECONDS: u64 = 3_600;
 
-/// What `shell`'s `wake_on` asks for, before the job starts.
-pub(crate) struct Request {
+/// What `shell`'s `wake_on`, or `schedule_task`'s `on_event`, asks for.
+pub struct Request {
     wake_on: WakeOn,
     pattern: Option<String>,
     prompt: String,
@@ -27,6 +30,7 @@ pub(crate) struct Request {
     max_wakes: u32,
     debounce_ms: u64,
     target: Option<(String, String)>,
+    title: Option<String>,
 }
 
 fn text<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
@@ -67,8 +71,39 @@ impl Request {
             (WakeOn::Exit, Some(_)) => {
                 return Err("`match` goes with `wake_on: line`; `exit` wakes on any exit".into());
             }
-            (WakeOn::Exit, None) => {}
+            _ => {}
         }
+        Self::finish(
+            input,
+            wake_on,
+            pattern,
+            "Your background job woke you. Act on what it found.",
+        )
+        .map(Some)
+    }
+
+    /// The event monitor `schedule_task`'s `input` asks for, or `None` without `on_event`.
+    pub fn parse_event(input: &Value) -> Result<Option<Self>, String> {
+        let Some(pattern) = text(input, "on_event") else {
+            return Ok(None);
+        };
+        regex::Regex::new(pattern).map_err(|e| format!("`on_event` is not a regex: {e}"))?;
+        let mut request = Self::finish(
+            input,
+            WakeOn::Event,
+            Some(pattern.to_string()),
+            "An event you watch for happened. Act on it.",
+        )?;
+        request.title = text(input, "title").map(str::to_string);
+        Ok(Some(request))
+    }
+
+    fn finish(
+        input: &Value,
+        wake_on: WakeOn,
+        pattern: Option<String>,
+        default_prompt: &str,
+    ) -> Result<Self, String> {
         let target = match (
             text(input, "target_sense"),
             text(input, "target_conversation_id"),
@@ -79,12 +114,10 @@ impl Request {
                 return Err("`target_sense` and `target_conversation_id` go together".into());
             }
         };
-        Ok(Some(Self {
+        Ok(Self {
             wake_on,
             pattern,
-            prompt: text(input, "prompt")
-                .unwrap_or("Your background job woke you. Act on what it found.")
-                .to_string(),
+            prompt: text(input, "prompt").unwrap_or(default_prompt).to_string(),
             expires_ms: number(
                 input,
                 "expires_in_minutes",
@@ -95,7 +128,8 @@ impl Request {
             max_wakes: u32::try_from(number(input, "max_wakes", 1, 1, MAX_WAKES)?).unwrap_or(1),
             debounce_ms: number(input, "debounce_seconds", 0, 0, MAX_DEBOUNCE_SECONDS)? * 1_000,
             target,
-        }))
+            title: None,
+        })
     }
 
     /// Keeps the wake for job `job_id` (running `command` in `cwd`) as a watching scheduled task
@@ -109,16 +143,48 @@ impl Request {
         command: &str,
         cwd: &str,
     ) -> Result<Value, String> {
+        self.keep(store, ctx, now_ms, job_id, command, cwd, 0)
+    }
+
+    /// Keeps an event monitor that reads the events log on from `offset`, its end now.
+    pub fn register_event(
+        self,
+        store: &ArcStore,
+        ctx: &ToolContext,
+        now_ms: u64,
+        offset: u64,
+    ) -> Result<Value, String> {
+        self.keep(store, ctx, now_ms, "", "", "", offset)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn keep(
+        self,
+        store: &ArcStore,
+        ctx: &ToolContext,
+        now_ms: u64,
+        job_id: &str,
+        command: &str,
+        cwd: &str,
+        offset: u64,
+    ) -> Result<Value, String> {
         let id = format!("monitor-{now_ms}-{}", random_hex(&OsRng, 4));
         let expires_at_ms = now_ms.saturating_add(self.expires_ms);
         let until = match (&self.wake_on, &self.pattern) {
             (WakeOn::Line, Some(p)) => format!("a line matches `{p}`"),
+            (WakeOn::Event, Some(p)) => format!("an event matches `{p}`"),
             _ => "it exits".to_string(),
+        };
+        let event = self.wake_on == WakeOn::Event;
+        let title = match (&self.title, event) {
+            (Some(title), _) => title.clone(),
+            (None, true) => format!("Wake when {until}"),
+            (None, false) => format!("Monitor {job_id}: wake when {until}"),
         };
         let (target_sense, target_conversation_id) = self.target.clone().unzip();
         let task = ScheduledTask {
             id: id.clone(),
-            title: format!("Monitor {job_id}: wake when {until}"),
+            title,
             prompt: self.prompt,
             schedule: format!("when {until}"),
             next_run_ms: None,
@@ -151,7 +217,7 @@ impl Request {
             max_wakes: self.max_wakes,
             debounce_ms: self.debounce_ms,
             wakes: 0,
-            offset: 0,
+            offset,
             matched: Vec::new(),
             matched_since_ms: None,
             ended: None,
@@ -168,18 +234,29 @@ impl Request {
                 Ok(())
             })
             .map_err(|e| e.to_string())?;
-        let times = match self.max_wakes {
-            1 => "once, then stops the job".to_string(),
-            n => format!("up to {n} times"),
+        let times = match (self.max_wakes, event) {
+            (1, true) => "once".to_string(),
+            (1, false) => "once, then stops the job".to_string(),
+            (n, _) => format!("up to {n} times"),
         };
+        let expires = format_iso8601_utc(expires_at_ms);
+        if event {
+            return Ok(json!({
+                "monitor_id": id,
+                "note": format!(
+                    "watching events with no model turn; wakes you when {until} ({times}), \
+                     until {expires}. list_scheduled_tasks shows it; cancel_scheduled_task \
+                     `{id}` stops it."
+                ),
+            }));
+        }
         Ok(json!({
             "job_id": job_id,
             "monitor_id": id,
             "note": format!(
                 "running in the background with no model turn; wakes you when {until} ({times}), \
-                 or at {} when it expires. list_scheduled_tasks shows it; \
-                 cancel_scheduled_task `{id}` stops it and the job.",
-                format_iso8601_utc(expires_at_ms)
+                 or at {expires} when it expires. list_scheduled_tasks shows it; \
+                 cancel_scheduled_task `{id}` stops it and the job."
             ),
         }))
     }

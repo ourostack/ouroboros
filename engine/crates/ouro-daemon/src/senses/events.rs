@@ -1,0 +1,326 @@
+//! The events sense: what happens elsewhere, heard as one line per event in the events log
+//! ([`ouro_arc::events_log_path`]), which event monitors (`schedule_task` with `on_event`) read.
+//! Nothing here starts a turn: an event wakes the agent only when a monitor it set matches it.
+//!
+//! Webhooks (GitHub, App Store Connect) reach the agent through the event relay, a Cloudflare
+//! Worker in `ourostack/ouro-work-substrate` (`apps/event-relay`) that verifies each webhook and
+//! holds it until the daemon takes it, so none is lost while the Mac sleeps or the daemon
+//! restarts. [`spawn_relay`] long-polls it. Each pull acknowledges the ones before it, and the
+//! cursor is kept in `ouro.db` only after the lines are written, so a crash between the two
+//! repeats an event (skipped by its id) rather than losing it.
+//!
+//! `agent.json`: `"senses": {"events": {"enabled": true, "relay": "https://events.ouro.bot"}}`.
+//! The pull token is read from `tokenFile`, by default `~/.ouro-cli/v2/<agent>/events-token`.
+
+use crate::Daemon;
+use ouro_core::telemetry::{Level, TelemetryEvent};
+use serde_json::{Value, json};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::Duration;
+
+/// Where the relay cursor is kept in `ouro.db`.
+const KIND_EVENT_RELAY: &str = "event_relay";
+/// The events log is moved aside to `events.log.1` once it is this long.
+const ROTATE_BYTES: u64 = 8 * 1024 * 1024;
+/// How long one pull waits for an event before it asks again.
+const PULL_WAIT_SECONDS: u64 = 25;
+/// Event ids remembered, so an event pulled twice is written once.
+const REMEMBERED_IDS: usize = 200;
+
+/// Appends `lines` to the events log, one per line, moving a long log aside first.
+pub fn append(bundle_root: &Path, lines: &[String]) -> std::io::Result<()> {
+    let path = ouro_arc::events_log_path(bundle_root);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() >= ROTATE_BYTES) {
+        std::fs::rename(&path, path.with_extension("log.1"))?;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)?;
+    let text: String = lines
+        .iter()
+        .map(|l| format!("{}\n", l.replace(['\n', '\r'], " ")))
+        .collect();
+    file.write_all(text.as_bytes())
+}
+
+fn s<'a>(v: &'a Value, path: &[&str]) -> &'a str {
+    path.iter()
+        .try_fold(v, |v, key| v.get(*key))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+}
+
+/// One readable line for a relayed event: `<source> <subject> <what happened>`.
+pub fn line(event: &Value) -> String {
+    let kind = s(event, &["type"]);
+    let payload = event.get("payload").unwrap_or(&Value::Null);
+    let words = match s(event, &["source"]) {
+        "github" => github(kind, payload),
+        "appstore" => appstore(event, kind, payload),
+        other => format!("{other} {kind}"),
+    };
+    words.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn github(kind: &str, p: &Value) -> String {
+    let repo = s(p, &["repository", "full_name"]);
+    let action = s(p, &["action"]);
+    let number = |v: &Value| v.get("number").and_then(Value::as_u64);
+    // The pull requests a check or run belongs to, or else its branch.
+    let on = |item: &Value| {
+        let prs: Vec<String> = item
+            .get("pull_requests")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(number)
+                    .map(|n| format!("#{n}"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if prs.is_empty() {
+            format!("{repo}@{}", s(item, &["head_branch"]))
+        } else {
+            format!("{repo}{}", prs.join(","))
+        }
+    };
+    let outcome = |item: &Value| {
+        let conclusion = s(item, &["conclusion"]);
+        if conclusion.is_empty() {
+            s(item, &["status"]).to_string()
+        } else {
+            conclusion.to_string()
+        }
+    };
+    match kind {
+        "pull_request" => {
+            let pr = &p["pull_request"];
+            let merged = pr.get("merged").and_then(Value::as_bool) == Some(true);
+            let what = if action == "closed" && merged {
+                "closed merged"
+            } else {
+                action
+            };
+            format!(
+                "github {repo}#{} pull_request {what} \"{}\"",
+                number(p).unwrap_or_default(),
+                s(pr, &["title"])
+            )
+        }
+        "check_suite" => {
+            let suite = &p["check_suite"];
+            format!(
+                "github {} check_suite {action} {} {}",
+                on(suite),
+                outcome(suite),
+                s(suite, &["app", "slug"])
+            )
+        }
+        "check_run" => {
+            let run = &p["check_run"];
+            let suite = &run["check_suite"];
+            let mut subject = on(run);
+            if subject.ends_with('@') {
+                subject = on(suite);
+            }
+            format!(
+                "github {subject} check_run {action} {} \"{}\"",
+                outcome(run),
+                s(run, &["name"])
+            )
+        }
+        "workflow_run" => {
+            let run = &p["workflow_run"];
+            format!(
+                "github {} workflow_run {action} {} \"{}\"",
+                on(run),
+                outcome(run),
+                s(run, &["name"])
+            )
+        }
+        "pull_request_review" => format!(
+            "github {repo}#{} pull_request_review {action} {} by {}",
+            number(&p["pull_request"]).unwrap_or_default(),
+            s(p, &["review", "state"]),
+            s(p, &["review", "user", "login"])
+        ),
+        "issue_comment" | "issues" => format!(
+            "github {repo}#{} {kind} {action} by {}",
+            number(&p["issue"]).unwrap_or_default(),
+            s(p, &["sender", "login"])
+        ),
+        "push" => format!(
+            "github {repo}@{} push by {}",
+            s(p, &["ref"]).trim_start_matches("refs/heads/"),
+            s(p, &["pusher", "name"])
+        ),
+        _ => format!("github {repo} {kind} {action}"),
+    }
+}
+
+fn appstore(event: &Value, kind: &str, p: &Value) -> String {
+    let app = s(event, &["query", "app"]);
+    let attrs = &p["data"]["attributes"];
+    let (old, new) = (s(attrs, &["oldValue"]), s(attrs, &["newValue"]));
+    let change = if old.is_empty() && new.is_empty() {
+        String::new()
+    } else {
+        format!("{old} -> {new}")
+    };
+    format!(
+        "appstore {} {kind} {change}",
+        if app.is_empty() { "app" } else { app }
+    )
+}
+
+/// Where `agent.json` points the relay, and the token it pulls with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Relay {
+    pub url: String,
+    pub agent: String,
+    pub token_file: PathBuf,
+}
+
+impl Relay {
+    /// The relay `daemon`'s bundle sets up, if the events sense is on and names one.
+    pub fn of(daemon: &Daemon) -> Option<Self> {
+        let agent = &daemon.bundle().agent;
+        let sense = agent.senses.get("events").filter(|s| s.enabled)?;
+        let url = sense.settings.get("relay")?.as_str()?.trim_end_matches('/');
+        let token_file = match sense.settings.get("tokenFile").and_then(Value::as_str) {
+            Some(path) => PathBuf::from(path),
+            None => std::env::var_os("HOME")
+                .map(PathBuf::from)?
+                .join(".ouro-cli/v2")
+                .join(&agent.name)
+                .join("events-token"),
+        };
+        Some(Self {
+            url: url.to_string(),
+            agent: agent.name.clone(),
+            token_file,
+        })
+    }
+}
+
+/// Takes the events waiting at the relay (holding up to `wait_seconds` for one), writes their
+/// lines to the events log and keeps the cursor. Returns how many lines it wrote.
+pub fn pull(daemon: &Daemon, relay: &Relay, wait_seconds: u64) -> Result<usize, String> {
+    let token = std::fs::read_to_string(&relay.token_file)
+        .map_err(|e| format!("events token `{}`: {e}", relay.token_file.display()))?;
+    let arc = daemon.arc_store().map_err(|e| e.to_string())?;
+    let record = arc
+        .get_record(KIND_EVENT_RELAY, "cursor")
+        .map_err(|e| e.to_string())?;
+    let kept = record
+        .as_ref()
+        .map_or_else(|| json!({}), |r| r.body.clone());
+    let after = kept["cursor"].as_u64().unwrap_or(0);
+    let mut ids: Vec<String> = kept["ids"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let url = format!(
+        "{}/v1/events/{}?after={after}&wait={wait_seconds}",
+        relay.url, relay.agent
+    );
+    let body: Value = ureq::get(&url)
+        .set("Authorization", &format!("Bearer {}", token.trim()))
+        .timeout(Duration::from_secs(wait_seconds + 15))
+        .call()
+        .map_err(|e| format!("event relay: {e}"))?
+        .into_string()
+        .map_err(|e| format!("event relay: {e}"))
+        .and_then(|text| serde_json::from_str(&text).map_err(|e| format!("event relay: {e}")))?;
+    let events = body["events"].as_array().cloned().unwrap_or_default();
+    let fresh: Vec<&Value> = events
+        .iter()
+        .filter(|e| !ids.iter().any(|id| Some(id.as_str()) == e["id"].as_str()))
+        .collect();
+    let lines: Vec<String> = fresh.iter().map(|e| line(e)).collect();
+    append(daemon.bundle().root(), &lines).map_err(|e| format!("events log: {e}"))?;
+    ids.extend(
+        fresh
+            .iter()
+            .filter_map(|e| e["id"].as_str().map(str::to_string)),
+    );
+    let over = ids.len().saturating_sub(REMEMBERED_IDS);
+    ids.drain(..over);
+    let cursor = body["cursor"].as_u64().unwrap_or(after).max(after);
+    let body = json!({"cursor": cursor, "ids": ids});
+    match record {
+        Some(r) => arc
+            .cas_update(KIND_EVENT_RELAY, "cursor", r.generation, &body)
+            .map(|_| ()),
+        None => arc
+            .put_record(KIND_EVENT_RELAY, "cursor", &body)
+            .map(|_| ()),
+    }
+    .map_err(|e| e.to_string())?;
+    if !lines.is_empty() {
+        let now_ms = daemon.clock().now_ms();
+        daemon.telemetry_sink().emit(
+            TelemetryEvent::new("senses", "events_relayed", Level::Info, now_ms)
+                .attr("count", lines.len()),
+        );
+    }
+    Ok(lines.len())
+}
+
+/// Long-polls the relay on a thread of its own until `stop` is set, if the bundle sets one up.
+/// A failed pull is reported once and tried again, waiting longer each time up to a minute.
+pub fn spawn_relay(daemon: Arc<Daemon>, stop: Arc<(Mutex<bool>, Condvar)>) {
+    let Some(relay) = Relay::of(&daemon) else {
+        return;
+    };
+    let _ = std::thread::Builder::new()
+        .name("ouro-event-relay".into())
+        .spawn(move || {
+            let mut backoff = Duration::ZERO;
+            let mut failing = false;
+            loop {
+                let (lock, cvar) = &*stop;
+                let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                let (guard, _) = cvar
+                    .wait_timeout_while(guard, backoff, |stopped| !*stopped)
+                    .unwrap_or_else(PoisonError::into_inner);
+                if *guard {
+                    return;
+                }
+                drop(guard);
+                match pull(&daemon, &relay, PULL_WAIT_SECONDS) {
+                    Ok(_) => {
+                        backoff = Duration::ZERO;
+                        failing = false;
+                    }
+                    Err(error) => {
+                        if !failing {
+                            let now_ms = daemon.clock().now_ms();
+                            daemon.telemetry_sink().emit(
+                                TelemetryEvent::new(
+                                    "senses",
+                                    "events_relay_failed",
+                                    Level::Warn,
+                                    now_ms,
+                                )
+                                .attr("error", daemon.redactor().redact(&error)),
+                            );
+                        }
+                        failing = true;
+                        backoff =
+                            (backoff * 2).clamp(Duration::from_secs(5), Duration::from_secs(60));
+                    }
+                }
+            }
+        });
+}

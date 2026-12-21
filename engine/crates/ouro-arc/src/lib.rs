@@ -60,7 +60,7 @@ pub use import::{
 };
 pub use jobs::{
     JobMonitor, JobRecord, JobStatus, KIND_JOB_MONITORS, MonitorEnd, MonitorWake, NewJob,
-    TASK_WATCHING, WakeOn,
+    TASK_WATCHING, WakeOn, events_log_path,
 };
 pub use journals::{
     AttemptOutcome, InboundEvent, InboundOutcome, ReconcileResult, RecoveryDecision, ReplayTurn,

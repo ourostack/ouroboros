@@ -1670,6 +1670,7 @@ impl BackgroundScheduler {
     pub fn spawn(self) -> SchedulerHandle {
         let stop_pair = Arc::new((Mutex::new(false), Condvar::new()));
         let bg_pair = Arc::clone(&stop_pair);
+        crate::senses::events::spawn_relay(Arc::clone(&self.daemon), Arc::clone(&stop_pair));
         let interval = self.config.tick_interval.max(Duration::from_millis(1));
         let run_on_start = self.config.run_on_start;
         let thread = std::thread::Builder::new()

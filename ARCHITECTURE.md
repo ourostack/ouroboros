@@ -8,7 +8,7 @@ An Ouroboros agent is built like a creature, and the code is laid out the same w
 
 | Organ | Its one job | v2 (`engine/`) | v1 (`src/`) |
 |---|---|---|---|
-| **senses** | What comes in: messages, calls, mail, events | `ouro-sense-sdk`, `ouro-sense-host`, `ouro-chat-sense`, `ouro-voice-sense`, `engine/senses/*` | `senses/` |
+| **senses** | What comes in: messages, calls, mail, events | `ouro-sense-sdk`, `ouro-sense-host`, `ouro-chat-sense`, `ouro-voice-sense`, `engine/senses/*`; in-process event sources that wake no one by themselves in `ouro-daemon/src/senses/` | `senses/` |
 | **mind** | Thinking: the prompt, the context, the turn | `ouro-mind`, `ouro-providers`, the turn loop in `ouro-core` | `mind/` (prompt, context); the turn loop and providers are in `heart/` |
 | **psyche** | Who the agent is | the bundle's `psyche/`, assembled by `ouro-mind` | the bundle's `psyche/` |
 | **arc** | What it remembers and what it owes | `ouro-arc` | `arc/` |
