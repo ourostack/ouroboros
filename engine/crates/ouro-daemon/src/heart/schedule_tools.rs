@@ -164,12 +164,41 @@ impl ScheduleTools {
         self.redactor.redact(&scrubbed.to_string())
     }
 
+    /// `schedule_task` with `on_event`: an event monitor, which reads the events log from its
+    /// end now and wakes on the first event that matches.
+    fn watch_events(
+        &self,
+        watch: ouro_hands::MonitorRequest,
+        input: &Value,
+        ctx: &ToolContext,
+    ) -> Result<String, String> {
+        if ["run_at", "in_minutes", "every_minutes", "cron"]
+            .iter()
+            .any(|key| input.get(*key).is_some_and(|v| !v.is_null()))
+        {
+            return Err("`on_event` wakes you when an event matches; leave out the timing".into());
+        }
+        let offset = self
+            .bundle_root
+            .as_deref()
+            .and_then(|root| std::fs::metadata(ouro_arc::events_log_path(root)).ok())
+            .map_or(0, |m| m.len());
+        let payload = watch.register_event(&self.store, ctx, self.clock.now_ms(), offset)?;
+        if let Some(hook) = &self.on_arc_write {
+            hook();
+        }
+        Ok(self.scrub(&payload))
+    }
+
     fn schedule_task(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
         need_friend("schedule_task", ctx)?;
         let title = text(input, "title")
             .ok_or_else(|| "`title` (non-empty string) is required".to_string())?;
         let prompt = text(input, "prompt")
             .ok_or_else(|| "`prompt` (non-empty string) is required".to_string())?;
+        if let Some(watch) = ouro_hands::MonitorRequest::parse_event(input)? {
+            return self.watch_events(watch, input, ctx);
+        }
 
         let run_at = text(input, "run_at");
         let in_minutes_val = input
@@ -636,7 +665,7 @@ impl ToolExecutor for ScheduleTools {
         vec![
             ToolDescriptor::new(
                 "schedule_task",
-                "Schedule a reminder or recurring task that wakes you later. Needs title, prompt and one of run_at (ISO-8601 UTC), in_minutes, every_minutes or cron (5-field, UTC). With time_zone, run_at and cron are that zone's local time (`9am`, daylight saving and all). Optional target_sense and target_conversation_id say where to report. urgency decides quiet hours: `now` (one-shot default) runs on time, `today` waits only if they end today, `batch` (recurring default) waits until they end. To hold a message for someone asleep, make it one-shot `batch` at the latest time: it goes out once they're back.",
+                "Schedule a reminder or recurring task that wakes you later, or when an event happens. Needs title, prompt and one of run_at, in_minutes, every_minutes, cron (UTC unless time_zone says) or on_event. With time_zone, run_at and cron are that zone's local time (`9am`, daylight saving and all). target_sense and target_conversation_id say where to report. urgency decides quiet hours: `now` (one-shot default) runs on time, `today` waits only if they end today, `batch` (recurring default) waits until they end. To hold a message for someone asleep, make it one-shot `batch` at the latest time.",
                 json!({
                     "type": "object",
                     "required": ["title", "prompt"],
@@ -650,6 +679,10 @@ impl ToolExecutor for ScheduleTools {
                         "time_zone": {"type": "string", "description": "Optional: read `run_at` and `cron` as local time here: an IANA zone (`Europe/London`) or a friend's id or name for their time (\"9am Sam's time\" is `run_at: \"9am\", time_zone: \"Sam\"`). `run_at` is then `HH:MM` or `9am` (next occurrence) or `2026-12-21T09:00`."},
                         "target_sense": {"type": "string", "description": "Optional connected sense id (for example `teams`, `imessage`, `mail`) paired with `target_conversation_id` for proactive delivery."},
                         "target_conversation_id": {"type": "string", "description": "Optional destination conversation, chat, or peer id paired with `target_sense`."},
+                        "on_event": {"type": "string", "description": "Wake when an event matches this regex, spending no turn while you wait. Each event is one line, `<source> <subject> <what happened>`: `github ourostack/ouroboros#2857 check_suite completed success`, `github ourostack/ouroboros#2857 pull_request closed merged`, `appstore Anyhoo 1.4 version IN_REVIEW -> READY_FOR_DISTRIBUTION`, `tailscale aris-mac-mini online`. Wakes once unless max_wakes says more; expires_in_minutes defaults to a day, and you hear if nothing matched by then."},
+                        "max_wakes": {"type": "integer", "minimum": 1, "maximum": 100, "description": "With on_event: how many matching events wake you before it stops (default 1)."},
+                        "expires_in_minutes": {"type": "integer", "minimum": 1, "maximum": 43200, "description": "With on_event: when to stop watching (default 1440)."},
+                        "debounce_seconds": {"type": "integer", "minimum": 0, "maximum": 3600, "description": "With on_event: gather events this close together into one wake."},
                         "urgency": {"type": "string", "enum": ["now", "today", "batch"], "description": "Optional: whether this may wait out quiet hours (those of the person a 1:1 target chat reaches, else the owner's). `now` runs on time regardless (default for one-shot reminders); `today` waits only when quiet hours end the same day; `batch` waits until they end (default for recurring tasks). A one-shot `today` or `batch` task is held for that person (your owner when there is no target chat): once they write after 3h or more of silence it goes out then, if it is due within 12h. Use `now` for anything tied to its time."}
                     }
                 }),

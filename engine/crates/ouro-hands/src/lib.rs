@@ -8,6 +8,7 @@ mod grep;
 pub mod hackamore;
 pub mod jobs;
 mod monitor;
+pub use monitor::Request as MonitorRequest;
 pub mod patch;
 pub mod plugins;
 pub mod search;

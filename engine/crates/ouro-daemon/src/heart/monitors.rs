@@ -20,9 +20,8 @@
 
 use crate::Daemon;
 use ouro_arc::{
-    ArcStore, JobMonitor, JobRecord, JobStatus, KIND_JOB_MONITORS, KIND_SCHEDULED_TASKS,
-    MonitorEnd, MonitorWake, ScheduledTask, TASK_WATCHING, WakeOn, bundle_db_path,
-    format_iso8601_utc,
+    ArcStore, JobMonitor, JobStatus, KIND_JOB_MONITORS, KIND_SCHEDULED_TASKS, MonitorEnd,
+    MonitorWake, ScheduledTask, TASK_WATCHING, WakeOn, bundle_db_path, format_iso8601_utc,
 };
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::{OsRng, ToolCall, random_hex};
@@ -198,13 +197,27 @@ fn follow_job(
     task: &ScheduledTask,
     now_ms: u64,
 ) -> bool {
+    if monitor.wake_on == WakeOn::Event {
+        let log = ouro_arc::events_log_path(daemon.bundle().root());
+        let caught_up = read_lines(daemon, monitor, &log, true, now_ms);
+        if monitor.ended.is_none() && now_ms >= monitor.expires_at_ms {
+            monitor.ended = Some(MonitorEnd {
+                reason: "expired".into(),
+                exit_code: None,
+            });
+        }
+        return caught_up;
+    }
     let job = match jobs.status(&monitor.job_id) {
         Ok(job) => Some(job),
         Err(ouro_hands::JobError::Unknown(_)) => None,
         Err(_) => return false,
     };
     let caught_up = match &job {
-        Some(job) if monitor.wake_on == WakeOn::Line => read_lines(daemon, monitor, job, now_ms),
+        Some(job) if monitor.wake_on == WakeOn::Line => {
+            let running = job.status == JobStatus::Running;
+            read_lines(daemon, monitor, job.log_path.as_ref(), running, now_ms)
+        }
         _ => true,
     };
     if monitor.ended.is_some() {
@@ -263,11 +276,21 @@ fn relaunch(daemon: &Daemon, monitor: &JobMonitor, task: &ScheduledTask) -> Opti
     body.get("job_id")?.as_str().map(str::to_string)
 }
 
-/// Reads the whole lines the job has written since the last scan (all of it once the job has
-/// ended), keeping each that matches the monitor's pattern, and says whether it read to the
-/// end. A log that can't be read counts as read.
-fn read_lines(daemon: &Daemon, monitor: &mut JobMonitor, job: &JobRecord, now_ms: u64) -> bool {
-    let Some(buf) = read_from(job.log_path.as_ref(), monitor.offset) else {
+/// Reads the whole lines written to `log` since the last scan (all of it once its writer is no
+/// longer `running`), keeping each that matches the monitor's pattern, and says whether it read
+/// to the end. A log that can't be read counts as read; one cut shorter (rotated) is read again
+/// from its start.
+fn read_lines(
+    daemon: &Daemon,
+    monitor: &mut JobMonitor,
+    log: &std::path::Path,
+    running: bool,
+    now_ms: u64,
+) -> bool {
+    if std::fs::metadata(log).is_ok_and(|m| m.len() < monitor.offset) {
+        monitor.offset = 0;
+    }
+    let Some(buf) = read_from(log, monitor.offset) else {
         return true;
     };
     let Ok(pattern) = regex::Regex::new(monitor.pattern.as_deref().unwrap_or_default()) else {
@@ -275,7 +298,7 @@ fn read_lines(daemon: &Daemon, monitor: &mut JobMonitor, job: &JobRecord, now_ms
     };
     let caught_up = (buf.len() as u64) < MAX_READ_BYTES;
     let whole = match buf.iter().rposition(|b| *b == b'\n') {
-        _ if caught_up && job.status != JobStatus::Running => buf.len(),
+        _ if caught_up && !running => buf.len(),
         Some(at) => at + 1,
         None if buf.len() >= MAX_LINE_BYTES => buf.len(),
         None => 0,
@@ -368,6 +391,9 @@ pub(crate) fn of(arc: &ArcStore, id: &str) -> Option<JobMonitor> {
 
 /// What a woken task's prompt says about the wake.
 pub(crate) fn wake_lines(monitor: &JobMonitor, wake: &MonitorWake, task_id: &str) -> String {
+    if monitor.wake_on == WakeOn::Event {
+        return event_lines(monitor, wake, task_id);
+    }
     let why = match wake.reason.as_str() {
         "matched" => "a line matched".to_string(),
         "exited" => {
@@ -391,8 +417,49 @@ pub(crate) fn wake_lines(monitor: &JobMonitor, wake: &MonitorWake, task_id: &str
     if !wake.tail.trim().is_empty() {
         text.push_str(&format!("End of its output:\n{}\n", wake.tail.trim_end()));
     }
+    text.push_str(&still_watching(
+        monitor,
+        wake,
+        task_id,
+        "The monitor is finished and its job stopped.",
+    ));
+    text
+}
+
+/// What an event monitor's wake says: like a message from the sense that heard it.
+fn event_lines(monitor: &JobMonitor, wake: &MonitorWake, task_id: &str) -> String {
+    let pattern = monitor.pattern.as_deref().unwrap_or_default();
+    let mut text = if wake.lines.is_empty() {
+        format!(
+            "Event monitor: no event matched `{pattern}` before it expired at {}.\n",
+            format_iso8601_utc(monitor.expires_at_ms)
+        )
+    } else {
+        format!(
+            "Event (you watch for `{pattern}`):\n{}\n",
+            wake.lines.join("\n")
+        )
+    };
+    text.push_str(&still_watching(
+        monitor,
+        wake,
+        task_id,
+        "The monitor is finished.",
+    ));
+    text
+}
+
+/// Whether the monitor watches on after this wake, and how to stop it if so.
+fn still_watching(
+    monitor: &JobMonitor,
+    wake: &MonitorWake,
+    task_id: &str,
+    finished: &str,
+) -> String {
+    let mut text = String::new();
     if wake.last {
-        text.push_str("The monitor is finished and its job stopped.\n");
+        text.push_str(finished);
+        text.push('\n');
     } else {
         text.push_str(&format!(
             "It keeps watching: {} of {} wakes used, until {}. To stop it, call \

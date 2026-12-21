@@ -255,6 +255,14 @@ pub enum WakeOn {
     Exit,
     /// A line of its output matches `pattern`.
     Line,
+    /// An event matches `pattern`: a line in the events log ([`events_log_path`]), with no job.
+    Event,
+}
+
+/// The events log: one line per event the daemon's senses hear (`github ...`, `appstore ...`,
+/// `tailscale ...`), which event monitors read as a line monitor reads its job's output.
+pub fn events_log_path(bundle_root: &std::path::Path) -> std::path::PathBuf {
+    bundle_root.join("state").join("events").join("events.log")
 }
 
 /// A background job the daemon watches with no model turn, waking the agent through a scheduled

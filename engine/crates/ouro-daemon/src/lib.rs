@@ -20,6 +20,7 @@ pub mod recent_exchange;
 mod rest;
 pub mod sampling;
 pub mod sense_bridge;
+pub mod senses;
 pub mod synthetic;
 
 use hands::{chat_history, outbound_record};
