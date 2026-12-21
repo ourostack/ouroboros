@@ -981,9 +981,11 @@ impl Host {
 
     /// The transcript line for an audio attachment, when the host has a transcriber.
     fn hear(&self, m: &StagedMedia) -> Option<String> {
-        if !m.mime.starts_with("audio/") {
-            return None;
-        }
+        let what = match m.mime.split('/').next() {
+            Some("audio") => "voice note",
+            Some("video") => "video's sound",
+            _ => return None,
+        };
         let transcriber = self.inner.config.media.transcriber.as_ref()?;
         let started = std::time::Instant::now();
         let heard = transcriber.transcribe(&m.original);
@@ -1000,7 +1002,65 @@ impl Host {
                 &[("error", json!(e)), ("ms", ms)],
             ),
         }
-        Some(transcribe::voice_note_line(&heard))
+        Some(transcribe::transcript_line(what, &heard))
+    }
+
+    /// The picture the model sees for an attachment: an image as it is when a vision model takes
+    /// it, else a JPEG of it, or for a video a contact sheet of its frames. `Err` is the line
+    /// saying why there is none.
+    fn look(&self, m: &StagedMedia) -> Result<Option<StagedMedia>, String> {
+        if m.vlm_safe {
+            return Ok(Some(m.clone()));
+        }
+        let video = m.mime.starts_with("video/");
+        if !video && !m.mime.starts_with("image/") {
+            return Ok(None);
+        }
+        let policy = &self.inner.config.media;
+        let what = if video { "video" } else { "image" };
+        let no_picture = |why: String| {
+            self.emit(
+                "media_preview_failed",
+                Level::Warn,
+                &[("error", json!(why))],
+            );
+            format!("[{what}: no picture of it, {why}]")
+        };
+        let ffmpeg = policy
+            .ffmpeg
+            .as_ref()
+            .map_err(|why| no_picture(why.clone()))?;
+        let (name, made) = if video {
+            let seconds = ffmpeg.seconds(&m.original).map_err(no_picture)?;
+            let name = format!("a contact sheet of 9 frames across this {seconds:.1} s video");
+            (name, ffmpeg.contact_sheet(&m.original, seconds))
+        } else {
+            let name = format!("{} as JPEG", m.name.as_deref().unwrap_or("image"));
+            (name, ffmpeg.still(&m.original))
+        };
+        let jpeg = made.map_err(no_picture)?;
+        let bytes = jpeg.len() as u64;
+        if bytes > policy.max_vlm_bytes {
+            return Err(no_picture(format!(
+                "its picture is {bytes} bytes, too big to show"
+            )));
+        }
+        // Named by content, written fresh: a link planted in the folder is never written through.
+        let sha: String = Sha256::digest(&jpeg)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let dir = policy.staging_root.join("previews");
+        let original =
+            media::stage(&dir, &sha, "image/jpeg", &jpeg).map_err(|e| no_picture(e.to_string()))?;
+        Ok(Some(StagedMedia {
+            handle: format!("{}:preview", m.handle),
+            mime: "image/jpeg".into(),
+            bytes,
+            name: Some(name),
+            original,
+            vlm_safe: true,
+        }))
     }
 
     fn alert(&self, kind: &str, key: &str, detail: &str) {
@@ -1566,11 +1626,18 @@ impl Host {
             match media::validate(&self.inner.config.media, &p.transport, att) {
                 Ok(m) => {
                     media_notes.push(m.describe());
-                    if let Some(note) = self.hear(&m) {
-                        media_notes.push(note);
-                    }
-                    if m.vlm_safe {
-                        staged_media.push(m);
+                    media_notes.extend(self.hear(&m));
+                    match self.look(&m) {
+                        Ok(Some(picture)) => {
+                            if let (true, Some(made)) =
+                                (picture.original != m.original, &picture.name)
+                            {
+                                media_notes.push(format!("[attached below: {made}]"));
+                            }
+                            staged_media.push(picture);
+                        }
+                        Ok(None) => {}
+                        Err(note) => media_notes.push(note),
                     }
                 }
                 Err(e) => {
@@ -1579,9 +1646,22 @@ impl Host {
                         Level::Warn,
                         &[("error", json!(e.to_string()))],
                     );
-                    media_notes.push(format!("[attachment rejected: {e}]"));
+                    media_notes.push(media::describe_unused(att, &e));
                 }
             }
+        }
+        // What a sense received but could not stage still reaches the agent, never silently lost.
+        let unfetched = p
+            .transport_meta
+            .get("attachment_errors")
+            .and_then(Value::as_array);
+        for e in unfetched.into_iter().flatten() {
+            let field = |k: &str| e.get(k).and_then(Value::as_str).unwrap_or("unknown");
+            media_notes.push(format!(
+                "[attachment \"{}\" could not be received: {}]",
+                field("name"),
+                field("reason")
+            ));
         }
 
         if let Some((request_id, digest, decision)) = answer {

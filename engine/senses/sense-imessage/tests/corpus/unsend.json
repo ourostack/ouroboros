@@ -1,0 +1,36 @@
+{
+  "note": "An unsent message: updated-message with dateRetracted and no text. It takes words back and adds none, so no turn.",
+  "webhook": {
+    "type": "updated-message",
+    "data": {
+      "guid": "orig-1",
+      "isFromMe": false,
+      "dateCreated": 1766275200000,
+      "handle": {
+        "address": "+1 (555) 010-0100"
+      },
+      "chats": [
+        {
+          "guid": "iMessage;-;+15550100",
+          "participants": [
+            {
+              "address": "+15550100"
+            }
+          ]
+        }
+      ],
+      "text": null,
+      "attachments": [],
+      "associatedMessageGuid": null,
+      "associatedMessageType": null,
+      "dateEdited": null,
+      "dateRetracted": 1766275270000,
+      "itemType": 0,
+      "groupActionType": 0,
+      "hasPayloadData": false
+    }
+  },
+  "expect": {
+    "outcome": "ignored"
+  }
+}

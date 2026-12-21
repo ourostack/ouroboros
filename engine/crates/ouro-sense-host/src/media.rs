@@ -1,6 +1,7 @@
 //! Mobile-safe media pipeline. Plugins stage attachments under the host's staging root and
-//! pass a stable `attachment:<source>:<id>` handle; the host validates before the model ever
-//! sees them and never forwards raw paths or URLs.
+//! pass a stable `attachment:<source>:<id>` handle; the host checks each one is a staged file
+//! whose bytes match its claimed type. Any type arrives: the agent reads what it is and the
+//! staged path, so it can open what the model can't see.
 //!
 //! Going out, [`prepare_outbound`] checks a local file the agent names (absolute path, inside
 //! the [`ReadScope`] the caller allows, a regular file, readable, not empty, within `max_bytes`,
@@ -8,6 +9,7 @@
 //! hash under `<staging_root>/outbound/`, so the sense uploads a file the host vetted and a
 //! retried send finds it still there.
 
+use crate::preview::Ffmpeg;
 use crate::transcribe::Transcriber;
 use ouro_sense_sdk::AttachmentRef;
 pub use ouro_sense_sdk::media::sniff_mime;
@@ -27,12 +29,16 @@ pub struct MediaPolicy {
     /// file is accepted under the staging root or any of these; one that does not exist yet
     /// holds nothing and fails no one.
     pub extra_staging_roots: Vec<PathBuf>,
+    /// The largest file a send may attach.
     pub max_bytes: u64,
     /// Images above this size are kept but not shown to a vision model as-is.
     pub max_vlm_bytes: u64,
+    /// The types a send may attach. Received files may be any type.
     pub allowed_mimes: Vec<String>,
-    /// Hears audio attachments before the turn; none means they arrive as attachments only.
+    /// Hears audio and video attachments before the turn; none means they arrive as attachments only.
     pub transcriber: Option<Arc<dyn Transcriber>>,
+    /// Makes pictures of videos and of images a vision model can't take, or says why not.
+    pub ffmpeg: Result<Ffmpeg, String>,
 }
 
 impl MediaPolicy {
@@ -58,10 +64,12 @@ impl MediaPolicy {
                 "audio/amr",
                 "audio/wav",
                 "video/mp4",
+                "video/quicktime",
             ]
             .map(String::from)
             .to_vec(),
             transcriber: None,
+            ffmpeg: Err("ffmpeg is not set up".into()),
         }
     }
 }
@@ -72,8 +80,6 @@ pub enum MediaError {
     BadHandle(String),
     #[error("attachment source `{got}` does not match transport `{expected}`")]
     WrongSource { expected: String, got: String },
-    #[error("mime type `{0}` is not allowed")]
-    MimeNotAllowed(String),
     #[error("attachment is {bytes} bytes, over the {max} byte limit")]
     TooLarge { bytes: u64, max: u64 },
     #[error("attachment path is not under the staging root")]
@@ -113,19 +119,28 @@ pub struct StagedMedia {
 }
 
 impl StagedMedia {
-    /// What the model reads: the handle and facts, never a path or URL.
+    /// What the model reads: the handle, the facts and where the file is.
     pub fn describe(&self) -> String {
         let name = self.name.as_deref().unwrap_or("unnamed");
-        let note = if self.mime.starts_with("image/") && !self.vlm_safe {
-            "; not viewable as-is"
-        } else {
-            ""
-        };
         format!(
-            "[attachment {} \"{name}\" {} {} bytes{note}]",
-            self.handle, self.mime, self.bytes
+            "[attachment {} \"{name}\" {} {} bytes at {}]",
+            self.handle,
+            self.mime,
+            self.bytes,
+            self.original.display()
         )
     }
+}
+
+/// What the model reads for an attachment the host could not use: what it was, where it said
+/// it was, and why.
+pub fn describe_unused(att: &AttachmentRef, error: &MediaError) -> String {
+    let name = att.name.as_deref().unwrap_or("unnamed");
+    let at = att.path.as_deref().unwrap_or("no path given");
+    format!(
+        "[attachment {} \"{name}\" {} {} bytes at {at} could not be used: {error}]",
+        att.handle, att.mime, att.bytes
+    )
 }
 
 pub fn validate(
@@ -148,15 +163,6 @@ pub fn validate(
         });
     }
     let mime = att.mime.to_ascii_lowercase();
-    if !policy.allowed_mimes.contains(&mime) {
-        return Err(MediaError::MimeNotAllowed(mime));
-    }
-    if att.bytes > policy.max_bytes {
-        return Err(MediaError::TooLarge {
-            bytes: att.bytes,
-            max: policy.max_bytes,
-        });
-    }
     let path = att.path.as_ref().ok_or(MediaError::OutsideStaging)?;
     let roots: Vec<PathBuf> = std::iter::once(&policy.staging_root)
         .chain(&policy.extra_staging_roots)
@@ -176,12 +182,6 @@ pub fn validate(
         return Err(MediaError::Unreadable("not a regular file".into()));
     }
     // Trust the file, not the claim.
-    if meta.len() > policy.max_bytes {
-        return Err(MediaError::TooLarge {
-            bytes: meta.len(),
-            max: policy.max_bytes,
-        });
-    }
     let mut head = [0u8; 16];
     let n = {
         use std::io::Read;
@@ -355,7 +355,7 @@ pub fn prepare_outbound(
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    let staged = stage(policy, &sha256, &mime, &content)?;
+    let staged = stage(&outbound_dir(policy), &sha256, &mime, &content)?;
     Ok(OutboundMedia {
         name: outbound_name(file, given, &mime),
         mime,
@@ -490,21 +490,20 @@ fn outbound_name(file: &OutboundFile, given: &Path, mime: &str) -> String {
     }
 }
 
-/// Writes `content` to `<outbound dir>/<hash prefix>.<ext>` unless an equal copy is there.
-fn stage(
-    policy: &MediaPolicy,
+/// Writes `content` to `<dir>/<hash prefix>.<ext>`.
+pub(crate) fn stage(
+    dir: &Path,
     sha256: &str,
     mime: &str,
     content: &[u8],
 ) -> Result<PathBuf, MediaError> {
     use std::io::Write;
     let fail = |e: std::io::Error| MediaError::Staging(e.kind().to_string());
-    let dir = outbound_dir(policy);
-    std::fs::create_dir_all(&dir).map_err(fail)?;
+    std::fs::create_dir_all(dir).map_err(fail)?;
     // The agent's shell can write here. A link in place of the folder is refused, the
     // temporary file must be new (so a link planted at its name is never written through),
     // and the copy is always written fresh, its rename replacing whatever sat at its name.
-    if !std::fs::symlink_metadata(&dir).map_err(fail)?.is_dir() {
+    if !std::fs::symlink_metadata(dir).map_err(fail)?.is_dir() {
         return Err(MediaError::Staging("the staging folder is a link".into()));
     }
     let path = dir.join(format!("{}.{}", &sha256[..16], extension_for_mime(mime)));

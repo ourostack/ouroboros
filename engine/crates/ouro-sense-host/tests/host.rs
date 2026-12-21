@@ -12,6 +12,7 @@ use ouro_sense_host::runner::{
 };
 use ouro_sense_sdk::*;
 use serde_json::json;
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -228,7 +229,7 @@ fn png(dir: &std::path::Path, name: &str) -> String {
 }
 
 #[test]
-fn media_is_validated_and_the_model_never_sees_paths() {
+fn media_is_validated_and_every_attachment_reaches_the_model_with_its_path() {
     let seen = Arc::new(Mutex::new(String::new()));
     let s = seen.clone();
     let rig = rig_with(
@@ -270,9 +271,25 @@ fn media_is_validated_and_the_model_never_sees_paths() {
     assert!(rig.host.wait_idle(T));
     let text = seen.lock().unwrap().clone();
     assert!(text.contains("attachment:chat-dm:1"), "{text}");
-    assert!(text.contains("[attachment rejected: attachment path is not under the staging root]"));
-    assert!(text.contains("mime type `application/x-msdownload` is not allowed"));
-    assert!(!text.contains(&good), "raw paths never reach the model");
+    assert!(
+        text.contains(&format!(
+            "\"a.png\" image/png 72 bytes at {}]",
+            Path::new(&good).canonicalize().unwrap().display()
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "[attachment attachment:chat-dm:2 \"evil.png\" image/png 4 bytes at {} could not be used: attachment path is not under the staging root]",
+            outside.display()
+        )),
+        "{text}"
+    );
+    // Any type arrives, with where it lives, so the agent can open it.
+    assert!(
+        text.contains("\"x.exe\" application/x-msdownload"),
+        "{text}"
+    );
     client.shutdown();
 }
 
@@ -1028,7 +1045,11 @@ fn inbound_vlm_safe_images_populate_turn_request_media_and_deltas_stream_live() 
 
     let text = seen_text.lock().unwrap();
     assert!(text.contains("attachment:chat-dm:img1"), "{text}");
-    assert!(text.contains("attachment:chat-dm:img2") && text.contains("not viewable as-is"));
+    assert!(
+        text.contains("attachment:chat-dm:img2")
+            && text.contains("[image: no picture of it, ffmpeg is not set up]"),
+        "{text}"
+    );
     assert!(text.contains("attachment:chat-dm:pdf1"), "{text}");
 
     // Live streaming sent StreamStart -> StreamUpdate -> StreamFinal!
@@ -1792,7 +1813,7 @@ fn voice_notes_reach_the_model_with_their_transcript_and_never_go_missing() {
         lines[i + 1]
     };
     assert!(
-        text.contains("\"Audio Message.m4a\" audio/mp4 16 bytes]"),
+        text.contains("\"Audio Message.m4a\" audio/mp4 16 bytes at "),
         "{text}"
     );
     assert_eq!(
@@ -1808,9 +1829,7 @@ fn voice_notes_reach_the_model_with_their_transcript_and_never_go_missing() {
         "[voice note: no transcript, whisper-cli failed (signal: 11)]"
     );
     assert!(
-        text.contains(
-            "[attachment rejected: file content does not match claimed type `image/heic`]"
-        ),
+        text.contains("could not be used: file content does not match claimed type `image/heic`]"),
         "{text}"
     );
     assert!(text.contains("attachment:chat-dm:p1"), "{text}");
@@ -1819,6 +1838,112 @@ fn voice_notes_reach_the_model_with_their_transcript_and_never_go_missing() {
         vec!["Audio Message.m4a", "quiet.m4a", "broken.m4a"],
         "only audio is transcribed"
     );
+    client.shutdown();
+}
+
+#[test]
+fn a_phone_video_and_photo_reach_the_model_as_pictures_and_words() {
+    // An iPhone sends video as QuickTime `.mov` and photos as HEIC: neither may be refused, and
+    // the model, which takes neither, gets pictures of them, the video's sound and its length.
+    let Ok(ffmpeg) = ouro_sense_host::preview::Ffmpeg::discover() else {
+        eprintln!("skipped: ffmpeg is not installed here");
+        return;
+    };
+    let seen = Arc::new(Mutex::new((String::new(), Vec::new())));
+    let s = seen.clone();
+    let heard = Arc::new(NamedTranscriber::default());
+    let t = heard.clone();
+    let rig = rig_with(
+        FnRunner::new(move |req, _| {
+            *s.lock().unwrap() = (req.text.clone(), req.media.clone());
+            TurnReply::Text("ok".into())
+        }),
+        |cfg| {
+            cfg.media.transcriber = Some(t);
+            cfg.media.ffmpeg = Ok(ffmpeg);
+        },
+    );
+    let (client, _rec) = connected(&rig, text_caps());
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let att = |id: &str, mime: &str, name: &str| {
+        let path = rig.dir.path().join("staging").join(name);
+        let bytes = std::fs::copy(fixtures.join(name), &path).unwrap();
+        AttachmentRef {
+            handle: format!("attachment:chat-dm:{id}"),
+            mime: mime.into(),
+            bytes,
+            name: Some(name.into()),
+            path: Some(path.to_string_lossy().into()),
+        }
+    };
+    let mut p = dm("video-1", "");
+    p.content_blocks.clear();
+    p.attachments = vec![
+        att("v1", "video/quicktime", "IMG_0524.mov"),
+        att("h1", "image/heic", "IMG_0525.heic"),
+    ];
+    // A "video" that is really a playlist naming a local file: ffmpeg must not follow it.
+    let playlist = rig.dir.path().join("staging").join("trick.mp4");
+    std::fs::write(&playlist, "#EXTM3U\n#EXTINF:1,\n/etc/hosts\n").unwrap();
+    p.attachments.push(AttachmentRef {
+        handle: "attachment:chat-dm:t1".into(),
+        mime: "video/mp4".into(),
+        bytes: 30,
+        name: Some("trick.mp4".into()),
+        path: Some(playlist.to_string_lossy().into()),
+    });
+    // A file the sense could not fetch is still told, never dropped.
+    p.transport_meta = json!({"attachment_errors": [
+        {"name": "IMG_0526.MOV", "reason": "attachment exceeds 104857600 bytes"}
+    ]});
+    client.send_inbound(&p).unwrap();
+    assert!(rig.host.wait_idle(T));
+
+    let (text, media) = seen.lock().unwrap().clone();
+    let staged = rig.dir.path().join("staging").canonicalize().unwrap();
+    assert!(
+        text.contains(&format!(
+            "[attachment attachment:chat-dm:v1 \"IMG_0524.mov\" video/quicktime 10184 bytes at {}]",
+            staged.join("IMG_0524.mov").display()
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains("video's sound (machine transcript; may mishear words): call me back"),
+        "{text}"
+    );
+    assert!(
+        text.contains("[attached below: a contact sheet of 9 frames across this 2.0 s video]"),
+        "{text}"
+    );
+    assert!(
+        text.contains("[attached below: IMG_0525.heic as JPEG]"),
+        "{text}"
+    );
+    assert!(
+        text.contains("[video: no picture of it, ffprobe failed"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "[attachment \"IMG_0526.MOV\" could not be received: attachment exceeds 104857600 bytes]"
+        ),
+        "{text}"
+    );
+    assert_eq!(*heard.0.lock().unwrap(), vec!["IMG_0524.mov", "trick.mp4"]);
+    let handles: Vec<&str> = media.iter().map(|m| m.handle.as_str()).collect();
+    assert_eq!(
+        handles,
+        vec![
+            "attachment:chat-dm:v1:preview",
+            "attachment:chat-dm:h1:preview"
+        ]
+    );
+    for m in &media {
+        let bytes = std::fs::read(&m.original).unwrap();
+        assert!(m.vlm_safe && m.mime == "image/jpeg", "{m:?}");
+        assert!(bytes.starts_with(&[0xFF, 0xD8, 0xFF]), "a JPEG: {m:?}");
+    }
     client.shutdown();
 }
 

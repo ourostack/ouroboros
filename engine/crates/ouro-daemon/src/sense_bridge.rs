@@ -321,6 +321,7 @@ pub fn host_config_from_daemon(daemon: &Daemon, extra_bindings: Vec<SenseBinding
     // `state/senses/imessage-staging`), so those count as staging too.
     media.extra_staging_roots.push(state.join("senses"));
     media.transcriber = Some(voice_note_transcriber(&state));
+    media.ffmpeg = ouro_sense_host::preview::Ffmpeg::discover();
     let mut cfg = HostConfig::new(&daemon.bundle().agent.name, media);
     cfg.lane = "outward".into();
     cfg.redactor = daemon.redactor();
