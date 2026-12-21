@@ -131,6 +131,56 @@ fn signed_incoming(listen: SocketAddr, call_sid: &str, from: &str) -> String {
 }
 
 #[test]
+fn a_caller_turn_the_host_refuses_is_logged_not_dropped() {
+    let audio_dir = tempfile::tempdir().unwrap();
+    let (host, connector) = MockHost::new("tok-voice", Limits::default(), true);
+    let doors = connector.share();
+    let telemetry = Arc::new(MemorySink::default());
+    let sense = VoiceSense::start(
+        config(audio_dir.path()),
+        "tok-voice",
+        Arc::new(connector),
+        Arc::new(UnconfiguredCallControl::default()),
+        Arc::clone(&telemetry) as Arc<dyn TelemetrySink>,
+    )
+    .unwrap();
+    assert!(sense.client().wait_connected(WAIT));
+    // The host goes away and won't take the sense back: the caller's turn has nowhere to go.
+    MockHost::refuse_next(&doors, 1000);
+    host.drop_connection();
+    let lost = ouro_sense_sdk::InboundParams {
+        idempotency_key: "voice:connected:CA-LOST".into(),
+        transport: TRANSPORT_PSTN.into(),
+        conversation_id: "CA-LOST".into(),
+        thread_id: None,
+        sender_external_id: "+15550142".into(),
+        sent_at: now_ms(),
+        content_blocks: vec![],
+        attachments: vec![],
+        transport_meta: json!({}),
+    };
+    let deadline = std::time::Instant::now() + WAIT;
+    let refused = loop {
+        sense.handler().deliver(sense.client(), &lost);
+        if let Some(e) = telemetry
+            .events()
+            .into_iter()
+            .find(|e| e.name == "inbound_refused")
+        {
+            break e;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "a refused caller turn is logged"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(refused.attrs["call_id"], json!("CA-LOST"));
+    assert_eq!(refused.attrs["transport"], json!("voice_pstn"));
+    sense.stop();
+}
+
+#[test]
 fn without_a_media_actuator_calls_are_refused_and_every_voice_effect_is_unavailable() {
     let audio_dir = tempfile::tempdir().unwrap();
     let cfg = config(audio_dir.path());

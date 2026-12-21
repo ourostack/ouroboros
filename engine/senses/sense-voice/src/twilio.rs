@@ -265,20 +265,23 @@ pub fn handle_media_stream_frame(
                 .then(|| handler.dialer().answered(&rec.call_id))
                 .flatten();
             if let Some(c) = client {
-                let _ = c.send_inbound(&caller_inbound(
-                    &rec.call_id,
-                    &rec.caller_external_id,
-                    format!("voice:connected:{}", rec.call_id),
-                    connected_text(placed.as_ref()),
-                    now,
-                    json!({
-                        "call_id": rec.call_id,
-                        "dialed_line": rec.dialed_line,
-                        "direction": if placed.is_some() { "outbound" } else { "inbound" },
-                        "purpose": placed.and_then(|(_, purpose)| purpose),
-                        "pstn_trust_ceiling": PSTN_CALLER_ID_MAX_TRUST,
-                    }),
-                ));
+                handler.deliver(
+                    c,
+                    &caller_inbound(
+                        &rec.call_id,
+                        &rec.caller_external_id,
+                        format!("voice:connected:{}", rec.call_id),
+                        connected_text(placed.as_ref()),
+                        now,
+                        json!({
+                            "call_id": rec.call_id,
+                            "dialed_line": rec.dialed_line,
+                            "direction": if placed.is_some() { "outbound" } else { "inbound" },
+                            "purpose": placed.and_then(|(_, purpose)| purpose),
+                            "pstn_trust_ceiling": PSTN_CALLER_ID_MAX_TRUST,
+                        }),
+                    ),
+                );
             }
             MediaFrameOutcome::Admitted {
                 call_id: rec.call_id,
@@ -321,18 +324,21 @@ pub fn handle_media_stream_frame(
             if let Some(c) = client
                 && let Some(caller) = handler.caller_external_id(call_id)
             {
-                let _ = c.send_inbound(&caller_inbound(
-                    call_id,
-                    &caller,
-                    format!("voice:dtmf:{call_id}:{now}:{digit}"),
-                    format!("[DTMF {digit}]"),
-                    now,
-                    json!({
-                        "call_id": call_id,
-                        "pstn_trust_ceiling": PSTN_CALLER_ID_MAX_TRUST,
-                        "dtmf_digit": digit,
-                    }),
-                ));
+                handler.deliver(
+                    c,
+                    &caller_inbound(
+                        call_id,
+                        &caller,
+                        format!("voice:dtmf:{call_id}:{now}:{digit}"),
+                        format!("[DTMF {digit}]"),
+                        now,
+                        json!({
+                            "call_id": call_id,
+                            "pstn_trust_ceiling": PSTN_CALLER_ID_MAX_TRUST,
+                            "dtmf_digit": digit,
+                        }),
+                    ),
+                );
             }
             MediaFrameOutcome::Dtmf {
                 call_id: call_id.into(),

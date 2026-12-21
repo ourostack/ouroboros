@@ -106,23 +106,26 @@ pub fn handle_realtime_event(
             if let Some(c) = client
                 && let Some((transport, caller)) = handler.call_identity(call_id)
             {
-                let _ = c.send_inbound(&InboundParams {
-                    idempotency_key: format!("voice:tx:{call_id}:{item_id}"),
-                    transport,
-                    conversation_id: call_id.into(),
-                    thread_id: None,
-                    sender_external_id: caller,
-                    sent_at: now_ms,
-                    content_blocks: vec![ContentBlock::Text {
-                        text: transcript.clone(),
-                    }],
-                    attachments: vec![],
-                    transport_meta: json!({
-                        "call_id": call_id,
-                        "item_id": item_id,
-                        "pstn_trust_ceiling": PSTN_CALLER_ID_MAX_TRUST,
-                    }),
-                });
+                handler.deliver(
+                    c,
+                    &InboundParams {
+                        idempotency_key: format!("voice:tx:{call_id}:{item_id}"),
+                        transport,
+                        conversation_id: call_id.into(),
+                        thread_id: None,
+                        sender_external_id: caller,
+                        sent_at: now_ms,
+                        content_blocks: vec![ContentBlock::Text {
+                            text: transcript.clone(),
+                        }],
+                        attachments: vec![],
+                        transport_meta: json!({
+                            "call_id": call_id,
+                            "item_id": item_id,
+                            "pstn_trust_ceiling": PSTN_CALLER_ID_MAX_TRUST,
+                        }),
+                    },
+                );
             }
             RealtimeEventOutcome::TranscriptForwarded(transcript)
         }
