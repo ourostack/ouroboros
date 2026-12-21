@@ -3974,9 +3974,12 @@ impl Daemon {
     pub fn observe_turn(&self, req: &TurnRequest, report: Option<&TurnReport>) {
         let args = match report {
             None => friends_living::inbound_observation(req),
-            Some(report) => {
-                friends_living::outbound_observation(req, &report.text, &report.delivered)
-            }
+            Some(report) => friends_living::outbound_observation(
+                req,
+                &report.status,
+                &report.text,
+                &report.delivered,
+            ),
         };
         if let Some(args) = args {
             let _ = self
