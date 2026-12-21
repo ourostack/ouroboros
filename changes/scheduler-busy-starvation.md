@@ -1,0 +1,1 @@
+A scheduled task or reminder now runs on time while the chat that made it, or the one it writes to, is in a long turn. Before, the scheduler put it off until that turn ended and told no one, so a 15-minute watchdog made during a long turn could go without a single run. A run now waits only for its own earlier run.
