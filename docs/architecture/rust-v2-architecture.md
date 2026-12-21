@@ -230,6 +230,8 @@ A hook is `{"event", "matcher"?, "timeout_ms"?, "fail_policy"?, "action"}` in `{
 
 History keeps a `rest` call and result together. The side-effect journal keeps the decision under `rest:<inbound key>`. The legacy `NO_REPLY` marker takes the same path. To observe a choice, match `rest` on `postToolUse` and check `tool_response.is_error` is false. The hook receives `session_id`, the bound `chat` (`sense`, `conversation_id` and the message id when available), and `tool_input.reason` with optional `tool_input.react`. A requested reaction is not a receipt. Empty model output, stopped turns and failures do not signify a choice.
 
+`TurnReport.rest` carries `reason` and a `react` name only when the sense confirmed that reaction. A matching `postToolUse` command handles the decision instead of the room observer inferring a second rest from silence. With no matching command, the room observer sees plain rests. Confirmed tapbacks are not plain rests.
+
 ## Provider Faults & Outage Replay
 
 - **Failures are classified.** A provider error becomes a rate limit (with the provider's `Retry-After` kept on it), spent credits or quota, an unavailable service, a context overflow (which drops the oldest messages and retries once, as above) or an invalid request. The first three are outages: a sense turn that hits one is kept for another try instead of failing.

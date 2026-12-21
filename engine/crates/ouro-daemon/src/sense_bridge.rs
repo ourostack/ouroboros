@@ -81,6 +81,25 @@ fn reply_from_report(report: crate::TurnReport) -> TurnReply {
     }
 }
 
+/// Allow the room observer to infer plain rest only if no command hook already received
+/// the decision. A tapback is a reaction, and an empty model completion proves nothing.
+fn observe_answer(req: &TurnRequest, report: &crate::TurnReport) -> bool {
+    matches!(report.status.as_str(), "completed" | "completed_truncated")
+        && (matches!(
+            TurnReply::from_text(report.text.clone()),
+            TurnReply::Text(_)
+        ) || report
+            .rest
+            .as_ref()
+            .is_some_and(|r| !r.via_hook && r.react.is_none())
+            || req.reply_to.as_ref().is_some_and(|to| {
+                report
+                    .delivered
+                    .iter()
+                    .any(|d| d.is_to(&to.sense, &to.conversation_id))
+            }))
+}
+
 fn reply_from_error(err: crate::DaemonError) -> TurnReply {
     match err {
         crate::DaemonError::Turn(ouro_core::turn::TurnError::Model(ref me)) => TurnReply::Failed {
@@ -133,22 +152,8 @@ impl TurnRunner for DaemonTurnRunner {
             req.cancel.clone(),
             on_delta,
         ) {
-            Ok(mut report) => {
-                // Only report speech to the room here. Rest has its own postToolUse event;
-                // a silent result could also be a tapback, cancellation or empty model output.
-                let silent = ouro_core::is_silent_reply(&report.text);
-                if matches!(report.status.as_str(), "completed" | "completed_truncated")
-                    && (!silent
-                        || turn.reply_to.as_ref().is_some_and(|to| {
-                            report
-                                .delivered
-                                .iter()
-                                .any(|d| d.is_to(&to.sense, &to.conversation_id))
-                        }))
-                {
-                    if silent {
-                        report.text.clear();
-                    }
+            Ok(report) => {
+                if observe_answer(&turn, &report) {
                     self.daemon.observe_turn(&turn, Some(&report));
                 }
                 reply_from_report(report)
@@ -629,4 +634,46 @@ pub fn senses_snapshot(daemon: &Daemon, host: Option<&Host>) -> Value {
         "paused": paused,
         "senses": entries,
     })
+}
+
+#[cfg(test)]
+mod observation_tests {
+    use super::*;
+
+    #[test]
+    fn silence_is_observed_once_and_a_confirmed_tapback_is_not_plain_silence() {
+        let mut req = TurnRequest::new("imessage:club", "thanks");
+        req.reply_to = Some(ouro_sense_host::runner::ReplyTo {
+            sense: "imessage".into(),
+            conversation_id: "club".into(),
+            message_id: Some("one".into()),
+        });
+        let mut report = crate::report("event", "completed", "NO_REPLY");
+        assert!(!observe_answer(&req, &report));
+        report.rest = Some(crate::RestDecision {
+            reason: "listening".into(),
+            react: None,
+            via_hook: false,
+        });
+        assert!(observe_answer(&req, &report));
+        if let Some(rest) = &mut report.rest {
+            rest.via_hook = true;
+        }
+        assert!(!observe_answer(&req, &report));
+        if let Some(rest) = &mut report.rest {
+            rest.via_hook = false;
+            rest.react = Some("heart".into());
+        }
+        assert!(!observe_answer(&req, &report));
+        report.delivered.push(crate::Delivered {
+            sense: "imessage".into(),
+            conversation_id: "club".into(),
+            message_id: Some("two".into()),
+        });
+        assert!(observe_answer(&req, &report));
+        for status in ["cancelled", "awaiting_approval", "timed_out"] {
+            report.status = status.into();
+            assert!(!observe_answer(&req, &report));
+        }
+    }
 }

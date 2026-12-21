@@ -126,7 +126,7 @@ impl NowBoard {
 }
 
 /// `5m`, `2h`, `3d`: how long, coarse.
-fn ago(ms: u64) -> String {
+pub fn ago(ms: u64) -> String {
     let m = ms / 60_000;
     match m {
         0 => "<1m".into(),

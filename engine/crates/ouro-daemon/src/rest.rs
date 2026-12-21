@@ -11,7 +11,16 @@ use ouro_mind::prompt::neutralize_turn_context_tags;
 use ouro_sense_host::host::{Host, OWED_WINDOW_MS};
 use ouro_sense_host::runner::ReplyTo;
 use serde_json::json;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RestDecision {
+    pub reason: String,
+    /// Only a confirmed tapback, not merely the requested one.
+    pub react: Option<String>,
+    #[serde(skip)]
+    pub(crate) via_hook: bool,
+}
 
 pub(crate) struct Rest {
     key: String,
@@ -21,9 +30,16 @@ pub(crate) struct Rest {
     host: Option<Host>,
     reply: Option<ReplyTo>,
     owed: String,
+    decision: OnceLock<RestDecision>,
 }
 
 impl Rest {
+    pub(crate) fn decision(&self, hooks: &ouro_core::hooks::Hooks) -> Option<RestDecision> {
+        let mut choice = self.decision.get()?.clone();
+        choice.via_hook = hooks.has_command(ouro_core::hooks::HookEvent::PostToolUse, "rest");
+        Some(choice)
+    }
+
     /// A crash after the receipt but before the history checkpoint must not rerun the
     /// model, hook or reaction. Repair only a missing pair under the session's normal CAS.
     pub(crate) fn recover(
@@ -77,6 +93,7 @@ impl Rest {
             host: None,
             reply: None,
             owed: String::new(),
+            decision: OnceLock::new(),
         }
     }
 
@@ -242,6 +259,14 @@ impl ToolExecutor for Rest {
         {
             return ToolOutcome::error(format!("Could not record rest: {e}"));
         }
+        let _ = self.decision.set(RestDecision {
+            reason,
+            react: receipt["react"]
+                .as_str()
+                .filter(|_| receipt["reacted"] == true)
+                .map(str::to_string),
+            via_hook: false,
+        });
         ToolOutcome::ok(result)
     }
 }
