@@ -50,6 +50,19 @@ impl UsageLedger {
     }
 
     pub fn record(&self, ts_ms: u64, surface: &Surface, session: &str, ok: bool) {
+        self.record_sized(ts_ms, surface, session, ok, None);
+    }
+
+    /// [`record`](Self::record), adding `bytes` to the surface's size when the use has one
+    /// (a prompt section's rendered length).
+    pub fn record_sized(
+        &self,
+        ts_ms: u64,
+        surface: &Surface,
+        session: &str,
+        ok: bool,
+        bytes: Option<u64>,
+    ) {
         let day = day_from_ms(ts_ms);
         self.prune_before(&day, ts_ms);
         let surface = Surface {
@@ -61,6 +74,9 @@ impl UsageLedger {
             let _ = self.store.incr_counter(&format!("{base}:{metric}"), by);
         };
         add("calls", 1);
+        if let Some(bytes) = bytes {
+            add("bytes", bytes);
+        }
         if !ok {
             add("errors", 1);
         }
@@ -134,6 +150,8 @@ pub struct SurfaceUsage {
     pub recovered: u64,
     pub abandoned: u64,
     pub mean_ms_to_success: Option<u64>,
+    /// Mean size per use, for uses that report one (prompt sections, in bytes).
+    pub mean_bytes: Option<u64>,
     /// The last UTC day it was used, if it was used in the window.
     pub last_used: Option<String>,
 }
@@ -146,6 +164,22 @@ pub fn usage_report(
     days: u64,
     declared: &[Surface],
 ) -> ouro_arc::Result<Vec<SurfaceUsage>> {
+    Ok(usage_from_counters(
+        store.counters_with_prefix(PREFIX)?,
+        now_ms,
+        days,
+        declared,
+    ))
+}
+
+/// [`usage_report`] over ledger counters already read; with none, every declared surface
+/// at 0 (a bundle whose database does not exist yet).
+pub fn usage_from_counters(
+    counters: Vec<(String, u64)>,
+    now_ms: u64,
+    days: u64,
+    declared: &[Surface],
+) -> Vec<SurfaceUsage> {
     let first_day = day_from_ms(now_ms.saturating_sub(days.saturating_sub(1) * DAY_MS));
     let mut sums: BTreeMap<Surface, (BTreeMap<String, u64>, Option<String>)> = declared
         .iter()
@@ -157,7 +191,7 @@ pub fn usage_report(
             (s, Default::default())
         })
         .collect();
-    for (key, value) in store.counters_with_prefix(PREFIX)? {
+    for (key, value) in counters {
         let Some((day, rest)) = key[PREFIX.len()..].split_once(':') else {
             continue;
         };
@@ -195,19 +229,30 @@ pub fn usage_report(
                 recovered,
                 abandoned: get("failed").saturating_sub(recovered),
                 mean_ms_to_success: (recovered > 0).then(|| get("ms_to_success") / recovered),
+                mean_bytes: m.get("bytes").map(|b| b / get("calls").max(1)),
                 last_used,
             }
         })
         .collect();
     out.sort_by(|a, b| (a.calls, &a.kind, &a.name).cmp(&(b.calls, &b.kind, &b.name)));
-    Ok(out)
+    out
+}
+
+/// The first UTC day the ledger holds, so a reader can tell "unused for 30 days" from
+/// "counted for less than 30 days". `None` when nothing was counted yet.
+pub fn ledger_since(store: &ArcStore) -> ouro_arc::Result<Option<String>> {
+    Ok(store
+        .counters_with_prefix(PREFIX)?
+        .first()
+        .and_then(|(name, _)| name[PREFIX.len()..].split(':').next().map(str::to_string)))
 }
 
 /// The daemon's telemetry sink: keeps every event in memory, as before, and records each
 /// surface use in the ledger once the arc store is open ([`LedgerSink::attach`]).
 ///
 /// It reads two events: the turn loop's `tool_call` (`tool`, `is_error`, `session_id`) and
-/// `surface_use` (`kind`, `surface`, `ok`, `session_id`), which every other door emits.
+/// `surface_use` (`kind`, `surface`, `ok`, `session_id`, optional `bytes`), which every
+/// other door emits.
 #[derive(Default)]
 pub struct LedgerSink {
     memory: MemorySink,
@@ -233,7 +278,8 @@ impl TelemetrySink for LedgerSink {
         if let Some(ledger) = self.ledger.get()
             && let Some((surface, session, ok)) = surface_use(&event)
         {
-            ledger.record(event.ts_ms, &surface, &session, ok);
+            let bytes = event.attrs.get("bytes").and_then(Value::as_u64);
+            ledger.record_sized(event.ts_ms, &surface, &session, ok, bytes);
         }
         self.memory.emit(event);
     }

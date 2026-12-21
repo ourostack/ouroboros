@@ -398,8 +398,6 @@ struct SharedState {
     jobs: Arc<JobManager>,
     exporter: Arc<DebouncedSnapshotExporter>,
     base_tools: Arc<dyn ToolExecutor>,
-    /// The extensions `base_tools` were built with.
-    extensions: Arc<BundleExtensions>,
 }
 
 /// One version of the bundle the daemon has run on, with the extensions loaded from it.
@@ -441,17 +439,41 @@ impl BundleVersion {
     }
 }
 
-/// The daemon's tools, with `list_skills` and `load_skill` answered from a bundle version
-/// newer than the one the tools were built with, so a skill added or edited while the daemon
-/// runs is listed and loads from the next turn on.
+/// The daemon's tools, with `list_skills` and `load_skill` answered from the newest bundle
+/// version, so a skill added or edited while the daemon runs is listed and loads from the next
+/// turn on. Each `load_skill` counts as a use of that skill in the usage ledger; a name that
+/// is no skill counts as `unknown`, so no model-written text reaches the ledger.
 struct LiveSkills {
     tools: Arc<dyn ToolExecutor>,
     skills: Arc<SkillTools>,
+    extensions: Arc<BundleExtensions>,
+    sink: Arc<surface_usage::LedgerSink>,
+    clock: Arc<dyn Clock>,
 }
 
 impl LiveSkills {
     fn serves(call: &ouro_core::ToolCall) -> bool {
         matches!(call.name.as_str(), "list_skills" | "load_skill")
+    }
+
+    fn answer(&self, call: &ouro_core::ToolCall, ctx: &ToolContext) -> ouro_core::ToolOutcome {
+        let out = self.skills.execute(call, ctx);
+        if call.name == "load_skill" {
+            let asked = call.input.get("name").and_then(Value::as_str).unwrap_or("");
+            let skill = if self.extensions.skills.get(asked).is_some() {
+                asked
+            } else {
+                "unknown"
+            };
+            self.sink.emit(
+                TelemetryEvent::new("daemon", "surface_use", Level::Debug, self.clock.now_ms())
+                    .attr("kind", "skill")
+                    .attr("surface", skill)
+                    .attr("ok", !out.is_error)
+                    .attr("session_id", ctx.session_id.as_str()),
+            );
+        }
+        out
     }
 }
 
@@ -462,7 +484,7 @@ impl ToolExecutor for LiveSkills {
 
     fn execute(&self, call: &ouro_core::ToolCall, ctx: &ToolContext) -> ouro_core::ToolOutcome {
         if Self::serves(call) {
-            return self.skills.execute(call, ctx);
+            return self.answer(call, ctx);
         }
         self.tools.execute(call, ctx)
     }
@@ -474,7 +496,7 @@ impl ToolExecutor for LiveSkills {
         cancel: &CancelToken,
     ) -> ouro_core::ToolOutcome {
         if Self::serves(call) {
-            return self.skills.execute(call, ctx);
+            return self.answer(call, ctx);
         }
         self.tools.execute_cancellable(call, ctx, cancel)
     }
@@ -2066,7 +2088,6 @@ impl Daemon {
             jobs,
             exporter,
             base_tools,
-            extensions,
         });
         // Under the watcher's lock, which `refresh_bundle` holds while it syncs a reload, so
         // whichever of the two syncs runs second copies the newest habits. Sync before publishing
@@ -3963,7 +3984,35 @@ impl Daemon {
         let mut cfg = self.lane_turn_config(req, model);
         cfg.system = ouro_mind::prompt::assemble_cache_friendly(&self.prompt_input(&cfg)).system;
         cfg.waiting = waiting(req, self.clock.now_ms());
+        let now = self.clock.now_ms();
+        for (section, bytes) in self.prompt_sections() {
+            self.sink.emit(
+                TelemetryEvent::new("daemon", "surface_use", Level::Debug, now)
+                    .attr("kind", "prompt")
+                    .attr("surface", section)
+                    .attr("ok", true)
+                    .attr("bytes", bytes as u64)
+                    .attr("session_id", req.session.as_str()),
+            );
+        }
         cfg
+    }
+
+    /// The sections of a conversation turn's system prompt and their sizes in bytes, as
+    /// `ax usage` names them: each psyche file, the instructions and the turn-context contract.
+    pub fn prompt_sections(&self) -> Vec<(String, usize)> {
+        let mut sections: Vec<(String, usize)> = self
+            .bundle()
+            .psyche
+            .iter()
+            .map(|f| (format!("psyche/{}", f.name), f.content.len()))
+            .collect();
+        sections.push(("instructions".into(), STATIC_INSTRUCTIONS.len()));
+        sections.push((
+            "turn-context".into(),
+            ouro_mind::prompt::TURN_CONTEXT_CONTRACT.len(),
+        ));
+        sections
     }
 
     /// The config sub-agents start from. A sub-agent's first message is its task, with no
@@ -4657,12 +4706,12 @@ impl Daemon {
     /// version when its skills changed after the tools were built.
     fn live_tools(&self, shared: &SharedState) -> Arc<dyn ToolExecutor> {
         let version = self.versions.latest();
-        if Arc::ptr_eq(&version.extensions, &shared.extensions) {
-            return Arc::clone(&shared.base_tools);
-        }
         Arc::new(LiveSkills {
             tools: Arc::clone(&shared.base_tools),
             skills: version.skill_tools(),
+            extensions: Arc::clone(&version.extensions),
+            sink: Arc::clone(&self.sink),
+            clock: Arc::clone(&self.clock),
         })
     }
 
@@ -5987,5 +6036,85 @@ mod waiting_tests {
         stranger.trust = Trust::Acquaintance;
         assert!(waiting(&stranger, 0).is_none());
         assert!(waiting(&TurnRequest::new("s", "hi"), 0).is_none());
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod skill_usage_tests {
+    use super::*;
+
+    #[test]
+    fn every_turn_counts_the_skills_it_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("synthetic.ouro");
+        std::fs::create_dir_all(root.join("psyche")).unwrap();
+        std::fs::write(
+            root.join("agent.json"),
+            r#"{"name":"synthetic","humanFacing":{"provider":"synthetic","model":"synthetic-1"},"agentFacing":{"provider":"synthetic","model":"synthetic-1"}}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("psyche/SOUL.md"), "I keep promises.").unwrap();
+        let daemon = Daemon::open(&root).unwrap();
+        let shared = daemon.ensure_state().unwrap();
+        // No skill was edited since boot: the turn's tools still count skill loads.
+        let tools = daemon.live_tools(shared);
+        let ctx = ToolContext {
+            bundle_id: "synthetic".into(),
+            session_id: "s1".into(),
+            trust: Trust::Family,
+            approved: false,
+            subagent_depth: 0,
+        };
+        let load = |name: &str| ouro_core::ToolCall {
+            id: "c1".into(),
+            name: "load_skill".into(),
+            input: serde_json::json!({"name": name}),
+        };
+        assert!(!tools.execute(&load("skill-management"), &ctx).is_error);
+        assert!(tools.execute(&load("no-such-skill"), &ctx).is_error);
+        let report =
+            surface_usage::usage_report(&shared.arc, daemon.clock().now_ms(), 1, &[]).unwrap();
+        let used = |name: &str| {
+            report
+                .iter()
+                .find(|u| u.kind == "skill" && u.name == name)
+                .map(|u| (u.calls, u.errors))
+        };
+        assert_eq!(used("skill-management"), Some((1, 0)));
+        assert_eq!(used("unknown"), Some((1, 1)));
+        assert_eq!(used("no-such-skill"), None);
+    }
+
+    #[test]
+    fn every_conversation_turn_counts_the_prompt_sections_it_renders() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("synthetic.ouro");
+        std::fs::create_dir_all(root.join("psyche")).unwrap();
+        std::fs::write(
+            root.join("agent.json"),
+            r#"{"name":"synthetic","humanFacing":{"provider":"synthetic","model":"synthetic-1"},"agentFacing":{"provider":"synthetic","model":"synthetic-1"}}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("psyche/SOUL.md"), "I keep promises.").unwrap();
+        let daemon = Daemon::open(&root).unwrap();
+        let shared = daemon.ensure_state().unwrap();
+        let _ = daemon.conversation_turn_config(&TurnRequest::new("s1", "hi"), "synthetic-1");
+        let report =
+            surface_usage::usage_report(&shared.arc, daemon.clock().now_ms(), 1, &[]).unwrap();
+        let prompt = |name: &str| {
+            report
+                .iter()
+                .find(|u| u.kind == "prompt" && u.name == name)
+                .map(|u| (u.calls, u.mean_bytes))
+        };
+        assert_eq!(prompt("psyche-SOUL.md"), Some((1, Some(16))));
+        assert_eq!(
+            prompt("instructions"),
+            Some((1, Some(STATIC_INSTRUCTIONS.len() as u64)))
+        );
+        assert!(prompt("turn-context").is_some());
+        let names: Vec<String> = daemon.prompt_sections().into_iter().map(|s| s.0).collect();
+        assert_eq!(names, ["psyche/SOUL.md", "instructions", "turn-context"]);
     }
 }

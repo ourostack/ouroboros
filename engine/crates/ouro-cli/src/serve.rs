@@ -4,11 +4,13 @@
 //! tool names ([`V1Link`], in `serve_v1.rs`). `acp-serve`'s agent is in `acp.rs`.
 
 use crate::serve_v1::V1Link;
+use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::{ModelExecutor, OsRng, Trust, random_hex};
 use ouro_daemon::{ControlClient, Daemon, DaemonDescriptor, DaemonMcpDriver, read_descriptor};
 use ouro_mcp::{
-    DEFAULT_MAX_BODY, HttpServer, McpError, McpServer, OuroBackend, ServerBackend, TurnDriver,
-    V1Backend, serve_stdio,
+    AppView, CallContext, ChangeKind, DEFAULT_MAX_BODY, HttpServer, McpError, McpServer,
+    OuroBackend, PromptInfo, PromptOutput, ResourceContent, ResourceInfo, ResourceTemplateInfo,
+    ServerBackend, ToolCallResult, ToolSpec, TurnDriver, V1Backend, serve_stdio,
 };
 use ouro_mind::LaneName;
 use serde_json::{Value, json};
@@ -282,9 +284,110 @@ pub fn make_detached_mcp_driver(daemon: Arc<Daemon>, lane: LaneName, trust: Trus
 }
 
 /// The server's tools: v1's names (through `link`) beside the `ouro_*` tools (through
-/// `driver`).
+/// `driver`), each call counted in the agent's usage ledger.
 fn backend(driver: McpDriver, link: V1Link, agent: &str) -> Arc<dyn ServerBackend> {
-    Arc::new(V1Backend::new(OuroBackend::new(driver), link, agent))
+    let count = driver.usage_counter();
+    Arc::new(Counted {
+        inner: V1Backend::new(OuroBackend::new(driver), link, agent),
+        count,
+        session: format!("mcp:{}", std::process::id()),
+    })
+}
+
+/// The names of the tools `mcp-serve` offers, so `ax usage` lists the ones nobody called.
+pub fn mcp_tool_names(daemon: Arc<Daemon>) -> Vec<String> {
+    let lane = LaneName::Outward;
+    let agent = daemon.bundle().agent.name.clone();
+    let link = V1Link::new(Arc::clone(&daemon), None, "ax-usage", lane, None);
+    let driver = make_detached_mcp_driver(daemon, lane, Trust::Friend);
+    backend(driver, link, &agent)
+        .tools()
+        .into_iter()
+        .map(|t| t.name)
+        .collect()
+}
+
+type UseCounter = Box<dyn Fn(&str, bool, &str) + Send + Sync>;
+
+impl McpDriver {
+    /// Where this server's tool calls are counted: the running daemon, the ledger's one
+    /// writer, found afresh each call so a restarted daemon still counts; a standalone server
+    /// is its own daemon and counts in process.
+    fn usage_counter(&self) -> UseCounter {
+        match self {
+            Self::Standalone(d) => {
+                let daemon = Arc::clone(d.daemon());
+                Box::new(move |tool, ok, session| {
+                    daemon.telemetry_sink().emit(
+                        TelemetryEvent::new(
+                            "mcp",
+                            "surface_use",
+                            Level::Debug,
+                            daemon.clock().now_ms(),
+                        )
+                        .attr("kind", "mcp")
+                        .attr("surface", tool)
+                        .attr("ok", ok)
+                        .attr("session_id", session),
+                    );
+                })
+            }
+            Self::Live(d) => {
+                let root = d.bundle_root.clone();
+                Box::new(move |tool, ok, session| {
+                    if let Some(desc) = read_descriptor(&root) {
+                        let _ = ControlClient::from_descriptor(&desc)
+                            .record_use("mcp", tool, ok, session);
+                    }
+                })
+            }
+        }
+    }
+}
+
+/// A backend whose every `tools/call` is counted as an `mcp` surface use.
+struct Counted<B> {
+    inner: B,
+    count: UseCounter,
+    session: String,
+}
+
+impl<B: ServerBackend> ServerBackend for Counted<B> {
+    fn server_info(&self) -> (String, String) {
+        self.inner.server_info()
+    }
+    fn instructions(&self) -> Option<String> {
+        self.inner.instructions()
+    }
+    fn tools(&self) -> Vec<ToolSpec> {
+        self.inner.tools()
+    }
+    fn call_tool(&self, name: &str, arguments: Value, ctx: &CallContext) -> ToolCallResult {
+        let result = self.inner.call_tool(name, arguments, ctx);
+        (self.count)(name, !result.is_error, &self.session);
+        result
+    }
+    fn resources(&self) -> Vec<ResourceInfo> {
+        self.inner.resources()
+    }
+    fn read_resource(&self, uri: &str) -> Option<Vec<ResourceContent>> {
+        self.inner.read_resource(uri)
+    }
+    fn resource_templates(&self) -> Vec<ResourceTemplateInfo> {
+        self.inner.resource_templates()
+    }
+    fn prompts(&self) -> Vec<PromptInfo> {
+        self.inner.prompts()
+    }
+    fn get_prompt(&self, name: &str, arguments: &Value) -> Option<PromptOutput> {
+        self.inner.get_prompt(name, arguments)
+    }
+    fn views(&self) -> Vec<AppView> {
+        self.inner.views()
+    }
+    fn take_changes(&self) -> Option<std::sync::mpsc::Receiver<ChangeKind>> {
+        self.inner.take_changes()
+    }
 }
 
 pub fn serve_mcp(

@@ -22,6 +22,11 @@ pub struct DaemonMcpDriver {
 }
 
 impl DaemonMcpDriver {
+    /// The in-process daemon this driver runs turns on.
+    pub fn daemon(&self) -> &Arc<Daemon> {
+        &self.daemon
+    }
+
     pub fn new(
         daemon: Arc<Daemon>,
         model: Arc<dyn ModelExecutor>,
