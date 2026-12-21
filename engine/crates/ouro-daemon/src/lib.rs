@@ -2152,7 +2152,8 @@ impl Daemon {
     }
 
     /// Copies the bundle's valid `habits/*.md` definitions, and the built-in AX review unless the
-    /// bundle has its own `habits/ax-review.md`, into the store the scheduler reads, and
+    /// bundle has its own `habits/ax-review.md` (and, with a `friends` server, friends' reflect
+    /// habits, [`friends_living::HABITS`]), into the store the scheduler reads, and
     /// retires each habit synced from a file that is gone or no longer defines a habit
     /// ([`scheduler::retire_removed_habits`]), so it stops running. Habits saved any other way
     /// stay as they are.
@@ -2178,6 +2179,36 @@ impl Daemon {
                 .flatten()
                 .unwrap_or_else(|| ouro_arc::day_from_ms(self.clock.now_ms()));
             habits.push(ax_review_habit(&bundle.agent.name, &counting_since));
+        }
+        if self.mcp_tools.has_server(friends_living::FRIENDS_SERVER) {
+            let today = ouro_arc::day_from_ms(self.clock.now_ms());
+            for (file, title, key, rhythm, body) in friends_living::HABITS {
+                if habits.iter().any(|h| h.file == file) {
+                    continue;
+                }
+                let frontmatter: BTreeMap<String, String> = [("title", title), (key, rhythm)]
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect();
+                habits.push(HabitInput {
+                    file: file.into(),
+                    title: title.into(),
+                    cadence: (key == "cadence").then(|| rhythm.into()),
+                    // The first dream comes a day after friends was set up, not at once, so
+                    // keep the day it was first stored.
+                    last_run: (key == "cadence").then(|| {
+                        store
+                            .get_record(ouro_arc::KIND_HABITS, file.trim_end_matches(".md"))
+                            .ok()
+                            .flatten()
+                            .and_then(|r| r.body.get("lastRun")?.as_str().map(String::from))
+                            .unwrap_or_else(|| format!("{today}T00:00:00Z"))
+                    }),
+                    status: None,
+                    frontmatter,
+                    body: body.into(),
+                });
+            }
         }
         let failed = |e: ouro_arc::ArcError| {
             self.sink.emit(

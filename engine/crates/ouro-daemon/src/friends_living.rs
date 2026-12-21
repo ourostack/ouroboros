@@ -13,6 +13,27 @@ use serde_json::{Value, json};
 /// The `mcpServers` name the daemon looks for.
 pub const FRIENDS_SERVER: &str = "friends";
 
+/// The two habits a bundle that runs friends has unless it defines its own `habits/<id>.md`: a
+/// quick pass once people have gone quiet after talking with the agent, and a daily deep pass
+/// (dreaming). Each is `(file, title, rhythm key, rhythm, prompt)`; the agent tunes either rhythm
+/// with `tune_habit`, which writes the habit out to its file first.
+pub const HABITS: [(&str, &str, &str, &str, &str); 2] = [
+    (
+        "friends-reflect.md",
+        "Reflect on conversations",
+        "after_activity",
+        "15m",
+        "People have gone quiet after talking with you. Call `mcp__friends__reflect` with `depth: \"quick\"` and no room: it turns what was said in every room with new observations into impressions, on your cheap model. If it returns `needs_thought`, think the brief through and call it again with `proposals`. Then end the turn quietly, with no message.",
+    ),
+    (
+        "friends-dream.md",
+        "Dream about the people you know",
+        "cadence",
+        "daily",
+        "Dream: call `mcp__friends__reflect` with `depth: \"deep\"`. Your stronger model reads everything since the last dream, merges duplicate impressions, fades what newer observations contradict, adds follow-ups, and lets faded impressions go. If it returns `needs_thought`, take your time with the brief and call it again with `proposals`. Then end the turn quietly, with no message.",
+    ),
+];
+
 /// The room a sense turn happened in: `<sense>:<conversation id>`. Sub-agent and control turns
 /// have no room.
 pub fn room_of(req: &TurnRequest) -> Option<String> {

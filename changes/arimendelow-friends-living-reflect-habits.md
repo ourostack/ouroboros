@@ -1,0 +1,2 @@
+- A bundle that runs friends now reflects on its own: 15 minutes after people go quiet it turns what was said into impressions, and once a day it dreams over everything. Both are habits the agent can speed up, slow down or pause with `tune_habit`.
+- `tune_habit` now works on built-in habits, including the weekly AX review: it writes the habit out to `habits/<id>.md` and tunes that file.

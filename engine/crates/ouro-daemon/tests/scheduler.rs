@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use ouro_arc::{ScheduledTask, format_iso8601_utc, parse_iso8601_utc_ms};
+use ouro_arc::{KIND_HABITS, ScheduledTask, format_iso8601_utc, parse_iso8601_utc_ms};
 use ouro_core::{
     CancelToken, ContentBlock, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
     ModelStream, StopReason, Trust, Usage,
@@ -1485,4 +1485,99 @@ fn the_agent_tunes_its_own_habits_rhythm() {
         Trust::Friend,
     );
     assert!(err && raw.contains("needs Family trust"), "{raw}");
+}
+
+#[test]
+fn a_bundle_that_runs_friends_reflects_after_conversations_and_dreams_daily() {
+    let dir = tempfile::tempdir().unwrap();
+    let friends = json!({"mcpServers": {"friends": {"command": "friends-mcp-not-installed"}}});
+    let root = make_bundle(dir.path(), "friendly", friends);
+    let t0 = parse_iso8601_utc_ms("2026-12-10T08:00:00Z").unwrap();
+    let clock = Arc::new(ManualClock::new(t0));
+    let daemon = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    let habit = |id: &str| {
+        daemon
+            .arc_store()
+            .unwrap()
+            .get_record(KIND_HABITS, id)
+            .unwrap()
+            .map(|r| r.body)
+    };
+    let quick = habit("friends-reflect").expect("a quick pass habit");
+    assert_eq!(quick["frontmatter"]["after_activity"], "15m");
+    assert_eq!(quick["cadence"], Value::Null);
+    assert!(
+        quick["body"]
+            .as_str()
+            .unwrap()
+            .contains("`mcp__friends__reflect` with `depth: \"quick\"` and no room"),
+        "{quick}"
+    );
+    let dream = habit("friends-dream").expect("a dreaming habit");
+    assert_eq!(dream["cadence"], "daily");
+    // The first dream comes a day after friends was set up.
+    assert_eq!(dream["lastRun"], "2026-12-10T00:00:00Z");
+
+    // Re-syncing on a later day keeps that anchor, so the dream still comes due.
+    clock.advance(3 * 86_400_000);
+    let daemon = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    let dream = daemon
+        .arc_store()
+        .unwrap()
+        .get_record(KIND_HABITS, "friends-dream")
+        .unwrap()
+        .unwrap()
+        .body;
+    assert_eq!(dream["lastRun"], "2026-12-10T00:00:00Z");
+
+    // Tuning a built-in habit writes it out to its own file, which replaces the built-in.
+    let model = Arc::new(RecordingModel::new());
+    let mut req = TurnRequest::new(
+        "owner",
+        &format!(
+            "/tool tune_habit {}",
+            json!({"id": "friends-dream", "cadence": "12h"})
+        ),
+    );
+    req.trust = Trust::Family;
+    daemon
+        .run_turn_arc(&req, Arc::clone(&model) as Arc<dyn ModelExecutor>)
+        .unwrap();
+    let (raw, err) = last_tool_result_for_session(&root, "owner");
+    assert!(!err, "{raw}");
+    let out: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(out["rhythm"], "12h");
+    let file = std::fs::read_to_string(root.join("habits/friends-dream.md")).unwrap();
+    assert!(
+        file.starts_with(
+            "---\ncadence: 12h\nlast_run: 2026-12-10T00:00:00Z\ntitle: Dream about the people you know\n---\nDream: call `mcp__friends__reflect`"
+        ),
+        "{file}"
+    );
+    let dream = daemon
+        .arc_store()
+        .unwrap()
+        .get_record(KIND_HABITS, "friends-dream")
+        .unwrap()
+        .unwrap()
+        .body;
+    assert_eq!(dream["cadence"], "12h");
+    assert_eq!(dream["lastRun"], "2026-12-10T00:00:00Z");
+
+    // A bundle without friends has neither habit.
+    let plain = make_bundle(dir.path(), "plain", json!({}));
+    let daemon = Daemon::open(&plain).unwrap();
+    let store = daemon.arc_store().unwrap();
+    assert!(
+        store
+            .get_record(KIND_HABITS, "friends-reflect")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .get_record(KIND_HABITS, "friends-dream")
+            .unwrap()
+            .is_none()
+    );
 }
