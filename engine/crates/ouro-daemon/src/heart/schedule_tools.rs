@@ -468,6 +468,35 @@ impl ScheduleTools {
         Ok(self.redactor.redact(&scrubbed.to_string()))
     }
 
+    /// A built-in habit (one with no file of its own, such as the AX review or friends' reflect
+    /// habits) is written out to `habits/<id>.md` the first time the agent tunes it, so the
+    /// change is the agent's to keep and the file replaces the built-in from then on. Returns
+    /// the file's text, or `None` when there is no such habit or the file can't be written.
+    fn write_out_builtin_habit(&self, id: &str, path: &std::path::Path) -> Option<String> {
+        let rec = self.store.get_record(KIND_HABITS, id).ok().flatten()?;
+        let mut frontmatter: std::collections::BTreeMap<String, String> = rec
+            .body
+            .get("frontmatter")?
+            .as_object()?
+            .iter()
+            .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+            .collect();
+        if let Some(last) = rec.body.get("lastRun").and_then(Value::as_str) {
+            frontmatter
+                .entry("last_run".into())
+                .or_insert_with(|| last.to_string());
+        }
+        let body = rec.body.get("body").and_then(Value::as_str).unwrap_or("");
+        let head: String = frontmatter
+            .iter()
+            .map(|(k, v)| format!("{k}: {v}\n"))
+            .collect();
+        let text = format!("---\n{head}---\n{body}");
+        std::fs::create_dir_all(path.parent()?).ok()?;
+        std::fs::write(path, &text).ok()?;
+        Some(text)
+    }
+
     fn tune_habit(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
         if ctx.trust < Trust::Family {
             return Err(format!(
@@ -486,19 +515,22 @@ impl ScheduleTools {
             .as_ref()
             .ok_or_else(|| "this runtime has no bundle to edit habits in".to_string())?;
         let path = root.join("habits").join(format!("{id}.md"));
-        let text = std::fs::read_to_string(&path).map_err(|_| {
-            let known: Vec<String> = self
-                .store
-                .list(KIND_HABITS)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|r| r.id)
-                .collect();
-            format!(
-                "no habit `{id}` (habits/{id}.md); your habits: {}",
-                known.join(", ")
-            )
-        })?;
+        let text = std::fs::read_to_string(&path)
+            .ok()
+            .or_else(|| self.write_out_builtin_habit(id, &path))
+            .ok_or_else(|| {
+                let known: Vec<String> = self
+                    .store
+                    .list(KIND_HABITS)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|r| r.id)
+                    .collect();
+                format!(
+                    "no habit `{id}` (habits/{id}.md); your habits: {}",
+                    known.join(", ")
+                )
+            })?;
         let mut changes: Vec<(&str, String)> = Vec::new();
         for key in ["cadence", "after_activity", "status"] {
             let Some(v) = input.get(key) else { continue };
