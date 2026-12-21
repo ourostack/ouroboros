@@ -1869,7 +1869,14 @@ impl Host {
         });
         self.close_mailbox(ck);
         self.typing(ctx.link, &job.params, TypingState::Stop);
-        self.finish_reply(ctx, ck, unless_cancelled(&cancel, reply), Some(stream))
+        let reply = if cancel.is_cancelled() {
+            // A barge-in retracts the unfinished speech; rest keeps any visible progress.
+            stream.buffer.clear();
+            TurnReply::Silent
+        } else {
+            reply
+        };
+        self.finish_reply(ctx, ck, reply, Some(stream))
     }
 
     fn typing(&self, link: &SenseLink, p: &InboundParams, state: TypingState) {
@@ -1928,8 +1935,13 @@ impl Host {
             }
             TurnReply::Silent => {
                 if let (Some(id), Some(started)) = (stream_id, stream) {
-                    // Close an already visible update without sending an empty answer.
-                    self.deliver_notice(ctx, OutboundKind::StreamFinal, Some(id), &started.buffer);
+                    // Finish the display only. A failed edit must never resend it as a message.
+                    let _ = self.send_outbound_unjournaled(
+                        ctx,
+                        OutboundKind::StreamFinal,
+                        Some(id),
+                        &started.buffer,
+                    );
                 }
                 self.inner
                     .store
