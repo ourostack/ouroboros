@@ -332,6 +332,15 @@ impl BlueBubblesApi {
         })
     }
 
+    /// An app message's archive, decoded to JSON (`GET api/v1/message/<guid>?with=payloadData`):
+    /// webhooks leave it out.
+    pub fn fetch_payload_data(&self, message_guid: &str) -> Result<Value, RpcError> {
+        let path = format!("api/v1/message/{}", encode_segment(message_guid));
+        let url = format!("{}&with=payloadData", self.endpoint(&path)?);
+        let body = handle_json_response(&path, self.agent.get(&url).call(), &self.password)?;
+        Ok(body["data"]["payloadData"].clone())
+    }
+
     /// The URLs BlueBubbles posts its events to.
     pub fn webhooks(&self) -> Result<Vec<String>, RpcError> {
         let path = "api/v1/webhook";

@@ -12,6 +12,7 @@
 //!   attachments (images, with or without a caption) and idempotency-key deduplication.
 
 pub mod api;
+pub mod balloon;
 pub mod event;
 pub mod format;
 pub mod health;

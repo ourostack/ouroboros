@@ -15,6 +15,9 @@
 //! read, so an ordinary message is never taken for a reply. A sticker or other non-tapback
 //! message attached to an earlier one (`associatedMessageGuid`) names that message the same way.
 //!
+//! An app message (Find My, Apple Cash, Photos, Polls, any iMessage app) is one line from its
+//! archive (`crate::balloon`), never the placeholder character BlueBubbles sends as its text.
+//!
 //! An edit (`updated-message` with `dateEdited`) is a new turn keyed by the edit and marked
 //! `transport_meta.edited`; an unsend starts no turn; every event that is not a message (typing,
 //! group renames, people joining or leaving) is ignored, never refused. `tests/corpus/` holds
@@ -159,15 +162,19 @@ pub fn parse_webhook_event(body: &Value, now_ms: u64) -> Result<ParsedEvent, Str
         });
     }
 
-    let text: String = data
-        .get("text")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .chars()
-        .filter(|c| !matches!(c, '\u{fffc}' | '\u{200b}' | '\u{feff}'))
-        .collect::<String>()
-        .trim()
-        .to_string();
+    // An app message's text is only a placeholder; what its bubble shows is in its archive.
+    let text: String = match crate::balloon::app_bundle(data) {
+        Some(app) => crate::balloon::describe(app, data.get("payloadData")),
+        None => data
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .chars()
+            .filter(|c| !matches!(c, '\u{fffc}' | '\u{fffd}' | '\u{200b}' | '\u{feff}'))
+            .collect::<String>()
+            .trim()
+            .to_string(),
+    };
     let pending_attachments = extract_attachments(data);
     if text.is_empty() && pending_attachments.is_empty() {
         return Ok(ParsedEvent::Ignored("empty_message"));

@@ -1,0 +1,40 @@
+{
+  "note": "An app message whose archive BlueBubbles could not give.",
+  "webhook": {
+    "type": "new-message",
+    "data": {
+      "guid": "app-1",
+      "isFromMe": false,
+      "dateCreated": 1797849985626,
+      "handle": {
+        "address": "+1 (555) 010-0100"
+      },
+      "chats": [
+        {
+          "guid": "iMessage;-;+15550100",
+          "participants": [
+            {
+              "address": "+15550100"
+            }
+          ]
+        }
+      ],
+      "text": "�",
+      "attachments": [],
+      "associatedMessageGuid": null,
+      "associatedMessageType": null,
+      "dateEdited": null,
+      "dateRetracted": null,
+      "itemType": 0,
+      "groupActionType": 0,
+      "balloonBundleId": "com.apple.messages.MSMessageExtensionBalloonPlugin:55377VK7X2:net.example.Pay.iMessageExtension",
+      "hasPayloadData": true,
+      "payloadData": null
+    }
+  },
+  "expect": {
+    "outcome": "inbound",
+    "text": "[net.example.Pay.iMessageExtension message: its contents can't be read here]",
+    "attachments": []
+  }
+}

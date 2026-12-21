@@ -127,9 +127,10 @@ impl Webhook {
         if !self.verify_secret(presented_secret) {
             return Reply::text(401, "unauthorized");
         }
-        let Ok(body) = serde_json::from_slice::<Value>(raw_body) else {
+        let Ok(mut body) = serde_json::from_slice::<Value>(raw_body) else {
             return Reply::text(400, "invalid json");
         };
+        self.fetch_app_payload(&mut body);
         let parsed = match parse_webhook_event(&body, now_ms()) {
             Ok(p) => p,
             Err(e) => return Reply::text(400, &e),
@@ -241,6 +242,26 @@ impl Webhook {
 }
 
 impl Webhook {
+    /// Adds an app message's archive, which the webhook leaves out, from BlueBubbles. Fails
+    /// open: without it the agent is told the app message couldn't be read.
+    fn fetch_app_payload(&self, body: &mut Value) {
+        let Some(guid) = crate::balloon::needs_payload(body).map(str::to_string) else {
+            return;
+        };
+        match self.api.fetch_payload_data(&guid) {
+            Ok(payload) => body["data"]["payloadData"] = payload,
+            Err(e) => self.telemetry.emit(
+                TelemetryEvent::new(
+                    "sense_imessage",
+                    "app_payload_failed",
+                    Level::Warn,
+                    now_ms(),
+                )
+                .attr("error", e.message),
+            ),
+        }
+    }
+
     /// Fills in a group's members (and name) from BlueBubbles when the webhook left them out.
     /// Fails open: the message is delivered either way.
     fn hydrate_group(&self, params: &mut InboundParams) {
