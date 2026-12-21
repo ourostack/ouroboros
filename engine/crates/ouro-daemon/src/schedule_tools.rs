@@ -226,8 +226,29 @@ impl ScheduleTools {
         };
 
         let now_ms = self.clock.now_ms();
+        let zone = match input
+            .get("time_zone")
+            .and_then(Value::as_str)
+            .map(str::trim)
+        {
+            Some(name) if !name.is_empty() => Some(crate::local_time::zone_named(
+                self.bundle_root.as_deref(),
+                name,
+            )?),
+            _ => None,
+        };
+        let zoned_cron = zone
+            .as_ref()
+            .zip(cron_str)
+            .map(|((tz, _), c)| format!("CRON_TZ={} {c}", tz.iana_name().unwrap_or("UTC")));
+        let cron_str = zoned_cron.as_deref().or(cron_str);
         let (schedule, next_run_ms, one_shot) = if let Some(ts) = run_at {
-            let run_at_ms = parse_iso8601_utc_ms(ts).map_err(|e| e.to_string())?;
+            let run_at_ms = match &zone {
+                Some((tz, _)) if parse_iso8601_utc_ms(ts).is_err() => {
+                    crate::local_time::local_run_at(tz, ts, now_ms)?
+                }
+                _ => parse_iso8601_utc_ms(ts).map_err(|e| e.to_string())?,
+            };
             if run_at_ms < now_ms {
                 return Err(format!(
                     "`run_at` ({}) is in the past; current UTC time is {}",
@@ -313,6 +334,11 @@ impl ScheduleTools {
             "urgency": urgency.as_str(),
             "next_run_utc": format_iso8601_utc(next_run_ms),
         });
+        let mut payload = payload;
+        if let Some((tz, whose)) = &zone {
+            payload["next_run_local"] =
+                json!(crate::local_time::local_label(tz, next_run_ms, whose));
+        }
         let scrubbed = self.redactor.redact_value(&payload);
         Ok(self.redactor.redact(&scrubbed.to_string()))
     }
@@ -598,7 +624,7 @@ impl ToolExecutor for ScheduleTools {
         vec![
             ToolDescriptor::new(
                 "schedule_task",
-                "Schedule a reminder or a recurring task that wakes you later. Needs title, prompt and one of run_at (ISO-8601 UTC), in_minutes, every_minutes or cron (5-field, UTC). Optional target_sense and target_conversation_id say where to report. urgency decides quiet hours: `now` (the default for one-shot) runs on time, `today` waits only if they end today, `batch` (the default for recurring) waits until they end.",
+                "Schedule a reminder or a recurring task that wakes you later. Needs title, prompt and one of run_at (ISO-8601 UTC), in_minutes, every_minutes or cron (5-field, UTC). With time_zone, run_at and cron are that zone's local time (`9am`, daylight saving and all). Optional target_sense and target_conversation_id say where to report. urgency decides quiet hours: `now` (the default for one-shot) runs on time, `today` waits only if they end today, `batch` (the default for recurring) waits until they end.",
                 json!({
                     "type": "object",
                     "required": ["title", "prompt"],
@@ -609,6 +635,7 @@ impl ToolExecutor for ScheduleTools {
                         "in_minutes": {"type": "integer", "minimum": 1, "description": "One-shot delay in minutes from the current time. Mutually exclusive with `run_at`, `every_minutes`, and `cron`."},
                         "every_minutes": {"type": "integer", "minimum": 1, "description": "Recurring interval in minutes. Mutually exclusive with `run_at`, `in_minutes`, and `cron`."},
                         "cron": {"type": "string", "description": "Recurring 5-field UTC cron expression (`min hour dom month dow`, for example `0 9 * * 1-5`). Mutually exclusive with `run_at`, `in_minutes`, and `every_minutes`."},
+                        "time_zone": {"type": "string", "description": "Optional: read `run_at` and `cron` as local time here: an IANA zone (`Europe/London`) or a friend's id or name for their time (\"9am Sam's time\" is `run_at: \"9am\", time_zone: \"Sam\"`). `run_at` is then `HH:MM` or `9am` (next occurrence) or `2026-12-21T09:00`."},
                         "target_sense": {"type": "string", "description": "Optional connected sense id (for example `teams`, `imessage`, `mail`) paired with `target_conversation_id` for proactive delivery."},
                         "target_conversation_id": {"type": "string", "description": "Optional destination conversation, chat, or peer id paired with `target_sense`."},
                         "urgency": {"type": "string", "enum": ["now", "today", "batch"], "description": "Optional: whether this may wait out the owner's quiet hours. `now` runs on time regardless (default for one-shot reminders); `today` waits only when quiet hours end the same day; `batch` waits until they end (default for recurring tasks). Has no effect when no quiet hours are set."}

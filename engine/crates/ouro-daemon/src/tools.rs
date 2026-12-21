@@ -283,6 +283,70 @@ impl DaemonTools {
 
     /// `peek_session`: what was delivered to a session's chat lately, by which session, and
     /// whether a turn is running there now.
+    /// Records where a person is in time. Family may set anyone's; a Friend-trust turn only the
+    /// zone of the person on the other side of its own 1:1 chat.
+    fn set_time_zone(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
+        let store = self.store.as_ref().ok_or("the store is not open")?;
+        use ouro_sense_host::friends::FriendDirectory;
+        let friends = ouro_sense_host::friends::BundleFriends::new(&self.bundle_root);
+        let partner = ctx
+            .session_id
+            .split_once(':')
+            .and_then(
+                |(transport, conv)| match store.chat_identity(transport, conv).ok()? {
+                    (None, Some(ext)) => friends.lookup(transport, &ext),
+                    _ => None,
+                },
+            );
+        let person = match input["friend_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(id) => friends
+                .records()
+                .into_iter()
+                .find(|f| f.id == id)
+                .ok_or_else(|| {
+                    format!("no friend `{id}`; the turn context names each person's friend_id")
+                })?,
+            None => partner.clone().ok_or(
+                "pass `friend_id`: this session isn't a 1:1 chat, so there's no one to default to",
+            )?,
+        };
+        let own_chat = partner.as_ref().is_some_and(|p| p.id == person.id);
+        if ctx.trust < Trust::Family && !(ctx.trust >= Trust::Friend && own_chat) {
+            return Err(format!(
+                "setting {}'s time zone from here needs Family trust (a Friend-trust chat can set \
+                 only its own person's)",
+                person.name
+            ));
+        }
+        let quiet = match &input["quiet_hours"] {
+            Value::Null => None,
+            q => Some((
+                q["start"]
+                    .as_u64()
+                    .and_then(|h| u8::try_from(h).ok())
+                    .unwrap_or(99),
+                q["end"]
+                    .as_u64()
+                    .and_then(|h| u8::try_from(h).ok())
+                    .unwrap_or(99),
+            )),
+        };
+        let out = crate::local_time::set_zone(
+            &self.bundle_root,
+            &person.id,
+            &person.name,
+            required_str(input, "time_zone")?,
+            input["source"].as_str().unwrap_or("agent"),
+            quiet,
+            self.clock.now_ms(),
+        )?;
+        Ok(out.to_string())
+    }
+
     fn peek_session(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
         if ctx.trust < Trust::Family {
             return Err(format!(
@@ -1005,6 +1069,21 @@ impl ToolExecutor for DaemonTools {
             )
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
+                "set_time_zone",
+                "Set where someone is in time, so every session shows their local time and quiet hours and schedules in their time. Set it as soon as you can tell, from when they write, their locale or what they say (\"off to bed\", \"just landed in Tokyo\"); don't wait to be told. Your own judgement holds until they or their device say otherwise. Returns their local time now.",
+                json!({
+                    "type": "object",
+                    "required": ["time_zone"],
+                    "properties": {
+                        "friend_id": {"type": "string", "description": "Whose zone; by default the person in this 1:1 chat."},
+                        "time_zone": {"type": "string", "description": "IANA zone, like `America/Los_Angeles` or `Europe/London`."},
+                        "source": {"type": "string", "enum": ["agent", "person", "sense"], "description": "`agent` (default): your judgement. `person`: they told you. `sense`: their device reported it."},
+                        "quiet_hours": {"type": "object", "properties": {"start": {"type": "integer"}, "end": {"type": "integer"}}, "description": "Their quiet hours in their local time, like {\"start\": 22, \"end\": 7}; reminders that can wait hold until they end."}
+                    }
+                }),
+            )
+            .with_effect(Effect::Write, false),
+            ToolDescriptor::new(
                 "peek_session",
                 "See what another of your sessions' chats was sent in the last day, newest first, which session sent each, and whether a turn is running there now. Family trust.",
                 json!({
@@ -1056,6 +1135,7 @@ impl ToolExecutor for DaemonTools {
             "send_message" => self.send_message(&call.input, &call.id, ctx),
             "steer_session" => self.steer_session(&call.input, ctx),
             "peek_session" => self.peek_session(&call.input, ctx),
+            "set_time_zone" => self.set_time_zone(&call.input, ctx),
             other => Err(format!(
                 "unknown tool `{other}` in session {}",
                 ctx.session_id

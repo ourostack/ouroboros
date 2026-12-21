@@ -502,3 +502,152 @@ fn the_heartbeat_feels_its_body_and_counts_what_it_caught() {
     let chat = turn_context(model.0.lock().unwrap().last().unwrap());
     assert!(!chat.contains("body (your inner turn"), "{chat}");
 }
+
+#[test]
+fn a_turn_knows_the_senders_local_time_quiet_hours_and_when_they_last_wrote() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    // The friends layer's rhythm for Sam: Los Angeles, quiet 22:00 to 07:00.
+    write(
+        &root,
+        "friends/_rhythms/friend-sam.json",
+        r#"{"schemaVersion":1,"friendId":"friend-sam","timeZone":"America/Los_Angeles",
+            "timeZoneBasis":"stated","quietHours":{"start":22,"end":7}}"#,
+    );
+    let clock = Arc::new(ManualClock::new(T1430 - 180 * MIN));
+    let d = Daemon::open(&root)
+        .unwrap()
+        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+    inbound(&d, "E0", "chat-sam", SAM, None, "night!");
+    clock.advance(180 * MIN);
+    inbound(&d, "E1", "chat-sam", SAM, None, "you up?");
+
+    let model = Recording(Mutex::new(Vec::new()));
+    let mut req = TurnRequest::new("imessage:chat-sam", "you up?");
+    req.transport = Some("imessage".into());
+    req.friend_id = Some("friend-sam".into());
+    req.inbound_key = Some("imessage:imessage:bb:msg:E1".into());
+    d.run_turn(&req, &model).unwrap();
+    let seen = turn_context(model.0.lock().unwrap().last().unwrap());
+    assert!(
+        seen.contains(
+            "local_time: Sun 20 Dec 6:30am, morning, Sam's quiet hours (America/Los_Angeles, Sam's time)"
+        ),
+        "{seen}"
+    );
+    assert!(
+        seen.contains("previous_message: Sam last wrote 3h ago"),
+        "{seen}"
+    );
+
+    // The owner's chat sees Sam on the board in Sam's own time.
+    delivered(
+        &d,
+        "out:imessage:imessage:bb:msg:E1:1",
+        "chat-sam",
+        "just woke up?",
+    );
+    // Someone whose zone isn't known yet is said to be unknown, not guessed.
+    let mut req = TurnRequest::new(&format!("imessage:{OWNER_CHAT}"), "hey");
+    req.transport = Some("imessage".into());
+    req.friend_id = Some("friend-owner".into());
+    clock.advance(MIN);
+    d.run_turn(&req, &model).unwrap();
+    let seen = turn_context(model.0.lock().unwrap().last().unwrap());
+    assert!(
+        seen.contains(
+            "local_time: Pat's time zone isn't known yet (set it with set_time_zone once their \
+             messages show it); it's "
+        ),
+        "{seen}"
+    );
+}
+
+/// The result of the tool the last turn on `model` called.
+fn last_result(model: &Recording) -> String {
+    let reqs = model.0.lock().unwrap();
+    let msg = reqs.last().unwrap().messages.last().unwrap().clone();
+    serde_json::to_string(&msg).unwrap()
+}
+
+#[test]
+fn the_agent_sets_a_persons_time_zone_and_its_guess_yields_to_what_they_say() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    // friends already keeps Sam's usual hours; the agent's write must keep them.
+    write(
+        &root,
+        "friends/_rhythms/friend-sam.json",
+        r#"{"schemaVersion":1,"friendId":"friend-sam","activeHours":[8,9,10]}"#,
+    );
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root)
+        .unwrap()
+        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+    inbound(
+        &d,
+        "E1",
+        "chat-sam",
+        SAM,
+        None,
+        "just landed in tokyo, wrecked",
+    );
+    let model = Recording(Mutex::new(Vec::new()));
+    let tool = |input: serde_json::Value, trust: Trust| {
+        clock.advance(1);
+        let mut req =
+            TurnRequest::new("imessage:chat-sam", &format!("/tool set_time_zone {input}"));
+        req.transport = Some("imessage".into());
+        req.friend_id = Some("friend-sam".into());
+        req.trust = trust;
+        d.run_turn(&req, &model).unwrap();
+        last_result(&model)
+    };
+
+    // The agent's own judgement, from a Friend-trust chat with Sam.
+    let out = tool(json!({"time_zone": "Asia/Tokyo"}), Trust::Friend);
+    assert!(
+        out.contains(r#"Sun 20 Dec 11:30pm, night (Asia/Tokyo, Sam's time)"#),
+        "{out}"
+    );
+    let file: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join("friends/_rhythms/friend-sam.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(file["timeZoneBasis"], "inferred");
+    assert_eq!(file["timeZoneSource"], "agent");
+    assert_eq!(file["activeHours"], json!([8, 9, 10]));
+
+    // What Sam says replaces the guess, and a later guess doesn't replace what Sam said.
+    let out = tool(
+        json!({"time_zone": "Europe/London", "source": "person", "quiet_hours": {"start": 23, "end": 6}}),
+        Trust::Friend,
+    );
+    assert!(out.contains("Europe/London"), "{out}");
+    let out = tool(json!({"time_zone": "America/New_York"}), Trust::Friend);
+    assert!(
+        out.contains("Sam's zone is Europe/London, which they stated"),
+        "{out}"
+    );
+
+    // A Friend-trust chat can't set someone else's zone, and a bad zone is named.
+    let out = tool(
+        json!({"friend_id": "friend-owner", "time_zone": "Europe/Paris"}),
+        Trust::Friend,
+    );
+    assert!(out.contains("needs Family trust"), "{out}");
+    let out = tool(json!({"time_zone": "PST"}), Trust::Family);
+    assert!(out.contains("isn't an IANA time zone"), "{out}");
+
+    // Every session now sees Sam's time.
+    clock.advance(MIN);
+    let mut req = TurnRequest::new("imessage:chat-sam", "hello");
+    req.transport = Some("imessage".into());
+    req.friend_id = Some("friend-sam".into());
+    d.run_turn(&req, &model).unwrap();
+    let seen = turn_context(model.0.lock().unwrap().last().unwrap());
+    assert!(
+        seen.contains("local_time: Sun 20 Dec 2:31pm, afternoon (Europe/London, Sam's time)"),
+        "{seen}"
+    );
+}

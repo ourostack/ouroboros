@@ -6,6 +6,7 @@
 //! send is on every other session's board the moment it is delivered: no reflection or copying
 //! has to happen first. The current session is left off: its own history already holds it.
 
+use crate::local_time;
 use crate::obligations::{DUE_SOON_MS, PROMISE_KINDS, due_ms};
 use ouro_arc::{ArcStore, day_from_ms, lifecycle_open, record_due_ms, record_time_ms};
 use ouro_mind::now::{Due, NowBoard, Sent, Working};
@@ -33,6 +34,7 @@ pub fn read_now_board(
     let running = arc
         .running_inbound(now_ms.saturating_sub(RUNNING_WINDOW_MS))
         .unwrap_or_default();
+    let mut senders: Vec<(String, Option<String>)> = Vec::new();
     let working = active
         .iter()
         .filter(|t| t.session_id != current_session)
@@ -41,6 +43,10 @@ pub fn read_now_board(
                 .iter()
                 .find(|r| session_of(&r.transport, &r.payload).as_deref() == Some(&t.session_id));
             let params = asked.map(|r| &r.payload["params"]);
+            senders.push((
+                t.transport.clone(),
+                params.and_then(|p| p["sender_external_id"].as_str().map(str::to_string)),
+            ));
             Working {
                 session: t.session_id.clone(),
                 chat: labels.session(&t.session_id),
@@ -53,6 +59,7 @@ pub fn read_now_board(
             }
         })
         .collect();
+    let mut sent_sessions = Vec::new();
     let sent = arc
         .last_sends(now_ms.saturating_sub(SENT_WINDOW_MS))
         .unwrap_or_default()
@@ -64,6 +71,9 @@ pub fn read_now_board(
                 s.transport
             };
             let session = format!("{transport}:{}", s.conversation_id);
+            if session != current_session {
+                sent_sessions.push(session.clone());
+            }
             (session != current_session).then(|| Sent {
                 chat: labels.session(&session),
                 by: labels.sender(&s.key),
@@ -72,11 +82,75 @@ pub fn read_now_board(
             })
         })
         .collect();
+    let people = people_times(
+        arc,
+        bundle_root,
+        &senders,
+        &sent_sessions,
+        friend_id,
+        now_ms,
+    );
     NowBoard {
         working,
         sent,
         due: due_promises(arc, friend_id, now_ms),
+        people,
     }
+}
+
+/// Each person the board names (the sender a turn in flight answers, the other side of a 1:1
+/// chat sent to), in their own time, leaving out `friend_id` and people whose zone isn't known.
+fn people_times(
+    arc: &ArcStore,
+    bundle_root: &Path,
+    working: &[(String, Option<String>)],
+    sent_sessions: &[String],
+    friend_id: Option<&str>,
+    now_ms: u64,
+) -> Vec<String> {
+    let friends = BundleFriends::new(bundle_root);
+    let owner = friends.owner().map(|o| o.id);
+    let mut seen = Vec::new();
+    let mut lines = Vec::new();
+    let named = working
+        .iter()
+        .filter_map(|(transport, ext)| Some((transport.clone(), ext.clone()?)));
+    let partners = sent_sessions.iter().filter_map(|session| {
+        let (transport, conv) = session.split_once(':')?;
+        match arc.chat_identity(transport, conv).ok()? {
+            (None, Some(ext)) => Some((transport.to_string(), ext)),
+            _ => None,
+        }
+    });
+    for (transport, ext) in named.chain(partners) {
+        let Some(f) = friends.lookup(&transport, &ext) else {
+            continue;
+        };
+        if Some(f.id.as_str()) == friend_id || seen.contains(&f.id) {
+            continue;
+        }
+        seen.push(f.id.clone());
+        let rhythm = local_time::rhythm(bundle_root, &f.id);
+        let Some(clock) =
+            local_time::clock(now_ms, &rhythm, owner.as_deref() == Some(f.id.as_str()))
+        else {
+            continue;
+        };
+        let mut line = format!("{}: {}", f.name, clock.line(&format!("{}'s", f.name)));
+        let ids: Vec<String> = f
+            .external_ids
+            .iter()
+            .map(|e| e.external_id.clone())
+            .collect();
+        if let Ok(Some(at)) = arc.last_inbound_from(&ids, None) {
+            line.push_str(&format!(
+                "; last wrote {}",
+                local_time::ago(now_ms.saturating_sub(at))
+            ));
+        }
+        lines.push(line);
+    }
+    lines
 }
 
 /// The session an inbound journal row's turn runs in.

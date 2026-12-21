@@ -118,6 +118,29 @@ impl ArcStore {
         })
     }
 
+    /// When any of `sender_ids` last messaged the agent, leaving out the inbound `except_key`
+    /// (the message the current turn answers).
+    pub fn last_inbound_from(
+        &self,
+        sender_ids: &[String],
+        except_key: Option<&str>,
+    ) -> Result<Option<u64>> {
+        self.transaction(|tx| {
+            let mut latest: Option<i64> = None;
+            for id in sender_ids {
+                let at: Option<i64> = tx.conn().query_row(
+                    "SELECT max(received_at_ms) FROM inbound_journal \
+                     WHERE json_extract(payload, '$.params.sender_external_id') = ?1 \
+                     AND idempotency_key != ?2",
+                    params![id, except_key.unwrap_or("")],
+                    |r| r.get(0),
+                )?;
+                latest = latest.max(at);
+            }
+            Ok(latest.and_then(|v| u64::try_from(v).ok()))
+        })
+    }
+
     /// Inbound messages whose turns are marked running and started since `since_ms`.
     pub fn running_inbound(&self, since_ms: u64) -> Result<Vec<RunningInbound>> {
         let since = to_i64(since_ms, "since_ms")?;

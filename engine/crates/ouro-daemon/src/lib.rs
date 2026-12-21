@@ -12,6 +12,7 @@ pub mod friend_context;
 pub mod imessage_health;
 pub mod inner;
 pub mod installation;
+pub mod local_time;
 pub mod mcp_bridge;
 pub mod mcp_client;
 pub mod memory_tools;
@@ -3801,10 +3802,24 @@ impl Daemon {
 
     fn volatile_context(&self, req: &TurnRequest) -> String {
         let sense = turn_sense(req);
-        let mut lines = vec![
-            format!("time_utc: {}", format_utc_iso8601(self.clock.now_ms())),
-            format!("sense: {sense}"),
-        ];
+        let mut lines = vec![format!(
+            "time_utc: {}",
+            format_utc_iso8601(self.clock.now_ms())
+        )];
+        let arc = self.state.get().map(|s| s.arc.as_ref());
+        for line in local_time::sender_lines(
+            arc,
+            self.bundle().root(),
+            req.friend_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            req.inbound_key.as_deref(),
+            self.clock.now_ms(),
+        ) {
+            lines.push(self.redactor.redact(&neutralize_turn_context_tags(&line)));
+        }
+        lines.push(format!("sense: {sense}"));
         if let Some(to) = &req.reply_to {
             // The exact `send_message` arguments for a word in this conversation mid-turn.
             let args = json!({"sense": to.sense, "conversation_id": to.conversation_id});

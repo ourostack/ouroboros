@@ -139,10 +139,16 @@ impl TaskUrgency {
     /// When a task of this urgency that is due at `now_ms` runs instead: the end of the quiet
     /// hours `now_ms` falls in, or `None` to run now.
     pub fn hold_until(self, quiet: &QuietHours, now_ms: u64) -> Option<u64> {
-        let end_ms = quiet.end_after(now_ms)?;
+        self.hold(crate::local_time::Quiet::Fixed(*quiet).end_after(now_ms))
+    }
+
+    /// When a task of this urgency runs instead, given when the quiet hours it falls in end and
+    /// whether that is the same local day (`None` outside quiet hours): `None` to run now.
+    pub(crate) fn hold(self, end: Option<(u64, bool)>) -> Option<u64> {
+        let (end_ms, same_day) = end?;
         match self {
             Self::Now => None,
-            Self::Today => (quiet.local_day(end_ms) == quiet.local_day(now_ms)).then_some(end_ms),
+            Self::Today => same_day.then_some(end_ms),
             Self::Batch => Some(end_ms),
         }
     }
@@ -812,7 +818,7 @@ impl BackgroundScheduler {
     }
 
     /// Holds each due task whose urgency lets it wait until the quiet hours `now_ms` falls in
-    /// end, logging `scheduler.deferred_quiet_hours`. A recurring task is held only on the
+    /// end: those of the person its chat reaches, else the owner's, logging `scheduler.deferred_quiet_hours`. A recurring task is held only on the
     /// machine that owns habits, the only one that runs it.
     fn hold_for_quiet_hours(
         &self,
@@ -822,12 +828,8 @@ impl BackgroundScheduler {
         owns_recurring: bool,
         report: &mut TickReport,
     ) {
-        let Some(quiet) = quiet else {
-            return;
-        };
-        if quiet.end_after(now_ms).is_none() {
-            return;
-        }
+        let root = self.daemon.bundle().root();
+        let quiet_of = crate::local_time::QuietOf::new(arc, root, quiet);
         let tasks = match arc.list_scheduled_tasks() {
             Ok(tasks) => tasks,
             Err(e) => {
@@ -850,7 +852,8 @@ impl BackgroundScheduler {
                     continue;
                 }
             };
-            let Some(until_ms) = urgency.hold_until(&quiet, now_ms) else {
+            let end = quiet_of.of(&task).and_then(|q| q.end_after(now_ms));
+            let Some(until_ms) = urgency.hold(end) else {
                 continue;
             };
             match hold_task_until(arc, &task.id, until_ms) {

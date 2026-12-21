@@ -3283,8 +3283,10 @@ should-not-run
             "  model: synthetic/synthetic-1; effort: provider default",
             "  context: no messages in this session yet; 200k window, oldest messages drop past 160k",
             "  cache: no turn in this chat yet",
-            "(<1% of the window); the last turn sent 38 input tokens; 200k window",
-            "  cache: last turn 0 of 38 input tokens from cache (0%); this chat 0 of 38 input tokens from cache (0%)",
+            "(<1% of the window); the last turn sent ",
+            " input tokens; 200k window",
+            "  cache: last turn 0 of ",
+            " input tokens from cache (0%); this chat 0 of ",
             "  work: 0 approval(s) waiting; 0 job(s) running; 0 turn(s) running; 0 sub-agent(s) running",
             "  senses: cli configured",
             "model: synthetic/synthetic-1 answers the outward lane (from agent.json); 200k window, oldest messages drop past 160k",
@@ -3334,8 +3336,12 @@ should-not-run
         assert_eq!(status["model"], "synthetic/synthetic-1");
         assert_eq!(status["lane"]["context_window"], 200_000);
         assert_eq!(status["context"]["trims_at"], 160_000);
-        assert_eq!(status["context"]["last_turn_input_tokens"], 38);
-        assert_eq!(status["cache"]["last_turn"]["input_tokens"], 38);
+        // The count includes the turn's context, whose local time names this machine's zone.
+        let sent = status["context"]["last_turn_input_tokens"]
+            .as_u64()
+            .unwrap();
+        assert!(sent > 30, "{status}");
+        assert_eq!(status["cache"]["last_turn"]["input_tokens"], sent);
         assert_eq!(status["cache"]["chat"]["output_tokens"], 1);
         assert_eq!(status["work"]["sub_agents"], 0);
         assert!(
@@ -3351,7 +3357,7 @@ should-not-run
             .unwrap();
         assert_eq!(turn["status"], "completed");
         assert_eq!(turn["assistant"], "synthetic reply: hello world");
-        assert_eq!(turn["usage"]["input_tokens"], 38);
+        assert_eq!(turn["usage"]["input_tokens"], sent);
         assert!(turn["took_ms"].is_u64());
         let doctor = summary
             .transcript

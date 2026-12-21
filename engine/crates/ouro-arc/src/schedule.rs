@@ -296,6 +296,9 @@ pub struct CronExpr {
     months: u16,
     dow: u8,
     dow_wildcard: bool,
+    /// With a `CRON_TZ=<IANA zone>` prefix, the fields are that zone's local time, daylight
+    /// saving and all; without one, UTC.
+    tz: Option<jiff::tz::TimeZone>,
 }
 
 fn month_name(tok: &str) -> Option<u8> {
@@ -430,7 +433,20 @@ fn parse_cron_field(
 impl CronExpr {
     /// Parses a 5-field UTC cron expression (`min hour dom month dow`) or standard `@` macro.
     pub fn parse(raw: &str) -> Result<Self> {
-        let trimmed = raw.trim();
+        let whole = raw.trim();
+        let (tz, trimmed) = match whole.strip_prefix("CRON_TZ=") {
+            Some(rest) => {
+                let (zone, fields) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+                let tz = jiff::tz::TimeZone::get(zone).map_err(|_| ArcError::Invalid {
+                    what: "cron expression",
+                    detail: format!(
+                        "`{zone}` in `{raw}` isn't an IANA time zone (like `America/Los_Angeles`)"
+                    ),
+                })?;
+                (Some(tz), fields.trim())
+            }
+            None => (None, whole),
+        };
         let expanded = match trimmed.to_ascii_lowercase().as_str() {
             "@hourly" => "0 * * * *",
             "@daily" | "@midnight" => "0 0 * * *",
@@ -465,7 +481,8 @@ impl CronExpr {
             .map_err(|e| map_err("dow", e))?;
 
         Ok(Self {
-            raw: trimmed.to_string(),
+            raw: whole.to_string(),
+            tz,
             minutes,
             hours: hours as u32,
             dom: dom as u32,
@@ -510,9 +527,48 @@ impl CronExpr {
             && (self.minutes & (1u64 << dt.minute)) != 0
     }
 
-    /// Computes the earliest UTC millisecond strictly after `after_ms` matching this expression.
-    /// Returns `None` for impossible dates (e.g., February 31).
+    /// Computes the earliest UTC millisecond strictly after `after_ms` matching this expression,
+    /// in its zone's local time when it has one. A local time skipped by a daylight-saving jump
+    /// runs just after the jump. Returns `None` for impossible dates (e.g., February 31).
     pub fn next_after(&self, after_ms: u64) -> Option<u64> {
+        let Some(tz) = &self.tz else {
+            return self.next_after_utc(after_ms);
+        };
+        use jiff::Timestamp;
+        use jiff::tz::TimeZone;
+        // Local wall-clock times are searched as if they were UTC, then placed in the zone.
+        let as_utc = |ms: u64| -> Option<Timestamp> {
+            Timestamp::from_millisecond(i64::try_from(ms).ok()?).ok()
+        };
+        let local_after = as_utc(after_ms)?.to_zoned_datetime(tz.clone()).datetime();
+        let naive = |dt: jiff::civil::DateTime| -> Option<u64> {
+            let ms = dt
+                .to_zoned_datetime(TimeZone::UTC)
+                .ok()?
+                .timestamp()
+                .as_millisecond();
+            u64::try_from(ms).ok()
+        };
+        let mut candidate = self.next_after_utc(naive(local_after)?)?;
+        for _ in 0..4 {
+            let local = as_utc(candidate)?
+                .to_zoned_datetime(TimeZone::UTC)
+                .datetime();
+            let real = tz
+                .to_zoned_datetime(local)
+                .ok()?
+                .timestamp()
+                .as_millisecond();
+            let real = u64::try_from(real).ok()?;
+            if real > after_ms {
+                return Some(real);
+            }
+            candidate = self.next_after_utc(candidate)?;
+        }
+        None
+    }
+
+    fn next_after_utc(&self, after_ms: u64) -> Option<u64> {
         let start_min_ms = (after_ms / MS_PER_MINUTE)
             .checked_add(1)?
             .checked_mul(MS_PER_MINUTE)?;
@@ -686,13 +742,16 @@ impl ScheduleExpr {
                 raw: format_iso8601_utc(run_at_ms),
             });
         }
-        if trimmed.starts_with('@') || trimmed.split_whitespace().count() == 5 {
+        if trimmed.starts_with('@')
+            || trimmed.starts_with("CRON_TZ=")
+            || trimmed.split_whitespace().count() == 5
+        {
             return Ok(Self::Cron(CronExpr::parse(trimmed)?));
         }
         Err(ArcError::Invalid {
             what: "schedule",
             detail: format!(
-                "`{raw}`: expected ISO-8601 UTC timestamp, interval (e.g. `30m`, `2h`, `1d`, `daily`), or 5-field UTC cron (`min hour dom month dow`)"
+                "`{raw}`: expected ISO-8601 UTC timestamp, interval (e.g. `30m`, `2h`, `1d`, `daily`), or 5-field cron (`min hour dom month dow`, UTC, or local with a `CRON_TZ=<IANA zone> ` prefix)"
             ),
         })
     }
@@ -1398,6 +1457,31 @@ impl ArcStore {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_zoned_cron_keeps_local_time_across_daylight_saving() {
+        let at = |s: &str| parse_iso8601_utc_ms(s).unwrap();
+        let nine_la = CronExpr::parse("CRON_TZ=America/Los_Angeles 0 9 * * *").unwrap();
+        assert_eq!(nine_la.as_str(), "CRON_TZ=America/Los_Angeles 0 9 * * *");
+        // 9am PST is 17:00Z; after the 8 March jump, 9am PDT is 16:00Z.
+        assert_eq!(
+            nine_la.next_after(at("2026-03-07T00:00:00Z")),
+            Some(at("2026-03-07T17:00:00Z"))
+        );
+        assert_eq!(
+            nine_la.next_after(at("2026-03-07T18:00:00Z")),
+            Some(at("2026-03-08T16:00:00Z"))
+        );
+        // 2:30am doesn't exist on 8 March in Los Angeles: it runs just after the jump.
+        let skipped = CronExpr::parse("CRON_TZ=America/Los_Angeles 30 2 * * *").unwrap();
+        assert_eq!(
+            skipped.next_after(at("2026-03-08T00:00:00Z")),
+            Some(at("2026-03-08T10:30:00Z"))
+        );
+        assert!(CronExpr::parse("CRON_TZ=Mars/Olympus 0 9 * * *").is_err());
+        assert!(ScheduleExpr::parse("CRON_TZ=Europe/London 0 4 * * *").is_ok());
+    }
+
     use super::*;
     use serde_json::json;
 
