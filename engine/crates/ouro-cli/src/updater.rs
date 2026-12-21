@@ -14,8 +14,8 @@ use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 #[path = "build_source.rs"]
@@ -510,25 +510,6 @@ fn env_github_token() -> Option<Zeroizing<String>> {
     resolve_github_token_from(|key| std::env::var(key).ok())
 }
 
-fn extract_url_host(url: &str) -> Option<String> {
-    let rest = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))?;
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..authority_end];
-    if authority.is_empty() || authority.contains('@') {
-        return None;
-    }
-    let host = if let Some(after_open) = authority.strip_prefix('[') {
-        let close = after_open.find(']')?;
-        &after_open[..close]
-    } else {
-        authority.split(':').next().unwrap_or(authority)
-    };
-    let clean = host.trim_end_matches('.').to_ascii_lowercase();
-    if clean.is_empty() { None } else { Some(clean) }
-}
-
 fn extract_url_origin(url: &str) -> Option<&str> {
     let scheme_len = if url.starts_with("https://") {
         "https://".len()
@@ -543,7 +524,10 @@ fn extract_url_origin(url: &str) -> Option<&str> {
 }
 
 pub fn is_github_api_host(url: &str) -> bool {
-    url.starts_with("https://") && extract_url_host(url).as_deref() == Some("api.github.com")
+    extract_url_origin(url).is_some_and(|origin| {
+        origin.eq_ignore_ascii_case("https://api.github.com")
+            || origin.eq_ignore_ascii_case("https://api.github.com:443")
+    })
 }
 
 /// Injectable network transport so updater logic is 100% unit-testable with zero network calls.
@@ -612,9 +596,9 @@ impl HttpsReleaseTransport {
         is_github_api_host(url)
     }
 
-    fn read_capped(resp: ureq::Response, max_bytes: usize) -> Result<Vec<u8>, String> {
+    fn read_capped(reader: impl Read, max_bytes: usize) -> Result<Vec<u8>, String> {
         let mut buf = Vec::new();
-        resp.into_reader()
+        reader
             .take((max_bytes as u64) + 1)
             .read_to_end(&mut buf)
             .map_err(|e| format!("failed reading HTTP response body: {e}"))?;
@@ -625,10 +609,65 @@ impl HttpsReleaseTransport {
         }
         Ok(buf)
     }
+
+    // Keep credentials with gh. Only delegate the original official metadata request,
+    // never a redirect, a custom repository or an asset download.
+    fn gh_release(&self, url: &str) -> Option<Value> {
+        if self.github_token.is_some() || !self.should_attach_github_token(url) {
+            return None;
+        }
+        let path = url.strip_prefix(extract_url_origin(url)?)?;
+        let suffix = path.strip_prefix(&format!("/repos/{DEFAULT_REPO}/releases"))?;
+        if suffix != "?per_page=50" {
+            validate_tag(suffix.strip_prefix("/tags/")?).ok()?;
+        }
+        let mut gh = Command::new("gh");
+        gh.args(["api", "--hostname", "github.com", path])
+            .env_remove("GH_HOST")
+            .env_remove("GITHUB_TOKEN")
+            .env_remove("GH_TOKEN")
+            .env("GH_PROMPT_DISABLED", "1")
+            .env("GH_NO_UPDATE_NOTIFIER", "1");
+        Self::gh_json(gh, Duration::from_secs(10))
+    }
+
+    fn gh_json(mut gh: Command, limit: Duration) -> Option<Value> {
+        let mut child = gh
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let stdout = child.stdout.take()?;
+        // Drain while gh runs so a full pipe can't stall it. Bound both the process
+        // and the read: a descendant might keep the pipe open after gh exits.
+        let reader =
+            std::thread::Builder::new().spawn(move || Self::read_capped(stdout, MAX_API_BYTES));
+        if let Ok(reader) = reader {
+            let started = Instant::now();
+            while started.elapsed() < limit {
+                match child.try_wait() {
+                    Ok(Some(status)) if !status.success() => return None,
+                    Ok(Some(_)) if reader.is_finished() => {
+                        let body = reader.join().ok()?.ok()?;
+                        return serde_json::from_slice(&body).ok();
+                    }
+                    Ok(_) => std::thread::sleep(Duration::from_millis(10)),
+                    Err(_) => break,
+                }
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        None
+    }
 }
 
 impl ReleaseTransport for HttpsReleaseTransport {
     fn get_json(&self, url: &str) -> Result<Value, String> {
+        if let Some(release) = self.gh_release(url) {
+            return Ok(release);
+        }
         let mut current = url.to_string();
         for hop in 0..=MAX_API_REDIRECTS {
             self.validate_url(&current)?;
@@ -682,7 +721,7 @@ impl ReleaseTransport for HttpsReleaseTransport {
                 };
                 continue;
             }
-            let bytes = Self::read_capped(resp, MAX_API_BYTES)?;
+            let bytes = Self::read_capped(resp.into_reader(), MAX_API_BYTES)?;
             return serde_json::from_slice(&bytes)
                 .map_err(|e| format!("invalid JSON from `{current}`: {e}"));
         }
@@ -699,7 +738,7 @@ impl ReleaseTransport for HttpsReleaseTransport {
             .set("User-Agent", &self.user_agent)
             .call()
             .map_err(|e| format!("download failed for `{url}`: {e}"))?;
-        Self::read_capped(resp, max_bytes)
+        Self::read_capped(resp.into_reader(), max_bytes)
     }
 }
 
@@ -2047,6 +2086,21 @@ mod tests {
             "https://api.github.com@evil.example/releases"
         ));
         assert!(!is_github_api_host("https://api.github.com.evil.example/"));
+        assert!(!is_github_api_host("https://api.github.com:8443/releases"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gh_lookup_bounds_runtime_and_release_size() {
+        let mut slow = Command::new("sleep");
+        slow.arg("10");
+        let started = Instant::now();
+        assert!(HttpsReleaseTransport::gh_json(slow, Duration::from_millis(50)).is_none());
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        let mut large = Command::new("sh");
+        large.args(["-c", &format!("printf '%{}s{{}}' ''", MAX_API_BYTES)]);
+        assert!(HttpsReleaseTransport::gh_json(large, Duration::from_secs(5)).is_none());
     }
 
     #[cfg(unix)]
@@ -2056,49 +2110,97 @@ mod tests {
         use tiny_http::{Response, Server};
 
         // Isolate PATH and credentials from the developer and the other tests.
-        if std::env::var_os("OURO_TEST_GH").is_none() {
+        let Ok(mode) = std::env::var("OURO_TEST_GH") else {
             let dir = tempfile::tempdir().unwrap();
             let gh = dir.path().join("gh");
             std::fs::write(
                 &gh,
                 r#"#!/bin/sh
 test "$GH_PROMPT_DISABLED" = 1 || exit 1
+if [ "$OURO_TEST_GH" = signed-out ]; then
+  echo 'synthetic diagnostic' >&2
+  echo '{"tag_name":"v2-ignored"}'
+  exit 4
+fi
 case "$*" in
   'api --hostname github.com /repos/ourostack/ouroboros/releases/tags/v2-alpha.29') echo '{"tag_name":"v2-alpha.29"}' ;;
   'api --hostname github.com /repos/ourostack/ouroboros/releases?per_page=50') echo '[{"tag_name":"v2-alpha.29"}]' ;;
-  *) exit 1 ;;
+  *) echo '{"tag_name":"v2-unexpected"}' ;;
 esac
 "#,
             )
             .unwrap();
             std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
-            let status = Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    std::thread::current().name().unwrap(),
-                    "--nocapture",
-                ])
-                .env_clear()
-                .env("PATH", dir.path())
-                .env("OURO_TEST_GH", "1")
-                .env("GH_HOST", "custom.invalid")
-                .status()
-                .unwrap();
-            assert!(status.success());
+            for mode in ["signed-in", "signed-out", "both", "secondary", "missing"] {
+                let mut child = Command::new(std::env::current_exe().unwrap());
+                child
+                    .args([
+                        "--exact",
+                        std::thread::current().name().unwrap(),
+                        "--nocapture",
+                    ])
+                    .env_clear()
+                    .env("PATH", dir.path())
+                    .env("OURO_TEST_GH", mode)
+                    .env("GH_HOST", "custom.invalid");
+                match mode {
+                    "both" => {
+                        child.env("GITHUB_TOKEN", "first").env("GH_TOKEN", "second");
+                    }
+                    "secondary" => {
+                        child.env("GITHUB_TOKEN", " ").env("GH_TOKEN", "second");
+                    }
+                    "missing" => std::fs::remove_file(&gh).unwrap(),
+                    _ => {}
+                }
+                let output = child.output().unwrap();
+                let err = String::from_utf8_lossy(&output.stderr);
+                assert!(output.status.success(), "{mode}: {err}");
+                assert!(!err.contains("synthetic diagnostic"));
+            }
             return;
-        }
+        };
 
         let server = Server::http("127.0.0.1:0").unwrap();
         let origin = format!("http://{}", server.server_addr());
+        let expected = match mode.as_str() {
+            "both" => Some("Bearer first"),
+            "secondary" => Some("Bearer second"),
+            _ => None,
+        };
+        let rate_limited = mode == "signed-in";
         std::thread::spawn(move || {
             for req in server.incoming_requests() {
-                req.respond(Response::empty(403)).unwrap();
+                let auth = req
+                    .headers()
+                    .iter()
+                    .find(|h| h.field.equiv("Authorization"));
+                if rate_limited || auth.map(|h| h.value.as_str()) != expected {
+                    req.respond(Response::empty(403)).unwrap();
+                } else {
+                    req.respond(Response::from_string(r#"{"tag_name":"v2-native"}"#))
+                        .unwrap();
+                }
             }
         });
         let mut transport = HttpsReleaseTransport::new("v2-alpha.28");
         transport.allow_http_in_tests = true;
         transport.api_origin_override = Some(origin.clone());
         let releases = format!("{origin}/repos/{DEFAULT_REPO}/releases");
+        if !rate_limited {
+            let json = transport
+                .get_json(&format!("{releases}/tags/v2-alpha.29"))
+                .unwrap();
+            assert_eq!(json["tag_name"], "v2-native");
+            return;
+        }
+        let custom = format!("{origin}/repos/example/fork/releases?per_page=50");
+        assert!(
+            transport
+                .get_json(&custom)
+                .unwrap_err()
+                .contains("HTTP 403")
+        );
         for (suffix, requested) in [
             ("/tags/v2-alpha.29", Some("v2-alpha.29")),
             ("?per_page=50", None),
