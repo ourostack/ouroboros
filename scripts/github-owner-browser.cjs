@@ -1,0 +1,271 @@
+#!/usr/bin/env node
+// The agent's hands on github.com for the owner's account (arimendelow), so a GitHub web step, such as a package's
+// visibility, or a gh sign-in on a new machine, needs no one's phone. It signs in with a passkey held in Slugger's vault
+// (item ops/github/arimendelow), in Edge driven over the DevTools protocol (edge-devtools.cjs).
+//
+//   enrol                 one time: sign in with the vault's password, wait for the owner's one GitHub Mobile
+//                         approval (the digits to pick are printed), add the passkey and keep it in the vault
+//   check                 sign in with the passkey alone, in a fresh profile, and say who it signed in as
+//   package-public <org>/<name>
+//                         make a container package public (GitHub has no API for this). It can't be made private again.
+//   device <code>         approve a gh (OAuth device flow) sign-in code, so `gh auth login` needs no phone
+//
+// Each run signs in in a new profile and deletes it afterwards, so no GitHub session is left on disk.
+
+const fs = require("fs")
+const os = require("os")
+const path = require("path")
+const edge = require("./edge-devtools.cjs")
+
+const VAULT_AGENT = "slugger"
+const VAULT_ITEM = "ops/github/arimendelow"
+const PASSKEY_NAME = "slugger-agent-key"
+const CREDENTIAL_ACCESS = path.join(os.homedir(), ".ouro-cli/CurrentVersion/node_modules/@ouro.bot/cli/dist/repertoire/credential-access.js")
+const loadVault = () => require(CREDENTIAL_ACCESS).getCredentialStore(VAULT_AGENT)
+
+/** The owner's GitHub item from the vault: { username, password, passkey, item }. passkey is null before enrolment. */
+async function readOwner({ vault = loadVault } = {}) {
+  const item = JSON.parse(await vault().getRawSecret(VAULT_ITEM, "password"))
+  const { password, passkey } = item.secretFields
+  if (!item.publicFields?.username) throw new Error(`vault:${VAULT_AGENT}:${VAULT_ITEM} needs a public username field`)
+  return { username: item.publicFields.username, password, passkey: passkey ? JSON.parse(passkey) : null, item }
+}
+
+/** Adds the passkey to the owner's vault item, keeping every other field. */
+async function storePasskey(owner, credential, { vault = loadVault, now = () => new Date() } = {}) {
+  const payload = { ...owner.item, schemaVersion: 1, updatedAt: now().toISOString(), secretFields: { ...owner.item.secretFields, passkey: JSON.stringify(credential) } }
+  await vault().store(VAULT_ITEM, { password: JSON.stringify(payload) })
+}
+
+// What the page shows, in the terms the steps below act on.
+const READ_PAGE = `(() => {
+  const text = document.body ? document.body.innerText : ""
+  const controls = [...document.querySelectorAll("button, a.btn, input[type=submit]")].filter((e) => e.offsetParent !== null)
+  const label = (e) => (e.innerText || e.value || "").trim()
+  return {
+    url: location.href,
+    user: document.querySelector('meta[name="user-login"]')?.content || "",
+    passwordForm: !!document.querySelector('input[name="login"]') && !!document.querySelector('input[name="password"]'),
+    sudo: /\\/sessions\\/sudo|Confirm access/i.test(location.pathname + " " + text.slice(0, 400)),
+    mobileDigits: (text.match(/GitHub Mobile[\\s\\S]{0,200}?\\b(\\d{2,3})\\b/) || [])[1] || "",
+    deviceVerification: /\\/sessions\\/verified-device/.test(location.pathname),
+    buttons: controls.map(label).filter(Boolean),
+    inputs: [...document.querySelectorAll("input:not([type=hidden])")].filter((e) => e.offsetParent !== null).map((e) => e.name || e.id || e.type),
+    trouble: ((document.querySelector(".flash-error, .js-flash-alert, [role=alert]") || {}).innerText || "").trim(),
+    text: text.slice(0, 2000),
+  }
+})()`
+
+const click = (pattern) => `(() => {
+  const target = [...document.querySelectorAll("button, a.btn, input[type=submit], summary")]
+    .filter((e) => e.offsetParent !== null && !e.disabled)
+    .find((e) => ${pattern}.test((e.innerText || e.value || "").trim()))
+  if (target) target.click()
+  return !!target
+})()`
+
+const fill = (selector, value) => `(() => {
+  const input = document.querySelector(${JSON.stringify(selector)})
+  if (!input) return false
+  input.focus()
+  input.value = ${JSON.stringify(value)}
+  input.dispatchEvent(new Event("input", { bubbles: true }))
+  input.dispatchEvent(new Event("change", { bubbles: true }))
+  return true
+})()`
+
+/**
+ * Runs one GitHub flow: open `url`, then on each look at the page, finish when `done(state)` holds, or else take the
+ * first of `steps` whose `when(state)` holds. Sign-in with the passkey and GitHub's "confirm access" (sudo) prompt are
+ * answered the same way in every flow. Fails with what the page said, or what it offered, if it doesn't get there.
+ */
+async function drive(tab, { url, done, steps = [], looks = 45, wait = edge.sleep, say = () => {} }) {
+  if (url) await tab.page("Page.navigate", { url })
+  let last = null
+  const acted = new Map()
+  for (let look = 0; look < looks; look++) {
+    await wait(2000)
+    last = await tab.evaluate(READ_PAGE)
+    if (!last) continue
+    if (done(last)) return last
+    if (last.trouble && !/passkey/i.test(last.trouble)) throw new Error(`GitHub said "${last.trouble}" at ${last.url.split("?")[0]}`)
+    const step = steps.find((s) => s.when(last))
+    if (!step) continue
+    // Give an action's answer a few looks to land before taking it again.
+    if (look - (acted.get(step.name) ?? -Infinity) < 3) continue
+    acted.set(step.name, look)
+    await step.act(tab, last, say)
+  }
+  throw new Error(`GitHub did not get there; the page stayed at ${last?.url.split("?")[0] ?? url}, offering: ${last?.buttons.join(" | ") || "nothing"}`)
+}
+
+// Passkey sign-in and "confirm access": the virtual key answers by itself once a passkey button is pressed.
+const PASSKEY_STEPS = [
+  { name: "passkey sign-in", when: (s) => s.passwordForm, act: (tab) => tab.evaluate(click("/^(Sign in with a passkey|Continue with passkey)$/i")) },
+  { name: "confirm access", when: (s) => s.sudo, act: (tab) => tab.evaluate(click("/passkey|security key/i")) },
+]
+
+/** A fresh Edge profile with the owner's passkey plugged in; run(tab) does the work; the profile is deleted afterwards. */
+async function withOwnerTab(run, { owner = readOwner, launch = edge.launchEdge, credential } = {}) {
+  const who = await owner()
+  const key = credential === undefined ? who.passkey : credential
+  if (credential === undefined && !key) throw new Error(`vault:${VAULT_AGENT}:${VAULT_ITEM} has no passkey yet; run enrol first`)
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), "github-owner-"))
+  const browser = await launch({ profile })
+  try {
+    return await run(await edge.openTab(browser, { credential: key, transport: "internal" }), who)
+  } finally {
+    await browser.close()
+    fs.rmSync(profile, { recursive: true, force: true })
+  }
+}
+
+const signedInAs = (username) => (s) => s.user.toLowerCase() === username.toLowerCase() && !/\/(login|session)/.test(new URL(s.url).pathname)
+
+/** Signs in with the passkey alone and returns the account it signed in as. */
+function check(options = {}) {
+  return withOwnerTab(async (tab, who) => {
+    await drive(tab, { url: "https://github.com/login", done: signedInAs(who.username), steps: PASSKEY_STEPS, ...options.drive })
+    return `signed in to github.com as ${who.username} with the passkey alone`
+  }, options)
+}
+
+/** Makes a container package public through its settings page; confirms it by pulling a token anonymously. */
+function packagePublic(spec, { fetch = globalThis.fetch, ...options } = {}) {
+  const [org, name] = spec.split("/")
+  if (!org || !name) throw new Error(`package-public takes <org>/<name>, got "${spec}"`)
+  const anonymousPull = async () => (await fetch(`https://ghcr.io/token?scope=repository:${org}/${name}:pull`)).ok
+  return withOwnerTab(async (tab, who) => {
+    if (await anonymousPull()) return `ghcr.io/${org}/${name} is already public`
+    await drive(tab, { url: "https://github.com/login", done: signedInAs(who.username), steps: PASSKEY_STEPS, ...options.drive })
+    let confirmed = false
+    await drive(tab, {
+      url: `https://github.com/orgs/${org}/packages/container/${name}/settings`,
+      // Done once the confirmation was sent and its dialog has gone; the anonymous pull below is the real proof.
+      done: (s) => confirmed && !s.sudo && !s.inputs.includes("verify"),
+      steps: [
+        ...PASSKEY_STEPS,
+        { name: "confirm", when: (s) => s.inputs.includes("verify"), act: async (t) => {
+          await t.evaluate(`(() => { const r = document.querySelector('input[type=radio][value="public"]'); if (r) r.click() })()`)
+          await t.evaluate(fill('input[name="verify"]', name))
+          confirmed = await t.evaluate(click("/I understand|change (package )?visibility/i"))
+        } },
+        { name: "open dialog", when: (s) => s.buttons.some((b) => /^Change visibility$/i.test(b)), act: (t) => t.evaluate(click("/^Change visibility$/i")) },
+      ],
+      ...options.drive,
+    })
+    for (let i = 0; i < 10; i++) {
+      if (await anonymousPull()) return `ghcr.io/${org}/${name} is public: an anonymous pull token now comes back`
+      await (options.drive?.wait ?? edge.sleep)(3000)
+    }
+    throw new Error(`GitHub's settings page took the change, but ghcr.io/${org}/${name} still refuses an anonymous pull`)
+  }, options)
+}
+
+/** Approves a gh device-flow code (the XXXX-XXXX that `gh auth login` prints). */
+function approveDevice(code, options = {}) {
+  if (!/^[A-Z0-9]{4}-?[A-Z0-9]{4}$/i.test(code)) throw new Error(`device takes the 8-character code gh prints, got "${code}"`)
+  const chars = code.replace("-", "").toUpperCase()
+  return withOwnerTab(async (tab, who) => {
+    await drive(tab, { url: "https://github.com/login", done: signedInAs(who.username), steps: PASSKEY_STEPS, ...options.drive })
+    await drive(tab, {
+      url: "https://github.com/login/device",
+      done: (s) => /all set|device (is now )?connected|you may now close/i.test(s.text),
+      steps: [
+        ...PASSKEY_STEPS,
+        { name: "authorize", when: (s) => s.buttons.some((b) => /^Authorize/i.test(b)), act: (t) => t.evaluate(click("/^Authorize/i")) },
+        { name: "code", when: (s) => s.inputs.some((n) => /user-code/i.test(n)), act: async (t) => {
+          await t.evaluate(`(() => { const boxes = [...document.querySelectorAll('input[name^="user-code"], input[id^="user-code"]')]
+            const set = (input, value) => { input.value = value; input.dispatchEvent(new Event("input", { bubbles: true })) }
+            if (boxes.length === 1) set(boxes[0], ${JSON.stringify(code.toUpperCase())}); else boxes.forEach((b, i) => set(b, ${JSON.stringify(chars)}[i] || "")) })()`)
+          await t.evaluate(click("/^Continue$/i"))
+        } },
+      ],
+      ...options.drive,
+    })
+    return `approved gh device code ${code} as ${who.username}`
+  }, options)
+}
+
+/**
+ * One time: signs in with the vault's password, waits up to ten minutes for the owner's GitHub Mobile approval
+ * (printing the digits to pick), adds the passkey, names it, and keeps it in the vault item.
+ */
+function enrol({ store = storePasskey, ...options } = {}) {
+  return withOwnerTab(async (tab, who) => {
+    if (!who.password) throw new Error(`vault:${VAULT_AGENT}:${VAULT_ITEM} needs a password field to enrol`)
+    let told = ""
+    await drive(tab, {
+      url: "https://github.com/login",
+      done: signedInAs(who.username),
+      looks: 300,
+      steps: [
+        { name: "password", when: (s) => s.passwordForm, act: async (t) => {
+          await t.evaluate(fill('input[name="login"]', who.username))
+          await t.evaluate(fill('input[name="password"]', who.password))
+          await t.evaluate(`document.querySelector('input[name="password"]').form.requestSubmit()`)
+        } },
+        { name: "mobile", when: (s) => s.mobileDigits && s.mobileDigits !== told, act: (t, s, say) => {
+          told = s.mobileDigits
+          say(`On GitHub Mobile, approve the sign-in by picking ${s.mobileDigits}.`)
+        } },
+        { name: "two-factor", when: (s) => /\/sessions\/two-factor/.test(s.url) && !s.mobileDigits && !told, act: (t, s, say) => {
+          told = "page"
+          say(`GitHub asks for a second factor: ${s.text.split("\n").filter(Boolean).slice(0, 6).join(" / ")}`)
+        } },
+        { name: "device verification", when: (s) => s.deviceVerification, act: () => {
+          throw new Error("GitHub asked for an emailed device verification code; read it from the owner's inbox and enter it, then run enrol again")
+        } },
+      ],
+      ...options.drive,
+    })
+    say(options, "Signed in. Adding the passkey.")
+    await drive(tab, {
+      url: "https://github.com/settings/security",
+      done: (s) => new RegExp(PASSKEY_NAME).test(s.text),
+      steps: [
+        { name: "confirm access", when: (s) => s.sudo, act: () => { throw new Error("GitHub asked to confirm access right after sign-in; run enrol again") } },
+        { name: "nickname", when: (s) => s.inputs.some((n) => /nickname|name/i.test(n)), act: async (t) => {
+          await t.evaluate(`(() => { const i = [...document.querySelectorAll("input:not([type=hidden])")].find((e) => /nickname|name/i.test(e.name || e.id)); i.value = ${JSON.stringify(PASSKEY_NAME)}; i.dispatchEvent(new Event("input", { bubbles: true })) })()`)
+          await t.evaluate(click("/^(Save|Done|Add passkey)$/i"))
+        } },
+        { name: "add", when: (s) => s.buttons.some((b) => /^Add (a )?passkey$/i.test(b)), act: (t) => t.evaluate(click("/^Add (a )?passkey$/i")) },
+      ],
+      ...options.drive,
+    })
+    const made = (await tab.credentials()).find((c) => c.rpId === "github.com")
+    if (!made) throw new Error("GitHub lists the passkey, but the browser's key holds no github.com credential")
+    await store(who, made)
+    return `passkey ${PASSKEY_NAME} added to github.com/${who.username} and kept at vault:${VAULT_AGENT}:${VAULT_ITEM}`
+  }, { ...options, credential: null })
+}
+
+function say(options, line) {
+  (options.drive?.say ?? sayLine)(line)
+}
+
+function sayLine(line) {
+  process.stdout.write(`${line}\n`)
+}
+
+async function main(argv) {
+  const [command, arg] = argv
+  const options = { drive: { say: sayLine } }
+  const run = {
+    enrol: () => enrol(options),
+    check: () => check(options),
+    "package-public": () => packagePublic(arg ?? "", options),
+    device: () => approveDevice(arg ?? "", options),
+  }[command]
+  if (!run) throw new Error("usage: github-owner-browser.cjs enrol | check | package-public <org>/<name> | device <code>")
+  sayLine(await run())
+}
+
+if (require.main === module) {
+  main(process.argv.slice(2)).catch((error) => {
+    process.stderr.write(`${error.message}\n`)
+    process.exit(1)
+  })
+}
+
+module.exports = { approveDevice, check, drive, enrol, main, packagePublic, readOwner, storePasskey, PASSKEY_NAME, READ_PAGE, VAULT_ITEM }
