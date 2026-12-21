@@ -136,7 +136,7 @@ impl Line {
 }
 
 /// The `peers` line: the A2A peers this agent watches on other machines. Red when one is dark,
-/// or when there is none, since then nobody on another machine notices this one go dark.
+/// or when every peer is on this machine, since then nobody elsewhere notices this one go dark.
 fn peers_line(peers: &Value) -> Line {
     let empty = Vec::new();
     let list = peers["peers"].as_array().unwrap_or(&empty);
@@ -167,6 +167,9 @@ fn peers_line(peers: &Value) -> Line {
             Some("127.0.0.1" | "localhost" | "[::1]")
         )
     };
+    if list.is_empty() {
+        return Line::green("peers", "no A2A peers yet, so none to watch");
+    }
     if !list.iter().any(|p| elsewhere(&p)) {
         return Line {
             area: "peers".into(),
@@ -624,14 +627,13 @@ mod tests {
         );
         assert_eq!(dark.actor.as_deref(), Some("agent-runnable"));
 
-        for alone in [
-            json!([]),
-            json!([{"name": "me", "host": "127.0.0.1", "dark": false}]),
-        ] {
-            let line = with(alone);
-            assert!(!line.ok);
-            assert!(line.says.contains("no agent on another machine notices"));
-        }
+        let local = with(json!([{"name": "me", "host": "127.0.0.1", "dark": false}]));
+        assert!(!local.ok);
+        assert!(local.says.contains("no agent on another machine notices"));
+        assert!(
+            with(json!([])).ok,
+            "an agent with no peers yet is not a fleet on one machine"
+        );
         assert!(
             !lines(&data()).iter().any(|l| l.area == "peers"),
             "no line without the A2A sense"
