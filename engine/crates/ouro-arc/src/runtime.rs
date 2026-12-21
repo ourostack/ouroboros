@@ -480,6 +480,37 @@ impl ArcStore {
         Ok(true)
     }
 
+    /// Compare and replace one habit's machine-local body reading in a single transaction.
+    /// The callback only handles measurements already collected outside the write lock.
+    pub fn observe_body<T, R>(&self, session: &str, compare: impl FnOnce(&mut T) -> R) -> Result<R>
+    where
+        T: Default + serde::Serialize + serde::de::DeserializeOwned,
+    {
+        let key = format!("inner.body:{session}");
+        self.transaction(|tx| {
+            let body: Option<String> = tx
+                .conn()
+                .query_row(
+                    "SELECT body FROM runtime_blobs WHERE key = ?1",
+                    params![key],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let mut reading: T = body
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?
+                .unwrap_or_default();
+            let result = compare(&mut reading);
+            tx.conn().execute(
+                "INSERT INTO runtime_blobs (key, body) VALUES (?1, ?2) \
+                 ON CONFLICT(key) DO UPDATE SET body = excluded.body, generation = generation + 1",
+                params![key, serde_json::to_string(&reading)?],
+            )?;
+            Ok(result)
+        })
+    }
+
     /// Reads the latest authoritative (`authoritative = 1`) session history JSON blob persisted
     /// in SQLite (`runtime_blobs`) for `session_id`, if any. Returns `Ok(None)` when no row
     /// exists or when only an unreconciled legacy (`authoritative = 0`) row exists.

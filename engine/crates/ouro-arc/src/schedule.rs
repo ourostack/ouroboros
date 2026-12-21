@@ -1369,6 +1369,35 @@ impl ArcStore {
         self.put_record(KIND_HABIT_RECEIPTS, &stored.id, &body)
     }
 
+    /// Reserve a paid follow-up once, including across overlapping ticks or a restart.
+    /// An interrupted dispatch keeps its reservation: it may already have spent the turn.
+    pub fn reserve_habit_turn(
+        &self,
+        receipt: &HabitReceipt,
+        cap: Option<u32>,
+    ) -> Result<Option<u64>> {
+        validate_id("habit receipt id", &receipt.id)?;
+        self.transaction(|tx| {
+            if !receipt.paid_turn || tx.get_record(KIND_HABIT_RECEIPTS, &receipt.id)?.is_some() {
+                return Ok(None);
+            }
+            if let Some(cap) = cap
+                && paid_turns(
+                    tx.list_records(KIND_HABIT_RECEIPTS)?,
+                    &day_from_ms(receipt.ran_at_ms),
+                ) >= cap
+            {
+                return Ok(None);
+            }
+            tx.put_record(
+                KIND_HABIT_RECEIPTS,
+                &receipt.id,
+                &serde_json::to_value(receipt)?,
+            )
+            .map(Some)
+        })
+    }
+
     /// Lists durable execution receipts from `habit_receipts`, newest first.
     pub fn list_habit_receipts(&self, habit_id: Option<&str>) -> Result<Vec<HabitReceipt>> {
         let mut receipts: Vec<HabitReceipt> = self
@@ -1448,16 +1477,17 @@ impl ArcStore {
 
     /// Counts paid habit/scheduled turns recorded on the given UTC day (`YYYY-MM-DD`).
     pub fn count_paid_habit_turns_for_day(&self, day_utc: &str) -> Result<u32> {
-        let count = self
-            .list(KIND_HABIT_RECEIPTS)?
-            .into_iter()
-            .filter_map(parse_receipt_record)
-            .filter(|r| {
-                r.paid_turn && (r.day_utc == day_utc || day_from_ms(r.ran_at_ms) == day_utc)
-            })
-            .count();
-        Ok(u32::try_from(count).unwrap_or(u32::MAX))
+        Ok(paid_turns(self.list(KIND_HABIT_RECEIPTS)?, day_utc))
     }
+}
+
+fn paid_turns(records: Vec<Record>, day_utc: &str) -> u32 {
+    let count = records
+        .into_iter()
+        .filter_map(parse_receipt_record)
+        .filter(|r| r.paid_turn && (r.day_utc == day_utc || day_from_ms(r.ran_at_ms) == day_utc))
+        .count();
+    u32::try_from(count).unwrap_or(u32::MAX)
 }
 
 #[cfg(test)]

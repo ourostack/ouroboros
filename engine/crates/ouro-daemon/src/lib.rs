@@ -269,6 +269,10 @@ pub struct TurnRequest {
 }
 
 impl TurnRequest {
+    fn inner_habit(&self) -> bool {
+        self.lane == LaneName::Inner && self.transport.as_deref() == Some("habit")
+    }
+
     pub fn new(session: &str, message: &str) -> Self {
         Self {
             session: session.into(),
@@ -3331,6 +3335,18 @@ impl Daemon {
         trust: Trust,
         model: Arc<dyn ModelExecutor>,
     ) -> Result<Value> {
+        self.delegate_scoped(parent_session, task, lane, trust, model, None)
+    }
+
+    fn delegate_scoped(
+        &self,
+        parent_session: &str,
+        task: &str,
+        lane: LaneName,
+        trust: Trust,
+        model: Arc<dyn ModelExecutor>,
+        read_only: Option<&[&str]>,
+    ) -> Result<Value> {
         let model_name = self.lane_model(lane)?;
         let shared = self.ensure_state()?;
         let hooks = Arc::new(self.hooks()?);
@@ -3345,6 +3361,11 @@ impl Daemon {
             .descriptors()
             .into_iter()
             .filter(|d| d.name != "shell" || trust >= Trust::Friend)
+            .filter(|d| {
+                read_only.is_none_or(|names| {
+                    d.effect == ouro_core::Effect::Read && names.contains(&d.name.as_str())
+                })
+            })
             .map(|d| d.name)
             .collect();
         let spawner = DaemonSubagentSpawner::new(DaemonSubagentRuntime {
@@ -3988,17 +4009,17 @@ impl Daemon {
             push_line(&mut evidence, &self.redactor.redact(&text));
         }
         // A sub-agent works on its parent's task; the parent's turn carries the board.
-        if req.transport.as_deref() != Some("subagent")
+        if !req.inner_habit()
+            && req.transport.as_deref() != Some("subagent")
             && let Some(arc) = arc_ref
         {
-            let inner = req.lane == LaneName::Inner && req.transport.as_deref() == Some("habit");
             for text in inner::shared_now(
                 arc,
                 self.bundle().root(),
                 &self.active_turns(None),
                 &self.canonical_session(&req.session),
                 friend,
-                inner,
+                None,
                 self.clock.now_ms(),
             ) {
                 push_line(&mut evidence, &self.redactor.redact(&text));
@@ -4495,6 +4516,7 @@ impl Daemon {
             return Ok(report(key, "completed", ouro_core::SILENT_REPLY));
         }
         let mut evidence = self.turn_evidence(req);
+        let inner_model = req.inner_habit().then_some(model);
         let rest = Arc::new(rest::Rest::new(
             self,
             shared.arc.clone(),
@@ -4565,6 +4587,21 @@ impl Daemon {
             return Ok(self.finish(&cfg, report));
         }
         push_line(&mut evidence, &started.injected_context.join("\n"));
+        // Only an admitted habit consumes a reading. A blocked turn or approval replay
+        // must not advance the baseline or claim to have shown a notice.
+        if let Some(provider) = inner_model {
+            for text in inner::shared_now(
+                &shared.arc,
+                self.bundle().root(),
+                &self.active_turns(None),
+                &req.session,
+                None,
+                Some(provider),
+                self.clock.now_ms(),
+            ) {
+                push_line(&mut evidence, &self.redactor.redact(&text));
+            }
+        }
         // The evidence rides on the turn's own user message and is saved with it, so `system`
         // stays byte-identical and every earlier turn goes out again exactly as it was cached.
         let user_message = attach_turn_context(&user_message, &evidence);

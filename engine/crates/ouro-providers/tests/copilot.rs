@@ -3,6 +3,7 @@
 mod common;
 
 use common::*;
+use ouro_core::ModelExecutor;
 use ouro_core::exec::{Effort, ManualClock, ModelError, ModelEvent, StopReason, ThinkingConfig};
 use ouro_core::message::{ContentBlock, Message};
 use ouro_core::telemetry::NullSink;
@@ -332,8 +333,11 @@ fn github_token_exchange_caches_uses_discovered_endpoint_and_refreshes_on_expiry
     assert!(!format!("{cfg:?}").contains("gho_fake_oauth_token"));
     let p = CopilotProvider::new(cfg, t.clone(), clock.clone());
 
+    assert_eq!(p.cached_token_expiry_ms(), None);
+    assert!(t.requests().is_empty());
     let ev = events(&p, &req("gpt-4.1"));
     assert_eq!(text_of(&ev), "via chat");
+    assert_eq!(p.cached_token_expiry_ms(), Some(1_300_000));
     let reqs = t.requests();
     assert_eq!(
         reqs[0].url,
@@ -378,6 +382,7 @@ fn github_token_exchange_caches_uses_discovered_endpoint_and_refreshes_on_expiry
         .filter(|r| r.url.contains("copilot_internal/v2/token"))
         .count();
     assert_eq!(exchanges, 2);
+    assert_eq!(p.cached_token_expiry_ms(), Some(2_000_000));
     assert_eq!(
         t.last_request().unwrap().header("authorization"),
         Some("Bearer tid=short-lived-2")

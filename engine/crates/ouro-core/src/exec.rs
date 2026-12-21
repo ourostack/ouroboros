@@ -402,6 +402,12 @@ impl ModelError {
 pub type ModelStream = Box<dyn Iterator<Item = Result<ModelEvent, ModelError>> + Send>;
 
 pub trait ModelExecutor: Send + Sync {
+    /// The provider's reported expiry for a cached token. Never sign in, open a vault or
+    /// refresh a session to answer this.
+    fn cached_token_expiry_ms(&self) -> Option<u64> {
+        None
+    }
+
     fn complete(
         &self,
         request: &ModelRequest,

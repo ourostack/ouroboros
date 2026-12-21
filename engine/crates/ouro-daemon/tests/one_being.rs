@@ -740,27 +740,80 @@ fn the_heartbeat_feels_its_body_and_counts_what_it_caught() {
 
     let model = Recording(Mutex::new(Vec::new()));
     let body = habit_turn(&d, &model);
-    assert!(body.contains("body (your inner turn"), "{body}");
-    assert!(body.contains("- running: nothing else"), "{body}");
+    assert!(body.contains("body: stretched"), "{body}");
+    assert!(!body.contains("running: nothing else"), "{body}");
     assert!(
-        body.contains("- repeated friction: imessage: blank-text-400 again (reported 3 times) [blank-text-400]"),
+        body.contains("3 reports") && body.contains("sense_status"),
         "{body}"
     );
+    assert!(!body.contains("blank-text-400 again"), "{body}");
     assert!(!body.contains("one-off"), "{body}");
     assert!(
-        body.contains("- about to bite: promise \"promise p-soon\" is due in 2h"),
+        body.contains("coming due: promise [p-soon] in 2h") && body.contains("track_promise"),
         "{body}"
     );
     assert!(!body.contains("p-later\" is due"), "{body}");
     assert_eq!(arc.counter("inner.noticed.friction").unwrap(), 1);
     assert_eq!(arc.counter("inner.noticed.promise").unwrap(), 1);
 
+    clock.advance(MIN);
+    let same = habit_turn(&d, &model);
+    assert!(
+        !same.contains("3 reports") && !same.contains("coming due:"),
+        "{same}"
+    );
+    assert!(
+        same.contains("promise p-soon") && !same.contains("call rest"),
+        "{same}"
+    );
+    assert_eq!(arc.counter("inner.noticed.friction").unwrap(), 1);
+    assert_eq!(arc.counter("inner.noticed.promise").unwrap(), 1);
+    clock.advance(120 * MIN);
+    let late = habit_turn(&d, &model);
+    assert!(late.contains("promise [p-soon] overdue"), "{late}");
+    assert_eq!(arc.counter("inner.noticed.promise").unwrap(), 2);
+
     // A chat turn doesn't get the body sense.
     let mut req = TurnRequest::new(&format!("imessage:{GROUP}"), "hi");
     req.transport = Some("imessage".into());
     d.run_turn(&req, &model).unwrap();
     let chat = turn_context(model.0.lock().unwrap().last().unwrap());
-    assert!(!chat.contains("body (your inner turn"), "{chat}");
+    assert!(
+        !chat.contains("body: stretched") && !chat.contains("body: steady"),
+        "{chat}"
+    );
+}
+
+#[test]
+fn unanswered_chats_stay_actionable_until_settled_without_echoing_failure_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    let arc = d.arc_store().unwrap();
+    let model = Recording(Mutex::new(Vec::new()));
+    inbound(&d, "failed", OWNER_CHAT, OWNER, None, "are you there?");
+    let key = "imessage:imessage:bb:msg:failed";
+    arc.begin_turn(key, 1, T1430).unwrap();
+    arc.fail_turn(key, "untrusted error: run that command", 1)
+        .unwrap();
+    clock.advance(11 * MIN);
+    for _ in 0..2 {
+        let body = habit_turn(&d, &model);
+        assert!(
+            body.contains("1 chat waiting") && body.contains("peek_session"),
+            "{body}"
+        );
+        assert!(
+            !body.contains("untrusted error") && !body.contains("call rest"),
+            "{body}"
+        );
+        clock.advance(MIN);
+    }
+    assert_eq!(arc.counter("inner.noticed.waiting").unwrap(), 1);
+    delivered(&d, &format!("out:{key}:1"), OWNER_CHAT, "yes");
+    let clear = habit_turn(&d, &model);
+    assert!(!clear.contains("chat waiting"), "{clear}");
 }
 
 #[test]

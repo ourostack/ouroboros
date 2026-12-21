@@ -1461,7 +1461,7 @@ impl BackgroundScheduler {
             let prompt =
                 build_habit_prompt(&rec.id, &title, due.rhythm().as_deref(), &body, now_ms);
             let inbound_key = format!("habit:{}:{due_ms}", rec.id);
-            if let Some(paid_turn) = self.run_habit_turn(
+            if let Some((paid_turn, completed)) = self.run_habit_turn(
                 &arc,
                 &rec.id,
                 &title,
@@ -1472,6 +1472,44 @@ impl BackgroundScheduler {
             ) {
                 used_today = used_today.saturating_add(u32::from(paid_turn));
                 runs += 1;
+                if rec.id == "heartbeat"
+                    && completed
+                    && trust == Trust::Family
+                    && runs < max_runs
+                    && daily_cap.is_none_or(|cap| used_today < cap)
+                    && self.habit_unchanged_since_listed(&arc, &rec)
+                    && !self.daemon.is_paused()
+                    && scheduler_lane(&self.daemon) == LaneName::Inner
+                    && self
+                        .daemon
+                        .bundle()
+                        .agent
+                        .presence
+                        .habits_owner()
+                        .is_none_or(|owner| local_machine.as_deref() == Some(owner))
+                    && quiet
+                        .and_then(|q| q.end_after(self.daemon.clock().now_ms()))
+                        .is_none()
+                {
+                    match crate::inner::fix::dispatch(
+                        &self.daemon,
+                        &arc,
+                        self.lanes.executor(LaneName::Inner),
+                        self.effective_daily_cap(),
+                    ) {
+                        Ok(true) => {
+                            used_today = used_today.saturating_add(1);
+                            runs += 1;
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            report
+                                .errors
+                                .push(self.daemon.redactor().redact(&e.to_string()));
+                            return report;
+                        }
+                    }
+                }
             }
         }
 
@@ -1479,7 +1517,7 @@ impl BackgroundScheduler {
     }
 
     /// Runs one habit turn in `habit:<habit_id>` and records its receipt. `None` when the
-    /// session turned out busy; otherwise whether the turn was paid.
+    /// session turned out busy; otherwise whether the turn was paid and whether it completed.
     #[allow(clippy::too_many_arguments)]
     fn run_habit_turn(
         &self,
@@ -1490,7 +1528,7 @@ impl BackgroundScheduler {
         trust: Trust,
         inbound_key: String,
         report: &mut TickReport,
-    ) -> Option<bool> {
+    ) -> Option<(bool, bool)> {
         let mut req = TurnRequest::new(&format!("habit:{habit_id}"), prompt);
         req.lane = scheduler_lane(&self.daemon);
         req.trust = trust;
@@ -1549,7 +1587,7 @@ impl BackgroundScheduler {
             finished_ms,
         );
         report.habits_ran.push(habit_id.to_string());
-        Some(paid_turn)
+        Some((paid_turn, outcome_str == "completed" && steps > 0))
     }
 
     /// Spawns the scheduler on a dedicated background thread (`"ouro-scheduler"`) and returns a
@@ -1781,7 +1819,7 @@ impl HabitRunner for LiveHabitRunner {
             &self.steering.active(None),
             &session,
             None,
-            lane == LaneName::Inner,
+            (lane == LaneName::Inner).then_some(model.as_ref()),
             now_ms,
         ) {
             volatile.push('\n');
