@@ -1436,7 +1436,13 @@ impl Host {
                 .flatten()
                 .and_then(|t| t.last_error);
             let recovered = store.owed_settled(turn_key).unwrap_or(false);
+            let silent = store
+                .flag(&format!("unanswered:{turn_key}"))
+                .unwrap_or(false);
             for steer in absorbed {
+                if silent {
+                    let _ = store.mark_unanswered(&steer.key, self.now());
+                }
                 if let Some(error) = &failed {
                     let _ = store.note_turn_error(&steer.key, error);
                     if recovered {
@@ -4463,6 +4469,11 @@ impl Host {
     fn is_stale_unanswered(&self, t: &ReplayTurn, stale_before: u64) -> bool {
         t.attempts > 0
             && t.last_started_ms.is_some_and(|s| s < stale_before)
+            && !self
+                .inner
+                .store
+                .get_side_effect(&format!("rest:{}", t.inbound_key))
+                .is_ok_and(|row| row.is_some_and(|r| r.receipt.is_some()))
             && !self.answered(&t.inbound_key)
             && !self.has_unresolved_approval_outbound(&t.inbound_key)
     }

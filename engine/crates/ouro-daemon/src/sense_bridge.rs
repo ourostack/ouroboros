@@ -133,11 +133,12 @@ impl TurnRunner for DaemonTurnRunner {
             req.cancel.clone(),
             on_delta,
         ) {
-            Ok(report) => {
+            Ok(mut report) => {
                 // Only report speech to the room here. Rest has its own postToolUse event;
                 // a silent result could also be a tapback, cancellation or empty model output.
+                let silent = ouro_core::is_silent_reply(&report.text);
                 if matches!(report.status.as_str(), "completed" | "completed_truncated")
-                    && (!ouro_core::is_silent_reply(&report.text)
+                    && (!silent
                         || turn.reply_to.as_ref().is_some_and(|to| {
                             report
                                 .delivered
@@ -145,6 +146,9 @@ impl TurnRunner for DaemonTurnRunner {
                                 .any(|d| d.is_to(&to.sense, &to.conversation_id))
                         }))
                 {
+                    if silent {
+                        report.text.clear();
+                    }
                     self.daemon.observe_turn(&turn, Some(&report));
                 }
                 reply_from_report(report)

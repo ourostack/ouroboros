@@ -476,16 +476,11 @@ pub(crate) fn build_habit_prompt(
     let cadence_line = cadence
         .map(|c| format!("Cadence: {c}\n"))
         .unwrap_or_default();
-    let quiet = if habit_id == "heartbeat" {
-        "\nIf nothing surprising needs attention, call rest with a reason rather than inventing work."
-    } else {
-        ""
-    };
     format!(
         "[Habit: {title} (id: {habit_id})]\n\
          {cadence_line}\
          Triggered at (UTC): {}\n\n\
-         {}{quiet}",
+         {}",
         format_iso8601_utc(now_ms),
         body.trim()
     )

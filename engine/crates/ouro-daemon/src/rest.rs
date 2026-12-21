@@ -178,7 +178,7 @@ impl ToolExecutor for Rest {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
         vec![ToolDescriptor::new(
             "rest",
-            "End the turn without a message. Call alone with a short reason when listening, someone else was asked, or the conversation is settled. You can still rest when you owe an answer; it stays visible. Optionally react to this message on a supported chat (Friend trust).",
+            "End the turn without a message. Call alone with a short reason when listening, someone else was asked, or the conversation is settled. If a heartbeat finds nothing surprising, rest rather than inventing work. An owed answer stays visible. Optionally react to this message on a supported chat (Friend trust).",
             json!({"type":"object","required":["reason"],"additionalProperties":false,
                 "properties":{
                     "reason":{"type":"string","minLength":1,"maxLength":160,"description":"Why stay quiet? For example: already answered."},
