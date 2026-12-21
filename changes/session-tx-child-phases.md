@@ -1,0 +1,1 @@
+- No user-facing change. When a session-transaction test times out while a child process is still running, the test now reports which step that child reached (started, loaded, took the lease, wrote or was refused, released) and kills it, so it cannot touch the next test.
