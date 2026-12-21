@@ -519,8 +519,25 @@ fn a_turn_knows_the_senders_local_time_quiet_hours_and_when_they_last_wrote() {
         .unwrap()
         .with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
     inbound(&d, "E0", "chat-sam", SAM, None, "night!");
-    clock.advance(180 * MIN);
+    // A tapback an hour ago isn't Sam writing, and a message queued behind this turn isn't
+    // before it.
+    clock.advance(120 * MIN);
+    d.arc_store()
+        .unwrap()
+        .record_inbound(
+            &InboundEvent {
+                transport: "imessage",
+                idempotency_key: "imessage:imessage:bb:msg:R0",
+                payload: &json!({"params": {"conversation_id": "chat-sam",
+                    "sender_external_id": SAM, "transport_meta": {"is_group": false},
+                    "content_blocks": [{"kind": "reaction", "emoji": "❤️"}]}}),
+            },
+            d.clock().now_ms(),
+        )
+        .unwrap();
+    clock.advance(60 * MIN);
     inbound(&d, "E1", "chat-sam", SAM, None, "you up?");
+    inbound(&d, "E2", "chat-sam", SAM, None, "hello??");
 
     let model = Recording(Mutex::new(Vec::new()));
     let mut req = TurnRequest::new("imessage:chat-sam", "you up?");

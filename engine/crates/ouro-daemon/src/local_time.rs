@@ -447,12 +447,7 @@ pub(crate) fn sender_lines(
         }
     }];
     if let (Some(arc), Some(p)) = (arc, &sender) {
-        let ids: Vec<String> = p
-            .external_ids
-            .iter()
-            .map(|e| e.external_id.clone())
-            .collect();
-        if let Ok(Some(at)) = arc.last_inbound_from(&ids, inbound_key) {
+        if let Ok(Some(at)) = last_wrote(arc, p, inbound_key) {
             lines.push(format!(
                 "previous_message: {name} last wrote {}",
                 ago(now_ms.saturating_sub(at))
@@ -460,6 +455,20 @@ pub(crate) fn sender_lines(
         }
     }
     lines
+}
+
+/// When `person` last wrote, in any chat, before `before_key`.
+pub(crate) fn last_wrote(
+    arc: &ArcStore,
+    person: &ouro_sense_host::friends::FriendRecord,
+    before_key: Option<&str>,
+) -> ouro_arc::Result<Option<u64>> {
+    arc.previous_message_ms(&person.id, before_key, |transport, sender, tenant| {
+        person
+            .external_ids
+            .iter()
+            .any(|e| e.matches(transport, sender, tenant))
+    })
 }
 
 /// `3h ago`, `12m ago`, `2d ago`.

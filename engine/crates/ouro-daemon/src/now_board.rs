@@ -137,12 +137,7 @@ fn people_times(
             continue;
         };
         let mut line = format!("{}: {}", f.name, clock.line(&format!("{}'s", f.name)));
-        let ids: Vec<String> = f
-            .external_ids
-            .iter()
-            .map(|e| e.external_id.clone())
-            .collect();
-        if let Ok(Some(at)) = arc.last_inbound_from(&ids, None) {
+        if let Ok(Some(at)) = local_time::last_wrote(arc, &f, None) {
             line.push_str(&format!(
                 "; last wrote {}",
                 local_time::ago(now_ms.saturating_sub(at))
