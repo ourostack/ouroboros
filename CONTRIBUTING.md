@@ -101,7 +101,7 @@ PR-based merge policy, conflict resolution, and retry rules live in:
 
 - `docs/sync-and-merge-conventions.md`
 
-Every pull request that changes something a person would notice adds a new change note under `changes/<branch-name>.md` instead of bumping `package.json` or editing `changelog.json` directly (see [`changes/README.md`](changes/README.md)). The built-in `skill-management` skill ships directly inside this repo (`engine/crates/ouro-tools/skills/skill-management/SKILL.md` and `assets/skill-management/SKILL.md`).
+Every pull request that changes something a person would notice adds a new change note under `changes/<branch-name>.md` instead of bumping `package.json` or editing `changelog.json` directly (see [`changes/README.md`](changes/README.md)). The built-in `skill-management` skill ships directly inside this repo (`engine/crates/ouro-hands/skills/skill-management/SKILL.md` and `assets/skill-management/SKILL.md`).
 
 ## Dev Mode
 

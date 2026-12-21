@@ -8,9 +8,9 @@
 use ouro_arc::parse_iso8601_utc_ms;
 use ouro_core::{CancelToken, ManualClock, ModelError, ModelExecutor, ModelRequest, ModelStream};
 use ouro_daemon::{BackgroundScheduler, Daemon, SchedulerConfig, SyntheticModel, TurnRequest};
+use ouro_hands::plugins::tree_digest;
 use ouro_mind::bundle::BUNDLE_RELOAD_REJECTED;
 use ouro_mind::prompt::turn_context_of;
-use ouro_tools::plugins::tree_digest;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};

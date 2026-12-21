@@ -7,7 +7,7 @@ members = [
     "crates/ouro-providers",
     "crates/ouro-sandbox",
     "crates/ouro-mcp",
-    "crates/ouro-tools",
+    "crates/ouro-hands",
     "crates/ouro-daemon",
     "crates/ouro-cli",
     "crates/ouro-sense-sdk",
@@ -52,7 +52,7 @@ ouro-mind = { path = "crates/ouro-mind" }
 ouro-providers = { path = "crates/ouro-providers" }
 ouro-sandbox = { path = "crates/ouro-sandbox" }
 ouro-mcp = { path = "crates/ouro-mcp" }
-ouro-tools = { path = "crates/ouro-tools" }
+ouro-hands = { path = "crates/ouro-hands" }
 ouro-daemon = { path = "crates/ouro-daemon" }
 ouro-sense-sdk = { path = "crates/ouro-sense-sdk" }
 ouro-chat-sense = { path = "crates/ouro-chat-sense" }

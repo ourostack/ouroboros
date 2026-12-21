@@ -87,14 +87,14 @@ pub struct WebSearchResponse {
 }
 
 /// A search run by a model provider's own hosted search tool (GitHub Copilot's `web_search`).
-/// Implemented in the daemon so `ouro-tools` stays independent of provider credentials.
+/// Implemented in the daemon so `ouro-hands` stays independent of provider credentials.
 pub trait HostedSearch: Send + Sync {
     /// Runs `query` (already carrying any `site:` filter) and returns up to `max_results` hits.
     fn search(&self, query: &str, max_results: usize) -> Result<Vec<SearchHit>, String>;
 }
 
 /// Resolves optional search API keys (`BRAVE_SEARCH_API_KEY`, `TAVILY_API_KEY`) without
-/// coupling `ouro-tools` to `ouro-daemon`.
+/// coupling `ouro-hands` to `ouro-daemon`.
 pub trait SearchKeyProvider: Send + Sync {
     fn get_key(&self, name: &str) -> Option<String>;
 }

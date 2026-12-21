@@ -1,5 +1,5 @@
 [package]
-name = "ouro-tools"
+name = "ouro-hands"
 description = "Ouroboros v2 built-in tools: sandboxed shell and background jobs, filesystem tools, sub-agent tools, Agent Plugins 1.0 and skills"
 version.workspace = true
 edition.workspace = true

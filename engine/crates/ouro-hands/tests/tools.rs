@@ -9,8 +9,8 @@ use ouro_core::redact::SecretRedactor;
 use ouro_core::subagent::*;
 use ouro_core::telemetry::NullSink;
 use ouro_core::turn::TurnConfig;
+use ouro_hands::*;
 use ouro_sandbox::{NetworkScope, Sandbox, SandboxSpec};
-use ouro_tools::*;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::path::Path;
@@ -361,8 +361,8 @@ fn subagent_spawner_wires_around_the_base_tools_without_a_cycle() {
 
 #[test]
 fn view_image_validates_formats_magic_bytes_confinement_and_size_cap() {
-    use ouro_tools::VisionTools;
-    use ouro_tools::vision::MAX_IMAGE_BYTES;
+    use ouro_hands::VisionTools;
+    use ouro_hands::vision::MAX_IMAGE_BYTES;
 
     let workspace = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();

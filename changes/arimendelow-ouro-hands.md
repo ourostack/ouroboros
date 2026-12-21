@@ -1,0 +1,1 @@
+- The v2 engine's tool crate is now `ouro-hands` (was `ouro-tools`): the hands are everything the agent does to the world, as the senses are what comes in. Nothing changes for agents or people using `ouro-v2`; contributors building the engine use `cargo test -p ouro-hands`. ([#2799](https://github.com/ourostack/ouroboros/issues/2799))

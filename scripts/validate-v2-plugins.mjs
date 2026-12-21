@@ -488,7 +488,7 @@ function parseSkillFrontmatter(text, context, errors) {
       continue
     }
     if (["|", "|-", ">", ">-"].includes(rawValue)) {
-      errors.push(`${context}: multi-line YAML block scalar on "${key}" is rejected by ouro-tools Skill::parse`)
+      errors.push(`${context}: multi-line YAML block scalar on "${key}" is rejected by ouro-hands Skill::parse`)
       continue
     }
     let unquoted = rawValue
@@ -887,11 +887,11 @@ export function validateRepo(repoRoot = DEFAULT_REPO_ROOT, options = {}) {
     if (rootManifest) validatePluginManifest(rootManifest, `${pluginLabel}/plugin.json`, pluginRootReal, errors)
     if (claudeManifest) validatePluginManifest(claudeManifest, `${pluginLabel}/.claude-plugin/plugin.json`, pluginRootReal, errors)
     if (rootManifest && claudeManifest && !deepEqual(rootManifest, claudeManifest)) {
-      errors.push(`${pluginLabel}: plugin.json and .claude-plugin/plugin.json must parse equal for ouro-tools compatibility`)
+      errors.push(`${pluginLabel}: plugin.json and .claude-plugin/plugin.json must parse equal for ouro-hands compatibility`)
     }
 
     if (fs.existsSync(dotMcpPath)) {
-      errors.push(`${pluginLabel}: do not ship duplicate .mcp.json alongside mcp.json (causes DuplicateMcpServer in ouro-tools)`)
+      errors.push(`${pluginLabel}: do not ship duplicate .mcp.json alongside mcp.json (causes DuplicateMcpServer in ouro-hands)`)
     }
     const mcpJson = readJsonFile(mcpPath, `${pluginLabel}/mcp.json`, errors)
     if (mcpJson) {

@@ -2,8 +2,8 @@
 //! `desk_search`, `arc_query`), runtime introspection (`sense_status`), structured
 //! friction reporting and closing (`report_friction`, `resolve_friction`), proactive sense messaging (`send_message`), progressive-disclosure
 //! skills (`list_skills`, `load_skill`), sandboxed workspace shell + persistent `ouro-arc`
-//! background jobs (`ouro_tools::ShellTools`), confined filesystem tools (`ouro_tools::FsTools`),
-//! SSRF-hardened web reading (`ouro_tools::WebTools`), configured `agent.json` MCP client tools
+//! background jobs (`ouro_hands::ShellTools`), confined filesystem tools (`ouro_hands::FsTools`),
+//! SSRF-hardened web reading (`ouro_hands::WebTools`), configured `agent.json` MCP client tools
 //! (`McpClientTools`), verified Agent Plugins 1.0 + embedded `skill-management`, and real
 //! in-process sub-agent spawning (`DaemonSubagentSpawner`), whose children every turn of the
 //! bundle shares through one registry (`child_registry`).
@@ -38,6 +38,13 @@ use ouro_core::{
     SubagentHandle, SubagentResult, SubagentSpawner, SubagentSpec, SubagentState, SubagentStatus,
     ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust, Usage, random_hex,
 };
+use ouro_hands::plugins::{Lockfile, Plugin, PluginStore, load_pinned};
+use ouro_hands::skills::{Skill, SkillRegistry, SkillTools, load_bundle_skills_lenient};
+use ouro_hands::{
+    CompositeTools, ENV_BRAVE_SEARCH_API_KEY, ENV_TAVILY_API_KEY, FamilyShellProfile, FsTools,
+    HostedSearch, JobManager, PatchTools, SearchHit, SearchKeyProvider, ShellTools, VisionTools,
+    WebSearchTools, WebTools,
+};
 use ouro_mind::{DeskKind, DeskRecord, ShellConfig, ShellNetworkMode};
 use ouro_providers::{
     CopilotConfig, CopilotProvider, HttpTransport, TransportConfig, UreqTransport,
@@ -47,13 +54,6 @@ use ouro_sense_host::host::Host;
 use ouro_sense_host::media::{AttachmentError, MediaError, OutboundFile, OutboundMedia, ReadScope};
 use ouro_sense_host::relay::Relayed;
 use ouro_sense_host::steer::SteerError;
-use ouro_tools::plugins::{Lockfile, Plugin, PluginStore, load_pinned};
-use ouro_tools::skills::{Skill, SkillRegistry, SkillTools, load_bundle_skills_lenient};
-use ouro_tools::{
-    CompositeTools, ENV_BRAVE_SEARCH_API_KEY, ENV_TAVILY_API_KEY, FamilyShellProfile, FsTools,
-    HostedSearch, JobManager, PatchTools, SearchHit, SearchKeyProvider, ShellTools, VisionTools,
-    WebSearchTools, WebTools,
-};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};

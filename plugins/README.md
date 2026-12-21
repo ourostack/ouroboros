@@ -4,7 +4,7 @@ This directory holds the pinned [Agent Plugins 1.0](https://agent-plugins.org/) 
 
 ## Integrity & Pinning Policy
 
-Every plugin and skill loaded by Ouroboros v2 requires cryptographic pinning — unpinned mutable branch refs (`main`, `master`, `HEAD`, `latest`, `next`, `canary`) are rejected by both `ouro-tools` and CI:
+Every plugin and skill loaded by Ouroboros v2 requires cryptographic pinning — unpinned mutable branch refs (`main`, `master`, `HEAD`, `latest`, `next`, `canary`) are rejected by both `ouro-hands` and CI:
 
 - **In-repo verification:** Each package in [`marketplace.json`](marketplace.json) is checked against its deterministic `ouro-plugin-tree/1` SHA-256 tree digest, strict path containment (§4.1), and Ouro Actions consent contracts (`read`, `write`, `consequential`, `person-only`).
 - **Remote installation (`plugins.lock.json`):** Remote git sources must pin both an exact **40-character commit SHA** and a **64-character `sha256` tree digest**.
