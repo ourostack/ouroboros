@@ -90,11 +90,17 @@ fn voice_sense_wires_host_actions_barge_in_and_authenticated_audio_serving() {
         .send_string(encoded_form);
     assert!(matches!(bad_tw, Err(ureq::Error::Status(401, _))));
 
-    // Unsigned /stream-ended must also return 401 (no live-call oracle).
-    let bad_end = ureq::post(&format!("http://{listen}/stream-ended"))
-        .set("X-Twilio-Signature", "forged")
-        .send_string("CallSid=CA777&CallStatus=completed");
-    assert!(matches!(bad_end, Err(ureq::Error::Status(401, _))));
+    // Unsigned /stream-ended and /call-status must also return 401 (no live-call oracle, and
+    // no forged outcome for a placed call).
+    for endpoint in ["/stream-ended", "/call-status"] {
+        let bad_end = ureq::post(&format!("http://{listen}{endpoint}"))
+            .set("X-Twilio-Signature", "forged")
+            .send_string("CallSid=CA777&CallStatus=completed");
+        assert!(
+            matches!(bad_end, Err(ureq::Error::Status(401, _))),
+            "{endpoint}"
+        );
+    }
 
     let ok_tw = ureq::post(&format!("http://{listen}/incoming"))
         .set("X-Twilio-Signature", &sig)
@@ -333,6 +339,9 @@ fn voice_sense_wires_host_actions_barge_in_and_authenticated_audio_serving() {
 #[test]
 fn the_dial_book_remembers_placed_calls_and_reports_one_still_ringing() {
     use sense_voice::dial::{DialOutcome, Dialer, PlacedCall};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+    let soon = || Instant::now() + Duration::from_millis(10);
     let dialer = Dialer::default();
     let placed = |sid: &str| PlacedCall {
         call_sid: sid.into(),
@@ -340,19 +349,72 @@ fn the_dial_book_remembers_placed_calls_and_reports_one_still_ringing() {
     };
     dialer.record(placed("CA-A"), "+15550142", None, Some("k".into()), 0);
     assert!(dialer.is_ringing("CA-A"));
-    assert_eq!(dialer.placed_for("k").as_deref(), Some("CA-A"));
+    assert_eq!(
+        dialer.reusable(Some("k"), "+15550100").as_deref(),
+        Some("CA-A")
+    );
+    // Another request to a number still ringing reuses that call instead of ringing it twice.
+    assert_eq!(dialer.reusable(None, "+15550142").as_deref(), Some("CA-A"));
+    assert!(dialer.reusable(Some("other"), "+15550100").is_none());
     // Nobody has answered yet when the wait runs out: it says so.
-    let ringing = dialer
-        .wait_outcome("CA-A", Duration::from_millis(10))
-        .unwrap();
+    let ringing = dialer.wait_outcome("CA-A", soon()).unwrap();
     assert_eq!(ringing["outcome"], "ringing");
     assert_eq!(DialOutcome::NotAnswered("busy".into()).as_str(), "busy");
     // Calls it never placed are unknown to it.
-    assert!(dialer.wait_outcome("CA-X", Duration::ZERO).is_none());
+    assert!(dialer.wait_outcome("CA-X", Instant::now()).is_none());
     assert!(dialer.answered("CA-X").is_none());
-    dialer.finished("CA-X", "busy");
+
+    // Twilio can call back before its reply to the dial is read: the status waits for the call.
+    dialer.finished("CA-EARLY", "failed");
+    dialer.record(placed("CA-EARLY"), "+15550150", None, None, 0);
+    assert_eq!(
+        dialer.wait_outcome("CA-EARLY", soon()).unwrap()["outcome"],
+        "failed"
+    );
+    // Picked up and hung up before the stream started.
+    dialer.record(placed("CA-HUNG"), "+15550151", None, None, 0);
+    dialer.finished("CA-HUNG", "completed");
+    assert_eq!(
+        dialer.wait_outcome("CA-HUNG", soon()).unwrap()["outcome"],
+        "hung-up"
+    );
+    // Early statuses for calls never recorded don't pile up.
+    for i in 0..70 {
+        dialer.finished(&format!("CA-STRAY{i}"), "busy");
+    }
+    dialer.record(placed("CA-STRAY0"), "+15550152", None, None, 0);
+    assert!(dialer.is_ringing("CA-STRAY0"));
+
+    // Two requests for the same call at once dial it once.
+    let dials = AtomicUsize::new(0);
+    let sids: Vec<_> = std::thread::scope(|s| {
+        let racers: Vec<_> = (0..4)
+            .map(|_| {
+                s.spawn(|| {
+                    dialer
+                        .place("+15550160", None, Some("race".into()), 0, || {
+                            dials.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(20));
+                            Ok(placed("CA-RACE"))
+                        })
+                        .unwrap()
+                })
+            })
+            .collect();
+        racers.into_iter().map(|r| r.join().unwrap()).collect()
+    });
+    assert_eq!(dials.load(Ordering::SeqCst), 1);
+    assert!(sids.iter().all(|(sid, _)| sid == "CA-RACE"));
+    assert_eq!(sids.iter().filter(|(_, dialed)| *dialed).count(), 1);
+    // A refused dial records nothing.
+    let refused = dialer.place("+15550161", None, None, 0, || {
+        Err(ouro_sense_sdk::RpcError::new(-32000, "no"))
+    });
+    assert!(refused.is_err());
+    assert!(dialer.reusable(None, "+15550161").is_none());
+
     // Ten minutes on, a new call forgets the old one.
     dialer.record(placed("CA-B"), "+15550143", None, None, 10 * 60 * 1000);
     assert!(!dialer.is_ringing("CA-A"));
-    assert!(dialer.placed_for("k").is_none());
+    assert!(dialer.reusable(Some("k"), "+15550142").is_none());
 }

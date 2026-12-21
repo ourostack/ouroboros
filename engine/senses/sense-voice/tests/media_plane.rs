@@ -1368,8 +1368,8 @@ fn a_placed_call_rings_from_the_agents_number_and_lands_on_the_incoming_media_pa
         "{late}"
     );
 
-    // A call that connected but never reached the stream failed; a later status changes
-    // nothing on a call already answered.
+    // Picked up and hung up before the stream started; a later status changes nothing on a
+    // call already answered.
     place_call(&host, "place-3", json!({"to": "+15550144"}));
     assert!(wait_until(WAIT, || placed_calls(&cloud).len() == 3));
     webhook(
@@ -1377,8 +1377,8 @@ fn a_placed_call_rings_from_the_agents_number_and_lands_on_the_incoming_media_pa
         "/call-status",
         &[("CallSid", "CA-OUT3"), ("CallStatus", "completed")],
     );
-    let failed = &frames(&host, &[method::ACTION_RESULT])[method::ACTION_RESULT];
-    assert_eq!(failed["result"]["outcome"], "failed");
+    let hung_up = &frames(&host, &[method::ACTION_RESULT])[method::ACTION_RESULT];
+    assert_eq!(hung_up["result"]["outcome"], "hung-up");
     webhook(
         listen,
         "/call-status",

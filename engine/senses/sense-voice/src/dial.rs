@@ -4,6 +4,7 @@
 //! which calls the sense placed, so no other call on the account is admitted as one of ours.
 
 use crate::handler::lock;
+use ouro_sense_sdk::RpcError;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::{Condvar, Mutex};
@@ -11,11 +12,14 @@ use std::time::{Duration, Instant};
 
 /// How long Twilio lets the phone ring before it gives up (`no-answer`).
 pub const RING_SECONDS: u32 = 30;
-/// How long placing a call waits to learn whether it was answered: the ring time and a margin,
-/// inside the host's 60-second action deadline.
+/// How long placing a call may take in all, dialing included: the ring time and a margin,
+/// inside the 55 seconds the `voice_call` tool waits.
 pub const OUTCOME_WAIT: Duration = Duration::from_secs(45);
 /// How long a placed call is remembered, for a retried request and a late status callback.
 const KEEP_MS: u64 = 10 * 60 * 1000;
+/// Status callbacks kept for calls not yet recorded (Twilio can call back before its reply to
+/// the dial request is read).
+const EARLY_MAX: usize = 64;
 
 /// A call Twilio accepted to dial.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,8 +35,8 @@ pub enum DialOutcome {
     Ringing,
     Answered,
     /// Twilio's final status for a call that never reached the media stream: `no-answer`,
-    /// `busy`, `failed` or `canceled` (`completed` here means it was answered but the stream
-    /// never started, which is reported as `failed`).
+    /// `busy`, `failed` or `canceled`, or `hung-up` when Twilio says `completed` (they picked
+    /// up and hung up before the stream started).
     NotAnswered(String),
 }
 
@@ -43,6 +47,14 @@ impl DialOutcome {
             DialOutcome::Answered => "answered",
             DialOutcome::NotAnswered(status) => status,
         }
+    }
+
+    fn finished(status: &str) -> Self {
+        DialOutcome::NotAnswered(if status == "completed" {
+            "hung-up".into()
+        } else {
+            status.into()
+        })
     }
 }
 
@@ -56,18 +68,51 @@ struct Dialed {
 }
 
 #[derive(Default)]
+struct Book {
+    calls: HashMap<String, Dialed>,
+    early: HashMap<String, String>,
+}
+
+#[derive(Default)]
 pub struct Dialer {
-    calls: Mutex<HashMap<String, Dialed>>,
+    book: Mutex<Book>,
     changed: Condvar,
+    /// Held while a call is dialed, so two requests for the same call can't both dial.
+    placing: Mutex<()>,
 }
 
 impl Dialer {
-    /// The call already placed for request `key`, if any.
-    pub fn placed_for(&self, key: &str) -> Option<String> {
-        lock(&self.calls)
+    /// The call to reuse instead of dialing: one request `key` already placed, or one to `to`
+    /// that is still ringing, so a retry never rings the same phone twice.
+    pub fn reusable(&self, key: Option<&str>, to: &str) -> Option<String> {
+        lock(&self.book)
+            .calls
             .iter()
-            .find(|(_, d)| d.key.as_deref() == Some(key))
+            .find(|(_, d)| {
+                (key.is_some() && d.key.as_deref() == key)
+                    || (d.to == to && d.outcome == DialOutcome::Ringing)
+            })
             .map(|(sid, _)| sid.clone())
+    }
+
+    /// Reuses a call (see [`Dialer::reusable`]) or dials with `dial` and records the call.
+    /// Returns its call SID and whether this request dialed it.
+    pub fn place(
+        &self,
+        to: &str,
+        purpose: Option<String>,
+        key: Option<String>,
+        now_ms: u64,
+        dial: impl FnOnce() -> Result<PlacedCall, RpcError>,
+    ) -> Result<(String, bool), RpcError> {
+        let _placing = lock(&self.placing);
+        if let Some(sid) = self.reusable(key.as_deref(), to) {
+            return Ok((sid, false));
+        }
+        let placed = dial()?;
+        let sid = placed.call_sid.clone();
+        self.record(placed, to, purpose, key, now_ms);
+        Ok((sid, true))
     }
 
     pub fn record(
@@ -78,9 +123,14 @@ impl Dialer {
         key: Option<String>,
         now_ms: u64,
     ) {
-        let mut calls = lock(&self.calls);
-        calls.retain(|_, d| now_ms.saturating_sub(d.placed_at_ms) < KEEP_MS);
-        calls.insert(
+        let mut book = lock(&self.book);
+        book.calls
+            .retain(|_, d| now_ms.saturating_sub(d.placed_at_ms) < KEEP_MS);
+        let outcome = match book.early.remove(&placed.call_sid) {
+            Some(status) => DialOutcome::finished(&status),
+            None => DialOutcome::Ringing,
+        };
+        book.calls.insert(
             placed.call_sid.clone(),
             Dialed {
                 placed,
@@ -88,50 +138,53 @@ impl Dialer {
                 purpose,
                 key,
                 placed_at_ms: now_ms,
-                outcome: DialOutcome::Ringing,
+                outcome,
             },
         );
+        self.changed.notify_all();
     }
 
     /// Whether the sense placed this call and it is still waiting to be answered.
     pub fn is_ringing(&self, call_sid: &str) -> bool {
-        lock(&self.calls)
+        lock(&self.book)
+            .calls
             .get(call_sid)
             .is_some_and(|d| d.outcome == DialOutcome::Ringing)
     }
 
     /// The call was answered and its media stream admitted: returns who was called and why.
     pub fn answered(&self, call_sid: &str) -> Option<(String, Option<String>)> {
-        let mut calls = lock(&self.calls);
-        let d = calls.get_mut(call_sid)?;
+        let mut book = lock(&self.book);
+        let d = book.calls.get_mut(call_sid)?;
         d.outcome = DialOutcome::Answered;
         self.changed.notify_all();
         Some((d.to.clone(), d.purpose.clone()))
     }
 
-    /// Twilio's final status for a placed call. Only a call still ringing takes it.
+    /// Twilio's final status for a placed call. Only a call still ringing takes it; one not
+    /// recorded yet keeps it until it is.
     pub fn finished(&self, call_sid: &str, status: &str) {
-        let mut calls = lock(&self.calls);
-        if let Some(d) = calls
-            .get_mut(call_sid)
-            .filter(|d| d.outcome == DialOutcome::Ringing)
-        {
-            let status = if status == "completed" {
-                "failed"
-            } else {
-                status
-            };
-            d.outcome = DialOutcome::NotAnswered(status.into());
-            self.changed.notify_all();
+        let mut book = lock(&self.book);
+        match book.calls.get_mut(call_sid) {
+            Some(d) if d.outcome == DialOutcome::Ringing => {
+                d.outcome = DialOutcome::finished(status);
+                self.changed.notify_all();
+            }
+            Some(_) => {}
+            None => {
+                if book.early.len() >= EARLY_MAX {
+                    book.early.clear();
+                }
+                book.early.insert(call_sid.into(), status.into());
+            }
         }
     }
 
-    /// Waits up to `timeout` for the call to stop ringing, and describes it.
-    pub fn wait_outcome(&self, call_sid: &str, timeout: Duration) -> Option<Value> {
-        let deadline = Instant::now() + timeout;
-        let mut calls = lock(&self.calls);
+    /// Waits until `deadline` for the call to stop ringing, and describes it.
+    pub fn wait_outcome(&self, call_sid: &str, deadline: Instant) -> Option<Value> {
+        let mut book = lock(&self.book);
         loop {
-            let d = calls.get(call_sid)?;
+            let d = book.calls.get(call_sid)?;
             let left = deadline.saturating_duration_since(Instant::now());
             if d.outcome != DialOutcome::Ringing || left.is_zero() {
                 return Some(json!({
@@ -141,9 +194,9 @@ impl Dialer {
                     "outcome": d.outcome.as_str(),
                 }));
             }
-            calls = self
+            book = self
                 .changed
-                .wait_timeout(calls, left)
+                .wait_timeout(book, left)
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .0;
         }
