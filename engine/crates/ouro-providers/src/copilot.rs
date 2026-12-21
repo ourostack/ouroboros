@@ -346,6 +346,7 @@ fn validate_copilot_base_url(raw: &str) -> Result<String, ModelError> {
 struct ExchangedToken {
     bearer: String,
     expires_at_ms: u64,
+    reported_expiry_ms: Option<u64>,
     api_base_url: Option<String>,
 }
 
@@ -540,10 +541,11 @@ impl CopilotProvider {
                 ModelError::Invalid("copilot token exchange response missing `token`".into())
             })?
             .to_string();
-        let expires_at_ms = parsed
+        let reported_expiry_ms = parsed
             .get("expires_at")
             .and_then(Value::as_u64)
-            .map(|secs| secs.saturating_mul(1_000))
+            .map(|secs| secs.saturating_mul(1_000));
+        let expires_at_ms = reported_expiry_ms
             .or_else(|| {
                 parsed
                     .get("refresh_in")
@@ -558,6 +560,7 @@ impl CopilotProvider {
         Ok(ExchangedToken {
             bearer,
             expires_at_ms,
+            reported_expiry_ms,
             api_base_url,
         })
     }
@@ -834,6 +837,13 @@ fn is_exchange_auth_rejected(err: &ModelError) -> bool {
 }
 
 impl ModelExecutor for CopilotProvider {
+    fn cached_token_expiry_ms(&self) -> Option<u64> {
+        match self.session.lock().ok()?.as_ref()? {
+            CachedSession::Exchanged(token) => token.reported_expiry_ms,
+            CachedSession::Direct { .. } => None,
+        }
+    }
+
     fn complete(
         &self,
         request: &ModelRequest,

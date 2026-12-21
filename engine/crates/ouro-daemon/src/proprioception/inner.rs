@@ -1,55 +1,46 @@
-//! The inner turn's body sense: a habit running on the inner lane (the heartbeat, for most
-//! agents) feels the agent's own body before it acts. Proprioception is what is running, its
-//! limbs. Interoception is who is waiting on it, what is failing and how much room it has left,
-//! plus what will bite soon if nothing is done. All of it is worked out here from the store, the
-//! friction queue and the disk, never left for the model to dig up, and shown only on inner
-//! turns. Each item shown is counted (`inner.noticed.<kind>`, counts only), so how much the
-//! heartbeat catches can be measured.
+//! What changed since this habit last felt the body. The Now board still holds the work.
+
+pub(crate) mod fix;
 
 use crate::heart::obligations::{PROMISE_KINDS, due_ms};
-use crate::nerves::friction::Backlog;
 use crate::proprioception::now_board::read_now_board;
-use ouro_arc::{ArcStore, JobStatus, lifecycle_open, record_due_ms, record_time_ms};
-use ouro_sense_host::host::{OWED_WINDOW_MS, owed_orientation};
+use ouro_arc::{ArcStore, JobStatus, OwedChat, lifecycle_open, record_due_ms, record_time_ms};
+use ouro_core::ModelExecutor;
+use ouro_mind::prompt::neutralize_turn_context_tags;
+use ouro_sense_host::host::{OWED_ORIENT_AFTER_MS, OWED_WINDOW_MS};
 use ouro_sense_host::steer::ActiveTurn;
-use std::collections::BTreeMap;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::path::Path;
 
 const HOUR_MS: u64 = 60 * 60 * 1000;
-/// Friction reported this many times is a repeated workaround worth acting on.
-const REPEATED: u64 = 2;
-/// Most repeated friction records shown.
-const MAX_FRICTION: usize = 3;
-/// A promise due within this long is a need about to bite.
 const DUE_IMMINENT_MS: u64 = 6 * HOUR_MS;
-/// Free disk below this share of the volume is a need about to bite.
+const TOKEN_SOON_MS: u64 = 5 * 60 * 1000;
 const DISK_LOW_PERCENT: u64 = 10;
 
-/// What every turn sees of the agent's shared now: the now board, and on an inner turn (a habit
-/// on the inner lane) the body sense too.
 pub(crate) fn shared_now(
     arc: &ArcStore,
     bundle_root: &Path,
     active: &[ActiveTurn],
     session: &str,
     friend_id: Option<&str>,
-    inner: bool,
+    inner: Option<&dyn ModelExecutor>,
     now_ms: u64,
 ) -> Vec<String> {
     let board = read_now_board(arc, bundle_root, active, session, friend_id, now_ms);
-    let body = inner
-        .then(|| {
-            body_sense(
-                arc,
-                bundle_root,
-                active,
-                session,
-                disk_of(bundle_root),
-                now_ms,
-            )
-        })
-        .flatten();
-    board.render().into_iter().chain(body).collect()
+    let body = inner.map(|model| {
+        sense(
+            arc,
+            bundle_root,
+            active,
+            session,
+            disk_of(bundle_root),
+            model.cached_token_expiry_ms(),
+            now_ms,
+        )
+    });
+    body.into_iter().chain(board.render()).collect()
 }
 
 /// Free space on the volume holding a path.
@@ -75,13 +66,121 @@ fn parse_df(text: &str) -> Option<Disk> {
     let total: u64 = cols.get(1)?.parse().ok()?;
     let free: u64 = cols.get(3)?.parse().ok()?;
     Some(Disk {
-        free_bytes: free * 1024,
-        total_bytes: total * 1024,
+        free_bytes: free.checked_mul(1024)?,
+        total_bytes: total.checked_mul(1024)?,
     })
 }
 
-/// The inner turn's body sense at `now_ms`, given the turns running now and the bundle's disk.
-/// `None` when the body is quiet: nothing waiting, failing or about to bite.
+/// A habit's local baseline. Keep only numbers and opaque identities, never chat text,
+/// errors, promises or credentials.
+#[derive(Default, Serialize, Deserialize)]
+struct Baseline {
+    at: Option<u64>,
+    running: Level,
+    abandoned: Level,
+    unknown: Level,
+    open: BTreeSet<String>,
+    disk: Option<u64>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Level {
+    recent: Vec<u64>,
+    last_high: Option<u64>,
+    shown: u64,
+}
+
+impl Level {
+    /// Two successive readings above the previous five's median. Confirm only the part
+    /// seen twice. A healthy reading resets the streak; a spike never sets the norm.
+    fn rise(&mut self, value: u64) -> Option<(u64, u64)> {
+        if value == 0 {
+            *self = Self::default();
+        }
+        let mut sorted = self.recent.clone();
+        sorted.sort_unstable();
+        let usual = if sorted.len() < 3 {
+            0
+        } else {
+            sorted[sorted.len() / 2]
+        };
+        self.shown = self.shown.min(value);
+        let high = (value > usual).then_some(value);
+        let confirmed = high.zip(self.last_high).map(|(a, b)| a.min(b));
+        self.last_high = high;
+        self.recent.push(value);
+        if self.recent.len() > 5 {
+            self.recent.remove(0);
+        }
+        let raised = confirmed.filter(|&v| v > self.shown)?;
+        self.shown = raised;
+        Some((raised, usual))
+    }
+}
+
+fn key(fields: &[&str]) -> String {
+    let mut digest = Sha256::new();
+    for field in fields {
+        digest.update((field.len() as u64).to_le_bytes());
+        digest.update(field.as_bytes());
+    }
+    format!("{:x}", digest.finalize())
+}
+
+fn label(text: &str) -> String {
+    neutralize_turn_context_tags(&text.split_whitespace().collect::<Vec<_>>().join(" "))
+        .chars()
+        .take(96)
+        .collect()
+}
+
+#[derive(Default)]
+struct Changes {
+    summary: Vec<String>,
+    details: Vec<String>,
+    noticed: Vec<(&'static str, u64)>,
+    obligations: Vec<String>,
+}
+
+impl Changes {
+    fn add(&mut self, kind: &'static str, n: u64, summary: String, action: String) {
+        self.summary.push(summary);
+        self.details.push(format!("- {action}"));
+        self.noticed.push((kind, n));
+    }
+
+    fn render(self, arc: &ArcStore, heartbeat: bool) -> String {
+        for (kind, n) in self.noticed {
+            let _ = arc.incr_counter(&format!("inner.noticed.{kind}"), n);
+        }
+        if self.details.is_empty() {
+            if !self.obligations.is_empty() {
+                return format!("body: steady — {}", self.obligations.join("; "));
+            }
+            return if heartbeat {
+                "body: steady — call rest with reason “nothing changed” unless this habit or Now has work for you.".into()
+            } else {
+                "body: steady — follow this habit.".into()
+            };
+        }
+        let lead = self
+            .summary
+            .into_iter()
+            .take(2)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut text = format!(
+            "body: stretched: {lead} — act on these changes:\n{}",
+            self.details.join("\n")
+        );
+        for action in self.obligations {
+            text.push_str(&format!("\n- {action}"));
+        }
+        text
+    }
+}
+
+/// The body reading for a caller without a provider attached. Quiet readings say “steady”.
 pub fn body_sense(
     arc: &ArcStore,
     bundle_root: &Path,
@@ -90,133 +189,268 @@ pub fn body_sense(
     disk: Option<Disk>,
     now_ms: u64,
 ) -> Option<String> {
-    let mut noticed: BTreeMap<&str, u64> = BTreeMap::new();
-    let mut lines = Vec::new();
-
-    // Proprioception: the limbs moving now.
-    let mut limbs: BTreeMap<&str, usize> = BTreeMap::new();
-    for t in active.iter().filter(|t| t.session_id != current_session) {
-        *limbs.entry(t.transport.as_str()).or_default() += 1;
-    }
-    let jobs = arc
-        .list_jobs(Some(JobStatus::Running))
-        .map(|j| j.len())
-        .unwrap_or(0);
-    let mut moving: Vec<String> = limbs.iter().map(|(k, n)| format!("{n} {k}")).collect();
-    if jobs > 0 {
-        moving.push(format!("{jobs} background job(s)"));
-    }
-    lines.push(format!(
-        "- running: {}",
-        if moving.is_empty() {
-            "nothing else".to_string()
-        } else {
-            moving.join(", ")
-        }
-    ));
-
-    // Interoception: who is waiting.
-    if let Some(owed) = arc
-        .owed_inbound(now_ms.saturating_sub(OWED_WINDOW_MS))
-        .ok()
-        .and_then(|chats| {
-            *noticed.entry("waiting").or_default() += chats.len() as u64;
-            owed_orientation(&chats, now_ms)
-        })
-    {
-        lines.push(owed);
-    }
-
-    // What is failing.
-    let (abandoned, unknown) = arc
-        .failing_counts(now_ms.saturating_sub(24 * HOUR_MS))
-        .unwrap_or((0, 0));
-    if abandoned > 0 || unknown > 0 {
-        *noticed.entry("failing").or_default() += abandoned + unknown;
-        lines.push(format!(
-            "- failing: {abandoned} turn(s) abandoned in the last day, {unknown} send(s) whose \
-             delivery is unknown (arc_query turn_attempts / side_effect_journal)"
-        ));
-    }
-    let backlog = Backlog::scan(bundle_root);
-    let mut repeated: Vec<_> = backlog
-        .open
-        .iter()
-        .filter(|e| e["occurrences"].as_u64().unwrap_or(1) >= REPEATED)
-        .collect();
-    repeated.sort_by_key(|e| std::cmp::Reverse(e["occurrences"].as_u64().unwrap_or(1)));
-    for e in repeated.iter().take(MAX_FRICTION) {
-        *noticed.entry("friction").or_default() += 1;
-        lines.push(format!(
-            "- repeated friction: {}: {} (reported {} times) [{}]",
-            e["component"].as_str().unwrap_or("?"),
-            e["symptom"].as_str().unwrap_or("?"),
-            e["occurrences"],
-            e["fingerprint"].as_str().unwrap_or("?"),
-        ));
-    }
-
-    // What will bite soon.
-    for (title, due) in imminent_promises(arc, now_ms) {
-        *noticed.entry("promise").or_default() += 1;
-        let when = if due <= now_ms {
-            "is overdue".to_string()
-        } else {
-            format!("is due in {}h", (due - now_ms).div_ceil(HOUR_MS))
-        };
-        lines.push(format!("- about to bite: promise \"{title}\" {when}"));
-    }
-    if let Some(d) = disk.filter(|d| d.total_bytes > 0) {
-        let percent = d.free_bytes * 100 / d.total_bytes;
-        if percent < DISK_LOW_PERCENT {
-            *noticed.entry("disk").or_default() += 1;
-            lines.push(format!(
-                "- about to bite: disk {percent}% free ({} GiB) on the bundle's volume",
-                d.free_bytes >> 30
-            ));
-        }
-    }
-
-    for (kind, n) in &noticed {
-        if *n > 0 {
-            let _ = arc.incr_counter(&format!("inner.noticed.{kind}"), *n);
-        }
-    }
-    if lines.len() == 1 {
-        return None;
-    }
-    Some(format!(
-        "body (your inner turn: you feel your own body here; act on what is waiting, failing or \
-         about to bite, and message the owner only when it matters):\n{}",
-        lines.join("\n")
+    Some(sense(
+        arc,
+        bundle_root,
+        active,
+        current_session,
+        disk,
+        None,
+        now_ms,
     ))
 }
 
-/// Open promises due within [`DUE_IMMINENT_MS`] (or overdue), soonest first.
-fn imminent_promises(arc: &ArcStore, now_ms: u64) -> Vec<(String, u64)> {
-    let mut out: Vec<(String, u64)> = PROMISE_KINDS
-        .iter()
-        .flat_map(|kind| {
-            arc.list(kind)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(move |r| lifecycle_open(kind, &r.body) == Some(true))
-        })
-        .filter_map(|r| {
-            let due = due_ms(record_due_ms(&r.body), record_time_ms(&r.body))?;
-            let title = ["content", "title", "summary"]
+fn sense(
+    arc: &ArcStore,
+    root: &Path,
+    active: &[ActiveTurn],
+    session: &str,
+    disk: Option<Disk>,
+    expires: Option<u64>,
+    now: u64,
+) -> String {
+    read_body(arc, root, active, session, disk, expires, now).unwrap_or_else(|_| {
+        "body: incomplete — check unanswered turns and open promises with arc_query before resting.".into()
+    })
+}
+
+fn read_body(
+    arc: &ArcStore,
+    root: &Path,
+    active: &[ActiveTurn],
+    session: &str,
+    disk: Option<Disk>,
+    expires: Option<u64>,
+    now: u64,
+) -> ouro_arc::Result<String> {
+    let running = active.iter().filter(|t| t.session_id != session).count()
+        + arc.list_jobs(Some(JobStatus::Running))?.len();
+    let (abandoned, unknown) = arc.failing_counts(now.saturating_sub(24 * HOUR_MS))?;
+    let chats = arc.owed_inbound(now.saturating_sub(OWED_WINDOW_MS))?;
+    let streaks = fix::streaks(arc, root, &chats)?;
+    let mut due = Vec::new();
+    for kind in PROMISE_KINDS {
+        for r in arc.list(kind)? {
+            if lifecycle_open(kind, &r.body) == Some(true)
+                && let Some(at) = due_ms(record_due_ms(&r.body), record_time_ms(&r.body))
+                && at <= now.saturating_add(DUE_IMMINENT_MS)
+            {
+                due.push((at, kind, r.id));
+            }
+        }
+    }
+    due.sort_unstable();
+    let heartbeat = session == "habit:heartbeat";
+    let reading = Reading {
+        running,
+        abandoned,
+        unknown,
+        chats,
+        streaks,
+        due,
+        disk,
+        expires,
+        now,
+        heartbeat,
+    };
+    let changes = arc.observe_body(session, |last| reading.compare(last))?;
+    Ok(changes.render(arc, heartbeat))
+}
+
+struct Reading {
+    running: usize,
+    abandoned: u64,
+    unknown: u64,
+    chats: Vec<OwedChat>,
+    streaks: Vec<fix::Streak>,
+    due: Vec<(u64, &'static str, String)>,
+    disk: Option<Disk>,
+    expires: Option<u64>,
+    now: u64,
+    heartbeat: bool,
+}
+
+impl Reading {
+    fn compare(self, last: &mut Baseline) -> Changes {
+        let Self {
+            running,
+            abandoned,
+            unknown,
+            chats,
+            streaks,
+            due,
+            disk,
+            expires,
+            now,
+            heartbeat,
+        } = self;
+        let mut changes = Changes::default();
+        let mut open = BTreeSet::new();
+        let mut fresh = |id: String| {
+            let new = !last.open.contains(&id);
+            open.insert(id) && new
+        };
+        let mut waiting = Vec::new();
+        let mut new = 0;
+        for chat in &chats {
+            if chat
+                .oldest_ms()
+                .is_some_and(|at| now.saturating_sub(at) >= OWED_ORIENT_AFTER_MS)
+                && let Some(message) = chat.newest()
+            {
+                new += u64::from(fresh(key(&["chat", &message.inbound_key])));
+                waiting.push(label(&format!(
+                    "{}:{}",
+                    chat.transport, chat.conversation_id
+                )));
+            }
+        }
+        if !waiting.is_empty() {
+            let count = format!(
+                "{} chat{} waiting",
+                waiting.len(),
+                if waiting.len() == 1 { "" } else { "s" }
+            );
+            let names = waiting
                 .iter()
-                .find_map(|k| r.body[*k].as_str())
-                .unwrap_or(&r.id)
-                .to_string();
-            (due <= now_ms.saturating_add(DUE_IMMINENT_MS)).then_some((title, due))
-        })
-        .collect();
-    out.sort_by_key(|(_, due)| *due);
-    out
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            let action = format!(
+                "{count}: read inbound_journal with arc_query and check replies with peek_session for {names}"
+            );
+            if new > 0 {
+                changes.add("waiting", new, count, action);
+            } else {
+                changes.obligations.push(action);
+            }
+        } else if !chats.is_empty() {
+            changes
+                .obligations
+                .push("check recently unanswered messages with arc_query before resting".into());
+        }
+        let mut still_due = Vec::new();
+        let mut shown = 0;
+        for (at, kind, id) in &due {
+            let overdue = *at <= now;
+            let tag = key(&[
+                kind,
+                id,
+                &at.to_string(),
+                if overdue { "late" } else { "soon" },
+            ]);
+            if (shown < 3 || last.open.contains(&tag)) && fresh(tag) {
+                shown += 1;
+                let when = if overdue {
+                    "overdue".into()
+                } else {
+                    format!("in {}h", (at - now).div_ceil(HOUR_MS))
+                };
+                let lane = if *kind == ouro_arc::KIND_OBLIGATIONS_INNER {
+                    "inner"
+                } else {
+                    "outward"
+                };
+                changes.add("promise", 1, format!("promise {when}"),
+                        format!("coming due: promise [{}] {when} — check {lane} obligations with arc_query, follow up, then update it with track_promise", label(id)));
+            } else {
+                still_due.push(label(id));
+            }
+        }
+        if !still_due.is_empty() {
+            let ids = still_due
+                .iter()
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            changes.obligations.push(format!(
+                "follow up on {} open promise(s) in Now and arc_query: {ids}",
+                still_due.len()
+            ));
+        }
+        if let Some(at) = expires.filter(|&at| at <= now.saturating_add(TOKEN_SOON_MS)) {
+            let expired = at <= now;
+            if fresh(key(&[
+                "token",
+                &at.to_string(),
+                if expired { "expired" } else { "soon" },
+            ])) {
+                let when = if expired {
+                    "expired".into()
+                } else {
+                    format!("expires in {}m", (at - now).div_ceil(60_000))
+                };
+                changes.add("token", 1, format!("inner token {when}"),
+                        format!("coming due: inner provider token {when} — check automatic renewal on the next request; use sense_status if it fails"));
+            }
+        }
+        if let Some(disk) = disk.filter(|d| d.total_bytes > 0) {
+            let percent =
+                (u128::from(disk.free_bytes) * 100 / u128::from(disk.total_bytes)).min(100) as u64;
+            if percent < DISK_LOW_PERCENT && last.disk.is_none_or(|previous| percent < previous) {
+                changes.add("disk", 1, format!("disk at {percent}%"),
+                        format!("coming due: disk {percent}% free — check the bundle's storage before writing more"));
+            }
+            last.disk = Some(percent);
+        }
+        let mut shown = 0;
+        for streak in &streaks {
+            if let Some(action) = &streak.handoff {
+                let tag = key(&["fix", &streak.id, action]);
+                if heartbeat && (shown < 3 || last.open.contains(&tag)) && fresh(tag) {
+                    shown += 1;
+                    changes.add("fix", 1, "repair follow-up".into(), action.clone());
+                }
+            } else if (shown < 3 || last.open.contains(&streak.id)) && fresh(streak.id.clone()) {
+                shown += 1;
+                changes.add("friction", 1, format!("{} reports", streak.count),
+                        format!("{} reports of the same {} failure — check sense_status; leave the fix to the scheduled heartbeat", streak.count, streak.source));
+            }
+        }
+        last.open = open;
+        if last.at.is_none_or(|at| now > at) {
+            last.at = Some(now);
+            for (level, n, kind, what, action) in [
+                (
+                    &mut last.abandoned,
+                    abandoned,
+                    "failing",
+                    "abandoned turns in 24h",
+                    "inspect turn_attempts with arc_query",
+                ),
+                (
+                    &mut last.unknown,
+                    unknown,
+                    "failing",
+                    "unknown deliveries",
+                    "check side_effect_journal with arc_query before retrying",
+                ),
+                (
+                    &mut last.running,
+                    running as u64,
+                    "running",
+                    "active turns and jobs",
+                    "check Now and jobs with arc_query before starting more",
+                ),
+            ] {
+                if let Some((raised, usual)) = level.rise(n) {
+                    changes.add(
+                        kind,
+                        raised,
+                        format!("{raised} {what}"),
+                        format!("{raised} {what} (usual {usual}) — {action}"),
+                    );
+                }
+            }
+        }
+        changes
+    }
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -233,5 +467,61 @@ mod tests {
         assert_eq!(parse_df("garbage"), None);
         // `df` is a Unix tool; elsewhere the body sense goes without the disk line.
         assert_eq!(disk_of(Path::new("/")).is_some(), cfg!(unix));
+    }
+
+    #[test]
+    fn a_spike_is_quiet_but_a_sustained_rise_above_usual_speaks_once() {
+        let mut level = Level::default();
+        let rises: Vec<_> = [0, 7, 0, 2, 2, 2, 2, 2, 8, 2, 3, 3, 3, 0, 2, 2]
+            .into_iter()
+            .filter_map(|n| level.rise(n))
+            .collect();
+        assert_eq!(rises, [(2, 0), (3, 2), (2, 0)]);
+        let mut level = Level::default();
+        let rises: Vec<_> = [0, 1, 100, 100]
+            .into_iter()
+            .filter_map(|n| level.rise(n))
+            .collect();
+        assert_eq!(rises, [(1, 0), (100, 1)]);
+    }
+
+    #[test]
+    fn disk_and_expiry_crossings_survive_restart_and_rearm_after_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let read = |now, free_bytes, expiry| {
+            let arc = ArcStore::open(&root.join("body.db")).unwrap();
+            sense(
+                &arc,
+                root,
+                &[],
+                "habit:heartbeat",
+                Some(Disk {
+                    free_bytes,
+                    total_bytes: 100,
+                }),
+                expiry,
+                now,
+            )
+        };
+        assert!(read(0, 10, None).contains("call rest"));
+        let low = read(1, 8, Some(60_001));
+        assert!(
+            low.starts_with("body: stretched")
+                && low.contains("expires in 1m")
+                && low.contains("disk 8% free"),
+            "{low}"
+        );
+        assert!(read(2, 8, Some(60_001)).contains("call rest"));
+        let worse = read(60_001, 5, Some(60_001));
+        assert!(
+            worse.contains("expired") && worse.contains("disk 5% free"),
+            "{worse}"
+        );
+        assert!(read(60_002, 40, Some(HOUR_MS)).contains("call rest"));
+        assert!(read(60_003, 8, None).contains("disk 8% free"));
+        let arc = ArcStore::open(&root.join("body.db")).unwrap();
+        assert_eq!(arc.counter("inner.noticed.disk").unwrap(), 3);
+        assert_eq!(arc.counter("inner.noticed.token").unwrap(), 2);
     }
 }

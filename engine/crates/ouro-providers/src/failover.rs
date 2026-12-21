@@ -420,6 +420,14 @@ impl Iterator for FailoverStream {
 }
 
 impl ModelExecutor for FailoverChain {
+    fn cached_token_expiry_ms(&self) -> Option<u64> {
+        self.state
+            .entries
+            .first()?
+            .executor
+            .cached_token_expiry_ms()
+    }
+
     fn complete(
         &self,
         request: &ModelRequest,
