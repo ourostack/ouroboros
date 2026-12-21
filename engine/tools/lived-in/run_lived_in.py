@@ -4506,8 +4506,9 @@ def scenario_y(ctx: Context) -> ScenarioResult:
     ask = "Can you send me the coffee order summary?"
     key = imessage_turn_key("li-y-1")
     counted = CORE_TABLES + ("turn_attempts",)
-    # What the owner backs up: the habit the owner keeps paused and the friend's one turn.
-    want = {"episodes": 0, "obligations": 0, "cares": 0, "intentions": 0, "habits": 1}
+    # What the owner backs up: the habit the owner keeps paused, the built-in AX review every
+    # agent has, and the friend's one turn.
+    want = {"episodes": 0, "obligations": 0, "cares": 0, "intentions": 0, "habits": 2}
     runs: Dict[str, Dict[str, Any]] = {}
     habits = {f"{BACKUP_HABIT}.md": habit_note("Weekly review", "1w", "paused")}
     with World("Y", ctx, habits=habits) as w:
