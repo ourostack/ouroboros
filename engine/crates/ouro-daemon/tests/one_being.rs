@@ -194,6 +194,61 @@ fn rest_ends_the_turn_and_other_sessions_can_see_why() {
 }
 
 #[test]
+fn retried_inbound_reuses_the_decision_but_separate_unkeyed_turns_do_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let d = Daemon::open(&root).unwrap();
+    let model = Recording(Mutex::new(Vec::new()));
+    let mut req = TurnRequest::new("acp:one", r#"/tool rest {"reason":"listening"}"#);
+    let run = |r| {
+        d.run_turn_unjournaled(r, &model, CancelToken::new())
+            .unwrap()
+    };
+    let first = run(&req);
+    req.message = r#"/tool rest {"reason":"already answered"}"#.into();
+    let next = run(&req);
+    assert_ne!(first.inbound_key, next.inbound_key);
+    assert!(ouro_core::is_silent_reply(&next.text));
+    req.inbound_key = Some(next.inbound_key.clone());
+    let again = run(&req);
+    assert!(ouro_core::is_silent_reply(&again.text));
+    assert_eq!(model.0.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn a_silent_final_step_never_streams_the_marker_after_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let d = Daemon::open(&root).unwrap();
+    let model = ouro_mind::testing::ScriptedModel::new(Box::new(|req, _| {
+        use ouro_core::{ModelEvent::*, StopReason};
+        if req.messages.len() == 1 {
+            Ok(vec![
+                TextDelta("Checking.".into()),
+                Block(ContentBlock::tool_use("status", "sense_status", json!({}))),
+                Stop(StopReason::ToolUse),
+            ])
+        } else {
+            Ok(vec![
+                TextDelta("NO_".into()),
+                TextDelta("REPLY".into()),
+                Stop(StopReason::EndTurn),
+            ])
+        }
+    }));
+    let mut visible = String::new();
+    let report = d
+        .run_turn_streaming(
+            &TurnRequest::new("telegram:one", "check"),
+            &model,
+            &mut |text| visible.push_str(text),
+        )
+        .unwrap();
+    assert!(ouro_core::is_silent_reply(&report.text));
+    assert_eq!(visible, "Checking.");
+}
+
+#[test]
 fn malformed_or_blocked_rest_does_not_end_the_turn() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());

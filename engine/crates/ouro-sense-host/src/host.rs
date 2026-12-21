@@ -2091,14 +2091,16 @@ impl Host {
         ctx.recovering = true;
         let session_id = ctx.session_id.clone();
         let finished = self.run_model(ctx, &ck, &session_id, brief, Vec::new());
-        if finished && !ctx.recovery_failed && ctx.sent > 0 {
-            if let Err(e) = self.inner.store.settle_owed(&ctx.job.key, self.now()) {
-                self.emit(
-                    "owed_settle_failed",
-                    Level::Warn,
-                    &[("key", json!(ctx.job.key)), ("error", json!(e.to_string()))],
-                );
-            }
+        if finished
+            && !ctx.recovery_failed
+            && ctx.sent > 0
+            && let Err(e) = self.inner.store.settle_owed(&ctx.job.key, self.now())
+        {
+            self.emit(
+                "owed_settle_failed",
+                Level::Warn,
+                &[("key", json!(ctx.job.key)), ("error", json!(e.to_string()))],
+            );
         }
     }
 

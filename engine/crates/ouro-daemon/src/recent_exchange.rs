@@ -60,7 +60,7 @@ fn chat_history(arc: &ArcStore, bundle_root: &Path, session: &str) -> Result<Vec
 /// `messages`, oldest first, each `- <when>, <who>: <text>`. Times come from each user turn's
 /// `time_utc:` evidence; the agent's reply carries the time of the turn it answered.
 pub fn render_recent_exchange(session: &str, messages: &[Message], now_ms: u64) -> String {
-    let said = plain_messages(messages);
+    let said = plain_messages(messages, None);
     let keep = |from_agent: bool, n: usize| -> Vec<usize> {
         let mut idx: Vec<usize> = (0..said.len())
             .filter(|&i| said[i].from_agent == from_agent)
@@ -93,15 +93,37 @@ pub fn render_recent_exchange(session: &str, messages: &[Message], now_ms: u64) 
 }
 
 /// Every plain-text message in `messages`, in order, with who said it and when.
-fn plain_messages(messages: &[Message]) -> Vec<Said> {
+fn plain_messages(
+    messages: &[Message],
+    reply: Option<&ouro_sense_host::runner::ReplyTo>,
+) -> Vec<Said> {
     let mut out = Vec::new();
     let mut turn_at: Option<u64> = None;
-    for m in messages {
-        if m.removed.is_some() || !m.tool_uses().is_empty() {
+    for (index, m) in messages.iter().enumerate() {
+        if m.removed.is_some() {
             continue;
         }
         let context = turn_context_of(m);
         let skip = usize::from(context.is_some());
+        if let Some(room) = reply
+            && index > 0
+            && m.role == Role::User
+            && m.content
+                .iter()
+                .any(|b| matches!(b, ContentBlock::ToolResult { .. }))
+        {
+            for _ in crate::deliveries(&messages[index - 1..=index])
+                .iter()
+                .filter(|sent| sent.is_to(&room.sense, &room.conversation_id))
+            {
+                out.push(Said {
+                    from_agent: true,
+                    who: "you".into(),
+                    at_ms: turn_at,
+                    text: String::new(),
+                });
+            }
+        }
         if m.content.iter().any(|b| {
             matches!(
                 b,
@@ -119,7 +141,12 @@ fn plain_messages(messages: &[Message]) -> Vec<Said> {
                 _ => None,
             })
             .collect();
-        let text = one_line(&text.join(" "));
+        let words = text.join(" ");
+        let text = one_line(if m.role == Role::User {
+            spoken(&words)
+        } else {
+            &words
+        });
         match m.role {
             Role::User => {
                 let evidence = context.map(evidence_of).unwrap_or_default();
@@ -131,6 +158,18 @@ fn plain_messages(messages: &[Message]) -> Vec<Said> {
                         at_ms: turn_at,
                         text,
                     });
+                }
+
+                /// Owed messages arrive quoted before the new message. They are listed separately from
+                /// the journal and must never be attributed to the person who just spoke.
+                fn spoken(text: &str) -> &str {
+                    if text.starts_with("[harness: recovery]") {
+                        return "";
+                    }
+                    if text.starts_with("[harness: owed]") {
+                        return text.split_once("\n\n").map_or("", |(_, body)| body);
+                    }
+                    text
                 }
             }
             Role::Assistant if !is_silent_reply(&text) => {
@@ -161,31 +200,29 @@ pub(crate) fn turn_taking(
     agent: &str,
     now: u64,
 ) -> (String, Vec<String>) {
-    let mut said = plain_messages(history);
-    if !req.clean_context && !req.message.trim().is_empty() {
+    let mut said = plain_messages(history, req.reply_to.as_ref());
+    let current = spoken(&req.message);
+    if !req.clean_context && !current.trim().is_empty() {
         said.push(Said {
             from_agent: false,
             who: one_line(req.sender_name.as_deref().unwrap_or("someone")),
             at_ms: Some(now),
-            text: one_line(&req.message),
+            text: one_line(current),
         });
     }
     let mut questions = Vec::new();
-    let mut unanswered = 0;
-    for s in &said {
+    let recent_start = said.len().saturating_sub(20);
+    let mut unanswered: usize = 0;
+    for (index, s) in said.iter().enumerate() {
         if s.from_agent {
             questions
                 .retain(|(_, target): &(&Said, &str)| *target != "you" && *target != "the room");
-            unanswered += 1;
+            unanswered += usize::from(index >= recent_start);
             continue;
         }
-        unanswered = 0;
         questions.retain(|(ask, target)| {
             !target.eq_ignore_ascii_case(&s.who) && (*target != "the room" || ask.who == s.who)
         });
-        if !s.text.contains(['?', '？']) {
-            continue;
-        }
         let addressed = |name: &str| {
             let name = name.trim().to_lowercase();
             let text = s.text.to_lowercase();
@@ -193,7 +230,10 @@ pub(crate) fn turn_taking(
                 && text.match_indices(&name).any(|(i, _)| {
                     let before = text[..i].trim();
                     let after = &text[i + name.len()..];
-                    (before.is_empty() || before.ends_with('@') || before == "hey" || after == "?")
+                    (before.is_empty()
+                        || before.ends_with('@')
+                        || before == "hey"
+                        || (after == "?" && before.ends_with(',')))
                         && !after.starts_with(char::is_alphanumeric)
                 })
         };
@@ -211,6 +251,14 @@ pub(crate) fn turn_taking(
                 .find(|name| addressed(name))
                 .unwrap_or("the room")
         };
+        if target == "you" {
+            unanswered = 0;
+        } else if target == "the room" && !s.text.contains(['?', '？']) {
+            unanswered = unanswered.saturating_sub(1);
+        }
+        if !s.text.contains(['?', '？']) {
+            continue;
+        }
         questions.push((s, target));
     }
     let owed: Vec<String> = questions
@@ -236,7 +284,7 @@ pub(crate) fn turn_taking(
             format!("{} asked {}{age}{cue}", s.who, one_line(target))
         },
     );
-    let recent = &said[said.len().saturating_sub(20)..];
+    let recent = &said[recent_start..];
     let yours = recent.iter().filter(|s| s.from_agent).count();
     (
         format!(
@@ -307,6 +355,36 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "not json").unwrap();
         assert!(chat_history(&arc, dir.path(), "teams:c").is_err());
+    }
+
+    #[test]
+    fn room_estimate_keeps_unanswered_questions_but_not_duplicated_harness_quotes() {
+        use ouro_sense_host::identity::{GroupChat, Participant};
+        let mut req = crate::TurnRequest::new("teams:club", "Pat, your turn?");
+        req.group = Some(GroupChat {
+            name: None,
+            participants: vec![Participant {
+                handle: "Pat".into(),
+                friend: None,
+            }],
+        });
+        req.sender_name = Some("Sam".into());
+        let mut history = vec![inbound("Pat", t0(), "just reading"); 19];
+        history.push(Message::assistant_text("Does anyone need a copy?"));
+        let (room, _) = turn_taking(&history, &req, "Blue", t0());
+        assert!(
+            room.contains("you said 1 of last 20; 1 of yours went unanswered"),
+            "{room}"
+        );
+        req.message =
+            "[harness: owed] Before the message below, ...\n  > Blue, what time?\n\nThanks".into();
+        assert!(turn_taking(&history, &req, "Blue", t0()).1.is_empty());
+        req.message = "Who has a copy?".into();
+        assert!(
+            turn_taking(&history, &req, "Blue", t0())
+                .0
+                .contains("asked the room")
+        );
     }
 
     #[test]

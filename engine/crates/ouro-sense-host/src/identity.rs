@@ -95,14 +95,22 @@ impl Participant {
     }
 }
 
-/// The group an inbound came from, or `None` when the sense did not mark it `is_group`.
+/// The group an inbound came from, including the native group kinds on Telegram and Teams.
 pub fn group_chat(
     directory: &dyn FriendDirectory,
     transport: &str,
     tenant: Option<&str>,
     meta: &serde_json::Value,
 ) -> Option<GroupChat> {
-    if meta.get("is_group").and_then(serde_json::Value::as_bool) != Some(true) {
+    if meta.get("is_group").and_then(serde_json::Value::as_bool) != Some(true)
+        && !(transport == "telegram"
+            && matches!(meta["chat_type"].as_str(), Some("group" | "supergroup")))
+        && !(transport == "teams"
+            && matches!(
+                meta["conversation_type"].as_str(),
+                Some("groupChat" | "channel")
+            ))
+    {
         return None;
     }
     let mut participants: Vec<Participant> = Vec::new();

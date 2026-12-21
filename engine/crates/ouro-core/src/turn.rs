@@ -93,6 +93,8 @@ pub struct TurnConfig {
     pub waiting: Option<Waiting>,
     /// The address bound by the host, never taken from the model's tool input.
     pub chat: Option<serde_json::Value>,
+    /// Only a host providing the built-in terminal action opts in to silent completion.
+    pub rest_enabled: bool,
 }
 
 impl TurnConfig {
@@ -117,6 +119,7 @@ impl TurnConfig {
             max_parallel_reads: DEFAULT_MAX_PARALLEL_READS,
             waiting: None,
             chat: None,
+            rest_enabled: false,
         }
     }
 }
@@ -5647,7 +5650,8 @@ fn drive(
         let response_res = match dctx.observer.on_delta.as_deref_mut() {
             Some(cb) => {
                 let mut emitted_this_step = false;
-                let resp = collect_response_streaming(stream, |chunk| {
+                let mut pending = String::new();
+                let mut emit = |chunk: &str| {
                     if !emitted_this_step {
                         if emitted_prior_step && !joins_previous {
                             cb("\n\n");
@@ -5655,7 +5659,23 @@ fn drive(
                         emitted_this_step = true;
                     }
                     cb(chunk);
+                };
+                // Every step may be silent, even after the chat has seen a progress update.
+                let mut checking = cfg.rest_enabled && !joins_previous;
+                let resp = collect_response_streaming(stream, |chunk| {
+                    if checking {
+                        pending.push_str(chunk);
+                        if !crate::may_become_silent(&pending) {
+                            checking = false;
+                            emit(&pending);
+                        }
+                    } else {
+                        emit(chunk);
+                    }
                 });
+                if checking && resp.is_ok() && !crate::is_silent_reply(&pending) {
+                    emit(&pending);
+                }
                 if resp.is_ok() && emitted_this_step {
                     emitted_prior_step = true;
                 }
@@ -5690,7 +5710,7 @@ fn drive(
             message.id = Some(format!("step_{}", random_hex(deps.rng, 8)));
         }
         // Only a deliberate marker becomes a call. Preserve the blank-response retry below.
-        let can_rest = request.tools.iter().any(|t| t.name == "rest");
+        let can_rest = cfg.rest_enabled;
         if can_rest
             && !continuing
             && stop == StopReason::EndTurn
@@ -6296,7 +6316,11 @@ fn process_calls(
             let raw_executor_failed = out.is_error;
             let content = settle(deps, cfg, &member.call, out, &member.context, &mut results);
             // Redacting the receipt in a post hook doesn't undo a successful rest or tapback.
-            if calls.len() == 1 && member.call.name == "rest" && !raw_executor_failed {
+            if cfg.rest_enabled
+                && calls.len() == 1
+                && member.call.name == "rest"
+                && !raw_executor_failed
+            {
                 return CallStep {
                     step: Step::Rested(results),
                     forced_disposition,
