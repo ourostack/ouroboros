@@ -14,7 +14,7 @@ use ouro_sense_host::host::Host;
 use ouro_sense_sdk::transport::{Connection, duplex};
 use ouro_sense_sdk::{
     Capabilities, ClientConfig, ContentBlock, DeliveryReceipt, InboundParams, NullSink,
-    OutboundParams, RpcError, SenseClient, SenseHandler,
+    OutboundParams, ReactionParams, RpcError, SenseClient, SenseHandler,
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -74,6 +74,7 @@ fn bundle(dir: &Path) -> PathBuf {
 #[derive(Default)]
 struct Outbox {
     sent: Mutex<Vec<(String, String)>>,
+    reactions: Mutex<Vec<ReactionParams>>,
     arrived: Condvar,
 }
 
@@ -97,6 +98,14 @@ impl Outbox {
 }
 
 impl SenseHandler for Outbox {
+    fn reaction(&self, params: ReactionParams) -> Result<DeliveryReceipt, RpcError> {
+        self.reactions.lock().unwrap().push(params);
+        Ok(DeliveryReceipt {
+            external_message_id: "tap-1".into(),
+            delivered_at: 1_000,
+        })
+    }
+
     fn outbound(&self, params: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
         let mut sent = self.sent.lock().unwrap();
         sent.push((params.conversation_id, params.text));
@@ -214,13 +223,50 @@ fn connect(host: &Host, token: &str, outbox: Arc<Outbox>) -> SenseClient {
         Ok(plugin_end)
     };
     let plugin = SenseClient::start(
-        ClientConfig::new("imessage", token, Capabilities::default()),
+        ClientConfig::new(
+            "imessage",
+            token,
+            Capabilities {
+                reactions: true,
+                ..Default::default()
+            },
+        ),
         Arc::new(connector),
         outbox,
         Arc::new(NullSink),
     );
     assert!(plugin.wait_connected(WAIT));
     plugin
+}
+
+#[test]
+fn rest_reacts_only_to_the_inbound_message_and_never_sends_text() {
+    let world = World::new();
+    for (id, sender) in [("first", FAMILY_PHONE), ("second", "+15550100001")] {
+        let p = InboundParams {
+            idempotency_key: id.into(),
+            transport: "imessage".into(),
+            conversation_id: "club".into(),
+            thread_id: None,
+            sender_external_id: sender.into(),
+            sent_at: 1_000,
+            content_blocks: vec![ContentBlock::Text {
+                text: r#"/tool rest {"reason":"already answered","react":"heart"}"#.into(),
+            }],
+            attachments: vec![],
+            transport_meta: json!({"message_id":id}),
+        };
+        let plugin = world.plugin.as_ref().unwrap();
+        assert!(plugin.send_inbound(&p).unwrap().accepted);
+        assert!(world.daemon.sense_host().unwrap().wait_idle(WAIT));
+        assert!(plugin.send_inbound(&p).unwrap().duplicate);
+    }
+    assert!(world.outbox.sent().is_empty(), "{:?}", world.outbox.sent());
+    let reactions = world.outbox.reactions.lock().unwrap();
+    assert_eq!(reactions.len(), 1);
+    assert_eq!(reactions[0].conversation_id, "club");
+    assert_eq!(reactions[0].target_external_id, "first");
+    assert_eq!(reactions[0].name, "heart");
 }
 
 /// A daemon serving the Control API, with an `imessage` plugin connected to its sense host.

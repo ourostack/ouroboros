@@ -194,6 +194,136 @@ fn rest_ends_the_turn_and_other_sessions_can_see_why() {
 }
 
 #[test]
+fn malformed_or_blocked_rest_does_not_end_the_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let d = Daemon::open(&root).unwrap();
+    for (session, input) in [
+        ("empty", json!({"reason":"   "})),
+        ("other", json!({"reason":"ok", "conversation_id":"another"})),
+    ] {
+        let req = TurnRequest::new(session, &format!("/tool rest {input}"));
+        let report = d.run_turn(&req, &SyntheticModel).unwrap();
+        assert_eq!(report.steps, 2);
+        assert!(!ouro_core::is_silent_reply(&report.text));
+        assert!(
+            d.arc_store()
+                .unwrap()
+                .get_side_effect(&format!("rest:{}", report.inbound_key))
+                .unwrap()
+                .is_none()
+        );
+    }
+    write(&root, "hooks.json", &json!({"hooks":[{"event":"preToolUse","matcher":"rest","action":{"decision":"block","reason":"blocked for test"}}]}).to_string());
+    let report = d
+        .run_turn(
+            &TurnRequest::new("blocked", r#"/tool rest {"reason":"listening"}"#),
+            &SyntheticModel,
+        )
+        .unwrap();
+    assert!(report.text.contains("blocked for test"), "{}", report.text);
+}
+
+#[test]
+fn a_group_rest_names_the_question_still_owed_even_when_someone_else_speaks() {
+    use ouro_sense_host::identity::{GroupChat, Participant};
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    let model = ouro_mind::testing::ScriptedModel::new(Box::new(|_, _| {
+        Ok(vec![
+            ouro_core::ModelEvent::Block(ContentBlock::tool_use(
+                "listen",
+                "rest",
+                json!({"reason":"listening"}),
+            )),
+            ouro_core::ModelEvent::Stop(ouro_core::StopReason::ToolUse),
+        ])
+    }));
+    let mut req = TurnRequest::new("imessage:club", "Agent, can you bring the book?");
+    req.transport = Some("imessage".into());
+    req.sender_name = Some("Sam".into());
+    req.group = Some(GroupChat {
+        name: Some("Book club".into()),
+        participants: vec![Participant {
+            handle: OWNER.into(),
+            friend: Some(("Pat".into(), "pat".into())),
+        }],
+    });
+    d.run_turn(&req, &model).unwrap();
+    clock.advance(4 * MIN);
+    req.message = "Pat, did you read it?".into();
+    d.run_turn(&req, &model).unwrap();
+    let requests = model.requests();
+    assert_eq!(requests.len(), 2);
+    let own = turn_context(&requests[0]);
+    assert!(
+        own.contains("Sam asked you") && own.contains("owed"),
+        "{own}"
+    );
+    let next = turn_context(&requests[1]);
+    assert!(
+        next.contains("Sam asked Pat") && next.contains("not you"),
+        "{next}"
+    );
+    assert!(
+        next.contains("you said 0 of last 2") && next.contains("1 owed by you"),
+        "{next}"
+    );
+    assert!(next.contains("bring the book"), "{next}");
+    let ContentBlock::ToolResult { content, .. } = &requests[1].messages[2].content[0] else {
+        panic!()
+    };
+    assert!(
+        content.contains("still owed") && content.contains("bring the book"),
+        "{content}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn rest_hook_receives_the_bound_chat_and_the_decision_even_without_a_tapback_transport() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let log = root.join("seen.json");
+    write(
+        &root,
+        "hooks.json",
+        &json!({"hooks":[{"event":"postToolUse","matcher":"rest",
+        "action":{"command":"/bin/sh","args":["-c","cat > \"$1\"","hook",log]}}]})
+        .to_string(),
+    );
+    let d = Daemon::open(&root).unwrap();
+    let mut req = TurnRequest::new(
+        "imessage:club",
+        r#"/tool rest {"reason":"listening","react":"heart"}"#,
+    );
+    req.transport = Some("imessage".into());
+    req.reply_to = Some(ouro_sense_host::runner::ReplyTo {
+        sense: "imessage".into(),
+        conversation_id: "club".into(),
+        message_id: Some("one".into()),
+    });
+    let report = d.run_turn(&req, &SyntheticModel).unwrap();
+    assert!(ouro_core::is_silent_reply(&report.text));
+    let hook: serde_json::Value = serde_json::from_slice(&std::fs::read(log).unwrap()).unwrap();
+    assert_eq!(hook["session_id"], "imessage:club");
+    assert_eq!(hook["chat"]["conversation_id"], "club");
+    assert_eq!(hook["chat"]["sense"], "imessage");
+    assert_eq!(
+        hook["tool_input"],
+        json!({"reason":"listening", "react":"heart"})
+    );
+    assert!(
+        hook["tool_response"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("not sent")
+    );
+}
+
+#[test]
 fn a_scheduled_check_sees_the_apology_another_session_already_sent() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
