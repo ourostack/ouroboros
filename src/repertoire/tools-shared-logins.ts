@@ -57,7 +57,7 @@ export const sharedLoginToolDefinitions: ToolDefinition[] = [
     },
     summaryKeys: ["login"],
     riskProfile: { mutates: "none", risk: "low", reason: "reads logins shared with the agent; changes nothing" },
-    ax: { id: "tool:shared_login", group: "turn-vault", when: "Pick this when you must sign in to a site with an account a person shared with you, such as their GitHub or npm, or to see which logins they shared.", effect: "read", idempotent: true, errors: [
+    ax: { id: "tool:shared_login", group: "turn-vault", when: "Pick this to sign in to a site with an account a person shared with you, such as their GitHub or npm, or to see which logins they shared.", effect: "read", idempotent: true, errors: [
       { code: "guardrail-blocked", means: "The trust guardrail stopped the call: only the agent's family may read shared logins.", fix: "Don't retry here; tell the person this needs a family member, or another conversation." },
       { code: "shared-logins-not-set-up", means: "The agent's vault lacks the items that name its own Bitwarden account; the text names which.", fix: "Save the items the text names with credential_store if you hold their values; otherwise ask the person for the account's email, master password and API key." },
       { code: "shared-login-not-found", means: "No shared login has that name or host; the text lists what is shared.", fix: "Retry with a name or host from the list, or ask the person to share the login you need." },
