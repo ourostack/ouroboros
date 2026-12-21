@@ -1,0 +1,36 @@
+{
+  "note": "The agent's own sent message coming back.",
+  "webhook": {
+    "type": "new-message",
+    "data": {
+      "guid": "me-1",
+      "isFromMe": true,
+      "dateCreated": 1766275200000,
+      "handle": {
+        "address": "+1 (555) 010-0100"
+      },
+      "chats": [
+        {
+          "guid": "iMessage;-;+15550100",
+          "participants": [
+            {
+              "address": "+15550100"
+            }
+          ]
+        }
+      ],
+      "text": "on my way",
+      "attachments": [],
+      "associatedMessageGuid": null,
+      "associatedMessageType": null,
+      "dateEdited": null,
+      "dateRetracted": null,
+      "itemType": 0,
+      "groupActionType": 0,
+      "hasPayloadData": false
+    }
+  },
+  "expect": {
+    "outcome": "ignored"
+  }
+}

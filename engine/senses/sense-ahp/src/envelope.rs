@@ -4,6 +4,7 @@
 use ahp_types::state::{Message, MessageAttachment, MessageEmbeddedResourceAttachment};
 use base64::Engine as _;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+use ouro_sense_sdk::media::{extension_for_mime, sniff_mime};
 use ouro_sense_sdk::{AttachmentRef, ContentBlock, InboundParams};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -24,20 +25,6 @@ pub const QUEUE_MODE: &str = "queue";
 pub const MAX_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
 /// How many attachments of one message are staged; the rest are noted as not forwarded.
 pub const MAX_ATTACHMENTS: usize = 10;
-/// The types staged: the ones the host's default media policy accepts.
-const ALLOWED_MIMES: &[&str] = &[
-    "image/jpeg",
-    "image/png",
-    "image/gif",
-    "image/webp",
-    "image/heic",
-    "application/pdf",
-    "text/plain",
-    "audio/mpeg",
-    "audio/mp4",
-    "audio/wav",
-    "video/mp4",
-];
 /// Types whose first bytes say what they are; the host checks these too.
 const SNIFFED_MIMES: &[&str] = &[
     "image/jpeg",
@@ -46,11 +33,6 @@ const SNIFFED_MIMES: &[&str] = &[
     "image/webp",
     "image/heic",
     "application/pdf",
-];
-/// ISO media brands of HEIC/HEIF images. Other `ftyp` files (MP4, M4A, MOV, AVIF) are not
-/// images the host can show as HEIC.
-const HEIC_BRANDS: &[&[u8]] = &[
-    b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"hevm", b"hevs", b"mif1", b"msf1",
 ];
 /// Standard base64, with or without padding.
 const BASE64: GeneralPurpose = GeneralPurpose::new(
@@ -190,8 +172,8 @@ pub struct PromptSource<'a> {
 
 /// Builds the Sense Protocol inbound for one accepted prompt. Sender identity is only
 /// `transport` and `sender_external_id`; peer attribution rides along as evidence in
-/// `transport_meta`. The prompt's words come first; each attachment that was not forwarded
-/// adds a line saying so, and staged ones travel as `attachments` without their data.
+/// `transport_meta`. Staged attachments travel as `attachments` without their data; the ones
+/// not forwarded go as `attachment_errors`, which the host tells the model.
 pub fn inbound_for(
     source: &PromptSource<'_>,
     message: &Message,
@@ -249,12 +231,6 @@ pub fn inbound_for(
     if !prompt.text.trim().is_empty() {
         content_blocks.push(ContentBlock::Text { text: prompt.text });
     }
-    content_blocks.extend(
-        attachments
-            .notes()
-            .into_iter()
-            .map(|text| ContentBlock::Text { text }),
-    );
     InboundParams {
         idempotency_key: key,
         transport: crate::TRANSPORT.into(),
@@ -291,15 +267,6 @@ pub struct Skipped {
 }
 
 impl Attachments {
-    /// What the model reads about each attachment that was not forwarded, so it knows the
-    /// person attached something it cannot see.
-    pub fn notes(&self) -> Vec<String> {
-        self.skipped
-            .iter()
-            .map(|s| format!("[attachment \"{}\" not forwarded: {}]", s.label, s.reason))
-            .collect()
-    }
-
     /// Why a prompt with no words is refused: none of its attachments could be forwarded.
     pub fn refusal(&self) -> String {
         if self.skipped.is_empty() {
@@ -474,7 +441,7 @@ fn display_name(label: &str) -> Option<String> {
 }
 
 fn resolve_mime(declared: &str, label: &str, bytes: &[u8]) -> Result<String, String> {
-    let mime = match sniff(bytes) {
+    let mime = match sniff_mime(&bytes[..bytes.len().min(16)]) {
         Some(found) => found.to_string(),
         None => {
             let declared = normalize_mime(declared);
@@ -489,11 +456,7 @@ fn resolve_mime(declared: &str, label: &str, bytes: &[u8]) -> Result<String, Str
             claimed
         }
     };
-    if ALLOWED_MIMES.contains(&mime.as_str()) {
-        Ok(mime)
-    } else {
-        Err(format!("its type {mime} is not supported"))
-    }
+    Ok(mime)
 }
 
 fn normalize_mime(declared: &str) -> String {
@@ -511,61 +474,12 @@ fn normalize_mime(declared: &str) -> String {
 }
 
 /// The type the first bytes show, for the types that have a signature.
-fn sniff(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
-        Some("image/png")
-    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        Some("image/jpeg")
-    } else if bytes.starts_with(b"GIF8") {
-        Some("image/gif")
-    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        Some("image/webp")
-    } else if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" && HEIC_BRANDS.contains(&&bytes[8..12]) {
-        Some("image/heic")
-    } else if bytes.starts_with(b"%PDF") {
-        Some("application/pdf")
-    } else {
-        None
-    }
-}
-
+/// The type a name's extension says, `application/octet-stream` when it names none.
 fn mime_for_extension(name: &str) -> &'static str {
-    let ext = Path::new(name)
+    Path::new(name)
         .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    match ext.as_str() {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "heic" | "heif" => "image/heic",
-        "pdf" => "application/pdf",
-        "txt" => "text/plain",
-        "mp3" => "audio/mpeg",
-        "m4a" => "audio/mp4",
-        "wav" => "audio/wav",
-        "mp4" => "video/mp4",
-        _ => "application/octet-stream",
-    }
-}
-
-fn extension_for_mime(mime: &str) -> &'static str {
-    match mime {
-        "image/png" => "png",
-        "image/jpeg" => "jpg",
-        "image/gif" => "gif",
-        "image/webp" => "webp",
-        "image/heic" => "heic",
-        "application/pdf" => "pdf",
-        "text/plain" => "txt",
-        "audio/mpeg" => "mp3",
-        "audio/mp4" => "m4a",
-        "audio/wav" => "wav",
-        "video/mp4" => "mp4",
-        _ => "bin",
-    }
+        .and_then(|e| ouro_sense_sdk::media::mime_for_extension(&e.to_string_lossy()))
+        .unwrap_or("application/octet-stream")
 }
 
 /// `<hash>-<label>`, keeping only ASCII letters, digits, `.`, `-` and `_` of the label (at most
@@ -919,17 +833,20 @@ mod tests {
                 embedded("fake.png", "", b"not a picture"),
                 Err("its content is not the image/png it claims to be"),
             ),
-            (
-                embedded("clip.heic", "image/heic", mp4),
-                Err("its content is not the image/heic it claims to be"),
-            ),
+            // The bytes win over the label: this is a video.
+            (embedded("clip.heic", "image/heic", mp4), Ok("video/mp4")),
+            // Any type is staged: the agent gets its path to open it.
             (
                 embedded("a.zip", "application/zip", b"PK\x03\x04"),
-                Err("its type application/zip is not supported"),
+                Ok("application/zip"),
             ),
             (
                 embedded("blob", "", b"\x01\x02"),
-                Err("its type application/octet-stream is not supported"),
+                Ok("application/octet-stream"),
+            ),
+            (
+                embedded("IMG_0524.mov", "", b"\0\0\0\x14ftypqt  \0\0\0\0"),
+                Ok("video/quicktime"),
             ),
         ];
         for (att, want) in cases {
@@ -1022,21 +939,15 @@ mod tests {
         );
         assert!(!dir.path().join("staging").exists());
 
-        // With words, the prompt goes ahead and the model is told what it cannot see.
+        // With words, the prompt goes ahead and the host tells the model what it cannot see.
         let m = with_attachments("what is in these?", vec![embedded("big", "", &big)]);
         let staged = stager.stage(&m);
         let p = inbound_for(&source("t2", false, false), &m, &staged);
         assert_eq!(
             p.content_blocks,
-            vec![
-                ContentBlock::Text {
-                    text: "what is in these?".into()
-                },
-                ContentBlock::Text {
-                    text: "[attachment \"big\" not forwarded: it is larger than the 64-byte limit]"
-                        .into()
-                },
-            ]
+            vec![ContentBlock::Text {
+                text: "what is in these?".into()
+            }]
         );
         assert_eq!(
             p.transport_meta["attachment_errors"],
@@ -1092,7 +1003,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let staged = Stager::new(Some(dir.path().to_path_buf())).stage(&with_attachments(
             "x",
-            vec![embedded("\n", "application/zip", b"PK")],
+            vec![embedded("\n", "image/png", b"PK")],
         ));
         assert_eq!(staged.skipped[0].label, "embeddedResource");
     }

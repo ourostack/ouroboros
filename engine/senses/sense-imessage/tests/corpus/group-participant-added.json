@@ -1,0 +1,43 @@
+{
+  "note": "BlueBubbles' own participant-added event, sent to a webhook subscribed to every event.",
+  "webhook": {
+    "type": "participant-added",
+    "data": {
+      "guid": "grp-2",
+      "isFromMe": false,
+      "dateCreated": 1766275200000,
+      "handle": {
+        "address": "+1 (555) 010-0100"
+      },
+      "chats": [
+        {
+          "guid": "iMessage;+;chat123456789",
+          "displayName": "Dinner crew",
+          "participants": [
+            {
+              "address": "+15550100"
+            },
+            {
+              "address": "+15550101"
+            },
+            {
+              "address": "sam@example.com"
+            }
+          ]
+        }
+      ],
+      "text": null,
+      "attachments": [],
+      "associatedMessageGuid": null,
+      "associatedMessageType": null,
+      "dateEdited": null,
+      "dateRetracted": null,
+      "itemType": 1,
+      "groupActionType": 0,
+      "hasPayloadData": false
+    }
+  },
+  "expect": {
+    "outcome": "ignored"
+  }
+}

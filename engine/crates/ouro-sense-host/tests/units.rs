@@ -569,7 +569,7 @@ fn att(handle: &str, mime: &str, path: String) -> AttachmentRef {
 }
 
 #[test]
-fn media_validation_checks_handle_size_content_and_location() {
+fn media_validation_checks_handle_content_and_location() {
     let dir = tempfile::tempdir().unwrap();
     let mut policy = MediaPolicy::new(dir.path());
     policy.max_bytes = 100;
@@ -582,7 +582,10 @@ fn media_validation_checks_handle_size_content_and_location() {
     )
     .unwrap();
     assert!(ok.vlm_safe && ok.describe().contains("attachment:dm:1"));
-    assert!(!ok.describe().contains(&jpeg));
+    assert!(
+        ok.describe().contains(" at "),
+        "the agent is told where the file is"
+    );
 
     let big = staged(
         dir.path(),
@@ -592,12 +595,11 @@ fn media_validation_checks_handle_size_content_and_location() {
     let mut a = att("attachment:dm:2", "image/jpeg", big);
     a.bytes = 80;
     let m = validate(&policy, "dm", &a).unwrap();
-    assert!(!m.vlm_safe && m.describe().contains("not viewable as-is"));
+    assert!(!m.vlm_safe);
+    // A received file is never refused for its size or type: a long phone video still arrives.
     a.bytes = 500;
-    assert!(matches!(
-        validate(&policy, "dm", &a),
-        Err(MediaError::TooLarge { .. })
-    ));
+    a.mime = "video/quicktime".into();
+    assert!(validate(&policy, "dm", &a).is_ok());
 
     assert!(matches!(
         validate(

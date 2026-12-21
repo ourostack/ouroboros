@@ -22,7 +22,7 @@ fn bytes_tell_audio_from_images() {
         (ftyp(b"heic"), Some("image/heic")),
         (ftyp(b"mif1"), Some("image/heic")),
         (ftyp(b"mp42"), Some("video/mp4")),
-        (ftyp(b"qt  "), None),
+        (ftyp(b"qt  "), Some("video/quicktime")),
         (b"\x00\x00\x00\x1cftypM4".to_vec(), None),
         (b"caff\x00\x01\x00\x00".to_vec(), Some("audio/x-caf")),
         (b"OggS\x00\x02".to_vec(), Some("audio/ogg")),
@@ -57,6 +57,10 @@ fn extensions_and_types_map_both_ways() {
         ("amr", "audio/amr"),
         ("heif", "image/heic"),
         ("JPEG", "image/jpeg"),
+        ("MOV", "video/quicktime"),
+        ("webm", "video/webm"),
+        ("3gp", "video/3gpp"),
+        ("vcf", "text/vcard"),
     ] {
         assert_eq!(mime_for_extension(ext), Some(mime), "{ext}");
     }

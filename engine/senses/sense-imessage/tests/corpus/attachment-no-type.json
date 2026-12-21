@@ -1,0 +1,50 @@
+{
+  "note": "An attachment BlueBubbles sends without a mimeType.",
+  "webhook": {
+    "type": "new-message",
+    "data": {
+      "guid": "raw-1",
+      "isFromMe": false,
+      "dateCreated": 1766275200000,
+      "handle": {
+        "address": "+1 (555) 010-0100"
+      },
+      "chats": [
+        {
+          "guid": "iMessage;-;+15550100",
+          "participants": [
+            {
+              "address": "+15550100"
+            }
+          ]
+        }
+      ],
+      "text": "￼",
+      "attachments": [
+        {
+          "guid": "att-raw",
+          "mimeType": null,
+          "transferName": "Untitled",
+          "totalBytes": 100,
+          "uti": "public.data"
+        }
+      ],
+      "associatedMessageGuid": null,
+      "associatedMessageType": null,
+      "dateEdited": null,
+      "dateRetracted": null,
+      "itemType": 0,
+      "groupActionType": 0,
+      "hasPayloadData": false
+    }
+  },
+  "expect": {
+    "outcome": "inbound",
+    "attachments": [
+      [
+        "application/octet-stream",
+        "Untitled"
+      ]
+    ]
+  }
+}

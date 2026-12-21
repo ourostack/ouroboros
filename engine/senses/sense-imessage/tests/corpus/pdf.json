@@ -1,0 +1,50 @@
+{
+  "note": "A PDF.",
+  "webhook": {
+    "type": "new-message",
+    "data": {
+      "guid": "pdf-1",
+      "isFromMe": false,
+      "dateCreated": 1766275200000,
+      "handle": {
+        "address": "+1 (555) 010-0100"
+      },
+      "chats": [
+        {
+          "guid": "iMessage;-;+15550100",
+          "participants": [
+            {
+              "address": "+15550100"
+            }
+          ]
+        }
+      ],
+      "text": "￼",
+      "attachments": [
+        {
+          "guid": "att-pdf",
+          "mimeType": "application/pdf",
+          "transferName": "Lease.pdf",
+          "totalBytes": 4096,
+          "uti": "com.adobe.pdf"
+        }
+      ],
+      "associatedMessageGuid": null,
+      "associatedMessageType": null,
+      "dateEdited": null,
+      "dateRetracted": null,
+      "itemType": 0,
+      "groupActionType": 0,
+      "hasPayloadData": false
+    }
+  },
+  "expect": {
+    "outcome": "inbound",
+    "attachments": [
+      [
+        "application/pdf",
+        "Lease.pdf"
+      ]
+    ]
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "note": "A typing indicator.",
+  "webhook": {
+    "type": "typing-indicator",
+    "data": {
+      "display": true,
+      "guid": "iMessage;-;+15550100"
+    }
+  },
+  "expect": {
+    "outcome": "ignored"
+  }
+}

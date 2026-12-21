@@ -1,0 +1,50 @@
+{
+  "note": "An iPhone video: QuickTime .MOV.",
+  "webhook": {
+    "type": "new-message",
+    "data": {
+      "guid": "mov-1",
+      "isFromMe": false,
+      "dateCreated": 1766275200000,
+      "handle": {
+        "address": "+1 (555) 010-0100"
+      },
+      "chats": [
+        {
+          "guid": "iMessage;-;+15550100",
+          "participants": [
+            {
+              "address": "+15550100"
+            }
+          ]
+        }
+      ],
+      "text": "￼",
+      "attachments": [
+        {
+          "guid": "att-mov",
+          "mimeType": "video/quicktime",
+          "transferName": "IMG_0524.MOV",
+          "totalBytes": 10184,
+          "uti": "com.apple.quicktime-movie"
+        }
+      ],
+      "associatedMessageGuid": null,
+      "associatedMessageType": null,
+      "dateEdited": null,
+      "dateRetracted": null,
+      "itemType": 0,
+      "groupActionType": 0,
+      "hasPayloadData": false
+    }
+  },
+  "expect": {
+    "outcome": "inbound",
+    "attachments": [
+      [
+        "video/quicktime",
+        "IMG_0524.MOV"
+      ]
+    ]
+  }
+}

@@ -20,22 +20,6 @@ use std::time::Duration;
 pub const TRANSPORT: &str = "teams";
 const FILE_DOWNLOAD_INFO: &str = "application/vnd.microsoft.teams.file.download.info";
 
-/// Media types the sense will stage by default.
-pub const DEFAULT_MIME_ALLOWLIST: &[&str] = &[
-    "image/png",
-    "image/jpeg",
-    "image/gif",
-    "image/webp",
-    "application/pdf",
-    "text/plain",
-    "text/markdown",
-    "text/csv",
-    "application/json",
-    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-];
-
 /// A stable per-activity key: the activity id when present, else a hash of what identifies it.
 pub fn activity_key(act: &Activity) -> String {
     match act.id.as_deref().filter(|s| !s.is_empty()) {
@@ -388,33 +372,10 @@ fn normalize_mime(raw: &str) -> String {
     }
 }
 
-/// Sniffs concrete image/PDF MIME types from magic bytes so Teams' wildcard `image/*` or
-/// mislabeled inline attachments reach the vision pipeline with accurate MIME types.
-pub fn detect_mime_from_bytes(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
-        Some("image/png")
-    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        Some("image/jpeg")
-    } else if bytes.starts_with(b"GIF8") {
-        Some("image/gif")
-    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        Some("image/webp")
-    } else if bytes.starts_with(b"%PDF") {
-        Some("application/pdf")
-    } else {
-        None
-    }
-}
-
-fn extension_for_mime(mime: &str) -> Option<&'static str> {
-    match mime {
-        "image/png" => Some("png"),
-        "image/jpeg" => Some("jpg"),
-        "image/gif" => Some("gif"),
-        "image/webp" => Some("webp"),
-        "application/pdf" => Some("pdf"),
-        _ => None,
-    }
+/// The type the bytes show, so Teams' wildcard `image/*` or a mislabeled attachment reaches
+/// the agent with its true type.
+fn detect_mime_from_bytes(bytes: &[u8]) -> Option<&'static str> {
+    ouro_sense_sdk::media::sniff_mime(&bytes[..bytes.len().min(16)])
 }
 
 fn mime_for_extension(ext: &str) -> &'static str {
@@ -423,7 +384,6 @@ fn mime_for_extension(ext: &str) -> &'static str {
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
         "webp" => "image/webp",
-        "pdf" => "application/pdf",
         "txt" => "text/plain",
         "md" => "text/markdown",
         "csv" => "text/csv",
@@ -431,7 +391,9 @@ fn mime_for_extension(ext: &str) -> &'static str {
         "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-        _ => "application/octet-stream",
+        other => {
+            ouro_sense_sdk::media::mime_for_extension(other).unwrap_or("application/octet-stream")
+        }
     }
 }
 
@@ -491,7 +453,6 @@ fn find_attr_value(tag_orig: &str, tag_lower: &str, attr: &str) -> Option<String
 pub struct StagerConfig {
     pub dir: PathBuf,
     pub max_bytes: u64,
-    pub allowed_mimes: Vec<String>,
     pub allow_loopback_http: bool,
 }
 
@@ -500,7 +461,6 @@ impl StagerConfig {
         Self {
             dir,
             max_bytes: 10 * 1024 * 1024,
-            allowed_mimes: DEFAULT_MIME_ALLOWLIST.iter().map(|s| (*s).into()).collect(),
             allow_loopback_http: false,
         }
     }
@@ -540,33 +500,8 @@ impl Stager {
         (refs, errors)
     }
 
-    fn mime_allowed(&self, mime: &str) -> bool {
-        self.cfg
-            .allowed_mimes
-            .iter()
-            .any(|m| m.eq_ignore_ascii_case(mime))
-    }
-
-    fn precheck_allowed(&self, declared: &str, name: &str) -> bool {
-        if self.mime_allowed(declared) {
-            return true;
-        }
-        if declared == "image/*" {
-            return self
-                .cfg
-                .allowed_mimes
-                .iter()
-                .any(|m| m.to_ascii_lowercase().starts_with("image/"));
-        }
-        if (declared.is_empty() || declared == "application/octet-stream")
-            && let Some(ext) = Path::new(name).extension().and_then(|e| e.to_str())
-        {
-            let guessed = mime_for_extension(ext);
-            return self.mime_allowed(guessed);
-        }
-        false
-    }
-
+    /// The type the bytes show, else the first named one (response, then Teams, then the
+    /// name's extension). A named type whose bytes have a signature must show it.
     fn resolve_mime(
         &self,
         declared: &str,
@@ -575,48 +510,34 @@ impl Stager {
         body: &[u8],
     ) -> Result<String, String> {
         if let Some(sniffed) = detect_mime_from_bytes(body) {
-            if self.mime_allowed(sniffed) {
-                return Ok(sniffed.to_string());
-            }
-            return Err(format!("media type {sniffed} is not allowed"));
+            return Ok(sniffed.to_string());
         }
-        if let Some(ct) = response_ct {
-            let norm = normalize_mime(ct);
-            if !norm.is_empty()
-                && norm != "application/octet-stream"
-                && norm != "image/*"
-                && self.mime_allowed(&norm)
-            {
-                return Ok(norm);
-            }
+        let named = |m: &str| !m.is_empty() && m != "application/octet-stream";
+        let response = response_ct.map(normalize_mime).filter(|m| named(m));
+        let claimed = response
+            .or_else(|| named(declared).then(|| declared.to_string()))
+            .unwrap_or_else(|| {
+                let ext = Path::new(name).extension().and_then(|e| e.to_str());
+                mime_for_extension(ext.unwrap_or_default()).to_string()
+            });
+        // Teams' `image/*` wildcard, or a type whose bytes always show it, that the bytes don't.
+        let signed = [
+            "image/*",
+            "image/png",
+            "image/jpeg",
+            "image/gif",
+            "image/webp",
+            "image/heic",
+        ];
+        if signed.contains(&claimed.as_str()) || claimed == "application/pdf" {
+            return Err(format!("its content is not the {claimed} it claims to be"));
         }
-        if !declared.is_empty()
-            && declared != "application/octet-stream"
-            && declared != "image/*"
-            && self.mime_allowed(declared)
-        {
-            return Ok(declared.to_string());
-        }
-        if let Some(ext) = Path::new(name).extension().and_then(|e| e.to_str()) {
-            let guessed = mime_for_extension(ext);
-            if guessed != "application/octet-stream" && self.mime_allowed(guessed) {
-                return Ok(guessed.to_string());
-            }
-        }
-        let label = if declared.is_empty() {
-            "unknown"
-        } else {
-            declared
-        };
-        Err(format!("media type {label} is not allowed"))
+        Ok(claimed)
     }
 
     fn fetch(&self, key: &str, index: usize, c: &Candidate) -> Result<AttachmentRef, String> {
         use std::net::ToSocketAddrs;
         let declared = normalize_mime(&c.mime);
-        if !self.precheck_allowed(&declared, &c.name) {
-            return Err(format!("media type {} is not allowed", c.mime));
-        }
         if !url_allowed(&c.url, self.cfg.allow_loopback_http) {
             return Err("attachment url is not allowed".into());
         }
@@ -702,9 +623,9 @@ fn ensure_extension(name: &str, mime: &str) -> String {
     if Path::new(name).extension().is_some() {
         return name.to_string();
     }
-    match extension_for_mime(mime) {
-        Some(ext) => format!("{name}.{ext}"),
-        None => name.to_string(),
+    match ouro_sense_sdk::media::extension_for_mime(mime) {
+        "bin" => name.to_string(),
+        ext => format!("{name}.{ext}"),
     }
 }
 

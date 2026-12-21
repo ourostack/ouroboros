@@ -1,0 +1,36 @@
+{
+  "note": "Taking a tapback back is not a message.",
+  "webhook": {
+    "type": "new-message",
+    "data": {
+      "guid": "tb-3",
+      "isFromMe": false,
+      "dateCreated": 1766275200000,
+      "handle": {
+        "address": "+1 (555) 010-0100"
+      },
+      "chats": [
+        {
+          "guid": "iMessage;-;+15550100",
+          "participants": [
+            {
+              "address": "+15550100"
+            }
+          ]
+        }
+      ],
+      "text": "Removed a heart from “see you at 6”",
+      "attachments": [],
+      "associatedMessageGuid": "p:0/orig-1",
+      "associatedMessageType": "-love",
+      "dateEdited": null,
+      "dateRetracted": null,
+      "itemType": 0,
+      "groupActionType": 0,
+      "hasPayloadData": false
+    }
+  },
+  "expect": {
+    "outcome": "ignored"
+  }
+}
