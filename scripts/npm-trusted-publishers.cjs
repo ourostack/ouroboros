@@ -245,15 +245,30 @@ async function runProbe(runUrl, { probe = probeTrust, alarm = raiseTrustAlarm } 
   return 1
 }
 
+/** Runs work, or rejects once ms pass, so a hung browser or npm never holds the next launchd run back for good. */
+function withDeadline(ms, work) {
+  let timer
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`the repair took more than ${ms / 60000} minutes; stopped`)), ms)
+  })
+  return Promise.race([work(), deadline]).finally(() => clearTimeout(timer))
+}
+
 /** Signs npm's CLI in through the agent's browser: npm prints a sign-in link, the browser approves it, npm finishes. */
-function signInNpm(browser, { start = (args) => spawn(args[0], args.slice(1), { stdio: ["ignore", "pipe", "pipe"] }) } = {}) {
+function signInNpm(browser, { start = (args) => spawn(args[0], args.slice(1), { stdio: ["ignore", "pipe", "pipe"] }), timeoutMs = 5 * 60 * 1000 } = {}) {
   return new Promise((resolve, reject) => {
     const child = start([...NPM, "login", "--auth-type=web", "--registry", REGISTRY])
     let output = ""
     let opened = false
+    const timer = setTimeout(() => {
+      child.kill()
+      reject(new Error(`npm login did not finish within ${timeoutMs / 60000} minutes`))
+    }, timeoutMs)
+    child.on("error", (error) => reject(new Error(`could not start npm login: ${error.message}`)))
     const read = (chunk) => {
       output += chunk
-      const url = /https:\/\/www\.npmjs\.com\/login\S+/.exec(output)?.[0]
+      // Only a whole link: one cut off at the end of a chunk would open the wrong page.
+      const url = /https:\/\/www\.npmjs\.com\/login\S+(?=\s)/.exec(output)?.[0]
       if (!url || opened) return
       opened = true
       browser.approve(url).catch((error) => {
@@ -263,7 +278,11 @@ function signInNpm(browser, { start = (args) => spawn(args[0], args.slice(1), { 
     }
     child.stdout.on("data", read)
     child.stderr.on("data", read)
-    child.on("close", (code) => (code === 0 ? resolve() : reject(new Error(`npm login failed:\n${output.trim()}`))))
+    child.on("close", (code) => {
+      clearTimeout(timer)
+      if (code === 0) resolve()
+      else reject(new Error(`npm login failed:\n${output.trim()}`))
+    })
   })
 }
 
@@ -281,6 +300,7 @@ async function heal({
   log = console.log,
   pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   force = false,
+  deadlineMs = 15 * 60 * 1000,
 } = {}) {
   const listed = gh(["issue", "list", "--state", "open", "--search", `"${TRUST_ALARM_TITLE}" in:title`, "--json", "number,title,body,comments", "--limit", "20"])
   if (listed.status !== 0) throw new Error(`gh issue list failed: ${listed.output.trim()}`)
@@ -288,6 +308,18 @@ async function heal({
   if (!alarm && !force) {
     log("npm trusted publishing: no open alarm, nothing to repair")
     return 0
+  }
+  // Say it on the alarm once: a repeat that differs only in links or ids isn't news.
+  const same = (a = "", b = "") => {
+    const plain = (text) => text.replace(/https?:\/\/\S+/g, "").replace(/[0-9a-f-]{16,}/gi, "").replace(/\s+/g, " ").trim()
+    return plain(a) === plain(b)
+  }
+  const say = (body) => {
+    if (alarm && !same(alarm.comments?.at(-1)?.body, body)) gh(["issue", "comment", String(alarm.number), "--body", body])
+  }
+  const close = (body) => {
+    const closed = gh(["issue", "close", String(alarm.number), "--comment", body])
+    if (closed.status !== 0) throw new Error(`gh issue close failed: ${closed.output.trim()}`)
   }
 
   // Its own npm sign-in and cache, thrown away afterwards: nothing is left signed in, and ~/.npm can be root-owned.
@@ -297,44 +329,62 @@ async function heal({
   try {
     const browser = await openBrowser()
     try {
-      await signIn(browser)
-      await repair({
-        approve: async (request) => {
-          await browser.approve(request.authUrl)
-          return waitForApproval(request.doneUrl)
-        },
-        log,
+      await withDeadline(deadlineMs, async () => {
+        await signIn(browser)
+        await repair({
+          approve: async (request) => {
+            await browser.approve(request.authUrl)
+            return waitForApproval(request.doneUrl)
+          },
+          log,
+        })
       })
     } finally {
       await browser.close()
     }
   } catch (error) {
     // Say why on the alarm, once per reason, so whoever reads it knows without the Mac's log.
-    const body = `The npm trust healer on ${os.hostname()} could not repair this yet; it tries again in 30 minutes. ${error.message}`
-    if (alarm && alarm.comments?.at(-1)?.body !== body) gh(["issue", "comment", String(alarm.number), "--body", body])
+    say(`The npm trust healer on ${os.hostname()} could not repair this yet; it tries again in 30 minutes. ${error.message}`)
     throw error
   } finally {
     fs.rmSync(scratch, { recursive: true, force: true })
   }
   if (!alarm) return 0
 
-  const runId = [...JSON.stringify(alarm).matchAll(/actions\/runs\/(\d+)/g)].map((match) => match[1]).at(-1)
-  if (!runId) throw new Error(`alarm #${alarm.number} names no run to re-run`)
-  const rerun = gh(["run", "rerun", runId, "--failed"])
-  if (rerun.status !== 0) throw new Error(`gh run rerun ${runId} failed: ${rerun.output.trim()}`)
-  log(`re-running the refused run ${runId}; waiting for it`)
-  // gh run watch on a run that hasn't restarted yet returns its old result at once.
-  await pause(10000)
-  const watched = gh(["run", "watch", runId, "--exit-status", "--interval", "30"])
-  if (watched.status !== 0) {
-    gh(["issue", "comment", String(alarm.number), "--body", `The healer replaced both trusted publishers, but the re-run of ${runId} still failed. Look at the run.`])
-    throw new Error(`the re-run of ${runId} failed after the repair`)
+  // Every refused run named on the alarm, oldest first: the push whose publish was refused as well as later canaries.
+  const runIds = [...new Set([...JSON.stringify(alarm).matchAll(/actions\/runs\/(\d+)/g)].map((match) => match[1]))]
+  const rerun = runIds.filter((runId) => gh(["run", "rerun", runId, "--failed"]).status === 0)
+  if (rerun.length === 0) {
+    close(`Repaired with no one's phone: the healer signed in with the npm owner's vault password and security key and replaced both trusted publishers. No refused run could be re-run (${runIds.join(", ") || "none named"}), so the next push or the 06:17 UTC canary checks it, and opens this alarm again if npm still refuses.`)
+    log(`npm trusted publishing: repaired, nothing to re-run, alarm #${alarm.number} closed`)
+    return 0
   }
-  const closed = gh(["issue", "close", String(alarm.number), "--comment",
-    `Repaired with no one's phone: the healer signed in with the npm owner's vault password and security key, replaced both trusted publishers, and the re-run of ${runId} passed.`])
-  if (closed.status !== 0) throw new Error(`gh issue close failed: ${closed.output.trim()}`)
-  log(`npm trusted publishing: repaired, the re-run of ${runId} passed, alarm #${alarm.number} closed`)
+  log(`re-running ${rerun.join(", ")}; waiting for the trust check`)
+  const outcomes = []
+  for (const runId of rerun) outcomes.push(await trustCheckOutcome(runId, { gh, pause }))
+  const passed = rerun.filter((_, index) => outcomes[index] === "success")
+  if (passed.length === 0) {
+    say(`The healer replaced both trusted publishers, but npm still refused the token in the re-run of ${rerun.join(", ")} (trust check: ${outcomes.map((outcome) => outcome ?? "did not finish").join(", ")}). It tries again in 30 minutes.`)
+    throw new Error(`npm still refused after the repair (re-runs ${rerun.join(", ")})`)
+  }
+  close(`Repaired with no one's phone: the healer signed in with the npm owner's vault password and security key, replaced both trusted publishers, and npm accepted the token in the re-run of ${passed.join(", ")}.`)
+  log(`npm trusted publishing: repaired, npm accepted the re-run of ${passed.join(", ")}, alarm #${alarm.number} closed`)
   return 0
+}
+
+const TRUST_CHECK_STEP = "Check npm still trusts this workflow to publish"
+
+/** Waits for a re-run's trust check step: "success", "failure", or null when it doesn't finish within about 15 minutes. */
+async function trustCheckOutcome(runId, { gh, pause, attempts = 60 }) {
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    await pause(15000)
+    const viewed = gh(["run", "view", runId, "--json", "status,jobs"])
+    if (viewed.status !== 0) continue
+    const steps = JSON.parse(viewed.stdout).jobs.flatMap((job) => job.steps ?? [])
+    const check = steps.find((step) => step.name === TRUST_CHECK_STEP && step.status === "completed")
+    if (check) return check.conclusion
+  }
+  return null
 }
 
 const HEALER_LABEL = "bot.ouro.npm-trust-healer"
@@ -344,7 +394,7 @@ const HEALER_LABEL = "bot.ouro.npm-trust-healer"
  * runs `heal` every 30 minutes in the signed-in session (the browser needs a screen). Not more often: many sign-ins in a
  * short time set off npm's bot check (2026-12-20).
  */
-function installHealer({ home = os.homedir(), run = runCommand, write = fs.writeFileSync, exists = fs.existsSync, pathEnv = process.env.PATH, uid = process.getuid?.() } = {}) {
+function installHealer({ home = os.homedir(), run = runCommand, write = fs.writeFileSync, exists = fs.existsSync, pathEnv = process.env.PATH || "/usr/bin:/bin", uid = process.getuid?.() } = {}) {
   const dir = path.join(home, ".ouro-cli", "npm-trust-healer")
   const must = (args) => {
     const result = run(args)
@@ -371,7 +421,13 @@ function installHealer({ home = os.homedir(), run = runCommand, write = fs.write
     "",
   ].join("\n"))
   run(["launchctl", "bootout", `gui/${uid}/${HEALER_LABEL}`])
-  must(["launchctl", "bootstrap", `gui/${uid}`, plistPath])
+  // Right after a bootout, launchd can answer "Bootstrap failed: 5" for a moment.
+  for (let attempt = 1; ; attempt++) {
+    const loaded = run(["launchctl", "bootstrap", `gui/${uid}`, plistPath])
+    if (loaded.status === 0) break
+    if (attempt >= 3) throw new Error(`launchctl bootstrap gui/${uid} ${plistPath} failed: ${loaded.output.trim()}`)
+    run(["sleep", "1"])
+  }
   return { dir, plistPath, log: `${dir}.log` }
 }
 
@@ -400,7 +456,13 @@ async function runCli(argv = process.argv.slice(2)) {
   }
 
   if (command === "heal") {
-    return heal({ force: argv.includes("--force") })
+    const code = await heal({ force: argv.includes("--force") }).catch((error) => {
+      console.error(error instanceof Error ? error.message : String(error))
+      return 1
+    })
+    // A 2FA poll left running by a stopped repair must not keep this process, and so the next launchd run, waiting.
+    setTimeout(() => process.exit(code), 1000)
+    return code
   }
 
   if (command === "install-healer") {

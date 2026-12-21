@@ -25,11 +25,24 @@ async function readOwner({ load = () => require(CREDENTIAL_ACCESS) } = {}) {
 async function launchEdge() {
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), "npm-owner-"))
   const edge = spawn(EDGE, ["--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--window-position=-2400,0", "about:blank"], { stdio: "ignore" })
-  const portFile = path.join(profile, "DevToolsActivePort")
-  for (let i = 0; i < 100 && !fs.existsSync(portFile); i++) await sleep(100)
-  const [port, wsPath] = fs.readFileSync(portFile, "utf8").trim().split("\n")
-  const socket = new WebSocket(`ws://127.0.0.1:${port}${wsPath}`)
-  await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = () => reject(new Error("could not reach Edge's DevTools")) })
+  const exited = new Promise((resolve) => edge.once("exit", resolve))
+  let launchError = null
+  edge.once("error", (error) => { launchError = error })
+  const removeProfile = () => fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+  let socket
+  try {
+    const portFile = path.join(profile, "DevToolsActivePort")
+    for (let i = 0; i < 300 && !launchError && !/\n/.test(fs.existsSync(portFile) ? fs.readFileSync(portFile, "utf8") : ""); i++) await sleep(100)
+    if (launchError) throw new Error(`could not start Microsoft Edge: ${launchError.message}`)
+    const [port, wsPath] = fs.readFileSync(portFile, "utf8").trim().split("\n")
+    socket = new WebSocket(`ws://127.0.0.1:${port}${wsPath}`)
+    await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = () => reject(new Error("could not reach Edge's DevTools")) })
+  } catch (error) {
+    edge.kill()
+    await exited
+    removeProfile()
+    throw error
+  }
   let nextId = 0
   const pending = new Map()
   socket.onmessage = ({ data }) => {
@@ -45,12 +58,16 @@ async function launchEdge() {
     pending.set(id, { resolve, reject, method })
     socket.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }))
   })
-  const exited = new Promise((resolve) => edge.once("exit", resolve))
+  // Edge gone or the socket dropped: fail what's waiting instead of hanging on it.
+  socket.onclose = () => {
+    for (const waiter of pending.values()) waiter.reject(new Error(`${waiter.method}: Edge closed`))
+    pending.clear()
+  }
   const close = async () => {
     socket.close()
     edge.kill()
     await exited
-    fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+    removeProfile()
   }
   return { send, close }
 }
@@ -118,8 +135,8 @@ async function openOwnerBrowser({ launch = launchEdge, owner = readOwner, wait =
         try {
           return await approveOnce(url)
         } catch (error) {
-          // Pressing on through the bot check only makes it last longer.
-          if (attempt >= tries || /bot check/.test(error.message)) throw error
+          // Pressing on through the bot check only makes it last longer, and a refused password could lock the account.
+          if (attempt >= tries || /bot check|incorrect|invalid/i.test(error.message)) throw error
         }
       }
     }
