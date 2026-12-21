@@ -81,6 +81,11 @@ async function subject(): Promise<any> {
 
 function childScript(): string {
   return String.raw`
+// Fixed-label phase marks for runLeaseChild's failure reports, on fd 3 only when it opened one.
+const phase = process.argv[5] === "phases"
+  ? (label) => { try { require("fs").writeSync(3, label + "@" + Math.round(performance.now()) + "\n") } catch {} }
+  : () => {}
+phase("start")
 const ts = require("typescript")
 require.extensions[".ts"] = (module, filename) => {
   const source = require("fs").readFileSync(filename, "utf8")
@@ -91,6 +96,7 @@ require.extensions[".ts"] = (module, filename) => {
   module._compile(output, filename)
 }
 const runtime = require(process.argv[1])
+phase("loaded")
 const fs = require("fs")
 const sessionPath = process.argv[2]
 const mode = process.argv[3]
@@ -103,12 +109,14 @@ const mode = process.argv[3]
       if (mode === "reclaim") fs.appendFileSync(process.argv[4], "RECLAIM:" + process.pid + "\n")
     },
   })
+  phase("acquired")
   if (mode === "reclaim") {
     const effectsPath = process.argv[4]
     fs.appendFileSync(effectsPath, "ENTER:" + process.pid + "\n")
     await new Promise((resolve) => setTimeout(resolve, 30))
     fs.appendFileSync(effectsPath, "EXIT:" + process.pid + "\n")
     await lease.release()
+    phase("released")
     process.stdout.write("RECLAIMED\n")
     return
   }
@@ -118,6 +126,7 @@ const mode = process.argv[3]
     process.stdin.resume()
     await ended
     await lease.release()
+    phase("released")
     process.stdout.write("RELEASED\n")
     return
   }
@@ -126,11 +135,14 @@ const mode = process.argv[3]
       lease,
       expectedRevision: process.argv[4],
     })
+    phase("wrote")
     process.stdout.write("WROTE\n")
   } catch (error) {
+    phase("stale")
     process.stdout.write("STALE:" + error.name + "\n")
   } finally {
     await lease.release()
+    phase("released")
   }
 })().catch((error) => { process.stderr.write(String(error.stack || error)); process.exitCode = 1 })
 `
@@ -138,46 +150,129 @@ const mode = process.argv[3]
 
 const modulePath = path.resolve(__dirname, "../../mind/session-transaction.ts")
 const childOptions = { timeout: 4_000, killSignal: "SIGKILL" } as const
+const CHILD_PHASE = /^(start|loaded|acquired|wrote|stale|released)@\d+$/
+
+/** The caller of a lease child its test gave up on; the test-end cleanup already reported it. */
+class AbandonedLeaseChildError extends Error {
+  override name = "AbandonedLeaseChildError"
+}
+
+/** A lease child still running, with only fixed labels, times and counts: no paths or payloads. */
+interface LeaseChild {
+  mode: string
+  child: childProcess.ChildProcess
+  spawnedAt: number
+  phases: string[]
+  stdoutBytes: number
+  stderrBytes: number
+  errorName?: string
+  closed: Promise<void>
+  abandoned: PromiseWithResolvers<never>
+  isAbandoned: boolean
+}
+
+const liveLeaseChildren = new Set<LeaseChild>()
+
+function leaseChildExit(child: childProcess.ChildProcess): string {
+  return child.exitCode === null && child.signalCode === null ? "running" : `exited ${child.signalCode ?? child.exitCode}`
+}
+
+function leaseChildPhases(record: LeaseChild): string {
+  return `phases reached [${record.phases.join(",") || "none"}]`
+}
+
+/**
+ * Ends every lease child its test left running: it notes where each stood when the test ended,
+ * stops the abandoned caller from going on, kills the child and waits for it to close. Returns
+ * the report, or null when no child was left.
+ */
+async function reapAbandonedLeaseChildren(): Promise<string | null> {
+  const records = [...liveLeaseChildren]
+  if (records.length === 0) return null
+  const reports: string[] = []
+  for (const record of records) {
+    const atTestEnd = `mode=${record.mode} pid=${record.child.pid ?? "none"} ${leaseChildExit(record.child)} at test end after ${Math.round(performance.now() - record.spawnedAt)}ms`
+    // Before the kill, so the caller's wait on `closed` ends in this error rather than a kill.
+    record.isAbandoned = true
+    record.abandoned.reject(new AbandonedLeaseChildError(`lease child (${record.mode}) abandoned by its test`))
+    if (record.child.exitCode === null && record.child.signalCode === null) record.child.kill("SIGKILL")
+    await record.closed
+    liveLeaseChildren.delete(record)
+    reports.push(`${atTestEnd}; ${leaseChildPhases(record)}; then ${leaseChildExit(record.child)}; stdout ${record.stdoutBytes}B, stderr ${record.stderrBytes}B${record.errorName ? `, error ${record.errorName}` : ""}`)
+  }
+  return `lease child still running when its test ended: ${reports.join(" | ")}`
+}
 
 async function runLeaseChild(
   sessionPath: string,
   ...[mode, input]: ["hold", () => Promise<void>] | ["reclaim" | "stale-write", string]
 ) {
-  const child = childProcess.spawn(process.execPath, ["-e", childScript(), modulePath, sessionPath, mode, typeof input === "string" ? input : ""], childOptions)
+  const child = childProcess.spawn(process.execPath, ["-e", childScript(), modulePath, sessionPath, mode, typeof input === "string" ? input : "", "phases"], {
+    ...childOptions,
+    stdio: ["pipe", "pipe", "pipe", "pipe"],
+  })
   let stdout = ""
   let stderr = ""
   let failure: Error | undefined
   const ready = Promise.withResolvers<void>()
-  child.once("error", (error) => { failure = error })
-  const closed = new Promise<void>((resolve) => child.once("close", () => resolve()))
+  const abandoned = Promise.withResolvers<never>()
+  abandoned.promise.catch(() => undefined)
+  const record: LeaseChild = {
+    mode, child, spawnedAt: performance.now(), phases: [], stdoutBytes: 0, stderrBytes: 0,
+    closed: new Promise<void>((resolve) => child.once("close", () => resolve())),
+    abandoned, isAbandoned: false,
+  }
+  const { closed } = record
+  liveLeaseChildren.add(record)
+  child.once("error", (error) => {
+    failure = error
+    record.errorName = error.name
+  })
+  let marks = ""
+  ;(child.stdio?.[3] as NodeJS.ReadableStream | null | undefined)?.setEncoding("utf8").on("data", (chunk: string) => {
+    marks += chunk
+    const lines = marks.split("\n")
+    marks = lines.pop() ?? ""
+    record.phases.push(...lines.filter((line) => CHILD_PHASE.test(line)))
+  })
   child.stdout?.setEncoding("utf8").on("data", (chunk) => {
     stdout += chunk
+    record.stdoutBytes += Buffer.byteLength(chunk)
     if (stdout.includes("READY\n")) ready.resolve()
   })
-  child.stderr?.setEncoding("utf8").on("data", (chunk) => { stderr += chunk })
+  child.stderr?.setEncoding("utf8").on("data", (chunk) => {
+    stderr += chunk
+    record.stderrBytes += Buffer.byteLength(chunk)
+  })
 
   try {
     if (mode === "hold") {
-      await Promise.race([ready.promise, closed])
+      await Promise.race([ready.promise, closed, abandoned.promise])
       if (stdout.includes("READY\n")) {
-        await input()
+        await Promise.race([input(), abandoned.promise])
         child.stdin?.end()
       }
     }
-    await closed
+    await Promise.race([closed, abandoned.promise])
+    if (record.isAbandoned) await abandoned.promise
     if (failure) throw failure
-    if (stderr || child.exitCode !== 0) throw new Error(stderr || `child exited ${child.signalCode ?? child.exitCode}: ${stdout}`)
+    if (stderr || child.exitCode !== 0) {
+      throw new Error(`${stderr || `child exited ${child.signalCode ?? child.exitCode}: ${stdout}`}\n${leaseChildPhases(record)}`)
+    }
     expect(stdout).toContain({ hold: "READY\nRELEASED", reclaim: "RECLAIMED", "stale-write": "STALE:" }[mode])
     return child.pid
   } finally {
     if (child.pid && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL")
     await closed
+    liveLeaseChildren.delete(record)
   }
 }
 
-afterEach(() => {
+afterEach(async () => {
+  const abandoned = await reapAbandonedLeaseChildren()
   vi.restoreAllMocks()
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true })
+  if (abandoned) throw new Error(abandoned)
 })
 
 describe("cross-process session turn transaction contract", () => {
@@ -1249,6 +1344,20 @@ describe("cross-process session turn transaction contract", () => {
       await Promise.allSettled(workers)
     }
   }
+
+  it("reports, kills and stops a lease child its test abandoned, then finds nothing left", async () => {
+    const holding = Promise.withResolvers<void>()
+    const run = runLeaseChild(makeSession(), "hold", async () => {
+      holding.resolve()
+      await new Promise<never>(() => undefined)
+    })
+    await holding.promise
+
+    const report = await reapAbandonedLeaseChildren()
+    await expect(run).rejects.toBeInstanceOf(AbandonedLeaseChildError)
+    expect(report).toMatch(/^lease child still running when its test ended: mode=hold pid=\d+ running at test end after \d+ms; phases reached \[start@\d+,loaded@\d+,acquired@\d+\]; then exited SIGKILL; stdout 6B, stderr 0B$/)
+    expect(await reapAbandonedLeaseChildren()).toBeNull()
+  })
 
   it("preserves the spawn error when the child has no pipes", async () => {
     const child = new childProcess.ChildProcess()
