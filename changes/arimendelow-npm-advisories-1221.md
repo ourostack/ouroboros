@@ -1,1 +1,0 @@
-- The Bitwarden CLI bundled with Ouro now uses patched versions of `papaparse` and `parse5`, which fixes two high-severity denial-of-service advisories.
