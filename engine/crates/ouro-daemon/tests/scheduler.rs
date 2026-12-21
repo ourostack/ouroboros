@@ -1450,7 +1450,11 @@ fn the_agent_tunes_its_own_habits_rhythm() {
     );
     assert!(err && raw.contains("isn't a rhythm"), "{raw}");
     let (raw, err) = tune(json!({"id": "dream", "status": "paused"}), Trust::Family);
-    assert!(err && raw.contains("your habits: heartbeat"), "{raw}");
+    // main also gives every agent the built-in `ax-review` habit, so match the list loosely.
+    assert!(
+        err && raw.contains("your habits: ") && raw.contains("heartbeat"),
+        "{raw}"
+    );
 
     let (raw, _) = tune(
         json!({"id": "heartbeat", "status": "paused"}),
