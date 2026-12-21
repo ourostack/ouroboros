@@ -11,10 +11,16 @@
 //!
 //! `agent.json`: `"senses": {"events": {"enabled": true, "relay": "https://events.ouro.bot"}}`.
 //! The pull token is read from `tokenFile`, by default `~/.ouro-cli/v2/<agent>/events-token`.
+//!
+//! With `"tailscale": true` it also follows the tailnet through `tailscale debug watch-ipn`, which
+//! streams a netmap whenever one changes, and writes `tailscale <peer> online|offline` when a
+//! peer's state flips. It keeps the last state it saw, so a change while the daemon was down is
+//! still heard when it starts.
 
 use crate::Daemon;
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -290,15 +296,9 @@ pub fn spawn_relay(daemon: Arc<Daemon>, stop: Arc<(Mutex<bool>, Condvar)>) {
             let mut backoff = Duration::ZERO;
             let mut failing = false;
             loop {
-                let (lock, cvar) = &*stop;
-                let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                let (guard, _) = cvar
-                    .wait_timeout_while(guard, backoff, |stopped| !*stopped)
-                    .unwrap_or_else(PoisonError::into_inner);
-                if *guard {
+                if wait_stopped(&stop, backoff) {
                     return;
                 }
-                drop(guard);
                 match pull(&daemon, &relay, PULL_WAIT_SECONDS) {
                     Ok(_) => {
                         backoff = Duration::ZERO;
@@ -324,4 +324,148 @@ pub fn spawn_relay(daemon: Arc<Daemon>, stop: Arc<(Mutex<bool>, Condvar)>) {
                 }
             }
         });
+}
+
+/// The `tailscale` command the events sense runs, if `senses.events.tailscale` is on: `true`
+/// runs `tailscale` from `PATH`, a string names the binary.
+pub fn tailscale_command(daemon: &Daemon) -> Option<String> {
+    let sense = daemon
+        .bundle()
+        .agent
+        .senses
+        .get("events")
+        .filter(|s| s.enabled)?;
+    match sense.settings.get("tailscale")? {
+        Value::Bool(true) => Some("tailscale".to_string()),
+        Value::String(path) if !path.is_empty() => Some(path.clone()),
+        _ => None,
+    }
+}
+
+/// The lines for the peers whose online state changed between `known` and the netmap in
+/// `message` (a `tailscale debug watch-ipn` message), updating `known`. Peers seen for the first
+/// time are only remembered: a first netmap is the starting point, not a change.
+pub fn peer_changes(known: &mut BTreeMap<String, bool>, message: &Value) -> Vec<String> {
+    let Some(peers) = message.pointer("/NetMap/Peers").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    for peer in peers {
+        let name = s(peer, &["Name"]).split('.').next().unwrap_or_default();
+        let Some(online) = peer.get("Online").and_then(Value::as_bool) else {
+            continue;
+        };
+        if name.is_empty() {
+            continue;
+        }
+        if known
+            .insert(name.to_string(), online)
+            .is_some_and(|was| was != online)
+        {
+            let state = if online { "online" } else { "offline" };
+            lines.push(format!("tailscale {name} {state}"));
+        }
+    }
+    lines
+}
+
+/// Where the peers' last known online state is kept, so a peer that came back while the daemon
+/// was down is still heard.
+fn peers_path(bundle_root: &Path) -> PathBuf {
+    bundle_root
+        .join("state")
+        .join("events")
+        .join("tailscale-peers.json")
+}
+
+/// Reads `tailscale debug watch-ipn` output from `from` until it ends, writing a line to the
+/// events log for each peer that goes online or offline.
+pub fn hear_tailscale(daemon: &Daemon, from: impl std::io::Read) -> std::io::Result<()> {
+    let root = daemon.bundle().root();
+    let mut reader = std::io::BufReader::new(from);
+    // The command says "Connected." before its JSON messages.
+    let mut first = String::new();
+    std::io::BufRead::read_line(&mut reader, &mut first)?;
+    let mut known: BTreeMap<String, bool> = std::fs::read_to_string(peers_path(root))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    for message in serde_json::Deserializer::from_reader(reader).into_iter::<Value>() {
+        let message = message.map_err(std::io::Error::other)?;
+        let before = known.clone();
+        let lines = peer_changes(&mut known, &message);
+        append(root, &lines)?;
+        if known != before {
+            let text = serde_json::to_string(&known).map_err(std::io::Error::other)?;
+            std::fs::write(peers_path(root), text)?;
+        }
+    }
+    Ok(())
+}
+
+/// Runs `tailscale debug watch-ipn` on a thread of its own until `stop` is set, if the bundle
+/// turns it on, starting it again five seconds after it ends.
+pub fn spawn_tailscale(daemon: Arc<Daemon>, stop: Arc<(Mutex<bool>, Condvar)>) {
+    let Some(command) = tailscale_command(&daemon) else {
+        return;
+    };
+    let _ = std::thread::Builder::new()
+        .name("ouro-tailscale".into())
+        .spawn(move || {
+            let mut pause = Duration::ZERO;
+            loop {
+                if wait_stopped(&stop, pause) {
+                    return;
+                }
+                pause = Duration::from_secs(5);
+                let child = std::process::Command::new(&command)
+                    .args(["debug", "watch-ipn", "--initial"])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::null())
+                    .spawn();
+                let mut child = match child {
+                    Ok(child) => child,
+                    Err(error) => {
+                        tailscale_failed(&daemon, &error.to_string());
+                        continue;
+                    }
+                };
+                let stdout = child.stdout.take();
+                let reader = {
+                    let daemon = Arc::clone(&daemon);
+                    std::thread::spawn(move || {
+                        stdout.map_or(Ok(()), |out| hear_tailscale(&daemon, out))
+                    })
+                };
+                while !matches!(child.try_wait(), Ok(Some(_))) {
+                    if wait_stopped(&stop, Duration::from_millis(500)) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return;
+                    }
+                }
+                if let Ok(Err(error)) = reader.join() {
+                    tailscale_failed(&daemon, &error.to_string());
+                }
+            }
+        });
+}
+
+fn tailscale_failed(daemon: &Daemon, error: &str) {
+    let now_ms = daemon.clock().now_ms();
+    daemon.telemetry_sink().emit(
+        TelemetryEvent::new("senses", "events_tailscale_failed", Level::Warn, now_ms)
+            .attr("error", daemon.redactor().redact(error)),
+    );
+}
+
+/// Waits up to `wait` for `stop`, saying whether it was set.
+fn wait_stopped(stop: &(Mutex<bool>, Condvar), wait: Duration) -> bool {
+    let (lock, cvar) = stop;
+    let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let (guard, _) = cvar
+        .wait_timeout_while(guard, wait, |stopped| !*stopped)
+        .unwrap_or_else(PoisonError::into_inner);
+    *guard
 }
