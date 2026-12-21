@@ -77,15 +77,10 @@ pub fn handle_realtime_event(
     now_ms: u64,
 ) -> RealtimeEventOutcome {
     let ty = event.get("type").and_then(Value::as_str).unwrap_or("");
-    handler.on_upstream_activity(call_id, now_ms);
     match ty {
         "input_audio_buffer.speech_started" => {
             let energy = event.get("energy").and_then(Value::as_f64).unwrap_or(0.2);
-            let turn_id = event
-                .get("item_id")
-                .and_then(Value::as_str)
-                .unwrap_or("speech");
-            if let Some(cancel) = handler.on_calibrated_speech(call_id, turn_id, energy) {
+            if let Some(cancel) = handler.on_calibrated_speech(call_id, energy) {
                 if let Some(c) = client {
                     let _ = c.send_barge_in(&cancel.host_event);
                 }
@@ -104,7 +99,7 @@ pub fn handle_realtime_event(
                 .get("item_id")
                 .and_then(Value::as_str)
                 .unwrap_or("item");
-            handler.on_caller_transcript(call_id, item_id, &transcript, now_ms);
+            handler.on_caller_transcript(call_id, &transcript, now_ms);
             if transcript.is_empty() {
                 return RealtimeEventOutcome::Noop;
             }

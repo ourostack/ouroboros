@@ -7,16 +7,12 @@
 //!   notification.
 //! - Every `response.create` flows through `gate_response_create`; post-hangup or caller-floor
 //!   attempts are suppressed or delayed deterministically.
-//! - `can_speak_tool_holding` and `can_speak_tool_result` are enforced on every tool speech path.
 //! - `transcription.failed` events are handled cleanly without dead-airing or hanging the call.
 //! - `request_hangup` triggers immediate deterministic teardown (no 7.5 s fallback wait).
 
 use ouro_sense_sdk::BargeIn;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
-
-pub const MAX_TOOL_HOLDING_WORDS: usize = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -35,8 +31,6 @@ pub enum VoiceFloorPhase {
     Thinking,
     Speaking,
     CallerSpeaking,
-    ToolRunning,
-    ToolResultReady,
     Interrupted,
     Hangup,
     Ended,
@@ -82,33 +76,6 @@ impl FloorDecision {
             reason,
         }
     }
-
-    fn cancel(reason: &'static str) -> Self {
-        Self {
-            allowed: true,
-            action: GateAction::Cancel,
-            reason,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ToolRunStatus {
-    Running,
-    Ready,
-    Spoken,
-    Stale,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ToolRun {
-    pub tool_call_id: String,
-    pub tool_name: String,
-    pub turn_id: Option<String>,
-    pub status: ToolRunStatus,
-    pub started_at_ms: u64,
-    pub completed_at_ms: Option<u64>,
 }
 
 /// Calibrated speech-energy threshold so weak clicks or room hiss cannot cancel a reply while
@@ -278,18 +245,10 @@ impl BargeInDetector {
         }
         None
     }
-
-    pub fn observe_mulaw(&mut self, samples: &[u8], frame_ms: u64) -> Option<f64> {
-        self.observe_energy(mulaw_rms_energy(samples), frame_ms)
-    }
-
-    pub fn observe_pcm16(&mut self, samples: &[i16], frame_ms: u64) -> Option<f64> {
-        self.observe_energy(pcm16_rms_energy(samples), frame_ms)
-    }
 }
 
 /// Deterministic single-call floor controller governing turn-taking, barge-in cancellation,
-/// tool speech gating, transcription failure recovery, and immediate hangup teardown.
+/// transcription failure recovery, and immediate hangup teardown.
 #[derive(Debug, Clone)]
 pub struct VoiceFloorController {
     call_id: String,
@@ -302,9 +261,6 @@ pub struct VoiceFloorController {
     active_response_id: Option<String>,
     pending_response_id: Option<String>,
     queued_response_id: Option<String>,
-    latest_caller_turn: Option<String>,
-    caller_turns: Vec<String>,
-    tools: HashMap<String, ToolRun>,
     detector: BargeInDetector,
     consecutive_transcription_failures: u32,
     barge_in_count: u64,
@@ -323,9 +279,6 @@ impl VoiceFloorController {
             active_response_id: None,
             pending_response_id: None,
             queued_response_id: None,
-            latest_caller_turn: None,
-            caller_turns: Vec::new(),
-            tools: HashMap::new(),
             detector: BargeInDetector::new(barge_in),
             consecutive_transcription_failures: 0,
             barge_in_count: 0,
@@ -369,8 +322,8 @@ impl VoiceFloorController {
         }
     }
 
-    /// Single gate for every `response.create` request (post-transcript, tool holding,
-    /// post-tool follow-up, conflict retry). Nothing may bypass this gate.
+    /// Single gate for every `response.create` request (post-transcript reply or conflict
+    /// retry). Nothing may bypass this gate.
     pub fn gate_response_create(&mut self, response_id: &str) -> FloorDecision {
         if self.terminal || self.hangup_requested || self.owner == VoiceFloorOwner::Terminal {
             return FloorDecision::suppress("hangup_terminal");
@@ -432,7 +385,7 @@ impl VoiceFloorController {
         }
         if !self.is_terminal() {
             self.owner = VoiceFloorOwner::None;
-            self.phase = self.phase_after_speech();
+            self.phase = VoiceFloorPhase::Listening;
         }
     }
 
@@ -443,35 +396,27 @@ impl VoiceFloorController {
         &mut self,
         rms_energy: f64,
         frame_ms: u64,
-        turn_id: &str,
     ) -> Option<BargeInCancel> {
         if self.is_terminal() {
             return None;
         }
         let peak = self.detector.observe_energy(rms_energy, frame_ms)?;
-        self.on_calibrated_caller_speech(turn_id, peak)
+        self.on_calibrated_caller_speech(peak)
     }
 
     pub fn on_caller_mulaw_frame(
         &mut self,
         samples: &[u8],
         frame_ms: u64,
-        turn_id: &str,
     ) -> Option<BargeInCancel> {
-        self.on_caller_audio_energy(mulaw_rms_energy(samples), frame_ms, turn_id)
+        self.on_caller_audio_energy(mulaw_rms_energy(samples), frame_ms)
     }
 
     /// Invoked once caller speech is confirmed above the calibrated barge-in threshold.
-    pub fn on_calibrated_caller_speech(
-        &mut self,
-        turn_id: &str,
-        energy: f64,
-    ) -> Option<BargeInCancel> {
+    pub fn on_calibrated_caller_speech(&mut self, energy: f64) -> Option<BargeInCancel> {
         if self.is_terminal() {
             return None;
         }
-        self.remember_caller_turn(turn_id);
-        self.mark_older_tools_stale(turn_id);
         let interrupted_response = self
             .active_response_id
             .take()
@@ -512,17 +457,16 @@ impl VoiceFloorController {
             self.active_response_id.is_some() || self.pending_response_id.is_some();
         if !self.is_terminal() && self.owner != VoiceFloorOwner::Caller && !reply_holds_floor {
             self.owner = VoiceFloorOwner::None;
-            self.phase = self.phase_after_speech();
+            self.phase = VoiceFloorPhase::Listening;
         }
         realtime_response_cancel_frame(target.as_deref())
     }
 
-    pub fn on_caller_transcript_final(&mut self, turn_id: &str) {
+    pub fn on_caller_transcript_final(&mut self) {
         if self.is_terminal() {
             return;
         }
         self.consecutive_transcription_failures = 0;
-        self.remember_caller_turn(turn_id);
         self.detector.reset();
         self.owner = VoiceFloorOwner::None;
         self.phase = VoiceFloorPhase::Listening;
@@ -547,108 +491,6 @@ impl VoiceFloorController {
         TranscriptionFailureOutcome::Recover {
             consecutive_failures: self.consecutive_transcription_failures,
             recovery_prompt,
-        }
-    }
-
-    pub fn on_tool_started(
-        &mut self,
-        tool_call_id: &str,
-        tool_name: &str,
-        turn_id: Option<&str>,
-        now_ms: u64,
-    ) {
-        if let Some(tid) = turn_id {
-            self.remember_caller_turn(tid);
-        }
-        self.tools.insert(
-            tool_call_id.into(),
-            ToolRun {
-                tool_call_id: tool_call_id.into(),
-                tool_name: tool_name.into(),
-                turn_id: turn_id.map(str::to_string),
-                status: ToolRunStatus::Running,
-                started_at_ms: now_ms,
-                completed_at_ms: None,
-            },
-        );
-        if !self.is_terminal() && self.owner == VoiceFloorOwner::None {
-            self.phase = VoiceFloorPhase::ToolRunning;
-        }
-    }
-
-    pub fn on_tool_completed(&mut self, tool_call_id: &str, now_ms: u64) {
-        let is_stale = self
-            .tools
-            .get(tool_call_id)
-            .and_then(|t| t.turn_id.as_deref())
-            .is_some_and(|tid| self.has_newer_caller_turn(tid));
-        if let Some(tool) = self.tools.get_mut(tool_call_id) {
-            tool.completed_at_ms = Some(now_ms);
-            tool.status = if is_stale || tool.status == ToolRunStatus::Stale {
-                ToolRunStatus::Stale
-            } else {
-                ToolRunStatus::Ready
-            };
-        }
-        if !self.is_terminal() && self.owner == VoiceFloorOwner::None && !is_stale {
-            self.phase = VoiceFloorPhase::ToolResultReady;
-        }
-    }
-
-    pub fn can_speak_tool_holding(&self, tool_call_id: &str, text: &str) -> FloorDecision {
-        if self.is_terminal() {
-            return FloorDecision::suppress("hangup_terminal");
-        }
-        if self.owner == VoiceFloorOwner::Caller
-            || matches!(
-                self.phase,
-                VoiceFloorPhase::CallerSpeaking | VoiceFloorPhase::Interrupted
-            )
-        {
-            return FloorDecision::delay("caller_has_floor");
-        }
-        let Some(tool) = self.tools.get(tool_call_id) else {
-            return FloorDecision::suppress("missing_tool_call");
-        };
-        if tool.status == ToolRunStatus::Spoken {
-            return FloorDecision::suppress("tool_already_spoken");
-        }
-        if tool.status == ToolRunStatus::Stale {
-            return FloorDecision::suppress("stale_tool_result");
-        }
-        let words = text.split_whitespace().count();
-        if words > MAX_TOOL_HOLDING_WORDS {
-            return FloorDecision::suppress("tool_holding_too_long");
-        }
-        FloorDecision::allow("tool_presence_allowed")
-    }
-
-    pub fn can_speak_tool_result(&self, tool_call_id: &str) -> FloorDecision {
-        if self.is_terminal() {
-            return FloorDecision::suppress("hangup_terminal");
-        }
-        if self.owner == VoiceFloorOwner::Caller
-            || matches!(
-                self.phase,
-                VoiceFloorPhase::CallerSpeaking | VoiceFloorPhase::Interrupted
-            )
-        {
-            return FloorDecision::delay("caller_has_floor");
-        }
-        let Some(tool) = self.tools.get(tool_call_id) else {
-            return FloorDecision::suppress("missing_tool_result");
-        };
-        match tool.status {
-            ToolRunStatus::Spoken => FloorDecision::suppress("tool_already_spoken"),
-            ToolRunStatus::Stale => FloorDecision::suppress("stale_tool_result"),
-            ToolRunStatus::Running => FloorDecision::delay("tool_still_running"),
-            ToolRunStatus::Ready => FloorDecision::allow("tool_result_ready"),
-        }
-    }
-
-    pub fn mark_tool_spoken(&mut self, tool_call_id: &str) {
-        if let Some(tool) = self.tools.get_mut(tool_call_id) {
-            tool.status = ToolRunStatus::Spoken;
         }
     }
 
@@ -699,52 +541,6 @@ impl VoiceFloorController {
             energy,
         }
     }
-
-    fn remember_caller_turn(&mut self, turn_id: &str) {
-        self.latest_caller_turn = Some(turn_id.into());
-        if !self.caller_turns.iter().any(|t| t == turn_id) {
-            self.caller_turns.push(turn_id.into());
-        }
-    }
-
-    fn has_newer_caller_turn(&self, turn_id: &str) -> bool {
-        let Some(latest) = self.latest_caller_turn.as_deref() else {
-            return false;
-        };
-        if latest == turn_id {
-            return false;
-        }
-        let orig = self.caller_turns.iter().position(|t| t == turn_id);
-        let cur = self.caller_turns.iter().position(|t| t == latest);
-        matches!((orig, cur), (Some(o), Some(c)) if c > o)
-    }
-
-    fn mark_older_tools_stale(&mut self, new_turn_id: &str) {
-        for tool in self.tools.values_mut() {
-            if tool.status != ToolRunStatus::Spoken && tool.turn_id.as_deref() != Some(new_turn_id)
-            {
-                tool.status = ToolRunStatus::Stale;
-            }
-        }
-    }
-
-    fn phase_after_speech(&self) -> VoiceFloorPhase {
-        if self
-            .tools
-            .values()
-            .any(|t| t.status == ToolRunStatus::Ready)
-        {
-            VoiceFloorPhase::ToolResultReady
-        } else if self
-            .tools
-            .values()
-            .any(|t| t.status == ToolRunStatus::Running)
-        {
-            VoiceFloorPhase::ToolRunning
-        } else {
-            VoiceFloorPhase::Listening
-        }
-    }
 }
 
 /// Builds the concrete OpenAI Realtime `response.cancel` wire frame.
@@ -758,9 +554,4 @@ pub fn realtime_response_cancel_frame(response_id: Option<&str>) -> Value {
 /// Builds the concrete Twilio Media Streams `clear` wire frame.
 pub fn twilio_clear_frame(stream_sid: &str) -> Value {
     json!({ "event": "clear", "streamSid": stream_sid })
-}
-
-/// Helper to construct a cancellation decision for tests/callers inspecting floor state.
-pub fn cancel_decision(reason: &'static str) -> FloorDecision {
-    FloorDecision::cancel(reason)
 }

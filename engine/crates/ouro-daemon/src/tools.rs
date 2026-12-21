@@ -1,6 +1,6 @@
 //! The daemon's built-in toolset: durable memory (`desk_record_write`, `friend_note_write`,
 //! `desk_search`, `arc_query`), runtime introspection (`sense_status`), structured
-//! friction reporting and closing (`report_friction`, `resolve_friction`), proactive sense messaging (`send_message`), progressive-disclosure
+//! friction reporting and closing (`report_friction`, `resolve_friction`), proactive sense messaging (`send_message`), phone calls (`voice_call`), progressive-disclosure
 //! skills (`list_skills`, `load_skill`), sandboxed workspace shell + persistent `ouro-arc`
 //! background jobs (`ouro_hands::ShellTools`), confined filesystem tools (`ouro_hands::FsTools`),
 //! SSRF-hardened web reading (`ouro_hands::WebTools`), configured `agent.json` MCP client tools
@@ -54,6 +54,7 @@ use ouro_sense_host::host::Host;
 use ouro_sense_host::media::{AttachmentError, MediaError, OutboundFile, OutboundMedia, ReadScope};
 use ouro_sense_host::relay::Relayed;
 use ouro_sense_host::steer::SteerError;
+use ouro_sense_sdk::{ActionName, ActionStatus};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
@@ -112,6 +113,12 @@ impl AttachmentReads {
         }
     }
 }
+
+/// The sense that places phone calls.
+const VOICE_SENSE: &str = "voice";
+/// How long `voice_call` waits to hear whether the call was answered: the sense's own wait
+/// (the ring and a margin) and the trip to it.
+const VOICE_CALL_WAIT: Duration = Duration::from_secs(55);
 
 /// How far back `peek_session` reads a chat's sends.
 const PEEK_WINDOW_MS: u64 = 24 * 60 * 60 * 1000;
@@ -474,6 +481,63 @@ impl DaemonTools {
     }
 
     /// The sense host, for a send through `sense`.
+    /// Phones `to` through the voice sense and waits to hear whether they picked up. The call
+    /// itself runs as its own session, which the receipt names.
+    fn voice_call(
+        &self,
+        input: &Value,
+        call_id: &str,
+        ctx: &ToolContext,
+    ) -> Result<String, String> {
+        if ctx.trust < Trust::Family {
+            return Err(format!(
+                "`voice_call` phones someone in your name, which needs Family trust; effective trust is {:?}",
+                ctx.trust
+            ));
+        }
+        let to = required_str(input, "to")?.trim();
+        let purpose = input["purpose"].as_str().map(str::trim).unwrap_or("");
+        let host = self.connected_host(VOICE_SENSE)?;
+        if !host.offers(VOICE_SENSE, ActionName::VoicePlaceCall) {
+            return Err(
+                "the voice sense can't place calls right now: it isn't connected, its Twilio or OpenAI credentials are missing (`sense_status` shows its health), or it predates outbound calls"
+                    .into(),
+            );
+        }
+        let key = self.call_key(
+            "voice_call",
+            &ctx.session_id,
+            call_id,
+            &format!("{to}\0{purpose}"),
+        );
+        let request = host
+            .request_action(
+                VOICE_SENSE,
+                ActionName::VoicePlaceCall,
+                json!({"to": to, "purpose": purpose, "key": key}),
+            )
+            .map_err(|e| e.to_string())?;
+        let result = host
+            .wait_action_result(&request, VOICE_CALL_WAIT)
+            .ok_or("the voice sense didn't say within a minute whether the call went through; it may still be ringing")?;
+        match (result.status, result.result) {
+            (ActionStatus::Ok, Some(mut call)) => {
+                let outcome = call["outcome"].as_str().unwrap_or("").to_string();
+                let id = call["call_id"].as_str().unwrap_or("").to_string();
+                call["note"] = json!(match outcome.as_str() {
+                    "answered" => format!("they picked up; the call is its own session (`voice_pstn:{id}`), which has been told to speak first"),
+                    "ringing" => "still ringing when the wait ran out; if they pick up, the call starts its own session".into(),
+                    _ => "they didn't pick up; nothing was said".into(),
+                });
+                Ok(call.to_string())
+            }
+            (_, _) => Err(result
+                .error
+                .map(|e| e.message)
+                .unwrap_or_else(|| "the voice sense refused the call without a reason".into())),
+        }
+    }
+
     fn connected_host(&self, sense: &str) -> Result<Host, String> {
         self.sense_host
             .lock()
@@ -992,6 +1056,19 @@ impl ToolExecutor for DaemonTools {
             )
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
+                "voice_call",
+                "Phone someone through the voice sense, in your own voice, from your own number. Waits up to about a minute to learn whether they picked up and returns `outcome`: `answered`, `no-answer`, `busy`, `failed`, `canceled`, or `ringing` if it still was. When they answer, the call is its own session (named in the receipt): its first turn says who you called and why, and you speak first, so say who you are. Family trust.",
+                json!({
+                    "type": "object",
+                    "required": ["to"],
+                    "properties": {
+                        "to": {"type": "string", "description": "The number to call, in E.164 form, for example `+15551234567`."},
+                        "purpose": {"type": "string", "description": "Why you're calling, in a sentence. You're reminded of it when they pick up."}
+                    }
+                }),
+            )
+            .with_effect(Effect::Write, false),
+            ToolDescriptor::new(
                 "steer_session",
                 "Tap another of your sessions on the shoulder: hand guidance to the turn running there now (\"hold your reply, the owner wants to add something\", \"already answered Sam, skip it\"). It sees it before its next step; nobody in its chat does. Sessions in flight are on your now board. Family trust.",
                 json!({
@@ -1054,6 +1131,7 @@ impl ToolExecutor for DaemonTools {
             "report_friction" => self.report_friction(&call.input, ctx),
             "resolve_friction" => self.resolve_friction(&call.input, ctx),
             "send_message" => self.send_message(&call.input, &call.id, ctx),
+            "voice_call" => self.voice_call(&call.input, &call.id, ctx),
             "steer_session" => self.steer_session(&call.input, ctx),
             "peek_session" => self.peek_session(&call.input, ctx),
             other => Err(format!(

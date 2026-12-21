@@ -500,6 +500,8 @@ pub enum ActionName {
     VoiceSendDtmf,
     #[serde(rename = "voice_end_call")]
     VoiceEndCall,
+    #[serde(rename = "voice_place_call")]
+    VoicePlaceCall,
     #[serde(rename = "response.cancel")]
     ResponseCancel,
     #[serde(rename = "channel.react")]
@@ -518,6 +520,7 @@ impl ActionName {
             ActionName::VoicePass => "voice_pass",
             ActionName::VoiceSendDtmf => "voice_send_dtmf",
             ActionName::VoiceEndCall => "voice_end_call",
+            ActionName::VoicePlaceCall => "voice_place_call",
             ActionName::ResponseCancel => "response.cancel",
             ActionName::ChannelReact => "channel.react",
             ActionName::ChannelEdit => "channel.edit",

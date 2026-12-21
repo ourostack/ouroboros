@@ -245,9 +245,7 @@ fn voice_sense_wires_host_actions_barge_in_and_authenticated_audio_serving() {
         sense.handler().on_realtime_socket_drop("CA777", now_ms()),
         Some(LinkState::Reconnecting { attempt: 1, .. })
     ));
-    let _ = sense
-        .handler()
-        .on_realtime_reconnected("CA777", now_ms() + 250);
+    let _ = sense.handler().on_realtime_reconnected("CA777");
 
     // Transcription failure recovers cleanly: the floor is free, so the prompt is spoken.
     let tx_fail = json!({"type": "conversation.item.input_audio_transcription.failed"});
@@ -330,4 +328,31 @@ fn voice_sense_wires_host_actions_barge_in_and_authenticated_audio_serving() {
     assert_eq!(params["status"], "error");
 
     sense.stop();
+}
+
+#[test]
+fn the_dial_book_remembers_placed_calls_and_reports_one_still_ringing() {
+    use sense_voice::dial::{DialOutcome, Dialer, PlacedCall};
+    let dialer = Dialer::default();
+    let placed = |sid: &str| PlacedCall {
+        call_sid: sid.into(),
+        from: "+15550199".into(),
+    };
+    dialer.record(placed("CA-A"), "+15550142", None, Some("k".into()), 0);
+    assert!(dialer.is_ringing("CA-A"));
+    assert_eq!(dialer.placed_for("k").as_deref(), Some("CA-A"));
+    // Nobody has answered yet when the wait runs out: it says so.
+    let ringing = dialer
+        .wait_outcome("CA-A", Duration::from_millis(10))
+        .unwrap();
+    assert_eq!(ringing["outcome"], "ringing");
+    assert_eq!(DialOutcome::NotAnswered("busy".into()).as_str(), "busy");
+    // Calls it never placed are unknown to it.
+    assert!(dialer.wait_outcome("CA-X", Duration::ZERO).is_none());
+    assert!(dialer.answered("CA-X").is_none());
+    dialer.finished("CA-X", "busy");
+    // Ten minutes on, a new call forgets the old one.
+    dialer.record(placed("CA-B"), "+15550143", None, None, 10 * 60 * 1000);
+    assert!(!dialer.is_ringing("CA-A"));
+    assert!(dialer.placed_for("k").is_none());
 }

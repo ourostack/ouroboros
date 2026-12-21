@@ -64,6 +64,8 @@ struct FakeCloud {
     replies: AtomicUsize,
     /// Answer every new Realtime session with 503, as an outage would.
     refuse_sessions: AtomicBool,
+    /// Calls placed through `Calls.json`, which names each `CA-OUT<n>`.
+    placed: AtomicUsize,
 }
 
 impl FakeCloud {
@@ -108,14 +110,25 @@ impl FakeCloud {
                 } else {
                     200
                 };
-                if path.contains("/Calls/") {
+                if path.contains("/Calls") {
                     let form = url::form_urlencoded::parse(&req.body)
                         .map(|(k, v)| (k.into_owned(), v.into_owned()))
                         .collect();
-                    self.rest.lock().unwrap().push((req.method, path, form));
+                    self.rest
+                        .lock()
+                        .unwrap()
+                        .push((req.method, path.clone(), form));
                 }
                 let body = if status == 404 {
                     json!({"message": "The requested resource was not found"})
+                } else if path.ends_with("/IncomingPhoneNumbers.json") {
+                    json!({"incoming_phone_numbers": [
+                        {"phone_number": "+15550000", "voice_url": "https://other.example.test/incoming"},
+                        {"phone_number": "+15550199", "voice_url": format!("{BASE_URL}/incoming")},
+                    ]})
+                } else if path.ends_with("/Calls.json") {
+                    let n = self.placed.fetch_add(1, Ordering::SeqCst) + 1;
+                    json!({"sid": format!("CA-OUT{n}")})
                 } else {
                     json!({})
                 };
@@ -394,27 +407,27 @@ fn start_sense(
     (host, sense, audio)
 }
 
-/// Dials in: the signed `/incoming` webhook, then `/media-stream` with the TwiML's token.
-fn dial_in(listen: SocketAddr, call_sid: &str) -> TwilioPeer {
-    let params: BTreeMap<String, String> = [
-        ("CallSid", call_sid),
-        ("From", "+15550101"),
-        ("To", "+15550199"),
-    ]
-    .into_iter()
-    .map(|(k, v)| (k.to_string(), v.to_string()))
-    .collect();
-    let sig = compute_twilio_signature(TWILIO_TOKEN, &format!("{BASE_URL}/incoming"), &params);
+/// Twilio's signed webhook to `endpoint` with `params`; returns the body of the answer.
+fn webhook(listen: SocketAddr, endpoint: &str, params: &[(&str, &str)]) -> String {
+    let params: BTreeMap<String, String> = params
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let sig = compute_twilio_signature(TWILIO_TOKEN, &format!("{BASE_URL}{endpoint}"), &params);
     let body = url::form_urlencoded::Serializer::new(String::new())
         .extend_pairs(&params)
         .finish();
-    let twiml = ureq::post(&format!("http://{listen}/incoming"))
+    ureq::post(&format!("http://{listen}{endpoint}"))
         .set("X-Twilio-Signature", &sig)
         .set("Content-Type", "application/x-www-form-urlencoded")
         .send_string(&body)
         .unwrap()
         .into_string()
-        .unwrap();
+        .unwrap()
+}
+
+/// Opens `/media-stream` with the token from the TwiML `/incoming` answered.
+fn stream(listen: SocketAddr, call_sid: &str, twiml: &str) -> TwilioPeer {
     assert!(
         twiml.contains("<Stream url=\"wss://voice.example.test/media-stream\""),
         "{twiml}"
@@ -422,9 +435,23 @@ fn dial_in(listen: SocketAddr, call_sid: &str) -> TwilioPeer {
     let mut peer = TwilioPeer::connect(listen);
     peer.send(&json!({"event": "start", "start": {
         "callSid": call_sid, "streamSid": "MZ1",
-        "customParameters": {"OuroToken": support::twiml_token(&twiml)}
+        "customParameters": {"OuroToken": support::twiml_token(twiml)}
     }}));
     peer
+}
+
+/// Dials in: the signed `/incoming` webhook, then `/media-stream` with the TwiML's token.
+fn dial_in(listen: SocketAddr, call_sid: &str) -> TwilioPeer {
+    let twiml = webhook(
+        listen,
+        "/incoming",
+        &[
+            ("CallSid", call_sid),
+            ("From", "+15550101"),
+            ("To", "+15550199"),
+        ],
+    );
+    stream(listen, call_sid, &twiml)
 }
 
 fn outbound(host: &MockHost, call_id: &str, key: &str, text: &str) -> OutboundParams {
@@ -1190,4 +1217,234 @@ fn malformed_requests_get_a_plain_http_error() {
     assert!(send(b"GET / HTTP/1.1\r\n").starts_with("HTTP/1.1 400 Bad Request"));
     assert!(send(b"GET /nowhere HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 404 Not Found"));
     sense.stop();
+}
+
+/// Asks the sense to place a call; its result comes later, once the call is answered or fails.
+fn place_call(host: &MockHost, request_id: &str, args: Value) {
+    let req = ActionRequest {
+        meta: host.meta(),
+        request_id: request_id.into(),
+        action: ActionName::VoicePlaceCall,
+        args,
+        deadline: now_ms() + 60_000,
+    };
+    assert!(!ActionName::VoicePlaceCall.needs_authorization());
+    assert!(host.push(method::ACTION_REQUEST, &req, None));
+}
+
+/// The next frames until one of each `methods` arrived, in whatever order they came.
+fn frames(host: &MockHost, methods: &[&str]) -> BTreeMap<String, Value> {
+    let mut got = BTreeMap::new();
+    let deadline = Instant::now() + WAIT;
+    while got.len() < methods.len() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match host.recv(left) {
+            Some(
+                Frame::Request { method, params, .. } | Frame::Notification { method, params, .. },
+            ) if methods.contains(&method.as_str()) => {
+                got.insert(method, params);
+            }
+            Some(_) => {}
+            None => panic!("only {:?} of {methods:?} arrived", got.keys()),
+        }
+    }
+    got
+}
+
+fn placed_calls(cloud: &FakeCloud) -> Vec<BTreeMap<String, String>> {
+    cloud
+        .rest
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(m, p, _)| m == "POST" && p.ends_with("/Calls.json"))
+        .map(|(_, _, form)| form.clone())
+        .collect()
+}
+
+#[test]
+fn a_placed_call_rings_from_the_agents_number_and_lands_on_the_incoming_media_path() {
+    let (cloud, cloud_addr) = FakeCloud::start();
+    let telemetry = Arc::new(MemorySink::default());
+    let bridge = Arc::new(TwilioRealtimeBridge::new(
+        bridge_config(cloud_addr),
+        Arc::clone(&telemetry) as _,
+    ));
+    let (host, sense, _audio) = start_sense(bridge, Arc::clone(&telemetry));
+    let listen = sense.local_addr().unwrap();
+    let hello = host.handshakes.lock().unwrap().recv_timeout(WAIT).unwrap();
+    assert!(
+        hello
+            .capabilities
+            .actions
+            .contains(&"voice_place_call".to_string())
+    );
+
+    // The agent calls someone. Twilio dials from the number whose calls come to this sense,
+    // and will fetch the same `/incoming` once they pick up.
+    place_call(
+        &host,
+        "place-1",
+        json!({"to": " +15550142 ", "purpose": "to confirm Friday's order", "key": "k1"}),
+    );
+    assert!(wait_until(WAIT, || placed_calls(&cloud).len() == 1));
+    let form = &placed_calls(&cloud)[0];
+    assert_eq!(form["To"], "+15550142");
+    assert_eq!(form["From"], "+15550199");
+    assert_eq!(form["Url"], format!("{BASE_URL}/incoming"));
+    assert_eq!(form["StatusCallback"], format!("{BASE_URL}/call-status"));
+    assert_eq!(form["Timeout"], "30");
+
+    // They pick up: the answer is admitted like an incoming call, with them as the other
+    // party, and the agent is told it placed the call and should speak first.
+    let twiml = webhook(
+        listen,
+        "/incoming",
+        &[
+            ("CallSid", "CA-OUT1"),
+            ("Direction", "outbound-api"),
+            ("From", "+15550199"),
+            ("To", "+15550142"),
+        ],
+    );
+    let mut callee = stream(listen, "CA-OUT1", &twiml);
+    let got = frames(&host, &[method::INBOUND, method::ACTION_RESULT]);
+    let inbound = &got[method::INBOUND];
+    assert_eq!(inbound["sender_external_id"], "+15550142");
+    assert_eq!(inbound["conversation_id"], "CA-OUT1");
+    assert_eq!(
+        inbound["content_blocks"][0]["text"],
+        "[call connected: you called +15550142 and they picked up. Speak first: say who you are and why you're calling. You called to: to confirm Friday's order]"
+    );
+    assert_eq!(inbound["transport_meta"]["direction"], "outbound");
+    assert_eq!(inbound["transport_meta"]["dialed_line"], "+15550199");
+    let result = &got[method::ACTION_RESULT];
+    assert_eq!(result["status"], "ok");
+    assert_eq!(
+        result["result"],
+        json!({"call_id": "CA-OUT1", "to": "+15550142", "from": "+15550199", "outcome": "answered"})
+    );
+
+    // The call is on the incoming media path: the agent's words reach them through the model.
+    assert!(wait_until(WAIT, || !cloud
+        .frames_of("session.update")
+        .is_empty()));
+    assert!(host.push(
+        method::OUTBOUND,
+        &outbound(&host, "CA-OUT1", "hello-1", "Hi, it's Slugger."),
+        Some(1)
+    ));
+    recv_response(&host, 1, WAIT).unwrap();
+    assert!(callee.hear_until(|h| !of_event(h, "mark").is_empty()));
+
+    // A retried request finds the call it already placed instead of dialing twice.
+    place_call(
+        &host,
+        "place-1-retry",
+        json!({"to": "+15550142", "key": "k1"}),
+    );
+    let retried = &frames(&host, &[method::ACTION_RESULT])[method::ACTION_RESULT];
+    assert_eq!(retried["result"]["call_id"], "CA-OUT1");
+    assert_eq!(placed_calls(&cloud).len(), 1);
+
+    // A call nobody answers comes back with Twilio's final status, and is never admitted.
+    place_call(&host, "place-2", json!({"to": "+15550143"}));
+    assert!(wait_until(WAIT, || placed_calls(&cloud).len() == 2));
+    webhook(
+        listen,
+        "/call-status",
+        &[("CallSid", "CA-OUT2"), ("CallStatus", "no-answer")],
+    );
+    let missed = &frames(&host, &[method::ACTION_RESULT])[method::ACTION_RESULT];
+    assert_eq!(missed["result"]["outcome"], "no-answer");
+    assert_eq!(missed["result"]["call_id"], "CA-OUT2");
+    let late = webhook(
+        listen,
+        "/incoming",
+        &[("CallSid", "CA-OUT2"), ("Direction", "outbound-api")],
+    );
+    assert!(
+        late.contains("<Hangup/>") && !late.contains("<Stream"),
+        "{late}"
+    );
+
+    // A call that connected but never reached the stream failed; a later status changes
+    // nothing on a call already answered.
+    place_call(&host, "place-3", json!({"to": "+15550144"}));
+    assert!(wait_until(WAIT, || placed_calls(&cloud).len() == 3));
+    webhook(
+        listen,
+        "/call-status",
+        &[("CallSid", "CA-OUT3"), ("CallStatus", "completed")],
+    );
+    let failed = &frames(&host, &[method::ACTION_RESULT])[method::ACTION_RESULT];
+    assert_eq!(failed["result"]["outcome"], "failed");
+    webhook(
+        listen,
+        "/call-status",
+        &[("CallSid", "CA-OUT1"), ("CallStatus", "completed")],
+    );
+    place_call(
+        &host,
+        "place-1-again",
+        json!({"to": "+15550142", "key": "k1"}),
+    );
+    let again = &frames(&host, &[method::ACTION_RESULT])[method::ACTION_RESULT];
+    assert_eq!(again["result"]["outcome"], "answered");
+
+    // Another app's outbound call on the same account is not answered here.
+    let foreign = webhook(
+        listen,
+        "/incoming",
+        &[("CallSid", "CA-ELSE"), ("Direction", "outbound-api")],
+    );
+    assert!(foreign.contains("<Hangup/>"), "{foreign}");
+    assert!(telemetry.events().iter().any(|e| e.name == "call_refused"
+        && e.attrs.get("reason") == Some(&json!("outbound_call_not_placed_here"))));
+
+    // A number that isn't one is refused before anything is dialed.
+    place_call(&host, "place-bad", json!({"to": "555-0142"}));
+    let bad = &frames(&host, &[method::ACTION_RESULT])[method::ACTION_RESULT];
+    assert_eq!(bad["status"], "error");
+    assert_eq!(bad["error"]["code"], code::INVALID_PARAMS);
+    assert!(
+        bad["error"]["message"].as_str().unwrap().contains("E.164"),
+        "{bad}"
+    );
+    assert_eq!(placed_calls(&cloud).len(), 3);
+    sense.stop();
+}
+
+#[test]
+fn placing_a_call_says_what_is_wrong_when_no_number_answers_here_or_twilio_refuses() {
+    let (cloud, cloud_addr) = FakeCloud::start();
+    let mut cfg = bridge_config(cloud_addr);
+    let bridge = TwilioRealtimeBridge::new(cfg.clone(), Arc::new(NullSink));
+    // No number on the account sends its calls to this address.
+    let err = bridge
+        .place_call(
+            "+15550142",
+            "https://nowhere.example.test/incoming",
+            "https://nowhere.example.test/call-status",
+        )
+        .unwrap_err();
+    assert_eq!(err.code, code::TERMINAL);
+    assert!(
+        err.message
+            .contains("no number on the Twilio account sends its calls to https://nowhere.example.test/incoming"),
+        "{}",
+        err.message
+    );
+    // Twilio refuses the credentials.
+    cfg.twilio_auth_token = "wrong".into();
+    let refused = TwilioRealtimeBridge::new(cfg, Arc::new(NullSink))
+        .place_call("+15550142", &format!("{BASE_URL}/incoming"), "x")
+        .unwrap_err();
+    assert!(refused.message.contains("HTTP 401"), "{}", refused.message);
+    assert!(placed_calls(&cloud).is_empty());
+    // Without a live media plane there is nothing to dial with.
+    let none = UnconfiguredCallControl::default()
+        .place_call("+15550142", "a", "b")
+        .unwrap_err();
+    assert_eq!(none.data.unwrap()["reason"], "no_live_media_actuator");
 }

@@ -1,26 +1,13 @@
-//! SSRF-safe audio URL fetching (`read_url_audio`) and strict path-confined, token-authenticated
-//! audio artifact serving (`handle_audio`).
-//!
-//! Closes both open voice media security defects:
-//! - `read_url_audio`: enforces strict timeouts, disables redirects, caps size, and blocks
-//!   loopback, private RFC1918, link-local/cloud-metadata, CGNAT, multicast, unspecified, and
-//!   IPv4-mapped IPv6 targets.
-//! - `handle_audio`: confines every path canonically under `<root_dir>/<call_id>/<file_name>`,
-//!   restricts extensions to an audio allowlist (never `.json`), rejects symlinks escaping the
-//!   allowed directory, and requires a constant-time per-call HMAC-SHA256 artifact token.
+//! Strict path-confined, token-authenticated audio artifact serving (`handle_audio`): every path
+//! is confined canonically under `<root_dir>/<call_id>/<file_name>`, extensions are limited to
+//! an audio allowlist (never `.json`), symlinks escaping the allowed directory are rejected, and
+//! each request needs a constant-time per-call HMAC-SHA256 artifact token.
 
 use crate::auth::{ct_eq, hmac_sha256, is_safe_voice_id};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
-use std::io::Read;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
-use url::Url;
-
-pub const DEFAULT_MAX_AUDIO_BYTES: usize = 10 * 1024 * 1024;
-pub const DEFAULT_FETCH_TIMEOUT_MS: u64 = 5_000;
 
 const ALLOWED_AUDIO_EXTENSIONS: &[(&str, &str)] = &[
     ("wav", "audio/wav"),
@@ -31,36 +18,8 @@ const ALLOWED_AUDIO_EXTENSIONS: &[(&str, &str)] = &[
     ("ogg", "audio/ogg"),
 ];
 
-#[derive(Debug, Clone)]
-pub struct UrlAudioPolicy {
-    pub timeout: Duration,
-    pub max_bytes: usize,
-    /// Only enabled in local tests; production always blocks loopback and plain HTTP.
-    pub allow_loopback_http: bool,
-}
-
-impl Default for UrlAudioPolicy {
-    fn default() -> Self {
-        Self {
-            timeout: Duration::from_millis(DEFAULT_FETCH_TIMEOUT_MS),
-            max_bytes: DEFAULT_MAX_AUDIO_BYTES,
-            allow_loopback_http: false,
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum MediaError {
-    #[error("invalid audio URL: {0}")]
-    InvalidUrl(String),
-    #[error("audio URL scheme `{0}` is not permitted")]
-    ForbiddenScheme(String),
-    #[error("audio URL resolves to forbidden address {0}")]
-    ForbiddenIp(String),
-    #[error("audio URL could not be resolved: {0}")]
-    ResolutionFailed(String),
-    #[error("audio fetch failed: {0}")]
-    FetchFailed(String),
     #[error("audio payload exceeds {0} bytes")]
     TooLarge(usize),
     #[error("unsafe path segment or traversal attempt")]
@@ -71,181 +30,6 @@ pub enum MediaError {
     Unauthorized,
     #[error("audio artifact not found")]
     NotFound,
-}
-
-/// Returns `true` for any IP address that must never be reached by `read_url_audio`:
-/// loopback, RFC1918 private, link-local (including cloud metadata `169.254.169.254`),
-/// CGNAT `100.64.0.0/10`, unspecified, broadcast, multicast, benchmark/doc, unique-local IPv6,
-/// and IPv4-mapped IPv6 addresses pointing at any of the above.
-pub fn is_forbidden_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_forbidden_v4(v4),
-        IpAddr::V6(v6) => is_forbidden_v6(v6),
-    }
-}
-
-fn is_forbidden_v4(ip: Ipv4Addr) -> bool {
-    let o = ip.octets();
-    ip.is_loopback()
-        || ip.is_private()
-        || ip.is_link_local()
-        || ip.is_unspecified()
-        || ip.is_broadcast()
-        || ip.is_multicast()
-        || ip.is_documentation()
-        // Shared / CGNAT 100.64.0.0/10
-        || (o[0] == 100 && (o[1] & 0xc0) == 64)
-        // "This network" 0.0.0.0/8
-        || o[0] == 0
-        // Benchmarking 198.18.0.0/15
-        || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
-        // Reserved 240.0.0.0/4
-        || o[0] >= 240
-}
-
-fn is_forbidden_v6(ip: Ipv6Addr) -> bool {
-    if let Some(v4) = ip.to_ipv4_mapped() {
-        return is_forbidden_v4(v4);
-    }
-    let segs = ip.segments();
-    ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        // Unique-local fc00::/7
-        || (segs[0] & 0xfe00) == 0xfc00
-        // Link-local fe80::/10
-        || (segs[0] & 0xffc0) == 0xfe80
-        // Site-local (deprecated) fec0::/10
-        || (segs[0] & 0xffc0) == 0xfec0
-        // Documentation 2001:db8::/32
-        || (segs[0] == 0x2001 && segs[1] == 0x0db8)
-}
-
-/// Validates URL scheme, host, and resolved IP addresses against SSRF policy.
-pub fn validate_audio_url(raw_url: &str, policy: &UrlAudioPolicy) -> Result<Url, MediaError> {
-    validate_audio_url_with_addrs(raw_url, policy).map(|(url, _)| url)
-}
-
-fn validate_audio_url_with_addrs(
-    raw_url: &str,
-    policy: &UrlAudioPolicy,
-) -> Result<(Url, Vec<std::net::SocketAddr>), MediaError> {
-    let parsed = Url::parse(raw_url.trim()).map_err(|e| MediaError::InvalidUrl(e.to_string()))?;
-    match parsed.scheme() {
-        "https" => {}
-        "http" if policy.allow_loopback_http => {}
-        other => return Err(MediaError::ForbiddenScheme(other.into())),
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(MediaError::InvalidUrl(
-            "embedded URL credentials forbidden".into(),
-        ));
-    }
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| MediaError::InvalidUrl("URL has no host".into()))?;
-    let port = parsed
-        .port_or_known_default()
-        .ok_or_else(|| MediaError::InvalidUrl("URL has no port".into()))?;
-
-    let lowered = host.to_ascii_lowercase();
-    if !policy.allow_loopback_http
-        && (lowered == "localhost"
-            || lowered.ends_with(".localhost")
-            || lowered == "metadata.google.internal"
-            || lowered.ends_with(".internal"))
-    {
-        return Err(MediaError::ForbiddenIp(host.into()));
-    }
-
-    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
-        if !allowed_ip(ip, policy) {
-            return Err(MediaError::ForbiddenIp(ip.to_string()));
-        }
-        return Ok((parsed, vec![std::net::SocketAddr::new(ip, port)]));
-    }
-
-    let addrs: Vec<std::net::SocketAddr> = (host, port)
-        .to_socket_addrs()
-        .map_err(|e| MediaError::ResolutionFailed(e.to_string()))?
-        .collect();
-    if addrs.is_empty() {
-        return Err(MediaError::ResolutionFailed("no addresses returned".into()));
-    }
-    for addr in &addrs {
-        if !allowed_ip(addr.ip(), policy) {
-            return Err(MediaError::ForbiddenIp(addr.ip().to_string()));
-        }
-    }
-    Ok((parsed, addrs))
-}
-
-struct PinnedResolver {
-    addrs: Vec<std::net::SocketAddr>,
-}
-
-impl ureq::Resolver for PinnedResolver {
-    fn resolve(&self, _netloc: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
-        Ok(self.addrs.clone())
-    }
-}
-
-fn allowed_ip(ip: IpAddr, policy: &UrlAudioPolicy) -> bool {
-    if policy.allow_loopback_http && ip.is_loopback() {
-        return true;
-    }
-    !is_forbidden_ip(ip)
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FetchedAudio {
-    pub bytes: Vec<u8>,
-    pub content_type: String,
-}
-
-/// Fetches remote audio bytes with SSRF IP blocking, pinned DNS resolution (preventing
-/// DNS rebinding TOCTOU), strict connect/read timeouts, zero redirects, and hard size limits.
-pub fn read_url_audio(raw_url: &str, policy: &UrlAudioPolicy) -> Result<FetchedAudio, MediaError> {
-    let (url, pinned_addrs) = validate_audio_url_with_addrs(raw_url, policy)?;
-    let agent = ureq::AgentBuilder::new()
-        .resolver(PinnedResolver {
-            addrs: pinned_addrs,
-        })
-        .timeout_connect(policy.timeout)
-        .timeout_read(policy.timeout)
-        .timeout(policy.timeout)
-        .redirects(0)
-        .build();
-    let resp = agent
-        .get(url.as_str())
-        .call()
-        .map_err(|e| MediaError::FetchFailed(e.to_string()))?;
-    if resp.status() < 200 || resp.status() >= 300 {
-        return Err(MediaError::FetchFailed(format!("HTTP {}", resp.status())));
-    }
-    if let Some(len_str) = resp.header("content-length")
-        && let Ok(len) = len_str.trim().parse::<usize>()
-        && len > policy.max_bytes
-    {
-        return Err(MediaError::TooLarge(policy.max_bytes));
-    }
-    let content_type = resp
-        .header("content-type")
-        .unwrap_or("application/octet-stream")
-        .to_string();
-    let mut bytes = Vec::new();
-    let limit = (policy.max_bytes as u64).saturating_add(1);
-    resp.into_reader()
-        .take(limit)
-        .read_to_end(&mut bytes)
-        .map_err(|e| MediaError::FetchFailed(e.to_string()))?;
-    if bytes.len() > policy.max_bytes {
-        return Err(MediaError::TooLarge(policy.max_bytes));
-    }
-    Ok(FetchedAudio {
-        bytes,
-        content_type,
-    })
 }
 
 /// Token claims authenticating one audio artifact GET request.

@@ -6,11 +6,14 @@
 //! goes in as `input_audio_buffer.append`, reply audio comes back as G.711 mu-law and goes to the
 //! caller as Twilio `media` frames, and a Twilio `mark` named for the reply follows it, so the
 //! floor is released when the caller has heard the reply, not when the model finished it.
-//! Hanging up and transfers go through Twilio's REST API; DTMF is played as keypad tones.
+//! Placing calls, hanging up and transfers go through Twilio's REST API; DTMF is played as
+//! keypad tones.
 
+use crate::dial::{PlacedCall, RING_SECONDS};
 use crate::handler::{CallControlSink, CallLeg, ModelEvents, lock};
 use crate::media_stream::{POLL, would_block};
 use crate::realtime::{append_audio_frame, session_update, speak_frame};
+use crate::twilio::escape_xml;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
@@ -97,13 +100,8 @@ pub enum CredentialProblem {
 /// Checks the Twilio account and auth token, and that the OpenAI key can use the Realtime
 /// model, before the sense says it can take calls.
 pub fn verify_credentials(cfg: &BridgeConfig) -> Result<(), CredentialProblem> {
-    let twilio = format!(
-        "{}/2010-04-01/Accounts/{}.json",
-        cfg.twilio_api_base.trim_end_matches('/'),
-        cfg.twilio_account_sid
-    );
     check(
-        ureq::get(&twilio).set("Authorization", &twilio_basic_auth(cfg)),
+        ureq::get(&twilio_url(cfg, ".json")).set("Authorization", &twilio_basic_auth(cfg)),
         "Twilio",
         "the Twilio account SID and auth token (vault runtime/config voice.twilioAccountSid, voice.twilioAuthToken)",
     )?;
@@ -325,6 +323,38 @@ impl CallControlSink for TwilioRealtimeBridge {
         Ok(())
     }
 
+    fn place_call(
+        &self,
+        to: &str,
+        answer_url: &str,
+        status_url: &str,
+    ) -> Result<PlacedCall, RpcError> {
+        let cfg = &self.inner.cfg;
+        let from = caller_id(cfg, answer_url)?;
+        let ring = RING_SECONDS.to_string();
+        let form = [
+            ("To", to),
+            ("From", from.as_str()),
+            ("Url", answer_url),
+            ("Method", "POST"),
+            ("StatusCallback", status_url),
+            ("StatusCallbackMethod", "POST"),
+            ("Timeout", ring.as_str()),
+        ];
+        let req = ureq::post(&twilio_url(cfg, "/Calls.json"));
+        let call = twilio(cfg, req, Some(&form), "the call")?;
+        let call_sid = call["sid"].as_str().ok_or_else(|| {
+            RpcError::new(
+                code::TERMINAL,
+                "Twilio placed the call but named no call SID",
+            )
+        })?;
+        Ok(PlacedCall {
+            call_sid: call_sid.into(),
+            from,
+        })
+    }
+
     fn transfer_call(
         &self,
         call_id: &str,
@@ -366,17 +396,40 @@ fn update_call(
     form: &[(&str, &str)],
     what: &str,
 ) -> Result<(), RpcError> {
-    let url = format!(
-        "{}/2010-04-01/Accounts/{}/Calls/{call_sid}.json",
+    let req = ureq::post(&twilio_url(cfg, &format!("/Calls/{call_sid}.json")));
+    twilio(cfg, req, Some(form), what).map(|_| ())
+}
+
+/// The account's REST resource at `path` (`/Calls.json`, ...).
+fn twilio_url(cfg: &BridgeConfig, path: &str) -> String {
+    format!(
+        "{}/2010-04-01/Accounts/{}{path}",
         cfg.twilio_api_base.trim_end_matches('/'),
         cfg.twilio_account_sid
-    );
-    match ureq::post(&url)
+    )
+}
+
+/// One Twilio REST request (a form POST when `form` is given) and its JSON answer. A refusal
+/// carries Twilio's own message; 5xx and unreachable are retryable.
+fn twilio(
+    cfg: &BridgeConfig,
+    req: ureq::Request,
+    form: Option<&[(&str, &str)]>,
+    what: &str,
+) -> Result<Value, RpcError> {
+    let req = req
         .set("Authorization", &twilio_basic_auth(cfg))
-        .timeout(REST_TIMEOUT)
-        .send_form(form)
-    {
-        Ok(_) => Ok(()),
+        .timeout(REST_TIMEOUT);
+    let sent = match form {
+        Some(form) => req.send_form(form),
+        None => req.call(),
+    };
+    match sent {
+        Ok(resp) => Ok(resp
+            .into_string()
+            .ok()
+            .and_then(|body| serde_json::from_str(&body).ok())
+            .unwrap_or(Value::Null)),
         Err(ureq::Error::Status(status, resp)) => {
             let detail = resp
                 .into_string()
@@ -401,12 +454,24 @@ fn update_call(
     }
 }
 
-fn escape_xml(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+/// The account's number whose incoming calls come to `answer_url`: the number people already
+/// call the agent on, so a call it places rings from there and a call back reaches it.
+fn caller_id(cfg: &BridgeConfig, answer_url: &str) -> Result<String, RpcError> {
+    let req = ureq::get(&twilio_url(cfg, "/IncomingPhoneNumbers.json?PageSize=1000"));
+    let numbers = twilio(cfg, req, None, "the list of the account's numbers")?;
+    numbers["incoming_phone_numbers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|n| n["voice_url"].as_str() == Some(answer_url))
+        .and_then(|n| n["phone_number"].as_str())
+        .map(str::to_string)
+        .ok_or_else(|| {
+            RpcError::new(
+                code::TERMINAL,
+                format!("no number on the Twilio account sends its calls to {answer_url}; set one number's voice webhook there and calls go out from it"),
+            )
+        })
 }
 
 /// The model socket: plain for a local `ws://` peer, TLS for OpenAI.

@@ -1,10 +1,12 @@
-//! HTTP routes: Twilio call webhooks, the Twilio Media Streams websocket at `/media-stream`,
+//! HTTP routes: Twilio call webhooks (`/incoming`, `/stream-ended`, and `/call-status` for calls
+//! the sense placed), the Twilio Media Streams websocket at `/media-stream`,
 //! `/health`, and strictly path-confined, token-authenticated `/audio/<call_id>/<file>` serving.
 
 use crate::handler::VoiceHandler;
 use crate::http::{HttpListener, HttpRequest, HttpResponse, HttpService};
 use crate::twilio::{
-    admit_incoming_call, parse_form_urlencoded, stream_failure_twiml, verify_twilio_signature,
+    admit_incoming_call, is_outbound, parse_form_urlencoded, stream_failure_twiml,
+    verify_twilio_signature,
 };
 use crate::{TRANSPORT_PSTN, VoiceConfig, capabilities, unconfigured_health_detail};
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
@@ -121,7 +123,7 @@ fn route(req: &HttpRequest, st: &ServerState) -> HttpResponse {
     if req.method != "POST" {
         return not_found();
     }
-    let Some(endpoint) = ["/incoming", "/stream-ended"]
+    let Some(endpoint) = ["/incoming", "/stream-ended", "/call-status"]
         .into_iter()
         .find(|e| *e == path)
     else {
@@ -137,10 +139,21 @@ fn route(req: &HttpRequest, st: &ServerState) -> HttpResponse {
     ) {
         return HttpResponse::text(401, "unauthorized");
     }
+    let call_sid = params.get("CallSid").map(String::as_str).unwrap_or("");
+    let status = params.get("CallStatus").map(String::as_str).unwrap_or("");
+    if endpoint == "/call-status" {
+        st.handler.dialer().finished(call_sid, status);
+        return xml("<Response/>".into());
+    }
     if endpoint == "/incoming" {
         if !st.handler.is_media_live() {
             refuse_call(st, TRANSPORT_PSTN, "no_live_media_actuator");
             return xml(stream_failure_twiml());
+        }
+        // Another app on the account may place calls too; only ours are answered here.
+        if is_outbound(&params) && !st.handler.dialer().is_ringing(call_sid) {
+            refuse_call(st, TRANSPORT_PSTN, "outbound_call_not_placed_here");
+            return xml(HANGUP_TWIML.into());
         }
         let nonce = random_token_hex(16);
         return xml(admit_incoming_call(
@@ -152,8 +165,6 @@ fn route(req: &HttpRequest, st: &ServerState) -> HttpResponse {
         ));
     }
     // `/stream-ended`: Twilio asks what to do once the media stream closes.
-    let call_sid = params.get("CallSid").map(String::as_str).unwrap_or("");
-    let status = params.get("CallStatus").map(String::as_str).unwrap_or("");
     if status == "failed" || st.handler.caller_external_id(call_sid).is_none() {
         xml(stream_failure_twiml())
     } else {
