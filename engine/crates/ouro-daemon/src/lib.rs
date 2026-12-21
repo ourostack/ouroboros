@@ -421,6 +421,8 @@ fn deliveries(turn: &[Message]) -> Vec<Delivered> {
 struct SharedState {
     arc: Arc<ArcStore>,
     jobs: Arc<JobManager>,
+    /// Held while job monitors are scanned, so two scans never act on one monitor at once.
+    monitor_scan: Mutex<()>,
     exporter: Arc<DebouncedSnapshotExporter>,
     base_tools: Arc<dyn ToolExecutor>,
 }
@@ -2113,6 +2115,7 @@ impl Daemon {
         let shared = Arc::new(SharedState {
             arc,
             jobs,
+            monitor_scan: Mutex::new(()),
             exporter,
             base_tools,
         });

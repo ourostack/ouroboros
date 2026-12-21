@@ -57,7 +57,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_SCHEDULER_TICK: Duration = Duration::from_secs(30);
 /// How often the scheduler thread reads job monitors between ticks.
@@ -510,7 +510,7 @@ pub(crate) fn build_habit_prompt(
 /// The conversation a one-shot reminder must reach (`target_sense` and
 /// `target_conversation_id` both set). Such a reminder is done only once a `send_message`
 /// receipt shows it was delivered there.
-fn reminder_target(task: &ScheduledTask) -> Option<(&str, &str)> {
+pub(crate) fn reminder_target(task: &ScheduledTask) -> Option<(&str, &str)> {
     if !task.one_shot {
         return None;
     }
@@ -529,12 +529,16 @@ fn task_target_session(task: &ScheduledTask) -> Option<String> {
 
 /// Which run of a reminder this is: one more than the runs its receipts record. A store that
 /// can't be read counts as the last attempt, so retries stay bounded.
-fn reminder_attempt(arc: &ArcStore, task_id: &str) -> std::result::Result<u32, String> {
+fn reminder_attempt(
+    arc: &ArcStore,
+    task_id: &str,
+    since_ms: u64,
+) -> std::result::Result<u32, String> {
     let earlier = arc
         .list_habit_receipts(Some(task_id))
         .map_err(|e| e.to_string())?
         .iter()
-        .filter(|r| r.kind == "scheduled_task")
+        .filter(|r| r.kind == "scheduled_task" && r.ran_at_ms >= since_ms)
         .count();
     Ok(u32::try_from(earlier).unwrap_or(u32::MAX).saturating_add(1))
 }
@@ -1133,8 +1137,14 @@ impl BackgroundScheduler {
             let occurrence_ms = claimed.previous_next_run_ms.unwrap_or(now_ms);
             let target = reminder_target(&claimed.task)
                 .map(|(sense, conv)| (sense.to_string(), conv.to_string()));
+            let monitor = crate::heart::monitors::of(&arc, &claimed.task.id);
+            // Each wake of a monitor is delivered afresh: only its own runs count as attempts.
+            let wake_ms = monitor
+                .as_ref()
+                .and_then(|m| m.wake.as_ref())
+                .map_or(0, |w| w.at_ms);
             let attempt = if target.is_some() {
-                reminder_attempt(&arc, &claimed.task.id).unwrap_or_else(|e| {
+                reminder_attempt(&arc, &claimed.task.id, wake_ms).unwrap_or_else(|e| {
                     report.errors.push(e);
                     MAX_REMINDER_ATTEMPTS
                 })
@@ -1143,11 +1153,12 @@ impl BackgroundScheduler {
             };
             let recent = task_target_session(&claimed.task)
                 .map(|chat| recent_exchange(&self.daemon, &chat, now_ms));
-            let monitor = crate::heart::monitors::of(&arc, &claimed.task.id)
+            let monitor = monitor
+                .as_ref()
                 .and_then(|m| {
                     let wake = m.wake.as_ref()?;
                     Some(crate::heart::monitors::wake_lines(
-                        &m,
+                        m,
                         wake,
                         &claimed.task.id,
                     ))
@@ -1672,32 +1683,51 @@ impl BackgroundScheduler {
                     }
                     let _ = self.tick();
                 }
-                // Job monitors are read every `scan` between ticks, and a monitor that fires
-                // ticks at once, so its wake doesn't wait for the next tick.
-                let scan = interval.min(MONITOR_SCAN_INTERVAL);
-                let mut since_tick = Duration::ZERO;
-                loop {
-                    let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                    if *guard {
-                        return;
-                    }
-                    let (guard, _) = cvar
-                        .wait_timeout(guard, scan)
-                        .unwrap_or_else(PoisonError::into_inner);
-                    if *guard {
-                        return;
-                    }
-                    drop(guard);
-                    since_tick += scan;
-                    let now_ms = self.daemon.clock().now_ms();
-                    let fired = !crate::heart::monitors::scan(&self.daemon, now_ms)
-                        .fired
-                        .is_empty();
-                    if fired || since_tick >= interval {
-                        since_tick = Duration::ZERO;
+                // Job monitors are read every second on a thread of their own, so a turn that
+                // runs on this one doesn't hold them up, and one that fires ticks at once.
+                let kicked = AtomicBool::new(false);
+                std::thread::scope(|threads| {
+                    threads.spawn(|| {
+                        loop {
+                            let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                            let (guard, _) = cvar
+                                .wait_timeout(guard, interval.min(MONITOR_SCAN_INTERVAL))
+                                .unwrap_or_else(PoisonError::into_inner);
+                            if *guard {
+                                return;
+                            }
+                            drop(guard);
+                            let now_ms = self.daemon.clock().now_ms();
+                            if !crate::heart::monitors::scan(&self.daemon, now_ms)
+                                .fired
+                                .is_empty()
+                            {
+                                let _held = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                                kicked.store(true, Ordering::SeqCst);
+                                cvar.notify_all();
+                            }
+                        }
+                    });
+                    loop {
+                        let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                        let started = Instant::now();
+                        while !*guard && !kicked.load(Ordering::SeqCst) {
+                            let Some(left) = interval.checked_sub(started.elapsed()) else {
+                                break;
+                            };
+                            guard = cvar
+                                .wait_timeout(guard, left)
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .0;
+                        }
+                        if *guard {
+                            return;
+                        }
+                        kicked.store(false, Ordering::SeqCst);
+                        drop(guard);
                         let _ = self.tick();
                     }
-                }
+                });
             })
             .ok();
 

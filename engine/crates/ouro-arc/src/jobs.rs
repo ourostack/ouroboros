@@ -320,4 +320,7 @@ pub struct MonitorWake {
     /// True when the monitor stops after this wake.
     pub last: bool,
     pub at_ms: u64,
+    /// Times this wake's turn has been run again after failing or being cut off.
+    #[serde(default)]
+    pub attempts: u32,
 }
