@@ -45,6 +45,7 @@ libc = "0.2"
 sha1 = "0.10"
 base64 = "0.22"
 zeroize = "1"
+jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-bundle-always"] }
 
 ouro-core = { path = "crates/ouro-core" }
 ouro-arc = { path = "crates/ouro-arc" }

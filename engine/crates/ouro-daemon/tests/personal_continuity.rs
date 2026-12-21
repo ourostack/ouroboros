@@ -648,6 +648,7 @@ fn daemon_turns_route_the_tools_and_carry_open_promises_until_closed() {
         clock.advance(1_000);
         let reply = runner.run(
             &SenseTurnRequest {
+                inbound_key: "inbound".into(),
                 session_id: "imessage:chat-jordan".into(),
                 text: text.into(),
                 sender: BoundSender {

@@ -107,6 +107,7 @@ fn reply_from_error(err: crate::DaemonError) -> TurnReply {
 impl TurnRunner for DaemonTurnRunner {
     fn run(&self, req: &SenseTurnRequest, on_delta: &mut dyn FnMut(&str)) -> TurnReply {
         let mut turn = TurnRequest::new(&req.session_id, &req.text);
+        turn.inbound_key = Some(req.inbound_key.clone());
         turn.lane = self.lane;
         turn.trust = req.sender.effective;
         turn.transport = Some(req.sender.transport.clone());

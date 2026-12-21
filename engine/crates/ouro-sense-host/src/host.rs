@@ -1813,6 +1813,7 @@ impl Host {
         self.typing(ctx.link, &job.params, TypingState::Start);
         let req = TurnRequest {
             session_id: session_id.to_string(),
+            inbound_key: job.key.clone(),
             text,
             sender: ctx.sender.clone(),
             attempt: ctx.attempt,

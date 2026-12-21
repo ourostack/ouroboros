@@ -344,6 +344,50 @@ fn not_allowed(key: &str, rec: &SideEffectRecord, wanted: &str) -> ArcError {
 }
 
 impl ArcStore {
+    /// The last message from this person before the current inbound, including messages in
+    /// other chats. Sequence (not the wall clock) excludes the current turn and queued arrivals
+    /// even during replay. The caller resolves sense handles with its own directory rules.
+    pub fn previous_message_ms(
+        &self,
+        friend_id: &str,
+        before_key: Option<&str>,
+        now_ms: u64,
+        matches: impl Fn(&str, &str, Option<&str>) -> bool,
+    ) -> Result<Option<u64>> {
+        self.transaction(|tx| {
+            let mut stmt = tx.conn().prepare(
+                "SELECT received_at_ms, transport, json_extract(payload, '$.friend_id'),
+                        json_extract(payload, '$.params.sender_external_id'),
+                        coalesce(json_extract(payload, '$.params.transport_meta.tenant_id'),
+                                 json_extract(payload, '$.params.transport_meta.tenantId'))
+                 FROM inbound_journal
+                 WHERE seq < coalesce((SELECT seq FROM inbound_journal WHERE idempotency_key = ?1), 9223372036854775807)
+                   AND received_at_ms BETWEEN 0 AND ?2 AND idempotency_key NOT LIKE 'owed:%'
+                   AND (json_extract(payload, '$.friend_id') = ?3 OR (
+                       json_extract(payload, '$.friend_id') IS NULL
+                       AND json_type(payload, '$.params.sender_external_id') = 'text'
+                       AND json_type(payload, '$.params.transport_meta.relay') IS NULL
+                       AND (json_array_length(payload, '$.params.attachments') > 0
+                         OR EXISTS (SELECT 1 FROM json_each(payload, '$.params.content_blocks') b
+                                    WHERE json_extract(b.value, '$.kind') = 'text'))))
+                 ORDER BY seq DESC",
+            )?;
+            let mut rows = stmt.query(params![before_key, to_i64(now_ms, "now_ms")?, friend_id])?;
+            while let Some(row) = rows.next()? {
+                if row.get::<_, Option<String>>(2)?.is_some()
+                    || matches(
+                        &row.get::<_, String>(1)?,
+                        &row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(4)?.as_deref(),
+                    )
+                {
+                    return Ok(Some(row.get(0)?));
+                }
+            }
+            Ok(None)
+        })
+    }
+
     /// Durably journals an inbound event before acknowledgement. A repeated idempotency key
     /// is a `Duplicate` and must not run a second turn.
     pub fn record_inbound(&self, ev: &InboundEvent<'_>, now_ms: u64) -> Result<InboundOutcome> {

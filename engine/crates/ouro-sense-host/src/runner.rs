@@ -22,6 +22,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 pub struct TurnRequest {
     /// Stable per conversation; history is keyed by it.
     pub session_id: String,
+    /// The journal row this turn answers, including on a retry.
+    pub inbound_key: String,
     pub text: String,
     pub sender: BoundSender,
     pub attempt: u32,

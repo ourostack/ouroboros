@@ -135,6 +135,59 @@ fn turn_context(req: &ModelRequest) -> String {
 }
 
 #[test]
+fn the_board_times_only_the_people_its_visible_labels_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    write(
+        &root,
+        "friends/_rhythms/friend-sam.json",
+        r#"{"timeZone":"Asia/Tokyo","quietHours":{"start":22,"end":7}}"#,
+    );
+    write(
+        &root,
+        "friends/_rhythms/friend-owner.json",
+        r#"{"timeZone":"America/Los_Angeles"}"#,
+    );
+    let clock = Arc::new(ManualClock::new(T1430 - 180 * MIN));
+    let d = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    inbound(&d, "1", "sam", SAM, None, "hi");
+    inbound(&d, "2", OWNER_CHAT, OWNER, None, "hi");
+    clock.advance(175 * MIN);
+    delivered(
+        &d,
+        "out:imessage:owner",
+        OWNER_CHAT,
+        "older than the visible sends",
+    );
+    for n in 0..4 {
+        clock.advance(MIN);
+        let conv = format!("group-{n}");
+        inbound(&d, &conv, &conv, OWNER, Some("Book club"), "hello");
+        delivered(
+            &d,
+            &format!("tool:send_message:imessage:sam:{n}:digest"),
+            &conv,
+            "Ask Pat",
+        );
+    }
+    clock.advance(MIN);
+    let model = Recording(Mutex::new(Vec::new()));
+    d.run_turn(&TurnRequest::new("scheduled:status", "check"), &model)
+        .unwrap();
+    let seen = turn_context(&model.0.lock().unwrap()[0]);
+    assert_eq!(
+        seen.matches("Sam: 11:30pm, night, their quiet hours until 7am; last wrote 3h ago")
+            .count(),
+        1,
+        "{seen}"
+    );
+    assert!(
+        !seen.contains("Pat:") && !seen.contains("older than the visible"),
+        "{seen}"
+    );
+}
+
+#[test]
 fn a_scheduled_check_sees_the_apology_another_session_already_sent() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());

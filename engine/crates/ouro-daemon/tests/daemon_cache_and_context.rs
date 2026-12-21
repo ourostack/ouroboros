@@ -306,6 +306,48 @@ fn assert_completed(report: &TurnReport) {
 }
 
 #[test]
+fn sender_clock_uses_the_previous_inbound_across_chats_and_the_current_local_date() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({}));
+    let (d, clock) = daemon(&root);
+    let model = Scripted::new(|_, _| reply("ok", Usage::default()));
+    let mut first = turn("first", "hello", "first");
+    first.friend_id = Some("friend-pat".into());
+    first.sender_name = Some("Pat".into());
+    clock.advance(4 * 3_600_000 + 30 * 60_000);
+    assert_completed(&d.run_turn(&first, model.as_ref()).unwrap());
+    let calls = model.requests(Call::Loop);
+    let evidence = turn_context_of(calls[0].messages.last().unwrap()).unwrap();
+    assert!(evidence.contains("local_time: unknown"), "{evidence}");
+    assert!(!evidence.contains("last wrote"), "{evidence}");
+
+    clock.advance(3_600_000);
+    let mut other = turn("first", "a different person", "other");
+    other.friend_id = Some("friend-sam".into());
+    assert_completed(&d.run_turn(&other, model.as_ref()).unwrap());
+    clock.advance(2 * 3_600_000);
+    write(
+        &root,
+        "friends/_rhythms/friend-pat.json",
+        r#"{"timeZone":"America/Los_Angeles","quietHours":{"start":22,"end":7},"lastSeenAt":"2026-01-01T07:30:00Z"}"#,
+    );
+    first.session = "elsewhere".into();
+    first.inbound_key = None;
+    assert_completed(&d.run_turn(&first, model.as_ref()).unwrap());
+    let calls = model.requests(Call::Loop);
+    let evidence = turn_context_of(calls[2].messages.last().unwrap()).unwrap();
+    for line in [
+        "time_utc: 2026-01-01T07:30:00Z",
+        "local_time: Wed 31 Dec 11:30pm, night (America/Los_Angeles, Pat's time)",
+        "it's Pat's quiet hours",
+        "Pat last wrote 3h ago",
+    ] {
+        assert!(evidence.contains(line), "missing {line} in {evidence}");
+    }
+    assert_eq!(calls[0].system, calls[2].system);
+}
+
+#[test]
 fn system_stays_byte_identical_across_turns_and_turn_evidence_rides_on_the_user_turn() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path(), json!({}));

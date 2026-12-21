@@ -654,6 +654,7 @@ impl Conversation {
         self.clock.advance(60_000);
         let reply = self.runner.run(
             &SenseTurnRequest {
+                inbound_key: "inbound".into(),
                 session_id: session.into(),
                 text: text.into(),
                 sender: BoundSender {

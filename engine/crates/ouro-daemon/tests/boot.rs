@@ -670,8 +670,37 @@ fn sense_bridge_forwards_transport_sender_name_and_friend_id_into_volatile_conte
         Arc::clone(&model) as Arc<dyn ModelExecutor>,
         LaneName::Outward,
     );
+    write(
+        &root,
+        "friends/friend-alex.json",
+        r#"{"id":"friend-alex","name":"Alex","trustLevel":"family","externalIds":[{"provider":"aad","externalId":"AAD-user-1","tenantId":"north"}]}"#,
+    );
+    let store = daemon.arc_store().unwrap();
+    for (key, minutes_ago, tenant, kind) in [
+        ("previous", 180, "north", "text"),
+        ("unrelated", 90, "south", "text"),
+        ("reaction", 60, "north", "reaction"),
+        ("current", 20, "north", "text"),
+        ("queued", 10, "north", "text"),
+    ] {
+        store
+            .record_inbound(
+                &ouro_arc::InboundEvent {
+                    transport: "teams",
+                    idempotency_key: key,
+                    payload: &json!({"params":{
+                        "sender_external_id":"aad-user-1",
+                        "transport_meta":{"tenant_id":tenant},
+                        "content_blocks":[{"kind":kind,"text":"hello"}]
+                    }}),
+                },
+                1_767_225_600_000 - minutes_ago * 60_000,
+            )
+            .unwrap();
+    }
 
     let sense_req = SenseTurnRequest {
+        inbound_key: "current".into(),
         session_id: "teams:conv-42".into(),
         text: "ping from teams".into(),
         sender: BoundSender {
@@ -703,6 +732,7 @@ fn sense_bridge_forwards_transport_sender_name_and_friend_id_into_volatile_conte
         "{volatile}"
     );
     assert!(volatile.contains("sense: teams"), "{volatile}");
+    assert!(volatile.contains("Alex last wrote 3h ago"), "{volatile}");
     assert!(!volatile.contains("reply_to:"), "{volatile}");
     assert!(
         volatile.contains("sender: Alex (friend_id: friend-alex)"),
@@ -736,6 +766,7 @@ fn sense_bridge_renders_group_chat_into_turn_context_never_system() {
         friend: friend.map(|(n, id)| (n.into(), id.into())),
     };
     let mut sense_req = SenseTurnRequest {
+        inbound_key: "group".into(),
         session_id: "imessage:any;+;group-1".into(),
         text: "who's here?".into(),
         sender,
@@ -1014,6 +1045,7 @@ fn sense_bridge_streams_live_deltas_and_embeds_staged_vlm_images() {
     std::fs::write(&pdf_path, b"%PDF-1.7 content").unwrap();
 
     let sense_req = SenseTurnRequest {
+        inbound_key: "photo".into(),
         session_id: "imessage:chat-9".into(),
         text: "what is in this picture?\n[attachment attachment:imessage:1 \"photo.png\" image/png 12 bytes]".into(),
         sender: BoundSender {
@@ -1112,6 +1144,7 @@ fn a_no_reply_answer_is_silence_the_agent_was_told_about() {
         LaneName::Outward,
     );
     let turn = |text: &str| SenseTurnRequest {
+        inbound_key: text.into(),
         session_id: "a2a:peer-1".into(),
         text: text.into(),
         sender: BoundSender {

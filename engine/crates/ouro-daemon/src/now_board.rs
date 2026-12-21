@@ -7,9 +7,12 @@
 //! has to happen first. The current session is left off: its own history already holds it.
 
 use crate::obligations::{DUE_SOON_MS, PROMISE_KINDS, due_ms};
+use crate::rhythm::Clocks;
 use ouro_arc::{ArcStore, day_from_ms, lifecycle_open, record_due_ms, record_time_ms};
-use ouro_mind::now::{Due, NowBoard, Sent, Working};
-use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
+use ouro_mind::now::{Due, MAX_SENT, MAX_WORKING, NowBoard, Sent, Working};
+use ouro_sense_host::friends::{
+    BundleFriends, FriendDirectory, FriendRecord, StaticFriends, owner_of,
+};
 use ouro_sense_host::steer::ActiveTurn;
 use serde_json::Value;
 use std::path::Path;
@@ -29,13 +32,32 @@ pub fn read_now_board(
     friend_id: Option<&str>,
     now_ms: u64,
 ) -> NowBoard {
-    let labels = Labels::new(arc, bundle_root);
+    let clocks = Clocks {
+        root: bundle_root,
+        arc: Some(arc),
+        now: now_ms,
+        before_key: None,
+        default: None,
+    };
+    board_with_clocks(arc, &clocks, active, current_session, friend_id)
+}
+
+pub(crate) fn board_with_clocks(
+    arc: &ArcStore,
+    clocks: &Clocks<'_>,
+    active: &[ActiveTurn],
+    current_session: &str,
+    friend_id: Option<&str>,
+) -> NowBoard {
+    let now_ms = clocks.now;
+    let mut labels = Labels::new(arc, clocks.root);
     let running = arc
         .running_inbound(now_ms.saturating_sub(RUNNING_WINDOW_MS))
         .unwrap_or_default();
     let working = active
         .iter()
         .filter(|t| t.session_id != current_session)
+        .take(MAX_WORKING)
         .map(|t| {
             let asked = running
                 .iter()
@@ -46,7 +68,11 @@ pub fn read_now_board(
                 chat: labels.session(&t.session_id),
                 who: params.and_then(|p| {
                     let ext = p["sender_external_id"].as_str()?;
-                    labels.person(&t.transport, ext)
+                    let meta = &p["transport_meta"];
+                    let tenant = meta["tenant_id"]
+                        .as_str()
+                        .or_else(|| meta["tenantId"].as_str());
+                    labels.person(&t.transport, ext, tenant)
                 }),
                 what: asked.and_then(|r| asked_text(&r.payload)),
                 running_ms: now_ms.saturating_sub(t.started_ms),
@@ -71,10 +97,19 @@ pub fn read_now_board(
                 ago_ms: now_ms.saturating_sub(s.at_ms),
             })
         })
+        .take(MAX_SENT)
+        .collect();
+    let owner = owner_of(labels.friends.0).map(|f| f.id);
+    let people = labels
+        .people
+        .iter()
+        .filter(|p| Some(p.id.as_str()) != friend_id)
+        .map(|p| clocks.board_line(p, owner.as_ref() == Some(&p.id)))
         .collect();
     NowBoard {
         working,
         sent,
+        people,
         due: due_promises(arc, friend_id, now_ms),
     }
 }
@@ -111,30 +146,44 @@ fn asked_text(payload: &Value) -> Option<String> {
 /// Names sessions, people and senders as people know them.
 pub(crate) struct Labels<'a> {
     arc: &'a ArcStore,
-    friends: BundleFriends,
+    friends: StaticFriends,
+    people: Vec<FriendRecord>,
 }
 
 impl<'a> Labels<'a> {
     pub(crate) fn new(arc: &'a ArcStore, bundle_root: &Path) -> Self {
         Self {
             arc,
-            friends: BundleFriends::new(bundle_root),
+            friends: StaticFriends(BundleFriends::new(bundle_root).records()),
+            people: Vec::new(),
         }
     }
 
-    fn person(&self, transport: &str, external_id: &str) -> Option<String> {
-        self.friends.lookup(transport, external_id).map(|f| f.name)
+    fn person(
+        &mut self,
+        transport: &str,
+        external_id: &str,
+        tenant: Option<&str>,
+    ) -> Option<String> {
+        let friend = self
+            .friends
+            .lookup_in_tenant(transport, external_id, tenant)?;
+        let name = friend.name.clone();
+        if !self.people.iter().any(|p| p.id == friend.id) {
+            self.people.push(friend);
+        }
+        Some(name)
     }
 
     /// A session as people know it: `imessage group "Book club"`, `imessage chat with Pat`, or
     /// the session id itself for sessions that are not chats (`habit:heartbeat`).
-    pub(crate) fn session(&self, session: &str) -> String {
+    pub(crate) fn session(&mut self, session: &str) -> String {
         let Some((transport, conv)) = session.split_once(':') else {
             return session.to_string();
         };
         match self.arc.chat_identity(transport, conv) {
             Ok((Some(name), _)) => format!("{transport} group \"{name}\""),
-            Ok((None, Some(ext))) => match self.person(transport, &ext) {
+            Ok((None, Some(ext))) => match self.person(transport, &ext, None) {
                 Some(name) => format!("{transport} chat with {name}"),
                 None => session.to_string(),
             },
@@ -143,7 +192,7 @@ impl<'a> Labels<'a> {
     }
 
     /// Who sent a message, from the key it was sent under.
-    pub(crate) fn sender(&self, key: &str) -> String {
+    pub(crate) fn sender(&mut self, key: &str) -> String {
         if let Some(rest) = key.strip_prefix("tool:send_message:") {
             // `<session>:<call id>:<digest>`; the session itself may hold colons.
             let session = rest.rsplitn(3, ':').nth(2).unwrap_or(rest);

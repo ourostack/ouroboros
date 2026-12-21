@@ -19,6 +19,7 @@ pub mod obligations;
 pub mod outbound_record;
 pub mod providers;
 pub mod recent_exchange;
+mod rhythm;
 pub mod schedule_tools;
 pub mod scheduler;
 pub mod sense_bridge;
@@ -3256,7 +3257,7 @@ impl Daemon {
         req.lane = lane;
         req.trust = trust;
         req.transport = Some("subagent".into());
-        let evidence = self.turn_evidence(&req);
+        let evidence = self.turn_evidence(&req, None);
         let cfg = self.subagent_turn_config(&req, &model_name, &evidence);
         let allowed_tools: Vec<String> = shared
             .base_tools
@@ -3797,10 +3798,10 @@ impl Daemon {
         ContextBudget::from_settings(context_window, ctx)
     }
 
-    fn volatile_context(&self, req: &TurnRequest) -> String {
+    fn volatile_context(&self, req: &TurnRequest, now: u64) -> String {
         let sense = turn_sense(req);
         let mut lines = vec![
-            format!("time_utc: {}", format_utc_iso8601(self.clock.now_ms())),
+            format!("time_utc: {}", format_utc_iso8601(now)),
             format!("sense: {sense}"),
         ];
         if let Some(to) = &req.reply_to {
@@ -3856,11 +3857,11 @@ impl Daemon {
 
     /// This turn's evidence: time, sense, reply address, sender and trust, then (redacted) the
     /// sender's continuity: who they are and what is still open with them, each item cited with
-    /// its record id ([`friend_context::build_turn_continuity_context`]). Nothing is added for a turn with no
-    /// bound friend or when nothing is known about them. It rides on the turn's user message,
-    /// never in `system`.
-    fn turn_evidence(&self, req: &TurnRequest) -> String {
-        let mut evidence = self.volatile_context(req);
+    /// its record id ([`friend_context::build_turn_continuity_context`]). The sender's clock
+    /// and the board ride on the turn's user message, never in `system`.
+    fn turn_evidence(&self, req: &TurnRequest, before_key: Option<&str>) -> String {
+        let now = self.clock.now_ms();
+        let mut evidence = self.volatile_context(req, now);
         let opened_arc;
         let arc_ref = match self.state.get() {
             Some(s) => Some(s.arc.as_ref()),
@@ -3874,12 +3875,25 @@ impl Daemon {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let clocks = rhythm::Clocks {
+            root: self.bundle().root(),
+            arc: arc_ref,
+            now,
+            before_key,
+            default: self.bundle().agent.scheduler.quiet_hours,
+        };
         if let Some(friend_id) = friend {
+            push_line(
+                &mut evidence,
+                &self
+                    .redactor
+                    .redact(&clocks.sender(friend_id, req.sender_name.as_deref())),
+            );
             if let Some(continuity) = friend_context::build_turn_continuity_context(
                 self.bundle().root(),
                 arc_ref,
                 friend_id,
-                self.clock.now_ms(),
+                now,
                 MAX_FRIEND_CONTEXT_CHARS,
             ) {
                 push_line(&mut evidence, &self.redactor.redact(&continuity));
@@ -3893,13 +3907,12 @@ impl Daemon {
             && let Some(arc) = arc_ref
         {
             let session = self.canonical_session(&req.session);
-            let board = now_board::read_now_board(
+            let board = now_board::board_with_clocks(
                 arc,
-                self.bundle().root(),
+                &clocks,
                 &self.active_turns(None),
                 &session,
                 friend,
-                self.clock.now_ms(),
             );
             if let Some(text) = board.render() {
                 push_line(&mut evidence, &self.redactor.redact(&text));
@@ -4095,7 +4108,10 @@ impl Daemon {
             .inbound_key
             .clone()
             .unwrap_or_else(|| format!("cli:{}:{now}", sanitize(&req.session)));
-        let payload = json!({"session": req.session, "message": req.message});
+        let mut payload = json!({"session": req.session, "message": req.message});
+        if let Some(id) = &req.friend_id {
+            payload["friend_id"] = json!(id);
+        }
         arc.record_inbound(
             &InboundEvent {
                 transport: turn_sense(req),
@@ -4335,7 +4351,7 @@ impl Daemon {
             saved
         };
         let hooks = Arc::new(self.hooks()?);
-        let mut evidence = self.turn_evidence(req);
+        let mut evidence = self.turn_evidence(req, Some(key));
         let active_tools: Arc<dyn ToolExecutor> = Arc::new(CompositeTools::new(vec![
             self.tools_with_subagents(
                 shared,
@@ -4756,7 +4772,7 @@ impl Daemon {
             Ok(hooks) => Arc::new(hooks),
             Err(err) => return early_err(err),
         };
-        let evidence = self.turn_evidence(req);
+        let evidence = self.turn_evidence(req, req.inbound_key.as_deref());
         let active_tools = self.tools_with_subagents(
             shared,
             &hooks,

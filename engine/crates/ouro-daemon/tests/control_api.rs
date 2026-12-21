@@ -668,6 +668,7 @@ fn sense_runner_runs_unified_turn_without_double_journaling_and_mcp_driver_searc
     );
     let reply = runner.run(
         &SenseTurnRequest {
+            inbound_key: "inbound".into(),
             session_id: "teams:thread-1".into(),
             text: "ping from sense".into(),
             sender: BoundSender {

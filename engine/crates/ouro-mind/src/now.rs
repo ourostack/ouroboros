@@ -53,6 +53,8 @@ pub struct NowBoard {
     pub working: Vec<Working>,
     pub sent: Vec<Sent>,
     pub due: Vec<Due>,
+    /// One clock per person named by the visible rows.
+    pub people: Vec<String>,
 }
 
 impl NowBoard {
@@ -102,12 +104,16 @@ impl NowBoard {
                 clean(&d.id)
             ));
         }
+        if !self.people.is_empty() {
+            let clocks = self.people.iter().map(|p| clean(p)).collect::<Vec<_>>();
+            out.push(format!("- {}", clocks.join(" · ")));
+        }
         Some(out.join("\n"))
     }
 }
 
 /// `5m`, `2h`, `3d`: how long, coarse.
-fn ago(ms: u64) -> String {
+pub fn ago(ms: u64) -> String {
     let m = ms / 60_000;
     match m {
         0 => "<1m".into(),
@@ -146,6 +152,7 @@ mod tests {
     #[test]
     fn renders_each_kind_in_one_bounded_line() {
         let board = NowBoard {
+            people: vec![],
             working: vec![Working {
                 session: "imessage:g1".into(),
                 chat: "imessage group \"Book club\"".into(),

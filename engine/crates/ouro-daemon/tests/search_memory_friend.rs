@@ -322,6 +322,7 @@ fn friend_context_auto_surfaces_in_turn_context_without_breaking_prompt_cache() 
 
     // Turn 1: inbound iMessage from friend-ari.
     let sense_req_ari = SenseTurnRequest {
+        inbound_key: "first".into(),
         session_id: "imessage:chat-ari".into(),
         text: "status?".into(),
         sender: BoundSender {
@@ -346,6 +347,7 @@ fn friend_context_auto_surfaces_in_turn_context_without_breaking_prompt_cache() 
     // Turn 2: inbound iMessage from a different sender with no friend record.
     clock.advance(5_000);
     let sense_req_other = SenseTurnRequest {
+        inbound_key: "second".into(),
         session_id: "imessage:chat-other".into(),
         text: "hi".into(),
         sender: BoundSender {
