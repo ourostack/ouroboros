@@ -36,9 +36,8 @@ use crate::{
 };
 use ouro_arc::{
     ArcStore, DebouncedSnapshotExporter, HabitInput, HabitReceipt, KIND_HABITS,
-    KIND_SCHEDULED_TASKS, Record, ScheduleExpr, ScheduledTask, bundle_db_path, day_from_ms,
-    extract_habit_last_run_ms, extract_habit_schedule_str, extract_habit_status,
-    format_iso8601_utc, next_utc_day_start_ms,
+    KIND_SCHEDULED_TASKS, Record, ScheduledTask, bundle_db_path, day_from_ms, format_iso8601_utc,
+    next_utc_day_start_ms,
 };
 use ouro_core::hooks::Hooks;
 use ouro_core::policy::PolicyEngine;
@@ -474,7 +473,7 @@ pub(crate) fn build_habit_prompt(
     now_ms: u64,
 ) -> String {
     let cadence_line = cadence
-        .map(|c| format!("Cadence: {c}\n"))
+        .map(|c| format!("Rhythm: {c} (yours to change with tune_habit)\n"))
         .unwrap_or_default();
     format!(
         "[Habit: {title} (id: {habit_id})]\n\
@@ -610,7 +609,7 @@ pub fn run_habit_now_on_daemon(
         .and_then(Value::as_str)
         .unwrap_or(habit_id)
         .to_string();
-    let cadence = extract_habit_schedule_str(&rec.body);
+    let cadence = arc.habit_due(&rec, now_ms).rhythm();
     let body = rec
         .body
         .get("body")
@@ -1374,37 +1373,17 @@ impl BackgroundScheduler {
                 report.skipped_paused = true;
                 return report;
             }
-            if !extract_habit_status(&rec.body).eq_ignore_ascii_case("active") {
-                continue;
-            }
-            let Some(sched_str) = extract_habit_schedule_str(&rec.body) else {
-                continue;
-            };
-            let Ok(expr) = ScheduleExpr::parse(&sched_str) else {
+            let due = arc.habit_due(&rec, now_ms);
+            if due.invalid_cadence {
                 self.emit(
                     TelemetryEvent::new("scheduler", "habit_schedule_invalid", Level::Warn, now_ms)
                         .attr("habit_id", rec.id.as_str())
-                        .attr("schedule", sched_str.as_str()),
+                        .attr("schedule", due.cadence.as_deref().unwrap_or("")),
                 );
-                continue;
-            };
-
-            let receipt_last = arc
-                .latest_habit_receipt(&rec.id)
-                .ok()
-                .flatten()
-                .map(|r| r.ran_at_ms);
-            let fm_last = extract_habit_last_run_ms(&rec.body);
-            let effective_last = match (receipt_last, fm_last) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (a, b) => a.or(b),
-            };
-            let Some(due_ms) = expr.habit_next_run_ms(effective_last, now_ms) else {
-                continue;
-            };
-            if due_ms > now_ms {
-                continue;
             }
+            let Some(due_ms) = due.next_ms.filter(|at| *at <= now_ms) else {
+                continue;
+            };
             let trust = match resolve_habit_trust(&rec.body) {
                 Ok(trust) => trust,
                 Err(reason) => {
@@ -1476,7 +1455,8 @@ impl BackgroundScheduler {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            let prompt = build_habit_prompt(&rec.id, &title, Some(&sched_str), &body, now_ms);
+            let prompt =
+                build_habit_prompt(&rec.id, &title, due.rhythm().as_deref(), &body, now_ms);
             let inbound_key = format!("habit:{}:{due_ms}", rec.id);
             if let Some(paid_turn) = self.run_habit_turn(
                 &arc,
@@ -1750,7 +1730,7 @@ impl HabitRunner for LiveHabitRunner {
             .and_then(Value::as_str)
             .unwrap_or(habit_id)
             .to_string();
-        let cadence = extract_habit_schedule_str(&rec.body);
+        let cadence = self.store.habit_due(&rec, now_ms).rhythm();
         let body = rec
             .body
             .get("body")

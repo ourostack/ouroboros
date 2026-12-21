@@ -1413,7 +1413,8 @@ pub fn build_base_tools_with_credentials(
         .with_redactor(Arc::clone(&spec.redactor))
         .with_habit_paid_turns_per_day(habit_paid_turns_per_day)
         .with_habits_owner(habits_owner)
-        .with_runner_slot(habit_runner);
+        .with_runner_slot(habit_runner)
+        .with_bundle_root(spec.bundle_root.to_path_buf());
     if let Some(hook) = spec.on_arc_write {
         daemon_tools = daemon_tools.with_arc_write_hook(Arc::clone(&hook));
         schedule_tools = schedule_tools.with_arc_write_hook(hook);

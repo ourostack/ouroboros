@@ -774,6 +774,45 @@ pub fn extract_habit_schedule_str(body: &Value) -> Option<String> {
     None
 }
 
+/// A habit that has never run looks this far back for activity to settle on.
+const ACTIVITY_LOOKBACK_MS: u64 = MS_PER_DAY;
+
+/// When a habit last ran and when it is next due.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HabitDue {
+    pub last_ms: Option<u64>,
+    /// `None` when the habit is paused, has no rhythm, or waits for activity that hasn't come.
+    pub next_ms: Option<u64>,
+    pub cadence: Option<String>,
+    /// How long people must have been quiet after messaging the agent before it runs.
+    pub after_activity_ms: Option<u64>,
+    /// The cadence is set but doesn't parse.
+    pub invalid_cadence: bool,
+}
+
+impl HabitDue {
+    /// The habit's rhythm in words, for its prompt: `30m`, `after 10m quiet`, or both.
+    pub fn rhythm(&self) -> Option<String> {
+        let quiet = self
+            .after_activity_ms
+            .map(|ms| format!("after {}m quiet", ms.div_ceil(MS_PER_MINUTE)));
+        match (self.cadence.clone(), quiet) {
+            (Some(c), Some(q)) => Some(format!("{c}, and {q}")),
+            (a, b) => a.or(b),
+        }
+    }
+}
+
+/// Extracts `after_activity` / `afterActivity` (a duration such as `10m`) from a synced habit body.
+pub fn extract_habit_after_activity_ms(body: &Value) -> Option<u64> {
+    ["after_activity", "afterActivity"].iter().find_map(|k| {
+        body.get(*k)
+            .or_else(|| body.get("frontmatter").and_then(|fm| fm.get(*k)))
+            .and_then(Value::as_str)
+            .and_then(|v| parse_interval_ms(v.trim()))
+    })
+}
+
 /// Returns the effective habit status (`"active"` when omitted).
 pub fn extract_habit_status(body: &Value) -> &str {
     body.get("status")
@@ -1281,6 +1320,66 @@ impl ArcStore {
     /// Returns the most recent execution receipt for `habit_id`, if any.
     pub fn latest_habit_receipt(&self, habit_id: &str) -> Result<Option<HabitReceipt>> {
         Ok(self.list_habit_receipts(Some(habit_id))?.into_iter().next())
+    }
+
+    /// When a habit last ran and when it runs next, from its record's `cadence`,
+    /// `after_activity` and `status`, its receipts, and the time people last messaged the agent.
+    pub fn habit_due(&self, rec: &Record, now_ms: u64) -> HabitDue {
+        let receipt_last = self
+            .latest_habit_receipt(&rec.id)
+            .ok()
+            .flatten()
+            .map(|r| r.ran_at_ms);
+        let last_ms = receipt_last.max(extract_habit_last_run_ms(&rec.body));
+        let cadence = extract_habit_schedule_str(&rec.body);
+        let after_activity_ms = extract_habit_after_activity_ms(&rec.body);
+        let mut due = HabitDue {
+            last_ms,
+            next_ms: None,
+            cadence,
+            after_activity_ms,
+            invalid_cadence: false,
+        };
+        if !extract_habit_status(&rec.body).eq_ignore_ascii_case("active") {
+            return due;
+        }
+        let on_cadence = due
+            .cadence
+            .as_deref()
+            .and_then(|c| match ScheduleExpr::parse(c) {
+                Ok(expr) => expr.habit_next_run_ms(last_ms, now_ms),
+                Err(_) => {
+                    due.invalid_cadence = true;
+                    None
+                }
+            });
+        let after_activity = after_activity_ms.and_then(|quiet| {
+            let since = last_ms.unwrap_or(now_ms.saturating_sub(ACTIVITY_LOOKBACK_MS));
+            self.last_activity_ms(since)
+                .ok()
+                .flatten()
+                .map(|at| at.saturating_add(quiet))
+        });
+        due.next_ms = match (on_cadence, after_activity) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        due
+    }
+
+    /// When a person (or another agent) last messaged the agent after `since_ms`: inbound on any
+    /// transport but the agent's own habits, scheduled tasks and sub-agents.
+    pub fn last_activity_ms(&self, since_ms: u64) -> Result<Option<u64>> {
+        let since = crate::util::to_i64(since_ms, "since_ms")?;
+        self.transaction(|tx| {
+            let at: Option<i64> = tx.conn().query_row(
+                "SELECT max(received_at_ms) FROM inbound_journal WHERE received_at_ms > ?1 \
+                 AND transport NOT IN ('habit', 'scheduler', 'subagent')",
+                rusqlite::params![since],
+                |r| r.get(0),
+            )?;
+            Ok(at.and_then(|v| u64::try_from(v).ok()))
+        })
     }
 
     /// Counts paid habit/scheduled turns recorded on the given UTC day (`YYYY-MM-DD`).

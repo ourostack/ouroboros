@@ -6,8 +6,8 @@
 use crate::scheduler::{KIND_TASK_URGENCY, TaskUrgency, resolve_habit_trust};
 use ouro_arc::{
     ArcStore, CronExpr, HabitReceipt, KIND_HABITS, KIND_SCHEDULED_TASKS, ScheduleExpr,
-    ScheduledTask, day_from_ms, extract_habit_last_run_ms, extract_habit_schedule_str,
-    extract_habit_status, format_iso8601_utc, parse_iso8601_utc_ms,
+    ScheduledTask, day_from_ms, extract_habit_status, format_iso8601_utc, parse_interval_ms,
+    parse_iso8601_utc_ms, sync_bundle_habits_dir,
 };
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
@@ -81,6 +81,7 @@ pub struct ScheduleTools {
     habit_paid_turns_per_day: Option<u32>,
     habits_owner: Option<String>,
     runner: HabitRunnerSlot,
+    bundle_root: Option<std::path::PathBuf>,
 }
 
 fn trust_str(trust: Trust) -> &'static str {
@@ -102,7 +103,14 @@ impl ScheduleTools {
             habit_paid_turns_per_day: None,
             habits_owner: None,
             runner: HabitRunnerSlot::new(),
+            bundle_root: None,
         }
+    }
+
+    /// The bundle whose `habits/*.md` files `tune_habit` edits.
+    pub fn with_bundle_root(mut self, root: std::path::PathBuf) -> Self {
+        self.bundle_root = Some(root);
+        self
     }
 
     pub fn with_redactor(mut self, redactor: Arc<SecretRedactor>) -> Self {
@@ -369,26 +377,15 @@ impl ScheduleTools {
                 .unwrap_or(&rec.id)
                 .to_string();
             let status = extract_habit_status(&rec.body).to_string();
-            let cadence = extract_habit_schedule_str(&rec.body);
             let last_receipt = self.store.latest_habit_receipt(&rec.id).ok().flatten();
-            let fm_last = extract_habit_last_run_ms(&rec.body);
-            let effective_last = match (last_receipt.as_ref().map(|r| r.ran_at_ms), fm_last) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (a, b) => a.or(b),
-            };
-            let next_run_ms = if status.eq_ignore_ascii_case("active") {
-                cadence
-                    .as_deref()
-                    .and_then(|c| ScheduleExpr::parse(c).ok())
-                    .and_then(|expr| expr.habit_next_run_ms(effective_last, now_ms))
-            } else {
-                None
-            };
+            let due = self.store.habit_due(&rec, now_ms);
+            let (cadence, effective_last, next_run_ms) = (due.cadence, due.last_ms, due.next_ms);
             habits.push(json!({
                 "id": rec.id,
                 "title": title,
                 "status": status,
                 "cadence": cadence,
+                "after_activity_minutes": due.after_activity_ms.map(|ms| ms / 60_000),
                 "last_run_ms": effective_last,
                 "last_run_utc": effective_last.map(format_iso8601_utc),
                 "next_run_ms": next_run_ms,
@@ -442,6 +439,103 @@ impl ScheduleTools {
         });
         let scrubbed = self.redactor.redact_value(&payload);
         Ok(self.redactor.redact(&scrubbed.to_string()))
+    }
+
+    fn tune_habit(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
+        if ctx.trust < Trust::Family {
+            return Err(format!(
+                "`tune_habit` changes the agent's own habits, so it needs Family trust; this turn has {}",
+                trust_str(ctx.trust)
+            ));
+        }
+        let id = input
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "`id` (non-empty string) is required".to_string())?;
+        let root = self
+            .bundle_root
+            .as_ref()
+            .ok_or_else(|| "this runtime has no bundle to edit habits in".to_string())?;
+        let path = root.join("habits").join(format!("{id}.md"));
+        let text = std::fs::read_to_string(&path).map_err(|_| {
+            let known: Vec<String> = self
+                .store
+                .list(KIND_HABITS)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|r| r.id)
+                .collect();
+            format!(
+                "no habit `{id}` (habits/{id}.md); your habits: {}",
+                known.join(", ")
+            )
+        })?;
+        let mut changes: Vec<(&str, String)> = Vec::new();
+        for key in ["cadence", "after_activity", "status"] {
+            let Some(v) = input.get(key) else { continue };
+            let v = v
+                .as_str()
+                .ok_or_else(|| format!("`{key}` must be a string"))?
+                .trim()
+                .to_string();
+            match key {
+                "cadence" if !v.is_empty() => {
+                    ScheduleExpr::parse(&v).map_err(|e| {
+                        format!("`cadence` `{v}` isn't a rhythm ({e}); use an interval like `30m` or a cron like `0 4 * * *`")
+                    })?;
+                }
+                "after_activity" if !v.is_empty() && parse_interval_ms(&v).is_none() => {
+                    return Err(format!(
+                        "`after_activity` `{v}` isn't a duration; use one like `10m` or `1h`"
+                    ));
+                }
+                "status" if v != "active" && v != "paused" => {
+                    return Err(format!("`status` is `active` or `paused`, not `{v}`"));
+                }
+                _ => {}
+            }
+            changes.push((key, v));
+        }
+        if changes.is_empty() {
+            return Err("pass at least one of `cadence`, `after_activity` or `status`".into());
+        }
+        let updated = set_frontmatter(&text, &changes)
+            .ok_or_else(|| format!("habits/{id}.md has no `---` frontmatter to change"))?;
+        std::fs::write(&path, updated).map_err(|e| format!("cannot write habits/{id}.md: {e}"))?;
+        sync_bundle_habits_dir(root, &self.store).map_err(|e| e.to_string())?;
+        if let Some(hook) = &self.on_arc_write {
+            hook();
+        }
+        let now_ms = self.clock.now_ms();
+        let rec = self
+            .store
+            .get_record(KIND_HABITS, id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| {
+                format!("habits/{id}.md no longer syncs as a habit; check its frontmatter")
+            })?;
+        let due = self.store.habit_due(&rec, now_ms);
+        let next = match (extract_habit_status(&rec.body), due.next_ms) {
+            ("paused", _) => {
+                "paused: it runs only with run_habit_now until you set status active".into()
+            }
+            (_, Some(at)) => format_iso8601_utc(at.max(now_ms)),
+            (_, None) if due.after_activity_ms.is_some() => {
+                "after the next conversation settles".into()
+            }
+            (_, None) => "never on its own: it has no cadence or after_activity".to_string(),
+        };
+        Ok(json!({
+            "id": id,
+            "changed": changes.iter().map(|(k, v)| json!({*k: v})).collect::<Vec<_>>(),
+            "rhythm": due.rhythm(),
+            "status": extract_habit_status(&rec.body),
+            "next_run": next,
+            "note": "paid habit turns still count against habitPaidTurnsPerDay; list_scheduled_tasks shows the day's budget",
+        })
+        .to_string())
     }
 
     fn run_habit_now(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
@@ -546,6 +640,21 @@ impl ToolExecutor for ScheduleTools {
             )
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
+                "tune_habit",
+                "Change one of your habits' rhythm: speed it up or slow it down (`cadence`), have it run once people have gone quiet after messaging you (`after_activity`), or pause and resume it (`status`). Only the keys you pass change in `habits/<id>.md`; pass \"\" to drop a rhythm. Returns the habit's rhythm and when it runs next. To run one now, use `run_habit_now`.",
+                json!({
+                    "type": "object",
+                    "required": ["id"],
+                    "properties": {
+                        "id": {"type": "string", "description": "Habit identifier (stem of `habits/<id>.md`)."},
+                        "cadence": {"type": "string", "description": "How often it runs: an interval (`30m`, `6h`, `1d`) or a 5-field UTC cron (`0 4 * * *`). \"\" drops it."},
+                        "after_activity": {"type": "string", "description": "Run once people have been quiet this long after messaging you (`10m`), at most once per conversation. \"\" drops it."},
+                        "status": {"type": "string", "enum": ["active", "paused"], "description": "`paused` stops it until you set `active` again."}
+                    }
+                }),
+            )
+            .with_effect(Effect::Write, false),
+            ToolDescriptor::new(
                 "run_habit_now",
                 "Run one habit (the stem of `habits/<id>.md`) now as its own turn, record a receipt in `habit_receipts` and return it.",
                 json!({
@@ -566,6 +675,7 @@ impl ToolExecutor for ScheduleTools {
             "list_scheduled_tasks" => self.list_scheduled_tasks(&call.input),
             "cancel_scheduled_task" => self.cancel_scheduled_task(&call.input, ctx),
             "run_habit_now" => self.run_habit_now(&call.input, ctx),
+            "tune_habit" => self.tune_habit(&call.input, ctx),
             other => Err(format!(
                 "unknown schedule tool `{other}` in session {}",
                 ctx.session_id
@@ -576,4 +686,28 @@ impl ToolExecutor for ScheduleTools {
             Err(text) => ToolOutcome::error(text),
         }
     }
+}
+
+/// `text` with each `key: value` in `changes` set in its leading `---` frontmatter: replaced
+/// where the key is, added where it isn't, removed when the value is empty. `None` without
+/// frontmatter.
+fn set_frontmatter(text: &str, changes: &[(&str, String)]) -> Option<String> {
+    let rest = text.strip_prefix("---\n")?;
+    let end = rest.find("\n---")?;
+    let (fm, tail) = rest.split_at(end);
+    let mut lines: Vec<String> = fm.lines().map(str::to_string).collect();
+    for (key, value) in changes {
+        let at = lines
+            .iter()
+            .position(|l| l.split_once(':').is_some_and(|(k, _)| k.trim() == *key));
+        match (at, value.is_empty()) {
+            (Some(i), true) => {
+                lines.remove(i);
+            }
+            (Some(i), false) => lines[i] = format!("{key}: {value}"),
+            (None, false) => lines.push(format!("{key}: {value}")),
+            (None, true) => {}
+        }
+    }
+    Some(format!("---\n{}{tail}", lines.join("\n")))
 }
