@@ -667,9 +667,15 @@ fn take_in(here: &Here, lease: &Lease, from: &Machine) -> Result<(), String> {
                         "{} did not stop by itself; stopping it",
                         from.name
                     ));
+                    // Only one that still answers can stop cleanly.
+                    let down = if lease.silent {
+                        ""
+                    } else {
+                        "\"$O\" down --bundle \"$B\" --json; sleep 5;"
+                    };
                     let _ = here.ask(
                         from,
-                        &format!("{HOLDER_PID} && kill $P && sleep 5; {HOLDER_PID} && kill -9 $P"),
+                        &format!("{HOLDER_PID}; {down} {HOLDER_PID} && kill -9 $P"),
                         SHORT,
                     );
                 }
