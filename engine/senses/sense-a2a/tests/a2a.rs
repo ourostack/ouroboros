@@ -268,6 +268,10 @@ fn a2a_sense_http_edge_hardening_signed_roundtrip_and_relay_fallback() {
     )
     .unwrap();
     assert_eq!(card["did"], server_id.did);
+    assert_eq!(
+        card["metadata"]["ouro"]["machineId"],
+        json!(ouro_sense_sdk::read_local_machine_id())
+    );
 
     // 2. Oversized body (>128 KiB) rejected with HTTP 413.
     let huge = "a".repeat(MAX_A2A_REQUEST_BYTES + 100);

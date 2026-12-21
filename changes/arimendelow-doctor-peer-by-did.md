@@ -1,0 +1,1 @@
+`ouro-v2 doctor` now tells which machine an A2A peer is on from the peer's agent card, not its URL. The card carries its machine's id, so a peer reached through a local proxy counts as being on another machine, and one reached by this machine's own tailnet name doesn't. If a peer doesn't answer, or another agent's card answers at its URL, the `peers` line names it and says why.
