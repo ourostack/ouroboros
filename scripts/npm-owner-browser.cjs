@@ -22,13 +22,18 @@ async function readOwner({ load = () => require(CREDENTIAL_ACCESS) } = {}) {
   return { username: item.publicFields.username, password, securityKey: JSON.parse(securityKey) }
 }
 
-async function launchEdge() {
-  const profile = fs.mkdtempSync(path.join(os.tmpdir(), "npm-owner-"))
+// One profile kept between runs, so npm's bot-check clearance carries over: a fresh profile met the check every time once
+// it had started (2026-12-20). npm's own sign-in cookies are deleted at the end of every run (forgetNpmSession).
+const PROFILE = path.join(os.homedir(), ".ouro-cli", "npm-trust-healer-profile")
+// The cookies that say "this browser passed the bot check"; they carry no access to the account.
+const CLEARANCE_COOKIES = new Set(["cf_clearance", "__cf_bm", "_cfuvid", "datadome"])
+
+async function launchEdge({ profile = PROFILE } = {}) {
+  fs.mkdirSync(profile, { recursive: true })
   const edge = spawn(EDGE, ["--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--window-position=-2400,0", "about:blank"], { stdio: "ignore" })
   const exited = new Promise((resolve) => edge.once("exit", resolve))
   let launchError = null
   edge.once("error", (error) => { launchError = error })
-  const removeProfile = () => fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
   let socket
   try {
     const portFile = path.join(profile, "DevToolsActivePort")
@@ -40,7 +45,6 @@ async function launchEdge() {
   } catch (error) {
     edge.kill()
     await exited
-    removeProfile()
     throw error
   }
   let nextId = 0
@@ -64,12 +68,21 @@ async function launchEdge() {
     pending.clear()
   }
   const close = async () => {
+    await forgetNpmSession(send).catch(() => {})
     socket.close()
     edge.kill()
     await exited
-    removeProfile()
   }
   return { send, close }
+}
+
+/** Deletes every npmjs.com cookie except the bot-check clearance, so the kept profile never holds a signed-in npm session. */
+async function forgetNpmSession(send) {
+  const { cookies } = await send("Storage.getCookies", {})
+  for (const cookie of cookies) {
+    if (!/(^|\.)npmjs\.com$/.test(cookie.domain.replace(/^\./, "")) || CLEARANCE_COOKIES.has(cookie.name)) continue
+    await send("Network.deleteCookies", { name: cookie.name, domain: cookie.domain, path: cookie.path })
+  }
 }
 
 function sleep(ms) {
@@ -174,4 +187,4 @@ async function openOwnerBrowser({ launch = launchEdge, owner = readOwner, wait =
   }
 }
 
-module.exports = { openOwnerBrowser, readOwner, VAULT_ITEM }
+module.exports = { forgetNpmSession, openOwnerBrowser, readOwner, VAULT_ITEM }

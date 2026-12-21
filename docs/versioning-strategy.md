@@ -43,7 +43,7 @@ The repair needs no one. Since 2026-12-20 the npm owner's account (`arimendelow`
 
 On the Mac that holds Slugger's vault, `node scripts/npm-trusted-publishers.cjs install-healer` installs a launchd job that runs `heal` every 30 minutes from a copy of main's `scripts/`. While the alarm issue is open, `heal`:
 
-1. Signs npm's CLI in as the owner. It uses a visible Edge window parked off screen, because npm's bot check stops headless browsers, and a throwaway npm config, so nothing stays signed in.
+1. Signs npm's CLI in as the owner. It uses a visible Edge window parked off screen, because npm's bot check stops headless browsers. The window keeps one Edge profile at `~/.ouro-cli/npm-trust-healer-profile`, so a passed bot check carries over to the next run; at the end it deletes npm's sign-in cookies from it. The CLI's npm config is throwaway, so nothing stays signed in.
 2. Runs the repair (`npm run release:trust:repair`), which replaces both packages' trusted publishers, approving npm's 2FA request with the key and ticking "skip 2FA for 5 minutes". It replaces even records that read correctly: twice npm refused a record that still listed `ourostack/ouroboros` `coverage.yml`, and a fresh one fixed it at once.
 3. Re-runs the latest refused run and closes the issue when that passes (npm's listing can take an hour to show a new version; `verify-npm` waits for it). The `container-publish.yml` run for that version waits for npm, so re-run it too if it failed.
 
