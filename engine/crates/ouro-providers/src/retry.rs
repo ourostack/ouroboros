@@ -273,6 +273,10 @@ impl RetryingExecutor {
 }
 
 impl ModelExecutor for RetryingExecutor {
+    fn cached_token_expiry_ms(&self) -> Option<u64> {
+        self.inner.cached_token_expiry_ms()
+    }
+
     fn complete(
         &self,
         request: &ModelRequest,

@@ -123,6 +123,10 @@ impl LaneExecutor {
 }
 
 impl ModelExecutor for LaneExecutor {
+    fn cached_token_expiry_ms(&self) -> Option<u64> {
+        self.inner.cached_token_expiry_ms()
+    }
+
     fn complete(
         &self,
         request: &ModelRequest,
@@ -344,6 +348,10 @@ impl DeferredLaneExecutor {
 }
 
 impl ModelExecutor for DeferredLaneExecutor {
+    fn cached_token_expiry_ms(&self) -> Option<u64> {
+        self.built.lock().ok()?.as_ref()?.cached_token_expiry_ms()
+    }
+
     fn complete(
         &self,
         request: &ModelRequest,

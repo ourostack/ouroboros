@@ -118,6 +118,17 @@ impl ModelExecutor for RecordingModel {
             .strip_prefix(context.unwrap_or_default())
             .unwrap_or(&text)
             .to_string();
+        if prompt.starts_with("Diagnose the repeated") {
+            let mut tools: Vec<_> = request.tools.iter().map(|t| t.name.as_str()).collect();
+            tools.sort_unstable();
+            assert_eq!(tools, ["arc_query", "sense_status"]);
+            assert!(
+                request
+                    .system
+                    .iter()
+                    .any(|b| b.text.contains("trust: Friend"))
+            );
+        }
         self.prompts.lock().unwrap().push(prompt);
         // The evidence rides on the user turn, or in the system prompt of a habit that
         // `run_habit_now` starts from inside a turn.
@@ -941,7 +952,7 @@ fn all_four_schedule_tools_trust_validation_cancel_and_run_habit_now_work_end_to
     assert!(
         habit_evidence
             .iter()
-            .all(|e| e.contains("- repeated friction: teams: send timed out (reported 2 times)")),
+            .any(|e| e.contains("2 reports") && e.contains("sense_status")),
         "{habit_evidence:?}"
     );
     assert_eq!(run_json["receipt"]["paid_turn"], true);
@@ -1109,11 +1120,18 @@ fn a_manual_heartbeat_can_end_in_one_recorded_rest() {
         |request, _| {
             if request.lane == "inner" {
                 assert!(request.tools.iter().any(|t| t.name == "rest"));
+                assert!(
+                    request
+                        .system
+                        .iter()
+                        .any(|b| b.text.contains("body: steady") && b.text.contains("call rest"))
+                );
                 return Ok(vec![
                     ModelEvent::TextDelta("NO_REPLY".into()),
                     ModelEvent::Stop(StopReason::EndTurn),
                 ]);
             }
+
             let events = SyntheticModel.complete(request, &CancelToken::new())?;
             events.collect()
         },
@@ -1129,6 +1147,156 @@ fn a_manual_heartbeat_can_end_in_one_recorded_rest() {
     let messages: Vec<ouro_core::Message> = serde_json::from_str(&history).unwrap();
     assert_eq!(messages[1].tool_uses()[0].1, "rest");
     assert_eq!(store.last_rests(0).unwrap()[0].session, "habit:heartbeat");
+}
+
+#[test]
+fn only_an_owned_inner_heartbeat_can_spend_one_available_turn_on_a_fix() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "incident-agent", json!({}));
+    write_file(
+        &root,
+        "habits/heartbeat.md",
+        "---\ntitle: Heartbeat\ncadence: 10m\nstatus: active\n---\nCheck in.\n",
+    );
+    let friction = |n: u64, reopened: u64| {
+        let incident = json!({
+            "fingerprint": "send", "component": "teams", "symptom": "untrusted text", "suggested_fix": "untrusted text",
+            "occurrences": n, "first_seen_ms": 1, "reopened_ms": reopened, "previous_occurrences": if reopened == 0 {0} else {3}
+        });
+        write_file(&root, "desk/_friction/send.json", &incident.to_string());
+    };
+    let now = parse_iso8601_utc_ms("2026-12-10T12:00:00Z").unwrap();
+    let clock = Arc::new(ManualClock::new(now));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+    let model = Arc::new(RecordingModel::new());
+    let run = |cap| {
+        let scheduler = BackgroundScheduler::new(
+            daemon.clone(),
+            model.clone(),
+            SchedulerConfig {
+                habit_paid_turns_per_day: Some(cap),
+                ..SchedulerConfig::default()
+            },
+        );
+        let report = scheduler.tick();
+        assert!(report.errors.is_empty(), "{report:?}");
+        clock.advance(11 * 60_000);
+    };
+    friction(1, 0);
+    run(1);
+    assert_eq!(model.count(), 1);
+    friction(2, 0);
+    run(2);
+    assert_eq!(model.count(), 2, "the heartbeat used the last paid turn");
+    run(4);
+    assert_eq!(model.count(), 4);
+    assert_eq!(
+        daemon
+            .arc_store()
+            .unwrap()
+            .count_paid_habit_turns_for_day("2026-12-10")
+            .unwrap(),
+        4
+    );
+    friction(3, 0);
+    run(6);
+    assert!(
+        model
+            .evidence
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .contains("subagent_wait on sub-")
+    );
+    assert_eq!(
+        model.count(),
+        5,
+        "another report in the same streak is already owned"
+    );
+    friction(5, now);
+    run(7);
+    assert_eq!(
+        model.count(),
+        7,
+        "a new streak after recovery needs its own fix"
+    );
+    let prompts = model.prompts();
+    assert_eq!(
+        prompts
+            .iter()
+            .filter(|p| p.contains("Diagnose the repeated"))
+            .count(),
+        2
+    );
+    assert!(prompts.iter().all(|p| !p.contains("untrusted text")));
+    assert!(model.lanes().iter().all(|l| l == "inner"));
+    assert!(
+        model
+            .evidence
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|e| !e.contains("untrusted text"))
+    );
+    let fixes = daemon
+        .arc_store()
+        .unwrap()
+        .list_habit_receipts(Some("body-fix"))
+        .unwrap();
+    assert_eq!(fixes.len(), 2);
+    assert!(
+        fixes
+            .iter()
+            .all(|r| r.outcome == "completed" && r.paid_turn)
+    );
+}
+
+#[test]
+fn a_refused_or_lower_trust_heartbeat_does_not_authorize_a_fix() {
+    for (trust, blocked) in [("family", true), ("friend", false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = make_bundle(dir.path(), "guarded", json!({}));
+        write_file(
+            &root,
+            "habits/heartbeat.md",
+            &format!(
+                "---\ntitle: Heartbeat\ncadence: 10m\nstatus: active\ntrust: {trust}\n---\nCheck in.\n"
+            ),
+        );
+        write_file(
+            &root,
+            "desk/_friction/send.json",
+            r#"{"fingerprint":"send","occurrences":3}"#,
+        );
+        if blocked {
+            write_file(
+                &root,
+                "hooks.json",
+                r#"{"hooks":[{"event":"turnStart","action":{"decision":"block","reason":"paused"}}]}"#,
+            );
+        }
+        let clock = Arc::new(ManualClock::new(
+            parse_iso8601_utc_ms("2026-12-10T12:00:00Z").unwrap(),
+        ));
+        let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock));
+        let model = Arc::new(RecordingModel::new());
+        let scheduler =
+            BackgroundScheduler::new(daemon.clone(), model.clone(), SchedulerConfig::default());
+        let report = scheduler.tick();
+        assert_eq!(report.habits_ran, ["heartbeat"]);
+        assert_eq!(model.count(), usize::from(!blocked));
+        let arc = daemon.arc_store().unwrap();
+        assert_eq!(
+            arc.counter("inner.noticed.friction").unwrap(),
+            u64::from(!blocked)
+        );
+        assert!(
+            arc.list_habit_receipts(Some("body-fix"))
+                .unwrap()
+                .is_empty()
+        );
+    }
 }
 
 #[test]

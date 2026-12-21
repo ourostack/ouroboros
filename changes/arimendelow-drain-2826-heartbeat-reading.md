@@ -1,0 +1,1 @@
+The v2 heartbeat leads with what changed and what to do next. It filters passing spikes, flags promises and tokens coming due and low disk space, and keeps unanswered chats visible. A repeated failure can start one read-only repair investigation within the habit budget. A quiet heartbeat can record why it rested.

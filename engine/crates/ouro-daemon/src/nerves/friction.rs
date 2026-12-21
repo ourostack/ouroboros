@@ -167,6 +167,7 @@ pub(crate) fn record(
             });
             existing.insert("previous_resolution".into(), previous);
             existing.insert("reopened_ms".into(), json!(now_ms));
+            existing.insert("previous_occurrences".into(), json!(occurrences - 1));
         }
         existing.insert("status".into(), json!("open"));
         (Value::Object(existing), true, reopened)
@@ -394,6 +395,7 @@ mod tests {
         let entry = read(root, "fp1");
         assert_eq!(entry["status"], "open");
         assert_eq!(entry["reopened_ms"], 5_000);
+        assert_eq!(entry["previous_occurrences"], (MAX_EVIDENCE + 2) as u64);
         assert_eq!(entry["previous_resolution"]["status"], "resolved");
         assert_eq!(entry["previous_resolution"]["resolution"], "fixed in #1");
         assert_eq!(entry["previous_resolution"]["resolved_ms"], 4_000);
