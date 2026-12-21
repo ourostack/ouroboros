@@ -1,0 +1,285 @@
+//! One agent on two machines, end to end: real `ouro-v2` processes, a real git remote and real
+//! rsync. Each "machine" is a home folder, and `ssh` is a script that runs the command there.
+#![cfg(unix)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use serde_json::{Value, json};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+const OURO: &str = env!("CARGO_BIN_EXE_ouro-v2");
+
+struct World {
+    dir: tempfile::TempDir,
+    daemons: Vec<Child>,
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        for d in &mut self.daemons {
+            let _ = d.kill();
+            let _ = d.wait();
+        }
+    }
+}
+
+fn sh(dir: &Path, script: &str) {
+    let out = Command::new("sh")
+        .arg("-ec")
+        .arg(script)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{script}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+impl World {
+    /// Two machines, `mini` with the agent and `studio` with nothing, and a bare git remote.
+    fn new() -> Self {
+        let dir = tempfile::Builder::new()
+            .prefix("l")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let world = Self {
+            dir,
+            daemons: vec![],
+        };
+        let root = world.dir.path();
+        fs::create_dir_all(root.join("bin")).unwrap();
+        // ssh -o A -o B ... host command...
+        fs::write(
+            root.join("bin/ssh"),
+            format!(
+                "#!/bin/sh\nwhile [ \"$1\" = -o ]; do shift 2; done\n[ \"$1\" = -l ] && shift 2\nhost=$1; shift\n[ -e {0}/$host/down ] && {{ echo \"ssh: $host is down\" >&2; exit 255; }}\nexport HOME={0}/$host; cd \"$HOME\" || exit 255; exec sh -c \"$*\"\n",
+                root.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(root.join("bin/ssh"), fs::Permissions::from_mode(0o755)).unwrap();
+        for (name, id) in [("mini", "machine_1"), ("studio", "machine_2")] {
+            let home = root.join(name);
+            fs::create_dir_all(home.join(".ouro-cli")).unwrap();
+            fs::create_dir_all(home.join(".local/bin")).unwrap();
+            std::os::unix::fs::symlink(OURO, home.join(".local/bin/ouro-v2")).unwrap();
+            fs::write(
+                home.join(".ouro-cli/machine.json"),
+                json!({"machineId": id}).to_string(),
+            )
+            .unwrap();
+        }
+        let bundle = world.bundle("mini");
+        fs::create_dir_all(bundle.join("psyche")).unwrap();
+        fs::write(bundle.join("psyche/SOUL.md"), "A test agent.\n").unwrap();
+        let lane = json!({"provider": "synthetic", "model": "synthetic-1"});
+        fs::write(
+            bundle.join("agent.json"),
+            json!({"name": "twin", "outward": lane, "inner": lane,
+                "senses": {"cli": {"enabled": true}, "teams": {"enabled": true}},
+                "presence": {"owners": {"habits": "machine_1"}, "takeoverSeconds": 3, "handbackSeconds": 2}})
+            .to_string(),
+        )
+        .unwrap();
+        sh(
+            root,
+            &format!(
+                "git init -q --bare remote.git; cd {}; git init -q; git add psyche agent.json; git -c user.name=t -c user.email=t@t commit -qm start; git remote add origin {}/remote.git",
+                bundle.display(),
+                root.display()
+            ),
+        );
+        world
+    }
+
+    fn bundle(&self, machine: &str) -> PathBuf {
+        self.dir.path().join(machine).join("AgentBundles/twin.ouro")
+    }
+
+    fn ouro(&self, machine: &str, args: &[&str]) -> Command {
+        let path = format!(
+            "{}/bin:{}",
+            self.dir.path().display(),
+            std::env::var("PATH").unwrap()
+        );
+        let mut c = Command::new(OURO);
+        c.args(args)
+            .env("HOME", self.dir.path().join(machine))
+            .env("PATH", path)
+            .env_remove("OURO_AGENT_HOME");
+        c
+    }
+
+    fn call(&self, machine: &str, args: &[&str]) -> Value {
+        let out = self.ouro(machine, args).arg("--json").output().unwrap();
+        serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("{args:?}: {e}: {}", String::from_utf8_lossy(&out.stderr)))
+    }
+
+    /// `up --foreground` under a loop that restarts it, as launchd does.
+    fn start(&mut self, machine: &str) {
+        let log = fs::File::create(self.dir.path().join(format!("{machine}.log"))).unwrap();
+        let up = self.ouro(machine, &[]);
+        let mut c = Command::new("sh");
+        c.arg("-c")
+            .arg(format!(
+                "trap 'kill $p; exit' TERM; while :; do {OURO} up --foreground --synthetic --bundle {} & p=$!; echo $p > {}/pid; wait $p; sleep 0.2; done",
+                self.bundle(machine).display(),
+                self.dir.path().join(machine).display()
+            ))
+            .envs(up.get_envs().filter_map(|(k, v)| Some((k, v?))))
+            .stdout(Stdio::null())
+            .stderr(log);
+
+        self.daemons.push(c.spawn().unwrap());
+    }
+
+    /// Pulls the plug: the restarter, the daemon and ssh all go at once.
+    fn plug_out(&mut self, machine: &str, index: usize) {
+        fs::write(self.dir.path().join(machine).join("down"), "").unwrap();
+        self.daemons[index].kill().unwrap();
+        self.daemons[index].wait().unwrap();
+        sh(self.dir.path(), &format!("kill -9 $(cat {machine}/pid)"));
+    }
+
+    /// Whether `studio` could take over from `mini` now.
+    fn standby_ready(&self) -> bool {
+        self.call("mini", &["lease", "--agent", "twin"])["data"]["machines"][1]["ready"]
+            == json!(true)
+    }
+
+    fn holds(&self, machine: &str) -> bool {
+        fs::read_to_string(self.bundle(machine).join("state/lease.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .is_some_and(|r| r["holder"] == json!(true))
+            && self.call(
+                machine,
+                &["status", "--bundle", self.bundle(machine).to_str().unwrap()],
+            )["data"]["daemon_running"]
+                == json!(true)
+    }
+
+    fn wait(&self, what: &str, done: impl Fn() -> bool) {
+        let started = Instant::now();
+        while !done() {
+            if started.elapsed() > Duration::from_secs(60) {
+                let log = |m: &str| {
+                    fs::read_to_string(self.dir.path().join(format!("{m}.log"))).unwrap_or_default()
+                };
+                panic!(
+                    "{what} never came\nmini:\n{}\nstudio:\n{}",
+                    log("mini"),
+                    log("studio")
+                );
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn remember(&self, machine: &str, fact: &str) {
+        let v = self.call(
+            machine,
+            &[
+                "run-turn",
+                "--message",
+                fact,
+                "--session",
+                fact,
+                "--agent",
+                "twin",
+                "--synthetic",
+            ],
+        );
+        assert_eq!(v["state"], "done", "{v}");
+    }
+
+    fn knows(&self, machine: &str, fact: &str) -> bool {
+        self.call(
+            machine,
+            &[
+                "sessions",
+                "--bundle",
+                self.bundle(machine).to_str().unwrap(),
+            ],
+        )["data"]
+            .to_string()
+            .contains(fact)
+    }
+}
+
+#[test]
+fn a_standby_takes_over_with_current_memory_and_hands_back() {
+    let mut w = World::new();
+    w.start("mini");
+    w.wait("the agent on mini", || {
+        let bundle = w.bundle("mini");
+        w.call("mini", &["status", "--bundle", bundle.to_str().unwrap()])["data"]["daemon_running"]
+            == json!(true)
+    });
+
+    // The new machine reads what it needs from the old one, and says what it can't serve.
+    let joined = w.call(
+        "studio",
+        &[
+            "lease",
+            "join",
+            "--agent",
+            "twin",
+            "--from",
+            "mini",
+            "--as",
+            "studio",
+            "--synthetic",
+            "--no-service",
+        ],
+    );
+    assert_eq!(joined["state"], "done", "{joined}");
+    assert!(joined["data"]["cannot"]["teams"].is_string(), "{joined}");
+    assert!(
+        !fs::read_to_string(w.bundle("mini").join("agent.json"))
+            .unwrap()
+            .contains("owners")
+    );
+
+    // While mini runs, studio stands by: it has no daemon and refuses to speak as the agent.
+    w.wait("mini holding the lease", || w.holds("mini"));
+    w.start("studio");
+    w.remember("mini", "tangerine");
+    w.wait("the copy to have the new fact", || {
+        w.knows("studio", "tangerine")
+    });
+    w.wait("the whole copy to be level", || w.standby_ready());
+    assert!(!w.holds("studio"));
+    let refused = w.call(
+        "studio",
+        &["run-turn", "--message", "hello", "--agent", "twin"],
+    );
+    assert_eq!(refused["error"]["code"], "standby", "{refused}");
+
+    // mini goes dark. studio takes over with what mini knew, without the sense it can't serve.
+    w.plug_out("mini", 0);
+    w.wait("studio to take over", || w.holds("studio"));
+    assert!(w.knows("studio", "tangerine"));
+    w.remember("studio", "persimmon");
+    let shown = w.call("studio", &["lease", "--agent", "twin"]);
+    assert_eq!(shown["data"]["runs_on"], "studio", "{shown}");
+
+    // mini comes back, stands by, catches up and takes the agent home. Nothing is lost.
+    fs::remove_file(w.dir.path().join("mini/down")).unwrap();
+    w.start("mini");
+    w.wait("mini to take the agent back", || w.holds("mini"));
+    assert!(!w.holds("studio"));
+    assert!(w.knows("mini", "tangerine") && w.knows("mini", "persimmon"));
+    assert!(w.bundle("mini").join("state/superseded/ouro.db").exists());
+
+    // And by hand.
+    w.wait("studio's copy", || w.standby_ready());
+    let moved = w.call("mini", &["lease", "move", "studio", "--agent", "twin"]);
+    assert_eq!(moved["postcondition"]["holds"], json!(true), "{moved}");
+}

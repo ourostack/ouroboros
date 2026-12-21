@@ -157,6 +157,7 @@ pub fn stable_system_text(bundle: &Bundle, static_instructions: &str) -> String 
     if !static_instructions.is_empty() {
         parts.push(static_instructions.to_string());
     }
+    parts.extend(bundle.role.prompt());
     parts.join("\n\n")
 }
 
