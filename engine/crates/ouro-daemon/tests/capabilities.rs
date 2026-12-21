@@ -319,6 +319,7 @@ fn mcp_client_resilient_startup_records_diagnostics_without_crashing_healthy_ser
                 cwd: None,
             },
             require_approval: false,
+            sampling: false,
         },
         McpServerEntry {
             name: "missing_bin".into(),
@@ -329,6 +330,7 @@ fn mcp_client_resilient_startup_records_diagnostics_without_crashing_healthy_ser
                 cwd: None,
             },
             require_approval: false,
+            sampling: false,
         },
         McpServerEntry {
             name: "missing_vault".into(),
@@ -339,6 +341,7 @@ fn mcp_client_resilient_startup_records_diagnostics_without_crashing_healthy_ser
                 cwd: None,
             },
             require_approval: false,
+            sampling: false,
         },
         McpServerEntry {
             name: "hanging".into(),
@@ -349,6 +352,7 @@ fn mcp_client_resilient_startup_records_diagnostics_without_crashing_healthy_ser
                 cwd: None,
             },
             require_approval: false,
+            sampling: false,
         },
     ];
 

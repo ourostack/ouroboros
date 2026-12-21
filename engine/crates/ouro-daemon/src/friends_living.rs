@@ -1,0 +1,188 @@
+//! Living relationships through the bundle's `friends` MCP server (@ouro.bot/friends), when the
+//! bundle configures one. Each sense turn is observed: the person's message before the turn, and
+//! what the agent delivered after it. Before the agent speaks, friends' `perceive` adds the social
+//! picture of the room to the turn's context: who's here and their local time, whose turn it is,
+//! how the agent's last messages landed, the room's norms and the agent's impressions of each
+//! person. friends writes no friend record, so none of this touches trust. Without a `friends`
+//! server, nothing here runs.
+
+use crate::{Delivered, TurnRequest};
+use serde_json::{Value, json};
+
+/// The `mcpServers` name the daemon looks for.
+pub const FRIENDS_SERVER: &str = "friends";
+
+/// The room a sense turn happened in: `<sense>:<conversation id>`. Sub-agent and control turns
+/// have no room.
+pub fn room_of(req: &TurnRequest) -> Option<String> {
+    let reply = req.reply_to.as_ref()?;
+    (!reply.conversation_id.trim().is_empty())
+        .then(|| format!("{}:{}", reply.sense, reply.conversation_id))
+}
+
+/// Who spoke: the friend id when a record claims the sender, otherwise the name the sense gave.
+fn speaker(req: &TurnRequest) -> Option<String> {
+    [req.friend_id.as_deref(), req.sender_name.as_deref()]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn room_args(req: &TurnRequest, room: String, events: Vec<Value>) -> Value {
+    let mut args = json!({
+        "room": room,
+        "roomKind": if req.group.is_some() { "group" } else { "direct" },
+        "events": events,
+    });
+    if let Some(name) = req
+        .group
+        .as_ref()
+        .and_then(|g| g.name.as_deref())
+        .filter(|n| !n.trim().is_empty())
+    {
+        args["roomName"] = json!(name);
+    }
+    args
+}
+
+/// `observe` arguments for the person's message that starts this turn.
+pub fn inbound_observation(req: &TurnRequest) -> Option<Value> {
+    let room = room_of(req)?;
+    let from = speaker(req)?;
+    let mut event = json!({ "type": "message", "from": from, "text": req.message });
+    if let Some(id) = req.reply_to.as_ref().and_then(|r| r.message_id.as_deref()) {
+        event["messageId"] = json!(id);
+    }
+    if req.group.is_none() {
+        event["to"] = json!(["agent"]);
+    }
+    Some(room_args(req, room, vec![event]))
+}
+
+/// `observe` arguments for what the agent delivered into this turn's room, if anything.
+pub fn outbound_observation(
+    req: &TurnRequest,
+    text: &str,
+    delivered: &[Delivered],
+) -> Option<Value> {
+    let room = room_of(req)?;
+    let reply = req.reply_to.as_ref()?;
+    let answered = reply.message_id.as_deref();
+    let events: Vec<Value> = delivered
+        .iter()
+        .filter(|d| d.is_to(&reply.sense, &reply.conversation_id))
+        .map(|d| {
+            let mut event = json!({ "type": "message", "from": "agent", "text": text });
+            if let Some(id) = d.message_id.as_deref() {
+                event["messageId"] = json!(id);
+            }
+            if let Some(id) = answered {
+                event["replyTo"] = json!(id);
+            }
+            event
+        })
+        .take(1)
+        .collect();
+    (!events.is_empty()).then(|| room_args(req, room, events))
+}
+
+/// `perceive`'s picture, as the lines that go into the turn's context.
+pub fn picture(result: &Value) -> Option<String> {
+    let text = result.get("text").and_then(Value::as_str)?.trim();
+    (!text.is_empty()).then(|| format!("social picture (friends, private to you):\n{text}"))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use ouro_sense_host::identity::GroupChat;
+    use ouro_sense_host::runner::ReplyTo;
+
+    fn turn(group: bool) -> TurnRequest {
+        let mut req = TurnRequest::new("s1", "can you look at this?");
+        req.friend_id = Some("ari".into());
+        req.sender_name = Some("Ari".into());
+        req.reply_to = Some(ReplyTo {
+            sense: "imessage".into(),
+            conversation_id: "chat1".into(),
+            message_id: Some("m1".into()),
+        });
+        if group {
+            req.group = Some(GroupChat {
+                name: Some("Consciousness TBD".into()),
+                participants: Vec::new(),
+            });
+        }
+        req
+    }
+
+    #[test]
+    fn a_group_message_is_observed_in_its_room() {
+        let args = inbound_observation(&turn(true)).unwrap();
+        assert_eq!(
+            args,
+            json!({
+                "room": "imessage:chat1",
+                "roomName": "Consciousness TBD",
+                "roomKind": "group",
+                "events": [{ "type": "message", "from": "ari", "text": "can you look at this?", "messageId": "m1" }],
+            })
+        );
+    }
+
+    #[test]
+    fn a_direct_message_is_to_the_agent_and_falls_back_to_the_sender_name() {
+        let mut req = turn(false);
+        req.friend_id = Some("  ".into());
+        let args = inbound_observation(&req).unwrap();
+        assert_eq!(args["roomKind"], "direct");
+        assert_eq!(args["events"][0]["from"], "Ari");
+        assert_eq!(args["events"][0]["to"], json!(["agent"]));
+        assert!(args.get("roomName").is_none());
+    }
+
+    #[test]
+    fn turns_without_a_room_or_speaker_are_not_observed() {
+        let mut req = turn(true);
+        req.reply_to = None;
+        assert!(inbound_observation(&req).is_none());
+        let mut req = turn(true);
+        req.friend_id = None;
+        req.sender_name = None;
+        assert!(inbound_observation(&req).is_none());
+    }
+
+    #[test]
+    fn what_the_agent_delivered_to_the_room_is_observed_as_its_reply() {
+        let req = turn(true);
+        let sent = Delivered {
+            sense: "imessage".into(),
+            conversation_id: "chat1".into(),
+            message_id: Some("a1".into()),
+        };
+        let elsewhere = Delivered {
+            sense: "imessage".into(),
+            conversation_id: "other".into(),
+            message_id: None,
+        };
+        let args = outbound_observation(&req, "on it", &[elsewhere.clone(), sent]).unwrap();
+        assert_eq!(
+            args["events"],
+            json!([{ "type": "message", "from": "agent", "text": "on it", "messageId": "a1", "replyTo": "m1" }])
+        );
+        assert!(outbound_observation(&req, "on it", &[elsewhere]).is_none());
+    }
+
+    #[test]
+    fn the_picture_is_perceives_text() {
+        assert_eq!(
+            picture(&json!({ "ok": true, "text": "Room: X (group, 2 people).\nAri (family), 4:02pm Sun, usually awake" })).unwrap(),
+            "social picture (friends, private to you):\nRoom: X (group, 2 people).\nAri (family), 4:02pm Sun, usually awake"
+        );
+        assert!(picture(&json!({ "text": "  " })).is_none());
+        assert!(picture(&json!({ "status": "not_found" })).is_none());
+    }
+}

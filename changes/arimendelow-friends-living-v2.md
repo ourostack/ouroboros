@@ -1,0 +1,2 @@
+- A v2 agent can now run [@ouro.bot/friends](https://github.com/ourostack/friends) as a bundle MCP server named `friends`. Each conversation turn is then recorded in friends, and the agent sees friends' picture of the room before it speaks: who's here and their local time, whose turn it is, and what it has learned about each person. Trust is unchanged by any of this.
+- A bundle MCP server can set `"sampling": true` in `agent.json` to think with the agent's own inner-lane model. It needs no provider or key of its own. Servers without the setting are refused, as before.
