@@ -5,7 +5,7 @@ import * as path from "path"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
 const { heal, installHealer, signInNpm, TRUST_ALARM_TITLE } = require(path.resolve(__dirname, "../../../scripts/npm-trusted-publishers.cjs"))
-const { openOwnerBrowser, readOwner } = require(path.resolve(__dirname, "../../../scripts/npm-owner-browser.cjs"))
+const { forgetNpmSession, openOwnerBrowser, readOwner } = require(path.resolve(__dirname, "../../../scripts/npm-owner-browser.cjs"))
 
 type Page = { url?: string; signIn?: boolean; key?: boolean; done?: boolean; trouble?: string; shows?: string; botCheck?: boolean }
 
@@ -314,5 +314,25 @@ describe("npm trust healer install", () => {
     expect(() => installHealer({ home: "/h", run, write: () => {}, exists: () => true, pathEnv: "/usr/bin", uid: 1 }))
       .toThrow("launchctl bootstrap gui/1 /h/Library/LaunchAgents/bot.ouro.npm-trust-healer.plist failed: Bootstrap failed: 5")
     expect(runs.map((args) => args[0])).toEqual(["launchctl", "launchctl", "sleep", "launchctl", "sleep", "launchctl"])
+  })
+
+  it("forgets npm's sign-in but keeps the bot-check clearance and other sites' cookies", async () => {
+    const deleted: string[] = []
+    const send = async (method: string, params: { name?: string }) => {
+      if (method === "Storage.getCookies") {
+        return { cookies: [
+          { name: "_npmjs_session", domain: "www.npmjs.com", path: "/" },
+          { name: "cf_clearance", domain: ".npmjs.com", path: "/" },
+          { name: "datadome", domain: ".www.npmjs.com", path: "/" },
+          { name: "login", domain: ".npmjs.com", path: "/" },
+          { name: "session", domain: "webauthn.io", path: "/" },
+          { name: "x", domain: "evilnpmjs.com", path: "/" },
+        ] }
+      }
+      deleted.push(params.name!)
+      return {}
+    }
+    await forgetNpmSession(send)
+    expect(deleted).toEqual(["_npmjs_session", "login"])
   })
 })
