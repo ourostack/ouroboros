@@ -4,12 +4,12 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use ouro_tools::hackamore::{self, HackamoreStatus};
-use ouro_tools::plugins::{
+use ouro_hands::hackamore::{self, HackamoreStatus};
+use ouro_hands::plugins::{
     Lockfile, PinEntry, PluginError, PluginStore, fetch_pinned_git, load_pinned, load_plugin,
     tree_digest, verify_pin,
 };
-use ouro_tools::skills::{Skill, SkillError, SkillRegistry, Source, builtin_skills};
+use ouro_hands::skills::{Skill, SkillError, SkillRegistry, Source, builtin_skills};
 
 const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 

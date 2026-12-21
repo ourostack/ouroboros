@@ -5,7 +5,7 @@
 //! where the closest lines are.
 
 use ouro_core::{ToolCall, ToolContext, ToolExecutor, ToolOutcome, Trust};
-use ouro_tools::{FsTools, PatchTools};
+use ouro_hands::{FsTools, PatchTools};
 use serde_json::{Value, json};
 
 fn ctx() -> ToolContext {
@@ -356,8 +356,8 @@ mod shell_overflow {
     use super::*;
     use ouro_arc::ArcStore;
     use ouro_core::redact::SecretRedactor;
+    use ouro_hands::{JobManager, ShellTools};
     use ouro_sandbox::{NetworkScope, Sandbox, SandboxSpec};
-    use ouro_tools::{JobManager, ShellTools};
     use std::sync::Arc;
 
     #[test]

@@ -9,7 +9,7 @@
     "idleGate": "Every interactive GUI action passes hackamore's idle gate (Mac unlocked, no human input for 90s by default); touching the Mac aborts with `person-active`.",
     "protectedApps": "Password prompts, Keychain Access, Passwords, System Settings security panes, and owner-configured protected apps are refused before any input moves (`app-protected`).",
     "secretCustody": "Passwords are never passed on the command line; `type_secret` reads Keychain items scoped by `secret_rules` over the accessibility layer only (never over KVM pixels).",
-    "hostConfirmation": "In Ouroboros v2 (`engine/crates/ouro-tools/src/hackamore.rs`), every tool served by the `hackamore` bridge is treated as consequential by default when active; see `MIGRATION.md` for the `extensions[\"bot.ouro.plugin\"].contract` vs legacy `ouro.contract` alignment note."
+    "hostConfirmation": "In Ouroboros v2 (`engine/crates/ouro-hands/src/hackamore.rs`), every tool served by the `hackamore` bridge is treated as consequential by default when active; see `MIGRATION.md` for the `extensions[\"bot.ouro.plugin\"].contract` vs legacy `ouro.contract` alignment note."
   },
   "upstreamActionMapping": {
     "ls": "hackamore_screen_read",

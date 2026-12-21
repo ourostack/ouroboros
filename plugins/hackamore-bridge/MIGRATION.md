@@ -14,11 +14,11 @@
 - **macOS 14+:** Optional opt-in (`darwin` only). Requires the signed Ouro Reins Agent (`hackamore agent install`) and a one-time human Accessibility grant in System Settings (`hackamore_grant_accessibility` is `person-only`).
 - **Linux, Windows, Unraid/NAS containers:** Leave disabled. Absence is a normal healthy state in `ouro-v2 doctor`.
 
-## `ouro-tools` Loader Alignment Note
+## `ouro-hands` Loader Alignment Note
 
 This manifest conforms strictly to Agent Plugins 1.0.0 (`$schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"` with closed top-level keys) and records `"contract": "computer-use/1"` under `extensions["bot.ouro.plugin"]` with plugin `"name": "hackamore"` and exactly one MCP server (`hackamore`).
 
-Note that the earlier Milestone 2b loader (`engine/crates/ouro-tools/src/plugins.rs`) currently checks a legacy top-level `ouro.contract` key when populating `Plugin::contract` for `ouro_tools::hackamore::resolve()`. A small follow-up in `engine/crates/ouro-tools/src/plugins.rs` should also inspect `extensions["bot.ouro.plugin"].contract` so strict Agent Plugins 1.0.0 manifests activate `HackamoreStatus::Available` without introducing non-conformant top-level keys.
+Note that the earlier Milestone 2b loader (`engine/crates/ouro-hands/src/plugins.rs`) currently checks a legacy top-level `ouro.contract` key when populating `Plugin::contract` for `ouro_hands::hackamore::resolve()`. A small follow-up in `engine/crates/ouro-hands/src/plugins.rs` should also inspect `extensions["bot.ouro.plugin"].contract` so strict Agent Plugins 1.0.0 manifests activate `HackamoreStatus::Available` without introducing non-conformant top-level keys.
 
 ## Verification Checklist
 

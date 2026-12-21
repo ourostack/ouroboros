@@ -64,6 +64,8 @@ use ouro_core::{
     Trust, Usage, apply_conversation_cache_checkpoint, estimate_tokens, random_hex,
     sort_tool_descriptors,
 };
+use ouro_hands::plugins::load_hooks;
+use ouro_hands::{CompositeTools, JobManager, SkillTools, with_subagents};
 use ouro_mind::bundle::{BundleReload, BundleWatcher};
 use ouro_mind::prompt::{attach_turn_context, neutralize_turn_context_tags, turn_context_of};
 use ouro_mind::{
@@ -75,8 +77,6 @@ use ouro_sandbox::Sandbox;
 use ouro_sense_host::host::Host;
 use ouro_sense_host::media::{DEFAULT_MAX_VLM_BYTES, StagedMedia, magic_matches};
 use ouro_sense_host::steer::{ActiveTurn, SteerError, SteerReceipt};
-use ouro_tools::plugins::load_hooks;
-use ouro_tools::{CompositeTools, JobManager, SkillTools, with_subagents};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
