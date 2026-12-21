@@ -725,3 +725,89 @@ fn without_quiet_hours_a_batch_task_runs_at_its_time() {
     assert!(events(&daemon, "scheduler", "deferred_quiet_hours").is_empty());
     assert_eq!(model.count(), 2);
 }
+
+#[test]
+fn tasks_are_scheduled_in_a_persons_time_and_wait_out_their_own_quiet_hours() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), json!({}));
+    write_file(
+        &root,
+        "friends/_rhythms/friend-sam.json",
+        &json!({"schemaVersion": 1, "friendId": "friend-sam",
+                "timeZone": "America/Los_Angeles", "quietHours": {"start": 22, "end": 7}})
+        .to_string(),
+    );
+    // 05:00Z is 9pm the evening before in Los Angeles.
+    let (clock, daemon) = open(&root, at("2026-12-10T05:00:00Z"));
+    daemon
+        .arc_store()
+        .unwrap()
+        .record_inbound(
+            &ouro_arc::InboundEvent {
+                transport: "imessage",
+                idempotency_key: "imessage:sam-1",
+                payload: &json!({"params": {"conversation_id": "chat-sam",
+                    "sender_external_id": SAM_PHONE, "transport_meta": {"is_group": false}}}),
+            },
+            at("2026-12-10T04:00:00Z"),
+        )
+        .unwrap();
+
+    // "9am Sam's time" is tomorrow morning in Los Angeles, 17:00Z.
+    let nine = schedule(
+        &daemon,
+        &root,
+        &clock,
+        json!({"title": "Call", "prompt": "Remind Sam about the call.",
+               "run_at": "9am", "time_zone": "Sam Rivera"}),
+    )
+    .unwrap();
+    assert_eq!(nine["next_run_utc"], "2026-12-10T17:00:00Z", "{nine}");
+    assert_eq!(
+        nine["next_run_local"],
+        "Thu 10 Dec 9:00am (Sam Rivera's time)"
+    );
+    let daily = schedule(
+        &daemon,
+        &root,
+        &clock,
+        json!({"title": "Standup", "prompt": "Nudge the standup.",
+               "cron": "0 9 * * 1-5", "time_zone": "America/Los_Angeles"}),
+    )
+    .unwrap();
+    assert_eq!(
+        daily["task"]["schedule"],
+        "CRON_TZ=America/Los_Angeles 0 9 * * 1-5"
+    );
+    assert_eq!(daily["next_run_utc"], "2026-12-10T17:00:00Z");
+    let unknown = schedule(
+        &daemon,
+        &root,
+        &clock,
+        json!({"title": "x", "prompt": "x", "run_at": "9am", "time_zone": "Pat"}),
+    )
+    .unwrap_err();
+    assert!(unknown.contains("neither an IANA time zone"), "{unknown}");
+
+    // At 07:00Z it is 11pm for Sam: a digest to Sam waits for 7am Sam's time; one to a chat with
+    // no known person runs, since no quiet hours are set for the owner.
+    let mut ids = Vec::new();
+    for chat in ["chat-sam", "chat-other"] {
+        let reply = schedule(
+            &daemon,
+            &root,
+            &clock,
+            json!({"title": format!("Digest {chat}"), "prompt": "Send the digest.",
+                   "run_at": "2026-12-10T07:00:00Z", "urgency": "batch",
+                   "target_sense": "imessage", "target_conversation_id": chat}),
+        )
+        .unwrap();
+        ids.push(task_id(&reply));
+    }
+    advance_to(&clock, at("2026-12-10T07:00:00Z"));
+    let model = CountingModel::new();
+    let report = make_scheduler(&daemon, &model, SchedulerConfig::default()).tick();
+    assert_eq!(report.deferred_quiet_hours, 1, "{report:?}");
+    assert_eq!(report.tasks_ran, vec![ids[1].clone()], "{report:?}");
+    assert_eq!(next_run(&daemon, &ids[0]), Some(at("2026-12-10T15:00:00Z")));
+}

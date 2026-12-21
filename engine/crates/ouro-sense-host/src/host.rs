@@ -1857,6 +1857,7 @@ impl Host {
                     .and_then(id_text),
             }),
             clean_context: ctx.recovering,
+            inbound_key: Some(job.key.clone()),
         };
         let mut stream = StreamState::default();
         let (turn_done, renew_wait) = std::sync::mpsc::channel::<()>();

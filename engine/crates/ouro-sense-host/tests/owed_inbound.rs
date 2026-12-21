@@ -363,6 +363,12 @@ fn a_later_turn_in_the_chat_is_shown_its_owed_messages_and_answers_them() {
         "{last}"
     );
     assert!(last.ends_with("\n\nhello again"), "{last}");
+    // The turn knows which journaled message it answers, so what came before it is told apart.
+    let key = seen.lock().unwrap().last().unwrap().inbound_key.clone();
+    assert!(
+        key.as_deref().is_some_and(|k| k.ends_with(":e2")),
+        "{key:?}"
+    );
     assert!(owed(&d).is_empty());
     stop(d, client);
 }

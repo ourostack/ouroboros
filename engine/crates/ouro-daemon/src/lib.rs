@@ -9,7 +9,9 @@ pub mod credentials;
 pub mod friend_context;
 pub mod friends_living;
 pub mod hands;
+pub mod inner;
 pub mod installation;
+pub mod local_time;
 pub mod mcp_bridge;
 pub mod nerves;
 pub mod now_board;
@@ -2127,6 +2129,7 @@ impl Daemon {
             lanes: Arc::clone(&self.lanes),
             base_tools: Arc::downgrade(&base_tools),
             exporter: Arc::downgrade(&exporter),
+            steering: Arc::clone(&self.steering),
         });
         self.habit_runner_slot.set(runner);
         let shared = Arc::new(SharedState {
@@ -3878,10 +3881,24 @@ impl Daemon {
 
     fn volatile_context(&self, req: &TurnRequest) -> String {
         let sense = turn_sense(req);
-        let mut lines = vec![
-            format!("time_utc: {}", format_utc_iso8601(self.clock.now_ms())),
-            format!("sense: {sense}"),
-        ];
+        let mut lines = vec![format!(
+            "time_utc: {}",
+            format_utc_iso8601(self.clock.now_ms())
+        )];
+        let arc = self.state.get().map(|s| s.arc.as_ref());
+        for line in local_time::sender_lines(
+            arc,
+            self.bundle().root(),
+            req.friend_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            req.inbound_key.as_deref(),
+            self.clock.now_ms(),
+        ) {
+            lines.push(self.redactor.redact(&neutralize_turn_context_tags(&line)));
+        }
+        lines.push(format!("sense: {sense}"));
         if let Some(to) = &req.reply_to {
             // The exact `send_message` arguments for a word in this conversation mid-turn.
             let args = json!({"sense": to.sense, "conversation_id": to.conversation_id});
@@ -3974,16 +3991,16 @@ impl Daemon {
         if req.transport.as_deref() != Some("subagent")
             && let Some(arc) = arc_ref
         {
-            let session = self.canonical_session(&req.session);
-            let board = now_board::read_now_board(
+            let inner = req.lane == LaneName::Inner && req.transport.as_deref() == Some("habit");
+            for text in inner::shared_now(
                 arc,
                 self.bundle().root(),
                 &self.active_turns(None),
-                &session,
+                &self.canonical_session(&req.session),
                 friend,
+                inner,
                 self.clock.now_ms(),
-            );
-            if let Some(text) = board.render() {
+            ) {
                 push_line(&mut evidence, &self.redactor.redact(&text));
             }
         }
