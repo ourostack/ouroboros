@@ -45,7 +45,7 @@ const SEND_UNCONFIRMED_AFTER_MS: u64 = 5 * 60 * 1_000;
 /// need one, so silence there is not a fault.
 const CHAT_SENSES: [&str; 4] = ["teams", "imessage", "bluebubbles", "telegram"];
 /// Senses with no process of their own to connect.
-const IN_PROCESS_SENSES: [&str; 1] = ["cli"];
+const IN_PROCESS_SENSES: [&str; 2] = ["cli", "events"];
 
 /// What `state/ouro.db` records about one sense.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
