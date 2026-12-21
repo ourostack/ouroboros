@@ -560,6 +560,14 @@ fn a_tailscale_peer_going_online_or_offline_is_one_event_line() {
             .ends_with("tailscale mini offline\n")
     );
     assert!(hear_tailscale(&w.daemon, "Connected.\n{nope".as_bytes()).is_err());
+    // As tailscale really sends it: "Connected." goes to stderr, so stdout starts with JSON.
+    let bare = format!("{}\n", netmap(&[("mini", true), ("laptop", true)]));
+    hear_tailscale(&w.daemon, bare.as_bytes()).unwrap();
+    assert!(
+        std::fs::read_to_string(&log)
+            .unwrap()
+            .ends_with("tailscale mini online\n")
+    );
 }
 
 #[cfg(unix)]
@@ -578,7 +586,7 @@ fn the_tailscale_watcher_runs_the_command_until_stopped() {
     std::fs::write(
         &maps,
         format!(
-            "Connected.\n{}\n{}\n",
+            "{}\n{}\n",
             netmap(&[("mini", false)]),
             netmap(&[("mini", true)])
         ),
@@ -587,7 +595,7 @@ fn the_tailscale_watcher_runs_the_command_until_stopped() {
     std::fs::write(
         &script,
         format!(
-            "#!/bin/sh\n[ \"$*\" = \"debug watch-ipn --initial\" ] || exit 2\ncat '{}'\nexec sleep 30\n",
+            "#!/bin/sh\n[ \"$*\" = \"debug watch-ipn --initial\" ] || exit 2\necho Connected. >&2\ncat '{}'\nexec sleep 30\n",
             maps.display()
         ),
     )
