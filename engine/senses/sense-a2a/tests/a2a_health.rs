@@ -7,8 +7,10 @@
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ouro_sense_sdk::testing::MockHost;
+use ouro_sense_sdk::transport::{Connector, FrameWriter, duplex};
 use ouro_sense_sdk::{
-    Frame, HealthStatus, Limits, NullSink, OutboundKind, OutboundParams, method, now_ms,
+    Frame, HealthStatus, Limits, NullSink, OutboundKind, OutboundParams, RpcError, code, method,
+    now_ms,
 };
 use sense_a2a::crypto::{FriendsKind, seal_envelope};
 use sense_a2a::seen::MemorySeenLedger;
@@ -17,7 +19,7 @@ use sense_a2a::{A2AConfig, A2AHealthReport, A2AIdentity, A2ASense, PeerEndpoint}
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const SENSE_TOKEN: &str = "sense-token-SECRET-a2a-0451";
@@ -31,12 +33,22 @@ struct Rig {
     listen: SocketAddr,
 }
 
-/// A running sense with one peer that has a relay contact. `connects` false starts it with a
-/// token the daemon refuses, so its link never comes up.
-fn start(connects: bool, max_requests: u32, peer_url: Option<String>) -> Rig {
+fn start(max_requests: u32, peer_url: Option<String>) -> Rig {
+    let (host, connector) = MockHost::new(SENSE_TOKEN, Limits::default(), true);
+    let rig = start_with(max_requests, peer_url, host, connector);
+    assert!(rig.sense.client().wait_connected(Duration::from_secs(3)));
+    rig
+}
+
+/// A running sense with one peer that has a relay contact.
+fn start_with(
+    max_requests: u32,
+    peer_url: Option<String>,
+    host: MockHost,
+    connector: impl Connector + 'static,
+) -> Rig {
     let me = A2AIdentity::generate().unwrap();
     let peer = A2AIdentity::generate().unwrap();
-    let (host, connector) = MockHost::new(SENSE_TOKEN, Limits::default(), true);
     let mut cfg = A2AConfig::new("assistant", "127.0.0.1:0", "https://agent.example.test/a2a");
     cfg.rate_limit = RateLimitConfig {
         max_requests,
@@ -51,14 +63,9 @@ fn start(connects: bool, max_requests: u32, peer_url: Option<String>) -> Rig {
             relay_send_credential: Some(RELAY_CREDENTIAL.into()),
         },
     );
-    let token = if connects {
-        SENSE_TOKEN
-    } else {
-        "a-token-the-daemon-refuses"
-    };
     let sense = A2ASense::start(
         cfg,
-        token,
+        SENSE_TOKEN,
         me.clone(),
         Arc::new(MemorySeenLedger::default()),
         None,
@@ -66,9 +73,6 @@ fn start(connects: bool, max_requests: u32, peer_url: Option<String>) -> Rig {
         Arc::new(NullSink),
     )
     .unwrap();
-    if connects {
-        assert!(sense.client().wait_connected(Duration::from_secs(3)));
-    }
     let listen = sense.local_addr().unwrap();
     Rig {
         host,
@@ -217,7 +221,7 @@ fn assert_no_secrets(rig: &Rig, text: &str) {
 
 #[test]
 fn a_local_health_check_reports_the_link_and_peers_and_no_secrets() {
-    let rig = start(true, 60, None);
+    let rig = start(60, None);
     let answer = health(&rig);
     assert_eq!(answer.status, 200, "{}", answer.body);
     assert!(
@@ -263,7 +267,7 @@ fn a_local_health_check_reports_the_link_and_peers_and_no_secrets() {
 
 #[test]
 fn health_answers_this_machine_only_and_counts_no_one_who_knocks() {
-    let rig = start(true, 60, None);
+    let rig = start(60, None);
     let local = rig.listen.to_string();
     for (host, extra) in [
         (local.as_str(), "X-Forwarded-For: 203.0.113.9"),
@@ -299,7 +303,7 @@ fn health_answers_this_machine_only_and_counts_no_one_who_knocks() {
 
 #[test]
 fn refused_deliveries_are_counted_with_scrubbed_paths_and_a_verified_one_is_seen() {
-    let rig = start(true, 60, None);
+    let rig = start(60, None);
     let unsigned = json!({"jsonrpc": "2.0", "id": 1, "method": "message/send",
         "params": {"message": {"parts": [{"kind": "text", "text": "spoof"}]}}});
     assert_eq!(post(&rig, "/a2a", &unsigned.to_string()), 401);
@@ -353,7 +357,7 @@ fn refused_deliveries_are_counted_with_scrubbed_paths_and_a_verified_one_is_seen
 
 #[test]
 fn sends_failing_in_a_row_turn_health_503_until_one_gets_through() {
-    let rig = start(true, 60, Some(accepting_peer()));
+    let rig = start(60, Some(accepting_peer()));
     let stranger = A2AIdentity::generate().unwrap().did;
     assert!(
         !reply(&rig, 1, &stranger),
@@ -392,7 +396,21 @@ fn sends_failing_in_a_row_turn_health_503_until_one_gets_through() {
 
 #[test]
 fn a_sense_cut_off_from_the_daemon_answers_503() {
-    let rig = start(false, 60, None);
+    // Hold the first handshake open. A rejection replaces the SDK's local health detail
+    // until it reconnects, so let it land only after we've checked the peer's refusal.
+    let (first, daemon) = duplex();
+    let pending = Mutex::new(Some(first));
+    let limits = Limits {
+        heartbeat_interval_ms: 20,
+        ..Limits::default()
+    };
+    let (host, connector) = MockHost::new(SENSE_TOKEN, limits, true);
+    let rig = start_with(60, None, host, move || {
+        match pending.lock().unwrap().take() {
+            Some(link) => Ok(link),
+            None => connector.connect(),
+        }
+    });
     let answer = health(&rig);
     assert_eq!(answer.status, 503, "{}", answer.body);
     let report = answer.json();
@@ -404,16 +422,38 @@ fn a_sense_cut_off_from_the_daemon_answers_503() {
     let message = sealed_message(&rig, "are you there?");
     assert_eq!(post(&rig, "/a2a", &message), 503);
     let report = health(&rig).json();
+    assert_eq!(report["last_peer_failure"]["status"], 503);
     assert_eq!(report["last_peer_failure"]["reason"], "host_unavailable");
     let (status, detail) = rig.sense.client().health();
     assert_eq!(status, HealthStatus::Error);
-    assert!(detail.unwrap().contains("(503 host_unavailable)"));
+    let detail = detail.unwrap();
+    assert!(detail.contains("(503 host_unavailable)"), "{detail}");
+
+    // The first heartbeat after the failed handshake must carry that same refusal.
+    FrameWriter::new(daemon.writer)
+        .send(&Frame::err(
+            0,
+            RpcError::new(code::UNAUTHENTICATED, "bad token"),
+        ))
+        .unwrap();
+    let Some(Frame::Notification { params, .. }) =
+        rig.host.recv_method(method::HEALTH, Duration::from_secs(3))
+    else {
+        panic!("no heartbeat after reconnect")
+    };
+    assert_eq!(params["status"], "error");
+    assert_eq!(params["detail"], detail);
+
+    // A refused delivery isn't a replay. Once the daemon takes it, the error clears.
+    assert_eq!(health(&rig).status, 200);
+    assert_eq!(post(&rig, "/a2a", &message), 200);
+    assert_eq!(rig.sense.client().health(), (HealthStatus::Running, None));
     rig.sense.stop();
 }
 
 #[test]
 fn the_rate_limit_counts_refused_peers_but_never_blocks_a_local_health_check() {
-    let rig = start(true, 1, None);
+    let rig = start(1, None);
     assert_eq!(
         post(&rig, "/a2a", "{not json"),
         400,
