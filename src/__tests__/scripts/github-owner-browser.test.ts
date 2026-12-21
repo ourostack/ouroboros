@@ -1,0 +1,154 @@
+import * as fs from "fs"
+import * as path from "path"
+
+import { describe, expect, it } from "vitest"
+
+const gh = require(path.resolve(__dirname, "../../../scripts/github-owner-browser.cjs"))
+
+type Page = { url?: string; user?: string; passwordForm?: boolean; sudo?: boolean; mobileDigits?: string; deviceVerification?: boolean; buttons?: string[]; inputs?: string[]; trouble?: string; text?: string }
+
+const signedIn: Page = { url: "https://github.com/", user: "owner" }
+
+function fakeEdge(pages: Page[], { made = [{ rpId: "github.com", credentialId: "new" }] } = {}) {
+  const actions: string[] = []
+  const navigations: string[] = []
+  const profiles: string[] = []
+  let credential: unknown = undefined
+  let closed = 0
+  const send = async (method: string, params: Record<string, unknown> = {}) => {
+    if (method === "Target.createTarget") return { targetId: "target" }
+    if (method === "Target.attachToTarget") return { sessionId: "session" }
+    if (method === "WebAuthn.addVirtualAuthenticator") return { authenticatorId: "key" }
+    if (method === "WebAuthn.addCredential") credential = params.credential
+    if (method === "WebAuthn.getCredentials") return { credentials: made }
+    if (method === "Page.navigate") navigations.push(params.url as string)
+    if (method === "Runtime.evaluate") {
+      const expression = params.expression as string
+      if (expression === gh.READ_PAGE) {
+        const next = pages.shift()
+        return { result: { value: next ? { url: "https://github.com/x", user: "", passwordForm: false, sudo: false, mobileDigits: "", deviceVerification: false, buttons: [], inputs: [], trouble: "", text: "", ...next } : undefined } }
+      }
+      actions.push(expression)
+      return { result: { value: true } }
+    }
+    return {}
+  }
+  return {
+    launch: async ({ profile }: { profile: string }) => { profiles.push(profile); return { send, close: async () => { closed++ } } },
+    actions, navigations, profiles,
+    credential: () => credential,
+    closed: () => closed,
+  }
+}
+
+const passkey = { credentialId: "cred", rpId: "github.com", privateKey: "pk", signCount: 1 }
+const owner = (fields: Record<string, unknown> = {}) => async () => ({ username: "owner", password: "pw-secret", passkey, item: {}, ...fields })
+const quiet = (said: string[] = []) => ({ wait: async () => {}, say: (line: string) => said.push(line) })
+
+describe("github owner browser", () => {
+  it("signs in with the passkey alone in a fresh profile it deletes afterwards", async () => {
+    const edge = fakeEdge([{ passwordForm: true, url: "https://github.com/login" }, {}, {}, signedIn])
+    const result = await gh.check({ owner: owner(), launch: edge.launch, drive: quiet() })
+    expect(result).toBe("signed in to github.com as owner with the passkey alone")
+    expect(edge.actions.some((a) => a.includes("Sign in with a passkey"))).toBe(true)
+    expect((edge.credential() as { credentialId: string }).credentialId).toBe("cred")
+    expect(edge.closed()).toBe(1)
+    expect(fs.existsSync(edge.profiles[0])).toBe(false)
+  })
+
+  it("refuses to sign in before enrolment, and reports what GitHub said or offered", async () => {
+    await expect(gh.check({ owner: owner({ passkey: null }), launch: fakeEdge([]).launch })).rejects.toThrow(/no passkey yet; run enrol first/)
+    const refused = fakeEdge([{ trouble: "Incorrect username or password.", url: "https://github.com/session" }])
+    await expect(gh.check({ owner: owner(), launch: refused.launch, drive: quiet() })).rejects.toThrow('GitHub said "Incorrect username or password." at https://github.com/session')
+    expect(refused.closed()).toBe(1)
+    const stuck = fakeEdge([{ buttons: ["Retry"] }])
+    await expect(gh.check({ owner: owner(), launch: stuck.launch, drive: { ...quiet(), looks: 1 } })).rejects.toThrow("offering: Retry")
+  })
+
+  it("makes a package public through confirm access, and proves it with an anonymous pull", async () => {
+    const pulls = [false, false, true]
+    const fetch = async () => ({ ok: pulls.shift() })
+    const edge = fakeEdge([
+      signedIn,
+      { sudo: true }, {}, {},
+      { buttons: ["Change visibility"] }, {}, {},
+      { inputs: ["verify"] }, {}, {},
+      { buttons: ["Change visibility"] },
+    ])
+    const result = await gh.packagePublic("spoonjoy/spoonjoy", { owner: owner(), launch: edge.launch, fetch, drive: quiet() })
+    expect(result).toBe("ghcr.io/spoonjoy/spoonjoy is public: an anonymous pull token now comes back")
+    expect(edge.navigations).toContain("https://github.com/orgs/spoonjoy/packages/container/spoonjoy/settings")
+    expect(edge.actions.some((a) => a.includes('input[name=\\"verify\\"]') && a.includes('"spoonjoy"'))).toBe(true)
+  })
+
+  it("leaves a public package alone and rejects a bad name", async () => {
+    const edge = fakeEdge([])
+    expect(await gh.packagePublic("o/p", { owner: owner(), launch: edge.launch, fetch: async () => ({ ok: true }) })).toBe("ghcr.io/o/p is already public")
+    expect(edge.navigations).toEqual([])
+    expect(() => gh.packagePublic("nope")).toThrow("package-public takes <org>/<name>")
+  })
+
+  it("says so when the settings page took the change but the package still isn't public", async () => {
+    const edge = fakeEdge([signedIn, { inputs: ["verify"] }, {}])
+    const drive = quiet()
+    await expect(gh.packagePublic("o/p", { owner: owner(), launch: edge.launch, fetch: async () => ({ ok: false }), drive })).rejects.toThrow("still refuses an anonymous pull")
+  })
+
+  it("approves a gh device code in the per-character boxes, then authorizes", async () => {
+    const edge = fakeEdge([signedIn, { inputs: ["user-code-0", "user-code-1"] }, {}, {}, { buttons: ["Authorize github"] }, {}, {}, { text: "Congratulations, you're all set!" }])
+    expect(await gh.approveDevice("abcd-1234", { owner: owner(), launch: edge.launch, drive: quiet() })).toBe("approved gh device code abcd-1234 as owner")
+    expect(edge.actions.some((a) => a.includes('"ABCD1234"'))).toBe(true)
+    expect(edge.actions.some((a) => a.includes("^Authorize"))).toBe(true)
+    expect(() => gh.approveDevice("123")).toThrow("8-character code")
+  })
+
+  it("enrols: password, prints the GitHub Mobile digits once, adds and names the passkey, keeps it in the vault", async () => {
+    const said: string[] = []
+    const stored: unknown[] = []
+    const edge = fakeEdge([
+      { passwordForm: true },
+      { url: "https://github.com/sessions/two-factor/mobile", mobileDigits: "42" }, { url: "https://github.com/sessions/two-factor/mobile", mobileDigits: "42" },
+      signedIn,
+      { buttons: ["Add a passkey"] }, {}, {},
+      { inputs: ["nickname"] }, {}, {},
+      { text: "Passkeys\nslugger-agent-key" },
+    ])
+    const result = await gh.enrol({ owner: owner({ passkey: null }), launch: edge.launch, store: async (_who: unknown, made: unknown) => { stored.push(made) }, drive: quiet(said) })
+    expect(result).toBe("passkey slugger-agent-key added to github.com/owner and kept at vault:slugger:ops/github/arimendelow")
+    expect(said).toEqual(["On GitHub Mobile, approve the sign-in by picking 42.", "Signed in. Adding the passkey."])
+    expect(edge.actions.some((a) => a.includes('"pw-secret"'))).toBe(true)
+    expect(edge.actions.some((a) => a.includes('"slugger-agent-key"'))).toBe(true)
+    expect(edge.credential()).toBeUndefined()
+    expect(stored).toEqual([{ rpId: "github.com", credentialId: "new" }])
+  })
+
+  it("enrol says what the second-factor page asks when it shows no digits, and stops on the cases it can't answer", async () => {
+    const said: string[] = []
+    const twoFactor = fakeEdge([{ url: "https://github.com/sessions/two-factor/webauthn", text: "Two-factor authentication\nUse your passkey" }, signedIn, { sudo: true }])
+    await expect(gh.enrol({ owner: owner(), launch: twoFactor.launch, store: async () => {}, drive: quiet(said) })).rejects.toThrow("confirm access right after sign-in")
+    expect(said[0]).toBe("GitHub asks for a second factor: Two-factor authentication / Use your passkey")
+    await expect(gh.enrol({ owner: owner(), launch: fakeEdge([{ deviceVerification: true }]).launch, drive: quiet() })).rejects.toThrow("emailed device verification code")
+    await expect(gh.enrol({ owner: owner({ password: "" }), launch: fakeEdge([]).launch })).rejects.toThrow("needs a password field")
+    const noKey = fakeEdge([signedIn, { text: "slugger-agent-key" }], { made: [] })
+    await expect(gh.enrol({ owner: owner(), launch: noKey.launch, drive: quiet() })).rejects.toThrow("holds no github.com credential")
+  })
+
+  it("reads the owner's item from Slugger's vault and adds the passkey without losing other fields", async () => {
+    const item = { schemaVersion: 1, publicFields: { username: "owner" }, secretFields: { password: "pw", recoveryCodes: "a b" } }
+    const writes: Array<[string, { password: string }]> = []
+    const vault = () => ({ getRawSecret: async () => JSON.stringify(item), store: async (domain: string, data: { password: string }) => { writes.push([domain, data]) } })
+    const who = await gh.readOwner({ vault })
+    expect(who).toMatchObject({ username: "owner", password: "pw", passkey: null })
+    await gh.storePasskey(who, passkey, { vault, now: () => new Date("2026-12-21T00:00:00Z") })
+    const written = JSON.parse(writes[0][1].password)
+    expect(writes[0][0]).toBe("ops/github/arimendelow")
+    expect(written.secretFields).toEqual({ password: "pw", recoveryCodes: "a b", passkey: JSON.stringify(passkey) })
+    expect(written.updatedAt).toBe("2026-12-21T00:00:00.000Z")
+    expect((await gh.readOwner({ vault: () => ({ getRawSecret: async () => JSON.stringify(written) }) })).passkey).toEqual(passkey)
+    await expect(gh.readOwner({ vault: () => ({ getRawSecret: async () => JSON.stringify({ secretFields: {} }) }) })).rejects.toThrow("needs a public username field")
+  })
+
+  it("names its commands when given an unknown one", async () => {
+    await expect(gh.main(["nope"])).rejects.toThrow("usage: github-owner-browser.cjs enrol | check")
+  })
+})

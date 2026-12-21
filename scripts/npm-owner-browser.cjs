@@ -1,15 +1,12 @@
 #!/usr/bin/env node
 // The agent's hands on npmjs.com for the npm owner's account, so a trusted-publisher repair needs no one's phone.
 // It signs in with the password and software security key in Slugger's vault (item ops/npm/arimendelow) and approves
-// npm's CLI sign-in and 2FA links. It drives Microsoft Edge over the DevTools protocol, with no dependency. The window
-// is a visible one parked off screen: npm's bot check stops headless browsers (checked 2026-12-20).
+// npm's CLI sign-in and 2FA links, in Edge driven over the DevTools protocol (edge-devtools.cjs).
 
-const { spawn } = require("child_process")
-const fs = require("fs")
 const os = require("os")
 const path = require("path")
+const edge = require("./edge-devtools.cjs")
 
-const EDGE = "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"
 const VAULT_AGENT = "slugger"
 const VAULT_ITEM = "ops/npm/arimendelow"
 const CREDENTIAL_ACCESS = path.join(os.homedir(), ".ouro-cli/CurrentVersion/node_modules/@ouro.bot/cli/dist/repertoire/credential-access.js")
@@ -28,66 +25,16 @@ const PROFILE = path.join(os.homedir(), ".ouro-cli", "npm-trust-healer-profile")
 // The cookies that say "this browser passed the bot check"; they carry no access to the account.
 const CLEARANCE_COOKIES = new Set(["cf_clearance", "__cf_bm", "_cfuvid", "datadome"])
 
-async function launchEdge({ profile = PROFILE } = {}) {
-  fs.mkdirSync(profile, { recursive: true })
-  const edge = spawn(EDGE, ["--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--window-position=-2400,0", "about:blank"], { stdio: "ignore" })
-  const exited = new Promise((resolve) => edge.once("exit", resolve))
-  let launchError = null
-  edge.once("error", (error) => { launchError = error })
-  let socket
-  try {
-    const portFile = path.join(profile, "DevToolsActivePort")
-    for (let i = 0; i < 300 && !launchError && !/\n/.test(fs.existsSync(portFile) ? fs.readFileSync(portFile, "utf8") : ""); i++) await sleep(100)
-    if (launchError) throw new Error(`could not start Microsoft Edge: ${launchError.message}`)
-    const [port, wsPath] = fs.readFileSync(portFile, "utf8").trim().split("\n")
-    socket = new WebSocket(`ws://127.0.0.1:${port}${wsPath}`)
-    await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = () => reject(new Error("could not reach Edge's DevTools")) })
-  } catch (error) {
-    edge.kill()
-    await exited
-    throw error
-  }
-  let nextId = 0
-  const pending = new Map()
-  socket.onmessage = ({ data }) => {
-    const message = JSON.parse(data)
-    const waiter = pending.get(message.id)
-    if (!waiter) return
-    pending.delete(message.id)
-    if (message.error) waiter.reject(new Error(`${waiter.method}: ${message.error.message}`))
-    else waiter.resolve(message.result)
-  }
-  const send = (method, params = {}, sessionId) => new Promise((resolve, reject) => {
-    const id = ++nextId
-    pending.set(id, { resolve, reject, method })
-    socket.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }))
-  })
-  // Edge gone or the socket dropped: fail what's waiting instead of hanging on it.
-  socket.onclose = () => {
-    for (const waiter of pending.values()) waiter.reject(new Error(`${waiter.method}: Edge closed`))
-    pending.clear()
-  }
-  const close = async () => {
-    await forgetNpmSession(send).catch(() => {})
-    socket.close()
-    edge.kill()
-    await exited
-  }
-  return { send, close }
+function launchEdge({ profile = PROFILE } = {}) {
+  return edge.launchEdge({ profile, beforeClose: forgetNpmSession })
 }
 
 /** Deletes every npmjs.com cookie except the bot-check clearance, so the kept profile never holds a signed-in npm session. */
-async function forgetNpmSession(send) {
-  const { cookies } = await send("Storage.getCookies", {})
-  for (const cookie of cookies) {
-    if (!/(^|\.)npmjs\.com$/.test(cookie.domain.replace(/^\./, "")) || CLEARANCE_COOKIES.has(cookie.name)) continue
-    await send("Network.deleteCookies", { name: cookie.name, domain: cookie.domain, path: cookie.path })
-  }
+function forgetNpmSession(send) {
+  return edge.forgetSite(send, "npmjs.com", CLEARANCE_COOKIES)
 }
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms))
-}
+const sleep = edge.sleep
 
 // Read the page, and act on it: what each npm page needs is one of sign in, use the key, or nothing (done).
 const READ_PAGE = `(() => {
@@ -129,17 +76,7 @@ async function openOwnerBrowser({ launch = launchEdge, owner = readOwner, wait =
   const { username, password, securityKey } = await owner()
   const browser = await launch()
   try {
-    const { targetId } = await browser.send("Target.createTarget", { url: "about:blank" })
-    const { sessionId } = await browser.send("Target.attachToTarget", { targetId, flatten: true })
-    const page = (method, params) => browser.send(method, params, sessionId)
-    await page("WebAuthn.enable", {})
-    const { authenticatorId } = await page("WebAuthn.addVirtualAuthenticator", { options: {
-      protocol: "ctap2", transport: "usb", hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true,
-    } })
-    // npm turns away a key whose signature count went backwards, and the vault holds the count from enrolment: start
-    // from the clock, which only moves forward, instead of writing the count back after every use.
-    await page("WebAuthn.addCredential", { authenticatorId, credential: { ...securityKey, signCount: Math.floor(Date.now() / 1000) } })
-    const evaluate = async (expression) => (await page("Runtime.evaluate", { expression, returnByValue: true, userGesture: true })).result.value
+    const { page, evaluate } = await edge.openTab(browser, { credential: securityKey })
 
     // About one sign-in in five, npm's key page answers "error loading page" and hangs at "Verifying..." (2026-12-20);
     // opening the link again goes through.
