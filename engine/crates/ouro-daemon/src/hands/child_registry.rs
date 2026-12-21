@@ -560,13 +560,14 @@ mod tests {
 
     impl Other {
         fn start() -> Self {
+            // The helper's name as the test harness lists it: this module's path without the
+            // crate name, so the name follows the module wherever it moves.
+            let module = module_path!()
+                .split_once("::")
+                .map_or(module_path!(), |(_, path)| path);
+            let helper = format!("{module}::hold_until_stdin_closes");
             let child = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--ignored",
-                    "--exact",
-                    "tools::child_registry::tests::hold_until_stdin_closes",
-                    "--test-threads=1",
-                ])
+                .args(["--ignored", "--exact", &helper, "--test-threads=1"])
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())

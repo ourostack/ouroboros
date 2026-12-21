@@ -3,7 +3,7 @@
 //! live `WS /v1/events`, and the typed [`ControlClient`] used by `ouro-cli` and companion apps.
 
 use crate::hands::outbound_record::SessionRecord;
-use crate::scheduler::{BackgroundScheduler, SchedulerConfig, SchedulerHandle};
+use crate::heart::scheduler::{BackgroundScheduler, SchedulerConfig, SchedulerHandle};
 use crate::{
     Daemon, DaemonError, ENGINE_NAME, ENGINE_VERSION, LaneExecutorRegistry, TurnReport, TurnRequest,
 };

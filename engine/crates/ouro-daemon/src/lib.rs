@@ -9,24 +9,18 @@ pub mod credentials;
 pub mod friend_context;
 pub mod friends_living;
 pub mod hands;
-pub mod inner;
+pub mod heart;
 pub mod installation;
 pub mod local_time;
 pub mod mcp_bridge;
 pub mod nerves;
-pub mod now_board;
-pub mod obligations;
+pub mod proprioception;
 pub mod providers;
 pub mod recent_exchange;
 mod rest;
 pub mod sampling;
-pub mod schedule_tools;
-pub mod scheduler;
 pub mod sense_bridge;
-pub mod steering;
 pub mod synthetic;
-pub mod tools;
-pub mod upkeep;
 
 use hands::{chat_history, outbound_record};
 use nerves::{experiments, imessage_health, surface_usage};
@@ -34,13 +28,13 @@ use nerves::{experiments, imessage_health, surface_usage};
 use crate::composed_ui::{ViewSnapshot, build_view};
 use crate::credentials::{CredentialLookup, CredentialManager};
 use crate::hands::outbound_record::OutboundRecorder;
-use crate::providers::LaneExecutor;
-use crate::schedule_tools::HabitRunnerSlot;
-use crate::scheduler::LiveHabitRunner;
-use crate::tools::{
+use crate::hands::tools::{
     BaseToolsSpec, BundleExtensions, DaemonSubagentRuntime, DaemonSubagentSpawner,
     build_base_tools_with_credentials,
 };
+use crate::heart::schedule_tools::HabitRunnerSlot;
+use crate::heart::scheduler::LiveHabitRunner;
+use crate::providers::LaneExecutor;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use ouro_arc::{
@@ -79,6 +73,7 @@ use ouro_sandbox::Sandbox;
 use ouro_sense_host::host::Host;
 use ouro_sense_host::media::{DEFAULT_MAX_VLM_BYTES, StagedMedia, magic_matches};
 use ouro_sense_host::steer::{ActiveTurn, SteerError, SteerReceipt};
+use proprioception::steering::Steering;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
@@ -88,7 +83,6 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use steering::Steering;
 
 pub use control_api::{
     ControlClient, ControlConfig, ControlServer, DaemonDescriptor, EventBus, read_descriptor,
@@ -101,6 +95,15 @@ pub use credentials::{
 pub use friend_context::{MAX_FRIEND_CONTEXT_CHARS, build_friend_context};
 pub use hands::mcp_client::McpClientTools;
 pub use hands::memory_tools::MemoryTools;
+pub use hands::tools::{DaemonTools, RuntimeIntrospection};
+pub use heart::schedule_tools::{
+    HabitRunOutcome as ScheduledHabitRunOutcome, HabitRunner as DaemonHabitRunnerTrait,
+    ScheduleTools,
+};
+pub use heart::scheduler::{
+    BackgroundScheduler, DEFAULT_SCHEDULER_TICK, SchedulerConfig, SchedulerHandle, TickReport,
+    read_local_machine_id, resolve_habit_trust, run_habit_now_on_daemon, scheduler_lane,
+};
 pub use mcp_bridge::{
     DaemonMcpDriver, bind_mcp_http, build_mcp_server, serve_acp_stdio, serve_mcp_stdio,
 };
@@ -109,20 +112,11 @@ pub use providers::{
     model_offer_diagnostics, parse_lane_fallbacks, provider_settings,
 };
 pub use rest::RestDecision;
-pub use schedule_tools::{
-    HabitRunOutcome as ScheduledHabitRunOutcome, HabitRunner as DaemonHabitRunnerTrait,
-    ScheduleTools,
-};
-pub use scheduler::{
-    BackgroundScheduler, DEFAULT_SCHEDULER_TICK, SchedulerConfig, SchedulerHandle, TickReport,
-    read_local_machine_id, resolve_habit_trust, run_habit_now_on_daemon, scheduler_lane,
-};
 pub use sense_bridge::{
     DaemonTurnRunner, SenseSocketServer, build_sense_host, default_sense_socket_path,
     ensure_sense_token, host_config_from_daemon, sense_token_path, senses_snapshot,
 };
 pub use synthetic::{SYNTHETIC_PROVIDER, SyntheticModel};
-pub use tools::{DaemonTools, RuntimeIntrospection};
 
 pub const ENGINE_NAME: &str = "ouroboros-v2";
 pub const ENGINE_VERSION: &str = ouro_core::build::VERSION;
@@ -2154,7 +2148,7 @@ impl Daemon {
     /// Copies the bundle's valid `habits/*.md` definitions, and the built-in AX review unless the
     /// bundle has its own `habits/ax-review.md`, into the store the scheduler reads, and
     /// retires each habit synced from a file that is gone or no longer defines a habit
-    /// ([`scheduler::retire_removed_habits`]), so it stops running. Habits saved any other way
+    /// ([`heart::scheduler::retire_removed_habits`]), so it stops running. Habits saved any other way
     /// stay as they are.
     fn sync_habit_store(&self, state: &SharedState, bundle: &Bundle) {
         let store = &state.arc;
@@ -2194,7 +2188,7 @@ impl Daemon {
             Ok(receipt) => receipt,
             Err(e) => return failed(e),
         };
-        let retired = scheduler::retire_removed_habits(store, &habits, &receipt.skipped)
+        let retired = heart::scheduler::retire_removed_habits(store, &habits, &receipt.skipped)
             .unwrap_or_else(|e| {
                 failed(e);
                 Vec::new()
@@ -3992,7 +3986,7 @@ impl Daemon {
             && let Some(arc) = arc_ref
         {
             let inner = req.lane == LaneName::Inner && req.transport.as_deref() == Some("habit");
-            for text in inner::shared_now(
+            for text in proprioception::inner::shared_now(
                 arc,
                 self.bundle().root(),
                 &self.active_turns(None),

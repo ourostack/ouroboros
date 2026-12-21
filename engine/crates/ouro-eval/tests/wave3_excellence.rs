@@ -20,7 +20,7 @@ use ouro_core::{
     ModelRequest, ModelStream, Role, StopReason, ToolCall, ToolContext, ToolDescriptor,
     ToolExecutor, ToolOutcome, Trust, Usage,
 };
-use ouro_daemon::tools::SUBAGENT_ARC_KIND;
+use ouro_daemon::hands::tools::SUBAGENT_ARC_KIND;
 use ouro_daemon::{Daemon, TurnRequest};
 use ouro_eval::fixtures::{FixtureOptions, create_synthetic_bundle};
 use ouro_eval::harness_evals::{HISTORY_PREFIX_REUSE_REQUIRED, prefix_reuse};

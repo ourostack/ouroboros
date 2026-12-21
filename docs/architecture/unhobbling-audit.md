@@ -1,6 +1,6 @@
 # Ouroboros Rust v2 Engine — Unhobbling & Prompt Audit
 
-Audit of the Rust v2 engine (`engine/crates/`) guided by Anthropic's unhobbling harness checklist (H1–H4) and prompt audit (1a–1f, Group 3). See [`rust-v2-architecture.md`](rust-v2-architecture.md) for the complete Rust v2 architecture overview and personal-agent/coding-harness capability matrix. Every finding below was verified directly in code and fixed in this pass without touching sibling capability crates (`ouro-hands`, `ouro-arc`, `ouro-daemon/src/tools.rs`, `ouro-cli`).
+Audit of the Rust v2 engine (`engine/crates/`) guided by Anthropic's unhobbling harness checklist (H1–H4) and prompt audit (1a–1f, Group 3). See [`rust-v2-architecture.md`](rust-v2-architecture.md) for the complete Rust v2 architecture overview and personal-agent/coding-harness capability matrix. Every finding below was verified directly in code and fixed in this pass without touching sibling capability crates (`ouro-hands`, `ouro-arc`, `ouro-daemon/src/hands/tools.rs`, `ouro-cli`).
 
 ## Harness Findings (H1–H4) & Fixes
 

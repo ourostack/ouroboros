@@ -3,7 +3,7 @@
 //! triggering a synced habit (`schedule_task`, `list_scheduled_tasks`, `cancel_scheduled_task`,
 //! `run_habit_now`).
 
-use crate::scheduler::{KIND_TASK_URGENCY, TaskUrgency, resolve_habit_trust};
+use crate::heart::scheduler::{KIND_TASK_URGENCY, TaskUrgency, resolve_habit_trust};
 use ouro_arc::{
     ArcStore, CronExpr, HabitReceipt, KIND_HABITS, KIND_SCHEDULED_TASKS, ScheduleExpr,
     ScheduledTask, day_from_ms, extract_habit_status, format_iso8601_utc, parse_interval_ms,

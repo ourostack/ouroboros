@@ -6,9 +6,9 @@
 //! turns. Each item shown is counted (`inner.noticed.<kind>`, counts only), so how much the
 //! heartbeat catches can be measured.
 
+use crate::heart::obligations::{PROMISE_KINDS, due_ms};
 use crate::nerves::friction::Backlog;
-use crate::now_board::read_now_board;
-use crate::obligations::{PROMISE_KINDS, due_ms};
+use crate::proprioception::now_board::read_now_board;
 use ouro_arc::{ArcStore, JobStatus, lifecycle_open, record_due_ms, record_time_ms};
 use ouro_sense_host::host::{OWED_WINDOW_MS, owed_orientation};
 use ouro_sense_host::steer::ActiveTurn;

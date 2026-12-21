@@ -1,8 +1,9 @@
-//! The hands the daemon holds itself: tools that need the running daemon (memory, chat history,
-//! configured MCP servers) and the record of what it sent. The rest of the hands (shell, files,
+//! The hands the daemon holds itself: the daemon's toolset (`tools`, with its
+//! sub-agents), memory, chat history, configured MCP servers, and the record of what it sent. The rest of the hands (shell, files,
 //! web, plugins, skills) are in `ouro-hands`.
 
 pub(crate) mod chat_history;
 pub mod mcp_client;
 pub mod memory_tools;
 pub mod outbound_record;
+pub mod tools;

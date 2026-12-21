@@ -820,23 +820,24 @@ fn all_builtin_tool_descriptions_follow_prompt_audit_group_3_contract() {
     let root = base_bundle(dir.path(), json!({}));
     let d = Daemon::open(&root).unwrap();
     let store = Arc::new(d.arc_store().unwrap());
-    let (tools, _jobs) = ouro_daemon::tools::build_base_tools(ouro_daemon::tools::BaseToolsSpec {
-        bundle_root: d.bundle().root(),
-        workspace_root: d.bundle().root(),
-        store,
-        sandbox: Arc::clone(d.sandbox()),
-        clock: d.clock(),
-        redactor: d.redactor(),
-        on_arc_write: None,
-        sense_host: Arc::new(std::sync::Mutex::new(None)),
-        skills: Arc::new(d.extensions().skills.clone()),
-        mcp_tools: Arc::clone(d.mcp_tools()),
-        runtime_info: ouro_daemon::RuntimeIntrospection::default(),
-        session_locks: Default::default(),
-        steering: None,
-        shell_config: ouro_mind::ShellConfig::default(),
-        extra: Vec::new(),
-    });
+    let (tools, _jobs) =
+        ouro_daemon::hands::tools::build_base_tools(ouro_daemon::hands::tools::BaseToolsSpec {
+            bundle_root: d.bundle().root(),
+            workspace_root: d.bundle().root(),
+            store,
+            sandbox: Arc::clone(d.sandbox()),
+            clock: d.clock(),
+            redactor: d.redactor(),
+            on_arc_write: None,
+            sense_host: Arc::new(std::sync::Mutex::new(None)),
+            skills: Arc::new(d.extensions().skills.clone()),
+            mcp_tools: Arc::clone(d.mcp_tools()),
+            runtime_info: ouro_daemon::RuntimeIntrospection::default(),
+            session_locks: Default::default(),
+            steering: None,
+            shell_config: ouro_mind::ShellConfig::default(),
+            extra: Vec::new(),
+        });
 
     let descs = tools.descriptors();
     let names: Vec<&str> = descs.iter().map(|t| t.name.as_str()).collect();

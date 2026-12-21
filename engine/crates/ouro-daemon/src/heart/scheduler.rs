@@ -27,8 +27,8 @@
 
 use crate::LaneExecutorRegistry;
 use crate::control_api::EventBus;
+use crate::heart::schedule_tools::{HabitRunOutcome, HabitRunner};
 use crate::recent_exchange::recent_exchange;
-use crate::schedule_tools::{HabitRunOutcome, HabitRunner};
 use crate::{
     Daemon, DaemonError, Result, STATIC_INSTRUCTIONS, SYNTHETIC_PROVIDER, SessionMediaExecutor,
     SyntheticModel, TurnReport, TurnRequest, append_volatile_block, format_trust,
@@ -675,7 +675,7 @@ pub struct BackgroundScheduler {
     config: SchedulerConfig,
     events: Option<Arc<EventBus>>,
     reconciled: AtomicBool,
-    /// When the last `state/` sweep ran ([`crate::upkeep`]), in ms; 0 before the first.
+    /// When the last `state/` sweep ran ([`crate::heart::upkeep`]), in ms; 0 before the first.
     swept_at_ms: AtomicU64,
     ownership_logged: AtomicBool,
     deferred_logged: Mutex<HashMap<String, String>>,
@@ -892,8 +892,8 @@ impl BackgroundScheduler {
     }
 
     /// At most once an hour, deletes week-old shell overflow logs and cuts oversized log files
-    /// in `state/` ([`crate::upkeep`]), and closes promises a week past due and deletes long
-    /// closed ones ([`crate::obligations`]), so nothing the bundle leaves behind grows forever.
+    /// in `state/` ([`crate::heart::upkeep`]), and closes promises a week past due and deletes long
+    /// closed ones ([`crate::heart::obligations`]), so nothing the bundle leaves behind grows forever.
     fn sweep_state(&self) {
         const EVERY_MS: u64 = 60 * 60 * 1000;
         let now_ms = self.daemon.clock().now_ms();
@@ -904,21 +904,21 @@ impl BackgroundScheduler {
         self.swept_at_ms.store(now_ms.max(1), Ordering::SeqCst);
         let now = std::time::UNIX_EPOCH + Duration::from_millis(now_ms);
         let root = self.daemon.bundle().root();
-        let swept = crate::upkeep::sweep(root, now);
+        let swept = crate::heart::upkeep::sweep(root, now);
         let promises = if bundle_db_path(root).exists() {
             self.daemon
                 .arc_store()
                 .ok()
-                .map(|arc| crate::obligations::sweep(&arc, root, now_ms))
+                .map(|arc| crate::heart::obligations::sweep(&arc, root, now_ms))
                 .unwrap_or_default()
         } else {
-            crate::obligations::Swept::default()
+            crate::heart::obligations::Swept::default()
         };
-        if promises != crate::obligations::Swept::default() {
+        if promises != crate::heart::obligations::Swept::default() {
             self.daemon.mark_snapshots_dirty();
         }
-        if swept != crate::upkeep::Swept::default()
-            || promises != crate::obligations::Swept::default()
+        if swept != crate::heart::upkeep::Swept::default()
+            || promises != crate::heart::obligations::Swept::default()
         {
             self.emit(
                 TelemetryEvent::new("scheduler", "state_swept", Level::Info, now_ms)
@@ -1645,7 +1645,7 @@ pub(crate) struct LiveHabitRunner {
     pub(crate) lanes: Arc<Mutex<Option<LaneExecutorRegistry>>>,
     pub(crate) base_tools: Weak<dyn ToolExecutor>,
     pub(crate) exporter: Weak<DebouncedSnapshotExporter>,
-    pub(crate) steering: Arc<crate::steering::Steering>,
+    pub(crate) steering: Arc<crate::proprioception::steering::Steering>,
 }
 
 impl LiveHabitRunner {
@@ -1775,7 +1775,7 @@ impl HabitRunner for LiveHabitRunner {
             format_utc_iso8601(now_ms),
             format_trust(trust)
         );
-        for text in crate::inner::shared_now(
+        for text in crate::proprioception::inner::shared_now(
             &self.store,
             self.bundle.root(),
             &self.steering.active(None),

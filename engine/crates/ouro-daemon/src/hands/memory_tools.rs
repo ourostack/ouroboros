@@ -395,7 +395,7 @@ impl MemoryTools {
                 parse_when("due", raw, false)?;
                 raw.trim().to_string()
             }
-            None => format_iso8601_utc(now_ms + crate::obligations::DEFAULT_DUE_MS),
+            None => format_iso8601_utc(now_ms + crate::heart::obligations::DEFAULT_DUE_MS),
         };
         let id = format!(
             "{now_ms}-{}",
@@ -444,7 +444,7 @@ impl MemoryTools {
         let now_ms = self.clock.now_ms();
         // Outward and inner promises close the same way; an id names one in either lane.
         let mut found = None;
-        for kind in crate::obligations::PROMISE_KINDS {
+        for kind in crate::heart::obligations::PROMISE_KINDS {
             if let Some(record) = self
                 .store
                 .get_record(kind, &id)
@@ -492,7 +492,7 @@ impl MemoryTools {
         };
         let now = format_iso8601_utc(now_ms);
         let note = note.map(bounded_text);
-        crate::obligations::close_obligation(obj, &now, cancel, note.as_deref());
+        crate::heart::obligations::close_obligation(obj, &now, cancel, note.as_deref());
         let title = current
             .first()
             .map(|hit| hit.title.clone())
