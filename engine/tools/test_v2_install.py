@@ -136,6 +136,7 @@ class LocalInstall(unittest.TestCase):
         sense = self.installed.parent / "sense-imessage"
         previous = self.built.parent / sense.name
         shutil.copy(previous, sense)
+        shutil.copy(self.built, self.root / "old-engine")
         old = self.git("rev-parse", "HEAD")
         # Cargo reads package metadata before running the shared build script. Have the
         # fixture restore the manifest at that exact boundary, before the clean stamp.
@@ -172,8 +173,21 @@ class LocalInstall(unittest.TestCase):
         # Main moves on after this build; what was built still installs.
         moved = self.git("commit-tree", f"{tip}^{{tree}}", "-p", tip, "-m", "moved on")
         self.git("update-ref", "refs/heads/main", moved)
+        # An agent on the build being replaced has to end up on the new one.
+        shutil.copy(self.root / "old-engine", self.installed)
+        stop = self.start_daemon("behind")
+        self.env["OURO_AGENT_HOME"] = str(self.root)
         result = self.install("--json")
+        del self.env["OURO_AGENT_HOME"]
+        stop()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        [restart] = json.loads(result.stdout)["data"]["restarts"]
+        self.assertEqual((restart["agent"], restart["behind"]), ("behind", ["daemon"]))
+        # No launchd job runs this one, so the answer says how to finish.
+        self.assertFalse(restart["restart_submitted"])
+        self.assertIn("behind still runs the old daemon", json.loads(result.stdout)["summary"])
+        self.assertIn("ouro-v2 restart --agent behind", json.dumps(json.loads(result.stdout)["next"]))
+        print(json.loads(result.stdout)["summary"])
         self.assertIn(f"from {tip}, 1 commit behind origin/main", json.loads(result.stdout)["summary"])
         self.assertEqual(json.loads(result.stdout)["data"]["engine"]["commits_behind_main"], 1)
         shipped = (ENGINE / "crates/ouro-core/release-binaries.txt").read_text().split()
@@ -317,15 +331,15 @@ esac
                 self.assertTrue(obj["daemon_running"])
                 self.assertEqual(obj["engine"]["commit"], branch)
 
-    def start_daemon(self):
-        bundle = self.root / "lab.ouro"
+    def start_daemon(self, name="lab"):
+        bundle = self.root / f"{name}.ouro"
         (bundle / "psyche").mkdir(parents=True)
         lane = {"provider": "synthetic", "model": "m1"}
-        (bundle / "agent.json").write_text(json.dumps({"name": "lab", "outward": lane,
+        (bundle / "agent.json").write_text(json.dumps({"name": name, "outward": lane,
                                                       "inner": lane, "senses": {"cli": {"enabled": True}}}))
         (bundle / "psyche/SOUL.md").write_text("I answer.")
-        child = subprocess.Popen([self.installed, "up", "--bundle", "../lab.ouro", "--synthetic",
-                                  "--foreground", "--sense-socket", "../lab.sock"],
+        child = subprocess.Popen([self.installed, "up", "--bundle", f"../{name}.ouro", "--synthetic",
+                                  "--foreground", "--sense-socket", f"../{name}.sock"],
                                  cwd=self.src, env=dict(self.env, PATH=""), stdout=subprocess.DEVNULL)
 
         def stop():
@@ -342,6 +356,7 @@ esac
             self.assertIsNone(child.poll(), "daemon exited during startup")
             self.assertLess(time.monotonic(), deadline, "daemon did not start")
             time.sleep(0.05)
+        return stop
 
 
 if __name__ == "__main__":

@@ -59,8 +59,8 @@ fn short(commit: &str) -> &str {
     commit.get(..9).unwrap_or(commit)
 }
 
-const RELEASE_REPAIR: &str = "run `ouro-v2 update --check --json`, install data.latest_version with `ouro-v2 update --version <tag> --install-dir <daemon directory>`, then restart the daemon and senses";
-const SOURCE_REPAIR: &str = "from `engine/` in a clean checkout of the latest origin/main, run `cargo run --locked --bin ouro-v2 -- update --from-main --install-dir <daemon directory>`, then restart the daemon and senses";
+const RELEASE_REPAIR: &str = "run `ouro-v2 update --check --json`, install data.latest_version with `ouro-v2 update --version <tag> --install-dir <daemon directory>`, which restarts the daemon and senses";
+const SOURCE_REPAIR: &str = "from `engine/` in a clean checkout of the latest origin/main, run `cargo run --locked --bin ouro-v2 -- update --from-main --install-dir <daemon directory>`, which restarts the daemon and senses";
 
 fn release(build: &Value) -> Option<crate::updater::ParsedVersion> {
     build["version"]
@@ -113,6 +113,22 @@ fn sense_issues(status: &Value, running: &[(String, String)], says: &mut String)
         }
     }
     issues
+}
+
+/// What still runs another build than `commit`, the one now where the daemon starts: the daemon
+/// itself and any connected sense. Empty when the daemon starts from somewhere else.
+pub(crate) fn behind(status: &Value, senses: Option<&Value>, commit: &str) -> Vec<String> {
+    if status["installed_engine"]["commit"] != commit {
+        return Vec::new();
+    }
+    let ships = |bin: &str| ouro_core::build::release_binaries().any(|b| b == bin);
+    running(Some(status), senses)
+        .into_iter()
+        .skip(1) // This CLI, which runs nothing for the agent.
+        .filter(|(bin, live)| bin == "daemon" || (ships(bin) && live != "unknown"))
+        .filter(|(_, live)| live != commit)
+        .map(|(bin, _)| bin)
+        .collect()
 }
 
 /// Extend the existing running-build verdict with evidence from the daemon's launch path.
@@ -204,9 +220,9 @@ pub(crate) fn report(
             } else if unverified || off_main || installed["on_main"] == false {
                 RELEASE_REPAIR
             } else if !issues.is_empty() {
-                "restart the daemon and senses from the same installation, then run `ouro-v2 doctor`"
+                "run `ouro-v2 restart --agent <agent>`, which restarts the daemon and senses on the installed build, then `ouro-v2 doctor`"
             } else {
-                "restart the daemon from the installed binary, then run `ouro-v2 doctor`"
+                "run `ouro-v2 restart --agent <agent>`, which restarts the daemon on the installed build, then `ouro-v2 doctor`"
             }
         );
     }
@@ -327,6 +343,28 @@ pub(crate) fn verdict(running: &[(String, String)], github: Option<Github>) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_install_restarts_only_what_starts_from_it_and_runs_something_else() {
+        let (old, new) = ("a".repeat(40), "b".repeat(40));
+        let status = |daemon: &str| json!({"engine": {"commit": daemon}, "installed_engine": {"commit": new}});
+        let senses = json!({"senses": [
+            {"id": "mail", "connected": true, "health": {"commit": old}},
+            {"id": "a2a", "connected": true, "health": {"commit": new}},
+            {"id": "voice", "connected": false, "health": {"commit": old}},
+            {"id": "imessage", "connected": true},
+            {"id": "homemade", "connected": true, "health": {"commit": old}},
+        ]});
+        // Slugger after `update`, `down` and `up`: a new daemon with its old senses.
+        assert_eq!(behind(&status(&new), Some(&senses), &new), ["sense-mail"]);
+        assert_eq!(
+            behind(&status(&old), Some(&senses), &new),
+            ["daemon", "sense-mail"]
+        );
+        assert!(behind(&status(&new), None, &new).is_empty());
+        // Its daemon starts from another directory, which this install didn't touch.
+        assert!(behind(&status(&old), Some(&senses), &old).is_empty());
+    }
 
     const MAIN: &str = "1111111111111111111111111111111111111111";
     const OLD: &str = "2222222222222222222222222222222222222222";
@@ -481,7 +519,7 @@ mod tests {
                 {"binary":"sense-imessage", "source":"running", "commit":OLD, "problem":"different"}
             ])
         );
-        assert!(result["fix"].as_str().unwrap().starts_with("restart"));
+        assert!(result["fix"].as_str().unwrap().contains("ouro-v2 restart"));
         status["installed_build_unknown"] = json!(true);
         assert_eq!(
             report(Some(&status), Some(&live), None)["fix"],
