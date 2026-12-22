@@ -13,7 +13,8 @@ use crate::heart::obligations::{DUE_SOON_MS, PROMISE_KINDS, due_ms};
 use crate::local_time;
 use crate::proprioception::steering::Steering;
 use ouro_arc::{
-    ArcStore, Mark, MomentKind, Span, day_from_ms, lifecycle_open, record_due_ms, record_time_ms,
+    ArcStore, Mark, Moment, MomentKind, Span, day_from_ms, lifecycle_open, record_due_ms,
+    record_time_ms,
 };
 use ouro_mind::now::{Due, Earlier, Named, NowBoard, Rested, Sent, Working};
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
@@ -118,12 +119,7 @@ impl View<'_> {
                 ..Span::default()
             })
             .unwrap_or_default();
-        moments.retain(|m| {
-            m.session != self.session
-                && sender_of(&m.key) != Some(self.session)
-                // A rest that gives no reason says nothing.
-                && !(m.kind == MomentKind::Rested && ouro_core::is_silent_reply(&m.text))
-        });
+        moments.retain(|m| shows(m, self.session));
         let (unseen, first) =
             self.steering
                 .look((self.session, self.whole), &moments, (since, now_ms), start);
@@ -177,6 +173,13 @@ impl View<'_> {
             .collect();
         (board, sent_to)
     }
+}
+
+/// Whether `session`'s board has a place for `m`: not its own words, nor a rest without a reason.
+fn shows(m: &Moment, session: &str) -> bool {
+    m.session != session
+        && sender_of(&m.key) != Some(session)
+        && !(m.kind == MomentKind::Rested && ouro_core::is_silent_reply(&m.text))
 }
 
 /// The session a tool's send or a steer came from: `tool:<tool>:<session>:<call id>:<digest>` or
@@ -330,11 +333,18 @@ impl<'a> Labels<'a> {
         }
     }
 
-    /// The session `asked` names: by its id, its name, or both as the board writes them. A name
-    /// that fits none or several is refused with the closest ones, never guessed.
-    pub(crate) fn resolve(&self, asked: &str, running: &[ActiveTurn]) -> Result<String, String> {
+    /// The session `asked` names to `asker`: by its id, its name, both as the board writes them, or
+    /// the one id with that part (`doctor` for `mcp:local:doctor`). A name several share is the
+    /// one `asker`'s board shows newest, returned with the others; one that fits none is refused
+    /// with the closest.
+    pub(crate) fn resolve(
+        &self,
+        asked: &str,
+        asker: &str,
+        running: &[ActiveTurn],
+    ) -> Result<(String, Vec<String>), String> {
         if let Some(id) = crate::recorded_session_id(self.bundle_root, asked) {
-            return Ok(id);
+            return Ok((id, Vec::new()));
         }
         let mut ids = self.arc.sessions().map_err(|e| e.to_string())?;
         for turn in running {
@@ -343,7 +353,7 @@ impl<'a> Labels<'a> {
             }
         }
         if ids.iter().any(|id| id == asked) {
-            return Ok(asked.to_string());
+            return Ok((asked.to_string(), Vec::new()));
         }
         let flat = |s: &str| {
             let words: Vec<&str> = s.split_whitespace().collect();
@@ -351,45 +361,111 @@ impl<'a> Labels<'a> {
         };
         let wanted = flat(asked);
         let mut all: Vec<Named> = ids.iter().map(|id| self.session(id)).collect();
-        let fits = |n: &Named| {
-            [n.name.as_deref().unwrap_or(&n.id), &n.id, &n.to_string()]
+        let mut fit: Vec<&Named> = all
+            .iter()
+            .filter(|n| {
+                [n.label(), &n.id, &n.to_string()]
+                    .iter()
+                    .any(|s| flat(s) == wanted)
+            })
+            .collect();
+        // A history from before the store kept them.
+        if fit.is_empty() && crate::session_history_path(self.bundle_root, asked).is_file() {
+            return Ok((asked.to_string(), Vec::new()));
+        }
+        if fit.is_empty() && wanted.contains(char::is_alphanumeric) {
+            let part = |id: &str| format!(":{}:", flat(id).replace(['#', '/', ';'], ":"));
+            fit = all
                 .iter()
-                .any(|s| flat(s) == wanted)
-        };
-        let named: Vec<&Named> = all.iter().filter(|n| fits(n)).collect();
-        let list = |some: &[&Named]| {
-            let lines: Vec<String> = some
-                .iter()
-                .take(CLOSEST)
-                .map(|n| format!("- {n}"))
+                .filter(|n| part(&n.id).contains(&part(asked)))
                 .collect();
-            lines.join("\n")
-        };
-        match named[..] {
-            [one] => return Ok(one.id.clone()),
-            // A history from before the store kept them.
-            [] if crate::session_history_path(self.bundle_root, asked).is_file() => {
-                return Ok(asked.to_string());
-            }
-            [] => {}
-            _ => {
-                return Err(format!(
-                    "`{asked}` names {} sessions; pass the id of one. The newest are:\n{}",
-                    named.len(),
-                    list(&named)
-                ));
+            // A part that several ids share says nothing about which.
+            if fit.len() > 1 {
+                fit.clear();
             }
         }
-        // Newest first among those that share as many of the words.
-        all.sort_by_cached_key(|n| {
+        if let [first, rest @ ..] = &fit[..] {
+            let id = if rest.is_empty() {
+                first.id.clone()
+            } else {
+                self.newest_shown(&fit, asker, running)?
+            };
+            let others = fit.iter().filter(|n| n.id != id).map(|n| n.id.clone());
+            return Ok((id.clone(), others.collect()));
+        }
+        // Newest first among those that share as many of the words, one line for each name.
+        let shared = |n: &Named| {
             let text = flat(&n.to_string());
-            std::cmp::Reverse(wanted.split(' ').filter(|w| text.contains(w)).count())
-        });
-        let closest: Vec<&Named> = all.iter().collect();
+            wanted.split(' ').filter(|w| text.contains(w)).count()
+        };
+        all.sort_by_cached_key(|n| std::cmp::Reverse(shared(n)));
+        let mut names: Vec<(&Named, usize)> = Vec::new();
+        for n in &all {
+            match names
+                .iter_mut()
+                .find(|(first, _)| first.label() == n.label())
+            {
+                Some((_, more)) => *more += 1,
+                None => names.push((n, 0)),
+            }
+        }
+        let related = names.iter().filter(|(n, _)| shared(n) > 0).count();
+        let closest: Vec<String> = names
+            .iter()
+            .take(if related == 0 {
+                CLOSEST
+            } else {
+                related.min(CLOSEST)
+            })
+            .map(|(n, more)| match more {
+                0 => format!("- {n}"),
+                _ => format!("- {n}, and {more} more with that name"),
+            })
+            .collect();
+        let which = if related == 0 {
+            " or anything like it; the newest"
+        } else {
+            "; the closest"
+        };
         Err(format!(
-            "no session `{asked}` has run; the closest are:\n{}",
-            list(&closest)
+            "no session is called `{asked}`{which} are:\n{}",
+            closest.join("\n")
         ))
+    }
+
+    /// Which of `fit` `asker`'s board shows newest: in flight, else the last to speak or rest.
+    fn newest_shown(
+        &self,
+        fit: &[&Named],
+        asker: &str,
+        running: &[ActiveTurn],
+    ) -> Result<String, String> {
+        let own = Span {
+            own: true,
+            ..Span::default()
+        };
+        let said = self.arc.timeline(&own).map_err(|e| e.to_string())?;
+        // Oldest first, and the board has only those that were running when the asker started.
+        let in_flight = running
+            .iter()
+            .rev()
+            .map(|t| t.session_id.as_str())
+            .skip_while(|id| *id != asker);
+        let spoke = said
+            .iter()
+            .filter(|m| shows(m, asker))
+            .flat_map(|m| [Some(m.session.as_str()), sender_of(&m.key)])
+            .flatten();
+        // A board never shows the asker itself, so it is the last resort.
+        let ids = || fit.iter().map(|n| n.id.as_str());
+        in_flight
+            .chain(spoke)
+            .chain(ids())
+            .filter(|id| *id != asker)
+            .find(|id| ids().any(|fit| fit == *id))
+            .or_else(|| ids().next())
+            .map(str::to_string)
+            .ok_or_else(|| "no session fits".into())
     }
 }
 

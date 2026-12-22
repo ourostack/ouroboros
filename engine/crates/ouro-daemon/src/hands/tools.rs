@@ -276,7 +276,11 @@ impl DaemonTools {
             .store
             .as_ref()
             .ok_or_else(|| harness_gap("the store is not open"))?;
-        let session = Labels::new(store, &self.bundle_root).resolve(session, &self.running())?;
+        let (session, others) = Labels::new(store, &self.bundle_root).resolve(
+            session,
+            &ctx.session_id,
+            &self.running(),
+        )?;
         if session == ctx.session_id {
             return Err("that is this session: act on it here".into());
         }
@@ -296,7 +300,7 @@ impl DaemonTools {
             && steering
                 .steer(self.host().as_ref(), &session, &tap, now)
                 .is_ok();
-        Ok(json!({
+        let mut out = json!({
             "steered": session,
             "id": id,
             "seen": if running {
@@ -308,8 +312,11 @@ impl DaemonTools {
                 Ok(()) => "peek_session lists it as steer_pending, then steer_delivered".into(),
                 Err(e) => format!("it is on its way, but peek_session can't list it: {e}"),
             },
-        })
-        .to_string())
+        });
+        if !others.is_empty() {
+            out["same_name"] = json!(others);
+        }
+        Ok(out.to_string())
     }
 
     /// Records where a person is in time. Family may set anyone's; a Friend-trust turn only the
@@ -380,12 +387,13 @@ impl DaemonTools {
             .ok_or_else(|| harness_gap("the store is not open"))?;
         let labels = Labels::new(store, &self.bundle_root);
         let running = self.running();
-        let session = input["session"]
+        let (session, others) = input["session"]
             .as_str()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| labels.resolve(s, &running))
-            .transpose()?;
+            .map(|s| labels.resolve(s, &ctx.session_id, &running))
+            .transpose()?
+            .unzip();
         let mark = |key: &str| -> Result<Option<Mark>, String> {
             let raw = match &input[key] {
                 Value::Null => return Ok(None),
@@ -484,9 +492,16 @@ impl DaemonTools {
             // The whole next call, so its session and since aren't lost.
             out["older"] = input.clone();
             out["older"]["until"] = json!(older);
+            // By id: a shared name may mean another session by then.
+            if let Some(session) = &session {
+                out["older"]["session"] = json!(session);
+            }
         }
         if let Some(session) = &session {
             out["session"] = json!(session);
+            if let Some(others) = others.filter(|o| !o.is_empty()) {
+                out["same_name"] = json!(others);
+            }
             if let Some(chat) = labels.session(session).name {
                 out["chat"] = json!(chat);
             }
@@ -1244,7 +1259,7 @@ impl ToolExecutor for DaemonTools {
                     "type": "object",
                     "required": ["session", "guidance"],
                     "properties": {
-                        "session": {"type": "string", "description": "The session to steer, by its name or its id on the now board (`imessage chat with Pat` or `imessage:any;+;421f…`)."},
+                        "session": {"type": "string", "description": "The session to steer, by its name or its id on the now board (`imessage chat with Pat` or `imessage:any;+;421f…`). A name several share means the one newest on your board; the result lists the rest in `same_name`."},
                         "guidance": {"type": "string", "description": "What it should know or do, in your own words."}
                     }
                 }),
@@ -1270,7 +1285,7 @@ impl ToolExecutor for DaemonTools {
                 json!({
                     "type": "object",
                     "properties": {
-                        "session": {"type": "string", "description": "The session, by its name or its id on the now board. Leave it out to read every session together."},
+                        "session": {"type": "string", "description": "The session, by its name or its id on the now board. A name several share means the one newest on your board; the result lists the rest in `same_name`. Leave it out to read every session together."},
                         "since": {"type": "string", "description": "From here on: a time (`2026-12-22T00:13:00Z`) or a message id. From the beginning by default."},
                         "until": {"type": "string", "description": "Before here: a time or a message id. Now by default."},
                         "limit": {"type": "integer", "minimum": 1, "description": "How many; 20 by default."}

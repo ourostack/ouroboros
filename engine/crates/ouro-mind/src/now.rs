@@ -17,6 +17,13 @@ pub struct Named {
     pub name: Option<String>,
 }
 
+impl Named {
+    /// Its name, or its id where that is all there is.
+    pub fn label(&self) -> &str {
+        self.name.as_deref().unwrap_or(&self.id)
+    }
+}
+
 impl std::fmt::Display for Named {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.name {
@@ -196,9 +203,10 @@ impl NowBoard {
 
     /// A session by name and id. The gist has no use for the id, which can be a phone number.
     fn named(&self, n: &Named) -> String {
-        match &n.name {
-            Some(name) if self.gist => clean(name),
-            _ => clean(&n.to_string()),
+        if self.gist {
+            clean(n.label())
+        } else {
+            clean(&n.to_string())
         }
     }
 
