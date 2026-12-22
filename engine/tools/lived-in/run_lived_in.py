@@ -1577,7 +1577,7 @@ class World:
     def __exit__(self, *exc: Any) -> None:
         self.stop_a2a_sense(wait=False)
         self.stop_second_sense(wait=False)
-        self.stop_sense()
+        self.stop_sense(wait=False)
         self.stop_daemon()
         self.delete_keychain()
         self.bb.stop()
@@ -1633,7 +1633,7 @@ class World:
         self.start_sense()
 
     def restart(self) -> None:
-        self.stop_sense()
+        self.stop_sense(wait=False)
         self.stop_daemon()
         self.start()
 
@@ -1818,10 +1818,16 @@ class World:
             return None
         return any(s.get("id") == sense_id and s.get("connected") for s in body.get("senses", []))
 
-    def stop_sense(self) -> None:
-        if self.sense is not None:
-            _terminate(self.sense, 5)
-            self.sense = None
+    def stop_sense(self, wait: bool = True) -> None:
+        """Stops `sense-imessage`; with `wait`, also waits until the running daemon counts it gone,
+        so a `start_sense` after it can't take the old connection for the new one."""
+        if self.sense is None:
+            return
+        _terminate(self.sense, 5)
+        self.sense = None
+        if wait and self.daemon is not None and self.daemon.poll() is None:
+            if not wait_until(lambda: self.sense_connected("imessage") is False, 15):
+                raise HarnessError("ouro-v2 still counts sense-imessage connected after it exited")
 
     def stop_daemon(self) -> None:
         if self.daemon is None:
