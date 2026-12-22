@@ -21,7 +21,7 @@ const EVERY: Duration = Duration::from_secs(15 * 60);
 /// After a failed try, so a dropped network doesn't cost a quarter of an hour.
 const RETRY: Duration = Duration::from_secs(3 * 60);
 const SHORT: Duration = Duration::from_secs(120);
-/// For reading a big bundle and for the network.
+/// For a step that reads or changes a big bundle, and for the network.
 const LONG: Duration = Duration::from_secs(15 * 60);
 /// GitHub refuses a push with a file over 100 MB, and one such commit blocks every later push.
 const FILE_LIMIT: u64 = 50 * 1024 * 1024;
@@ -31,6 +31,9 @@ const BIG_PUSH: u64 = 200 * 1024 * 1024;
 const STALE_MS: u64 = 60 * 60 * 1000;
 /// An empty `index.lock` this old was left by a git that died: no step here takes so long.
 const DEAD_LOCK: Duration = Duration::from_secs(30 * 60);
+
+/// Where the files a merge is replacing have their second names meanwhile.
+const HOLD: &str = "state/bundle-sync-hold";
 
 struct Settings {
     agent: String,
@@ -211,8 +214,8 @@ impl Repo<'_> {
             .map(|s| s.trim().to_string())
     }
 
-    /// A step that changes files or the index and may take minutes, always let finish: git killed
-    /// in the middle leaves files half changed or its lock behind.
+    /// A step that changes files or the index and may take minutes, let finish when the daemon
+    /// stops: git killed in the middle leaves files half changed or its lock behind.
     fn whole(&self, args: &[&str]) -> Result<(), String> {
         self.run(args, None, LONG, &AtomicBool::new(false))
             .map(drop)
@@ -386,7 +389,7 @@ impl Repo<'_> {
             ours,
             &to,
         ])?;
-        let held = Held::of(self.root, &changing);
+        self.hold(&changing);
         let merged = self.whole(&[
             "merge",
             "--quiet",
@@ -394,8 +397,55 @@ impl Repo<'_> {
             "--no-overwrite-ignore",
             &to,
         ]);
-        held.keep_edited();
+        // If this can't be told now, the next try does it.
+        let _ = self.settle_held();
         merged
+    }
+
+    /// Gives each file a merge is about to replace a second name. Git checks them all for edits
+    /// first and then replaces them one by one, so an edit in between would be in no file and no
+    /// commit. This catches one made in place, not one that swaps a new file in by rename.
+    fn hold(&self, paths: &[String]) {
+        for path in paths {
+            let (file, held) = (self.root.join(path), self.root.join(HOLD).join(path));
+            // Best effort: a file that can't have a second name is merged without one.
+            if fs::symlink_metadata(&file).is_ok_and(|m| m.is_file())
+                && let Some(folder) = held.parent()
+                && fs::create_dir_all(folder).is_ok()
+            {
+                let _ = fs::hard_link(&file, &held);
+            }
+        }
+    }
+
+    /// Drops the second names, after a merge or a daemon that died in one. A file whose text is
+    /// neither in git nor in the bundle was edited while it was replaced: it is kept.
+    fn settle_held(&self) -> Result<(), String> {
+        let hold = self.root.join(HOLD);
+        let files = files_in(&hold);
+        if !files.is_empty() {
+            let names: String = files
+                .iter()
+                .map(|f| format!("{HOLD}/{}\n", f.to_string_lossy()))
+                .collect();
+            let none = AtomicBool::new(false);
+            let ids = self.run(&["hash-object", "--stdin-paths"], Some(&names), LONG, &none)?;
+            let known = self.run(&["cat-file", "--batch-check"], Some(&ids), LONG, &none)?;
+            let kept = kept_path(self.root).join(SystemClock.now_ms().to_string());
+            for (file, known) in files.iter().zip(known.lines()) {
+                let held = hold.join(file);
+                let same = fs::read(&held).ok() == fs::read(self.root.join(file)).ok();
+                if known.ends_with(" missing") && !same {
+                    let to = kept.join(file);
+                    to.parent()
+                        .map_or(Ok(()), fs::create_dir_all)
+                        .and_then(|()| fs::rename(&held, &to))
+                        .map_err(|e| format!("could not keep an edited file: {e}"))?;
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&hold);
+        Ok(())
     }
 }
 
@@ -403,49 +453,25 @@ fn kept_path(root: &Path) -> PathBuf {
     root.join("state/bundle-sync-kept")
 }
 
-/// A second name for each file a merge is about to replace. Git checks them all for edits first
-/// and then replaces them one by one, so an edit in between would be in no file and no commit.
-struct Held {
-    dir: PathBuf,
-    files: Vec<(PathBuf, u64, Option<SystemTime>)>,
-}
-
-impl Held {
-    fn of(root: &Path, paths: &[String]) -> Self {
-        let dir = kept_path(root).join(SystemClock.now_ms().to_string());
-        // Best effort: a file that can't have a second name is merged without one.
-        let files = paths
-            .iter()
-            .filter_map(|path| {
-                let held = dir.join(path);
-                fs::create_dir_all(held.parent()?).ok()?;
-                fs::hard_link(root.join(path), &held).ok()?;
-                let (len, at) = stamp(&held)?;
-                Some((held, len, at))
-            })
-            .collect();
-        Self { dir, files }
-    }
-
-    /// Drops the names again, but for a file that was edited after it got one.
-    fn keep_edited(self) {
-        let mut kept = false;
-        for (held, len, at) in &self.files {
-            if stamp(held) == Some((*len, *at)) {
-                let _ = fs::remove_file(held);
+/// Every file under `dir`, as paths from it.
+fn files_in(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut folders = vec![PathBuf::new()];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(dir.join(&folder))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let path = folder.join(entry.file_name());
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                folders.push(path);
             } else {
-                kept = true;
+                found.push(path);
             }
         }
-        if !kept {
-            let _ = fs::remove_dir_all(&self.dir);
-        }
     }
-}
-
-fn stamp(path: &Path) -> Option<(u64, Option<SystemTime>)> {
-    let m = fs::symlink_metadata(path).ok()?;
-    Some((m.len(), m.modified().ok()))
+    found
 }
 
 fn why_out(path: &str, nested: bool) -> String {
@@ -493,6 +519,7 @@ fn cycle(root: &Path, to: &Settings, stopped: &AtomicBool) -> Result<Value, Stri
             .unwrap_or_else(|_| format!("{}@ouro.local", to.agent)),
     );
     clear_dead_lock(root);
+    repo.settle_held()?;
     repo.ready()?;
     let left_out = repo.commit()?;
 
@@ -981,11 +1008,23 @@ mod tests {
             "1\nlate"
         );
         assert_eq!(w.sh("ls twin.ouro/state/bundle-sync-kept/*"), "b.md");
+        assert!(!w.bundle().join(HOLD).exists());
         let (ok, said, fix) = w.line();
         assert!(
             ok && said.contains("bundle-sync-kept") && fix.is_some(),
             "{said}"
         );
+
+        // What a daemon that died in a merge left: only the edited one is worth keeping.
+        w.sh("rm -r twin.ouro/state/bundle-sync-kept && mkdir -p twin.ouro/state/bundle-sync-hold/deep
+              cd twin.ouro/state/bundle-sync-hold && echo 1 > a.md && echo mine > deep/c.md
+              ln ../../agent.json agent.json && echo ' ' >> agent.json");
+        assert!(w.sync());
+        assert_eq!(
+            w.sh("cd twin.ouro/state/bundle-sync-kept/* && find . -type f"),
+            "./deep/c.md"
+        );
+        assert!(!w.bundle().join(HOLD).exists());
     }
 
     #[test]
