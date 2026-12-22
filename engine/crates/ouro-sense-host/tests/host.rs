@@ -150,6 +150,39 @@ fn wrong_token_never_connects() {
 }
 
 #[test]
+fn a_slow_journal_still_acknowledges_the_message_and_answers_once() {
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+
+    let rig = rig_with(echo_runner(), |_| {});
+    let (client, rec) = connected(&rig, text_caps());
+    let (started, ready) = channel();
+    let (sent, result) = channel();
+    std::thread::scope(|scope| {
+        // Hold admission past the old three-second deadline. The SDK waits on real time.
+        rig.store
+            .transaction(|_| {
+                scope.spawn(|| {
+                    started.send(()).unwrap();
+                    sent.send(client.send_inbound(&dm("slow", "hi"))).unwrap();
+                });
+                ready.recv_timeout(T).unwrap();
+                assert_eq!(
+                    result.recv_timeout(Duration::from_millis(3500)),
+                    Err(RecvTimeoutError::Timeout),
+                    "the request must stay pending until it can be journaled"
+                );
+                Ok(())
+            })
+            .unwrap();
+        let ack = result.recv_timeout(T).unwrap().unwrap();
+        assert!(ack.accepted && !ack.duplicate && ack.seq.is_some());
+    });
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rec.texts(), ["echo: hi"]);
+    client.shutdown();
+}
+
+#[test]
 fn duplicate_inbound_runs_once() {
     let runs = Arc::new(AtomicUsize::new(0));
     let r = runs.clone();
@@ -1584,8 +1617,7 @@ fn connected_with(rig: &Rig, handler: Arc<dyn SenseHandler>) -> SenseClient {
         std::thread::spawn(move || h.serve_connection(host_end));
         Ok(plugin_end)
     };
-    let mut cfg = ClientConfig::new("chat", "tok-chat", text_caps());
-    cfg.request_timeout = Duration::from_secs(3);
+    let cfg = ClientConfig::new("chat", "tok-chat", text_caps());
     let client = SenseClient::start(
         cfg,
         Arc::new(connector),
