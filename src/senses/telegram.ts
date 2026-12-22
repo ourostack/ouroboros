@@ -21,14 +21,12 @@ import { FileFriendStore, getChannelCapabilities } from "@ouro.bot/friends"
 
 import { shieldDelegatedBanner } from "../a2a/delegated-command"
 import { getAgentRoot } from "../heart/identity"
-import { readRuntimeCredentialConfig, readMachineRuntimeCredentialConfig } from "../heart/runtime-credentials"
+import { readRuntimeCredentialConfig } from "../heart/runtime-credentials"
 import { emitNervesEvent, emitNervesEventDurable } from "../nerves/runtime"
 import { renderChatInteraction, resolveChatInteractionTarget } from "../heart/chat-interaction"
 import { registerGlobalLogSink } from "../nerves"
 import { createSanctuaryInteractiveControl } from "./sanctuary-interactive-control"
 import { approvalRelayRequestFor, createApprovalRelayDoor, type ApprovalRelayDoor } from "./telegram-approval-relay"
-import { loadSanctuarySabApiKey } from "./sanctuary-runtime"
-import { createSanctuarySabClient } from "./sanctuary-sab"
 import { getSenseSessionPath, runSenseTurn, type RunSenseTurnOptions, type RunSenseTurnResult } from "./shared-turn"
 import { canonicalizeTelegramSessionKey } from "../heart/config"
 import { canonicalTelegramIdentityKey, openSecureTelegramDirectory, readOrCreateTelegramIdentityKey } from "./telegram-identity-key"
@@ -40,6 +38,8 @@ import {
   FileTelegramUpdateInboxStore,
   type TelegramApprovalTransport,
   type TelegramBotApi,
+  type TelegramGatewaySenseCredentials,
+  type TelegramGatewayTransport,
   type TelegramInboundMessage,
   type TelegramLongPoll,
   type TelegramLongPollOptions,
@@ -49,11 +49,9 @@ import {
   type TelegramUpdate,
 } from "./telegram-client"
 import { MAX_INBOUND_ATTEMPTS, openInboundJournal, readInboundOutcome, type InboundJournal, type InboundOutcome, type PendingInbound } from "./inbound-journal"
-import type { SanctuaryTelegramAuthorityTransport } from "./telegram-authority-transport"
-import { openSanctuaryResidentAuthority } from "./sanctuary-authority-resident"
 import { createRootHostApprovalRuntime } from "./root-host-approval-runtime"
 import { authorizeRootHostContext } from "../repertoire/tools-sanctuary-host"
-import { productAcceptanceEventMeta, productAcceptanceMarker, productSenseOwnerName, productSenseOwnerReply, productSenseTurnContracts, productTurnContext } from "../heart/product/active"
+import { productAcceptanceEventMeta, productAcceptanceMarker, productOpensTelegramGateway, productSenseOwnerName, productSenseOwnerReply, productSenseTurnContracts, productTelegramGateway, productTurnContext } from "../heart/product/active"
 import type { ProductTurnContext } from "../heart/product/types"
 import { runWithSanctuaryToolReceiptCollection, type SanctuaryToolReceiptObserver } from "./sanctuary-runtime"
 import { renderSanctuaryGroundedResponse, sanctuaryGroundingDigest } from "./sanctuary-grounding"
@@ -130,34 +128,9 @@ function createFullVisibilityProgress(): { progress: FullVisibilityProgress; emp
   return { progress, emptyResponseFallback: () => progress.fallback?.() }
 }
 
-export function createSabQueueProtectiveStateVerifier(options: {
-  /** The Butler whose machine config holds the SABnzbd key. */
-  agentName?: string
-  loadApiKey?: () => Promise<string>
-  fetch?: typeof fetch
-  now?: () => string
-} = {}): (action: PrivilegedProtectiveAction) => Promise<{ verified: boolean; reference: string }> {
-  let client: ReturnType<typeof createSanctuarySabClient> | null = null
-  return async (action) => {
-    client ??= createSanctuarySabClient({ loadApiKey: options.loadApiKey ?? (() => loadSanctuarySabApiKey(options.agentName ?? "sanctuary")), fetch: options.fetch, now: options.now })
-    const snapshot = await client.readQueue()
-    const paused = snapshot.paused
-    const digest = createHash("sha256").update(`sabnzbd.queue.paused=${String(paused)}`).digest("hex")
-    const verified = action.action === "sabnzbd.pause" && paused && action.verification.verified && action.verification.digest === digest
-    return { verified, reference: `sabnzbd.queue.paused:${digest}:${snapshot.observedAt}` }
-  }
-}
-
 export interface TelegramSenseCredentials {
   botToken: string
   botId?: string
-  authorizedUserId: string
-  authorizedChatId: string
-}
-
-export interface TelegramGatewaySenseCredentials {
-  botToken?: never
-  botId: string
   authorizedUserId: string
   authorizedChatId: string
 }
@@ -526,7 +499,7 @@ export interface CreateTelegramSenseAppOptions {
   offsetStore?: TelegramOffsetStore
   inboxStore?: TelegramUpdateInboxStore
   createLongPoll?: TelegramLongPollFactory
-  authorityTransport?: SanctuaryTelegramAuthorityTransport
+  authorityTransport?: TelegramGatewayTransport
   runTurn?: TelegramTurnRunner
   approvalTransport?: TelegramApprovalTransport
   approvalRuntime?: TelegramApprovalRuntime
@@ -781,23 +754,23 @@ export function parseTelegramSenseCredentials(value: Record<string, unknown>): T
 
 export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): TelegramSenseApp {
   const authorityTransport = options.authorityTransport
-  if (authorityTransport && !isButlerAgent(options.agentName)) {
-    throw new Error("Sanctuary Telegram authority transport cannot serve another agent")
+  if (authorityTransport && !productOpensTelegramGateway(options.agentName)) {
+    throw new Error("Telegram gateway transport cannot serve an agent whose product opens no gateway")
   }
   if (authorityTransport && options.credentials.botToken !== undefined) {
-    throw new Error("Sanctuary Telegram authority transport forbids a resident bot token")
+    throw new Error("Telegram gateway transport forbids a resident bot token")
   }
   const botToken = options.credentials.botToken === undefined
     ? null
     : requiredText(options.credentials.botToken, "bot token")
   if (!botToken && !authorityTransport) {
-    throw new Error("Telegram bot token is missing; Sanctuary requires an explicit gateway transport")
+    throw new Error("Telegram bot token is missing, and there is no gateway transport")
   }
   const botId = options.credentials.botId !== undefined
     ? canonicalTelegramId(options.credentials.botId, "bot id")
     : options.admission && botToken ? telegramBotIdFromToken(botToken) : null
   if (authorityTransport && botId === null) {
-    throw new Error("Sanctuary Telegram authority transport requires a pinned bot id")
+    throw new Error("Telegram gateway transport requires a pinned bot id")
   }
   const authorizedUserId = canonicalTelegramId(options.credentials.authorizedUserId, "authorized user id")
   const authorizedChatId = canonicalTelegramId(options.credentials.authorizedChatId, "authorized chat id")
@@ -2484,7 +2457,7 @@ export async function createProductionTelegramRelationshipComposition(
   agentName: string,
   credentials: TelegramSenseCredentials | TelegramGatewaySenseCredentials,
   agentRootOverride?: string,
-  authorityTransport?: SanctuaryTelegramAuthorityTransport,
+  authorityTransport?: TelegramGatewayTransport,
 ): Promise<Pick<CreateTelegramSenseAppOptions,
   "admission" | "authorizeRelationshipEffect" | "resolveRelationshipAuthorization"> & { telegramContactManager: TelegramContactManager }> {
   const agentRoot = agentRootOverride ?? getAgentRoot(agentName)
@@ -2691,26 +2664,11 @@ export async function createProductionTelegramRelationshipComposition(
 }
 
 export async function startTelegramSenseApp(agentName: string, waitForAuthority = false): Promise<TelegramSenseApp> {
-  let authorityTransport: SanctuaryTelegramAuthorityTransport | undefined
+  const gateway = await productTelegramGateway({ agentName, waitForAuthority })
+  const authorityTransport = gateway?.authorityTransport
   let credentials: TelegramSenseCredentials | TelegramGatewaySenseCredentials
-  if (isButlerAgent(agentName)) {
-    const runtime = readRuntimeCredentialConfig(agentName)
-    const machine = readMachineRuntimeCredentialConfig(agentName)
-    if (!runtime.ok || !machine.ok) throw new Error("Sanctuary Telegram credential inventory is unavailable; migration readback is required")
-    let waiting = false
-    for (;;) {
-      try {
-        ;({ credentials, authorityTransport } = openSanctuaryResidentAuthority(runtime.config, machine.config))
-        break
-      } catch (error) {
-        if (!waitForAuthority || (error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error
-        if (!waiting) {
-          waiting = true
-          emitNervesEvent({ level: "warn", component: "senses", event: "senses.sanctuary_gateway_waiting", message: "Telegram is unavailable while root gateway pins are not yet published", meta: { agentName } })
-        }
-        await new Promise((resolve) => setTimeout(resolve, 1000))
-      }
-    }
+  if (gateway) {
+    credentials = gateway.credentials
   } else {
     const loaded = loadTelegramSenseCredentials(agentName)
     credentials = { ...loaded, botId: telegramBotIdFromToken(loaded.botToken) }
@@ -2724,10 +2682,7 @@ export async function startTelegramSenseApp(agentName: string, waitForAuthority 
       productContext: await productTurnContext({ agentName, channel: "telegram" }),
       ...((): { ownerRoute?: OwnerRoute } => { const ownerRoute = ownerRouteForAgent(agentName, getAgentRoot(agentName)); return ownerRoute ? { ownerRoute } : {} })(),
       ...(await createProductionTelegramRelationshipComposition(agentName, credentials, undefined, authorityTransport)),
-      ...(isButlerAgent(agentName) ? { privilegedFailsafe: {
-        eventRoot: getExternalEventRoot(),
-        verifyProtectiveState: createSabQueueProtectiveStateVerifier({ agentName }),
-      } } : {}),
+      ...(gateway?.verifyProtectiveState ? { privilegedFailsafe: { eventRoot: getExternalEventRoot(), verifyProtectiveState: gateway.verifyProtectiveState } } : {}),
     })
   } catch (error) {
     authorityTransport?.api.stop()

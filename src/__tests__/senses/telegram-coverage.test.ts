@@ -22,6 +22,7 @@ const mocks = vi.hoisted(() => ({
     return { result, toolResultDigests: [...(observer?.toolResultDigests ?? [])] }
   }),
   createTelegramApprovalRuntime: vi.fn(),
+  sweepTelegramSystemFailsafes: vi.fn(),
   emitNervesEvent: vi.fn(),
 }))
 
@@ -38,6 +39,11 @@ vi.mock("../../senses/sanctuary-runtime", () => ({
 }))
 vi.mock("../../senses/sanctuary-interactive-control", () => ({ createSanctuaryInteractiveControl: mocks.createSanctuaryInteractiveControl }))
 vi.mock("../../senses/telegram-approval-runtime", () => ({ createTelegramApprovalRuntime: mocks.createTelegramApprovalRuntime }))
+vi.mock("../../senses/telegram-effect-adapter", async (importActual) => {
+  const actual = await importActual<typeof import("../../senses/telegram-effect-adapter")>()
+  mocks.sweepTelegramSystemFailsafes.mockImplementation(actual.sweepTelegramSystemFailsafes)
+  return { ...actual, sweepTelegramSystemFailsafes: mocks.sweepTelegramSystemFailsafes }
+})
 vi.mock("../../nerves/runtime", () => ({ emitNervesEvent: mocks.emitNervesEvent }))
 vi.mock("../../senses/telegram-client", async (importActual) => ({
   ...await importActual<typeof import("../../senses/telegram-client")>(),
@@ -46,8 +52,8 @@ vi.mock("../../senses/telegram-client", async (importActual) => ({
   sendTelegramText: mocks.sendTelegramText,
 }))
 
+import { createSabQueueProtectiveStateVerifier } from "../../products/butler-telegram"
 import {
-  createSabQueueProtectiveStateVerifier,
   createTelegramSenseApp,
   loadTelegramSenseCredentials,
   migrateTelegramFriendIdentity,
@@ -1290,6 +1296,8 @@ describe("Telegram sense coverage contracts", () => {
       await vi.advanceTimersByTimeAsync(30_000)
       expect(finished).toBe(false)
       expect(mocks.createTelegramBotApi).not.toHaveBeenCalled()
+      expect(mocks.openSanctuaryResidentAuthority.mock.calls.length).toBeGreaterThan(1)
+      expect(mocks.emitNervesEvent.mock.calls.filter(([event]) => event.event === "senses.sanctuary_gateway_waiting")).toHaveLength(1)
       mocks.openSanctuaryResidentAuthority.mockReturnValue(gateway)
       await vi.advanceTimersByTimeAsync(1_000)
       const app = await observed
@@ -1297,6 +1305,9 @@ describe("Telegram sense coverage contracts", () => {
       // The production start asks the Butler's product for its house runtime and hands it to the app.
       expect(mocks.createSanctuaryToolContext).toHaveBeenCalledWith("sanctuary")
       expect(mocks.createTelegramApprovalRuntime.mock.calls.at(-1)?.[0]?.toolContext).toMatchObject({ sanctuary: true, agentRoot: "/bundles/sanctuary.ouro" })
+      await (app as Awaited<ReturnType<typeof startTelegramSenseApp>>).run()
+      // The gateway's verifier reaches the failsafe sweep, or a protective notice would never go out.
+      expect(mocks.sweepTelegramSystemFailsafes).toHaveBeenCalledWith(expect.objectContaining({ verifyProtectiveState: expect.any(Function) }))
       await app.stop()
       expect(f.api.stop).toHaveBeenCalledOnce()
     } finally { vi.useRealTimers() }

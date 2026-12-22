@@ -15,7 +15,7 @@ vi.mock("../../senses/sanctuary-sab", () => ({
   createSanctuarySabClient: sab.create,
 }))
 
-import { createSabQueueProtectiveStateVerifier } from "../../senses/telegram"
+import { createSabQueueProtectiveStateVerifier } from "../../products/butler-telegram"
 
 describe("Telegram SAB verifier cache coverage", () => {
   it("uses the shared vault loader and reuses the typed SAB client", async () => {

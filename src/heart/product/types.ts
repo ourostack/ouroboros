@@ -2,10 +2,11 @@ import type { HabitRunTrigger } from "../../arc/flight-recorder"
 import type { DaemonResponse } from "../daemon/daemon"
 import type { SchedulerOrigin } from "../daemon/scheduler-attestation"
 import type { SupercronicSupervisorSnapshot } from "../daemon/supercronic-supervisor"
-import type { ExternalEventInput } from "../external-events/router"
+import type { ExternalEventInput, PrivilegedProtectiveAction } from "../external-events/router"
 import type { ToolContext, ToolDefinition } from "../../repertoire/tools-base"
 import type { ProviderCapability, RunAgentOptions } from "../core"
 import type { CareRecord } from "../../arc/cares"
+import type { TelegramGatewaySenseCredentials, TelegramGatewayTransport } from "../../senses/telegram-client"
 
 /**
  * The product seam: how a product built on the harness (the Butler is the first) tells core what it adds, so core files
@@ -85,7 +86,27 @@ export interface ProductAcceptance {
 }
 
 export interface ProductSenses {
-  telegram?: ProductSense
+  telegram?: ProductTelegramSense
+}
+
+export interface ProductTelegramSense extends ProductSense {
+  /**
+   * Opens Telegram through a gateway that holds the bot token, instead of core reading a token from the agent's config.
+   * With `waitForAuthority` it waits for a gateway that hasn't started yet; without it, that is a rejection.
+   */
+  openGateway?(input: ProductTelegramGatewayInput): Promise<ProductTelegramGateway>
+}
+
+export interface ProductTelegramGatewayInput {
+  agentName: string
+  waitForAuthority: boolean
+}
+
+export interface ProductTelegramGateway {
+  credentials: TelegramGatewaySenseCredentials
+  authorityTransport: TelegramGatewayTransport
+  /** Checks that a protective action still holds. With it, the sense sends the fixed failsafe notice for the actions it verifies. */
+  verifyProtectiveState?(action: PrivilegedProtectiveAction): Promise<{ verified: boolean; reference: string }>
 }
 
 /**

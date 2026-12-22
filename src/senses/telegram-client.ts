@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs"
 import { createHash, createHmac, timingSafeEqual } from "node:crypto"
 import { writeFileAtomicSync } from "../heart/atomic-file"
 import { renderChatInteraction, type ChatInteraction } from "../heart/chat-interaction"
+import type { RootHostApprovalPort } from "./root-host-approval-port"
 
 type TelegramFetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>
 
@@ -214,6 +215,24 @@ export interface TelegramUnknownInboundMessage {
   attachments?: TelegramInboundAttachment[]
   attachmentNotices?: string[]
   authority?: TelegramAuthorityTransportMetadata
+}
+
+/** A Telegram connection whose bot token another process holds: it sends, polls and admits chats for the agent. */
+export interface TelegramGatewayTransport {
+  api: TelegramBotApi
+  settleTransport(update: TelegramUpdate, outcome: "completed" | "indeterminate"): Promise<void>
+  downloadFile(filePath: string): Promise<Response>
+  admitChat(input: { admissionId: string; updateId: number; userId: string; chatId: string }): Promise<void>
+  revokeChat(input: { userId: string; chatId: string }): Promise<void>
+  metadataForUpdate(update: TelegramUpdate): TelegramAuthorityTransportMetadata | null
+  hostApproval?: RootHostApprovalPort
+}
+
+export interface TelegramGatewaySenseCredentials {
+  botToken?: never
+  botId: string
+  authorizedUserId: string
+  authorizedChatId: string
 }
 
 export interface TelegramAuthorityTransportMetadata {

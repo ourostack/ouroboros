@@ -2,22 +2,12 @@ import { createHash, type KeyLike } from "node:crypto"
 import { emitNervesEvent } from "../nerves/runtime"
 import { authorityArtifactDigest, verifyAuthorityPayload, type SignedAuthorityPayload } from "../heart/daemon/sanctuary-authority-codec"
 import type { TelegramTransportObservationV1 } from "../heart/daemon/sanctuary-telegram-authority-gateway"
-import { TELEGRAM_ALLOWED_UPDATES, isTelegramInputFile, telegramUpdateMessageCoordinates, type TelegramAuthorityTransportMetadata, type TelegramBotApi, type TelegramUpdate } from "./telegram-client"
-import { createRootHostApprovalPort, type RootHostApprovalPort } from "./root-host-approval-port"
+import { TELEGRAM_ALLOWED_UPDATES, isTelegramInputFile, telegramUpdateMessageCoordinates, type TelegramAuthorityTransportMetadata, type TelegramBotApi, type TelegramGatewayTransport, type TelegramUpdate } from "./telegram-client"
+import { createRootHostApprovalPort } from "./root-host-approval-port"
 
 export interface SanctuaryTelegramAuthorityProtocolClient {
   request(method: string, params: Record<string, unknown>): Promise<unknown>
   close(): void
-}
-
-export interface SanctuaryTelegramAuthorityTransport {
-  api: TelegramBotApi
-  settleTransport(update: TelegramUpdate, outcome: "completed" | "indeterminate"): Promise<void>
-  downloadFile(filePath: string): Promise<Response>
-  admitChat(input: { admissionId: string; updateId: number; userId: string; chatId: string }): Promise<void>
-  revokeChat(input: { userId: string; chatId: string }): Promise<void>
-  metadataForUpdate(update: TelegramUpdate): TelegramAuthorityTransportMetadata | null
-  hostApproval?: RootHostApprovalPort
 }
 
 export interface SanctuaryTelegramAuthorityVerification {
@@ -148,7 +138,7 @@ function verifyObservation(
 export function createSanctuaryTelegramAuthorityTransport(
   client: SanctuaryTelegramAuthorityProtocolClient,
   verification: SanctuaryTelegramAuthorityVerification,
-): SanctuaryTelegramAuthorityTransport {
+): TelegramGatewayTransport {
   emitNervesEvent({ component: "senses", event: "senses.sanctuary_authority_transport_created", message: "Tokenless Sanctuary Telegram authority transport created" })
   verification = Object.freeze({ ...verification })
   const observations = new Map<number, SignedAuthorityPayload<TelegramTransportObservationV1>>()
@@ -212,7 +202,7 @@ export function createSanctuaryTelegramAuthorityTransport(
     },
   }
 
-  const transport: SanctuaryTelegramAuthorityTransport = {
+  const transport: TelegramGatewayTransport = {
     api,
     async downloadFile(filePath) {
       const result = await client.request("telegram.file", { filePath })
