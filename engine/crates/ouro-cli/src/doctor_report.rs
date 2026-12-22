@@ -180,7 +180,7 @@ fn detached_line(turn: &Value) -> Line {
                 age("stopping_ms")
             ),
             Some(format!(
-                "run `ouro-v2 down --bundle ~/AgentBundles/{agent}.ouro`, then `up`: its current step does not answer a stop"
+                "run `ouro-v2 restart --agent {agent}`: its current step does not answer a stop"
             )),
         )
     } else {
@@ -560,7 +560,7 @@ mod tests {
         d["detached_turns"][0]["stopping_ms"] = json!(240_000);
         let stuck = row(&line(&d), 5);
         assert!(
-            stuck.starts_with("turns  red    `cli` has run 42 min with nobody waiting for its reply; last progress 10 s ago; it was told to stop 4 min ago and has not. Fix (agent-runnable): run `ouro-v2 down"),
+            stuck.starts_with("turns  red    `cli` has run 42 min with nobody waiting for its reply; last progress 10 s ago; it was told to stop 4 min ago and has not. Fix (agent-runnable): run `ouro-v2 restart --agent slugger`"),
             "{stuck}"
         );
         d["detached_turns"][0]["model_steps"] = json!(0);

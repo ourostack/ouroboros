@@ -11,6 +11,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 mod turns;
 
+use crate::heart::launchd;
 use ouro_arc::{DEFAULT_BACKUP_KEEP, MAX_BACKUP_KEEP, OnlineBackupReceipt};
 use ouro_core::policy::ApprovalAnswer;
 use ouro_core::telemetry::{Level, TelemetryEvent};
@@ -1375,6 +1376,16 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &TcpStream) ->
                     }),
                 );
             }
+            if action == "restart" {
+                let bundle = state.daemon.bundle();
+                return restart_reply(launchd::submit_restart(
+                    &launchd::system,
+                    &launchd::agents_dir(),
+                    &bundle.agent.name,
+                    bundle.root(),
+                    state.started_at_ms,
+                ));
+            }
             match state.daemon.execute_action_with_lanes(
                 &action,
                 &body,
@@ -1438,6 +1449,14 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &TcpStream) ->
             "not_found",
             &format!("no route for {} {}", req.method, req.path),
         ),
+    }
+}
+
+/// What `POST /v1/actions/restart` answers: whether the job that restarts this daemon started.
+fn restart_reply(submitted: std::result::Result<(), String>) -> HttpResp {
+    match submitted {
+        Ok(()) => HttpResp::json(200, "OK", &json!({"ok": true, "action": "restart"})),
+        Err(e) => HttpResp::err(409, "Conflict", "restart_unavailable", &e),
     }
 }
 
@@ -3266,6 +3285,25 @@ mod tests {
         );
         drop(held);
         assert!(waiting.join().unwrap().is_err(), "it never ran");
+        let tasks = daemon.arc_store().unwrap().list_scheduled_tasks().unwrap();
+        assert_eq!(tasks.len(), 1, "the agent hears once: {tasks:?}");
+        let told = &tasks[0].prompt;
+        assert!(told.starts_with("A message from cli waiting for session `queue` was dropped"));
+        assert!(
+            told.contains("`cli:queue:"),
+            "it names the journal entry: {told}"
+        );
+    }
+
+    #[test]
+    fn a_restart_says_whether_launchd_took_it_and_the_daemon_stays_up_when_not() {
+        assert_eq!(restart_reply(Ok(())).code, 200);
+        let dir = tempfile::tempdir().unwrap();
+        let (_model, _clock, _daemon, server, _client) = stalled(dir.path());
+        let api = server.client();
+        let e = api.action("restart", &json!({})).unwrap_err();
+        assert!(e.starts_with("HTTP 409: no LaunchAgent in"), "{e}");
+        assert!(api.health().is_ok());
     }
 
     /// Records the latest user message each model call sees, then answers as `SyntheticModel`.

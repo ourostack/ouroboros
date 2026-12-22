@@ -130,6 +130,7 @@ fn help_json_conforms_to_ouro_ax_catalog_schema() {
         "up",
         "down",
         "cancel",
+        "restart",
         "doctor",
         "auth",
         "bundle inspect",

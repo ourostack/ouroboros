@@ -2,6 +2,7 @@
 //! the tools the agent uses to set its own rhythm, the promise sweep, and the upkeep that keeps
 //! `state/` bounded.
 
+pub mod launchd;
 pub mod monitors;
 pub mod obligations;
 pub mod schedule_tools;

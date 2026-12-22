@@ -22,6 +22,7 @@ mod doctor_report;
 mod doctor_tell;
 mod launchd_check;
 mod memory_cli;
+mod restart_cli;
 mod serve;
 mod serve_v1;
 pub mod updater;
@@ -293,6 +294,25 @@ const COMMANDS: &[Command] = &[
         flags: &[BUNDLE],
         refusals: &["bundle_unreadable", "control_api_error"],
         example: "ouro-v2 down --bundle ~/AgentBundles/me.ouro --json",
+    },
+    Command {
+        name: "restart",
+        aliases: &[],
+        summary: "Restart the daemon and its senses under launchd, on the binaries and settings now on disk; safe to run from inside the agent, whose running turns get 10 minutes to finish",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        args: &[],
+        flags: &[
+            BUNDLE,
+            AGENT,
+            Flag::str_opt(
+                "replacing",
+                "Set by the launchd job this command starts: when the daemon being replaced started",
+            ),
+        ],
+        refusals: &["bundle_unreadable", "restart_failed"],
+        example: "ouro-v2 restart --agent me --json",
     },
     Command {
         name: "cancel",
@@ -3330,6 +3350,7 @@ fn execute(
         }
         "up" => run_up(p, daemon, lane, stdin),
         "down" => run_down(&daemon),
+        "restart" => restart_cli::run(p, &daemon),
         "cancel" => cancel_cli::run(p, &daemon),
         "doctor" if has(p, "fix") => {
             doctor_fix::run(&daemon, agent, has(p, "dry-run"), has(p, "probe"))

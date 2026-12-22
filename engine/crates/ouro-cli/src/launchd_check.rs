@@ -8,17 +8,10 @@
 // launchd is macOS only; elsewhere the parsing and findings run only under test.
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
+use ouro_daemon::heart::launchd::{self, V1_LABEL, label_for, plist_arguments, runs_this_agent};
 use ouro_mind::{Diagnostic, RepairActor, Severity};
 use serde_json::{Value, json};
 use std::path::Path;
-
-/// The label v1's `ouro up` and updater own.
-pub(crate) const V1_LABEL: &str = "bot.ouro.daemon";
-
-/// The label an agent's `ouro-v2` daemon runs under.
-pub(crate) fn label_for(agent: &str) -> String {
-    format!("bot.ouro.v2.{agent}")
-}
 
 /// One launchd label as it stands: what launchd runs and what its plist on disk starts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,30 +34,6 @@ pub(crate) fn printed_arguments(print: &str) -> Option<Vec<String>> {
             .filter(|l| !l.is_empty())
             .collect(),
     )
-}
-
-/// `ProgramArguments` from a plist converted to JSON (`plutil -convert json`).
-pub(crate) fn plist_arguments(json_text: &str) -> Option<Vec<String>> {
-    let value: Value = serde_json::from_str(json_text).ok()?;
-    value["ProgramArguments"]
-        .as_array()?
-        .iter()
-        .map(|v| v.as_str().map(str::to_string))
-        .collect()
-}
-
-/// Whether `args` run `ouro-v2` for the bundle at `bundle`.
-fn runs_this_agent(args: &[String], bundle: &Path) -> bool {
-    let program = args.first().map(|p| Path::new(p).file_name());
-    let is_v2 = program
-        .flatten()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.starts_with("ouro-v2"));
-    let bundle_arg = args
-        .iter()
-        .position(|a| a == "--bundle")
-        .and_then(|i| args.get(i + 1));
-    is_v2 && bundle_arg.is_none_or(|b| Path::new(b.trim_end_matches('/')) == bundle)
 }
 
 fn shell_words(args: &[String]) -> String {
@@ -136,11 +105,10 @@ pub(crate) fn findings(
                 RepairActor::AgentRunnable,
                 format!(
                     "Make {} start {} again, or reload the file on purpose with \
-                     `launchctl bootout gui/{uid}/{} && launchctl bootstrap gui/{uid} {}`.",
+                     `ouro-v2 restart --bundle {}`.",
                     plist.display(),
                     shell_words(loaded),
-                    job.label,
-                    plist.display()
+                    bundle.display()
                 ),
             ));
         }
@@ -170,80 +138,14 @@ pub(crate) fn merge(report: &mut Value, ran: bool, found: &[Diagnostic]) {
     }
 }
 
-/// The label of the job that runs `sense-<id>` for the bundle at `bundle`, from each job's
-/// `(label, arguments)`: its program is `sense-<id>` and its `--sense-socket` is the bundle's.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) fn sense_job<'a>(
-    jobs: &'a [(String, Vec<String>)],
-    bundle: &Path,
-    id: &str,
-) -> Option<&'a str> {
-    let program = format!("sense-{id}");
-    let socket = bundle.join("state").join("sense.sock");
-    jobs.iter()
-        .find(|(_, args)| {
-            args.first()
-                .and_then(|p| Path::new(p).file_name())
-                .is_some_and(|n| n.to_string_lossy() == program)
-                && args
-                    .windows(2)
-                    .any(|w| w[0] == "--sense-socket" && Path::new(&w[1]) == socket)
-        })
-        .map(|(label, _)| label.as_str())
-}
-
 /// Restarts the launchd job that runs `sense-<id>` for `bundle` and names it.
-#[cfg(target_os = "macos")]
 pub(crate) fn restart_sense(bundle: &Path, id: &str) -> Result<String, String> {
-    use std::process::Command;
-    let home = std::env::var_os("HOME").ok_or("HOME isn't set")?;
-    let jobs: Vec<(String, Vec<String>)> =
-        std::fs::read_dir(Path::new(&home).join("Library/LaunchAgents"))
-            .map_err(|e| format!("can't read ~/Library/LaunchAgents: {e}"))?
-            .filter_map(Result::ok)
-            .filter_map(|e| {
-                let out = Command::new("plutil")
-                    .args(["-convert", "json", "-o", "-"])
-                    .arg(e.path())
-                    .output()
-                    .ok()?;
-                let text = String::from_utf8_lossy(&out.stdout);
-                let label = serde_json::from_str::<Value>(&text).ok()?["Label"]
-                    .as_str()?
-                    .to_string();
-                Some((label, plist_arguments(&text)?))
-            })
-            .collect();
-    let label = sense_job(&jobs, bundle, id)
+    let (_, service) = launchd::senses(&launchd::system, &launchd::agents_dir(), bundle)
+        .into_iter()
+        .find(|(sense, _)| sense == id)
         .ok_or_else(|| format!("no launchd job runs sense-{id} for this bundle"))?;
-    let uid = Command::new("id")
-        .arg("-u")
-        .output()
-        .map_err(|e| e.to_string())?;
-    let target = format!(
-        "gui/{}/{label}",
-        String::from_utf8_lossy(&uid.stdout).trim()
-    );
-    let out = Command::new("launchctl")
-        .args(["kickstart", "-k", &target])
-        .output()
-        .map_err(|e| e.to_string())?;
-    if out.status.success() {
-        Ok(format!("restarted its launchd job {label}"))
-    } else {
-        Err(format!(
-            "`launchctl kickstart -k {target}` failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ))
-    }
-}
-
-/// launchd is macOS only.
-#[cfg(not(target_os = "macos"))]
-pub(crate) fn restart_sense(_bundle: &Path, id: &str) -> Result<String, String> {
-    Err(format!(
-        "restarting sense-{id} needs launchd (macOS); start it again by hand"
-    ))
+    service.reload(&launchd::system, std::time::Duration::from_secs(1))?;
+    Ok(format!("restarted its launchd job {}", service.label))
 }
 
 /// Reads this Mac's launchd jobs for `agent` and adds what is wrong to `report`.
@@ -369,32 +271,9 @@ mod tests {
     }
 
     #[test]
-    fn a_sense_job_is_found_by_its_program_and_its_bundle_socket() {
-        let args = |program: &str, socket: &str| {
-            vec![
-                format!("/x/{program}"),
-                "--sense-socket".to_string(),
-                socket.to_string(),
-            ]
-        };
-        let jobs = vec![
-            (
-                "other".to_string(),
-                args("sense-imessage", "/b/other.ouro/state/sense.sock"),
-            ),
-            (
-                "a2a".to_string(),
-                args("sense-a2a", "/b/me.ouro/state/sense.sock"),
-            ),
-            (
-                "mine".to_string(),
-                args("sense-imessage", "/b/me.ouro/state/sense.sock"),
-            ),
-        ];
-        let me = Path::new("/b/me.ouro");
-        assert_eq!(sense_job(&jobs, me, "imessage"), Some("mine"));
-        assert_eq!(sense_job(&jobs, me, "a2a"), Some("a2a"));
-        assert_eq!(sense_job(&jobs, me, "teams"), None);
+    fn a_sense_with_no_job_here_is_not_restarted() {
+        let e = restart_sense(Path::new("/no/such.ouro"), "teams").unwrap_err();
+        assert_eq!(e, "no launchd job runs sense-teams for this bundle");
     }
 
     #[test]
@@ -469,7 +348,7 @@ mod tests {
         assert!(
             drifted[0]
                 .repair
-                .contains("launchctl bootout gui/501/bot.ouro.v2.slugger")
+                .contains("`ouro-v2 restart --bundle /Users/someone/AgentBundles/slugger.ouro`")
         );
 
         let missing = check(&[job("bot.ouro.v2.slugger", Some(v2_args()), None)]);

@@ -8,6 +8,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+/// The longest one foreground shell command may run. A turn may make no progress for that long and
+/// still be working, so `scheduler.detachedTurnIdleMinutes` starts above it.
+pub const MAX_SHELL_TIMEOUT_MS: u64 = 600_000;
+
 #[derive(Debug, Default)]
 struct TurnSignals {
     cancelled: AtomicBool,

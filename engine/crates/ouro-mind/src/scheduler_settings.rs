@@ -14,11 +14,12 @@
 //! hours are off unless the block sets them, so a bundle without the block runs as before. A setting the block gets wrong stays off, with a `scheduler_settings_invalid`
 //! warning that says why and how to fix it.
 //!
-//! `detachedTurnIdleMinutes` (15 unless set, 11 to 1440) is how long a turn whose client has gone
+//! `detachedTurnIdleMinutes` (15 unless set, up to 1440) is how long a turn whose client has gone
 //! may make no tool call or model step before it is stopped. It never limits a turn that works, so
-//! it is always longer than the 10 minutes one shell command may take.
+//! it is always longer than one shell command may take ([`MAX_SHELL_TIMEOUT_MS`]).
 
 use crate::diagnostics::{Diagnostic, RepairActor, Severity, codes};
+use ouro_core::exec::MAX_SHELL_TIMEOUT_MS;
 use serde_json::{Map, Value};
 
 const MS_PER_HOUR: i64 = 3_600_000;
@@ -29,8 +30,10 @@ const START_KEYS: [&str; 2] = ["startHour", "start_hour"];
 const END_KEYS: [&str; 2] = ["endHour", "end_hour"];
 const OFFSET_KEYS: [&str; 2] = ["utcOffsetMinutes", "utc_offset_minutes"];
 const IDLE_KEYS: [&str; 2] = ["detachedTurnIdleMinutes", "detached_turn_idle_minutes"];
+const MAX_SHELL_MINUTES: u64 = MAX_SHELL_TIMEOUT_MS.div_ceil(60_000);
 const DEFAULT_IDLE_MINUTES: u64 = 15;
-const IDLE_RANGE: std::ops::RangeInclusive<u64> = 11..=1440;
+const IDLE_RANGE: std::ops::RangeInclusive<u64> = MAX_SHELL_MINUTES + 1..=1440;
+const _: () = assert!(DEFAULT_IDLE_MINUTES > MAX_SHELL_MINUTES);
 const ENABLED_KEY: &str = "enabled";
 
 /// The owner's quiet hours: a daily stretch of local time, from `start_hour` until `end_hour`,
@@ -177,14 +180,15 @@ pub(crate) fn parse_scheduler(
 
 fn parse_idle_minutes(key: &str, raw: &Value, diags: &mut Vec<Diagnostic>) -> Option<u64> {
     let minutes = raw.as_u64().filter(|n| IDLE_RANGE.contains(n));
+    let (least, most) = (IDLE_RANGE.start(), IDLE_RANGE.end());
     if minutes.is_none() {
         diags.push(invalid(
             format!(
-                "`scheduler.{key}` in agent.json must be a whole number of minutes from 11 to 1440 \
-                 (one command may take 10), \
+                "`scheduler.{key}` in agent.json must be a whole number of minutes from {least} to {most} \
+                 (one command may take {MAX_SHELL_MINUTES}), \
                  not `{raw}`, so it stays {DEFAULT_IDLE_MINUTES}"
             ),
-            format!("Set `scheduler.{key}` to a whole number from 11 to 1440, or remove it."),
+            format!("Set `scheduler.{key}` to a whole number from {least} to {most}, or remove it."),
         ));
     }
     minutes
