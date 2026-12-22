@@ -1,0 +1,1 @@
+A message added to a turn that then failed is no longer lost. When the model came back, the failed turn was run again, and if it answered quickly the added message was taken as answered too and never got a reply. It now always runs as its own turn.

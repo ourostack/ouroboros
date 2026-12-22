@@ -1920,7 +1920,7 @@ impl Host {
             drop(turn_done);
             reply
         });
-        self.close_mailbox(ck);
+        self.close_mailbox(ck, &reply);
         self.typing(ctx.link, &job.params, TypingState::Stop);
         let reply = if cancel.is_cancelled() {
             // A barge-in retracts the unfinished speech; rest keeps any visible progress.
@@ -2752,7 +2752,7 @@ impl Host {
             },
             &cancel,
         );
-        self.close_mailbox(ck);
+        self.close_mailbox(ck, &resumed.reply);
         let reconcilable = resumed.is_reconcilable();
         // Atomically inspect `(checkpoint, shared_disposition)` in a single SQLite read
         // transaction so a concurrent retirement cannot be torn across two reads.
@@ -3086,15 +3086,17 @@ impl Host {
         }
     }
 
-    /// Closes the conversation's mailbox once the turn's model loop has returned.
-    fn close_mailbox(&self, ck: &str) {
+    /// Closes the conversation's mailbox once the turn's model loop has returned `reply`. A failed
+    /// turn has no answer to share, so what it took in joins nothing and runs again on its own.
+    fn close_mailbox(&self, ck: &str, reply: &TurnReply) {
         let closed = lock(&self.inner.convs).get_mut(ck).map(|conv| {
             let unseen = conv.close();
             let joined = conv.turn.absorbed.iter().map(|job| job.key.clone());
             (unseen, joined.collect::<Vec<_>>())
         });
         if let Some((unseen, joined)) = closed {
-            for key in joined {
+            let failed = matches!(reply, TurnReply::Failed { .. });
+            for key in joined.into_iter().filter(|_| !failed) {
                 let _ = self
                     .inner
                     .store
