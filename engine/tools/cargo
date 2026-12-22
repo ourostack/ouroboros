@@ -1,0 +1,95 @@
+#!/bin/bash
+# cargo for a Mac that many agents share. `test`, `check` and `clippy` run on a GitHub runner with
+# the files as they are in this worktree; everything else is the ordinary cargo. Install it with
+#   install -m 755 engine/tools/cargo ~/.cargo/bin/cargo.new && mv ~/.cargo/bin/cargo.new ~/.cargo/bin/cargo
+# (`rustup self update` puts rustup's own cargo back; install it again after one).
+#
+#   cargo on-macos test …     run on a macOS runner (on-windows likewise)
+#   cargo on-host test …      run on this Mac
+set -uo pipefail
+
+workflow=cargo-off-host.yml
+os=ubuntu-latest
+here() { exec -a cargo "${CARGO_HOME:-$HOME/.cargo}/bin/rustup" "$@"; }
+say() { echo "cargo-off-host: $*" >&2; }
+stop() { say "$*"; say "To run it on this Mac instead: cargo on-host ${args[*]}"; exit 1; }
+
+case "${1-}" in
+  on-host) shift; here "$@" ;;
+  on-macos) shift; os=macos-latest ;;
+  on-windows) shift; os=windows-latest ;;
+esac
+args=("$@")
+
+case "${1-}" in test | t | check | c | clippy) ;; *) here "$@" ;; esac
+# These leave something on disk, only print, or feed another program.
+for arg in "$@"; do
+  case "$arg" in --) break ;; --no-run | --fix | --target-dir* | --message-format* | --help | -h) here "$@" ;; esac
+done
+# The runner's build would ignore these. (Cargo sets the second for whatever it runs.)
+[ -z "${RUSTFLAGS-}${RUSTUP_TOOLCHAIN-}${CARGO_BUILD_TARGET-}${OURO_BUILD_COMMIT-}" ] || here "$@"
+root=$(git rev-parse --show-toplevel 2>/dev/null) || here "$@"
+git cat-file -e "origin/main:.github/workflows/$workflow" 2>/dev/null || here "$@"
+repo=$(git config --get remote.origin.url | sed -E 's#^.*github\.com[:/]##; s#\.git$##')
+
+run= ref=
+index=$(mktemp)
+finish() {
+  rm -f "$index"
+  [ -z "$run" ] || gh api -X POST "repos/$repo/actions/runs/$run/cancel" --silent 2>/dev/null
+  [ -z "$ref" ] || git push -q origin ":$ref" 2>/dev/null
+}
+trap finish EXIT
+trap 'exit 130' INT TERM HUP
+
+# The worktree as a commit of its own; the branch and the index stay as they are. Untracked files
+# go only from engine/, because the repository is public.
+cp "$(git rev-parse --git-path index)" "$index"
+new=$(git -C "$root" ls-files --others --exclude-standard -- engine)
+tree=$(export GIT_INDEX_FILE=$index; git -C "$root" add -u && git -C "$root" add -A -- engine && git write-tree) ||
+  stop "couldn't read this worktree's changes (see above)."
+sha=$(git rev-parse HEAD)
+if [ "$tree" != "$(git rev-parse 'HEAD^{tree}')" ]; then
+  sha=$(GIT_AUTHOR_NAME=cargo-off-host GIT_AUTHOR_EMAIL=cargo-off-host@localhost \
+    GIT_COMMITTER_NAME=cargo-off-host GIT_COMMITTER_EMAIL=cargo-off-host@localhost \
+    git commit-tree "$tree" -p HEAD -m "Worktree for one cargo run")
+fi
+[ -z "$new" ] || say "sending files git doesn't track yet: $(echo $new)"
+
+ref=refs/run/$(date +%s)-$$
+git push -q origin "$sha:$ref" || stop "couldn't push this worktree to $repo (see above)."
+
+dir=$(git rev-parse --show-prefix)
+json=$(jq -cn '$ARGS.positional' --args -- "${args[@]//$root/@root@}")
+run=$(jq -n --arg sha "$sha" --arg os "$os" --arg dir "${dir:-.}" --arg args "$json" \
+  --arg seed "${OURO_SIM_SEED-}" --arg seeds "${OURO_SIM_SEEDS-}" \
+  '{ref: "main", return_run_details: true, inputs: {sha: $sha, os: $os, dir: $dir, args: $args, "sim-seed": $seed, "sim-seeds": $seeds}}' |
+  gh api -X POST "repos/$repo/actions/workflows/$workflow/dispatches" --input - --jq .workflow_run_id) && [ -n "$run" ] ||
+  stop "GitHub didn't start the run (see above)."
+url=https://github.com/$repo/actions/runs/$run
+say "running on $os: $url"
+SECONDS=0
+# A dropped connection is worth waiting out; a run or sign-in that is gone is not.
+until answer=$(gh api "repos/$repo/actions/runs/$run" --jq .status 2>&1); [ "$answer" = completed ]; do
+  case "$answer" in *"HTTP 401"* | *"HTTP 404"*) stop "can't follow $url: $answer" ;; esac
+  sleep 10
+done
+id=$run run=
+
+log=
+for _ in 1 2 3 4 5 6; do
+  log=$(gh api "repos/$repo/actions/jobs/$(gh api "repos/$repo/actions/runs/$id/jobs" --jq '.jobs[0].id')/logs" 2>/dev/null) && break
+  log=
+  sleep 5
+done
+[ -n "$log" ] || stop "cargo's output couldn't be read; it is at $url"
+code=$(sed -nE 's/^[^ ]+ @@cargo-end ([0-9]+).*$/\1/p' <<< "$log" | tail -1)
+[ -n "$code" ] || stop "the runner stopped before cargo finished: $url"
+sed -E 's/^[^ ]+ //; s/\r$//' <<< "$log" | awk -v root="$root" '
+  /^@@cargo-end / { exit }
+  on { while (i = index($0, far)) $0 = substr($0, 1, i - 1) root substr($0, i + length(far)); print }
+  /^@@cargo-begin / { on = 1; far = substr($0, 15) }'
+skipped=
+[ "$os" = macos-latest ] || skipped=" macOS-only code was not compiled: cargo on-macos ${args[*]}"
+say "exit $code after ${SECONDS}s on $os.$skipped"
+exit "$code"
