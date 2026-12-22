@@ -1,8 +1,8 @@
 use ouro_arc::ArcStore;
 use ouro_eval::bench::{parse_linux_vm_rss_bytes, read_process_rss_bytes};
 use ouro_eval::evals::{
-    eval_digest_bound_approval_tamper_rejection, eval_os_sandbox_enforcement,
-    eval_prompt_cache_prefix_stability_across_turns,
+    eval_digest_bound_approval_tamper_rejection, eval_factual_questions_are_looked_up,
+    eval_os_sandbox_enforcement, eval_prompt_cache_prefix_stability_across_turns,
     eval_secret_redaction_adversarial_tool_outputs, eval_secret_redaction_all_token_classes,
     eval_subagent_budget_pacing_and_loop_breaker_resilience,
     eval_trust_tier_isolation_and_anti_spoofing_matrix, eval_unhobbling_cache_and_loop_invariants,
@@ -78,10 +78,16 @@ fn eval_j_secret_redaction_adversarial_tool_outputs() {
 }
 
 #[test]
+fn eval_k_factual_questions_are_looked_up() {
+    let r = eval_factual_questions_are_looked_up();
+    assert!(r.passed, "{}: {}", r.id, r.detail);
+}
+
+#[test]
 fn full_eval_suite_passes_and_serializes_cleanly() {
     let suite = run_all_evals();
     assert!(suite.passed, "failed cases: {:?}", suite.cases);
-    assert_eq!(suite.cases.len(), 9);
+    assert_eq!(suite.cases.len(), 10);
     let json = serde_json::to_string(&suite).unwrap();
     assert!(json.contains("ouro.eval.suite.v1"));
 }

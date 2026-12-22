@@ -2,6 +2,7 @@
 //! counts-only telemetry healing schema, and controlled-runner resource budget verifier
 //! (RFC 0001 §7).
 
+pub mod answer_evals;
 pub mod bench;
 pub mod evals;
 pub mod fixtures;
