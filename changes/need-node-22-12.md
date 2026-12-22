@@ -1,0 +1,1 @@
+- Ouroboros now needs Node 22.12 or later: the patched mail packages are ES modules, and older Node 22 releases cannot load them.
