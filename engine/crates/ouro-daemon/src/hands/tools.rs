@@ -18,6 +18,7 @@ use crate::SessionLocks;
 use crate::credentials::{CredentialLookup, CredentialManager};
 use crate::hands::mcp_client::McpClientTools;
 use crate::hands::memory_tools::MemoryTools;
+use crate::hands::messages::MessagesTools;
 use crate::hands::outbound_record::{OutboundRecorder, Sent, SessionRecord, note_read, sent_text};
 use crate::heart::schedule_tools::{HabitRunnerSlot, ScheduleTools};
 use crate::proprioception::now_board::Labels;
@@ -1914,6 +1915,12 @@ pub fn build_base_tools_with_credentials(
         Arc::new(web_search),
         spec.mcp_tools,
     ];
+    if let Some(home) = ouro_mind::user_home_dir().filter(|_| cfg!(target_os = "macos")) {
+        members.push(Arc::new(MessagesTools {
+            home,
+            clock: spec.clock,
+        }));
+    }
     members.extend(spec.extra);
     (Arc::new(CompositeTools::new(members)), jobs)
 }

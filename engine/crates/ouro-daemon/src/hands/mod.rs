@@ -1,11 +1,12 @@
 //! The hands the daemon holds itself: the daemon's toolset (`tools`, with its
-//! sub-agents), memory, chat history, configured MCP servers, and the record of what it sent. The rest of the hands (shell, files,
+//! sub-agents), memory, chat history, the Mac's Messages chats, configured MCP servers, and the record of what it sent. The rest of the hands (shell, files,
 //! web, plugins, skills) are in `ouro-hands`.
 
 pub(crate) mod chat_history;
 pub mod desk;
 pub mod mcp_client;
 pub mod memory_tools;
+pub mod messages;
 pub mod outbound_record;
 mod shared_login;
 pub mod tools;
