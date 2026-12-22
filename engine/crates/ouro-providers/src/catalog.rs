@@ -133,19 +133,54 @@ pub fn clamp_max_tokens(requested: u32, model: &str, discovered_limit: Option<u3
     requested.max(1)
 }
 
-/// Returns the model's baseline context window from the static catalog (200k default).
+/// Returns the model's context window: what a live provider listing in this process said of it,
+/// else the static catalog (200k default), so a model no table knows yet gets its provider's.
 pub fn model_context_window(model: &str) -> usize {
+    if let Some(window) = listed(model).and_then(|d| d.context_window) {
+        return window as usize;
+    }
     static_lookup(model).context_window as usize
 }
 
-/// Returns false when `model` matches a known static-catalog entry that does not support
-/// reasoning effort; unknown models return true so provider config decides.
+/// Returns whether `model` takes a reasoning effort: what a live provider listing in this process
+/// said of it, else false for a known static-catalog entry without it; unknown models return
+/// true so provider config decides.
 pub fn model_supports_effort(model: &str) -> bool {
+    if let Some(effort) = listed(model).and_then(|d| d.reasoning_effort) {
+        return effort;
+    }
     let entry = static_lookup(model);
     if !entry.prefix.is_empty() {
         entry.reasoning_effort
     } else {
         true
+    }
+}
+
+/// What the live listings this process has read said of each model, by lowercased id without a
+/// `vendor/` prefix; the newest listing to name a model wins.
+fn listings() -> &'static Mutex<HashMap<String, Discovered>> {
+    static LISTED: OnceLock<Mutex<HashMap<String, Discovered>>> = OnceLock::new();
+    LISTED.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn listing_key(model: &str) -> String {
+    let id = model.to_ascii_lowercase();
+    id.rsplit('/').next().unwrap_or(&id).to_string()
+}
+
+fn listed(model: &str) -> Option<Discovered> {
+    listings()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&listing_key(model))
+        .cloned()
+}
+
+fn remember_listing(models: &HashMap<String, Discovered>) {
+    let mut listed = listings().lock().unwrap_or_else(|e| e.into_inner());
+    for (id, found) in models {
+        listed.insert(listing_key(id), found.clone());
     }
 }
 
@@ -401,6 +436,7 @@ impl ModelCatalog {
         match result {
             Ok(models) => {
                 let n = models.len();
+                remember_listing(&models);
                 state.models = models;
                 state.fetched_at = Some(now);
                 state.last_failure = None;
@@ -611,5 +647,36 @@ mod tests {
         assert!(neon.tool_calling);
         assert_eq!(neon.endpoint, Some(EndpointFamily::ChatCompletions));
         assert_eq!(static_lookup("gemini-4-argon").prefix, "gemini-4");
+    }
+
+    #[test]
+    fn a_model_no_table_knows_gets_the_window_and_effort_its_listing_gives() {
+        use crate::transport::{FakeResponse, FakeTransport};
+        let id = "zz-brand-new-model-9";
+        assert_eq!(model_context_window(id), 200_000);
+        assert!(model_supports_effort(id));
+        let t = Arc::new(FakeTransport::new());
+        t.push(FakeResponse::json(
+            200,
+            &serde_json::json!({"data": [{"id": id, "capabilities": {
+                "limits": {"max_context_window_tokens": 777_000},
+                "supports": {"reasoning_effort": []},
+            }}]}),
+        ));
+        let catalog = ModelCatalog::new(
+            "test",
+            Some(DiscoveryConfig {
+                url: "https://api.test/models".into(),
+                headers: vec![],
+            }),
+            EndpointFamily::ChatCompletions,
+            t,
+            Arc::new(ouro_core::exec::ManualClock::new(0)),
+        );
+        assert_eq!(catalog.refresh().unwrap(), 1);
+        assert_eq!(model_context_window(id), 777_000);
+        assert_eq!(model_context_window("vendor/ZZ-Brand-New-Model-9"), 777_000);
+        assert!(!model_supports_effort(id));
+        assert_eq!(model_context_window("totally-new-model"), 200_000);
     }
 }
