@@ -58,18 +58,6 @@ const STDERR_GRACE: Duration = Duration::from_secs(1);
 /// How much of a stopped server's stderr is kept: its last lines, up to this many bytes.
 const MAX_STDERR_EXCERPT: usize = 1024;
 
-fn user_home_dir() -> Option<PathBuf> {
-    #[cfg(windows)]
-    let vars = ["USERPROFILE", "HOME"];
-    #[cfg(not(windows))]
-    let vars = ["HOME", "USERPROFILE"];
-    vars.iter().find_map(|key| {
-        std::env::var_os(key)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    })
-}
-
 fn resolve_stdio_cwd(
     bundle_root: &Path,
     cwd: Option<&Path>,
@@ -1681,8 +1669,12 @@ fn open_connection(
         } => {
             let env = resolve_kv_pairs(&entry.name, env, credentials, redactor, startup, notes)
                 .map_err(StartFailure::plain)?;
-            let cwd = resolve_stdio_cwd(bundle_root, cwd.as_deref(), user_home_dir().as_deref())
-                .map_err(|_| StartFailure::plain("invalid MCP working directory".into()))?;
+            let cwd = resolve_stdio_cwd(
+                bundle_root,
+                cwd.as_deref(),
+                ouro_mind::user_home_dir().as_deref(),
+            )
+            .map_err(|_| StartFailure::plain("invalid MCP working directory".into()))?;
             startup.check()?;
             let stdio = StdioTransport::spawn(command, args, &env, Some(cwd.as_path()))
                 .map_err(|_| StartFailure::plain("cannot start the MCP server process".into()))?;

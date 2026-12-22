@@ -9,7 +9,8 @@ import { finalHandoffBlockers, HANDOFF_HEALTH_REFUSED_EXIT_CODE } from "./handof
 import { execFileSync, execSync, spawn } from "child_process"
 import { checkBlueBubblesHostTarget, currentOsAccount } from "../bluebubbles-host-account"
 import { sanctuaryGitExcludeText } from "./sanctuary-bundle-migration"
-import { randomUUID } from "crypto"
+import { randomBytes, randomUUID } from "crypto"
+import { writeFileAtomicSync } from "../atomic-file"
 import type { EventEmitter } from "events"
 import * as fs from "fs"
 import * as os from "os"
@@ -671,6 +672,7 @@ type MissingAgentResolvableKind =
   | "vault.status"
   | "vault.config.set"
   | "vault.config.status"
+  | "vault.copies-key"
   | "vault.item.set"
   | "vault.item.status"
   | "vault.item.list"
@@ -808,6 +810,7 @@ function agentResolutionFailureMode(command: OuroCliCommand): AgentResolutionFai
     case "vault.status":
     case "vault.config.set":
     case "vault.config.status":
+    case "vault.copies-key":
     case "vault.item.set":
     case "vault.item.status":
     case "vault.item.list":
@@ -3484,6 +3487,9 @@ function freeformVaultItemReservedMessage(itemName: string): string | undefined 
   if (itemName.startsWith("providers/")) {
     return `Vault item "${itemName}" is reserved for harness-managed workflows. Use ouro auth or ouro connect for provider credentials.`
   }
+  if (itemName === COPIES_KEY_ITEM) {
+    return `Vault item "${itemName}" is reserved for harness-managed workflows. Use ouro vault copies-key.`
+  }
   if (itemName === "runtime/config" || /^runtime\/machines\/[^/]+\/config$/.test(itemName)) {
     return `Vault item "${itemName}" is reserved for harness-managed workflows. Use ouro connect or ouro vault config for runtime and sense configuration.`
   }
@@ -3522,6 +3528,53 @@ function vaultItemSecretValidationLabel(command: Extract<ResolvedOuroCliCommand,
     return PORKBUN_OPS_VALIDATION_LABELS[field as keyof typeof PORKBUN_OPS_VALIDATION_LABELS]
   }
   return `Secret field ${field}`
+}
+
+/** The key an agent's copies encrypt their notes to each other with, kept in the agent's vault. */
+const COPIES_KEY_ITEM = "runtime/copies-key"
+
+function isCopiesKey(text: string): boolean {
+  return Buffer.from(text, "base64").length === 32
+}
+
+/**
+ * Puts the vault's key in the bundle's `state/copies.key`, where the v2 daemon reads it. The first
+ * copy puts its key in the vault; the vault's wins on every other one.
+ */
+async function executeVaultCopiesKey(
+  command: Extract<ResolvedOuroCliCommand, { kind: "vault.copies-key" }>,
+  deps: OuroCliDeps,
+): Promise<string> {
+  if (command.agent === "SerpentGuide") {
+    throw new Error("SerpentGuide has no persistent credential vault, and no copies.")
+  }
+  const file = path.join(deps.bundlesRoot ?? getAgentBundlesRoot(), `${command.agent}.ouro`, "state", "copies.key")
+  const here = fs.existsSync(file) ? fs.readFileSync(file, "utf-8").trim() : ""
+  const store = getCredentialStore(command.agent)
+  const known = !command.fresh && (await store.get(COPIES_KEY_ITEM)) !== null
+  if (!known) {
+    await store.store(COPIES_KEY_ITEM, {
+      password: isCopiesKey(here) && !command.fresh ? here : randomBytes(32).toString("base64"),
+      notes: "The key this agent's copies encrypt their notes to each other with. Made by ouro; every copy fetches it.",
+    })
+  }
+  // Read back even when just stored: another copy may have stored one at the same moment.
+  const key = (await store.getRawSecret(COPIES_KEY_ITEM, "password")).trim()
+  if (!isCopiesKey(key)) {
+    throw new Error(`vault:${command.agent}:${COPIES_KEY_ITEM} does not hold a 32-byte key. Nothing was changed on this machine.`)
+  }
+  if (key !== here) {
+    writeFileAtomicSync(file, `${key}\n`)
+  }
+  const message = [
+    known ? `${command.agent}'s copies key is in the vault` : `put ${command.agent}'s ${command.fresh ? "new " : ""}copies key in the vault`,
+    `item: vault:${command.agent}:${COPIES_KEY_ITEM}`,
+    key === here ? "this machine already had it" : `saved for this machine: ${file}`,
+    ...(command.fresh ? ["the other machines fetch it by themselves within about 20 minutes, or at once with ouro vault copies-key"] : []),
+    "secret values were not printed",
+  ].join("\n")
+  deps.writeStdout(message)
+  return message
 }
 
 async function executeVaultItemSet(
@@ -9364,6 +9417,10 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
 
   if (command.kind === "vault.item.set") {
     return executeVaultItemSet(command, deps)
+  }
+
+  if (command.kind === "vault.copies-key") {
+    return executeVaultCopiesKey(command, deps)
   }
 
   if (command.kind === "vault.item.status") {

@@ -6,6 +6,7 @@
 use crate::OwnTurn;
 use crate::nerves::surface_usage::LedgerSink;
 use ouro_arc::Moment;
+use ouro_core::exec::Progress;
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_host::host::Host;
 use ouro_sense_host::steer::{ActiveTurn, SteerError, SteerReceipt};
@@ -93,6 +94,14 @@ impl Steering {
 
     pub(crate) fn own(&self) -> MutexGuard<'_, HashMap<String, OwnTurn>> {
         self.own.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// How far each turn the daemon runs itself is, by session.
+    pub(crate) fn progress(&self) -> HashMap<String, Progress> {
+        let own = self.own();
+        own.iter()
+            .map(|(session, turn)| (session.clone(), turn.token.progress()))
+            .collect()
     }
 
     fn host(&self, given: Option<&Host>) -> Option<Host> {

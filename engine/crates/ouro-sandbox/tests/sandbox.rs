@@ -562,15 +562,17 @@ fn real_host_timeout_kills_the_process_tree() {
         .writes(work.path())
         .timeout_ms(500);
     let Some(sb) = real(&spec) else { return };
-    let out = sb
-        .run(
-            &spec,
-            &CommandSpec::new("sh", &["-c", "sleep 30 & sleep 30"], work.path()),
-            &CancelToken::default(),
-            None,
-        )
-        .unwrap();
-    assert!(out.timed_out);
+    let turn = CancelToken::default();
+    let run = |script: &str| {
+        let cmd = CommandSpec::new("sh", &["-c", script], work.path());
+        sb.run(&spec, &cmd, &turn, None).unwrap()
+    };
+    assert!(run("sleep 30 & sleep 30").timed_out);
+    // Its start is all it had to show; output is progress.
+    assert_eq!(turn.beats(), 1);
+    assert_eq!(turn.progress().call, 0);
+    run("echo built");
+    assert!(turn.beats() >= 3);
 }
 
 #[test]
