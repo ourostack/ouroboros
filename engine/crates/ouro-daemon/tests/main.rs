@@ -15,6 +15,7 @@ mod live_steer_and_continuity;
 mod mcp_contract_revalidation;
 mod mcp_resilience;
 mod mcp_sampling;
+mod models_switch;
 mod monitors;
 mod one_being;
 mod owed_inbound;
