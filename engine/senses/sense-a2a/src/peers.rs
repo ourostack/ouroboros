@@ -185,7 +185,8 @@ pub fn publish_own_did(state_dir: &Path, did: &str) -> std::io::Result<bool> {
     else {
         return Ok(false);
     };
-    let file = bundle.join("a2a").join("public-identity.json");
+    let dir = bundle.join("a2a");
+    let file = dir.join("public-identity.json");
     let current = std::fs::read_to_string(&file).ok().and_then(|text| {
         serde_json::from_str::<Value>(&text)
             .ok()
@@ -194,7 +195,7 @@ pub fn publish_own_did(state_dir: &Path, did: &str) -> std::io::Result<bool> {
     if current.as_deref() == Some(did) {
         return Ok(false);
     }
-    std::fs::create_dir_all(file.parent().expect("a2a dir"))?;
+    std::fs::create_dir_all(&dir)?;
     let tmp = file.with_extension("json.tmp");
     std::fs::write(&tmp, format!("{}\n", serde_json::json!({ "did": did })))?;
     std::fs::rename(&tmp, &file)?;
