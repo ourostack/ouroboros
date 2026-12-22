@@ -243,7 +243,8 @@ impl TurnRunner for DaemonTurnRunner {
     }
 }
 
-/// Built-in transport ceiling when `agent.json` sets no `trust_ceiling`.
+/// Built-in transport ceiling when `agent.json` sets none (`maxPeerTrust` for a2a,
+/// `trust_ceiling` for every other sense).
 /// A2A envelopes are signed and sealed by the sender's DID, so the peer's
 /// friend record decides its trust; mail and phone senders can be spoofed.
 fn default_ceiling(sense_id: &str) -> Trust {
@@ -408,11 +409,17 @@ pub fn host_config_from_daemon(daemon: &Daemon, extra_bindings: Vec<SenseBinding
             } else {
                 "trust_ceiling"
             };
-            let ceiling = sc
-                .settings
-                .get(key)
-                .and_then(|v| serde_json::from_value(v.clone()).ok())
-                .unwrap_or_else(|| default_ceiling(name));
+            let ceiling = match sc.settings.get(key) {
+                None => default_ceiling(name),
+                Some(v) => serde_json::from_value(v.clone()).unwrap_or_else(|_| {
+                    // A mistyped `maxPeerTrust` was meant as a limit, so it never lifts a peer.
+                    if name == "a2a" {
+                        Trust::Friend
+                    } else {
+                        default_ceiling(name)
+                    }
+                }),
+            };
             let transport = sc
                 .settings
                 .get("transport")
@@ -656,8 +663,14 @@ mod observation_tests {
     #[test]
     fn a2a_follows_the_friend_record_and_spoofable_senses_stay_capped() {
         let a2a = default_ceiling("a2a");
-        assert_eq!(ouro_core::exec::effective_trust(Trust::Family, a2a), Trust::Family);
-        assert_eq!(ouro_core::exec::effective_trust(Trust::Friend, a2a), Trust::Friend);
+        assert_eq!(
+            ouro_core::exec::effective_trust(Trust::Family, a2a),
+            Trust::Family
+        );
+        assert_eq!(
+            ouro_core::exec::effective_trust(Trust::Friend, a2a),
+            Trust::Friend
+        );
         assert_eq!(default_ceiling("mail"), Trust::Friend);
         assert_eq!(default_ceiling("voice"), Trust::Acquaintance);
         assert_eq!(default_ceiling("pstn"), Trust::Acquaintance);

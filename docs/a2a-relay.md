@@ -39,9 +39,6 @@ Check what is set with `ouro vault config status --agent <agent> --scope machine
 
 ## How much a peer is trusted (v2)
 
-A peer's turn runs at the trust level in its friend record, but never above Friend unless both of these hold:
+A peer's turn runs at the trust level in its friend record when the peer's DID is in the A2A sense's peers file (`<state>/senses/a2a/peers.json`, or `--peers-file`). A signed message from any other DID runs at Friend at most, whatever its friend record says.
 
-- the peer's DID is in the A2A sense's peers file (`<state>/senses/a2a/peers.json`, or `--peers-file`), and
-- the agent's `agent.json` raises the cap, for example `"senses": {"a2a": {"enabled": true, "maxPeerTrust": "family"}}`.
-
-A signed message from a DID that is not in the peers file always runs at Friend at most, whatever its friend record says. Without `maxPeerTrust` every peer stays at Friend at most.
+To hold every peer lower, set a cap in the agent's `agent.json`, for example `"senses": {"a2a": {"enabled": true, "maxPeerTrust": "friend"}}`. A `maxPeerTrust` that can't be read counts as Friend.

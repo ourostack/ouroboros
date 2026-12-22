@@ -973,7 +973,7 @@ fn the_voice_sense_is_bound_to_the_transport_its_calls_arrive_on() {
 }
 
 #[test]
-fn a_family_a2a_peer_runs_at_family_only_when_listed_and_the_bundle_allows_it() {
+fn a_listed_a2a_peer_runs_at_its_friend_trust_unless_the_bundle_caps_it() {
     use ouro_core::Trust;
     use ouro_sense_host::friends::BundleFriends;
     use ouro_sense_host::identity::{bind, cap_unlisted_peer};
@@ -1010,19 +1010,31 @@ fn a_family_a2a_peer_runs_at_family_only_when_listed_and_the_bundle_allows_it() 
         sender.effective
     };
     let listed = json!({"peer": true});
-    let allowed = json!({"enabled": true, "maxPeerTrust": "family"});
+    let default = json!({"enabled": true});
+    let capped_at = |max: &str| json!({"enabled": true, "maxPeerTrust": max});
 
-    assert_eq!(trust_for(allowed.clone(), listed.clone()), Trust::Family);
+    assert_eq!(trust_for(default.clone(), listed.clone()), Trust::Family);
     assert_eq!(
-        trust_for(json!({"enabled": true}), listed),
-        Trust::Friend,
-        "without maxPeerTrust a peer stays at Friend"
+        trust_for(capped_at("family"), listed.clone()),
+        Trust::Family
     );
     assert_eq!(
-        trust_for(allowed, json!({})),
+        trust_for(capped_at("friend"), listed.clone()),
         Trust::Friend,
-        "a signer missing from the peers file stays at Friend"
+        "maxPeerTrust still caps a listed peer"
     );
+    assert_eq!(
+        trust_for(capped_at("freind"), listed),
+        Trust::Friend,
+        "an unreadable maxPeerTrust never raises a peer"
+    );
+    for a2a in [default, capped_at("family")] {
+        assert_eq!(
+            trust_for(a2a, json!({})),
+            Trust::Friend,
+            "a signer missing from the peers file stays at Friend"
+        );
+    }
 }
 
 #[test]
