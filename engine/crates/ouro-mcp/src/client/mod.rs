@@ -327,9 +327,19 @@ enum ListKind {
 
 impl Inner {
     fn run(self: Arc<Self>, inbound: Receiver<Value>) {
-        while !self.stop.load(Ordering::SeqCst) {
+        // A server's output can stay open after it exits: its own children hold it, and on macOS
+        // so can any process started at the same moment. So its exit ends the waiting calls too,
+        // once what it had already written has had time to arrive.
+        let mut quiet_since_exit = 0;
+        while !self.stop.load(Ordering::SeqCst) && quiet_since_exit < 5 {
             match inbound.recv_timeout(Duration::from_millis(50)) {
-                Ok(v) => self.route(v),
+                Ok(v) => {
+                    quiet_since_exit = 0;
+                    self.route(v);
+                }
+                Err(RecvTimeoutError::Timeout) if self.transport.gone().is_some() => {
+                    quiet_since_exit += 1;
+                }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
             }

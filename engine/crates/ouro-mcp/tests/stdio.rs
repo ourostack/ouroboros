@@ -97,3 +97,34 @@ fn restart_succeeds_through_config_connect() {
     assert_eq!(budget.used(), 0);
     client.ping().unwrap();
 }
+
+/// The server answers one call and exits during the next, but a process it leaves behind still
+/// holds its output open.
+#[cfg(unix)]
+#[test]
+fn a_call_ends_when_its_server_dies_even_if_its_output_stays_open() {
+    let script = r#"
+        read -r init
+        echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{},"serverInfo":{"name":"s","version":"1"}}}'
+        read -r initialized
+        read -r first
+        sleep 60 &
+        echo '{"jsonrpc":"2.0","id":2,"result":{"content":[]}}'
+        read -r second
+        exit 3
+    "#;
+    let args = ["-c".to_string(), script.to_string()];
+    let transport = ouro_mcp::StdioTransport::spawn("sh", &args, &[], None).unwrap();
+    let client = ouro_mcp::Client::connect(
+        Box::new(transport),
+        std::sync::Arc::new(ouro_mcp::DefaultHandler),
+        ouro_mcp::ClientOptions::default(),
+    )
+    .unwrap();
+    client.call_tool("first", serde_json::json!({})).unwrap();
+    let ended = client.call_tool("second", serde_json::json!({}));
+    assert!(
+        matches!(ended, Err(ouro_mcp::McpError::Closed)),
+        "{ended:?}"
+    );
+}

@@ -1,0 +1,1 @@
+A call to a local MCP server that dies while working on it now ends at once instead of waiting for its time limit. This could happen when another process still held the server's output open, which on macOS can be any process started at the same moment.
