@@ -937,6 +937,10 @@ fn typing_caps() -> Capabilities {
     }
 }
 
+/// The quiet that ends a burst here: the host's own default. A slow CI runner took over 300 ms
+/// between two sends, which split one burst into two turns.
+const SETTLE_MS: u64 = 3_000;
+
 /// A rig that answers with what each turn was asked.
 fn burst_rig(settle_ms: u64) -> Rig {
     let runner = Scripted::new(|req, _| TurnReply::Text(req.text.clone()));
@@ -945,7 +949,7 @@ fn burst_rig(settle_ms: u64) -> Rig {
 
 #[test]
 fn a_quick_correction_is_part_of_the_message_it_corrects() {
-    let rig = burst_rig(300);
+    let rig = burst_rig(SETTLE_MS);
     let (client, rec) = connected(&rig, typing_caps());
     let mut first = dm("b1", "also everyone else's flight is 1");
     first.transport_meta = json!({"message_id": "m1", "attachment_errors": [{"name": "a.heic"}]});
@@ -968,7 +972,7 @@ fn a_quick_correction_is_part_of_the_message_it_corrects() {
 
 #[test]
 fn a_photo_and_its_question_are_one_turn() {
-    let rig = burst_rig(300);
+    let rig = burst_rig(SETTLE_MS);
     let (client, rec) = connected(&rig, typing_caps());
     let mut photo = dm("p1", "");
     photo.content_blocks.clear();
@@ -1020,7 +1024,7 @@ fn a_burst_that_needs_approval_asks_once_for_all_of_it() {
             expires_at_ms: u64::MAX,
         })
     });
-    let rig = rig_with(runner, |c| c.settle_ms = 300);
+    let rig = rig_with(runner, |c| c.settle_ms = SETTLE_MS);
     let (client, _rec) = connected(&rig, typing_caps());
     client.send_inbound(&dm("n1", "book the 1 pm")).unwrap();
     client.send_inbound(&dm("n2", "**4")).unwrap();
