@@ -205,6 +205,8 @@ impl Places {
             .then(|| new.iter().rposition(begins));
         let again = again.flatten().unwrap_or(new.len());
         let mut kept: Vec<(Row, Message)> = Vec::with_capacity(new.len());
+        // Dropped elsewhere, and still in what the writer has.
+        let mut held = BTreeSet::new();
         let mut next = 0;
         let mut last: Option<String> = None;
         for (j, message) in new.iter().enumerate() {
@@ -236,6 +238,7 @@ impl Places {
             let (row, was) = known[k];
             last = Some(row.at.clone());
             let Some(was) = was else {
+                held.insert(row.at.clone());
                 continue;
             };
             let mut row = row.clone();
@@ -264,9 +267,9 @@ impl Places {
                 out.gone.insert(row.at.clone(), None);
             }
         }
-        for dropped in out.gone.values_mut() {
+        for (at, dropped) in &mut out.gone {
             match dropped {
-                Some((at, _)) if *at > seen => *at = out.generation,
+                Some((since, _)) if held.contains(at) => *since = out.generation,
                 _ => *dropped = None,
             }
         }

@@ -396,6 +396,25 @@ fn a_call_that_waits_for_approval_stays_at_the_end() {
 }
 
 #[test]
+fn a_running_turn_that_another_copy_trimmed_ends_whole() {
+    let (one, two) = (Machine::new(0), Machine::new(0));
+    let mut turn = vec![asks(1, "a"), call("call_0"), result("call_0", "ok")];
+    let at = one.save(&turn, 0);
+    two.take(&one);
+    let (_, seen) = two.load();
+    two.save(&[asks(5, "b"), Message::assistant_text("Done.")], seen);
+    one.take(&two);
+    turn.extend([call("call_1"), result("call_1", "ok")]);
+    let at = one.save(&turn, at);
+    turn.push(Message::assistant_text("Done."));
+    one.save(&turn, at);
+    two.take(&one);
+    assert_eq!(joined(&one)[..6], turn);
+    assert_eq!(joined(&one).len(), 8);
+    assert_eq!(joined(&one), joined(&two));
+}
+
+#[test]
 fn an_empty_have_gets_everything() {
     let one = Machine::new(0);
     one.save(&[asks(1, "a")], 0);
