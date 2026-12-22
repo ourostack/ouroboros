@@ -120,9 +120,6 @@ const VOICE_SENSE: &str = "voice";
 /// (the ring and a margin) and the trip to it.
 const VOICE_CALL_WAIT: Duration = Duration::from_secs(55);
 
-/// How far back `peek_session` reads a chat's sends.
-const PEEK_WINDOW_MS: u64 = 24 * 60 * 60 * 1000;
-
 /// A required, non-blank string argument.
 fn required_str<'v>(input: &'v Value, key: &str) -> Result<&'v str, String> {
     input[key]
@@ -288,8 +285,6 @@ impl DaemonTools {
         }
     }
 
-    /// `peek_session`: what was delivered to a session's chat lately, by which session, and
-    /// whether a turn is running there now.
     /// Records where a person is in time. Family may set anyone's; a Friend-trust turn only the
     /// zone of the person on the other side of its own 1:1 chat.
     fn set_time_zone(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
@@ -354,6 +349,8 @@ impl DaemonTools {
         Ok(out.to_string())
     }
 
+    /// `peek_session`: what was delivered to a session's chat, by which session, and whether a
+    /// turn is running there now.
     fn peek_session(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
         if ctx.trust < Trust::Family {
             return Err(format!(
@@ -365,12 +362,13 @@ impl DaemonTools {
         let session = crate::recorded_session_id(&self.bundle_root, session)
             .unwrap_or_else(|| session.to_string());
         let store = self.store.as_ref().ok_or("the store is not open")?;
-        let limit = input["limit"].as_u64().unwrap_or(5).clamp(1, 20) as u32;
+        let limit = input["limit"].as_u64().unwrap_or(5).max(1);
+        let offset = input["offset"].as_u64().unwrap_or(0);
         let now = self.clock.now_ms();
         let conv = session.split_once(':').map_or(session.as_str(), |(_, c)| c);
         let labels = crate::proprioception::now_board::Labels::new(store, &self.bundle_root);
         let sends: Vec<Value> = store
-            .sends_to(conv, now.saturating_sub(PEEK_WINDOW_MS), limit)
+            .sends_to(conv, limit, offset)
             .map_err(|e| e.to_string())?
             .into_iter()
             .map(|s| {
@@ -387,7 +385,7 @@ impl DaemonTools {
                 .find(|t| t.session_id == session)
                 .map(|t| json!({"for_s": now.saturating_sub(t.started_ms) / 1000, "steerable": t.steerable}))
         });
-        let last_rest = store.last_rests(now.saturating_sub(PEEK_WINDOW_MS))
+        let last_rest = store.last_rests(0)
             .map_err(|e| e.to_string())?
             .into_iter()
             .find(|r| r.session == session)
@@ -397,7 +395,7 @@ impl DaemonTools {
             "chat": labels.session(&session),
             "running": running,
             "last_rest": last_rest,
-            "sent_last_24h_newest_first": sends,
+            "sent_newest_first": sends,
         })
         .to_string())
     }
@@ -1168,13 +1166,14 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "peek_session",
-                "See what another chat was sent in the last day, newest first, which session sent each, why it last rested and whether a turn is running there now. Family trust.",
+                "See what another chat was sent, newest first, which session sent each, why it last rested and whether a turn is running there now. For older sends, raise `limit` or page with `offset`. Family trust.",
                 json!({
                     "type": "object",
                     "required": ["session"],
                     "properties": {
                         "session": {"type": "string", "description": "The session, as the now board names it."},
-                        "limit": {"type": "integer", "minimum": 1, "maximum": 20, "description": "How many sends; 5 by default."}
+                        "limit": {"type": "integer", "minimum": 1, "description": "How many sends; 5 by default."},
+                        "offset": {"type": "integer", "minimum": 0, "description": "How many of the newest sends to skip; 0 by default."}
                     }
                 }),
             )

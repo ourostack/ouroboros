@@ -1,0 +1,1 @@
+- `peek_session` now shows a chat's sends of any age and as many as the agent asks for. It used to stop at the last 24 hours and at 20 sends. It still returns 5 by default, and a new `offset` pages back through older ones. Its reason for last resting is no longer limited to the last day either. The result's `sent_last_24h_newest_first` is now `sent_newest_first`.

@@ -191,7 +191,7 @@ fn rest_ends_the_turn_and_other_sessions_can_see_why() {
     };
     let result: serde_json::Value = serde_json::from_str(content).unwrap();
     assert_eq!(result["last_rest"]["reason"], "already answered");
-    assert_eq!(result["sent_last_24h_newest_first"], json!([]));
+    assert_eq!(result["sent_newest_first"], json!([]));
 }
 
 #[test]
@@ -690,6 +690,58 @@ fn peek_shows_a_chats_recent_sends_and_who_sent_them() {
         out.contains("that chat's own turn") && !out.contains("elsewhere"),
         "{out}"
     );
+}
+
+#[test]
+fn peek_reaches_any_number_of_sends_of_any_age_and_pages_by_offset() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root)
+        .unwrap()
+        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+    let session = format!("imessage:{GROUP}");
+    let rest = TurnRequest::new(&session, r#"/tool rest {"reason":"listening"}"#);
+    d.run_turn(&rest, &SyntheticModel).unwrap();
+    // Sent in the same millisecond, so paging needs a stable order.
+    for n in 0..30 {
+        delivered(&d, &format!("notice:{n}"), GROUP, &format!("send {n}"));
+    }
+    clock.advance(30 * 24 * 60 * MIN);
+
+    let peek = |page: serde_json::Value| {
+        clock.advance(1); // An unkeyed turn is named by when it starts.
+        let mut input = json!({"session": session});
+        input
+            .as_object_mut()
+            .unwrap()
+            .extend(page.as_object().unwrap().clone());
+        let mut req = TurnRequest::new(
+            "imessage:chat-owner",
+            &format!("/tool peek_session {input}"),
+        );
+        req.trust = Trust::Family;
+        let model = Recording(Mutex::new(Vec::new()));
+        d.run_turn(&req, &model).unwrap();
+        let seen = model.0.lock().unwrap();
+        let ContentBlock::ToolResult { content, .. } = &seen[1].messages.last().unwrap().content[0]
+        else {
+            panic!()
+        };
+        let out: serde_json::Value = serde_json::from_str(content).unwrap();
+        assert_eq!(out["last_rest"]["reason"], "listening");
+        out["sent_newest_first"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["text"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    let newest_first: Vec<String> = (0..30).rev().map(|n| format!("send {n}")).collect();
+    assert_eq!(peek(json!({"limit": 100})), newest_first);
+    assert_eq!(peek(json!({})), newest_first[..5]);
+    assert_eq!(peek(json!({"offset": 5})), newest_first[5..10]);
+    assert_eq!(peek(json!({"limit": 25, "offset": 28})), newest_first[28..]);
 }
 
 /// A habit's turn as the scheduler runs it.
