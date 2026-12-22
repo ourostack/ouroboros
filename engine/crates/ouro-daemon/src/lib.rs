@@ -39,7 +39,6 @@ use crate::heart::scheduler::LiveHabitRunner;
 use crate::proprioception::peer_board;
 use crate::proprioception::receipts;
 use crate::proprioception::related::{Desk, Topic};
-use crate::providers::LaneExecutor;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use ouro_arc::{
@@ -2399,13 +2398,13 @@ impl Daemon {
         )?)
     }
 
-    /// Builds a [`LaneExecutor`] for `lane` using the daemon's credential manager, Copilot token
+    /// Builds the executor for `lane` using the daemon's credential manager, Copilot token
     /// exchange, and opt-in single-lane `providerFallback` chain.
     pub fn build_lane_executor(
         &self,
         lane: LaneName,
         lookup: &CredentialLookup,
-    ) -> Result<LaneExecutor> {
+    ) -> Result<Arc<dyn ModelExecutor>> {
         // A lane built later (see `lane_executors_for`) looks its credential up the same way.
         *self
             .lane_lookup

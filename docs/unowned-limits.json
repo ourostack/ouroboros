@@ -276,12 +276,6 @@
     "EXCHANGE_BODY_LIMIT": 1,
     "SEARCH_BODY_LIMIT": 1
   },
-  "engine/crates/ouro-providers/src/retry.rs": {
-    "RetryPolicy.max_retries": 1,
-    "RetryPolicy.max_delay_ms": 1,
-    "RetryPolicy.max_retry_after_ms": 1,
-    "RetryPolicy.max_elapsed_ms": 1
-  },
   "engine/crates/ouro-providers/src/transport.rs": {
     "TransportConfig.connect_timeout_ms": 1,
     "TransportConfig.read_timeout_ms": 1,

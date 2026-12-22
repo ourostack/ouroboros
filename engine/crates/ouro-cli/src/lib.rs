@@ -1552,7 +1552,7 @@ fn model_for(
         raw.zeroize();
     }
     match built {
-        Ok(exec) => Ok(exec.as_arc()),
+        Ok(exec) => Ok(exec),
         Err(DaemonError::CredentialRequired { provider }) => Err(Box::new(OutcomeBuilder::failed(
             &p.command,
             AxErrorShape {
