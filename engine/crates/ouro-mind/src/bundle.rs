@@ -103,6 +103,11 @@ pub struct ContextSettings {
     pub context_margin: u8,
     /// `maxTokens`: a window tighter than the model's.
     pub max_tokens: Option<usize>,
+    /// `nowBoardHours`: how far back the now board reads the other sessions.
+    pub now_board_hours: u64,
+    /// `nowBoardPerChat`: how many of a chat's newest messages the board shows whole. It counts
+    /// the rest and names where to read them.
+    pub now_board_per_chat: u64,
 }
 
 impl Default for ContextSettings {
@@ -110,6 +115,8 @@ impl Default for ContextSettings {
         Self {
             context_margin: crate::budget::DEFAULT_CONTEXT_MARGIN,
             max_tokens: None,
+            now_board_hours: 3,
+            now_board_per_chat: 3,
         }
     }
 }
@@ -487,7 +494,16 @@ const READ_KEYS: &[&str] = &[
     "smtp",
 ];
 /// Keys read inside `context`.
-const CONTEXT_KEYS: &[&str] = &["maxTokens", "max_tokens", "contextMargin", "context_margin"];
+const CONTEXT_KEYS: &[&str] = &[
+    "maxTokens",
+    "max_tokens",
+    "contextMargin",
+    "context_margin",
+    "nowBoardHours",
+    "now_board_hours",
+    "nowBoardPerChat",
+    "now_board_per_chat",
+];
 
 fn is_read_top_level(key: &str) -> bool {
     READ_KEYS.contains(&key)
@@ -581,9 +597,35 @@ fn parse_context(root: &Map<String, Value>, diags: &mut Vec<Diagnostic>) -> Cont
             }
         },
     };
+    let mut whole = |keys: [&str; 2], default: u64| {
+        match first_key(ctx, &keys) {
+        None => default,
+        Some(value) => value.as_u64().unwrap_or_else(|| {
+            let key = keys[0];
+            diags.push(Diagnostic::new(
+                Severity::Warning,
+                codes::CONTEXT_SETTINGS_INVALID,
+                format!("context.{key} must be a whole number (got {value}); {default} is used meanwhile"),
+                RepairActor::AgentRunnable,
+                format!("Set `context.{key}` in agent.json to a whole number, or remove it."),
+            ));
+            default
+        }),
+    }
+    };
+    let now_board_hours = whole(
+        ["nowBoardHours", "now_board_hours"],
+        defaults.now_board_hours,
+    );
+    let now_board_per_chat = whole(
+        ["nowBoardPerChat", "now_board_per_chat"],
+        defaults.now_board_per_chat,
+    );
     ContextSettings {
         context_margin,
         max_tokens,
+        now_board_hours,
+        now_board_per_chat,
     }
 }
 

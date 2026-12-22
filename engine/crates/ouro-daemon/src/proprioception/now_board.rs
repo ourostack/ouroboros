@@ -1,114 +1,176 @@
 //! Reads the "now" board ([`ouro_mind::now`]) every turn carries: the other sessions' turns in
-//! flight, the last thing sent to each chat in the past few hours, and the promises coming due.
+//! flight, what they said and decided lately, and the promises coming due.
 //!
 //! Everything comes from what turns and sends already write (`turn_attempts`,
 //! `side_effect_journal`, the promise records) and the daemon's live list of running turns, so a
 //! send is on every other session's board the moment it is delivered: no reflection or copying
-//! has to happen first. The current session is left off: its own history already holds it.
+//! has to happen first. A turn reads the board when it starts and the news before each later
+//! step, so two sessions running at once see each other's words without either one waiting. What
+//! a session already read is in its history, so it is not shown again, except the last thing each
+//! chat was sent. The current session's own chat and sends are left off: its history holds them.
 
 use crate::heart::obligations::{DUE_SOON_MS, PROMISE_KINDS, due_ms};
 use crate::local_time;
-use ouro_arc::{ArcStore, day_from_ms, lifecycle_open, record_due_ms, record_time_ms};
-use ouro_mind::now::{Due, Held, NowBoard, Rested, Sent, Working};
+use crate::proprioception::steering::Steering;
+use ouro_arc::{
+    ArcStore, Mark, MomentKind, Span, day_from_ms, lifecycle_open, record_due_ms, record_time_ms,
+};
+use ouro_core::Trust;
+use ouro_mind::now::{Due, Earlier, Held, NowBoard, Rested, Sent, Working};
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
-use ouro_sense_host::steer::ActiveTurn;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::Path;
 
-/// How far back the board looks for the last send to each chat.
-pub const SENT_WINDOW_MS: u64 = 3 * 60 * 60 * 1000;
 /// How far back a running turn's message is looked for.
 const RUNNING_WINDOW_MS: u64 = 6 * 60 * 60 * 1000;
 
-/// The board for a turn in `current_session` (answering `friend_id`, whose own promises its turn
-/// context already shows), given the turns running now.
-pub fn read_now_board(
-    arc: &ArcStore,
-    bundle_root: &Path,
-    active: &[ActiveTurn],
-    current_session: &str,
-    friend_id: Option<&str>,
-    now_ms: u64,
-) -> NowBoard {
-    let labels = Labels::new(arc, bundle_root);
-    let running = arc
-        .running_inbound(now_ms.saturating_sub(RUNNING_WINDOW_MS))
-        .unwrap_or_default();
-    let mut senders: Vec<(String, Option<String>)> = Vec::new();
-    let working = active
-        .iter()
-        .filter(|t| t.session_id != current_session)
-        .map(|t| {
-            let asked = running
-                .iter()
-                .find(|r| session_of(&r.transport, &r.payload).as_deref() == Some(&t.session_id));
-            let params = asked.map(|r| &r.payload["params"]);
-            senders.push((
-                t.transport.clone(),
-                params.and_then(|p| p["sender_external_id"].as_str().map(str::to_string)),
-            ));
-            Working {
-                session: t.session_id.clone(),
-                chat: labels.session(&t.session_id),
-                who: params.and_then(|p| {
-                    let ext = p["sender_external_id"].as_str()?;
-                    labels.person(&t.transport, ext)
-                }),
-                what: asked.and_then(|r| asked_text(&r.payload)),
-                running_ms: now_ms.saturating_sub(t.started_ms),
-            }
-        })
-        .collect();
-    let mut sent_sessions = Vec::new();
-    let sent = arc
-        .last_sends(now_ms.saturating_sub(SENT_WINDOW_MS))
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|s| {
-            let transport = if s.transport.is_empty() {
-                s.key.split(':').nth(1)?.to_string()
-            } else {
-                s.transport
-            };
-            let session = format!("{transport}:{}", s.conversation_id);
-            if session != current_session {
-                sent_sessions.push(session.clone());
-            }
-            (session != current_session).then(|| Sent {
-                chat: labels.session(&session),
-                by: labels.sender(&s.key),
-                text: s.text,
-                ago_ms: now_ms.saturating_sub(s.at_ms),
-            })
-        })
-        .collect();
-    let people = people_times(
-        arc,
-        bundle_root,
-        &senders,
-        &sent_sessions,
-        friend_id,
-        now_ms,
-    );
-    NowBoard {
-        working,
-        sent,
-        rested: arc
-            .last_rests(now_ms.saturating_sub(SENT_WINDOW_MS))
-            .unwrap_or_default()
+/// One session's view of the agent's other sessions.
+pub(crate) struct View<'a> {
+    pub arc: &'a ArcStore,
+    pub bundle_root: &'a Path,
+    pub steering: &'a Steering,
+    /// The session looking.
+    pub session: &'a str,
+    /// Whom its turn answers; their own promises are already in its turn context.
+    pub friend_id: Option<&'a str>,
+    pub trust: Trust,
+    /// How far back to read (`context.nowBoardHours`).
+    pub hours: u64,
+    /// How many of a chat's newest moments its board shows whole (`context.nowBoardPerChat`).
+    pub per_chat: u64,
+}
+
+impl View<'_> {
+    /// The board a turn starts with.
+    pub(crate) fn board(&self, now_ms: u64) -> NowBoard {
+        let Self {
+            arc,
+            bundle_root,
+            friend_id,
+            ..
+        } = *self;
+        let labels = Labels::new(arc, bundle_root);
+        let running = arc
+            .running_inbound(now_ms.saturating_sub(RUNNING_WINDOW_MS))
+            .unwrap_or_default();
+        let mut senders: Vec<(String, Option<String>)> = Vec::new();
+        let working = self
+            .steering
+            .active(None)
             .into_iter()
-            .filter(|r| r.session != current_session)
-            .take(ouro_mind::now::MAX_SENT)
-            .map(|r| Rested {
-                chat: labels.session(&r.session),
-                reason: r.reason,
-                ago_ms: now_ms.saturating_sub(r.at_ms),
+            .filter(|t| t.session_id != self.session)
+            .map(|t| {
+                let asked = running.iter().find(|r| {
+                    session_of(&r.transport, &r.payload).as_deref() == Some(&t.session_id)
+                });
+                let ext = asked
+                    .and_then(|r| r.payload["params"]["sender_external_id"].as_str())
+                    .map(str::to_string);
+                senders.push((t.transport.clone(), ext.clone()));
+                Working {
+                    chat: labels.session(&t.session_id),
+                    who: ext.and_then(|ext| labels.person(&t.transport, &ext)),
+                    what: asked.and_then(|r| asked_text(&r.payload)),
+                    running_ms: now_ms.saturating_sub(t.started_ms),
+                    session: t.session_id,
+                }
             })
-            .collect(),
-        due: due_promises(arc, friend_id, now_ms),
-        held: held(arc, bundle_root, now_ms),
-        people,
+            .collect();
+        let (said, sent_sessions) = self.said(now_ms, true);
+        NowBoard {
+            working,
+            due: due_promises(arc, friend_id, now_ms),
+            held: held(arc, bundle_root, now_ms),
+            people: people_times(
+                arc,
+                bundle_root,
+                &senders,
+                &sent_sessions,
+                friend_id,
+                now_ms,
+            ),
+            ..said
+        }
     }
+
+    /// What the other sessions said and decided since this one last looked, for its running turn.
+    pub(crate) fn news(&self, now_ms: u64) -> Option<String> {
+        self.said(now_ms, false).0.render_news()
+    }
+
+    /// The sends and rests this session has not seen, newest first, and the sessions sent to.
+    /// At a turn's `start`, a chat's older moments are counted, not quoted, and its last send is
+    /// there even when it has been seen.
+    fn said(&self, now_ms: u64, start: bool) -> (NowBoard, Vec<String>) {
+        let since = now_ms.saturating_sub(self.hours.saturating_mul(60 * 60 * 1000));
+        let mut moments = self
+            .arc
+            .timeline(&Span {
+                since: Some(Mark::at(since)),
+                own: true,
+                ..Span::default()
+            })
+            .unwrap_or_default();
+        moments.retain(|m| m.session != self.session && sender_of(&m.key) != Some(self.session));
+        let unseen = self.steering.look(self.session, &moments, since);
+        let labels = Labels::new(self.arc, self.bundle_root);
+        let mut board = NowBoard {
+            hours: self.hours,
+            gist: self.trust < Trust::Family,
+            ..NowBoard::default()
+        };
+        let per_chat = if start { self.per_chat } else { u64::MAX };
+        // Per chat: how many moments came by, whether one was a send, how many were only counted.
+        let mut chats: BTreeMap<String, (u64, bool, usize)> = BTreeMap::new();
+        for m in moments {
+            let ago_ms = now_ms.saturating_sub(m.at_ms);
+            let (nth, sent, counted) = chats.entry(m.session.clone()).or_default();
+            let new = unseen.contains(&m.key);
+            let whole = new && *nth < per_chat;
+            *nth += 1;
+            let last_send = m.kind == MomentKind::Sent && !std::mem::replace(sent, true) && start;
+            if m.kind == MomentKind::Sent && (whole || last_send) {
+                board.sent.push(Sent {
+                    chat: labels.session(&m.session),
+                    by: labels.sender(&m.key),
+                    text: m.text,
+                    ago_ms,
+                });
+            } else if whole {
+                board.rested.push(Rested {
+                    chat: labels.session(&m.session),
+                    reason: m.text,
+                    ago_ms,
+                });
+            } else if new {
+                *counted += 1;
+            }
+        }
+        board.earlier = chats
+            .iter()
+            .filter(|(_, (_, _, counted))| *counted > 0)
+            .map(|(session, (_, _, count))| Earlier {
+                chat: labels.session(session),
+                session: session.clone(),
+                count: *count,
+            })
+            .collect();
+        let sent_to = chats
+            .into_iter()
+            .filter(|(_, (_, sent, _))| *sent)
+            .map(|(session, _)| session)
+            .collect();
+        (board, sent_to)
+    }
+}
+
+/// The session a `send_message` key was sent from: `tool:send_message:<session>:<call id>:<digest>`,
+/// where the session itself may hold colons.
+fn sender_of(key: &str) -> Option<&str> {
+    key.strip_prefix("tool:send_message:")?
+        .rsplitn(3, ':')
+        .nth(2)
 }
 
 /// The one-shot tasks held for each person until they are up, soonest first: the turn that
@@ -235,7 +297,7 @@ impl<'a> Labels<'a> {
         }
     }
 
-    fn person(&self, transport: &str, external_id: &str) -> Option<String> {
+    pub(crate) fn person(&self, transport: &str, external_id: &str) -> Option<String> {
         self.friends.lookup(transport, external_id).map(|f| f.name)
     }
 
@@ -257,9 +319,7 @@ impl<'a> Labels<'a> {
 
     /// Who sent a message, from the key it was sent under.
     pub(crate) fn sender(&self, key: &str) -> String {
-        if let Some(rest) = key.strip_prefix("tool:send_message:") {
-            // `<session>:<call id>:<digest>`; the session itself may hold colons.
-            let session = rest.rsplitn(3, ':').nth(2).unwrap_or(rest);
+        if let Some(session) = sender_of(key) {
             return format!("{} via send_message", self.session(session));
         }
         match key.split(':').next() {

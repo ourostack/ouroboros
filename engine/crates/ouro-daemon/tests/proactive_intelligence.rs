@@ -830,18 +830,14 @@ fn sam_writes(daemon: &Daemon, key: &str, at_ms: u64) {
         .unwrap();
 }
 
-/// The now board a turn in an unrelated session sees.
-fn board(daemon: &Daemon, root: &Path, now_ms: u64) -> String {
-    ouro_daemon::proprioception::now_board::read_now_board(
-        &daemon.arc_store().unwrap(),
-        root,
-        &[],
-        "cli",
-        None,
-        now_ms,
-    )
-    .render()
-    .unwrap_or_default()
+/// The context a turn in an unrelated session sees, its now board included.
+fn board(daemon: &Daemon) -> String {
+    static LOOKS: AtomicUsize = AtomicUsize::new(0);
+    let model = CountingModel::new();
+    let mut req = TurnRequest::new("cli", "hi");
+    req.inbound_key = Some(format!("look-{}", LOOKS.fetch_add(1, Ordering::SeqCst)));
+    daemon.run_turn(&req, &*model).unwrap();
+    model.prompts().remove(0)
 }
 
 #[test]
@@ -894,7 +890,7 @@ fn a_message_held_for_someone_asleep_goes_out_the_moment_they_write() {
     for not_held in [&alarm, &other, &weekend] {
         assert!(not_held.get("held_for").is_none(), "{not_held}");
     }
-    let waiting = board(&daemon, &root, clock.now_ms());
+    let waiting = board(&daemon);
     assert!(
         waiting.contains(
             "- held for Sam Rivera: 1 item (the morning news); they go out when Sam Rivera is \
@@ -927,7 +923,7 @@ fn a_message_held_for_someone_asleep_goes_out_the_moment_they_write() {
     let woke = at("2026-12-10T13:16:00Z");
     advance_to(&clock, woke);
     sam_writes(&daemon, "imessage:sam-2", woke);
-    let answering = board(&daemon, &root, woke);
+    let answering = board(&daemon);
     assert!(
         answering.contains(
             "- held for Sam Rivera: 1 item (the morning news); going out now that Sam Rivera is \
@@ -951,7 +947,7 @@ fn a_message_held_for_someone_asleep_goes_out_the_moment_they_write() {
         next_run(&daemon, &task_id(&weekend)),
         Some(at("2026-12-12T17:00:00Z"))
     );
-    let after = board(&daemon, &root, clock.now_ms());
+    let after = board(&daemon);
     assert!(
         !after.contains("held for"),
         "nothing is held once the news is out: {after}"
@@ -1006,7 +1002,7 @@ fn a_task_with_no_chat_is_held_for_the_owner_and_goes_out_when_they_write_in_qui
         )
         .unwrap();
     assert!(
-        board(&daemon, &root, clock.now_ms())
+        board(&daemon)
             .contains("- held for Ari: 1 item (morning-batch); they go out when Ari is back"),
     );
 

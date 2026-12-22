@@ -784,7 +784,11 @@ fn a_send_into_a_running_turns_conversation_reaches_that_turn_before_it_answers(
         })
         .unwrap_or_else(|| panic!("the running turn never saw the link: {requests:?}"));
     let shown = serde_json::to_string(&answering.messages).unwrap();
-    assert!(!shown.contains("lunch at 1"), "{shown}");
+    assert_eq!(shown.matches("lunch at 1").count(), 1, "{shown}");
+    assert!(
+        shown.contains(ouro_mind::now::NEWS_PREFIX) && shown.contains("to imessage:chat-11 by"),
+        "the other chat's message is news here, not a send to this chat: {shown}"
+    );
     drop(requests);
 
     let history = serde_json::to_string(&world.history("imessage:chat-10")).unwrap();

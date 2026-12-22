@@ -1,20 +1,13 @@
-//! The "now" board: a few lines in every turn's context about what the agent's other sessions
-//! are doing, so separate sessions act as one being. It names the other turns in flight, the
-//! last thing sent to each chat lately, and the promises coming due. The daemon reads it from its
-//! journals; this module only renders it.
+//! The "now" board: what the agent's other sessions are doing, in every turn's context and again
+//! between its steps, so separate sessions act as one being. It names the other turns in flight,
+//! what each chat was sent, and the promises coming due. The daemon reads it from its journals;
+//! this module only renders it.
 
 use crate::prompt::neutralize_turn_context_tags;
 
-/// Most turns in flight shown.
-pub const MAX_WORKING: usize = 3;
-/// Most chats whose last send is shown.
-pub const MAX_SENT: usize = 4;
-/// Most promises shown.
-pub const MAX_DUE: usize = 3;
-/// Most people whose local time is shown.
-pub const MAX_PEOPLE: usize = 3;
-/// Most characters of quoted text on one line; longer text is cut and ends in `…`.
-pub const QUOTE_CHARS: usize = 120;
+/// How much of another session's words a turn below Family trust sees. The people it answers
+/// aren't the ones those words were for, so it gets the gist; a Family turn reads them whole.
+pub const GIST_CHARS: usize = 120;
 
 /// Another session's turn running now.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,7 +23,7 @@ pub struct Working {
     pub running_ms: u64,
 }
 
-/// The last message delivered to a chat.
+/// A message delivered to a chat.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sent {
     pub chat: String,
@@ -67,6 +60,15 @@ pub struct Held {
     pub up: bool,
 }
 
+/// Older messages in a chat that the board counts instead of quoting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Earlier {
+    pub chat: String,
+    /// The session `peek_session` takes.
+    pub session: String,
+    pub count: usize,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NowBoard {
     pub working: Vec<Working>,
@@ -76,6 +78,11 @@ pub struct NowBoard {
     pub held: Vec<Held>,
     /// The people the board mentions, in their own time: `Sam: Sun 20 Dec 6:30am, morning, ...`.
     pub people: Vec<String>,
+    pub earlier: Vec<Earlier>,
+    /// How far back the board reads, in hours.
+    pub hours: u64,
+    /// Cut other sessions' words to [`GIST_CHARS`].
+    pub gist: bool,
 }
 
 impl NowBoard {
@@ -92,11 +99,12 @@ impl NowBoard {
         if self.is_empty() {
             return None;
         }
-        let mut out = vec![
-            "now (your other sessions; you are one being, so don't repeat or contradict them):"
-                .to_string(),
-        ];
-        for w in self.working.iter().take(MAX_WORKING) {
+        let mut out = vec![format!(
+            "now (your other sessions, last {}h; you are one being, so keep what they promised and \
+             don't repeat or contradict them; peek_session reads any other window):",
+            self.hours
+        )];
+        for w in &self.working {
             let mut line = format!(
                 "- in flight {}: {} (session {})",
                 ago(w.running_ms),
@@ -107,38 +115,30 @@ impl NowBoard {
                 line.push_str(&format!(", answering {}", clean(who)));
             }
             if let Some(what) = &w.what {
-                line.push_str(&format!(": \"{}\"", quote(what)));
+                line.push_str(&format!(": \"{}\"", self.quote(what)));
             }
             out.push(line);
         }
-        for s in self.sent.iter().take(MAX_SENT) {
+        out.extend(self.said());
+        for e in &self.earlier {
             out.push(format!(
-                "- sent {} ago to {} by {}: \"{}\"",
-                ago(s.ago_ms),
-                clean(&s.chat),
-                clean(&s.by),
-                quote(&s.text)
+                "- {} earlier in {}: peek_session {{\"session\": \"{}\"}}",
+                e.count,
+                clean(&e.chat),
+                clean(&e.session)
             ));
         }
-        for r in self.rested.iter().take(MAX_SENT) {
-            out.push(format!(
-                "- rested in {} {} ago: {}",
-                clean(&r.chat),
-                ago(r.ago_ms),
-                quote(&r.reason)
-            ));
-        }
-        for d in self.due.iter().take(MAX_DUE) {
+        for d in &self.due {
             let when = if d.overdue { "overdue since" } else { "due" };
             out.push(format!(
                 "- promise {when} {}: {} [{}]",
                 d.day,
-                quote(&d.title),
+                clean(&d.title),
                 clean(&d.id)
             ));
         }
         for h in &self.held {
-            let titles: Vec<String> = h.titles.iter().take(MAX_DUE).map(|t| quote(t)).collect();
+            let titles: Vec<String> = h.titles.iter().map(|t| clean(t)).collect();
             let who = clean(&h.person);
             let when = if h.up {
                 format!("going out now that {who} is back")
@@ -154,12 +154,60 @@ impl NowBoard {
                 titles.join("; ")
             ));
         }
-        for p in self.people.iter().take(MAX_PEOPLE) {
+        for p in &self.people {
             out.push(format!("- {}", clean(p)));
         }
         Some(out.join("\n"))
     }
+
+    /// What the other sessions sent and why they rested, for a turn already running: `None` when
+    /// there is nothing on it.
+    pub fn render_news(&self) -> Option<String> {
+        let said = self.said();
+        (!said.is_empty()).then(|| {
+            format!(
+                "{NEWS_PREFIX} your other sessions did this since your last step; keep what they \
+                 promised and don't repeat or contradict them:\n{}",
+                said.join("\n")
+            )
+        })
+    }
+
+    fn said(&self) -> Vec<String> {
+        let sent = self.sent.iter().map(|s| {
+            format!(
+                "- sent {} ago to {} by {}: \"{}\"",
+                ago(s.ago_ms),
+                clean(&s.chat),
+                clean(&s.by),
+                self.quote(&s.text)
+            )
+        });
+        let rested = self.rested.iter().map(|r| {
+            format!(
+                "- rested in {} {} ago: {}",
+                clean(&r.chat),
+                ago(r.ago_ms),
+                self.quote(&r.reason)
+            )
+        });
+        sent.chain(rested).collect()
+    }
+
+    /// Another session's words on one line, whole unless this board gives the [`Self::gist`].
+    fn quote(&self, s: &str) -> String {
+        let flat = clean(s);
+        if !self.gist || flat.chars().count() <= GIST_CHARS {
+            return flat;
+        }
+        let mut cut: String = flat.chars().take(GIST_CHARS - 1).collect();
+        cut.push('…');
+        cut
+    }
 }
+
+/// How the news a running turn gets between steps starts.
+pub const NEWS_PREFIX: &str = "[harness: now]";
 
 /// `5m`, `2h`, `3d`: how long, coarse.
 pub fn ago(ms: u64) -> String {
@@ -178,17 +226,6 @@ fn clean(s: &str) -> String {
     neutralize_turn_context_tags(&flat).into_owned()
 }
 
-/// [`clean`], cut to [`QUOTE_CHARS`].
-fn quote(s: &str) -> String {
-    let flat = clean(s);
-    if flat.chars().count() <= QUOTE_CHARS {
-        return flat;
-    }
-    let mut cut: String = flat.chars().take(QUOTE_CHARS - 1).collect();
-    cut.push('…');
-    cut
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -199,9 +236,8 @@ mod tests {
     }
 
     #[test]
-    fn renders_each_kind_in_one_bounded_line() {
+    fn renders_each_kind_in_one_line_and_gives_a_low_trust_turn_the_gist() {
         let board = NowBoard {
-            rested: vec![],
             working: vec![Working {
                 session: "imessage:g1".into(),
                 chat: "imessage group \"Book club\"".into(),
@@ -229,8 +265,8 @@ mod tests {
                     overdue: true,
                 },
             ],
-            held: Vec::new(),
-            people: Vec::new(),
+            gist: true,
+            ..Default::default()
         };
         let text = board.render().unwrap();
         let lines: Vec<&str> = text.lines().collect();
@@ -266,7 +302,7 @@ mod tests {
         assert_eq!(
             lines[1..],
             [
-                "- held for Ari: 4 items (t1; t2; t3); they go out when Ari is back, or at their time",
+                "- held for Ari: 4 items (t1; t2; t3; t4); they go out when Ari is back, or at their time",
                 "- held for Sam: 1 item (t1); going out now that Sam is back",
             ],
             "{text}"
@@ -274,18 +310,29 @@ mod tests {
     }
 
     #[test]
-    fn caps_each_section_and_says_time_coarsely() {
+    fn quotes_every_send_whole_and_says_time_coarsely() {
+        let promise = format!("{} I'll send the joint text on iMessage", "x".repeat(3000));
         let sent = |i: u64| Sent {
             chat: format!("c{i}"),
             by: "s".into(),
-            text: "t".into(),
+            text: promise.clone(),
             ago_ms: i,
         };
         let board = NowBoard {
             sent: (0..10).map(sent).collect(),
+            hours: 3,
             ..Default::default()
         };
-        assert_eq!(board.render().unwrap().lines().count(), 1 + MAX_SENT);
+        let text = board.render().unwrap();
+        assert_eq!(text.matches(&promise).count(), 10);
+        assert!(
+            text.starts_with("now (your other sessions, last 3h;"),
+            "{text}"
+        );
+        let news = board.render_news().unwrap();
+        assert!(news.starts_with(NEWS_PREFIX), "{news}");
+        assert_eq!(news.matches(&promise).count(), 10);
+        assert_eq!(NowBoard::default().render_news(), None);
         assert_eq!(ago(30_000), "<1m");
         assert_eq!(ago(3 * 3_600_000), "3h");
         assert_eq!(ago(3 * 86_400_000), "3d");

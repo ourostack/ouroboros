@@ -1154,7 +1154,12 @@ fn a_manual_heartbeat_can_end_in_one_recorded_rest() {
         .unwrap();
     let messages: Vec<ouro_core::Message> = serde_json::from_str(&history).unwrap();
     assert_eq!(messages[1].tool_uses()[0].1, "rest");
-    assert_eq!(store.last_rests(0).unwrap()[0].session, "habit:heartbeat");
+    let rested = store.timeline(&Default::default()).unwrap();
+    assert!(
+        rested
+            .iter()
+            .any(|m| m.kind == ouro_arc::MomentKind::Rested && m.session == "habit:heartbeat")
+    );
 }
 
 #[test]

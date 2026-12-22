@@ -265,6 +265,22 @@ fn an_invalid_context_margin_falls_back_to_the_default_with_an_error() {
 }
 
 #[test]
+fn the_now_board_reads_what_the_agent_sets() {
+    let mut a = agent_json();
+    a["context"] = json!({"nowBoardHours": 12, "nowBoardPerChat": 40});
+    let (_d, b) = bundle_with(a);
+    let ctx = &b.agent.context;
+    assert_eq!((ctx.now_board_hours, ctx.now_board_per_chat), (12, 40));
+
+    let mut a = agent_json();
+    a["context"] = json!({"nowBoardHours": "all day", "nowBoardPerChat": -1});
+    let (_d, b) = bundle_with(a);
+    assert!(b.diagnostic(codes::CONTEXT_SETTINGS_INVALID).is_some());
+    let ctx = &b.agent.context;
+    assert_eq!((ctx.now_board_hours, ctx.now_board_per_chat), (3, 3));
+}
+
+#[test]
 fn defaults_apply_without_context_and_provider_fallback_is_opt_in() {
     let mut a = agent_json();
     a.as_object_mut().unwrap().remove("context");

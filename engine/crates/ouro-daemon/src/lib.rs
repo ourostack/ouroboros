@@ -4077,19 +4077,47 @@ impl Daemon {
             && req.transport.as_deref() != Some("subagent")
             && let Some(arc) = arc_ref
         {
-            for text in proprioception::inner::shared_now(
-                arc,
-                self.bundle().root(),
-                &self.active_turns(None),
-                &self.canonical_session(&req.session),
-                friend,
-                None,
-                self.clock.now_ms(),
-            ) {
+            let session = self.canonical_session(&req.session);
+            let view = self.view(req, arc, &session);
+            for text in proprioception::inner::shared_now(&view, None, self.clock.now_ms()) {
                 push_line(&mut evidence, &self.redactor.redact(&text));
             }
         }
         evidence
+    }
+
+    /// What the turn `req` runs, in canonical `session`, sees of the agent's other sessions.
+    fn view<'a>(
+        &'a self,
+        req: &'a TurnRequest,
+        arc: &'a ArcStore,
+        session: &'a str,
+    ) -> proprioception::now_board::View<'a> {
+        proprioception::now_board::View {
+            arc,
+            bundle_root: self.bundle().root(),
+            steering: &self.steering,
+            session,
+            friend_id: req
+                .friend_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            trust: req.trust,
+            hours: self.bundle().agent.context.now_board_hours,
+            per_chat: self.bundle().agent.context.now_board_per_chat,
+        }
+    }
+
+    /// What the agent's other sessions said since the running turn `req` last looked. A sub-agent
+    /// works on its parent's task; the parent's turn hears it.
+    fn news(&self, req: &TurnRequest, arc: &ArcStore) -> Option<String> {
+        if req.transport.as_deref() == Some("subagent") {
+            return None;
+        }
+        self.view(req, arc, &req.session)
+            .news(self.clock.now_ms())
+            .map(|text| self.redactor.redact(&text))
     }
 
     /// friends' picture of the room this turn happened in, when the bundle runs a `friends` server.
@@ -4654,15 +4682,10 @@ impl Daemon {
         // Only an admitted habit consumes a reading. A blocked turn or approval replay
         // must not advance the baseline or claim to have shown a notice.
         if let Some(provider) = inner_model {
-            for text in proprioception::inner::shared_now(
-                &shared.arc,
-                self.bundle().root(),
-                &self.active_turns(None),
-                &req.session,
-                None,
-                Some(provider),
-                self.clock.now_ms(),
-            ) {
+            let view = self.view(req, &shared.arc, &req.session);
+            for text in
+                proprioception::inner::shared_now(&view, Some(provider), self.clock.now_ms())
+            {
                 push_line(&mut evidence, &self.redactor.redact(&text));
             }
         }
@@ -4728,10 +4751,12 @@ impl Daemon {
         let mut checkpoint = |history: &[Message]| {
             self.checkpoint_history(&req.session, &stored(looped.saved(history)), &history_gen)
         };
+        let mut news = || self.news(req, &shared.arc);
         let observer = TurnObserver {
             // Reborrowed so the observer's lifetime can be the local checkpoint's.
             on_delta: on_delta.map(|cb| -> &mut dyn FnMut(&str) { cb }),
             on_step_complete: Some(&mut checkpoint),
+            news: Some(&mut news),
         };
         let outcome = run_turn_observed(&deps, &cfg, &mut history, user_message, observer);
         ouro_core::turn::turn_end(&deps, &cfg, sense, &outcome);
@@ -5160,9 +5185,10 @@ impl Daemon {
                 }
             }
         };
+        let mut news = || self.news(req, &shared.arc);
         let observer = TurnObserver {
-            on_delta: None,
-            on_step_complete: None,
+            news: Some(&mut news),
+            ..TurnObserver::default()
         };
         let resume = resume_turn_durable(
             &deps,

@@ -1828,6 +1828,12 @@ impl HabitRunner for LiveHabitRunner {
             return Err(format!("habit `{habit_id}` is already running"));
         };
 
+        // What other sessions told this one while it was idle.
+        crate::outbound_record::drain_pending_with_store(
+            self.bundle.root(),
+            &self.store,
+            &session,
+        )?;
         let hist_path = self.history_path(&session);
         let loaded = load_session_history_authoritative(&self.store, &session, &hist_path)?;
         let mut history: Vec<Message> = loaded.messages;
@@ -1882,12 +1888,18 @@ impl HabitRunner for LiveHabitRunner {
             format_utc_iso8601(now_ms),
             format_trust(trust)
         );
+        let view = crate::proprioception::now_board::View {
+            arc: &self.store,
+            bundle_root: self.bundle.root(),
+            steering: &self.steering,
+            session: &session,
+            friend_id: None,
+            trust,
+            hours: self.bundle.agent.context.now_board_hours,
+            per_chat: self.bundle.agent.context.now_board_per_chat,
+        };
         for text in crate::proprioception::inner::shared_now(
-            &self.store,
-            self.bundle.root(),
-            &self.steering.active(None),
-            &session,
-            None,
+            &view,
             (lane == LaneName::Inner).then_some(model.as_ref()),
             now_ms,
         ) {
@@ -1962,9 +1974,14 @@ impl HabitRunner for LiveHabitRunner {
                 );
             }
         };
+        let mut news = || {
+            view.news(self.clock.now_ms())
+                .map(|text| self.redactor.redact(&text))
+        };
         let observer = TurnObserver {
             on_delta: None,
             on_step_complete: Some(&mut checkpoint),
+            news: Some(&mut news),
         };
         let outcome = run_turn_observed(
             &deps,

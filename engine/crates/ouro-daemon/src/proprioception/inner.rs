@@ -3,7 +3,7 @@
 pub(crate) mod fix;
 
 use crate::heart::obligations::{PROMISE_KINDS, due_ms, unkept};
-use crate::proprioception::now_board::read_now_board;
+use crate::proprioception::now_board::View;
 use ouro_arc::{
     ArcStore, JobStatus, KIND_HABITS, OwedChat, extract_habit_status, lifecycle_open,
     record_due_ms, record_time_ms,
@@ -23,22 +23,18 @@ const TOKEN_SOON_MS: u64 = 5 * 60 * 1000;
 const DISK_LOW_PERCENT: u64 = 10;
 
 pub(crate) fn shared_now(
-    arc: &ArcStore,
-    bundle_root: &Path,
-    active: &[ActiveTurn],
-    session: &str,
-    friend_id: Option<&str>,
+    view: &View<'_>,
     inner: Option<&dyn ModelExecutor>,
     now_ms: u64,
 ) -> Vec<String> {
-    let board = read_now_board(arc, bundle_root, active, session, friend_id, now_ms);
+    let board = view.board(now_ms);
     let body = inner.map(|model| {
         sense(
-            arc,
-            bundle_root,
-            active,
-            session,
-            disk_of(bundle_root),
+            view.arc,
+            view.bundle_root,
+            &view.steering.active(None),
+            view.session,
+            disk_of(view.bundle_root),
             model.cached_token_expiry_ms(),
             now_ms,
         )

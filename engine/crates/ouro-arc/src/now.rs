@@ -1,6 +1,6 @@
-//! What every session needs to see of the others: the turns in flight and the last thing sent to
-//! each chat. Read straight from the journals the turns and sends already write, so nothing has
-//! to be copied anywhere for a session to know what another one just did.
+//! What every session needs to see of the others: the turns in flight and what each session was
+//! sent, received and rested on. Read straight from the journals the turns and sends already
+//! write, so nothing has to be copied anywhere for a session to know what another one just did.
 
 use crate::error::Result;
 use crate::store::ArcStore;
@@ -8,22 +8,63 @@ use crate::util::to_i64;
 use rusqlite::params;
 use serde_json::Value;
 
-/// The last delivered message in one chat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MomentKind {
+    /// A message delivered to the session's chat.
+    Sent,
+    /// A message that arrived in the session.
+    Received,
+    /// The session's turn ended on a decision to say nothing.
+    Rested,
+}
+
+/// One thing that happened in a session.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LastSend {
-    pub transport: String,
-    pub conversation_id: String,
-    /// The side-effect key it was sent under: it names the session that sent it.
+pub struct Moment {
+    pub kind: MomentKind,
+    /// The journal key it was recorded under. A send's names the session that sent it.
     pub key: String,
+    /// The transport's id for the message, where it gave one.
+    pub message_id: Option<String>,
+    pub session: String,
+    /// The sender's id on the transport, for a received message.
+    pub sender: Option<String>,
+    /// What was said, or the reason for a rest. A message that is only files says how many.
     pub text: String,
     pub at_ms: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LastRest {
-    pub session: String,
-    pub reason: String,
+/// A point in the timeline: a time, or one moment in it. Two moments in the same millisecond
+/// stay apart, so paging from one never skips or repeats the other.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Mark {
     pub at_ms: u64,
+    /// The moment's journal key; empty for a plain time.
+    pub key: String,
+}
+
+impl Mark {
+    pub fn at(at_ms: u64) -> Self {
+        Self {
+            at_ms,
+            key: String::new(),
+        }
+    }
+}
+
+/// Which part of the timeline to read; the default is all of it.
+#[derive(Debug, Clone, Default)]
+pub struct Span<'a> {
+    /// One session's moments, or every session's.
+    pub session: Option<&'a str>,
+    /// From this mark on, itself included.
+    pub since: Option<Mark>,
+    /// Up to this mark, itself left out.
+    pub until: Option<Mark>,
+    /// Leaves out received messages: only what the agent said or decided.
+    pub own: bool,
+    /// The newest this many; all of them when `None`.
+    pub limit: Option<u64>,
 }
 
 /// An inbound message whose turn is marked running, newest first.
@@ -35,25 +76,49 @@ pub struct RunningInbound {
     pub started_ms: u64,
 }
 
-const LAST_SENDS_SQL: &str = "\
-SELECT j.idempotency_key, json_extract(p.payload, '$.transport'),
-       json_extract(p.payload, '$.conversation_id'), json_extract(p.payload, '$.text'),
-       coalesce(j.resolved_at_ms, j.attempted_at_ms)
-FROM side_effect_journal j JOIN side_effect_payloads p ON p.idempotency_key = j.idempotency_key
-WHERE j.action = 'sense.outbound' AND j.status = 'receipt' AND j.attempted_at_ms >= ?1
-  AND json_extract(p.payload, '$.conversation_id') IS NOT NULL
-  AND trim(coalesce(json_extract(p.payload, '$.text'), '')) <> ''
-ORDER BY j.attempted_at_ms DESC";
+const TIMELINE_SQL: &str = "\
+WITH moments AS (
+  SELECT j.action AS kind, j.idempotency_key AS key,
+         json_extract(j.receipt, '$.external_message_id') AS message_id,
+         coalesce(json_extract(p.payload, '$.transport') || ':'
+                  || json_extract(p.payload, '$.conversation_id'),
+                  json_extract(j.receipt, '$.session')) AS session,
+         NULL AS sender,
+         coalesce(json_extract(p.payload, '$.text'), json_extract(j.receipt, '$.reason')) AS text,
+         json_array_length(p.payload, '$.attachments') AS files,
+         coalesce(j.resolved_at_ms, j.attempted_at_ms) AS at
+  FROM side_effect_journal j LEFT JOIN side_effect_payloads p USING (idempotency_key)
+  WHERE j.action IN ('sense.outbound', 'rest') AND j.status = 'receipt'
+    AND coalesce(j.resolved_at_ms, j.attempted_at_ms) BETWEEN ?2 AND ?4
+  UNION ALL
+  SELECT 'received', idempotency_key, json_extract(payload, '$.params.transport_meta.message_id'),
+         coalesce(json_extract(payload, '$.session'),
+                  coalesce(json_extract(payload, '$.params.transport'), transport) || ':'
+                  || json_extract(payload, '$.params.conversation_id')),
+         json_extract(payload, '$.params.sender_external_id'),
+         coalesce((SELECT group_concat(json_extract(b.value, '$.text'), ' ')
+                   FROM json_each(payload, '$.params.content_blocks') b
+                   WHERE json_extract(b.value, '$.kind') = 'text'),
+                  json_extract(payload, '$.message')),
+         json_array_length(payload, '$.params.attachments'), received_at_ms
+  FROM inbound_journal WHERE NOT ?6 AND received_at_ms BETWEEN ?2 AND ?4
+)
+SELECT kind, key, message_id, session, sender,
+       coalesce(nullif(trim(text), ''), '[' || files || ' attached]') AS said, at
+FROM moments
+WHERE session IS NOT NULL AND (?1 IS NULL OR session = ?1)
+  AND (nullif(trim(text), '') IS NOT NULL OR files > 0)
+  AND (at, key) >= (?2, ?3) AND (at, key) < (?4, ?5)
+ORDER BY at DESC, key DESC LIMIT ?7";
 
-const CHAT_SENDS_SQL: &str = "\
-SELECT j.idempotency_key, json_extract(p.payload, '$.transport'),
-       json_extract(p.payload, '$.conversation_id'), json_extract(p.payload, '$.text'),
-       coalesce(j.resolved_at_ms, j.attempted_at_ms)
-FROM side_effect_journal j JOIN side_effect_payloads p ON p.idempotency_key = j.idempotency_key
-WHERE j.action = 'sense.outbound' AND j.status = 'receipt'
-  AND json_extract(p.payload, '$.conversation_id') = ?1
-  AND trim(coalesce(json_extract(p.payload, '$.text'), '')) <> ''
-ORDER BY j.attempted_at_ms DESC, j.rowid DESC LIMIT ?2 OFFSET ?3";
+const MARK_SQL: &str = "\
+SELECT at, key FROM (
+  SELECT coalesce(resolved_at_ms, attempted_at_ms) AS at, idempotency_key AS key FROM side_effect_journal
+  WHERE idempotency_key = ?1 OR json_extract(receipt, '$.external_message_id') = ?1
+  UNION ALL
+  SELECT received_at_ms, idempotency_key FROM inbound_journal
+  WHERE idempotency_key = ?1 OR json_extract(payload, '$.params.transport_meta.message_id') = ?1
+) ORDER BY at LIMIT 1";
 
 const RUNNING_SQL: &str = "\
 SELECT i.transport, i.payload, t.last_started_ms
@@ -68,63 +133,61 @@ WHERE transport = ?1 AND json_extract(payload, '$.params.conversation_id') = ?2
 ORDER BY seq DESC LIMIT 1";
 
 impl ArcStore {
-    /// Newest rest per session, newest first. A reaction never appears among text sends.
-    pub fn last_rests(&self, since_ms: u64) -> Result<Vec<LastRest>> {
-        let since = to_i64(since_ms, "since_ms")?;
+    /// What `span` covers, newest first.
+    pub fn timeline(&self, span: &Span<'_>) -> Result<Vec<Moment>> {
+        let since = span.since.clone().unwrap_or_else(|| Mark::at(0));
+        let until = span
+            .until
+            .clone()
+            .unwrap_or_else(|| Mark::at(i64::MAX as u64));
+        // SQLite reads a negative limit as none.
+        let limit = span
+            .limit
+            .map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX));
         self.read_transaction(|tx| {
-            let mut stmt = tx.conn().prepare(
-                "SELECT json_extract(receipt, '$.session'), json_extract(receipt, '$.reason'), attempted_at_ms \
-                 FROM side_effect_journal WHERE action = 'rest' AND status = 'receipt' \
-                 AND attempted_at_ms >= ?1 ORDER BY attempted_at_ms DESC, rowid DESC"
+            let mut stmt = tx.conn().prepare(TIMELINE_SQL)?;
+            let rows = stmt.query_map(
+                params![
+                    span.session,
+                    to_i64(since.at_ms, "since")?,
+                    since.key,
+                    to_i64(until.at_ms, "until")?,
+                    until.key,
+                    span.own,
+                    limit
+                ],
+                |r| {
+                    Ok(Moment {
+                        kind: match r.get::<_, String>(0)?.as_str() {
+                            "received" => MomentKind::Received,
+                            "rest" => MomentKind::Rested,
+                            _ => MomentKind::Sent,
+                        },
+                        key: r.get(1)?,
+                        message_id: r.get(2)?,
+                        session: r.get(3)?,
+                        sender: r.get(4)?,
+                        text: r.get(5)?,
+                        at_ms: u64::try_from(r.get::<_, i64>(6)?).unwrap_or(0),
+                    })
+                },
             )?;
-            let mut seen = std::collections::HashSet::new();
-            let mut rests = Vec::new();
-            let mut rows = stmt.query(params![since])?;
-            while let Some(row) = rows.next()? {
-                let session: String = row.get(0)?;
-                if seen.insert(session.clone()) {
-                    rests.push(LastRest {
-                        session,
-                        reason: row.get(1)?,
-                        at_ms: u64::try_from(row.get::<_, i64>(2)?).unwrap_or(0),
-                    });
-                }
-            }
-            Ok(rests)
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
         })
     }
 
-    /// The newest delivered message in each chat sent to since `since_ms`, newest first.
-    pub fn last_sends(&self, since_ms: u64) -> Result<Vec<LastSend>> {
-        let since = to_i64(since_ms, "since_ms")?;
-        self.transaction(|tx| {
-            let mut stmt = tx.conn().prepare(LAST_SENDS_SQL)?;
-            let rows = stmt
-                .query_map(params![since], send_row)?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            let mut seen = std::collections::HashSet::new();
-            Ok(rows
-                .into_iter()
-                .filter(|s| seen.insert((s.transport.clone(), s.conversation_id.clone())))
-                .collect())
-        })
-    }
-
-    /// Up to `limit` messages delivered to `conversation_id`, newest first, after skipping the
-    /// newest `offset`.
-    pub fn sends_to(
-        &self,
-        conversation_id: &str,
-        limit: u64,
-        offset: u64,
-    ) -> Result<Vec<LastSend>> {
-        let (limit, offset) = (to_i64(limit, "limit")?, to_i64(offset, "offset")?);
-        self.transaction(|tx| {
-            let mut stmt = tx.conn().prepare(CHAT_SENDS_SQL)?;
-            let rows = stmt
-                .query_map(params![conversation_id, limit, offset], send_row)?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            Ok(rows)
+    /// Where the message or journal key `id` sits in the timeline.
+    pub fn mark_of(&self, id: &str) -> Result<Option<Mark>> {
+        self.read_transaction(|tx| {
+            let mut stmt = tx.conn().prepare(MARK_SQL)?;
+            let mut rows = stmt.query(params![id])?;
+            Ok(match rows.next()? {
+                Some(row) => Some(Mark {
+                    at_ms: u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0),
+                    key: row.get(1)?,
+                }),
+                None => None,
+            })
         })
     }
 
@@ -251,16 +314,6 @@ impl ArcStore {
             })
         })
     }
-}
-
-fn send_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LastSend> {
-    Ok(LastSend {
-        key: r.get(0)?,
-        transport: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
-        conversation_id: r.get(2)?,
-        text: r.get(3)?,
-        at_ms: u64::try_from(r.get::<_, i64>(4)?).unwrap_or(0),
-    })
 }
 
 const PREVIOUS_MESSAGE_SQL: &str = "SELECT received_at_ms, transport,

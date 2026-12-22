@@ -5,10 +5,11 @@
 
 use crate::OwnTurn;
 use crate::nerves::surface_usage::LedgerSink;
+use ouro_arc::Moment;
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_host::host::Host;
 use ouro_sense_host::steer::{ActiveTurn, SteerError, SteerReceipt};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 pub struct Steering {
@@ -16,6 +17,9 @@ pub struct Steering {
     own: Mutex<HashMap<String, OwnTurn>>,
     sense_host: Arc<Mutex<Option<Host>>>,
     sink: Arc<LedgerSink>,
+    /// What each session has read of the others: journal keys, and when each happened. Kept in
+    /// memory: after a restart a session reads the board's window once more.
+    seen: Mutex<HashMap<String, HashMap<String, u64>>>,
 }
 
 impl Steering {
@@ -24,7 +28,24 @@ impl Steering {
             own: Mutex::new(HashMap::new()),
             sense_host,
             sink,
+            seen: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Marks `moments` read by `session` and returns the keys it had not read. Forgets what
+    /// happened before `since_ms`, which no board reads any more.
+    pub(crate) fn look(&self, session: &str, moments: &[Moment], since_ms: u64) -> HashSet<String> {
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        seen.retain(|_, read| {
+            read.retain(|_, at| *at >= since_ms);
+            !read.is_empty()
+        });
+        let read = seen.entry(session.to_string()).or_default();
+        moments
+            .iter()
+            .filter(|m| read.insert(m.key.clone(), m.at_ms).is_none())
+            .map(|m| m.key.clone())
+            .collect()
     }
 
     pub(crate) fn own(&self) -> MutexGuard<'_, HashMap<String, OwnTurn>> {
