@@ -5,6 +5,7 @@ import * as path from "path"
 import { describe, expect, it, vi } from "vitest"
 
 import {
+  commandFailure,
   GITHUB_DOWNLOAD_BASE,
   failureTail,
   GITHUB_RELEASES_API,
@@ -416,6 +417,14 @@ describe("installRelease", () => {
     ].join("\n")))
     await expect(installRelease("0.1.0-alpha.896", { latestVersion: null, answers: [] }, home(), { execFile, githubOnly: false }))
       .rejects.toThrow("npm-registry: npm error code EEXIST | npm error path /h/versions/x/node_modules/.bin/ouro | npm error File exists: /h/versions/x/node_modules/.bin/ouro | npm error Remove the existing file and try again, or run npm | npm error with --force to overwrite files recklessly.;")
+  })
+
+  it("says a command was stopped at its time limit, and keeps the reason of one that failed by itself", () => {
+    const args = ["install", "--prefix", "/x"]
+    expect(failureTail(commandFailure("npm", args, { killed: true, message: "Command failed: npm install" }, "npm warn deprecated a@1", 600_000)))
+      .toBe("npm install was stopped after 600 s without finishing. Fix: try again when this machine is less busy")
+    expect(commandFailure("npm", args, { killed: false, message: "Command failed" }, "npm error code E404\n", 600_000)).toBe("npm install failed: npm error code E404")
+    expect(commandFailure("npm", args, { message: "spawn npm ENOENT" }, "", 600_000)).toBe("npm install failed: spawn npm ENOENT")
   })
 
   it("strips terminal colours from a failure", () => {
