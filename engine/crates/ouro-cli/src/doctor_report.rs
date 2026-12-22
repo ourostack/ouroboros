@@ -8,7 +8,7 @@
 //! who fixes it.
 
 use ouro_daemon::{Daemon, nerves::imessage_health};
-use ouro_mind::{Diagnostic, LaneName, RepairActor, Severity};
+use ouro_mind::{Diagnostic, RepairActor, Severity};
 use serde_json::{Value, json};
 
 /// Every finding a doctor report can hold, gathered: bundle, lanes and their live `/models`
@@ -42,7 +42,7 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: 
     let agent_cfg = &daemon.bundle().agent;
     data["lanes"] = json!({"outward": lane(&agent_cfg.outward), "inner": lane(&agent_cfg.inner)});
     let mut custody = if probe {
-        custody_findings(daemon)
+        crate::doctor_custody::findings(daemon)
     } else {
         Vec::new()
     };
@@ -101,19 +101,17 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: 
     }
     let status = crate::live_client_for(daemon.bundle().root())
         .and_then(|(_, c)| crate::live_status(&c).ok().or_else(|| c.health().ok()));
-    if let Some(mut copies) =
-        ouro_daemon::heart::copies::report(daemon.bundle().root(), daemon.clock().now_ms())
-    {
-        // Its last note outlives a daemon that died.
-        let here = copies.as_array_mut().into_iter().flatten();
-        for c in here.filter(|c| c["here"] == true && status.is_none()) {
-            c["alive"] = json!(false);
-        }
-        if !copies_line(&copies).ok {
-            data["ok"] = json!(false);
-        }
-        data["copies"] = copies;
+    let mut copies =
+        ouro_daemon::heart::copies::report(daemon.bundle().root(), daemon.clock().now_ms());
+    // Its last note outlives a daemon that died.
+    let here = copies.as_array_mut().into_iter().flatten();
+    for c in here.filter(|c| c["here"] == true && status.is_none()) {
+        c["alive"] = json!(false);
     }
+    if !copies_line(&copies).ok {
+        data["ok"] = json!(false);
+    }
+    data["copies"] = copies;
     if !agent_cfg.desk {
         data["desk"] = json!({"off": true});
     } else if let Some(desk) = daemon.desk() {
@@ -154,38 +152,6 @@ fn unheld(held: Option<&Value>, finding: &Diagnostic) -> bool {
         .iter()
         .filter_map(Value::as_str)
         .any(|p| finding.message.contains(&format!("`{p}`")))
-}
-
-fn custody_findings(daemon: &Daemon) -> Vec<Diagnostic> {
-    let agent = &daemon.bundle().agent;
-    let providers: std::collections::BTreeSet<_> = [LaneName::Outward, LaneName::Inner]
-        .into_iter()
-        .flat_map(|lane| {
-            agent.lane(lane).provider.clone().into_iter().chain(
-                ouro_daemon::parse_lane_fallbacks(agent, lane)
-                    .into_iter()
-                    .map(|target| target.provider),
-            )
-        })
-        .filter(|provider| provider != ouro_daemon::SYNTHETIC_PROVIDER)
-        .collect();
-    providers
-        .into_iter()
-        .filter_map(|provider| {
-            let problem = match daemon.credentials().provider_has_vault_copy(&provider) {
-                Ok(true) => return None,
-                Ok(false) => "has no copy in the vault available to v2",
-                Err(_) => "has no verifiable vault copy because the vault could not be read",
-            };
-            Some(Diagnostic::new(
-                Severity::Error,
-                "custody_provider_not_backed_up",
-                format!("the `{provider}` credential {problem}"),
-                RepairActor::AgentRunnable,
-                "verify or restore the credential in the agent's Bitwarden vault and connect that vault to the runtime before relying on keychain recovery",
-            ))
-        })
-        .collect()
 }
 
 fn login_password_unverified() -> bool {
@@ -409,10 +375,13 @@ fn sync_line(sync: &Value) -> Line {
     }
 }
 
-/// The `copies` line, for an agent that runs on several machines: when each was last heard from
-/// and last started a turn. A silent one is no fault, since the others do its work; it is red
-/// when this one can't tell the others what it does.
+/// The `copies` line: when each copy of the agent was last heard from and last started a turn,
+/// and whether the agent outlives the loss of a machine ([`ouro_daemon::heart::copies::health`]).
+/// A silent copy is no fault while two others are alive on two machines, since they do its work.
+/// It is red when fewer than two copies are alive (sync off counts as one), when nothing shows
+/// the live ones run on two machines, or when this one can't tell the others what it does.
 fn copies_line(copies: &Value) -> Line {
+    use ouro_daemon::heart::copies as of;
     let empty = Vec::new();
     let ago = |s: &Value| {
         let s = s.as_u64().unwrap_or(0);
@@ -424,13 +393,9 @@ fn copies_line(copies: &Value) -> Line {
         }
     };
     let known = copies.as_array().unwrap_or(&empty);
-    let mut lost = !known.is_empty() && known.iter().all(|c| c["here"] != true);
-    let mut unread = false;
     let mut says: Vec<String> = Vec::new();
     for c in known {
         let (here, seen) = (c["here"] == true, ago(&c["seen_s_ago"]));
-        lost |= here && c["alive"] != true;
-        unread |= c["unreadable"] == true;
         let state = if c["unreadable"] == true {
             format!("wrote {seen}, and this copy can't read it")
         } else if c["alive"] == true {
@@ -460,30 +425,107 @@ fn copies_line(copies: &Value) -> Line {
         ));
     }
     let says = says.join("; ");
-    if !lost && !unread {
-        return Line::green("copies", says);
-    }
-    let fix = if unread {
-        "the copies key is missing here or differs between machines. On each machine, unlock the vault with `ouro vault unlock --agent <name>`, update `ouro` if it doesn't know the next command, then run `ouro vault copies-key --agent <name>`: the copy uses the key within a minute. For an agent without a vault, copy `state/copies.key` in the bundle from one machine to the others"
-    } else {
-        "start it with `ouro-v2 up`; if it runs, check that `git push` to the bundle's remote works from this machine"
+    let health = of::health(copies);
+    let add = "add a copy on another machine: clone the bundle there, update `ouro`, unlock the agent's vault and run `ouro-v2 up` (the engine README's \"One agent on several machines\")";
+    let Some(problem) = health.problem else {
+        let (live, hosts) = (health.live.len(), health.hosts.len());
+        return Line::green(
+            "copies",
+            format!("{says}; {live} live copies, on {hosts} machines"),
+        );
+    };
+    let unseen = "The copies can't all see what the others do, so work may be done twice";
+    let (says, fix, actor) = match (problem, health.off.as_deref()) {
+        (of::COPY_UNREADABLE, _) => (
+            format!("{says}. {unseen}"),
+            "the copies key is missing here or differs between machines. On each machine, unlock the vault with `ouro vault unlock --agent <name>`, update `ouro` if it doesn't know the next command, then run `ouro vault copies-key --agent <name>`: the copy uses the key within a minute. For an agent without a vault, copy `state/copies.key` in the bundle from one machine to the others".to_string(),
+            "agent-runnable",
+        ),
+        (of::COPY_NOT_HEARD, Some(of::NO_REMOTE)) => (
+            "`sync` is on, but the bundle's git has no remote by the name `sync` gives, so no other copy can hear of this one".to_string(),
+            "add the remote to the bundle's git (`git remote add origin <url>` in the bundle), or name the one it has as `sync.remote` in agent.json".to_string(),
+            "agent-runnable",
+        ),
+        (of::COPY_NOT_HEARD, Some(_)) => (
+            "this machine has no id, and none can be written to `~/.ouro-cli/machine.json`, so no other copy can tell this one apart".to_string(),
+            "check that HOME is set and `~/.ouro-cli` can be written to, then run `ouro-v2 up`".to_string(),
+            "agent-runnable",
+        ),
+        (of::COPY_NOT_HEARD, None) => (
+            format!(
+                "{}. {unseen}",
+                if says.is_empty() { "this copy has written no note" } else { says.as_str() }
+            ),
+            "start it with `ouro-v2 up`; if it runs, check that `git push` to the bundle's remote works from this machine".to_string(),
+            "agent-runnable",
+        ),
+        (of::COPIES_TOO_FEW, Some(_)) => (
+            "`sync` is off in agent.json, so this agent runs as one copy, on this machine. If it goes down, the agent goes dark".to_string(),
+            format!("turn on `sync` with a git remote and {add}"),
+            "human-choice",
+        ),
+        (of::COPIES_TOO_FEW, None) => {
+            let alive = health.live.join(", ");
+            let others: Vec<String> = known
+                .iter()
+                .filter(|c| c["here"] != true && c["unreadable"] != true)
+                .map(|c| text(&c["name"]))
+                .collect();
+            if others.is_empty() {
+                (
+                    format!("{says}. Only this copy has ever been heard from, so if {alive} goes down, the agent goes dark"),
+                    add.to_string(),
+                    "human-choice",
+                )
+            } else {
+                (
+                    format!("{says}. Only {alive} is alive, so if it goes down, the agent goes dark"),
+                    format!(
+                        "start the {} on {} with `ouro-v2 up` there; if that machine is gone, {add}",
+                        if others.len() == 1 { "copy" } else { "copies" },
+                        and_list(&others)
+                    ),
+                    "agent-runnable",
+                )
+            }
+        }
+        _ if !health.unplaced.is_empty() => (
+            format!(
+                "{says}. {} can't tell which machine {} on, so nothing shows that the copies run on two",
+                and_list(&health.unplaced),
+                if health.unplaced.len() == 1 { "it runs" } else { "they run" }
+            ),
+            format!(
+                "run `ouro-v2 update` on {}; a copy in a container needs the host's `/etc/machine-id` mounted read-only to tell its machine",
+                and_list(&health.unplaced)
+            ),
+            "agent-runnable",
+        ),
+        _ => (
+            format!(
+                "{says}. {} run on one machine, so if it goes down, the agent goes dark",
+                and_list(&health.live)
+            ),
+            add.to_string(),
+            "human-choice",
+        ),
     };
     Line {
         area: "copies".into(),
         ok: false,
-        says: format!(
-            "{says}. The copies can't all see what the others do, so work may be done twice"
-        ),
-        fix: Some(fix.into()),
-        actor: Some("agent-runnable".into()),
-        problem: Some(
-            if unread {
-                "copy_unreadable"
-            } else {
-                "copy_not_heard"
-            }
-            .into(),
-        ),
+        says,
+        fix: Some(fix),
+        actor: Some(actor.into()),
+        problem: Some(problem.into()),
+    }
+}
+
+/// `a`, `a and b`, `a, b and c`.
+fn and_list(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
     }
 }
 
@@ -668,7 +710,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     if data["peers"].is_object() {
         out.push(peers_line(&data["peers"]));
     }
-    if data["copies"].is_array() {
+    if data["copies"].is_array() || data["copies"].is_object() {
         out.push(copies_line(&data["copies"]));
     }
 
@@ -1059,22 +1101,23 @@ mod tests {
     }
 
     #[test]
-    fn the_copies_line_is_red_only_when_this_one_is_not_heard() {
+    fn the_copies_line_is_green_only_for_two_live_copies_on_two_machines() {
         let mut d = data();
-        let here = json!({"name": "mini", "here": true, "alive": true, "stopped": false,
-            "seen_s_ago": 5, "acted_s_ago": 120});
+        let here = json!({"name": "mini", "host": "h1", "here": true, "alive": true,
+            "stopped": false, "seen_s_ago": 5, "acted_s_ago": 120});
         d["copies"] = json!([
             here,
-            {"name": "studio", "alive": true, "seen_s_ago": 9, "acted_s_ago": null},
-            {"name": "attic", "alive": false, "stopped": true, "seen_s_ago": 7_200},
-            {"name": "shed", "alive": false, "stopped": false, "seen_s_ago": 259_200},
+            {"name": "studio", "host": "h2", "alive": true, "seen_s_ago": 9, "acted_s_ago": null},
+            {"name": "attic", "host": "h3", "alive": false, "stopped": true, "seen_s_ago": 7_200},
+            {"name": "shed", "host": "h4", "alive": false, "stopped": false,
+                "seen_s_ago": 259_200},
         ]);
         let line = copies_line(&d["copies"]);
         assert!(line.ok);
         assert_eq!(
             line.says,
             "mini (here): alive, last turn 2 min ago; studio: alive, no turn yet today; \
-             attic: stopped 2 h ago; shed: last heard from 3 days ago"
+             attic: stopped 2 h ago; shed: last heard from 3 days ago; 2 live copies, on 2 machines"
         );
         assert!(lines(&d).iter().any(|l| l.area == "copies"));
         d["copies"][0]["given_up"] =
@@ -1085,12 +1128,94 @@ mod tests {
             "mini (here): alive, last turn 2 min ago, gave up habit pulse due 2026-12-20T10:00:00Z \
              (a restart cut it off, and another copy may have finished it); studio"
         ));
-        d["copies"][0]["alive"] = json!(false);
-        let line = copies_line(&d["copies"]);
-        assert!(!line.ok && line.fix.unwrap().contains("ouro-v2 up"));
-        d["copies"] = json!([{"name": "x", "here": false, "unreadable": true, "seen_s_ago": 5}]);
-        let line = copies_line(&d["copies"]);
-        assert!(!line.ok && line.fix.unwrap().contains("ouro vault unlock"));
+        let red = |copies: Value| {
+            let line = copies_line(&copies);
+            assert!(!line.ok, "{copies}");
+            line
+        };
+
+        // The other live copy has gone quiet: start it, or add one elsewhere.
+        let mut quiet = d["copies"].clone();
+        quiet[1]["alive"] = json!(false);
+        let line = red(quiet);
+        assert_eq!(line.problem.as_deref(), Some("copies_too_few"));
+        assert!(
+            line.says
+                .ends_with("Only mini is alive, so if it goes down, the agent goes dark")
+        );
+        let fix = line.fix.unwrap();
+        assert!(fix.starts_with("start the copies on studio, attic and shed with `ouro-v2 up`"));
+        assert_eq!(line.actor.as_deref(), Some("agent-runnable"));
+
+        // Never another copy: which machine gets one is a person's call.
+        let line = red(json!([here]));
+        assert_eq!(line.problem.as_deref(), Some("copies_too_few"));
+        assert!(
+            line.says
+                .contains("Only this copy has ever been heard from, so if mini goes down")
+        );
+        assert_eq!(line.actor.as_deref(), Some("human-choice"));
+        assert!(
+            line.fix
+                .unwrap()
+                .starts_with("add a copy on another machine")
+        );
+
+        // Two live copies on one machine, or one that can't tell its machine, aren't two.
+        let mut shared = d["copies"].clone();
+        shared[1]["host"] = json!("h1");
+        let line = red(shared.clone());
+        assert_eq!(line.problem.as_deref(), Some("copies_one_machine"));
+        assert!(line.says.ends_with(
+            "mini and studio run on one machine, so if it goes down, the agent goes dark"
+        ));
+        shared[1]["host"] = Value::Null;
+        let line = red(shared);
+        assert_eq!(line.problem.as_deref(), Some("copies_one_machine"));
+        assert!(
+            line.says
+                .contains("studio can't tell which machine it runs on"),
+            "{}",
+            line.says
+        );
+        assert!(line.fix.unwrap().contains("/etc/machine-id"));
+
+        // This copy unheard, then another unreadable.
+        let mut unheard = d["copies"].clone();
+        unheard[0]["alive"] = json!(false);
+        let line = red(unheard);
+        assert_eq!(line.problem.as_deref(), Some("copy_not_heard"));
+        assert!(line.fix.unwrap().contains("ouro-v2 up"));
+        let line = red(json!([]));
+        assert!(line.says.starts_with("this copy has written no note."));
+        let line = red(json!([{"name": "x", "here": false, "unreadable": true, "seen_s_ago": 5}]));
+        assert!(line.fix.unwrap().contains("ouro vault unlock"));
+    }
+
+    #[test]
+    fn one_copy_is_red_however_it_comes_to_be_alone() {
+        let line = copies_line(&json!({"off": "sync_off"}));
+        assert!(!line.ok);
+        assert_eq!(line.problem.as_deref(), Some("copies_too_few"));
+        assert!(
+            line.says
+                .starts_with("`sync` is off in agent.json, so this agent runs as one copy")
+        );
+        assert_eq!(line.actor.as_deref(), Some("human-choice"));
+        assert!(
+            line.fix
+                .unwrap()
+                .starts_with("turn on `sync` with a git remote")
+        );
+        let line = copies_line(&json!({"off": "no_remote"}));
+        assert!(!line.ok);
+        assert_eq!(line.problem.as_deref(), Some("copy_not_heard"));
+        assert!(line.says.contains("no remote"));
+        let line = copies_line(&json!({"off": "no_machine_id"}));
+        assert!(!line.ok && line.says.contains("machine.json"));
+        let mut d = data();
+        d["copies"] = json!({"off": "sync_off"});
+        assert!(lines(&d).iter().any(|l| l.area == "copies" && !l.ok));
     }
 
     #[test]

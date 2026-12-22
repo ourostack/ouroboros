@@ -19,3 +19,8 @@ thiserror.workspace = true
 
 [lints]
 workspace = true
+
+# The host-lost test drives two real copies of an agent (tests/host_lost). The simulator's
+# library stays off `ouro-daemon` (tools/check-dag.py).
+[dev-dependencies]
+ouro-daemon.workspace = true

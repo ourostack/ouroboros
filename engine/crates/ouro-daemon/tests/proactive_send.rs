@@ -34,6 +34,9 @@ const BOOK: &str = "[book]";
 /// The sender bound to a Family friend.
 const FAMILY_PHONE: &str = "+15550100002";
 
+/// Another agent, bound to a Family friend.
+const PEER: &str = "did:key:z6MkBiscuit";
+
 fn write_file(root: &Path, rel: &str, text: &str) {
     let path = root.join(rel);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -53,6 +56,7 @@ fn bundle(dir: &Path) -> PathBuf {
             "senses": {
                 "cli": {"enabled": true},
                 "imessage": {"enabled": true},
+                "a2a": {"enabled": true},
             },
         })
         .to_string(),
@@ -66,6 +70,18 @@ fn bundle(dir: &Path) -> PathBuf {
             "name": "Ari",
             "trustLevel": "family",
             "externalIds": [{"provider": "imessage", "externalId": FAMILY_PHONE}],
+        })
+        .to_string(),
+    );
+    write_file(
+        &root,
+        "friends/friend-biscuit.json",
+        &json!({
+            "id": "friend-biscuit",
+            "name": "Biscuit",
+            "kind": "agent",
+            "trustLevel": "family",
+            "externalIds": [{"provider": "a2a-agent", "externalId": PEER}],
         })
         .to_string(),
     );
@@ -251,8 +267,8 @@ fn update_call(request: &ModelRequest) -> Option<Value> {
     serde_json::from_str(line).ok()
 }
 
-/// Connects a plugin for `imessage` to `host` over an in-memory connection.
-fn connect(host: &Host, token: &str, outbox: Arc<Outbox>) -> SenseClient {
+/// Connects a plugin for `sense` to `host` over an in-memory connection.
+fn connect(host: &Host, sense: &str, token: &str, outbox: Arc<Outbox>) -> SenseClient {
     let host = host.clone();
     let connector = move || -> std::io::Result<Connection> {
         let (plugin_end, host_end) = duplex();
@@ -262,7 +278,7 @@ fn connect(host: &Host, token: &str, outbox: Arc<Outbox>) -> SenseClient {
     };
     let plugin = SenseClient::start(
         ClientConfig::new(
-            "imessage",
+            sense,
             token,
             Capabilities {
                 reactions: true,
@@ -356,7 +372,7 @@ impl World {
         .unwrap();
         let (_, token) = ensure_sense_token(&root, "imessage").unwrap();
         let outbox = Arc::new(Outbox::default());
-        let plugin = connect(&host, &token, Arc::clone(&outbox));
+        let plugin = connect(&host, "imessage", &token, Arc::clone(&outbox));
         Self {
             _dir: dir,
             root,
@@ -1054,4 +1070,92 @@ fn running_turn_process() {
 fn said(text: &str) -> &str {
     text.rsplit_once(ouro_mind::prompt::TURN_CONTEXT_CLOSE)
         .map_or(text, |(_, words)| words)
+}
+
+/// Two agents agreeing isn't a check, so each message to another agent says what the turn that
+/// wrote it had run, and a turn that answers one is told what counts.
+#[test]
+fn a_message_to_another_agent_says_what_its_turn_ran() {
+    let world = World::new();
+    let host = world.daemon.sense_host().unwrap();
+    let (_, token) = ensure_sense_token(&world.root, "a2a").unwrap();
+    let outbox = Arc::new(Outbox::default());
+    let plugin = connect(&host, "a2a", &token, Arc::clone(&outbox));
+    let replies = AtomicUsize::new(0);
+    let peer_says = |text: &str| {
+        let n = replies.fetch_add(1, Ordering::SeqCst);
+        let inbound = InboundParams {
+            idempotency_key: format!("a2a:{n}"),
+            transport: "a2a".into(),
+            conversation_id: PEER.into(),
+            thread_id: None,
+            sender_external_id: PEER.into(),
+            sent_at: 1_000,
+            content_blocks: vec![ContentBlock::Text { text: text.into() }],
+            attachments: vec![],
+            transport_meta: json!({"peer": true}),
+        };
+        assert!(plugin.send_inbound(&inbound).unwrap().accepted);
+        outbox.wait_for(n + 1)[n].1.clone()
+    };
+    let nothing = "\n\n[harness: before this, its turn ran nothing, so what it says about the \
+                   state of the world is a guess, however many agents say it]";
+    let read = r#"/tool read_file {"path": "psyche/SOUL.md"}"#;
+
+    let reply = peer_says(read);
+    assert!(
+        reply.ends_with("\n\n[harness: before this, its turn ran read_file]"),
+        "{reply}"
+    );
+    // The turn before it ran something; this one didn't.
+    let reply = peer_says("the box is down, agreed?");
+    assert!(reply.ends_with(nothing), "{reply}");
+    let shown = world.model.shown_with("the box is down");
+    assert!(
+        shown.last().unwrap().1.contains("the box is down"),
+        "{shown:?}"
+    );
+    let context = {
+        let requests = world.model.requests.lock().unwrap();
+        ouro_mind::prompt::turn_context_of(requests.last().unwrap().messages.last().unwrap())
+            .unwrap()
+            .to_string()
+    };
+    assert!(context.contains("count receipts, not voices"), "{context}");
+    // Only the harness wrote it: the agent's own history has its own words.
+    let session = format!("a2a:{PEER}");
+    let history = world.history(&session);
+    assert!(
+        history
+            .iter()
+            .all(|(_, text)| !text.contains("[harness: before")),
+        "{history:?}"
+    );
+
+    // From another chat, with `send_message`: the sender sees what the peer does.
+    let from = |chat: &str| {
+        let call = json!({"sense": "a2a", "conversation_id": PEER, "text": "It's down."});
+        let mut req = TurnRequest::new(chat, &format!("/tool send_message {call}"));
+        req.trust = Trust::Family;
+        let executor: Arc<dyn ModelExecutor> = world.model.clone();
+        world.daemon.run_turn_arc(&req, executor).unwrap().text
+    };
+    let receipt = from("cli:one");
+    assert!(
+        receipt.contains(r#""they_see_you_ran":"nothing, so"#),
+        "{receipt}"
+    );
+    assert_eq!(outbox.wait_for(3)[2].1, format!("It's down.{nothing}"));
+    assert!(
+        world
+            .records(&session)
+            .iter()
+            .all(|r| !r.contains("[harness: before"))
+    );
+    // The same words again are still a repeat.
+    let again = from("cli:two");
+    assert_eq!(outbox.sent().len(), 3, "{again}");
+
+    // A person gets the words alone.
+    assert!(!world.inbound("dm", "hi").contains("[harness: before"));
 }

@@ -163,7 +163,7 @@ impl Drop for World {
     }
 }
 
-fn tool_results(v: &Value, out: &mut Vec<(bool, String)>) {
+pub fn tool_results(v: &Value, out: &mut Vec<(bool, String)>) {
     match v {
         Value::Object(m) => {
             if m.get("type").and_then(Value::as_str) == Some("tool_result") {

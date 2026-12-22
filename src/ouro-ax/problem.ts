@@ -20,6 +20,12 @@ interface AxErrorShape {
   thing: string;
   /** What's wrong, in the agent's words. */
   problem: string;
+  /**
+   * What refused the call, when something outside the tool did (a sandbox, a permission, a locked keychain): who `by`,
+   * and `why` it refuses. Without it an agent sees only the refusal's own words, such as "Operation not permitted", and
+   * works around the wrong thing. Give the way past it in `fix`.
+   */
+  blocked?: { by: string; why: string };
   /** The exact code to run instead, or null when nothing the agent runs can fix it. */
   fix: string | null;
   /** Why the problem text is precise though it is short or holds a vague phrase; the vague-failure check and the X-ray pass it with this reason. */
@@ -45,9 +51,15 @@ function isAxError(value: unknown): value is AxError {
 
 const sentence = (text: string) => text.trim().replace(/[.\s]+$/, "");
 
-/** `<thing>: <problem>. Fix: <fix>.`, without the tool's prefix (a CLI adds its own). */
-function errorMessage(shape: Pick<AxErrorShape, "thing" | "problem" | "fix">): string {
-  const head = `${shape.thing}: ${sentence(shape.problem)}.`;
+/**
+ * `<thing>: <problem>. Fix: <fix>.`, without the tool's prefix (a CLI adds its own). A call something else refused says
+ * so before the fix: `<thing>: <problem>. Blocked by <by>: <why>. Fix: <fix>.`
+ *
+ * @claim "says so before the fix" registry/ouro/ax/problem.test.mts verify:testExists(registry/ouro/ax/problem.test.mts::a refusal by something else names what blocked it and why, before the fix)
+ */
+function errorMessage(shape: Pick<AxErrorShape, "thing" | "problem" | "blocked" | "fix">): string {
+  const blocked = shape.blocked ? ` Blocked by ${shape.blocked.by.trim()}: ${sentence(shape.blocked.why)}.` : "";
+  const head = `${shape.thing}: ${sentence(shape.problem)}.${blocked}`;
   return shape.fix === null ? head : `${head} Fix: ${sentence(shape.fix)}.`;
 }
 
@@ -55,7 +67,7 @@ function errorMessage(shape: Pick<AxErrorShape, "thing" | "problem" | "fix">): s
  * The one stderr line: `<tool>: <thing>: <problem>. Fix: <fix>.` Line breaks in any part become spaces. A thing that is
  * the tool itself (a one-command CLI names its only command after the tool) is not said twice.
  */
-function errorLine(tool: string, shape: Pick<AxErrorShape, "thing" | "problem" | "fix">): string {
+function errorLine(tool: string, shape: Pick<AxErrorShape, "thing" | "problem" | "blocked" | "fix">): string {
   const message = shape.thing === tool ? errorMessage({ ...shape, thing: "" }).replace(/^: /, "") : errorMessage(shape);
   return `${tool}: ${message}`.replace(/\s*[\r\n]+\s*/g, " ");
 }

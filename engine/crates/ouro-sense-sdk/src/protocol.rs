@@ -536,6 +536,8 @@ pub enum ActionName {
     ChannelDelete,
     #[serde(rename = "channel.pin")]
     ChannelPin,
+    #[serde(rename = "person.locate")]
+    PersonLocate,
 }
 
 impl ActionName {
@@ -550,6 +552,7 @@ impl ActionName {
             ActionName::ChannelEdit => "channel.edit",
             ActionName::ChannelDelete => "channel.delete",
             ActionName::ChannelPin => "channel.pin",
+            ActionName::PersonLocate => "person.locate",
         }
     }
 

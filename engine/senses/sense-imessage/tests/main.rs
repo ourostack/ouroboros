@@ -1,6 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod catch_up;
 mod corpus;
+mod find_my;
 mod imessage;
 mod imessage_delight;
 mod media_and_quotes;

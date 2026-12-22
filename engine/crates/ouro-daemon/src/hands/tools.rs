@@ -1,6 +1,6 @@
 //! The daemon's built-in toolset: durable memory (`desk_record_write`, `friend_note_write`,
 //! `desk_search`, `arc_query`), runtime introspection (`sense_status`), structured
-//! friction reporting and closing (`report_friction`, `resolve_friction`), proactive sense messaging (`send_message`), phone calls (`voice_call`), progressive-disclosure
+//! friction reporting and closing (`report_friction`, `resolve_friction`), proactive sense messaging (`send_message`), phone calls (`voice_call`), where people are (`whereabouts`), progressive-disclosure
 //! skills (`list_skills`, `load_skill`), sandboxed workspace shell + persistent `ouro-arc`
 //! background jobs (`ouro_hands::ShellTools`), confined filesystem tools (`ouro_hands::FsTools`),
 //! SSRF-hardened web reading (`ouro_hands::WebTools`), configured `agent.json` MCP client tools
@@ -17,17 +17,18 @@ use crate::SessionLocks;
 use crate::credentials::{CredentialLookup, CredentialManager};
 use crate::hands::mcp_client::McpClientTools;
 use crate::hands::memory_tools::MemoryTools;
-use crate::hands::outbound_record::{OutboundRecorder, SessionRecord, note_read};
+use crate::hands::outbound_record::{OutboundRecorder, Sent, SessionRecord, note_read, sent_text};
 use crate::heart::schedule_tools::{HabitRunnerSlot, ScheduleTools};
 use crate::proprioception::now_board::Labels;
+use crate::proprioception::receipts;
 use crate::proprioception::steering::Steering;
 use child_registry::{ChildRegistry, ended};
 use ouro_arc::{
     ArcStore, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, KIND_CARES, KIND_COMMITMENTS,
     KIND_EPISODES, KIND_INTENTIONS, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, MAX_QUERY_BYTES_CAP,
-    MAX_QUERY_ROWS_CAP, Mark, MomentKind, QUERYABLE_TABLES, QueryOptions, Span, TableLookupFilter,
-    dated_lines, day_from_ms, inspect_db_stats, query_readonly_sql, query_readonly_table,
-    record_file_ms, record_time_ms,
+    MAX_QUERY_ROWS_CAP, Mark, Moment, MomentKind, QUERYABLE_TABLES, QueryOptions, Span,
+    TableLookupFilter, dated_lines, day_from_ms, format_iso8601_utc, inspect_db_stats,
+    query_readonly_sql, query_readonly_table, record_file_ms, record_time_ms,
 };
 use ouro_core::hooks::Hooks;
 use ouro_core::policy::{MemoryApprovalStore, PolicyEngine};
@@ -52,6 +53,7 @@ use ouro_providers::{
     CopilotConfig, CopilotProvider, HttpTransport, TransportConfig, UreqTransport,
 };
 use ouro_sandbox::{NetworkScope, Sandbox, SandboxSpec};
+use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use ouro_sense_host::host::Host;
 use ouro_sense_host::media::{AttachmentError, MediaError, OutboundFile, OutboundMedia, ReadScope};
 use ouro_sense_host::relay::Relayed;
@@ -114,6 +116,13 @@ impl AttachmentReads {
     }
 }
 
+/// The sense that knows where people who share their location are.
+const IMESSAGE_SENSE: &str = "imessage";
+/// How the iMessage sense writes a location someone sent in a message.
+const PIN: &str = "[shared location: ";
+/// How long `whereabouts` waits: the sense's own wait for the Find My reader (60 seconds) and
+/// for BlueBubbles after it.
+const LOCATE_WAIT: Duration = Duration::from_secs(80);
 /// The sense that places phone calls.
 const VOICE_SENSE: &str = "voice";
 /// How long `voice_call` waits to hear whether the call was answered: the sense's own wait
@@ -318,15 +327,14 @@ impl DaemonTools {
         Ok(out.to_string())
     }
 
-    /// Records where a person is in time. Family may set anyone's; a Friend-trust turn only the
-    /// zone of the person on the other side of its own 1:1 chat.
-    fn set_time_zone(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
+    /// The person `friend_id` names, or else the one this 1:1 chat is with, and whether that is
+    /// whose chat this is.
+    fn person(&self, input: &Value, ctx: &ToolContext) -> Result<(FriendRecord, bool), String> {
         let store = self
             .store
             .as_ref()
             .ok_or_else(|| harness_gap("the store is not open"))?;
-        use ouro_sense_host::friends::FriendDirectory;
-        let friends = ouro_sense_host::friends::BundleFriends::new(&self.bundle_root);
+        let friends = BundleFriends::new(&self.bundle_root);
         let partner = ctx
             .session_id
             .split_once(':')
@@ -352,7 +360,114 @@ impl DaemonTools {
                 "pass `friend_id`: this session isn't a 1:1 chat, so there's no one to default to",
             )?,
         };
-        let own_chat = partner.as_ref().is_some_and(|p| p.id == person.id);
+        let own_chat = partner.is_some_and(|p| p.id == person.id);
+        Ok((person, own_chat))
+    }
+
+    /// `whereabouts`: where someone is, from the freshest source that knows.
+    fn whereabouts(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
+        if ctx.trust < Trust::Family {
+            return Err(format!(
+                "`whereabouts` tells where someone is, which needs Family trust; effective trust is {:?}",
+                ctx.trust
+            ));
+        }
+        let (person, _) = self.person(input, ctx)?;
+        let missed = match self.find_my(&person) {
+            Ok(mut found) => {
+                found["person"] = json!(person.name);
+                return Ok(found.to_string());
+            }
+            Err(why) => why,
+        };
+        let pin = self.last_pin(&person)?.ok_or_else(|| {
+            format!(
+                "no place for {0}: {missed}\nThey have sent no location in a message either. If \
+                 {0} doesn't share with you in Find My yet, ask them to, or to send their location.",
+                person.name
+            )
+        })?;
+        Ok(json!({
+            "person": person.name,
+            "place": pin.text[pin.text.find(PIN).unwrap_or(0)..].split_inclusive(']').next(),
+            "status": format!(
+                "sent {}; they may have moved since",
+                crate::local_time::ago(self.clock.now_ms().saturating_sub(pin.at_ms))
+            ),
+            "source": "the last location they sent in a message",
+            "read_at": format_iso8601_utc(pin.at_ms),
+            "live_failed": missed,
+        })
+        .to_string())
+    }
+
+    /// Asks the iMessage sense where `person` is now; the error says why it can't tell.
+    fn find_my(&self, person: &FriendRecord) -> Result<Value, String> {
+        let handles: Vec<&str> = person
+            .external_ids
+            .iter()
+            .filter(|e| e.matches(IMESSAGE_SENSE, &e.external_id, e.tenant_id.as_deref()))
+            .map(|e| e.external_id.as_str())
+            .collect();
+        if handles.is_empty() {
+            return Err("their friend record has no iMessage number or email".into());
+        }
+        let host = self.connected_host(IMESSAGE_SENSE)?;
+        if !host.offers(IMESSAGE_SENSE, ActionName::PersonLocate) {
+            return Err(harness_gap(
+                "the iMessage sense is disconnected or too old to look in Find My (`sense_status` says which)",
+            ));
+        }
+        // Find My may show a contact by name, which says who they are only if no one else has it.
+        let records = BundleFriends::new(&self.bundle_root).records();
+        let namesakes = records
+            .iter()
+            .filter(|f| f.name.eq_ignore_ascii_case(&person.name));
+        let name = match namesakes.count() {
+            1 => person.name.as_str(),
+            _ => "",
+        };
+        let request = host
+            .request_action(
+                IMESSAGE_SENSE,
+                ActionName::PersonLocate,
+                json!({"handles": handles, "name": name}),
+            )
+            .map_err(|e| e.to_string())?;
+        let result = host
+            .wait_action_result(&request, LOCATE_WAIT)
+            .ok_or_else(|| harness_gap("the iMessage sense didn't answer in time"))?;
+        match (result.status, result.result) {
+            (ActionStatus::Ok, Some(found)) => Ok(found),
+            _ => Err(result
+                .error
+                .map_or_else(|| "the iMessage sense gave no reason".into(), |e| e.message)),
+        }
+    }
+
+    /// The newest location `person` sent in a message.
+    fn last_pin(&self, person: &FriendRecord) -> Result<Option<Moment>, String> {
+        let Some(store) = &self.store else {
+            return Ok(None);
+        };
+        let moments = store
+            .timeline(&Span::default())
+            .map_err(|e| e.to_string())?;
+        Ok(moments.into_iter().find(|m| {
+            let transport = m.session.split(':').next().unwrap_or_default();
+            m.kind == MomentKind::Received
+                && m.text.contains(PIN)
+                && m.sender.as_ref().is_some_and(|sender| {
+                    let ids = &mut person.external_ids.iter();
+                    ids.any(|e| e.matches(transport, sender, e.tenant_id.as_deref()))
+                })
+        }))
+    }
+
+    /// Records where a person is in time. Family may set anyone's; a Friend-trust turn only the
+    /// zone of the person on the other side of its own 1:1 chat.
+    fn set_time_zone(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
+        let (person, own_chat) = self.person(input, ctx)?;
         if ctx.trust < Trust::Family && !(ctx.trust >= Trust::Friend && own_chat) {
             return Err(format!(
                 "setting {}'s time zone from here needs Family trust (a Friend-trust chat can set \
@@ -606,18 +721,32 @@ impl DaemonTools {
                 .to_string());
             }
         }
+        // Another agent also gets what this turn ran before it wrote; a retry, what went first.
+        let ran = (self.steering.as_ref())
+            .filter(|_| sense == receipts::PEERS)
+            .and_then(|steering| steering.ran(&ctx.session_id));
+        let earlier = host.store().get_side_effect_and_payload(&idempotency_key);
+        let earlier = earlier.ok().and_then(|(_, sent)| sent);
+        let goes = earlier
+            .and_then(|sent| sent.payload["text"].as_str().map(str::to_string))
+            .or_else(|| ran.as_ref().map(|ran| receipts::with(text, ran)));
+        let goes = goes.as_deref().unwrap_or(text);
         let sent = self
             .recorder()
-            .send_with_attachments(
-                &host,
-                sense,
-                conversation_id,
-                to.in_reply_to,
-                text,
-                &attachments,
-                &idempotency_key,
-                Some(&ctx.session_id),
-            )
+            .send_through(&host, &idempotency_key, Some(&ctx.session_id), |host| {
+                let message_id = host.send_proactive_with_attachments(
+                    sense,
+                    conversation_id,
+                    to.in_reply_to,
+                    goes,
+                    &attachments,
+                    &idempotency_key,
+                )?;
+                Ok(Sent {
+                    message_id,
+                    said: sent_text(text, &attachments),
+                })
+            })
             .map_err(|error| {
                 // Only when it certainly didn't go out: "carry on another way" after a send that
                 // may have would send it twice.
@@ -630,6 +759,9 @@ impl DaemonTools {
                 }
             })?;
         let mut receipt = sent.receipt(sense, conversation_id);
+        if let Some((_, ran)) = goes.split_once(receipts::RAN_MARK) {
+            receipt["they_see_you_ran"] = json!(ran.trim_end_matches(']'));
+        }
         if !attachments.is_empty() {
             receipt["attachments"] = attachments
                 .iter()
@@ -1290,6 +1422,17 @@ impl ToolExecutor for DaemonTools {
             )
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
+                "whereabouts",
+                "Where someone is now, when they share their location with you in Find My. No need to ask them for a pin; takes up to 30 seconds: it opens and quits Find My. Returns `place` as Find My words it, `status` (`Live`, or how old it is), `source` and `read_at`. When Find My can't say, it returns the last location they sent in a message, with its age and why the live one failed. The place is read off the screen, so an accented letter can be wrong, more so when `spelling` is `rough`. `matched_by: name only` means Find My showed a name, not their number, so it could be a namesake. Family trust.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "friend_id": {"type": "string", "description": "Whose place; by default the person in this 1:1 chat."}
+                    }
+                }),
+            )
+            .with_effect(Effect::Read, false),
+            ToolDescriptor::new(
                 "peek_session",
                 "Read what happened in a session, in full, newest first, and whether a turn is running there now. Each entry has a `kind`: `sent` is yours, and `by` is which of your sessions sent it; `received` came in, `by` that person; `rested` is why you said nothing; `steer_pending` is guidance from `steer_session` the session has not acted on yet, `steer_delivered` once it has taken a step with it. You choose the window: `since`, `until` and `limit` have no maximum, and `older` in the result is the call for the next page. Family trust.",
                 json!({
@@ -1347,6 +1490,7 @@ impl ToolExecutor for DaemonTools {
             "voice_call" => self.voice_call(&call.input, &call.id, ctx),
             "steer_session" => self.steer_session(&call.input, ctx),
             "peek_session" => self.peek_session(&call.input, ctx),
+            "whereabouts" => self.whereabouts(&call.input, ctx),
             "set_time_zone" => self.set_time_zone(&call.input, ctx),
             other => Err(format!(
                 "unknown tool `{other}` in session {}",

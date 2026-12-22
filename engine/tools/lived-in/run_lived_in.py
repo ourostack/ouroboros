@@ -68,7 +68,10 @@ CHAT_GUID = f"iMessage;-;{FRIEND_HANDLE}"
 # The second sense of the cross-sense scenario: a real sense that needs nothing but a loopback port.
 SECOND_SENSE = "ahp"
 SCENARIO_IDS = ("A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "O", "P",
-                "R", "S", "T", "U", "W", "X", "Y")
+                "R", "S", "T", "U", "V", "W", "X", "Y")
+# Scenarios that spend minutes waiting on the agent's own clocks run on a thread of their own,
+# beside the others, each in worlds of its own (`run`): V waits for one copy to take over another.
+ALONGSIDE = frozenset({"V"})
 # The provider token in the world's credential file: the fake model ignores it, but no command,
 # report or reply may ever show it.
 PROVIDER_TOKEN = "lived-in-synthetic-token"
@@ -122,17 +125,25 @@ MARKDOWN_MARKERS = ("#", "**", "](")
 # the owner hears nothing about it.
 RETRY_AFTER_SECONDS = 1
 OWNER_FAILURE_NOTE = "A turn in "
-# How long scenario O waits for each failure to be journaled, then for the answer. The sense host
-# replays a turn the provider failed 15s after its first failure and 60s after its second
-# (`OutageReplayPolicy`); these leave room on top of those waits.
-FAILURE_SECONDS = 30.0
-OUTAGE_ANSWER_SECONDS = 120.0
+# How long scenario O waits for the answer: both waits are inside the turn, about 2s together.
+FAULTED_ANSWER_SECONDS = 30.0
 # Scenario P: the synthetic stdio MCP server in the bundle's `agent.json`, its one tool as the
 # daemon names it for the model, and the exit code of its first process, which dies right after
 # answering its first call.
 MCP_SERVER = "pinger"
 MCP_TOOL = f"mcp__{MCP_SERVER}__ping"
 MCP_CRASH_CODE = 3
+# Scenario V: the habit two copies of the agent share, and the file its run writes.
+COPIES_HABIT_ID = "copies-pulse"
+COPIES_HABIT_PROMPT = "[Habit: Copies pulse"
+# Each write the habit's model asks for names a file of its own (`copies-pulse-effect-<machine>-
+# <n>.txt`), so every run of the tool leaves one: a repeat can't hide by writing the same file.
+COPIES_EFFECT = "copies-pulse-effect-"
+# How long a run may stand still before another copy goes ahead (`heart::copies`' `SILENT`), and
+# the engine README's bound on a takeover: a run a lost copy was in is finished within 4 minutes
+# of its last note, plus however long the run itself takes.
+COPIES_SILENT_SECONDS = 180.0
+TAKEOVER_BOUND_SECONDS = 240.0
 # Scenario R: the habit note the owner wrote by hand, with no frontmatter (the em dash checks that
 # a body beyond ASCII is kept byte for byte), the title `doctor --fix` takes from its first
 # heading, and the code of each repair `doctor --fix` makes (`ouro_cli::doctor_fix`).
@@ -725,6 +736,8 @@ class Reply:
     tool_name: Optional[str] = None
     tool_args: Optional[Dict[str, Any]] = None
     hold: Optional[threading.Event] = None
+    # How long `hold` may keep the reply, when a scenario needs longer than `HOLD_LIMIT_SECONDS`.
+    hold_s: Optional[float] = None
     status: int = 200
     headers: Optional[Dict[str, str]] = None
     error: Optional[Dict[str, Any]] = None
@@ -1027,7 +1040,7 @@ class ModelMock:
             self.requests.append(request)
         reply = self._pick(request)
         if reply.hold is not None:
-            reply.hold.wait(HOLD_LIMIT_SECONDS)
+            reply.hold.wait(HOLD_LIMIT_SECONDS if reply.hold_s is None else reply.hold_s)
         request.answered = True
         request_id = f"li{request.seq}"
         if reply.status != 200:
@@ -3038,6 +3051,21 @@ def _doctor(w: World) -> Dict[str, Any]:
             "seconds": round(time.monotonic() - began, 2)}
 
 
+def one_machine(run: Dict[str, Any]) -> bool:
+    """Whether a `doctor --json` run found nothing wrong but what every agent on one machine has:
+    it exits with findings, and its one red line is its copies, `sync` being off. Only scenario V
+    runs a second copy."""
+    red = [line for line in dicts(run["data"].get("lines")) if line.get("ok") is False]
+    return run["exit"] == DOCTOR_FINDINGS_EXIT and len(red) == 1 \
+        and red[0].get("area") == "copies" and str(red[0].get("says", "")).startswith("`sync` is off")
+
+
+def red_lines(run: Dict[str, Any]) -> List[str]:
+    """The areas of a `doctor --json` run's red lines."""
+    return [str(line.get("area")) for line in dicts(run["data"].get("lines"))
+            if line.get("ok") is False]
+
+
 def _doctor_fix(w: World, *flags: str) -> Dict[str, Any]:
     """Runs `ouro-v2 doctor --fix [flags] --json` as the owner would: its exit code, its output,
     its whole answer, its `data` and its `data.fix` ({} when any is missing)."""
@@ -3176,13 +3204,14 @@ def scenario_k(ctx: Context) -> ScenarioResult:
                 f"{end['repeated_habit_failures']!r} habit(s) failing repeatedly (longest streak "
                 f"{end['longest_habit_failure_streak']!r}), after a habit run that ended "
                 f"{habit!r}")
-        clean = end["healthy"] is True and end["breaches"] == [] and runs["end"]["exit"] == 0 \
-            and runs["end"]["data"].get("ok") is True and card.get("state_db") == "present"
+        clean = end["healthy"] is True and end["breaches"] == [] and one_machine(runs["end"]) \
+            and card.get("state_db") == "present"
         r.check("nothing_to_repair", clean,
-                "doctor exited 0: healthy, no breaches, state/ouro.db read" if clean
-                else f"doctor exited {runs['end']['exit']}: healthy {end['healthy']!r}, breaches "
-                     f"{end['breaches']!r}, state db {card.get('state_db')!r}, ok "
-                     f"{runs['end']['data'].get('ok')!r}")
+                "doctor found nothing to repair: healthy, no breaches, state/ouro.db read, and its "
+                "one red line the copies, as for any agent on one machine" if clean
+                else f"doctor exited {runs['end']['exit']} with red lines "
+                     f"{red_lines(runs['end'])}: healthy {end['healthy']!r}, breaches "
+                     f"{end['breaches']!r}, state db {card.get('state_db')!r}")
     return r
 
 
@@ -3402,13 +3431,7 @@ def scenario_o(ctx: Context) -> ScenarioResult:
         w.start()
         started = time.monotonic()
         w.deliver("li-o-1", ask)
-        # Each failure as the turn journal keeps it, while the turn waits for another try.
-        failures = []
-        for attempt in (1, 2):
-            wait_until(lambda n=attempt: w.turn(key) == {"status": "pending", "attempts": n},
-                       FAILURE_SECONDS)
-            failures.append({**(w.turn(key) or {}), "error": w.turn_error(key)})
-        answered = wait_until(lambda: w.bb.agent_bubbles_with(answer), OUTAGE_ANSWER_SECONDS, 0.25)
+        answered = wait_until(lambda: w.bb.agent_bubbles_with(answer), FAULTED_ANSWER_SECONDS, 0.25)
         seconds = round(time.monotonic() - started, 1) if answered else None
         settled = w.wait_turn_settled(key)
         time.sleep(GRACE_SECONDS)
@@ -3433,7 +3456,6 @@ def scenario_o(ctx: Context) -> ScenarioResult:
         r.metrics.update({
             "model_answers": [{"rule": q.rule, "status": q.status, "cut": q.cut} for q in asks],
             "seconds_before_retry": gap,
-            "journal_failures": failures,
             "seconds_to_answer": seconds,
             "files_written": files,
             "last_try_roles": [m.get("role") for m in whole.messages],
@@ -3451,17 +3473,17 @@ def scenario_o(ctx: Context) -> ScenarioResult:
                 f"mid-event inside write_file's arguments (no finish_reason, no [DONE]), then "
                 f"answered whole" if struck
                 else f"the model's answers to the friend's message: {r.metrics['model_answers']}")
-        first_error, second_error = failures[0].get("error") or "", failures[1].get("error") or ""
-        kept = failures[0].get("status") == "pending" and failures[0].get("attempts") == 1 \
-            and "rate limited" in first_error and str(RETRY_AFTER_SECONDS * 1000) in first_error \
-            and failures[1].get("status") == "pending" and failures[1].get("attempts") == 2 \
-            and "stream ended" in second_error
+        retries = [(e.get("error"), e.get("wait_ms"))
+                   for e in telemetry(w.logs / "ouro-v2.log", "provider_retry")]
+        error = w.turn_error(key)
+        kept = turn == {"status": "completed", "attempts": 1} and error is None \
+            and [kind for kind, _ in retries] == ["rate_limited", "unavailable"] \
+            and retries[0][1] == RETRY_AFTER_SECONDS * 1000
         r.check("each_fault_kept_the_turn", kept,
-                f"the turn journal kept the turn for another try after each failure: after the "
-                f"429, {first_error!r} (Retry-After: {RETRY_AFTER_SECONDS} read as "
-                f"{RETRY_AFTER_SECONDS * 1000} ms); after the cut, {second_error!r}" if kept
-                else f"the turn journal said {failures[0]} after the 429 and {failures[1]} after "
-                     "the cut")
+                f"both faults were retried inside the turn's only attempt, with no failure "
+                f"journaled: the 429 after the {retries[0][1]} ms it asked for, the cut stream "
+                f"after {retries[1][1]} ms" if kept
+                else f"turn {turn}, journaled error {error!r}, retries (error, wait_ms) {retries}")
         waited = gap is not None and gap >= RETRY_AFTER_SECONDS
         r.check("waited_out_retry_after", waited,
                 f"the next try came {gap}s after the 429, no sooner than its Retry-After of "
@@ -3491,36 +3513,21 @@ def scenario_o(ctx: Context) -> ScenarioResult:
                 "message" if once
                 else f"the try that answered showed the friend's message {mentions} time(s), "
                      f"ending with a {whole.final_role() or 'missing'!r} message")
-        owner = bundle_owner(w.bundle)
         notes = [b.text for b in w.bb.snapshot_bubbles() if b.sender == "agent"
                  and b.text.startswith(OWNER_FAILURE_NOTE)]
-        friend_sees = [t for t in texts if not t.startswith(OWNER_FAILURE_NOTE)]
         daemon_log = w.logs / "ouro-v2.log"
-        withheld = [e for e in telemetry(daemon_log, "failure_notice_withheld")
-                    if e.get("reason") == "no_owner_chat"]
-        alerted = [e for e in telemetry(daemon_log, "alert")
-                   if e.get("kind") == "turn_failed_unreported"]
-        r.metrics.update({"owner": owner, "owner_notes": notes,
-                          "notices_withheld": len(withheld), "alerts": len(alerted)})
-        answered_only = [norm(t) for t in friend_sees] == [norm(answer)]
-        if owner is None:
-            quiet = answered_only and not notes and bool(withheld) and bool(alerted)
-            r.check("friend_answered_only_owner_told_once", quiet,
-                    f"the friend got only the whole answer, {seconds}s after asking; the bundle "
-                    f"has no owner, so no failure note went anywhere and the host raised "
-                    f"{len(alerted)} alert(s) instead" if quiet
-                    else f"the friend sees {texts!r}; owner notes {notes!r}; withheld "
-                         f"{len(withheld)}, alerts {len(alerted)}")
-        else:
-            told = answered_only and len(notes) == 1
-            r.check("friend_answered_only_owner_told_once", told,
-                    f"the friend got only the whole answer, {seconds}s after asking, and the "
-                    f"owner ({owner}) got one brief note: {notes[0]!r}" if told
-                    else f"the friend sees {texts!r}; the owner's notes are {notes!r}")
-        done = settled and turn == {"status": "completed", "attempts": 3} \
+        raised = telemetry(daemon_log, "failure_notice_withheld") + telemetry(daemon_log, "alert")
+        r.metrics.update({"owner_notes": notes, "notices_raised": len(raised)})
+        quiet = [norm(t) for t in texts] == [norm(answer)] and not notes and not raised
+        r.check("friend_answered_only_owner_told_once", quiet,
+                f"the friend got only the whole answer, {seconds}s after asking, and no failure "
+                "note or alert was raised" if quiet
+                else f"the friend sees {texts!r}; owner notes {notes!r}; notices and alerts "
+                     f"{raised!r}")
+        done = settled and turn == {"status": "completed", "attempts": 1} \
             and sends == [("receipt", 1)]
         r.check("turn_completed", done,
-                "the turn journal completed the turn after 3 attempts, and its answer was sent "
+                "the turn journal completed the turn on its only attempt, and its answer was sent "
                 "once, with a receipt" if done
                 else f"turn {turn}, answer sends {sends} (status, attempts)")
     return r
@@ -3777,14 +3784,14 @@ def scenario_r(ctx: Context) -> ScenarioResult:
                 else "a doctor run printed the sense token (see logs/ouro-v2-cli.log)")
         live = codes["live"]
         loose = set(FIX_CODES) | {"state_dir_permissions_loose"}
-        runs_ok = kept and replied and settled and runs["live"]["exit"] == 0 \
+        runs_ok = kept and replied and settled and one_machine(runs["live"]) \
             and not set(live) & loose
         r.check("agent_runs_on_repaired_bundle", runs_ok,
                 "the agent started on the repaired bundle with the restored token, answered "
                 "the friend, and its doctor still names none of the repairs" if runs_ok
                 else f"token kept: {kept}; answered: {replied}; turn "
                      f"{w.turn_status(key)!r}; the live doctor exited {runs['live']['exit']} "
-                     f"with diagnostics {live}")
+                     f"with red lines {red_lines(runs['live'])} and diagnostics {live}")
     return r
 
 
@@ -4085,16 +4092,18 @@ def scenario_u(ctx: Context) -> ScenarioResult:
                      f"{json.dumps(after)[:300]}")
         line = a2a_line(up)
         checked = {"check": "senses_answering", "ok": True} in dicts(up["data"].get("checks"))
-        reading = up["exit"] == 0 and line.get("ok") is True \
+        reading = one_machine(up) and line.get("ok") is True \
             and str(line.get("says", "")).startswith("connected") and checked \
             and up["card"].get("schema") == SELF_HEALING_SCHEMA and a2a_card(up) == expected \
             and up["card"].get("healthy") is True and up["card"].get("breaches") == [] \
             and not a2a_findings(up) and not scorecard_text(up["card"])
         r.check("doctor_counts_it_reachable", reading,
-                f"doctor --json exited 0 with sense-a2a connected: its line says "
+                f"with sense-a2a connected, doctor --json's one red line was the copies (one "
+                f"machine): its a2a line says "
                 f"{line.get('says')!r}, and its {SELF_HEALING_SCHEMA} scorecard has senses.a2a "
                 f"{json.dumps(expected)}, counts only, healthy, with no a2a finding" if reading
-                else f"doctor --json exited {up['exit']}: a2a line {json.dumps(line)[:400]}, "
+                else f"doctor --json exited {up['exit']} with red lines {red_lines(up)}: a2a line "
+                     f"{json.dumps(line)[:400]}, "
                      f"senses_answering check {checked}, scorecard "
                      f"senses.a2a {json.dumps(a2a_card(up))}, healthy "
                      f"{up['card'].get('healthy')!r}, breaches {up['card'].get('breaches')!r}, "
@@ -4116,7 +4125,7 @@ def scenario_u(ctx: Context) -> ScenarioResult:
         second = custody[1] if len(custody) > 1 else {}
         same = isinstance(card_again, dict) and card_again.get("did") == did \
             and second.get("created") is False and second.get("did") == did
-        recovered = again and same and back["exit"] == 0 and a2a_card(back) == expected \
+        recovered = again and same and one_machine(back) and a2a_card(back) == expected \
             and back["card"].get("healthy") is True and not a2a_findings(back)
         r.check("restart_keeps_its_identity", recovered,
                 "started again, sense-a2a reconnected with the key it kept (the same DID), and "
@@ -4124,7 +4133,8 @@ def scenario_u(ctx: Context) -> ScenarioResult:
                 else f"connected again: {again}; DID then {did!r}, now "
                      f"{(card_again or {}).get('did') if isinstance(card_again, dict) else None!r}"
                      f"; second start reported {json.dumps(second)[:300]}; doctor exited "
-                     f"{back['exit']} with senses.a2a {json.dumps(a2a_card(back))} and findings "
+                     f"{back['exit']} with red lines {red_lines(back)}, senses.a2a "
+                     f"{json.dumps(a2a_card(back))} and findings "
                      f"{a2a_findings(back)}")
         shown = [(name, hit) for name, run in runs.items()
                  for hit in shown_secrets(run["text"], secrets)]
@@ -4132,6 +4142,207 @@ def scenario_u(ctx: Context) -> ScenarioResult:
                 f"none of the {len(runs)} doctor runs showed the a2a seed, the sense or control "
                 "tokens or another secret of the world" if not shown
                 else f"the doctor showed {shown} (see logs/ouro-v2-cli.log)")
+    return r
+
+
+def copies_refs(remote: Path) -> Dict[str, str]:
+    """Each copy's note on the shared remote (`refs/ouro/copies/<machine>`): its commit, by the
+    machine that wrote it."""
+    out = subprocess.run(["git", f"--git-dir={remote}", "for-each-ref",
+                          "--format=%(refname) %(objectname)", "refs/ouro/copies/"],
+                         capture_output=True, text=True, timeout=30, check=False)
+    refs = {}
+    for line in out.stdout.splitlines():
+        name, _, sha = line.partition(" ")
+        refs[name.rsplit("/", 1)[-1]] = sha
+    return refs
+
+
+def effect_files(bundle: Path, name: str) -> List[str]:
+    """What each file called `name` under the bundle holds, `state/` and `.git/` left out."""
+    found = []
+    for path in sorted(bundle.rglob(name)):
+        parts = path.relative_to(bundle).parts
+        if parts[0] not in ("state", ".git") and path.is_file():
+            found.append(path.read_text(encoding="utf-8", errors="replace"))
+    return found
+
+
+def finished_within(lost_at: float, finished_at: float, bound: float) -> bool:
+    """Whether a run finished within `bound` seconds of the loss, unrounded."""
+    return finished_at - lost_at <= bound
+
+
+def one_effect(effects: Dict[str, List[str]], by: str) -> bool:
+    """Whether the world holds exactly one effect, the first write `by`'s copy asked for: none on
+    the other machine, and no second one, however its file is named."""
+    every = [text for texts in effects.values() for text in texts]
+    return every == [f"run 1 by {by}"] and effects.get(by.split("-")[0]) == every
+
+
+def doctor_line(data: Dict[str, Any], area: str) -> Dict[str, Any]:
+    """The line `ouro-v2 doctor --json` printed for `area` ({} when it printed none)."""
+    return next((l for l in dicts(data.get("lines")) if l.get("area") == area), {})
+
+
+def copy_of_the_agent(w: World, remote: Path, key: str, machine: str) -> None:
+    """Makes `w`'s bundle one copy of an agent that runs on several machines: `sync` on, to the
+    shared bare `remote`; the copies' key already in place, as for an agent without a vault; and a
+    machine of its own, as `ouro-v2` names one in its HOME's `~/.ouro-cli/machine.json`. The
+    operating system's own id for the machine is the real one, shared by every world here."""
+    agent_path = w.bundle / "agent.json"
+    agent = json.loads(agent_path.read_text(encoding="utf-8"))
+    agent.pop("copies", None)
+    agent["sync"] = {"enabled": True}
+    agent_path.write_text(json.dumps(agent, indent=2) + "\n", encoding="utf-8")
+    machine_file = w.home / ".ouro-cli" / "machine.json"
+    machine_file.parent.mkdir(parents=True, exist_ok=True)
+    machine_file.write_text(json.dumps({"schemaVersion": 1, "machineId": f"machine_{machine}",
+                                        "hostnameAliases": [machine]}) + "\n")
+    key_file = w.state / "copies.key"
+    key_file.parent.mkdir(parents=True, exist_ok=True)
+    key_file.write_text(key + "\n")
+    key_file.chmod(0o600)
+    for args in (["init", "-q"], ["config", "user.name", AGENT_NAME],
+                 ["config", "user.email", f"{AGENT_NAME}@example.test"],
+                 ["remote", "add", "origin", str(remote)]):
+        subprocess.run(["git", "-C", str(w.bundle), *args], capture_output=True, env=w.env,
+                       timeout=30, check=True)
+
+
+def _sees_at_work(w: World, machine: str) -> Dict[str, Any]:
+    """`ouro-v2 doctor --json` on `w`, once its copies list shows itself alive and `machine` alive
+    with a turn begun ({} until then). A note that dates a turn also lists the turns running."""
+    run = _doctor(w)
+    copies = dicts(run["data"].get("copies"))
+    seen = any(c.get("machine") == machine and c.get("alive") and c.get("acted_s_ago") is not None
+               for c in copies)
+    here = any(c.get("here") and c.get("alive") for c in copies)
+    return run if seen and here else {}
+
+
+def scenario_v(ctx: Context) -> ScenarioResult:
+    r = ScenarioResult("V", TITLES["V"])
+    held = threading.Event()
+    prompt = when_user_says(COPIES_HABIT_PROMPT)
+    with World("V-first", ctx) as first, World("V-second", ctx) as second:
+        remote = first.root / "copies-remote.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(remote)], capture_output=True,
+                       timeout=30, check=True)
+        key = base64.b64encode(os.urandom(32)).decode()
+        copy_of_the_agent(first, remote, key, "first-copy")
+        copy_of_the_agent(second, remote, key, "second-copy")
+        try:
+            # 1. The first copy ran on its machine before, alone, and left its note on the remote.
+            first.start_daemon()
+            noted = wait_until(lambda: "machine_first-copy" in copies_refs(remote), 30, 0.25)
+            first.stop_daemon()
+            # 2. Both machines' bundles get the habit. Its run writes a file, then says so; the
+            # first copy's call to the model is held, so its run is under way when its machine
+            # goes down. Each time the model is asked, it names a new file.
+            habit = habit_note("Copies pulse", "1h", "active")
+            for w, machine in ((first, "first-copy"), (second, "second-copy")):
+                (w.bundle / "habits").mkdir(exist_ok=True)
+                (w.bundle / "habits" / f"{COPIES_HABIT_ID}.md").write_text(habit, encoding="utf-8")
+                w.model.add_sequence("pulse", prompt, [Reply(
+                    tool_name="write_file",
+                    tool_args={"path": f"{COPIES_EFFECT}{machine}-{n}.txt",
+                               "content": f"run {n} by {machine}"},
+                    hold=held if w is first else None, hold_s=2 * TAKEOVER_BOUND_SECONDS)
+                    for n in range(1, 10)])
+                w.model.add_rule("pulse-done", when_tool_returns(COPIES_EFFECT),
+                                 Reply(text="The pulse is taken."))
+            # 3. The first copy comes back on its own and takes the habit up at once.
+            first.start_daemon()
+            wait_until(lambda: first.model.requests_where(prompt), 90, 0.25)
+            began = first.model.requests_where(prompt)
+            # 4. The second machine comes up. The first copy, alone until then, hears of it within
+            # a minute and says what it is on; the owner's doctor on the second shows that.
+            second.start_daemon()
+            seen: Dict[str, Any] = {}
+            wait_until(lambda: seen.update(_sees_at_work(second, "machine_first-copy")) or seen,
+                       120, 1.0)
+            asked_before = len(second.model.requests_where(prompt))
+            first_request = first.model.requests_where(prompt)[:1]
+            answered_before = bool(first_request) and first_request[0].answered
+            # 5. The first machine goes down: its daemon is killed mid-run, with no goodbye.
+            if first.daemon is not None:
+                first.daemon.kill()
+                first.daemon.wait(timeout=10)
+            lost_at = time.monotonic()
+            # 6. The second copy takes the run over and finishes it.
+            done = wait_until(
+                lambda: any(x.get("outcome") == "completed"
+                            for x in second.habit_receipts(COPIES_HABIT_ID)),
+                TAKEOVER_BOUND_SECONDS + 60, 0.25)
+            finished_at = time.monotonic()
+            taken = second.model.requests_where(prompt)
+            first_turn = first.habit_turn_status(COPIES_HABIT_ID)
+            first_receipts = [x.get("outcome") for x in first.habit_receipts(COPIES_HABIT_ID)]
+            second_receipts = [x.get("outcome") for x in second.habit_receipts(COPIES_HABIT_ID)]
+            effects = {"first": effect_files(first.bundle, f"{COPIES_EFFECT}*"),
+                       "second": effect_files(second.bundle, f"{COPIES_EFFECT}*")}
+        finally:
+            held.set()
+        copies = dicts(seen.get("data", {}).get("copies"))
+        line = doctor_line(seen.get("data", {}), "copies")
+        hosts = sorted({str(c.get("host")) for c in copies if c.get("alive")})
+        # Compared unrounded; rounded only to report.
+        finished = finished_at - lost_at
+        taken_after = taken[0].arrived - lost_at if taken else None
+        since_first = taken[0].arrived - began[0].arrived if taken and began else None
+
+        def shown(seconds: Optional[float]) -> Optional[float]:
+            return None if seconds is None else round(seconds, 2)
+
+        r.metrics.update({
+            "first_note_on_remote": noted, "doctor_before": {"line": line, "hosts": hosts},
+            "seconds_from_loss_to_takeover": shown(taken_after),
+            "seconds_from_loss_to_finish": shown(finished),
+            "seconds_from_first_run_to_takeover": shown(since_first),
+            "first_turn": first_turn, "receipts": {"first": first_receipts,
+                                                    "second": second_receipts},
+            "effects": effects,
+        })
+        mid_run = bool(began) and not answered_before and bool(seen) and asked_before == 0
+        r.check("first_copy_lost_mid_run", mid_run,
+                "the first copy took the habit up and its model call was still in flight when its "
+                "machine went down; the second copy, up beside it, had read that it was on it and "
+                "not touched the habit" if mid_run
+                else f"the first copy began the run: {bool(began)}; its call was answered before "
+                     f"the loss: {answered_before}; the second copy saw it at work: {bool(seen)}; "
+                     f"the second copy had asked the model {asked_before} time(s)")
+        # The operating system's id for this machine names it the same for both; where it has
+        # none, doctor says it can't tell. Either way two copies here don't protect the agent.
+        says = str(line.get("says"))
+        unprotected = "run on one machine" in says if hosts != ["None"] \
+            else "can't tell which machine" in says
+        shared = line.get("ok") is False and len(copies) == 2 and len(hosts) == 1 \
+            and unprotected
+        r.check("doctor_says_both_copies_share_a_machine", shared,
+                f"with both copies up on this one machine, doctor's copies line was red: {says}"
+                if shared
+                else f"doctor's copies line was {json.dumps(line)[:400]} with hosts {hosts}")
+        waited = since_first is not None and since_first >= COPIES_SILENT_SECONDS
+        r.check("no_takeover_before_three_minutes", waited,
+                f"the second copy began the run {shown(since_first)}s after the first did, past "
+                f"the {COPIES_SILENT_SECONDS:g}s a run may stand still" if waited
+                else f"the second copy began the run {shown(since_first)}s after the first did")
+        within = done and finished_within(lost_at, finished_at, TAKEOVER_BOUND_SECONDS)
+        r.check("finished_within_the_bound", within,
+                f"the second copy finished the run {shown(finished)}s after the first machine went "
+                f"down, inside the {TAKEOVER_BOUND_SECONDS:g}s bound (it took it up at "
+                f"{shown(taken_after)}s)" if within
+                else f"finished: {done}, {shown(finished)}s after the loss, past the "
+                     f"{TAKEOVER_BOUND_SECONDS:g}s bound; taken up at {shown(taken_after)}s")
+        once = one_effect(effects, "second-copy") and len(taken) == 1 \
+            and second_receipts == ["completed"] and "completed" not in first_receipts \
+            and first_turn != "completed"
+        r.check("one_effect", once,
+                "the tool ran once in the world, for the second copy, which ran the habit once; "
+                f"the first copy's run never finished (its turn is {first_turn!r})" if once
+                else f"effects {effects}, the second copy asked the model {len(taken)} time(s), "
+                     f"receipts {first_receipts} and {second_receipts}, first turn {first_turn!r}")
     return r
 
 
@@ -4603,6 +4814,7 @@ SCENARIOS: Dict[str, Callable[[Context], ScenarioResult]] = {
     "S": scenario_s,
     "T": scenario_t,
     "U": scenario_u,
+    "V": scenario_v,
     "W": scenario_w,
     "X": scenario_x,
     "Y": scenario_y,
@@ -4627,6 +4839,7 @@ TITLES = {
     "S": "The owner's commands find a conversation and open no promise, with a pasted key redacted",
     "T": "A backup taken mid-turn is a checked, hashed copy holding the turn, and the turn lands",
     "U": "sense-a2a's loopback health reads ok with no keys, and the doctor counts it reachable",
+    "V": "A copy's machine goes down mid-run: the other copy finishes it once, within 4 minutes",
     "W": "A habit paused in its file skips the next tick, and a deleted one retires, with no chat",
     "X": "A streamed turn sends its reply as it is written, and a cancel stops a slow one at once",
     "Y": "The owner's backup, list and verify agree on one checked copy, with exact record counts",
@@ -4765,24 +4978,39 @@ def warm_up(ctx: Context) -> Dict[str, Any]:
     return seconds
 
 
+def run_one(sid: str, ctx: Context) -> ScenarioResult:
+    log(f"scenario {sid}: {TITLES[sid]}")
+    started = time.monotonic()
+    try:
+        result = SCENARIOS[sid](ctx)
+    except HarnessError as err:
+        result = ScenarioResult(sid, TITLES[sid], error=f"harness: {err}")
+    except Exception as err:  # report, keep going with the other scenarios
+        result = ScenarioResult(sid, TITLES[sid], error=f"{type(err).__name__}: {err}")
+    result.seconds = round(time.monotonic() - started, 1)
+    failed = [c.name for c in result.checks if not c.passed]
+    verdict = "PASS" if result.passed else "FAIL"
+    reason = result.error or (", ".join(failed) if failed else "")
+    log(f"scenario {sid}: {verdict} in {result.seconds}s" + (f" ({reason})" if reason else ""))
+    return result
+
+
 def run(ids: List[str], ctx: Context) -> List[ScenarioResult]:
-    results = []
+    """Runs each scenario and returns their results in `ids`' order. Those in `ALONGSIDE` start
+    first, each on a thread of its own, and the rest run one after another meanwhile: each
+    scenario has its own worlds, ports, processes and deadlines, so none waits on another."""
+    results: Dict[str, ScenarioResult] = {}
+    beside = [sid for sid in ids if sid in ALONGSIDE] if len(ids) > 1 else []
+    threads = [threading.Thread(target=lambda sid=sid: results.update({sid: run_one(sid, ctx)}),
+                                name=f"scenario-{sid}", daemon=True) for sid in beside]
+    for thread in threads:
+        thread.start()
     for sid in ids:
-        log(f"scenario {sid}: {TITLES[sid]}")
-        started = time.monotonic()
-        try:
-            result = SCENARIOS[sid](ctx)
-        except HarnessError as err:
-            result = ScenarioResult(sid, TITLES[sid], error=f"harness: {err}")
-        except Exception as err:  # report, keep going with the other scenarios
-            result = ScenarioResult(sid, TITLES[sid], error=f"{type(err).__name__}: {err}")
-        result.seconds = round(time.monotonic() - started, 1)
-        failed = [c.name for c in result.checks if not c.passed]
-        verdict = "PASS" if result.passed else "FAIL"
-        reason = result.error or (", ".join(failed) if failed else "")
-        log(f"scenario {sid}: {verdict} in {result.seconds}s" + (f" ({reason})" if reason else ""))
-        results.append(result)
-    return results
+        if sid not in beside:
+            results[sid] = run_one(sid, ctx)
+    for thread in threads:
+        thread.join()
+    return [results[sid] for sid in ids]
 
 
 def main(argv: Optional[List[str]] = None) -> int:

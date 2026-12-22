@@ -627,9 +627,16 @@ mod tests {
         std::fs::write(root.join("psyche/SOUL.md"), "hi").unwrap();
         m.bundle = Some(root.to_string_lossy().into_owned());
         let (out, text) = outcome(&[m], &[], None, Mode::default(), None);
-        assert!(!out.findings, "{text}");
-        assert_eq!(text.lines().next().unwrap(), "fleet: all 1 agents green");
+        // On one machine alone, its one red line is its copies.
+        assert!(out.findings, "{text}");
+        assert_eq!(text.lines().next().unwrap(), "fleet: 1 of 1 agents red");
         assert!(text.contains("  nobody  lanes   green"), "{text}");
+        let red: Vec<&str> = text.lines().filter(|l| l.contains("  red  ")).collect();
+        assert_eq!(red.len(), 1, "{text}");
+        assert!(
+            red[0].starts_with("  nobody  copies  red    `sync` is off"),
+            "{text}"
+        );
         assert_eq!(out.data.unwrap()["agents"][0]["where"], "local");
     }
 }

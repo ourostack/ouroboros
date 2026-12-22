@@ -153,8 +153,25 @@ fn status_doctor_inspect_and_migrate_work_against_a_synthetic_bundle() {
     assert_eq!(status["data"]["ready"], true);
     assert_eq!(status["data"]["state"]["db_present"], false);
 
+    // An agent on one machine: its one finding is its copies, since `sync` is off.
     let doctor = call(&["doctor", "--bundle", b, "--json"]);
-    assert_eq!(doctor.exit, EXIT_DONE);
+    assert_eq!(doctor.exit, EXIT_FINDINGS);
+    let lines = json_of(&doctor)["data"]["lines"].clone();
+    let red: Vec<&Value> = lines
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|l| l["ok"] == false)
+        .collect();
+    assert_eq!(red.len(), 1, "{lines}");
+    assert_eq!(red[0]["area"], "copies");
+    assert!(
+        red[0]["says"]
+            .as_str()
+            .unwrap()
+            .starts_with("`sync` is off"),
+        "{lines}"
+    );
 
     let inspect = json_of(&call(&["bundle", "inspect", "--bundle", b, "--json"]));
     assert_eq!(inspect["data"]["agent"], "synthetic");
@@ -1272,7 +1289,10 @@ fn background_up_forwards_credential_stdin_and_rejects_oversized_stdin() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|f| f["code"] == "custody_provider_not_backed_up"),
+            .any(|f| f["code"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("custody_provider_")),
         "a plain doctor leaves recovery custody to --probe"
     );
     let probed = call(&["doctor", "--bundle", degraded_bundle, "--probe", "--json"]);
@@ -1282,9 +1302,11 @@ fn background_up_forwards_credential_stdin_and_rejects_oversized_stdin() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|f| f["code"] == "custody_provider_not_backed_up")
-        .expect("doctor separately identifies credentials without an available vault copy");
-    assert_eq!(custody["actor"], "agent-runnable");
+        .find(|f| f["code"] == "custody_provider_vault_not_configured")
+        .expect(
+            "doctor says the credential has no vault to be backed up in, not that no copy exists",
+        );
+    assert_eq!(custody["actor"], "human-choice");
     assert!(
         custody["message"]
             .as_str()

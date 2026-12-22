@@ -39,7 +39,7 @@ import { shareSecret } from "../../repertoire/shared-logins"
 import type { RuntimeMcpServers } from "../../repertoire/mcp-manager"
 import { createVaultAccount } from "../../repertoire/vault-setup"
 import type { HatchCredentialsInput } from "../hatch/hatch-flow"
-import { getVaultUnlockStatus, promptConfirmedVaultUnlockSecret, resolveVaultUnlockStore, storeVaultUnlockSecret, vaultUnlockReplaceRecoverFix, type VaultUnlockStoreKind } from "../../repertoire/vault-unlock"
+import { getVaultUnlockStatus, promptConfirmedVaultUnlockSecret, resolveVaultUnlockStore, storeVaultUnlockSecret, vaultUnlockSecretName, vaultUnlockReplaceRecoverFix, type VaultUnlockStoreKind } from "../../repertoire/vault-unlock"
 import { parsePrivateRuntimeSession, formatThoughtTurns, getPrivateRuntimeSessionPath, followThoughts } from "./thoughts"
 import { uninstallLaunchAgent, isDaemonInstalled, hostDaemonJobView, type LaunchdDeps } from "./launchd"
 import {
@@ -2456,6 +2456,18 @@ function rejectGeneratedVaultUnlockSecret(action: "create" | "replace" | "recove
   throw new Error(`vault ${action} no longer supports --generate-unlock-secret. Re-run without that flag and enter a human-chosen unlock secret; Ouro will not print vault unlock secrets.`)
 }
 
+/** Saves a vault's unlock secret. When that fails for a vault made a moment ago (`created`) the vault is still there, so making it again is the wrong next step. */
+function saveVaultUnlockSecret(created: boolean, ...[config, secret, deps]: Parameters<typeof storeVaultUnlockSecret>): ReturnType<typeof storeVaultUnlockSecret> {
+  try {
+    return storeVaultUnlockSecret(config, secret, deps)
+  } catch (error) {
+    const { code, message } = error as { code?: string; message: string }
+    const failed = new Error(created ? `The vault was created, but its unlock secret was not saved on this computer. Next, run \`ouro vault unlock --agent ${config.agentName}\` with the secret you just chose, not this command again. ${message}` : message)
+    // The refusal the vault cards name keeps its code; anything else, such as a file error, is a failure without one.
+    throw code === "keychain-refused" ? Object.assign(failed, { code }) : failed
+  }
+}
+
 async function createRepairVaultForAgent(input: {
   action: "replace" | "recover"
   agentName: string
@@ -2494,7 +2506,7 @@ async function createRepairVaultForAgent(input: {
     "saving local unlock",
     () => {
       writeAgentVaultConfig(input.agentName, input.configPath, input.config, { email: input.email, serverUrl: input.serverUrl })
-      return storeVaultUnlockSecret({
+      return saveVaultUnlockSecret(true, {
         agentName: input.agentName,
         email: input.email,
         serverUrl: input.serverUrl,
@@ -2524,7 +2536,7 @@ async function executeVaultUnlock(
   const promptSecret = ensureVaultSecretPrompt(deps.promptSecret, "unlock", command.secretFile)
   const { config } = readAgentConfigForAgent(command.agent, deps.bundlesRoot)
   const vault = resolveVaultConfig(command.agent, config.vault)
-  const unlockSecret = await promptSecret(`Ouro vault unlock secret for ${vault.email}: `)
+  const unlockSecret = await promptSecret(`${vaultUnlockSecretName({ agentName: command.agent, email: vault.email })}: `)
   const progress = createHumanCommandProgress(deps, "vault unlock")
   let store: ReturnType<typeof storeVaultUnlockSecret> | undefined
   try {
@@ -2537,7 +2549,7 @@ async function executeVaultUnlock(
     store = await runCommandProgressPhase(
       progress,
       "saving local unlock",
-      () => storeVaultUnlockSecret({
+      () => saveVaultUnlockSecret(false, {
         agentName: command.agent,
         email: vault.email,
         serverUrl: vault.serverUrl,
@@ -2595,8 +2607,8 @@ async function executeVaultCreate(
   resolveVaultUnlockStore({ agentName: command.agent, email, serverUrl }, { homeDir: deps.homeDir, store: command.store })
   const unlockSecret = await promptConfirmedVaultUnlockSecret({
     promptSecret,
-    question: `Choose Ouro vault unlock secret for ${email}: `,
-    confirmQuestion: `Confirm Ouro vault unlock secret for ${email}: `,
+    question: `Choose ${vaultUnlockSecretName({ agentName: command.agent, email })}: `,
+    confirmQuestion: `Confirm ${vaultUnlockSecretName({ agentName: command.agent, email })}: `,
     emptyError: "vault create requires an unlock secret. Re-run in an interactive terminal and enter a human-chosen unlock secret.",
   })
   const progress = createHumanCommandProgress(deps, "vault create")
@@ -2624,7 +2636,7 @@ async function executeVaultCreate(
       "saving local unlock",
       () => {
         writeAgentVaultConfig(command.agent, configPath, config, { email, serverUrl })
-        return storeVaultUnlockSecret({
+        return saveVaultUnlockSecret(true, {
           agentName: command.agent,
           email,
           serverUrl,
@@ -2697,8 +2709,8 @@ async function executeVaultReplace(
   const serverUrl = command.serverUrl ?? config.vault?.serverUrl ?? configuredVault.serverUrl
   const unlockSecret = await promptConfirmedVaultUnlockSecret({
     promptSecret,
-    question: `Choose new Ouro vault unlock secret for ${email}: `,
-    confirmQuestion: `Confirm new Ouro vault unlock secret for ${email}: `,
+    question: `Choose a new value for ${vaultUnlockSecretName({ agentName: command.agent, email })}: `,
+    confirmQuestion: `Confirm the new value for ${vaultUnlockSecretName({ agentName: command.agent, email })}: `,
     emptyError: "vault replace requires an unlock secret. Re-run in an interactive terminal and enter a human-chosen unlock secret.",
   })
 
@@ -2778,8 +2790,8 @@ async function executeVaultRecover(
   const serverUrl = command.serverUrl ?? config.vault?.serverUrl ?? configuredVault.serverUrl
   const unlockSecret = await promptConfirmedVaultUnlockSecret({
     promptSecret,
-    question: `Choose new Ouro vault unlock secret for ${email}: `,
-    confirmQuestion: `Confirm new Ouro vault unlock secret for ${email}: `,
+    question: `Choose a new value for ${vaultUnlockSecretName({ agentName: command.agent, email })}: `,
+    confirmQuestion: `Confirm the new value for ${vaultUnlockSecretName({ agentName: command.agent, email })}: `,
     emptyError: "vault recover requires an unlock secret. Re-run in an interactive terminal and enter a human-chosen unlock secret.",
   })
 

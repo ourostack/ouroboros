@@ -1,0 +1,1 @@
+If the Butler's host loses power or its upgrade is killed while a new release is being committed, the next boot or rollback finishes the job. Before, it could stop the Butler and then fail on every retry.

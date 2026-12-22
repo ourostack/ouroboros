@@ -10,7 +10,9 @@ use ouro_core::{
 };
 use ouro_daemon::credentials::CredentialManager;
 use ouro_daemon::hands::mcp_client::{McpClientTools, McpEntryTransport, McpServerEntry};
-use ouro_daemon::heart::copies::{Copies, Here, Place, report};
+use ouro_daemon::heart::copies::{
+    COPIES_ONE_MACHINE, COPIES_TOO_FEW, Copies, Here, Place, health, report, report_at,
+};
 use ouro_daemon::{
     BackgroundScheduler, Daemon, SchedulerConfig, SyntheticModel, build_sense_host,
     ensure_sense_token,
@@ -200,6 +202,23 @@ impl World {
     }
 
     fn start(&self, machine: &'static str) -> Copy {
+        self.start_as(machine, machine, &format!("host-{machine}"))
+    }
+
+    /// Where `machine`'s copy writes its notes, as machine `id` on host `host`.
+    fn place(&self, machine: &str, id: &str, host: &str) -> Place {
+        Place {
+            bundle: self.root(machine),
+            remote: "origin".into(),
+            machine: id.into(),
+            name: id.into(),
+            host: host.into(),
+            vault: self.vault.clone(),
+        }
+    }
+
+    /// Starts the copy in `machine`'s bundle as machine `id` on host `on`.
+    fn start_as(&self, machine: &'static str, id: &str, on: &str) -> Copy {
         let root = self.root(machine);
         let clock: Arc<dyn Clock> = self.clock.clone();
         let mut daemon = Daemon::open(&root).unwrap().with_clock(clock.clone());
@@ -216,13 +235,7 @@ impl World {
         let host =
             build_sense_host(daemon.clone(), executor.clone(), LaneName::Outward, vec![]).unwrap();
         let (seen, asked) = (host.clone(), Arc::downgrade(&daemon));
-        let place = Place {
-            bundle: root.clone(),
-            remote: "origin".into(),
-            machine: machine.into(),
-            name: machine.into(),
-            vault: self.vault.clone(),
-        };
+        let place = self.place(machine, id, on);
         let store = daemon.arc_store().unwrap();
         let copies = Arc::new(Copies::new(
             place,
@@ -760,7 +773,7 @@ fn a_note_on_the_remote_shows_no_chat_or_prompt_and_a_wrong_key_shows_in_doctor(
         assert!(!said.contains(private), "{private}");
     }
     let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
-    let seen = report(&w.root("mini"), now).unwrap();
+    let seen = report(&w.root("mini"), now);
     let seen = seen.as_array().unwrap();
     assert!(
         seen.iter()
@@ -771,19 +784,27 @@ fn a_note_on_the_remote_shows_no_chat_or_prompt_and_a_wrong_key_shows_in_doctor(
 #[test]
 fn doctor_hears_of_the_copies_and_a_clean_stop() {
     let w = World::new();
-    assert!(report(&w.root("mini"), T0).is_none());
+    assert_eq!(
+        report(&w.root("mini"), T0),
+        json!([]),
+        "no notes kept here yet"
+    );
     let (a, b) = (w.start("mini"), w.start("studio"));
     // Real beats this time, for the last note.
     let (beat_a, beat_b) = (a.copies.start(), b.copies.start());
     let until = std::time::Instant::now() + Duration::from_secs(30);
-    while a.copies.alone() || report(&w.root("mini"), T0).is_none() {
+    while a.copies.alone()
+        || report(&w.root("mini"), T0)
+            .as_array()
+            .is_none_or(Vec::is_empty)
+    {
         assert!(std::time::Instant::now() < until);
         a.copies.beat();
     }
     drop(beat_b);
     a.copies.beat();
     drop(beat_a);
-    let said = report(&w.root("mini"), w.clock.now_ms()).unwrap();
+    let said = report(&w.root("mini"), w.clock.now_ms());
     let studio = said.as_array().unwrap().iter();
     let studio = studio.clone().find(|c| c["name"] == "studio").unwrap();
     assert_eq!(
@@ -791,6 +812,29 @@ fn doctor_hears_of_the_copies_and_a_clean_stop() {
         (&json!(true), &json!(false))
     );
     assert_eq!(studio["senses"], json!(["imessage"]));
+}
+
+/// Copies on one machine go down together, and two that share a machine id share one note, so
+/// neither pair is the two machines doctor wants.
+#[test]
+fn doctor_counts_one_machine_once_whatever_its_copies_are_called() {
+    for (studio_id, studio_host, problem, live) in [
+        ("studio", "host-mini", COPIES_ONE_MACHINE, 2),
+        ("mini", "host-studio", COPIES_TOO_FEW, 1),
+    ] {
+        let w = World::new();
+        let a = w.start_as("mini", "mini", "host-mini");
+        let b = w.start_as("studio", studio_id, studio_host);
+        w.pass(3 * MINUTE, &[&a, &b]);
+        let seen = report_at(&w.place("mini", "mini", "host-mini"), w.clock.now_ms());
+        let verdict = health(&seen);
+        assert_eq!(verdict.problem, Some(problem), "{seen}");
+        assert_eq!(
+            (verdict.live.len(), verdict.hosts.len()),
+            (live, 1),
+            "{seen}"
+        );
+    }
 }
 
 #[test]
@@ -973,7 +1017,6 @@ fn a_cut_off_run_the_notes_no_longer_reach_is_given_up_and_the_next_one_runs() {
             "{others}: the next one ran"
         );
         let doctor = ouro_daemon::heart::copies::report(&w.root("mini"), w.clock.now_ms());
-        let doctor = doctor.unwrap();
         let here = doctor
             .as_array()
             .unwrap()

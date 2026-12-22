@@ -103,7 +103,7 @@ fn doctor_prints_one_line_per_sense_and_says_who_fixes_a_red_one() {
     let text = call(&["doctor", "--bundle", b]);
     assert_eq!(text.exit, EXIT_FINDINGS, "{}", text.stdout);
     let lines: Vec<&str> = text.stdout.lines().collect();
-    assert_eq!(lines[0], "teamsy: 1 red", "{}", text.stdout);
+    assert_eq!(lines[0], "teamsy: 2 red", "{}", text.stdout);
     assert_eq!(
         lines[1],
         "  teams   red    the daemon isn't running, so nothing is answering here. Fix (agent-runnable): run `ouro-v2 restart --agent teamsy`, which also starts it, then check again",
@@ -114,8 +114,14 @@ fn doctor_prints_one_line_per_sense_and_says_who_fixes_a_red_one() {
         lines[2],
         "  lanes   green  outward synthetic/m1, inner synthetic/m1"
     );
-    assert_eq!(lines[3], "  work    green  nothing stuck");
-    assert!(lines[4].starts_with("  bundle  green"), "{}", text.stdout);
+    // On one machine, the copies line is the other red one.
+    assert!(
+        lines[3].starts_with("  copies  red    `sync` is off in agent.json"),
+        "{}",
+        text.stdout
+    );
+    assert_eq!(lines[4], "  work    green  nothing stuck");
+    assert!(lines[5].starts_with("  bundle  green"), "{}", text.stdout);
 
     let v = json_of(&call(&["doctor", "--bundle", b, "--json"]));
     assert_eq!(v["data"]["ok"], false);
@@ -322,8 +328,17 @@ fn a_fresh_bundle_reads_as_healthy_with_every_counter_at_zero() {
     let b = root.to_str().unwrap();
 
     let doctor = call(&["doctor", "--bundle", b, "--json"]);
-    assert_eq!(doctor.exit, EXIT_DONE, "{}", doctor.stdout);
+    assert_eq!(doctor.exit, EXIT_FINDINGS, "{}", doctor.stdout);
     let v = json_of(&doctor);
+    // Healthy, and on one machine alone: its copies line is its one red line.
+    let red: Vec<&Value> = v["data"]["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|l| l["ok"] == false)
+        .map(|l| &l["area"])
+        .collect();
+    assert_eq!(red, [&json!("copies")], "{}", doctor.stdout);
     let healing = &v["data"]["self_healing"];
     assert_eq!(healing["healthy"], true);
     assert_eq!(healing["incomplete_turns"]["count"], 0);

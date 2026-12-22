@@ -738,6 +738,44 @@ class HelperTests(unittest.TestCase):
                     self.assertEqual(ran.stdout, says)
                 self.assertEqual(li.read_jsonl(Path(tmp) / name), [{"n": 1}, {"n": 2}])
 
+    def test_effect_files_are_found_anywhere_in_the_bundle_but_its_state_and_git(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp)
+            for rel, text in (("a.txt", "top"), ("notes/a.txt", "deep"), ("state/a.txt", "x"),
+                              (".git/a.txt", "y"), ("b.txt", "other")):
+                (bundle / rel).parent.mkdir(parents=True, exist_ok=True)
+                (bundle / rel).write_text(text)
+            self.assertEqual(li.effect_files(bundle, "a.txt"), ["top", "deep"])
+
+    def test_a_takeover_counts_late_by_the_unrounded_time(self) -> None:
+        self.assertTrue(li.finished_within(100.0, 340.0, 240.0))
+        # 240.04s rounds to 240.0, and is still late.
+        self.assertFalse(li.finished_within(100.0, 340.04, 240.0))
+        self.assertFalse(li.finished_within(100.0, 400.0, 240.0))
+
+    def test_one_effect_means_one_run_of_the_tool_in_the_whole_world(self) -> None:
+        self.assertTrue(li.one_effect({"first": [], "second": ["run 1 by second-copy"]},
+                                      "second-copy"))
+        repeated = {"first": [], "second": ["run 1 by second-copy", "run 2 by second-copy"]}
+        self.assertFalse(li.one_effect(repeated, "second-copy"), "a repeat on one machine")
+        both = {"first": ["run 1 by first-copy"], "second": ["run 1 by second-copy"]}
+        self.assertFalse(li.one_effect(both, "second-copy"), "a repeat on the other machine")
+        self.assertFalse(li.one_effect({"first": [], "second": []}, "second-copy"), "none at all")
+
+    def test_one_machine_waives_nothing_but_the_copies_line(self) -> None:
+        def run(exit: int, *red: str) -> Dict[str, Any]:
+            lines = [{"area": "lanes", "ok": True}]
+            lines += [{"area": a, "ok": False, "says": "`sync` is off in agent.json, so ..."}
+                      for a in red]
+            return {"exit": exit, "data": {"lines": lines}}
+
+        self.assertTrue(li.one_machine(run(li.DOCTOR_FINDINGS_EXIT, "copies")))
+        self.assertFalse(li.one_machine(run(li.DOCTOR_FINDINGS_EXIT, "copies", "a2a")))
+        self.assertFalse(li.one_machine(run(li.DOCTOR_FINDINGS_EXIT)))
+        self.assertFalse(li.one_machine(run(0, "copies")))
+        self.assertEqual(li.red_lines(run(li.DOCTOR_FINDINGS_EXIT, "copies", "a2a")),
+                         ["copies", "a2a"])
+
     def test_extra_senses_are_enabled_only_when_asked(self) -> None:
         self.assertEqual(set(li.agent_json(1)["senses"]), {"cli", "imessage"})
         senses = li.agent_json(1, (li.SECOND_SENSE,))["senses"]
@@ -1789,6 +1827,23 @@ class ScorecardTests(unittest.TestCase):
         self.assertEqual([r.passed for r in results], [False, False, True])
         self.assertEqual(results[0].error, "harness: daemon never came up")
         self.assertEqual(results[1].error, "RuntimeError: boom")
+
+    def test_a_scenario_that_waits_runs_beside_the_others_and_reports_in_order(self) -> None:
+        # A waits for V; run one after the other, A would give up first.
+        v_started = threading.Event()
+
+        def waits_for_v(ctx: li.Context) -> li.ScenarioResult:
+            return self.result("A", v_started.wait(10))
+
+        def waits(ctx: li.Context) -> li.ScenarioResult:
+            v_started.set()
+            return self.result("V", True)
+
+        fakes = {"A": waits_for_v, "V": waits, "C": lambda ctx: self.result("C", True)}
+        with mock.patch.dict(li.SCENARIOS, fakes), mock.patch.object(li, "log"):
+            results = li.run(["A", "C", "V"], li.Context(Path(".")))
+        self.assertEqual([(r.id, r.passed) for r in results], [("A", True), ("C", True),
+                                                               ("V", True)])
 
     def test_main_refuses_unknown_scenarios_and_missing_binaries(self) -> None:
         with mock.patch.object(li, "log"):

@@ -1901,6 +1901,44 @@ describe("in-place authority upgrade", () => {
     expect(f.bundleOps.filter((operation) => operation === "finalize-rollback")).toHaveLength(3)
   })
 
+  // The bundle's commit and its final rollback delete their record, then hand the bundle back to the resident. A process
+  // killed in between left a journal that neither a commit nor a rollback could finish, and the rollback had stopped the Butler.
+  const killedWhileClosing = async (closing: string, rollingBack: boolean) => {
+    const f = await upgradeFixture()
+    const before = f.snapshot()
+    await f.lifecycle.upgrade({ targetImageId: digest("next-image"), imageReference: nextReference, holdCommit: true })
+    const journal = JSON.parse(fs.readFileSync(f.p(`${rootPath}/upgrade.json`), "utf8"))
+    f.write(`${rootPath}/upgrade.json`, { ...journal, closing, ...(rollingBack ? { rollingBack: true } : {}) })
+    f.setPending(false)
+    return { f, before }
+  }
+
+  it.each(["upgrade-rollback", "held upgrade", "boot"])("finishes a commit that was killed after the bundle's record was gone (%s)", async (by) => {
+    const { f } = await killedWhileClosing("commit", false)
+    if (by === "boot") await expect(f.lifecycleFor().boot()).resolves.toBe(true)
+    else if (by === "held upgrade") await f.lifecycleFor().upgrade({ targetImageId: digest("next-image"), imageReference: nextReference, holdCommit: true })
+    else await expect(f.lifecycleFor().rollbackUpgrade()).resolves.toBe(false)
+    expect(f.resident).toMatchObject({ image: digest("next-image"), running: true })
+    for (const leftover of ["upgrade.json", "upgrade-previous"]) expect(fs.existsSync(f.p(`${rootPath}/${leftover}`))).toBe(false)
+  })
+
+  it("finishes a rollback that was killed after the bundle was back", async () => {
+    const { f, before } = await killedWhileClosing("finalize-rollback", true)
+    await expect(f.lifecycleFor().rollbackUpgrade()).resolves.toBe(true)
+    expect(f.snapshot()).toEqual(before)
+  })
+
+  it("still refuses a commit whose record was never there, and an unknown closing step", async () => {
+    const f = await upgradeFixture()
+    await f.lifecycle.upgrade({ targetImageId: digest("next-image"), imageReference: nextReference, holdCommit: true })
+    f.setPending(false)
+    for (let again = 0; again < 2; again += 1) await expect(f.lifecycleFor().upgrade({ targetImageId: digest("next-image"), imageReference: nextReference })).rejects.toThrow(/no pending/u)
+    const journal = JSON.parse(fs.readFileSync(f.p(`${rootPath}/upgrade.json`), "utf8"))
+    expect(journal).not.toHaveProperty("closing")
+    f.write(`${rootPath}/upgrade.json`, { ...journal, closing: "seed" })
+    await expect(f.lifecycleFor().rollbackUpgrade()).rejects.toThrow(/journal is invalid/u)
+  })
+
   it("resumes a switch interrupted after the package moved and a recreation interrupted after removal", async () => {
     const f = await upgradeFixture()
     const rename = fs.renameSync
