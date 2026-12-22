@@ -115,6 +115,10 @@ ouro-v2 down --bundle ~/AgentBundles/<agent>.ouro --json
 
 `ouro-v2 up` detaches by default (spawning `ouro-v2 up --foreground` — on Windows via PowerShell `Start-Process`) and starts the loopback Control API plus the in-process habit scheduler. `ouro-v2` does not yet ship a built-in OS service installer; pass `--foreground` to supervise it under `launchd`, `systemd`, a container runtime, or Windows Task Scheduler / a service wrapper. On native Windows today, `SenseSocketServer` for out-of-process sense plugins is Unix sockets only, CLI keychain writes require a vault backend or `--credential-file`/`--credential-stdin`, and confined sandbox profiles require the container backend.
 
+### Keep the bundle on its git remote
+
+With `"sync": {"enabled": true}` in `agent.json`, the running daemon commits the bundle, merges what its remote has and pushes, when it starts and every 15 minutes. `remote` and `branch` default to `origin` and `main`. It never force-pushes, never makes a first push to an empty remote, and leaves out files over 50 MB and git repositories inside the bundle. It pushes nothing until the bundle's `.gitignore` lists `state/`. `ouro-v2 doctor` has a `sync` line with the last push and the repository's size: red when a conflict, a refused push or anything else keeps the bundle from its remote, and with a warning after a push over 200 MB. If a file is edited at the moment a merge replaces it, the edited copy is kept in `state/bundle-sync-kept` and `doctor` says so.
+
 ### Run via distroless container
 
 ```bash
