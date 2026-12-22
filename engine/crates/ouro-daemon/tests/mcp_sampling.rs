@@ -1,4 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! A bundle MCP server configured with `"sampling": true` can ask the agent's own model to think
 //! for it, and gets the answer from the sampler the daemon installs. A server without the key is
 //! refused, as before. The mock server is this test binary, run with `--ignored`.
@@ -98,7 +97,7 @@ fn entry(name: &str, sampling: bool) -> McpServerEntry {
             args: [
                 "--ignored",
                 "--exact",
-                "mock_sampling_server",
+                "mcp_sampling::mock_sampling_server",
                 "--nocapture",
                 "--test-threads=1",
             ]

@@ -1,4 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 // The hook tests that run shell scripts are Unix-only; elsewhere their helpers go unused.
 #![cfg_attr(not(unix), allow(dead_code, unused_imports))]
 

@@ -1,4 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! Peers watch peers: an A2A peer that stops answering is dark after three missed checks, the
 //! agent is woken once with the machine and how to bring it back, and the peer's return is one
 //! event line.

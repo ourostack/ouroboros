@@ -1,4 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! Job monitors end to end: `shell` with `wake_on` starts a real sandboxed background job, the
 //! scheduler watches it with no model turn, and wakes the agent through a scheduled task.
 

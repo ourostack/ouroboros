@@ -1,8 +1,4 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
-mod common;
-
-use common::*;
+use crate::common::*;
 use ouro_core::{CacheControl, ContentBlock, Message, ToolDescriptor};
 use ouro_mind::{Bundle, ContextBudget, PromptInput, assemble};
 use serde_json::json;

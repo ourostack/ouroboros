@@ -2,11 +2,7 @@
 //! Network Error", mid-stream or on the final) lands whole exactly once, or the agent hears of
 //! it on its next turn, and no journal row stays `attempted`.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
-mod common;
-
-use common::*;
+use crate::common::*;
 use ouro_arc::{SideEffectAttempt, SideEffectStatus, TurnStatus};
 use ouro_sense_host::runner::TurnReply;
 use ouro_sense_sdk::transport::{Connection, duplex};

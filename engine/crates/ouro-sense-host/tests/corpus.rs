@@ -1,13 +1,9 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 //! What an iPhone really sends reaches the model. `tests/fixtures/phone.json` names each file as
 //! the phone names it and says how the model must get it: `picture` (shown as an image or a
 //! preview of one), `heard` (its sound transcribed) or `told` (named as an attachment it can
 //! open). A file a person met in the wild is one file and one line there, never new test code.
 
-mod common;
-
-use common::*;
+use crate::common::*;
 use ouro_sense_host::runner::TurnReply;
 use ouro_sense_sdk::*;
 use serde_json::Value;

@@ -1,4 +1,3 @@
-#![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! Test-only media actuator and helpers shared by the sense-voice integration tests.
 //! Nothing here ships in the `sense-voice` binary.
 

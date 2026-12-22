@@ -1,8 +1,6 @@
 //! Voice-note transcription with stand-in `ffmpeg`, `afconvert` and `whisper-cli` scripts: the
 //! real tools' arguments go in, and every way they fail comes back as a reason, never a panic.
 #![cfg(unix)]
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use ouro_sense_host::transcribe::{
     Transcriber, Unavailable, VOICE_NOTE_PREFIX, WhisperCpp, voice_note_line,
 };

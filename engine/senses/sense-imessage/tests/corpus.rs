@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 //! Real-world phone content: every file in `tests/corpus/` is a BlueBubbles webhook shaped like
 //! what an iPhone really sends (videos, Live Photos, voice messages, edits, unsends, group
 //! changes, emoji-only text), with what it must become. A new shape someone meets in the wild is

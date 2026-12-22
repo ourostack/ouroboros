@@ -1,11 +1,7 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 //! `ArcStore::backup_to` and `ArcStore::online_backup`: a verified single-file copy of the live
 //! WAL database, taken while writers carry on, with retention under `state/backups/`.
 
-mod common;
-
-use common::{bundle, store_in};
+use crate::common::{bundle, store_in};
 use ouro_arc::{
     ArcError, ArcStore, BACKUPS_DIR, DEFAULT_BACKUP_KEEP, KIND_CARES, KIND_OBLIGATIONS,
     KIND_OBLIGATIONS_INNER, MAX_BACKUP_KEEP, MemorySearchOptions, SCHEMA_VERSION, bundle_db_path,

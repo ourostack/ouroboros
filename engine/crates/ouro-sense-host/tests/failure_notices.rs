@@ -1,13 +1,9 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 //! A turn that fails without an answer gets a recovery turn on a clean context, which answers
 //! in the agent's own words or stays quiet. Only the owner ever hears of a failure, privately in
 //! their own 1:1: when a replay waits out an outage, or when the recovery turn fails too. No
 //! harness text goes into a group or to anyone else.
 
-mod common;
-
-use common::*;
+use crate::common::*;
 use ouro_sense_host::runner::TurnReply;
 use ouro_sense_sdk::*;
 use serde_json::json;

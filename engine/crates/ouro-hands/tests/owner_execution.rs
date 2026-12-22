@@ -1,5 +1,4 @@
 #![cfg(unix)]
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! The shell hands the bundle's owner-machine execution grant to the owner's turns (Family trust)
 //! and to nobody else, and its description tells the agent what the grant adds.
 

@@ -1,12 +1,8 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 //! Provider resilience: honest `Retry-After` handling and bounded retries, dropped streams that
 //! never release a partial tool call, and effort/thinking that each model accepts. Every test
 //! is deterministic: fake transports, a manual clock, a counter RNG and a recording sleeper.
 
-mod common;
-
-use common::*;
+use crate::common::*;
 use ouro_core::exec::{
     CancelToken, Effort, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
     ModelResponse, SeqRng, StopReason, ThinkingConfig, collect_response_streaming,

@@ -1,4 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! `ouro-v2 cancel` stops one turn in the running daemon and says whether it ended.
 
 use ouro_cli::{Output, ax::validate_outcome, run};

@@ -1,4 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! The agent loop's contracts for concurrent reads, live steering, step checkpoints, cut-off
 //! replies and sub-agents that always reach a terminal state.
 

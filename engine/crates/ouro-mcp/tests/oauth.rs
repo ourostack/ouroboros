@@ -1,8 +1,4 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
-mod common;
-
-use common::{Response, Script, init_result};
+use crate::common::{Response, Script, init_result};
 use ouro_core::{ManualClock, SeqRng};
 use ouro_mcp::{
     AuthorizationRequest, AuthorizationServerMetadata, BearerSource, Client, ClientOptions,

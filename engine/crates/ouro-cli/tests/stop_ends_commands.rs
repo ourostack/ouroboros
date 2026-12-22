@@ -1,5 +1,4 @@
 #![cfg(unix)]
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! A daemon that stops takes the foreground commands of its turns with it, so the turn that goes
 //! on in the next daemon never repeats what one left behind is still doing.
 

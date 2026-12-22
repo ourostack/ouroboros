@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 //! sense-a2a's `GET /health`, over loopback HTTP: it answers this machine only, reports the
 //! link to the daemon, the peers it can reply to, sends failing in a row, the last message in
 //! and the deliveries it refused, and never a key, a token or a credential.

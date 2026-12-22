@@ -1,8 +1,4 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
-mod common;
-
-use common::{bundle, store_in};
+use crate::common::{bundle, store_in};
 use ouro_arc::{ArcError, ArcStore, Lane, TYPED_KINDS, bundle_db_path};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};

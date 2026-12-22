@@ -3,8 +3,6 @@
 //!
 //! The daemon that dies is a real second process: this test binary, run again on its own helper.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use ouro_arc::{ArcStore, InboundEvent, ScheduledTask, TurnStatus};
 use ouro_core::policy::ApprovalStore;
 use ouro_core::{
@@ -169,7 +167,12 @@ fn a_daemon_killed_mid_turn_loses_no_turn_and_repeats_no_side_effect() {
     store.create_scheduled_task(&reminder).unwrap();
 
     let mut dying = Command::new(std::env::current_exe().unwrap())
-        .args(["--ignored", "--exact", "daemon_that_dies", "--nocapture"])
+        .args([
+            "--ignored",
+            "--exact",
+            "restart_resumes_turns::daemon_that_dies",
+            "--nocapture",
+        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -431,7 +434,11 @@ fn a_turn_whose_daemon_may_still_live_goes_on_once_it_is_gone() {
     store.create_scheduled_task(&reminder).unwrap();
     // A process that lives until its input closes.
     let mut old = Command::new(std::env::current_exe().unwrap())
-        .args(["--ignored", "--exact", "daemon_that_dies"])
+        .args([
+            "--ignored",
+            "--exact",
+            "restart_resumes_turns::daemon_that_dies",
+        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .spawn()

@@ -1,4 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! `ouro-v2 chat` as a person at a terminal and a script on a pipe meet it.
 //!
 //! The terminal tests type keys into the chat as time goes by and read back what a terminal

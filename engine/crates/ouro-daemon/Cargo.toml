@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+autotests = false
 
 [dependencies]
 ouro-core.workspace = true
@@ -34,3 +35,7 @@ rusqlite.workspace = true
 
 [lints]
 workspace = true
+
+[[test]]
+name = "ouro-daemon"
+path = "tests/main.rs"

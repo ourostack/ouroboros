@@ -1,4 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! `ouro-v2 doctor --fix` through the real entry point: the safe, repeatable repairs it makes
 //! (private `state/media` and `state/senses` folders, private sense tokens, minimal paused
 //! frontmatter on habit files that have none), the plan `--dry-run` shows without touching disk,

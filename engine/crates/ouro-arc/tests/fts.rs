@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use ouro_arc::{
     ArcStore, KIND_CARES, KIND_COMMITMENTS, KIND_DIARY, KIND_EPISODES, KIND_FRIENDS, KIND_HABITS,
     KIND_INTENTIONS, KIND_NOTES, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, KIND_PACKETS,

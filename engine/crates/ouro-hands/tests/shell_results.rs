@@ -1,5 +1,4 @@
 #![cfg(unix)]
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! A foreground `shell` call reports a failed, timed-out or cancelled command as an error result
 //! that keeps its structured body, and cancelling the turn stops the command it is running.
 //! Each test returns early on a host that cannot enforce the sandbox profile.

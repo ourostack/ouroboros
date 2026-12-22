@@ -1,5 +1,3 @@
-#![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use ouro_core::exec::{CancelToken, ModelError, ModelEvent, ModelExecutor, ModelRequest};
 use ouro_core::message::Message;
 use ouro_providers::FakeTransport;

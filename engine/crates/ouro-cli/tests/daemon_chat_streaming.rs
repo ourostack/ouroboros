@@ -1,4 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! `ouro-v2 chat` beside a running daemon: a turn streams from `POST /v1/turns/stream` while it
 //! runs, and Ctrl-C (or `/cancel`) stops it in the daemon with `POST /v1/turns/{session}/cancel`.
 //!

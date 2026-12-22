@@ -1,4 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! A turn that answers someone on a chat tells the model, under each batch of tool results, how
 //! long they have waited and when it last wrote to them. Nothing is held or refused: every call
 //! runs as the model asked.
