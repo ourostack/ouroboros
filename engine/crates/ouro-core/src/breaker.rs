@@ -1,4 +1,5 @@
-//! Tool-loop breaker: repeat, ping-pong, poll-without-progress, and a hard step cap.
+//! Tool-loop breaker: repeat, ping-pong and poll-without-progress. A turn that keeps getting
+//! somewhere has no step limit.
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -9,7 +10,6 @@ pub enum BreakReason {
     Repeat { signature: String, count: u32 },
     PingPong { a: String, b: String },
     PollNoProgress { tool: String, count: u32 },
-    StepCap { max_steps: u32 },
 }
 
 impl std::fmt::Display for BreakReason {
@@ -25,14 +25,12 @@ impl std::fmt::Display for BreakReason {
                     "`{tool}` was polled {count} times with an unchanged result"
                 )
             }
-            Self::StepCap { max_steps } => write!(f, "step cap of {max_steps} reached"),
         }
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct BreakerConfig {
-    pub max_steps: u32,
     pub repeat_limit: u32,
     pub pingpong_cycles: u32,
     pub poll_limit: u32,
@@ -43,7 +41,6 @@ pub struct BreakerConfig {
 impl Default for BreakerConfig {
     fn default() -> Self {
         Self {
-            max_steps: 100,
             repeat_limit: 5,
             pingpong_cycles: 3,
             poll_limit: 8,
@@ -84,15 +81,9 @@ impl LoopBreaker {
         }
     }
 
-    /// Counts one model step; the cap fires before another model call is made.
-    pub fn begin_step(&mut self) -> Option<BreakReason> {
-        if self.steps >= self.cfg.max_steps {
-            return Some(BreakReason::StepCap {
-                max_steps: self.cfg.max_steps,
-            });
-        }
+    /// Counts one model step.
+    pub fn begin_step(&mut self) {
         self.steps += 1;
-        None
     }
 
     pub fn steps(&self) -> u32 {

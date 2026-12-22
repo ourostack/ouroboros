@@ -48,9 +48,6 @@ use ouro_arc::{
 use ouro_core::hooks::Hooks;
 use ouro_core::policy::{ApprovalAnswer, ApprovalStore, PolicyEngine};
 use ouro_core::redact::SecretRedactor;
-use ouro_core::subagent::{
-    DEFAULT_SUBAGENT_MAX_STEPS, DEFAULT_SUBAGENT_MAX_TOKENS, DEFAULT_SUBAGENT_TIMEOUT_MS,
-};
 use ouro_core::telemetry::{EchoSink, Level, TelemetryEvent, TelemetrySink};
 use ouro_core::turn::{
     ApprovalDisposition, HistoryCommitError, HistoryOwnershipFence, TurnConfig, TurnDeps,
@@ -96,7 +93,7 @@ pub use credentials::{
     MemoryVaultBackend, OsKeychain, ResolvedCredential, VaultSecretBackend,
 };
 pub use friend_context::{MAX_FRIEND_CONTEXT_CHARS, build_friend_context};
-pub use hands::mcp_client::McpClientTools;
+pub use hands::mcp_client::{McpClientTools, McpServerEntry, load_bundle_mcp_entries};
 pub use hands::memory_tools::MemoryTools;
 pub use hands::tools::{DaemonTools, RuntimeIntrospection};
 pub use heart::schedule_tools::{
@@ -626,6 +623,10 @@ pub struct Daemon {
     /// Notices edits to the bundle's files between turns ([`Daemon::refresh_bundle`]).
     watcher: Mutex<BundleWatcher>,
     workspace_root: PathBuf,
+    /// The home folder whose copy of Desk this daemon uses ([`Self::with_desk`]).
+    desk_home: Option<PathBuf>,
+    /// [`STATIC_INSTRUCTIONS`], and how to use Desk when the agent has its tools.
+    instructions: Arc<str>,
     clock: Arc<dyn Clock>,
     redactor: Arc<SecretRedactor>,
     sink: Arc<surface_usage::LedgerSink>,
@@ -1795,7 +1796,7 @@ impl Daemon {
         let workspace_root = bundle.root().to_path_buf();
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let redactor = Arc::new(SecretRedactor::new());
-        let extensions = Arc::new(BundleExtensions::load(bundle.root()));
+        let extensions = Arc::new(BundleExtensions::load(bundle.root(), None));
         let credentials = Arc::new(CredentialManager::new(
             bundle.agent.name.clone(),
             Arc::clone(&redactor),
@@ -1816,6 +1817,8 @@ impl Daemon {
             watcher: Mutex::new(BundleWatcher::new(bundle.clone())),
             versions: BundleVersion::new(bundle, extensions),
             workspace_root,
+            desk_home: None,
+            instructions: STATIC_INSTRUCTIONS.into(),
             clock,
             redactor,
             sink: Arc::clone(&sink),
@@ -1946,11 +1949,61 @@ impl Daemon {
     }
 
     pub fn with_credentials(mut self, credentials: Arc<CredentialManager>) -> Self {
-        self.credentials = Arc::clone(&credentials);
+        self.credentials = credentials;
+        self.with_configured_mcp()
+    }
+
+    /// Gives the agent the Desk that `home` holds: its skills, and a server for each of its
+    /// desks. An agent that turned Desk off gets nothing.
+    pub fn with_desk(mut self, home: Option<PathBuf>) -> Self {
+        self.desk_home = home;
+        let bundle = self.bundle().clone();
+        let desk = self.desk().and_then(std::result::Result::ok);
+        let extensions = Arc::new(BundleExtensions::load(bundle.root(), desk));
+        self.versions = BundleVersion::new(bundle, extensions);
+        self.with_configured_mcp()
+    }
+
+    pub fn desk_home(&self) -> Option<PathBuf> {
+        self.desk_home.clone()
+    }
+
+    /// The agent's Desk, or why this machine has none; `None` when it does without.
+    pub fn desk(&self) -> Option<std::result::Result<ouro_hands::plugins::Plugin, String>> {
+        let home = self.desk_home.as_deref()?;
+        let on = self.versions.latest().bundle.agent.desk;
+        on.then(|| hands::desk::load(home))
+    }
+
+    /// The MCP servers `agent.json` configures, then Desk's, and what is wrong with the former.
+    /// A server the agent configured under one of Desk's names is the one it gets.
+    pub fn mcp_entries(&self) -> (Vec<McpServerEntry>, Vec<String>) {
+        let (mut entries, diagnostics) = load_bundle_mcp_entries(self.bundle().root());
+        entries.extend(self.desk_servers(&entries));
+        (entries, diagnostics)
+    }
+
+    /// Desk's servers, without any whose name one of the `configured` servers has.
+    fn desk_servers(&self, configured: &[McpServerEntry]) -> Vec<McpServerEntry> {
+        let Some(Ok(desk)) = self.desk() else {
+            return Vec::new();
+        };
+        let mut servers = hands::desk::servers(&desk, self.bundle().root());
+        servers.retain(|s| configured.iter().all(|e| e.name != s.name));
+        servers
+    }
+
+    fn with_configured_mcp(mut self) -> Self {
+        let (mut entries, diagnostics) = load_bundle_mcp_entries(self.bundle().root());
+        let desk = self.desk_servers(&entries);
+        self.instructions = hands::desk::instructions(&desk);
+        entries.extend(desk);
         self.mcp_tools = Arc::new(
-            McpClientTools::from_bundle(
+            McpClientTools::from_entries(
                 self.bundle().root(),
-                credentials,
+                entries,
+                diagnostics,
+                Arc::clone(&self.credentials),
                 Arc::clone(&self.redactor),
             )
             .with_sampler(lane_sampler(self.bundle(), &self.lanes))
@@ -2112,6 +2165,7 @@ impl Daemon {
         let base_tools = self.custom_tools.clone().unwrap_or(built_tools);
         let runner = Arc::new(LiveHabitRunner {
             bundle: self.bundle().clone(),
+            instructions: Arc::clone(&self.instructions),
             store: Arc::clone(&arc),
             clock: Arc::clone(&self.clock),
             redactor: Arc::clone(&self.redactor),
@@ -3533,9 +3587,9 @@ impl Daemon {
             task: task.into(),
             context_slice: Vec::new(),
             allowed_tools,
-            max_steps: DEFAULT_SUBAGENT_MAX_STEPS,
-            max_tokens: DEFAULT_SUBAGENT_MAX_TOKENS,
-            timeout_ms: DEFAULT_SUBAGENT_TIMEOUT_MS,
+            max_steps: None,
+            max_tokens: None,
+            timeout_ms: None,
             sandbox_profile: "inherit".into(),
         };
         let handle = ouro_core::SubagentSpawner::spawn(&spawner, spec, &parent_ctx)
@@ -3967,7 +4021,10 @@ impl Daemon {
                     self.sync_habit_store(state, watcher.bundle());
                 }
                 if changed.iter().any(|path| path.starts_with("skills/")) {
-                    Arc::new(BundleExtensions::load(watcher.bundle().root()))
+                    Arc::new(BundleExtensions::load(
+                        watcher.bundle().root(),
+                        self.desk().and_then(std::result::Result::ok),
+                    ))
                 } else {
                     Arc::clone(&latest.extensions)
                 }
@@ -4273,7 +4330,7 @@ impl Daemon {
     fn prompt_input(&self, cfg: &TurnConfig) -> ouro_mind::PromptInput<'_> {
         ouro_mind::PromptInput::new(
             self.bundle(),
-            STATIC_INSTRUCTIONS,
+            &self.instructions,
             Vec::new(),
             &[],
             self.budget(&cfg.model),
@@ -4320,7 +4377,7 @@ impl Daemon {
             .iter()
             .map(|f| (format!("psyche/{}", f.name), f.content.len()))
             .collect();
-        sections.push(("instructions".into(), STATIC_INSTRUCTIONS.len()));
+        sections.push(("instructions".into(), self.instructions.len()));
         sections.push((
             "turn-context".into(),
             ouro_mind::prompt::TURN_CONTEXT_CONTRACT.len(),
@@ -5384,7 +5441,7 @@ impl Daemon {
         self.resume_inner(&req, answer, m_ref.as_ref(), Some(model), mailbox)
     }
 
-    fn resolve_approval_session(
+    pub(crate) fn resolve_approval_session(
         &self,
         answer: &ApprovalAnswer,
         session_override: Option<&str>,

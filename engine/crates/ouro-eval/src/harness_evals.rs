@@ -1407,9 +1407,9 @@ pub fn eval_trust_tier_isolation_and_anti_spoofing_matrix() -> EvalCaseReport {
             task: "attempt escalation".into(),
             context_slice: Vec::new(),
             allowed_tools: vec!["write_secret".into()],
-            max_steps: 4,
-            max_tokens: 4_000,
-            timeout_ms: 10_000,
+            max_steps: Some(4),
+            max_tokens: Some(4_000),
+            timeout_ms: Some(10_000),
             sandbox_profile: "strict".into(),
         },
         &stranger_ctx,
@@ -1539,7 +1539,7 @@ pub fn eval_subagent_budget_pacing_and_loop_breaker_resilience() -> EvalCaseRepo
         poll_count: AtomicUsize::new(0),
     });
 
-    // Bounded turn (max_steps = 6, token_budget = 20_000, deadline = +60s)
+    // Bounded turn (step_budget = 6, token_budget = 20_000, deadline = +60s)
     let pace_model = PacingModel {
         seen: Mutex::new(Vec::new()),
         clock: clock.clone(),
@@ -1562,7 +1562,7 @@ pub fn eval_subagent_budget_pacing_and_loop_breaker_resilience() -> EvalCaseRepo
         ouro_core::SystemBlock::cached("STATIC_BP1_SYSTEM"),
         ouro_core::SystemBlock::plain("sense: subagent"),
     ];
-    bounded_cfg.breaker.max_steps = 6;
+    bounded_cfg.step_budget = Some(6);
     bounded_cfg.token_budget = Some(20_000);
     bounded_cfg.deadline_ms = Some(clock.now_ms() + 60_000);
 
@@ -1911,9 +1911,9 @@ pub fn eval_subagent_budget_pacing_and_loop_breaker_resilience() -> EvalCaseRepo
             task: "REPEAT_ERROR_SUBAGENT".into(),
             context_slice: Vec::new(),
             allowed_tools: vec!["flaky_a".into()],
-            max_steps: 24,
-            max_tokens: 160_000,
-            timeout_ms: 300_000,
+            max_steps: Some(24),
+            max_tokens: Some(160_000),
+            timeout_ms: Some(300_000),
             sandbox_profile: "strict".into(),
         },
         &pctx,
@@ -1926,9 +1926,9 @@ pub fn eval_subagent_budget_pacing_and_loop_breaker_resilience() -> EvalCaseRepo
             task: "SLOW_TIMEOUT".into(),
             context_slice: Vec::new(),
             allowed_tools: vec!["probe_tool".into()],
-            max_steps: 24,
-            max_tokens: 160_000,
-            timeout_ms: 10_000,
+            max_steps: Some(24),
+            max_tokens: Some(160_000),
+            timeout_ms: Some(10_000),
             sandbox_profile: "strict".into(),
         },
         &pctx,

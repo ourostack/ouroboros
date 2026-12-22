@@ -252,7 +252,7 @@ mod tests {
         };
         let first = keys(
             7,
-            "2 turn(s) failed; the latest 64 min ago: step cap",
+            "2 turn(s) failed; the latest 64 min ago: the provider refused the model",
             "9c564ab06",
         );
         assert_eq!(
@@ -264,13 +264,13 @@ mod tests {
         );
         let aged = keys(
             7,
-            "1 turn(s) failed; the latest 2 h ago: step cap",
+            "1 turn(s) failed; the latest 2 h ago: the provider refused the model",
             "5213fbf66",
         );
         assert_eq!(aged, first);
         let another = keys(
             9,
-            "2 turn(s) failed; the latest 1 min ago: step cap",
+            "2 turn(s) failed; the latest 1 min ago: the provider refused the model",
             "5213fbf66",
         );
         assert_ne!(another[0], first[0]);

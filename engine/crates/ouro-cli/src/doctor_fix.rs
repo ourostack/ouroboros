@@ -820,7 +820,7 @@ pub(crate) fn run(daemon: &Daemon, agent: String, dry_run: bool, probe: bool) ->
     // Check each repair against the disk and the loader, not against what was meant to happen.
     let after = Scan::of(&root);
     let reloaded = match Daemon::open(&root) {
-        Ok(daemon) => daemon,
+        Ok(daemon) => daemon.with_desk(crate::user_home_dir()),
         Err(e) => {
             let out = crate::daemon_error_outcome(
                 "doctor",

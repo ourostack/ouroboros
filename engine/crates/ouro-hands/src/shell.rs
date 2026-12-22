@@ -4,6 +4,7 @@
 
 use crate::fs::contain;
 use crate::jobs::JobManager;
+use ouro_core::exec::MAX_SHELL_TIMEOUT_MS;
 use ouro_core::policy::OwnerExecution;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
@@ -14,8 +15,6 @@ use ouro_sandbox::{CommandSpec, NetworkScope, Sandbox, SandboxSpec};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-
-const MAX_SHELL_TIMEOUT_MS: u64 = 600_000;
 
 /// The lines that open stdout and stderr in a saved full output.
 const STDOUT_HEADER: &str = "--- stdout ---";

@@ -56,6 +56,10 @@ const MAX_DIAGNOSTIC_CHARS: usize = 256;
 const MAX_NAMED_HABITS: usize = 5;
 /// How many recently failed turns `doctor` and `status` show.
 const MAX_NAMED_FAILED_TURNS: usize = 5;
+/// Why a turn someone stopped has no answer. They chose that, so it is not a failure.
+pub(crate) const STOPPED_ON_REQUEST: &str = "stopped on request before it finished";
+/// How the reason starts when a turn was stopped for making no progress.
+pub(crate) const STOOD_STILL: &str = "stood still: ";
 /// Habit receipt outcomes that count as a failed run. Any other outcome ends a failure streak.
 const FAILED_RUN_OUTCOMES: [&str; 6] = [
     "failed",
@@ -727,7 +731,8 @@ fn failed_turns_sql(cutoff_ms: u64) -> String {
         "SELECT inbound_key, status, attempts, last_started_ms, last_error, \
            COUNT(*) OVER () AS total \
          FROM turn_attempts \
-         WHERE last_error IS NOT NULL AND last_started_ms >= {cutoff_ms} \
+         WHERE last_error IS NOT NULL AND last_error <> '{STOPPED_ON_REQUEST}' \
+           AND last_started_ms >= {cutoff_ms} \
          ORDER BY last_started_ms DESC, inbound_key ASC LIMIT {MAX_NAMED_FAILED_TURNS}"
     )
 }
@@ -786,7 +791,7 @@ fn habit_streaks_sql(threshold: u32) -> String {
 }
 
 /// A duration in its largest whole unit: `45 s`, `12 min`, `3 h`, `2 d`.
-fn age_text(ms: u64) -> String {
+pub fn age_text(ms: u64) -> String {
     let secs = ms / 1_000;
     match secs {
         0..=119 => format!("{secs} s"),
@@ -849,6 +854,13 @@ pub fn runtime_diagnostics(
         ));
     }
     if let Some(latest) = counters.failed_turns.latest.first() {
+        let fix = if latest.error.starts_with(STOOD_STILL) {
+            "find out why that step hung (the session's history ends with it) and fix that; the agent was told where the turn had got to, so it can finish what still matters. The daemon needs nothing".into()
+        } else {
+            format!(
+                "fix what the error names (for a model the provider does not offer, `ouro-v2 doctor --bundle {root}` lists the ones it does and `ouro use` picks one), then run {restart}. The messages stay owed: a daemon on a new build answers them on its own, and the next turn in that chat answers them with its own message; don't ask the person to send them again"
+            )
+        };
         out.push(Diagnostic::new(
             Severity::Warning,
             codes::TURN_FAILED_RECENTLY,
@@ -865,9 +877,7 @@ pub fn runtime_diagnostics(
                 sanitize_diagnostic(&latest.error, redactor, "no reason recorded")
             ),
             RepairActor::AgentRunnable,
-            format!(
-                "fix what the error names (for a model the provider does not offer, `ouro-v2 doctor --bundle {root}` lists the ones it does and `ouro use` picks one), then run {restart}. The messages stay owed: a daemon on a new build answers them on its own, and the next turn in that chat answers them with its own message; don't ask the person to send them again"
-            ),
+            fix,
         ));
     }
     let sends = &counters.sends;

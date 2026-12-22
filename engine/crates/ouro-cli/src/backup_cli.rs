@@ -11,12 +11,11 @@
 //!   integrity check, its SHA-256 and the records in each of the agent's core tables. It needs no
 //!   bundle, so a copy can be checked anywhere, before it is restored.
 
-use crate::ax::{
-    AxErrorShape, AxRef, EXIT_ERROR, OutcomeBuilder, Postcondition, TOOL_NAME, error_line,
-    next_step,
-};
+use crate::ax::{AxRef, OutcomeBuilder, Postcondition, TOOL_NAME, error_line, next_step};
 use crate::memory_cli::shell_word;
-use crate::{ExecResult, Parsed, Usage, absolute, arg, flag, live_client_for, resolve_bundle_dir};
+use crate::{
+    ExecResult, Parsed, Usage, absolute, arg, failure, flag, live_client_for, resolve_bundle_dir,
+};
 use ouro_arc::{
     ArcError, ArcStore, BACKUPS_DIR, BackupReceipt, DEFAULT_BACKUP_KEEP, DEFAULT_QUERY_MAX_BYTES,
     OnlineBackupReceipt, QueryOptions, bundle_db_path, format_iso8601_utc, parse_iso8601_utc_ms,
@@ -991,23 +990,6 @@ fn size(bytes: u64) -> String {
         unit += 1;
     }
     format!("{value:.1} {}", UNITS[unit])
-}
-
-/// A failure the agent can repair by doing what `fix` says.
-pub(crate) fn failure(action: &str, code: &str, problem: String, fix: String) -> OutcomeBuilder {
-    OutcomeBuilder::failed(
-        action,
-        AxErrorShape {
-            code: code.into(),
-            exit: EXIT_ERROR,
-            thing: action.into(),
-            problem,
-            fix: Some(fix),
-            actor: Some("agent-runnable".into()),
-            valid: None,
-            detail: None,
-        },
-    )
 }
 
 /// The reply; a failure's text is its one error line.

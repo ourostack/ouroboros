@@ -88,8 +88,30 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: 
         }
         data["copies"] = copies;
     }
+    if !agent_cfg.desk {
+        data["desk"] = json!({"off": true});
+    } else if let Some(desk) = daemon.desk() {
+        let running = status.as_ref().map(|s| &s["mcp_servers"]["servers"]);
+        data["desk"] = match desk {
+            Ok(d) => json!({"version": d.version, "skills": d.skills.len(), "servers": running}),
+            Err(why) => json!({"error": why, "servers": running}),
+        };
+        if desk_line(&data["desk"]).is_some_and(|line| !line.ok) {
+            data["ok"] = json!(false);
+        }
+    }
     let github: crate::doctor_build::Github = &crate::doctor_build::gh_api;
     data["build"] = crate::doctor_build::report(status.as_ref(), live, probe.then_some(github));
+    if let Some(turns) = status.as_ref().and_then(|s| s["detached_turns"].as_array()) {
+        let mut turns = turns.clone();
+        for turn in &mut turns {
+            turn["agent"] = json!(agent);
+        }
+        if turns.iter().any(|t| !detached_line(t).ok) {
+            data["ok"] = json!(false);
+        }
+        data["detached_turns"] = json!(turns);
+    }
     if data["build"]["ok"] == json!(false) {
         data["ok"] = json!(false);
     }
@@ -169,6 +191,58 @@ impl Line {
 
     pub fn to_json(&self) -> Value {
         json!({"area": self.area, "ok": self.ok, "says": self.says, "fix": self.fix, "actor": self.actor})
+    }
+}
+
+/// How long a stopped turn may take to end before its line is red.
+const SLOW_STOP_MS: u64 = 60_000;
+
+/// One line per turn whose client has gone: how long it has run and when it last made progress.
+/// Red only when it was stopped and won't end, since one that stands still is stopped by itself.
+fn detached_line(turn: &Value) -> Line {
+    let ms = |key: &str| turn[key].as_u64().unwrap_or(0);
+    let age = |key: &str| imessage_health::age_text(ms(key));
+    let (agent, session) = (text(&turn["agent"]), text(&turn["session"]));
+    let tool = turn["last_tool"]
+        .as_str()
+        .map_or_else(String::new, |t| format!(", last calling `{t}`"));
+    let waits = ms("model_steps") == 0;
+    let runs = if waits {
+        format!(
+            "a turn has waited {} for `{session}`, with nobody waiting for its reply",
+            age("running_ms")
+        )
+    } else {
+        format!(
+            "`{session}` has run {} with nobody waiting for its reply; last progress {} ago{tool}",
+            age("running_ms"),
+            age("since_progress_ms")
+        )
+    };
+    let stuck = !waits && ms("stopping_ms") >= SLOW_STOP_MS;
+    let (says, fix) = if stuck {
+        (
+            format!(
+                "{runs}; it was told to stop {} ago and has not",
+                age("stopping_ms")
+            ),
+            Some(format!(
+                "run `ouro-v2 restart --agent {agent}`: its current step does not answer a stop"
+            )),
+        )
+    } else {
+        (
+            format!("{runs}. Stop it with `ouro-v2 cancel --agent {agent} --session {session}`"),
+            None,
+        )
+    };
+    Line {
+        area: "turns".into(),
+        ok: !stuck,
+        says,
+        actor: fix.is_some().then(|| "agent-runnable".into()),
+        fix,
+        ..Line::default()
     }
 }
 
@@ -321,6 +395,63 @@ fn copies_line(copies: &Value) -> Line {
     }
 }
 
+/// The `desk` line: whether the agent has Desk's skills, and whether its running daemon serves its
+/// desks. Red only when a daemon runs without them; one that isn't up fetches Desk as it starts.
+fn desk_line(desk: &Value) -> Option<Line> {
+    desk.as_object()?;
+    if desk["off"] == json!(true) {
+        return Some(Line::green("desk", "off: agent.json has `\"desk\": false`"));
+    }
+    let red = |says: String, fix: &str| Line {
+        area: "desk".into(),
+        ok: false,
+        says,
+        fix: Some(fix.into()),
+        actor: Some("agent-runnable".into()),
+        ..Line::default()
+    };
+    let has = format!("Desk {}, {} skills", text(&desk["version"]), desk["skills"]);
+    let error = desk["error"].as_str();
+    let Some(servers) = desk["servers"].as_array() else {
+        let says = error.map_or(has, |why| {
+            format!("{why}; the daemon fetches it as it starts")
+        });
+        return Some(Line::green("desk", says));
+    };
+    if let Some(why) = error {
+        return Some(red(why.into(), "ouro-v2 restart"));
+    }
+    let name = |s: &Value| text(&s["name"]);
+    let desks: Vec<&Value> = servers
+        .iter()
+        .filter(|s| name(s) == "desk" || name(s).starts_with("desk-"))
+        .collect();
+    if desks.is_empty() {
+        let says = format!("{has}, but the running daemon started without it");
+        return Some(red(says, "ouro-v2 restart"));
+    }
+    // A server starts with the first turn that offers its tools, so one not started yet is fine.
+    if let Some(broken) = desks
+        .iter()
+        .find(|s| s["connected"] != json!(true) && s["last_error"].is_string())
+    {
+        let says = format!(
+            "`{}` isn't working: {}",
+            name(broken),
+            text(&broken["last_error"])
+        );
+        return Some(red(
+            says,
+            "ouro-v2 status --json shows what the server printed",
+        ));
+    }
+    let names: Vec<String> = desks.iter().map(|s| name(s)).collect();
+    Some(Line::green(
+        "desk",
+        format!("{has}, served as {}", names.join(", ")),
+    ))
+}
+
 fn text(v: &Value) -> String {
     v.as_str().unwrap_or_default().to_string()
 }
@@ -433,6 +564,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
         }
     }
 
+    out.extend(desk_line(&data["desk"]));
     if data["peers"].is_object() {
         out.push(peers_line(&data["peers"]));
     }
@@ -443,6 +575,8 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     if data["sync"].is_object() {
         out.push(sync_line(&data["sync"]));
     }
+    let detached = data["detached_turns"].as_array().unwrap_or(&empty);
+    out.extend(detached.iter().map(detached_line));
 
     // A send with no receipt is already red on its sense's line; one problem, one red line.
     let sends_on_a_sense = sense_codes.contains(&"sense_sends_unconfirmed");
@@ -595,6 +729,46 @@ mod tests {
     }
 
     #[test]
+    fn the_desk_line_is_red_only_when_a_running_daemon_serves_no_desk() {
+        let line =
+            |desk: Value| desk_line(&desk).map(|l| (l.ok, l.says, l.fix.unwrap_or_default()));
+        assert_eq!(line(Value::Null), None, "an offline model has no Desk");
+        assert!(
+            line(json!({"off": true})).is_some_and(|(ok, says, _)| ok && says.starts_with("off"))
+        );
+        let desk = |servers: Value| json!({"version": "3.2.953", "skills": 51, "servers": servers});
+        let has = "Desk 3.2.953, 51 skills";
+        assert_eq!(
+            line(desk(Value::Null)),
+            Some((true, has.into(), String::new()))
+        );
+        let served = json!([{"name": "desk", "connected": true}, {"name": "desk-ari", "connected": false}, {"name": "gh"}]);
+        let says = format!("{has}, served as desk, desk-ari");
+        assert_eq!(line(desk(served)), Some((true, says, String::new())));
+
+        let (ok, says, fix) = line(desk(json!([{"name": "gh"}]))).unwrap();
+        assert_eq!((ok, fix.as_str()), (false, "ouro-v2 restart"));
+        assert!(
+            says.ends_with("the running daemon started without it"),
+            "{says}"
+        );
+        let broken = json!([{"name": "desk", "connected": false, "last_error": "no node"}]);
+        let (ok, says, _) = line(desk(broken)).unwrap();
+        assert_eq!(
+            (ok, says.as_str()),
+            (false, "`desk` isn't working: no node")
+        );
+
+        let missing =
+            |servers: Value| line(json!({"error": "not here yet", "servers": servers})).unwrap();
+        assert!(missing(Value::Null).0, "the daemon fetches it as it starts");
+        assert_eq!(
+            missing(json!([])),
+            (false, "not here yet".into(), "ouro-v2 restart".into())
+        );
+    }
+
+    #[test]
     fn one_line_per_sense_then_lanes_work_and_bundle() {
         let lines = lines(&data());
         let areas: Vec<&str> = lines.iter().map(|l| l.area.as_str()).collect();
@@ -612,6 +786,35 @@ mod tests {
             ]
         );
         assert_eq!(lines[1].to_json()["ok"], false);
+    }
+
+    #[test]
+    fn a_turn_nobody_waits_on_is_listed_and_red_only_when_it_will_not_stop() {
+        let mut d = json!({"detached_turns": [{
+            "agent": "slugger", "session": "cli", "transport": "cli", "running_ms": 2_520_000,
+            "since_progress_ms": 10_000, "model_steps": 12, "last_tool": "shell",
+            "stopping_ms": null,
+        }]});
+        let line = |d: &Value| lines(d).into_iter().find(|l| l.area == "turns").unwrap();
+        assert_eq!(
+            row(&line(&d), 5),
+            "turns  green  `cli` has run 42 min with nobody waiting for its reply; last progress 10 s ago, last calling `shell`. Stop it with `ouro-v2 cancel --agent slugger --session cli`"
+        );
+        d["detached_turns"][0]["last_tool"] = Value::Null;
+        d["detached_turns"][0]["stopping_ms"] = json!(240_000);
+        let stuck = row(&line(&d), 5);
+        assert!(
+            stuck.starts_with("turns  red    `cli` has run 42 min with nobody waiting for its reply; last progress 10 s ago; it was told to stop 4 min ago and has not. Fix (agent-runnable): run `ouro-v2 restart --agent slugger`"),
+            "{stuck}"
+        );
+        d["detached_turns"][0]["model_steps"] = json!(0);
+        let waiting = line(&d);
+        assert!(waiting.ok, "it ends when its place comes");
+        assert!(
+            waiting
+                .says
+                .starts_with("a turn has waited 42 min for `cli`")
+        );
     }
 
     #[test]

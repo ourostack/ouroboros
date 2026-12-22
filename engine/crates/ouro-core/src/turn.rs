@@ -32,10 +32,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-/// Step cap threshold at or below which a run is treated as tightly bounded and receives
-/// explicit pacing orientation in the uncached trailing system block.
-const BOUNDED_STEP_ORIENTATION_THRESHOLD: u32 = 24;
-
 /// Default for [`TurnConfig::max_parallel_reads`].
 pub const DEFAULT_MAX_PARALLEL_READS: usize = 8;
 
@@ -82,6 +78,8 @@ pub struct TurnConfig {
     pub subagent_depth: u32,
     /// Hard stop once input+output tokens reach this (sub-agent budgets).
     pub token_budget: Option<u64>,
+    /// The model steps whoever delegated this run gave it. An agent's own turn has no limit.
+    pub step_budget: Option<u32>,
     /// Absolute `Clock` deadline in ms.
     pub deadline_ms: Option<u64>,
     /// How many times a reply cut off by `max_tokens` (with no tool calls) is continued before
@@ -145,6 +143,7 @@ impl TurnConfig {
             execution_lease_ms: DEFAULT_EXECUTION_LEASE_MS,
             subagent_depth: 0,
             token_budget: None,
+            step_budget: None,
             deadline_ms: None,
             max_tokens_continuations: 0,
             max_parallel_reads: DEFAULT_MAX_PARALLEL_READS,
@@ -5570,17 +5569,11 @@ fn format_bound_orientation(
     usage: &Usage,
     now_ms: u64,
 ) -> Option<String> {
-    let tightly_bounded = cfg.deadline_ms.is_some()
-        || cfg.token_budget.is_some()
-        || cfg.breaker.max_steps <= BOUNDED_STEP_ORIENTATION_THRESHOLD;
-    if !tightly_bounded {
-        return None;
+    let mut parts = Vec::new();
+    if let Some(budget) = cfg.step_budget {
+        let left = budget.saturating_sub(step);
+        parts.push(format!("step {step}/{budget} ({left} remaining)"));
     }
-    let remaining_steps = cfg.breaker.max_steps.saturating_sub(step);
-    let mut parts = vec![format!(
-        "step {step}/{} ({remaining_steps} remaining)",
-        cfg.breaker.max_steps
-    )];
     if let Some(deadline) = cfg.deadline_ms {
         let secs = deadline.saturating_sub(now_ms).div_ceil(1000);
         parts.push(format!("{secs}s left"));
@@ -5588,6 +5581,9 @@ fn format_bound_orientation(
     if let Some(budget) = cfg.token_budget {
         let used = usage.input_tokens + usage.output_tokens;
         parts.push(format!("{used}/{budget} tokens used"));
+    }
+    if parts.is_empty() {
+        return None;
     }
     Some(format!(
         "Run bounds: {}. Pace work and return a concise result before limits expire.",
@@ -5668,18 +5664,12 @@ fn drive(
         if cfg
             .token_budget
             .is_some_and(|b| usage.input_tokens + usage.output_tokens >= b)
+            || cfg.step_budget.is_some_and(|b| breaker.steps() >= b)
         {
             return Ok(TurnOutcome::BudgetExceeded { usage: *usage });
         }
-        if let Some(reason) = breaker.begin_step() {
-            deps.telemetry.emit(
-                event(deps, cfg, "loop_broken", Level::Warn).attr("reason", reason.to_string()),
-            );
-            return Ok(TurnOutcome::LoopBroken {
-                reason,
-                usage: *usage,
-            });
-        }
+        breaker.begin_step();
+        let steps_left = cfg.step_budget.is_none_or(|b| breaker.steps() < b);
         if deliver_steering(deps, cfg, history, dctx.observer) {
             commit_step(
                 history,
@@ -5830,7 +5820,7 @@ fn drive(
                 && !ran_tool
                 && !empty_retried
                 && !continuing
-                && breaker.steps() < cfg.breaker.max_steps
+                && steps_left
             {
                 empty_retried = true;
                 deps.telemetry.emit(
@@ -5841,7 +5831,7 @@ fn drive(
             }
             if stop == StopReason::MaxTokens
                 && continuations < cfg.max_tokens_continuations
-                && breaker.steps() < cfg.breaker.max_steps
+                && steps_left
             {
                 continuations += 1;
                 continuing = true;

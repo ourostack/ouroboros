@@ -12,6 +12,7 @@
 mod acp;
 pub mod ax;
 mod backup_cli;
+mod cancel_cli;
 pub mod chat;
 mod doctor_build;
 mod doctor_fix;
@@ -318,6 +319,25 @@ const COMMANDS: &[Command] = &[
         ],
         refusals: &["bundle_unreadable", "restart_failed"],
         example: "ouro-v2 restart --agent me --json",
+    },
+    Command {
+        name: "cancel",
+        aliases: &[],
+        summary: "Stop the turn running in one session at its current step; the daemon and every other turn keep going",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        args: &[],
+        flags: &[
+            BUNDLE,
+            AGENT,
+            Flag::str_req(
+                "session",
+                "The session whose turn to stop; `ouro-v2 status` lists the turns running now",
+            ),
+        ],
+        refusals: &["bundle_unreadable", "turn_not_stopped", "control_api_error"],
+        example: "ouro-v2 cancel --agent me --session cli --json",
     },
     Command {
         name: "doctor",
@@ -1422,6 +1442,23 @@ fn read_bounded_stdin(stdin: &mut dyn Read) -> std::result::Result<Zeroizing<Str
             Err("credential on stdin is not valid UTF-8".into())
         }
     }
+}
+
+/// A failure the agent can repair by doing what `fix` says.
+pub(crate) fn failure(action: &str, code: &str, problem: String, fix: String) -> OutcomeBuilder {
+    OutcomeBuilder::failed(
+        action,
+        AxErrorShape {
+            code: code.into(),
+            exit: EXIT_ERROR,
+            thing: action.into(),
+            problem,
+            fix: Some(fix),
+            actor: Some("agent-runnable".into()),
+            valid: None,
+            detail: None,
+        },
+    )
 }
 
 fn credential_input_error(action: &str, problem: String) -> OutcomeBuilder {
@@ -2663,7 +2700,36 @@ fn read_bundle_manifest_meta(bundle_dir: &Path) -> Option<(Option<String>, bool)
     Some((name, is_library))
 }
 
-fn user_home_dir() -> Option<PathBuf> {
+/// Makes the agent's own desk and fetches the Desk this build pins, before a daemon starts. The
+/// daemon starts without Desk when the fetch is slow or fails; the fetch goes on, for next time.
+fn prepare_desk(daemon: &Daemon) {
+    let Some(home) = user_home_dir().filter(|_| daemon.bundle().agent.desk) else {
+        return;
+    };
+    let own = daemon.bundle().root().join("desk");
+    let (done, fetched) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let made = std::fs::create_dir_all(&own).map_err(|e| format!("{}: {e}", own.display()));
+        let _ = done.send(made.and_then(|()| ouro_daemon::hands::desk::fetch(&home)));
+    });
+    // Within the 15 seconds that `up` waits for the daemon it started.
+    let why = match fetched.recv_timeout(Duration::from_secs(10)) {
+        Ok(Ok(())) => return,
+        Ok(Err(why)) => why,
+        Err(_) => "the download is slow and goes on in the background".into(),
+    };
+    daemon.telemetry_sink().emit(
+        ouro_core::telemetry::TelemetryEvent::new(
+            "daemon",
+            "desk_not_ready",
+            ouro_core::telemetry::Level::Warn,
+            daemon.clock().now_ms(),
+        )
+        .attr("error", why),
+    );
+}
+
+pub(crate) fn user_home_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     let vars = ["USERPROFILE", "HOME"];
     #[cfg(not(windows))]
@@ -3237,6 +3303,16 @@ fn execute(
         }
     };
     let agent = daemon.bundle().agent.name.clone();
+    let offline = has(p, "synthetic")
+        || daemon.bundle().agent.lane(lane).provider.as_deref() == Some(SYNTHETIC_PROVIDER);
+    let daemon = if offline {
+        daemon
+    } else {
+        if p.command == "up" && has(p, "foreground") && !has(p, "check") {
+            prepare_desk(&daemon);
+        }
+        daemon.with_desk(user_home_dir())
+    };
 
     Ok(match p.command.as_str() {
         "status" => {
@@ -3388,6 +3464,7 @@ fn execute(
         "up" => run_up(p, daemon, lane, stdin),
         "down" => run_down(&daemon),
         "restart" => restart_cli::run(p, &daemon),
+        "cancel" => cancel_cli::run(p, &daemon),
         "doctor" if has(p, "fix") => {
             doctor_fix::run(&daemon, agent, has(p, "dry-run"), has(p, "probe"))
         }
@@ -4124,7 +4201,10 @@ fn execute(
                                 exit: EXIT_ERROR,
                                 thing: "run-turn".into(),
                                 problem: msg,
-                                fix: Some(format!("run `{TOOL_NAME} doctor --json` and retry")),
+                                fix: Some(format!(
+                                    "run `{TOOL_NAME} doctor --json`: if it lists the turn as still running, let it finish or stop it with `{TOOL_NAME} cancel --bundle {} --session {session}`; otherwise retry",
+                                    daemon.bundle().root().display()
+                                )),
                                 actor: Some("agent-runnable".into()),
                                 valid: None,
                                 detail: None,

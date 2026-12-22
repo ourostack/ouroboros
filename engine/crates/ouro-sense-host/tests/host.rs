@@ -2110,7 +2110,7 @@ fn typing_is_renewed_for_as_long_as_a_turn_runs() {
 
 #[test]
 fn a_sense_that_goes_silent_is_dropped_and_one_that_beats_stays() {
-    use ouro_sense_sdk::transport::{FrameWriter, duplex};
+    use ouro_sense_sdk::transport::{FrameReader, FrameWriter, duplex};
     // 100 ms beats: a silent sense drops after 400 ms, slack enough that a loaded CI runner
     // stalling the SDK's heartbeat thread for a moment never drops the one that beats.
     let rig = rig_with(echo_runner(), |c| c.limits.heartbeat_interval_ms = 100);
@@ -2126,6 +2126,18 @@ fn a_sense_that_goes_silent_is_dropped_and_one_that_beats_stays() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(rig.host.is_connected("voice"));
+    // One heartbeat is answered, so the plugin can tell this host from a frozen one.
+    let beat = json!({"status": "ready", "inflight": 0, "counters": {}, "commit": "c"});
+    out.send(&Frame::notification(method::HEALTH, &beat))
+        .unwrap();
+    let reader = std::mem::replace(&mut plugin.reader, Box::new(std::io::empty()));
+    let mut from_host = FrameReader::new(reader, 1024 * 1024);
+    loop {
+        let frame = from_host.next_frame().unwrap().unwrap();
+        if matches!(&frame, Frame::Notification { method: m, .. } if m == method::HEALTH) {
+            break;
+        }
+    }
     while rig.host.is_connected("voice") && start.elapsed() < T {
         std::thread::sleep(Duration::from_millis(10));
     }
