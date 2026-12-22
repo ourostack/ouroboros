@@ -576,3 +576,46 @@ fn what_was_read_for_one_setup_is_never_used_for_another() {
     w.pass(30 * SECOND, &[&mini, &studio]);
     assert_eq!(studio.verdict(), Verdict::Unreadable);
 }
+
+#[test]
+fn a_copy_not_set_up_still_says_what_else_on_its_machine_points_the_bot() {
+    let w = World::new();
+    let not_set_up = |controller| As {
+        offers: None,
+        controller,
+        ..As::usual("x")
+    };
+    let mini = w.copy_as("mini", not_set_up(Controller::V1));
+    let studio = w.copy_as("studio", not_set_up(Controller::Unknown));
+    let laptop = w.copy_as("laptop", not_set_up(Controller::None));
+    w.pass(2 * MINUTE, &[&mini, &studio, &laptop]);
+    for (copy, controller, code) in [
+        (&mini, Controller::V1, "v1"),
+        (&studio, Controller::Unknown, "unknown"),
+        (&laptop, Controller::None, "none"),
+    ] {
+        let word = copy.endpoint.word().unwrap();
+        assert_eq!(word.why, Some(Unready::NotSetUp), "{}", copy.machine);
+        assert_eq!(word.controller, Some(controller), "{}", copy.machine);
+        assert_eq!(word.verdict, Verdict::Off, "{}", copy.machine);
+        // Doctor reads it from the note, as a code.
+        assert_eq!(w.says(copy)["controller"], code, "{}", copy.machine);
+    }
+    // It reads nothing and asks nothing it isn't set up for.
+    assert!(lock(&w.net.probed).is_empty());
+
+    // Set up, a copy with v1's job loaded still can't take Teams, and says why.
+    let w = World::new();
+    let mini = w.copy("mini");
+    let studio = w.copy_as(
+        "studio",
+        As {
+            controller: Controller::V1,
+            ..As::usual("studio")
+        },
+    );
+    w.pass(2 * MINUTE, &[&mini, &studio]);
+    let word = studio.endpoint.word().unwrap();
+    assert_eq!(word.why, Some(Unready::OtherController));
+    assert_eq!(word.controller, Some(Controller::V1));
+}

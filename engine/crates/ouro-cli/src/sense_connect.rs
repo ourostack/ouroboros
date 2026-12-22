@@ -601,7 +601,10 @@ impl Connect<'_> {
     /// What this can't do: Azure sends the bot's messages where a person points it.
     fn left_in_azure(&self, app: &str, port: u16, endpoint: Option<&str>) -> String {
         let listed = (self.run)("launchctl", &["list"]).ok();
-        let moved = teams_endpoint::controller_in(listed.as_deref()) == Controller::Other;
+        let moved = matches!(
+            teams_endpoint::controller_in(listed.as_deref()),
+            Controller::V1 | Controller::Other
+        );
         let there = match endpoint {
             Some(endpoint) => endpoint.to_string(),
             None => format!("https://<the address of your tunnel to port {port}>/api/messages"),
