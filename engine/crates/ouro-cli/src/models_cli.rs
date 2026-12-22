@@ -208,7 +208,7 @@ fn lane_names(lanes: impl IntoIterator<Item = LaneName>) -> String {
 }
 
 fn tokens(n: u32) -> String {
-    if n >= 1_000_000 && n % 1_000_000 == 0 {
+    if n >= 1_000_000 && n.is_multiple_of(1_000_000) {
         format!("{}M", n / 1_000_000)
     } else if n >= 1_000 {
         format!("{}k", n / 1_000)
