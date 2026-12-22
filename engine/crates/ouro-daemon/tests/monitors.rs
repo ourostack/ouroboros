@@ -122,16 +122,17 @@ impl World {
         (body, block["is_error"].as_bool().unwrap_or(false))
     }
 
-    /// Starts `command` as a monitor and returns its id, or `None` when this host can't sandbox.
+    /// Starts `command` as a monitor and returns its id, or `None` on Windows, whose jobs run in
+    /// `cmd`: these commands are written for `sh`.
     fn monitor(&self, command: &str, extra: Value) -> Option<String> {
+        if cfg!(windows) {
+            return None;
+        }
         let mut input = json!({"command": command});
         for (k, v) in extra.as_object().unwrap() {
             input[k] = v.clone();
         }
         let (body, is_error) = self.call("shell", input);
-        if is_error && body.to_string().contains("sandbox") {
-            return None;
-        }
         assert!(!is_error, "{body}");
         Some(body["monitor_id"].as_str().unwrap().to_string())
     }
