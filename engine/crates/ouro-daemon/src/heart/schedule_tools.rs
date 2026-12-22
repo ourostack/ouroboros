@@ -345,23 +345,8 @@ impl ScheduleTools {
             .list_scheduled_tasks()
             .map_err(|e| e.to_string())?;
         let mut scheduled_tasks = Vec::new();
-        for mut task in all_tasks {
+        for task in all_tasks {
             let monitor = crate::heart::monitors::of(&self.store, &task.id);
-            // Reconciliation describes the interrupted one-shot wake. Only the list describes
-            // the monitor still watching for later matches; never write this back to its task.
-            if task.status == "interrupted"
-                && monitor.as_ref().is_some_and(|m| {
-                    m.wake_on == ouro_arc::WakeOn::Event
-                        && !m.done
-                        && m.ended.is_none()
-                        && m.expires_at_ms > now_ms
-                        && m.wakes < m.max_wakes
-                        && m.wake.as_ref().is_some_and(|wake| !wake.last)
-                })
-            {
-                task.status = ouro_arc::TASK_WATCHING.into();
-                task.enabled = true;
-            }
             let is_active =
                 task.enabled && matches!(task.status.as_str(), "active" | "running" | "watching");
             if !include_completed && !is_active {

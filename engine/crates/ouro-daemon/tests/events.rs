@@ -250,61 +250,6 @@ fn an_event_monitor_wakes_on_a_matching_event_and_not_on_older_ones() {
 }
 
 #[test]
-fn an_interrupted_wake_does_not_hide_a_working_event_monitor() {
-    let w = world(None);
-    let arc = w.daemon.arc_store().unwrap();
-    let mut ids = Vec::new();
-    for max in [2, 1] {
-        let (body, error) = w.call(
-            "schedule_task",
-            json!({"title": "Check result", "prompt": "Report it.", "on_event": "^result", "max_wakes": max}),
-        );
-        assert!(!error, "{body}");
-        ids.push(body["monitor_id"].as_str().unwrap().to_string());
-    }
-    w.hear(&["result ready"]);
-    let now = w.daemon.clock().now_ms();
-    assert_eq!(scan(&w.daemon, now).fired.len(), 2);
-    for token in ["first", "second"] {
-        arc.claim_due_scheduled_task(now, token, true, &[])
-            .unwrap()
-            .unwrap();
-    }
-    assert_eq!(
-        arc.reconcile_interrupted_scheduled_tasks().unwrap().len(),
-        2
-    );
-    let before = w.record(&ids[0]);
-    for include_completed in [true, false] {
-        let (body, error) = w.call(
-            "list_scheduled_tasks",
-            json!({"include_completed": include_completed}),
-        );
-        assert!(!error, "{body}");
-        let tasks = body["scheduled_tasks"].as_array().unwrap();
-        assert_eq!(tasks.len(), if include_completed { 2 } else { 1 });
-        let working = tasks.iter().find(|t| t["id"] == ids[0]).unwrap();
-        assert_eq!(working["status"], "watching", "{working}");
-        assert_eq!(working["enabled"], true);
-        if include_completed {
-            let last = tasks.iter().find(|t| t["id"] == ids[1]).unwrap();
-            assert_eq!(last["status"], "interrupted");
-            assert_eq!(last["enabled"], false);
-        }
-    }
-    assert_eq!(w.status(&ids[0]), "interrupted");
-    assert_eq!(w.record(&ids[0]), before);
-    w.clock.advance(86_400_000);
-    let (active, _) = w.call("list_scheduled_tasks", json!({"include_completed": false}));
-    assert_eq!(active["scheduled_tasks"], json!([]));
-    assert!(
-        arc.claim_due_scheduled_task(now + 60_000, "again", true, &[])
-            .unwrap()
-            .is_none()
-    );
-}
-
-#[test]
 fn an_event_monitor_says_when_nothing_matched_before_it_expired() {
     let w = world(None);
     let (body, is_error) = w.call(

@@ -1,0 +1,244 @@
+//! Going on with a turn whose attempt was cut off: the daemon restarted, or the model failed.
+//!
+//! A turn's opening message carries its inbound key ([`mark`]), and history is saved before each
+//! batch of calls runs and again with their results. So the next attempt of that key finds what
+//! the turn already did: a turn that had replied answers with that reply, and any other goes on
+//! after its last step. A call cut off while it ran is never run again here. It is answered from
+//! its receipt when it left one, and otherwise the agent is told its outcome is unknown.
+
+use crate::{Delivered, TurnRequest, deliveries, hands::tools};
+use ouro_arc::ArcStore;
+use ouro_core::policy::ApprovalCheckpoint;
+use ouro_core::{ContentBlock, Message, Role};
+
+/// The result of a call that was running when its turn was cut off, with no receipt to say how
+/// it ended.
+const OUTCOME_UNKNOWN: &str = "interrupted: this call was running when the turn was cut off, so \
+     it may or may not have finished. If it changes anything, check whether it did before you call \
+     it again.";
+
+const GO_ON: &str = "[You were cut off before you finished. The steps you completed are saved \
+     above. Go on from there without repeating them, and finish with the reply you owe.]";
+
+const MARK: &str = "turn:";
+
+/// `message` as the opening message of turn `key`.
+pub(crate) fn mark(message: Message, key: &str) -> Message {
+    Message {
+        id: Some(format!("{MARK}{key}")),
+        ..message
+    }
+}
+
+/// Where turn `key`'s messages start in `history`, where its latest attempt starts, and where
+/// they end.
+fn span(history: &[Message], key: &str) -> Option<(usize, usize, usize)> {
+    let marked = |m: &Message| Some(m.id.as_deref()?.strip_prefix(MARK)? == key);
+    let start = history.iter().position(|m| marked(m) == Some(true))?;
+    let latest = history.iter().rposition(|m| marked(m) == Some(true))?;
+    let later = history
+        .iter()
+        .skip(latest)
+        .position(|m| marked(m) == Some(false));
+    Some((start, latest, later.map_or(history.len(), |n| latest + n)))
+}
+
+/// What turn `key` delivered with `send_message`, read from the saved history (a turn that
+/// failed keeps every step it finished).
+pub(crate) fn delivered(history: &[Message], key: &str) -> Vec<Delivered> {
+    span(history, key).map_or_else(Vec::new, |(start, _, end)| deliveries(&history[start..end]))
+}
+
+/// What an earlier attempt of a turn left.
+pub(crate) enum Found {
+    /// Nothing: the turn starts from its message.
+    Nothing,
+    /// The reply it ended with.
+    Reply(String),
+    /// A call that waits for a person's approval.
+    Approval(Box<ApprovalCheckpoint>),
+    /// Steps from `start` on. `ask` is the message that has the agent go on from them.
+    Steps { start: usize, ask: String },
+}
+
+/// Finds what an earlier attempt of turn `key` left in `history`, answering in place the calls
+/// it was cut off in.
+pub(crate) fn find(
+    store: &ArcStore,
+    req: &TurnRequest,
+    key: &str,
+    history: &mut Vec<Message>,
+) -> ouro_arc::Result<Found> {
+    // A clean turn answers for a turn that failed on its own steps, so it leaves them out.
+    let found = span(history, key).filter(|_| !req.clean_context);
+    let Some((start, latest, mut end)) = found else {
+        return Ok(Found::Nothing);
+    };
+    let last = history[..end].iter().rposition(|m| !m.proactive_outbound);
+    if let Some(at) = last.filter(|at| *at > latest && history[*at].has_tool_use()) {
+        let calls = history[at].tool_uses();
+        let waiting = store.list_approvals(None)?.into_iter().find(|cp| {
+            cp.session_id == req.session && calls.iter().any(|(id, ..)| *id == cp.tool_call.id)
+        });
+        if let Some(checkpoint) = waiting {
+            return Ok(Found::Approval(Box::new(checkpoint)));
+        }
+        let mut results = Vec::new();
+        for (id, name, input) in calls {
+            let receipt = match name {
+                "send_message" => tools::sent_receipt(store, &req.session, id, input)?,
+                "rest" => store
+                    .get_side_effect(&format!("rest:{key}"))?
+                    .and_then(|row| row.receipt)
+                    .filter(|r| r["call_id"] == id)
+                    .and_then(|r| r["result"].as_str().map(str::to_string)),
+                _ => None,
+            };
+            results.push(match receipt {
+                Some(receipt) => ContentBlock::tool_result(id, receipt, false),
+                None => ContentBlock::tool_result(id, OUTCOME_UNKNOWN, true),
+            });
+        }
+        history.insert(at + 1, Message::user(results));
+        end += 1;
+    }
+    if let Some(reply) = ouro_core::turn::finished_reply(&history[latest + 1..end]) {
+        return Ok(Found::Reply(reply));
+    }
+    // Other turns ran in this conversation since: say which message this is about.
+    let ask = if history[end..].iter().any(|m| m.role == Role::User) {
+        format!(
+            "{GO_ON}\n\nThe message you were answering:\n{}",
+            req.message
+        )
+    } else {
+        GO_ON.into()
+    };
+    Ok(Found::Steps { start, ask })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use ouro_arc::SideEffectAttempt;
+    use ouro_core::policy::ApprovalStore;
+    use serde_json::{Value, json};
+
+    fn opening(text: &str, key: &str) -> Message {
+        mark(Message::user_text(text), key)
+    }
+
+    fn call(id: &str, name: &str, input: Value) -> Message {
+        Message::assistant(vec![ContentBlock::tool_use(id, name, input)])
+    }
+
+    /// What `find` leaves of a turn `k` in session `desk` whose history is `history`.
+    fn found(store: &ArcStore, history: &mut Vec<Message>) -> Found {
+        find(store, &TurnRequest::new("desk", "book it"), "k", history).unwrap()
+    }
+
+    fn store() -> (tempfile::TempDir, ArcStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        (dir, store)
+    }
+
+    #[test]
+    fn a_message_that_went_out_before_the_cut_counts_as_sent_and_any_other_is_unknown() {
+        let (_dir, store) = store();
+        let send = json!({"sense": "imessage", "conversation_id": "sam", "text": "On my way"});
+        let reply = json!({"sense": "imessage", "conversation_id": "sam", "text": "Yes",
+            "in_reply_to": "m1"});
+        let to = tools::sent_key("desk", "call_0", &send).unwrap();
+        store
+            .begin_side_effect(
+                &SideEffectAttempt {
+                    idempotency_key: &to,
+                    action: "send",
+                    digest: "d",
+                    supports_idempotency: true,
+                    can_reconcile: false,
+                },
+                1,
+            )
+            .unwrap();
+        store
+            .record_receipt(&to, &json!({"external_message_id": "m9"}), 2)
+            .unwrap();
+        // The same fallback call id with other words, or in a call that isn't valid, is not it.
+        for (input, sent) in [(send, true), (reply, false), (json!({}), false)] {
+            let mut history = vec![
+                opening("book it", "k"),
+                call("call_0", "send_message", input),
+            ];
+            assert!(matches!(
+                found(&store, &mut history),
+                Found::Steps { start: 0, .. }
+            ));
+            assert_eq!(delivered(&history, "k").len(), usize::from(sent));
+            let result = serde_json::to_string(&history[2].content[0]).unwrap();
+            assert_eq!(result.contains("m9"), sent, "{result}");
+            assert_eq!(result.contains(OUTCOME_UNKNOWN), !sent, "{result}");
+        }
+        assert!(delivered(&[], "k").is_empty());
+    }
+
+    #[test]
+    fn a_turn_that_had_replied_answers_with_that_reply_whatever_came_after() {
+        let (_dir, store) = store();
+        let mut late = Message::assistant_text("sent from another conversation");
+        late.proactive_outbound = true;
+        let mut history = vec![
+            opening("book it", "k"),
+            Message::assistant_text("Booked."),
+            late,
+            opening("thanks", "next"),
+            Message::assistant_text("Any time."),
+        ];
+        assert!(matches!(
+            found(&store, &mut history),
+            Found::Reply(text) if text == "Booked."
+        ));
+    }
+
+    #[test]
+    fn a_turn_others_followed_is_told_which_message_it_owes() {
+        let (_dir, store) = store();
+        let mut history = vec![
+            opening("earlier", "before"),
+            opening("book it", "k"),
+            call("call_0", "note", json!({})),
+            opening("thanks", "next"),
+            Message::assistant_text("Any time."),
+        ];
+        assert!(matches!(
+            found(&store, &mut history),
+            Found::Steps { start: 1, ask } if ask.ends_with("The message you were answering:\nbook it")
+        ));
+        assert_eq!(history[3].content.len(), 1, "its call is answered in place");
+        assert_eq!(history.len(), 6);
+    }
+
+    #[test]
+    fn a_call_waiting_for_approval_keeps_waiting() {
+        let (_dir, store) = store();
+        let checkpoint: ApprovalCheckpoint = serde_json::from_value(json!({
+            "id": "cp", "bundle_id": "b", "session_id": "desk", "nonce": "n", "digest": "d",
+            "tool_call": {"id": "call_0", "name": "note", "input": {}},
+            "expires_at_ms": 9, "min_approver_trust": "friend", "call_index": 0, "completed": [],
+        }))
+        .unwrap();
+        store.put(&checkpoint).unwrap();
+        let mut history = vec![opening("book it", "k"), call("call_0", "note", json!({}))];
+        assert!(matches!(
+            found(&store, &mut history),
+            Found::Approval(cp) if cp.id == "cp"
+        ));
+        assert_eq!(
+            history.len(),
+            2,
+            "the call is left for the approval to answer"
+        );
+    }
+}

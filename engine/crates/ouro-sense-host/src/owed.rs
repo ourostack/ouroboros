@@ -327,6 +327,7 @@ impl Host {
                     payload,
                     attempts: 0,
                     last_started_ms: None,
+                    last_error: None,
                 },
             ) else {
                 continue;
