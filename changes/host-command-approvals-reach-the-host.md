@@ -1,0 +1,1 @@
+The Butler can ask its owner to approve a host command again. Since the change that records each Telegram message's outcome, the approval step refused every request before a card was sent, because the turn and the approval step held different copies of the connection to the host.

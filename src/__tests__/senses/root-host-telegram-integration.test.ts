@@ -199,6 +199,17 @@ describe("root host Telegram production routing", () => {
     } finally { await f.app.stop() }
   })
 
+  it("gives an owner turn and its later continuation the port the approval runtime was started with, the only one it accepts", async () => {
+    const f = await fixture()
+    try {
+      const options = f.create.mock.calls[0]![0]
+      await f.message()
+      const { rootHost } = f.prepared().toolContext
+      expect(rootHost.port).toBe(options.port)
+      expect((await options.resolveContext(rootHost.binding)).rootHost!.port).toBe(options.port)
+    } finally { await f.app.stop() }
+  })
+
   it("preserves ordinary routing when the root provider is absent or health cannot authorize the owner", async () => {
     const absent = await fixture(false)
     try {
