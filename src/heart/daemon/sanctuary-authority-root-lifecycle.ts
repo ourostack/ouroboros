@@ -794,8 +794,10 @@ export class SanctuaryAuthorityRootLifecycle {
   #closeBundle(journal: UpgradeJournal, closing: NonNullable<UpgradeJournal["closing"]>): void {
     this.#write(UPGRADE, JSON.stringify({ ...journal, closing }))
     try { this.#bundle(["--operation", closing]) } catch (error) {
-      if (journal.closing !== closing || !String(error).includes("found no pending Sanctuary bundle transaction")) {
-        this.#write(UPGRADE, JSON.stringify(journal))
+      const recordGone = String(error).includes("found no pending Sanctuary bundle transaction")
+      if (!recordGone || journal.closing !== closing) {
+        // Any other failure may have come after the record was deleted, and then only going on can finish this.
+        if (recordGone || this.#bundleCanRollBack()) this.#write(UPGRADE, JSON.stringify({ ...journal, closing: undefined }))
         throw error
       }
       this.#ownBundle()
@@ -970,13 +972,20 @@ export class SanctuaryAuthorityRootLifecycle {
     if (resident?.Image !== imageId || resident.State.Running) throw new Error("Sanctuary resident recreation readback failed")
   }
 
+  /** Whether the bundle still holds the record a rollback needs. */
+  #bundleCanRollBack(): boolean {
+    try { return JSON.parse(this.#bundleCli(["--operation", "status"])).state === "rollback" } catch { return false }
+  }
   /** Run the installed package's bundle migration CLI, then return the bundle to the resident. */
   #bundle(operation: string[]): void {
-    execFileSync(this.#p("/usr/local/bin/node"), [this.#p(`${ROOT}/package/deploy/unraid/migrate-sanctuary-bundle.mjs`),
+    this.#bundleCli(operation)
+    this.#ownBundle()
+  }
+  #bundleCli(operation: string[]): string {
+    return execFileSync(this.#p("/usr/local/bin/node"), [this.#p(`${ROOT}/package/deploy/unraid/migrate-sanctuary-bundle.mjs`),
       "--package-root", this.#p(`${ROOT}/package/deploy/unraid/sanctuary.ouro`), "--agent-root", this.#p(this.#hostBundle()), ...operation], {
       encoding: "utf8", timeout: 300_000, stdio: ["ignore", "pipe", "pipe"], env: { PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" }, cwd: "/",
     })
-    this.#ownBundle()
   }
   #ownBundle(): void {
     execFileSync("/bin/chown", ["-R", "10001:10001", this.#p(this.#hostBundle())], { stdio: "ignore" })
