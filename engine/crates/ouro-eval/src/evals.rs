@@ -1045,16 +1045,12 @@ pub fn eval_unhobbling_cache_and_loop_invariants() -> EvalCaseReport {
     }
     assertions += 1;
 
-    // 2. Default sub-agent budgets are unhobbled, and an agent's own turn has no step limit.
-    if ouro_core::subagent::DEFAULT_SUBAGENT_MAX_STEPS != 24
-        || ouro_core::subagent::DEFAULT_SUBAGENT_MAX_TOKENS != 160_000
-        || ouro_core::subagent::DEFAULT_SUBAGENT_TIMEOUT_MS != 300_000
-        || cfg.step_budget.is_some()
-    {
+    // 2. A turn has no limit of its own; a sub-agent copies these unless its parent sets one.
+    if cfg.step_budget.is_some() || cfg.token_budget.is_some() || cfg.deadline_ms.is_some() {
         return fail(
             id,
             assertions,
-            "subagent or turn defaults are still hobbled",
+            "a turn has a step, token or time limit nobody set",
         );
     }
     assertions += 1;

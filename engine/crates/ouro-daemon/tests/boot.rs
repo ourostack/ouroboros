@@ -941,7 +941,7 @@ fn model_aware_context_window_avoids_premature_trimming_on_1m_models() {
 }
 
 #[test]
-fn delegate_subagent_uses_unhobbled_budgets_and_receives_bound_orientation() {
+fn delegate_subagent_sets_no_limit_the_caller_did_not_choose() {
     struct MultiStepChildModel {
         steps: AtomicUsize,
         seen: Mutex<Vec<ModelRequest>>,
@@ -954,11 +954,11 @@ fn delegate_subagent_uses_unhobbled_budgets_and_receives_bound_orientation() {
         ) -> Result<ModelStream, ModelError> {
             self.seen.lock().unwrap().push(req.clone());
             let step = self.steps.fetch_add(1, Ordering::SeqCst) + 1;
-            // Run 10 steps (would fail old max_steps=8) and burn 30k tokens (would fail old 20k budget).
-            let events = if step <= 10 {
+            // Run 30 steps and burn 180k tokens: past every limit a sub-agent used to get.
+            let events = if step <= 30 {
                 vec![
                     Ok(ModelEvent::Usage(Usage {
-                        input_tokens: 2_500,
+                        input_tokens: 5_500,
                         output_tokens: 500,
                         ..Usage::default()
                     })),
@@ -972,11 +972,11 @@ fn delegate_subagent_uses_unhobbled_budgets_and_receives_bound_orientation() {
             } else {
                 vec![
                     Ok(ModelEvent::Usage(Usage {
-                        input_tokens: 2_500,
+                        input_tokens: 5_500,
                         output_tokens: 500,
                         ..Usage::default()
                     })),
-                    Ok(ModelEvent::TextDelta("subagent finished 10 steps".into())),
+                    Ok(ModelEvent::TextDelta("subagent finished 30 steps".into())),
                     Ok(ModelEvent::Stop(StopReason::EndTurn)),
                 ]
             };
@@ -1007,22 +1007,17 @@ fn delegate_subagent_uses_unhobbled_budgets_and_receives_bound_orientation() {
         )
         .unwrap();
     assert_eq!(out["result"]["status"], "completed");
-    assert_eq!(out["result"]["summary"], "subagent finished 10 steps");
+    assert_eq!(out["result"]["summary"], "subagent finished 30 steps");
 
     let seen = model.seen.lock().unwrap();
-    assert_eq!(seen.len(), 11);
+    assert_eq!(seen.len(), 31);
     // Lane and trust were properly forwarded to the sub-agent!
     assert_eq!(seen[0].lane, "inner");
     assert_eq!(seen[0].model, "inner-m");
     assert_eq!(seen[0].effort, Some(Effort::Medium));
     assert!(seen[0].system[1].cache_control.is_none());
     assert!(seen[0].system[1].text.contains("trust: Family"));
-    assert!(
-        seen[0].system[1]
-            .text
-            .contains("Run bounds: step 1/24 (23 remaining)")
-    );
-    assert!(seen[0].system[1].text.contains("0/160000 tokens used"));
+    assert!(!seen[0].system[1].text.contains("Run bounds"));
 }
 
 #[test]

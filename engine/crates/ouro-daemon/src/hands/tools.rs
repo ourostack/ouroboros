@@ -2039,9 +2039,9 @@ impl SubagentSpawner for DaemonSubagentSpawner {
         cfg.session_id = format!("{}/{id}", parent.session_id);
         cfg.trust = parent.trust.min(self.rt.base.trust);
         cfg.subagent_depth = parent.subagent_depth + 1;
-        cfg.step_budget = Some(spec.max_steps);
-        cfg.token_budget = Some(spec.max_tokens);
-        cfg.deadline_ms = Some(now.saturating_add(spec.timeout_ms));
+        cfg.step_budget = spec.max_steps;
+        cfg.token_budget = spec.max_tokens;
+        cfg.deadline_ms = spec.timeout_ms.map(|ms| now.saturating_add(ms));
 
         let rt = Arc::clone(&self.rt);
         let children = Arc::clone(&self.children);

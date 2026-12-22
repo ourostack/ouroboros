@@ -48,9 +48,6 @@ use ouro_arc::{
 use ouro_core::hooks::Hooks;
 use ouro_core::policy::{ApprovalAnswer, ApprovalStore, PolicyEngine};
 use ouro_core::redact::SecretRedactor;
-use ouro_core::subagent::{
-    DEFAULT_SUBAGENT_MAX_STEPS, DEFAULT_SUBAGENT_MAX_TOKENS, DEFAULT_SUBAGENT_TIMEOUT_MS,
-};
 use ouro_core::telemetry::{EchoSink, Level, TelemetryEvent, TelemetrySink};
 use ouro_core::turn::{
     ApprovalDisposition, HistoryCommitError, HistoryOwnershipFence, TurnConfig, TurnDeps,
@@ -3533,9 +3530,9 @@ impl Daemon {
             task: task.into(),
             context_slice: Vec::new(),
             allowed_tools,
-            max_steps: DEFAULT_SUBAGENT_MAX_STEPS,
-            max_tokens: DEFAULT_SUBAGENT_MAX_TOKENS,
-            timeout_ms: DEFAULT_SUBAGENT_TIMEOUT_MS,
+            max_steps: None,
+            max_tokens: None,
+            timeout_ms: None,
             sandbox_profile: "inherit".into(),
         };
         let handle = ouro_core::SubagentSpawner::spawn(&spawner, spec, &parent_ctx)
