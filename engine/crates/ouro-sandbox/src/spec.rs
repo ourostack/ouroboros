@@ -283,6 +283,8 @@ pub enum SandboxError {
     InvalidSpec(String),
     #[error("could not start the sandboxed command: {0}")]
     Spawn(String),
+    #[error("could not finish the command's process group: {0}")]
+    Cleanup(String),
 }
 
 impl SandboxError {
@@ -291,6 +293,7 @@ impl SandboxError {
             SandboxError::Unavailable { .. } => "sandbox_unavailable",
             SandboxError::InvalidSpec(_) => "sandbox_invalid_spec",
             SandboxError::Spawn(_) => "sandbox_spawn_failed",
+            SandboxError::Cleanup(_) => "sandbox_cleanup_failed",
         }
     }
 }

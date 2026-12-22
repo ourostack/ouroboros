@@ -123,7 +123,7 @@ pub fn run(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let ((mut child, container, backend), _foreground) = Foreground::start(
+    let ((mut child, container, backend), foreground) = Foreground::start(
         || start(launch),
         |(child, container, _)| (child.id(), container.clone()),
     )?;
@@ -140,11 +140,12 @@ pub fn run(
     let _within = cancel.within(limit);
     let deadline = Instant::now() + limit;
     let (mut timed_out, mut cancelled) = (false, false);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) => {}
-            Err(_) => break None,
+    let finished = loop {
+        match procinfo::exited(&mut child) {
+            Ok(true) => break Ok(()),
+            Ok(false) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => break Err(e),
         }
         if cancel.is_cancelled() {
             cancelled = true;
@@ -152,13 +153,26 @@ pub fn run(
             timed_out = true;
         }
         if cancelled || timed_out {
-            kill_tree(pid, container.as_ref());
-            break child.wait().ok();
+            break Ok(());
         }
         std::thread::sleep(Duration::from_millis(5));
     };
-    // The tool call is over: nothing it started may keep running.
-    kill_tree(pid, container.as_ref());
+    let cleanup = finished.and_then(|()| {
+        stop_command(pid, container.as_ref(), cancelled || timed_out, || {
+            [&out, &err]
+                .iter()
+                .any(|reader| reader.as_ref().is_some_and(|h| !h.is_finished()))
+        })
+    });
+    drop(foreground);
+    if let Err(e) = cleanup {
+        // A refusal is not a successful stop. Don't block the turn on the child's pipes.
+        std::thread::spawn(move || child.wait());
+        return Err(SandboxError::Cleanup(format!("{pid}: {e}")));
+    }
+    let status = child
+        .wait()
+        .map_err(|e| SandboxError::Cleanup(format!("{pid}: {e}")))?;
     let join = |h: Option<JoinHandle<Vec<u8>>>| h.and_then(|h| h.join().ok()).unwrap_or_default();
     let (out_bytes, err_bytes) = (join(out), join(err));
     let out_full = String::from_utf8_lossy(&out_bytes).into_owned();
@@ -172,7 +186,7 @@ pub fn run(
         _ => None,
     };
     Ok(RunOutput {
-        exit_code: status.and_then(|s| s.code()),
+        exit_code: status.code(),
         stdout,
         stderr,
         stdout_truncated,
@@ -183,6 +197,41 @@ pub fn run(
         fell_back,
         overflow_artifact,
     })
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn stop_command(
+    pid: u32,
+    container: Option<&ContainerHandle>,
+    _: bool,
+    _: impl Fn() -> bool,
+) -> std::io::Result<()> {
+    kill_tree(pid, container);
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn stop_command(
+    pid: u32,
+    container: Option<&ContainerHandle>,
+    interrupted: bool,
+    pipes_open: impl Fn() -> bool,
+) -> std::io::Result<()> {
+    if container.is_some() {
+        kill_tree(pid, container);
+        return Ok(());
+    }
+    if interrupted || pipes_open() {
+        procinfo::signal_group(pid, libc::SIGTERM)?;
+        // Copilot, 2026-12-22: match the MCP server's exit grace for short cleanup
+        // handlers without turning cancellation into another long wait (estimate).
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while (interrupted || pipes_open()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    // The unreaped leader still owns the group id even if it exited before its workers.
+    procinfo::signal_group(pid, libc::SIGKILL)
 }
 
 fn write_overflow(dir: &Path, out: &str, err: &str) -> Option<PathBuf> {
@@ -228,4 +277,96 @@ pub fn spawn_detached(
         child,
         container,
     })
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn worker(script: &str, turn: &CancelToken, timeout_ms: u64) -> RunOutput {
+        #[cfg(target_os = "macos")]
+        let launch = crate::seatbelt::prepare(
+            &crate::SandboxSpec::locked_down("worker"),
+            &crate::CommandSpec::new("/bin/sh", &["-c", script], "/usr"),
+        )
+        .unwrap();
+        // Exercise the supervisor even on Linux CI hosts without Landlock.
+        #[cfg(target_os = "linux")]
+        let launch = {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", script]);
+            Launch {
+                command,
+                backend: BackendKind::Landlock,
+                container: None,
+            }
+        };
+        let limits = Limits {
+            timeout_ms,
+            ..Limits::default()
+        };
+        run(launch, false, &limits, turn, None).unwrap()
+    }
+
+    #[test]
+    fn cancelling_a_session_lets_its_worker_clean_up_and_leaves_a_sibling_alone() {
+        // This unrelated child of the test runner exits on EOF, even if the test fails.
+        let mut sibling = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let turn = CancelToken::new();
+        let cancel = turn.clone();
+        let script = r#"
+            trap 'wait; exit 0' TERM
+            /bin/sh -c 'trap "wait; echo cleaned; exit 0" TERM; sleep 8 & echo $$ $!; wait' &
+            wait
+        "#;
+        let thread = std::thread::spawn(move || worker(script, &turn, 10_000));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // The first beat starts the command; the next is the worker reporting readiness.
+        while cancel.beats() < 2 && !thread.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        cancel.cancel();
+        let out = thread.join().unwrap();
+        assert!(sibling.try_wait().unwrap().is_none());
+        assert!(sibling.wait().unwrap().success());
+        assert!(out.cancelled, "{out:?}");
+        let mut lines = out.stdout.lines();
+        for pid in lines.next().unwrap().split_whitespace() {
+            assert!(
+                !crate::is_alive(pid.parse().unwrap()),
+                "{pid} survived: {out:?}"
+            );
+        }
+        assert_eq!(lines.next(), Some("cleaned"), "{out:?}");
+    }
+
+    #[test]
+    fn a_launcher_can_exit_first_without_stranding_its_worker_or_losing_its_status() {
+        let script = r#"
+            ( /bin/sh -c 'trap "wait; echo cleaned >&2; exit 0" TERM; sleep 8 & echo $$; wait' & ) |
+                { read pid; echo "$pid"; }
+            exit 3
+        "#;
+        let out = worker(script, &CancelToken::new(), 10_000);
+        assert_eq!(out.exit_code, Some(3), "{out:?}");
+        assert!(out.stderr.lines().any(|l| l == "cleaned"), "{out:?}");
+        assert!(!crate::is_alive(out.stdout.trim().parse().unwrap()));
+    }
+
+    #[test]
+    fn timeout_still_stops_a_worker_that_ignores_term() {
+        let start = Instant::now();
+        let out = worker(
+            "trap '' TERM; echo $$; exec sleep 8",
+            &CancelToken::new(),
+            500,
+        );
+        assert!(out.timed_out, "{out:?}");
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(!crate::is_alive(out.stdout.trim().parse().unwrap()));
+    }
 }

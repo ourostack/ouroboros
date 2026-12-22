@@ -73,19 +73,47 @@ pub fn is_alive(pid: u32) -> bool {
     inspect(pid).is_some_and(|p| !p.zombie)
 }
 
-#[cfg(unix)]
-pub fn kill_group(pid: u32) {
-    let Ok(pid) = i32::try_from(pid) else { return };
-    if pid <= 1 {
-        return;
-    }
-    // SAFETY: `kill` takes plain integers and no pointers; a negative pid signals the process
-    // group, and pid <= 1 is excluded above so this can never signal every process.
+/// Observe exit without freeing the leader's pid for reuse during group cleanup.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn exited(child: &mut std::process::Child) -> std::io::Result<bool> {
+    let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+    // SAFETY: waitid writes a siginfo_t for this child. Zero initialization also covers
+    // systems that leave it untouched when no exit is pending.
     #[allow(unsafe_code)]
     unsafe {
-        libc::kill(-pid, libc::SIGKILL);
-        libc::kill(pid, libc::SIGKILL);
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        if libc::waitid(libc::P_PID, child.id(), &mut info, flags) == 0 {
+            return Ok(info.si_pid() != 0);
+        }
     }
+    Err(std::io::Error::last_os_error())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub(crate) fn exited(child: &mut std::process::Child) -> std::io::Result<bool> {
+    child.try_wait().map(|status| status.is_some())
+}
+
+#[cfg(unix)]
+pub(crate) fn signal_group(pid: u32, signal: i32) -> std::io::Result<()> {
+    let Ok(pid @ 2..) = i32::try_from(pid) else {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    };
+    // SAFETY: the negative id selects just the command's group, never 0 or -1.
+    #[allow(unsafe_code)]
+    if unsafe { libc::kill(-pid, signal) } == 0 {
+        return Ok(());
+    }
+    let e = std::io::Error::last_os_error();
+    if e.raw_os_error() == Some(libc::ESRCH) {
+        return Ok(());
+    }
+    Err(e)
+}
+
+#[cfg(unix)]
+pub fn kill_group(pid: u32) {
+    let _ = signal_group(pid, libc::SIGKILL);
 }
 
 #[cfg(windows)]
