@@ -156,6 +156,8 @@ sense-teams \
 
 Conversation references persist to `state/senses/teams/conversations.json` (`--conversations-file` overrides it), so replies and proactive messages reach the right chat after a restart. A chat stays one conversation, even for quoted replies. Approval cards arrive as Adaptive Cards 1.5 with one button per action. Set `senses.teams.listen` to the `--listen` address so `ouro-v2 doctor` checks the sense's `/health` (a `0.0.0.0:<port>` address is checked at `127.0.0.1:<port>`). Verify Bot Framework JWT validation, allowed-tenant filtering, streaming-edit throttling with guaranteed finalization recovery, and mobile-safe attachment delivery (`attachment:<source>:<id>`).
 
+On v2, v1's presence owners no longer say which machine has Teams: the agent's copies tell which copy the bot's messaging endpoint points at, whether it works and which copy is ready to take over by hand ([Teams on several copies](../../engine/README.md#teams-on-several-copies)). They don't move the bot yet, so v1's tunnel controller (`bot.ouro.teams-tunnel`) is still how it moves on a machine that runs it, and a copy on such a machine can't be named to take Teams.
+
 ### 3.4 Hosted Mail Sense (`sense-mail`) & Retiring Embedded SMTP
 
 Ouroboros v2 **completely removes** v1's embedded `0.0.0.0` cleartext SMTP listener (`AUTH` and `STARTTLS` disabled).
