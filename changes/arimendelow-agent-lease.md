@@ -1,0 +1,3 @@
+A v2 agent can now run on more than one machine. `ouro-v2 lease join --agent <name> --from <machine>` makes a machine a standby: it keeps a copy of the agent's bundle and memory at most a few minutes old, takes over by itself when the machine running the agent goes down, and hands back when that machine returns. Only one machine runs the agent at a time. `ouro-v2 lease` shows which one, how level each standby is and what it can't serve; `ouro-v2 lease move <machine>` moves the agent by hand; `doctor` turns red when no standby could take over.
+
+The v2 engine no longer reads `presence.owners` in `agent.json`: habits and senses run on the machine that holds the lease.

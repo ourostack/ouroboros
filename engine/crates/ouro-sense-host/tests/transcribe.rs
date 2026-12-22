@@ -179,15 +179,17 @@ fn a_stuck_tool_is_stopped_at_the_timeout() {
     let rig = Rig::new();
     let mut w = rig.whisper(
         "ffmpeg",
-        r#"echo "$@" >> "$(dirname "$0")/whisper.args"; sleep 10"#,
+        r#"echo "$@" >> "$(dirname "$0")/whisper.args"; exec sleep 600"#,
         "ggml-base.en.bin",
     );
-    w.timeout = Duration::from_millis(200);
+    // The converter runs first, under the same limit, and has to finish: on a busy machine it
+    // took over 200 ms only to start.
+    w.timeout = Duration::from_secs(5);
     let started = std::time::Instant::now();
     let err = w.transcribe(&rig.audio).unwrap_err();
-    assert!(started.elapsed() < Duration::from_secs(5), "{err}");
+    assert!(started.elapsed() < Duration::from_secs(300), "{err}");
     assert_eq!(
-        err, "whisper-cli took over 200ms",
+        err, "whisper-cli took over 5s",
         "a hung GPU run is not retried"
     );
     assert_eq!(
@@ -197,7 +199,7 @@ fn a_stuck_tool_is_stopped_at_the_timeout() {
     );
 
     let mut stuck_convert = rig.whisper("ffmpeg", "echo never", "ggml-base.en.bin");
-    stuck_convert.converter = script(rig.dir.path(), "ffmpeg", "sleep 10");
+    stuck_convert.converter = script(rig.dir.path(), "ffmpeg", "exec sleep 600");
     stuck_convert.timeout = Duration::from_millis(200);
     let err = stuck_convert.transcribe(&rig.audio).unwrap_err();
     assert_eq!(err, "ffmpeg took over 200ms");

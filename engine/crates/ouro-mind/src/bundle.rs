@@ -2,6 +2,7 @@
 
 use crate::diagnostics::{Diagnostic, RepairActor, Severity, codes};
 use crate::fsutil::{join_rel, list_files_recursive, read_dir_names, read_text};
+use crate::lease::Role;
 use crate::migration::{EXTRACTED_VERTICALS, agent_json_diagnostics};
 use crate::scheduler_settings::{SchedulerSettings, parse_scheduler};
 use ouro_core::policy::OwnerExecution;
@@ -114,21 +115,6 @@ impl Default for ContextSettings {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PresenceConfig {
-    pub owners: BTreeMap<String, String>,
-}
-
-impl PresenceConfig {
-    pub fn owner(&self, sense: &str) -> Option<&str> {
-        self.owners.get(sense).map(String::as_str)
-    }
-
-    pub fn habits_owner(&self) -> Option<&str> {
-        self.owner("habits")
-    }
-}
-
 /// Network scope opted into for `Trust::Family` shell turns via `agent.json` `"shell"`.
 /// Defaults to [`ShellNetworkMode::Deny`] (fail-closed).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -176,8 +162,6 @@ pub struct AgentConfig {
     pub desks: BTreeMap<String, Value>,
     /// Optional daily cap on paid recurring habit turns (`habitPaidTurnsPerDay` in `agent.json`).
     pub habit_paid_turns_per_day: Option<u32>,
-    /// Multi-machine sense/habit ownership roster (`presence.owners` in `agent.json`).
-    pub presence: PresenceConfig,
     /// The owner's quiet hours (`scheduler` in `agent.json`), off unless set.
     pub scheduler: SchedulerSettings,
 }
@@ -244,6 +228,8 @@ pub struct Bundle {
     pub habits: Vec<Habit>,
     pub skills: Vec<Skill>,
     pub tasks: Vec<String>,
+    /// What this machine is to an agent that runs on more than one.
+    pub role: Role,
     diagnostics: Vec<Diagnostic>,
     /// The watched files as they were just before this bundle was read.
     fingerprint: BundleFingerprint,
@@ -922,23 +908,6 @@ fn parse_habit_paid_turns_per_day(root: &Map<String, Value>) -> Option<u32> {
     raw.as_u64().and_then(|n| u32::try_from(n).ok())
 }
 
-fn parse_presence(root: &Map<String, Value>) -> PresenceConfig {
-    let mut owners = BTreeMap::new();
-    if let Some(obj) = root
-        .get("presence")
-        .and_then(Value::as_object)
-        .and_then(|p| p.get("owners"))
-        .and_then(Value::as_object)
-    {
-        for (sense, val) in obj {
-            if let Some(machine_id) = non_blank(Some(val)) {
-                owners.insert(sense.clone(), machine_id);
-            }
-        }
-    }
-    PresenceConfig { owners }
-}
-
 fn unquote(s: &str) -> String {
     let s = s.trim();
     for q in ['"', '\''] {
@@ -1066,6 +1035,11 @@ impl Bundle {
             .to_string();
         let name = non_blank(first_key(&obj, &["name", "agentName"])).unwrap_or(fallback_name);
 
+        let role = Role::read(&root);
+        let mut senses = parse_senses(&obj);
+        for (name, sense) in &mut senses {
+            sense.enabled &= !role.is_off(name);
+        }
         let mut diagnostics = Vec::new();
         let outward = parse_lane(&obj, LaneName::Outward, &name, &mut diagnostics);
         let inner = parse_lane(&obj, LaneName::Inner, &name, &mut diagnostics);
@@ -1079,7 +1053,7 @@ impl Bundle {
         let agent = AgentConfig {
             name: name.clone(),
             phrases: parse_phrases(&obj),
-            senses: parse_senses(&obj),
+            senses,
             vault: parse_vault(&obj),
             context,
             shell,
@@ -1092,7 +1066,6 @@ impl Bundle {
                 .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
                 .unwrap_or_default(),
             habit_paid_turns_per_day: parse_habit_paid_turns_per_day(&obj),
-            presence: parse_presence(&obj),
             scheduler: parse_scheduler(&obj, &mut diagnostics),
         };
         diagnostics.extend(agent_json_diagnostics(&obj, &name, &root));
@@ -1123,6 +1096,7 @@ impl Bundle {
             habits,
             skills,
             tasks,
+            role,
             diagnostics,
             fingerprint,
         })

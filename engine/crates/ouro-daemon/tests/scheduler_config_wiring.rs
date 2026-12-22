@@ -219,7 +219,6 @@ fn a_bundle_without_the_block_keeps_quiet_hours_off_and_warns_of_nothing() {
     assert_eq!(config.tick_interval, defaults.tick_interval);
     assert_eq!(config.run_on_start, defaults.run_on_start);
     assert_eq!(config.max_runs_per_tick, defaults.max_runs_per_tick);
-    assert_eq!(config.local_machine_id, defaults.local_machine_id);
     assert_eq!(
         config.habit_paid_turns_per_day,
         defaults.habit_paid_turns_per_day

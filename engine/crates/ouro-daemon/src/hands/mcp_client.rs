@@ -552,7 +552,11 @@ pub fn load_bundle_mcp_entries(bundle_root: &Path) -> (Vec<McpServerEntry>, Vec<
 
     let mut names: Vec<&String> = map.keys().collect();
     names.sort();
+    let role = ouro_mind::lease::Role::read(bundle_root);
     for name in names {
+        if role.is_off(name) {
+            continue;
+        }
         let Some(val) = map.get(name) else {
             continue;
         };
