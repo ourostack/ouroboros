@@ -7,9 +7,11 @@
 use crate::ax::{AxRef, OutcomeBuilder, OutcomeState, Postcondition};
 use crate::backup_cli::reply;
 use crate::{ExecResult, Parsed, TOOL_NAME, failure, flag, live_client_for, next_step};
+use ouro_core::{Clock, SystemClock};
 use ouro_daemon::Daemon;
 use ouro_daemon::heart::launchd::{self, Runner};
 use serde_json::json;
+use std::io::Write;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -72,7 +74,8 @@ pub(crate) fn submit(agent: &str, bundle: &Path) -> Result<(), String> {
     if let Some((_, client)) = live_client_for(bundle) {
         match client.action("restart", &json!({})) {
             Err(e) if e.starts_with("HTTP 404") => {}
-            answer => return answer.map(drop),
+            Err(e) => return Err(e.trim_start_matches("HTTP 409: ").to_string()),
+            Ok(_) => return Ok(()),
         }
     }
     let agents = launchd::agents_dir();
@@ -122,9 +125,23 @@ impl Restart<'_> {
             Err(problem) => self.failed(problem.clone()),
         };
         if reloaded.is_ok() || (self.started)() > 0 {
+            // The removal ends this process, so what it prints afterwards is lost.
+            self.log(&out);
             let _ = (self.run)("launchctl", &["remove", &launchd::restart_job(self.agent)]);
         }
         out
+    }
+
+    fn log(&self, out: &ExecResult) {
+        let ExecResult::Outcome { text, .. } = out else {
+            return;
+        };
+        let now = ouro_arc::format_iso8601_utc(SystemClock.now_ms());
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(launchd::restart_log(self.bundle));
+        let _ = log.and_then(|mut log| writeln!(log, "{now} {text}"));
     }
 
     /// Hands the restart to launchd. A running turn may be the caller's own, so with one the
@@ -170,7 +187,6 @@ impl Restart<'_> {
         let fix = format!(
             "from a terminal of your own, run `{TOOL_NAME} down --bundle {root}`, then start it the way it was started before"
         );
-        let problem = problem.trim_start_matches("HTTP 409: ").to_string();
         reply(
             failure("restart", "restart_failed", problem, fix),
             String::new(),
@@ -407,6 +423,32 @@ mod tests {
         }
         assert!(!calls.iter().any(|c| c.contains("bootout gui/501/bot.ouro")));
         assert_eq!(calls.last().unwrap(), &format!("remove {JOB}"));
+    }
+
+    #[test]
+    fn the_log_says_why_a_restart_failed_before_the_job_removes_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("state")).unwrap();
+        let log = dir.path().join("state/restart.log");
+        let mac = Mac::new(false);
+        let run = |program: &str, args: &[&str]| {
+            if args.first() == Some(&"remove") {
+                let said = std::fs::read_to_string(&log).unwrap();
+                assert!(said.contains("no LaunchAgent in"), "{said}");
+            }
+            mac.run(program, args)
+        };
+        let bundle = dir.path();
+        let result = mac.with(|here| {
+            Restart {
+                run: &run,
+                bundle,
+                ..*here
+            }
+            .reload(100)
+        });
+        assert_eq!(said(&result).0, "failed");
+        assert_eq!(mac.launchctl().last().unwrap(), &format!("remove {JOB}"));
     }
 
     #[test]
