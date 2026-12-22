@@ -693,6 +693,28 @@ fn format_friend_body(val: &Value) -> String {
     out.trim().to_string()
 }
 
+/// What a friend works on and what matters to them, one line each with the day it last held, from
+/// the impressions `@ouro.bot/friends` keeps beside the friend records, in a file it names by hash.
+fn friend_world(friends_dir: &Path, id: &str) -> String {
+    let mut name = sha256_hex(format!("person:{id}").as_bytes());
+    name.truncate(32);
+    let path = friends_dir
+        .join("_impressions")
+        .join(format!("{name}.json"));
+    let kept = std::fs::read_to_string(path).unwrap_or_default();
+    let kept: Vec<Value> = serde_json::from_str(&kept).unwrap_or_default();
+    let lines = kept.iter().filter_map(|i| {
+        let label = match i["kind"].as_str()? {
+            "works_on" => "works on",
+            "matters" => "what matters to them",
+            _ => return None,
+        };
+        let day = i["lastConfirmedAt"].as_str()?.get(..10)?;
+        Some(format!("{label} (as of {day}): {}\n", i["text"].as_str()?))
+    });
+    lines.collect()
+}
+
 fn collect_bundle_docs(bundle_root: &Path) -> Vec<PendingDoc> {
     let mut docs = Vec::new();
 
@@ -767,7 +789,9 @@ fn collect_bundle_docs(bundle_root: &Path) -> Vec<PendingDoc> {
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&id)
                 .to_string();
-            let body = format_friend_body(&val);
+            let world = friend_world(&friends_dir, &id);
+            let body = format!("{}\n{world}", format_friend_body(&val));
+            let body = body.trim().to_string();
             if body.is_empty() && title.is_empty() {
                 continue;
             }
