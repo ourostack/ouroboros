@@ -64,6 +64,21 @@ pub struct Due {
     pub overdue: bool,
 }
 
+/// Something a person asked for that isn't finished, in their own words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Asked {
+    pub id: String,
+    pub who: String,
+    pub words: String,
+    /// How many of its steps are done, and the ones that are not.
+    pub done: usize,
+    pub left: Vec<String>,
+    /// The card or task doing it.
+    pub kept_by: Option<String>,
+    /// The day it is due, `YYYY-MM-DD`, when it has one.
+    pub due: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rested {
     pub chat: Named,
@@ -85,6 +100,7 @@ pub struct NowBoard {
     pub working: Vec<Working>,
     pub sent: Vec<Sent>,
     pub rested: Vec<Rested>,
+    pub asked: Vec<Asked>,
     pub due: Vec<Due>,
     /// The people the board mentions, in their own time: `Sam: Sun 20 Dec 6:30am, morning, ...`.
     pub people: Vec<String>,
@@ -100,6 +116,7 @@ impl NowBoard {
         self.working.is_empty()
             && self.sent.is_empty()
             && self.rested.is_empty()
+            && self.asked.is_empty()
             && self.due.is_empty()
     }
 
@@ -133,6 +150,20 @@ impl NowBoard {
             out.push(line);
         }
         out.extend(self.said());
+        for a in &self.asked {
+            let mut line = format!("- {} asked: \"{}\"", clean(&a.who), self.quote(&a.words));
+            if !a.left.is_empty() {
+                let left: Vec<String> = a.left.iter().map(|s| self.quote(s)).collect();
+                line.push_str(&format!("; {} done, left: {}", a.done, left.join("; ")));
+            }
+            if let Some(due) = &a.due {
+                line.push_str(&format!("; due {due}"));
+            }
+            if let Some(by) = &a.kept_by {
+                line.push_str(&format!("; {} is doing it", clean(by)));
+            }
+            out.push(format!("{line} [{}]", clean(&a.id)));
+        }
         for d in &self.due {
             let when = if d.overdue { "overdue since" } else { "due" };
             out.push(format!(
@@ -260,6 +291,25 @@ mod tests {
     #[test]
     fn an_empty_board_renders_nothing() {
         assert_eq!(NowBoard::default().render(), None);
+    }
+
+    #[test]
+    fn what_someone_asked_shows_its_words_date_and_the_work_doing_it() {
+        let board = NowBoard {
+            asked: vec![Asked {
+                id: "a1".into(),
+                who: "Pat".into(),
+                words: "book\nit".into(),
+                done: 0,
+                left: Vec::new(),
+                kept_by: Some("trips/boat".into()),
+                due: Some("2026-12-24".into()),
+            }],
+            ..Default::default()
+        };
+        let line = "- Pat asked: \"book it\"; due 2026-12-24; trips/boat is doing it [a1]";
+        let text = board.render().unwrap();
+        assert!(text.contains(line), "{text}");
     }
 
     #[test]

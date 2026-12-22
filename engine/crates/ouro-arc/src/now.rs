@@ -271,6 +271,18 @@ impl ArcStore {
         before_key: Option<&str>,
         matches: impl Fn(&str, &str, Option<&str>) -> bool,
     ) -> Result<Option<u64>> {
+        self.find_message(friend_id, before_key, matches, |at, _| Some(at))
+    }
+
+    /// What `found` makes of the newest message from this person, in any chat, that it makes
+    /// anything of, with the arguments of [`Self::previous_message_ms`].
+    pub fn find_message<T>(
+        &self,
+        friend_id: &str,
+        before_key: Option<&str>,
+        matches: impl Fn(&str, &str, Option<&str>) -> bool,
+        found: impl Fn(u64, &Value) -> Option<T>,
+    ) -> Result<Option<T>> {
         self.transaction(|tx| {
             let mut stmt = tx.conn().prepare(PREVIOUS_MESSAGE_SQL)?;
             let mut rows = stmt.query(params![before_key, friend_id])?;
@@ -279,7 +291,11 @@ impl ArcStore {
                 let sender = row.get::<_, Option<String>>(3)?.unwrap_or_default();
                 let tenant = row.get::<_, Option<String>>(4)?;
                 if tagged || matches(&row.get::<_, String>(1)?, &sender, tenant.as_deref()) {
-                    return Ok(u64::try_from(row.get::<_, i64>(0)?).ok());
+                    let payload = serde_json::from_str(&row.get::<_, String>(5)?);
+                    let at = u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0);
+                    if let Some(found) = found(at, &payload.unwrap_or(Value::Null)) {
+                        return Ok(Some(found));
+                    }
                 }
             }
             Ok(None)
@@ -337,7 +353,8 @@ impl ArcStore {
 const PREVIOUS_MESSAGE_SQL: &str = "SELECT received_at_ms, transport,
         json_extract(payload, '$.friend_id'), json_extract(payload, '$.params.sender_external_id'),
         coalesce(json_extract(payload, '$.params.transport_meta.tenant_id'),
-                 json_extract(payload, '$.params.transport_meta.tenantId'))
+                 json_extract(payload, '$.params.transport_meta.tenantId')),
+        payload
     FROM inbound_journal
     WHERE seq < coalesce((SELECT seq FROM inbound_journal WHERE idempotency_key = ?1),
                          9223372036854775807)

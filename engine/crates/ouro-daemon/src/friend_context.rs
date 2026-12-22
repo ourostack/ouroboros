@@ -509,7 +509,9 @@ fn open_items(
     let soon = now_ms.saturating_add(crate::heart::obligations::DUE_SOON_MS);
     let later = std::cell::Cell::new(0usize);
     let keep = |hit: &MemoryHit| {
-        if hit.open != Some(true) || !roster.links(identity, hit) {
+        // The now board has what they asked for.
+        let asked = hit.status.as_deref() == Some(crate::heart::obligations::ASKED);
+        if hit.open != Some(true) || asked || !roster.links(identity, hit) {
             return false;
         }
         let due_soon = now_ms == 0 || promise_due_ms(hit).is_none_or(|due| due <= soon);

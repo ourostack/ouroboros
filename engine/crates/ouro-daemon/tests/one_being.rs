@@ -523,6 +523,131 @@ fn a_chat_turn_leaves_its_own_chat_off_the_board_and_promises_show_once() {
     );
 }
 
+/// What a person asked for stays on the board in their own words, step by step, until it is done.
+#[test]
+fn what_a_person_asked_for_stays_on_every_turn_until_each_step_is_done() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    write(
+        &root,
+        "friends/friend-bot.json",
+        &json!({"id": "friend-bot", "name": "Bot", "kind": "agent", "trustLevel": "family"})
+            .to_string(),
+    );
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root)
+        .unwrap()
+        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+    inbound(
+        &d,
+        "E1",
+        OWNER_CHAT,
+        OWNER,
+        None,
+        "Book the boat, then tell Sam. Don't call her!",
+    );
+    inbound(&d, "E2", OWNER_CHAT, OWNER, None, "thanks");
+    let arc = Arc::new(d.arc_store().unwrap());
+    let tools = ouro_daemon::MemoryTools::new(
+        root.clone(),
+        Arc::clone(&arc),
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        Arc::new(ouro_core::redact::SecretRedactor::new()),
+    );
+    let track = |input: serde_json::Value| {
+        let call = ouro_core::ToolCall {
+            id: "c".into(),
+            name: "track_promise".into(),
+            input,
+        };
+        let ctx = ouro_core::ToolContext {
+            bundle_id: "agent".into(),
+            session_id: "imessage:x".into(),
+            trust: ouro_core::Trust::Family,
+            approved: false,
+            subagent_depth: 0,
+            action_key: None,
+        };
+        let out = ouro_core::ToolExecutor::execute(&tools, &call, &ctx);
+        if out.is_error {
+            Err(out.content)
+        } else {
+            Ok(serde_json::from_str::<serde_json::Value>(&out.content).unwrap())
+        }
+    };
+    let words = "book the boat, then tell Sam";
+    let open = |friend: &str, words: &str| {
+        track(json!({"action": "open", "friend": friend, "words": words,
+                     "steps": ["book the boat", "tell Sam"]}))
+    };
+    // Only their own words count: not a paraphrase, part of a word, someone else's message,
+    // nothing at all, or an agent's.
+    for (friend, words, why) in [
+        ("Pat", "book a boat", "no message from Pat says"),
+        ("Pat", "ook the boat", "no message from Pat says"),
+        ("Sam", words, "no message from Sam says"),
+        ("Pat", "!!", "no message from Pat says"),
+        ("Bot", words, "Bot is an agent"),
+    ] {
+        let refused = open(friend, words).unwrap_err();
+        assert!(refused.contains(why), "{refused}");
+    }
+    for (input, why) in [
+        (json!({"promise": "p", "steps": ["a"]}), "go with `words`"),
+        (json!({"words": words, "steps": "a"}), "a list of strings"),
+        (json!({"words": words, "steps": [" "]}), "a few words"),
+    ] {
+        let mut input = input;
+        input["action"] = json!("open");
+        input["friend"] = json!("Pat");
+        let refused = track(input).unwrap_err();
+        assert!(refused.contains(why), "{refused}");
+    }
+    let id = open("Pat", words).unwrap()["id"].clone();
+
+    let model = Recording(Mutex::new(Vec::new()));
+    let board = |chat: &str, friend: &str| {
+        clock.advance(60_000);
+        let mut req = TurnRequest::new(&format!("imessage:{chat}"), "hi");
+        req.transport = Some("imessage".into());
+        req.friend_id = Some(friend.into());
+        d.run_turn(&req, &model).unwrap();
+        turn_context(&model.0.lock().unwrap().pop().unwrap())
+    };
+    let line = "- Pat asked: \"book the boat, then tell Sam\"";
+    // Weeks on it is still there, with no date and no lapse, and only where Family reads.
+    clock.advance(40 * 86_400_000);
+    ouro_daemon::heart::obligations::sweep(&arc, &root, clock.now_ms());
+    let seen = board(OWNER_CHAT, "friend-owner");
+    let whole = format!("{line}; 0 done, left: book the boat; tell Sam [");
+    assert!(seen.contains(&whole), "{seen}");
+    assert_eq!(seen.matches("tell Sam").count(), 2, "{seen}");
+    assert!(!board("chat-sam", "friend-sam").contains(line));
+
+    let step = |id: &serde_json::Value, step: &str| {
+        track(json!({"action": "step", "id": id, "step": step, "note": "done it"}))
+    };
+    let refused = step(&id, "call Sam").unwrap_err();
+    assert!(
+        refused.contains("left: book the boat; tell Sam"),
+        "{refused}"
+    );
+    assert_eq!(step(&id, "book the boat").unwrap()["left"], 1);
+    let seen = board(OWNER_CHAT, "friend-owner");
+    assert!(
+        seen.contains(&format!("{line}; 1 done, left: tell Sam [")),
+        "{seen}"
+    );
+    let last = step(&id, "tell Sam").unwrap();
+    assert_eq!(
+        (&last["left"], &last["status"]),
+        (&json!(0), &json!("kept"))
+    );
+    assert!(!board(OWNER_CHAT, "friend-owner").contains(line));
+    let refused = step(&id, "tell Sam").unwrap_err();
+    assert!(refused.contains("has no steps"), "{refused}");
+}
+
 /// The group's model: says when the turn has started, then drafts (calls a tool) only once
 /// released, so the turn is mid-draft while the 1:1 runs.
 struct Drafting {

@@ -9,7 +9,7 @@
 use crate::friend_context::{
     FriendIdentity, FriendRoster, cite, cite_tag, kind_from_label, kind_label,
 };
-use crate::heart::obligations::{Keeper, OUTCOMES, close_obligation, keeper};
+use crate::heart::obligations::{ASKED, Keeper, OUTCOMES, close_obligation, keeper};
 use ouro_arc::{
     ArcError, ArcStore, DEFAULT_MEMORY_LIMIT, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER,
     MAX_MEMORY_LIMIT, MEMORY_KINDS, MemoryHit, MemorySearchOptions, Record, day_from_ms,
@@ -19,6 +19,7 @@ use ouro_core::redact::SecretRedactor;
 use ouro_core::{
     Clock, Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
 };
+use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
@@ -27,7 +28,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Upper bound on a summary, reason, promise or note written by these tools.
 const MAX_MEMORY_TEXT_CHARS: usize = 2_000;
-const PROMISE_ACTIONS: &[&str] = &["open", "link", "close"];
+const PROMISE_ACTIONS: &[&str] = &["open", "step", "link", "close"];
 const MS_PER_DAY: u64 = 86_400_000;
 
 pub struct MemoryTools {
@@ -373,8 +374,9 @@ impl MemoryTools {
 
     fn track_promise(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
         require_trust("track_promise", ctx)?;
-        match required_str(input, "action", "`open`, `link` or `close`")? {
+        match required_str(input, "action", "`open`, `step`, `link` or `close`")? {
             "open" => self.open_promise(input, ctx),
+            "step" => self.finish_step(input),
             "link" => self.link_promise(input),
             "close" => self.close_promise(input),
             old @ ("done" | "cancel") => Err(format!(
@@ -395,16 +397,31 @@ impl MemoryTools {
             "friend",
             "who the promise is to: a friend id, a handle, or a name only one friend has",
         )?)?;
-        let promise = required_str(input, "promise", "what I promised, in a sentence")?;
+        let words = optional_str(input, "words")?;
+        if let Some(words) = words {
+            self.check_words(&friend.id, words)?;
+        }
+        let promise = match words {
+            Some(words) => optional_str(input, "promise")?.unwrap_or(words),
+            None => required_str(input, "promise", "what I promised, in a sentence")?,
+        };
+        let steps = steps(input)?;
+        if words.is_none() && !steps.is_empty() {
+            return Err("`steps` go with `words`, what the person asked for".into());
+        }
         let now_ms = self.clock.now_ms();
         let now = format_iso8601_utc(now_ms);
         let due = match optional_str(input, "due")? {
             Some(raw) => {
                 parse_when("due", raw, false)?;
-                raw.trim().to_string()
+                Some(raw.trim().to_string())
             }
-            None => format_iso8601_utc(now_ms + crate::heart::obligations::DEFAULT_DUE_MS),
+            None if words.is_some() => None,
+            None => Some(format_iso8601_utc(
+                now_ms + crate::heart::obligations::DEFAULT_DUE_MS,
+            )),
         };
+        let status = words.map_or("pending", |_| ASKED);
         let kept_by = self.kept_by(input)?;
         if let Some(by) = &kept_by
             && let Keeper::Done(evidence) = keeper(&self.store, &self.bundle_root, by)
@@ -430,7 +447,9 @@ impl MemoryTools {
                 "ref": ctx.session_id
             },
             "content": bounded_text(promise),
-            "status": "pending",
+            "words": words,
+            "steps": steps,
+            "status": status,
             "createdAt": now,
             "updatedAt": now,
             "dueAt": due,
@@ -442,7 +461,7 @@ impl MemoryTools {
         self.after_write();
 
         let payload = json!({
-            "opened": cite_tag(KIND_OBLIGATIONS, &id, Some("pending"), Some(true), now_ms),
+            "opened": cite_tag(KIND_OBLIGATIONS, &id, Some(status), Some(true), now_ms),
             "id": id,
             "friend": friend_json(&friend),
             "promise": bounded_text(promise),
@@ -452,6 +471,97 @@ impl MemoryTools {
             ),
         });
         Ok(self.redacted_json(&payload))
+    }
+
+    /// Whether the friend `id` wrote `words` to me, in any chat; what another agent says they said
+    /// is not theirs.
+    fn check_words(&self, id: &str, words: &str) -> Result<(), String> {
+        let plain = |s: &str| {
+            let letters = s.chars().map(|c| if c.is_alphanumeric() { c } else { ' ' });
+            let words = letters.collect::<String>().to_lowercase();
+            format!(
+                " {} ",
+                words.split_whitespace().collect::<Vec<_>>().join(" ")
+            )
+        };
+        let friends = BundleFriends::new(&self.bundle_root).records();
+        let person = friends.iter().find(|f| f.id == id);
+        let name = person.map_or(id, |p| p.name.as_str());
+        if person.is_some_and(|p| p.kind.as_deref() == Some("agent")) {
+            return Err(format!(
+                "`words` are a person's, and {name} is an agent; `promise` alone tracks this"
+            ));
+        }
+        let quoted = plain(words);
+        let wrote = self.store.find_message(
+            id,
+            None,
+            |transport, sender, tenant| {
+                person.is_some_and(|p| {
+                    let ids = &p.external_ids;
+                    ids.iter().any(|e| e.matches(transport, sender, tenant))
+                })
+            },
+            |_, payload| {
+                let blocks = payload["params"]["content_blocks"].as_array();
+                let text: Vec<&str> = match blocks {
+                    Some(blocks) => blocks.iter().filter_map(|b| b["text"].as_str()).collect(),
+                    None => payload["message"].as_str().into_iter().collect(),
+                };
+                plain(&text.join(" ")).contains(&quoted).then_some(())
+            },
+        );
+        match wrote.map_err(|e| e.to_string())? {
+            Some(()) if !quoted.trim().is_empty() => Ok(()),
+            _ => Err(format!(
+                "no message from {name} says `{words}`; quote one of theirs exactly, or leave \
+                 `words` out and track my own `promise`"
+            )),
+        }
+    }
+
+    /// Marks one step of what a person asked as done; the last one closes it as kept.
+    fn finish_step(&self, input: &Value) -> Result<String, String> {
+        let done = required_str(input, "note", "what was done, in a sentence")?;
+        let (kind, record) = self.find_promise(input)?;
+        let id = record.id;
+        let mut body = record.body;
+        if body["status"] != ASKED {
+            return Err(format!(
+                "`{id}` is not an open promise in a person's `words`, so it has no steps"
+            ));
+        }
+        let wanted = required_str(input, "step", "which step, as the now board words it")?;
+        let steps = body["steps"].as_array_mut().map_or(&mut [][..], |s| s);
+        let left = |s: &Value| s["done"].is_null();
+        let fits = |s: &&mut Value| left(s) && s["step"].as_str() == Some(wanted);
+        let Some(step) = steps.iter_mut().find(fits) else {
+            let open: Vec<&str> = steps
+                .iter()
+                .filter(|s| left(s))
+                .filter_map(|s| s["step"].as_str())
+                .collect();
+            return Err(format!(
+                "no step left is called `{wanted}`; left: {}",
+                open.join("; ")
+            ));
+        };
+        step["done"] = json!(bounded_text(done));
+        let open = steps.iter().filter(|s| left(s)).count();
+        let now = format_iso8601_utc(self.clock.now_ms());
+        body["updatedAt"] = json!(now);
+        if open == 0
+            && let Some(obj) = body.as_object_mut()
+        {
+            close_obligation(obj, &now, "kept", Some("every step is done"));
+        }
+        self.store
+            .cas_update(kind, &id, record.generation, &body)
+            .map_err(|e| e.to_string())?;
+        self.after_write();
+        Ok(self.redacted_json(&json!({
+            "done": wanted, "left": open, "status": body["status"], "id": id,
+        })))
     }
 
     /// The `kept_by` in `input`, once it names work that can still keep a promise or has.
@@ -589,6 +699,21 @@ impl MemoryTools {
     }
 }
 
+/// The `steps` in `input`, none of them done.
+fn steps(input: &Value) -> Result<Vec<Value>, String> {
+    let given = match &input["steps"] {
+        Value::Null => return Ok(Vec::new()),
+        Value::Array(steps) => steps,
+        _ => return Err("`steps` is a list of strings".into()),
+    };
+    let step = |s: &Value| {
+        let s = s.as_str().map(str::trim).filter(|s| !s.is_empty())?;
+        Some(json!({"step": bounded_text(s), "done": null}))
+    };
+    let steps = given.iter().map(step).collect::<Option<_>>();
+    steps.ok_or_else(|| "each of `steps` is a few words".into())
+}
+
 impl ToolExecutor for MemoryTools {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
         vec![
@@ -635,19 +760,22 @@ impl ToolExecutor for MemoryTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "track_promise",
-                "Track a promise I made to a friend. `open` records it with `friend`, `promise` and `due`. Name the work that keeps it in `kept_by`, or `link` it later: it closes itself as kept once that card is done or the task's message is delivered. For a promise to tell someone, name the task that tells them. `close` it with the true `outcome`; closing a closed promise corrects it. To move a date, close as `moot` and open again. It shows in that friend's context within two days of due, and a week past due closes itself as `not_kept`. Returns its citation; needs Friend or Family trust.",
+                "Track a promise I made to a friend. `open` it with `friend`, `promise` and `due`. When a person asks for something that will outlast this turn, `open` it with their exact `words` and its `steps`: it shows every turn until each `step` is done and never lapses. `kept_by`, or `link` later, names the card or task that keeps it, and closes it as kept once that is done or delivered. `close` with the true `outcome`; closing again corrects it. To move a date, close as `moot` and open again. With a date it shows from two days before, and a week past due is `not_kept`. Needs Friend or Family trust.",
                 json!({
                     "type": "object",
                     "required": ["action"],
                     "properties": {
-                        "action": {"type": "string", "enum": PROMISE_ACTIONS, "description": "`open` a new promise, `link` it to the work that keeps it, or `close` it."},
+                        "action": {"type": "string", "enum": PROMISE_ACTIONS, "description": "`open` a new promise, finish a `step` of it, `link` it to the work that keeps it, or `close` it."},
                         "friend": {"type": "string", "description": "For `open`: who the promise is to, as a friend id, a `transport:handle`, or a name only one friend has."},
-                        "promise": {"type": "string", "description": "For `open`: what I promised, in a sentence."},
-                        "due": {"type": "string", "description": "For `open`: when it is due, as an ISO date or UTC date-time (default 14 days from now)."},
-                        "kept_by": {"type": "string", "description": "For `open` and `link`: what keeps it, as a desk card's `track/slug` or the id of a one-time scheduled task that sends to a chat."},
-                        "id": {"type": "string", "description": "For `link` and `close`: the promise id or its citation, `[obligation:<id> ...]` or, for your own inner promises, `[inner-obligation:<id> ...]`."},
+                        "promise": {"type": "string", "description": "For `open`: what I promised, in a sentence; optional with `words`."},
+                        "words": {"type": "string", "description": "For `open`: what the person asked, copied exactly from a message they sent me."},
+                        "steps": {"type": "array", "items": {"type": "string"}, "description": "For `open` with `words`: each thing they asked for, in a few words."},
+                        "step": {"type": "string", "description": "For `step`: the step that is done, as the now board words it."},
+                        "due": {"type": "string", "description": "For `open`: when it is due, as an ISO date or UTC date-time (default 14 days from now; none with `words`)."},
+                        "kept_by": {"type": "string", "description": "For `open` and `link`: what keeps it, as a desk card's `track/slug` or the id of the one-time scheduled task that tells them."},
+                        "id": {"type": "string", "description": "For `step`, `link` and `close`: the promise id or its citation, `[obligation:<id> ...]` or, for your own inner promises, `[inner-obligation:<id> ...]`."},
                         "outcome": {"type": "string", "enum": OUTCOMES, "description": "For `close`: `kept`, `not_kept`, `moot` (it stopped mattering) or `unknown` (I cannot tell whether it was kept)."},
-                        "note": {"type": "string", "description": "For `close`: what happened, in a sentence."}
+                        "note": {"type": "string", "description": "For `step` and `close`: what happened, in a sentence."}
                     }
                 }),
             )

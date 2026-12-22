@@ -2,7 +2,7 @@
 
 pub(crate) mod fix;
 
-use crate::heart::obligations::{PROMISE_KINDS, due_ms, unkept};
+use crate::heart::obligations::{ASKED, PROMISE_KINDS, due_ms, unkept};
 use crate::proprioception::now_board::View;
 use ouro_arc::{
     ArcStore, JobStatus, KIND_HABITS, OwedChat, extract_habit_status, lifecycle_open,
@@ -240,7 +240,10 @@ fn read_body(
     for kind in PROMISE_KINDS.into_iter().filter(|_| mine) {
         for r in arc.list(kind)? {
             if lifecycle_open(kind, &r.body) == Some(true)
-                && let Some(at) = due_ms(record_due_ms(&r.body), record_time_ms(&r.body))
+                && let Some(at) = due_ms(
+                    record_due_ms(&r.body),
+                    record_time_ms(&r.body).filter(|_| r.body["status"] != ASKED),
+                )
                 && at <= now.saturating_add(DUE_IMMINENT_MS)
             {
                 due.push((at, kind, r.id, unkept(arc, root, &r.body)));
