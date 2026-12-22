@@ -4,7 +4,7 @@
   "description": "Ouroboros, the agent harness: agents with durable memory that live where you talk (terminal, Teams, iMessage, mail, voice) and use real tools. Start with npx ouro.bot@latest.",
   "homepage": "https://ouroboros.bot/",
   "engines": {
-    "node": ">=22"
+    "node": ">=22.12.0"
   },
   "main": "dist/heart/daemon/ouro-entry.js",
   "imports": {

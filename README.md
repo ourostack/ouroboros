@@ -14,7 +14,7 @@
 
 | Engine | Where | Run it | Status |
 |---|---|---|---|
-| **v1 (TypeScript)** | `src/`, `packages/ouro.bot/` | `npx ouro.bot@latest up` (Node 22+ on macOS, Linux or WSL2) | **Shipping alpha:** the day-to-day npm release, taking survival fixes only during the transition |
+| **v1 (TypeScript)** | `src/`, `packages/ouro.bot/` | `npx ouro.bot@latest up` (Node 22.12+ on macOS, Linux or WSL2) | **Shipping alpha:** the day-to-day npm release, taking survival fixes only during the transition |
 | **v2 (Rust)** | `engine/`, `plugins/` | `ouro-v2` from source, a `v2-*` GitHub prerelease (macOS, Linux, Windows) or `engine/Dockerfile.v2` | **Preview on `main`:** a 22-crate Rust workspace; the [cutover runbook](docs/migrations/v1-to-v2-cutover.md) moves a v1 bundle over, and back if needed |
 
 ## Try v2
