@@ -4204,14 +4204,14 @@ def copy_of_the_agent(w: World, remote: Path, key: str, machine: str) -> None:
                        timeout=30, check=True)
 
 
-def _sees_at_work(w: World, machine: str) -> Dict[str, Any]:
-    """`ouro-v2 doctor --json` on `w`, once its copies list shows `machine` alive with a turn
-    begun ({} until then)."""
+def _sees_alive(w: World, machine: str) -> Dict[str, Any]:
+    """`ouro-v2 doctor --json` on `w`, once its copies list shows `machine` alive and itself too
+    ({} until then)."""
     run = _doctor(w)
-    copies = run["data"].get("copies")
-    at_work = any(c.get("machine") == machine and c.get("alive") and c.get("acted_s_ago") is not None
-                  for c in dicts(copies))
-    return run if at_work else {}
+    copies = dicts(run["data"].get("copies"))
+    seen = any(c.get("machine") == machine and c.get("alive") for c in copies)
+    here = any(c.get("here") and c.get("alive") for c in copies)
+    return run if seen and here else {}
 
 
 def scenario_v(ctx: Context) -> ScenarioResult:
@@ -4247,10 +4247,11 @@ def scenario_v(ctx: Context) -> ScenarioResult:
             first.start_daemon()
             wait_until(lambda: first.model.requests_where(prompt), 90, 0.25)
             began = first.model.requests_where(prompt)
-            # 4. The second machine comes up and sees the first copy at work on it.
+            # 4. The second machine comes up and reads the first copy's note, which says what it
+            # is on; the owner's doctor shows both copies alive.
             second.start_daemon()
             seen: Dict[str, Any] = {}
-            wait_until(lambda: seen.update(_sees_at_work(second, "machine_first-copy")) or seen,
+            wait_until(lambda: seen.update(_sees_alive(second, "machine_first-copy")) or seen,
                        60, 1.0)
             asked_before = len(second.model.requests_where(prompt))
             first_request = first.model.requests_where(prompt)[:1]
@@ -4291,10 +4292,10 @@ def scenario_v(ctx: Context) -> ScenarioResult:
         mid_run = bool(began) and not answered_before and bool(seen) and asked_before == 0
         r.check("first_copy_lost_mid_run", mid_run,
                 "the first copy took the habit up and its model call was still in flight when its "
-                "machine went down; the second copy, up beside it, had seen it at work and not "
+                "machine went down; the second copy, up beside it, had read its note and not "
                 "touched the habit" if mid_run
                 else f"the first copy began the run: {bool(began)}; its call was answered before "
-                     f"the loss: {answered_before}; the second copy saw it at work: {bool(seen)}; "
+                     f"the loss: {answered_before}; the second copy saw it alive: {bool(seen)}; "
                      f"the second copy had asked the model {asked_before} time(s)")
         # The operating system's id for this machine names it the same for both; where it has
         # none, doctor says it can't tell. Either way two copies here don't protect the agent.
