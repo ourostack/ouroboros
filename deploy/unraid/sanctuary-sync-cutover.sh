@@ -179,10 +179,12 @@ container_running() {
   docker inspect --format '{{.State.Running}}' "$CONTAINER" 2>/dev/null || printf 'unknown'
 }
 
+PRINT_EXCLUDE_SCRIPT='process.stdout.write(require("/opt/ouro/dist/heart/daemon/sanctuary-bundle-migration.js").sanctuaryGitExcludeText())'
+
 # The exclude list from the release's own code, into $1.
 print_exclude() {
   local image=$1 out=$2
-  docker run --rm --pull=never --network none --entrypoint node "$image" "$CLI_ENTRY" sanctuary git-exclude --print >"$out.raw"
+  docker run --rm --pull=never --network none --entrypoint node "$image" -e "$PRINT_EXCLUDE_SCRIPT" >"$out.raw"
   # One entry per line and one final newline, exactly as the boot writes it.
   awk 'NF { print }' "$out.raw" >"$out"
   rm -f -- "$out.raw"

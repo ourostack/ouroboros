@@ -139,7 +139,6 @@ export type OuroCliCommand =
   | { kind: "work.sentinel"; agent?: string; format?: "text" | "json" }
   | { kind: "work.sentinel.refresh"; agent?: string; format?: "text" | "json" }
   | { kind: "nerves-review"; agent?: string; process: string; component?: string; event?: string; level?: string; since?: string; limit?: number; json: boolean }
-  | { kind: "sanctuary.git-exclude" }
   | { kind: "service.install"; init: "sysv" | "systemd"; path?: string; print: boolean; supervision?: ServiceSupervision }
   | { kind: "git.install"; force: boolean }
   | { kind: "git.status" }
