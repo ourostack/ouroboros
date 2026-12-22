@@ -48,7 +48,8 @@ use ouro_sense_sdk::{
     ActionAuthorize, ActionCancel, ActionName, ActionRequest, ActionResult, AttachmentRef, BargeIn,
     ComposedUi, ContentBlock, Decision, DeliveryReceipt, Frame, HandshakeParams, HandshakeResult,
     HealthReport, InboundAck, InboundParams, OutboundKind, OutboundParams, PauseParams,
-    ReactionParams, RpcError, TypingParams, TypingState, UiAction, UiFact, UiStyle, code, method,
+    ReactionParams, RpcError, SILENT_BEATS, TypingParams, TypingState, UiAction, UiFact, UiStyle,
+    code, method,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -85,9 +86,6 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(15);
 const CALL_RETRY_MS: [u64; 60] = [1_000; 60];
 /// A probe may refresh a credential over the network, so it gets longer than a send.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
-/// How many heartbeat intervals a plugin may send nothing before the host drops its link
-/// (60 s at the default 15 s heartbeat).
-const SILENT_BEATS: u32 = 4;
 /// How long the same text to the same chat counts as a repeat, and is not sent again.
 pub const REPEAT_WINDOW_MS: u64 = 10 * 60 * 1000;
 const ACTION_ACTION_TTL_MS: u64 = 60_000;
@@ -1309,6 +1307,9 @@ impl Host {
                     {
                         lock(&self.inner.health).insert(link.sense_id.clone(), report);
                     }
+                    drop(links);
+                    // Tells the plugin this daemon still runs: a frozen one keeps its socket open.
+                    let _ = link.notify(method::HEALTH, &SenseLink::blank_meta());
                 }
                 method::ACTION_RESULT => {
                     if let Ok(result) = serde_json::from_value::<ActionResult>(params) {
