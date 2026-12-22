@@ -94,6 +94,11 @@ fn occurrence_key(arc: &ArcStore, session: &str, due_ms: u64) -> String {
     cut_off.unwrap_or_else(|| format!("{session}:{due_ms}"))
 }
 
+/// Whether turn `key` ran a due habit or scheduled task.
+pub(crate) fn is_occurrence(key: &str) -> bool {
+    key.starts_with("scheduled:") || key.starts_with("habit:")
+}
+
 /// Whether the habit or scheduled task that turn `key` ran for will run again. `None` when the
 /// scheduler didn't start that turn.
 pub(crate) fn still_scheduled(arc: &ArcStore, key: &str) -> ouro_arc::Result<Option<bool>> {

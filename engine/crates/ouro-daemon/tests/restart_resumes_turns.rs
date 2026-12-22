@@ -248,8 +248,13 @@ fn save(store: &ArcStore, session: &str, history: &[Message]) {
 
 /// Leaves turn `key` as a process that is gone left it: running, with `attempts` starts.
 fn cut_off(store: &ArcStore, session: &str, key: &str, attempts: u32, command: bool) {
+    cut_off_in(999_999_999, store, session, key, attempts, command);
+}
+
+/// The same for a turn that process `pid` ran. When that process started was never saved.
+fn cut_off_in(pid: u32, store: &ArcStore, session: &str, key: &str, attempts: u32, command: bool) {
     let mut payload = serde_json::to_value(TurnRequest::new(session, "note it")).unwrap();
-    payload["owner"] = json!({"boot": "gone", "owner_pid": 999_999_999});
+    payload["owner"] = json!({"boot": "gone", "owner_pid": pid, "owner_start": 0});
     payload["command"] = json!(command);
     let event = InboundEvent {
         transport: "test",
@@ -410,4 +415,104 @@ fn a_task_is_settled_by_what_its_turn_did_before_the_restart() {
     assert_eq!(status("sent"), "completed", "{ticked:?}");
     assert_ne!(status("asks"), "active", "it isn't run again: {ticked:?}");
     assert!(model.1.lock().unwrap().is_empty(), "no turn runs again");
+}
+
+#[test]
+fn a_turn_whose_daemon_may_still_live_goes_on_once_it_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let (daemon, model, store) = quiet(&root);
+    let reminder: ScheduledTask = serde_json::from_value(json!({
+        "id": "rem-1", "title": "Note it", "prompt": "note it",
+        "schedule": "1970-01-01T00:00:01Z", "next_run_ms": 1000, "last_run_ms": null,
+        "enabled": true, "one_shot": true, "status": "active",
+    }))
+    .unwrap();
+    store.create_scheduled_task(&reminder).unwrap();
+    // A process that lives until its input closes.
+    let mut old = Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "daemon_that_dies"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    cut_off_in(old.id(), &store, "desk", AFTER_CALL, 1, false);
+    cut_off_in(old.id(), &store, "scheduled:rem-1", REMINDER, 1, false);
+    // The old daemon works on another wake of this one, so its conversation is taken too.
+    let wake = "scheduled:rem-2:500";
+    cut_off_in(old.id(), &store, "scheduled:rem-2", wake, 1, false);
+    let mut second = reminder.clone();
+    second.id = "rem-2".into();
+    store.create_scheduled_task(&second).unwrap();
+
+    let config = SchedulerConfig::default();
+    let scheduler = BackgroundScheduler::new(Arc::clone(&daemon), model, config);
+    let task = || store.get_scheduled_task("rem-1").unwrap().unwrap().body;
+    for _ in 0..2 {
+        assert!(daemon.interrupted_turns().unwrap().is_empty());
+        // The scheduler leaves the reminder due, rather than settle it by a turn it can't see.
+        let ticked = scheduler.tick();
+        assert_eq!(ticked.skipped_session_busy, 2, "{ticked:?}");
+        assert!(
+            store
+                .turn_attempt("scheduled:rem-2:1000")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(task().status, "active");
+    }
+
+    // One that came in since the first look is another's to run, and is left alone.
+    cut_off(&store, "kitchen", IN_CALL, 1, false);
+    drop(old.stdin.take());
+    old.wait().unwrap();
+    let turns = daemon.interrupted_turns().unwrap();
+    let keys: Vec<_> = turns.iter().map(|t| t.session.as_str()).collect();
+    assert_eq!(keys, ["desk"]);
+    let ticked = scheduler.tick();
+    assert_eq!(ticked.tasks_ran, ["rem-1", "rem-2"], "{ticked:?}");
+    let went_on = store.turn_attempt(wake).unwrap().unwrap();
+    assert_eq!(went_on.status, TurnStatus::Completed);
+    assert_eq!(task().status, "completed");
+    let untouched = store.turn_attempt(IN_CALL).unwrap().unwrap();
+    assert_eq!(untouched.status, TurnStatus::Running);
+    assert!(daemon.interrupted_turns().unwrap().is_empty());
+}
+
+/// A model whose provider is down.
+struct Down;
+
+impl ModelExecutor for Down {
+    fn complete(&self, _: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        Err(ModelError::Invalid("not supported".into()))
+    }
+}
+
+#[test]
+fn a_scheduled_run_that_failed_is_over_and_a_turn_someone_asked_for_can_be_sent_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let (daemon, _, store) = quiet(&root);
+    let run = |key: &str| {
+        let mut req = TurnRequest::new("desk", "note it");
+        req.inbound_key = Some(key.into());
+        daemon.try_run_scheduled_turn_arc(&req, Arc::new(Down))
+    };
+    for (key, left) in [
+        ("habit:walk:5", TurnStatus::Abandoned),
+        ("mcp:desk:5", TurnStatus::Pending),
+    ] {
+        assert!(run(key).is_err());
+        assert_eq!(store.turn_attempt(key).unwrap().unwrap().status, left);
+    }
+    // One an earlier build left pending is settled at start, with why it failed.
+    let key = "scheduled:rem-1:5";
+    cut_off(&store, "scheduled:rem-1", key, 1, false);
+    store.fail_turn(key, "stale", 3).unwrap();
+    assert!(daemon.interrupted_turns().unwrap().is_empty());
+    let turn = store.turn_attempt(key).unwrap().unwrap();
+    assert_eq!(turn.status, TurnStatus::Abandoned);
+    assert_eq!(turn.last_error.as_deref(), Some("stale"));
+    let asked = store.turn_attempt("mcp:desk:5").unwrap().unwrap();
+    assert_eq!(asked.status, TurnStatus::Pending);
 }

@@ -80,7 +80,7 @@ use resume::Found;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -110,6 +110,7 @@ pub use heart::scheduler::{
 pub use mcp_bridge::{
     DaemonMcpDriver, bind_mcp_http, build_mcp_server, serve_acp_stdio, serve_mcp_stdio,
 };
+pub use ouro_sandbox::{stop_foreground, stop_if_told, watch_for_stop};
 pub use providers::{
     DeferredLaneExecutor, LaneExecutorRegistry, build_lane_executor, lanes_share_executor,
     model_offer_diagnostics, parse_lane_fallbacks, provider_settings,
@@ -660,6 +661,9 @@ pub struct Daemon {
     habit_runner_slot: HabitRunnerSlot,
     /// Whether this process is the agent's daemon. A command that runs one turn itself isn't.
     serves: AtomicBool,
+    /// The running turns whose process wasn't gone for certain when [`Self::interrupted_turns`]
+    /// last looked, each with its session. `None` until it first does.
+    in_doubt: Mutex<Option<BTreeMap<String, Value>>>,
 }
 
 /// Maps a session id to a filesystem-safe filename. Pure ASCII `[A-Za-z0-9_-]` ids up to 64
@@ -1828,6 +1832,7 @@ impl Daemon {
             lane_lookup: Mutex::new(CredentialLookup::default()),
             habit_runner_slot: HabitRunnerSlot::new(),
             serves: AtomicBool::new(false),
+            in_doubt: Mutex::default(),
         })
     }
 
@@ -2663,14 +2668,39 @@ impl Daemon {
 
     /// At start: the turns the previous run was cut off in, ready to run again, oldest first.
     /// The scheduler runs its own again when it claims their occurrence, and each sense its own
-    /// when it connects. One that can't run again is told in the log and by `doctor`.
+    /// when it connects. One that can't run again is told in the log and by `doctor`. A turn whose
+    /// process may still live is left [`Self::in_doubt`], and each later call looks at those again.
     pub fn interrupted_turns(&self) -> Result<Vec<TurnRequest>> {
         self.serves.store(true, Ordering::SeqCst);
         let arc = self.arc_store()?;
+        let mut in_doubt = self.in_doubt.lock().unwrap_or_else(PoisonError::into_inner);
+        let left = RefCell::new(BTreeMap::new());
         let found = arc.recover_incomplete_where(MAX_TURN_ATTEMPTS, |t| {
-            t.payload["sense_id"].is_null()
+            let cut_off = t.payload["sense_id"].is_null()
                 && t.last_error.is_none()
-                && hands::tools::child_registry::owner_stopped(&t.payload["owner"])
+                && in_doubt
+                    .as_ref()
+                    .is_none_or(|turns| turns.contains_key(&t.inbound_key));
+            let gone = cut_off && hands::tools::child_registry::owner_stopped(&t.payload["owner"]);
+            if cut_off && !gone {
+                let session = t.payload["session"].clone();
+                if in_doubt.is_none() {
+                    let now = self.clock.now_ms();
+                    self.sink.emit(
+                        TelemetryEvent::new("daemon", "turn_waits_for_process", Level::Warn, now)
+                            .attr("inbound_key", t.inbound_key.as_str())
+                            .attr("owner_pid", t.payload["owner"]["owner_pid"].clone()),
+                    );
+                }
+                left.borrow_mut().insert(t.inbound_key.clone(), session);
+            }
+            gone
+        })?;
+        *in_doubt = Some(left.into_inner());
+        drop(in_doubt);
+        // Builds before this one left a scheduled run that failed pending for good.
+        arc.recover_incomplete_where(0, |t| {
+            t.last_error.is_some() && heart::scheduler::is_occurrence(&t.inbound_key)
         })?;
         let mut turns = Vec::new();
         let mut lost: Vec<(String, String)> = found
@@ -2724,6 +2754,12 @@ impl Daemon {
             EchoSink::stderr(self.telemetry_sink(), Level::Warn).emit(event.attr("turns", keys));
         }
         Ok(turns)
+    }
+
+    /// Whether [`Self::interrupted_turns`] left turns whose process may still live.
+    pub(crate) fn has_turns_in_doubt(&self) -> bool {
+        let in_doubt = self.in_doubt.lock().unwrap_or_else(PoisonError::into_inner);
+        in_doubt.as_ref().is_some_and(|turns| !turns.is_empty())
     }
 
     pub fn migrate_arc(&self) -> Result<ImportReceipt> {
@@ -4538,7 +4574,10 @@ impl Daemon {
                 Ok(r)
             }
             Err(e) => {
-                arc.fail_turn(&key, &e.to_string(), MAX_TURN_ATTEMPTS)?;
+                // The scheduler tries again as another occurrence, never under this key.
+                let once = heart::scheduler::is_occurrence(&key);
+                let attempts = if once { 0 } else { MAX_TURN_ATTEMPTS };
+                arc.fail_turn(&key, &e.to_string(), attempts)?;
                 Err(e)
             }
         }
@@ -4579,7 +4618,8 @@ impl Daemon {
     }
 
     /// Non-blocking scheduled turn runner used by [`BackgroundScheduler`] and `run_habit_now`.
-    /// Returns `Ok(None)` immediately if `req.session` is currently held by another active turn.
+    /// Returns `Ok(None)` immediately if `req.session` is currently held by another active turn,
+    /// here or in a process that may still live, such as the daemon this one replaces.
     pub fn try_run_scheduled_turn_arc(
         &self,
         req: &TurnRequest,
@@ -4595,6 +4635,12 @@ impl Daemon {
         let Ok(guard) = session_lock.try_lock() else {
             return Ok(None);
         };
+        let in_doubt = self.in_doubt.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut held = in_doubt.iter().flat_map(BTreeMap::values);
+        if held.any(|session| *session == *req.session) {
+            return Ok(None);
+        }
+        drop(in_doubt);
         self.adopt_turn_executor(req.lane, &model);
         let m_ref = Arc::clone(&model);
         self.run_journaled(
@@ -4607,7 +4653,7 @@ impl Daemon {
             "scheduler",
             None,
         )
-        .map(Some)
+        .map(|report| Some(report).filter(|r| r.status != "in_progress"))
     }
 
     fn build_user_message(&self, req: &TurnRequest) -> Message {
