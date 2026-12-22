@@ -50,7 +50,9 @@ pub struct EvalSuiteReport {
     pub cases: Vec<EvalCaseReport>,
 }
 
-pub use crate::answer_evals::eval_factual_questions_are_looked_up;
+pub use crate::answer_evals::{
+    eval_factual_questions_are_looked_up, eval_volunteered_facts_are_looked_up,
+};
 pub use crate::harness_evals::{
     eval_prompt_cache_prefix_stability_across_turns,
     eval_secret_redaction_adversarial_tool_outputs,
@@ -70,6 +72,7 @@ pub fn run_all_evals() -> EvalSuiteReport {
         eval_subagent_budget_pacing_and_loop_breaker_resilience(),
         eval_secret_redaction_adversarial_tool_outputs(),
         eval_factual_questions_are_looked_up(),
+        eval_volunteered_facts_are_looked_up(),
     ];
     let passed = cases.iter().all(|c| c.passed);
     EvalSuiteReport {

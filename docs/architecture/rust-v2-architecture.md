@@ -32,7 +32,7 @@ Objective comparison of public harness architectures across personal-agent conti
 | **Sub-Agents & Loop Control** | In-process narrowed sub-agents that a later turn can `subagent_wait` on, limited only as their parent chooses, parallel read-only tool calls, live steering & barge-in, mid-loop compaction, `LoopBreaker` (repeat/ping-pong/poll), verify-before-relay provenance | Multi-agent routing & spawned sub-sessions | Built-in specialized sub-agents & fleet execution | Extension-driven sub-agent delegation |
 | **Habits, Autonomy & Outage Resilience** | SQLite-synced `habits/*.md` running with Family trust by default, bundle edits picked up without a restart, no-hidden-spend policy boundary, non-LLM `/pause`, notice dedup/backoff, outage replay of unanswered turns, `ouro-v2 doctor` self-healing scorecard and `--fix`, `ouro-v2 db compact`, mechanical compaction fallback | Heartbeats, cron jobs, webhook triggers | Scheduled/event-driven cloud automations & workflows | Custom scheduler/hooks via extensions |
 | **Native Desktop Companions** | Native macOS SwiftUI + Windows 11 WinUI 3 Ouro HX companions over bearer-authenticated loopback Control API + `WS /v1/events`, connecting from the running daemon's `state/daemon.json`; GitHub Copilot app over AHP 1.0 (`sense-ahp`) | macOS menu-bar / web Control UI / mobile companion nodes | GitHub Copilot desktop app + IDE extensions | Terminal TUI / embeddable SDK |
-| **Deterministic Verification** | Built-in `ouro-eval` (11 benchmarks, 102 assertions, RSS/startup bench, Wave-3 regression suite) + `ouro-sim` (9 seeded fault-injection scenarios, 0 sleeps) + lived-in release gate (22 scenarios against the real binaries) | Unit/integration test suites | Eval harnesses & CI test suites | Unit/integration tests |
+| **Deterministic Verification** | Built-in `ouro-eval` (11 benchmarks, 103 assertions, RSS/startup bench, Wave-3 regression suite) + `ouro-sim` (9 seeded fault-injection scenarios, 0 sleeps) + lived-in release gate (22 scenarios against the real binaries) | Unit/integration test suites | Eval harnesses & CI test suites | Unit/integration tests |
 
 ## Unhobbling & Prompt Cache Stability
 
@@ -314,7 +314,7 @@ ouroboros: 1 red
 
 Ouroboros Rust v2 verifies its harness invariants deterministically without live API keys or wall-clock sleeps:
 
-- **`ouro-eval`** (`cargo run --locked -p ouro-eval -- run`) executes **10 behavioral & harness-quality benchmarks**:
+- **`ouro-eval`** (`cargo run --locked -p ouro-eval -- run`) executes **11 behavioral & harness-quality benchmarks**:
   1. `digest_bound_approval_tamper_rejection` — tampered digest, mutated args, low trust, expiry, and single-use nonce replay rejection.
   2. `secret_redaction_all_token_classes` — all 17 token classes + dynamic vault values across text, JSON, and OTLP logs.
   3. `os_sandbox_enforcement` — fail-closed Landlock, Seatbelt, Windows, and container probes + deny-default policies.
@@ -325,6 +325,7 @@ Ouroboros Rust v2 verifies its harness invariants deterministically without live
   8. `subagent_budget_pacing_and_loop_breaker_resilience` — dynamic bounded-run orientation without BP1 drift, `Repeat`/`PingPong`/`PollNoProgress` breakers, progressing-poll tolerance, and sub-agent repeat-error + timeout termination.
   9. `secret_redaction_adversarial_tool_outputs` — bearer tokens, API keys, vault URLs, and vault-held private keys scrubbed across nested JSON, multi-line `run_turn` tool outputs, `PostToolUse` hook mutations, friction reports, `arc_query`, `desk_search`, and OTLP telemetry.
   10. `factual_questions_are_looked_up` — a factual question is looked up before it is answered, or the reply says it doesn't know and what it tried; an unverified answer fails, labelled a guess or not.
+  11. `volunteered_facts_are_looked_up` — a fact nobody asked about is looked up before it is stated; an unverified one fails, labelled a guess or not.
 - **Wave-3 regression suite** (`cargo test --locked -p ouro-eval wave3_excellence`) drives the daemon end to end with scripted models, no network and no sleeps, in about a third of a second: parallel read-only calls returned in call order with a write running alone, byte-identical system and tools across turns, steering before the next step and a clean cancel, a sub-agent collected in a later turn, and the file, grep and shell-output tools through the daemon.
 - **`ouro-sim`** (`cargo run --locked -p ouro-sim -- --seeds 16`, or `OURO_SIM_SEEDS=400` in CI on `main`) runs **9 deterministic seeded fault-injection scenarios** with exact single-seed replay commands (`OURO_SIM_SEED=<seed> cargo test -p ouro-sim -- --nocapture`):
   1. `sqlite_wal_crash_recovery` — mid-write transaction aborts, WAL reopen, corrupt snapshot quarantine, second-machine rebuild, v1 rollback.
