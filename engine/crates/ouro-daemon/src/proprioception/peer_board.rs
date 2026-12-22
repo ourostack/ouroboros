@@ -129,8 +129,8 @@ fn row(id: &str, dir: &Path, people: &[String], redactor: &SecretRedactor) -> Op
     let quoted = page.body.lines().chain(log.lines().rev());
     Some(Row {
         id: id.into(),
-        title: clean(page.field("title").unwrap_or_default()),
-        status: clean(page.field("status").unwrap_or_default()),
+        title: clean(&page.field("title").unwrap_or_default()),
+        status: clean(&page.field("status").unwrap_or_default()),
         next: clean(page.next_step().unwrap_or_default()),
         waiting: page
             .body
