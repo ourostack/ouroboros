@@ -27,9 +27,13 @@ use ouro_sense_sdk::{Capabilities, DeliveryReceipt, OutboundParams, RpcError, Se
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const SCENARIO: Scenario = Scenario::SenseDisconnectReconnectQueue;
+
+fn wait_for_replies(expected: usize, mut wait_unique: impl FnMut(usize, Duration) -> bool) -> bool {
+    wait_unique(expected, WAIT_TIMEOUT)
+}
 
 /// Synchronized gate that pauses the turn worker right at `drop_at` until all pre-disconnect
 /// messages are journaled and the sense link is severed (zero wall-clock sleeps).
@@ -143,8 +147,8 @@ impl OrderedIdempotentTarget {
             .clone()
     }
 
-    fn wait_unique(&self, target: usize) -> bool {
-        let deadline = Instant::now() + WAIT_TIMEOUT;
+    fn wait_unique(&self, target: usize, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
         let mut g = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         while g.ordered_texts.len() < target {
             let Some(left) = deadline.checked_duration_since(Instant::now()) else {
@@ -291,7 +295,7 @@ pub fn run(seed: u64) -> Result<ScenarioReport, SimFailure> {
     check(
         seed,
         SCENARIO,
-        gate.wait_reached() && target.wait_unique(drop_at),
+        gate.wait_reached() && target.wait_unique(drop_at, WAIT_TIMEOUT),
         "active conversation queue reached disconnect injection point",
         || {
             format!(
@@ -351,10 +355,14 @@ pub fn run(seed: u64) -> Result<ScenarioReport, SimFailure> {
         || "timed out reconnecting sense".into(),
         &mut checks,
     )?;
+    let wait_for_queue = |count| {
+        wait_for_replies(count, |n, timeout| target.wait_unique(n, timeout))
+            && host.wait_idle(WAIT_TIMEOUT)
+    };
     check(
         seed,
         SCENARIO,
-        target.wait_unique(n_pre) && host.wait_idle(WAIT_TIMEOUT),
+        wait_for_queue(n_pre),
         "all pre-disconnect queued messages recovered and delivered after reconnect",
         || {
             format!(
@@ -394,7 +402,7 @@ pub fn run(seed: u64) -> Result<ScenarioReport, SimFailure> {
     check(
         seed,
         SCENARIO,
-        target.wait_unique(n_pre + n_post) && host.wait_idle(WAIT_TIMEOUT),
+        wait_for_queue(n_pre + n_post),
         "all post-reconnect messages delivered",
         || format!("expected {}, got {}", n_pre + n_post, target.unique_count()),
         &mut checks,
@@ -442,4 +450,30 @@ pub fn run(seed: u64) -> Result<ScenarioReport, SimFailure> {
         checks_passed: checks,
         faults_injected: faults,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconnect_waits_for_slow_replies_but_times_out_on_a_missing_one() {
+        // Seeds 1 and 2 deliver one reply before disconnect and recover four.
+        let replay = |arrivals: &[u64]| {
+            let mut now = 0;
+            let complete = wait_for_replies(5, |n, timeout| {
+                let deadline = now + timeout.as_secs();
+                let at = arrivals.get(n - 1).copied().unwrap_or(u64::MAX);
+                now = at.min(deadline);
+                at <= deadline
+            });
+            (complete, arrivals.partition_point(|&at| at <= now))
+        };
+        assert_eq!(
+            [replay(&[0, 8, 16, 24, 32]), replay(&[0, 11, 22, 33, 44])],
+            [(true, 5), (true, 5)]
+        );
+        assert_eq!(replay(&[0, 8, 16, 24]), (false, 4));
+        assert_eq!(replay(&[0, 8, 16, 24, 55]), (false, 4));
+    }
 }
