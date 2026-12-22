@@ -36,6 +36,7 @@ use crate::hands::tools::{
 };
 use crate::heart::schedule_tools::HabitRunnerSlot;
 use crate::heart::scheduler::LiveHabitRunner;
+use crate::proprioception::peer_board;
 use crate::proprioception::related::{Desk, Topic};
 use crate::providers::LaneExecutor;
 use base64::Engine as _;
@@ -639,6 +640,8 @@ pub struct Daemon {
     instructions: Arc<str>,
     clock: Arc<dyn Clock>,
     redactor: Arc<SecretRedactor>,
+    /// The board last left for this agent's Family peers.
+    board_left: Mutex<peer_board::Left>,
     sink: Arc<surface_usage::LedgerSink>,
     /// Probed lazily on first tool/doctor use so cold daemon boot stays fast.
     sandbox: OnceLock<Arc<Sandbox>>,
@@ -1834,6 +1837,7 @@ impl Daemon {
             instructions: STATIC_INSTRUCTIONS.into(),
             clock,
             redactor,
+            board_left: Mutex::default(),
             sink: Arc::clone(&sink),
             sandbox: OnceLock::new(),
             credentials,
@@ -4924,13 +4928,22 @@ impl Daemon {
         };
         // What the agent's desk already says about this, read once for the whole turn.
         let desk = (req.transport.as_deref() != Some("subagent"))
-            .then(|| Desk::seen_by(&self.view(req, &shared.arc, &req.session)))
+            .then(|| {
+                Desk::seen_by(
+                    &self.view(req, &shared.arc, &req.session),
+                    self.clock.now_ms(),
+                )
+            })
             .flatten();
         let topic = Topic::opening(&user_message, &history);
         let related = desk
             .as_ref()
             .and_then(|desk| desk.related(&topic, &history, &self.redactor));
         push_line(&mut evidence, &related.unwrap_or_default());
+        let changed = desk
+            .as_ref()
+            .and_then(|desk| desk.changed(&history, &self.redactor));
+        push_line(&mut evidence, &changed.unwrap_or_default());
         let user_message = resume::mark(user_message, key);
         let started = ouro_core::turn::turn_start(&opening, &cfg, sense, &user_message);
         if let Some(reason) = started.blocked {
@@ -5011,14 +5024,21 @@ impl Daemon {
         );
         let mut checkpoint = |history: &[Message]| {
             if self.checkpoint_history(&req.session, &stored(looped.saved(history)), &history_gen) {
-                self.view(req, &shared.arc, &req.session)
-                    .saved(self.clock.now_ms());
+                let view = self.view(req, &shared.arc, &req.session);
+                view.saved(self.clock.now_ms());
+                let serves = desk.as_ref().map(|desk| &desk.serves);
+                peer_board::publish(
+                    &view,
+                    self.clock.now_ms(),
+                    &self.redactor,
+                    serves,
+                    &self.board_left,
+                );
             }
         };
         let mut news = |history: &[Message]| {
-            let related = desk
-                .as_ref()
-                .and_then(|desk| desk.news(history, &self.redactor));
+            let related = desk.as_ref().map(|desk| desk.news(history, &self.redactor));
+            let related = related.into_iter().flatten();
             Vec::from_iter(self.news(req, &shared.arc).into_iter().chain(related))
         };
         let observer = TurnObserver {
@@ -5471,14 +5491,16 @@ impl Daemon {
         // Not steering, which would skip the call that was just approved.
         let mut waiting =
             outbound_record::waiting_guidance(self.bundle().root(), &req.session, &history);
-        let desk = Desk::seen_by(&view);
+        let desk = Desk::seen_by(&view, self.clock.now_ms());
         let mut news = |history: &[Message]| {
             let mut news = std::mem::take(&mut waiting);
             let said = view.news(self.clock.now_ms());
             news.extend(said.map(|text| self.redactor.redact(&text)));
             news.extend(
                 desk.as_ref()
-                    .and_then(|desk| desk.news(history, &self.redactor)),
+                    .map(|desk| desk.news(history, &self.redactor))
+                    .into_iter()
+                    .flatten(),
             );
             news
         };

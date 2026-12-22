@@ -141,6 +141,19 @@ pub fn peers_file_in(state_dir: &Path) -> PathBuf {
     state_dir.join("senses").join("a2a").join("peers.json")
 }
 
+/// Where the daemon leaves the board its Family peers get with each message, beside the peers.
+pub fn board_file_in(peers_file: &Path) -> PathBuf {
+    peers_file.with_file_name("board.json")
+}
+
+/// The board the daemon left for `did`, if it left one.
+pub fn board_for(file: &Path, did: &str) -> Option<serde_json::Value> {
+    let text = std::fs::read_to_string(file).ok()?;
+    let mut left: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let board = left["boards"].get_mut(did)?.take();
+    board.is_object().then_some(board)
+}
+
 /// The bundle state directory, worked out from the daemon's own layout: the token at
 /// `<bundle>/state/sense-tokens/<sense>.token`, or the socket at `<bundle>/state/sense.sock`.
 pub fn bundle_state_dir(token_file: Option<&Path>, socket: Option<&Path>) -> Option<PathBuf> {

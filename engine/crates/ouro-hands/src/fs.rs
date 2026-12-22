@@ -97,6 +97,23 @@ pub fn contain(root: &Path, requested: &str) -> Result<PathBuf, String> {
     }
 }
 
+/// Desk's question for a lesson an agent keeps to itself. Desk asks it in other hosts with a hook,
+/// which the engine doesn't run; its text is `EVERY_AGENT` in Desk's `hooks/lib/durable-files.cjs`.
+const EVERY_AGENT: &str = "If this is a lesson, does it apply to every agent? Then offer it to all of them: open a pull request, without private details, in the repository that owns the behaviour (desk for how agents work, ouroboros for the harness) and leave only a pointer here. Not sure yet? Keep it here with the date you'll decide. lesson-capture has the route.";
+
+/// `said`, what a tool answers after it wrote `written`, with [`EVERY_AGENT`] after it when one of
+/// them is an agent's `psyche/TACIT.md`. The diary is mostly status, so it is left out.
+pub(crate) fn ask_if_every_agent<'a>(
+    said: String,
+    written: impl IntoIterator<Item = &'a Path>,
+) -> String {
+    if written.into_iter().any(|p| p.ends_with("psyche/TACIT.md")) {
+        format!("{said}\n\n{EVERY_AGENT}")
+    } else {
+        said
+    }
+}
+
 /// `*` and `?` stay inside one path segment; `**` crosses segments; `{a,b}` is either.
 pub(crate) fn glob_regex(pattern: &str) -> Result<Regex, String> {
     let mut out = String::from("^");
@@ -424,11 +441,12 @@ impl FsTools {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         std::fs::write(&path, content).map_err(|e| e.to_string())?;
-        Ok(format!(
+        let said = format!(
             "wrote {} bytes to {}",
             content.len(),
             rel(&self.root()?, &path)
-        ))
+        );
+        Ok(ask_if_every_agent(said, [path.as_path()]))
     }
 
     fn edit_file(&self, a: &Value) -> Result<String, String> {
@@ -489,9 +507,8 @@ impl FsTools {
                 } else {
                     format!("lines {}", diagnose::line_list(&landed))
                 };
-                Ok(format!(
-                    "replaced {count} occurrence(s) in {display} at {at}{note}"
-                ))
+                let said = format!("replaced {count} occurrence(s) in {display} at {at}{note}");
+                Ok(ask_if_every_agent(said, [path.as_path()]))
             }
         }
     }

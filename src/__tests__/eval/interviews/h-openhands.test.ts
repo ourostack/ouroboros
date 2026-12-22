@@ -2,6 +2,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
+import { mergeTimeline } from "../../../eval/sandbox/readback"
 import type { ProviderRuntime, ProviderTurnRequest } from "../../../heart/core"
 import type { TurnResult } from "../../../heart/streaming"
 import { openhandsArm, type Supervisor } from "../../../eval/interviews/guest/h/openhands"
@@ -89,12 +90,19 @@ describe("the openhands arm", () => {
     expect(result).toEqual({
       timeline: [
         { kind: "call", name: "terminal", args: "{\"command\":\"books library find x\"}", result: "187" },
+        { kind: "call", name: "finish", args: "{\"message\":\"<think>x</think>Removed it.\"}", result: "" },
         { kind: "reply", text: "Removed it." },
         { kind: "reply", text: "6" },
       ],
       finalReply: "Removed it.", outcome: "settled", steps: 3,
-      turns: [{ start: 0, finalReply: "Removed it.", outcome: "settled", calls: 2 }, { start: 2, finalReply: "6", outcome: "settled", calls: 1 }],
+      turns: [{ start: 0, finalReply: "Removed it.", outcome: "settled", calls: 2 }, { start: 3, finalReply: "6", outcome: "settled", calls: 1 }],
     })
+    // The host records every call the provider returned, `finish` included, and refuses a guest trace that differs.
+    const hostCalls = [
+      { kind: "call" as const, name: "terminal", args: "{\"command\":\"books library find x\"}", result: "187" },
+      { kind: "call" as const, name: "finish", args: "{\"message\":\"<think>x</think>Removed it.\"}", result: "" },
+    ]
+    expect(mergeTimeline(result.timeline, hostCalls)).toEqual({ timeline: result.timeline, mismatch: false })
     expect(started).toHaveLength(1)
     // One supervisor got the job and then each follow-up, in order.
     expect(sent).toStrictEqual([TURN.userText, ...TURN.followUps])
@@ -132,7 +140,7 @@ describe("the openhands arm", () => {
     expect(quiet).toMatchObject({ outcome: "harness-error: openhands ended the turn with no reply" })
     // A finish call whose arguments aren't JSON still ends the turn with its text as the reply.
     const odd = await openhandsArm({ start: one(go, { status: "finished" }), home, workdir: at("w6") })({ turn: TURN, bundle, providerRuntime: runtime([{ content: "", toolCalls: [{ id: "f", name: "finish", arguments: "done" }], outputItems: [] }]) })
-    expect(odd).toMatchObject({ outcome: "settled", finalReply: "done", timeline: [{ kind: "reply", text: "done" }] })
+    expect(odd).toMatchObject({ outcome: "settled", finalReply: "done", timeline: [{ kind: "call", name: "finish", args: "done" }, { kind: "reply", text: "done" }] })
   })
 
   it("has a fidelity note for every setting the supervisor changes from the SDK's defaults", () => {

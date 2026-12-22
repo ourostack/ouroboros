@@ -4,5 +4,6 @@
 
 pub mod inner;
 pub mod now_board;
+pub(crate) mod peer_board;
 pub(crate) mod related;
 pub mod steering;

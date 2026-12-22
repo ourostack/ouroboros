@@ -10,7 +10,7 @@
  *
  * One conversation runs in a Python supervisor (`deploy/eval/openhands/supervise.py`), given one message at a time:
  * the job, then each follow-up as the owner's next message. OpenHands ends a turn with its `finish` tool, whose
- * message is the turn's reply, so the trace shows it as one. The SDK's retries are off, since a retried call would
+ * message is the turn's reply, so the trace shows the call and then the reply. The SDK's retries are off, since a retried call would
  * be metered twice. It runs in the same neutral home and workdir as the codex arm.
  */
 import { spawn } from "node:child_process"
@@ -116,10 +116,11 @@ export function openhandsArm(options: { start?: StartSupervisor; home?: string; 
       // AI_AGENT is set to a neutral name, since the SDK otherwise puts its own brand there for the shell. SHELL is
       // bash because tmux runs its session through SHELL, and the image's user has no login shell to fall back on.
       const supervisor = start(specFile, { cwd: workdir, env: { HOME: home, PWD: workdir, PATH: process.env.PATH, SHELL: "/bin/bash", LITELLM_LOCAL_MODEL_COST_MAP: "True", AI_AGENT: "agent" } })
-      // OpenHands' `finish` call is the turn's reply.
-      const traced = (): Array<TraceCall | TraceReply> => wire.timeline().map((entry) => entry.kind === "call" && entry.name === "finish"
-        ? { kind: "reply", text: withoutThinking(finishMessage(entry.args)) }
-        : entry.kind === "reply" ? { kind: "reply", text: withoutThinking(entry.text) } : entry)
+      // OpenHands' `finish` call carries the turn's reply. The call stays in the trace, since the host counts it too
+      // and refuses a trace that lacks it, and its message follows as the reply.
+      const traced = (): Array<TraceCall | TraceReply> => wire.timeline().flatMap((entry): Array<TraceCall | TraceReply> => entry.kind === "reply"
+        ? [{ kind: "reply", text: withoutThinking(entry.text) }]
+        : entry.name === "finish" ? [entry, { kind: "reply", text: withoutThinking(finishMessage(entry.args)) }] : [entry])
       const turns: TelegramTurns = []
       let closed: { code: number; stderr: string } | null = null
       // The supervisor is closed however the turns end, so Python never outlives the arm.

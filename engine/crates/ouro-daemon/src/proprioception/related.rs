@@ -4,21 +4,28 @@
 //! Agreeing to look first doesn't make an agent look, so the turn looks for it: when it starts, by
 //! the message and the exchange before it, and before each later step, by the guidance that came
 //! and what the agent just did. It is information in the turn; no send waits for it.
+//!
+//! The cards on a Family agent's board ([`super::peer_board`]) are looked through the same way.
+//!
+//! A chat that has worked with a card also hears when another session changes its plan or closes
+//! it, so a person isn't left with a plan that was dropped.
 
 use crate::proprioception::now_board::View;
+use crate::proprioception::peer_board::{Row, boards, is_agent};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{ContentBlock, Message, Role, Trust};
 use ouro_mind::bundle::desk_roots;
 use ouro_mind::now::NEWS_PREFIX;
+use ouro_mind::now::ago;
 use ouro_mind::prompt::neutralize_turn_context_tags;
-use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
+use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Words that more than one card in this many uses say nothing about which card is meant.
 const COMMON: usize = 4;
 /// How many of a person's lines a card shows, newest first.
-const RULINGS: usize = 4;
+pub(super) const RULINGS: usize = 4;
 /// How many messages before this one the lookup reads, at half weight.
 const EXCHANGE: usize = 4;
 
@@ -28,7 +35,19 @@ const EXCHANGE: usize = 4;
 /// sure; it only decides what is shown.
 const PASSAGE: f64 = 0.45;
 
+/// What comes before the cards of the agent's own that a chat has worked with.
+const HERE: &str = "cards this chat has worked with, as they read now; if you told anyone something \
+                    else, tell them:";
+
+/// What a card says of itself: its fields and its body.
+pub(super) struct Page {
+    front: String,
+    pub(super) body: String,
+}
+
 struct Card {
+    /// `your`, or `Ouroboros's` on a card from a peer's board.
+    whose: String,
     /// `track/slug`.
     id: String,
     title: String,
@@ -50,8 +69,24 @@ struct Passage {
 /// The agent's open cards, read once for a turn.
 pub(crate) struct Desk {
     cards: Vec<Card>,
+    /// Every card's folder by its id, finished ones too.
+    folders: BTreeMap<String, PathBuf>,
+    /// The peers' cards that are not on these desks, as they were when each last wrote.
+    peers: Vec<Theirs>,
+    /// The people each peer serves, by the peer's friend id.
+    pub(crate) serves: BTreeMap<String, Vec<String>>,
     /// How many cards use each word.
     used_by: HashMap<String, usize>,
+}
+
+/// A card on a peer's board.
+struct Theirs {
+    who: String,
+    /// How old its board is and when it last wrote.
+    age: String,
+    /// The peer is who this chat is with, so its whole board is shown here.
+    here: bool,
+    row: Row,
 }
 
 /// What a lookup is about: each word, and how much it counts. Ordered, so that sums over it come
@@ -124,9 +159,39 @@ fn split(text: &str) -> impl Iterator<Item = String> + '_ {
         .map(str::to_lowercase)
 }
 
+/// The first names of the people in Family, whose quoted words count.
+pub(super) fn people(friends: &[FriendRecord]) -> Vec<String> {
+    friends
+        .iter()
+        .filter(|f| f.trust_level == Trust::Family && !is_agent(f))
+        .filter_map(|f| f.name.split_whitespace().next().map(str::to_string))
+        .collect()
+}
+
+/// Every card on the bundle's desks, by `track/slug`.
+pub(super) fn cards_in(bundle_root: &Path) -> BTreeMap<String, PathBuf> {
+    let dirs = |dir: &Path| {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| !e.file_name().to_string_lossy().starts_with(['_', '.']))
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect::<Vec<_>>()
+    };
+    let name = |p: &Path| Some(p.file_name()?.to_string_lossy().into_owned());
+    desk_roots(bundle_root)
+        .into_iter()
+        .flat_map(|(_, root)| dirs(&root))
+        .flat_map(|track| dirs(&track))
+        .filter_map(|dir| Some((format!("{}/{}", name(dir.parent()?)?, name(&dir)?), dir)))
+        .collect()
+}
+
 /// The longest thing `line` quotes one of `people` saying: their name, then, in the same
 /// sentence, their words in quotation marks.
-fn quote(line: &str, people: &[String]) -> Option<String> {
+pub(super) fn quote(line: &str, people: &[String]) -> Option<String> {
     let mut sentences = Vec::new();
     let mut named = false;
     // Every second piece is inside quotation marks.
@@ -151,29 +216,84 @@ fn quote(line: &str, people: &[String]) -> Option<String> {
         .map(str::to_string)
 }
 
-impl Card {
-    /// The card in `dir`, unless it is finished or has none.
-    fn read(dir: &Path, people: &[String]) -> Option<Self> {
+impl Page {
+    pub(super) fn read(dir: &Path) -> Option<Self> {
         let raw = std::fs::read_to_string(dir.join("task.md")).ok()?;
         let (front, body) = raw
             .strip_prefix("---\n")
             .and_then(|rest| rest.split_once("\n---\n"))?;
-        let field = |name: &str| {
-            front.lines().find_map(|l| {
-                let value = l.strip_prefix(name)?.strip_prefix(':')?;
-                Some(value.trim().trim_matches(['"', '\'']).to_string())
-            })
-        };
-        if matches!(field("status").as_deref(), Some("done" | "cancelled")) {
+        Some(Self {
+            front: front.to_string(),
+            body: body.to_string(),
+        })
+    }
+
+    pub(super) fn field(&self, name: &str) -> Option<&str> {
+        self.front.lines().find_map(|l| {
+            let value = l.strip_prefix(name)?.strip_prefix(':')?;
+            Some(value.trim().trim_matches(['"', '\'']))
+        })
+    }
+
+    /// `done` or `cancelled`, once it is.
+    fn closed(&self) -> Option<&str> {
+        self.field("status").filter(|s| closed(s))
+    }
+
+    /// Its `**Next step:**` paragraph.
+    pub(super) fn next_step(&self) -> Option<&str> {
+        let (_, rest) = self.body.split_once("**Next step:**")?;
+        let next = rest.split("\n\n").next()?.trim();
+        (!next.is_empty()).then_some(next)
+    }
+}
+
+fn closed(status: &str) -> bool {
+    matches!(status, "done" | "cancelled")
+}
+
+/// `text` as its bare words, so that a quote is found however it was wrapped or escaped.
+fn plain(text: &str) -> String {
+    let mut out = String::from(" ");
+    for word in text.split(|c: char| !c.is_alphanumeric()) {
+        if !word.is_empty() {
+            out.push_str(&word.to_lowercase());
+            out.push(' ');
+        }
+    }
+    out
+}
+
+impl Card {
+    /// The card in `dir`, unless it is finished or has none.
+    fn read(id: &str, dir: &Path, people: &[String]) -> Option<Self> {
+        let page = Page::read(dir)?;
+        if page.closed().is_some() {
             return None;
         }
-        let name = |p: &Path| Some(p.file_name()?.to_string_lossy().into_owned());
-        let id = format!("{}/{}", name(dir.parent()?)?, name(dir)?);
-        let title = field("title").unwrap_or_default();
+        let title = page.field("title").unwrap_or_default();
         let log = std::fs::read_to_string(dir.join("log.md")).unwrap_or_default();
-        let passages: Vec<Passage> = body
-            .lines()
-            .chain(log.lines().rev())
+        let lines = page.body.lines().chain(log.lines().rev());
+        Some(Self::of("your", id, title, lines, people))
+    }
+
+    /// A peer's open card, by what its board says of it.
+    fn theirs(theirs: &Theirs, people: &[String]) -> Option<Self> {
+        let row = &theirs.row;
+        let lines = [&row.next].into_iter().chain(&row.waiting).chain(&row.said);
+        let lines = lines.map(String::as_str);
+        let whose = format!("{}'s", theirs.who);
+        (!closed(&row.status)).then(|| Self::of(&whose, &row.id, &row.title, lines, people))
+    }
+
+    fn of<'a>(
+        whose: &str,
+        id: &str,
+        title: &str,
+        lines: impl Iterator<Item = &'a str>,
+        people: &[String],
+    ) -> Self {
+        let passages: Vec<Passage> = lines
             .map(str::trim)
             .filter(|line| line.split_whitespace().count() > 3)
             .map(|line| Passage {
@@ -186,59 +306,73 @@ impl Card {
         for word in passages.iter().flat_map(|p| split(&p.text)) {
             *uses.entry(word).or_insert(0) += 1;
         }
-        Some(Self {
+        Self {
             named: split(&format!("{id} {title}")).collect(),
             length: uses.values().sum(),
-            id,
-            title,
+            whose: whose.to_string(),
+            id: id.to_string(),
+            title: title.to_string(),
             uses,
             passages,
-        })
+        }
     }
 }
 
 impl Desk {
-    /// The cards `view`'s turn may see: every desk's, when only Family reads its chat.
-    pub(crate) fn seen_by(view: &View<'_>) -> Option<Self> {
+    /// The cards `view`'s turn may see, when only Family reads its chat: every desk's, and those
+    /// on the peers' boards.
+    pub(crate) fn seen_by(view: &View<'_>, now_ms: u64) -> Option<Self> {
         view.whole.then(|| {
-            let roots: Vec<_> = desk_roots(view.bundle_root)
-                .into_iter()
-                .map(|(_, root)| root)
-                .collect();
-            let people: Vec<String> = BundleFriends::new(view.bundle_root)
-                .records()
-                .into_iter()
-                .filter(|f| f.trust_level == Trust::Family && f.kind.as_deref() != Some("agent"))
-                .filter_map(|f| f.name.split_whitespace().next().map(str::to_string))
-                .collect();
-            Self::read(&roots, &people)
+            let people = people(&BundleFriends::new(view.bundle_root).records());
+            let folders = cards_in(view.bundle_root);
+            let mut peers = Vec::new();
+            let mut serves = BTreeMap::new();
+            for board in boards(view) {
+                let here = view.friend_id == Some(&board.friend_id);
+                let ago = |at_ms| ago(now_ms.saturating_sub(at_ms));
+                let age = format!(
+                    "from {} ({} ago; its last message was {} ago)",
+                    ouro_arc::format_iso8601_utc(board.at_ms),
+                    ago(board.at_ms),
+                    ago(board.heard_ms)
+                );
+                serves.insert(board.friend_id, board.serves);
+                let new = board.rows.into_iter();
+                peers.extend(
+                    new.filter(|row| !folders.contains_key(&row.id))
+                        .map(|row| Theirs {
+                            who: board.who.clone(),
+                            age: age.clone(),
+                            here,
+                            row,
+                        }),
+                );
+            }
+            Self {
+                serves,
+                ..Self::of(folders, peers, &people)
+            }
         })
     }
 
-    /// Reads the open cards of every desk in `roots`; `people` are the names whose words count.
-    fn read(roots: &[impl AsRef<Path>], people: &[String]) -> Self {
-        let dirs = |dir: &Path| {
-            std::fs::read_dir(dir)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter(|e| !e.file_name().to_string_lossy().starts_with(['_', '.']))
-                .map(|e| e.path())
-                .filter(|p| p.is_dir())
-                .collect::<Vec<_>>()
-        };
-        let mut cards: Vec<Card> = roots
+    /// `people` are the names whose words count.
+    fn of(folders: BTreeMap<String, PathBuf>, peers: Vec<Theirs>, people: &[String]) -> Self {
+        let own = folders
             .iter()
-            .flat_map(|root| dirs(root.as_ref()))
-            .flat_map(|track| dirs(&track))
-            .filter_map(|dir| Card::read(&dir, people))
-            .collect();
-        cards.sort_by(|a, b| a.id.cmp(&b.id));
+            .filter_map(|(id, dir)| Card::read(id, dir, people));
+        let theirs = peers.iter().filter_map(|t| Card::theirs(t, people));
+        let cards: Vec<Card> = own.chain(theirs).collect();
         let mut used_by = HashMap::new();
         for word in cards.iter().flat_map(|c| c.uses.keys()) {
             *used_by.entry(word.clone()).or_insert(0) += 1;
         }
-        Self { cards, used_by }
+        Self {
+            cards,
+            folders,
+            peers,
+            serves: BTreeMap::new(),
+            used_by,
+        }
     }
 
     /// How much `word` says about which card is meant: more the fewer cards use it, up to 1 for a
@@ -335,8 +469,9 @@ impl Desk {
             .collect();
         (!lines.is_empty()).then(|| {
             format!(
-                "your open card {} ({}) already says this about it; what a person said there \
+                "{} open card {} ({}) already says this about it; what a person said there \
                  stands until they change it:\n{}",
+                clean(&card.whose),
                 card.id,
                 clean(&card.title),
                 lines.join("\n")
@@ -344,9 +479,83 @@ impl Desk {
         })
     }
 
-    /// [`Self::related`] for a turn already running, as its news.
-    pub(crate) fn news(&self, history: &[Message], redactor: &SecretRedactor) -> Option<String> {
-        self.related(&Topic::step(history), history, redactor)
-            .map(|text| format!("{NEWS_PREFIX} {text}"))
+    /// The cards this chat has worked with whose plan now reads differently from anything in
+    /// `history`, each read again from its file: another session may just have changed it.
+    pub(crate) fn changed(&self, history: &[Message], redactor: &SecretRedactor) -> Option<String> {
+        // What the agent itself wrote and what the harness showed it. A card in a listing that a
+        // tool returned is not one the chat has worked with.
+        let mut named = String::new();
+        let mut held = String::new();
+        for block in history.iter().flat_map(|m| &m.content) {
+            match block {
+                ContentBlock::Text { text, .. } => named.push_str(text),
+                ContentBlock::ToolUse { input, .. } => named.push_str(&input.to_string()),
+                ContentBlock::ToolResult { content, .. } => held.push_str(content),
+                _ => {}
+            }
+            named.push('\n');
+            held.push('\n');
+        }
+        let clean = |text: &str| {
+            let text = redactor.redact(text);
+            let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            neutralize_turn_context_tags(&line).into_owned()
+        };
+        // Each with its heading, how its line starts, and the part that is news.
+        let own = self.folders.iter().filter_map(|(id, dir)| {
+            let page = named.contains(id.as_str()).then(|| Page::read(dir))??;
+            Some(match page.closed() {
+                Some(now) => (
+                    HERE.to_string(),
+                    String::new(),
+                    format!("{id} is now {now}"),
+                ),
+                None => {
+                    let next = clean(page.next_step()?);
+                    (HERE.to_string(), format!("{id}, next: "), next)
+                }
+            })
+        });
+        let theirs = self.peers.iter().filter_map(|t| {
+            let row = &t.row;
+            let worked_with = named.contains(&row.id);
+            let heading = format!(
+                "{}'s board {}; look, and say so if you see something:",
+                clean(&t.who),
+                t.age
+            );
+            if closed(&row.status) {
+                let now = clean(&format!("{} is now {}", row.id, row.status));
+                return worked_with.then_some((heading, String::new(), now));
+            }
+            let waiting: Vec<String> = row.waiting.iter().map(|w| clean(w)).collect();
+            let news = clean(&format!("{} {}", row.next, waiting.join(" ")));
+            let shown = (t.here || worked_with) && !news.is_empty();
+            shown.then(|| (heading, format!("{}: ", clean(&row.id)), news))
+        });
+        let news: Vec<_> = own.chain(theirs).collect();
+        if news.is_empty() {
+            return None;
+        }
+        let had = plain(&format!("{named}{held}"));
+        let mut lines: Vec<String> = Vec::new();
+        for (heading, start, news) in news {
+            if had.contains(&plain(&news)) {
+                continue;
+            }
+            if !lines.contains(&heading) {
+                lines.push(heading);
+            }
+            lines.push(format!("- {start}{news}"));
+        }
+        (!lines.is_empty()).then(|| lines.join("\n"))
+    }
+
+    /// [`Self::changed`] and [`Self::related`] for a turn already running, as its news.
+    pub(crate) fn news(&self, history: &[Message], redactor: &SecretRedactor) -> Vec<String> {
+        let changed = self.changed(history, redactor);
+        let related = self.related(&Topic::step(history), history, redactor);
+        let news = changed.into_iter().chain(related);
+        news.map(|text| format!("{NEWS_PREFIX} {text}")).collect()
     }
 }

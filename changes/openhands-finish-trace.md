@@ -1,0 +1,1 @@
+The blind interviews' `openhands` arm keeps OpenHands' `finish` call in its trace, followed by the reply it carries. The arm used to record only the reply, so the host counted one call more than the guest and ended the session as `trace-mismatch`. That cost version 3 of the interviews all three of its Claude Opus 5.5 sessions on harnesses.
