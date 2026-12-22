@@ -90,8 +90,31 @@ impl Service {
         format!("{}/{}", self.domain, self.label)
     }
 
-    /// Boots the job out, waits until launchd has let it go, and loads its plist again.
+    /// Whether launchd would load this job again once it is booted out.
+    pub fn loadable(&self, run: Runner<'_>) -> Result<(), String> {
+        run("launchctl", &["print", &self.domain]).map_err(|e| {
+            format!(
+                "nobody is logged in to this Mac's desktop, so launchd can't load {}: {e}",
+                self.label
+            )
+        })?;
+        let disabled = run("launchctl", &["print-disabled", &self.domain])?;
+        let named = format!("\"{}\" => ", self.label);
+        let state = disabled.lines().find_map(|l| l.trim().strip_prefix(&named));
+        if matches!(state, Some("disabled" | "true")) {
+            return Err(format!(
+                "{} is disabled, so launchd would not load it again; `launchctl enable {}` allows it",
+                self.label,
+                self.target()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Boots the job out, waits until launchd has let it go, and loads its plist again. One that
+    /// launchd would not load again is left as it is.
     pub fn reload(&self, run: Runner<'_>, pause: Duration) -> Result<(), String> {
+        self.loadable(run)?;
         let gone = self.unload(run, pause);
         self.load(run, pause, gone)
     }
@@ -200,6 +223,7 @@ pub fn find(
             bundle.display()
         )
     })?;
+    service.loadable(run)?;
     let program = args[0].clone();
     let mut check: Vec<&str> = args[1..].iter().map(String::as_str).collect();
     check.push("--check");
@@ -336,6 +360,39 @@ mod tests {
     }
 
     #[test]
+    fn a_job_launchd_would_not_load_again_is_never_stopped() {
+        let calls = RefCell::default();
+        let own = [("bot.ouro.v2.slugger", UP.to_vec())];
+        let answering = |says: &'static str| {
+            let mac = mac(&own, &[], &calls);
+            move |program: &str, args: &[&str]| match args[0] {
+                "print-disabled" => Ok(says.to_string()),
+                _ => mac(program, args),
+            }
+        };
+        for says in ["disabled", "true"] {
+            let says = format!("\t\"bot.ouro.v2.slugger\" => {says}\n");
+            let e = submit(&answering(says.leak())).unwrap_err();
+            assert!(
+                e.contains("`launchctl enable gui/501/bot.ouro.v2.slugger`"),
+                "{e}"
+            );
+        }
+        submit(&answering("\t\"bot.ouro.v2.slugger\" => enabled\n")).unwrap();
+
+        calls.borrow_mut().clear();
+        let nobody = |program: &str, args: &[&str]| match args {
+            ["print", "gui/501"] => Err("no such domain".into()),
+            _ => mac(&own, &[], &calls)(program, args),
+        };
+        let e = submit(&nobody).unwrap_err();
+        assert!(e.contains("nobody is logged in"), "{e}");
+        let service = Service::new(&nobody, "x", "/x.plist".into()).unwrap();
+        assert!(service.reload(&nobody, Duration::ZERO).is_err());
+        assert!(!calls.borrow().iter().any(|c| c.contains("bootout")));
+    }
+
+    #[test]
     fn the_label_launchd_has_loaded_is_the_one_restarted() {
         let calls = RefCell::default();
         let both = [
@@ -371,7 +428,7 @@ mod tests {
                 calls.borrow_mut().push(args[0].into());
                 match args[0] {
                     "bootstrap" => Err("already loaded".to_string()),
-                    "print" if looks == 0 && !stays => Err("gone".into()),
+                    "print" if args[1] != "gui/501" && looks == 1 && !stays => Err("gone".into()),
                     _ => Ok(String::new()),
                 }
             };

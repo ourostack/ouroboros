@@ -38,7 +38,8 @@ fn last_started(bundle: &Path) -> u64 {
 /// Whether a call failed because nothing listens there. A sandbox that keeps this process from
 /// the daemon fails it another way, and also hides whether the daemon's process is alive.
 fn nobody_there(error: &str) -> bool {
-    error.contains("Connection refused")
+    // 401: the port now belongs to another agent's daemon.
+    error.contains("Connection refused") || error.starts_with("HTTP 401")
 }
 
 /// How many turns the daemon at `bundle` is running, or `None` when it is up and won't say.
@@ -154,7 +155,8 @@ fn refused() -> String {
 
 /// The next step when a job was stopped and will not load.
 fn load_by_hand() -> String {
-    "run that `launchctl bootstrap` command in a terminal once the cause it gives is gone".into()
+    "run that `launchctl` command in a terminal once the cause it gives is gone, then restart again"
+        .into()
 }
 
 impl Restart<'_> {
@@ -199,7 +201,11 @@ impl Restart<'_> {
             left.retain(|(id, service)| {
                 let tried = service.reload(self.run, self.pause);
                 let failed = tried.is_err();
-                off.extend(tried.err().map(|e| format!("sense-{id} is off: {e}")));
+                off.extend(
+                    tried
+                        .err()
+                        .map(|e| format!("sense-{id} did not reload: {e}")),
+                );
                 failed
             });
             if left.is_empty() {
@@ -480,6 +486,8 @@ mod tests {
             mac.launchctl(),
             [
                 format!("print {target}"),
+                "print gui/501".to_string(),
+                "print-disabled gui/501".to_string(),
                 format!("bootout {target}"),
                 format!("print {target}"),
                 "(leftover)".to_string(),
@@ -503,7 +511,7 @@ mod tests {
         assert_eq!(said(&mac.with(|here| here.reload(100))).0, "failed");
         assert!(removed(&mac), "the old daemon still runs");
 
-        let mac = Mac::new(false).failing("launchctl print", u32::MAX);
+        let mac = Mac::new(false).failing("launchctl print gui/501/", u32::MAX);
         let mac = mac.failing("launchctl bootstrap", launchd::TRIES);
         mac.started.set(0);
         let why = problem(&mac.with(|here| here.reload(100)));
@@ -569,7 +577,7 @@ mod tests {
     fn a_sense_left_off_is_named_with_the_command_that_loads_it() {
         let (result, calls) = reload_senses(u32::MAX);
         let why = problem(&result);
-        assert!(why.starts_with("sense-mail is off: "), "{why}");
+        assert!(why.starts_with("sense-mail did not reload: "), "{why}");
         assert!(why.contains("sense-mail.plist"), "{why}");
         assert!(!why.contains("sense-voice"), "{why}");
         assert_eq!(calls.last().unwrap(), &format!("remove {JOB}"));
@@ -681,7 +689,7 @@ mod tests {
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let dir = described(&server.server_addr().to_string());
         let answers = std::thread::spawn(move || {
-            for code in [200, 409, 404] {
+            for code in [200, 409, 404, 401] {
                 let request = server.recv().unwrap();
                 assert_eq!(request.url(), "/v1/actions/restart");
                 let body = json!({"error": {"code": "x", "message": "it said no"}}).to_string();
@@ -692,8 +700,10 @@ mod tests {
         assert_eq!(submit("nobody", dir.path()), Ok(()));
         let e = submit("nobody", dir.path()).unwrap_err();
         assert!(e.contains("it said no") && !e.contains("HTTP"), "{e}");
-        let e = submit("nobody", dir.path()).unwrap_err();
-        assert!(e.starts_with("no LaunchAgent in"), "{e}");
+        for _ in [404, 401] {
+            let e = submit("nobody", dir.path()).unwrap_err();
+            assert!(e.starts_with("no LaunchAgent in"), "{e}");
+        }
         answers.join().unwrap();
     }
 }
