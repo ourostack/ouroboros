@@ -719,3 +719,76 @@ mod tests {
         }
     }
 }
+
+// PROBE ONLY (never merged): how often each way of writing the fake makes its own exec fail
+// while other threads start processes. Always panics so its counts show in the CI log.
+#[cfg(all(test, target_os = "linux"))]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod probe_3017 {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn old_fake(dir: &Path, script: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join("ouro");
+        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    fn new_fake(dir: &Path, script: &str) -> PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join("ouro");
+        let written = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf '%s\\n' \"$1\" > \"$2\" && chmod 755 \"$2\"",
+                "sh",
+            ])
+            .arg(format!("#!/bin/sh\n{script}"))
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(written.success());
+        path
+    }
+
+    fn run(dir: &Path, tag: &str, make: fn(&Path, &str) -> PathBuf) -> (usize, Vec<String>) {
+        let busy = AtomicUsize::new(0);
+        let other = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            for t in 0..8 {
+                let (busy, other) = (&busy, &other);
+                s.spawn(move || {
+                    for i in 0..150 {
+                        let fake = make(&dir.join(format!("{tag}/{t}/{i}")), "exit 3");
+                        let deadline = Instant::now() + VAULT_ASK_LIMIT;
+                        match item_status(&fake, "keeper", "github-copilot", deadline) {
+                            Err(e) if e.contains("couldn't start") => {
+                                busy.fetch_add(1, Ordering::SeqCst);
+                                other.lock().unwrap().push(e);
+                            }
+                            Err(e) if e.ends_with("(exit code 3)") => {}
+                            other_result => other.lock().unwrap().push(format!("{other_result:?}")),
+                        }
+                    }
+                });
+            }
+        });
+        let mut said = other.into_inner().unwrap();
+        said.sort();
+        said.dedup();
+        (busy.into_inner(), said)
+    }
+
+    #[test]
+    fn probe_3017_old_and_new_fake_start_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let (old, old_said) = run(dir.path(), "old", old_fake);
+        let (new, new_said) = run(dir.path(), "new", new_fake);
+        panic!(
+            "PROBE-3017 start failures out of 1200 each: old fake {old} {old_said:?}; new fake {new} {new_said:?}"
+        );
+    }
+}
