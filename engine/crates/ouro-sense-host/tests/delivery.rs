@@ -355,6 +355,63 @@ fn an_answer_a_crash_left_unconfirmable_wakes_the_agent_once_however_often_it_re
     );
 }
 
+/// The same, for a message with another added while the agent worked. The crash comes after the
+/// turn closed, or with its reply still on the way out.
+#[test]
+fn a_lost_answer_wakes_the_agent_once_for_its_message_and_the_one_added_to_it() {
+    for mid_send in [false, true] {
+        let (began, start) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let runner = FnRunner::new(move |req, _| {
+            began.send(()).unwrap();
+            wait.lock().unwrap().recv().unwrap();
+            assert_eq!(req.cancel.take_steering(), ["and the dog?"]);
+            TurnReply::Text(ANSWER.into())
+        });
+        let mut rig = rig_with(runner, |c| c.senses[0].idempotent_outbound = false);
+        let (sending, sent) = std::sync::mpsc::channel();
+        let (end, ended) = std::sync::mpsc::channel::<()>();
+        let ended = Mutex::new(ended);
+        let lost = Scripted::new(move |_, _| {
+            sending.send(()).unwrap();
+            if mid_send {
+                let _ = ended.lock().unwrap().recv();
+            }
+            Err(RpcError::new(code::INTERNAL_ERROR, "closed"))
+        });
+        let before = connect_scripted(&rig, lost);
+        // Dropped before the client, so a failed assertion never waits on the held send.
+        let end = end;
+        before.send_inbound(&dm("t1", "is it safe?")).unwrap();
+        start.recv_timeout(T).unwrap();
+        before.send_inbound(&dm("t2", "and the dog?")).unwrap();
+        go.send(()).unwrap();
+        sent.recv_timeout(T).unwrap();
+        // The host whose reply is still on its way out is left as it is: only what it stored
+        // reaches the next one.
+        let died = rig.host.clone();
+        if !mid_send {
+            assert!(died.wait_idle(T));
+            before.shutdown();
+        }
+
+        let turns: Arc<Mutex<Vec<String>>> = Arc::default();
+        for _ in 0..2 {
+            rig = reopen(rig, streaming_runner(turns.clone()));
+            let client = connect_scripted(&rig, Scripted::new(|_, _| Ok(())));
+            assert!(rig.host.wait_idle(T));
+            client.shutdown();
+        }
+        let turns = turns.lock().unwrap();
+        assert_eq!(turns.len(), 1, "mid send: {mid_send}: {turns:#?}");
+        for asked in ["> is it safe?", "> and the dog?"] {
+            assert!(turns[0].contains(asked), "{asked}: {}", turns[0]);
+        }
+        drop(end);
+    }
+}
+
 /// Journals an answer as `attempted` at `at_ms`, as a send that timed out leaves it.
 fn stuck_answer(rig: &Rig, key: &str, at_ms: u64) {
     stuck_on(rig, "chat-dm", key, at_ms);

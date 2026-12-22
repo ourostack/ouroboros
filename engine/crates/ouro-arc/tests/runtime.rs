@@ -294,6 +294,41 @@ fn attempt<'a>(key: &'a str, idem: bool, reconcile: bool) -> SideEffectAttempt<'
     }
 }
 
+/// One part of an answer landed and a later one may not have: the message is still owed, and so
+/// is one that joined its turn, until the lost part turns out to have arrived.
+#[test]
+fn a_message_is_owed_while_any_part_of_its_answer_is_unconfirmed() {
+    let b = bundle();
+    let s = store_in(b.path());
+    let payload = json!({"params": {"conversation_id": "c", "content_blocks": [{"kind":"text","text":"Hi"}]}});
+    for key in ["a:1", "a:2"] {
+        s.record_inbound(&inbound(key, &payload), 98).unwrap();
+    }
+    s.begin_turn("a:1", 1, 99).unwrap();
+    s.join_turn("a:1", "a:2", 99).unwrap();
+    assert_eq!(s.joined_turn("a:2").unwrap().as_deref(), Some("a:1"));
+    assert_eq!(s.joined_turn("a:1").unwrap(), None);
+    for part in ["out:a:1:1", "out:a:1:2"] {
+        s.begin_side_effect(&attempt(part, false, false), 100)
+            .unwrap();
+    }
+    s.record_receipt("out:a:1:1", &json!({}), 101).unwrap();
+    s.complete_turn("a:1").unwrap();
+    s.complete_turn("a:2").unwrap();
+    assert!(s.owed_inbound(0).unwrap().is_empty(), "still being sent");
+
+    s.quarantine_side_effect("out:a:1:2", 102).unwrap();
+    let owed = s.owed_inbound(0).unwrap();
+    let keys: Vec<_> = (owed[0].messages.iter())
+        .map(|m| (m.inbound_key.as_str(), m.last_error.as_deref()))
+        .collect();
+    let lost = Some(ouro_arc::REPLY_UNCONFIRMED);
+    assert_eq!(keys, [("a:1", lost), ("a:2", lost)]);
+
+    s.record_receipt("out:a:1:2", &json!({}), 103).unwrap();
+    assert!(s.owed_inbound(0).unwrap().is_empty());
+}
+
 #[test]
 fn a_refusal_settles_a_reply_on_any_attempt() {
     let b = bundle();
