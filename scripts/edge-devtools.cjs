@@ -8,15 +8,15 @@ const fs = require("fs")
 const EDGE = "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"
 
 /** Starts Edge on `profile`. close() runs beforeClose(send) first (to forget a site's sign-in), then quits Edge. */
-async function launchEdge({ profile, beforeClose = async () => {} }) {
-  fs.mkdirSync(profile, { recursive: true })
-  const edge = spawn(EDGE, ["--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--window-position=-2400,0", "about:blank"], { stdio: "ignore" })
-  const exited = new Promise((resolve) => edge.once("exit", resolve))
+async function launchEdge({ profile, beforeClose = async () => {}, app = EDGE }) {
+  const portFile = `${profile}/DevToolsActivePort`
+  fs.rmSync(portFile, { force: true }) // Edge leaves it behind when it quits, and the last run's port is dead (#2912).
+  const edge = spawn(app, ["--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--window-position=-2400,0", "about:blank"], { stdio: "ignore" })
+  const exited = new Promise((resolve) => edge.once("close", resolve))
   let launchError = null
   edge.once("error", (error) => { launchError = error })
   let socket
   try {
-    const portFile = `${profile}/DevToolsActivePort`
     for (let i = 0; i < 300 && !launchError && !/\n/.test(fs.existsSync(portFile) ? fs.readFileSync(portFile, "utf8") : ""); i++) await sleep(100)
     if (launchError) throw new Error(`could not start Microsoft Edge: ${launchError.message}`)
     const [port, wsPath] = fs.readFileSync(portFile, "utf8").trim().split("\n")
