@@ -1,0 +1,1 @@
+Every v2 agent now has Desk: its skills, and a server for its own desk and for each desk `desks` in `agent.json` names. Existing agents get it when their daemon next starts, with nothing to set up. `"desk": false` in `agent.json` turns it off, and `ouro-v2 doctor` shows whether it is loaded.

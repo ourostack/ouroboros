@@ -162,6 +162,8 @@ pub struct AgentConfig {
     pub inner: Lane,
     /// Opt-in automatic provider fallback; `None` when absent or disabled.
     pub provider_fallback: Option<Value>,
+    /// Whether the agent has the built-in Desk: on unless `"desk": false`.
+    pub desk: bool,
     pub desks: BTreeMap<String, Value>,
     /// How long a turn nobody waits on may stand still (`scheduler` in `agent.json`).
     pub scheduler: SchedulerSettings,
@@ -460,6 +462,7 @@ const READ_KEYS: &[&str] = &[
     "phrases",
     "senses",
     "vault",
+    "desk",
     "desks",
     "presence",
     "scheduler",
@@ -606,17 +609,21 @@ pub fn user_home_dir() -> Option<PathBuf> {
     })
 }
 
-/// The desks holding the agent's cards: its bundle's own, then each folder `agent.json` names
-/// under `desks`.
-pub fn desk_roots(bundle_root: &Path) -> Vec<PathBuf> {
+/// The desks holding the agent's cards: its bundle's own, which has no name, then each folder
+/// `agent.json` names under `desks`.
+pub fn desk_roots(bundle_root: &Path) -> Vec<(Option<String>, PathBuf)> {
     let agent: Value = std::fs::read(bundle_root.join("agent.json"))
         .ok()
         .and_then(|raw| serde_json::from_slice(&raw).ok())
         .unwrap_or_default();
     let named = agent["desks"].as_object().into_iter().flatten();
     let home = user_home_dir();
-    std::iter::once(bundle_root.join("desk"))
-        .chain(named.filter_map(|(_, dir)| expand_tilde(dir.as_str()?, home.as_deref())))
+    let named = named.filter_map(|(name, dir)| {
+        let dir = expand_tilde(dir.as_str()?, home.as_deref())?;
+        Some((Some(name.clone()), dir))
+    });
+    std::iter::once((None, bundle_root.join("desk")))
+        .chain(named)
         .collect()
 }
 
@@ -1073,6 +1080,7 @@ impl Bundle {
             outward,
             inner,
             provider_fallback,
+            desk: obj.get("desk") != Some(&Value::Bool(false)),
             desks: obj
                 .get("desks")
                 .and_then(Value::as_object)
