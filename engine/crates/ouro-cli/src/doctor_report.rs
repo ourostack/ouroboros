@@ -26,7 +26,14 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: 
         }
         crate::doctor_fix::add_findings(&mut data, &[failed]);
     }
-    let unoffered = daemon.model_offer_diagnostics();
+    let held = crate::live_client_for(daemon.bundle().root())
+        .and_then(|(_, c)| c.status().ok())
+        .map(|s| s["credentials_held"].clone());
+    let unoffered: Vec<_> = daemon
+        .model_offer_diagnostics()
+        .into_iter()
+        .filter(|d| d.code != "lane_credential_not_stored" || probe || unheld(held.as_ref(), d))
+        .collect();
     if !unoffered.is_empty() {
         data["ok"] = json!(false);
     }
@@ -34,7 +41,11 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: 
     let lane = |l: &ouro_mind::Lane| json!({"provider": l.provider, "model": l.model, "complete": l.is_complete()});
     let agent_cfg = &daemon.bundle().agent;
     data["lanes"] = json!({"outward": lane(&agent_cfg.outward), "inner": lane(&agent_cfg.inner)});
-    let mut custody = custody_findings(daemon);
+    let mut custody = if probe {
+        custody_findings(daemon)
+    } else {
+        Vec::new()
+    };
     if probe && login_password_unverified() {
         custody.push(Diagnostic::new(
             Severity::Error,
@@ -131,6 +142,18 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: 
         data["ok"] = json!(false);
     }
     data
+}
+
+/// A credential nothing stores is only a finding when a running daemon lacks it too: a daemon
+/// handed one at `up` serves on it, and with none running there is nothing to say yet.
+fn unheld(held: Option<&Value>, finding: &Diagnostic) -> bool {
+    let Some(held) = held.and_then(Value::as_array) else {
+        return false;
+    };
+    !held
+        .iter()
+        .filter_map(Value::as_str)
+        .any(|p| finding.message.contains(&format!("`{p}`")))
 }
 
 fn custody_findings(daemon: &Daemon) -> Vec<Diagnostic> {

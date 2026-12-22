@@ -1257,12 +1257,23 @@ fn background_up_forwards_credential_stdin_and_rejects_oversized_stdin() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|f| f["code"] == "lane_credential_unavailable")
-        .expect("doctor names the unusable credential");
+        .find(|f| f["code"] == "lane_credential_not_stored")
+        .expect("doctor names the credential the running daemon lacks");
     assert_eq!(finding["actor"], "agent-runnable");
     assert!(finding["message"].as_str().unwrap().contains("`outward`"));
     assert!(finding["repair"].as_str().unwrap().contains("ouro-v2 auth"));
-    let custody = report["data"]["diagnostics"]
+    assert!(
+        !report["data"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "custody_provider_not_backed_up"),
+        "a plain doctor leaves recovery custody to --probe"
+    );
+    let probed = call(&["doctor", "--bundle", degraded_bundle, "--probe", "--json"]);
+    assert_eq!(probed.exit, EXIT_FINDINGS);
+    let probed = json_of(&probed);
+    let custody = probed["data"]["diagnostics"]
         .as_array()
         .unwrap()
         .iter()

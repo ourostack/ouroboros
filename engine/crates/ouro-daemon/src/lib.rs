@@ -2597,6 +2597,7 @@ impl Daemon {
                 "outward": self.bundle().agent.outward.is_complete(),
                 "inner": self.bundle().agent.inner.is_complete(),
             },
+            "credentials_held": self.credentials.held_providers(),
             "skills_count": self.extensions().skill_names().len(),
             "plugins_count": self.extensions().plugins.len(),
             "pending_approvals": pending_approvals,
