@@ -107,7 +107,7 @@ fn doctor_prints_one_line_per_sense_and_says_who_fixes_a_red_one() {
     assert_eq!(lines[0], "teamsy: 1 red", "{}", text.stdout);
     assert_eq!(
         lines[1],
-        "  teams   red    the daemon isn't running, so nothing is answering here. Fix (agent-runnable): run `ouro-v2 up` (or start the agent's launchd job) and check again",
+        "  teams   red    the daemon isn't running, so nothing is answering here. Fix (agent-runnable): run `ouro-v2 restart --agent teamsy`, which also starts it, then check again",
         "{}",
         text.stdout
     );
@@ -206,7 +206,7 @@ fn doctor_and_status_count_stuck_runtime_work_without_private_text() {
         diagnostic(&v, codes::TURN_STUCK)["repair"]
             .as_str()
             .unwrap()
-            .contains(&format!("ouro-v2 restart --bundle {b}")),
+            .contains("ouro-v2 restart --agent "),
     );
     assert!(
         !codes_of(&v).contains(&codes::HABIT_FAILING_REPEATEDLY.to_string()),

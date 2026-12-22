@@ -825,7 +825,7 @@ pub fn runtime_diagnostics(
         return out;
     }
 
-    let restart = format!("`ouro-v2 restart --bundle {root}`");
+    let restart = crate::heart::launchd::restart_command(bundle_root);
     let oldest = |since: Option<u64>| {
         since
             .map(|ms| format!(" (the oldest for {})", age_text(now_ms.saturating_sub(ms))))
@@ -844,7 +844,7 @@ pub fn runtime_diagnostics(
             ),
             RepairActor::AgentRunnable,
             format!(
-                "restart the daemon ({restart}); each sense reconnects on its own, and on reconnect the host replays that sense's incomplete turns (up to 3 attempts) and abandons the rest"
+                "run {restart}; each sense reconnects on its own, and on reconnect the host replays that sense's incomplete turns (up to 3 attempts) and abandons the rest"
             ),
         ));
     }
@@ -866,7 +866,7 @@ pub fn runtime_diagnostics(
             ),
             RepairActor::AgentRunnable,
             format!(
-                "fix what the error names (for a model the provider does not offer, `ouro-v2 doctor --bundle {root}` lists the ones it does and `ouro use` picks one), restart the daemon ({restart}). The messages stay owed: a daemon on a new build answers them on its own, and the next turn in that chat answers them with its own message; don't ask the person to send them again"
+                "fix what the error names (for a model the provider does not offer, `ouro-v2 doctor --bundle {root}` lists the ones it does and `ouro use` picks one), then run {restart}. The messages stay owed: a daemon on a new build answers them on its own, and the next turn in that chat answers them with its own message; don't ask the person to send them again"
             ),
         ));
     }
@@ -883,7 +883,7 @@ pub fn runtime_diagnostics(
             ),
             RepairActor::AgentRunnable,
             format!(
-                "restart the daemon ({restart}) so each sense reconnects; on reconnect the host resends the sends that are safe to repeat and marks the rest unconfirmed instead of risking a duplicate"
+                "run {restart} so each sense reconnects; on reconnect the host resends the sends that are safe to repeat and marks the rest unconfirmed instead of risking a duplicate"
             ),
         ));
     }
@@ -1896,7 +1896,7 @@ mod tests {
             diagnostics[0].message
         );
         assert!(
-            diagnostics[0].repair.contains("ouro-v2 restart --bundle"),
+            diagnostics[0].repair.contains("ouro-v2 restart --agent"),
             "{}",
             diagnostics[0].repair
         );

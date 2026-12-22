@@ -24,6 +24,12 @@ pub fn label_for(agent: &str) -> String {
     format!("bot.ouro.v2.{agent}")
 }
 
+/// The command that restarts `bundle`'s daemon and senses, or starts a stopped daemon.
+pub fn restart_command(bundle: &Path) -> String {
+    let agent = bundle.file_stem().unwrap_or_default().to_string_lossy();
+    format!("`ouro-v2 restart --agent {agent}`")
+}
+
 /// `ProgramArguments` from a plist converted to JSON (`plutil -convert json`).
 pub fn plist_arguments(json_text: &str) -> Option<Vec<String>> {
     let value: Value = serde_json::from_str(json_text).ok()?;

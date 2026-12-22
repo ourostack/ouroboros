@@ -104,11 +104,10 @@ pub(crate) fn findings(
                 ),
                 RepairActor::AgentRunnable,
                 format!(
-                    "Make {} start {} again, or reload the file on purpose with \
-                     `ouro-v2 restart --bundle {}`.",
+                    "Make {} start {} again, or reload the file on purpose with {}.",
                     plist.display(),
                     shell_words(loaded),
-                    bundle.display()
+                    launchd::restart_command(bundle)
                 ),
             ));
         }
@@ -346,7 +345,7 @@ mod tests {
         assert!(
             drifted[0]
                 .repair
-                .contains("`ouro-v2 restart --bundle /Users/someone/AgentBundles/slugger.ouro`")
+                .contains("`ouro-v2 restart --agent slugger`")
         );
 
         let missing = check(&[job("bot.ouro.v2.slugger", Some(v2_args()), None)]);
