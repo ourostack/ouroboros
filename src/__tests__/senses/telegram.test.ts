@@ -2157,6 +2157,14 @@ describe("Telegram sense", () => {
       // A retry of a decision that went out inside the folded message is already sent; nothing is reworded and resent.
       await expect(f.app.sendExternalEventDecision({ source: "sanctuary-health", eventId: "endpoint:media", generation: 2, text: "The shelf is still down." }))
         .resolves.toEqual({ status: "already_sent", effectKey: expect.stringContaining("endpoint:media") })
+
+      // One held on its own goes out in its own words.
+      await f.app.sendProactive("Third today.")
+      await f.app.sendProactive("Held alone.")
+      expect(held()).toHaveLength(1)
+      vi.setSystemTime(Date.parse("2026-10-22T07:00:00.000Z"))
+      await f.app.sendProactive("A new day.")
+      expect(sends().slice(6)).toEqual(["Third today.", "Held alone.", "A new day."])
     } finally {
       vi.useRealTimers()
     }
