@@ -191,30 +191,57 @@ fn vault_unlock_custody(
         .take(12)
         .map(|b| format!("{b:02x}"))
         .collect();
+    let modified = |path: std::path::PathBuf| {
+        std::fs::metadata(path)
+            .ok()
+            .filter(|m| m.is_file())
+            .and_then(|m| m.modified().ok())
+    };
     let file = |dir: &str, ext: &str| {
-        home.is_some_and(|h| {
-            h.join(".ouro-cli")
-                .join(dir)
-                .join(format!("{digest}.{ext}"))
-                .is_file()
+        home.and_then(|h| {
+            modified(
+                h.join(".ouro-cli")
+                    .join(dir)
+                    .join(format!("{digest}.{ext}")),
+            )
         })
     };
     let in_keychain = keychain_has(&account);
-    let in_file = file("vault-unlock-sealed", "sealed") || file("vault-unlock", "secret");
-    let escrowed = std::fs::read_dir(bundle.join("vault").join("escrow")).is_ok_and(|entries| {
-        entries
-            .flatten()
-            .any(|e| e.path().extension().is_some_and(|x| x == "json"))
-    });
-    if escrowed || !(in_keychain || in_file) {
+    let local_file = file("vault-unlock-sealed", "sealed").max(file("vault-unlock", "secret"));
+    let in_file = local_file.is_some();
+    let newest_escrow = std::fs::read_dir(bundle.join("vault").join("escrow"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .filter_map(modified)
+        .max();
+    if !(in_keychain || in_file) {
         return None;
+    }
+    let escrow = format!(
+        "`ouro vault escrow --agent {agent}` seals it to a buddy agent's key, off this machine"
+    );
+    if let Some(sealed) = newest_escrow {
+        // A copy sealed before the local unlock last changed may be a secret the vault no longer takes.
+        if local_file.is_none_or(|local| sealed >= local) {
+            return None;
+        }
+        return Some(Diagnostic::new(
+            Severity::Error,
+            "custody_vault_unlock_escrow_stale",
+            format!(
+                "{}'s buddy copy of the Ouro vault unlock was sealed before the unlock on this machine last changed, so it may not open the vault",
+                agent[..1].to_uppercase() + &agent[1..]
+            ),
+            RepairActor::AgentRunnable,
+            escrow,
+        ));
     }
     let whose = format!(
         "{}'s Ouro vault unlock ({email} at {server})",
         agent[..1].to_uppercase() + &agent[1..]
-    );
-    let escrow = format!(
-        "`ouro vault escrow --agent {agent}` seals it to a buddy agent's key, off this machine"
     );
     Some(if in_file {
         Diagnostic::new(
@@ -1260,6 +1287,25 @@ mod tests {
 
         let escrow = bundle.path().join("vault/escrow");
         std::fs::create_dir_all(&escrow).unwrap();
+        std::fs::write(escrow.join("ouroboros.json"), "{}").unwrap();
+        let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(escrow.join("ouroboros.json"))
+            .unwrap()
+            .set_modified(earlier)
+            .unwrap();
+        let stale = vault_unlock_custody(
+            "slugger",
+            &slugger_vault(),
+            Some(home.path()),
+            bundle.path(),
+            &|_| true,
+        )
+        .unwrap();
+        assert_eq!(stale.code, "custody_vault_unlock_escrow_stale");
+        assert!(stale.repair.contains("ouro vault escrow --agent slugger"));
+
         std::fs::write(escrow.join("ouroboros.json"), "{}").unwrap();
         assert!(
             vault_unlock_custody(
