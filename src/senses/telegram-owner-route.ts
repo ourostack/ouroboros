@@ -13,13 +13,12 @@ import { emitNervesEvent } from "../nerves/runtime"
  * end state is to only be getting notifications on my phone by the one primary bot"). Replies to Ari stay on Telegram.
  */
 
-export type OwnerRouteUrgency = "now" | "today" | "batch"
-
 export interface OwnerRouteItem {
   /** The Telegram idempotency key the message would have gone out under. */
   key: string
   text: string
-  urgency: OwnerRouteUrgency
+  /** A critical one goes to Telegram when the peer can't be reached; the rest wait for the peer. */
+  critical: boolean
   /** One per condition, so a re-fire updates the peer's item instead of adding one. */
   dedupeKey: string
   /**
@@ -75,12 +74,6 @@ export function ownerRouteRetry(now: () => number = Date.now): { due: () => bool
   }
 }
 
-export function ownerRouteUrgency(key: string, critical: boolean): OwnerRouteUrgency {
-  if (critical) return "now"
-  if (key.startsWith("owner-notice:house-sweep:")) return "batch"
-  return "today"
-}
-
 const slug = (value: string): string => value.toLowerCase().replace(/[^a-z0-9]+/gu, "-").replace(/^-+|-+$/gu, "")
 
 export function ownerRouteDedupeKey(key: string, text: string): string {
@@ -107,7 +100,7 @@ export function ownerRouteDedupeKey(key: string, text: string): string {
 }
 
 export function ownerRouteItem(key: string, text: string, critical: boolean): OwnerRouteItem {
-  return { key, text, urgency: ownerRouteUrgency(key, critical), dedupeKey: ownerRouteDedupeKey(key, text) }
+  return { key, text, critical, dedupeKey: ownerRouteDedupeKey(key, text) }
 }
 
 export function formatOwnerRouteMessage(item: OwnerRouteItem): string {
@@ -115,7 +108,7 @@ export function formatOwnerRouteMessage(item: OwnerRouteItem): string {
   const ask = firstLine.length > 200 ? `${firstLine.slice(0, 199)}…` : firstLine
   return [
     "from: the Butler (sanctuary, Ari's house server)",
-    `urgency: ${item.urgency}`,
+    ...(item.critical ? ["critical: yes"] : []),
     `ask: ${ask}`,
     "why only Ari: it is about his house, and the Butler reports to him",
     `steps: ${item.text}`,
@@ -166,10 +159,10 @@ export function createA2AOwnerRoute(options: {
       } else {
         await send({ cardUrl: options.cardUrl, text: formatOwnerRouteMessage(item), identity: await options.loadIdentity(), signal })
       }
-      emitNervesEvent({ component: "senses", event: "senses.telegram_owner_route_delivered", message: "sent a self-started Butler message to the owner's primary agent", meta: { urgency: item.urgency, dedupeKey: item.dedupeKey, relayed: item.approvalRequest !== undefined } })
+      emitNervesEvent({ component: "senses", event: "senses.telegram_owner_route_delivered", message: "sent a self-started Butler message to the owner's primary agent", meta: { critical: item.critical, dedupeKey: item.dedupeKey, relayed: item.approvalRequest !== undefined } })
       return { status: "delivered" }
     } catch (error) {
-      emitNervesEvent({ level: "warn", component: "senses", event: "senses.telegram_owner_route_unreachable", message: "the owner's primary agent could not be reached", meta: { urgency: item.urgency, dedupeKey: item.dedupeKey, error: reason(error) } })
+      emitNervesEvent({ level: "warn", component: "senses", event: "senses.telegram_owner_route_unreachable", message: "the owner's primary agent could not be reached", meta: { critical: item.critical, dedupeKey: item.dedupeKey, error: reason(error) } })
       return { status: "unreachable", detail: reason(error) }
     }
   }

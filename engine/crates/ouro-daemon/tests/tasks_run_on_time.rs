@@ -398,8 +398,12 @@ fn tasks_an_older_build_held_for_quiet_hours_go_back_to_their_schedule() {
     assert_eq!(event.attrs["tasks_released"], 5);
     assert_eq!(event.attrs["rhythms_changed"], 1);
 
-    // Starting again finds nothing left to undo.
+    // Starting again undoes nothing, even a recurring task the daily cap has moved later since.
+    store
+        .create_scheduled_task(&stored_task("capped", "0 23 * * *", None, morning))
+        .unwrap();
     clock.advance(60_000);
     make_scheduler(&daemon, &model, SchedulerConfig::default()).tick();
+    assert_eq!(next_run(&daemon, "capped"), Some(at(morning)));
     assert_eq!(undone(&daemon).len(), 1);
 }

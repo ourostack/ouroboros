@@ -86,7 +86,7 @@ describe("proactive pacing", () => {
     const one = { key: "a", text: "A." }
     expect(foldHeldNotices([one])).toBe(one)
     const folded = foldHeldNotices([one, { key: "b", text: "B." }])
-    expect(folded.text).toBe("While you were away:\n- A.\n- B.")
+    expect(folded.text).toBe("Earlier:\n- A.\n- B.")
     expect(folded.key).toMatch(/^held-batch:[0-9a-f]{32}$/u)
   })
 

@@ -87,7 +87,7 @@ export function recordProactiveSend(ledgerPath: string, now: Date, pacing: Proac
 /** Several held notices go out as one message so a long wait never ends in a burst. */
 export function foldHeldNotices(held: readonly HeldNotice[]): HeldNotice {
   if (held.length === 1) return held[0]!
-  return { key: `held-batch:${createHash("sha256").update(held.map((notice) => notice.key).join("\0")).digest("hex").slice(0, 32)}`, text: ["While you were away:", ...held.map((notice) => `- ${notice.text}`)].join("\n") }
+  return { key: `held-batch:${createHash("sha256").update(held.map((notice) => notice.key).join("\0")).digest("hex").slice(0, 32)}`, text: ["Earlier:", ...held.map((notice) => `- ${notice.text}`)].join("\n") }
 }
 
 const RELEASED_KEYS_LIMIT = 500

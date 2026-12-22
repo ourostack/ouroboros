@@ -1384,7 +1384,7 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
       recordReleasedHeldKeys(routedKeysPath, [key])
       return null
     }
-    if (item.urgency === "now") {
+    if (critical) {
       emitNervesEvent({ level: "warn", component: "senses", event: "senses.telegram_owner_route_fallback", message: "the owner's primary agent can't be reached; an urgent message goes to Telegram", meta: { agentName: options.agentName, dedupeKey: item.dedupeKey, detail: outcome.detail } })
       return fallbackText(text)
     }

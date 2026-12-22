@@ -2123,41 +2123,40 @@ describe("Telegram sense", () => {
     }
   })
 
-  it("holds unprompted messages overnight and past three a day, folds them into one, and lets critical ones through", async () => {
+  it("sends unprompted messages at any hour, holds those past three a day and folds them into one, and lets critical ones through", async () => {
     vi.useFakeTimers({ toFake: ["Date"] })
     vi.setSystemTime(Date.parse("2026-10-20T07:00:00.000Z")) // midnight in Los Angeles
     try {
       const f = fixture({ proactivePacing: { timeZone: "America/Los_Angeles" } })
       const sends = () => f.api.request.mock.calls.filter(([method]: [string]) => method === "sendMessage").map(([, body]: [string, any]) => body.text)
-      await expect(f.app.sendOwnerNotice({ noticeId: "night-0", text: "iMessage is down.", nowOrNever: true })).resolves.toBe("not_sent")
-      await f.app.sendOwnerNotice({ noticeId: "night-1", text: "Sonarr restarted itself." })
-      await f.app.sendExternalEventDecision({ source: "sanctuary-health", eventId: "endpoint:media", generation: 2, text: "The shelf is down." })
-      await f.app.sendExternalEventDecision({ source: "sanctuary-health", eventId: "parity:stale-or-failed", generation: 1, text: "The parity check failed." })
-      expect(sends()).toEqual(["The parity check failed."])
+      const held = () => JSON.parse(fs.readFileSync(path.join(f.agentRoot, "state", "telegram", "held-owner-notices.json"), "utf8"))
+      const critical = (eventId: string, text: string) => f.app.sendExternalEventDecision({ source: "sanctuary-health", eventId, generation: 1, text })
+      await expect(f.app.sendOwnerNotice({ noticeId: "night-1", text: "iMessage is down.", nowOrNever: true })).resolves.toBe("sent")
+      await f.app.sendProactive("Sonarr restarted itself.")
+      await critical("parity:stale-or-failed", "The parity check failed.")
+      const night = ["iMessage is down.", "Sonarr restarted itself.", "The parity check failed."]
+      expect(sends()).toEqual(night)
 
-      vi.setSystemTime(Date.parse("2026-10-20T16:00:00.000Z")) // 9am
-      await expect(f.app.sendOwnerNotice({ noticeId: "day-1", text: "Downloads are flowing again." })).resolves.toBe("sent")
-      expect(sends()).not.toContain("iMessage is down.")
-      expect(sends()).toEqual(["The parity check failed.", "While you were away:\n• Sonarr restarted itself.\n• The shelf is down.", "Downloads are flowing again."])
-      // That was three today (the critical one counts too); the fourth waits.
+      // That was three today (the critical one counts too), so the rest wait for tomorrow, and now-or-never is dropped.
+      await expect(f.app.sendOwnerNotice({ noticeId: "day-1", text: "Too late by tomorrow.", nowOrNever: true })).resolves.toBe("not_sent")
       await f.app.sendProactive("A fourth note.")
-      expect(sends()).toHaveLength(3)
-      expect(JSON.parse(fs.readFileSync(path.join(f.agentRoot, "state", "telegram", "held-owner-notices.json"), "utf8"))).toHaveLength(1)
-
-      // A retry of a decision that went out inside the folded message is already sent; nothing is reworded and resent.
-      await expect(f.app.sendExternalEventDecision({ source: "sanctuary-health", eventId: "endpoint:media", generation: 2, text: "The shelf is still down." }))
-        .resolves.toEqual({ status: "already_sent", effectKey: expect.stringContaining("endpoint:media") })
+      await f.app.sendExternalEventDecision({ source: "sanctuary-health", eventId: "endpoint:media", generation: 2, text: "The shelf is down." })
+      expect(sends()).toEqual(night)
+      expect(held()).toHaveLength(2)
       // A critical event anywhere in a batch goes out now, and sending it does not release what the cap is holding.
       await f.app.sendExternalEventDecision({
         source: "sanctuary-health", eventId: "endpoint:books", generation: 1, text: "Books is down and disk sdb is failing SMART.",
         relatedEvents: [{ source: "sanctuary-health", eventId: "disk:sdb:smart", generation: 1 }],
       })
       expect(sends().slice(3)).toEqual(["Books is down and disk sdb is failing SMART."])
-      expect(JSON.parse(fs.readFileSync(path.join(f.agentRoot, "state", "telegram", "held-owner-notices.json"), "utf8"))).toHaveLength(1)
+      expect(held()).toHaveLength(2)
 
-      vi.setSystemTime(Date.parse("2026-10-21T16:00:00.000Z")) // 9am the next day
-      await f.app.sendOwnerNotice({ noticeId: "day-2", text: "Morning." })
-      expect(sends().slice(4)).toEqual(["A fourth note.", "Morning."])
+      vi.setSystemTime(Date.parse("2026-10-21T07:00:00.000Z")) // the next midnight
+      await f.app.sendOwnerNotice({ noticeId: "day-2", text: "Downloads are flowing again." })
+      expect(sends().slice(4)).toEqual(["Earlier:\n• A fourth note.\n• The shelf is down.", "Downloads are flowing again."])
+      // A retry of a decision that went out inside the folded message is already sent; nothing is reworded and resent.
+      await expect(f.app.sendExternalEventDecision({ source: "sanctuary-health", eventId: "endpoint:media", generation: 2, text: "The shelf is still down." }))
+        .resolves.toEqual({ status: "already_sent", effectKey: expect.stringContaining("endpoint:media") })
     } finally {
       vi.useRealTimers()
     }
@@ -2247,10 +2246,10 @@ describe("Telegram sense", () => {
       await expect(f.app.sendExternalEventDecision({ source: "sanctuary-health", eventId: "endpoint:media", generation: 3, text: "The shelf is down." })).resolves.toMatchObject({ status: "sent" })
       await f.app.sendProactive("Downloads are flowing again.")
       expect(sends(f)).toEqual([])
-      expect(ownerRoute.mock.calls.map(([item]: any[]) => [item.urgency, item.dedupeKey, item.text])).toEqual([
-        ["today", "butler-failure-fixed-7", "Plex is back up."],
-        ["today", "butler-sanctuary-health-endpoint-media", "The shelf is down."],
-        ["today", expect.stringMatching(/^butler-proactive-/u), "Downloads are flowing again."],
+      expect(ownerRoute.mock.calls.map(([item]: any[]) => [item.critical, item.dedupeKey, item.text])).toEqual([
+        [false, "butler-failure-fixed-7", "Plex is back up."],
+        [false, "butler-sanctuary-health-endpoint-media", "The shelf is down."],
+        [false, expect.stringMatching(/^butler-proactive-/u), "Downloads are flowing again."],
       ])
       // A retry of a routed decision is already sent: the primary agent is not told twice.
       await expect(f.app.sendExternalEventDecision({ source: "sanctuary-health", eventId: "endpoint:media", generation: 3, text: "The shelf is still down." })).resolves.toMatchObject({ status: "already_sent" })

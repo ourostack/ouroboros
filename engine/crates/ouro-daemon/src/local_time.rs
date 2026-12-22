@@ -123,36 +123,45 @@ pub(crate) fn set_zone(
 }
 
 /// Drops the quiet hours stored in `friends/_rhythms/*.json` by builds that held messages for
-/// them. Returns how many files changed.
-pub(crate) fn drop_quiet_hours(bundle_root: &Path) -> std::io::Result<usize> {
-    let entries = match std::fs::read_dir(bundle_root.join("friends").join("_rhythms")) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        entries => entries?,
+/// them. Returns how many files changed; a file that can't be read or written is added to `errors`
+/// and the rest are still done.
+pub(crate) fn drop_quiet_hours(bundle_root: &Path, errors: &mut Vec<String>) -> usize {
+    let Ok(entries) = std::fs::read_dir(bundle_root.join("friends").join("_rhythms")) else {
+        return 0;
     };
     let mut changed = 0;
-    for entry in entries {
-        let path = entry?.path();
-        let Some(id) = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .and_then(|n| n.strip_suffix(".json"))
-        else {
-            continue;
-        };
-        let Ok(Value::Object(mut file)) = serde_json::from_slice(&std::fs::read(&path)?) else {
-            continue;
-        };
-        let before = file.len();
-        file.retain(|key, _| !key.starts_with("quietHours"));
-        if file.len() == before {
-            continue;
+    for path in entries.flatten().map(|entry| entry.path()) {
+        match drop_quiet_hours_in(&path) {
+            Ok(did) => changed += usize::from(did),
+            Err(e) => errors.push(format!(
+                "cannot drop quiet hours in {}: {e}",
+                path.display()
+            )),
         }
-        let tmp = path.with_file_name(format!(".{id}.{}.tmp", std::process::id()));
-        std::fs::write(&tmp, format!("{:#}\n", Value::Object(file)))?;
-        std::fs::rename(&tmp, &path)?;
-        changed += 1;
     }
-    Ok(changed)
+    changed
+}
+
+fn drop_quiet_hours_in(path: &Path) -> std::io::Result<bool> {
+    let Some(id) = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_suffix(".json"))
+    else {
+        return Ok(false);
+    };
+    let Ok(Value::Object(mut file)) = serde_json::from_slice(&std::fs::read(path)?) else {
+        return Ok(false);
+    };
+    let before = file.len();
+    file.retain(|key, _| !key.starts_with("quietHours"));
+    if file.len() == before {
+        return Ok(false);
+    }
+    let tmp = path.with_file_name(format!(".{id}.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, format!("{:#}\n", Value::Object(file)))?;
+    std::fs::rename(&tmp, path)?;
+    Ok(true)
 }
 
 /// The zone `name` means: an IANA zone, or a friend (id or name) whose zone is known, so the
@@ -477,12 +486,21 @@ mod tests {
         )
         .unwrap();
         std::fs::write(rhythms.join("broken.json"), "{").unwrap();
-        assert_eq!(drop_quiet_hours(dir.path()).unwrap(), 2);
-        assert_eq!(drop_quiet_hours(dir.path()).unwrap(), 0);
+        std::fs::write(rhythms.join("notes.txt"), "quietHours").unwrap();
+        // One entry that can't be read doesn't stop the rest.
+        std::fs::create_dir(rhythms.join("a-folder.json")).unwrap();
+        let mut errors = Vec::new();
+        assert_eq!(drop_quiet_hours(dir.path(), &mut errors), 2);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("a-folder.json"), "{errors:?}");
+        std::fs::remove_dir(rhythms.join("a-folder.json")).unwrap();
+        errors.clear();
+        assert_eq!(drop_quiet_hours(dir.path(), &mut errors), 0);
         let kept: Value =
             serde_json::from_slice(&std::fs::read(rhythms.join("friend-pat.json")).unwrap())
                 .unwrap();
         assert_eq!(kept, serde_json::json!({"timeZone": "Europe/London"}));
-        assert_eq!(drop_quiet_hours(&dir.path().join("none")).unwrap(), 0);
+        assert_eq!(drop_quiet_hours(&dir.path().join("none"), &mut errors), 0);
+        assert!(errors.is_empty(), "{errors:?}");
     }
 }

@@ -106,12 +106,20 @@ pub struct TickReport {
 /// Where builds with quiet hours kept a task's urgency (`now`, `today` or `batch`).
 const KIND_TASK_URGENCY: &str = "scheduled_task_urgency";
 
+/// The record that says [`release_held_tasks`] has run on this store: a kind and an id.
+const HELD_TASKS_RELEASED: (&str, &str) = ("migrations", "quiet_hours_tasks_released");
+
 /// Puts each task that quiet hours moved later back on its schedule, so one whose time has passed
 /// runs now, and deletes the urgencies that let them wait. Only a one-shot task with an urgency
-/// other than `now` could be held; a recurring one could be held without any. Returns how many
+/// other than `now` could be held; a recurring one could be held without any. Runs once per store,
+/// because the daily cap also moves a recurring task later and must not be undone. Returns how many
 /// tasks moved.
 fn release_held_tasks(arc: &ArcStore) -> ouro_arc::Result<usize> {
     arc.transaction(|tx| {
+        let (kind, id) = HELD_TASKS_RELEASED;
+        if tx.get_record(kind, id)?.is_some() {
+            return Ok(0);
+        }
         let urgencies = tx.list_records(KIND_TASK_URGENCY)?;
         let mut released = 0;
         for record in tx.list_records(KIND_SCHEDULED_TASKS)? {
@@ -146,6 +154,7 @@ fn release_held_tasks(arc: &ArcStore) -> ouro_arc::Result<usize> {
         for urgency in urgencies {
             tx.delete_record(KIND_TASK_URGENCY, &urgency.id, urgency.generation)?;
         }
+        tx.put_record(kind, id, &json!({ "tasks": released }))?;
         Ok(released)
     })
 }
@@ -677,13 +686,8 @@ impl BackgroundScheduler {
             report.errors.push(e.to_string());
             0
         });
-        let dropped = crate::local_time::drop_quiet_hours(self.daemon.bundle().root())
-            .unwrap_or_else(|e| {
-                report
-                    .errors
-                    .push(format!("cannot drop stored quiet hours: {e}"));
-                0
-            });
+        let dropped =
+            crate::local_time::drop_quiet_hours(self.daemon.bundle().root(), &mut report.errors);
         if released + dropped > 0 {
             self.daemon.mark_snapshots_dirty();
             self.emit(
