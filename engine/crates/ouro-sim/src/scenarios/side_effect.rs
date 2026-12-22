@@ -6,14 +6,12 @@
 //!   to exactly 1 external delivery and the host persists the receipt; the turn that answer
 //!   belongs to is then complete and never runs the model again.
 //! - Non-idempotent targets STOP and surface `outbound_unknown` instead of blindly resending
-//!   (strictly 0 duplicate sends!).
+//!   (strictly 0 duplicate sends!), and their turn never runs the model again either.
 //! - Reconcilable targets resolve cleanly via `Found` / `NotFound` / `Inconclusive` and
 //!   operator resolution, digest mutations fail with `DigestMismatch`, and duplicate inbound
 //!   bursts execute strictly once.
 //!
-//! Model runs and deliveries are counted apart, per crashed turn ([`RecoveryLedger`]). What
-//! recovery does with each turn's inference is pinned by [`RECOVERY`], so a change to it shows
-//! up as a deliberate flip of one constant, never as a silently different run count.
+//! Model runs and deliveries are counted apart, per crashed turn ([`RecoveryLedger`]).
 
 use crate::prng::SimRng;
 use crate::scenarios::{
@@ -44,52 +42,6 @@ const SCENARIO: Scenario = Scenario::SideEffectCrashReconcile;
 const IDEMP_TEXT: &str = "ship it";
 const UNSAFE_TEXT: &str = "notify";
 
-/// What crash recovery does with the inference of a turn whose outbound send was journaled
-/// `attempted` before the crash.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RecoveryInference {
-    /// Recovery replays the turn, so the model runs a second time; the send is still retried by
-    /// key or parked `Unknown`, never resent blindly.
-    ReplaysInference,
-    /// Recovery completes the turn from its journaled answer without asking the model again.
-    ReusesJournaledReply,
-}
-
-impl RecoveryInference {
-    /// Model runs one crashed turn takes across the crash and recovery.
-    pub const fn model_runs(self) -> usize {
-        match self {
-            Self::ReplaysInference => 2,
-            Self::ReusesJournaledReply => 1,
-        }
-    }
-}
-
-/// Recovery behaviour for each of Part A's crashed turns, by the target its answer was bound for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PinnedRecovery {
-    /// The idempotent target's turn, whose answer lands through the same-key retry.
-    pub idempotent: RecoveryInference,
-    /// The non-idempotent target's turn, whose send is parked `Unknown` and never resent.
-    pub non_idempotent: RecoveryInference,
-}
-
-impl PinnedRecovery {
-    /// Model runs Part A observes across both crashed turns.
-    pub const fn expected_model_runs(self) -> usize {
-        self.idempotent.model_runs() + self.non_idempotent.model_runs()
-    }
-}
-
-/// The recovery behaviour this scenario pins. An answer that reached its recipient through the
-/// same-key retry completes its turn without the model; a turn whose send is parked `Unknown` is
-/// replayed, inference included. A change that stops that replay flips `non_idempotent` to
-/// [`RecoveryInference::ReusesJournaledReply`]; replaying the idempotent turn fails as a regression.
-pub const RECOVERY: PinnedRecovery = PinnedRecovery {
-    idempotent: RecoveryInference::ReusesJournaledReply,
-    non_idempotent: RecoveryInference::ReplaysInference,
-};
-
 /// Part A's accounting once recovery settles: how often the model ran for each crashed turn
 /// against how often each target was called and actually delivered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,52 +68,6 @@ impl RecoveryLedger {
     pub fn inference_replays(&self) -> usize {
         self.idempotent_model_runs.saturating_sub(1)
             + self.non_idempotent_model_runs.saturating_sub(1)
-    }
-
-    /// Each crashed turn ran the model as `pinned` says; the error names the turn and, when
-    /// recovery has improved, the one-line flip.
-    pub fn check_inference(&self, pinned: PinnedRecovery) -> Result<(), String> {
-        let turns = [
-            (
-                "idempotent",
-                "idempotent",
-                self.idempotent_model_runs,
-                pinned.idempotent,
-            ),
-            (
-                "non-idempotent",
-                "non_idempotent",
-                self.non_idempotent_model_runs,
-                pinned.non_idempotent,
-            ),
-        ];
-        let mut problems = Vec::new();
-        for (turn, field, runs, pin) in turns {
-            if runs == pin.model_runs() {
-                continue;
-            }
-            problems.push(match pin {
-                RecoveryInference::ReplaysInference if runs == 1 => format!(
-                    "recovery no longer re-runs the {turn} turn's inference; set \
-                     RECOVERY.{field} to RecoveryInference::ReusesJournaledReply so this \
-                     scenario guards it"
-                ),
-                RecoveryInference::ReusesJournaledReply if runs > 1 => format!(
-                    "recovery re-ran the {turn} turn's inference {} extra time(s); it must \
-                     complete the turn from its journaled answer",
-                    runs - 1
-                ),
-                _ => format!(
-                    "the {turn} turn ran the model {runs} time(s); {pin:?} expects {}",
-                    pin.model_runs()
-                ),
-            });
-        }
-        if problems.is_empty() {
-            Ok(())
-        } else {
-            Err(format!("{} ({self})", problems.join("; ")))
-        }
     }
 }
 
@@ -266,21 +172,18 @@ impl SenseHandler for CrashableTarget {
 /// Every model run the turn runner made, by the turn text it answered.
 struct TurnCounter {
     runs: Mutex<Vec<String>>,
-    cv: Condvar,
 }
 
 impl TurnCounter {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             runs: Mutex::new(Vec::new()),
-            cv: Condvar::new(),
         })
     }
 
     fn bump(&self, text: &str) {
         let mut g = self.runs.lock().unwrap_or_else(PoisonError::into_inner);
         g.push(text.to_string());
-        self.cv.notify_all();
     }
 
     fn count(&self) -> usize {
@@ -299,34 +202,17 @@ impl TurnCounter {
             .filter(|t| t.as_str() == text)
             .count()
     }
-
-    fn wait_at_least(&self, target: usize) -> bool {
-        let deadline = std::time::Instant::now() + WAIT_TIMEOUT;
-        let mut g = self.runs.lock().unwrap_or_else(PoisonError::into_inner);
-        while g.len() < target {
-            let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
-                return false;
-            };
-            g = self
-                .cv
-                .wait_timeout(g, left)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
-        }
-        true
-    }
 }
 
-fn wait_turn_completed(store: &ArcStore, key: &str) -> bool {
+fn wait_until(done: impl Fn() -> bool) -> bool {
     let deadline = std::time::Instant::now() + WAIT_TIMEOUT;
-    while std::time::Instant::now() < deadline {
-        let status = store.turn_attempt(key).ok().flatten().map(|t| t.status);
-        if status == Some(TurnStatus::Completed) {
-            return true;
+    while !done() {
+        if std::time::Instant::now() >= deadline {
+            return false;
         }
         std::thread::yield_now();
     }
-    false
+    true
 }
 
 fn build_host(
@@ -527,30 +413,29 @@ pub fn run_with_ledger(seed: u64) -> Result<(ScenarioReport, RecoveryLedger), Si
         &mut checks,
     )?;
 
-    // Wait for BOTH senses' recovery threads to settle. The idempotent turn's answer lands
-    // through the same-key retry, so recovery completes that turn without running the model
-    // again; only the non-idempotent turn (its send parked `unknown`) is replayed. The run count
-    // comes from `RECOVERY`, so a change to recovery flips one constant, not this barrier.
-    let idemp_turn_key = format!("idemp-sense:idemp-chat:{k_idemp}");
-    let expected_runs = RECOVERY.expected_model_runs();
+    // Wait for BOTH senses' recovery threads to settle: the idempotent turn's answer lands through
+    // the same-key retry, and the non-idempotent one is parked `unknown`.
+    let parked = || {
+        let record = store.get_side_effect(&unsafe_out_key).ok().flatten();
+        record.is_some_and(|r| r.status == SideEffectStatus::Unknown)
+    };
     check(
         seed,
         SCENARIO,
-        idemp_target.wait_calls(2)
-            && wait_turn_completed(&store, &idemp_turn_key)
-            && turn_runs.wait_at_least(expected_runs)
-            && host2.wait_idle(WAIT_TIMEOUT),
+        idemp_target.wait_calls(2) && wait_until(parked) && host2.wait_idle(WAIT_TIMEOUT),
         "idempotent recovery retried and non-idempotent recovery settled",
         || {
             format!(
-                "recovery did not settle in time: {} model runs (expected {expected_runs} under \
-                 {RECOVERY:?}), idempotent target calls={}",
-                turn_runs.count(),
+                "recovery did not settle in time: idempotent target calls={}",
                 idemp_target.raw_calls()
             )
         },
         &mut checks,
     )?;
+    let completed = |key: &str| {
+        let turn = store.turn_attempt(key).ok().flatten();
+        turn.is_some_and(|t| t.status == TurnStatus::Completed)
+    };
     let ledger = RecoveryLedger {
         idempotent_model_runs: turn_runs.count_for(IDEMP_TEXT),
         non_idempotent_model_runs: turn_runs.count_for(UNSAFE_TEXT),
@@ -558,20 +443,16 @@ pub fn run_with_ledger(seed: u64) -> Result<(ScenarioReport, RecoveryLedger), Si
         idempotent_deliveries: idemp_target.effective_deliveries(),
         non_idempotent_deliveries: unsafe_target.effective_deliveries(),
     };
-    let inference = ledger.check_inference(RECOVERY);
     check(
         seed,
         SCENARIO,
-        inference.is_ok() && ledger.model_runs() == turn_runs.count(),
-        "each crashed turn ran the model as pinned: a turn answered through the same-key retry is \
-         completed, never run again",
-        || match &inference {
-            Err(e) => e.clone(),
-            Ok(()) => format!(
-                "{} model runs answered neither crashed turn ({ledger})",
-                turn_runs.count().saturating_sub(ledger.model_runs())
-            ),
-        },
+        completed(&format!("idemp-sense:idemp-chat:{k_idemp}"))
+            && completed(&format!("unsafe-sense:legacy-sms:{k_unsafe}"))
+            && ledger.model_runs() == 2
+            && ledger.inference_replays() == 0
+            && turn_runs.count() == 2,
+        "each crashed turn is completed from its journaled answer and never runs the model again",
+        || format!("{} model runs in all ({ledger})", turn_runs.count()),
         &mut checks,
     )?;
 
@@ -805,59 +686,13 @@ mod tests {
     }
 
     #[test]
-    fn expected_model_runs_follow_the_pinned_behaviour() {
-        assert_eq!(RecoveryInference::ReplaysInference.model_runs(), 2);
-        assert_eq!(RecoveryInference::ReusesJournaledReply.model_runs(), 1);
-        assert_eq!(RECOVERY.expected_model_runs(), 3);
-        let replays_both = PinnedRecovery {
-            idempotent: RecoveryInference::ReplaysInference,
-            non_idempotent: RecoveryInference::ReplaysInference,
-        };
-        assert_eq!(replays_both.expected_model_runs(), 4);
-    }
-
-    #[test]
-    fn scenario_reports_the_pinned_ledger() {
+    fn scenario_runs_each_crashed_turn_once() {
         let (report, ledger) = run_with_ledger(7).unwrap();
         assert_eq!(report.scenario, SCENARIO.as_str());
-        assert_eq!(
-            ledger.idempotent_model_runs,
-            RECOVERY.idempotent.model_runs()
-        );
-        assert_eq!(
-            ledger.non_idempotent_model_runs,
-            RECOVERY.non_idempotent.model_runs()
-        );
+        assert_eq!(ledger.idempotent_model_runs, 1);
+        assert_eq!(ledger.non_idempotent_model_runs, 1);
         assert_eq!(ledger.idempotent_deliveries, 1);
         assert_eq!(ledger.non_idempotent_deliveries, 1);
-        assert_eq!(ledger.check_inference(RECOVERY), Ok(()));
-    }
-
-    #[test]
-    fn inference_check_names_the_flip_and_the_regression() {
-        assert_eq!(ledger(1, 2).check_inference(RECOVERY), Ok(()));
-        assert_eq!(ledger(1, 2).model_runs(), 3);
-        assert_eq!(ledger(1, 2).inference_replays(), 1);
-
-        let flipped = ledger(1, 1).check_inference(RECOVERY).unwrap_err();
-        assert!(
-            flipped.contains("RECOVERY.non_idempotent") && flipped.contains("ReusesJournaledReply"),
-            "{flipped}"
-        );
-        let regressed = ledger(2, 2).check_inference(RECOVERY).unwrap_err();
-        assert!(
-            regressed.contains("re-ran the idempotent turn's inference 1 extra time"),
-            "{regressed}"
-        );
-        assert!(!regressed.contains("non-idempotent"), "{regressed}");
-        let odd = ledger(1, 3).check_inference(RECOVERY).unwrap_err();
-        assert!(
-            odd.contains("the non-idempotent turn ran the model 3 time(s)")
-                && odd.contains("expects 2"),
-            "{odd}"
-        );
-        let both = ledger(2, 1).check_inference(RECOVERY).unwrap_err();
-        assert!(both.contains("; "), "{both}");
     }
 
     #[test]
