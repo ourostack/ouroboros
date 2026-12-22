@@ -1949,7 +1949,7 @@ fn run_child(
         ),
         Ok(TurnOutcome::BudgetExceeded { usage }) => (
             SubagentStatus::BudgetExceeded,
-            "token budget exhausted".into(),
+            "step or token budget exhausted".into(),
             usage,
         ),
         Ok(TurnOutcome::TimedOut { usage }) => {
@@ -2024,7 +2024,7 @@ impl SubagentSpawner for DaemonSubagentSpawner {
         cfg.session_id = format!("{}/{id}", parent.session_id);
         cfg.trust = parent.trust.min(self.rt.base.trust);
         cfg.subagent_depth = parent.subagent_depth + 1;
-        cfg.breaker.max_steps = spec.max_steps;
+        cfg.step_budget = Some(spec.max_steps);
         cfg.token_budget = Some(spec.max_tokens);
         cfg.deadline_ms = Some(now.saturating_add(spec.timeout_ms));
 
