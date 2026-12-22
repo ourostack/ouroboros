@@ -206,7 +206,7 @@ fn doctor_and_status_count_stuck_runtime_work_without_private_text() {
         diagnostic(&v, codes::TURN_STUCK)["repair"]
             .as_str()
             .unwrap()
-            .contains(&format!("ouro-v2 down --bundle {b}")),
+            .contains(&format!("ouro-v2 restart --bundle {b}")),
     );
     assert!(
         !codes_of(&v).contains(&codes::HABIT_FAILING_REPEATEDLY.to_string()),

@@ -994,7 +994,7 @@ fn size(bytes: u64) -> String {
 }
 
 /// A failure the agent can repair by doing what `fix` says.
-fn failure(action: &str, code: &str, problem: String, fix: String) -> OutcomeBuilder {
+pub(crate) fn failure(action: &str, code: &str, problem: String, fix: String) -> OutcomeBuilder {
     OutcomeBuilder::failed(
         action,
         AxErrorShape {
@@ -1011,7 +1011,7 @@ fn failure(action: &str, code: &str, problem: String, fix: String) -> OutcomeBui
 }
 
 /// The reply; a failure's text is its one error line.
-fn reply(out: OutcomeBuilder, text: String) -> ExecResult {
+pub(crate) fn reply(out: OutcomeBuilder, text: String) -> ExecResult {
     let text = match &out.error {
         Some(error) => error_line(TOOL_NAME, error),
         None => text,

@@ -80,6 +80,7 @@ The Control API listens on loopback only. `ouro-v2 up` writes its address and be
 | `GET /v1/obligations` | Open promises |
 | `GET /v1/senses`, `POST /v1/senses/:id/send` | Connected senses, or a proactive message through one |
 | `GET /v1/approvals`, `POST /v1/approvals/:id/decide` | Approvals waiting, or a decision bound to the approval's digest |
+| `POST /v1/actions/restart` | Hands a restart of the daemon and its senses to a launchd job (`409 restart_unavailable` when no LaunchAgent runs them). `ouro-v2 restart --agent <agent>` calls it |
 | `POST /v1/actions/:name`, `GET /v1/composed-ui/:view` | Ouro Actions and Composed UI views for the companions |
 | `WS /v1/events` | Live events, such as `backup_created` and `turn_cancelled` |
 
