@@ -658,42 +658,6 @@ finally { [Array]::Clear($secret, 0, $secret.Length) }
     Ok(decoded)
 }
 
-#[cfg(all(test, windows))]
-#[test]
-#[allow(clippy::unwrap_used)]
-fn reads_a_current_user_dpapi_unlock_through_pipes() {
-    let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap());
-    let mut protect = Command::new(system.join("System32/WindowsPowerShell/v1.0/powershell.exe"));
-    protect.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        r#"
-$ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.Security
-$payload = [Text.Encoding]::UTF8.GetBytes([Console]::In.ReadToEnd())
-$blob = [Security.Cryptography.ProtectedData]::Protect($payload, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)
-[Console]::Out.Write([Convert]::ToBase64String($blob))
-"#,
-    ]);
-    let deadline = Instant::now() + std::time::Duration::from_secs(30);
-    let fixture = b"synthetic vault unlock";
-    let sealed = output_before(
-        &mut protect,
-        deadline,
-        Some(64 * 1024),
-        Some(Zeroizing::new(fixture.to_vec())),
-    )
-    .unwrap();
-    assert!(sealed.status.success());
-    // The daemon gives a read 30 seconds in all, so the unprotect gets no more than that here.
-    let deadline = Instant::now() + std::time::Duration::from_secs(30);
-    assert_eq!(
-        &*dpapi_unprotect(&system, Zeroizing::new(sealed.stdout), deadline).unwrap(),
-        fixture,
-    );
-}
-
 #[cfg(windows)]
 pub(crate) fn windows_provider_vault(
     bundle: &ouro_mind::Bundle,
@@ -764,42 +728,127 @@ pub(crate) fn windows_provider_vault(
         )?;
         let deadline = Instant::now() + std::time::Duration::from_secs(30);
         let unlock = dpapi_unlock(&email, &system, deadline)?;
-        let mut cmd = Command::new(node);
-        cmd.arg("--no-global-search-paths")
-            .arg(helper)
-            .arg(&agent)
-            .current_dir(&installed)
-            .env_clear()
-            .env("USERPROFILE", &home)
-            .env("SystemRoot", &system);
-        let result =
-            output_before(&mut cmd, deadline, Some(64 * 1024), Some(unlock)).map_err(|e| {
-                format!(
-                    "Windows provider vault reader did not complete ({})",
-                    e.kind()
-                )
-            })?;
-        let bytes = Zeroizing::new(result.stdout);
-        match result.status.code() {
-            Some(0) if bytes.first() == Some(&b'{') => {
-                let raw = std::str::from_utf8(&bytes)
-                    .map_err(|_| "vault reader returned invalid data")?;
-                ouro_providers::CopilotConfig::from_credential_str(raw)
-                    .map_err(|_| "vault holds an invalid Copilot credential")?;
-                Ok(Some(Zeroizing::new(raw.into())))
-            }
-            Some(3) if bytes.is_empty() => Ok(None),
-            Some(4) if bytes.is_empty() => {
-                Err("the saved Windows vault unlock was rejected".into())
-            }
-            Some(5) if bytes.is_empty() => {
-                Err("this vault login is not supported by the Windows reader".into())
-            }
-            _ => Err(
-                "Windows provider vault reader refused or could not read this agent's vault".into(),
-            ),
-        }
+        read_with_node(&node, &helper, &agent, &installed, &home, unlock, deadline)
     }))
+}
+
+/// Starts the installed Node reader for `agent` with the vault unlock on stdin, and reads back
+/// the Copilot credential it prints. It keeps the daemon's environment, like the DPAPI
+/// PowerShell, without the variables that make Node load code before the reader runs.
+#[cfg(windows)]
+fn read_with_node(
+    node: &std::path::Path,
+    helper: &std::path::Path,
+    agent: &str,
+    installed: &std::path::Path,
+    home: &std::path::Path,
+    unlock: Zeroizing<Vec<u8>>,
+    deadline: Instant,
+) -> ProviderVaultRead {
+    let mut cmd = Command::new(node);
+    cmd.arg("--no-global-search-paths")
+        .arg(helper)
+        .arg(agent)
+        .current_dir(installed)
+        .env_remove("NODE_OPTIONS")
+        .env_remove("NODE_PATH")
+        .env("USERPROFILE", home);
+    let result = output_before(&mut cmd, deadline, Some(64 * 1024), Some(unlock)).map_err(|e| {
+        format!(
+            "Windows provider vault reader did not complete ({})",
+            e.kind()
+        )
+    })?;
+    let bytes = Zeroizing::new(result.stdout);
+    match result.status.code() {
+        Some(0) if bytes.first() == Some(&b'{') => {
+            let raw =
+                std::str::from_utf8(&bytes).map_err(|_| "vault reader returned invalid data")?;
+            ouro_providers::CopilotConfig::from_credential_str(raw)
+                .map_err(|_| "vault holds an invalid Copilot credential")?;
+            Ok(Some(Zeroizing::new(raw.into())))
+        }
+        Some(3) if bytes.is_empty() => Ok(None),
+        Some(4) if bytes.is_empty() => Err("the saved Windows vault unlock was rejected".into()),
+        Some(5) if bytes.is_empty() => {
+            Err("this vault login is not supported by the Windows reader".into())
+        }
+        _ => {
+            Err("Windows provider vault reader refused or could not read this agent's vault".into())
+        }
+    }
+}
+
+/// The daemon's whole Windows read, with a stand-in for the packaged reader: DPAPI opens the
+/// unlock, and the runner's own Node, at the same Program Files path, gets it over the pipes.
+/// A child that can't start or finish with the daemon's environment fails here, not on a box.
+#[cfg(all(test, windows))]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn node_reads_the_dpapi_unlock_through_pipes_with_the_daemons_environment() {
+    let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+    let mut protect = Command::new(system.join("System32/WindowsPowerShell/v1.0/powershell.exe"));
+    protect.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        r#"
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Security
+$payload = [Text.Encoding]::UTF8.GetBytes([Console]::In.ReadToEnd())
+$blob = [Security.Cryptography.ProtectedData]::Protect($payload, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)
+[Console]::Out.Write([Convert]::ToBase64String($blob))
+"#,
+    ]);
+    let fixture = b"synthetic vault unlock";
+    let sealed = output_before(
+        &mut protect,
+        Instant::now() + std::time::Duration::from_secs(30),
+        Some(64 * 1024),
+        Some(Zeroizing::new(fixture.to_vec())),
+    )
+    .unwrap();
+    assert!(sealed.status.success());
+
+    let dir = tempfile::tempdir().unwrap();
+    let helper = dir.path().join("v2-provider-vault.js");
+    std::fs::write(
+        &helper,
+        r#"const parts = []
+process.stdin.on("data", d => parts.push(d)).on("end", () => {
+  if (Buffer.concat(parts).toString() !== "synthetic vault unlock" || process.argv[2] !== "fresh-copy") {
+    process.exitCode = 3
+    return
+  }
+  process.stdout.write(JSON.stringify({ githubToken: "gho_synthetic", baseUrl: "https://copilot-api.example.test" }))
+})
+"#,
+    )
+    .unwrap();
+    let program_files = std::path::PathBuf::from(std::env::var_os("ProgramFiles").unwrap());
+    let node = program_files.join("nodejs/node.exe");
+    assert!(
+        node.is_file(),
+        "the runner has no Node at {}",
+        node.display()
+    );
+
+    // The daemon gives one read 30 seconds for DPAPI and Node together.
+    let deadline = Instant::now() + std::time::Duration::from_secs(30);
+    let unlock = dpapi_unprotect(&system, Zeroizing::new(sealed.stdout), deadline).unwrap();
+    let home = std::path::PathBuf::from(std::env::var_os("USERPROFILE").unwrap());
+    let read = read_with_node(
+        &node,
+        &helper,
+        "fresh-copy",
+        dir.path(),
+        &home,
+        unlock,
+        deadline,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(read.contains("gho_synthetic"));
 }
 
 impl CredentialManager {
