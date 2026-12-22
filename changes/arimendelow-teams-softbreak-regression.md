@@ -1,0 +1,1 @@
+- Teams keeps every line break in a v2 agent's message. A line written right under a list, a heading or another line used to be joined to it with no space ("the lead's answersYou've been"); it now starts its own paragraph.
