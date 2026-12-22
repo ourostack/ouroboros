@@ -210,11 +210,10 @@ v2 runs every `shell` command in the OS sandbox. Friend and lower trust get only
 
 Only Family-trust turns get these grants, and only macOS applies `ownerExecution` today; an unrecognized value keeps the strict sandbox and `ouro-v2 doctor` reports `shell_config_invalid`. Habits run with Family trust by default in v2, so give a habit `trust: friend` in its frontmatter when it should not get them. Every value is described in [the architecture doc](../architecture/rust-v2-architecture.md#owner-machine-execution-shell-in-agentjson).
 
-### 3.8 Quiet Hours & Hooks (`human-choice`)
+### 3.8 Hooks (`human-choice`)
 
-Both are off until the person turns them on:
+Off until the person turns them on:
 
-- **Quiet hours** hold scheduled tasks that can wait: `"scheduler": {"quietHours": {"startHour": 22, "endHour": 7, "utcOffsetMinutes": -480}}`, in the owner's local time at a fixed offset from UTC. The scheduler reads them at every tick, and `ouro-v2 status` shows the hours in force; a setting the daemon can't use stays off with a `scheduler_settings_invalid` warning in `ouro-v2 doctor`.
 - **Reflection** is gone from v2: nothing writes episodes, promises or psyche proposals from conversations for the agent. `ouro-v2` ignores, with a warning, the old `reflection` block and `scheduler.autoReflectIdleMinutes`.
 - **Hooks** in `<bundle>/hooks.json` run at turn start, around tools, before compaction and at turn end, from the next turn after an edit, and an existing Claude Code or Copilot CLI hooks file loads too. A `hooks.json` that does not load stops every turn, so run `ouro-v2 doctor` after writing one and check `hooks_load`. The events and contract are in [the architecture doc](../architecture/rust-v2-architecture.md#hot-reload--lifecycle-hooks).
 

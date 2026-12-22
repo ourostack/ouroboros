@@ -203,8 +203,6 @@ struct ServerState {
     write_descriptor: bool,
     active: AtomicUsize,
     scheduler: Mutex<Option<SchedulerHandle>>,
-    /// What the background scheduler started with, which `GET /v1/status` shows.
-    scheduler_config: SchedulerConfig,
     /// The turns the Control API runs, so `POST /v1/turns/{session}/cancel` can stop them.
     turns: ApiTurns,
 }
@@ -299,8 +297,6 @@ impl ControlServer {
         let stop = Arc::new(AtomicBool::new(false));
         let events = Arc::new(EventBus::new());
         let sense_socket = config.sense_socket.clone();
-        // The owner's quiet hours, from `agent.json`'s `scheduler` block.
-        let scheduler_config = SchedulerConfig::from_bundle(daemon.bundle());
         let state = Arc::new(ServerState {
             daemon: Arc::clone(&daemon),
             installation: crate::installation::Installation::capture(),
@@ -316,7 +312,6 @@ impl ControlServer {
             write_descriptor: config.write_descriptor,
             active: AtomicUsize::new(0),
             scheduler: Mutex::new(None),
-            scheduler_config: scheduler_config.clone(),
             turns: ApiTurns::default(),
         });
 
@@ -335,7 +330,7 @@ impl ControlServer {
         }
 
         let sched_handle =
-            BackgroundScheduler::with_lanes(Arc::clone(&daemon), lanes, scheduler_config)
+            BackgroundScheduler::with_lanes(Arc::clone(&daemon), lanes, SchedulerConfig::default())
                 .with_events(events)
                 .spawn();
         *state
@@ -908,15 +903,8 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq) -> HttpResp {
                 if let Some(installation) = &state.installation {
                     installation.add_status(&mut data);
                 }
-                if let Some(obj) = data.as_object_mut() {
-                    if let Some(sock) = &state.sense_socket {
-                        obj.insert("sense_socket".into(), json!(sock));
-                    }
-                    let now_ms = state.daemon.clock().now_ms();
-                    obj.insert(
-                        "scheduler".into(),
-                        state.scheduler_config.status_json(now_ms),
-                    );
+                if let (Some(obj), Some(sock)) = (data.as_object_mut(), &state.sense_socket) {
+                    obj.insert("sense_socket".into(), json!(sock));
                 }
                 HttpResp::json(200, "OK", &data)
             }

@@ -57,23 +57,12 @@ pub struct Rested {
     pub ago_ms: u64,
 }
 
-/// The one-shot tasks held for one person until they are up.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Held {
-    pub person: String,
-    /// Their titles, soonest first.
-    pub titles: Vec<String>,
-    /// They came back since, so these go out now.
-    pub up: bool,
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NowBoard {
     pub working: Vec<Working>,
     pub sent: Vec<Sent>,
     pub rested: Vec<Rested>,
     pub due: Vec<Due>,
-    pub held: Vec<Held>,
     /// The people the board mentions, in their own time: `Sam: Sun 20 Dec 6:30am, morning, ...`.
     pub people: Vec<String>,
 }
@@ -84,7 +73,6 @@ impl NowBoard {
             && self.sent.is_empty()
             && self.rested.is_empty()
             && self.due.is_empty()
-            && self.held.is_empty()
     }
 
     /// The board as turn-context lines, or `None` when there is nothing on it.
@@ -135,23 +123,6 @@ impl NowBoard {
                 d.day,
                 quote(&d.title),
                 clean(&d.id)
-            ));
-        }
-        for h in &self.held {
-            let titles: Vec<String> = h.titles.iter().take(MAX_DUE).map(|t| quote(t)).collect();
-            let who = clean(&h.person);
-            let when = if h.up {
-                format!("going out now that {who} is back")
-            } else {
-                format!("they go out when {who} is back, or at their time")
-            };
-            out.push(format!(
-                "- held for {who}: {} ({}); {when}",
-                match h.titles.len() {
-                    1 => "1 item".to_string(),
-                    n => format!("{n} items"),
-                },
-                titles.join("; ")
             ));
         }
         for p in self.people.iter().take(MAX_PEOPLE) {
@@ -229,7 +200,6 @@ mod tests {
                     overdue: true,
                 },
             ],
-            held: Vec::new(),
             people: Vec::new(),
         };
         let text = board.render().unwrap();
@@ -247,29 +217,6 @@ mod tests {
         assert_eq!(
             lines[4],
             "- promise overdue since 2026-12-19: Call Sam [p2]"
-        );
-    }
-
-    #[test]
-    fn says_what_is_held_for_whom_and_whether_it_is_going_out() {
-        let held = |person: &str, n: usize, up: bool| Held {
-            person: person.into(),
-            titles: (1..=n).map(|i| format!("t{i}")).collect(),
-            up,
-        };
-        let board = NowBoard {
-            held: vec![held("Ari", 4, false), held("Sam", 1, true)],
-            ..Default::default()
-        };
-        let text = board.render().unwrap();
-        let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(
-            lines[1..],
-            [
-                "- held for Ari: 4 items (t1; t2; t3); they go out when Ari is back, or at their time",
-                "- held for Sam: 1 item (t1); going out now that Sam is back",
-            ],
-            "{text}"
         );
     }
 
