@@ -100,7 +100,7 @@ async function transactionOptionsFor(f: ReturnType<typeof fixture>) {
   const module = await import("../../../../deploy/unraid/docker-man-template-transaction.mjs")
   const journalPath = f.p("/boot/config/custom/ouro-butler/docker-man-template-transaction.json")
   const targetPath = f.p("/boot/config/plugins/dockerMan/templates-user/my-ouro-butler.xml")
-  const options = { targetPath, journalPath, expectedUid: process.getuid!(), expectedGid: process.getgid!(), refuseBesideOlderWork: () => undefined, RootLifecycle: SanctuaryAuthorityRootLifecycle, rootLifecycleOptions: f.rootOptions }
+  const options = { targetPath, journalPath, expectedUid: process.getuid!(), expectedGid: process.getgid!(), waitForOlderWork: () => undefined, RootLifecycle: SanctuaryAuthorityRootLifecycle, rootLifecycleOptions: f.rootOptions }
   return { module, options, journalPath }
 }
 function resignTransactionJournal(journalPath: string): void {
@@ -1471,9 +1471,9 @@ describe("fixed root installation effects", () => {
     f.write("/source/sanctuary.xml", `<?xml version="1.0"?>\n<Container version="2"><Name>ouro-butler</Name><Repository>ghcr.io/ourostack/ouroboros-butler:0.1.0-alpha.816</Repository><TemplateURL>https://raw.githubusercontent.com/ourostack/ouroboros/main/deploy/unraid/sanctuary.xml</TemplateURL><Icon>https://raw.githubusercontent.com/ourostack/ouroboros/main/assets/ouroboros.png</Icon><WebUI/><Config Target="/run/ouro-authority" Type="Path" Mode="ro">/run/ouro-authority</Config></Container>`)
     f.write("/boot/config/plugins/dockerMan/templates-user/my-ouro-butler.xml", "old-template")
     fs.mkdirSync(path.dirname(path.dirname(journalPath)), { recursive: true, mode: 0o700 })
-    const options = { targetPath, journalPath, expectedUid: process.getuid!(), expectedGid: process.getgid!(), refuseBesideOlderWork: () => undefined, RootLifecycle: SanctuaryAuthorityRootLifecycle, rootLifecycleOptions: f.rootOptions }
+    const options = { targetPath, journalPath, expectedUid: process.getuid!(), expectedGid: process.getgid!(), waitForOlderWork: () => undefined, RootLifecycle: SanctuaryAuthorityRootLifecycle, rootLifecycleOptions: f.rootOptions }
     module.prepareDockerManTemplateTransaction({ ...f.transaction, sourceTemplatePath: f.p("/source/sanctuary.xml"), reviewedManifestDigest: digest("manifest"), canonicalVersionTag: "ghcr.io/ourostack/ouroboros-butler:0.1.0-alpha.816" }, options)
-    await expect(module.runDockerManTemplateTransactionCli(["authority-install"], { ...options, refuseBesideOlderWork: () => { throw new Error("root driver busy") } }, () => undefined)).rejects.toThrow("root driver busy")
+    await expect(module.runDockerManTemplateTransactionCli(["authority-install"], { ...options, waitForOlderWork: () => { throw new Error("root driver busy") } }, () => undefined)).rejects.toThrow("root driver busy")
     expect(JSON.parse(fs.readFileSync(journalPath, "utf8")).authority).toBeUndefined()
     // Missing human-entered token interrupts the concrete third effect. Its
     // pending intent, not a mock effect log, must survive for exact retry.

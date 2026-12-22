@@ -10,18 +10,21 @@ function rootWork(argv: string[]): string | null {
   // start.sh waits for the array and Docker, then becomes the lifecycle's boot with the same pid and start time, so it is that boot from the start.
   const at = argv.findIndex((arg) => /sanctuary-authority-root-lifecycle\.js$|\/ouro-authority\/start\.sh$|docker-man-template-transaction\.mjs$/u.test(arg))
   if (at < 0) return null
-  const verb = argv[at + 1] ?? ""
-  if (verb.startsWith("authority-")) return "an authority installation"
+  const verb = argv[at + 1]!
+  if (/^authority-/u.test(verb)) return "an authority installation"
   return ({ "--boot": "an authority boot", boot: "an authority boot", upgrade: "an upgrade", "upgrade-rollback": "a rollback", "repin-execution": "an execution repin" } as Record<string, string>)[verb] ?? null
 }
 
 /**
  * The oldest other work on the authority that started before this process, or null. Of two that start together the
  * older goes on and the younger gives way before it changes anything. Read from /proc, so a dead process holds nobody
- * up; only processes of this process's own user count, so nothing in a container can pose as one.
+ * up. Only this user's processes on the host itself count: a container has its own pid namespace, so nothing in one can
+ * pose as host work, not even as root (the Butler's image has sudo).
  */
 export function olderSanctuaryRootWork(options: SanctuaryRootWorkOptions = {}): SanctuaryRootWork | null {
   const { proc = "/proc", pid = process.pid, uid = process.getuid!() } = options
+  const namespace = (id: string) => fs.readlinkSync(`${proc}/${id}/ns/pid`)
+  const host = namespace(String(pid))
   // The parent and the start time are fields 4 and 22 of stat. The command name before them may hold spaces, so count from its closing bracket.
   const stat = (id: string) => {
     const text = fs.readFileSync(`${proc}/${id}/stat`, "utf8")
@@ -31,7 +34,7 @@ export function olderSanctuaryRootWork(options: SanctuaryRootWorkOptions = {}): 
   const read = (id: string): SanctuaryRootWork | null => {
     try {
       const what = rootWork(fs.readFileSync(`${proc}/${id}/cmdline`, "utf8").split("\0"))
-      if (!what || fs.statSync(`${proc}/${id}`).uid !== uid) return null
+      if (!what || fs.statSync(`${proc}/${id}`).uid !== uid || namespace(id) !== host) return null
       const { parent, started } = stat(id)
       return read(parent) ?? { pid: Number(id), what, started }
     } catch { return null } // it ended while being read

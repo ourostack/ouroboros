@@ -129,18 +129,18 @@ describe("authority handoff inside the DockerMan deployment transaction", () => 
         return { beforeDigest: image("1"), afterDigest: image("2"), readback: async () => complete.has(step) ? image("2") : image("1"), apply: async () => { complete.add(step) } }
       }
     }
-    const refuseBesideOlderSanctuaryRootWork = vi.fn()
-    vi.doMock("../../../dist/heart/daemon/sanctuary-root-work.js", () => ({ refuseBesideOlderSanctuaryRootWork }))
-    vi.doMock("/dist/heart/daemon/sanctuary-root-work.js", () => ({ refuseBesideOlderSanctuaryRootWork }))
+    const waitForOlderSanctuaryRootWork = vi.fn()
+    vi.doMock("../../../dist/heart/daemon/sanctuary-root-work.js", () => ({ waitForOlderSanctuaryRootWork }))
+    vi.doMock("/dist/heart/daemon/sanctuary-root-work.js", () => ({ waitForOlderSanctuaryRootWork }))
     vi.doMock("../../../dist/heart/daemon/sanctuary-authority-root-lifecycle.js", () => ({ SanctuaryAuthorityRootLifecycle: RootLifecycle }))
     vi.doMock("/dist/heart/daemon/sanctuary-authority-root-lifecycle.js", () => ({ SanctuaryAuthorityRootLifecycle: RootLifecycle }))
     try {
       const module = await load()
       module.prepareDockerManTemplateTransaction(state.input, state.options)
-      const options = { ...state.options, refuseBesideOlderWork: undefined }
+      const options = { ...state.options, waitForOlderWork: undefined }
       await module.runDockerManTemplateTransactionCli(["authority-install"], options, () => undefined)
       expect(complete.size).toBe(6)
-      expect(refuseBesideOlderSanctuaryRootWork).toHaveBeenCalledOnce()
+      expect(waitForOlderSanctuaryRootWork).toHaveBeenCalledOnce()
     } finally {
       vi.doUnmock("../../../dist/heart/daemon/sanctuary-root-work.js")
       vi.doUnmock("/dist/heart/daemon/sanctuary-root-work.js")
@@ -155,17 +155,24 @@ describe("authority handoff inside the DockerMan deployment transaction", () => 
     module.prepareDockerManTemplateTransaction(state.input, state.options)
     expect(() => module.markDockerManTemplateTransactionCommitting(state.options)).toThrow(/authority/u)
   })
-  it("changes nothing beside older work on the authority", async () => {
+  it("changes nothing until older work on the authority has ended", async () => {
     const module = await load()
     const state = fixture("prior-template\n")
     module.prepareDockerManTemplateTransaction(state.input, state.options)
     module.beginDockerManAuthorityHandoff(plan, state.options)
     const before = readFileSync(state.journalPath, "utf8")
     const apply = vi.fn()
-    const refuseBesideOlderWork = () => { throw new Error("an authority boot is already running") }
-    await expect(module.runDockerManAuthorityEffect("freeze-resident", { beforeDigest: image("1"), afterDigest: image("2"), readback: async () => image("2"), apply }, { ...state.options, refuseBesideOlderWork })).rejects.toThrow("already running")
+    let olderEnds = () => undefined as void
+    const waitForOlderWork = () => new Promise<void>((resolve) => { olderEnds = resolve })
+    let applied = false
+    apply.mockImplementation(async () => { applied = true })
+    const waiting = module.runDockerManAuthorityEffect("freeze-resident", { beforeDigest: image("1"), afterDigest: image("2"), readback: async () => image(applied ? "2" : "1"), apply }, { ...state.options, waitForOlderWork })
+    await new Promise((resolve) => setTimeout(resolve, 20))
     expect(apply).not.toHaveBeenCalled()
     expect(readFileSync(state.journalPath, "utf8")).toBe(before)
+    olderEnds()
+    await waiting
+    expect(apply).toHaveBeenCalledOnce()
   })
   it.each(["before", "after", "ambiguous"])("recovers a pending failed install into rollback only with %s evidence", async (position) => {
     const module = await load()
@@ -330,7 +337,7 @@ function fixture(prior: string | null = null) {
     writeFileSync(targetPath, prior, { mode: 0o600 })
     chmodSync(targetPath, 0o600)
   }
-  const options = { targetPath, journalPath, expectedUid: process.getuid?.() ?? 0, expectedGid: process.getgid?.() ?? 0, refuseBesideOlderWork: () => undefined }
+  const options = { targetPath, journalPath, expectedUid: process.getuid?.() ?? 0, expectedGid: process.getgid?.() ?? 0, waitForOlderWork: () => undefined }
   const input = {
     sourceTemplatePath,
     canonicalVersionTag,

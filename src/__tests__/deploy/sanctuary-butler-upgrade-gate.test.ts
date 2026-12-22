@@ -403,10 +403,10 @@ describe("host supervision stays paused for the whole upgrade (the 945 rollback,
 
   it("leaves supervision paused after a failed rollback, so the keeper's boot does not race a manual retry", () => {
     const body = source.slice(source.indexOf("async function upgrade(version, rehearse"), source.indexOf("// ---- verify"))
-    for (const failure of body.split("fail(ROLLBACK_FAILED(e, LIFECYCLE))").slice(0, -1)) expect(failure.slice(failure.lastIndexOf("rollBack()"))).not.toContain("resumeSupervision()")
-    expect(body.match(/fail\(ROLLBACK_FAILED\(e, LIFECYCLE\)\)/g)).toHaveLength(2)
+    for (const failure of body.split("fail(ROLLBACK_FAILED(e))").slice(0, -1)) expect(failure.slice(failure.lastIndexOf("rollBack()"))).not.toContain("resumeSupervision()")
+    expect(body.match(/fail\(ROLLBACK_FAILED\(e\)\)/g)).toHaveLength(2)
     expect(body.slice(body.indexOf("rollback: () => {"), body.indexOf("confirmRollback: () => {"))).not.toContain("finally")
-    expect(source).toContain("touch ${MAINTENANCE}; node ${lifecycle} upgrade-rollback")
+    expect(source).toContain("node ${process.argv[1]} recover")
   })
 })
 

@@ -1472,7 +1472,7 @@ function pruneButlerImages() {
 
 // A failed rollback exits with supervision still paused: the keeper's boot would retry the rollback alongside a manual
 // retry (the 945 rollback on 2026-10-25). The flag then ages out and the keeper's boot retries it on its own.
-const ROLLBACK_FAILED = (e, lifecycle) => `ROLLBACK FAILED: ${lifecycleFailure(e)}\nThe journal is kept. Host supervision stays paused for about 30 minutes; after that the keeper's authority boot retries the rollback. To retry by hand sooner, keep it paused while you do: \`touch ${MAINTENANCE}; node ${lifecycle} upgrade-rollback\` (repeat the touch if the retry is slow).`
+const ROLLBACK_FAILED = (e) => `ROLLBACK FAILED: ${lifecycleFailure(e)}\nThe journal is kept. Host supervision stays paused for about 30 minutes; after that the keeper's authority boot retries the rollback. To retry sooner, run \`node ${process.argv[1]} recover\`, which keeps it paused until the rollback has ended.`
 
 function lifecycleFailure(e) {
   const detail = [e.stderr, e.stdout].map((x) => (x ? String(x).trim() : "")).filter(Boolean).join(" | ")
@@ -1571,7 +1571,7 @@ function recover() {
   say("an earlier upgrade stopped partway; rolling it back")
   pauseSupervision()
   let rolledBack
-  try { rolledBack = rollBack() } catch (e) { fail(ROLLBACK_FAILED(e, LIFECYCLE)) }
+  try { rolledBack = rollBack() } catch (e) { fail(ROLLBACK_FAILED(e)) }
   resumeSupervision()
   console.log(`\nRECOVERED — ${rolledBack ? "the unfinished upgrade was rolled back" : "the unfinished upgrade had committed, and is now finished"}; the Butler runs ${butlerState()}`)
 }
@@ -1639,7 +1639,7 @@ async function upgrade(version, rehearse, { noGate = false, plant } = {}) {
   if (failure) {
     console.log(`\n!! ${planned ? "rehearsal stopped as planned" : "upgrade FAILED"}: ${reason}\n!! rolling back to the predecessor`)
     try { undone = rollBack() }
-    catch (e) { fail(ROLLBACK_FAILED(e, LIFECYCLE)) }
+    catch (e) { fail(ROLLBACK_FAILED(e)) }
   } else if (!gated) { pinTemplate(version); pruneButlerImages() }
   // A held upgrade stays paused through the gate; commit or rollback resumes it.
   if (!gated || failure) resumeSupervision()
@@ -1680,7 +1680,7 @@ async function upgrade(version, rehearse, { noGate = false, plant } = {}) {
         rollback: () => {
           pauseSupervision()
           try { rollBack() }
-          catch (e) { fail(ROLLBACK_FAILED(e, LIFECYCLE)) }
+          catch (e) { fail(ROLLBACK_FAILED(e)) }
           resumeSupervision()
         },
         confirmRollback: () => {

@@ -3395,11 +3395,13 @@ describe("the Butler's name in the container follows the live image", () => {
 })
 
 describe("upgrades and gates that meet on one host", () => {
-  const procs = (entries: Record<number, { cmd: string[]; started: number; ppid?: number }>) => {
+  const procs = (entries: Record<number, { cmd: string[]; started: number; ppid?: number; ns?: number }>) => {
     const proc = fs.mkdtempSync(path.join(os.tmpdir(), "proc-"))
     fs.mkdirSync(path.join(proc, "sys"))
-    for (const [pid, { cmd, started, ppid = 0 }] of Object.entries(entries)) {
+    for (const [pid, { cmd, started, ppid = 0, ns = 1 }] of Object.entries(entries)) {
       fs.mkdirSync(path.join(proc, pid))
+      fs.mkdirSync(path.join(proc, pid, "ns"))
+      fs.symlinkSync(`pid:[${ns}]`, path.join(proc, pid, "ns", "pid"))
       fs.writeFileSync(path.join(proc, pid, "cmdline"), `${cmd.join("\0")}\0`)
       fs.writeFileSync(path.join(proc, pid, "stat"), `${pid} (no de) S ${ppid} ${Array.from({ length: 17 }, () => "0").join(" ")} ${started} 0`)
     }
@@ -3453,11 +3455,16 @@ describe("upgrades and gates that meet on one host", () => {
     expect(gate.olderWork({ proc, pid: 1 })).toBeNull()
   })
 
-  it("ignores another user's process, such as one the Butler started in its container", () => {
+  it("ignores another user's process", () => {
     const proc = procs({ 1: upgrading("1.0.0", 1), 9: gating(900) })
     const own = process.getuid!()
     expect(gate.olderWork({ proc, pid: 9 })).toMatchObject({ pid: 1 })
     vi.spyOn(process, "getuid").mockReturnValue(own + 1)
+    expect(gate.olderWork({ proc, pid: 9 })).toBeNull()
+  })
+
+  it("ignores root in a container, such as a sudo the Butler started", () => {
+    const proc = procs({ 1: { ...upgrading("1.0.0", 1), ns: 2 }, 9: gating(900) })
     expect(gate.olderWork({ proc, pid: 9 })).toBeNull()
   })
 

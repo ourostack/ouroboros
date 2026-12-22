@@ -9,7 +9,7 @@ afterEach(() => { for (const root of roots.splice(0)) fs.rmSync(root, { recursiv
 
 const LIFECYCLE = "/mnt/user/appdata/ouro-authority/package/dist/heart/daemon/sanctuary-authority-root-lifecycle.js"
 const START = "/boot/config/custom/ouro-authority/start.sh"
-type Fake = { cmd: string[]; started: number; ppid?: number }
+type Fake = { cmd: string[]; started: number; ppid?: number; ns?: number }
 const lifecycle = (started: number, ...args: string[]): Fake => ({ cmd: ["/usr/local/bin/node", LIFECYCLE, ...args], started })
 
 /** A made-up /proc, in the shape the kernel writes: a command name may hold spaces and brackets. */
@@ -17,8 +17,10 @@ function procs(entries: Record<number, Fake>): string {
   const proc = fs.mkdtempSync(path.join(os.tmpdir(), "root-work-"))
   roots.push(proc)
   fs.mkdirSync(path.join(proc, "sys"))
-  for (const [pid, { cmd, started, ppid = 0 }] of Object.entries(entries)) {
+  for (const [pid, { cmd, started, ppid = 0, ns = 1 }] of Object.entries(entries)) {
     fs.mkdirSync(path.join(proc, pid))
+    fs.mkdirSync(path.join(proc, pid, "ns"))
+    fs.symlinkSync(`pid:[${ns}]`, path.join(proc, pid, "ns", "pid"))
     fs.writeFileSync(path.join(proc, pid, "cmdline"), `${cmd.join("\0")}\0`)
     fs.writeFileSync(path.join(proc, pid, "stat"), `${pid} (no) de) S ${ppid} ${Array.from({ length: 17 }, () => "0").join(" ")} ${started} 0`)
   }
@@ -66,9 +68,14 @@ describe("older work on the root authority", () => {
     expect(olderSanctuaryRootWork({ proc, pid: 9 })).toBeNull()
   })
 
-  it("ignores another user's process, such as one the Butler started in its container", () => {
+  it("ignores another user's process", () => {
     const proc = procs({ 1: lifecycle(1, "boot"), 9: lifecycle(90, "upgrade-rollback") })
     expect(olderSanctuaryRootWork({ proc, pid: 9, uid: process.getuid!() + 1 })).toBeNull()
+  })
+
+  it("ignores root in a container, such as a sudo the Butler started", () => {
+    const proc = procs({ 1: { ...lifecycle(1, "boot"), ns: 2 }, 9: lifecycle(90, "upgrade-rollback") })
+    expect(olderSanctuaryRootWork({ proc, pid: 9 })).toBeNull()
   })
 
   it("refuses beside older work and says which, and goes on alone", () => {
