@@ -35,7 +35,11 @@ import { bundleMetaHook } from "./hooks/bundle-meta"
 import { agentConfigV2Hook } from "./hooks/agent-config-v2"
 import { getChangelogPath, getPackageVersion } from "../../mind/bundle-manifest"
 import { getCredentialStore, probeCredentialVaultAccess, resetCredentialStore } from "../../repertoire/credential-access"
-import { executeVaultEscrow, readUnlockSecretFromEscrow, resealEscrowAfterUnlockChange } from "./vault-escrow-command"
+type VaultEscrowModule = typeof import("./vault-escrow-command")
+// Loaded on use: the escrow pulls libsodium and the A2A client, which `ouro --version` and most commands never need.
+const executeVaultEscrow: VaultEscrowModule["executeVaultEscrow"] = async (...args) => (await import("./vault-escrow-command")).executeVaultEscrow(...args)
+const readUnlockSecretFromEscrow: VaultEscrowModule["readUnlockSecretFromEscrow"] = async (...args) => (await import("./vault-escrow-command")).readUnlockSecretFromEscrow(...args)
+const resealEscrowAfterUnlockChange: VaultEscrowModule["resealEscrowAfterUnlockChange"] = async (...args) => (await import("./vault-escrow-command")).resealEscrowAfterUnlockChange(...args)
 import { shareSecret } from "../../repertoire/shared-logins"
 import type { RuntimeMcpServers } from "../../repertoire/mcp-manager"
 import { createVaultAccount } from "../../repertoire/vault-setup"
