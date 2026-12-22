@@ -27,6 +27,13 @@ fn filters(paths: &[std::path::PathBuf]) -> String {
     paths.iter().map(|p| quote(p)).collect::<Vec<_>>().join(" ")
 }
 
+/// Apple's bash (`/bin/sh` too) ignores `TMPDIR` for heredocs and here-strings: it takes the first
+/// of `/var/tmp` and `/tmp` that looks writable, else the current folder. The first rule makes
+/// `/var/tmp` look writable but lets nothing be created there; the second opens only bash's files.
+const BASH_HEREDOCS: &str = "(allow file-write-data (literal \"/private/var/tmp\"))\n\
+     (allow file-read-data file-write-create file-write-data file-write-unlink \
+      (require-all (vnode-type REGULAR-FILE) (regex #\"^/private/var/tmp/sh-thd-[0-9]+$\")))\n";
+
 /// The SBPL text for a profile whose paths are already canonical.
 pub fn profile(
     resolved: &ResolvedPaths,
@@ -48,9 +55,11 @@ pub fn profile(
            (global-name \"com.apple.logd\")\n\
            (global-name \"com.apple.diagnosticd\")\n\
            (global-name \"com.apple.trustd.agent\"))\n\
-         (allow file-write-data (literal \"/dev/null\") (literal \"/dev/dtracehelper\"))\n\
+         (allow file-write-data (literal \"/dev/null\") (literal \"/dev/dtracehelper\") \
+          (subpath \"/dev/fd\"))\n\
          (deny file-ioctl (literal \"/dev/tty\"))\n",
     );
+    p.push_str(BASH_HEREDOCS);
     let mut read = system.to_vec();
     read.extend(resolved.read.iter().cloned());
     p.push_str(&format!("(allow file-read* {})\n", filters(&read)));

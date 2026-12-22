@@ -1,0 +1,1 @@
+Heredocs now work from any folder in the v2 agent's sandboxed shell on macOS. From a folder the agent couldn't write, `--prompt "$(cat <<EOF ...)"` passed an empty string and the command still exited 0. zsh's heredocs work too, and scripts can write to `/dev/stderr` and `/dev/stdout`, whose messages were lost before.

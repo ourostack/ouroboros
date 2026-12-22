@@ -88,12 +88,13 @@ fn native_cached() -> &'static Option<BackendReport> {
 
 /// The variables that send a child's temp files to `dir`. macOS programs such as `mktemp` and
 /// `xcrun` ask the system for the per-user temp folder before they read `TMPDIR`; the suffix
-/// climbs from that folder to the root, then down to `dir`.
+/// climbs from that folder to the root, then down to `dir`. zsh reads only `TMPPREFIX`.
 fn temp_env(dir: &Path) -> Vec<(String, String)> {
     let dir = dir.to_string_lossy();
     let mut env: Vec<_> = ["TMPDIR", "TMP", "TEMP"]
         .map(|key| (key.to_string(), dir.to_string()))
         .into();
+    env.push(("TMPPREFIX".into(), format!("{dir}/zsh")));
     if cfg!(target_os = "macos") {
         let suffix = format!("{}{dir}", "../".repeat(16));
         env.push(("DIRHELPER_USER_DIR_SUFFIX".into(), suffix));
