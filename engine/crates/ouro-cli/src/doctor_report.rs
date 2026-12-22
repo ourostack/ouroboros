@@ -29,10 +29,16 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: 
     let held = crate::live_client_for(daemon.bundle().root())
         .and_then(|(_, c)| c.status().ok())
         .map(|s| s["credentials_held"].clone());
+    let over_ssh = std::env::var_os("SSH_CONNECTION").is_some();
     let unoffered: Vec<_> = daemon
         .model_offer_diagnostics()
         .into_iter()
-        .filter(|d| d.code != "lane_credential_not_stored" || probe || unheld(held.as_ref(), d))
+        .filter(|d| match d.code.as_str() {
+            "lane_credential_not_stored" => probe || unheld(held.as_ref(), d),
+            // An ssh login can't open the login keychain, whatever the daemon can.
+            "lane_credential_unreadable" => !over_ssh || unheld(held.as_ref(), d),
+            _ => true,
+        })
         .collect();
     if !unoffered.is_empty() {
         data["ok"] = json!(false);
@@ -378,7 +384,7 @@ impl Line {
     }
 
     pub fn to_json(&self) -> Value {
-        json!({"area": self.area, "ok": self.ok, "says": self.says, "fix": self.fix, "actor": self.actor})
+        json!({"area": self.area, "ok": self.ok, "says": self.says, "fix": self.fix, "actor": self.actor, "problem": self.problem})
     }
 }
 
@@ -454,6 +460,17 @@ fn peers_line(peers: &Value) -> Line {
         true => text(&p["name"]),
         false => format!("{} on {}", text(&p["name"]), text(&p["host"])),
     };
+    let watched = |p: &Value| {
+        let read = p["doctor_read_ago_ms"].as_u64();
+        let read = read.map(|ms| format!("its doctor read {} ago", ouro_mind::now::ago(ms)));
+        let failed = p["doctor_error"].as_str();
+        let failed = failed.map(|why| format!("its doctor not read: {why}"));
+        let notes: Vec<String> = read.into_iter().chain(failed).collect();
+        match notes.is_empty() {
+            true => named(p),
+            false => format!("{} ({})", named(p), notes.join("; ")),
+        }
+    };
     let join = |l: Vec<String>| l.join(", ");
     let red = |says: String, fix: String| Line {
         area: "peers".into(),
@@ -483,7 +500,7 @@ fn peers_line(peers: &Value) -> Line {
         .map(|p| format!("{} didn't answer ({})", named(p), text(&p["error"])))
         .collect();
     if answered.iter().any(|p| elsewhere(p) == Some(true)) {
-        let watching = join(answered.iter().map(|p| named(p)).collect());
+        let watching = join(answered.iter().map(|p| watched(p)).collect());
         unsure.insert(0, format!("watching {watching}"));
         return Line::green("peers", unsure.join("; "));
     }
@@ -1072,6 +1089,11 @@ fn text(v: &Value) -> String {
     v.as_str().unwrap_or_default().to_string()
 }
 
+/// How long a failed turn keeps the `work` line red. After that it is history, which the line
+/// still mentions. Slugger and Ouroboros asked for "the last few hours" on 2026-12-22, when a
+/// failure 13 hours old still read as a fault; 3 is this lane's reading of that, not measured.
+const FAILED_TURN_RED_MS: u64 = 3 * 60 * 60 * 1_000;
+
 const RUNTIME_CODES: [&str; 5] = [
     imessage_health::codes::TURN_STUCK,
     imessage_health::codes::TURN_FAILED_RECENTLY,
@@ -1212,11 +1234,23 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
         .filter(|d| RUNTIME_CODES.contains(&d["code"].as_str().unwrap_or_default()))
         .filter(|d| !(sends_on_a_sense && d["code"] == "outbound_send_unresolved"))
         .collect();
+    let latest = &data["self_healing"]["failed_turns"]["latest_started_ms"];
+    let checked = data["self_healing"]["checked_at_ms"].as_u64();
+    let age = checked
+        .zip(latest.as_u64())
+        .map(|(now, at)| now.saturating_sub(at));
+    let history = |d: &&Value| {
+        d["code"] == "turn_failed_recently" && age.is_some_and(|ms| ms > FAILED_TURN_RED_MS)
+    };
+    let (old, work): (Vec<&Value>, Vec<&Value>) = work.into_iter().partition(history);
     if work.is_empty() {
-        out.push(Line::green("work", "nothing stuck"));
+        let old = old.iter().map(|d| format!("; {}", text(&d["message"])));
+        out.push(Line::green(
+            "work",
+            format!("nothing stuck{}", old.collect::<String>()),
+        ));
     }
     out.extend(work.iter().map(|d| {
-        let latest = &data["self_healing"]["failed_turns"]["latest_started_ms"];
         // The latest failure is the news; its age, and older ones leaving the window, aren't.
         let problem = (d["code"] == "turn_failed_recently" && latest.is_u64())
             .then(|| format!("turn failed at {latest}"));
@@ -1294,7 +1328,9 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
             fix: build["fix"].as_str().map(str::to_string),
             actor: build["actor"].as_str().map(str::to_string),
             // Main moving on changes the commit counts, not what is wrong.
-            problem: build["fix"].as_str().map(crate::doctor_tell::steady),
+            problem: build["fix"]
+                .as_str()
+                .map(ouro_daemon::senses::peers::steady),
         });
     }
     out
@@ -2080,6 +2116,24 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_turn_is_red_for_hours_and_then_only_mentioned() {
+        let work = |hours: u64| {
+            let mut d = data();
+            d["diagnostics"] = json!([{"severity": "warning", "code": "turn_failed_recently",
+                "message": "1 turn(s) failed in the last 24 h", "repair": "fix it",
+                "actor": "agent-runnable"}]);
+            let hour = 60 * 60 * 1_000;
+            d["self_healing"] = json!({"checked_at_ms": 100 * hour,
+                "failed_turns": {"latest_started_ms": (100 - hours) * hour}});
+            lines(&d).into_iter().find(|l| l.area == "work").unwrap()
+        };
+        assert!(!work(2).ok);
+        let old = work(13);
+        assert!(old.ok);
+        assert_eq!(old.says, "nothing stuck; 1 turn(s) failed in the last 24 h");
+    }
+
+    #[test]
     fn the_peers_line_is_red_when_one_is_dark_or_none_is_on_another_machine() {
         let with = |peers: Value| {
             let mut d = data();
@@ -2094,6 +2148,19 @@ mod tests {
         assert_eq!(
             ok.says,
             "watching Ouroboros on aris-mac-mini, Butler on sanctuary"
+        );
+
+        let read = with(json!([
+            {"name": "Ouroboros", "host": "aris-mac-mini", "dark": false,
+             "doctor_read_ago_ms": 12 * 60_000, "doctor_error": null},
+            {"name": "Butler", "host": "sanctuary", "dark": false,
+             "doctor_read_ago_ms": null, "doctor_error": "ssh sanctuary: timed out"},
+        ]));
+        assert!(read.ok, "a machine this one can't ssh into is not red");
+        assert_eq!(
+            read.says,
+            "watching Ouroboros on aris-mac-mini (its doctor read 12m ago), \
+             Butler on sanctuary (its doctor not read: ssh sanctuary: timed out)"
         );
 
         let dark = with(json!([
