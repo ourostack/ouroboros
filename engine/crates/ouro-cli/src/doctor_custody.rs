@@ -272,7 +272,7 @@ fn item_status(
                 VAULT_ASK_LIMIT.as_secs()
             ));
         }
-        Err(_) => return Err(format!("{asked} couldn't start")),
+        Err(e) => return Err(format!("{asked} couldn't start ({})", e.kind())),
     };
     if !out.status.success() {
         return Err(match out.status.code() {
@@ -563,13 +563,24 @@ mod tests {
         }
     }
 
+    /// Writes the fake from a child process. A file this process held open for writing, even for
+    /// a moment, can be inherited by a child another test thread is starting, and Linux refuses
+    /// to run a file any process holds open for writing (ETXTBSY).
     #[cfg(unix)]
     fn fake_ouro(dir: &Path, script: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         std::fs::create_dir_all(dir).unwrap();
         let path = dir.join("ouro");
-        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let written = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf '%s\\n' \"$1\" > \"$2\" && chmod 755 \"$2\"",
+                "sh",
+            ])
+            .arg(format!("#!/bin/sh\n{script}"))
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(written.success(), "{written}");
         path
     }
 
@@ -680,5 +691,31 @@ mod tests {
             item_status(&missing, "keeper", "github-copilot", soon()).unwrap_err(),
             "`ouro` isn't installed here"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_ouro_that_cant_start_says_why_and_is_never_a_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let soon = || Instant::now() + VAULT_ASK_LIMIT;
+        let unrunnable = dir.path().join("unrunnable");
+        std::fs::write(&unrunnable, "#!/bin/sh\nexit 0\n").unwrap();
+        assert_eq!(
+            item_status(&unrunnable, "keeper", "github-copilot", soon()).unwrap_err(),
+            "`ouro vault item status` couldn't start (permission denied)"
+        );
+        // An `ouro` still being written, as during an update: Linux won't run it.
+        #[cfg(target_os = "linux")]
+        {
+            let busy = fake_ouro(&dir.path().join("busy"), "exit 0");
+            let _writer = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&busy)
+                .unwrap();
+            assert_eq!(
+                item_status(&busy, "keeper", "github-copilot", soon()).unwrap_err(),
+                "`ouro vault item status` couldn't start (executable file busy)"
+            );
+        }
     }
 }
