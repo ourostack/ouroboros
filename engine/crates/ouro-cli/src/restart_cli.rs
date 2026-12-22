@@ -672,9 +672,9 @@ mod tests {
 
     #[test]
     fn a_daemon_that_cannot_be_reached_is_still_running_and_the_error_says_how_to_reach_it() {
-        // Port 0 can't be called at all, as when a sandbox forbids it; port 1 refuses.
+        // Port 99999 can't be called at all, as when a sandbox forbids it; port 1 refuses.
         assert_eq!(turns_running(described("127.0.0.1:1").path()), Some(0));
-        let dir = described("127.0.0.1:0");
+        let dir = described("127.0.0.1:99999");
         assert_eq!(
             (answering_since(dir.path()), last_started(dir.path())),
             (0, 7)
