@@ -105,6 +105,13 @@ if (require.main === module) {
     value => new Promise<void>((resolve, reject) => {
       process.stdout.write(value, error => error ? reject(error) : resolve())
     }))
-    .then(status => { process.exitCode = status })
+    .then(status => {
+      const code = [
+        null, "vault-read-failed", "private-protocol-required", "provider-item-missing",
+        "vault-unlock-rejected", "vault-login-unsupported",
+      ][status]
+      if (code) process.stderr.write(`code: ${code}\n`)
+      process.exitCode = status
+    })
 }
 /* v8 ignore stop */

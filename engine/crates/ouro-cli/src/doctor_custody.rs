@@ -129,10 +129,7 @@ fn trusted_ouro(home: &Path, bundle: &Path) -> Result<PathBuf, String> {
     Ok(real)
 }
 
-/// The findings for `bundle`'s lane providers. `known` is the name `ouro` knows this very bundle
-/// by, or why it knows none; only then do findings name `ouro` commands. `ask` says whether the
-/// agent's vault holds a provider's item; it runs only when v2 reads no vault itself, agent.json
-/// names one, and `ouro` knows this bundle.
+#[cfg(test)]
 fn check(
     bundle: &Bundle,
     creds: &CredentialManager,
@@ -142,6 +139,8 @@ fn check(
     check_with_readable(bundle, creds, known, ask).0
 }
 
+/// Findings and confirmed reads for the bundle's lane providers. Only `known` bundles may
+/// use `ask` to check a backup v2 cannot read.
 fn check_with_readable(
     bundle: &Bundle,
     creds: &CredentialManager,
