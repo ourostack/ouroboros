@@ -24,7 +24,7 @@ import { delegationStoresFor } from "./delegation-stores"
 import { FileA2ATaskStore } from "./task-store"
 import { openIntakeDedupe } from "./intake-dedupe"
 import { admitDelegatedCommand, delegationRefusalGuidance, shieldDelegatedBanner, type A2ADelegationOptions, type DelegatedCommandContext } from "./delegated-command"
-import { receiveRefusalError } from "./refusals"
+import { receiveRefusalError, type DidMismatch } from "./refusals"
 import { startRelayInbox, type RelayConfigStore, type RelayInboxHandle, type RelayOwnerNotifier, type RelayTimers } from "./relay-inbox"
 import { fileRelayRetirements } from "./relay-retirements"
 import { handleOutboxCommand, isOutboxMethod, parseOutboxCommand, OUTBOX_ERROR_INVALID, OUTBOX_ERROR_REFUSED } from "./outbox-wire"
@@ -324,8 +324,8 @@ export function commandIdFor(chat: { did: string; bindingId?: string; issuedAt?:
   return createHash("sha256").update(JSON.stringify([chat.did, chat.bindingId, chat.issuedAt ?? ""])).digest("hex").slice(0, 32)
 }
 
-function refusalResponse(id: A2AJsonRpcRequest["id"], what: string, reason: string): A2AJsonRpcResponse {
-  const refusal = receiveRefusalError(what, reason)
+function refusalResponse(id: A2AJsonRpcRequest["id"], what: string, reason: string, mismatch?: DidMismatch): A2AJsonRpcResponse {
+  const refusal = receiveRefusalError(what, reason, mismatch)
   return errorResponse(id, rejectionErrorCode(reason), refusal.message, refusal.data)
 }
 
@@ -665,7 +665,7 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
     if (inbound && inboundShareDeps && messageHasDataPart(inbound)) {
       const bridged = await receiveInboundShare(inbound, inboundShareDeps)
       if (bridged.outcome === "rejected") {
-        return refusalResponse(rpc.id, "share", bridged.reason)
+        return refusalResponse(rpc.id, "share", bridged.reason, bridged.mismatch)
       }
       // A message with a data part always resolves to completed|rejected — the
       // bridge only returns "not-a-share" when there is NO data part, which the

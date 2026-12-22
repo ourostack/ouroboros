@@ -63,11 +63,23 @@ export function receiveRefusal(reason: string): ReceiveRefusal {
  * error that only looks like one (a delegated-command refusal also carries `retry`). */
 const ISSUED = new WeakSet<object>()
 
+/** The sender signs with a different DID than the one this agent has for the card address the sender gave. */
+export interface DidMismatch {
+  expectedDid: string
+  senderDid: string
+}
+
 /** The JSON-RPC error text and data for a refused inbound message: `A2A <what> rejected: <reason>. <message>. Next: <next>`. */
-export function receiveRefusalError(what: string, reason: string): { message: string; data: { reason: string; retry: boolean; next: string } } {
-  const refusal = receiveRefusal(reason)
+export function receiveRefusalError(what: string, reason: string, mismatch?: DidMismatch): { message: string; data: { reason: string; retry: boolean; next: string } & Partial<DidMismatch> } {
+  const refusal: ReceiveRefusal = mismatch
+    ? {
+        message: `this agent knows the agent at your address as ${mismatch.expectedDid}, but this message is signed by ${mismatch.senderDid}`,
+        next: `Send with the key for ${mismatch.expectedDid}. If that key is gone, tell your owner both DIDs, so this agent can be linked to the new one.`,
+        retry: false,
+      }
+    : receiveRefusal(reason)
   emitNervesEvent({ component: "channels", event: "channel.a2a_receive_refused", message: "refused an inbound A2A message", meta: { what, reason, retry: refusal.retry } })
-  const data = { reason, retry: refusal.retry, next: refusal.next }
+  const data = { reason, retry: refusal.retry, next: refusal.next, ...mismatch }
   ISSUED.add(data)
   return { message: `A2A ${what} rejected: ${reason}. ${refusal.message}. Next: ${refusal.next}`, data }
 }
