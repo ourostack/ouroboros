@@ -229,6 +229,8 @@ export interface ToolContext {
   relationshipAuthorization?: {
     readonly requestId?: string;
     readonly profileId?: string;
+    /** Another agent's key asked for this turn in the owner's name (see RelationshipAuthorizationEvaluator). */
+    readonly relayed?: boolean;
     readonly resolveCurrent?: () => Promise<NonNullable<ToolContext["relationshipAuthorization"]>>;
     authorizedContextScopes: readonly string[];
     advertisedToolNames: readonly string[];

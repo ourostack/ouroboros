@@ -11,7 +11,7 @@ import { createTmpBundle, type TmpBundleHandle } from "../test-helpers/tmpdir-bu
 import { startA2AServer, type A2AServerHandle, type A2ATurnRunnerInput } from "../../a2a/server"
 import { A2ARpcError, sendSealedA2AChat } from "../../a2a/client"
 import { loadOrMintA2AIdentityFile, type A2AIdentity } from "../../a2a/identity"
-import { admitDelegatedCommand, delegatedCommandNotice, delegatedCommandWasNoticed, delegationRefusalGuidance, type A2ADelegationOptions } from "../../a2a/delegated-command"
+import { admitDelegatedCommand, DELEGABLE_TOOLS, delegatedCommandNotice, delegatedCommandWasNoticed, delegationRefusalGuidance, type A2ADelegationOptions } from "../../a2a/delegated-command"
 import { delegatedCommandGrantsPath, setDelegatedCommandGrant } from "../../a2a/delegated-command-grants"
 import { replaySinkPath, replayWindowPath } from "../../a2a/replay-harness"
 import { mockOwners } from "../test-helpers/replay-owners"
@@ -271,6 +271,19 @@ describe("admitDelegatedCommand", () => {
       relationshipAuthorization: admission.relationship, delegatedCommand: admission.context }
     await stewardPolicyToolDefinition.handler({ action: "set_desired_state", provenance: "stated", key: "container:calibre-web", value: "on", source: "Books stays on" }, ctx as any)
     expect(readStewardPolicy(tmp.agentRoot).desiredStates["container:calibre-web"]).toMatchObject({ value: "on", source: "Ari via Claude Code (delegated): Books stays on" })
+    // A standing grant would outlive the command, so only the owner makes one.
+    expect(() => stewardPolicyToolDefinition.handler({ action: "grant_routine_action", provenance: "stated" }, ctx as any)).toThrow(/relayed command can't grant.*\(code: owner-request-required\)$/)
+    // The relationship covers what relays are for, and refuses the rest of what the owner may do.
+    expect(admission.relationship.advertisedToolNames).toContain("media_request")
+    expect(admission.relationship.authorizeTool("shell").allowed).toBe(false)
+    expect(admission.relationship.authorizeTool("restart_runtime").allowed).toBe(false)
+  })
+
+  it("covers every owner tool by a decision: delegable, or refused here by name", () => {
+    // A tool added to the owner's profile fails this until someone decides which side it belongs on.
+    const refused = ["shell", "shell_status", "shell_tail", "sanctuary_host_execute", "write_file", "edit_file", "bundle_push", "bundle_pull_rebase", "restart_runtime", "revive_sense",
+      "unraid_restart_container", "telegram_contact_manage", "set_reasoning_effort", "external_event_disposition", "save_friend_note", "diary_write", "note", "send_message", "ponder"]
+    expect([...DELEGABLE_TOOLS, ...refused].sort()).toEqual([...PROFILES.profiles["sanctuary-owner"].toolNames].sort())
   })
 
   it("refuses a revoked delegate", async () => {

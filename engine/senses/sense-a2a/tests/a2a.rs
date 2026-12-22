@@ -6,8 +6,7 @@ use sense_a2a::crypto::{
     verify_envelope_signature, verify_rotation_proof,
 };
 use sense_a2a::keystore::{
-    A2AKeyStore, DelegatedCommandScope, KeyStoreError, MemoryKeyStore, VaultBackend, VaultKeyStore,
-    load_or_mint_seed, reject_plaintext_key_path,
+    KeyStoreError, MemoryKeyStore, load_or_mint_seed, reject_plaintext_key_path,
 };
 use sense_a2a::relay::{RelayClient, RelayConfig, RelayPullOutcome};
 use sense_a2a::seen::{FileSeenLedger, MemorySeenLedger, SEEN_RETENTION_MS, SeenLedger};
@@ -105,87 +104,18 @@ fn durable_seen_ledger_persists_across_restarts_and_prunes_expired() {
 }
 
 #[test]
-fn keystore_forbids_plaintext_files_uses_vault_and_narrows_delegated_scope() {
+fn keystore_forbids_plaintext_files() {
     // Plaintext signing key file paths are strictly rejected (#1692).
     assert!(matches!(
         reject_plaintext_key_path(Path::new("/home/user/.ouro-cli/a2a/client-identity.json")),
         Err(KeyStoreError::PlaintextKeyFileForbidden(_))
     ));
 
-    // MemoryKeyStore + VaultKeyStore roundtrip identically without touching plaintext files.
+    // MemoryKeyStore roundtrips without touching plaintext files.
     let mem = MemoryKeyStore::new();
     let s1 = load_or_mint_seed(&mem, "agent-a").unwrap();
     let s2 = load_or_mint_seed(&mem, "agent-a").unwrap();
     assert_eq!(*s1, *s2);
-
-    #[derive(Default)]
-    struct MockVault(Mutex<HashMap<(String, String), String>>);
-    impl VaultBackend for MockVault {
-        fn get_secret(&self, item: &str, field: &str) -> Result<Option<String>, String> {
-            Ok(self
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&(item.into(), field.into()))
-                .cloned())
-        }
-        fn set_secret(&self, item: &str, field: &str, val: &str) -> Result<(), String> {
-            self.0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert((item.into(), field.into()), val.into());
-            Ok(())
-        }
-        fn delete_secret(&self, item: &str, field: &str) -> Result<(), String> {
-            self.0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&(item.into(), field.into()));
-            Ok(())
-        }
-    }
-    let vault = VaultKeyStore::new("mac-1", Arc::new(MockVault::default()));
-    let vs1 = load_or_mint_seed(&vault, "butler").unwrap();
-    let vs2 = load_or_mint_seed(&vault, "butler").unwrap();
-    assert_eq!(*vs1, *vs2);
-    assert_eq!(vault.backend_name(), "agent-vault");
-
-    // Narrowed DelegatedCommandScope refuses wildcards, denied actions, expired grants, and wrong sessions.
-    let scope = DelegatedCommandScope {
-        grantee_did: "did:key:zCli".into(),
-        allowed_actions: vec!["status_check".into(), "steward_note".into()],
-        denied_actions: vec!["daemon_restart".into(), "delete_bundle".into()],
-        expires_at_ms: 10_000,
-        session_id: Some("sess-1".into()),
-    };
-    assert!(
-        scope
-            .permits("did:key:zCli", "status_check", Some("sess-1"), 5_000)
-            .is_ok()
-    );
-    assert_eq!(
-        scope.permits("did:key:zCli", "daemon_restart", Some("sess-1"), 5_000),
-        Err("action_explicitly_denied")
-    );
-    assert_eq!(
-        scope.permits("did:key:zCli", "status_check", Some("sess-2"), 5_000),
-        Err("delegation_session_mismatch")
-    );
-    assert_eq!(
-        scope.permits("did:key:zCli", "status_check", Some("sess-1"), 12_000),
-        Err("delegation_grant_expired")
-    );
-    let bad_wildcard = DelegatedCommandScope {
-        grantee_did: "did:key:zCli".into(),
-        allowed_actions: vec!["*".into()],
-        denied_actions: vec![],
-        expires_at_ms: 99_999,
-        session_id: None,
-    };
-    assert_eq!(
-        bad_wildcard.permits("did:key:zCli", "anything", None, 5_000),
-        Err("wildcard_delegation_forbidden")
-    );
 }
 
 #[test]

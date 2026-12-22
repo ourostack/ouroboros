@@ -93,11 +93,12 @@ describe("delegated-commands grant", () => {
     expect(await grant(friend.id, { expires: "2030-01-01T00:00:00Z", source: "Ari, in person" })).toContain("(no change)")
   })
 
-  it("defaults the source and says there is no expiry", async () => {
+  it("defaults the source, ends the grant after 30 days, and says what it covers", async () => {
     const friend = await peer()
     const out = await grant(friend.id)
-    expect(out).toContain("expires: never")
-    expect(readDelegatedCommandGrants(tmp.agentRoot)[friend.id]!.source).toBe("ouro a2a delegated-commands grant, 2026-10-09T12:00:00.000Z")
+    expect(out).toContain("expires: 2026-11-08T12:00:00.000Z")
+    expect(out).toContain("never restarts, deleting library files, quality or release profile changes, shell")
+    expect(readDelegatedCommandGrants(tmp.agentRoot)[friend.id]).toMatchObject({ source: "ouro a2a delegated-commands grant, 2026-10-09T12:00:00.000Z", expiresAt: "2026-11-08T12:00:00.000Z" })
   })
 
   it("keeps a backup when it replaces a file", async () => {

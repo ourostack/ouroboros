@@ -10,7 +10,7 @@ import { getSharedMcpManager } from "../repertoire/mcp-manager"
 import { getToolsForChannel } from "../repertoire/tools"
 import { SELF_FRIEND_ID } from "../repertoire/tools-base"
 import { cancelStaleAwait, failBrokenAwait, readOwnerAskForAwait, hasActiveExternalEventAwait, inspectPeerAwait, inspectRelationshipFollowUp, isBrokenBindingReason } from "../repertoire/tools-awaiting"
-import { A2A_PRINCIPAL_PROFILE_ID, delegatedCommandWasNoticed } from "../a2a/delegated-command"
+import { A2A_PRINCIPAL_PROFILE_ID, DELEGABLE_TOOLS, delegatedCommandWasNoticed } from "../a2a/delegated-command"
 import { checkDelegatedCommandGrant } from "../a2a/delegated-command-grants"
 import { friendDid } from "../a2a/resolution-proof"
 import { renderRelationshipPreferences } from "../repertoire/relationship-authorization"
@@ -246,8 +246,8 @@ async function resolveRelationshipAwaitAuthority(agentRoot: string, store: FileF
       ? createRelationshipAuthorizationEvaluator({ friend: { ...friend, initiativePolicy: "request_follow_up_only" }, registry, profileId, requestId: `peer-await:${coordinates.key}`, requestPhase: "follow_up" })
     : coordinates.channel === "a2a"
       // The follow-up carries the delegating owner's authority (as the delegated command did), but the turn profile
-      // is the peer's own, which can only narrow it: never wider than a peer chat turn or the original command.
-      ? createRelationshipAuthorizationEvaluator({ friend: subjectFriend, registry, profileId, requestId: coordinates.requestId!, requestPhase: "follow_up" })
+      // is the peer's own, which can only narrow it, and so can the delegable tools: never wider than a peer chat turn or the original command.
+      ? createRelationshipAuthorizationEvaluator({ friend: subjectFriend, registry, profileId, onlyTools: DELEGABLE_TOOLS, requestId: coordinates.requestId!, requestPhase: "follow_up" })
       : createRelationshipAuthorizationEvaluator({ friend, registry, requestId: coordinates.requestId!, requestPhase: "follow_up" })
   if (authorization.subject.friendId !== subjectFriend.id) throw new Error("Relationship await authority friend is ambiguous")
   if (!authorization.authorizeTool("resolve_await").allowed) throw new StaleRelationshipAwaitError("admission or profile is not active")
@@ -1445,6 +1445,7 @@ export async function runPrivateRuntimeTurn(options?: RunPrivateRuntimeTurnOptio
           relationshipAuthorization: {
             ...(relationshipAwaitCoordinatesValue.requestId ? { requestId: relationshipAwaitCoordinatesValue.requestId } : {}),
             profileId: initial.authorization.profileId,
+            ...(initial.authorization.relayed ? { relayed: true } : {}),
             authorizedContextScopes: initial.authorization.authorizedContextScopes,
             advertisedToolNames: relationshipAwaitCoordinatesValue.channel === "external-event" ? ["resolve_await"] : initial.authorization.advertisedToolNames,
             authorizeTool: async (name: string, args: Record<string, string>) => {

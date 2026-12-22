@@ -2701,14 +2701,16 @@ describe("private runtime", () => {
       await setup()
       await run()
       const runOptions = mockHandleInboundTurn.mock.calls[0][0].runAgentOptions
-      expect(runOptions.tools.map((tool: any) => tool.function.name)).toEqual(["await_condition", "resolve_await", "send_message"])
+      expect(runOptions.tools.map((tool: any) => tool.function.name)).toEqual(["await_condition", "resolve_await"])
       expect(runOptions.toolContext.context.friend).toMatchObject({ id: "peer" })
       expect(runOptions.toolContext.currentSession).toMatchObject({ friendId: "peer", channel: "a2a", key: "conv-1" })
       expect(runOptions.toolContext.awaitTick).toEqual({ awaitName: "release", friendId: "peer", channel: "a2a", key: "conv-1", requestId: "req-1" })
-      expect(runOptions.toolContext.relationshipAuthorization).toMatchObject({ requestId: "req-1", profileId: "sanctuary-agent-peer" })
-      expect(runOptions.toolContext.relationshipAuthorization.advertisedToolNames).toEqual(["await_condition", "resolve_await", "send_message"])
+      expect(runOptions.toolContext.relationshipAuthorization).toMatchObject({ requestId: "req-1", profileId: "sanctuary-agent-peer", relayed: true })
+      expect(runOptions.toolContext.relationshipAuthorization.advertisedToolNames).toEqual(["await_condition", "resolve_await"])
       await expect(runOptions.toolContext.relationshipAuthorization.authorizeTool("resolve_await", {})).resolves.toMatchObject({ allowed: true, friendId: "owner", requestId: "req-1" })
       await expect(runOptions.toolContext.relationshipAuthorization.authorizeTool("shell", {})).resolves.toMatchObject({ allowed: false })
+      // Both profiles list send_message, but a relayed command may not message other people, at once or later.
+      await expect(runOptions.toolContext.relationshipAuthorization.authorizeTool("send_message", {})).resolves.toMatchObject({ allowed: false })
     })
 
     describe("plain peer awaits (no request id)", () => {
@@ -2783,7 +2785,7 @@ describe("private runtime", () => {
       }
       const runOptions = mockHandleInboundTurn.mock.calls[0][0].runAgentOptions
       expect(mockGetToolsForChannel.mock.calls.at(-1)![4]).toBe(manager)
-      expect(runOptions.tools.map((tool: any) => tool.function.name)).toEqual(["await_condition", "resolve_await", "send_message", "media_queue"])
+      expect(runOptions.tools.map((tool: any) => tool.function.name)).toEqual(["await_condition", "resolve_await", "media_queue"])
       expect(runOptions.toolContext.relationshipAuthorization.advertisedToolNames).toContain("media_queue")
       expect(runOptions.toolContext.relationshipAuthorization.advertisedToolNames).not.toContain("media_fill_missing")
     })

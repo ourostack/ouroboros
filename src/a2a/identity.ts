@@ -11,6 +11,9 @@ import {
   type RuntimeCredentialConfig,
 } from "../heart/runtime-credentials"
 import { loadOrCreateMachineIdentity } from "../heart/machine-identity"
+import { writeJsonAtomicSync } from "../heart/atomic-file"
+import { withFileLock } from "../heart/file-lock"
+import { a2aKeySlot, a2aKeySlotAt, type A2AKeySlot } from "./key-store"
 
 /**
  * The agent's self A2A cryptographic identity: a did:key over an Ed25519 seed.
@@ -214,34 +217,178 @@ export async function readOwnA2ADid(agentName: string): Promise<string | null> {
   }
 }
 
+/** Where `ouro a2a` keeps this machine's client identity file unless `--identity-file` names another. */
+export function defaultA2AIdentityFile(): string {
+  return path.join(os.homedir(), ".ouro-cli", "a2a", "client-identity.json")
+}
+
+export interface A2AFileIdentity extends A2AIdentity {
+  /** Where the key is kept, such as `macos-keychain (service bot.ouro.a2a, account default)`. */
+  keptIn: string
+}
+
+const MOVED_NOTE = "This file no longer holds a key. The key is in the store named in movedTo; `ouro a2a identity` shows it."
+
 /**
- * A file-backed A2A identity for a client that is not an ouro agent (for example a
- * coding harness talking to an agent over A2A). The file holds the Ed25519 seed, so
- * it is treated like an SSH private key: created 0600 inside a 0700 directory, and
- * REFUSED if group or other can read it.
+ * The A2A identity of a client that is not an ouro agent (for example a coding harness talking to an agent over A2A).
+ *
+ * The key lives in this machine's key store. The file says only which DID it is and where the key went, in the format
+ * v2's `sense-a2a` reads and writes. A file that still holds a key has it moved into the store the first time it is used:
+ * the DID stays the same, and the file changes only after the store has given the key back. A copy sealed to this machine
+ * stands in when a keychain is lost, locked or replaced; the file's DID says which copy. A key is made only when there is
+ * no file and the store has none, and a stored key is never replaced.
+ *
+ * The one exception is root naming its own file, as the Butler's release gate does inside a container that has no key
+ * store: that key stays in a file only root can read, out of reach of the user the agents run as.
  */
-export async function loadOrMintA2AIdentityFile(input: { filePath: string; sodium?: Sodium }): Promise<A2AIdentity> {
+export async function loadOrMintA2AIdentityFile(input: { filePath: string; sodium?: Sodium; isRoot?: boolean }): Promise<A2AFileIdentity> {
   const sodium = input.sodium ?? await ready()
-  return fs.existsSync(input.filePath) ? readA2AIdentityFile(sodium, input.filePath) : mintA2AIdentityFile(sodium, input.filePath)
+  const filePath = fs.existsSync(input.filePath) ? fs.realpathSync(input.filePath) : input.filePath
+  const isDefault = path.resolve(input.filePath) === defaultA2AIdentityFile()
+  const isRoot = input.isRoot ?? process.geteuid?.() === 0
+  // Using another user's key as root would leave them files, and maybe a sealed key, that only root can open.
+  if (isRoot && isDefault && fs.statSync(os.homedir()).uid !== 0) throw new Error(`refusing to use ${filePath} as root, because the home folder belongs to another user. Run this as that user, or name a file with --identity-file. Nothing was changed.`)
+  const settled = readIdentityFile(filePath)
+  if (settled?.movedTo) return readMovedIdentity(sodium, filePath, settled)
+
+  const directory = path.dirname(filePath)
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 })
+  if (isRoot && !isDefault) return rootOwnedIdentity(sodium, filePath, settled)
+  return withFileLock(directory, path.basename(filePath), () => {
+    const file = readIdentityFile(filePath)
+    /* v8 ignore next -- only when another process moved the key between the first read and taking the lock @preserve */
+    if (file?.movedTo) return readMovedIdentity(sodium, filePath, file)
+    const slot = a2aKeySlot(isDefault ? "default" : path.join(fs.realpathSync(directory), path.basename(filePath)))
+    return keepInStore(sodium, slot, filePath, file)
+  })
 }
 
-function readA2AIdentityFile(sodium: Sodium, filePath: string): A2AIdentity {
-  const mode = fs.statSync(filePath).mode & 0o077
-  if (mode !== 0) throw new Error(`A2A identity file ${filePath} is readable by group or other; chmod 600 it`)
-  const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as { seed?: unknown }
-  if (typeof parsed.seed !== "string") throw new Error(`A2A identity file ${filePath} has no seed`)
-  return deriveIdentity(sodium, decodeSeed(parsed.seed))
+interface IdentityFile { did?: string; seed?: string; movedTo?: string }
+
+/** Null when there is no file. A file that holds neither a key nor where it went throws, so it is never minted over. */
+function readIdentityFile(filePath: string): IdentityFile | null {
+  if (!fs.existsSync(filePath)) return null
+  const { did, seed, movedTo } = JSON.parse(fs.readFileSync(filePath, "utf8")) as Record<string, unknown>
+  if (typeof seed === "string") {
+    if ((fs.statSync(filePath).mode & 0o077) !== 0) throw new Error(`A2A identity file ${filePath} is readable by group or other; chmod 600 it`)
+  } else if (typeof movedTo !== "string") throw new Error(`A2A identity file ${filePath} has no seed`)
+  return { ...(typeof did === "string" ? { did } : {}), ...(typeof seed === "string" ? { seed } : { movedTo: movedTo as string }) }
 }
 
-function mintA2AIdentityFile(sodium: Sodium, filePath: string): A2AIdentity {
-  const identity = deriveIdentity(sodium, mintSeed())
-  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 })
-  fs.writeFileSync(filePath, `${JSON.stringify({ version: 1, did: identity.did, seed: identity.seed }, null, 2)}\n`, { mode: 0o600 })
+function fileKey(sodium: Sodium, filePath: string, file: IdentityFile): A2AIdentity {
+  const identity = deriveIdentity(sodium, decodeSeed(file.seed!))
+  if (file.did !== undefined && file.did !== identity.did) throw new Error(`A2A identity file ${filePath} names ${file.did}, but its key makes ${identity.did}, so it may be damaged. Nothing was changed.`)
+  return identity
+}
+
+function readMovedIdentity(sodium: Sodium, filePath: string, file: IdentityFile): A2AFileIdentity {
+  const slot = a2aKeySlotAt(file.movedTo!)
+  if (!slot) throw new Error(`A2A identity file ${filePath} says its key is in ${file.movedTo}, which ouro can't read. Move it back to this machine's keychain with sense-a2a.`)
+  let stored: A2AIdentity | null = null
+  let problem: unknown
+  try {
+    const seed = slot.read()
+    stored = seed === null ? null : deriveIdentity(sodium, decodeSeed(seed))
+  } catch (error) {
+    problem = error
+  }
+  if (stored && (file.did === undefined || file.did === stored.did)) {
+    keepSpare(slot, stored)
+    return { ...stored, keptIn: slot.describe }
+  }
+  const spare = file.did === undefined ? null : readSpare(sodium, slot, file.did)
+  if (spare) {
+    const restored = !stored && !problem && putBack(slot, spare)
+    emitNervesEvent({ level: "warn", component: "channels", event: "channel.a2a_client_identity_spare_used", message: "the key store did not have the A2A client key; used the copy sealed to this machine", meta: { did: spare.did, store: slot.kind, restored } })
+    return { ...spare, keptIn: restored ? slot.describe : slot.spare!(spare.did).describe }
+  }
+  if (problem) throw problem
+  if (!stored) throw new Error(`A2A identity file ${filePath} says its key (${file.did}) is in ${slot.describe}, which has none now. No new key was made, because that would change this identity's DID. If the store is locked or out of this session's sight (as over SSH), unlock it or run where it is; if the key is gone for good, delete the file to start a new identity.`)
+  throw new Error(`A2A identity file ${filePath} is for ${file.did}, but ${slot.describe} holds ${stored.did}. Nothing was changed. Delete the file to use the stored key, or put the right key back in the store.`)
+}
+
+/** The sealed copy of `did`'s key, or null when there is none this machine can open. */
+function readSpare(sodium: Sodium, slot: A2AKeySlot, did: string): A2AIdentity | null {
+  try {
+    const seed = slot.spare?.(did).read()
+    return seed ? deriveIdentity(sodium, decodeSeed(seed)) : null
+  } catch (error) {
+    emitNervesEvent({ level: "warn", component: "channels", event: "channel.a2a_client_identity_spare_unreadable", message: "could not open the sealed copy of the A2A client key", meta: { reason: String(error) } })
+    return null
+  }
+}
+
+/** Seals a copy of the key in use, unless there is one. The key is already safe in its store, so a failure here only warns. */
+function keepSpare(slot: A2AKeySlot, identity: A2AIdentity): void {
+  const spare = slot.spare?.(identity.did)
+  if (!spare) return
+  try {
+    if (spare.read() === identity.seed) return
+  } catch {
+    // An unreadable copy is no use to anyone, so it is written again below.
+  }
+  try {
+    spare.write(identity.seed)
+  } catch (error) {
+    emitNervesEvent({ level: "warn", component: "channels", event: "channel.a2a_client_identity_spare_failed", message: "could not seal a second copy of the A2A client key; only the key store has it", meta: { did: identity.did, reason: String(error) } })
+  }
+}
+
+/** Gives an empty store its key back, for v2 and later runs. False when the store would not take it. */
+function putBack(slot: A2AKeySlot, identity: A2AIdentity): boolean {
+  try {
+    slot.add(identity.seed)
+    return slot.read() === identity.seed
+  } catch {
+    return false
+  }
+}
+
+/** Puts `identity` in `slot` unless the slot already has it. Reads it back, so the caller can let go of its own copy. */
+function addToSlot(sodium: Sodium, slot: A2AKeySlot, identity: A2AIdentity, from: string): void {
+  const stored = slot.read()
+  if (stored === null) slot.add(identity.seed)
+  const kept = deriveIdentity(sodium, decodeSeed(stored ?? slot.read() ?? ""))
+  if (kept.did !== identity.did) throw new Error(`${from} holds ${identity.did}, but ${slot.describe} already keeps ${kept.did}. Nothing was changed. Keep the key your peers know: delete the other copy, then run this again.`)
+}
+
+function keepInStore(sodium: Sodium, slot: A2AKeySlot, filePath: string, file: IdentityFile | null): A2AFileIdentity {
+  let stored: string | null
+  try {
+    stored = slot.read()
+  } catch (error) {
+    if (!file) throw error
+    // The store can't be reached, as over SSH with a locked keychain. The file still has the key, so use it and move it another time.
+    const identity = fileKey(sodium, filePath, file)
+    emitNervesEvent({ level: "warn", component: "channels", event: "channel.a2a_client_identity_not_moved", message: "could not reach the key store; the A2A client key is still in its plaintext file", meta: { did: identity.did, store: slot.kind, reason: String(error) } })
+    return { ...identity, keptIn: `plaintext file (${filePath}), until ${slot.describe} can be reached` }
+  }
+  const identity = file ? fileKey(sodium, filePath, file) : deriveIdentity(sodium, stored === null ? mintSeed() : decodeSeed(stored))
+  addToSlot(sodium, slot, identity, filePath)
+  keepSpare(slot, identity)
+  writeJsonAtomicSync(filePath, { version: 1, did: identity.did, movedTo: slot.describe, note: MOVED_NOTE })
   emitNervesEvent({
     component: "channels",
-    event: "channel.a2a_client_identity_minted",
-    message: "minted file-backed A2A client identity",
-    meta: { did: identity.did },
+    event: "channel.a2a_client_identity_kept",
+    message: "kept the A2A client key in this machine's key store",
+    meta: { did: identity.did, store: slot.kind, from: file ? "file" : stored === null ? "new" : "store" },
   })
-  return identity
+  return { ...identity, keptIn: slot.describe }
+}
+
+function rootOwnedIdentity(sodium: Sodium, filePath: string, file: IdentityFile | null): A2AFileIdentity {
+  const identity = file ? fileKey(sodium, filePath, file) : deriveIdentity(sodium, mintSeed())
+  if (!file) writeJsonAtomicSync(filePath, { version: 1, did: identity.did, seed: identity.seed })
+  return { ...identity, keptIn: `root-only file (${filePath})` }
+}
+
+/**
+ * Copies this agent's key from its vault to where v2's `sense-a2a --agent-name <agent>` looks, so the agent keeps its DID
+ * when it moves to v2. The vault keeps its copy.
+ */
+export async function copyA2AIdentityForV2(agentName: string, identity: A2AIdentity): Promise<string> {
+  const slot = a2aKeySlot(agentName)
+  if (slot.kind !== "macos-keychain" && slot.kind !== "linux-secret-service") throw new Error(`v2 reads A2A keys from the macOS Keychain or a Linux Secret Service, and this machine has neither working. Nothing was copied.`)
+  addToSlot(await ready(), slot, identity, `${agentName}'s vault`)
+  return slot.describe
 }

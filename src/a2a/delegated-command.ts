@@ -150,6 +150,30 @@ export function delegatedCommandNotice(input: { delegateName: string; text: stri
   return `Delegated command from you via ${input.delegateName}: "${excerpt}". If this wasn't you, say so here: it is on record, and the grant can be revoked.`
 }
 
+/**
+ * The most a relayed command may do, whatever the owner's own profile allows. A relay key can be copied or misused, so it
+ * reaches only what relays are for: media, house status, cares, follow-ups and steward-policy notes. Left out on purpose:
+ * restarts, deletions, shell, host execution, file and bundle writes, contacts, the agent's diary and settings, and
+ * messages to other people, and `ponder`, which hands its text to a private turn with the agent's full tools. A tool that isn't named here isn't delegable, so a new one is refused until someone decides.
+ */
+export const DELEGABLE_TOOLS: ReadonlySet<string> = new Set([
+  // Look things up.
+  "query_active_work", "query_cares", "list_recent_attachments", "read_file", "load_skill", "glob", "grep", "ls", "web_search", "fetch_url",
+  "search_facts", "consult_diary", "consult_notes", "get_friend_note", "session_summary", "query_session", "materialize_attachment", "describe_image",
+  // See how the house is doing.
+  "unraid_list_containers", "unraid_get_container_logs", "unraid_get_storage", "unraid_get_disks", "unraid_get_notifications", "unraid_get_system",
+  "unraid_check_services", "sanctuary_get_media_optimization", "sanctuary_search_media_catalog", "sanctuary_get_install_state",
+  "sanctuary_get_download_queue", "sanctuary_resume_download_queue", "house_sweep", "house_digest_send", "steward_policy_manage",
+  // Media. The write guard holds a relayed command to a friend's rung, so none of these deletes a library file or changes a quality profile.
+  // It may clear a dead download.
+  "media_search", "media_request", "media_request_status", "media_diagnose_and_fix", "media_chain_health", "media_play_or_resolve", "media_search_now",
+  "media_queue", "media_blocklist_stalled", "media_episodes", "media_monitor", "media_watch_history", "media_indexer_search", "media_release_search",
+  "media_release_grab", "media_blocklist", "media_manual_import", "media_quality_profile", "media_release_profile", "media_fill_missing",
+  // Follow up and answer.
+  "care_manage", "await_condition", "resolve_await", "cancel_await", "report_failure", "failure_reports", "rest", "observe", "settle",
+  "speak", "react", "set_reply_target", "send_file",
+])
+
 async function resolvePrincipal(store: FriendStore, profileId: string): Promise<FriendRecord | null> {
   const friends = await store.listAll?.() ?? []
   const matches = friends.filter((friend) => friend.capabilityProfileId === profileId
@@ -202,6 +226,7 @@ export async function admitDelegatedCommand(input: {
     ...createRelationshipAuthorizationEvaluator({
       friend: principal,
       registry,
+      onlyTools: DELEGABLE_TOOLS,
       requestId: input.commandId,
       requestPhase: "inbound",
       sessionEventId: `a2a-delegated:${input.commandId}`,

@@ -242,30 +242,3 @@ describe("sealChatMessage", () => {
       .rejects.toThrow(/sealed chat must not touch the mission store/)
   })
 })
-
-describe("loadOrMintA2AIdentityFile", () => {
-  it("mints a private key file once and reloads the same identity", async () => {
-    tmp = createTmpBundle({ agentName: `id-${Date.now()}-${Math.random().toString(36).slice(2, 10)}` })
-    const filePath = path.join(tmp.bundlesRoot, "keys", "client.json")
-    const minted = await loadOrMintA2AIdentityFile({ filePath, sodium })
-    expect(fs.statSync(filePath).mode & 0o777).toBe(0o600)
-    expect(fs.statSync(path.dirname(filePath)).mode & 0o777).toBe(0o700)
-    const reloaded = await loadOrMintA2AIdentityFile({ filePath })
-    expect(reloaded.did).toBe(minted.did)
-  })
-
-  it("refuses a key file readable by group or other", async () => {
-    tmp = createTmpBundle({ agentName: `id-${Date.now()}-${Math.random().toString(36).slice(2, 10)}` })
-    const filePath = path.join(tmp.bundlesRoot, "client.json")
-    await loadOrMintA2AIdentityFile({ filePath, sodium })
-    fs.chmodSync(filePath, 0o644)
-    await expect(loadOrMintA2AIdentityFile({ filePath, sodium })).rejects.toThrow(/readable by group or other/)
-  })
-
-  it("refuses a key file without a seed", async () => {
-    tmp = createTmpBundle({ agentName: `id-${Date.now()}-${Math.random().toString(36).slice(2, 10)}` })
-    const filePath = path.join(tmp.bundlesRoot, "client.json")
-    fs.writeFileSync(filePath, JSON.stringify({ version: 1 }), { mode: 0o600 })
-    await expect(loadOrMintA2AIdentityFile({ filePath, sodium })).rejects.toThrow(/has no seed/)
-  })
-})

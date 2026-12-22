@@ -159,6 +159,8 @@ export interface RelationshipAuthorizationEvaluator {
   readonly profileId?: string
   readonly authorizedContextScopes: readonly string[]
   readonly advertisedToolNames: readonly string[]
+  /** Another agent's key asked for this turn in the owner's name, as a relayed command or its follow-up. */
+  readonly relayed?: boolean
   readonly actor?: Readonly<{ friendId: string; trustLevel: TrustLevel; sessionEventId: string }>
   authorizeContext(scope: string): RelationshipAuthorizationResult
   authorizeTool(name: string, _args?: Record<string, string>): RelationshipAuthorizationResult
@@ -228,6 +230,8 @@ export function createRelationshipAuthorizationEvaluator(input: {
   registry: RelationshipCapabilityRegistry
   /** Optional internal turn profile; it can only reduce the Friend's durable relationship profile. */
   profileId?: string
+  /** Optional limit on tools for this turn; like `profileId`, it can only reduce. */
+  onlyTools?: ReadonlySet<string>
   requestId?: string
   requestPhase?: "inbound" | "follow_up"
   sessionEventId?: string
@@ -240,7 +244,7 @@ export function createRelationshipAuthorizationEvaluator(input: {
         id: turnProfile.id,
         version: turnProfile.version,
         contextScopes: turnProfile.contextScopes.filter((scope) => relationshipProfile.contextScopes.includes(scope)),
-        toolNames: turnProfile.toolNames.filter((name) => relationshipProfile.toolNames.includes(name)),
+        toolNames: turnProfile.toolNames.filter((name) => relationshipProfile.toolNames.includes(name) && (input.onlyTools?.has(name) ?? true)),
         effectScopes: turnProfile.effectScopes.filter((scope) => relationshipProfile.effectScopes.includes(scope)),
       }
     : undefined
@@ -260,6 +264,7 @@ export function createRelationshipAuthorizationEvaluator(input: {
     ...(profile ? { profileId: profile.id } : {}),
     authorizedContextScopes,
     advertisedToolNames,
+    ...(input.onlyTools ? { relayed: true } : {}),
     ...(input.sessionEventId ? { actor: { friendId: subject.friendId, trustLevel: subject.trustLevel, sessionEventId: input.sessionEventId } } : {}),
     authorizeContext: (scope) => evaluate({ kind: "context", scope }),
     authorizeTool: (name) => evaluate({ kind: "tool", name, ...(input.requestId ? { requestId: input.requestId, returnTargetFriendId: subject.friendId } : {}) }),

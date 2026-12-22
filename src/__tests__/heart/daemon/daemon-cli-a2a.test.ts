@@ -229,15 +229,33 @@ describe("ouro A2A client commands (identity + sealed message)", () => {
     expect(() => parseOuroCommand(["a2a", "message", "--to", "https://a/card", "--text", "hi", "--wat"])).toThrow(/Usage: ouro a2a message/)
   })
 
+  it("shows an agent's own DID, and copies its key for v2 only when asked", async () => {
+    const identity = await import("../../../a2a/identity")
+    const self = { did: "did:key:zAgent", seed: "never-printed" } as Awaited<ReturnType<typeof identity.loadSelfA2AIdentity>>
+    const load = vi.spyOn(identity, "loadSelfA2AIdentity").mockResolvedValue(self)
+    const copy = vi.spyOn(identity, "copyA2AIdentityForV2").mockResolvedValue("macos-keychain (service bot.ouro.a2a, account slugger)")
+    try {
+      expect(await runOuroCli(["a2a", "identity", "--agent", "slugger"], createMockDeps())).toBe("did: did:key:zAgent\nkey: slugger's vault")
+      expect(JSON.parse(await runOuroCli(["a2a", "identity", "--agent", "slugger", "--json"], createMockDeps()))).toEqual({ did: "did:key:zAgent", agent: "slugger", keptIn: "agent vault" })
+      expect(copy).not.toHaveBeenCalled()
+      expect(await runOuroCli(["a2a", "identity", "--agent", "slugger", "--copy-for-v2"], createMockDeps())).toContain("copied for v2 to: macos-keychain (service bot.ouro.a2a, account slugger)")
+      expect(JSON.parse(await runOuroCli(["a2a", "identity", "--agent", "slugger", "--copy-for-v2", "--json"], createMockDeps())).copiedTo).toContain("account slugger")
+      expect(load).toHaveBeenCalledWith({ agentName: "slugger" })
+    } finally { load.mockRestore(); copy.mockRestore() }
+    expect(() => parseOuroCommand(["a2a", "identity", "--copy-for-v2"])).toThrow(/Usage: ouro a2a identity/)
+    expect(() => parseOuroCommand(["a2a", "identity", "--agent", "slugger", "--identity-file", "/x"])).toThrow(/Usage: ouro a2a identity/)
+  })
+
   it("prints the client identity DID, minting the key file once", async () => {
     const dir = mkdtempSync(join(tmpdir(), "ouro-a2a-id-"))
     try {
       const identityFile = join(dir, "client.json")
       const text = await runOuroCli(["a2a", "identity", "--identity-file", identityFile], createMockDeps())
-      expect(text).toMatch(/^did: did:key:z\S+\nidentity file: /)
+      expect(text).toMatch(/^did: did:key:z\S+\nidentity file: .*\nkey: macos-keychain \(service bot\.ouro\.a2a, account /)
       const json = JSON.parse(await runOuroCli(["a2a", "identity", "--identity-file", identityFile, "--json"], createMockDeps()))
       expect(text).toContain(json.did)
       expect(json.identityFile).toBe(identityFile)
+      expect(text).toContain(`key: ${json.keptIn}`)
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

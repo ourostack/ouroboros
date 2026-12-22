@@ -445,7 +445,8 @@ fn run() -> Result<(), String> {
 
     let id_key = a.identity_id.unwrap_or_else(|| agent_name.clone());
     let store = key_store(a.keychain_service, a.plaintext_key_dir.as_deref(), &id_key)?;
-    let opened = open_identity(store.as_ref(), &id_key, None).map_err(|e| e.to_string())?;
+    let opened = open_identity(store.as_ref(), &id_key, v1_key_file(&id_key).as_deref())
+        .map_err(|e| e.to_string())?;
     let telemetry: Arc<dyn TelemetrySink> = Arc::new(StderrSink);
     report_custody(telemetry.as_ref(), &id_key, &opened);
     let mut cfg = A2AConfig::new(&agent_name, &listen, &public_url);
