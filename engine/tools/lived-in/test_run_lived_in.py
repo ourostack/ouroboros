@@ -955,6 +955,23 @@ class HelperTests(unittest.TestCase):
             recorded = json.loads((kept / "artifacts.json").read_text())
             self.assertEqual(set(recorded), {"bluebubbles", "model_requests"})
 
+    def test_a_file_removed_while_a_world_is_copied_is_left_out(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            world, kept = Path(tmp) / "world", Path(tmp) / "kept"
+            world.mkdir()
+            (world / "kept.txt").write_text("here")
+            wal = world / "desk.sqlite-wal"
+            wal.write_text("")
+
+            def closing(folder: str, names: list) -> list:
+                wal.unlink()
+                return []
+
+            shutil.copytree(world, kept, ignore=closing, copy_function=li._copy_if_there)
+            self.assertEqual([p.name for p in kept.iterdir()], ["kept.txt"])
+            with self.assertRaises(FileNotFoundError):
+                li._copy_if_there(str(world / "kept.txt"), str(world / "no-folder" / "x"))
+
     def test_a_missing_binary_is_named_with_the_build_command(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "ouro-v2").write_text("")

@@ -40,9 +40,12 @@ function fakeDesk(version = "9.9.1") {
   return { repo, commit, tree: git(repo, "rev-parse", "HEAD:plugins/desk") }
 }
 
+const LOCK = "engine/crates/ouro-daemon/desk.lock.json"
+
 function checkout(lock: Record<string, string>) {
   const root = temp("ouro-checkout-")
-  fs.writeFileSync(path.join(root, "desk.lock.json"), JSON.stringify(lock))
+  fs.mkdirSync(path.dirname(path.join(root, LOCK)), { recursive: true })
+  fs.writeFileSync(path.join(root, LOCK), JSON.stringify(lock))
   return root
 }
 
@@ -112,7 +115,7 @@ describe("desk-vendor", () => {
     const root = checkout({ ...base, commit: "1".repeat(40), tree: "2".repeat(40) })
     const result = updateLock(root, deps(temp("home-"), desk.repo))
     expect(result).toMatchObject({ previous: "9.9.1", version: "9.9.2", vendored: { source: "fetched" } })
-    expect(JSON.parse(fs.readFileSync(path.join(root, "desk.lock.json"), "utf8"))).toMatchObject({ commit: desk.commit, tree: desk.tree, version: "9.9.2" })
+    expect(JSON.parse(fs.readFileSync(path.join(root, LOCK), "utf8"))).toMatchObject({ commit: desk.commit, tree: desk.tree, version: "9.9.2" })
   })
 
   it("refuses to pin when the repository has no release branch", () => {
