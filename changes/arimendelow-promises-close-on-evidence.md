@@ -1,0 +1,1 @@
+- A promise can name what keeps it: `track_promise` takes `kept_by` on `open`, or `link` for a promise already open, with a desk card or a one-time scheduled task that sends to a chat. It closes by itself, with that as the evidence, once the card is done or the message is delivered. When a promise comes due with nothing set to keep it, the agent's heartbeat says so.

@@ -2,9 +2,12 @@
 
 pub(crate) mod fix;
 
-use crate::heart::obligations::{PROMISE_KINDS, due_ms};
+use crate::heart::obligations::{PROMISE_KINDS, due_ms, unkept};
 use crate::proprioception::now_board::read_now_board;
-use ouro_arc::{ArcStore, JobStatus, OwedChat, lifecycle_open, record_due_ms, record_time_ms};
+use ouro_arc::{
+    ArcStore, JobStatus, KIND_HABITS, OwedChat, extract_habit_status, lifecycle_open,
+    record_due_ms, record_time_ms,
+};
 use ouro_core::ModelExecutor;
 use ouro_mind::prompt::neutralize_turn_context_tags;
 use ouro_sense_host::host::{OWED_ORIENT_AFTER_MS, OWED_WINDOW_MS};
@@ -230,19 +233,25 @@ fn read_body(
     let (abandoned, unknown) = arc.failing_counts(day_ago)?;
     let chats = arc.owed_inbound(now.saturating_sub(OWED_WINDOW_MS))?;
     let streaks = fix::streaks(arc, root, &chats)?;
+    let heartbeat = session == "habit:heartbeat";
+    // Promises are the heartbeat's to follow up, so one habit hears of each; while none is active,
+    // any does.
+    let mine = heartbeat
+        || arc
+            .get_record(KIND_HABITS, "heartbeat")?
+            .is_none_or(|h| !extract_habit_status(&h.body).eq_ignore_ascii_case("active"));
     let mut due = Vec::new();
-    for kind in PROMISE_KINDS {
+    for kind in PROMISE_KINDS.into_iter().filter(|_| mine) {
         for r in arc.list(kind)? {
             if lifecycle_open(kind, &r.body) == Some(true)
                 && let Some(at) = due_ms(record_due_ms(&r.body), record_time_ms(&r.body))
                 && at <= now.saturating_add(DUE_IMMINENT_MS)
             {
-                due.push((at, kind, r.id));
+                due.push((at, kind, r.id, unkept(arc, root, &r.body)));
             }
         }
     }
     due.sort_unstable();
-    let heartbeat = session == "habit:heartbeat";
     let reading = Reading {
         running,
         abandoned,
@@ -265,7 +274,8 @@ struct Reading {
     unknown: u64,
     chats: Vec<OwedChat>,
     streaks: Vec<fix::Streak>,
-    due: Vec<(u64, &'static str, String)>,
+    /// When each promise is due, its kind and id, and why nothing is set to keep it.
+    due: Vec<(u64, &'static str, String, Option<String>)>,
     disk: Option<Disk>,
     expires: Option<u64>,
     now: u64,
@@ -334,13 +344,15 @@ impl Reading {
         }
         let mut still_due = Vec::new();
         let mut shown = 0;
-        for (at, kind, id) in &due {
+        for (at, kind, id, unkept) in &due {
             let overdue = *at <= now;
             let tag = key(&[
                 kind,
                 id,
                 &at.to_string(),
                 if overdue { "late" } else { "soon" },
+                // Heard again when what kept it falls through.
+                if unkept.is_some() { "unkept" } else { "" },
             ]);
             if (shown < 3 || last.open.contains(&tag)) && fresh(tag) {
                 shown += 1;
@@ -354,8 +366,12 @@ impl Reading {
                 } else {
                     "outward"
                 };
+                let unkept = unkept
+                    .as_deref()
+                    .map(|why| format!(", {why}"))
+                    .unwrap_or_default();
                 changes.add("promise", 1, format!("promise {when}"),
-                        format!("coming due: promise [{}] {when} — check {lane} obligations with arc_query, follow up, then update it with track_promise", label(id)));
+                        format!("coming due: promise [{}] {when}{unkept} — check {lane} obligations with arc_query, follow up, then update it with track_promise", label(id)));
             } else {
                 still_due.push(label(id));
             }
@@ -557,5 +573,45 @@ mod tests {
         read(day + 5);
         let body = read(day + 6);
         assert!(body.contains("1 unconfirmed sends in 24h"), "{body}");
+    }
+
+    #[test]
+    fn a_due_promise_is_told_once_to_the_heartbeat_and_again_if_its_work_falls_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open_bundle(dir.path()).unwrap();
+        let task = |status: &str| {
+            let body = serde_json::json!({"id": "tell", "title": "t", "prompt": "p",
+                "schedule": "1h", "enabled": true, "one_shot": true, "status": status,
+                "target_sense": "imessage", "target_conversation_id": "c"});
+            match arc.get_record("scheduled_tasks", "tell").unwrap() {
+                Some(old) => arc.cas_update("scheduled_tasks", "tell", old.generation, &body),
+                None => arc.put_record("scheduled_tasks", "tell", &body),
+            }
+            .unwrap();
+        };
+        task("active");
+        let promise = serde_json::json!({"content": "x", "status": "pending",
+            "dueAt": "2026-12-19", "keptBy": "tell"});
+        arc.put_record("obligations", "p1", &promise).unwrap();
+        let now = ouro_arc::parse_iso8601_utc_ms("2026-12-20T12:00:00Z").unwrap();
+        let told = |session: &str| {
+            body_sense(&arc, dir.path(), &[], session, None, now)
+                .unwrap()
+                .contains("coming due: promise [p1] overdue")
+        };
+        // With no heartbeat to run, whichever habit runs hears it.
+        assert!(told("habit:other"));
+        let paused = serde_json::json!({"status": "paused"});
+        let put = arc.put_record(KIND_HABITS, "heartbeat", &paused).unwrap();
+        assert!(told("habit:another"));
+        let active = serde_json::json!({"status": "active"});
+        arc.cas_update(KIND_HABITS, "heartbeat", put, &active)
+            .unwrap();
+        assert!(!told("habit:third"));
+        assert!(told("habit:heartbeat"));
+        assert!(!told("habit:heartbeat"));
+        task("undelivered");
+        assert!(told("habit:heartbeat"));
+        assert!(!told("habit:heartbeat"));
     }
 }

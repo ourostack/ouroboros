@@ -599,6 +599,20 @@ fn user_home_dir() -> Option<PathBuf> {
     })
 }
 
+/// The desks holding the agent's cards: its bundle's own, then each folder `agent.json` names
+/// under `desks`.
+pub fn desk_roots(bundle_root: &Path) -> Vec<PathBuf> {
+    let agent: Value = std::fs::read(bundle_root.join("agent.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_slice(&raw).ok())
+        .unwrap_or_default();
+    let named = agent["desks"].as_object().into_iter().flatten();
+    let home = user_home_dir();
+    std::iter::once(bundle_root.join("desk"))
+        .chain(named.filter_map(|(_, dir)| expand_tilde(dir.as_str()?, home.as_deref())))
+        .collect()
+}
+
 /// Expands a leading `~`, `~/...`, or `~\...` against `home`. Rejects `~user` forms and NUL bytes.
 pub fn expand_tilde(raw: &str, home: Option<&Path>) -> Option<PathBuf> {
     let trimmed = raw.trim();

@@ -235,6 +235,68 @@ fn open_promises_lead_the_friend_context_and_notes_are_never_injected() {
 }
 
 #[test]
+fn a_promise_is_linked_to_the_work_that_keeps_it_and_closes_when_that_is_done() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::new(dir.path());
+    let card = |status: &str| {
+        let dir = h.root.join("desk/site/launch");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("task.md"),
+            format!("---\nstatus: {status}\nupdated: 2026-12-10\n---\n"),
+        )
+        .unwrap();
+    };
+    card("processing");
+    let open = |kept_by: Value| {
+        json!({"action": "open", "friend": "Jordan", "promise": "Say when the site is live",
+               "kept_by": kept_by})
+    };
+    let bare = h.ok("track_promise", open(Value::Null));
+    assert!(bare["kept_by"].as_str().unwrap().contains("`link`"));
+    assert_eq!(
+        h.ok("track_promise", open(json!("site/launch")))["kept_by"],
+        "site/launch"
+    );
+    let refused = h
+        .call("track_promise", open(json!("site/lunch")))
+        .unwrap_err();
+    assert!(
+        refused.contains("site/lunch is not a card on any of my desks")
+            && refused.contains("list_scheduled_tasks"),
+        "{refused}"
+    );
+
+    let link = |id: &Value| json!({"action": "link", "id": id, "kept_by": "site/launch"});
+    let id = &bare["id"];
+    assert_eq!(h.ok("track_promise", link(id))["kept_by"], "site/launch");
+    let stored = |id: &Value| {
+        h.store
+            .get_record(KIND_OBLIGATIONS, id.as_str().unwrap())
+            .unwrap()
+            .unwrap()
+            .body
+    };
+    assert_eq!(stored(id)["keptBy"], "site/launch");
+    assert_eq!(stored(id)["status"], "pending");
+
+    // Linking to work already done closes the promise there and then, with that as its evidence.
+    card("done");
+    assert_eq!(h.ok("track_promise", link(id))["as"], "done");
+    assert_eq!(
+        stored(id)["latestNote"],
+        "card site/launch done, updated 2026-12-10"
+    );
+    let closed = h.call("track_promise", link(id)).unwrap_err();
+    assert!(closed.contains("is not open"), "{closed}");
+    // Work done before the promise was made cannot be what keeps it.
+    let late = h
+        .call("track_promise", open(json!("site/launch")))
+        .unwrap_err();
+    assert!(late.contains("before this promise was made"), "{late}");
+}
+
+#[test]
 fn closed_promises_and_concerns_never_resurface_as_open() {
     let dir = tempfile::tempdir().unwrap();
     let h = Harness::new(dir.path());

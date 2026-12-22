@@ -910,8 +910,9 @@ impl BackgroundScheduler {
     }
 
     /// At most once an hour, deletes week-old shell overflow logs and cuts oversized log files
-    /// in `state/` ([`crate::heart::upkeep`]), and closes promises a week past due and deletes long
-    /// closed ones ([`crate::heart::obligations`]), so nothing the bundle leaves behind grows forever.
+    /// in `state/` ([`crate::heart::upkeep`]), closes promises whose work is done or that are a
+    /// week past due, and deletes long closed ones ([`crate::heart::obligations`]), so nothing the
+    /// bundle leaves behind grows forever.
     fn sweep_state(&self) {
         const EVERY_MS: u64 = 60 * 60 * 1000;
         let now_ms = self.daemon.clock().now_ms();
@@ -943,6 +944,7 @@ impl BackgroundScheduler {
                     .attr("overflow_removed", swept.overflow_removed as u64)
                     .attr("logs_cut", swept.logs_cut as u64)
                     .attr("bytes_freed", swept.bytes_freed)
+                    .attr("promises_kept", promises.kept.len() as u64)
                     .attr("promises_lapsed", promises.lapsed.len() as u64)
                     .attr("promises_pruned", promises.pruned as u64)
                     .attr("intentions_lapsed", promises.intentions_lapsed as u64),
