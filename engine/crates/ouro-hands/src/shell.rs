@@ -454,7 +454,7 @@ impl ToolExecutor for ShellTools {
             }
         });
         let mut shell_description = format!(
-            "Run a shell command in the sandboxed workspace. In the foreground it returns exit code, stdout and stderr; output over {} per stream is cut and saved in the file `full_output` names. With background true it returns a job_id that survives restarts. With wake_on it runs in the background and wakes you when it exits or prints a matching line, spending no turn while it waits: use it instead of polling. Optional cwd and timeout_ms (at most 600000). Network access and writes outside the workspace are denied unless agent.json allows them.",
+            "Run a shell command in the sandboxed workspace. In the foreground it returns exit code, stdout and stderr; output over {} per stream is cut and saved in the file `full_output` names. With background true it returns a job_id that survives restarts. With wake_on it runs in the background and wakes you when it exits or prints a matching line, spending no turn while it waits: use it instead of polling. Optional cwd and timeout_ms (at most 600000). Temp files go in $TMPDIR; /tmp is closed. Network access and writes outside the workspace are denied unless agent.json allows them.",
             size(self.spec.limits.max_capture_bytes)
         );
         if let Some(note) = self.owner_execution_note() {
