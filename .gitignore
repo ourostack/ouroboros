@@ -17,3 +17,4 @@ packages/mailbox-ui/
 
 # Ouroboros v2 Rust engine build output.
 /engine/target
+*.profraw

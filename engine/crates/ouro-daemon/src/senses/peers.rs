@@ -217,7 +217,8 @@ fn wake(daemon: &Daemon, peer: &Peer, why: &str, tailnet: Option<bool>) -> std::
     Ok(())
 }
 
-/// Fetches a peer's agent card. A card that names another agent's DID is not this peer's answer.
+/// Fetches a peer's agent card. A card that names another agent's DID is not this peer's answer,
+/// and neither is one whose sense says its daemon is gone.
 pub fn probe_card(peer: &Peer) -> Result<Value, String> {
     let answer = ureq::get(&peer.card_url).timeout(PROBE_TIMEOUT).call();
     let text = answer.map_err(|e| e.to_string())?.into_string();
@@ -225,6 +226,9 @@ pub fn probe_card(peer: &Peer) -> Result<Value, String> {
         .map_err(|e| format!("its agent card is not JSON: {e}"))?;
     match card["did"].as_str() {
         Some(did) if did != peer.did => Err(format!("another agent answers there ({did})")),
+        _ if card["metadata"]["ouro"]["daemonAnswers"] == false => {
+            Err("its a2a sense answers there, and its daemon does not".into())
+        }
         _ => Ok(card),
     }
 }
