@@ -412,6 +412,11 @@ fn real(spec: &SandboxSpec) -> Option<Sandbox> {
     sb.select(spec).ok().map(|_| sb)
 }
 
+fn run(sb: &Sandbox, spec: &SandboxSpec, cwd: &Path, cmd: &[&str]) -> RunOutput {
+    let cmd = CommandSpec::new(cmd[0], &cmd[1..], cwd);
+    sb.run(spec, &cmd, &CancelToken::default(), None).unwrap()
+}
+
 #[test]
 fn real_host_confines_reads_and_writes() {
     let work = tempfile::tempdir().unwrap();
@@ -433,39 +438,18 @@ fn real_host_confines_reads_and_writes() {
         assert_eq!(err.code(), "sandbox_unavailable");
         return;
     };
-    let cancel = CancelToken::default();
-    let ok = sb
-        .run(
-            &spec,
-            &CommandSpec::new("sh", &["-c", "echo hi > ok.txt && cat ok.txt"], work.path()),
-            &cancel,
-            None,
-        )
-        .unwrap();
+    let run = |cmd: &[&str]| run(&sb, &spec, work.path(), cmd);
+    let ok = run(&["sh", "-c", "echo hi > ok.txt && cat ok.txt"]);
     assert_eq!(ok.exit_code, Some(0), "{ok:?}");
     assert!(ok.stdout.contains("hi"));
     let path = secret.path().join("s.txt");
-    let read = sb
-        .run(
-            &spec,
-            &CommandSpec::new("cat", &[path.to_str().unwrap()], work.path()),
-            &cancel,
-            None,
-        )
-        .unwrap();
+    let read = run(&["cat", path.to_str().unwrap()]);
     assert_ne!(read.exit_code, Some(0), "outside read must fail: {read:?}");
-    let write = sb
-        .run(
-            &spec,
-            &CommandSpec::new(
-                "sh",
-                &["-c", &format!("echo x > {}/leak", secret.path().display())],
-                work.path(),
-            ),
-            &cancel,
-            None,
-        )
-        .unwrap();
+    let write = run(&[
+        "sh",
+        "-c",
+        &format!("echo x > {}/leak", secret.path().display()),
+    ]);
     assert_ne!(write.exit_code, Some(0));
     assert!(!secret.path().join("leak").exists());
 }
@@ -484,16 +468,9 @@ fn real_host_runs_homebrew_tools_but_never_writes_the_prefix() {
         .writes(work.path())
         .network(NetworkScope::Deny);
     let Some(sb) = real(&spec) else { return };
-    let cancel = CancelToken::default();
+    let run = |cmd: &[&str]| run(&sb, &spec, work.path(), cmd);
     let prefix_text = prefix.to_str().unwrap();
-    let list = sb
-        .run(
-            &spec,
-            &CommandSpec::new("ls", &[prefix_text], work.path()),
-            &cancel,
-            None,
-        )
-        .unwrap();
+    let list = run(&["ls", prefix_text]);
     assert_eq!(
         list.exit_code,
         Some(0),
@@ -503,14 +480,7 @@ fn real_host_runs_homebrew_tools_but_never_writes_the_prefix() {
     // A tool installed with Homebrew runs: its binary and the libraries it links are read from
     // the prefix.
     if let Some(tool) = installed_homebrew_tool() {
-        let version = sb
-            .run(
-                &spec,
-                &CommandSpec::new(tool.to_str().unwrap(), &["--version"], work.path()),
-                &cancel,
-                None,
-            )
-            .unwrap();
+        let version = run(&[tool.to_str().unwrap(), "--version"]);
         assert_eq!(
             version.exit_code,
             Some(0),
@@ -520,14 +490,7 @@ fn real_host_runs_homebrew_tools_but_never_writes_the_prefix() {
     }
 
     let probe = prefix.join(format!(".ouro-sandbox-probe-{}", std::process::id()));
-    let write = sb
-        .run(
-            &spec,
-            &CommandSpec::new("touch", &[probe.to_str().unwrap()], work.path()),
-            &cancel,
-            None,
-        )
-        .unwrap();
+    let write = run(&["touch", probe.to_str().unwrap()]);
     let leaked = probe.exists();
     let _ = std::fs::remove_file(&probe);
     assert_ne!(
@@ -611,4 +574,41 @@ fn macos_seatbelt_enforces_filesystem_and_network() {
         native.guarantees.contains(&Guarantee::LoopbackNetwork),
         "{native:?}"
     );
+}
+
+/// From a folder it cannot write, where Apple's bash has no fallback for a heredoc's temp file.
+/// `x=$(cat <<EOF)` hides that failure behind exit code 0, so each case checks the text.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_shells_write_heredocs_and_their_own_streams_from_a_read_only_folder() {
+    let temp = tempfile::tempdir().unwrap();
+    let spec = net_deny().temp_dir(temp.path());
+    let sb = real(&spec).expect("macOS enforces the profile");
+    let sh = |shell: &str, script: &str| run(&sb, &spec, Path::new("/usr"), &[shell, "-c", script]);
+    for shell in ["/bin/sh", "/bin/bash", "/bin/zsh"] {
+        for (script, stdout, stderr) in [
+            ("cat <<EOF\nhi\nEOF", "hi\n", ""),
+            ("x=$(cat <<EOF\nhi\nEOF\n); echo \"[$x]\"", "[hi]\n", ""),
+            ("cat <<<hi", "hi\n", ""),
+            ("echo hi | tee /dev/stderr", "hi\n", "hi\n"),
+            ("echo hi >/dev/stdout; echo no >/dev/fd/2", "hi\n", "no\n"),
+        ] {
+            let out = sh(shell, script);
+            assert_eq!(
+                (out.exit_code, out.stdout.as_str(), out.stderr.as_str()),
+                (Some(0), stdout, stderr),
+                "{shell}: {script}"
+            );
+        }
+    }
+    let id = std::process::id();
+    for (make, path) in [
+        ("touch", format!("/var/tmp/ouro-{id}")),
+        ("touch", format!("/tmp/sh-thd-{id}")),
+        ("ln -s /etc/hosts", format!("/var/tmp/sh-thd-{id}")),
+    ] {
+        let out = sh("/bin/sh", &format!("{make} {path}"));
+        assert_ne!(out.exit_code, Some(0), "{path} must stay closed");
+        assert!(!Path::new(&path).exists());
+    }
 }
