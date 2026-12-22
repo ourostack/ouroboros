@@ -702,7 +702,10 @@ fn a_turn_waiting_for_its_session_is_stopped_before_it_reaches_the_model() {
     started.recv_timeout(PATIENCE).unwrap();
     // Its stream is open, so the daemon has it, waiting behind the first for the session.
     let second = stream("the second job");
-    assert_eq!(client.cancel_turn("busy").unwrap()["cancelled"], true);
+    assert_eq!(
+        client.cancel_turn("busy").unwrap()["summary"],
+        "Stopping the turn in session `busy` at its current step, and the 1 turn waiting behind it."
+    );
     for turn in [first, second] {
         let events = turn.join().unwrap();
         let last = events.last().unwrap();

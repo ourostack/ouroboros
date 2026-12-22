@@ -3,6 +3,7 @@
 use crate::diagnostics::{Diagnostic, RepairActor, Severity, codes};
 use crate::fsutil::{join_rel, list_files_recursive, read_dir_names, read_text};
 use crate::migration::{EXTRACTED_VERTICALS, agent_json_diagnostics};
+use crate::scheduler_settings::{SchedulerSettings, parse_scheduler};
 use ouro_core::policy::OwnerExecution;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -162,6 +163,8 @@ pub struct AgentConfig {
     /// Opt-in automatic provider fallback; `None` when absent or disabled.
     pub provider_fallback: Option<Value>,
     pub desks: BTreeMap<String, Value>,
+    /// How long a turn nobody waits on may stand still (`scheduler` in `agent.json`).
+    pub scheduler: SchedulerSettings,
 }
 
 impl AgentConfig {
@@ -459,6 +462,7 @@ const READ_KEYS: &[&str] = &[
     "vault",
     "desks",
     "presence",
+    "scheduler",
     "sync",
     "mcpServers",
     "integrations",
@@ -1074,6 +1078,7 @@ impl Bundle {
                 .and_then(Value::as_object)
                 .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
                 .unwrap_or_default(),
+            scheduler: parse_scheduler(&obj, &mut diagnostics),
         };
         diagnostics.extend(agent_json_diagnostics(&obj, &name, &root));
         diagnostics.extend(unread_key_diagnostics(&obj));
