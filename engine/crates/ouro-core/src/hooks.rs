@@ -1104,7 +1104,7 @@ fn run_command(
             && let Ok(read) = stdout.try_recv()
         {
             if let Err(why) = read {
-                stop(&mut child);
+                stop_process_group(&mut child);
                 return Err(Failure::failed(why));
             }
             early = Some(read);
@@ -1113,13 +1113,13 @@ fn run_command(
             Ok(Some(status)) => break status,
             Ok(None) => {}
             Err(e) => {
-                stop(&mut child);
+                stop_process_group(&mut child);
                 return Err(Failure::failed(format!("cannot wait for `{command}`: {e}")));
             }
         }
         let now = Instant::now();
         if now >= deadline {
-            stop(&mut child);
+            stop_process_group(&mut child);
             return Err(Failure::timed_out(format!(
                 "timed out after {timeout_ms} ms"
             )));
@@ -1180,21 +1180,21 @@ fn read_pipe<R: Read + Send + 'static>(pipe: Option<R>, cap: usize, strict: bool
     rx
 }
 
-/// Kills the hook and everything it started, then reaps it.
-fn stop(child: &mut Child) {
+/// Stops a child launched with [`own_process_group`] and everything it started, then reaps it.
+pub fn stop_process_group(child: &mut Child) {
     kill_group(child.id());
     let _ = child.kill();
     let _ = child.wait();
 }
 
 #[cfg(unix)]
-fn own_process_group(cmd: &mut Command) {
+pub fn own_process_group(cmd: &mut Command) {
     use std::os::unix::process::CommandExt;
     cmd.process_group(0);
 }
 
 #[cfg(not(unix))]
-fn own_process_group(_cmd: &mut Command) {}
+pub fn own_process_group(_cmd: &mut Command) {}
 
 /// Kills the process group a hook leads (unix) or its process tree (Windows).
 #[cfg(unix)]
