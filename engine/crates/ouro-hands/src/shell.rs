@@ -3,7 +3,7 @@
 //! Everyone else's run in `ouro-sandbox`; when the host cannot enforce the profile the tool returns
 //! the typed refusal and runs nothing.
 
-use crate::fs::{contain, reach};
+use crate::fs::{Access, Place, contain, reach};
 use crate::jobs::{JobManager, mode};
 use ouro_arc::JobRecord;
 use ouro_core::exec::MAX_SHELL_TIMEOUT_MS;
@@ -45,13 +45,13 @@ fn size(bytes: usize) -> String {
 fn if_blocked() -> Value {
     json!({
         "by": "the shell sandbox",
-        "why": "only Family turns (the owner and their family) run outside it; this one reaches the workspace, system files, and no network or keychain",
-        "fix": "work inside the workspace without the network, or have the owner ask in their own chat",
+        "why": "only Family turns (the owner and their family) run outside it; this one reads the workspace and system files, writes what in the workspace isn't the owner's (such as `habits`, `hooks.json` and `friends`), and has no network or keychain",
+        "fix": "write to $TMPDIR or a workspace folder that isn't the owner's, without the network; use `schedule_task` for work that repeats; or have the owner ask in their own chat",
     })
 }
 
 pub struct ShellTools {
-    workspace: PathBuf,
+    place: Place,
     spec: SandboxSpec,
     sandbox: Arc<Sandbox>,
     jobs: Arc<JobManager>,
@@ -62,18 +62,18 @@ pub struct ShellTools {
 }
 
 impl ShellTools {
-    /// `spec` is the sandbox profile commands below Family trust run under; the workspace is added to its read
-    /// and write scope.
+    /// `spec` is the sandbox profile commands below Family trust run under. The workspace
+    /// is added to its read scope, and to its write scope less what is the owner's in the bundle.
     pub fn new(
-        workspace: impl Into<PathBuf>,
+        place: impl Into<Place>,
         spec: SandboxSpec,
         sandbox: Arc<Sandbox>,
         jobs: Arc<JobManager>,
     ) -> Self {
-        let workspace = workspace.into();
-        let spec = spec.reads(&workspace).writes(&workspace);
+        let place = place.into();
+        let spec = spec.reads(&place.root);
         Self {
-            workspace,
+            place,
             spec,
             sandbox,
             jobs,
@@ -116,7 +116,10 @@ impl ShellTools {
                 ..SandboxSpec::unsandboxed("owner")
             }
         } else {
-            self.spec.clone()
+            let writes = self.place.guest_writes();
+            writes
+                .into_iter()
+                .fold(self.spec.clone(), SandboxSpec::writes)
         }
     }
 
@@ -136,9 +139,9 @@ impl ShellTools {
             .filter(|s| !s.trim().is_empty())
             .ok_or("`command` (non-empty string) is required")?;
         let cwd = match a.get("cwd").and_then(Value::as_str) {
-            Some(c) => ouro_sandbox::canonical(&reach(&self.workspace, c, trust)?)
+            Some(c) => ouro_sandbox::canonical(&reach(&self.place, c, trust, Access::Read)?)
                 .map_err(|e| format!("`cwd` {c}: {e}"))?,
-            None => self.workspace.canonicalize().map_err(|e| e.to_string())?,
+            None => self.place.root.canonicalize().map_err(|e| e.to_string())?,
         };
         let mut spec = self.effective_spec(trust);
         if let Some(ms) = a.get("timeout_ms").and_then(Value::as_u64) {
@@ -239,8 +242,8 @@ impl ShellTools {
             std::fs::write(path, clean.as_bytes()).ok()?;
         }
         let saved = measure_saved_output(&text, &clean, cap);
-        let resolved = contain(&self.workspace, &path.to_string_lossy()).ok()?;
-        let root = self.workspace.canonicalize().ok()?;
+        let resolved = contain(&self.place.root, &path.to_string_lossy()).ok()?;
+        let root = self.place.root.canonicalize().ok()?;
         let rel = resolved
             .strip_prefix(&root)
             .ok()?

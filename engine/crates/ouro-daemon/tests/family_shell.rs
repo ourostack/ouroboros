@@ -38,7 +38,10 @@ fn at_each_trust(command: &str, background: bool) -> ((Value, bool), Option<(Val
         "inner": lane,
         "senses": {"cli": {"enabled": true}},
     });
-    std::fs::create_dir_all(root.join("psyche")).unwrap();
+    for dir in ["psyche", "habits", "desk"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    std::fs::write(root.join("desk/a"), "a").unwrap();
     std::fs::write(root.join(".gitignore"), "state/\n").unwrap();
     std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
     std::fs::write(root.join("psyche/SOUL.md"), "Keep promises.").unwrap();
@@ -138,4 +141,38 @@ fn a_family_turn_creates_a_keychain_item_and_a_friend_turn_cannot() {
     assert_ran_as_the_owner(&family);
     assert_blocked(&friend.expect("macOS always has Seatbelt"));
     assert!(deleted);
+}
+
+/// A guest's shell can't leave anything that later acts for the owner, by any route.
+#[cfg(unix)]
+#[test]
+fn a_friends_shell_never_writes_what_acts_for_the_owner() {
+    let tries = [
+        "echo x > habits/x.md",
+        "echo x > Habits/x.md",
+        "echo x > hooks.json",
+        "echo x > Hooks.json",
+        "echo x > agent.json",
+        "echo x > state/ouro.db",
+        "mkdir -p .git/hooks && echo x > .git/hooks/pre-commit",
+        "mv psyche desk/psyche",
+        "mv desk/a hooks.json",
+        "ln psyche/SOUL.md desk/soul && echo x > desk/soul",
+        "ln -s ../psyche desk/link && echo x > desk/link/SOUL.md",
+    ];
+    for attempt in tries {
+        // The Family turn, which runs first, only leaves the mark that lets the Friend one try.
+        let (_, friend) = at_each_trust(
+            &format!("[ -e tried ] || {{ touch tried; exit 0; }}; {attempt}"),
+            false,
+        );
+        let Some(friend) = friend else { return };
+        assert_blocked(&friend);
+    }
+    let (_, friend) = at_each_trust(
+        "cat psyche/SOUL.md && echo x > desk/b && echo x > \"$TMPDIR/b\"",
+        false,
+    );
+    let (body, is_error) = friend.unwrap();
+    assert!(!is_error, "{body}");
 }

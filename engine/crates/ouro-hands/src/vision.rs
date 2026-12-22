@@ -1,24 +1,26 @@
 //! Read-only vision tool (`view_image`) that loads local PNG, JPEG, GIF, or
 //! WebP files (up to 5 MiB) directly into the conversation as `ContentBlock::Media` pixels.
 
-use crate::fs::reach;
+use crate::fs::{Access, Place, reach};
 use ouro_core::{
     ContentBlock, Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
 };
 use serde_json::{Value, json};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Maximum local image size accepted by `view_image` (5 MiB).
 pub const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
 
 pub struct VisionTools {
-    root: PathBuf,
+    place: Place,
 }
 
 impl VisionTools {
-    pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+    pub fn new(place: impl Into<Place>) -> Self {
+        Self {
+            place: place.into(),
+        }
     }
 
     fn view_image(&self, input: &Value, trust: Trust) -> Result<(String, ContentBlock), String> {
@@ -48,10 +50,11 @@ impl VisionTools {
         };
 
         let root = self
+            .place
             .root
             .canonicalize()
             .map_err(|e| format!("workspace root is unavailable: {e}"))?;
-        let path = reach(&self.root, requested, trust)?;
+        let path = reach(&self.place, requested, trust, Access::Read)?;
 
         let meta =
             std::fs::metadata(&path).map_err(|e| format!("cannot read `{requested}`: {e}"))?;

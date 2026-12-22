@@ -94,3 +94,72 @@ fn a_leading_tilde_is_the_home_folder() {
     let friend = run(&fs, Trust::Friend, "read_file", missing).content;
     assert!(friend.contains("outside the workspace"), "{friend}");
 }
+
+/// A bundle's habits, hooks, friends and the like act for the owner, so a guest reads them only.
+#[test]
+fn a_guest_never_writes_what_acts_for_the_owner() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path().canonicalize().unwrap();
+    let (bundle, repo) = (home.join("a.ouro"), home.join("repo"));
+    for dir in [bundle.join("habits"), bundle.join("desk"), repo.clone()] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(bundle.join("agent.json"), "{}").unwrap();
+    let place = |root: &Path| Place {
+        root: root.into(),
+        bundle: bundle.clone(),
+    };
+    let write = |root: &Path, trust, path: &str| {
+        let patch = format!("*** Begin Patch\n*** Add File: {path}\n+x\n*** End Patch");
+        let patched = run(
+            &PatchTools::new(place(root)),
+            trust,
+            "apply_patch",
+            json!({"patch": patch}),
+        );
+        let input = json!({"path": path, "content": "x"});
+        let written = run(&FsTools::new(place(root)), trust, "write_file", input);
+        assert_eq!(
+            patched.is_error, written.is_error,
+            "{path}: {}",
+            patched.content
+        );
+        written
+    };
+    for path in [
+        "agent.json",
+        "habits/x.md",
+        "Habits/x.md",
+        "habit\u{17f}/x.md",
+        "friends/me.json",
+        ".git/hooks/pre-commit",
+        "psyche/TACIT.md",
+        "state/ouro.db",
+        "desk/../habits/x.sh",
+    ] {
+        let refused = write(&bundle, Trust::Friend, path);
+        assert!(refused.is_error, "{path}");
+        assert!(refused.content.contains("Fix: "), "{}", refused.content);
+        let nested = format!("a.ouro/{path}");
+        assert!(write(&home, Trust::Friend, &nested).is_error, "{nested}");
+    }
+    // These don't exist yet, and a disk that ignores case would take either spelling.
+    for path in ["hooks.json", "Hooks.json", "HOO\u{212a}S.JSON"] {
+        assert!(write(&bundle, Trust::Friend, path).is_error, "{path}");
+    }
+    let config = json!({"path": "agent.json"});
+    let read = run(
+        &FsTools::new(place(&bundle)),
+        Trust::Friend,
+        "read_file",
+        config,
+    );
+    assert!(!read.is_error, "{}", read.content);
+    for path in ["desk/a.md", "new/a.md", "state/tmp/a.txt"] {
+        let done = write(&bundle, Trust::Friend, path);
+        assert!(!done.is_error, "{path}: {}", done.content);
+    }
+    // An editor's repository has folders by these names too, and they are only folders.
+    assert!(!write(&repo, Trust::Friend, "tools/a.sh").is_error);
+    assert!(!write(&bundle, Trust::Family, "habits/x.md").is_error);
+}
