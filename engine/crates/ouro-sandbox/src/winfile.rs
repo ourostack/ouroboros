@@ -1,4 +1,5 @@
-//! What a Windows file is, read from the file itself, and removing exactly that file.
+//! What a Windows file is, read from the file itself, removing exactly that socket file, and
+//! whether a process is provably gone.
 //!
 //! Windows marks an AF_UNIX socket file only by its reparse tag, and stable Rust reads neither
 //! that tag nor a file's identity. The daemon's sense socket needs both: to take over only a
@@ -10,7 +11,9 @@ use std::io;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
-use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, HANDLE,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_DISPOSITION_FLAG_DELETE,
     FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
@@ -18,6 +21,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileAttributeTagInfo,
     FileDispositionInfo, FileDispositionInfoEx, FileIdInfo, GetFileInformationByHandleEx,
     SetFileInformationByHandle,
+};
+use windows_sys::Win32::System::Threading::{
+    GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
 /// `IO_REPARSE_TAG_AF_UNIX` (winnt.h).
@@ -108,11 +114,13 @@ fn dispose<T>(file: &File, class: i32, info: &T) -> bool {
     ok != 0
 }
 
-/// Removes the file at `path` only if it is still `expected`, checked and deleted through one
-/// handle, so nothing put at the path in between is touched. `Ok(false)` when it is another file.
-pub fn remove_windows_file(path: &Path, expected: &WindowsFile) -> io::Result<bool> {
+/// Removes the AF_UNIX socket file at `path` only if it is still `expected`, checked and deleted
+/// through one handle, so nothing put at the path in between is touched. `Ok(false)` when it is
+/// another file, or not an AF_UNIX socket whatever `expected` says.
+pub fn remove_windows_socket(path: &Path, expected: &WindowsFile) -> io::Result<bool> {
     let file = open(path, DELETE | FILE_READ_ATTRIBUTES)?;
-    if facts(&file)? != *expected {
+    let found = facts(&file)?;
+    if !found.af_unix_socket || found != *expected {
         return Ok(false);
     }
     // POSIX semantics free the name at once; a volume without them deletes on close.
@@ -129,4 +137,55 @@ pub fn remove_windows_file(path: &Path, expected: &WindowsFile) -> io::Result<bo
         return Err(io::Error::last_os_error());
     }
     Ok(true)
+}
+
+/// What can be proven about a Windows process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowsProcess {
+    /// It exists and has not exited, or it exists and may not be inspected.
+    Running,
+    /// No process has this id, or the one that had it has exited.
+    Gone,
+    /// Not a process id, or the check itself failed.
+    Unknown,
+}
+
+/// `STILL_ACTIVE`: the exit code a running process reports.
+const STILL_ACTIVE: u32 = 0x103;
+
+/// Whether the process `pid` is running, gone, or can't be told.
+pub fn windows_process(pid: u32) -> WindowsProcess {
+    // Windows process ids are non-zero multiples of four; any other number names no process.
+    if pid == 0 || pid % 4 != 0 {
+        return WindowsProcess::Unknown;
+    }
+    // SAFETY: OpenProcess takes plain values and returns either null or a handle this function
+    // owns and closes below.
+    #[allow(unsafe_code)]
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        let code = io::Error::last_os_error().raw_os_error();
+        return if code == i32::try_from(ERROR_INVALID_PARAMETER).ok() {
+            WindowsProcess::Gone
+        } else if code == i32::try_from(ERROR_ACCESS_DENIED).ok() {
+            WindowsProcess::Running
+        } else {
+            WindowsProcess::Unknown
+        };
+    }
+    let mut exit = 0u32;
+    // SAFETY: `handle` is the open process handle from above, and `exit` is a writable u32.
+    #[allow(unsafe_code)]
+    let ok = unsafe { GetExitCodeProcess(handle, &mut exit) };
+    // SAFETY: `handle` is open and owned here, and is not used again.
+    #[allow(unsafe_code)]
+    unsafe {
+        CloseHandle(handle);
+    }
+    match (ok != 0, exit) {
+        // A process that exited with this very code reads as running: never a false `Gone`.
+        (true, STILL_ACTIVE) => WindowsProcess::Running,
+        (true, _) => WindowsProcess::Gone,
+        (false, _) => WindowsProcess::Unknown,
+    }
 }

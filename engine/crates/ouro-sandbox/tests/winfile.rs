@@ -1,7 +1,7 @@
 //! The Windows file facts the sense socket relies on, read from real files on a Windows runner.
 #![cfg(windows)]
 
-use ouro_sandbox::{remove_windows_file, windows_file};
+use ouro_sandbox::{WindowsProcess, remove_windows_socket, windows_file, windows_process};
 
 #[test]
 fn a_windows_file_is_told_by_its_own_id_and_tag() {
@@ -32,7 +32,7 @@ fn a_windows_file_is_told_by_its_own_id_and_tag() {
 }
 
 #[test]
-fn only_the_file_that_was_read_is_removed() {
+fn only_the_socket_that_was_read_is_removed() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("s.sock");
     drop(uds_windows::UnixListener::bind(&path).unwrap());
@@ -41,12 +41,34 @@ fn only_the_file_that_was_read_is_removed() {
     // Another file now at the path is kept.
     std::fs::remove_file(&path).unwrap();
     std::fs::write(&path, "someone's").unwrap();
-    assert!(!remove_windows_file(&path, &first).unwrap());
+    assert!(!remove_windows_socket(&path, &first).unwrap());
+    // A file that isn't a socket is kept even when its own id is given.
+    let regular = windows_file(&path).unwrap();
+    assert!(!remove_windows_socket(&path, &regular).unwrap());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "someone's");
 
-    // The file that was read is removed, and its name is free at once.
+    // The socket that was read is removed, and its name is free at once.
+    std::fs::remove_file(&path).unwrap();
+    drop(uds_windows::UnixListener::bind(&path).unwrap());
     let second = windows_file(&path).unwrap();
-    assert!(remove_windows_file(&path, &second).unwrap());
+    assert!(remove_windows_socket(&path, &second).unwrap());
     assert!(std::fs::symlink_metadata(&path).is_err());
     std::fs::write(&path, "again").unwrap();
+}
+
+#[test]
+fn a_process_is_gone_only_when_windows_says_so() {
+    assert_eq!(windows_process(std::process::id()), WindowsProcess::Running);
+    let mut child = std::process::Command::new("cmd")
+        .args(["/C", "exit 0"])
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    child.wait().unwrap();
+    // Waited for and its handle closed: the id names no running process.
+    drop(child);
+    assert_eq!(windows_process(pid), WindowsProcess::Gone);
+    for not_a_pid in [0, 7] {
+        assert_eq!(windows_process(not_a_pid), WindowsProcess::Unknown);
+    }
 }

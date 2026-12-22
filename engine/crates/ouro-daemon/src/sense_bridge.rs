@@ -490,27 +490,14 @@ fn made_file(path: &Path) -> Option<Made> {
         .filter(|file| file.af_unix_socket)
 }
 
-/// The sense socket's file id, which the daemon records beside its path in `state/daemon.json`
-/// so a later daemon can tell that very file from any other (Windows only; Unix needs none).
-pub(crate) fn sense_socket_id(path: Option<&str>) -> Option<String> {
-    #[cfg(windows)]
-    {
-        made_file(Path::new(path?)).map(|file| file.id_text())
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = path;
-        None
-    }
-}
-
 /// Removes a sense socket file at `path` that a dead daemon of this bundle left, so `up` can
 /// bind again after a crash or a power loss. Only on Windows, where `bind` refuses anything at
 /// the path (Unix's `bind` takes a stale socket over itself), and only when all of these hold:
 /// the file is an AF_UNIX socket; this bundle's `state/daemon.json` reads cleanly, names this
-/// agent, and records exactly this path and this file's id; the process check sees this process
-/// and not that daemon's; nothing answers on the socket. The delete goes through a handle that
-/// still shows that id. Anything else, an error included, leaves the file where it is.
+/// agent, and records exactly this path and this file's id; Windows reports that daemon's
+/// process gone (not running, and not unknown); nothing answers on the socket. The delete goes
+/// through a handle that still shows that socket's id. Anything else, an error included, leaves
+/// the file where it is.
 pub fn clear_dead_sense_socket(daemon: &Daemon, path: &Path) -> bool {
     #[cfg(windows)]
     {
@@ -523,8 +510,7 @@ pub fn clear_dead_sense_socket(daemon: &Daemon, path: &Path) -> bool {
         let recorded = desc.agent == daemon.bundle().agent.name
             && desc.sense_socket.as_deref() == Some(&*path.to_string_lossy())
             && desc.sense_socket_id.as_deref() == Some(found.id_text().as_str());
-        // A process check that can't see this process can't see that one is gone either.
-        let gone = ouro_sandbox::is_alive(std::process::id()) && !ouro_sandbox::is_alive(desc.pid);
+        let gone = ouro_sandbox::windows_process(desc.pid) == ouro_sandbox::WindowsProcess::Gone;
         if !found.af_unix_socket || !recorded || !gone {
             return false;
         }
@@ -532,7 +518,7 @@ pub fn clear_dead_sense_socket(daemon: &Daemon, path: &Path) -> bool {
             Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {}
             _ => return false,
         }
-        if !matches!(ouro_sandbox::remove_windows_file(path, &found), Ok(true)) {
+        if !matches!(ouro_sandbox::remove_windows_socket(path, &found), Ok(true)) {
             return false;
         }
         EchoSink::stderr(daemon.telemetry_sink(), Level::Warn).emit(
@@ -722,6 +708,19 @@ impl SenseSocketServer {
         &self.host
     }
 
+    /// The id of the socket file this server bound, as `state/daemon.json` records it so a later
+    /// daemon can remove exactly that file after this one dies (Windows only; Unix needs none).
+    pub fn socket_id(&self) -> Option<String> {
+        #[cfg(windows)]
+        {
+            self.made.as_ref().map(ouro_sandbox::WindowsFile::id_text)
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
     /// Stops accepting and removes the socket file this server made, never a newer daemon's or
     /// anything else put at its path since.
     pub fn stop(&mut self) {
@@ -738,7 +737,7 @@ impl SenseSocketServer {
             }
             #[cfg(windows)]
             if let Some(made) = &self.made {
-                let _ = ouro_sandbox::remove_windows_file(&self.path, made);
+                let _ = ouro_sandbox::remove_windows_socket(&self.path, made);
             }
         }
     }

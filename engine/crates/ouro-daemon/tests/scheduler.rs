@@ -1335,6 +1335,7 @@ fn control_server_autostarts_background_scheduler_and_stops_cleanly_on_drop() {
             write_descriptor: false,
             default_lane: LaneName::Outward,
             sense_socket: None,
+            sense_socket_id: None,
         },
     )
     .unwrap();

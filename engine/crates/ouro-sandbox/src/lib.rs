@@ -57,7 +57,9 @@ pub use seccomp::{
 pub use spec::*;
 pub use stop::{note_foreground, stop_foreground, stop_if_told, stop_left_behind, watch_for_stop};
 #[cfg(windows)]
-pub use winfile::{WindowsFile, remove_windows_file, windows_file};
+pub use winfile::{
+    WindowsFile, WindowsProcess, remove_windows_socket, windows_file, windows_process,
+};
 
 #[cfg(target_os = "linux")]
 pub use landlock::abi_version as landlock_abi_version;

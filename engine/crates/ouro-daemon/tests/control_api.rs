@@ -376,6 +376,7 @@ fn control_api_enforces_auth_serves_all_routes_composed_ui_and_live_websocket() 
             write_descriptor: true,
             default_lane: LaneName::Outward,
             sense_socket: None,
+            sense_socket_id: None,
         },
     )
     .unwrap();
@@ -799,6 +800,7 @@ fn companion_wire_contract_actions_and_responses_work_end_to_end() {
             write_descriptor: false,
             default_lane: LaneName::Outward,
             sense_socket: None,
+            sense_socket_id: None,
         },
     )
     .unwrap();
@@ -1227,6 +1229,7 @@ fn sense_socket_proactive_send_message_tool_and_control_api_work_end_to_end() {
             write_descriptor: true,
             default_lane: LaneName::Outward,
             sense_socket: Some(sock_path.to_string_lossy().into_owned()),
+            sense_socket_id: sock_server.socket_id(),
         },
     )
     .unwrap();
@@ -1559,6 +1562,7 @@ fn sense_socket_left_by_a_crash() {
             write_descriptor: true,
             default_lane: LaneName::Outward,
             sense_socket: Some(sock_path.to_string_lossy().into_owned()),
+            sense_socket_id: server.socket_id(),
         },
     )
     .unwrap();
@@ -1751,6 +1755,8 @@ fn a_windows_daemon_removes_only_its_own_dead_sense_socket() {
     kept("another agent's record");
     record(std::process::id(), &path, &stale.id_text());
     kept("a live process");
+    record(7, &path, &stale.id_text());
+    kept("a pid no process can have");
     record(
         dead,
         &path,

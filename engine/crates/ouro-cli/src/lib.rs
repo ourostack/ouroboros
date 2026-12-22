@@ -1881,6 +1881,9 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
                 write_descriptor: true,
                 default_lane: lane,
                 sense_socket: sense_socket_str,
+                sense_socket_id: sense_socket_server
+                    .as_ref()
+                    .and_then(SenseSocketServer::socket_id),
             },
         ) {
             Ok(s) => s,
