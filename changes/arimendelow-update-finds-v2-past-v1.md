@@ -1,0 +1,1 @@
+`ouro-v2 update` finds the newest v2 release again when v1's more frequent releases fill the first page GitHub lists. Before, it said "no published `v2-*` GitHub Releases found" and installed nothing, even with v2-alpha.49 published; now it looks the newest `v2-*` tag up by name, skipping a tag whose release isn't published yet.
