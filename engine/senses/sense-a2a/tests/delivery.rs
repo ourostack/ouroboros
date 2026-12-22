@@ -604,7 +604,9 @@ fn a_message_carries_the_board_only_to_a_peer_it_is_for_and_only_a_known_peers_i
     alice.sense.handler().set_board_file(file.clone());
     let board = json!({"cards": [{"id": "home/boat", "next": "Book it"}]});
     let leave = |to: &[String]| {
-        std::fs::write(&file, json!({"to": to, "board": board}).to_string()).unwrap();
+        let boards: serde_json::Map<_, _> =
+            to.iter().map(|did| (did.clone(), board.clone())).collect();
+        std::fs::write(&file, json!({"boards": boards}).to_string()).unwrap();
     };
 
     // No file yet, then one that is for Bob alone. He doesn't have Alice in his peers file.

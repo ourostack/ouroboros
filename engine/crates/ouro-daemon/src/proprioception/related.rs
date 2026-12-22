@@ -11,11 +11,12 @@
 //! it, so a person isn't left with a plan that was dropped.
 
 use crate::proprioception::now_board::View;
-use crate::proprioception::peer_board::{Row, boards};
+use crate::proprioception::peer_board::{Row, boards, is_agent};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{ContentBlock, Message, Role, Trust};
 use ouro_mind::bundle::desk_roots;
 use ouro_mind::now::NEWS_PREFIX;
+use ouro_mind::now::ago;
 use ouro_mind::prompt::neutralize_turn_context_tags;
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -72,6 +73,8 @@ pub(crate) struct Desk {
     folders: BTreeMap<String, PathBuf>,
     /// The peers' cards that are not on these desks, as they were when each last wrote.
     peers: Vec<Theirs>,
+    /// The people each peer serves, by the peer's friend id.
+    pub(crate) serves: BTreeMap<String, Vec<String>>,
     /// How many cards use each word.
     used_by: HashMap<String, usize>,
 }
@@ -79,7 +82,8 @@ pub(crate) struct Desk {
 /// A card on a peer's board.
 struct Theirs {
     who: String,
-    at_ms: u64,
+    /// How old its board is and when it last wrote.
+    age: String,
     /// The peer is who this chat is with, so its whole board is shown here.
     here: bool,
     row: Row,
@@ -159,7 +163,7 @@ fn split(text: &str) -> impl Iterator<Item = String> + '_ {
 pub(super) fn people(friends: &[FriendRecord]) -> Vec<String> {
     friends
         .iter()
-        .filter(|f| f.trust_level == Trust::Family && f.kind.as_deref() != Some("agent"))
+        .filter(|f| f.trust_level == Trust::Family && !is_agent(f))
         .filter_map(|f| f.name.split_whitespace().next().map(str::to_string))
         .collect()
 }
@@ -317,25 +321,37 @@ impl Card {
 impl Desk {
     /// The cards `view`'s turn may see, when only Family reads its chat: every desk's, and those
     /// on the peers' boards.
-    pub(crate) fn seen_by(view: &View<'_>) -> Option<Self> {
+    pub(crate) fn seen_by(view: &View<'_>, now_ms: u64) -> Option<Self> {
         view.whole.then(|| {
             let people = people(&BundleFriends::new(view.bundle_root).records());
             let folders = cards_in(view.bundle_root);
             let mut peers = Vec::new();
+            let mut serves = BTreeMap::new();
             for board in boards(view) {
                 let here = view.friend_id == Some(&board.friend_id);
+                let ago = |at_ms| ago(now_ms.saturating_sub(at_ms));
+                let age = format!(
+                    "from {} ({} ago; its last message was {} ago)",
+                    ouro_arc::format_iso8601_utc(board.at_ms),
+                    ago(board.at_ms),
+                    ago(board.heard_ms)
+                );
+                serves.insert(board.friend_id, board.serves);
                 let new = board.rows.into_iter();
                 peers.extend(
                     new.filter(|row| !folders.contains_key(&row.id))
                         .map(|row| Theirs {
                             who: board.who.clone(),
-                            at_ms: board.at_ms,
+                            age: age.clone(),
                             here,
                             row,
                         }),
                 );
             }
-            Self::of(folders, peers, &people)
+            Self {
+                serves,
+                ..Self::of(folders, peers, &people)
+            }
         })
     }
 
@@ -354,6 +370,7 @@ impl Desk {
             cards,
             folders,
             peers,
+            serves: BTreeMap::new(),
             used_by,
         }
     }
@@ -502,10 +519,10 @@ impl Desk {
         let theirs = self.peers.iter().filter_map(|t| {
             let row = &t.row;
             let worked_with = named.contains(&row.id);
-            let at = ouro_arc::format_iso8601_utc(t.at_ms);
             let heading = format!(
-                "{}'s board when it wrote at {at}; look, and say so if you see something:",
-                clean(&t.who)
+                "{}'s board {}; look, and say so if you see something:",
+                clean(&t.who),
+                t.age
             );
             if closed(&row.status) {
                 let now = clean(&format!("{} is now {}", row.id, row.status));

@@ -1985,8 +1985,17 @@ fn from_peer(d: &Daemon, id: &str, did: &str, peer: bool, cards: serde_json::Val
 }
 
 fn know_peer(root: &Path, trust: &str) {
-    let record = json!({"id": "friend-peer", "name": "Biscuit", "kind": "agent",
-        "trustLevel": trust, "externalIds": [{"provider": "a2a", "externalId": PEER}]});
+    know_peer_as(root, trust, &[PEER]);
+}
+
+/// An older record has no `kind`; the DID says it is an agent.
+fn know_peer_as(root: &Path, trust: &str, dids: &[&str]) {
+    let ids: Vec<_> = dids
+        .iter()
+        .map(|did| json!({"provider": "a2a", "externalId": did}))
+        .collect();
+    let record = json!({"id": "friend-peer", "name": "Biscuit",
+        "trustLevel": trust, "externalIds": ids});
     write(root, "friends/friend-peer.json", &record.to_string());
 }
 
@@ -2021,15 +2030,15 @@ fn a_family_agent_gets_the_cards_i_am_working_on_with_what_people_said_there() {
     asked(&d, OWNER_CHAT, Trust::Family, "hi");
     let left: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
-    assert_eq!(left["to"], json!([PEER]));
-    let mut cards = left["board"]["cards"].as_array().unwrap().clone();
+    let mut cards = left["boards"][PEER]["cards"].as_array().unwrap().clone();
     cards.sort_by_key(|c| c["id"].to_string());
     assert_eq!(cards.len(), 2, "{left}");
     assert_eq!(
         cards[0],
         json!({"id": "home/boat", "title": "Card boat", "status": "processing",
                "next": "Book the boat.", "waiting": ["| pay | blocked |"],
-               "said": ["Pat: \"no boats before noon please\"."]})
+               "said": []}),
+        "nobody's words before the peer says whom it serves"
     );
     assert_eq!(cards[1]["status"], "done");
 
@@ -2075,7 +2084,7 @@ fn a_peers_board_shows_in_its_chat_and_its_cards_come_up_where_they_matter() {
     let row = "- sea/ferry: Charter the ferry tonight | deposit | blocked |";
 
     let seen = peer_chat("hello");
-    assert!(seen.contains("Biscuit's board when it wrote at "), "{seen}");
+    assert!(seen.contains("Biscuit's board from ") && seen.contains("its last message was"));
     assert!(seen.contains(row), "{seen}");
     assert!(
         !seen.contains("sea/quiet") && !seen.contains("Stale"),
@@ -2108,4 +2117,112 @@ fn a_peers_board_shows_in_its_chat_and_its_cards_come_up_where_they_matter() {
     );
     from_peer(&d, "4", PEER, false, cards("Buy a yacht", "processing"));
     assert!(!peer_chat("hm").contains("yacht"));
+}
+
+/// Only the words of people both agents serve cross, and nothing else on the line they are on.
+#[test]
+fn a_board_quotes_only_people_the_peer_serves_too_and_is_written_only_when_something_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let person = |name: &str, trust: &str, id: &str| {
+        let record = json!({"id": format!("friend-{id}"), "name": name, "kind": "human",
+            "trustLevel": trust, "externalIds": [{"provider": "imessage-handle", "externalId": id}]});
+        write(
+            &root,
+            &format!("friends/friend-{id}.json"),
+            &record.to_string(),
+        );
+    };
+    person("Noor Vale", "family", "noor@example.com");
+    person("Ines Vale", "family", "ines@example.com");
+    person("Kit One", "family", "kit1@example.com");
+    person("Kit Two", "friend", "kit2@example.com");
+    know_peer(&root, "family");
+    let card = "---\ntitle: 'Boat'\nstatus: processing\n---\n\n\
+        - Noor, 08:10Z: \"no boats before noon\"; Omar said \"my bonus was cut\".\n\
+        - Omar to Noor: \"please keep this quiet\"\n\
+        - Noor said \"yes to that\" and Omar said \"I am leaving soon\".\n\
+        - Ines: \"only the peer's people\"\n\
+        - Kit: \"which Kit is this\"\n\
+        - Noor: \"this quote never closes, says Omar\n";
+    write(&root, "desk/home/boat/task.md", card);
+    let d = Daemon::open(&root).unwrap();
+    let mark = |id: &str| {
+        use sha2::Digest;
+        format!("{:x}", sha2::Sha256::digest(id))
+    };
+    let send = |id: &str, did: &str, board: serde_json::Value| {
+        let payload = json!({"sense_id": "a2a", "params": {
+            "conversation_id": did, "transport": "a2a", "sender_external_id": did,
+            "content_blocks": [{"kind": "text", "text": "hi"}],
+            "transport_meta": {"peer": true, "board": board},
+        }});
+        let event = InboundEvent {
+            transport: "a2a",
+            idempotency_key: &format!("a2a:{id}"),
+            payload: &payload,
+        };
+        let arc = d.arc_store().unwrap();
+        arc.record_inbound(&event, d.clock().now_ms()).unwrap();
+    };
+    send(
+        "1",
+        PEER,
+        json!({"cards": [], "serves": [mark("noor@example.com"), mark("kit1@example.com")]}),
+    );
+    let file = root.join("state/senses/a2a/board.json");
+    let left = || -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap()
+    };
+    asked(&d, OWNER_CHAT, Trust::Family, "hi");
+    let board = left()["boards"][PEER].clone();
+    assert_eq!(
+        board["cards"][0]["said"],
+        json!(["Noor: \"no boats before noon\"", "Noor: \"yes to that\""])
+    );
+    let serves = board["serves"].as_array().unwrap();
+    assert!(serves.contains(&json!(mark("ines@example.com"))));
+    assert!(!serves.contains(&json!(mark("kit2@example.com"))));
+
+    // Nothing changed, so nothing is written, until a card does.
+    write(&root, "state/senses/a2a/board.json", "{}");
+    asked(&d, OWNER_CHAT, Trust::Family, "hi");
+    assert_eq!(left(), json!({}));
+    write(&root, "desk/home/boat/log.md", "Paid.\n");
+    asked(&d, OWNER_CHAT, Trust::Family, "hi");
+    assert_eq!(left()["boards"][PEER]["cards"][0]["id"], "home/boat");
+}
+
+/// A friend has one board however many DIDs it signs as, and a DID it no longer has shows none.
+#[test]
+fn a_peer_that_changed_its_key_has_one_board_the_newest() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let d = Daemon::open(&root).unwrap();
+    const REKEYED: &str = "did:key:z6MkRekeyed";
+    let card = |slug: &str| {
+        json!([{"id": format!("sea/{slug}"), "title": slug, "status": "processing",
+                "next": format!("Look after the {slug}"), "waiting": [], "said": []}])
+    };
+    let peer_chat = |chat: &str| {
+        let model = Recording(Mutex::new(Vec::new()));
+        let mut req = TurnRequest::new(chat, "hello");
+        req.trust = Trust::Family;
+        req.friend_id = Some("friend-peer".into());
+        d.run_turn(&req, &model).unwrap();
+        turn_context(&model.0.into_inner().unwrap()[0])
+    };
+    from_peer(&d, "1", PEER, true, card("ferry"));
+    know_peer_as(&root, "family", &[PEER, REKEYED]);
+    assert!(peer_chat("a2a:one").contains("sea/ferry"));
+    from_peer(&d, "2", REKEYED, true, card("lighthouse"));
+    let seen = peer_chat("a2a:both");
+    assert!(seen.contains("sea/lighthouse") && !seen.contains("sea/ferry"));
+    // Only the keys on the friend's record count.
+    know_peer_as(&root, "family", &[PEER]);
+    let seen = peer_chat("a2a:two");
+    assert!(seen.contains("sea/ferry") && !seen.contains("sea/lighthouse"));
+    know_peer_as(&root, "family", &[REKEYED]);
+    let seen = peer_chat("a2a:three");
+    assert!(seen.contains("sea/lighthouse") && !seen.contains("sea/ferry"));
 }

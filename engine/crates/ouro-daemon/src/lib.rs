@@ -640,6 +640,8 @@ pub struct Daemon {
     instructions: Arc<str>,
     clock: Arc<dyn Clock>,
     redactor: Arc<SecretRedactor>,
+    /// The board last left for this agent's Family peers.
+    board_left: Mutex<peer_board::Left>,
     sink: Arc<surface_usage::LedgerSink>,
     /// Probed lazily on first tool/doctor use so cold daemon boot stays fast.
     sandbox: OnceLock<Arc<Sandbox>>,
@@ -1835,6 +1837,7 @@ impl Daemon {
             instructions: STATIC_INSTRUCTIONS.into(),
             clock,
             redactor,
+            board_left: Mutex::default(),
             sink: Arc::clone(&sink),
             sandbox: OnceLock::new(),
             credentials,
@@ -4925,7 +4928,12 @@ impl Daemon {
         };
         // What the agent's desk already says about this, read once for the whole turn.
         let desk = (req.transport.as_deref() != Some("subagent"))
-            .then(|| Desk::seen_by(&self.view(req, &shared.arc, &req.session)))
+            .then(|| {
+                Desk::seen_by(
+                    &self.view(req, &shared.arc, &req.session),
+                    self.clock.now_ms(),
+                )
+            })
             .flatten();
         let topic = Topic::opening(&user_message, &history);
         let related = desk
@@ -5018,7 +5026,14 @@ impl Daemon {
             if self.checkpoint_history(&req.session, &stored(looped.saved(history)), &history_gen) {
                 let view = self.view(req, &shared.arc, &req.session);
                 view.saved(self.clock.now_ms());
-                peer_board::publish(&view, self.clock.now_ms(), &self.redactor);
+                let serves = desk.as_ref().map(|desk| &desk.serves);
+                peer_board::publish(
+                    &view,
+                    self.clock.now_ms(),
+                    &self.redactor,
+                    serves,
+                    &self.board_left,
+                );
             }
         };
         let mut news = |history: &[Message]| {
@@ -5476,7 +5491,7 @@ impl Daemon {
         // Not steering, which would skip the call that was just approved.
         let mut waiting =
             outbound_record::waiting_guidance(self.bundle().root(), &req.session, &history);
-        let desk = Desk::seen_by(&view);
+        let desk = Desk::seen_by(&view, self.clock.now_ms());
         let mut news = |history: &[Message]| {
             let mut news = std::mem::take(&mut waiting);
             let said = view.news(self.clock.now_ms());
