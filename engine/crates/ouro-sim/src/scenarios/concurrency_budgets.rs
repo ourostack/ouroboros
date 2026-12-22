@@ -12,6 +12,7 @@
 use crate::prng::SimRng;
 use crate::scenarios::{
     ClosureRunner, SignalRecorder, WAIT_TIMEOUT, check, connect_sense, fail_err, friend, inbound,
+    wait_for_replies,
 };
 use crate::{Scenario, ScenarioReport, SimFailure};
 use ouro_arc::ArcStore;
@@ -36,17 +37,8 @@ use ouro_sense_sdk::Capabilities;
 use serde_json::json;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex, PoisonError};
-use std::time::Duration;
 
 const SCENARIO: Scenario = Scenario::ConcurrentTurnsSubagentBudgets;
-
-fn wait_for_replies(
-    expected: usize,
-    mut wait_outbound: impl FnMut(usize, Duration) -> bool,
-) -> bool {
-    // FIFO turns each journal their own reply. Bound a stall, not the sum of those writes.
-    (1..=expected).all(|n| wait_outbound(n, WAIT_TIMEOUT))
-}
 
 struct SubagentToolsMock {
     secret_tool_runs: AtomicUsize,
