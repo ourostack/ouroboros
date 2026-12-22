@@ -85,8 +85,9 @@ impl Default for SchedulerConfig {
 /// The key of the turn `session` runs for the occurrence due at `due_ms`: the key of the one a
 /// restart cut off when there is one, so that turn goes on even if its due time has moved.
 fn occurrence_key(arc: &ArcStore, session: &str, due_ms: u64) -> String {
-    let cut_off = arc.cut_off_turn(session).ok().flatten();
-    cut_off.unwrap_or_else(|| format!("{session}:{due_ms}"))
+    let cut_off = arc.cut_off_turns(session).unwrap_or_default();
+    let newest = cut_off.into_iter().next().map(|(key, _)| key);
+    newest.unwrap_or_else(|| format!("{session}:{due_ms}"))
 }
 
 /// Whether the habit or scheduled task that turn `key` ran for will run again. `None` when the
