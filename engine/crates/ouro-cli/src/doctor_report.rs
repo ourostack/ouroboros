@@ -96,23 +96,29 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: 
         }
         data["sync"] = sync;
     }
-    let home = crate::user_home_dir();
-    if let Some(copies) = crate::copies::report(
-        daemon.bundle().root(),
-        &daemon.bundle().agent.name,
-        home.as_deref(),
-        daemon.clock().now_ms(),
-    ) {
-        if histories_lines(&copies).iter().any(|l| !l.ok) {
-            data["ok"] = json!(false);
-        }
-        data["histories"] = copies;
-    }
     if let Some(memory) = crate::memory::read() {
         data["memory"] = memory;
     }
     let status = crate::live_client_for(daemon.bundle().root())
         .and_then(|(_, c)| crate::live_status(&c).ok().or_else(|| c.health().ok()));
+    // Only `/health` says how long it has been up.
+    let up_ms = status.as_ref().map(|_| {
+        crate::live_client_for(daemon.bundle().root())
+            .and_then(|(_, c)| c.health().ok()?["uptime_ms"].as_u64())
+            .unwrap_or(u64::MAX)
+    });
+    if let Some(copies) = crate::copies::report(
+        daemon.bundle().root(),
+        &daemon.bundle().agent.name,
+        crate::user_home_dir().as_deref(),
+        daemon.clock().now_ms(),
+        up_ms,
+    ) {
+        if conversations_lines(&copies).iter().any(|l| !l.ok) {
+            data["ok"] = json!(false);
+        }
+        data["conversations"] = copies;
+    }
     if let Some(mut copies) =
         ouro_daemon::heart::copies::report(daemon.bundle().root(), daemon.clock().now_ms())
     {
@@ -381,10 +387,10 @@ fn sync_line(sync: &Value) -> Line {
     line("sync", crate::sync::says(sync))
 }
 
-/// A `histories` line for each other machine the agent runs on.
-fn histories_lines(copies: &Value) -> Vec<Line> {
+/// A `conversations` line for each other machine the agent runs on.
+fn conversations_lines(copies: &Value) -> Vec<Line> {
     let all = copies.as_array().into_iter().flatten();
-    all.map(|c| line("histories", crate::copies::says(c)))
+    all.map(|c| line("conversations", crate::copies::says(c)))
         .collect()
 }
 
@@ -667,7 +673,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     }
     let detached = data["detached_turns"].as_array().unwrap_or(&empty);
     out.extend(detached.iter().map(detached_line));
-    out.extend(histories_lines(&data["histories"]));
+    out.extend(conversations_lines(&data["conversations"]));
 
     // A send with no receipt is already red on its sense's line; one problem, one red line.
     let sends_on_a_sense = sense_codes.contains(&"sense_sends_unconfirmed");

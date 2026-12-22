@@ -10,7 +10,7 @@ use crate::ax::{OutcomeBuilder, Postcondition};
 use crate::doctor_fleet::{Member, fleet_path, read_fleet, remote_command, ssh_args};
 use crate::{EXIT_ERROR, ExecResult, TOOL_NAME, refused};
 use ouro_daemon::Daemon;
-use ouro_daemon::heart::{git::run_until, histories};
+use ouro_daemon::heart::{git, histories};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::Read;
@@ -39,10 +39,21 @@ pub(crate) fn give(daemon: &Daemon, stdin: &mut dyn Read) -> ExecResult {
             "" => Ok(HashMap::new()),
             have => serde_json::from_str(have).map_err(|e| format!("stdin: {e}")),
         })
-        .and_then(|have| histories::give(daemon, &have));
+        .map_err(|e| {
+            let fix = format!(
+                "send a JSON object of session ids and digests, or nothing for every session: `{TOOL_NAME} {COMMAND} --json </dev/null`"
+            );
+            (e, fix)
+        })
+        .and_then(|have| {
+            let fix = format!("run `{TOOL_NAME} doctor` on this machine and repair what it names");
+            histories::give(daemon, &have).map_err(|e| (e, fix))
+        });
     match given {
         Ok(given) => {
-            let said = format!("{} differ from what that copy has", given.len());
+            let n = given.len();
+            let s = if n == 1 { " differs" } else { "s differ" };
+            let said = format!("{n} conversation{s} from what the other machine has");
             let mut out = OutcomeBuilder::done(COMMAND, &said);
             out.postcondition = Postcondition {
                 checked: true,
@@ -52,25 +63,23 @@ pub(crate) fn give(daemon: &Daemon, stdin: &mut dyn Read) -> ExecResult {
             out.data = Some(json!({"sessions": given}));
             ExecResult::Outcome {
                 outcome: Box::new(out),
-                text: format!("{said}; --json has them"),
+                text: format!("{said}; add `--json` to get them"),
             }
         }
-        Err(problem) => refused(Box::new(OutcomeBuilder::failed(
+        Err((problem, fix)) => refused(Box::new(OutcomeBuilder::failed(
             COMMAND,
-            unreadable(problem),
+            unreadable(problem, fix),
         ))),
     }
 }
 
-fn unreadable(problem: String) -> crate::ax::AxErrorShape {
+fn unreadable(problem: String, fix: String) -> crate::ax::AxErrorShape {
     crate::ax::AxErrorShape {
         code: "history_unreadable".into(),
         exit: EXIT_ERROR,
         thing: "saved histories".into(),
         problem,
-        fix: Some(format!(
-            "send a JSON object of session ids and digests, or nothing for every session: `{TOOL_NAME} {COMMAND} --json </dev/null`"
-        )),
+        fix: Some(fix),
         actor: Some("agent-runnable".into()),
         valid: None,
         detail: None,
@@ -88,15 +97,26 @@ fn others(home: &Path, agent: &str) -> Result<Vec<Member>, String> {
     Ok(all)
 }
 
+/// Why asking failed: what `sessions give` there said, or the last line of what ssh did.
+fn reason(said: &git::Said) -> String {
+    let outcome = serde_json::from_str::<Value>(said.out.trim()).unwrap_or_default();
+    let ssh = || said.problem.lines().next_back().unwrap_or_default();
+    let there = outcome["error"]["message"].as_str();
+    there.unwrap_or_else(ssh).into()
+}
+
 /// Asks one machine for what it has and joins it in.
 fn ask(daemon: &Daemon, from: &Member, stop: &AtomicBool) -> Result<(), String> {
     let host = from.ssh.as_deref().unwrap_or_default();
     let have = serde_json::to_string(&histories::have(daemon)?).map_err(|e| e.to_string())?;
     let mut ssh = Command::new("ssh");
     ssh.args(ssh_args(host, remote_command(from, COMMAND, &[])));
-    let said = run_until(ssh, Some(&have), LIMIT, stop)?;
-    let mut said: Value = serde_json::from_str(said.trim())
-        .map_err(|e| format!("answered with something else than its histories: {e}"))?;
+    let said = git::run(ssh, Some(&have), LIMIT, stop)?;
+    if !said.ok {
+        return Err(reason(&said));
+    }
+    let mut said: Value = serde_json::from_str(said.out.trim())
+        .map_err(|e| format!("answered with something other than its histories: {e}"))?;
     let given: Vec<ouro_arc::SharedHistory> =
         serde_json::from_value(said["data"]["sessions"].take()).map_err(|e| e.to_string())?;
     histories::take(daemon, &given)
@@ -184,8 +204,15 @@ pub(crate) fn start(daemon: &Arc<Daemon>, home: Option<PathBuf>) -> Asking {
     Asking { stopped, thread }
 }
 
-/// What `doctor` says of the agent's other machines; `None` when it has none.
-pub(crate) fn report(root: &Path, agent: &str, home: Option<&Path>, now_ms: u64) -> Option<Value> {
+/// What `doctor` says of the agent's other machines; `None` when it has none. `up_ms` is how
+/// long the daemon here has been up, `None` when it is down.
+pub(crate) fn report(
+    root: &Path,
+    agent: &str,
+    home: Option<&Path>,
+    now_ms: u64,
+    up_ms: Option<u64>,
+) -> Option<Value> {
     let others = match others(home?, agent) {
         Ok(others) => others,
         Err(why) => return Some(json!([{"ok": false, "problem": why}])),
@@ -196,15 +223,18 @@ pub(crate) fn report(root: &Path, agent: &str, home: Option<&Path>, now_ms: u64)
         let one = &last[host];
         let heard = one["heard_ms"].as_u64();
         let since = heard.or(one["failing_since_ms"].as_u64());
-        let ok = since.is_some_and(|at| now_ms.saturating_sub(at) < BEHIND_MS);
-        json!({"host": host, "ok": ok, "problem": one["problem"],
+        // With nothing noted, the first try is still under way.
+        let ok = since.map_or(up_ms.is_some_and(|up| up < BEHIND_MS), |at| {
+            now_ms.saturating_sub(at) < BEHIND_MS
+        });
+        json!({"host": host, "ok": ok, "problem": one["problem"], "daemon_up": up_ms.is_some(),
                "age_ms": heard.map(|at| now_ms.saturating_sub(at))})
     });
     let said: Vec<Value> = said.collect();
     (!said.is_empty()).then(|| json!(said))
 }
 
-/// The `histories` line: whether it works, what it says, and what to do about it.
+/// The `conversations` line: whether it works, what it says, and what to do about it.
 pub(crate) fn says(one: &Value) -> (bool, String, Option<String>) {
     let ok = one["ok"] == json!(true);
     let Some(host) = one["host"].as_str() else {
@@ -215,17 +245,26 @@ pub(crate) fn says(one: &Value) -> (bool, String, Option<String>) {
             Some("fix ~/.ouro-cli/fleet.json".into()),
         );
     };
-    let heard = one["age_ms"].as_u64().map_or_else(
-        || "never".to_string(),
-        |age| format!("{} ago", ouro_daemon::nerves::sense_checks::age(age)),
-    );
-    let mut says = format!("conversations last taken from the copy on {host}: {heard}");
-    if let Some(why) = one["problem"].as_str() {
+    let problem = one["problem"].as_str();
+    let mut says = match one["age_ms"].as_u64() {
+        Some(age) => format!(
+            "conversations from {host} last fetched {} ago",
+            ouro_daemon::nerves::sense_checks::age(age)
+        ),
+        None if ok && problem.is_none() => {
+            format!("nothing fetched from {host} yet; the first try can take 5 minutes")
+        }
+        None => format!("conversations from {host} never fetched"),
+    };
+    if let Some(why) = problem {
         says.push_str(&format!("; the last try failed: {why}"));
     }
     let fix = (!ok).then(|| {
+        if one["daemon_up"] != json!(true) {
+            return format!("start the daemon here: `{TOOL_NAME} up`");
+        }
         format!(
-            "check the daemon here is up and on this build, that `ssh {host}` works without a prompt, and that `{TOOL_NAME}` there has `{COMMAND}`"
+            "run `ssh -o BatchMode=yes {host} true`; if that fails, repair ssh to {host}. If it works, run `{TOOL_NAME} update` on {host}, then here"
         )
     });
     (ok, says, fix)
@@ -237,31 +276,61 @@ mod tests {
     use super::*;
 
     #[test]
-    fn doctor_says_when_a_copy_was_last_heard_and_goes_red_when_that_is_long_ago() {
+    fn doctor_says_when_a_copy_was_last_heard_and_what_to_do_when_that_is_long_ago() {
         let home = tempfile::tempdir().unwrap();
         let root = home.path().join("a.ouro");
         std::fs::create_dir_all(root.join("state")).unwrap();
-        let report = |now| report(&root, "a", Some(home.path()), now);
-        assert_eq!(report(0), None);
+        let report = |now, up| report(&root, "a", Some(home.path()), now, up);
+        assert_eq!(report(0, None), None);
         std::fs::create_dir_all(home.path().join(".ouro-cli")).unwrap();
+        std::fs::write(fleet_path(home.path()), "nonsense").unwrap();
+        let (ok, line, fix) = says(&report(0, None).unwrap()[0]);
+        assert!(
+            !ok && line.contains("can't tell") && fix.is_some(),
+            "{line}"
+        );
         std::fs::write(
             fleet_path(home.path()),
             r#"{"agents": [{"agent": "a"}, {"agent": "a", "ssh": "box"}, {"agent": "b", "ssh": "other"}]}"#,
         )
         .unwrap();
-        let said = |now| says(&report(now).unwrap()[0]);
-        assert!(!said(0).0);
+        let said = |now, up| says(&report(now, up).unwrap()[0]);
+        let (ok, line, _) = said(0, Some(5));
+        assert!(ok && line.contains("the first try"), "{line}");
+        assert!(!said(0, Some(BEHIND_MS)).0);
+        let (ok, line, fix) = said(0, None);
+        assert!(!ok && line.contains("never fetched"), "{line}");
+        assert!(fix.unwrap().contains("ouro-v2 up"));
         std::fs::write(record_path(&root), r#"{"box": {"heard_ms": 1000}}"#).unwrap();
-        let (ok, line, fix) = said(21_000);
+        let (ok, line, fix) = said(21_000, Some(5));
         assert!(ok && fix.is_none(), "{line}");
-        assert!(line.contains("the copy on box: 20 s ago"), "{line}");
+        assert!(line.contains("from box last fetched 20 s ago"), "{line}");
         std::fs::write(
             record_path(&root),
             r#"{"box": {"heard_ms": 1000, "problem": "ssh: no route"}}"#,
         )
         .unwrap();
-        let (ok, line, fix) = said(1000 + BEHIND_MS);
-        assert!(!ok && fix.is_some(), "{line}");
+        let (ok, line, fix) = said(1000 + BEHIND_MS, Some(BEHIND_MS));
+        assert!(!ok && fix.unwrap().contains("ssh -o BatchMode=yes box true"));
         assert!(line.contains("no route"), "{line}");
+    }
+
+    #[test]
+    fn a_failed_try_says_what_went_wrong_there_or_else_with_ssh() {
+        let fails = |script: &str| {
+            let mut sh = Command::new("sh");
+            sh.args(["-c", script]);
+            let said = git::run(sh, None, LIMIT, &AtomicBool::new(false)).unwrap();
+            assert!(!said.ok);
+            reason(&said)
+        };
+        let there =
+            r#"echo '{"error": {"message": "histories: locked"}}'; echo Welcome >&2; exit 1"#;
+        assert_eq!(fails(there), "histories: locked");
+        assert_eq!(
+            fails("echo Welcome >&2; echo no route >&2; exit 255"),
+            "no route"
+        );
+        assert_eq!(fails("exit 3"), "sh: exit status: 3");
     }
 }

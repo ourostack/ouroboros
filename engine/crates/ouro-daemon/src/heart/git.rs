@@ -26,14 +26,37 @@ pub fn address(
         .map_or_else(|| format!("{agent}@ouro.local"), |e| e.trim().to_string())
 }
 
-/// Runs `command` for at most `limit` and returns its stdout, or what went wrong. It ends early
-/// once `stop` is set, and is asked to end before it is killed, so git can take its locks away.
+/// What a command that ended said.
+pub struct Said {
+    pub ok: bool,
+    pub out: String,
+    /// What went wrong, by its stderr or else its exit status, after its name.
+    pub problem: String,
+}
+
+/// Runs `command` as [`run`] does and returns its stdout, or what went wrong.
 pub fn run_until(
-    mut command: Command,
+    command: Command,
     stdin: Option<&str>,
     limit: Duration,
     stop: &AtomicBool,
 ) -> Result<String, String> {
+    let said = run(command, stdin, limit, stop)?;
+    if said.ok {
+        Ok(said.out)
+    } else {
+        Err(said.problem)
+    }
+}
+
+/// Runs `command` for at most `limit` and returns what it said. It ends early once `stop` is
+/// set, and is asked to end before it is killed, so git can take its locks away.
+pub fn run(
+    mut command: Command,
+    stdin: Option<&str>,
+    limit: Duration,
+    stop: &AtomicBool,
+) -> Result<Said, String> {
     let name = command.get_program().to_string_lossy().into_owned();
     let io = |e: std::io::Error| format!("{name}: {e}");
     let (mut out, mut err) = (
@@ -84,19 +107,18 @@ pub fn run_until(
         let _ = file.read_to_end(&mut bytes);
         String::from_utf8_lossy(&bytes).into_owned()
     };
-    if status.success() {
-        return Ok(read(&mut out));
-    }
     let said = read(&mut err);
     let said = said.trim();
-    Err(format!(
-        "{name}: {}",
-        if said.is_empty() {
-            status.to_string()
-        } else {
-            said.into()
-        }
-    ))
+    let problem = if said.is_empty() {
+        format!("{name}: {status}")
+    } else {
+        format!("{name}: {said}")
+    };
+    Ok(Said {
+        ok: status.success(),
+        out: read(&mut out),
+        problem,
+    })
 }
 
 /// `git` in `root`, whatever repository the process that started this one was working in.

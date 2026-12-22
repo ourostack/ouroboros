@@ -163,6 +163,9 @@ fn a_chat_goes_on_on_another_machine_and_both_end_up_with_all_of_it() {
     until(&[&one, &two], &both);
 
     let doctor = two.json(&["doctor"]);
-    assert_eq!(doctor["data"]["histories"][0]["host"], "one", "{doctor}");
-    assert_eq!(doctor["data"]["histories"][0]["ok"], true, "{doctor}");
+    assert_eq!(
+        doctor["data"]["conversations"][0]["host"], "one",
+        "{doctor}"
+    );
+    assert_eq!(doctor["data"]["conversations"][0]["ok"], true, "{doctor}");
 }

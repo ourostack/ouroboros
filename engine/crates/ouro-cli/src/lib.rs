@@ -738,7 +738,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "sessions give",
         aliases: &[],
-        summary: "Give another copy of this agent the conversations it lacks, whole and unredacted; its daemon runs this over ssh, with the digests it has on stdin",
+        summary: "Print, whole and unredacted, the conversations another machine's copy of this agent lacks. That machine's daemon runs this over ssh; to read conversations yourself, use `ouro-v2 sessions`",
         effect: AxEffect::Private,
         read_only: true,
         protocol: false,
