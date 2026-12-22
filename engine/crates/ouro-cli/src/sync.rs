@@ -250,8 +250,9 @@ impl Repo<'_> {
             let tree = self
                 .git(&["merge-tree", "--write-tree", "--name-only", ours, theirs])
                 .map_err(|why| {
-                    // git's own word for a conflict; anything else is said as it is.
-                    if !why.ends_with("exit status: 1") {
+                    // Exit 1 is git's own word for a conflict; anything else is said as it is.
+                    // Windows calls it a code, and everyone else a status.
+                    if !["exit status: 1", "exit code: 1"].iter().any(|e| why.ends_with(e)) {
                         return why;
                     }
                     let (remote, branch) = (&self.to.remote, &self.to.branch);
