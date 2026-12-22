@@ -7,6 +7,8 @@
 //! such room, so it reads them here. A Family peer's come with its board
 //! ([`super::peer_board`]), replaced whole by the next one it sends, so one lifted there goes with
 //! its next message, and nothing keeps a copy. It is information; nothing is held.
+//!
+//! A turn reads them once, as it starts: one that waits for an approval goes on with what it had.
 
 use super::now_board::View;
 use super::peer_board::{boards, is_agent, shared};
