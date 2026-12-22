@@ -151,6 +151,7 @@ fn health_reports_the_link_routes_last_inbound_and_redacted_rejections() {
     assert_eq!(
         fields,
         [
+            "app_id",
             "connected",
             "consecutive_send_failures",
             "last_inbound_ms",
@@ -158,9 +159,12 @@ fn health_reports_the_link_routes_last_inbound_and_redacted_rejections() {
             "last_webhook_rejection",
             "ok",
             "persisted_routes",
+            "probes",
             "rejected_webhooks",
         ]
     );
+    assert_eq!(first.body["app_id"], APP_ID);
+    assert_eq!(first.body["probes"], json!([]));
     assert_eq!(first.body["ok"], true);
     assert_eq!(first.body["connected"], true);
     assert_eq!(first.body["persisted_routes"], 0);
@@ -236,6 +240,48 @@ fn health_reports_the_link_routes_last_inbound_and_redacted_rejections() {
     assert_eq!(call("GET", s.addr, "/wp-login.php", &[], None).status, 404);
     assert_eq!(call("GET", s.addr, "/api/messages", &[], None).status, 405);
     assert_eq!(health(s.addr).body["rejected_webhooks"], 2);
+    s.sense.stop();
+}
+
+#[test]
+fn a_probe_through_the_webhook_shows_only_in_the_loopback_report() {
+    let s = stack();
+    let nonce = "0123456789abcdef0123456789abcdef";
+    let probe = |nonce: &str| {
+        call(
+            "GET",
+            s.addr,
+            "/api/messages",
+            &[("X-Ouro-Probe", nonce)],
+            None,
+        )
+    };
+    let answer = probe(nonce);
+    assert_eq!(answer.status, 405);
+    assert!(answer.body.is_null(), "the nonce is not sent back out");
+    let long = "a".repeat(65);
+    for not_a_nonce in ["short", "not hex at all, not hex at all!", long.as_str()] {
+        assert_eq!(probe(not_a_nonce).status, 405);
+    }
+    let posted = call(
+        "POST",
+        s.addr,
+        "/api/messages",
+        &[("X-Ouro-Probe", "fedcba9876543210fedcba9876543210")],
+        Some(&json!({})),
+    );
+    assert_eq!(posted.status, 401);
+    let report = health(s.addr).body;
+    assert_eq!(report["probes"], json!([nonce]));
+    assert_eq!(report["app_id"], APP_ID);
+    // A probe is not a webhook Teams sent; the empty POST above is.
+    assert_eq!(report["rejected_webhooks"], 1);
+    for n in 0..40 {
+        probe(format!("{n:032x}").as_str());
+    }
+    let kept = health(s.addr).body["probes"].as_array().unwrap().clone();
+    assert_eq!(kept.len(), 32);
+    assert_eq!(kept[31], format!("{:032x}", 39));
     s.sense.stop();
 }
 

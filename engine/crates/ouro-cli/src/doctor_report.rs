@@ -111,6 +111,9 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: 
     if !copies_line(&copies).ok {
         data["ok"] = json!(false);
     }
+    if teams_bot_line(&copies).is_some_and(|line| !line.ok) {
+        data["ok"] = json!(false);
+    }
     data["copies"] = copies;
     if !agent_cfg.desk {
         data["desk"] = json!({"off": true});
@@ -529,6 +532,254 @@ fn and_list(names: &[String]) -> String {
     }
 }
 
+/// The `teams bot` line, for an agent with Teams whose copies know of each other: which copy the
+/// bot's one address points at, whether it works, and which others are ready for a handoff by
+/// hand, since the copies don't move the bot themselves. Green only when a live copy proving its
+/// own address holds it, the copies agree on that, and another live one is ready for the same
+/// bot. It names no address and no Azure detail. `None` when no copy says anything about Teams.
+fn teams_bot_line(copies: &Value) -> Option<Line> {
+    fn teams(c: &Value) -> &Value {
+        &c["teams"]
+    }
+    fn name(c: &Value) -> String {
+        let here = if c["here"] == true { " (here)" } else { "" };
+        format!("{}{here}", text(&c["name"]))
+    }
+    fn ready(c: &Value) -> bool {
+        teams(c)["offers"].is_string() && teams(c)["why"].is_null()
+    }
+    /// Why `c` isn't ready to take Teams for `bot`, or `None` when it is.
+    fn cannot(c: &Value, bot: &Value) -> Option<&'static str> {
+        let w = teams(c);
+        let why = match w["why"].as_str() {
+            _ if c["alive"] != true => "not heard from",
+            Some("not_set_up") => "not set up for Teams",
+            Some("setup_refused") => "its Teams setup is refused",
+            Some("other_controller") => "another job there moves the bot",
+            Some("controller_unknown") => "launchd there can't be asked about other jobs",
+            Some("address_unproved") => "its address doesn't reach its sense-teams",
+            Some("other_bot") => "its sense-teams serves another bot",
+            Some("sense_unhealthy") => "its sense-teams isn't linked or can't send",
+            Some(_) => "its sense-teams' health can't be read",
+            None if w["unread"] == true || !w["points_at"].is_string() => "can't read the bot",
+            None if w["bot"] != *bot => "set up for another bot",
+            None => return None,
+        };
+        Some(why)
+    }
+    let red = |says: String, fix: String, actor: &str| Line {
+        area: "teams bot".into(),
+        ok: false,
+        says,
+        problem: Some(fix.clone()),
+        fix: Some(fix),
+        actor: Some(actor.into()),
+    };
+    let (agent, human) = ("agent-runnable", "human-choice");
+    let words: Vec<&Value> = copies
+        .as_array()?
+        .iter()
+        .filter(|c| teams(c).is_object())
+        .collect();
+    if words.is_empty() {
+        return None;
+    }
+    let setup = "its operator writes `~/.ouro-cli/teams-endpoint/<agent>.json` (engine README, \"Teams on several copies\")";
+    if !words.iter().any(|c| teams(c)["offers"].is_string()) {
+        return Some(red(
+            "no copy is set up to take Teams, so nobody can tell whether the bot's address works"
+                .into(),
+            format!("to watch Teams from a machine that runs sense-teams, {setup}"),
+            human,
+        ));
+    }
+    // What a live copy made of the bot: the copy here, else the one heard from last.
+    let judged = |c: &&Value| {
+        c["alive"] == true
+            && teams(c)["verdict"]["kind"]
+                .as_str()
+                .is_some_and(|k| k != "off")
+    };
+    let here = words
+        .iter()
+        .copied()
+        .filter(judged)
+        .find(|c| c["here"] == true);
+    let latest = words
+        .iter()
+        .copied()
+        .filter(judged)
+        .min_by_key(|c| c["seen_s_ago"].as_u64().unwrap_or(u64::MAX));
+    let Some(view) = here.or(latest) else {
+        return Some(red(
+            "no live copy set up for Teams has looked at the bot lately".into(),
+            "start a copy set up for Teams (`ouro-v2 up`) and check again in a minute".into(),
+            agent,
+        ));
+    };
+    let verdict = &teams(view)["verdict"];
+    let (looker, holder) = (name(view), text(&verdict["holder"]));
+    let looks = verdict["looks"].as_u64().unwrap_or(0);
+    let disagree = || {
+        red(
+            "the copies don't agree on which copy the bot points at; a registration or a setup changed".into(),
+            "check again in a minute, once every copy has looked again".into(),
+            agent,
+        )
+    };
+    let holder_copy = match verdict["kind"].as_str() {
+        Some("here")
+            if teams(view)["offers"].is_string()
+                && teams(view)["offers"] == teams(view)["points_at"] =>
+        {
+            view
+        }
+        Some("held") => {
+            // The copy itself, by its machine id, and only while its setup is what was read.
+            let id = &verdict["holder_machine"];
+            let found = words.iter().copied().find(|c| c["machine"] == *id);
+            let agrees = |c: &&Value| {
+                teams(view)["points_at"].is_string()
+                    && teams(c)["bot"] == teams(view)["bot"]
+                    && teams(c)["offers"] == teams(view)["points_at"]
+            };
+            match found.filter(agrees) {
+                Some(copy) if id.is_string() => copy,
+                _ => return Some(disagree()),
+            }
+        }
+        Some("here") => return Some(disagree()),
+        Some("unreadable") => {
+            return Some(red(
+                format!("{looker} can't read where the bot points"),
+                format!(
+                    "check that `az bot show` works on {looker} for the bot its Teams setup names; signing it in is its operator's"
+                ),
+                human,
+            ));
+        }
+        Some("invalid") => {
+            return Some(red(
+                "the bot points at something that isn't a Teams address (https, a host name, no credentials, query or fragment, ending in /api/messages)".into(),
+                "decide where the bot should point; the copies only judge a Teams address".into(),
+                human,
+            ));
+        }
+        Some("unclaimed") => {
+            return Some(red(
+                "the bot points at an address no copy of this bot offers".into(),
+                "decide whether the copies should watch Teams; if so, point the bot at one copy's address".into(),
+                human,
+            ));
+        }
+        Some("ambiguous") => {
+            return Some(red(
+                "the bot points at an address more than one copy offers".into(),
+                format!("give each machine its own `url`: {setup}"),
+                human,
+            ));
+        }
+        Some("doubted") => {
+            let (says, fix) = match verdict["because"].as_str() {
+                Some("few") => (
+                    format!("{looks} look(s) in a row; it counts as stopped after 3"),
+                    "nothing yet: if it lasts, the next looks say whether it stopped".to_string(),
+                ),
+                Some("holder_proves") => (
+                    format!("but {holder} proves it answers from its side"),
+                    format!("check {looker}'s route to the bot's address (its name and network)"),
+                ),
+                Some("reached") => (
+                    format!("but {} reaches it", text(&verdict["by"])),
+                    format!("check {looker}'s route to the bot's address (its name and network)"),
+                ),
+                _ => (
+                    format!(
+                        "but {looker} can't judge: it isn't hearing the other copies or isn't ready for Teams itself"
+                    ),
+                    format!("check the copies line and {looker}'s own Teams setup"),
+                ),
+            };
+            return Some(red(
+                format!("{holder}'s address fails from {looker}, {says}"),
+                fix,
+                agent,
+            ));
+        }
+        Some("lost") => {
+            let (says, fix) = match verdict["first"].as_str() {
+                Some(first) => (
+                    format!("{first} is first in line for a handoff"),
+                    format!(
+                        "the copies can't move the bot themselves yet (ourostack/ouroboros#2996); decide whether to point it at {first}'s address"
+                    ),
+                ),
+                None => (
+                    "no other copy is ready for a handoff".to_string(),
+                    format!("to have another machine ready, {setup}"),
+                ),
+            };
+            return Some(red(
+                format!(
+                    "Teams is down: {holder}'s address stopped answering ({looks} looks from {looker}); {says}"
+                ),
+                fix,
+                human,
+            ));
+        }
+        _ => {
+            return Some(red(
+                format!("{looker} says something about the bot this doctor doesn't know"),
+                "update `ouro-v2` here (`ouro-v2 update`)".into(),
+                agent,
+            ));
+        }
+    };
+    let bot = &teams(holder_copy)["bot"];
+    let held_by = name(holder_copy);
+    if holder_copy["alive"] != true || !ready(holder_copy) {
+        let why = cannot(holder_copy, bot).unwrap_or("isn't ready for Teams");
+        let answers = if verdict["answers"] == true {
+            "; its address still answers"
+        } else {
+            ""
+        };
+        return Some(red(
+            format!("{held_by} holds it, but {why}{answers}"),
+            format!("start or fix the copy on {held_by} (`ouro-v2 doctor` there)"),
+            agent,
+        ));
+    }
+    let rest = words
+        .iter()
+        .copied()
+        .filter(|c| !std::ptr::eq(*c, holder_copy));
+    let (able, unable): (Vec<&Value>, Vec<&Value>) = rest.partition(|c| cannot(c, bot).is_none());
+    let standby: Vec<String> = able.into_iter().map(name).collect();
+    let others: Vec<String> = unable
+        .into_iter()
+        .filter_map(|c| cannot(c, bot).map(|why| format!("{}: {why}", name(c))))
+        .collect();
+    if standby.is_empty() {
+        return Some(red(
+            format!(
+                "{held_by} holds it; no other copy is ready for a handoff ({}), so Teams goes dark with it",
+                others.join("; ")
+            ),
+            format!("to have another machine ready, {setup}"),
+            human,
+        ));
+    }
+    let mut says = format!(
+        "{held_by} holds it; if it goes down, {} could take Teams by hand (the copies don't move the bot themselves yet)",
+        standby.join(", ")
+    );
+    if !others.is_empty() {
+        says.push_str(&format!("; {}", others.join("; ")));
+    }
+    Some(Line::green("teams bot", says))
+}
+
 /// The `desk` line: whether the agent has Desk's skills, and whether its running daemon serves its
 /// desks. Red only when a daemon runs without them; one that isn't up fetches Desk as it starts.
 fn desk_line(desk: &Value) -> Option<Line> {
@@ -712,6 +963,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     }
     if data["copies"].is_array() || data["copies"].is_object() {
         out.push(copies_line(&data["copies"]));
+        out.extend(teams_bot_line(&data["copies"]));
     }
 
     if data["sync"].is_object() {
@@ -1216,6 +1468,177 @@ mod tests {
         let mut d = data();
         d["copies"] = json!({"off": "sync_off"});
         assert!(lines(&d).iter().any(|l| l.area == "copies" && !l.ok));
+    }
+
+    #[test]
+    fn the_teams_bot_line_is_green_only_for_a_live_proving_holder_with_a_ready_standby() {
+        let copy = |machine: &str, name: &str, here: bool, alive: bool, teams: Value| {
+            json!({"machine": machine, "name": name, "here": here, "alive": alive,
+                "seen_s_ago": 5, "teams": teams})
+        };
+        let word = |offers: &str, verdict: Value| json!({"bot": "b1", "offers": offers, "points_at": "a-mini", "verdict": verdict});
+        let held = json!({"kind": "held", "holder": "mini", "holder_machine": "m-mini",
+            "answers": true, "proves": true});
+        let line = |copies: Value| teams_bot_line(&copies);
+        assert_eq!(line(json!([{"name": "mini", "here": true}])), None);
+
+        let all = json!([
+            copy(
+                "m-mini",
+                "mini",
+                false,
+                true,
+                word("a-mini", json!({"kind": "here"}))
+            ),
+            copy(
+                "m-studio",
+                "studio",
+                true,
+                true,
+                word("a-studio", held.clone())
+            ),
+            copy(
+                "m-attic",
+                "attic",
+                false,
+                false,
+                word("a-attic", held.clone())
+            ),
+        ]);
+        let green = line(all.clone()).unwrap();
+        assert!(green.ok, "{}", green.says);
+        assert_eq!(
+            green.says,
+            "mini holds it; if it goes down, studio (here) could take Teams by hand (the copies \
+             don't move the bot themselves yet); attic: not heard from"
+        );
+        let mut d = data();
+        d["copies"] = all.clone();
+        assert!(lines(&d).iter().any(|l| l.area == "teams bot" && l.ok));
+
+        // The holder is found by its machine, not by a name another copy may share.
+        let mut twins = all.clone();
+        twins[2]["name"] = json!("mini");
+        twins.as_array_mut().unwrap().swap(0, 2);
+        assert!(line(twins).unwrap().ok);
+
+        // A dead holder is never green, even when its address answers.
+        let mut dead = all.clone();
+        dead[0]["alive"] = json!(false);
+        let red = line(dead).unwrap();
+        assert!(!red.ok);
+        assert_eq!(
+            red.says,
+            "mini holds it, but not heard from; its address still answers"
+        );
+
+        // A holder whose setup or registration no longer matches what was read isn't trusted.
+        for (key, value) in [("offers", json!("a-new")), ("bot", json!("b2"))] {
+            let mut moved = all.clone();
+            moved[0]["teams"][key] = value;
+            let red = line(moved).unwrap();
+            assert!(!red.ok, "{key}");
+            assert!(
+                red.says.starts_with("the copies don't agree"),
+                "{}",
+                red.says
+            );
+        }
+        let mut unknown = all.clone();
+        unknown[1]["teams"]["verdict"]["holder_machine"] = json!("m-gone");
+        assert!(
+            line(unknown)
+                .unwrap()
+                .says
+                .starts_with("the copies don't agree")
+        );
+
+        // A standby that can't read the bot, or reads another bot, isn't ready.
+        for (key, value, why) in [
+            ("unread", json!(true), "can't read the bot"),
+            ("bot", json!("b2"), "set up for another bot"),
+            (
+                "why",
+                json!("other_controller"),
+                "another job there moves the bot",
+            ),
+        ] {
+            let mut standby = all.clone();
+            standby[1]["teams"][key] = value;
+            if key == "bot" {
+                standby[1]["teams"]["verdict"] = json!({"kind": "here"});
+                standby[1]["here"] = json!(false);
+                standby[0]["here"] = json!(true);
+            }
+            let red = line(standby).unwrap();
+            assert!(!red.ok, "{key}");
+            assert!(
+                red.says.contains(&format!(
+                    "{why}; attic: not heard from), so Teams goes dark"
+                )),
+                "{key}: {}",
+                red.says
+            );
+            assert_eq!(red.actor.as_deref(), Some("human-choice"));
+        }
+
+        let lost = json!({"kind": "lost", "holder": "mini", "holder_machine": "m-mini",
+            "looks": 4, "first": "studio", "first_machine": "m-studio"});
+        let mut down = all.clone();
+        down[1]["teams"]["verdict"] = lost;
+        let red = line(down).unwrap();
+        assert_eq!(
+            red.says,
+            "Teams is down: mini's address stopped answering (4 looks from studio (here)); \
+             studio is first in line for a handoff"
+        );
+        assert_eq!(red.actor.as_deref(), Some("human-choice"));
+        let fix = red.fix.unwrap();
+        assert!(
+            fix.contains("decide whether to point it at studio's address"),
+            "{fix}"
+        );
+        assert!(!fix.contains("az bot update"), "{fix}");
+
+        let doubted = json!({"kind": "doubted", "holder": "mini", "holder_machine": "m-mini",
+            "looks": 4, "because": "reached", "by": "attic"});
+        let mut partial = all.clone();
+        partial[1]["teams"]["verdict"] = doubted;
+        assert_eq!(
+            line(partial).unwrap().says,
+            "mini's address fails from studio (here), but attic reaches it"
+        );
+
+        for (kind, says) in [
+            (
+                "unreadable",
+                "studio (here) can't read where the bot points",
+            ),
+            (
+                "unclaimed",
+                "the bot points at an address no copy of this bot offers",
+            ),
+            (
+                "ambiguous",
+                "the bot points at an address more than one copy offers",
+            ),
+        ] {
+            let mut odd = all.clone();
+            odd[1]["teams"]["verdict"] = json!({"kind": kind});
+            let red = line(odd).unwrap();
+            assert_eq!((red.ok, red.says.as_str()), (false, says));
+        }
+
+        let unset = json!([copy(
+            "m-mini",
+            "mini",
+            true,
+            true,
+            json!({"why": "not_set_up", "verdict": {"kind": "off"}})
+        )]);
+        let red = line(unset).unwrap();
+        assert!(red.says.starts_with("no copy is set up to take Teams"));
+        assert_eq!(red.actor.as_deref(), Some("human-choice"));
     }
 
     #[test]

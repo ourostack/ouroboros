@@ -151,6 +151,30 @@ ouro vault copies-key --agent <agent> --new
 
 The other copies fetch the new key within about 20 minutes. Until then `ouro-v2 doctor` says a copy can't be read. For an agent without a vault, put a new key in `state/copies.key` on every machine: `(umask 077; openssl rand -base64 32 > ~/AgentBundles/<agent>.ouro/state/copies.key)` on one, then copy the file.
 
+#### Teams on several copies
+
+A Teams bot sends every message to one address, so one copy at a time takes Teams. Each copy set up for it tells the others which copy the bot points at, whether that copy works, and which copies are ready to take Teams over by hand, and `ouro-v2 doctor` has a `teams bot` line that says so. The line is green only when a live copy that proves its own address holds Teams, the copies agree on which one that is, and another live copy is ready for a handoff for the same bot.
+
+A holder counts as lost only on proof. Its address must fail outright 3 looks in a row, 30 seconds apart: its name doesn't resolve, nothing takes the connection, or the tunnel in front of it says its machine is gone. The copy that sees this must prove its own address, read the bot and hear the other copies, the holder must not be heard proving its own address, and no other copy may reach it. A timeout, a silent copy or a copy's note is never proof. Doctor then names the copy first in the copies' order that is ready to take Teams for that bot. In the simulation a dead holder is found lost 3 minutes after its last note; on real machines the reads and answers add their own time.
+
+**No copy moves the bot.** The interfaces that could move it document no conditional write: the Bot Service API's `Bots_Update` (2022-09-15) takes no `If-Match`, and `az bot update` reads the bot and then writes it whole, so a move could undo another made in between. Pointing the bot at the copy doctor names stays a person's decision, and automatic failover waits for a conditional write (ourostack/ouroboros#2996).
+
+**To set a machine up**, its operator, not the agent, writes `~/.ouro-cli/teams-endpoint/<agent>.json`, outside the bundle so sync never carries it and the agent's sandboxed tools can't write it:
+
+```json
+{
+  "url": "https://<this machine's stable address>/api/messages",
+  "health": "http://127.0.0.1:<sense-teams' port>/health",
+  "bot": {"subscription": "<id>", "resource_group": "<group>", "name": "<bot>", "app_id": "<the bot's Microsoft app id>"}
+}
+```
+
+It must be a regular file, in a folder, both owned by you and writable by nobody else; on Windows it isn't trusted yet. The machine's Azure CLI must be signed in to read the bot (`az bot show`), and the address must reach this machine's sense-teams: a copy proves it by sending a fresh nonce through it and finding the nonce in sense-teams' loopback `/health`, so sense-teams must be a build that reports probe nonces. The copies' notes carry digests of the addresses and the app id, never the addresses or Azure names.
+
+**v1's tunnel controller** (launchd's `bot.ouro.teams-tunnel`) points the bot too, so a copy on a machine where launchd has it, or any job with `teams-tunnel` in its label, or where launchd can't be asked, can't take Teams, and doctor says why.
+
+**Not proved live yet**: no real bot, tunnel or second machine has run this. The tests use a made-up registration and made-up addresses.
+
 ### Run via distroless container
 
 ```bash

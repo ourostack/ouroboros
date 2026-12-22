@@ -25,6 +25,7 @@
 use crate::Daemon;
 use crate::canonical_session;
 use crate::heart::git::{address, git_in, run_until};
+use crate::senses::teams_endpoint::{self, Word};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chacha20poly1305::aead::{Aead, KeyInit};
@@ -110,6 +111,9 @@ struct Note {
     turns_since_ms: u64,
     #[serde(default)]
     given_up: Vec<GivenUp>,
+    /// What it says about Teams ([`teams_endpoint`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    teams: Option<Word>,
 }
 
 /// A run a restart cut off that won't be gone on with.
@@ -132,6 +136,8 @@ pub struct Here {
     pub others: HashMap<String, Progress>,
     /// Chats with an approval open.
     pub asking: Vec<String>,
+    /// What this copy says about Teams.
+    pub teams: Option<Word>,
 }
 
 impl Here {
@@ -141,8 +147,20 @@ impl Here {
             sessions: host.map(Host::running_sessions).unwrap_or_default(),
             others: daemon.steering.progress(),
             asking: host.map(Host::chats_asking).unwrap_or_default(),
+            teams: None,
         }
     }
+}
+
+/// Another copy as this one last heard it.
+pub struct Other {
+    pub machine: String,
+    pub name: String,
+    /// How long ago its note last moved, by this machine's clock.
+    pub quiet_ms: u64,
+    /// Its last note says it stopped on purpose.
+    pub stopped: bool,
+    pub teams: Option<Word>,
 }
 
 /// How far a run on another copy is, as this machine sees it.
@@ -345,7 +363,7 @@ fn same_chat(chat: &str) -> &str {
 }
 
 /// Where `machine` stands in the fixed order of copies for `chat`: lowest first.
-fn place_in_line(machine: &str, chat: &str) -> [u8; 32] {
+pub(crate) fn place_in_line(machine: &str, chat: &str) -> [u8; 32] {
     Sha256::digest(format!("{}\n{machine}", same_chat(chat))).into()
 }
 
@@ -693,6 +711,7 @@ impl Copies {
             tasks,
             turns_since_ms,
             given_up,
+            teams: here.teams,
         })
     }
 
@@ -876,6 +895,28 @@ impl Copies {
         self.done(key)
     }
 
+    /// The other copies as this one last heard them.
+    pub fn others(&self) -> Vec<Other> {
+        let now = self.clock.now_ms();
+        let state = lock(&self.state);
+        let peers = state.peers.values();
+        let others = peers.map(|p| Other {
+            machine: p.note.machine.clone(),
+            name: p.note.name.clone(),
+            quiet_ms: now.saturating_sub(p.moved_ms),
+            stopped: p.note.stopped,
+            teams: p.note.teams.clone(),
+        });
+        others.collect()
+    }
+
+    /// Whether this copy read the others' notes lately and knows what they are doing.
+    pub fn observing(&self) -> bool {
+        let now = self.clock.now_ms();
+        let state = lock(&self.state);
+        !state.unsure(now) && now.saturating_sub(state.read_ms) < SILENT
+    }
+
     /// Has the note go out now.
     fn kick(&self) {
         *lock(&self.kicked.0) = true;
@@ -1016,6 +1057,7 @@ impl Copies {
                 .spawn(move || copies.run())
                 .ok(),
             copies: Arc::clone(self),
+            teams: None,
         }
     }
 }
@@ -1027,6 +1069,14 @@ pub fn meet(daemon: &Arc<Daemon>, host: Option<&Arc<Host>>) -> Option<Beating> {
     let senses: Vec<String> = daemon.bundle().agent.senses.keys().cloned().collect();
     let (asked, connected) = (Arc::downgrade(daemon), host.map(Arc::downgrade));
     let bundle = daemon.bundle().root().to_path_buf();
+    let log: Arc<dyn TelemetrySink> =
+        Arc::new(EchoSink::stderr(daemon.telemetry_sink(), Level::Warn));
+    let has_teams = daemon.bundle().agent.senses.get("teams");
+    let teams = has_teams.is_some_and(|s| s.enabled).then(|| {
+        let (machine, name, clock) = (&place.machine, &place.name, daemon.clock());
+        teams_endpoint::Endpoint::on_machine(&bundle, machine, name, clock, Arc::clone(&log))
+    });
+    let says = teams.clone();
     let copies = Arc::new(Copies::new(
         place,
         daemon.arc_store().ok()?,
@@ -1037,6 +1087,7 @@ pub fn meet(daemon: &Arc<Daemon>, host: Option<&Arc<Host>>) -> Option<Beating> {
                 return Here::default();
             };
             let mut here = Here::of(&daemon, host.as_deref());
+            here.teams = says.as_ref().and_then(|t| t.word());
             here.senses.clone_from(&senses);
             here.senses
                 .retain(|s| host.as_ref().is_some_and(|h| h.is_connected(s)));
@@ -1045,23 +1096,29 @@ pub fn meet(daemon: &Arc<Daemon>, host: Option<&Arc<Host>>) -> Option<Beating> {
             }
             here
         }),
-        Arc::new(EchoSink::stderr(daemon.telemetry_sink(), Level::Warn)),
+        log,
     ));
     daemon.set_copies(Arc::clone(&copies));
     if let Some(host) = host {
         host.set_copies(copies.clone());
     }
-    Some(copies.start())
+    let mut beating = copies.start();
+    beating.teams = teams.map(|t| t.watch(Arc::downgrade(&copies)));
+    Some(beating)
 }
 
 /// The running beats; dropping it stops them after a last note.
 pub struct Beating {
     copies: Arc<Copies>,
     thread: Option<std::thread::JoinHandle<()>>,
+    /// Who takes Teams; stopped with the beats.
+    teams: Option<teams_endpoint::Watching>,
 }
 
 impl Drop for Beating {
     fn drop(&mut self) {
+        // Its last word goes out with the stopped note, not after it.
+        drop(self.teams.take());
         self.copies.stop.store(true, Ordering::SeqCst);
         self.copies.kick();
         if let Some(thread) = self.thread.take() {
@@ -1203,6 +1260,7 @@ pub fn report_at(place: &Place, now: u64) -> Value {
                 "given_up": n.given_up.iter().map(|g| {
                     json!({"what": g.what, "due": format_iso8601_utc(g.due_ms)})
                 }).collect::<Vec<_>>(),
+                "teams": n.teams,
             })
         })
         .collect();

@@ -31,7 +31,9 @@
 //!   is up, how many conversation references persist, consecutive send failures, when a send
 //!   last worked and when Teams last got through, and how many webhook deliveries were turned
 //!   away with the last one's status, path and reason, scrubbed of secrets. `200` while the link
-//!   is up and sends work, `503` otherwise.
+//!   is up and sends work, `503` otherwise. It also names the bot app id the sense serves and the
+//!   latest nonces sent with `X-Ouro-Probe` on a `GET` of the webhook, so the daemon can prove its
+//!   public address reaches this sense before it points the bot there.
 //!
 //! # Limitations
 //!
@@ -82,8 +84,8 @@ use std::time::Duration;
 
 pub use connector::BotApi;
 pub use health::{
-    HealthReport, HealthSources, SendHealth, SendHealthSnapshot, UNHEALTHY_CONSECUTIVE_FAILURES,
-    WebhookRejection,
+    HealthReport, HealthSources, Probes, SendHealth, SendHealthSnapshot,
+    UNHEALTHY_CONSECUTIVE_FAILURES, WebhookRejection,
 };
 pub use hub::{Hub, StoredConversationRef};
 pub use inbound::{Stager, StagerConfig};
@@ -279,6 +281,8 @@ impl TeamsSense {
                 let hub = Arc::clone(&hub);
                 Box::new(move || hub.persisted_count())
             },
+            app_id: cfg.app_id.clone(),
+            probes: Probes::default(),
         });
         let webhook = Arc::new(Webhook::new(
             JwtValidator::new(keys, &cfg.app_id),
