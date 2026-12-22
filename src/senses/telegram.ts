@@ -206,8 +206,8 @@ export interface TelegramSenseApp {
   sendOwnerNotice(input: { noticeId: string; text: string; signal?: AbortSignal; nowOrNever?: boolean }): Promise<TelegramOwnerNoticeOutcome>
   /**
    * Posts a delegated command's audit notice (`delegated:<commandId>`) to the owner's own chat, now. It never goes to the owner
-   * route, which could hand it to the peer that sent the command, and never waits for quiet hours, the daily cap or a handoff:
-   * it is silent when the owner route or quiet hours mean the owner's phone shouldn't buzz, and it throws when it can't be sent
+   * route, which could hand it to the peer that sent the command, and never waits for the daily cap or a handoff:
+   * it is silent when there is an owner route, since that agent does the telling, and it throws when it can't be sent
    * (including while the chat is handed to someone else), so the command is refused.
    */
   sendDelegatedAuditNotice(input: { noticeId: string; text: string; signal?: AbortSignal }): Promise<void>
@@ -535,7 +535,7 @@ export interface CreateTelegramSenseAppOptions {
   subjectIndexHooks?: { afterCreateTemporary?: (temporaryPath: string) => void }
   acceptanceMarker?: () => { scenarioHandleDigest: string; label?: string } | null
   acceptanceReceiptRoot?: string
-  /** Daily cap and quiet hours for unprompted owner messages; production turns it on, tests opt in. */
+  /** Daily cap for unprompted owner messages; production turns it on, tests opt in. */
   proactivePacing?: ProactivePacing
   /**
    * Where the messages this agent starts itself go instead of the owner's Telegram: the owner's primary agent over A2A
@@ -1346,7 +1346,7 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
     const held = readHeldNotices(heldNoticesPath)
     if (!held.some((notice) => notice.key === key)) writeHeldNotices(heldNoticesPath, [...held, { key, text }])
     if (handedOff) emitNervesEvent({ component: "senses", event: "senses.telegram_notice_held_for_handoff", message: "held a house notice while the owner's chat is handed to someone else", meta: { agentName: options.agentName } })
-    else emitNervesEvent({ component: "senses", event: "senses.telegram_notice_held_for_pacing", message: "held a house notice for quiet hours or the daily message cap", meta: { agentName: options.agentName, reason: pacingReason } })
+    else emitNervesEvent({ component: "senses", event: "senses.telegram_notice_held_for_pacing", message: "held a house notice for the daily message cap", meta: { agentName: options.agentName, reason: pacingReason } })
     return true
   }
   // A delegated command's audit notice (see `TelegramSenseApp.sendDelegatedAuditNotice`): sent now, or it throws.
@@ -1360,8 +1360,7 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
         emitNervesEvent({ level: "warn", component: "senses", event: "senses.telegram_delegated_notice_refused", message: "refused a delegated command's audit notice while the owner's chat is handed to someone else", meta: { agentName: options.agentName, reason: "handed_off" } })
         throw new Error("the owner's Telegram chat is handed to someone else, so a delegated command's notice can't be sent")
       }
-      const pacingReason = options.proactivePacing ? proactiveHoldReason(proactiveLedgerPath, new Date(), options.proactivePacing) : null
-      const silent = options.ownerRoute !== undefined || pacingReason === "quiet_hours"
+      const silent = options.ownerRoute !== undefined
       const effect = await deliverButlerEffect(text, key, input.signal, undefined, null, undefined, silent)
       emitNervesEvent({ component: "senses", event: "senses.telegram_delegated_notice_sent", message: "sent a delegated command's audit notice to the owner's Telegram chat", meta: { agentName: options.agentName, silent } })
       const sessionPath = getSenseSessionPath(options.agentName, configuredOwnerFriendId, "telegram", configuredOwnerSessionKey, agentRoot)
@@ -1455,7 +1454,7 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
       if (ownerChatIsHandedOff()) return
       const sessionPath = getSenseSessionPath(options.agentName, configuredOwnerFriendId, "telegram", configuredOwnerSessionKey, agentRoot)
       if (options.proactivePacing) {
-        // Held notices go out as one message, and only when an unprompted message is allowed now (quiet hours and the daily cap).
+        // Held notices go out as one message, and only when an unprompted message is allowed now (the daily cap).
         if (proactiveHoldReason(proactiveLedgerPath, new Date(), options.proactivePacing)) return
         /* v8 ignore next -- the caller already saw held notices; only a concurrent release can empty the file before this re-read @preserve */
         if (held.length === 0) return
@@ -2743,7 +2742,7 @@ export async function startTelegramSenseApp(agentName: string, waitForAuthority 
       credentials,
       authorityTransport,
       productContext: await productTurnContext({ agentName, channel: "telegram" }),
-      // The owner is in Los Angeles; a container without TZ would otherwise run quiet hours on UTC.
+      // The owner is in Los Angeles; a container without TZ would otherwise count the daily cap's days in UTC.
       proactivePacing: { timeZone: process.env.TZ || "America/Los_Angeles" },
       ...((): { ownerRoute?: OwnerRoute } => { const ownerRoute = ownerRouteForAgent(agentName, getAgentRoot(agentName)); return ownerRoute ? { ownerRoute } : {} })(),
       ...(await createProductionTelegramRelationshipComposition(agentName, credentials, undefined, authorityTransport)),

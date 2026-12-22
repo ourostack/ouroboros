@@ -2197,7 +2197,7 @@ describe("Telegram sense", () => {
         expect(fs.existsSync(heldPath(f))).toBe(false)
       })
 
-      it("is sent in quiet hours (silently) and past the daily cap, with no route", async () => {
+      it("is sent with sound at any hour and past the daily cap, with no route", async () => {
         vi.useFakeTimers({ toFake: ["Date"] })
         vi.setSystemTime(Date.parse("2026-10-20T07:00:00.000Z")) // midnight in Los Angeles
         try {
@@ -2207,7 +2207,7 @@ describe("Telegram sense", () => {
           for (const n of [1, 2, 3]) await f.app.sendProactive(`Note ${n}.`)
           await f.app.sendDelegatedAuditNotice({ noticeId: "delegated:cap", text: "A fourth message: a peer asked me to restart Sonarr." })
           expect(bodies(f).map((body) => [body.text, body.disable_notification])).toEqual([
-            ["At midnight a peer asked me to restart Plex.", true], ["Note 1.", undefined], ["Note 2.", undefined], ["Note 3.", undefined],
+            ["At midnight a peer asked me to restart Plex.", undefined], ["Note 1.", undefined], ["Note 2.", undefined], ["Note 3.", undefined],
             ["A fourth message: a peer asked me to restart Sonarr.", undefined],
           ])
           expect(fs.existsSync(heldPath(f))).toBe(false)

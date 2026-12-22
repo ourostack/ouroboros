@@ -19,14 +19,6 @@
 //! `habits/<id>.md` is synced before anything is chosen to run, and a habit whose file was
 //! removed, or no longer defines a habit, is retired from `ouro.db` and logs
 //! `daemon.habit_retired`. A habit saved any other way is left alone.
-//!
-//! Quiet hours are opt-in, off by default. `agent.json`'s `scheduler` block turns them on
-//! ([`SchedulerConfig::from_bundle`], which `ControlServer` starts its scheduler with), and each
-//! tick reads the block again, so an edit to it takes effect without a restart. Quiet hours
-//! ([`SchedulerConfig::quiet_hours`], `scheduler.quietHours`) hold a due task that can wait, by
-//! its [`TaskUrgency`], until they end, and log `scheduler.deferred_quiet_hours`. A one-shot
-//! task that may wait is held for a person, and goes out as soon as they write after it was
-//! made, whatever its time or their quiet hours, logging `scheduler.released_awake`.
 
 use crate::LaneExecutorRegistry;
 use crate::control_api::EventBus;
@@ -39,8 +31,8 @@ use crate::{
 };
 use ouro_arc::{
     ArcStore, DebouncedSnapshotExporter, HabitInput, HabitReceipt, KIND_HABITS,
-    KIND_SCHEDULED_TASKS, Record, ScheduledTask, bundle_db_path, day_from_ms, format_iso8601_utc,
-    next_utc_day_start_ms,
+    KIND_SCHEDULED_TASKS, Record, ScheduleExpr, ScheduledTask, bundle_db_path, day_from_ms,
+    format_iso8601_utc, next_utc_day_start_ms,
 };
 use ouro_core::hooks::Hooks;
 use ouro_core::policy::PolicyEngine;
@@ -50,7 +42,7 @@ use ouro_core::turn::{TurnConfig, TurnDeps, TurnObserver, TurnOutcome, run_turn_
 use ouro_core::{
     CancelToken, Clock, Message, ModelExecutor, OsRng, SystemBlock, ToolExecutor, Trust, random_hex,
 };
-use ouro_mind::{Bundle, ContextBudget, LaneName, SchedulerSettings};
+use ouro_mind::{Bundle, ContextBudget, LaneName};
 use ouro_providers::model_context_window;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -70,95 +62,6 @@ pub const MAX_REMINDER_ATTEMPTS: u32 = 3;
 /// How long an undelivered reminder waits before its second and third runs.
 const REMINDER_RETRY_BACKOFF_MS: [u64; 2] = [60_000, 300_000];
 
-/// Where a scheduled task's urgency is kept when `schedule_task` is given one: a record in
-/// `ouro.db`'s generic records under the task's id, `{"task_id", "urgency"}`, exported with the
-/// rest of `arc/`. It sits beside the task because the task record has no field for it, and one
-/// added there would be dropped the next time the task is claimed. A task without one has the
-/// urgency [`TaskUrgency::default_for`] gives it.
-pub const KIND_TASK_URGENCY: &str = "scheduled_task_urgency";
-
-/// The owner's quiet hours, read from `agent.json`'s `scheduler.quietHours` by
-/// [`SchedulerConfig::from_bundle`]. Defined beside that parser, so the hours `agent.json` may set
-/// and the hours a host may pass are checked by the same rules.
-pub use ouro_mind::QuietHours;
-
-/// How long a due task may wait while the owner's quiet hours last.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TaskUrgency {
-    /// Runs at its time, quiet hours or not: the default for a one-shot reminder, so an alarm
-    /// the owner set always goes off.
-    Now,
-    /// Waits out quiet hours when they end the same local day; otherwise it runs at its time, so
-    /// it still arrives that day.
-    Today,
-    /// Waits until quiet hours end: the default for a recurring task.
-    Batch,
-}
-
-impl TaskUrgency {
-    pub fn parse(raw: &str) -> std::result::Result<Self, String> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "now" => Ok(Self::Now),
-            "today" => Ok(Self::Today),
-            "batch" => Ok(Self::Batch),
-            _ => Err(format!(
-                "urgency `{}` is not `now`, `today` or `batch`",
-                raw.trim()
-            )),
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Now => "now",
-            Self::Today => "today",
-            Self::Batch => "batch",
-        }
-    }
-
-    /// The urgency of a task that `schedule_task` was given none for.
-    pub fn default_for(task: &ScheduledTask) -> Self {
-        if task.one_shot {
-            Self::Now
-        } else {
-            Self::Batch
-        }
-    }
-
-    /// The urgency kept for `task` under [`KIND_TASK_URGENCY`], else its default.
-    pub fn of(arc: &ArcStore, task: &ScheduledTask) -> std::result::Result<Self, String> {
-        let Some(record) = arc
-            .get_record(KIND_TASK_URGENCY, &task.id)
-            .map_err(|e| e.to_string())?
-        else {
-            return Ok(Self::default_for(task));
-        };
-        let kept = record
-            .body
-            .get("urgency")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        Self::parse(kept).map_err(|e| format!("scheduled task `{}`: {e}", task.id))
-    }
-
-    /// When a task of this urgency that is due at `now_ms` runs instead: the end of the quiet
-    /// hours `now_ms` falls in, or `None` to run now.
-    pub fn hold_until(self, quiet: &QuietHours, now_ms: u64) -> Option<u64> {
-        self.hold(crate::local_time::Quiet::Fixed(*quiet).end_after(now_ms))
-    }
-
-    /// When a task of this urgency runs instead, given when the quiet hours it falls in end and
-    /// whether that is the same local day (`None` outside quiet hours): `None` to run now.
-    pub(crate) fn hold(self, end: Option<(u64, bool)>) -> Option<u64> {
-        let (end_ms, same_day) = end?;
-        match self {
-            Self::Now => None,
-            Self::Today => same_day.then_some(end_ms),
-            Self::Batch => Some(end_ms),
-        }
-    }
-}
-
 /// Configuration for [`BackgroundScheduler`].
 #[derive(Debug, Clone)]
 pub struct SchedulerConfig {
@@ -172,15 +75,6 @@ pub struct SchedulerConfig {
     pub max_runs_per_tick: usize,
     /// Whether to run an initial tick immediately when the background thread starts.
     pub run_on_start: bool,
-    /// The owner's quiet hours. While they last, a due scheduled task whose [`TaskUrgency`] lets
-    /// it wait is held until they end. `None` (the default) holds nothing;
-    /// [`SchedulerConfig::from_bundle`] reads them from `agent.json`'s `scheduler.quietHours`.
-    pub quiet_hours: Option<QuietHours>,
-    /// Set by [`SchedulerConfig::from_bundle`]: the scheduler then reads quiet hours from
-    /// `agent.json` again at every tick, so an edit to its `scheduler` block takes effect
-    /// without a restart, and the field above only says what the block set as the config was
-    /// made. `None` (the default) runs on that field as set.
-    pub live: Option<LiveSchedulerSettings>,
 }
 
 impl Default for SchedulerConfig {
@@ -191,85 +85,7 @@ impl Default for SchedulerConfig {
             habit_paid_turns_per_day: None,
             max_runs_per_tick: DEFAULT_MAX_RUNS_PER_TICK,
             run_on_start: true,
-            quiet_hours: None,
-            live: None,
         }
-    }
-}
-
-impl SchedulerConfig {
-    /// The defaults with the owner's settings from `agent.json`'s `scheduler` block: quiet hours,
-    /// off unless the block sets them. A setting the block gets wrong stays off, and the bundle carries a `scheduler_settings_invalid` warning saying why.
-    /// `ControlServer` starts its scheduler with these, so `ouro-v2 up` keeps them. The
-    /// scheduler reads the block again at every tick ([`SchedulerConfig::live`]), so an edit to
-    /// it takes effect without a restart.
-    pub fn from_bundle(bundle: &Bundle) -> Self {
-        let settings = bundle.agent.scheduler;
-        Self {
-            quiet_hours: settings.quiet_hours,
-            live: Some(LiveSchedulerSettings::new(settings)),
-            ..Self::default()
-        }
-    }
-
-    /// The quiet hours in force: for a config made by [`SchedulerConfig::from_bundle`], what its
-    /// scheduler's latest tick read from `agent.json`; otherwise [`SchedulerConfig::quiet_hours`].
-    pub fn settings(&self) -> SchedulerSettings {
-        match &self.live {
-            Some(live) => live.get(),
-            None => SchedulerSettings {
-                quiet_hours: self.quiet_hours,
-            },
-        }
-    }
-
-    /// The settings `GET /v1/status` and `ouro-v2 status` show as `scheduler`, as the running
-    /// scheduler uses them ([`SchedulerConfig::settings`]): `quiet_hours` is `null` while off. Quiet hours
-    /// also say whether they are on at `now_ms` (`active`) and, while they are, when they end
-    /// (`ends_at_ms`).
-    pub fn status_json(&self, now_ms: u64) -> Value {
-        settings_json(self.settings(), now_ms)
-    }
-}
-
-/// [`SchedulerConfig::status_json`] for `settings`.
-fn settings_json(settings: SchedulerSettings, now_ms: u64) -> Value {
-    let quiet_hours = settings.quiet_hours.map(|quiet| {
-        let ends_at_ms = quiet.end_after(now_ms);
-        json!({
-            "start_hour": quiet.start_hour(),
-            "end_hour": quiet.end_hour(),
-            "utc_offset_minutes": quiet.utc_offset_minutes(),
-            "active": ends_at_ms.is_some(),
-            "ends_at_ms": ends_at_ms,
-        })
-    });
-    json!({ "quiet_hours": quiet_hours })
-}
-
-/// The quiet hours a scheduler started from `agent.json` runs on, as its
-/// latest tick read them. A config's clones share them, so the copy `ControlServer` keeps for
-/// `GET /v1/status` shows what the running scheduler uses, not what it started with.
-#[derive(Debug, Clone, Default)]
-pub struct LiveSchedulerSettings(Arc<Mutex<SchedulerSettings>>);
-
-impl LiveSchedulerSettings {
-    /// Starts with `settings`, until a tick reads others.
-    pub fn new(settings: SchedulerSettings) -> Self {
-        Self(Arc::new(Mutex::new(settings)))
-    }
-
-    /// The settings as the scheduler's latest tick read them.
-    pub fn get(&self) -> SchedulerSettings {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Keeps `settings`, returning whether they differ from the ones kept before.
-    fn replace(&self, settings: SchedulerSettings) -> bool {
-        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let changed = *kept != settings;
-        *kept = settings;
-        changed
     }
 }
 
@@ -283,42 +99,54 @@ pub struct TickReport {
     pub deferred_by_cap: usize,
     pub skipped_session_busy: usize,
     pub errors: Vec<String>,
-    /// Due tasks held until quiet hours end.
-    pub deferred_quiet_hours: usize,
-    /// Held tasks sent on early because the person they wait for has written.
-    pub released_awake: usize,
     /// Tasks whose job monitor fired ([`crate::heart::monitors`]).
     pub monitors_fired: Vec<String>,
 }
 
-/// Moves a task's next run to `next(the task as stored now)` in one generation-checked write.
-/// Unlike [`ArcStore::defer_scheduled_task`], which only defers recurring tasks, it holds one-shot
-/// reminders too. Returns `false`, changing nothing, when the task is gone or no longer active,
-/// or `next` gives `None`.
-fn move_task(
-    arc: &ArcStore,
-    id: &str,
-    next: impl Fn(&ScheduledTask) -> Option<u64>,
-) -> ouro_arc::Result<bool> {
+/// Where builds with quiet hours kept a task's urgency (`now`, `today` or `batch`).
+const KIND_TASK_URGENCY: &str = "scheduled_task_urgency";
+
+/// Puts each task that quiet hours moved later back on its schedule, so one whose time has passed
+/// runs now, and deletes the urgencies that let them wait. Only a one-shot task with an urgency
+/// other than `now` could be held; a recurring one could be held without any. Returns how many
+/// tasks moved.
+fn release_held_tasks(arc: &ArcStore) -> ouro_arc::Result<usize> {
     arc.transaction(|tx| {
-        let Some(record) = tx.get_record(KIND_SCHEDULED_TASKS, id)? else {
-            return Ok(false);
-        };
-        let mut task: ScheduledTask = serde_json::from_value(record.body)?;
-        if !task.enabled || task.status != "active" {
-            return Ok(false);
+        let urgencies = tx.list_records(KIND_TASK_URGENCY)?;
+        let mut released = 0;
+        for record in tx.list_records(KIND_SCHEDULED_TASKS)? {
+            let Ok(mut task) = serde_json::from_value::<ScheduledTask>(record.body) else {
+                continue;
+            };
+            let live = task.enabled && task.status == "active";
+            let Ok(schedule) = ScheduleExpr::parse(&task.schedule) else {
+                continue;
+            };
+            let due = match (&schedule, task.last_run_ms) {
+                (ScheduleExpr::Once { run_at_ms, .. }, last) => urgencies
+                    .iter()
+                    .any(|u| u.id == task.id && u.body["urgency"] != "now")
+                    .then(|| last.map_or(*run_at_ms, |at| at + REMINDER_RETRY_BACKOFF_MS[1])),
+                (_, last) => last
+                    .or(task.created_at_ms)
+                    .and_then(|from| schedule.next_run_after(from)),
+            };
+            if !live || due.is_none() || task.next_run_ms <= due {
+                continue;
+            }
+            task.next_run_ms = due;
+            tx.cas_update(
+                KIND_SCHEDULED_TASKS,
+                &task.id,
+                record.generation,
+                &serde_json::to_value(&task)?,
+            )?;
+            released += 1;
         }
-        let Some(next) = next(&task) else {
-            return Ok(false);
-        };
-        task.next_run_ms = Some(next);
-        tx.cas_update(
-            KIND_SCHEDULED_TASKS,
-            id,
-            record.generation,
-            &serde_json::to_value(&task)?,
-        )?;
-        Ok(true)
+        for urgency in urgencies {
+            tx.delete_record(KIND_TASK_URGENCY, &urgency.id, urgency.generation)?;
+        }
+        Ok(released)
     })
 }
 
@@ -776,24 +604,6 @@ impl BackgroundScheduler {
         }
     }
 
-    /// The quiet hours this tick runs on. A scheduler started from
-    /// `agent.json` takes them from the bundle as it is now, which the tick has just reloaded,
-    /// keeps them for status and logs `scheduler.settings_reloaded` when they changed.
-    fn settings_now(&self, now_ms: u64) -> SchedulerSettings {
-        let Some(live) = &self.config.live else {
-            return self.config.settings();
-        };
-        let settings = self.daemon.bundle().agent.scheduler;
-        if live.replace(settings) {
-            let shown = settings_json(settings, now_ms);
-            self.emit(
-                TelemetryEvent::new("scheduler", "settings_reloaded", Level::Info, now_ms)
-                    .attr("quiet_hours", shown["quiet_hours"].clone()),
-            );
-        }
-        settings
-    }
-
     /// Reloads the bundle, then says whether the habit listed as `rec` is still in the store
     /// as it was listed: not edited, paused or removed since.
     fn habit_unchanged_since_listed(&self, arc: &ArcStore, rec: &Record) -> bool {
@@ -804,106 +614,16 @@ impl BackgroundScheduler {
             .is_some_and(|now| now.generation == rec.generation)
     }
 
-    /// Holds each due task whose urgency lets it wait until the quiet hours `now_ms` falls in
-    /// end: those of the person its chat reaches, else the owner's, logging
-    /// `scheduler.deferred_quiet_hours`. A recurring task is held only on the machine that owns
-    /// habits, the only one that runs it. A one-shot task that may wait is held for a person
-    /// ([`crate::local_time::QuietOf::held_for`]): once they have written since it was made it is
-    /// never held, and one set for later is moved to now, logging `scheduler.released_awake`.
-    fn hold_for_quiet_hours(
-        &self,
-        arc: &ArcStore,
-        quiet: Option<QuietHours>,
-        now_ms: u64,
-        owns_recurring: bool,
-        report: &mut TickReport,
-    ) {
-        let root = self.daemon.bundle().root();
-        let quiet_of = crate::local_time::QuietOf::new(arc, root, quiet);
-        let tasks = match arc.list_scheduled_tasks() {
-            Ok(tasks) => tasks,
-            Err(e) => {
-                report.errors.push(e.to_string());
-                return;
-            }
-        };
-        for task in tasks {
-            let active = task.enabled && task.status == "active";
-            let Some(next) = task.next_run_ms.filter(|_| active) else {
-                continue;
-            };
-            let due = next <= now_ms;
-            if !task.one_shot && !(owns_recurring && due)
-                || !due && !crate::local_time::QuietOf::may_hold(&task)
-            {
-                continue;
-            }
-            // An urgency that can't be read holds nothing: the task runs at its time, as before.
-            let urgency = match TaskUrgency::of(arc, &task) {
-                Ok(urgency) => urgency,
-                Err(e) => {
-                    report.errors.push(e);
-                    continue;
-                }
-            };
-            let up = quiet_of
-                .held_for(&task, urgency != TaskUrgency::Now, now_ms)
-                .is_some_and(|(_, up)| up);
-            // Someone back is never held for: a task waiting for its first run goes out now; one
-            // already run (a reminder retrying) keeps its backoff, outside quiet hours' hold.
-            let (event, until_ms) = if up {
-                if due || !crate::local_time::QuietOf::may_hold(&task) {
-                    continue;
-                }
-                ("released_awake", now_ms)
-            } else {
-                let end = quiet_of.of(&task).and_then(|q| q.end_after(now_ms));
-                match urgency.hold(end) {
-                    Some(until_ms) if due => ("deferred_quiet_hours", until_ms),
-                    _ => continue,
-                }
-            };
-            // A hold never brings a run forward. A release does, unless the task has run since it
-            // was listed: a reminder retrying keeps its backoff.
-            let moved = move_task(arc, &task.id, |now| match now.next_run_ms {
-                _ if up => crate::local_time::QuietOf::may_hold(now).then_some(until_ms),
-                Some(next) => Some(next.max(until_ms)),
-                None => Some(until_ms),
-            });
-            match moved {
-                Ok(true) => {
-                    if up {
-                        report.released_awake += 1;
-                    } else {
-                        report.deferred_quiet_hours += 1;
-                    }
-                    self.emit(
-                        TelemetryEvent::new("scheduler", event, Level::Info, now_ms)
-                            .attr("task_id", task.id.as_str())
-                            .attr("urgency", urgency.as_str())
-                            .attr("one_shot", task.one_shot)
-                            .attr("deferred_until_ms", until_ms),
-                    );
-                }
-                // Claimed, cancelled or deleted since it was listed: nothing to move.
-                Ok(false) => {}
-                Err(e) => report.errors.push(e.to_string()),
-            }
-        }
-    }
-
     /// Runs one deterministic scheduler pass using `daemon.clock().now_ms()`. It first picks up
     /// edits to the bundle, as a turn does when it starts, so nothing is chosen from a stale
-    /// copy: a habit paused, edited or removed in `habits/` is synced into the store, and a
-    /// scheduler started from `agent.json` takes its `scheduler` block as it is now. Then it runs
+    /// copy: a habit paused, edited or removed in `habits/` is synced into the store. Then it runs
     /// the due scheduled tasks and habits.
     pub fn tick(&self) -> TickReport {
         self.daemon.refresh_bundle();
         self.sweep_state();
         let now_ms = self.daemon.clock().now_ms();
-        let settings = self.settings_now(now_ms);
         let monitors = crate::heart::monitors::scan(&self.daemon, now_ms);
-        let mut report = self.run_due(settings.quiet_hours);
+        let mut report = self.run_due();
         report.monitors_fired = monitors.fired;
         report.errors.extend(monitors.errors);
         report
@@ -950,9 +670,32 @@ impl BackgroundScheduler {
         }
     }
 
-    /// Runs the due scheduled tasks and habits, holding the ones that can wait while `quiet`
-    /// hours last.
-    fn run_due(&self, quiet: Option<QuietHours>) -> TickReport {
+    /// Undoes what builds with quiet hours left behind: tasks they held go back to their schedule,
+    /// and the hours they kept for people are dropped.
+    fn undo_quiet_hours(&self, arc: &ArcStore, now_ms: u64, report: &mut TickReport) {
+        let released = release_held_tasks(arc).unwrap_or_else(|e| {
+            report.errors.push(e.to_string());
+            0
+        });
+        let dropped = crate::local_time::drop_quiet_hours(self.daemon.bundle().root())
+            .unwrap_or_else(|e| {
+                report
+                    .errors
+                    .push(format!("cannot drop stored quiet hours: {e}"));
+                0
+            });
+        if released + dropped > 0 {
+            self.daemon.mark_snapshots_dirty();
+            self.emit(
+                TelemetryEvent::new("scheduler", "quiet_hours_undone", Level::Info, now_ms)
+                    .attr("tasks_released", released as u64)
+                    .attr("rhythms_changed", dropped as u64),
+            );
+        }
+    }
+
+    /// Runs the due scheduled tasks and habits.
+    fn run_due(&self) -> TickReport {
         let mut report = TickReport::default();
         let now_ms = self.daemon.clock().now_ms();
 
@@ -999,6 +742,7 @@ impl BackgroundScheduler {
                 Ok(_) => {}
                 Err(e) => report.errors.push(e.to_string()),
             }
+            self.undo_quiet_hours(&arc, now_ms, &mut report);
         }
 
         // Invariant 2: `presence.owners.habits` multi-machine ownership guard.
@@ -1018,9 +762,6 @@ impl BackgroundScheduler {
                 );
             }
         }
-
-        // Quiet hours: a due task that can wait is held until they end.
-        self.hold_for_quiet_hours(&arc, quiet, now_ms, owns_habits, &mut report);
 
         // Invariant 3: `habitPaidTurnsPerDay` daily budget tracking.
         let daily_cap = self.effective_daily_cap();
@@ -1520,9 +1261,6 @@ impl BackgroundScheduler {
                         .presence
                         .habits_owner()
                         .is_none_or(|owner| local_machine.as_deref() == Some(owner))
-                    && quiet
-                        .and_then(|q| q.end_after(self.daemon.clock().now_ms()))
-                        .is_none()
                 {
                     match crate::proprioception::inner::fix::dispatch(
                         &self.daemon,

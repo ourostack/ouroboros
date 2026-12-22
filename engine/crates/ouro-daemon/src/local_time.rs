@@ -1,16 +1,15 @@
 //! People's local time, so the agent never works out someone's clock from UTC in its head: the
-//! time in their zone, the part of their day, whether it is their quiet hours, and how long since
-//! they last wrote.
+//! time in their zone, the part of their day, and how long since they last wrote. It is only ever
+//! information: nothing waits because of it.
 //!
-//! A person's zone and quiet hours come from their rhythm, `friends/_rhythms/<friend id>.json`,
-//! which the friends layer keeps as it observes them (`timeZone` in IANA form, `quietHours`
-//! `{start, end}` in local hours, start inclusive, end exclusive). The owner's zone falls back to
-//! this machine's, which is theirs; anyone else's is shown as not known rather than guessed.
+//! A person's zone comes from their rhythm, `friends/_rhythms/<friend id>.json`, which the friends
+//! layer keeps as it observes them (`timeZone` in IANA form). The owner's zone falls back to this
+//! machine's, which is theirs; anyone else's is shown as not known rather than guessed.
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use ouro_arc::ArcStore;
-use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
+use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
 use serde_json::Value;
 use std::path::Path;
 
@@ -18,8 +17,6 @@ use std::path::Path;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Rhythm {
     pub time_zone: Option<String>,
-    /// Local hours, `start` inclusive and `end` exclusive; wraps midnight when `start > end`.
-    pub quiet_hours: Option<(u8, u8)>,
 }
 
 /// `friends/_rhythms/<friend_id>.json` under `bundle_root`, or an empty rhythm.
@@ -33,19 +30,11 @@ pub fn rhythm(bundle_root: &Path, friend_id: &str) -> Rhythm {
     else {
         return Rhythm::default();
     };
-    let hour = |v: &Value| v.as_u64().filter(|h| *h < 24).map(|h| h as u8);
     Rhythm {
         time_zone: v["timeZone"]
             .as_str()
             .filter(|z| TimeZone::get(z).is_ok())
             .map(str::to_string),
-        quiet_hours: match (
-            hour(&v["quietHours"]["start"]),
-            hour(&v["quietHours"]["end"]),
-        ) {
-            (Some(s), Some(e)) if s != e => Some((s, e)),
-            _ => None,
-        },
     }
 }
 
@@ -64,7 +53,7 @@ fn rhythm_path(bundle_root: &Path, friend_id: &str) -> Option<std::path::PathBuf
 }
 
 /// Records where `friend_id` is in time, in the rhythm file the friends layer shares: their
-/// `time_zone` and, when given, their quiet hours. `source` is `agent` (the agent's own judgement,
+/// `time_zone`. `source` is `agent` (the agent's own judgement,
 /// written as inferred), `person` (they said so) or `sense` (their device reported it), both
 /// written as stated. The agent's judgement never replaces what the person or a sense stated.
 /// Every other field in the file is kept, and the file is replaced whole, never half-written.
@@ -74,7 +63,6 @@ pub(crate) fn set_zone(
     name: &str,
     time_zone: &str,
     source: &str,
-    quiet_hours: Option<(u8, u8)>,
     now_ms: u64,
 ) -> Result<Value, String> {
     let path = rhythm_path(bundle_root, friend_id)
@@ -118,23 +106,6 @@ pub(crate) fn set_zone(
         file["timeZoneBasis"] = basis.into();
         file["timeZoneSource"] = source.into();
     }
-    let mut kept_quiet = false;
-    if let Some((start, end)) = quiet_hours {
-        if start > 23 || end > 23 || start == end {
-            return Err(
-                "`quiet_hours` are two different local hours from 0 to 23, like \
-                        {\"start\": 22, \"end\": 7}"
-                    .into(),
-            );
-        }
-        if basis == "inferred" && file["quietHoursBasis"] == "stated" {
-            kept_quiet = true;
-        } else {
-            file["quietHours"] = serde_json::json!({"start": start, "end": end});
-            file["quietHoursBasis"] = basis.into();
-            file["quietHoursSource"] = source.into();
-        }
-    }
     let ts = Timestamp::from_millisecond(i64::try_from(now_ms).unwrap_or(0)).unwrap_or_default();
     file["updatedAt"] = ts.to_string().into();
     let dir = path.parent().ok_or("no rhythm folder")?;
@@ -143,198 +114,45 @@ pub(crate) fn set_zone(
     std::fs::write(&tmp, format!("{file:#}\n")).map_err(|e| format!("cannot write: {e}"))?;
     std::fs::rename(&tmp, &path).map_err(|e| format!("cannot replace the rhythm file: {e}"))?;
     let r = rhythm(bundle_root, friend_id);
-    let mut out = serde_json::json!({
+    Ok(serde_json::json!({
         "friend": name,
         "time_zone": file["timeZone"],
         "basis": file["timeZoneBasis"],
-        "quiet_hours": file.get("quietHours"),
         "their_time_now": clock(now_ms, &r, false).map(|c| c.line(&format!("{name}'s"))),
-    });
-    if kept_quiet {
-        out["note"] = format!(
-            "{name} stated their quiet hours, so those stay; pass `source: \"person\"` if they \
-             told you new ones"
-        )
-        .into();
-    }
-    Ok(out)
+    }))
 }
 
-/// Whose quiet hours hold a task: a person's own, in their zone (daylight saving and all), or
-/// the owner's `scheduler.quietHours` from agent.json, at its fixed offset.
-#[derive(Debug, Clone)]
-pub(crate) enum Quiet {
-    Fixed(ouro_mind::QuietHours),
-    Zoned { tz: TimeZone, hours: (u8, u8) },
-}
-
-impl Quiet {
-    /// A person's quiet hours from their rhythm; the owner's zone falls back to this machine's.
-    pub(crate) fn of(rhythm: &Rhythm, is_owner: bool) -> Option<Self> {
-        let hours = rhythm.quiet_hours?;
-        let tz = match rhythm.time_zone.as_deref().map(TimeZone::get) {
-            Some(Ok(tz)) => tz,
-            _ if is_owner => TimeZone::system(),
-            _ => return None,
+/// Drops the quiet hours stored in `friends/_rhythms/*.json` by builds that held messages for
+/// them. Returns how many files changed.
+pub(crate) fn drop_quiet_hours(bundle_root: &Path) -> std::io::Result<usize> {
+    let entries = match std::fs::read_dir(bundle_root.join("friends").join("_rhythms")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        entries => entries?,
+    };
+    let mut changed = 0;
+    for entry in entries {
+        let path = entry?.path();
+        let Some(id) = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_suffix(".json"))
+        else {
+            continue;
         };
-        Some(Self::Zoned { tz, hours })
-    }
-
-    /// When the quiet hours `at_ms` falls in end, and whether that is the same local day.
-    pub(crate) fn end_after(&self, at_ms: u64) -> Option<(u64, bool)> {
-        match self {
-            Self::Fixed(q) => {
-                let end = q.end_after(at_ms)?;
-                Some((end, q.local_day(end) == q.local_day(at_ms)))
-            }
-            Self::Zoned { tz, hours } => {
-                let now = Timestamp::from_millisecond(i64::try_from(at_ms).ok()?)
-                    .ok()?
-                    .to_zoned_datetime(tz.clone());
-                let hour = u8::try_from(now.hour()).ok()?;
-                if !in_quiet_hours(hour, *hours) {
-                    return None;
-                }
-                let today = now.date();
-                let day = if hour >= hours.1 {
-                    today.tomorrow().ok()?
-                } else {
-                    today
-                };
-                let end = tz
-                    .to_zoned_datetime(day.at(i8::try_from(hours.1).ok()?, 0, 0, 0))
-                    .ok()?;
-                let ms = u64::try_from(end.timestamp().as_millisecond()).ok()?;
-                Some((ms, end.date() == today))
-            }
-        }
-    }
-}
-
-/// Whose quiet hours a scheduled task keeps: the person its 1:1 chat reaches, if their rhythm
-/// has quiet hours; otherwise the owner's `scheduler.quietHours`, then the owner's rhythm.
-pub(crate) struct QuietOf<'a> {
-    arc: &'a ArcStore,
-    friends: BundleFriends,
-    root: &'a Path,
-    owner: Option<Quiet>,
-    owner_record: Option<FriendRecord>,
-    /// When each person came back after a quiet spell lately, read once per person.
-    returns: std::cell::RefCell<std::collections::HashMap<String, Vec<u64>>>,
-}
-
-/// How long someone has been silent when a message from them shows they are back (awake, or
-/// back from away) rather than still talking.
-pub(crate) const AWAY_MS: u64 = 3 * 60 * 60 * 1000;
-/// How long after someone comes back a task held for them may be due and still go out then:
-/// about a night.
-pub(crate) const NIGHT_MS: u64 = 12 * 60 * 60 * 1000;
-
-impl<'a> QuietOf<'a> {
-    pub(crate) fn new(
-        arc: &'a ArcStore,
-        root: &'a Path,
-        configured: Option<ouro_mind::QuietHours>,
-    ) -> Self {
-        let friends = BundleFriends::new(root);
-        let owner_record = friends.owner();
-        // The owner's own setting in agent.json wins over a rhythm the agent may have inferred.
-        let owner = configured.map(Quiet::Fixed).or_else(|| {
-            owner_record
-                .as_ref()
-                .and_then(|o| Quiet::of(&rhythm(root, &o.id), true))
-        });
-        Self {
-            arc,
-            friends,
-            root,
-            owner,
-            owner_record,
-            returns: Default::default(),
-        }
-    }
-
-    pub(crate) fn of(&self, task: &ouro_arc::ScheduledTask) -> Option<Quiet> {
-        self.target(task)
-            .and_then(|p| Quiet::of(&rhythm(self.root, &p.id), false))
-            .or_else(|| self.owner.clone())
-    }
-
-    /// The person the 1:1 chat `task` reports to reaches.
-    fn target(&self, task: &ouro_arc::ScheduledTask) -> Option<FriendRecord> {
-        let (sense, conv) = task
-            .target_sense
-            .as_deref()
-            .zip(task.target_conversation_id.as_deref())?;
-        match self.arc.chat_identity(sense, conv).ok()? {
-            (None, Some(ext)) => self.friends.lookup(sense, &ext),
-            _ => None,
-        }
-    }
-
-    /// Whether `task` is still waiting for its first run, so it can be shown as held or brought
-    /// forward: one-shot, live and not yet run. A reminder retrying keeps its backoff.
-    pub(crate) fn may_hold(task: &ouro_arc::ScheduledTask) -> bool {
-        Self::live_one_shot(task) && task.last_run_ms.is_none()
-    }
-
-    fn live_one_shot(task: &ouro_arc::ScheduledTask) -> bool {
-        task.one_shot && task.enabled && task.status == "active"
-    }
-
-    /// Who a live one-shot task that `waits` (urgency `today` or `batch`) is held for:
-    /// the person its 1:1 chat reaches, or the owner when it names no chat, when it is due
-    /// within the next [`NIGHT_MS`]. Also whether it goes out now: they came back (wrote after
-    /// [`AWAY_MS`] of silence) after it was made, and it is due within [`NIGHT_MS`] of that.
-    /// `None` when it isn't held for anyone.
-    pub(crate) fn held_for(
-        &self,
-        task: &ouro_arc::ScheduledTask,
-        waits: bool,
-        now_ms: u64,
-    ) -> Option<(FriendRecord, bool)> {
-        if !Self::live_one_shot(task) || !waits {
-            return None;
-        }
-        let person = match task.target_sense {
-            Some(_) => self.target(task)?,
-            None => self.owner_record.clone()?,
+        let Ok(Value::Object(mut file)) = serde_json::from_slice(&std::fs::read(&path)?) else {
+            continue;
         };
-        let (made, next) = (task.created_at_ms?, task.next_run_ms?);
-        if next > now_ms.saturating_add(NIGHT_MS) {
-            return None;
+        let before = file.len();
+        file.retain(|key, _| !key.starts_with("quietHours"));
+        if file.len() == before {
+            continue;
         }
-        let mut returns = self.returns.borrow_mut();
-        let back = returns
-            .entry(person.id.clone())
-            .or_insert_with(|| self.came_back(&person, now_ms));
-        let up = back
-            .iter()
-            .any(|at| *at > made && next <= at.saturating_add(NIGHT_MS));
-        Some((person, up))
+        let tmp = path.with_file_name(format!(".{id}.{}.tmp", std::process::id()));
+        std::fs::write(&tmp, format!("{:#}\n", Value::Object(file)))?;
+        std::fs::rename(&tmp, &path)?;
+        changed += 1;
     }
-
-    /// When `person` wrote after [`AWAY_MS`] of silence, in the window a held task could still
-    /// be waiting on: the last [`NIGHT_MS`].
-    fn came_back(&self, person: &FriendRecord, now_ms: u64) -> Vec<u64> {
-        let since = now_ms.saturating_sub(NIGHT_MS + AWAY_MS);
-        let mut times = self
-            .arc
-            .messages_since(&person.id, since, |transport, sender, tenant| {
-                person
-                    .external_ids
-                    .iter()
-                    .any(|e| e.matches(transport, sender, tenant))
-            })
-            .unwrap_or_default();
-        times.push(since);
-        times.sort_unstable();
-        times
-            .windows(2)
-            .filter(|w| w[1] - w[0] >= AWAY_MS)
-            .map(|w| w[1])
-            .collect()
-    }
+    Ok(changed)
 }
 
 /// The zone `name` means: an IANA zone, or a friend (id or name) whose zone is known, so the
@@ -435,15 +253,6 @@ pub fn part_of_day(hour: u8) -> &'static str {
     }
 }
 
-/// Whether a local `hour` falls in quiet hours `(start, end)`.
-pub fn in_quiet_hours(hour: u8, (start, end): (u8, u8)) -> bool {
-    if start < end {
-        (start..end).contains(&hour)
-    } else {
-        hour >= start || hour < end
-    }
-}
-
 /// Someone's clock at one moment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersonClock {
@@ -452,22 +261,12 @@ pub struct PersonClock {
     pub part: &'static str,
     /// The IANA zone, or `this machine's zone` when it came from the machine.
     pub zone: String,
-    /// Inside their quiet hours, when they are known.
-    pub quiet: Option<bool>,
 }
 
 impl PersonClock {
-    /// `Sat 20 Dec 11:30pm, night, Pat's quiet hours (America/Los_Angeles, Pat's time)`.
+    /// `Sat 20 Dec 11:30pm, night (America/Los_Angeles, Pat's time)`.
     pub fn line(&self, whose: &str) -> String {
-        let quiet = if self.quiet == Some(true) {
-            format!(", {whose} quiet hours")
-        } else {
-            String::new()
-        };
-        format!(
-            "{}, {}{quiet} ({}, {whose} time)",
-            self.when, self.part, self.zone
-        )
+        format!("{}, {} ({}, {whose} time)", self.when, self.part, self.zone)
     }
 }
 
@@ -502,12 +301,11 @@ pub fn clock(at_ms: u64, rhythm: &Rhythm, machine_fallback: bool) -> Option<Pers
         ),
         part: part_of_day(hour),
         zone,
-        quiet: rhythm.quiet_hours.map(|q| in_quiet_hours(hour, q)),
     })
 }
 
-/// The turn context's lines about the sender's time: their local time and part of day (with
-/// their quiet hours), and how long since they last wrote. A turn with no sender (a habit, the
+/// The turn context's lines about the sender's time: their local time and part of day,
+/// and how long since they last wrote. A turn with no sender (a habit, the
 /// owner's terminal) is told the owner's time.
 pub(crate) fn sender_lines(
     arc: Option<&ArcStore>,
@@ -614,15 +412,6 @@ mod tests {
             local_label(&la, ms("2026-07-01T16:00:00Z"), "Sam's time"),
             "Wed 1 Jul 9:00am (Sam's time)"
         );
-        let quiet = Quiet::Zoned {
-            tz: la,
-            hours: (22, 7),
-        };
-        assert_eq!(quiet.end_after(now), None);
-        assert_eq!(
-            quiet.end_after(ms("2026-03-08T07:00:00Z")),
-            Some((ms("2026-03-08T14:00:00Z"), false))
-        );
     }
 
     use super::*;
@@ -630,18 +419,17 @@ mod tests {
     const DEC20_0730Z: u64 = 1_797_751_800_000; // 2026-12-20T07:30:00Z
 
     #[test]
-    fn a_person_in_los_angeles_at_night_is_in_their_quiet_hours() {
+    fn a_person_in_los_angeles_sees_their_own_night() {
         let r = Rhythm {
             time_zone: Some("America/Los_Angeles".into()),
-            quiet_hours: Some((22, 7)),
         };
         let c = clock(DEC20_0730Z, &r, false).unwrap();
         assert_eq!(c.when, "Sat 19 Dec 11:30pm");
         assert_eq!(
             c.line("Pat's"),
-            "Sat 19 Dec 11:30pm, night, Pat's quiet hours (America/Los_Angeles, Pat's time)"
+            "Sat 19 Dec 11:30pm, night (America/Los_Angeles, Pat's time)"
         );
-        // Summer time moves the clock, not the hours they keep.
+        // Summer time moves the clock.
         let july = 1_783_582_200_000; // 2026-07-09T07:30:00Z
         assert_eq!(clock(july, &r, false).unwrap().when, "Thu 9 Jul 12:30am");
     }
@@ -650,8 +438,6 @@ mod tests {
     fn unknown_zones_are_not_guessed_except_the_owners() {
         assert_eq!(clock(DEC20_0730Z, &Rhythm::default(), false), None);
         assert!(clock(DEC20_0730Z, &Rhythm::default(), true).is_some());
-        assert!(in_quiet_hours(23, (22, 7)) && in_quiet_hours(3, (22, 7)));
-        assert!(!in_quiet_hours(7, (22, 7)) && in_quiet_hours(13, (13, 14)));
         assert_eq!(
             [3, 9, 14, 19].map(part_of_day),
             ["night", "morning", "afternoon", "evening"]
@@ -678,11 +464,25 @@ mod tests {
             rhythm(dir.path(), "friend-pat"),
             Rhythm {
                 time_zone: Some("Europe/London".into()),
-                quiet_hours: Some((23, 6))
             }
         );
         assert_eq!(rhythm(dir.path(), "friend-x"), Rhythm::default());
         assert_eq!(rhythm(dir.path(), "../friend-pat"), Rhythm::default());
         assert_eq!(rhythm(dir.path(), "nobody"), Rhythm::default());
+
+        // Hours an older build stored are dropped; everything else in the file stays.
+        std::fs::write(
+            rhythms.join("friend-y.json"),
+            r#"{"timeZone":"Asia/Tokyo"}"#,
+        )
+        .unwrap();
+        std::fs::write(rhythms.join("broken.json"), "{").unwrap();
+        assert_eq!(drop_quiet_hours(dir.path()).unwrap(), 2);
+        assert_eq!(drop_quiet_hours(dir.path()).unwrap(), 0);
+        let kept: Value =
+            serde_json::from_slice(&std::fs::read(rhythms.join("friend-pat.json")).unwrap())
+                .unwrap();
+        assert_eq!(kept, serde_json::json!({"timeZone": "Europe/London"}));
+        assert_eq!(drop_quiet_hours(&dir.path().join("none")).unwrap(), 0);
     }
 }

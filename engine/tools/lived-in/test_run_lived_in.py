@@ -660,8 +660,8 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(li.parse_scenarios(["c,a", "A"]), ["A", "C"])
         self.assertEqual(li.parse_scenarios(["h", "g", " b "]), ["B", "G", "H"])
         self.assertEqual(li.parse_scenarios(["k,i", "J"]), ["I", "J", "K"])
-        self.assertEqual(li.parse_scenarios(["n,l", "M"]), ["L", "M", "N"])
-        self.assertEqual(li.parse_scenarios(["p,o", "N"]), ["N", "O", "P"])
+        self.assertEqual(li.parse_scenarios(["o,l", "M"]), ["L", "M", "O"])
+        self.assertEqual(li.parse_scenarios(["p,o", "R"]), ["O", "P", "R"])
         self.assertEqual(li.parse_scenarios(["r", "P"]), ["P", "R"])
         self.assertEqual(li.parse_scenarios(["u,s", "T"]), ["S", "T", "U"])
         self.assertEqual(li.parse_scenarios(["y,w", "X"]), ["W", "X", "Y"])
@@ -722,33 +722,6 @@ class HelperTests(unittest.TestCase):
             self.assertEqual(li.read_jsonl(path), [])
             path.write_text('{"event": "turnStart"}\n\nnot json\n[2]\n')
             self.assertEqual(li.read_jsonl(path), [{"event": "turnStart"}, "not json", [2]])
-
-    def test_quiet_hours_status_follows_the_daemons_arithmetic(self) -> None:
-        day, hour = 86_400_000, 3_600_000
-        midnight = 20_000 * day
-
-        def ends(at: int, start: int = 22, end: int = 7, offset: int = 0) -> Optional[int]:
-            status = li.quiet_hours_status(start, end, offset, at)
-            self.assertEqual(status["active"], status["ends_at_ms"] is not None)
-            return status["ends_at_ms"]
-
-        self.assertEqual(li.quiet_hours_status(22, 7, 0, midnight + 23 * hour), {
-            "start_hour": 22, "end_hour": 7, "utc_offset_minutes": 0, "active": True,
-            "ends_at_ms": midnight + day + 7 * hour})
-        self.assertEqual(ends(midnight + 22 * hour), midnight + day + 7 * hour)
-        self.assertEqual(ends(midnight + 3 * hour), midnight + 7 * hour)
-        self.assertIsNone(ends(midnight + 7 * hour))
-        self.assertIsNone(ends(midnight + 12 * hour))
-        self.assertEqual(ends(midnight + 10 * hour, 9, 17), midnight + 17 * hour)
-        self.assertIsNone(ends(midnight + 17 * hour, 9, 17))
-        self.assertIsNone(ends(midnight + 8 * hour, 9, 17))
-        # UTC-8: 06:00 UTC is 22:00 the evening before, so the hours end at 07:00 local, 15:00 UTC.
-        self.assertEqual(ends(midnight + 6 * hour, offset=-480), midnight + 15 * hour)
-
-    def test_the_scheduler_block_is_quiet_hours_in_utc(self) -> None:
-        self.assertEqual(li.scheduler_block(), {
-            "quietHours": {"startHour": 22, "endHour": 7, "utcOffsetMinutes": 0}})
-        self.assertEqual(li.scheduler_block(24)["quietHours"]["startHour"], 24)
 
     def test_the_hooks_record_what_they_are_handed_and_the_start_hook_adds_the_note(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -887,9 +860,9 @@ class HelperTests(unittest.TestCase):
 
     def test_an_agent_setting_is_written_into_agent_json(self) -> None:
         world = self.world_with_db("")
-        world.set_agent_setting("scheduler", li.scheduler_block())
+        world.set_agent_setting("sync", {"enabled": False})
         agent = json.loads((world.bundle / "agent.json").read_text())
-        self.assertEqual(agent["scheduler"], li.scheduler_block())
+        self.assertEqual(agent["sync"], {"enabled": False})
         self.assertEqual(agent["name"], li.AGENT_NAME)
 
     def test_a_turn_is_settled_once_the_journal_completes_it(self) -> None:

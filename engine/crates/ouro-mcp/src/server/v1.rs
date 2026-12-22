@@ -238,7 +238,7 @@ fn v1_tools() -> Vec<ToolSpec> {
         spec(
             "send_message",
             "Pick this for anything you want to say to the agent: a question, work to hand off, a decision you need, progress, a blocker or a finished job; say which it is in your words.",
-            "Talk to the agent; its reply comes back here. Each call runs a full turn with its tools, and this session keeps earlier turns. For a person the agent talks with, say what they need and why, not words to pass on: the agent tells them in their chat, once, in its own voice. When you need the agent's human, put in it: urgency (now, today or batch), the ask in one line, why only the human can do it, exact steps, any deadline and a dedupe key that stays the same for the same ask.",
+            "Talk to the agent; its reply comes back here. Each call runs a full turn with its tools, and this session keeps earlier turns. For a person the agent talks with, say what they need and why, not words to pass on: the agent tells them in their chat, once, in its own voice. When you need the agent's human, put in it: the ask in one line, why only the human can do it, exact steps, any deadline and a dedupe key that stays the same for the same ask.",
             json!({"message": text("The message to send to the agent")}),
             &["message"],
         )
