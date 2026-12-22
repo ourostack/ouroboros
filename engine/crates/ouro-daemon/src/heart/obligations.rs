@@ -190,7 +190,10 @@ pub fn sweep(arc: &ArcStore, bundle_root: &Path, now_ms: u64) -> Swept {
                 if record.body["status"] == "fulfilled" && !record.body["cancelledAt"].is_null() {
                     // The note may name the outcome: `cancelled: MOOT ...`, `cancelled: lapsed: ...`.
                     let note = record.body["latestNote"].as_str().unwrap_or_default();
-                    let said = note.trim_start_matches("cancelled: ").to_lowercase();
+                    let said = note
+                        .trim_start_matches("cancelled: ")
+                        .to_lowercase()
+                        .replace('_', " ");
                     let outcome = if said.starts_with("moot") {
                         "moot"
                     } else if said.starts_with("lapsed:") || said.starts_with("not kept") {
@@ -418,7 +421,7 @@ mod tests {
         };
         old("old-cancel", "cancelled: Jordan booked it");
         old("old-moot", "cancelled: MOOT: Sam found it himself");
-        old("old-unkept", "cancelled: NOT KEPT: never sent");
+        old("old-unkept", "cancelled: not_kept: never sent");
         old(
             "old-lapse",
             "cancelled: lapsed: still open a week after it was due on 2026-12-01",

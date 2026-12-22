@@ -445,7 +445,7 @@ impl MemoryTools {
             "promise": bounded_text(promise),
             "due": due,
             "kept_by": kept_by.as_deref().unwrap_or(
-                "nothing yet, so it closes only when I mark it `done`; `link` the card or task doing it"
+                "nothing yet, so it closes only when I `close` it; `link` the card or task doing it"
             ),
         });
         Ok(self.redacted_json(&payload))
@@ -472,7 +472,9 @@ impl MemoryTools {
         let (kind, record) = self.find_promise(input)?;
         let id = record.id;
         if ouro_arc::lifecycle_open(kind, &record.body) != Some(true) {
-            return Err(format!("promise `{id}` is not open"));
+            return Err(format!(
+                "promise `{id}` is closed, and `link` is for open ones; `close` corrects its outcome"
+            ));
         }
         if let Keeper::Done(evidence) = keeper(&self.store, &self.bundle_root, &kept_by) {
             return self.close_promise(&json!({"id": id, "outcome": "kept", "note": evidence}));
@@ -534,8 +536,12 @@ impl MemoryTools {
             )
             .map_err(|e| e.to_string())?;
         // What a promise already closed was closed as, so a correction shows what it replaced.
-        let was = (ouro_arc::lifecycle_open(kind, &record.body) == Some(false))
-            .then(|| record.body["status"].clone());
+        let was = (ouro_arc::lifecycle_open(kind, &record.body) == Some(false)).then(|| {
+            record.body["status"]
+                .as_str()
+                .unwrap_or("closed")
+                .to_string()
+        });
         let mut body = record.body.clone();
         let Some(obj) = body.as_object_mut() else {
             return Err(format!(
@@ -543,7 +549,15 @@ impl MemoryTools {
             ));
         };
         let now = format_iso8601_utc(now_ms);
-        let note = note.map(bounded_text);
+        // A correction given no note says what it replaced, so the old note cannot contradict it.
+        let note = note.map(bounded_text).or_else(|| {
+            let old = obj.get("latestNote").and_then(Value::as_str);
+            Some(format!(
+                "was {}: {}",
+                was.as_ref()?,
+                old.unwrap_or("no note")
+            ))
+        });
         close_obligation(obj, &now, outcome, note.as_deref());
         let title = current
             .first()
@@ -559,12 +573,15 @@ impl MemoryTools {
             })?;
         self.after_write();
 
-        let payload = json!({
+        let mut payload = json!({
             "closed": cite_tag(kind, &id, Some(outcome), Some(false), now_ms),
-            "was": was,
+            "outcome": outcome,
             "id": id,
             "promise": title,
         });
+        if let Some(was) = was {
+            payload["was"] = json!(was);
+        }
         Ok(self.redacted_json(&payload))
     }
 }
@@ -627,7 +644,7 @@ impl ToolExecutor for MemoryTools {
                         "kept_by": {"type": "string", "description": "For `open` and `link`: what keeps it, as a desk card's `track/slug` or the id of a one-time scheduled task that sends to a chat."},
                         "id": {"type": "string", "description": "For `link` and `close`: the promise id or its citation, `[obligation:<id> ...]` or, for your own inner promises, `[inner-obligation:<id> ...]`."},
                         "outcome": {"type": "string", "enum": OUTCOMES, "description": "For `close`: `kept`, `not_kept`, `moot` (it stopped mattering) or `unknown` (I cannot tell whether it was kept)."},
-                        "note": {"type": "string", "description": "For `close`: how it was kept, or why it was not."}
+                        "note": {"type": "string", "description": "For `close`: what happened, in a sentence."}
                     }
                 }),
             )

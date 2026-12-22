@@ -290,7 +290,10 @@ fn a_promise_is_linked_to_the_work_that_keeps_it_and_closes_when_that_is_done() 
         "card site/launch done, updated 2026-12-10"
     );
     let closed = h.call("track_promise", link(id)).unwrap_err();
-    assert!(closed.contains("is not open"), "{closed}");
+    assert!(
+        closed.contains("is closed, and `link` is for open ones"),
+        "{closed}"
+    );
     // Work done before the promise was made cannot be what keeps it.
     let late = h
         .call("track_promise", open(json!("site/launch")))
@@ -314,6 +317,7 @@ fn closed_promises_and_concerns_never_resurface_as_open() {
         "track_promise",
         json!({"action": "close", "outcome": "kept", "id": kept, "note": "sent by email"}),
     );
+    assert_eq!(done["outcome"], "kept");
     assert_eq!(done["was"], Value::Null);
     assert!(
         done["closed"].as_str().unwrap().ends_with("status=kept]"),
@@ -396,6 +400,12 @@ fn closed_promises_and_concerns_never_resurface_as_open() {
         json!({"action": "close", "outcome": "unknown", "id": kept}),
     );
     assert_eq!(again["was"], "kept", "{again}");
+    let corrected = h
+        .store
+        .get_record(KIND_OBLIGATIONS, again["id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(corrected.body["latestNote"], "was kept: sent by email");
     assert!(
         again["closed"]
             .as_str()
