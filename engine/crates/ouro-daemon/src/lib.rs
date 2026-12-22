@@ -675,6 +675,9 @@ pub struct Daemon {
     /// Per-lane executors for work the daemon starts on its own (`run_habit_now` inside a
     /// turn): installed by the control server, or adopted from the first live turn.
     lanes: Arc<Mutex<Option<LaneExecutorRegistry>>>,
+    /// The lanes a turn starts on now. A lane edit replaces it between turns
+    /// ([`Self::apply_lane_edit`]); a running turn keeps the model and executor it started on.
+    live_lanes: Mutex<Arc<providers::LiveLanes>>,
     /// How the daemon's own lane looked up its credential (`--allow-env`), so a lane built later
     /// looks its credential up the same way. It never keeps an inline secret.
     lane_lookup: Mutex<CredentialLookup>,
@@ -1838,7 +1841,9 @@ impl Daemon {
             .with_startup_log(Arc::new(EchoSink::stderr(sink.clone(), Level::Info))),
         );
         let sense_host = Arc::new(Mutex::new(None));
+        let live_lanes = Mutex::new(Arc::new(providers::LiveLanes::new(bundle.agent.clone())));
         Ok(Self {
+            live_lanes,
             watcher: Mutex::new(BundleWatcher::new(bundle.clone())),
             versions: BundleVersion::new(bundle, extensions),
             workspace_root,
@@ -1896,7 +1901,8 @@ impl Daemon {
             LaneName::Outward => LaneName::Inner,
             LaneName::Inner => LaneName::Outward,
         };
-        let agent = self.running_agent();
+        let live = self.live_lanes();
+        let agent = &live.agent;
         let other_executor: Option<Arc<dyn ModelExecutor>> = if !agent.lane(other).is_complete() {
             None
         } else if lanes_share_executor(agent) {
@@ -2462,10 +2468,19 @@ impl Daemon {
         lane: LaneName,
         lookup: &CredentialLookup,
     ) -> Arc<dyn ModelExecutor> {
+        self.deferred_executor_for(lane, &self.live_lanes().agent, lookup)
+    }
+
+    fn deferred_executor_for(
+        &self,
+        lane: LaneName,
+        agent: &ouro_mind::AgentConfig,
+        lookup: &CredentialLookup,
+    ) -> Arc<dyn ModelExecutor> {
         Arc::new(
             DeferredLaneExecutor::new(
                 lane,
-                self.running_agent().clone(),
+                agent.clone(),
                 Arc::clone(&self.credentials),
                 Arc::clone(&self.clock),
                 self.provider_sink(),
@@ -2646,22 +2661,7 @@ impl Daemon {
     }
 
     pub fn doctor(&self) -> Value {
-        let mut diagnostics = self.bundle().diagnostics().to_vec();
-        for lane in self.lanes_awaiting_restart() {
-            let lane = lane.as_str();
-            diagnostics.push(Diagnostic::new(
-                Severity::Warning,
-                "lane_change_needs_restart",
-                format!(
-                    "agent.json changed the `{lane}` lane, but turns run on the lanes the daemon started with until it restarts"
-                ),
-                RepairActor::AgentRunnable,
-                format!(
-                    "Run {} to use the new lane settings.",
-                    crate::heart::launchd::restart_command(self.bundle().root())
-                ),
-            ));
-        }
+        let diagnostics = self.bundle().diagnostics().to_vec();
         let plugin_ok = self.extensions().plugin_diagnostics.is_empty();
         let mut checks = vec![
             json!({"check": "bundle_loads", "ok": true}),
@@ -3646,7 +3646,8 @@ impl Daemon {
         model: Arc<dyn ModelExecutor>,
         read_only: Option<&[&str]>,
     ) -> Result<Value> {
-        let model_name = self.lane_model(lane)?;
+        let (model_name, pinned) = self.pin_lane(lane)?;
+        let model = pinned.unwrap_or(model);
         let shared = self.ensure_state()?;
         let hooks = Arc::new(self.hooks()?);
         let mut req = TurnRequest::new(parent_session, task);
@@ -4157,48 +4158,91 @@ impl Daemon {
             }
         };
         let version = BundleVersion::new(watcher.bundle().clone(), extensions);
-        let (before, after) = (&latest.bundle.agent, &version.bundle.agent);
-        let lanes_edited = before.outward != after.outward
-            || before.inner != after.inner
-            || before.provider_fallback != after.provider_fallback;
+        let configured = version.bundle.agent.clone();
         // Only this method appends, under the watcher's lock, so `latest` has no successor yet.
         let _ = latest.next.set(Box::new(version));
-        if lanes_edited {
-            let lanes: Vec<&str> = self
-                .lanes_awaiting_restart()
-                .iter()
-                .map(|l| l.as_str())
-                .collect();
-            if !lanes.is_empty() {
-                self.sink.emit(
-                    TelemetryEvent::new("daemon", "lane_change_needs_restart", Level::Warn, now)
-                        .attr("lanes", lanes.join(", ")),
-                );
-            }
+        let live = self.live_lanes();
+        if live.agent.outward != configured.outward
+            || live.agent.inner != configured.inner
+            || live.agent.provider_fallback != configured.provider_fallback
+        {
+            self.apply_lane_edit(&live, &configured, now);
         }
     }
 
-    /// The agent config the lanes run on: `agent.json` as the daemon started. The provider
-    /// executors a turn is handed are built from it outside the daemon, so a lane edit takes
-    /// effect at the next restart, while the rest of the bundle reloads between turns.
-    fn running_agent(&self) -> &ouro_mind::AgentConfig {
-        &self.versions.bundle.agent
+    /// Moves the next turns onto the lanes `agent.json` now configures. A lane whose provider
+    /// changed gets an executor built from the stored credentials on its first request; the
+    /// turns running now keep the model and executor they started on.
+    fn apply_lane_edit(
+        &self,
+        live: &providers::LiveLanes,
+        configured: &ouro_mind::AgentConfig,
+        now: u64,
+    ) {
+        let lookup = providers::lookup_without_inline(
+            &self
+                .lane_lookup
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        let next = Arc::new(live.edited(configured, |lane| {
+            self.deferred_executor_for(lane, configured, &lookup)
+        }));
+        *self
+            .live_lanes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Arc::clone(&next);
+        if let Some(lanes) = self
+            .lanes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+        {
+            let outward = next
+                .executor(LaneName::Outward)
+                .unwrap_or_else(|| lanes.executor(LaneName::Outward));
+            let mut updated = LaneExecutorRegistry::new(Arc::clone(&outward));
+            if configured.inner.is_complete() {
+                updated = updated.with_inner(
+                    next.executor(LaneName::Inner)
+                        .unwrap_or_else(|| lanes.executor(LaneName::Inner)),
+                );
+            }
+            *lanes = updated;
+        }
+        let named = |lane: LaneName| {
+            let l = configured.lane(lane);
+            format!(
+                "{}/{}",
+                l.provider.as_deref().unwrap_or("-"),
+                l.model.as_deref().unwrap_or("-")
+            )
+        };
+        self.sink.emit(
+            TelemetryEvent::new("daemon", "lanes_reloaded", Level::Info, now)
+                .attr("outward", named(LaneName::Outward))
+                .attr("inner", named(LaneName::Inner)),
+        );
     }
 
-    /// The lanes `agent.json` now configures that differ from the ones the daemon runs on.
-    fn lanes_awaiting_restart(&self) -> Vec<LaneName> {
-        let (running, configured) = (self.running_agent(), &self.bundle().agent);
-        let fallback_changed = running.provider_fallback != configured.provider_fallback;
-        [LaneName::Outward, LaneName::Inner]
-            .into_iter()
-            .filter(|&l| fallback_changed || running.lane(l) != configured.lane(l))
-            .collect()
+    /// The lanes a turn starts on now.
+    fn live_lanes(&self) -> Arc<providers::LiveLanes> {
+        Arc::clone(
+            &self
+                .live_lanes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
     }
 
-    fn lane_model(&self, lane: LaneName) -> Result<String> {
-        let l = self.running_agent().lane(lane);
+    /// The model a turn on `lane` runs and, when a lane edit replaced the lane's provider since
+    /// the daemon started, the executor it runs on instead of the one its caller handed it. Both
+    /// come from one reading, and the turn keeps them until it ends.
+    fn pin_lane(&self, lane: LaneName) -> Result<(String, Option<Arc<dyn ModelExecutor>>)> {
+        let live = self.live_lanes();
+        let l = live.agent.lane(lane);
         match (&l.provider, &l.model) {
-            (Some(_), Some(model)) => Ok(model.clone()),
+            (Some(_), Some(model)) => Ok((model.clone(), live.executor(lane))),
             _ => Err(DaemonError::LaneIncomplete(lane.as_str().into())),
         }
     }
@@ -4440,7 +4484,7 @@ impl Daemon {
         );
         cfg.trust = req.trust;
         cfg.cause = req.inbound_key.as_deref().map(ouro_core::turn::Cause::new);
-        let lane_cfg = self.running_agent().lane(req.lane);
+        let lane_cfg = self.live_lanes().agent.lane(req.lane).clone();
         if let Some(mt) = lane_cfg.max_tokens {
             cfg.max_tokens = mt;
         }
@@ -4592,7 +4636,9 @@ impl Daemon {
         self.check_ready()?;
         let canonical = self.canonical_request(req);
         let req: &TurnRequest = &canonical;
-        let model_name = self.lane_model(req.lane)?;
+        let (model_name, pinned) = self.pin_lane(req.lane)?;
+        let model: &dyn ModelExecutor = pinned.as_deref().unwrap_or(model);
+        let child_model = pinned.clone().or(child_model);
         let shared = self.ensure_state()?;
         if let Some(ref m) = child_model {
             self.adopt_turn_executor(req.lane, m);
@@ -4631,7 +4677,9 @@ impl Daemon {
         self.check_ready()?;
         let canonical = self.canonical_request(req);
         let req: &TurnRequest = &canonical;
-        let model_name = self.lane_model(req.lane)?;
+        let (model_name, pinned) = self.pin_lane(req.lane)?;
+        let model: &dyn ModelExecutor = pinned.as_deref().unwrap_or(model);
+        let child_model = pinned.clone().or(child_model);
         let shared = self.ensure_state()?;
         if let Some(ref m) = child_model {
             self.adopt_turn_executor(req.lane, m);
@@ -4783,7 +4831,8 @@ impl Daemon {
         self.check_ready_for_scheduled_lane(req.lane)?;
         let canonical = self.canonical_request(req);
         let req: &TurnRequest = &canonical;
-        let model_name = self.lane_model(req.lane)?;
+        let (model_name, pinned) = self.pin_lane(req.lane)?;
+        let model = pinned.unwrap_or(model);
         let shared = self.ensure_state()?;
         let session_lock = self.session_lock(&req.session);
         let Ok(guard) = session_lock.try_lock() else {
@@ -5418,10 +5467,12 @@ impl Daemon {
         self.refresh_bundle();
         let canonical = self.canonical_request(req);
         let req: &TurnRequest = &canonical;
-        let model_name = match self.lane_model(req.lane) {
-            Ok(name) => name,
+        let (model_name, pinned) = match self.pin_lane(req.lane) {
+            Ok(pin) => pin,
             Err(err) => return early_err(err),
         };
+        let model: &dyn ModelExecutor = pinned.as_deref().unwrap_or(model);
+        let child_model = pinned.clone().or(child_model);
         let shared = match self.ensure_state() {
             Ok(shared) => shared,
             Err(err) => return early_err(err),

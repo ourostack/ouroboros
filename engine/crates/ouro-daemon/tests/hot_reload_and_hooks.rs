@@ -312,7 +312,7 @@ fn a_plugin_hooks_file_that_does_not_load_is_skipped_and_reported() {
 }
 
 #[test]
-fn a_lane_edit_waits_for_a_restart_while_the_rest_of_agent_json_reloads() {
+fn a_lane_model_edit_applies_from_the_next_turn_without_a_restart() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
     let d = Daemon::open(&root).unwrap();
@@ -325,19 +325,107 @@ fn a_lane_edit_waits_for_a_restart_while_the_rest_of_agent_json_reloads() {
     write(&root, "agent.json", &edited.to_string());
     d.run_turn(&TurnRequest::new("s", "hello again"), &model)
         .unwrap();
-    // The executor this turn was handed was built for the lane the daemon started with.
+    // Same provider, so the executor the turn was handed serves the new model.
     let last = model.seen.lock().unwrap().last().cloned().unwrap();
-    assert_eq!(last.model, "synthetic-1");
+    assert_eq!(last.model, "synthetic-2");
     assert_eq!(d.bundle().agent.phrases["tool"], vec!["right away"]);
-    assert!(events(&d).contains(&"lane_change_needs_restart".to_string()));
+    let reloaded: Vec<_> = d
+        .telemetry()
+        .into_iter()
+        .filter(|e| e.name == "lanes_reloaded")
+        .collect();
+    assert_eq!(reloaded.len(), 1);
+    assert_eq!(reloaded[0].attrs["outward"], "synthetic/synthetic-2");
     let doctor = d.doctor();
-    let waiting: Vec<&str> = doctor["diagnostics"]
+    let codes: Vec<&str> = doctor["diagnostics"]
         .as_array()
         .unwrap()
         .iter()
-        .filter(|d| d["code"] == "lane_change_needs_restart")
-        .filter_map(|d| d["message"].as_str())
+        .filter_map(|d| d["code"].as_str())
         .collect();
-    assert_eq!(waiting.len(), 1, "{waiting:?}");
-    assert!(waiting[0].contains("`outward`"), "{waiting:?}");
+    assert!(!codes.iter().any(|c| c.contains("restart")), "{codes:?}");
+}
+
+#[test]
+fn a_lane_provider_edit_runs_the_next_turn_on_the_new_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("switch.ouro");
+    let mut agent = agent_json();
+    agent["humanFacing"] = json!({"provider": "anthropic", "model": "claude-x"});
+    write(&root, "agent.json", &agent.to_string());
+    write(&root, "psyche/SOUL.md", "I keep promises.");
+    let d = Daemon::open(&root).unwrap();
+    let handed = Capturing::default();
+    d.run_turn(&TurnRequest::new("s", "hello"), &handed)
+        .unwrap();
+    assert_eq!(handed.calls(), 1);
+
+    agent["humanFacing"] = json!({"provider": "synthetic", "model": "synthetic-1"});
+    write(&root, "agent.json", &agent.to_string());
+    let r = d
+        .run_turn(&TurnRequest::new("s", "on the new lane"), &handed)
+        .unwrap();
+    // The handed executor serves the old provider; the turn ran on one built for the new one.
+    assert_eq!(handed.calls(), 1);
+    assert!(r.text.contains("on the new lane"), "{}", r.text);
+}
+
+/// Holds its first request until the test lets it go, so a lane edit can land mid-turn.
+struct Gated {
+    reached: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+    seen: Capturing,
+}
+
+impl ModelExecutor for Gated {
+    fn complete(&self, r: &ModelRequest, c: &CancelToken) -> Result<ModelStream, ModelError> {
+        if let Some(reached) = self.reached.lock().unwrap().take() {
+            reached.send(()).unwrap();
+            self.release.lock().unwrap().recv().unwrap();
+        }
+        self.seen.complete(r, c)
+    }
+}
+
+#[test]
+fn a_turn_running_when_its_lane_changes_finishes_on_the_model_it_started_with() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let d = Arc::new(Daemon::open(&root).unwrap());
+    let (reached_tx, reached_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let gated = Arc::new(Gated {
+        reached: Mutex::new(Some(reached_tx)),
+        release: Mutex::new(release_rx),
+        seen: Capturing::default(),
+    });
+    let running = {
+        let (d, gated) = (Arc::clone(&d), Arc::clone(&gated));
+        std::thread::spawn(move || {
+            let load = r#"/tool load_skill {"name":"expenses"}"#;
+            d.run_turn(&TurnRequest::new("a", load), gated.as_ref())
+                .unwrap()
+        })
+    };
+    reached_rx.recv().unwrap();
+
+    let mut edited = agent_json();
+    edited["humanFacing"]["model"] = json!("synthetic-two");
+    write(&root, "agent.json", &edited.to_string());
+    let next = Capturing::default();
+    d.run_turn(&TurnRequest::new("b", "hello"), &next).unwrap();
+    assert_eq!(next.seen.lock().unwrap()[0].model, "synthetic-two");
+
+    release_tx.send(()).unwrap();
+    running.join().unwrap();
+    let models: Vec<String> = gated
+        .seen
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| r.model.clone())
+        .collect();
+    assert!(models.len() >= 2, "{models:?}");
+    assert!(models.iter().all(|m| m == "synthetic-1"), "{models:?}");
 }
