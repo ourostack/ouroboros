@@ -584,8 +584,10 @@ fn cycle(root: &Path, to: &Settings, stopped: &AtomicBool, again: u8) -> Result<
             .long(&["rev-list", "--objects", "--disk-usage", &ahead])?
             .parse::<u64>()
             .unwrap_or(0);
+        let fetched = repo.git(&["rev-parse", &theirs])?;
         if let Err(why) = repo.long(&["push", "--quiet", remote, &format!("{commit}:{head}")]) {
-            let fetched = repo.git(&["rev-parse", &theirs])?;
+            // The other copy's push may still be landing.
+            thread::sleep(Duration::from_secs(1));
             let moved = repo
                 .long(&["ls-remote", remote, &head])
                 .is_ok_and(|now| !now.starts_with(&fetched));
@@ -847,6 +849,17 @@ mod tests {
             w.sh("git -C remote.git for-each-ref --format='%(refname)' refs/heads/next"),
             ""
         );
+    }
+
+    #[test]
+    fn a_push_the_remote_refuses_is_said_after_one_try() {
+        let w = World::new();
+        w.sh("cd remote.git && printf '%s\n' '#!/bin/sh' 'echo x >> tries' 'echo not today >&2' 'exit 1' \
+                > hooks/pre-receive && chmod +x hooks/pre-receive
+              echo hi > ../twin.ouro/ours.md");
+        assert!(!w.sync());
+        assert!(w.line().1.contains("not today"), "{:?}", w.line());
+        assert_eq!(w.sh("cat remote.git/tries"), "x");
     }
 
     #[test]
