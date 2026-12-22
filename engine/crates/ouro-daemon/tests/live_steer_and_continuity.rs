@@ -5,8 +5,6 @@
 //! promises and the relevant past episodes on its own user message while `system` stays
 //! byte-identical.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use ouro_arc::{KIND_EPISODES, KIND_OBLIGATIONS, lifecycle_open};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, TelemetryEvent};

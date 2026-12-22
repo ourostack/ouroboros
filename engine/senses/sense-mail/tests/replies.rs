@@ -1,4 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! Replies carry the real subject and threading headers, Screener notices stay owner-private,
 //! and reply threads survive a restart.
 

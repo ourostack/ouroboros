@@ -1,7 +1,4 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod common;
-
-use common::*;
+use crate::common::*;
 use ouro_chat_sense::stream::StreamThrottle;
 use ouro_sense_sdk::telemetry::{Level, NullSink, TelemetryEvent};
 use ouro_sense_sdk::{

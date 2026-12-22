@@ -1,8 +1,4 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
-mod common;
-
-use common::*;
+use crate::common::*;
 use ouro_arc::{SideEffectStatus, TurnStatus};
 use ouro_core::exec::{ModelError, Trust};
 use ouro_mind::testing::{RecordingTools, ScriptedModel};
@@ -801,7 +797,7 @@ fn call_control_actions_need_a_trusted_approver_and_barge_in_cancels() {
         "held until authorized"
     );
 
-    let ids = ouro_sense_host::friends::StaticFriends(vec![common::owner_friend(
+    let ids = ouro_sense_host::friends::StaticFriends(vec![crate::common::owner_friend(
         "carol",
         Trust::Family,
         "phone",
@@ -1781,9 +1777,9 @@ fn wait_idle_waits_for_already_answered_recovery_to_emit_before_returning() {
     });
     let (runner, runs) = counting_runner(|_, _| TurnReply::Text("a second answer".into()));
     let host = Host::new(HostParts {
-        config: common::config(dir.path()),
+        config: crate::common::config(dir.path()),
         store: store.clone(),
-        friends: Arc::new(StaticFriends(vec![common::owner_friend(
+        friends: Arc::new(StaticFriends(vec![crate::common::owner_friend(
             "alice",
             Trust::Family,
             "chat-dm",

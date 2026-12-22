@@ -1,10 +1,7 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! `agent.json` `shell.ownerExecution`: the strict sandbox by default, presets and explicit
 //! flags when the owner opts in, and fail-closed warnings for anything else.
 
-mod common;
-
-use common::*;
+use crate::common::*;
 use ouro_core::policy::OwnerExecution;
 use ouro_mind::diagnostics::codes;
 use ouro_mind::{Bundle, RepairActor, Severity, ShellConfig};

@@ -1,4 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! The events sense end to end: relayed webhooks become one line each in the events log, and
 //! `schedule_task` with `on_event` wakes the agent when one matches, with no turn while it waits.
 

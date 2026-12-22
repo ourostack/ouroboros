@@ -1,4 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! Automated Ouro AX conformance suite for `ouro-v2` matching `ourostack/ouro-ui-core`
 //! (`rust/ouro-ax`) standards:
 //! - `help --json` machine-readable catalog schema,

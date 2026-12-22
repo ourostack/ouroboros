@@ -1,8 +1,6 @@
 //! A scheduled task runs at its time, day or night, whoever it is for, driven by a manual clock.
 //! Tasks an older build held for someone's quiet hours go back to their schedule.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use ouro_arc::{ScheduledTask, parse_iso8601_utc_ms};
 use ouro_core::{
     CancelToken, Clock, ManualClock, ModelError, ModelExecutor, ModelRequest, ModelStream, Role,

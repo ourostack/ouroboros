@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use ouro_arc::{ArcStore, JobStatus, NewJob};
 use ouro_core::exec::*;
 use ouro_core::hooks::Hooks;

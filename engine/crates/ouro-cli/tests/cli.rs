@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use ouro_cli::{
     AgentResolveError, EXIT_DONE, EXIT_FINDINGS, EXIT_REFUSED, EXIT_USAGE, Output, cli_version,
     resolve_agent_bundle, run,

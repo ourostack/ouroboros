@@ -1,8 +1,6 @@
 //! Ari's context design (docs/design/context.md): trim the oldest messages to
 //! `maxTokens × (1 − contextMargin/100)`, never summarize. Changing it needs Ari's say-so.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use ouro_core::{ContentBlock, Message, Role};
 use ouro_mind::{ContextBudget, TrimReport, trim_messages};
 use serde_json::json;

@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use ouro_core::exec::ManualClock;
 use ouro_providers::catalog::{DEFAULT_TTL_MS, FAILURE_BACKOFF_MS};
 use ouro_providers::{

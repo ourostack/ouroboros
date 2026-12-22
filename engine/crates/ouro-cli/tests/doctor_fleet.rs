@@ -1,4 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)]
 //! `ouro-v2 doctor --all` and `--agent <name>` through the real binary, with a HOME of its own
 //! holding `.ouro-cli/fleet.json`: a local agent read from its bundle, a v1 agent as one red line,
 //! and a missing fleet file refused with what to write.

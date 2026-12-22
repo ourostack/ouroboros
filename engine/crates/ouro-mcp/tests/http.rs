@@ -1,8 +1,4 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
-mod common;
-
-use common::{Response, Script, TestBackend, init_result, server};
+use crate::common::{Response, Script, TestBackend, init_result, server};
 use ouro_mcp::{
     BearerSource, Client, ClientEvent, ClientOptions, DefaultHandler, HttpServer, HttpTransport,
     HttpTransportOptions, McpError,

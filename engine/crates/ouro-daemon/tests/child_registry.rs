@@ -6,8 +6,6 @@
 //! Every turn here makes exactly one tool call through the real daemon tool stack, and the test
 //! model replies with that tool's whole result, so each check reads what the tool returned.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use ouro_core::{
     CancelToken, ContentBlock, Effect, ModelError, ModelEvent, ModelExecutor, ModelRequest,
     ModelStream, Role, StopReason, Usage,

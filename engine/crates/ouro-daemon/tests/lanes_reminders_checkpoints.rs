@@ -1,4 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! Each lane runs on its own executor; a reminder with a delivery target is done only once a
 //! `send_message` receipt shows it arrived; a turn saves each finished step, and saved history
 //! keeps images as checked references instead of base64.

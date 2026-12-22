@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use ouro_arc::ArcStore;
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_daemon::nerves::surface_usage::{

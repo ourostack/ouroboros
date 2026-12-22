@@ -2,8 +2,6 @@
 //! knows what the agent said. Covers `send_message` and the Control API's send endpoint, over a
 //! real sense host with a plugin connected to it.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use ouro_core::{CancelToken, ModelError, ModelExecutor, ModelRequest, ModelStream, Role, Trust};
 use ouro_daemon::{
     ControlConfig, ControlServer, Daemon, SyntheticModel, TurnRequest, build_sense_host,
@@ -835,7 +833,7 @@ fn run_running_turn(stall: bool) -> Result<(), String> {
         .args([
             "--ignored",
             "--exact",
-            "running_turn_process",
+            "proactive_send::running_turn_process",
             "--nocapture",
         ])
         .current_dir(dir.path())

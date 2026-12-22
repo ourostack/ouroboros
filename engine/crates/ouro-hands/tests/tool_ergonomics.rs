@@ -1,4 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! The file tools as an agent pages, searches and edits with them: line ranges in `read_file`
 //! (including a shell call's saved full output), ripgrep's output modes, context lines and globs
 //! in `grep`, and `edit_file` and `apply_patch` failures that say why the text did not fit and

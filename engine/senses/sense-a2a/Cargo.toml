@@ -5,6 +5,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+autotests = false
 build = "../../build-commit.rs"
 
 [lib]
@@ -41,3 +42,7 @@ tempfile.workspace = true
 
 [lints]
 workspace = true
+
+[[test]]
+name = "sense-a2a"
+path = "tests/main.rs"

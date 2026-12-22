@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use ouro_sense_sdk::media::{extension_for_mime, mime_for_extension, name_for_type, sniff_mime};
 
 fn ftyp(brand: &[u8; 4]) -> Vec<u8> {

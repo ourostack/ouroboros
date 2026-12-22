@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use ouro_core::breaker::*;
 use ouro_core::exec::*;
 use ouro_core::hooks::*;

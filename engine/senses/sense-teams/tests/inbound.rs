@@ -1,7 +1,4 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod common;
-
-use common::*;
+use crate::common::*;
 use ouro_sense_sdk::telemetry::NullSink;
 use ouro_sense_sdk::{ClientError, ContentBlock, Decision, InboundAck, InboundParams};
 use sense_teams::card::ApprovalChoice;

@@ -1,4 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! What living in the Copilot app with Ouroboros depends on, over a real loopback WebSocket
 //! with `MockHost` standing in for the Ouroboros host: streamed text a client can render,
 //! approval cards answered from the app (also after a reconnect), cancel and fresh prompts in

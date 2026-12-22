@@ -1,8 +1,4 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
-mod common;
-
-use common::{bundle, store_in};
+use crate::common::{bundle, store_in};
 use ouro_arc::*;
 use ouro_core::exec::{Clock, ManualClock, SeqRng, ToolCall, Trust};
 use ouro_core::policy::{

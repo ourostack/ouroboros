@@ -1,16 +1,12 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 //! The offline half of the provider contract: every stored-history shape in
 //! `contract/shapes.rs`, once `ModelRequest::sendable()` has normalized it, keeps every rule a
 //! provider holds requests to, and builds on every wire. The live half sends the same shapes
 //! to real providers daily (`examples/provider_contract.rs`); its runner is tested here
 //! against a fake transport.
 
-mod contract;
-
-use contract::invariants::violations;
-use contract::live::{self, Outcome, Target};
-use contract::shapes::{self, shapes};
+use crate::contract::invariants::violations;
+use crate::contract::live::{self, Outcome, Target};
+use crate::contract::shapes::{self, shapes};
 use ouro_core::message::{ContentBlock, Message};
 use ouro_providers::chat::{ChatOptions, MaxTokensField};
 use ouro_providers::{FakeResponse, FakeTransport, HttpTransport};

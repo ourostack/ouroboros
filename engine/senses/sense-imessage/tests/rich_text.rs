@@ -1,4 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! Markdown emphasis arrives as real iMessage formatting in a blue-bubble chat, on exactly the
 //! words it marked however the reply splits, and as the same words plain everywhere else.
 

@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 //! Outage replay without a reconnect: when the model is unreachable the person hears "I'll
 //! pick this up when it's back", and the host keeps that promise while their sense stays
 //! connected. It replays the turn once a widening wait is over, delivers the answer once,
@@ -7,9 +5,7 @@
 //! agent or the sense is paused. Every test runs on a manual clock and polls by hand, except
 //! the one that shows the host's own thread doing it.
 
-mod common;
-
-use common::*;
+use crate::common::*;
 use ouro_arc::{SideEffectAttempt, TurnStatus};
 use ouro_core::exec::{ManualClock, Trust};
 use ouro_core::telemetry::{MemorySink, TelemetryEvent};

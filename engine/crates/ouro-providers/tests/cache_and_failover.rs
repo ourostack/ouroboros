@@ -1,10 +1,7 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! Prompt-cache accounting and context-overflow classification on the wire: Anthropic, GitHub
 //! Copilot (all three of its routes) and OpenAI Responses, then through failover and pools.
 
-mod common;
-
-use common::*;
+use crate::common::*;
 use ouro_core::exec::{ManualClock, ModelError, ModelEvent, ModelExecutor, StopReason, Usage};
 use ouro_core::telemetry::MemorySink;
 use ouro_providers::wire::{is_context_overflow, map_http_error, map_stream_error};

@@ -6,8 +6,6 @@
 //! the group owes an answer, and when the daemon starts on the fixed build the group gets its
 //! answer with no new message from anyone.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use ouro_arc::OWED_REPLAY_PREFIX;
 use ouro_core::{
     CancelToken, Clock, ManualClock, Message, ModelError, ModelEvent, ModelExecutor, ModelRequest,

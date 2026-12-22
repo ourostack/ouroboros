@@ -1,4 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! `state/` stays bounded with no archive: week-old shell overflow logs are deleted, and a log
 //! file past 5 MB is cut to its newest whole lines, in place.
 

@@ -10,8 +10,6 @@
 //! 1:1's turn had no way to reach the group's. Now it sees the group in flight on its board and
 //! taps it with `steer_session`; the group's turn sees the hold before its next step.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use ouro_arc::{InboundEvent, SideEffectAttempt};
 use ouro_core::{
     CancelToken, Clock, ContentBlock, ManualClock, Message, ModelError, ModelExecutor,

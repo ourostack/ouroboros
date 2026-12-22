@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 //! Outbound A2A delivery is judged by the peer's own answer, replies route back through the
 //! peer directory in the same conversation, and the directory itself is loaded from a file.
 

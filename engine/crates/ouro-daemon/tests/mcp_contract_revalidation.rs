@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 //! An MCP server that comes back after it stopped may list its tools differently from the
 //! server a call was planned against: a tool removed, an argument now required, a tool no
 //! longer safe to repeat, or one that now needs approval. A call is checked against the tool
@@ -363,7 +361,7 @@ fn mock_entry(
             args: [
                 "--ignored",
                 "--exact",
-                "mock_versioned_server",
+                "mcp_contract_revalidation::mock_versioned_server",
                 "--nocapture",
                 "--test-threads=1",
             ]

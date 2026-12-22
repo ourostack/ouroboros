@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use ouro_core::policy::{PolicyDecision, PolicyEngine};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{Effect, ManualClock, ToolCall, ToolContext, ToolExecutor, Trust};
@@ -133,7 +131,7 @@ fn helper_args(test_name: &str) -> Vec<String> {
     [
         "--ignored",
         "--exact",
-        test_name,
+        &format!("capabilities::{test_name}"),
         "--nocapture",
         "--test-threads=1",
     ]

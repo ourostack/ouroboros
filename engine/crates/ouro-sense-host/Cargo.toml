@@ -5,6 +5,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+autotests = false
 
 [dependencies]
 ouro-core.workspace = true
@@ -21,3 +22,7 @@ ouro-mind.workspace = true
 
 [lints]
 workspace = true
+
+[[test]]
+name = "ouro-sense-host"
+path = "tests/main.rs"

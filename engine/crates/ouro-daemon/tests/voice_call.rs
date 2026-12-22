@@ -2,8 +2,6 @@
 //! the call, waits to hear whether they picked up, and is told where the call goes on. Covers
 //! the tool over a real sense host with a fake voice plugin connected to it.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use ouro_arc::{SideEffectStatus, TurnStatus};
 use ouro_core::{ModelExecutor, Trust};
 use ouro_daemon::nerves::sense_checks::check_senses;

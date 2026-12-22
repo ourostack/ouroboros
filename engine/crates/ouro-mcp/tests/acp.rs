@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use ouro_core::CancelToken;
 use ouro_mcp::{
     AcpStopReason, AgentDriver, ApprovalRequest, DriverEvent, DriverOutcome, ToolStatus,
