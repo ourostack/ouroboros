@@ -665,6 +665,81 @@ fn a_reminder_completes_once_its_send_message_receipt_is_recorded() {
 }
 
 #[test]
+fn a_reminder_that_meets_a_model_outage_runs_again_and_is_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "outage-agent", json!({}));
+    let t0 = ms("2026-12-10T17:00:00Z");
+    let clock = Arc::new(ManualClock::new(t0));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+    let sense = TeamsSense::connect(&daemon, &root);
+    let store = daemon.arc_store().unwrap();
+    store
+        .create_scheduled_task(&reminder("rem-outage", t0))
+        .unwrap();
+    let model = ScriptedModel::new(|step, _| match step {
+        0 => Err(ModelError::Unavailable("the model is down".into())),
+        1 => Ok(send_reminder("call-send-1")),
+        _ => Ok(say("Sent the stretch reminder.")),
+    });
+    let scheduler = BackgroundScheduler::new(
+        Arc::clone(&daemon),
+        Arc::clone(&model) as Arc<dyn ModelExecutor>,
+        SchedulerConfig::default(),
+    );
+    let task = || {
+        store
+            .get_scheduled_task("rem-outage")
+            .unwrap()
+            .unwrap()
+            .body
+    };
+
+    assert_eq!(scheduler.tick().tasks_ran, ["rem-outage"]);
+    // That run is over; the reminder is not.
+    let run = format!("scheduled:rem-outage:{t0}");
+    let settled = store.turn_attempt(&run).unwrap().unwrap();
+    assert_eq!(settled.status, ouro_arc::TurnStatus::Abandoned);
+    assert_eq!(task().status, "active");
+    assert_eq!(task().next_run_ms, Some(t0 + 60_000));
+
+    clock.advance(60_000);
+    assert_eq!(scheduler.tick().tasks_ran, ["rem-outage"]);
+    assert_eq!(sense.sent().len(), 1);
+    assert_eq!(task().status, "completed");
+}
+
+#[test]
+fn a_task_the_agent_set_for_itself_outlasts_a_model_outage() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "outage-agent", json!({}));
+    let t0 = ms("2026-12-10T17:00:00Z");
+    let clock = Arc::new(ManualClock::new(t0));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+    let store = daemon.arc_store().unwrap();
+    let mut task = reminder("rem-own", t0);
+    task.target_sense = None;
+    task.target_conversation_id = None;
+    store.create_scheduled_task(&task).unwrap();
+    let model = ScriptedModel::new(|step, _| match step {
+        0 | 1 => Err(ModelError::Unavailable("the model is down".into())),
+        _ => Ok(say("Did it.")),
+    });
+    let scheduler = BackgroundScheduler::new(
+        Arc::clone(&daemon),
+        Arc::clone(&model) as Arc<dyn ModelExecutor>,
+        SchedulerConfig::default(),
+    );
+    let task = || store.get_scheduled_task("rem-own").unwrap().unwrap().body;
+    for wait_ms in [60_000, 300_000] {
+        assert_eq!(scheduler.tick().tasks_ran, ["rem-own"]);
+        assert_eq!(task().next_run_ms, Some(clock.now_ms() + wait_ms));
+        clock.advance(wait_ms);
+    }
+    assert_eq!(scheduler.tick().tasks_ran, ["rem-own"]);
+    assert_eq!(task().status, "completed");
+}
+
+#[test]
 fn a_reminder_whose_turn_fails_after_the_send_is_not_sent_again() {
     let dir = tempfile::tempdir().unwrap();
     let root = make_bundle(dir.path(), "late-failure-agent", json!({}));
