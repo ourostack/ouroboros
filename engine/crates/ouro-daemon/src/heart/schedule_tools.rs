@@ -594,7 +594,7 @@ impl ToolExecutor for ScheduleTools {
                     "required": ["title", "prompt"],
                     "properties": {
                         "title": {"type": "string", "description": "Short human-readable title for the reminder or scheduled task."},
-                        "prompt": {"type": "string", "description": "Instructions or reminder context executed when the task wakes up."},
+                        "prompt": {"type": "string", "description": "What to do when it wakes. This text stays as you write it now, so name a card (`track/slug`) or file instead of copying its state or asks: a card you name is shown as it reads then, if that is news."},
                         "run_at": {"type": "string", "description": "One-shot ISO-8601 UTC timestamp (for example `2026-12-10T17:00:00Z`)."},
                         "in_minutes": {"type": "integer", "minimum": 1, "description": "One-shot delay in minutes from the current time."},
                         "every_minutes": {"type": "integer", "minimum": 1, "description": "Recurring interval in minutes. Every tick is a model turn, even when nothing changed: to look for a change, loop in a `shell` wake_on: line script instead."},

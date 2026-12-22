@@ -1900,7 +1900,7 @@ fn a_chat_hears_when_the_plan_it_worked_from_changes_or_closes() {
     card("other", "processing", "Paint the shed.");
     let d = Daemon::open(&root).unwrap();
     let context = |chat: &str, text: &str| turn_context(&asked(&d, chat, Trust::Family, text)[0]);
-    let told = "cards this chat has worked with, as they read now";
+    let told = "cards named in this chat, as they read now";
 
     // The chat names the card and already holds its plan, so there is nothing to tell.
     let first = "home/boat: book the red boat for friday";
@@ -2323,4 +2323,202 @@ fn a_lesson_written_down_twice_asks_what_code_still_allows_it() {
         "Watered the tomatoes before the sun reached the greenhouse roof.",
     );
     assert!(!seen.contains(asks), "{seen}");
+}
+
+const DEFERRED: &str = "\"the release app isn't coming any time soon\": don't ask before the 4th";
+
+/// What friends keeps about one person, each limit as `correct` writes it.
+fn impressions(root: &Path, person: &str, kept: serde_json::Value) {
+    let file = format!("friends/_impressions/{person}.json");
+    write(root, &file, &kept.to_string());
+}
+
+fn limit(person: &str, said_by: &str, text: &str, until: Option<&str>) -> serde_json::Value {
+    let mut limit = json!({"id": "i-1", "about": {"person": person}, "kind": "limit",
+        "basis": "stated", "text": text, "saidBy": said_by});
+    if let Some(until) = until {
+        limit["validUntil"] = json!(until);
+    }
+    limit
+}
+
+#[test]
+fn a_limit_a_person_set_is_in_every_family_turn_until_its_date_or_until_it_is_lifted() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let ends = "2026-12-20T15:00:00.000Z";
+    let mut trait_ = limit("friend-owner", "friend-owner", "likes boats", None);
+    trait_["kind"] = json!("trait");
+    let mut later = limit(
+        "friend-owner",
+        "friend-owner",
+        "no calls on the train",
+        None,
+    );
+    later["validFrom"] = json!("2027-02-01T00:00:00.000Z");
+    let deferred = limit("friend-owner", "friend-owner", DEFERRED, Some(ends));
+    let guess = json!({"about": {"person": "friend-owner"}, "kind": "limit", "basis": "inferred",
+        "text": "a guess"});
+    let room =
+        json!({"about": {"room": "r"}, "kind": "limit", "basis": "stated", "text": "a room"});
+    impressions(&root, "a", json!([trait_, later, deferred, guess, room]));
+    let sam = limit("friend-sam", "friend-owner", "don't message Sam", None);
+    impressions(&root, "b", json!([sam]));
+    write(&root, "friends/_impressions/broken.json", "{");
+    write(
+        &root,
+        "habits/round.md",
+        "---\ntitle: Round\ncadence: daily\nstatus: active\n---\nAsk around.\n",
+    );
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root)
+        .unwrap()
+        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+    // Two turns in one chat at the same moment would be one, retried.
+    let context = |chat: &str, trust| {
+        clock.advance(1);
+        turn_context(&asked(&d, chat, trust, "go on")[0])
+    };
+
+    // Whatever started it: a wake, another agent passing on an ask, the person themselves.
+    for chat in ["scheduled:monitor-1", "a2a:did:key:z6MkPeer", OWNER_CHAT] {
+        let seen = context(chat, Trust::Family);
+        let line = format!("- About Pat, until 2026-12-20T15:00:00Z: \"{DEFERRED}\"");
+        assert!(seen.contains(&line), "{chat}: {seen}");
+        assert!(
+            seen.contains("- About Sam, Pat said: \"don't message Sam\""),
+            "{seen}"
+        );
+        for other in ["likes boats", "on the train", "a guess", "a room"] {
+            assert!(!seen.contains(other), "{other}: {seen}");
+        }
+    }
+    // A habit run by hand builds its own turn; it is told too.
+    let model = Arc::new(Recording(Mutex::new(Vec::new())));
+    d.set_lane_executors(ouro_daemon::LaneExecutorRegistry::new(model.clone()));
+    let mut by_hand = TurnRequest::new(OWNER_CHAT, r#"/tool run_habit_now {"id":"round"}"#);
+    by_hand.trust = Trust::Family;
+    clock.advance(1);
+    d.run_turn(&by_hand, &SyntheticModel).unwrap();
+    let seen = turn_context(&model.0.lock().unwrap()[0]);
+    assert!(seen.contains(DEFERRED), "{seen}");
+    // A chat a friend reads is told nothing of it.
+    assert!(!context("chat-sam", Trust::Friend).contains("limits people set"));
+
+    clock.advance(30 * MIN);
+    let seen = context(OWNER_CHAT, Trust::Family);
+    assert!(!seen.contains(DEFERRED), "past its date: {seen}");
+    std::fs::remove_file(root.join("friends/_impressions/b.json")).unwrap();
+    let seen = context(OWNER_CHAT, Trust::Family);
+    assert!(!seen.contains("limits people set"), "lifted: {seen}");
+}
+
+#[test]
+fn a_limit_reaches_the_family_agents_who_serve_the_same_person() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    know_peer(&root, "family");
+    let pat = |text: &str| limit("friend-owner", "friend-owner", text, None);
+    impressions(
+        &root,
+        "a",
+        json!([
+            pat(DEFERRED),
+            pat("keep sam out of it"),
+            pat("not on Sundays")
+        ]),
+    );
+    // Sam is no one the peer serves, so what is about Sam stays here.
+    let sam = limit("friend-sam", "friend-owner", "don't write", None);
+    let unknown = limit("friend-owner", "friend-gone", "he hates mornings", None);
+    impressions(&root, "b", json!([sam, unknown]));
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root)
+        .unwrap()
+        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+    let mark = {
+        use sha2::Digest;
+        format!("{:x}", sha2::Sha256::digest(OWNER))
+    };
+    let send = |id: &str, limits: serde_json::Value| {
+        let board = json!({"cards": [], "serves": [mark], "limits": limits});
+        let payload = json!({"sense_id": "a2a", "params": {
+            "conversation_id": PEER, "transport": "a2a", "sender_external_id": PEER,
+            "content_blocks": [{"kind": "text", "text": "hi"}],
+            "transport_meta": {"peer": true, "board": board},
+        }});
+        let event = InboundEvent {
+            transport: "a2a",
+            idempotency_key: &format!("a2a:{id}"),
+            payload: &payload,
+        };
+        let arc = d.arc_store().unwrap();
+        arc.record_inbound(&event, d.clock().now_ms()).unwrap();
+    };
+    let context = || {
+        clock.advance(1);
+        turn_context(&asked(&d, "scheduled:x", Trust::Family, "go on")[0])
+    };
+    let ends = "2026-12-20T15:00:00Z";
+    send(
+        "1",
+        json!([
+            {"about": "Pat", "text": "no calls before noon", "until": ends},
+            {"about": "Pat", "text": "not on Sundays"},
+            {"about": "Sam", "text": "no one the peer serves"},
+        ]),
+    );
+    let seen = context();
+    let told = format!(
+        "- About Pat, until {ends}: \"no calls before noon\" (from the agent Biscuit, as of 2026-12-20T14:30:00Z)"
+    );
+    assert!(seen.contains(&told), "{seen}");
+    assert_eq!(seen.matches("not on Sundays").count(), 1, "{seen}");
+    assert!(!seen.contains("no one the peer serves"), "{seen}");
+
+    // Its own go out with its board; a peer's never do.
+    let file = root.join("state/senses/a2a/board.json");
+    let left = || -> serde_json::Value {
+        let left = std::fs::read_to_string(&file).unwrap();
+        serde_json::from_str::<serde_json::Value>(&left).unwrap()["boards"][PEER]["limits"].clone()
+    };
+    assert_eq!(
+        left(),
+        json!([{"about": "Pat", "text": DEFERRED}, {"about": "Pat", "text": "not on Sundays"}])
+    );
+    impressions(&root, "a", json!([pat("not on Sundays")]));
+    context();
+    assert_eq!(left(), json!([{"about": "Pat", "text": "not on Sundays"}]));
+
+    // Its date passes without another word from the peer; or its next board has it no more.
+    clock.advance(30 * MIN);
+    assert!(!context().contains("before noon"));
+    send("2", json!([{"about": "Pat", "text": "no faxes"}]));
+    assert!(context().contains("no faxes"));
+    send("3", json!([]));
+    assert!(!context().contains("no faxes"));
+}
+
+#[test]
+fn a_prompt_that_names_a_card_wakes_with_the_card_as_it_reads_now() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let card = |status: &str, next: &str| {
+        let text = format!("---\nstatus: {status}\n---\n\n**Next step:** {next}\n");
+        write(&root, "desk/home/release/task.md", &text);
+    };
+    card("processing", "Wait for the 4th.");
+    let d = Daemon::open(&root).unwrap();
+    let wake = |id: &str| {
+        let prompt = "Move home/release along: ask Pat to install the app.";
+        turn_context(&asked(&d, id, Trust::Family, prompt)[0])
+    };
+    let seen = wake("scheduled:1");
+    assert!(
+        seen.contains("- home/release, next: Wait for the 4th."),
+        "{seen}"
+    );
+    card("cancelled", "Wait for the 4th.");
+    let seen = wake("scheduled:2");
+    assert!(seen.contains("- home/release is now cancelled"), "{seen}");
 }
