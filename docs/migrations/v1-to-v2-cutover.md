@@ -201,12 +201,11 @@ Start `sense-voice` with the daemon's socket and `voice` token, `--agent-id`, `-
 
 ### 3.7 Shell Reach & Habit Trust (`human-choice`)
 
-v2 runs every `shell` command in the OS sandbox. Friend and lower trust get only the workspace, with no network. If the agent needs more of the owner's machine (Homebrew tools by name, a process list, files outside its workspace, the network), the person grants it in `agent.json`:
+v2 runs every `shell` command in the OS sandbox. Family-trust turns read and write wherever the owner's account can; Friend trust gets only the workspace, with no network. If the agent needs more of the owner's machine (Homebrew tools by name, a process list, the network), the person grants it in `agent.json`:
 
 ```json
 "shell": {
   "familyNetwork": "allow",
-  "extraReadRoots": ["~/Documents/shared-with-agent"],
   "ownerExecution": { "allowProcessList": true, "inheritPath": true }
 }
 ```

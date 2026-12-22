@@ -4,8 +4,8 @@
 
 use crate::common::*;
 use ouro_sense_host::media::{
-    MediaError, OutboundFile, OutboundMedia, ReadScope, check_staged, outbound_dir,
-    prepare_outbound, sniff_mime,
+    MediaError, OutboundFile, OutboundMedia, check_staged, outbound_dir, prepare_outbound,
+    sniff_mime,
 };
 use ouro_sense_sdk::{Capabilities, SenseClient};
 use std::path::{Path, PathBuf};
@@ -57,22 +57,15 @@ impl World {
         path.to_string_lossy().into_owned()
     }
 
-    fn scope(&self) -> ReadScope {
-        ReadScope::Within(vec![self.workspace.clone()])
-    }
-
     fn prepare(&self, files: &[OutboundFile]) -> Vec<OutboundMedia> {
-        self.rig
-            .host
-            .prepare_attachments(files, &self.scope())
-            .unwrap()
+        self.rig.host.prepare_attachments(files).unwrap()
     }
 
     fn refusal(&self, file: OutboundFile) -> MediaError {
         let err = self
             .rig
             .host
-            .prepare_attachments(std::slice::from_ref(&file), &self.scope())
+            .prepare_attachments(std::slice::from_ref(&file))
             .unwrap_err();
         assert_eq!(err.path, file.path);
         assert!(
@@ -295,14 +288,6 @@ fn files_are_checked_before_anything_is_staged_or_sent() {
     };
     assert_eq!(mime, "application/octet-stream");
     assert!(allowed.contains("image/png") && allowed.contains("application/pdf"));
-    let MediaError::OutsideScope(folders) = w.refusal(file(&outside.to_string_lossy())) else {
-        panic!("a file outside the scope must be refused");
-    };
-    assert!(
-        folders.contains(&w.workspace.display().to_string()),
-        "{folders}"
-    );
-
     assert!(w.staged_files().is_empty(), "{:?}", w.staged_files());
     assert!(w.sense.outbound.lock().unwrap().is_empty());
     let refused = w
@@ -312,7 +297,7 @@ fn files_are_checked_before_anything_is_staged_or_sent() {
         .into_iter()
         .filter(|e| e.name == "outbound_attachment_refused")
         .count();
-    assert_eq!(refused, 9);
+    assert_eq!(refused, 8);
 }
 
 #[test]
@@ -322,7 +307,7 @@ fn one_bad_file_refuses_the_whole_list() {
     let err = w
         .rig
         .host
-        .prepare_attachments(&[file(&good), file("relative.png")], &w.scope())
+        .prepare_attachments(&[file(&good), file("relative.png")])
         .unwrap_err();
     assert_eq!(err.path, "relative.png");
     assert_eq!(err.error, MediaError::NotAbsolute);
@@ -408,24 +393,9 @@ fn received_media_can_be_forwarded_and_anywhere_reads_anywhere() {
     let media = w
         .rig
         .host
-        .prepare_attachments(&[file(&outside.to_string_lossy())], &ReadScope::Anywhere)
+        .prepare_attachments(&[file(&outside.to_string_lossy())])
         .unwrap();
     assert_eq!(media[0].name, "chart.png");
-}
-
-#[cfg(unix)]
-#[test]
-fn a_link_out_of_the_workspace_is_judged_by_where_it_leads() {
-    let w = World::new(uploads());
-    let elsewhere = tempfile::tempdir().unwrap();
-    let target = elsewhere.path().join("secret.png");
-    std::fs::write(&target, PNG).unwrap();
-    let link = w.workspace.join("innocent.png");
-    std::os::unix::fs::symlink(&target, &link).unwrap();
-    assert!(matches!(
-        w.refusal(file(&link.to_string_lossy())),
-        MediaError::OutsideScope(_)
-    ));
 }
 
 /// Ways the agent's shell, which can write the staging folder, could put a link where a
@@ -573,12 +543,7 @@ fn prepare_outbound_works_without_a_host() {
     let policy = ouro_sense_host::media::MediaPolicy::new(&dir.path().join("staging"));
     let path = dir.path().join("doc.pdf");
     std::fs::write(&path, b"%PDF-1.7\n...").unwrap();
-    let m = prepare_outbound(
-        &policy,
-        &ReadScope::Within(vec![dir.path().to_path_buf()]),
-        &file(&path.to_string_lossy()),
-    )
-    .unwrap();
+    let m = prepare_outbound(&policy, &file(&path.to_string_lossy())).unwrap();
     assert_eq!(
         (m.mime.as_str(), m.name.as_str()),
         ("application/pdf", "doc.pdf")

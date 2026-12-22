@@ -1112,12 +1112,9 @@ pub struct OwnerExecution {
     /// The owner's tool directories (Homebrew, `~/.local/bin`, `/usr/local/bin`) stay on the
     /// child `PATH`, and the tools installed there can run.
     pub inherit_path: bool,
-    /// Every file is readable. Writes stay within the declared roots, and the network keeps its
-    /// own setting.
-    pub unrestricted_read: bool,
     /// The owner's login session answers: `HOME` is set, the login Keychain hands out the
     /// secrets the owner's tools keep there (`gh`, `hey`), and the per-user temp folder resolves.
-    /// Writes and the network keep their own settings.
+    /// The network keeps its own setting.
     pub keychain: bool,
 }
 
@@ -1126,7 +1123,6 @@ impl OwnerExecution {
     pub const SANDBOXED: Self = Self {
         process_list: false,
         inherit_path: false,
-        unrestricted_read: false,
         keychain: false,
     };
 
@@ -1134,7 +1130,6 @@ impl OwnerExecution {
     pub const FULL: Self = Self {
         process_list: true,
         inherit_path: true,
-        unrestricted_read: true,
         keychain: true,
     };
 

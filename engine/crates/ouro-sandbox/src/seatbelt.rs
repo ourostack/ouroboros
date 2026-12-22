@@ -1,7 +1,7 @@
 //! macOS Seatbelt: an SBPL profile that denies everything and then allows exactly the declared
 //! filesystem scope and network scope, applied through `sandbox-exec`. A spec carrying the
 //! owner's execution capability ([`OwnerExecution`]) also gets the few rules that let the owner's
-//! own commands see processes, run the tools on their `PATH`, read anywhere, or use their login
+//! own commands see processes, run the tools on their `PATH`, or use their login
 //! Keychain.
 
 use crate::exec::Launch;
@@ -84,9 +84,6 @@ pub fn owner_rules(owner: OwnerExecution) -> String {
             "(allow mach-lookup (global-name \"com.apple.sysmond\"))\n\
              (allow process-exec (literal \"/bin/ps\") (literal \"/usr/bin/top\") (with no-sandbox))\n",
         );
-    }
-    if owner.unrestricted_read {
-        rules.push_str("(allow file-read*)\n");
     }
     if owner.keychain {
         // securityd hands the login Keychain's items to `security`, `gh` and `hey`; dirhelper

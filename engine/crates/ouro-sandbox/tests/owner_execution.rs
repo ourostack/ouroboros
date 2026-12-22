@@ -26,13 +26,6 @@ fn inherit_path() -> OwnerExecution {
     }
 }
 
-fn unrestricted_read() -> OwnerExecution {
-    OwnerExecution {
-        unrestricted_read: true,
-        ..OwnerExecution::SANDBOXED
-    }
-}
-
 fn keychain() -> OwnerExecution {
     OwnerExecution {
         keychain: true,
@@ -112,38 +105,6 @@ fn process_list_adds_only_the_process_viewing_rules() {
     );
     let plan = seatbelt_plan(&spec.owner_execution(process_list()), None).unwrap();
     assert_eq!(plan.path, SYSTEM_PATH, "the process list alone keeps PATH");
-}
-
-#[test]
-fn unrestricted_read_adds_one_read_rule_and_no_writes() {
-    let dir = tempfile::tempdir().unwrap();
-    let spec = workspace_spec(dir.path());
-    assert_eq!(
-        added_lines(&spec, unrestricted_read()),
-        vec!["(allow file-read*)".to_string()]
-    );
-    let strict = seatbelt_plan(&spec, None).unwrap().profile;
-    let widened = seatbelt_plan(&spec.clone().owner_execution(OwnerExecution::FULL), None)
-        .unwrap()
-        .profile;
-    let writes = |p: &str| -> Vec<String> {
-        p.lines()
-            .filter(|l| l.contains("file-write"))
-            .map(str::to_string)
-            .collect()
-    };
-    assert_eq!(writes(&widened), writes(&strict), "writes keep their scope");
-    let network = |p: &str| -> Vec<String> {
-        p.lines()
-            .filter(|l| l.contains("network"))
-            .map(str::to_string)
-            .collect()
-    };
-    assert_eq!(
-        network(&widened),
-        network(&strict),
-        "network keeps its scope"
-    );
 }
 
 #[test]
@@ -304,9 +265,8 @@ fn inherit_path_keeps_the_owner_tools_on_path_and_readable() {
             plan.profile
         );
     }
-    // Inheriting PATH grants no process list and no reads anywhere.
+    // Inheriting PATH grants no process list.
     assert!(!plan.profile.contains("sysmond"));
-    assert!(!plan.profile.lines().any(|l| l == "(allow file-read*)"));
 }
 
 #[test]
@@ -525,47 +485,4 @@ fn real_host_keychain_answers_only_the_owner() {
     );
     assert!(!granted.stderr.contains(BLOCKED), "{granted:?}");
     assert!(granted.stdout.trim_end().ends_with("/T/"), "{granted:?}");
-}
-
-#[test]
-fn real_host_unrestricted_read_reads_anywhere_but_writes_stay_confined() {
-    let work = tempfile::tempdir().unwrap();
-    let outside = tempfile::tempdir().unwrap();
-    let secret = outside.path().join("notes.txt");
-    std::fs::write(&secret, "owner notes").unwrap();
-    let strict = workspace_spec(work.path());
-    let Some(sandbox) = seatbelt_host(&strict) else {
-        return;
-    };
-    let read = format!("cat '{}'", secret.display());
-
-    let denied = sh(&sandbox, &strict, &read, work.path());
-    assert_ne!(
-        denied.exit_code,
-        Some(0),
-        "strict read must fail: {denied:?}"
-    );
-
-    let full = strict.clone().owner_execution(OwnerExecution::FULL);
-    let allowed = sh(&sandbox, &full, &read, work.path());
-    assert_eq!(allowed.exit_code, Some(0), "{allowed:?}");
-    assert_eq!(allowed.stdout, "owner notes");
-
-    let leak = outside.path().join("leak.txt");
-    let write = sh(
-        &sandbox,
-        &full,
-        &format!("echo x > '{}'", leak.display()),
-        work.path(),
-    );
-    assert_ne!(write.exit_code, Some(0), "writes stay confined: {write:?}");
-    assert!(!leak.exists());
-
-    let inside = sh(
-        &sandbox,
-        &full,
-        "echo ok > ok.txt && cat ok.txt",
-        work.path(),
-    );
-    assert_eq!(inside.exit_code, Some(0), "{inside:?}");
 }
