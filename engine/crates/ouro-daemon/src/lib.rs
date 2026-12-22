@@ -2761,9 +2761,23 @@ impl Daemon {
     /// The scheduler runs its own again when it claims their occurrence, and each sense its own
     /// when it connects. One that can't run again is told in the log and by `doctor`. A turn whose
     /// process may still live is left [`Self::in_doubt`], and each later call looks at those again.
+    /// Commands a killed daemon left running are ended first.
     pub fn interrupted_turns(&self) -> Result<Vec<TurnRequest>> {
         self.serves.store(true, Ordering::SeqCst);
         let arc = self.arc_store()?;
+        // Before any turn goes on, end the commands of a daemon that was killed: one of them may
+        // still be doing what the turn would do again.
+        let commands = self.bundle().root().join("state/foreground");
+        let stopped =
+            ouro_sandbox::stop_left_behind(&commands, hands::tools::child_registry::owner_stopped);
+        if stopped > 0 {
+            let now = self.clock.now_ms();
+            self.sink.emit(
+                TelemetryEvent::new("daemon", "left_commands_stopped", Level::Warn, now)
+                    .attr("count", stopped),
+            );
+        }
+        ouro_sandbox::note_foreground(commands, hands::tools::child_registry::owner());
         let mut in_doubt = self.in_doubt.lock().unwrap_or_else(PoisonError::into_inner);
         let left = RefCell::new(BTreeMap::new());
         let found = arc.recover_incomplete_where(MAX_TURN_ATTEMPTS, |t| {
