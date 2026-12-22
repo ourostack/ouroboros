@@ -1526,6 +1526,7 @@ impl HabitRunner for LiveHabitRunner {
         let hist_path = self.history_path(&session);
         let loaded = load_session_history_authoritative(&self.store, &session, &hist_path)?;
         let mut history: Vec<Message> = loaded.messages;
+        let own = history.len();
         let history_gen = std::cell::Cell::new(loaded.generation);
 
         let hooks = match std::fs::read_to_string(self.bundle.root().join("hooks.json")) {
@@ -1688,7 +1689,20 @@ impl HabitRunner for LiveHabitRunner {
             history_gen.get(),
             self.sink.as_ref(),
             self.clock.as_ref(),
-        )?;
+        )
+        .map_err(|error| {
+            let kept = crate::outbound_record::keep_unsaved(
+                self.bundle.root(),
+                &self.store,
+                &session,
+                history.get(own..).unwrap_or_default(),
+                self.clock.now_ms(),
+            );
+            match kept {
+                Ok(()) => error,
+                Err(e) => format!("{error}; the next run can't be told what it did: {e}"),
+            }
+        })?;
         history_gen.set(new_gen);
 
         let (status, raw_text, steps, paid_turn) = match outcome {
