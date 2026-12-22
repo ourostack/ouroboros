@@ -796,7 +796,8 @@ function healthSignals(results: DaemonHealthResult[]): ContextLossSentinelSignal
 function defaultGitStatus(agentRoot: string): ContextLossSentinelGitStatus {
   try {
     if (!fs.existsSync(path.join(agentRoot, ".git"))) return { ok: true, porcelain: "" }
-    const porcelain = execFileSync("git", ["status", "--porcelain=v1", "-uall"], {
+    // The health check runs this beside a turn's sync: a plain status takes .git/index.lock to save its cache, and that sync's `git add` then fails.
+    const porcelain = execFileSync("git", ["--no-optional-locks", "status", "--porcelain=v1", "-uall"], {
       cwd: agentRoot,
       encoding: "utf-8",
       stdio: ["ignore", "pipe", "pipe"],

@@ -140,7 +140,7 @@ const checkSyncStatusHandler: ToolHandler = () => {
       remoteUrl = getRemoteUrl(bundleRoot, remotes[0]!)
     }
     firstCommitExists = hasHead(bundleRoot)
-    const status = gitExec(bundleRoot, ["status", "--porcelain"])
+    const status = gitExec(bundleRoot, ["--no-optional-locks", "status", "--porcelain"])
     /* v8 ignore next -- git status --porcelain only fails on a corrupt repo @preserve */
     if (status.code === 0) {
       dirtyFileCount = status.stdout
