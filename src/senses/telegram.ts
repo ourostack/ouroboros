@@ -49,6 +49,7 @@ import {
   type TelegramUpdate,
 } from "./telegram-client"
 import { MAX_INBOUND_ATTEMPTS, openInboundJournal, readInboundOutcome, type InboundJournal, type InboundOutcome, type PendingInbound } from "./inbound-journal"
+import type { RootHostApprovalPort } from "./root-host-approval-port"
 import { createRootHostApprovalRuntime } from "./root-host-approval-runtime"
 import { authorizeRootHostContext } from "../repertoire/tools-sanctuary-host"
 import { productAcceptanceEventMeta, productAcceptanceMarker, productOpensTelegramGateway, productSenseOwnerName, productSenseOwnerReply, productSenseTurnContracts, productTelegramGateway, productTurnContext } from "../heart/product/active"
@@ -932,6 +933,8 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
   let effectJournal: FileTelegramEffectJournal | undefined
   let approvalRuntime: TelegramApprovalRuntime | undefined
   let rootHostRuntime: ReturnType<typeof createRootHostApprovalRuntime> | undefined
+  /** The port `rootHostRuntime` was started with. It refuses a turn that holds any other, so every owner turn gets this one. */
+  let rootHostPort: RootHostApprovalPort | undefined
   const approvalCoordinatorFactory = (context: { sessionPath: string; baseSessionRevision: string }): import("../heart/core").ApprovalCoordinator => ({
     propose: (request) => {
       if (request.toolCall.type === "function" && request.toolCall.function.name === "sanctuary_host_execute") {
@@ -1166,6 +1169,7 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
         execute: (correlation) => port.execute(correlation),
         callbackForUpdate: (update) => port.callbackForUpdate(update),
       }
+      rootHostPort = notingPort
       rootHostRuntime = createRootHostApprovalRuntime({
         agentRoot, port: notingPort, effectBarrier: acceptanceAuditBarrier, approvalCoordinatorFactory,
         resolveContext: async (binding) => {
@@ -1185,7 +1189,7 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
             ...toolContext, signin: async () => undefined, agentName: options.agentName, agentRoot,
             currentSession: { friendId: friend.id, channel: "telegram", key: binding.sessionKey, sessionPath },
             context: { friend, channel: getChannelCapabilities("telegram") }, friendStore, relationshipAuthorization,
-            rootHost: { port },
+            rootHost: { port: notingPort },
           }
         },
         deliver: async (text, approvalId) => {
@@ -1571,8 +1575,8 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
         ).find((rejection) => rejection !== undefined),
       }
       const currentToolContext: ToolContext = { ...runAgentOptions.toolContext!, relationshipAuthorization }
-      if (isSanctuaryOwner && rootHostRuntime && input.authority && await authorityTransport!.hostApproval!.refresh()) {
-        currentToolContext.rootHost = { port: authorityTransport!.hostApproval!, observation: input.authority }
+      if (isSanctuaryOwner && rootHostPort && input.authority && await rootHostPort.refresh()) {
+        currentToolContext.rootHost = { port: rootHostPort, observation: input.authority }
         try { await authorizeRootHostContext(currentToolContext) }
         catch { delete currentToolContext.rootHost }
       }
