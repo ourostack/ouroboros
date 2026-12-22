@@ -108,6 +108,12 @@ fn json_rpc_answer(status: u16, body: &str, id: &str) -> Option<Result<Value, (i
     answer.get("result").cloned().map(Ok)
 }
 
+/// The address of the agent card served at `public_url`'s origin.
+fn own_card_url(public_url: &str) -> Option<String> {
+    let card = url::Url::parse(public_url).ok()?;
+    Some(card.join("/.well-known/agent-card.json").ok()?.into())
+}
+
 /// A JSON-RPC `result`: the message was taken unless the task it started was turned down.
 fn judge_result(result: &Value) -> Direct {
     let task = result.get("task").unwrap_or(result);
@@ -270,7 +276,12 @@ impl A2AHandler {
     fn post_direct(&self, url: &str, did: &str, id: &str, sealed: &SealedEnvelope) -> Direct {
         let mut method = "message/send";
         loop {
-            let body = message_send_request(id, method, sealed, did);
+            let mut body = message_send_request(id, method, sealed, did);
+            // Lets a peer that refuses this sender say which DID it has for this address. Never sent
+            // through a relay.
+            if let Some(card) = self.public_url.get().and_then(|url| own_card_url(url)) {
+                body["params"]["message"]["metadata"] = json!({"senderCardUrl": card});
+            }
             let sent = self
                 .agent
                 .post(url)
@@ -483,12 +494,14 @@ impl A2AHandler {
                     let mut err = if busy {
                         RpcError::new(
                             code::RETRYABLE,
-                            format!("peer `{did}` is busy and did not take the message: {reason}"),
+                            format!(
+                                "peer `{did}` at {url} is busy and did not take the message: {reason}"
+                            ),
                         )
                     } else {
                         RpcError::new(
                             code::TERMINAL,
-                            format!("peer `{did}` refused the message: {reason}"),
+                            format!("peer `{did}` at {url} refused the message: {reason}"),
                         )
                     };
                     err.data = Some(json!({"verdict": "refused", "peer_code": peer_code}));

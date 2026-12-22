@@ -1,0 +1,2 @@
+- When another agent refuses your message because your A2A key changed, the refusal names the DID it has for you and the one you signed with, and says what to do. It used to say only `untrusted_source`.
+- A v2 agent's refused send now also names the address it tried.
