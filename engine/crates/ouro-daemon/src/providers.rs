@@ -217,6 +217,68 @@ impl LaneExecutorRegistry {
     }
 }
 
+/// The lanes a turn starts on now: the `agent.json` lanes and, for each lane whose provider or
+/// `providerFallback` chain changed since the daemon started, the executor built for it. A lane
+/// without one runs on the executor its caller hands the turn, which serves any model of its
+/// provider, since adapters send each request's own model.
+#[derive(Clone)]
+pub(crate) struct LiveLanes {
+    pub(crate) agent: AgentConfig,
+    outward: Option<Arc<dyn ModelExecutor>>,
+    inner: Option<Arc<dyn ModelExecutor>>,
+}
+
+impl LiveLanes {
+    pub(crate) fn new(agent: AgentConfig) -> Self {
+        Self {
+            agent,
+            outward: None,
+            inner: None,
+        }
+    }
+
+    /// The executor built for `lane` since the daemon started, if its own was replaced. An
+    /// inner lane that `agent.json` leaves out runs on the outward lane's.
+    pub(crate) fn executor(&self, lane: LaneName) -> Option<Arc<dyn ModelExecutor>> {
+        match lane {
+            LaneName::Inner if self.agent.lane(LaneName::Inner).is_complete() => {
+                self.inner.clone()
+            }
+            _ => self.outward.clone(),
+        }
+    }
+
+    /// These lanes once `agent.json` says `configured`. A lane keeps its executor while its
+    /// provider stays and no fallback chain names its model; otherwise it gets one from `build`.
+    pub(crate) fn edited(
+        &self,
+        configured: &AgentConfig,
+        build: impl Fn(LaneName) -> Arc<dyn ModelExecutor>,
+    ) -> Self {
+        let next = |lane: LaneName, kept: &Option<Arc<dyn ModelExecutor>>| {
+            let (was, now) = (self.agent.lane(lane), configured.lane(lane));
+            let chains = (
+                parse_lane_fallbacks(&self.agent, lane),
+                parse_lane_fallbacks(configured, lane),
+            );
+            let same_chain = chains.0.is_empty() && chains.1.is_empty()
+                || chains.0 == chains.1 && was.model == now.model;
+            if was.provider == now.provider && same_chain {
+                kept.clone()
+            } else if now.is_complete() {
+                Some(build(lane))
+            } else {
+                None
+            }
+        };
+        Self {
+            agent: configured.clone(),
+            outward: next(LaneName::Outward, &self.outward),
+            inner: next(LaneName::Inner, &self.inner),
+        }
+    }
+}
+
 /// Whether one executor can serve both lanes without borrowing a provider: both lanes name the
 /// same provider (adapters send each request's own model) and neither has a `providerFallback`
 /// chain, because a chain is bound to the lane it was built for.
