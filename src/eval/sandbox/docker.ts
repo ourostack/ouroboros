@@ -23,8 +23,7 @@
  * whatever happened. Every name the run creates starts with `eval-sandbox-`, outside the `ouro-` names the Butler's
  * tooling owns, and every container and network it creates carries the labels `ouro.eval=1` and `ouro.eval.run=<run>`.
  *
- * It refuses to run on a host that has any of the live Butler's containers unless the caller holds a host lock
- * that the Butler's lifecycle honours: on 2026-11-23 an eval container vanishing mid-upgrade broke the Butler's
+ * It refuses to run on a host that has any of the live Butler's containers: on 2026-11-23 an eval container vanishing mid-upgrade broke the Butler's
  * upgrade and its rollback on the host they shared (#1760). It checks once the bundle is projected, before it starts
  * any container.
  *
@@ -56,8 +55,6 @@ export const EVAL_RUN_PREFIX = "eval-sandbox-"
 export const EVAL_LABEL = "ouro.eval=1"
 /** The live Butler's containers (sanctuary-deployment-target.mjs CANONICAL_NAMES); a host that has any of them is the Butler's. */
 export const BUTLER_CONTAINERS = "^/?ouro-butler(-staging|-rollback)?$"
-/** A lock on a Butler's host that its lifecycle (upgrade and rollback) honours while an eval run holds it. */
-export type HostLock = { held(): Promise<boolean> }
 export type { SandboxImages } from "./images"
 export const LIBGEN_MIRRORS = ["libgen.li", "libgen.bz", "libgen.gl", "libgen.la", "libgen.vg"]
 export const POCKETBOOK_ADDRESS = "pocketbook@example.invalid"
@@ -158,8 +155,6 @@ export type SandboxInput = {
    * `memory` is its container's memory and swap (such as `4g`), for a guest whose own work needs more than 2g.
    */
   guest?: { entry: InterviewGuestEntry; turn: unknown; image?: string; memory?: string }
-  /** Lets the run share a host with the live Butler; without it, such a host is refused. */
-  hostLock?: HostLock
   /**
    * The agent the container runs: its name, its bundle and what the turn may write (`agent-profile.ts`). The Butler's
    * by default, its bundle projected from `bundleDir` over `seedBundleDir`.
@@ -323,8 +318,8 @@ export async function runSandboxed(input: SandboxInput): Promise<Observation & {
     }
     // Docker matches the filter against the name with its leading slash; any container it lists makes this the Butler's host.
     const butler = (await docker.run(["ps", "--all", "--filter", `name=${BUTLER_CONTAINERS}`, "--format", "{{.Names}}"])).trim()
-    if (butler !== "" && !(await input.hostLock?.held())) {
-      throw new Error(`refusing to run the eval sandbox on this host: it runs the live Butler (${butler.split("\n").join(", ")}), and no host lock that the Butler's upgrade and rollback honour is held`)
+    if (butler !== "") {
+      throw new Error(`refusing to run the eval sandbox on this host: it runs the live Butler (${butler.split("\n").join(", ")}). Run it on another Docker host`)
     }
     fs.writeFileSync(path.join(bundle, "books/credentials.json"), `${JSON.stringify(booksSettings(), null, 1)}\n`)
     for (const dir of [fixtures, tls, household]) fs.mkdirSync(dir)

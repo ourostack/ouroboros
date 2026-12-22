@@ -3393,3 +3393,55 @@ describe("the Butler's name in the container follows the live image", () => {
     } finally { fs.rmSync(root, { recursive: true, force: true }) }
   })
 })
+
+describe("upgrades and gates that meet on one host", () => {
+  const procs = (entries: Record<number, { cmd: string[]; started: number }>) => {
+    const proc = fs.mkdtempSync(path.join(os.tmpdir(), "proc-"))
+    fs.mkdirSync(path.join(proc, "sys"))
+    for (const [pid, { cmd, started }] of Object.entries(entries)) {
+      fs.mkdirSync(path.join(proc, pid))
+      fs.writeFileSync(path.join(proc, pid, "cmdline"), `${cmd.join("\0")}\0`)
+      fs.writeFileSync(path.join(proc, pid, "stat"), `${pid} (no de) S ${Array.from({ length: 18 }, () => "0").join(" ")} ${started} 0`)
+    }
+    return proc
+  }
+  const upgrading = (version: string, started: number) => ({ cmd: ["/usr/local/bin/node", "/tmp/x/sanctuary-butler-upgrade.mjs", "upgrade", version], started })
+  const gating = (started: number, wrapper: string[] = []) => ({ cmd: [...wrapper, "/usr/local/bin/node", "/tmp/x/sanctuary-replay-gate.mjs", "run"], started })
+
+  it("lets the one that started first go on, whatever the pids, and a tie to the lower pid", () => {
+    const proc = procs({ 50: upgrading("1.0.1", 900), 60: gating(800), 70: upgrading("1.0.2", 900) })
+    expect(gate.olderWork({ proc, pid: 60, ppid: 1 })).toBeNull()
+    expect(gate.olderWork({ proc, pid: 50, ppid: 1 })).toMatchObject({ pid: 60, what: "a replay gate" })
+    fs.rmSync(path.join(proc, "60"), { recursive: true })
+    expect(gate.olderWork({ proc, pid: 50, ppid: 1 })).toBeNull()
+    expect(gate.olderWork({ proc, pid: 70, ppid: 1 })).toMatchObject({ pid: 50, what: "an upgrade to 1.0.1" })
+  })
+
+  it("doesn't count a gate's own parent, but does count another gate still behind its timeout", () => {
+    const timeout = ["timeout", "-s", "KILL", "5700"]
+    const proc = procs({ 10: gating(100, timeout), 11: gating(101), 20: gating(200, timeout), 21: gating(201) })
+    expect(gate.olderWork({ proc, pid: 11, ppid: 10 })).toBeNull()
+    expect(gate.olderWork({ proc, pid: 21, ppid: 20 })).toMatchObject({ pid: 10 })
+    const own = procs({ 30: upgrading("1.0.0", 300), 31: gating(301) })
+    expect(gate.olderWork({ proc: own, pid: 31, ppid: 30 })).toBeNull()
+  })
+
+  it("counts only upgrades and gates: not a preflight, a shell, or a process that just ended", () => {
+    const proc = procs({
+      9: gating(900),
+      1: { cmd: ["node", "/tmp/butler-upgrade.mjs", "preflight", "1.0.0"], started: 1 },
+      3: { cmd: ["sh", "-c", "node /tmp/butler-upgrade.mjs upgrade 1.0.0"], started: 1 },
+      4: { cmd: [""], started: 1 },
+    })
+    fs.mkdirSync(path.join(proc, "5"))
+    expect(gate.olderWork({ proc, pid: 9, ppid: 1 })).toBeNull()
+    expect(gate.olderWork({ proc, pid: 1, ppid: 0 })).toBeNull()
+  })
+
+  it("runs nothing beside an older gate", async () => {
+    const err: string[] = []
+    const makeHost = () => { throw new Error("must not be reached") }
+    expect(await gate.main(["run"], { out: () => undefined, err: (t: string) => err.push(t) }, { butlerName: () => "butler", makeHost, provision: () => undefined, olderWork: () => ({ pid: 7, what: "a replay gate" }) })).toBe(1)
+    expect(err).toEqual(["a replay gate is already running (pid 7), and two gates would spoil each other's results; nothing was run"])
+  })
+})

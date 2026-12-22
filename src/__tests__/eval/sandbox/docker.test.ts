@@ -303,27 +303,13 @@ describe("runSandboxed", () => {
 
   // 2026-11-23: an eval run's vanishing container broke the live Butler's upgrade on the host they shared (#1760).
   for (const name of ["ouro-butler", "ouro-butler-staging", "ouro-butler-rollback"]) {
-    it(`refuses a host with the Butler's ${name} container and no host lock, before creating anything`, async () => {
+    it(`refuses a host with the Butler's ${name} container, before creating anything`, async () => {
       const { docker, calls } = fakeDocker({ butler: `${name}\n` })
-      await expect(runSandboxed(input(docker))).rejects.toThrow(new RegExp(`live Butler \\(${name}\\).*host lock`))
+      await expect(runSandboxed(input(docker))).rejects.toThrow(new RegExp(`live Butler \\(${name}\\)`))
       expect(calls).toEqual([["ps", "--all", "--filter", "name=^/?ouro-butler(-staging|-rollback)?$", "--format", "{{.Names}}"]])
       expect(fs.readdirSync(root).filter((entry) => entry.startsWith("eval-sandbox-"))).toEqual([])
     })
   }
-
-  it("refuses the Butler's host when the host lock is not held, or cannot be read", async () => {
-    const unlocked = fakeDocker({ butler: "ouro-butler\n" })
-    await expect(runSandboxed(input(unlocked.docker, { hostLock: { held: async () => false } }))).rejects.toThrow(/host lock/)
-    const broken = fakeDocker({ butler: "ouro-butler\n" })
-    await expect(runSandboxed(input(broken.docker, { hostLock: { held: async () => { throw new Error("lock file unreadable") } } }))).rejects.toThrow(/lock file unreadable/)
-    expect(broken.calls.filter((args) => args[0] !== "ps")).toEqual([])
-  })
-
-  it("runs on the Butler's host while the host lock is held", async () => {
-    const { docker } = fakeDocker({ butler: "ouro-butler\n" })
-    const obs = await runSandboxed(input(docker, { hostLock: { held: async () => true } }))
-    expect(obs.outcome).toBe("settled")
-  })
 
   it("creates nothing when Docker cannot list the host's containers", async () => {
     const { docker, calls } = fakeDocker({ failPs: true })
