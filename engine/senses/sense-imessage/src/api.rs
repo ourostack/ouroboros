@@ -1,6 +1,7 @@
 //! BlueBubbles REST client: sends text, replies, edits, tapbacks, typing state, and downloads
 //! attachments. Never leaks the server password in error strings.
 
+use crate::format::{Bubble, StyleRange};
 use crate::health::{SendHealth, sanitize_error_message};
 use ouro_sense_sdk::{RpcError, code, now_ms};
 use serde_json::{Value, json};
@@ -31,6 +32,8 @@ pub struct BlueBubblesConfig {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ChatInfo {
     pub participants: Vec<String>,
+    /// Everyone in it is reached over iMessage (a blue-bubble chat), not SMS or RCS.
+    pub all_imessage: bool,
     pub name: Option<String>,
 }
 
@@ -113,10 +116,61 @@ impl BlueBubblesApi {
     }
 
     /// Sends a text message (optionally replying to a message guid) and returns the server guid.
+    /// Formatting goes along where the chat can show it. A server that refuses the formatted
+    /// message (BlueBubbles does below macOS 15) sent nothing, so it goes out again plain.
     pub fn send_text(
         &self,
         chat_guid: &str,
+        bubble: &Bubble,
+        reply_to_guid: Option<&str>,
+        temp_guid: &str,
+    ) -> Result<String, RpcError> {
+        let send = |formatting: &[StyleRange]| {
+            self.post_text(
+                chat_guid,
+                &bubble.text,
+                formatting,
+                reply_to_guid,
+                temp_guid,
+            )
+        };
+        let outcome = if bubble.formatting.is_empty() || !self.shows_formatting(chat_guid) {
+            send(&[])
+        } else {
+            send(&bubble.formatting).or_else(|refused| {
+                if refused.code == code::TERMINAL {
+                    send(&[])
+                } else {
+                    Err(refused)
+                }
+            })
+        };
+        let now = now_ms();
+        match &outcome {
+            Ok(_) => self.send_health.record_ok(now),
+            Err(err) => self.send_health.record_failure(now, &err.message),
+        }
+        outcome
+    }
+
+    /// Whether a chat shows rich text: blue bubbles only. Since macOS 26 a chat's guid says
+    /// `any` instead of its service, so its people's service answers. A lookup that fails
+    /// answers no, since plain text reads right everywhere.
+    fn shows_formatting(&self, chat_guid: &str) -> bool {
+        match chat_guid.split(';').next() {
+            Some("iMessage") => true,
+            Some("any") => self
+                .fetch_chat_info(chat_guid)
+                .is_ok_and(|chat| chat.all_imessage),
+            _ => false,
+        }
+    }
+
+    fn post_text(
+        &self,
+        chat_guid: &str,
         text: &str,
+        formatting: &[StyleRange],
         reply_to_guid: Option<&str>,
         temp_guid: &str,
     ) -> Result<String, RpcError> {
@@ -129,18 +183,11 @@ impl BlueBubblesApi {
         if let (Some(reply), Some(obj)) = (reply_to_guid, payload.as_object_mut()) {
             obj.insert("selectedMessageGuid".into(), json!(reply));
         }
-        let outcome = self.post_json("api/v1/message/text", &payload);
-        let now = now_ms();
-        match outcome {
-            Ok(body) => {
-                self.send_health.record_ok(now);
-                Ok(extract_guid(&body).unwrap_or_else(|| temp_guid.to_string()))
-            }
-            Err(err) => {
-                self.send_health.record_failure(now, &err.message);
-                Err(err)
-            }
+        if let (false, Some(obj)) = (formatting.is_empty(), payload.as_object_mut()) {
+            obj.insert("textFormatting".into(), json!(formatting));
         }
+        let body = self.post_json("api/v1/message/text", &payload)?;
+        Ok(extract_guid(&body).unwrap_or_else(|| temp_guid.to_string()))
     }
 
     /// Sends a local file attachment via BlueBubbles' multipart attachment endpoint.
@@ -316,6 +363,9 @@ impl BlueBubblesApi {
         let data = body.get("data").unwrap_or(&Value::Null);
         let participants = data.get("participants").and_then(Value::as_array);
         Ok(ChatInfo {
+            all_imessage: participants.is_some_and(|people| {
+                !people.is_empty() && people.iter().all(|p| p["service"] == "iMessage")
+            }),
             participants: participants
                 .into_iter()
                 .flatten()

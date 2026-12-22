@@ -1,18 +1,156 @@
-//! Clean plain-text formatting and URL-safe chunking for Apple iMessage.
+//! Clean text, rich-text ranges and URL-safe chunking for Apple iMessage.
 //!
-//! iMessage shows plain text, not Markdown, so a reply is rewritten to read well on a phone:
-//! emphasis, heading and inline-code markers go; a link becomes `label (url)`, or just the URL
-//! when the label only repeats it, so iMessage can make it tappable; list items keep their
-//! indentation with `-` bullets; a table becomes one `- header: value` line per row; and fenced
-//! code keeps every line and indent, set apart by a blank line on each side.
+//! iMessage doesn't read Markdown, so a reply is rewritten to read well on a phone: emphasis,
+//! heading and inline-code markers go; a link becomes `label (url)`, or just the URL when the
+//! label only repeats it, so iMessage can make it tappable; list items keep their indentation
+//! with `-` bullets; a table becomes one `- header: value` line per row; and fenced code keeps
+//! every line and indent, set apart by a blank line on each side.
+//!
+//! What the markers meant is kept beside the text as [`StyleRange`]s: `**bold**` and headings
+//! are bold, `*italic*` is italic, `~~struck~~` is struck through and `<u>underlined</u>` is
+//! underlined. The text alone always reads right, so a chat that can't show formatting (SMS, or
+//! a BlueBubbles server without it) gets the same words, plain.
 //!
 //! A reply too long for one message is split at the most natural place that fits: a paragraph
 //! break, then a line break, then the end of a sentence, then a space. A split never lands inside
 //! a URL or a character (emoji sequences included), and the last message is left long enough to
 //! read on its own rather than a stray word.
 
+use serde::Serialize;
+use std::ops::Range;
+
+/// A way iMessage can show a run of text, by the name BlueBubbles gives it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Style {
+    Bold,
+    Italic,
+    Underline,
+    Strikethrough,
+}
+
+/// One entry of BlueBubbles' `textFormatting`. `start` and `length` count UTF-16 code units, as
+/// Apple's strings do, so an emoji before the range counts as two or more.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct StyleRange {
+    pub start: usize,
+    pub length: usize,
+    pub styles: Vec<Style>,
+}
+
+/// One iMessage: its text and how to show parts of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bubble {
+    pub text: String,
+    pub formatting: Vec<StyleRange>,
+}
+
+/// Converts Markdown into the messages to send, each at most `limit` characters (see
+/// [`chunk_imessage`]). Formatting that runs across a split carries on in the next message.
+pub fn render_imessage(markdown: &str, limit: usize) -> Vec<Bubble> {
+    let rich = format_rich(markdown);
+    chunk_ranges(&rich.text, limit)
+        .into_iter()
+        .map(|part| rich.slice(part).into_bubble())
+        .collect()
+}
+
 /// Converts Markdown text into clean, phone-friendly plain text for iMessage.
 pub fn format_for_imessage(text: &str) -> String {
+    format_rich(text).text
+}
+
+/// Text with the styles its Markdown gave it, as byte ranges.
+#[derive(Clone, Default)]
+struct Rich {
+    text: String,
+    spans: Vec<(Range<usize>, Style)>,
+}
+
+impl Rich {
+    fn plain(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            spans: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, other: Rich) {
+        let at = self.text.len();
+        self.text.push_str(&other.text);
+        self.spans.extend(
+            other
+                .spans
+                .into_iter()
+                .map(|(r, style)| (r.start + at..r.end + at, style)),
+        );
+    }
+
+    /// The whole text in `style`, on top of the styles it has.
+    fn styled(mut self, style: Style) -> Self {
+        if !self.text.is_empty() {
+            self.spans.retain(|(_, s)| *s != style);
+            self.spans.insert(0, (0..self.text.len(), style));
+        }
+        self
+    }
+
+    fn slice(&self, part: Range<usize>) -> Self {
+        Self {
+            text: self.text[part.clone()].to_string(),
+            spans: self
+                .spans
+                .iter()
+                .filter_map(|(r, style)| {
+                    let (start, end) = (r.start.max(part.start), r.end.min(part.end));
+                    (start < end).then(|| (start - part.start..end - part.start, *style))
+                })
+                .collect(),
+        }
+    }
+
+    fn trim_start(&self) -> Self {
+        self.slice(self.text.len() - self.text.trim_start().len()..self.text.len())
+    }
+
+    fn trim_end(&self) -> Self {
+        self.slice(0..self.text.trim_end().len())
+    }
+
+    fn trim(&self) -> Self {
+        self.trim_end().trim_start()
+    }
+
+    fn join(parts: Vec<Rich>, separator: &str) -> Self {
+        let mut out = Rich::default();
+        for (i, part) in parts.into_iter().enumerate() {
+            if i > 0 {
+                out.text.push_str(separator);
+            }
+            out.push(part);
+        }
+        out
+    }
+
+    fn into_bubble(self) -> Bubble {
+        let utf16 = |s: &str| s.encode_utf16().count();
+        let formatting = self
+            .spans
+            .iter()
+            .map(|(r, style)| StyleRange {
+                start: utf16(&self.text[..r.start]),
+                length: utf16(&self.text[r.clone()]),
+                styles: vec![*style],
+            })
+            .collect();
+        Bubble {
+            text: self.text,
+            formatting,
+        }
+    }
+}
+
+fn format_rich(text: &str) -> Rich {
     let lines: Vec<&str> = text.lines().collect();
     let mut out: Vec<Line> = Vec::new();
     let mut i = 0;
@@ -57,12 +195,12 @@ pub fn format_for_imessage(text: &str) -> String {
                 i += 1;
             }
             if rows == 0 {
-                let names: Vec<String> = header
+                let names: Vec<Rich> = header
                     .iter()
-                    .map(|c| format_inline(c).trim().to_string())
-                    .filter(|c| !c.is_empty())
+                    .map(|c| format_inline(c).trim())
+                    .filter(|c| !c.text.is_empty())
                     .collect();
-                out.push(Line::Text(names.join(", ")));
+                out.push(Line::Text(Rich::join(names, ", ")));
             }
             continue;
         }
@@ -70,20 +208,27 @@ pub fn format_for_imessage(text: &str) -> String {
             out.push(Line::Blank);
             continue;
         }
-        if is_setext_underline(trimmed) && matches!(out.last(), Some(Line::Text(_))) {
+        if is_setext_underline(trimmed)
+            && let Some(Line::Text(heading)) = out.last_mut()
+        {
+            *heading = std::mem::take(heading).styled(Style::Bold);
             continue;
         }
         if let Some(heading) = strip_atx_heading(trimmed) {
             out.push(Line::Blank);
-            out.push(Line::Text(format_inline(heading).trim().to_string()));
+            out.push(Line::Text(
+                format_inline(heading).trim().styled(Style::Bold),
+            ));
             continue;
         }
         let indent = &line[..line.len() - trimmed.len()];
         if let Some(item) = bullet_item(trimmed) {
-            out.push(Line::Text(format!("{indent}- {}", format_inline(item))));
+            let mut bullet = Rich::plain(format!("{indent}- "));
+            bullet.push(format_inline(item));
+            out.push(Line::Text(bullet));
             continue;
         }
-        out.push(Line::Text(format_inline(line).trim_end().to_string()));
+        out.push(Line::Text(format_inline(line).trim_end()));
     }
     assemble(out)
 }
@@ -92,12 +237,12 @@ pub fn format_for_imessage(text: &str) -> String {
 /// between other lines collapse to one.
 enum Line {
     Blank,
-    Text(String),
+    Text(Rich),
     Code(String),
 }
 
-fn assemble(lines: Vec<Line>) -> String {
-    let mut kept: Vec<(bool, String)> = Vec::new();
+fn assemble(lines: Vec<Line>) -> Rich {
+    let mut kept: Vec<(bool, Rich)> = Vec::new();
     let mut pending_blank = false;
     for line in lines {
         let (code, text) = match line {
@@ -105,26 +250,23 @@ fn assemble(lines: Vec<Line>) -> String {
                 pending_blank = true;
                 continue;
             }
-            Line::Text(t) if t.trim().is_empty() => {
+            Line::Text(t) if t.text.trim().is_empty() => {
                 pending_blank = true;
                 continue;
             }
             Line::Text(t) => (false, t),
-            Line::Code(c) => (true, c),
+            Line::Code(c) => (true, Rich::plain(c)),
         };
         if pending_blank && !kept.is_empty() {
-            kept.push((false, String::new()));
+            kept.push((false, Rich::default()));
         }
         pending_blank = false;
         kept.push((code, text));
     }
     if let Some((false, first)) = kept.first_mut() {
-        *first = first.trim_start().to_string();
+        *first = first.trim_start();
     }
-    kept.into_iter()
-        .map(|(_, text)| text)
-        .collect::<Vec<_>>()
-        .join("\n")
+    Rich::join(kept.into_iter().map(|(_, text)| text).collect(), "\n")
 }
 
 /// An open code fence: its character, length and indentation.
@@ -242,44 +384,46 @@ fn table_cells(trimmed: &str) -> Vec<String> {
 }
 
 /// One table row as `- header: value, header: value`, leaving out empty cells.
-fn table_row(header: &[String], cells: &[String]) -> String {
-    let pairs: Vec<String> = cells
+fn table_row(header: &[String], cells: &[String]) -> Rich {
+    let pairs: Vec<Rich> = cells
         .iter()
         .enumerate()
         .filter_map(|(idx, cell)| {
-            let value = format_inline(cell).trim().to_string();
-            if value.is_empty() {
+            let value = format_inline(cell).trim();
+            if value.text.is_empty() {
                 return None;
             }
             let key = header
                 .get(idx)
-                .map(|h| format_inline(h).trim().to_string())
+                .map(|h| format_inline(h).trim())
                 .unwrap_or_default();
-            Some(if key.is_empty() {
+            Some(if key.text.is_empty() {
                 value
             } else {
-                format!("{key}: {value}")
+                Rich::join(vec![key, value], ": ")
             })
         })
         .collect();
     if pairs.is_empty() {
-        return String::new();
+        return Rich::default();
     }
-    format!("- {}", pairs.join(", "))
+    let mut row = Rich::plain("- ");
+    row.push(Rich::join(pairs, ", "));
+    row
 }
 
-/// Strips inline Markdown from one line: emphasis, strikethrough and code markers go, escapes
-/// resolve, and links read as `label (url)`. URLs, `snake_case` names, math such as `2 * 3 * 4`
+/// Reads inline Markdown in one line: emphasis, strikethrough and underline markers become
+/// styles, code markers go, escapes resolve, and links read as `label (url)`. URLs, `snake_case` names, math such as `2 * 3 * 4`
 /// and anything left unclosed (as in a reply still streaming) stay as written.
-fn format_inline(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+fn format_inline(s: &str) -> Rich {
+    let mut out = Rich::default();
     let mut i = 0;
     while let Some(c) = s[i..].chars().next() {
         let rest = &s[i..];
         match c {
             '\\' => {
                 if let Some(next) = rest[1..].chars().next().filter(char::is_ascii_punctuation) {
-                    out.push(next);
+                    out.text.push(next);
                     i += 1 + next.len_utf8();
                     continue;
                 }
@@ -288,11 +432,11 @@ fn format_inline(s: &str) -> String {
                 let ticks = run_len(rest, '`');
                 match code_span(rest, ticks) {
                     Some((code, used)) => {
-                        out.push_str(code);
+                        out.text.push_str(code);
                         i += used;
                     }
                     None => {
-                        out.push_str(&rest[..ticks]);
+                        out.text.push_str(&rest[..ticks]);
                         i += ticks;
                     }
                 }
@@ -300,7 +444,12 @@ fn format_inline(s: &str) -> String {
             }
             '<' => {
                 if let Some((target, used)) = autolink(rest) {
-                    out.push_str(target);
+                    out.text.push_str(target);
+                    i += used;
+                    continue;
+                }
+                if let Some((inner, used)) = underline(rest) {
+                    out.push(format_inline(inner).styled(Style::Underline));
                     i += used;
                     continue;
                 }
@@ -308,33 +457,37 @@ fn format_inline(s: &str) -> String {
             '!' | '[' => {
                 let open = usize::from(c == '!');
                 if let Some(link) = parse_link(rest, open) {
-                    out.push_str(&link_text(link.label, link.url));
+                    out.push(link_text(link.label, link.url));
                     i += link.end;
                     continue;
                 }
             }
             '*' | '_' | '~' => {
                 if let Some((inner, used)) = emphasis(s, i) {
-                    out.push_str(&format_inline(inner));
+                    let mut span = format_inline(inner);
+                    for style in emphasis_styles(c, run_len(rest, c)) {
+                        span = span.styled(*style);
+                    }
+                    out.push(span);
                     i += used;
                 } else {
                     // The whole run is literal, so its tail is never read as an opener.
                     let n = run_len(rest, c);
-                    out.push_str(&rest[..n]);
+                    out.text.push_str(&rest[..n]);
                     i += n;
                 }
                 continue;
             }
             'h' => {
                 if let Some(len) = inline_url_len(rest) {
-                    out.push_str(&rest[..len]);
+                    out.text.push_str(&rest[..len]);
                     i += len;
                     continue;
                 }
             }
             _ => {}
         }
-        out.push(c);
+        out.text.push(c);
         i += c.len_utf8();
     }
     out
@@ -380,6 +533,24 @@ fn autolink(s: &str) -> Option<(&str, usize)> {
     let email = inner.contains('@') && !inner.starts_with('@') && inner.contains('.');
     (lower.starts_with("http://") || lower.starts_with("https://") || email)
         .then_some((inner, end + 1))
+}
+
+/// `<u>…</u>` in any case: the text inside and the bytes it takes up. Markdown has no underline
+/// of its own, and this is how writers add one.
+fn underline(s: &str) -> Option<(&str, usize)> {
+    let tag = |at: usize, tag: &str| {
+        s.get(at..at + tag.len())
+            .is_some_and(|t| t.eq_ignore_ascii_case(tag))
+    };
+    if !tag(0, "<u>") {
+        return None;
+    }
+    let end = s
+        .match_indices('<')
+        .map(|(at, _)| at)
+        .find(|&at| tag(at, "</u>"))?;
+    let inner = &s[3..end];
+    (!inner.trim().is_empty()).then_some((inner, end + 4))
 }
 
 struct Link<'a> {
@@ -488,20 +659,20 @@ fn skip_spaces(bytes: &[u8], from: usize) -> usize {
 
 /// How a link reads in plain text: `label (url)`, or the URL alone when the label is empty or
 /// only repeats it, or the label alone when the link points inside the same document.
-fn link_text(label: &str, url: &str) -> String {
-    let label = format_inline(label).trim().to_string();
+fn link_text(label: &str, url: &str) -> Rich {
+    let mut label = format_inline(label).trim();
     let shown = match url.get(..7) {
         Some(scheme) if scheme.eq_ignore_ascii_case("mailto:") => &url[7..],
         _ => url,
     };
-    if url.starts_with('#') && !label.is_empty() {
+    if url.starts_with('#') && !label.text.is_empty() {
         return label;
     }
-    if label.is_empty() || link_target(&label) == link_target(shown) {
-        shown.to_string()
-    } else {
-        format!("{label} ({shown})")
+    if label.text.is_empty() || link_target(&label.text) == link_target(shown) {
+        return Rich::plain(shown);
     }
+    label.push(Rich::plain(format!(" ({shown})")));
+    label
 }
 
 /// A URL reduced to what a reader compares: no scheme, `www.` or trailing slash, any case.
@@ -536,6 +707,16 @@ fn emphasis(s: &str, i: usize) -> Option<(&str, usize)> {
     }
     let close = find_closer(after, c, n)?;
     Some((&after[..close], n + close + n))
+}
+
+/// What a run of `n` `c` means: `*` italic, `**` bold, `***` both, `~~` struck through.
+fn emphasis_styles(c: char, n: usize) -> &'static [Style] {
+    match (c, n) {
+        ('~', _) => &[Style::Strikethrough],
+        (_, 1) => &[Style::Italic],
+        (_, 2) => &[Style::Bold],
+        _ => &[Style::Italic, Style::Bold],
+    }
 }
 
 /// Where a run of exactly `n` `c` closes the span that opened just before `s`, skipping code
@@ -625,26 +806,38 @@ fn scheme_len(s: &str) -> Option<usize> {
 /// never cut: one longer than `limit` goes out whole as its own message. Each message is
 /// trimmed at its end; one that starts a new line keeps that line's indentation.
 pub fn chunk_imessage(text: &str, limit: usize) -> Vec<String> {
+    chunk_ranges(text, limit)
+        .into_iter()
+        .map(|part| text[part].to_string())
+        .collect()
+}
+
+/// The byte range of each message in `text`.
+fn chunk_ranges(text: &str, limit: usize) -> Vec<Range<usize>> {
     let limit = limit.max(16);
     if text.chars().count() <= limit {
-        return vec![text.to_string()];
+        return vec![Range {
+            start: 0,
+            end: text.len(),
+        }];
     }
     let mut out = Vec::new();
     let mut rest = text;
     while !rest.trim().is_empty() {
+        let start = text.len() - rest.len();
         if rest.chars().count() <= limit {
-            out.push(rest.trim_end().to_string());
+            out.push(start..start + rest.trim_end().len());
             break;
         }
         let cut = best_cut(rest, limit);
         let piece = rest[..cut].trim_end();
         if !piece.is_empty() {
-            out.push(piece.to_string());
+            out.push(start..start + piece.len());
         }
         rest = resume_after_cut(&rest[cut..]);
     }
     if out.is_empty() {
-        out.push(String::new());
+        out.push(Range { start: 0, end: 0 });
     }
     out
 }

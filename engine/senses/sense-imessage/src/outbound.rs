@@ -1,5 +1,5 @@
 //! Outbound handler: maps Sense Protocol frames onto BlueBubbles REST calls using
-//! iMessage plain-text formatting, URL-safe chunking, reply targeting, typing keepalives,
+//! iMessage rich text, URL-safe chunking, reply targeting, typing keepalives,
 //! tapback reactions, and attachment delivery. The sense does not advertise streaming edits;
 //! if a host streams anyway, edits are throttled, a failed edit is retried a bounded number of
 //! times with backoff, and then the stream is dropped rather than retried forever.
@@ -10,7 +10,7 @@
 //! in flight is cleared again once it lands.
 
 use crate::api::{BlueBubblesApi, canonical_to_tapback};
-use crate::format::{chunk_imessage, format_for_imessage};
+use crate::format::{Bubble, render_imessage};
 use ouro_chat_sense::stream::{StreamSession, StreamThrottle};
 use ouro_chat_sense::typing::TypingKeepalive;
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
@@ -275,8 +275,8 @@ impl IMessageHandler {
         }
     }
 
-    fn render(&self, text: &str) -> Vec<String> {
-        chunk_imessage(&format_for_imessage(text), self.cfg.max_chars)
+    fn render(&self, text: &str) -> Vec<Bubble> {
+        render_imessage(text, self.cfg.max_chars)
     }
 
     fn emit(&self, name: &str, level: Level, detail: &str) {
@@ -384,7 +384,7 @@ impl IMessageHandler {
             }
         }
         let parts = self.render(&text);
-        let has_text = parts.iter().any(|s| !s.trim().is_empty());
+        let has_text = parts.iter().any(|b| !b.text.trim().is_empty());
         if !has_text && att_guid.is_none() {
             return Err(RpcError::new(code::TERMINAL, "message has no text"));
         }
@@ -440,8 +440,11 @@ impl IMessageHandler {
         let first = shown
             .as_deref()
             .map(|t| self.render(t).swap_remove(0))
-            .filter(|t| !t.trim().is_empty())
-            .unwrap_or_else(|| "\u{2026}".into());
+            .filter(|b| !b.text.trim().is_empty())
+            .unwrap_or_else(|| Bubble {
+                text: "\u{2026}".into(),
+                formatting: vec![],
+            });
         let reply_to = p.in_reply_to.clone();
         let temp_guid = format!("ouro:stream:{sid}");
         let guid =
@@ -452,7 +455,7 @@ impl IMessageHandler {
             reply_to,
             message_guid: guid.clone(),
             session,
-            on_screen: first,
+            on_screen: first.text,
             latest: p.text.clone(),
             extra_sent: 0,
             settled: false,
@@ -480,7 +483,7 @@ impl IMessageHandler {
         s.touched_ms = now;
         s.latest = p.text.clone();
         if let Some(text) = s.session.update(&p.text, now) {
-            let first = self.render(&text).swap_remove(0);
+            let first = self.render(&text).swap_remove(0).text;
             if !s.live_edits_failed && !first.trim().is_empty() && first != s.on_screen {
                 if let Err(e) = self.api.edit_message(&s.message_guid, &first) {
                     s.live_edits_failed = true;
@@ -571,7 +574,7 @@ impl IMessageHandler {
 
     fn reconcile(&self, s: &mut Stream) -> Result<(), RpcError> {
         let parts = self.render(&s.latest);
-        let Some(first) = parts.first() else {
+        let Some(first) = parts.first().map(|b| &b.text) else {
             return Ok(());
         };
         if !first.trim().is_empty() && *first != s.on_screen {

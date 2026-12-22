@@ -8,7 +8,8 @@
 //!   claiming trust or friend identity).
 //! - Outbound replies go out once, whole, as plain messages (no streaming edits: an edit that
 //!   fails mid-reply would leave a sentence cut off on screen), with `ouro-chat-sense` Markdown
-//!   chunking, mobile formatting, typing keepalives while the agent works, tapback reactions,
+//!   chunking, mobile formatting (real bold, italic, underline and strikethrough where the chat
+//!   is iMessage, the same words plain on SMS), typing keepalives while the agent works, tapback reactions,
 //!   attachments (images, with or without a caption) and idempotency-key deduplication.
 
 pub mod api;
@@ -29,7 +30,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub use api::{BlueBubblesApi, BlueBubblesConfig, is_loopback_http_url};
-pub use format::{chunk_imessage, format_for_imessage};
+pub use format::{Bubble, Style, StyleRange, chunk_imessage, format_for_imessage, render_imessage};
 pub use health::{
     SendHealth, SendHealthSnapshot, UNHEALTHY_CONSECUTIVE_FAILURES, WebhookRejection,
 };
