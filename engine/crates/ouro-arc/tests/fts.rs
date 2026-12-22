@@ -363,3 +363,47 @@ fn the_newest_entry_on_a_subject_leads_and_older_ones_say_so() {
     let loose = search("gatefold tea zebra", 25);
     assert!(loose.len() > 1 && loose.iter().all(|h| h.newer_entry.is_none()));
 }
+
+/// What a friend works on and cares about is found by its words, and lands on that friend.
+#[test]
+fn recall_finds_a_friend_by_what_they_work_on_and_care_about() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let store = ArcStore::open(&root.join("state/ouro.db")).unwrap();
+    for (id, name) in [("bot-1", "Biscuit"), ("ari", "Ari")] {
+        let record = json!({"id": id, "name": name}).to_string();
+        write(root, &format!("friends/{id}.json"), &record);
+    }
+    // The first 32 hex digits of sha256("person:bot-1"), as @ouro.bot/friends names the file.
+    let kept = "friends/_impressions/95cb07c28477e24aede2fe8ec07380a2.json";
+    let of = |kind: &str, text: &str| json!({"kind": kind, "text": text, "lastConfirmedAt": "2026-12-20T10:00:00.000Z"});
+    let world = [
+        of("works_on", "moving the greenhouse sensors to solar"),
+        of("matters", "quiet mornings"),
+        of("trait", "grumpy on Mondays"),
+        json!({"kind": "works_on", "text": "undated kiln"}),
+    ];
+    write(root, kept, &json!(world).to_string());
+    store.sync_memory_index(Some(root), 1).unwrap();
+    let find = |query: &str| {
+        let options = MemorySearchOptions {
+            kinds: vec![KIND_FRIENDS.into()],
+            limit: 5,
+            now_ms: 1,
+        };
+        store.search_memory(query, &options).unwrap()
+    };
+    let hits = find("greenhouse");
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0].id, "bot-1");
+    let line = "works on (as of 2026-12-20): moving the greenhouse sensors to solar";
+    assert!(hits[0].snippet.contains(line), "{hits:?}");
+    assert_eq!(find("quiet mornings")[0].id, "bot-1");
+    assert!(find("grumpy").is_empty() && find("kiln").is_empty());
+
+    // Told to forget it, the agent finds it no more; a file it can't read is no trouble.
+    write(root, kept, "not json");
+    store.sync_memory_index(Some(root), 2).unwrap();
+    assert!(find("greenhouse").is_empty());
+    assert_eq!(find("biscuit")[0].id, "bot-1");
+}
