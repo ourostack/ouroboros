@@ -6,4 +6,5 @@ mod fts;
 mod migration;
 mod online_backup;
 mod runtime;
+mod shared_histories;
 mod store;

@@ -96,6 +96,18 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: 
         }
         data["sync"] = sync;
     }
+    let home = crate::user_home_dir();
+    if let Some(copies) = crate::copies::report(
+        daemon.bundle().root(),
+        &daemon.bundle().agent.name,
+        home.as_deref(),
+        daemon.clock().now_ms(),
+    ) {
+        if histories_lines(&copies).iter().any(|l| !l.ok) {
+            data["ok"] = json!(false);
+        }
+        data["histories"] = copies;
+    }
     if let Some(memory) = crate::memory::read() {
         data["memory"] = memory;
     }
@@ -366,9 +378,19 @@ fn peers_line(peers: &Value) -> Line {
 
 /// The `sync` line, for an agent whose bundle is pushed to a git remote.
 fn sync_line(sync: &Value) -> Line {
-    let (ok, says, fix) = crate::sync::says(sync);
+    line("sync", crate::sync::says(sync))
+}
+
+/// A `histories` line for each other machine the agent runs on.
+fn histories_lines(copies: &Value) -> Vec<Line> {
+    let all = copies.as_array().into_iter().flatten();
+    all.map(|c| line("histories", crate::copies::says(c)))
+        .collect()
+}
+
+fn line(area: &str, (ok, says, fix): (bool, String, Option<String>)) -> Line {
     Line {
-        area: "sync".into(),
+        area: area.into(),
         ok,
         says,
         actor: fix.is_some().then(|| "agent-runnable".into()),
@@ -645,6 +667,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     }
     let detached = data["detached_turns"].as_array().unwrap_or(&empty);
     out.extend(detached.iter().map(detached_line));
+    out.extend(histories_lines(&data["histories"]));
 
     // A send with no receipt is already red on its sense's line; one problem, one red line.
     let sends_on_a_sense = sense_codes.contains(&"sense_sends_unconfirmed");

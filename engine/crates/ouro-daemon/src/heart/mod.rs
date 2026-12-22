@@ -4,6 +4,7 @@
 
 pub mod copies;
 pub mod git;
+pub mod histories;
 pub mod launchd;
 pub mod monitors;
 pub mod obligations;

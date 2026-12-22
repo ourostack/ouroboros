@@ -13,4 +13,5 @@ mod doctor_fleet;
 mod doctor_self_healing;
 mod memory_cli;
 mod relative_bundle;
+mod shared_chats;
 mod stop_ends_commands;

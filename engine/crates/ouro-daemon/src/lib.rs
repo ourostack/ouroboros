@@ -1340,6 +1340,7 @@ fn prepare_media_compacted_history<'a>(
             id: m.id.clone(),
             proactive_outbound: m.proactive_outbound,
             removed: m.removed.clone(),
+            key: m.key.clone(),
         })
         .collect();
     for reason in dropped {

@@ -14,6 +14,18 @@ fn inbound<'a>(key: &'a str, payload: &'a serde_json::Value) -> InboundEvent<'a>
     }
 }
 
+/// A stored history without the random key each message has.
+fn stored_without_keys(store: &ArcStore, session: &str) -> Option<StoredSessionHistory> {
+    let mut stored = store
+        .session_history_blob_with_generation(session)
+        .unwrap()?;
+    if let Ok(mut said) = serde_json::from_str::<Vec<ouro_core::Message>>(&stored.body) {
+        said.iter_mut().for_each(|m| m.key = Default::default());
+        stored.body = serde_json::to_string(&said).unwrap();
+    }
+    Some(stored)
+}
+
 #[test]
 fn duplicate_inbound_burst_yields_exactly_one_fresh() {
     let b = bundle();
@@ -2477,9 +2489,7 @@ fn commit_history_if_owned_commits_sqlite_before_mirror_and_serializes_with_take
             ],
             |raw| {
                 assert_eq!(
-                    store_p2
-                        .session_history_blob_with_generation("s-fenced")
-                        .unwrap(),
+                    stored_without_keys(&store_p2, "s-fenced"),
                     Some(StoredSessionHistory {
                         body: initial_json.to_string(),
                         generation: 1,
@@ -2493,9 +2503,7 @@ fn commit_history_if_owned_commits_sqlite_before_mirror_and_serializes_with_take
         .unwrap();
     assert_eq!(committed, FencedHistoryCommit::Committed { generation: 1 });
     assert_eq!(
-        store_p2
-            .session_history_blob_with_generation("s-fenced")
-            .unwrap(),
+        stored_without_keys(&store_p2, "s-fenced"),
         Some(StoredSessionHistory {
             body: initial_json.to_string(),
             generation: 1,
@@ -2537,9 +2545,7 @@ fn commit_history_if_owned_commits_sqlite_before_mirror_and_serializes_with_take
         "write_mirror MUST run ZERO times when SQLite fails or rolls back"
     );
     assert_eq!(
-        store_p2
-            .session_history_blob_with_generation("s-fenced")
-            .unwrap(),
+        stored_without_keys(&store_p2, "s-fenced"),
         Some(StoredSessionHistory {
             body: initial_json.to_string(),
             generation: 1,
@@ -2578,9 +2584,7 @@ fn commit_history_if_owned_commits_sqlite_before_mirror_and_serializes_with_take
     );
     assert!(mirror_err.is_err());
     assert_eq!(
-        store_p2
-            .session_history_blob_with_generation("s-fenced")
-            .unwrap(),
+        stored_without_keys(&store_p2, "s-fenced"),
         Some(StoredSessionHistory {
             body: post_commit_json.to_string(),
             generation: 2,
@@ -2627,9 +2631,7 @@ fn commit_history_if_owned_commits_sqlite_before_mirror_and_serializes_with_take
         FencedHistoryCommit::Committed { generation: 3 }
     );
     assert_eq!(
-        store_p2
-            .session_history_blob_with_generation("s-fenced")
-            .unwrap(),
+        stored_without_keys(&store_p2, "s-fenced"),
         Some(StoredSessionHistory {
             body: p2_json.to_string(),
             generation: 3,
@@ -2665,9 +2667,7 @@ fn commit_history_if_owned_commits_sqlite_before_mirror_and_serializes_with_take
         "write_mirror must NEVER be invoked after ownership loss"
     );
     assert_eq!(
-        store_p2
-            .session_history_blob_with_generation("s-fenced")
-            .unwrap(),
+        stored_without_keys(&store_p2, "s-fenced"),
         Some(StoredSessionHistory {
             body: p2_json.to_string(),
             generation: 3,
@@ -2727,9 +2727,7 @@ fn commit_history_if_owned_commits_sqlite_before_mirror_and_serializes_with_take
         "stale expected_generation must be rejected without modifying SQLite"
     );
     assert_eq!(
-        store_p1
-            .session_history_blob_with_generation("s-fenced")
-            .unwrap(),
+        stored_without_keys(&store_p1, "s-fenced"),
         Some(StoredSessionHistory {
             body: ordinary_json.to_string(),
             generation: 4,
@@ -2954,9 +2952,7 @@ fn ordinary_and_fenced_history_cas_reject_stale_generation_across_sqlite_connect
         "stale ordinary writer holding expected_gen=1 MUST be rejected when SQLite is at Gen 3"
     );
     assert_eq!(
-        store_b
-            .session_history_blob_with_generation("s-cas-race")
-            .unwrap(),
+        stored_without_keys(&store_b, "s-cas-race"),
         Some(StoredSessionHistory {
             body: completed_json.to_string(),
             generation: 3,
@@ -3004,9 +3000,7 @@ fn ordinary_and_fenced_history_cas_reject_stale_generation_across_sqlite_connect
     );
     assert_eq!(mirror_writes.load(Ordering::SeqCst), 0);
     assert_eq!(
-        store_b
-            .session_history_blob_with_generation("s-cas-race")
-            .unwrap(),
+        stored_without_keys(&store_b, "s-cas-race"),
         Some(StoredSessionHistory {
             body: completed_json.to_string(),
             generation: 3,
@@ -3407,9 +3401,7 @@ fn outbound_history_cas_defers_atomically_while_any_approval_checkpoint_active()
         OutboundHistoryCommit::Committed { generation: 1 }
     );
     assert_eq!(
-        store_a
-            .session_history_blob_with_generation(session)
-            .unwrap(),
+        stored_without_keys(&store_a, session),
         Some(StoredSessionHistory {
             body: gen1_json.to_string(),
             generation: 1,
@@ -3460,9 +3452,7 @@ fn outbound_history_cas_defers_atomically_while_any_approval_checkpoint_active()
         OutboundHistoryCommit::DeferredActiveApproval
     );
     assert_eq!(
-        store_a
-            .session_history_blob_with_generation(session)
-            .unwrap(),
+        stored_without_keys(&store_a, session),
         Some(StoredSessionHistory {
             body: gen2_json.to_string(),
             generation: 2,
@@ -3503,9 +3493,7 @@ fn outbound_history_cas_defers_atomically_while_any_approval_checkpoint_active()
         OutboundHistoryCommit::Committed { generation: 4 }
     );
     assert_eq!(
-        store_a
-            .session_history_blob_with_generation(session)
-            .unwrap(),
+        stored_without_keys(&store_a, session),
         Some(StoredSessionHistory {
             body: proactive_json.to_string(),
             generation: 4,

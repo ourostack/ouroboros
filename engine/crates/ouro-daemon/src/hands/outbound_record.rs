@@ -620,12 +620,13 @@ pub(crate) fn drain_pending_with_store(
             {
                 continue;
             }
-            history.push(if record.note {
+            let said = if record.note {
                 Message::user_text(&record.text)
             } else {
                 Message::assistant_text(recorded_text(&record.via, &record.text))
                     .with_proactive_outbound()
-            });
+            };
+            history.push(said.said_at(record.sent_at_ms));
         }
         if history.len() == before {
             committed = true;

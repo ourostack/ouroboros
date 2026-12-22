@@ -40,18 +40,21 @@ pub fn run_until(
         tempfile::tempfile().map_err(io)?,
         tempfile::tempfile().map_err(io)?,
     );
+    // From a file, so a command that never reads it can't hold this up.
+    let given = match stdin {
+        Some(text) => {
+            let mut file = tempfile::tempfile().map_err(io)?;
+            file.write_all(text.as_bytes()).map_err(io)?;
+            file.seek(SeekFrom::Start(0)).map_err(io)?;
+            Stdio::from(file)
+        }
+        None => Stdio::null(),
+    };
     command
-        .stdin(if stdin.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
+        .stdin(given)
         .stdout(out.try_clone().map_err(io)?)
         .stderr(err.try_clone().map_err(io)?);
     let mut child = command.spawn().map_err(io)?;
-    if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
-        let _ = pipe.write_all(text.as_bytes());
-    }
     let started = Instant::now();
     let status = loop {
         match child.try_wait().map_err(io)? {

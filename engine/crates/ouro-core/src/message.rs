@@ -476,6 +476,7 @@ pub fn sendable_with_sources(messages: &[Message]) -> Vec<(Option<usize>, Messag
                     id: m.id.clone(),
                     proactive_outbound: m.proactive_outbound,
                     removed: None,
+                    key: m.key.clone(),
                 },
             ));
         }
@@ -612,6 +613,53 @@ pub struct Message {
     /// message back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub removed: Option<String>,
+    /// Which message this is, on every machine the agent runs on. Never sent on provider wires.
+    #[serde(default, skip_serializing_if = "MessageKey::is_empty")]
+    pub key: MessageKey,
+}
+
+/// What tells one message from every other, even one that says the same: random, given when the
+/// message is made, and kept however it is changed or copied after that. Two messages that say
+/// the same are equal whatever their keys. Empty on one saved by a build that gave none.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct MessageKey(String);
+
+impl PartialEq for MessageKey {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl MessageKey {
+    /// A key nothing else has.
+    pub fn fresh() -> Self {
+        let mut bytes = [0; 10];
+        // Without a key the store gives it one from what it says.
+        if getrandom::fill(&mut bytes).is_err() {
+            return Self::default();
+        }
+        Self(bytes.iter().map(|b| format!("{b:02x}")).collect())
+    }
+
+    /// When it was said, for a message that no turn's own time covers.
+    pub fn said_at_ms(&self) -> Option<u64> {
+        self.0.split_once("@")?.1.parse().ok()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for MessageKey {
+    fn from(key: String) -> Self {
+        Self(key)
+    }
 }
 
 impl Message {
@@ -622,6 +670,7 @@ impl Message {
             id: None,
             proactive_outbound: false,
             removed: None,
+            key: MessageKey::fresh(),
         }
     }
 
@@ -632,6 +681,7 @@ impl Message {
             id: None,
             proactive_outbound: false,
             removed: None,
+            key: MessageKey::fresh(),
         }
     }
 
@@ -642,6 +692,7 @@ impl Message {
             id: None,
             proactive_outbound: false,
             removed: None,
+            key: MessageKey::fresh(),
         }
     }
 
@@ -652,11 +703,18 @@ impl Message {
             id: None,
             proactive_outbound: false,
             removed: None,
+            key: MessageKey::fresh(),
         }
     }
 
     pub fn with_id(mut self, id: impl Into<String>) -> Self {
         self.id = Some(id.into());
+        self
+    }
+
+    /// Notes when this was said, which places it among what the agent's other copies heard.
+    pub fn said_at(mut self, at_ms: u64) -> Self {
+        self.key.0.push_str(&format!("@{at_ms}"));
         self
     }
 

@@ -506,6 +506,7 @@ mod tests {
                 id: None,
                 proactive_outbound: false,
                 removed: None,
+                key: ouro_core::MessageKey::fresh(),
             },
             Message {
                 role: Role::User,
@@ -519,6 +520,7 @@ mod tests {
                 id: None,
                 proactive_outbound: false,
                 removed: None,
+                key: ouro_core::MessageKey::fresh(),
             },
             Message::assistant_text("Yes,\n booked for 7."),
             inbound("Ari", t0() - 60_000, "thanks"),
