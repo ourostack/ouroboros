@@ -74,7 +74,21 @@ pub(crate) fn parse_amazon_results(
                         .rfind("<a ")
                         .is_some_and(|link| card[link..*at].contains(&format!("/dp/{asin}")))
                 })
-                .and_then(|(at, _)| between(&card[at..], "a-offscreen\">", "<"));
+                .and_then(|(at, tag)| {
+                    let offer = card[at + tag.len()..].split(tag).next()?;
+                    let price = between(offer, "a-offscreen\">", "<")?;
+                    // "$0.00" can need a membership; Amazon says so, and the price to buy, below it.
+                    let terms = [">Free with ", ">Or $"].iter().filter_map(|start| {
+                        let (at, _) = offer.match_indices(start).next()?;
+                        offer[at + 1..].split('<').next()
+                    });
+                    Some(
+                        std::iter::once(price)
+                            .chain(terms.map(str::trim))
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                    )
+                });
             let labels = |suffix: &str| {
                 card.split("aria-label=\"")
                     .skip(1)
@@ -87,7 +101,7 @@ pub(crate) fn parse_amazon_results(
                     })
             };
             let facts = [
-                Some(price.unwrap_or("no price shown")),
+                Some(price.as_deref().unwrap_or("no price shown")),
                 labels("out of 5 stars"),
                 labels(" ratings").or_else(|| labels(" rating")),
             ];
@@ -340,6 +354,25 @@ mod tests {
             !text.contains("cardName") && !text.contains("raw"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_price_that_needs_a_membership_says_so() {
+        let card = |asin: &str, terms: &str| {
+            format!(
+                r#"<div data-asin="{asin}" data-component-type="s-search-result"><h2>Book</h2><a href="/dp/{asin}/"><span class="a-price"><span class="a-offscreen">$0.00</span></span></a>{terms}<a href="/dp/AUDIO/"><span class="a-price"><span class="a-offscreen">$0.00</span></span></a><span>Free with Audible trial</span></div>"#
+            )
+        };
+        let html = card(
+            "B07VDJBKNJ",
+            "<span>Free with Kindle+ membership </span><span>Or $1.99 to buy</span>",
+        ) + &card("B01MYGHQC1", "");
+        let hits = parse_amazon_results(&html, false, 5).unwrap();
+        assert_eq!(
+            hits[0].snippet,
+            "$0.00, Free with Kindle+ membership, Or $1.99 to buy"
+        );
+        assert_eq!(hits[1].snippet, "$0.00");
     }
 
     #[test]
