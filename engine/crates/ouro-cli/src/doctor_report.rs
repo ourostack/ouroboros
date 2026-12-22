@@ -298,7 +298,7 @@ fn copies_line(copies: &Value) -> Line {
         return Line::green("copies", says);
     }
     let fix = if unread {
-        "run `ouro vault copies-key --agent <name>` on each machine: it puts the key from the agent's vault in place, and the copy uses it within a minute. For an agent without a vault, copy `state/copies.key` in the bundle from one machine to the others"
+        "the copies key is missing here or differs between machines. On each machine, unlock the vault with `ouro vault unlock --agent <name>`, update `ouro` if it doesn't know the next command, then run `ouro vault copies-key --agent <name>`: the copy uses the key within a minute. For an agent without a vault, copy `state/copies.key` in the bundle from one machine to the others"
     } else {
         "start it with `ouro-v2 up`; if it runs, check that `git push` to the bundle's remote works from this machine"
     };
@@ -778,7 +778,7 @@ mod tests {
         assert!(!line.ok && line.fix.unwrap().contains("ouro-v2 up"));
         d["copies"] = json!([{"name": "x", "here": false, "unreadable": true, "seen_s_ago": 5}]);
         let line = copies_line(&d["copies"]);
-        assert!(!line.ok && line.fix.unwrap().contains("copies.key"));
+        assert!(!line.ok && line.fix.unwrap().contains("ouro vault unlock"));
     }
 
     #[test]
