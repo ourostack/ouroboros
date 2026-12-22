@@ -102,6 +102,8 @@ const CLOSED_STATUSES: &[&str] = &[
     "canceled",
     "fulfilled",
     "kept",
+    "not_kept",
+    "moot",
     "finished",
     "archived",
     "dropped",

@@ -40,23 +40,19 @@ pub fn due_ms(due: Option<u64>, changed_ms: Option<u64>) -> Option<u64> {
     due.or_else(|| changed_ms.map(|t| t.saturating_add(DEFAULT_DUE_MS)))
 }
 
-/// Closes an obligation body in the v1 shape: `fulfilled`, with `cancelledAt` when cancelled,
-/// and `note` (after `cancelled: ` when cancelled) as its latest note.
+/// How a promise can end. The outcome is stored as the record's `status`.
+pub(crate) const OUTCOMES: [&str; 4] = ["kept", "not_kept", "moot", "unknown"];
+
+/// Closes an obligation body with `outcome`, one of [`OUTCOMES`], and `note` as its latest note.
 pub(crate) fn close_obligation(
     obj: &mut serde_json::Map<String, Value>,
     now: &str,
-    cancel: bool,
+    outcome: &str,
     note: Option<&str>,
 ) {
-    obj.insert("status".into(), json!("fulfilled"));
-    obj.insert("fulfilledAt".into(), json!(now));
+    obj.insert("status".into(), json!(outcome));
+    obj.insert("closedAt".into(), json!(now));
     obj.insert("updatedAt".into(), json!(now));
-    let note = if cancel {
-        obj.insert("cancelledAt".into(), json!(now));
-        Some(note.map_or_else(|| "cancelled".into(), |n| format!("cancelled: {n}")))
-    } else {
-        note.map(str::to_string)
-    };
     if let Some(note) = note {
         obj.insert("latestNote".into(), json!(note));
     }
@@ -166,6 +162,7 @@ fn closed_ms(body: &Value) -> Option<u64> {
         v => v.as_u64(),
     };
     [
+        "closedAt",
         "fulfilledAt",
         "cancelledAt",
         "returnedAt",
@@ -189,6 +186,23 @@ pub fn sweep(arc: &ArcStore, bundle_root: &Path, now_ms: u64) -> Swept {
     for kind in PROMISE_KINDS {
         for record in arc.list(kind).unwrap_or_default() {
             if lifecycle_open(kind, &record.body) != Some(true) {
+                // Until 2026-12-22 a cancelled or lapsed promise was stored as `fulfilled`.
+                if record.body["status"] == "fulfilled" && !record.body["cancelledAt"].is_null() {
+                    // The note may name the outcome: `cancelled: MOOT ...`, `cancelled: lapsed: ...`.
+                    let note = record.body["latestNote"].as_str().unwrap_or_default();
+                    let said = note.trim_start_matches("cancelled: ").to_lowercase();
+                    let outcome = if said.starts_with("moot") {
+                        "moot"
+                    } else if said.starts_with("lapsed:") || said.starts_with("not kept") {
+                        "not_kept"
+                    } else {
+                        "unknown"
+                    };
+                    let mut body = record.body;
+                    body["status"] = json!(outcome);
+                    let _ = arc.cas_update(kind, &record.id, record.generation, &body);
+                    continue;
+                }
                 if closed_ms(&record.body)
                     .is_some_and(|t| now_ms >= t.saturating_add(PRUNE_CLOSED_AFTER_MS))
                     && arc
@@ -218,7 +232,7 @@ pub fn sweep(arc: &ArcStore, bundle_root: &Path, now_ms: u64) -> Swept {
                 continue;
             };
             if let Some(Keeper::Done(evidence)) = by {
-                close_obligation(obj, &now, false, Some(&evidence));
+                close_obligation(obj, &now, "kept", Some(&evidence));
                 if arc
                     .cas_update(kind, &record.id, record.generation, &body)
                     .is_ok()
@@ -243,7 +257,7 @@ pub fn sweep(arc: &ArcStore, bundle_root: &Path, now_ms: u64) -> Swept {
             }
             let day = day_from_ms(due);
             let note = format!("lapsed: still open a week after it was due on {day}");
-            close_obligation(obj, &now, true, Some(&note));
+            close_obligation(obj, &now, "not_kept", Some(&note));
             if arc
                 .cas_update(kind, &record.id, record.generation, &body)
                 .is_ok()
@@ -394,8 +408,32 @@ mod tests {
             json!({"status": "fulfilled", "createdAt": "2026-04-01T00:00:00Z", "updatedAtMs": 1_775_000_000_000_u64, "fulfilledAt": "2026-12-18T12:00:00Z"}),
         );
 
+        // Closed by earlier builds, which stored every close as `fulfilled`.
+        let old = |id: &str, note: &str| {
+            put(
+                KIND_OBLIGATIONS,
+                id,
+                json!({"status": "fulfilled", "cancelledAt": "2026-12-18T12:00:00Z", "latestNote": note}),
+            );
+        };
+        old("old-cancel", "cancelled: Jordan booked it");
+        old("old-moot", "cancelled: MOOT: Sam found it himself");
+        old("old-unkept", "cancelled: NOT KEPT: never sent");
+        old(
+            "old-lapse",
+            "cancelled: lapsed: still open a week after it was due on 2026-12-01",
+        );
+
         let swept = sweep(&arc, root, NOW);
         assert_eq!(swept.pruned, 1);
+        let status = |id: &str| {
+            arc.get_record(KIND_OBLIGATIONS, id).unwrap().unwrap().body["status"].clone()
+        };
+        assert_eq!(status("old-cancel"), "unknown");
+        assert_eq!(status("old-moot"), "moot");
+        assert_eq!(status("old-unkept"), "not_kept");
+        assert_eq!(status("old-lapse"), "not_kept");
+        assert_eq!(status("closed-yesterday"), "fulfilled");
         assert_eq!(
             swept.lapsed,
             [
@@ -410,11 +448,11 @@ mod tests {
             .unwrap()
             .body;
         assert_eq!(lifecycle_open(KIND_OBLIGATIONS, &lapsed), Some(false));
-        assert_eq!(lapsed["status"], "fulfilled");
-        assert_eq!(lapsed["cancelledAt"], "2026-12-19T12:00:00Z");
+        assert_eq!(lapsed["status"], "not_kept");
+        assert_eq!(lapsed["closedAt"], "2026-12-19T12:00:00Z");
         assert_eq!(
             lapsed["latestNote"],
-            "cancelled: lapsed: still open a week after it was due on 2026-12-11"
+            "lapsed: still open a week after it was due on 2026-12-11"
         );
         for (kind, id) in [
             (KIND_OBLIGATIONS, "overdue"),
@@ -453,7 +491,7 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(later.pruned, 4, "{later:?}");
+        assert_eq!(later.pruned, 8, "{later:?}");
         assert_eq!(
             later.lapsed.len(),
             2,
@@ -530,8 +568,7 @@ mod tests {
         );
         assert_eq!(diary(&root), format!("{}\n", swept.kept.join("\n")));
         let body = |id: &str| arc.get_record(KIND_OBLIGATIONS, id).unwrap().unwrap().body;
-        assert_eq!(body("p2")["status"], "fulfilled");
-        assert_eq!(body("p2")["cancelledAt"], Value::Null);
+        assert_eq!(body("p2")["status"], "kept");
         assert_eq!(
             body("p2")["latestNote"],
             "card site/art done, updated 2026-12-18T09:00:00Z"

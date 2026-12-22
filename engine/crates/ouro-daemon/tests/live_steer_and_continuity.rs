@@ -857,9 +857,7 @@ fn a_tracked_promise_is_the_only_one_and_stays_out_of_the_turn_until_due() {
         "{ctx}"
     );
 
-    let done = c.track(json!({"action": "done", "id": tracked}));
-    assert_eq!(done["as"], "done", "{done}");
+    let done = c.track(json!({"action": "close", "outcome": "kept", "id": tracked}));
+    assert_eq!(done["was"], Value::Null, "{done}");
     assert!(c.open_for_sam().is_empty());
-    let again = c.track(json!({"action": "cancel", "id": tracked}));
-    assert_eq!(again["note"], "already closed; nothing changed");
 }

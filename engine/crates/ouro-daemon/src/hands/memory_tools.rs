@@ -9,7 +9,7 @@
 use crate::friend_context::{
     FriendIdentity, FriendRoster, cite, cite_tag, kind_from_label, kind_label,
 };
-use crate::heart::obligations::{Keeper, keeper};
+use crate::heart::obligations::{Keeper, OUTCOMES, close_obligation, keeper};
 use ouro_arc::{
     ArcError, ArcStore, DEFAULT_MEMORY_LIMIT, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER,
     MAX_MEMORY_LIMIT, MEMORY_KINDS, MemoryHit, MemorySearchOptions, Record, day_from_ms,
@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Upper bound on a summary, reason, promise or note written by these tools.
 const MAX_MEMORY_TEXT_CHARS: usize = 2_000;
-const PROMISE_ACTIONS: &[&str] = &["open", "link", "done", "cancel"];
+const PROMISE_ACTIONS: &[&str] = &["open", "link", "close"];
 const MS_PER_DAY: u64 = 86_400_000;
 
 pub struct MemoryTools {
@@ -98,7 +98,7 @@ fn normalize_status(raw: &str) -> String {
     raw.trim().to_lowercase().replace([' ', '-'], "_")
 }
 
-/// The `status` filter: `open`, `closed`, or one exact status such as `fulfilled`.
+/// The `status` filter: `open`, `closed`, or one exact status such as `not_kept`.
 enum StatusFilter {
     Open,
     Closed,
@@ -373,11 +373,14 @@ impl MemoryTools {
 
     fn track_promise(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
         require_trust("track_promise", ctx)?;
-        match required_str(input, "action", "`open`, `link`, `done` or `cancel`")? {
+        match required_str(input, "action", "`open`, `link` or `close`")? {
             "open" => self.open_promise(input, ctx),
             "link" => self.link_promise(input),
-            "done" => self.close_promise(input, false),
-            "cancel" => self.close_promise(input, true),
+            "close" => self.close_promise(input),
+            old @ ("done" | "cancel") => Err(format!(
+                "`{old}` is now `close` with an `outcome`: {}",
+                OUTCOMES.join(", ")
+            )),
             other => Err(format!(
                 "`action` must be one of {}, not `{other}`",
                 PROMISE_ACTIONS.join(", ")
@@ -475,7 +478,7 @@ impl MemoryTools {
             return Err(format!("promise `{id}` is not open"));
         }
         if let Keeper::Done(evidence) = keeper(&self.store, &self.bundle_root, &kept_by) {
-            return self.close_promise(&json!({"id": id, "note": evidence}), false);
+            return self.close_promise(&json!({"id": id, "outcome": "kept", "note": evidence}));
         }
         let mut body = record.body;
         body["keptBy"] = json!(kept_by);
@@ -510,7 +513,13 @@ impl MemoryTools {
         ))
     }
 
-    fn close_promise(&self, input: &Value, cancel: bool) -> Result<String, String> {
+    /// Closes a promise with its outcome. Closing a closed one corrects its outcome.
+    fn close_promise(&self, input: &Value) -> Result<String, String> {
+        let what = "how it ended: `kept`, `not_kept`, `moot` (it stopped mattering) or `unknown`";
+        let outcome = required_str(input, "outcome", what)?;
+        if !OUTCOMES.contains(&outcome) {
+            return Err(format!("`outcome` is {what}, not `{outcome}`"));
+        }
         let (kind, record) = self.find_promise(input)?;
         let id = record.id.clone();
         let note = optional_str(input, "note")?;
@@ -527,18 +536,9 @@ impl MemoryTools {
                 &|hit: &MemoryHit| hit.id == id,
             )
             .map_err(|e| e.to_string())?;
-        if let Some(hit) = current.first()
-            && hit.open == Some(false)
-        {
-            let payload = json!({
-                "already": cite(hit),
-                "id": id,
-                "promise": hit.title,
-                "note": "already closed; nothing changed",
-            });
-            return Ok(self.redacted_json(&payload));
-        }
-
+        // What a promise already closed was closed as, so a correction shows what it replaced.
+        let was = (ouro_arc::lifecycle_open(kind, &record.body) == Some(false))
+            .then(|| record.body["status"].clone());
         let mut body = record.body.clone();
         let Some(obj) = body.as_object_mut() else {
             return Err(format!(
@@ -547,7 +547,7 @@ impl MemoryTools {
         };
         let now = format_iso8601_utc(now_ms);
         let note = note.map(bounded_text);
-        crate::heart::obligations::close_obligation(obj, &now, cancel, note.as_deref());
+        close_obligation(obj, &now, outcome, note.as_deref());
         let title = current
             .first()
             .map(|hit| hit.title.clone())
@@ -563,8 +563,8 @@ impl MemoryTools {
         self.after_write();
 
         let payload = json!({
-            "closed": cite_tag(kind, &id, Some("fulfilled"), Some(false), now_ms),
-            "as": if cancel { "cancelled" } else { "done" },
+            "closed": cite_tag(kind, &id, Some(outcome), Some(false), now_ms),
+            "was": was,
             "id": id,
             "promise": title,
         });
@@ -592,7 +592,7 @@ impl ToolExecutor for MemoryTools {
                         },
                         "status": {
                             "type": "string",
-                            "description": "`open` or `closed` promise-like records, or one exact status such as `pending` or `fulfilled`."
+                            "description": "`open` or `closed` promise-like records, or one exact status such as `pending` or `not_kept`."
                         },
                         "friend": {
                             "type": "string",
@@ -618,18 +618,19 @@ impl ToolExecutor for MemoryTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "track_promise",
-                "Track a promise I made to a friend. `open` records it with `friend`, `promise` and `due`. Name the work that keeps it in `kept_by`, or `link` it later: the promise closes itself, with that as evidence, once the card is done or the task's message is delivered. For a promise to tell someone, name the task that tells them, not the card. `done` marks it kept, `cancel` drops it. To move a date, cancel and open again. It shows in that friend's context within two days of due, and lapses a week past due. Returns its citation; needs Friend or Family trust.",
+                "Track a promise I made to a friend. `open` records it with `friend`, `promise` and `due`. Name the work that keeps it in `kept_by`, or `link` it later: it closes itself as kept once that card is done or the task's message is delivered. For a promise to tell someone, name the task that tells them. `close` it with the true `outcome`; closing a closed promise corrects it. To move a date, close as `moot` and open again. It shows in that friend's context within two days of due, and a week past due closes itself as `not_kept`. Returns its citation; needs Friend or Family trust.",
                 json!({
                     "type": "object",
                     "required": ["action"],
                     "properties": {
-                        "action": {"type": "string", "enum": PROMISE_ACTIONS, "description": "`open` a new promise, `link` it to the work that keeps it, mark it `done`, or `cancel` it."},
+                        "action": {"type": "string", "enum": PROMISE_ACTIONS, "description": "`open` a new promise, `link` it to the work that keeps it, or `close` it."},
                         "friend": {"type": "string", "description": "For `open`: who the promise is to, as a friend id, a `transport:handle`, or a name only one friend has."},
                         "promise": {"type": "string", "description": "For `open`: what I promised, in a sentence."},
                         "due": {"type": "string", "description": "For `open`: when it is due, as an ISO date or UTC date-time (default 14 days from now)."},
                         "kept_by": {"type": "string", "description": "For `open` and `link`: what keeps it, as a desk card's `track/slug` or the id of a one-time scheduled task that sends to a chat."},
-                        "id": {"type": "string", "description": "For `link`, `done` and `cancel`: the promise id or its citation, `[obligation:<id> ...]` or, for your own inner promises, `[inner-obligation:<id> ...]`."},
-                        "note": {"type": "string", "description": "For `done` and `cancel`: how it was kept, or why it no longer applies."}
+                        "id": {"type": "string", "description": "For `link` and `close`: the promise id or its citation, `[obligation:<id> ...]` or, for your own inner promises, `[inner-obligation:<id> ...]`."},
+                        "outcome": {"type": "string", "enum": OUTCOMES, "description": "For `close`: `kept`, `not_kept`, `moot` (it stopped mattering) or `unknown` (I cannot tell whether it was kept)."},
+                        "note": {"type": "string", "description": "For `close`: how it was kept, or why it was not."}
                     }
                 }),
             )
