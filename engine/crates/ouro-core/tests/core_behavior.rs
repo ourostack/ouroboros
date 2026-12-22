@@ -806,9 +806,9 @@ fn spec(task: &str, allowed: &[&str]) -> SubagentSpec {
         task: task.into(),
         context_slice: vec![],
         allowed_tools: allowed.iter().map(|s| s.to_string()).collect(),
-        max_steps: 5,
-        max_tokens: 1_000,
-        timeout_ms: 60_000,
+        max_steps: Some(5),
+        max_tokens: Some(1_000),
+        timeout_ms: Some(60_000),
         sandbox_profile: "inherit".into(),
     }
 }
@@ -904,7 +904,7 @@ fn subagent_budgets_and_deadline_are_enforced() {
     let h = spawner
         .spawn(
             SubagentSpec {
-                max_tokens: 20,
+                max_tokens: Some(20),
                 ..spec("t", &["read_file"])
             },
             &parent_ctx(),
@@ -918,7 +918,7 @@ fn subagent_budgets_and_deadline_are_enforced() {
     let h = spawner
         .spawn(
             SubagentSpec {
-                timeout_ms: 0,
+                timeout_ms: Some(0),
                 ..spec("t", &["read_file"])
             },
             &parent_ctx(),
@@ -1265,11 +1265,7 @@ fn bounded_runs_receive_remaining_step_and_budget_orientation_in_uncached_system
 }
 
 #[test]
-fn subagent_tools_use_unhobbled_default_budgets() {
-    assert_eq!(DEFAULT_SUBAGENT_MAX_STEPS, 24);
-    assert_eq!(DEFAULT_SUBAGENT_MAX_TOKENS, 160_000);
-    assert_eq!(DEFAULT_SUBAGENT_TIMEOUT_MS, 300_000);
-
+fn a_sub_agent_has_only_the_limits_its_parent_sets() {
     struct CaptureSpawner(Mutex<Option<SubagentSpec>>);
     impl SubagentSpawner for CaptureSpawner {
         fn spawn(
@@ -1290,19 +1286,24 @@ fn subagent_tools_use_unhobbled_default_budgets() {
 
     let spawner = Arc::new(CaptureSpawner(Mutex::new(None)));
     let tools = SubagentTools::new(Arc::new(Tools::new()), spawner.clone());
-    let out = tools.execute(
-        &ToolCall {
+    let limits = |input: Value| {
+        let call = ToolCall {
             id: "1".into(),
             name: "subagent_spawn".into(),
-            input: json!({"task": "deep work"}),
-        },
-        &parent_ctx(),
+            input,
+        };
+        let out = tools.execute(&call, &parent_ctx());
+        assert!(!out.is_error, "{}", out.content);
+        let spec = spawner.0.lock().unwrap().take().unwrap();
+        (spec.max_steps, spec.max_tokens, spec.timeout_ms)
+    };
+    assert_eq!(limits(json!({"task": "deep work"})), (None, None, None));
+    assert_eq!(
+        limits(
+            json!({"task": "a quick look", "max_steps": 3, "max_tokens": 900, "timeout_ms": 5_000})
+        ),
+        (Some(3), Some(900), Some(5_000))
     );
-    assert!(!out.is_error, "{}", out.content);
-    let captured = spawner.0.lock().unwrap().clone().unwrap();
-    assert_eq!(captured.max_steps, 24);
-    assert_eq!(captured.max_tokens, 160_000);
-    assert_eq!(captured.timeout_ms, 300_000);
 }
 
 #[test]

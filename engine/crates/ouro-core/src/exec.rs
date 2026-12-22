@@ -673,9 +673,10 @@ pub struct SubagentSpec {
     pub task: String,
     pub context_slice: Vec<Message>,
     pub allowed_tools: Vec<String>,
-    pub max_steps: u32,
-    pub max_tokens: u64,
-    pub timeout_ms: u64,
+    /// The limits its parent chose. `None` is no limit; the harness never fills one in.
+    pub max_steps: Option<u32>,
+    pub max_tokens: Option<u64>,
+    pub timeout_ms: Option<u64>,
     pub sandbox_profile: String,
 }
 
