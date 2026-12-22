@@ -54,8 +54,14 @@ pub fn adaptive_card(ui: &ComposedUi) -> Value {
         "size": "Medium",
         "wrap": true,
     })];
-    if !ui.body.trim().is_empty() {
-        body.push(json!({"type": "TextBlock", "text": ui.body, "wrap": true}));
+    for (code, text) in body_parts(&ui.body) {
+        body.push(if code {
+            // A TextBlock reads `*` and `_` as formatting; a TextRun shows them as they are.
+            json!({"type": "RichTextBlock", "inlines": [
+                {"type": "TextRun", "text": text, "fontType": "Monospace"}]})
+        } else {
+            json!({"type": "TextBlock", "text": text, "wrap": true})
+        });
     }
     if !ui.facts.is_empty() {
         let facts: Vec<Value> = ui
@@ -79,6 +85,24 @@ pub fn adaptive_card(ui: &ComposedUi) -> Value {
     card
 }
 
+/// A body's text and its code blocks (without their fences), in order. True marks code.
+fn body_parts(body: &str) -> Vec<(bool, String)> {
+    let mut parts = vec![(false, Vec::new())];
+    for line in body.lines() {
+        let code = parts.last().is_some_and(|(code, _)| *code);
+        if line.starts_with("```") {
+            parts.push((!code, Vec::new()));
+        } else if let Some((_, lines)) = parts.last_mut() {
+            lines.push(line);
+        }
+    }
+    parts
+        .into_iter()
+        .map(|(code, lines)| (code, lines.join("\n").trim().to_string()))
+        .filter(|(_, text)| !text.is_empty())
+        .collect()
+}
+
 /// The card as a message attachment.
 pub fn card_attachment(ui: &ComposedUi) -> Value {
     json!({
@@ -91,7 +115,11 @@ pub fn card_attachment(ui: &ComposedUi) -> Value {
 /// message holds: the title, then the body, cut short.
 pub fn summary(ui: &ComposedUi) -> String {
     let title = ui.title.split_whitespace().collect::<Vec<_>>().join(" ");
-    let body = ui.body.split_whitespace().collect::<Vec<_>>().join(" ");
+    let body = body_parts(&ui.body)
+        .iter()
+        .flat_map(|(_, text)| text.split_whitespace())
+        .collect::<Vec<_>>()
+        .join(" ");
     let line = match (title.is_empty(), body.is_empty()) {
         (false, false) => format!("{title}: {body}"),
         (false, true) => title,

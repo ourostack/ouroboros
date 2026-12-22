@@ -23,6 +23,15 @@ const CHAT: &str = "iMessage;-;+15550100123";
 // ---- clean text on a phone ----------------------------------------------------------------
 
 #[test]
+fn an_approval_shows_its_command_as_written() {
+    let card = "**Approval needed**\n\nRun `shell`\n\n```\n{\"command\":\"rm *_old* | wc\"}\n```\n\n- Needs: Family trust or higher\n\nReply 1 to Approve";
+    assert_eq!(
+        format_for_imessage(card),
+        "Approval needed\n\nRun shell\n\n{\"command\":\"rm *_old* | wc\"}\n\n- Needs: Family trust or higher\n\nReply 1 to Approve"
+    );
+}
+
+#[test]
 fn markdown_markers_come_off_and_the_words_stay() {
     let md = "## Plan for **Friday**\n\
               ***All set***, _really_ __truly__ ~~maybe~~ done.\n\

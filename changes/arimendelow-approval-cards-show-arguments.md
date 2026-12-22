@@ -1,0 +1,1 @@
+An approval card now shows what will run: the tool's arguments, with secrets removed, not only the tool's name. Arguments too long for a card show their start and end, say how much is left out, and point to `ouro-v2 approvals` for the rest. In Teams and iMessage a command keeps its `*` and `_` instead of losing them to formatting.
