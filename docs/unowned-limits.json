@@ -530,8 +530,7 @@
     "DETAIL_MAX": 1
   },
   "src/heart/daemon/process-manager.ts": {
-    "MAX_PENDING_IPC_MESSAGES": 1,
-    "FAST_CRASH_MAX": 1
+    "MAX_PENDING_IPC_MESSAGES": 1
   },
   "src/heart/daemon/runtime-replacement-handoff.ts": {
     "MAX_ANCESTRY_DEPTH": 1

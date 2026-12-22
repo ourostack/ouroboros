@@ -31,21 +31,10 @@ describe("cooldown recovery", () => {
     { name: "test-agent", entry: "heart/agent-entry.js", channel: "private-runtime", autoStart: true },
   ]
 
-  // Existing cooldown tests need run duration > 5s to avoid triggering fast-crash detection.
   // This helper returns a now() that advances 10s on each call.
   function stableTime() {
     let t = 0
     return () => (t += 10_000)
-  }
-
-  function spawnFreshChildren(): MockChild[] {
-    const children: MockChild[] = []
-    spawn.mockImplementation(() => {
-      const child = new MockChild()
-      children.push(child)
-      return child
-    })
-    return children
   }
 
   beforeEach(() => {
@@ -117,7 +106,7 @@ describe("cooldown recovery", () => {
   // retries, and stayed down for four days after the vault recovered.
   it.each([
     ["slow", 10_000, 0],
-    ["fast", 100, 100],
+    ["fast", 100, 3],
   ])("keeps retrying a worker whose %s exits outlast any number of cooldowns, one start per cooldown", async (_kind, runMs, maxRestartsPerHour) => {
     let currentTime = 1_000
     now.mockImplementation(() => currentTime)
@@ -322,72 +311,5 @@ describe("cooldown recovery", () => {
 
     // backoff should be reset to initial
     expect(manager.getAgentSnapshot("test-agent")?.backoffMs).toBe(500)
-  })
-
-  it("marks agent as crashed after 3 consecutive fast crashes (config failure detection)", async () => {
-    // Fast crash = exits within 5 seconds of starting
-    // After 3 consecutive fast crashes, wait out the cooldown (likely config issue)
-    let currentTime = 1_000
-    now.mockImplementation(() => currentTime)
-
-    const manager = new DaemonProcessManager({
-      agents,
-      spawn,
-      now,
-      setTimeoutFn,
-      clearTimeoutFn,
-      maxRestartsPerHour: 100, // high limit so we hit fast-crash detection first
-    })
-
-    const children = spawnFreshChildren()
-
-    // 3 consecutive fast crashes (each runs for 100ms)
-    await manager.startAgent("test-agent")
-    for (let i = 0; i < 3; i++) {
-      currentTime += 100 // 100ms run = fast crash
-      children[i].emit("exit", 1, null)
-
-      if (i < 2) {
-        // First two: should schedule restart
-        expect(manager.getAgentSnapshot("test-agent")?.status).toBe("starting")
-        timers[timers.length - 1].cb() // fire restart timer
-        await vi.waitFor(() => expect(manager.getAgentSnapshot("test-agent")?.status).toBe("running"))
-      }
-    }
-
-    // After 3rd fast crash: should be marked crashed until the cooldown
-    expect(manager.getAgentSnapshot("test-agent")?.status).toBe("crashed")
-  })
-
-  it("resets fast-crash counter after a stable run", async () => {
-    let currentTime = 1_000
-    now.mockImplementation(() => currentTime)
-
-    const manager = new DaemonProcessManager({
-      agents,
-      spawn,
-      now,
-      setTimeoutFn,
-      clearTimeoutFn,
-      maxRestartsPerHour: 100,
-    })
-
-    const children = spawnFreshChildren()
-
-    // 2 fast crashes
-    await manager.startAgent("test-agent")
-    for (let i = 0; i < 2; i++) {
-      currentTime += 100
-      children[i].emit("exit", 1, null)
-      timers[timers.length - 1].cb()
-      await vi.waitFor(() => expect(manager.getAgentSnapshot("test-agent")?.status).toBe("running"))
-    }
-
-    // Then a stable run (10 seconds)
-    currentTime += 10_000 // 10s = stable
-    children[2].emit("exit", 1, null)
-
-    // Should still be restarting (fast-crash counter reset by stable run)
-    expect(manager.getAgentSnapshot("test-agent")?.status).toBe("starting")
   })
 })

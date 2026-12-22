@@ -156,7 +156,6 @@ interface AgentRuntimeState {
   respawnLoopTripped: boolean
   stopRequested: boolean
   cooldownTimer: unknown | null
-  fastCrashCount: number
   stopFailureActive: boolean
   /** Set once the agent's home moved to another machine; it never starts here again. */
   displacedReason: string | null
@@ -334,7 +333,6 @@ export class DaemonProcessManager {
         respawnLoopTripped: false,
         stopRequested: false,
         cooldownTimer: null,
-        fastCrashCount: 0,
         stopFailureActive: false,
         displacedReason: null,
         idleTimer: null,
@@ -370,14 +368,7 @@ export class DaemonProcessManager {
   triggerAutoStartAgents(): void {
     for (const state of this.agents.values()) {
       if (!state.config.autoStart) continue
-      void this.startAgent(state.config.name).catch((error) => {
-        const errorReason = error instanceof Error ? error.message : String(error)
-        this.markConfigCheckFailed(
-          state,
-          `agent startup threw before the worker could run: ${errorReason}`,
-          "Run 'ouro doctor' for diagnostics, then retry 'ouro up'.",
-        )
-      })
+      void this.startAgent(state.config.name)
     }
   }
 
@@ -975,7 +966,6 @@ export class DaemonProcessManager {
     this.clearRestartTimer(state)
     this.clearCooldownTimer(state)
     state.crashTimestamps = []
-    state.fastCrashCount = 0
     state.respawnLoopTripped = false
     state.orchestratedRestartTimestamps = []
     state.snapshot.errorReason = null
@@ -1148,31 +1138,23 @@ export class DaemonProcessManager {
       return
     }
 
-    // Repeated early exits, clean ones included, or too many exits in an hour mean something the worker needs is broken.
+    // Restarts back off first. Too many exits in an hour, clean ones included, mean something the worker needs is broken.
     // That may be a config error or an outage that ends by itself, so the worker waits out the cooldown and gets one start,
     // for as long as it takes.
-    const FAST_CRASH_THRESHOLD_MS = 5000
-    const FAST_CRASH_MAX = 3
-    state.fastCrashCount = runDuration < FAST_CRASH_THRESHOLD_MS ? state.fastCrashCount + 1 : 0
     state.crashTimestamps = state.crashTimestamps.filter((crashTs) => crashTs >= startOfHour(now))
     state.crashTimestamps.push(now)
 
-    const exhausted = state.fastCrashCount >= FAST_CRASH_MAX
-      ? `agent exited unexpectedly ${FAST_CRASH_MAX} times within ${FAST_CRASH_THRESHOLD_MS}ms of startup`
-      : state.crashTimestamps.length > this.maxRestartsPerHour
-        ? `agent exceeded unexpected-exit restart limit (${this.maxRestartsPerHour}/hr)`
-        : null
-    if (exhausted) {
+    if (state.crashTimestamps.length > this.maxRestartsPerHour) {
       const cooldown = `${this.cooldownRecoveryMs / 60_000}m`
       state.snapshot.status = "crashed"
-      state.snapshot.errorReason = `${exhausted}; retrying every ${cooldown}`
+      state.snapshot.errorReason = `agent exceeded unexpected-exit restart limit (${this.maxRestartsPerHour}/hr); retrying every ${cooldown}`
       state.snapshot.fixHint = "Inspect daemon logs for why it exits; it comes back by itself once that clears."
       emitNervesEvent({
         level: "error",
         component: "daemon",
         event: "daemon.agent_restart_exhausted",
         message: `managed agent is marked crashed; one start every ${cooldown} until it stays up`,
-        meta: { agent: state.config.name, reason: exhausted, runDurationMs: runDuration },
+        meta: { agent: state.config.name, maxRestartsPerHour: this.maxRestartsPerHour, runDurationMs: runDuration },
       })
       this.notifySnapshotChange(state.snapshot)
       this.scheduleCooldownRecovery(state)
