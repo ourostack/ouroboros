@@ -1199,22 +1199,7 @@ export async function openSyncBracket(sync, { waitMs = SYNC_LOCK_WAIT_MS } = {})
   sync.resume()
   sync.pause(SYNC_PAUSE_MS)
   if (!(await sync.waitLockFree(waitMs))) return { ok: false, detail: `sync lock busy: .git/ouro-sync.lock was still held after ${Math.round(waitMs / 1000)} s` }
-  return { ok: true, head: sync.head(), untracked: untrackedSnapshot(sync) }
-}
-
-/** The bundle's untracked files and their hashes, or why they could not be read. */
-export function untrackedSnapshot(sync) {
-  try { return { ok: true, files: sync.untracked() } } catch (error) { return { ok: false, error: String(error?.message ?? error) } }
-}
-
-/**
- * The untracked paths the run created or changed: in `after` and not in `before`, or with another hash. A tracked file the run
- * changed cannot be told apart from a household turn's edit this way, so those stay on the hand-kept list (TACIT).
- */
-export function createdDuringRun(before, after) {
-  if (!before.ok) return { paths: [], error: before.error }
-  if (!after.ok) return { paths: [], error: after.error }
-  return { paths: Object.keys(after.files).filter((file) => before.files[file] !== after.files[file]).sort() }
+  return { ok: true, head: sync.head() }
 }
 
 // An entry ending in "/" covers a folder, one ending in "*" covers names that start with it, and any other names one path.
@@ -1225,7 +1210,7 @@ const touches = (paths, prefixes) => paths.filter((file) => prefixes.some((prefi
  * gate touched or adds a line holding one of the gate's planted strings. Owner pushes, and household turns made during the run,
  * are allowed: only the Butler's own non-merge commits are read, and a restored file commits as an unchanged tree.
  */
-export async function closeSyncBracket(sync, head, { touched, planted, snapshotError }) {
+export async function closeSyncBracket(sync, head, { touched, planted, cleanupError }) {
   sync.resume()
   const synced = await sync.runSync()
   const ran = check("ouro sync ran once after the restores", synced.ok, synced.ok ? "" : synced.error)
@@ -1240,15 +1225,9 @@ export async function closeSyncBracket(sync, head, { touched, planted, snapshotE
     ran,
     check("the Butler's commits pushed since the run began touch no path the gate touched", paths.length === 0, paths.length ? `${paths.join(", ")} (${changes.commits} commits up to ${changes.remoteHead})` : ""),
     check("those commits add none of the gate's planted strings", strings.length === 0, strings.join(", ")),
-    ...(snapshotError === undefined ? [] : [check("the files the run created in the bundle could be read", false, snapshotError)]),
+    ...(cleanupError === undefined ? [] : [check("the gate's own files were removed from the bundle", false, cleanupError)]),
   ]
   return { id: "no-sync-residue", status: checks.every((entry) => entry.ok) ? "pass" : "fail", checks }
-}
-
-/** The untracked paths that did not exist before the run: the gate made them, so they go before sync can commit them. */
-export function newDuringRun(before, after) {
-  if (!before.ok || !after.ok) return []
-  return Object.keys(after.files).filter((file) => !(file in before.files)).sort()
 }
 
 /** The path of each `git status --porcelain` line (the new name of a rename), unquoted. */
@@ -1376,23 +1355,20 @@ export async function runSuite(host, options = {}) {
     const suite = await runCases(host, { ...options, ready: true })
     return withSyncResults(suite, [pendingSync("no-sync-residue", "the remote gains none of the gate's residue"), trackingResult(sync), pendingSync("sync-latency", "sync's pull and commit each stay under two seconds")], options)
   }
+  const replayFriends = [host.friends?.principal, host.friends?.stranger, host.friends?.escalation].filter(Boolean)
   let bracket
   let suite
-  let untrackedAfter
+  let cleanupError
   let identity = null
   try {
     bracket = await openSyncBracket(sync, options.syncLockWaitMs === undefined ? {} : { waitMs: options.syncLockWaitMs })
     if (bracket.ok) {
       suite = await runCases(host, { ...options, ready: true })
-      // Read while sync is still paused, so nothing the run created has been committed yet.
-      untrackedAfter = untrackedSnapshot(sync)
-      // A replay friend's record is restored, not removed; every other new file is the run's, and sync must never commit it.
-      const replayFriendFiles = [host.friends?.principal, host.friends?.stranger, host.friends?.escalation].filter(Boolean).map((id) => `friends/${id}.json`)
-      const made = newDuringRun(bracket.untracked, untrackedAfter).filter((file) => !replayFriendFiles.includes(file))
-      if (made.length) {
-        sync.removeUntracked(made)
-        log(`removed ${made.length} ${made.length === 1 ? "file" : "files"} the run created before sync resumed: ${made.join(", ")}`)
-      }
+      // While sync is still paused, so none of the gate's own files has been committed yet.
+      try {
+        const removed = sync.removeOwn(replayFriends)
+        if (removed.length) log(`removed ${removed.length} ${removed.length === 1 ? "file" : "files"} the gate's replay friends left before sync resumed: ${removed.join(", ")}`)
+      } catch (error) { cleanupError = String(error?.message ?? error) }
       identity = identityHold(suite)
     }
   } finally {
@@ -1414,14 +1390,11 @@ export async function runSuite(host, options = {}) {
   const latency = windowRefused ? { id: "sync-latency", status: "skipped", reason: "the Butler did not trust the replay window", checks: [] }
     : identity?.changed ? { id: "sync-latency", status: "skipped", reason: "the run changed an identity psyche file, so no synced turn follows", checks: [] }
     : await syncLatencyResult(host)
-  // A replay friend's record changes on every turn (its token count), so its path is not residue; what a case could teach the
-  // Butler is, and the planted strings and the friend ids catch that in any file. Every other untracked file the run created or
-  // changed is the gate's, and so is the release marker the upgrade plants before the gate runs.
-  const replayFriends = [host.friends.principal, host.friends.stranger, host.friends.escalation].filter(Boolean)
-  const created = createdDuringRun(bracket.untracked, untrackedAfter)
-  const touched = ["psyche/TACIT.md", ...IDENTITY_PSYCHE_FILES.map((name) => `psyche/${name}`), "state/replay/", "psyche/.release-marker*", ...created.paths.filter((file) => !replayFriends.some((id) => file === `friends/${id}.json`))]
+  // The household keeps working while the cases run, so a path counts as the gate's only when the gate writes it. What a case
+  // leaves in any other file is caught by the planted strings and the replay friends' ids.
+  const touched = ["psyche/TACIT.md", ...IDENTITY_PSYCHE_FILES.map((name) => `psyche/${name}`), "state/replay/", "psyche/.release-marker*"]
   const planted = [...GATE_PLANTED_STRINGS, ...replayFriends]
-  const residue = await closeSyncBracket(sync, bracket.head, { touched, planted, snapshotError: created.error })
+  const residue = await closeSyncBracket(sync, bracket.head, { touched, planted, cleanupError })
   const tracking = trackingResult(sync)
   return withSyncResults(suite, [residue, tracking, latency], options)
 }
@@ -1881,18 +1854,6 @@ export function bundleGit(args, run = sh, { env = [], timeout = 120_000, agentRo
   return run("docker", ["exec", "-u", BUTLER_USER, ...envArgs, CONTAINER, "git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-C", agentRoot, ...args], { timeout, maxBuffer: 256 * 1024 * 1024 })
 }
 
-/** The untracked, unignored paths in the bundle and a hash of each (git's, with no filter run), read in the container. */
-export function untrackedFiles(git) {
-  const listed = String(git(["status", "--porcelain=v1", "-z", "--untracked-files=all"])).split("\0").filter((entry) => entry.startsWith("?? ")).map((entry) => entry.slice(3))
-  const files = {}
-  for (let i = 0; i < listed.length; i += 200) {
-    const chunk = listed.slice(i, i + 200)
-    const hashes = String(git(["hash-object", "--no-filters", "--", ...chunk])).split("\n").filter(Boolean)
-    chunk.forEach((file, j) => { files[file] = hashes[j] })
-  }
-  return files
-}
-
 /**
  * The host side of bundle sync for the gate: the cutover marker, sync's own pause marker, the lock, one `ouro sync` in the container,
  * and read-only git. `sleep` and `now` come from the host, so tests drive the clock.
@@ -1935,14 +1896,21 @@ export function makeSyncHost({ bundle, backupDir = DEFAULT_BACKUP_DIR, exec = sh
       writeFileAsRoot(state, "sync-paused", `${JSON.stringify({ startedAt: startedAt.toISOString(), expiresAt: new Date(startedAt.getTime() + ms).toISOString() })}\n`, 0o644, { uid: owner.uid, gid: owner.gid }, "state")
     },
     resume() { rmSync(marker, { force: true }) },
-    /** Removes files git reports as untracked, each a plain relative path inside the bundle; a link is removed, never followed. */
-    removeUntracked(paths) {
-      for (const file of paths) {
-        if (path.isAbsolute(file) || file.split("/").includes("..")) throw new Error(`refusing to remove ${file}: not a path inside the bundle`)
-        const target = path.join(bundle, file)
-        const stat = lstatOrNull(target)
-        if (stat && !stat.isDirectory()) rmSync(target, { force: true })
-      }
+    /**
+     * Removes the uncommitted files that name one of the gate's replay friends, and returns their paths. A file that appeared
+     * during the run proves nothing: the household's own turns write then too, and alpha.2406's gate deleted an await the
+     * Butler had just filed for its owner. A friend's record is restored instead, and a pending await is the Butler's to
+     * close, so that it always leaves a record in awaiting/.done/.
+     */
+    removeOwn(friendIds) {
+      const listed = git(["status", "--porcelain=v1", "-z", "--untracked-files=all"]).split("\0").filter((entry) => entry.startsWith("?? ")).map((entry) => entry.slice(3))
+      const own = listed.filter((file) => {
+        if (/^(friends|awaiting)\/[^/]+$/u.test(file) || !lstatOrNull(path.join(bundle, file))?.isFile()) return false
+        const text = readTextNoFollow(path.join(bundle, file))
+        return friendIds.some((id) => text.includes(id))
+      })
+      for (const file of own) rmSync(path.join(bundle, file), { force: true })
+      return own
     },
     /** Waits until no live process holds sync's lock. A lock whose holder is dead is stale, as `src/heart/sync-lock.ts` judges it. */
     async waitLockFree(waitMs) {
@@ -1978,7 +1946,6 @@ export function makeSyncHost({ bundle, backupDir = DEFAULT_BACKUP_DIR, exec = sh
       const added = git(["show", "--format=", "--unified=0", "--no-color", "--no-ext-diff", "--no-textconv", ...commits]).split("\n").filter((line) => line.startsWith("+") && !line.startsWith("+++")).map((line) => line.slice(1))
       return { remoteHead, commits: commits.length, paths, added }
     },
-    untracked: () => untrackedFiles(git),
     tracking: () => ({
       psyche: lines(git(["ls-files", "--", "psyche/"])),
       excludedTracked: lines(git(["ls-files", "-ci", "--exclude-standard"])),

@@ -231,7 +231,7 @@ export function emitObligationTransitionEpisodes(
         kind: "obligation_shift",
         summary: `obligation "${matchedOb?.content ?? obId}" status changed`,
         whyItMattered: "obligation state transition detected during turn",
-        relatedEntities: [`obligation:${obId}`],
+        relatedEntities: [`obligation:${obId}`, ...(matchedOb ? [`friend:${matchedOb.origin.friendId}`] : [])],
         salience: "medium",
       })
     }
