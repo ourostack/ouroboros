@@ -821,6 +821,8 @@ dependencies = [
  "ouro-sense-sdk",
  "regex",
  "rusqlite",
+ "sense-a2a",
+ "sense-teams",
  "serde",
  "serde_json",
  "sha1",
