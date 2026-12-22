@@ -59,7 +59,6 @@ describe("cooldown recovery", () => {
       clearTimeoutFn,
       maxRestartsPerHour: 0,
       cooldownRecoveryMs: 30_000,
-      maxCooldownRetries: 3,
     })
 
     await manager.startAgent("test-agent")
@@ -74,7 +73,7 @@ describe("cooldown recovery", () => {
     expect(cooldownTimer).toBeDefined()
   })
 
-  it("recovery attempt resets crash history and restarts agent", async () => {
+  it("recovery attempt restarts agent", async () => {
     const first = new MockChild()
     const second = new MockChild()
     spawn.mockReturnValueOnce(first).mockReturnValueOnce(second)
@@ -88,7 +87,6 @@ describe("cooldown recovery", () => {
       clearTimeoutFn,
       maxRestartsPerHour: 0,
       cooldownRecoveryMs: 30_000,
-      maxCooldownRetries: 3,
     })
 
     await manager.startAgent("test-agent")
@@ -105,58 +103,60 @@ describe("cooldown recovery", () => {
     expect(manager.getAgentSnapshot("test-agent")?.status).toBe("running")
   })
 
-  it("stops recovery after maxCooldownRetries exhausted", async () => {
-    now.mockImplementation(stableTime())
-    // Default spawn for any unexpected startAgent calls (e.g., from async timer callbacks)
-    spawn.mockReturnValue(new MockChild())
-
-    const manager = new DaemonProcessManager({
-      agents,
-      spawn,
-      now,
-      setTimeoutFn,
-      clearTimeoutFn,
-      maxRestartsPerHour: 0,
-      cooldownRecoveryMs: 10_000,
-      maxCooldownRetries: 2,
+  // ouroboros#2105: Butler's A2A exited on every start while the vault answered HTTP 429, used up its three cooldown
+  // retries, and stayed down for four days after the vault recovered.
+  it.each([
+    ["slow", 10_000, 0],
+    ["fast", 100, 100],
+  ])("keeps retrying a worker whose %s exits outlast any number of cooldowns, one start per cooldown", async (_kind, runMs, maxRestartsPerHour) => {
+    let currentTime = 1_000
+    now.mockImplementation(() => currentTime)
+    const children: MockChild[] = []
+    spawn.mockImplementation(() => {
+      children.push(new MockChild())
+      return children.at(-1)
     })
-
-    // Simulate 2 complete cooldown recovery cycles (each cycle = start -> crash -> cooldown -> recovery restart)
-    for (let i = 0; i < 2; i++) {
-      const child = new MockChild()
-      spawn.mockReturnValueOnce(child)
-
-      await manager.startAgent("test-agent")
-      child.emit("exit", 1, null)
-
-      expect(manager.getAgentSnapshot("test-agent")?.status).toBe("crashed")
-
-      // Find and fire the cooldown timer for this cycle
-      const cooldownIdx = timers.findIndex((t) => t.delay === 10_000)
-      expect(cooldownIdx).toBeGreaterThanOrEqual(0)
-
-      // The cooldown cb calls startAgent which needs a child
-      const recoveryChild = new MockChild()
-      spawn.mockReturnValueOnce(recoveryChild)
-
-      timers[cooldownIdx]!.cb()
-      // Wait for async startAgent to complete
-      await Promise.resolve()
-
-      // Should be running after recovery
-      expect(manager.getAgentSnapshot("test-agent")?.status).toBe("running")
-
-      // Crash again to trigger next cycle
-      recoveryChild.emit("exit", 1, null)
-
-      // Remove processed timers
-      timers.splice(0, timers.length)
+    const manager = new DaemonProcessManager({
+      agents, spawn, now, setTimeoutFn, clearTimeoutFn, maxRestartsPerHour, cooldownRecoveryMs: 300_000,
+    })
+    const exitAfterRun = () => {
+      currentTime += runMs
+      children.at(-1)!.emit("exit", 1, null)
     }
 
-    // After 2 cooldown retries, the agent should be crashed with NO new cooldown timer
-    expect(manager.getAgentSnapshot("test-agent")?.status).toBe("crashed")
-    const newCooldownTimer = timers.find((t) => t.delay === 10_000)
-    expect(newCooldownTimer).toBeUndefined()
+    await manager.startAgent("test-agent")
+    exitAfterRun()
+    while (manager.getAgentSnapshot("test-agent")?.status !== "crashed") {
+      timers.pop()!.cb()
+      exitAfterRun()
+    }
+
+    for (let cycle = 0; cycle < 10; cycle++) {
+      const startsBefore = children.length
+      const timer = timers.pop()!
+      expect(timer.delay).toBe(300_000)
+      currentTime += timer.delay
+      timer.cb()
+      expect(children).toHaveLength(startsBefore + 1)
+      expect(manager.getAgentSnapshot("test-agent")?.status).toBe("running")
+      if (cycle < 9) {
+        exitAfterRun()
+        expect(manager.getAgentSnapshot("test-agent")?.status).toBe("crashed")
+      }
+    }
+  })
+
+  it("starting a worker by hand cancels its pending cooldown", async () => {
+    spawn.mockImplementation(() => new MockChild())
+    now.mockImplementation(stableTime())
+    const manager = new DaemonProcessManager({ agents, spawn, now, setTimeoutFn, clearTimeoutFn, maxRestartsPerHour: 0 })
+    await manager.startAgent("test-agent")
+    ;(spawn.mock.results[0]!.value as MockChild).emit("exit", 1, null)
+    clearTimeoutFn.mockClear()
+
+    await manager.startAgent("test-agent")
+
+    expect(clearTimeoutFn).toHaveBeenCalledWith(timers.length)
   })
 
   it("clearCooldownTimer is called on stopAgent", async () => {
@@ -172,7 +172,6 @@ describe("cooldown recovery", () => {
       clearTimeoutFn,
       maxRestartsPerHour: 0,
       cooldownRecoveryMs: 60_000,
-      maxCooldownRetries: 3,
     })
 
     await manager.startAgent("test-agent")
@@ -186,7 +185,7 @@ describe("cooldown recovery", () => {
     expect(clearTimeoutFn).toHaveBeenCalled()
   })
 
-  it("defaults to 5 minutes cooldown and 3 max retries", async () => {
+  it("defaults to 5 minutes cooldown", async () => {
     const child = new MockChild()
     spawn.mockReturnValue(child)
     now.mockImplementation(stableTime())
@@ -198,7 +197,6 @@ describe("cooldown recovery", () => {
       setTimeoutFn,
       clearTimeoutFn,
       maxRestartsPerHour: 0,
-      // No cooldownRecoveryMs or maxCooldownRetries — use defaults
     })
 
     await manager.startAgent("test-agent")
@@ -223,7 +221,6 @@ describe("cooldown recovery", () => {
       clearTimeoutFn,
       maxRestartsPerHour: 0,
       cooldownRecoveryMs: 10_000,
-      maxCooldownRetries: 3,
       initialBackoffMs: 500,
     })
 
@@ -240,7 +237,7 @@ describe("cooldown recovery", () => {
 
   it("marks agent as crashed after 3 consecutive fast crashes (config failure detection)", async () => {
     // Fast crash = exits within 5 seconds of starting
-    // After 3 consecutive fast crashes, stop retrying (likely config issue)
+    // After 3 consecutive fast crashes, wait out the cooldown (likely config issue)
     let currentTime = 1_000
     now.mockImplementation(() => currentTime)
 
@@ -269,7 +266,7 @@ describe("cooldown recovery", () => {
       }
     }
 
-    // After 3rd fast crash: should be marked crashed, no more restarts
+    // After 3rd fast crash: should be marked crashed until the cooldown
     expect(manager.getAgentSnapshot("test-agent")?.status).toBe("crashed")
   })
 
