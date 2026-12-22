@@ -9,6 +9,7 @@ use ouro_sense_sdk::{
     Frame, HostMeta, Limits, MemorySink, OutboundKind, OutboundParams, RpcError, SenseHandler,
     code, method,
 };
+use sense_a2a::crypto::message_id;
 use sense_a2a::seen::MemorySeenLedger;
 use sense_a2a::{
     A2AConfig, A2AHandler, A2AIdentity, A2ASense, PeerEndpoint, RelayClient, RelayConfig,
@@ -21,6 +22,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
 
 /// What a mock server was sent, as JSON.
 type Log = Arc<Mutex<Vec<Value>>>;
@@ -296,6 +298,32 @@ fn a_peer_that_only_knows_send_message_gets_the_same_sealed_message_again() {
 }
 
 #[test]
+fn an_id_is_the_same_for_each_try_and_new_for_any_other_message() {
+    let id = |to, key, text| message_id("did:key:me", to, key, text);
+    let first = id("did:key:peer", "k-1", "hello");
+    assert_eq!(first, id("did:key:peer", "k-1", "hello"));
+    for other in [
+        id("did:key:peer", "k-2", "hello"),
+        id("did:key:peer", "k-1", "hello again"),
+        id("did:key:else", "k-1", "hello"),
+        message_id("did:key:you", "did:key:peer", "k-1", "hello"),
+    ] {
+        assert_ne!(first, other);
+    }
+}
+
+#[test]
+fn a_v1_peer_that_says_replayed_may_have_refused_it_before_so_it_is_not_delivered() {
+    let (url, _) = peer(vec![(
+        400,
+        r#"{"jsonrpc":"2.0","id":$ID,"error":{"code":-32003,"message":"A2A share rejected: replayed. this message was already received. Next: Nothing to do if it was delivered; otherwise send it again as a new message"}}"#,
+    )]);
+    let err = Rig::new(Some(&url), false, None).send("k-1").unwrap_err();
+    assert_eq!(err.code, code::TERMINAL);
+    assert!(err.message.contains("already received"), "{}", err.message);
+}
+
+#[test]
 fn a_peer_that_was_not_reached_gets_the_same_sealed_bytes_through_its_relay() {
     let (url, asked) = peer(vec![
         (200, "<html>tunnel offline</html>"),
@@ -463,12 +491,16 @@ struct Agent {
 
 impl Agent {
     fn start() -> Self {
+        Self::of(A2AIdentity::generate().unwrap())
+    }
+
+    fn of(identity: A2AIdentity) -> Self {
         let (host, connector) = MockHost::new("tok", Limits::default(), true);
         let telemetry = Arc::new(MemorySink::default());
         let sense = A2ASense::start(
             A2AConfig::new("agent", "127.0.0.1:0", "http://127.0.0.1"),
             "tok",
-            A2AIdentity::generate().unwrap(),
+            identity,
             Arc::new(MemorySeenLedger::default()),
             None,
             Arc::new(connector),
@@ -560,6 +592,30 @@ fn two_senses_hold_a_threaded_conversation_and_each_reply_finds_its_way_back() {
 
     alice.sense.stop();
     bob.sense.stop();
+}
+
+#[test]
+fn a_message_sent_again_after_a_restart_is_heard_once() {
+    // One agent started three times, each time knowing nothing of what it sent before.
+    let runs = [(); 3].map(|()| Agent::of(A2AIdentity::from_seed(Zeroizing::new([7; 32]))));
+    let bob = Agent::start();
+    let key = "out:a2a:hello:1";
+    // Other words under the same key are another message: they are heard, never dropped.
+    for (run, text) in runs.iter().zip(["on it", "on it", "may I send it?"]) {
+        run.sense.handler().register_peer(bob.contact());
+        assert_eq!(
+            run.say(&bob.did(), None, key, text),
+            format!("direct:{key}")
+        );
+    }
+    assert_eq!(bob.heard()["content_blocks"][0]["text"], "on it");
+    assert_eq!(bob.heard()["content_blocks"][0]["text"], "may I send it?");
+    let sent = named(&runs[1].telemetry.events(), "a2a_delivered");
+    assert_eq!(sent[0].attrs["state"], "replayed_envelope");
+
+    for agent in runs.into_iter().chain([bob]) {
+        agent.sense.stop();
+    }
 }
 
 #[test]

@@ -218,7 +218,7 @@ pub fn verify_and_build_inbound(
                 seen_key,
             } => (binding_id, seen_key),
             BindingOutcome::Rejected(crate::crypto::BindingRejection::Replayed) => {
-                return Err((409, "replayed_envelope"));
+                return Err((409, REPLAYED));
             }
             BindingOutcome::Rejected(_) => return Err((401, "binding_or_freshness_rejected")),
         };
@@ -290,6 +290,9 @@ pub fn verify_and_build_inbound(
     };
     Ok((params, seen_key))
 }
+
+/// What a peer that already has a message answers when it arrives again.
+pub(crate) const REPLAYED: &str = "replayed_envelope";
 
 fn serve_one(mut req: tiny_http::Request, ctx: &ServerContext) {
     let path = req.url().split(['?', '#']).next().unwrap_or("").to_string();

@@ -6,6 +6,8 @@
 //! means it refused, and a refusal is never relayed. Anything else (no connection, a timeout,
 //! a tunnel or proxy page) means the peer was not reached, and the same sealed bytes go to its
 //! relay inbox when it has one, so a copy that did arrive is dropped by the peer's seen ledger.
+//! A message's id is built from its idempotency key and its text, so the same holds for a later
+//! retry. A peer that answers `replayed_envelope` took the message before.
 //!
 //! Every message the sense tries to deliver is counted for `GET /health` ([`crate::health`]):
 //! one its peer or the peer's relay inbox took clears the run of failures, and one neither
@@ -14,13 +16,15 @@
 
 use crate::SENSE_ID;
 use crate::crypto::{
-    A2AIdentity, FriendsKind, SealedEnvelope, decode_did_key, message_envelope,
-    message_send_request, seal_envelope, x25519_public_from_ed25519,
+    A2AIdentity, FriendsKind, SealedEnvelope, decode_did_key, message_envelope, message_id,
+    message_send_request, seal_envelope_as, x25519_public_from_ed25519,
 };
 use crate::health::{A2AHealth, A2AHealthReport};
 use crate::relay::RelayClient;
 use crate::seen::SeenLedger;
-use crate::server::{A2AHttpServer, RateLimitConfig, ServerStartParams, valid_conversation_id};
+use crate::server::{
+    A2AHttpServer, REPLAYED, RateLimitConfig, ServerStartParams, valid_conversation_id,
+};
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::Connector;
 use ouro_sense_sdk::{
@@ -278,6 +282,11 @@ impl A2AHandler {
                 Some(Err((METHOD_NOT_FOUND, _))) if method == "message/send" => {
                     method = "SendMessage";
                 }
+                // It took this message before: it remembers only what its host accepted. An agent
+                // on the v1 engine also says "replayed" of what it refused, so that is a refusal.
+                Some(Err((_, reason))) if reason == REPLAYED => {
+                    return Direct::Accepted { state: reason };
+                }
                 Some(Err((code, reason))) => return Direct::Refused { code, reason },
                 Some(Ok(result)) => return judge_result(&result),
                 None => {
@@ -413,12 +422,18 @@ impl A2AHandler {
         ) {
             fields.insert("conversationId".into(), json!(thread));
         }
-        let sealed = seal_envelope(
+        let sealed = seal_envelope_as(
             &plain,
             FriendsKind::Message,
             &self.identity,
             &peer.peer_did,
             &x_pub,
+            &message_id(
+                &self.identity.did,
+                &peer.peer_did,
+                &p.idempotency_key,
+                &p.text,
+            ),
         )
         .map_err(|e| RpcError::new(code::INTERNAL_ERROR, e))?;
 
