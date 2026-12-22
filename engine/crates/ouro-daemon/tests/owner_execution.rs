@@ -102,3 +102,35 @@ fn an_owner_turn_lists_processes_and_a_friend_turn_cannot() {
         "{body}"
     );
 }
+
+/// `mktemp` finds its folder through the login session under the full grant and through `TMPDIR`
+/// without it, and Desk's `mkdtemp` reads `TMPDIR`: all of them must land in the bundle.
+#[test]
+fn temp_files_land_in_the_bundle_at_every_trust() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({"ownerExecution": "full"}));
+    let daemon = Daemon::open(&root).unwrap();
+    if daemon
+        .sandbox()
+        .select(&SandboxSpec::locked_down("probe"))
+        .is_err()
+    {
+        return;
+    }
+    let command =
+        r#"/tool shell {"command":"mktemp -d && mktemp -d \"$TMPDIR/desk-finish-XXXXXX\""}"#;
+    for (session, trust) in [("tmp-friend", Trust::Friend), ("tmp-owner", Trust::Family)] {
+        let mut turn = TurnRequest::new(session, command);
+        turn.trust = trust;
+        daemon.run_turn(&turn, &SyntheticModel).unwrap();
+        let (body, is_error) = last_tool_result(&root, session);
+        assert!(!is_error, "{trust:?}: {body}");
+        let temp = root.join("state/tmp").canonicalize().unwrap();
+        let made: Vec<_> = body["stdout"].as_str().unwrap().lines().collect();
+        assert_eq!(made.len(), 2, "{trust:?}: {body}");
+        for path in made {
+            let path = std::path::Path::new(path).canonicalize().unwrap();
+            assert_eq!(path.parent(), Some(temp.as_path()), "{trust:?}: {body}");
+        }
+    }
+}

@@ -138,6 +138,9 @@ pub struct SandboxSpec {
     /// default. The macOS Seatbelt backend applies it; the other backends keep the strict profile.
     #[serde(default)]
     pub owner: OwnerExecution,
+    /// Where the child's temp files go, since the machine's `/tmp` is outside every profile.
+    #[serde(default)]
+    pub temp_dir: Option<PathBuf>,
 }
 
 impl SandboxSpec {
@@ -152,6 +155,7 @@ impl SandboxSpec {
             limits: Limits::default(),
             container: ContainerPolicy::Never,
             owner: OwnerExecution::SANDBOXED,
+            temp_dir: None,
         }
     }
 
@@ -163,6 +167,13 @@ impl SandboxSpec {
     pub fn writes(mut self, path: impl Into<PathBuf>) -> Self {
         self.write_paths.push(path.into());
         self
+    }
+
+    /// Makes `path` writable and the child's temp folder, created at launch.
+    pub fn temp_dir(mut self, path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+        self.temp_dir = Some(path.clone());
+        self.writes(path)
     }
 
     pub fn network(mut self, scope: NetworkScope) -> Self {

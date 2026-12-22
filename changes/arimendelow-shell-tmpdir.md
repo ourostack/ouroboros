@@ -1,0 +1,1 @@
+Tools that make temp files now work in the v2 agent's sandboxed shell. `mktemp`, Desk's card commits and anything else that uses the standard temp folder failed with `EPERM` on `/tmp`; they now use the agent's own `state/tmp`. A path spelled `/tmp/...` is still denied: use `$TMPDIR`.

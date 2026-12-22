@@ -84,6 +84,21 @@ fn native_cached() -> &'static Option<BackendReport> {
     NATIVE.get_or_init(native_report)
 }
 
+/// The variables that send a child's temp files to `dir`. macOS programs such as `mktemp` and
+/// `xcrun` ask the system for the per-user temp folder before they read `TMPDIR`; the suffix
+/// climbs from that folder to the root, then down to `dir`.
+fn temp_env(dir: &Path) -> Vec<(String, String)> {
+    let dir = dir.to_string_lossy();
+    let mut env: Vec<_> = ["TMPDIR", "TMP", "TEMP"]
+        .map(|key| (key.to_string(), dir.to_string()))
+        .into();
+    if cfg!(target_os = "macos") {
+        let suffix = format!("{}{dir}", "../".repeat(16));
+        env.push(("DIRHELPER_USER_DIR_SUFFIX".into(), suffix));
+    }
+    env
+}
+
 pub struct Sandbox {
     caps: Capabilities,
 }
@@ -131,6 +146,17 @@ impl Sandbox {
             ContainerPolicy::Fallback(c) | ContainerPolicy::Only(c) => Some(c),
             ContainerPolicy::Never => None,
         };
+        let mut cmd = cmd.clone();
+        if let Some(dir) = &spec.temp_dir {
+            std::fs::create_dir_all(dir).map_err(|e| {
+                SandboxError::InvalidSpec(format!("temp folder {}: {e}", dir.display()))
+            })?;
+            // A container has its own `/tmp`.
+            if !matches!(selection.backend, BackendKind::Container { .. }) {
+                cmd.env.extend(temp_env(&canonical(dir)?));
+            }
+        }
+        let cmd = &cmd;
         let launch = match (&selection.backend, container_config) {
             (BackendKind::Container { .. }, Some(config)) => container::prepare(config, spec, cmd)?,
             (BackendKind::Seatbelt, _) => seatbelt::prepare(spec, cmd)?,
