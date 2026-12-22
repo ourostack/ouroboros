@@ -738,8 +738,18 @@ class HelperTests(unittest.TestCase):
                     self.assertEqual(ran.stdout, says)
                 self.assertEqual(li.read_jsonl(Path(tmp) / name), [{"n": 1}, {"n": 2}])
 
+    def test_effect_files_are_found_anywhere_in_the_bundle_but_its_state_and_git(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp)
+            for rel, text in (("a.txt", "top"), ("notes/a.txt", "deep"), ("state/a.txt", "x"),
+                              (".git/a.txt", "y"), ("b.txt", "other")):
+                (bundle / rel).parent.mkdir(parents=True, exist_ok=True)
+                (bundle / rel).write_text(text)
+            self.assertEqual(li.effect_files(bundle, "a.txt"), ["top", "deep"])
+
     def test_extra_senses_are_enabled_only_when_asked(self) -> None:
         self.assertEqual(set(li.agent_json(1)["senses"]), {"cli", "imessage"})
+        self.assertIs(li.agent_json(1)["copies"], False, "one machine, on purpose")
         senses = li.agent_json(1, (li.SECOND_SENSE,))["senses"]
         self.assertEqual(senses[li.SECOND_SENSE], {"enabled": True})
         self.assertEqual(senses["imessage"], {"enabled": True, "port": 1})
@@ -1789,6 +1799,23 @@ class ScorecardTests(unittest.TestCase):
         self.assertEqual([r.passed for r in results], [False, False, True])
         self.assertEqual(results[0].error, "harness: daemon never came up")
         self.assertEqual(results[1].error, "RuntimeError: boom")
+
+    def test_a_scenario_that_waits_runs_beside_the_others_and_reports_in_order(self) -> None:
+        # A waits for V; run one after the other, A would give up first.
+        v_started = threading.Event()
+
+        def waits_for_v(ctx: li.Context) -> li.ScenarioResult:
+            return self.result("A", v_started.wait(10))
+
+        def waits(ctx: li.Context) -> li.ScenarioResult:
+            v_started.set()
+            return self.result("V", True)
+
+        fakes = {"A": waits_for_v, "V": waits, "C": lambda ctx: self.result("C", True)}
+        with mock.patch.dict(li.SCENARIOS, fakes), mock.patch.object(li, "log"):
+            results = li.run(["A", "C", "V"], li.Context(Path(".")))
+        self.assertEqual([(r.id, r.passed) for r in results], [("A", True), ("C", True),
+                                                               ("V", True)])
 
     def test_main_refuses_unknown_scenarios_and_missing_binaries(self) -> None:
         with mock.patch.object(li, "log"):

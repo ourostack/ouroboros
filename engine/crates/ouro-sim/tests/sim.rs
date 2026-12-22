@@ -1,5 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod host_lost;
+
 use ouro_sim::prng::SimRng;
 use ouro_sim::{ALL_SCENARIOS, Scenario, replay_command, run_matrix, seeds_from_env};
 
@@ -85,4 +87,62 @@ fn sim_provider_429_503_outage_failover_across_lanes() {
 #[test]
 fn sim_sense_disconnect_reconnect_ordered_queue() {
     run_for_scenario(Scenario::SenseDisconnectReconnectQueue);
+}
+
+/// A copy's machine goes down mid-run, or the copy is slow but gets on: the other finishes the
+/// run within the engine README's bound with one effect, or leaves it be (`host_lost`).
+#[test]
+fn sim_host_lost_mid_run_is_finished_once_by_another_copy() {
+    // 32 seeds: 2997 worker 12-22, each runs about 70 real git pushes and fetches, and 32 cover
+    // every mix of lost or slow, one machine or two, and either copy first many times over;
+    // guess, not measured.
+    let seeds: Vec<u64> = seeds_from_env().into_iter().take(32).collect();
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get().min(8));
+    let next = std::sync::Mutex::new(seeds.iter().copied());
+    let proofs = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    // Taken alone, so the lock is let go before the seed runs.
+                    let seed = next.lock().unwrap().next();
+                    let Some(seed) = seed else { break };
+                    let proof = host_lost::run(seed);
+                    proofs.lock().unwrap().push((seed, proof));
+                }
+            });
+        }
+    });
+    let proofs = proofs.into_inner().unwrap();
+    let failed: Vec<&String> = proofs
+        .iter()
+        .filter_map(|(_, p)| p.as_ref().err())
+        .collect();
+    assert!(
+        failed.is_empty(),
+        "{}",
+        failed
+            .iter()
+            .map(|f| f.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    let proofs: Vec<&host_lost::Proof> =
+        proofs.iter().filter_map(|(_, p)| p.as_ref().ok()).collect();
+    let lost = proofs.iter().filter(|p| p.lost).count();
+    let shared = proofs.iter().filter(|p| p.same_host).count();
+    let finished = proofs.iter().filter_map(|p| p.finished_after_ms).max();
+    let taken = proofs.iter().filter_map(|p| p.taken_over_after_ms).min();
+    let slow = proofs.iter().filter_map(|p| p.slow_run_ms).max();
+    println!(
+        "host lost: {} seeds, {lost} lost and {} slow, {shared} on one machine; the slowest \
+         finish {finished:?} ms after the loss, the earliest takeover {taken:?} ms after the \
+         first copy began, the longest slow run left alone {slow:?} ms",
+        proofs.len(),
+        proofs.len() - lost
+    );
+    assert!(
+        seeds.len() < 2 || (lost > 0 && lost < proofs.len()),
+        "both kinds ran"
+    );
 }

@@ -937,6 +937,7 @@ version = "0.1.0"
 dependencies = [
  "ouro-arc",
  "ouro-core",
+ "ouro-daemon",
  "ouro-mind",
  "ouro-sense-host",
  "ouro-sense-sdk",

@@ -18,6 +18,9 @@
 //! hold task prompts, so they are encrypted with `state/copies.key`, which never goes to git: it
 //! is kept in the agent's vault, where the first copy puts it and each new one gets it. With `sync` off in
 //! `agent.json`, or no remote, there are no copies and none of this runs.
+//!
+//! Doctor lists the copies from their notes ([`report`]) and judges them ([`health`]): the agent
+//! is safe from losing a machine only while two copies are alive on two hosts.
 
 use crate::Daemon;
 use crate::canonical_session;
@@ -80,6 +83,10 @@ const TIDY_EVERY: u32 = 1_000;
 struct Note {
     machine: String,
     name: String,
+    /// The machine it runs on ([`host_id`]). Empty when it can't tell, or from a build before
+    /// notes said.
+    #[serde(default)]
+    host: String,
     at_ms: u64,
     /// When it last started a turn.
     #[serde(default)]
@@ -249,25 +256,42 @@ pub struct Place {
     pub remote: String,
     pub machine: String,
     pub name: String,
+    /// The machine it runs on, as [`host_id`] tells it; empty when that can't be told.
+    pub host: String,
     /// With a vault, the command that puts its key for the notes in `state/copies.key`, making
     /// the key first if the vault has none.
     pub vault: Option<(PathBuf, Vec<String>)>,
 }
 
+/// `sync` is off in `agent.json` (or it can't be read), so this is the agent's only copy.
+pub const SYNC_OFF: &str = "sync_off";
+/// `sync` is on, but the bundle's git has no remote by the name it gives.
+pub const NO_REMOTE: &str = "no_remote";
+/// This machine has no id, and can't be given one in `~/.ouro-cli/machine.json`.
+pub const NO_MACHINE_ID: &str = "no_machine_id";
+
 impl Place {
     /// This machine's place among the copies of the agent in `bundle`, when its bundle is synced.
     pub fn of(bundle: &Path) -> Option<Self> {
-        let agent = std::fs::read_to_string(bundle.join("agent.json")).ok()?;
-        let agent: Value = serde_json::from_str(&agent).ok()?;
+        Self::find(bundle).ok()
+    }
+
+    /// [`Self::of`], or why there is none: [`SYNC_OFF`], [`NO_REMOTE`] or [`NO_MACHINE_ID`].
+    pub fn find(bundle: &Path) -> Result<Self, &'static str> {
+        let agent = std::fs::read_to_string(bundle.join("agent.json"));
+        let agent: Value = agent
+            .ok()
+            .and_then(|a| serde_json::from_str(&a).ok())
+            .unwrap_or_default();
         if agent["sync"]["enabled"] != true {
-            return None;
+            return Err(SYNC_OFF);
         }
         let remote = agent["sync"]["remote"].as_str().unwrap_or("origin");
-        let config = std::fs::read_to_string(bundle.join(".git/config")).ok()?;
+        let config = std::fs::read_to_string(bundle.join(".git/config")).unwrap_or_default();
         if !remote.contains(['/', ':']) && !config.contains(&format!("[remote \"{remote}\"]")) {
-            return None;
+            return Err(NO_REMOTE);
         }
-        let machine = ouro_core::turn::local_machine_id().ok()?;
+        let machine = ouro_core::turn::local_machine_id().map_err(|_| NO_MACHINE_ID)?;
         let vault = agent["vault"]["email"].as_str().and_then(|_| {
             // `ouro` knows an agent by its folder there, so for any other bundle it would put
             // the key in the wrong one.
@@ -281,11 +305,12 @@ impl Place {
             let args = ["vault", "copies-key", "--agent", name].map(String::from);
             Some((ouro.unwrap_or_else(|| "ouro".into()), args.to_vec()))
         });
-        Some(Self {
+        Ok(Self {
             bundle: bundle.to_path_buf(),
             remote: remote.into(),
             name: ouro_core::turn::read_local_machine_name()
                 .unwrap_or_else(|| ouro_core::turn::local_host_id().into()),
+            host: host_id().into(),
             machine,
             vault,
         })
@@ -327,6 +352,69 @@ fn place_in_line(machine: &str, chat: &str) -> [u8; 32] {
 /// The key of the run of task `id` due at `at_ms`.
 pub fn task_run(id: &str, at_ms: u64) -> String {
     format!("scheduled:{id}:{at_ms}")
+}
+
+/// What tells this machine apart from every other, whoever runs on it and whatever it is called:
+/// the id its operating system keeps for it (macOS's `IOPlatformUUID`, Linux's
+/// `/etc/machine-id`, Windows' `MachineGuid`), hashed so the notes don't carry it. A hostname
+/// won't do: a network can rename a Mac, and two containers on one host have names of their own.
+/// Empty where no such id can be read, as in a container without the host's `/etc/machine-id`;
+/// such a copy is never counted as a machine of its own.
+pub fn host_id() -> &'static str {
+    static HOST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HOST.get_or_init(|| {
+        let id = os_machine_id().map(|id| id.trim().to_string());
+        let id = id.filter(|id| !id.is_empty());
+        id.map_or_else(String::new, |id| {
+            let hash = Sha256::digest(format!("ouro-host\n{id}"));
+            hash[..8].iter().map(|b| format!("{b:02x}")).collect()
+        })
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn os_machine_id() -> Option<String> {
+    let out = std::process::Command::new("/usr/sbin/ioreg")
+        .args(["-rd1", "-c", "IOPlatformExpertDevice"])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    // `    "IOPlatformUUID" = "0A1B…"`
+    let line = text.lines().find(|l| l.contains("\"IOPlatformUUID\""))?;
+    line.rsplit('"').nth(1).map(str::to_string)
+}
+
+#[cfg(target_os = "linux")]
+fn os_machine_id() -> Option<String> {
+    ["/etc/machine-id", "/var/lib/dbus/machine-id"]
+        .iter()
+        .find_map(|path| {
+            std::fs::read_to_string(path)
+                .ok()
+                .filter(|id| !id.trim().is_empty())
+        })
+}
+
+#[cfg(windows)]
+fn os_machine_id() -> Option<String> {
+    let out = std::process::Command::new("reg")
+        .args([
+            "query",
+            r"HKLM\SOFTWARE\Microsoft\Cryptography",
+            "/v",
+            "MachineGuid",
+        ])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    // `    MachineGuid    REG_SZ    0a1b…`
+    let line = text.lines().find(|l| l.contains("MachineGuid"))?;
+    line.split_whitespace().nth(2).map(str::to_string)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+fn os_machine_id() -> Option<String> {
+    None
 }
 
 /// Which of two copies' accounts of one task is the later.
@@ -594,6 +682,7 @@ impl Copies {
         Ok(Note {
             machine: self.place.machine.clone(),
             name: self.place.name.clone(),
+            host: self.place.host.clone(),
             at_ms: now,
             acted_ms,
             stopped,
@@ -1078,11 +1167,29 @@ impl OtherCopies for Copies {
     }
 }
 
-/// Which copies of the agent are alive, from their notes, for doctor. `None` when it never had
-/// another one.
-pub fn report(bundle: &Path, now: u64) -> Option<Value> {
-    let place = Place::of(bundle)?;
-    let (mut notes, mut unread) = read_notes(&place)?;
+/// What doctor knows of the agent's copies: the list of them from their notes when its bundle
+/// syncs, `{"alone": true}` when `agent.json` says it runs as one copy on purpose
+/// (`"copies": false`), or `{"off": <why>}` when no other copy could hear of this one
+/// ([`Place::find`]). [`health`] judges it.
+pub fn report(bundle: &Path, now: u64) -> Value {
+    let agent = std::fs::read_to_string(bundle.join("agent.json"));
+    let agent: Value = agent
+        .ok()
+        .and_then(|a| serde_json::from_str(&a).ok())
+        .unwrap_or_default();
+    if agent["copies"] == false {
+        return json!({"alone": true});
+    }
+    match Place::find(bundle) {
+        Ok(place) => report_at(&place, now),
+        Err(why) => json!({"off": why}),
+    }
+}
+
+/// [`report`]'s list for a place given by hand, as a test or the simulator makes one. Empty when
+/// this machine has never kept the notes.
+pub fn report_at(place: &Place, now: u64) -> Value {
+    let (mut notes, mut unread) = read_notes(place).unwrap_or_default();
     unread.retain(|(m, at)| *m != place.machine && now.saturating_sub(*at) < FORGOTTEN);
     notes.retain(|n| n.machine == place.machine || now.saturating_sub(n.at_ms) < FORGOTTEN);
     let ago = |at: u64| now.saturating_sub(at) / 1000;
@@ -1095,6 +1202,7 @@ pub fn report(bundle: &Path, now: u64) -> Option<Value> {
             json!({
                 "machine": n.machine,
                 "name": n.name,
+                "host": Some(&n.host).filter(|h| !h.is_empty()),
                 "here": here,
                 "alive": !n.stopped && now.saturating_sub(n.at_ms) < late,
                 "stopped": n.stopped,
@@ -1107,10 +1215,94 @@ pub fn report(bundle: &Path, now: u64) -> Option<Value> {
             })
         })
         .collect();
-    let others = !unread.is_empty() || notes.iter().any(|n| n.machine != place.machine);
     copies.extend(unread.iter().map(|(machine, at)| {
         json!({"machine": machine, "name": "another copy", "here": false, "unreadable": true,
             "seen_s_ago": ago(*at)})
     }));
-    others.then_some(json!(copies))
+    json!(copies)
+}
+
+/// Another copy's note can't be read with this machine's key.
+pub const COPY_UNREADABLE: &str = "copy_unreadable";
+/// No other copy can hear this one: it writes no note, or can't (see [`Health::off`]).
+pub const COPY_NOT_HEARD: &str = "copy_not_heard";
+/// Fewer than two copies are alive, so losing one machine leaves the agent dark.
+pub const COPIES_TOO_FEW: &str = "copies_too_few";
+/// The live copies can't be told to run on two machines, so losing one may leave it dark.
+pub const COPIES_ONE_MACHINE: &str = "copies_one_machine";
+
+/// Whether the agent outlives the loss of any one machine, judged from [`report`] alone, so a
+/// report fetched from another machine gets the same verdict.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Health {
+    /// The names of the copies alive now. Copies that share a machine id share one note, so
+    /// they count once.
+    pub live: Vec<String>,
+    /// The machines those run on ([`host_id`]), each once.
+    pub hosts: Vec<String>,
+    /// Live copies that don't say which machine they run on: none counts as a machine of its
+    /// own.
+    pub unplaced: Vec<String>,
+    /// `agent.json` says the agent runs as one copy on purpose.
+    pub alone: bool,
+    /// Why no other copy could hear of this one, when none could: [`SYNC_OFF`], [`NO_REMOTE`]
+    /// or [`NO_MACHINE_ID`].
+    pub off: Option<String>,
+    /// What is wrong, the most pressing first: [`COPY_UNREADABLE`], [`COPY_NOT_HEARD`],
+    /// [`COPIES_TOO_FEW`] or [`COPIES_ONE_MACHINE`]. `None` only for two live copies on two
+    /// machines that say so, or one alone on purpose.
+    pub problem: Option<&'static str>,
+}
+
+pub fn health(copies: &Value) -> Health {
+    if copies["alone"] == true {
+        return Health {
+            alone: true,
+            ..Health::default()
+        };
+    }
+    if let Some(why) = copies["off"].as_str() {
+        let problem = if why == SYNC_OFF {
+            COPIES_TOO_FEW
+        } else {
+            COPY_NOT_HEARD
+        };
+        return Health {
+            off: Some(why.into()),
+            problem: Some(problem),
+            ..Health::default()
+        };
+    }
+    let known = copies.as_array().map_or(&[][..], Vec::as_slice);
+    let name = |c: &Value| c["name"].as_str().unwrap_or_default().to_string();
+    let live: Vec<&Value> = known.iter().filter(|c| c["alive"] == true).collect();
+    let host = |c: &Value| {
+        c["host"]
+            .as_str()
+            .filter(|h| !h.is_empty())
+            .map(str::to_string)
+    };
+    let mut hosts: Vec<String> = live.iter().filter_map(|c| host(c)).collect();
+    hosts.sort();
+    hosts.dedup();
+    let unplaced = live.iter().filter(|c| host(c).is_none()).map(|c| name(c));
+    let heard = live.iter().any(|c| c["here"] == true);
+    let problem = if known.iter().any(|c| c["unreadable"] == true) {
+        Some(COPY_UNREADABLE)
+    } else if !heard {
+        Some(COPY_NOT_HEARD)
+    } else if live.len() < 2 {
+        Some(COPIES_TOO_FEW)
+    } else if hosts.len() < 2 {
+        Some(COPIES_ONE_MACHINE)
+    } else {
+        None
+    };
+    Health {
+        live: live.iter().map(|c| name(c)).collect(),
+        hosts,
+        unplaced: unplaced.collect(),
+        problem,
+        ..Health::default()
+    }
 }

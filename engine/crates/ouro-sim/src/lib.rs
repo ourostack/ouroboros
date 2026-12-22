@@ -7,6 +7,10 @@
 //!
 //! Every failure prints its exact single-seed replay command:
 //! `OURO_SIM_SEED=<seed> cargo test -p ouro-sim -- --nocapture`.
+//!
+//! One more runs only as this crate's test (`tests/host_lost`): an agent's copy whose machine
+//! goes down mid-run, taken over by another copy. It drives `ouro-daemon`, which this library may
+//! not depend on.
 
 pub mod prng;
 pub mod scenarios;
