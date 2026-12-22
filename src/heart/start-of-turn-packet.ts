@@ -109,7 +109,7 @@ function buildPresenceSection(peers: AgentPresence[]): string {
 }
 
 function buildResumeHint(view: TemporalView, obligations?: Obligation[]): string {
-  // Compose from authored obligation resumeHints and top intentions
+  // Compose from authored obligation resumeHints and every open intention
   const hints: string[] = []
   const effectiveObligations = obligations ?? view.activeObligations
 
@@ -119,8 +119,9 @@ function buildResumeHint(view: TemporalView, obligations?: Obligation[]): string
     }
   }
 
-  for (const intent of view.openIntentions.slice(0, 3)) {
-    hints.push(intent.content)
+  // Each names its id, so intention_manage can close it; one left out would be forgotten.
+  for (const intent of view.openIntentions) {
+    hints.push(`${intent.content} [intention ${intent.id}]`)
   }
 
   if (hints.length === 0) {

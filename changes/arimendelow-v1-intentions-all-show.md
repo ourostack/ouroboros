@@ -1,0 +1,1 @@
+The start of a turn now names every open intention with its id, instead of the top three, so an intention can't be forgotten because newer ones pushed it out. On the v2 engine, old intentions and commitments that can't be moved in with the promises are logged as `old_promises_not_moved`.

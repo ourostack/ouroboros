@@ -156,22 +156,13 @@ describe("intentions store", () => {
       expect(open[2].id).toBe(low.id)
     })
 
-    it("respects limit parameter", () => {
-      for (let i = 0; i < 5; i++) {
-        captureIntention(tmpDir, { content: `intention ${i}`, source: "thought" })
-      }
-
-      const limited = readOpenIntentions(tmpDir, { limit: 3 })
-      expect(limited).toHaveLength(3)
-    })
-
-    it("defaults to limit of 20", () => {
+    it("returns every open intention, however many", () => {
       for (let i = 0; i < 25; i++) {
         captureIntention(tmpDir, { content: `intention ${i}`, source: "thought" })
       }
 
       const intentions = readOpenIntentions(tmpDir)
-      expect(intentions).toHaveLength(20)
+      expect(intentions).toHaveLength(25)
     })
 
     it("respects nudgeAfter field", () => {
