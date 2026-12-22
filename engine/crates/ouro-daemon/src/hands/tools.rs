@@ -1228,7 +1228,7 @@ impl ToolExecutor for DaemonTools {
                     "required": ["sense", "conversation_id"],
                     "properties": {
                         "sense": {"type": "string", "description": "Target connected sense id (for example `teams`, `imessage`, `mail`, `a2a`, or `ahp`)."},
-                        "conversation_id": {"type": "string", "description": "Destination conversation, chat, or peer identifier."},
+                        "conversation_id": {"type": "string", "description": "Destination conversation, chat, or peer identifier (for a2a, the peer's did:key). A session id (`<sense>:<conversation_id>`) works too."},
                         "in_reply_to": {"type": "string", "description": IN_REPLY_TO},
                         "text": {"type": "string", "description": "Outbound message text to deliver; a caption when files are attached. Required unless `attachments` names a file."},
                         "attachments": {
@@ -1519,6 +1519,15 @@ fn destination(input: &Value) -> Result<Destination<'_>, String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "`conversation_id` (non-empty string) is required".to_string())?;
+    // A session is named `<sense>:<conversation_id>` wherever an agent sees it (peek_session,
+    // the now board, a friend's handle), so a session id passed here means its conversation.
+    // No sense's own conversation ids start with its name, so the prefix is never theirs.
+    let conversation_id = conversation_id
+        .strip_prefix(sense)
+        .and_then(|rest| rest.strip_prefix(':'))
+        .map(str::trim)
+        .filter(|rest| !rest.is_empty())
+        .unwrap_or(conversation_id);
     let in_reply_to = match &input["in_reply_to"] {
         Value::Null => None,
         Value::String(id) if !id.trim().is_empty() => Some(id.trim()),
