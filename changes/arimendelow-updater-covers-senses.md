@@ -1,0 +1,1 @@
+`ouro-v2 update` now finishes the job: once the new build is installed, it restarts each agent on that machine still running an older daemon or sense, daemon and senses together, after running turns finish. That includes a run that finds nothing new to install. Before, the new files sat on disk while senses ran old builds for days.

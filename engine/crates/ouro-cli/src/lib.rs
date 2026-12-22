@@ -821,7 +821,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "update",
         aliases: &[],
-        summary: "Check for or install a SHA-256-verified GitHub release, or build and install a commit on origin/main from source",
+        summary: "Check for or install a SHA-256-verified GitHub release, or build and install a commit on origin/main from source; then restart each agent still on an older build, daemon and senses together",
         effect: AxEffect::Private,
         read_only: false,
         protocol: false,
@@ -2514,6 +2514,68 @@ fn suggested_install(p: &Parsed, current: &str, latest: &str) -> String {
     }
 }
 
+/// Restarts each agent here that would start from the build in `dir` but still runs another one,
+/// once per agent for its daemon and senses together, and says so in `out` and `text`.
+fn restart_onto(dir: &Path, out: &mut OutcomeBuilder, text: &mut String) {
+    let engine = dir.join(format!("{TOOL_NAME}{}", std::env::consts::EXE_SUFFIX));
+    let build = ouro_daemon::installation::Record::read(&engine).map(|r| r.commit);
+    let Some(commit) = build.filter(|c| !c.is_empty()) else {
+        return;
+    };
+    let home = env_agent_home().or_else(|| user_home_dir().map(|h| h.join("AgentBundles")));
+    let bundles = home.and_then(|h| std::fs::read_dir(h).ok());
+    let mut receipts = Vec::new();
+    for root in bundles.into_iter().flatten().flatten().map(|e| e.path()) {
+        let Some((_, client)) = live_client_for(&root) else {
+            continue;
+        };
+        let Ok(status) = live_status(&client) else {
+            continue;
+        };
+        let behind = doctor_build::behind(&status, client.senses().ok().as_ref(), &commit);
+        if behind.is_empty() {
+            continue;
+        }
+        let agent = status["agent"].as_str().unwrap_or_default();
+        let command = format!(
+            "{TOOL_NAME} restart --agent {}",
+            memory_cli::shell_word(agent)
+        );
+        let (old, asked) = (behind.join(", "), restart_cli::submit(agent, &root));
+        let (says, next) = match &asked {
+            Ok(()) => (
+                format!(
+                    ". {agent} still runs the old {old}, so its daemon and senses restart together once its running turns finish, within 10 minutes"
+                ),
+                next_step(
+                    format!(
+                        "{TOOL_NAME} doctor --bundle {} --json",
+                        update_word(&root.to_string_lossy())
+                    ),
+                    "confirm the daemon and its senses run the installed build",
+                ),
+            ),
+            Err(e) => (
+                format!(". {agent} still runs the old {old}: {e}"),
+                next_step(
+                    command,
+                    "once what stopped it is fixed, unless you restart it another way",
+                ),
+            ),
+        };
+        text.push_str(&says);
+        out.next.push(next);
+        receipts.push(json!({
+            "agent": agent, "behind": behind,
+            "restart_submitted": asked.is_ok(), "error": asked.err(),
+        }));
+    }
+    if let Some(data) = out.data.as_mut() {
+        data["restarts"] = json!(receipts);
+    }
+    out.summary.clone_from(text);
+}
+
 fn install_main(p: &Parsed) -> Result<ExecResult, Usage> {
     let Some(dir) = flag(p, "install-dir")
         .filter(|_| !["check", "version", "repo"].iter().any(|key| has(p, key)))
@@ -2533,8 +2595,8 @@ fn install_main(p: &Parsed) -> Result<ExecResult, Usage> {
                 Some(1) => "1 commit behind origin/main".to_string(),
                 n => format!("{} commits behind origin/main", n.unwrap_or_default()),
             };
-            let text = format!(
-                "installed {} from {}, {behind}, in {dir}. Restart the daemon and senses to use them",
+            let mut text = format!(
+                "installed {} from {}, {behind}, in {dir}",
                 binaries.join(", "),
                 info["commit"].as_str().unwrap_or("unknown"),
             );
@@ -2547,6 +2609,7 @@ fn install_main(p: &Parsed) -> Result<ExecResult, Usage> {
                 checked: true, holds: Some(true),
                 how: "verified each staged binary's SHA-256 and build record, rechecked the inputs, confirmed origin/main contains the commit, then installed the set".into(),
             };
+            restart_onto(Path::new(dir), &mut out, &mut text);
             (out, text)
         }
         Err(problem) => {
@@ -2993,7 +3056,7 @@ fn execute(
                 }
             }
             Ok(updater::UpdateResult::UpToDate(rep)) => {
-                let text = if rep.current_version.starts_with("v2-") {
+                let mut text = if rep.current_version.starts_with("v2-") {
                     format!(
                         "already up to date: {} (latest {})",
                         rep.current_version, rep.latest_version
@@ -3012,6 +3075,10 @@ fn execute(
                     name: Some(rep.asset.clone()),
                 });
                 out.data = Some(rep.to_json());
+                let dir = opts.install_dir.clone();
+                if let Some(dir) = dir.or_else(|| updater::default_install_dir().ok()) {
+                    restart_onto(&dir, &mut out, &mut text);
+                }
                 ExecResult::Outcome {
                     outcome: Box::new(out),
                     text,
@@ -3026,7 +3093,7 @@ fn execute(
                         ins.current_version, ins.latest_version
                     )
                 };
-                let text = format!(
+                let mut text = format!(
                     "{change} in {} ({} binary/binaries, sha256={})",
                     ins.install_dir.display(),
                     ins.installed_binaries.len(),
@@ -3053,6 +3120,7 @@ fn execute(
                     ),
                     "confirm the installed binary version",
                 )];
+                restart_onto(&ins.install_dir, &mut out, &mut text);
                 ExecResult::Outcome {
                     outcome: Box::new(out),
                     text,
