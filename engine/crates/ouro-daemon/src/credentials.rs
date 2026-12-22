@@ -633,11 +633,10 @@ $secret = [Security.Cryptography.ProtectedData]::Unprotect($blob, $null, [Securi
 try { [Console]::Out.Write([Convert]::ToBase64String($secret)) }
 finally { [Array]::Clear($secret, 0, $secret.Length) }
 "#;
+    // PowerShell keeps the daemon's environment: with it cleared, Windows CI saw it never finish.
     let mut cmd = Command::new(system.join("System32/WindowsPowerShell/v1.0/powershell.exe"));
     cmd.args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
-        .current_dir(system)
-        .env_clear()
-        .env("SystemRoot", system);
+        .current_dir(system);
     let output =
         output_before(&mut cmd, deadline, Some(64 * 1024), Some(ciphertext)).map_err(|e| {
             format!(
@@ -687,6 +686,8 @@ $blob = [Security.Cryptography.ProtectedData]::Protect($payload, $null, [Securit
     )
     .unwrap();
     assert!(sealed.status.success());
+    // The daemon gives a read 30 seconds in all, so the unprotect gets no more than that here.
+    let deadline = Instant::now() + std::time::Duration::from_secs(30);
     assert_eq!(
         &*dpapi_unprotect(&system, Zeroizing::new(sealed.stdout), deadline).unwrap(),
         fixture,
