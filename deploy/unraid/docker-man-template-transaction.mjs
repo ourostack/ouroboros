@@ -514,20 +514,20 @@ export function beginDockerManAuthorityHandoff(plan, options = {}) {
   return writeAuthorityHandoff(current, { plan, state: "installing", completed: [], rollbackCompleted: [], cancelled: [], pending: null }, state).authority
 }
 
-async function besideNoOlderWork(options, work) {
+async function afterOlderWork(options, work) {
   const state = paths(options)
   validateParents(state)
-  const refuseBesideOlderWork = options.refuseBesideOlderWork ?? (await import("../../dist/heart/daemon/sanctuary-root-work.js")).refuseBesideOlderSanctuaryRootWork
-  refuseBesideOlderWork()
+  const waitForOlderWork = options.waitForOlderWork ?? (await import("../../dist/heart/daemon/sanctuary-root-work.js")).waitForOlderSanctuaryRootWork
+  await waitForOlderWork()
   return work(state)
 }
 
 export async function runDockerManAuthorityEffect(name, effect, options = {}) {
-  return besideNoOlderWork(options, (state) => applyAuthorityEffect(name, effect, state))
+  return afterOlderWork(options, (state) => applyAuthorityEffect(name, effect, state))
 }
 
 export async function beginDockerManAuthorityRollback(readback, options = {}) {
-  return besideNoOlderWork(options, (state) => beginAuthorityRollback(readback, state))
+  return afterOlderWork(options, (state) => beginAuthorityRollback(readback, state))
 }
 
 async function beginAuthorityRollback(readback, state) {
@@ -703,7 +703,7 @@ async function runRootLifecycle(operation, options) {
     "authority-restore": AUTHORITY_ROLLBACK_STEPS.slice(6).map((step) => `rollback:${step}`),
   }[operation]
   if (!selected) throw new Error("authority lifecycle operation is invalid")
-  return besideNoOlderWork(options, async (state) => {
+  return afterOlderWork(options, async (state) => {
   let record = readJournal(state)
   if (!record) throw new Error("authority lifecycle requires the prepared deployment transaction")
   const RootLifecycle = options.RootLifecycle ?? (await import("../../dist/heart/daemon/sanctuary-authority-root-lifecycle.js")).SanctuaryAuthorityRootLifecycle

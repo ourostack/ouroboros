@@ -137,6 +137,7 @@ async function runLaunchFixture(input: LaunchInput, shell: "/bin/sh" | "/bin/bas
     .replaceAll("/mnt/user/appdata/ouro-authority", authority)
     .replaceAll("/var/run/docker.sock", socket)
     .replaceAll("/usr/local/bin/node", nodePath)
+    .replaceAll("/usr/bin/timeout -s KILL 20 ", "") // macOS has no timeout
     .replaceAll("/usr/bin/docker", input.unavailable ? "false" : path.join(bin, "docker"))
   if (input.unavailable) {
     // Run all 300 wait iterations with POSIX built-ins instead of spawning 600+ /bin/sh subshells per shell.
@@ -212,6 +213,7 @@ describe("packaged root authority launch assets", { timeout: 30_000 }, () => {
     const script = fs.readFileSync("deploy/unraid/sanctuary-authority-service.sh", "utf8")
     expect(script).toContain('test "$(id -u):$(id -g)" = 0:0')
     expect(script).toContain("umask 077")
+    expect(script).toContain("! /usr/bin/timeout -s KILL 20 /usr/bin/docker info")
     expect(script).toContain("exec /usr/bin/env -i")
     expect(script).toContain("/mnt/user/appdata/ouro-authority/package/dist/heart/daemon/sanctuary-telegram-authority-entry.js")
     expect(script).toContain("--config /mnt/user/appdata/ouro-authority/active.json")
