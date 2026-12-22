@@ -1121,16 +1121,37 @@ fn an_image_a_sense_staged_in_its_state_folder_reaches_the_model() {
     assert!(staged.vlm_safe);
 }
 
+/// How a sense reaches the daemon's sense socket on this OS: a Unix socket, or on Windows the
+/// SDK's pipe connector given the socket file's path.
 #[cfg(unix)]
+fn sense_socket_connector(path: &Path) -> impl ouro_sense_sdk::transport::Connector + use<> {
+    ouro_sense_sdk::transport::unix_connector(path.to_path_buf())
+}
+
+#[cfg(windows)]
+fn sense_socket_connector(path: &Path) -> impl ouro_sense_sdk::transport::Connector + use<> {
+    ouro_sense_sdk::transport::pipe_connector(path.to_string_lossy().into_owned())
+}
+
+/// Leaves a socket file at `path` with nothing listening, as a crashed daemon does.
+#[cfg(unix)]
+fn leave_stale_socket(path: &Path) {
+    drop(std::os::unix::net::UnixListener::bind(path).unwrap());
+}
+
+#[cfg(windows)]
+fn leave_stale_socket(path: &Path) {
+    drop(uds_windows::UnixListener::bind(path).unwrap());
+}
+
+#[cfg(any(unix, windows))]
 #[test]
 fn sense_socket_proactive_send_message_tool_and_control_api_work_end_to_end() {
     use ouro_sense_sdk::telemetry::NullSink;
-    use ouro_sense_sdk::transport::unix_connector;
     use ouro_sense_sdk::{
         Capabilities, ClientConfig, DeliveryReceipt, OutboundParams, RpcError, SenseClient,
         SenseHandler,
     };
-    use std::os::unix::fs::PermissionsExt;
     use std::sync::Mutex;
 
     struct CaptureHandler {
@@ -1176,16 +1197,17 @@ fn sense_socket_proactive_send_message_tool_and_control_api_work_end_to_end() {
     std::fs::remove_file(&sock_path).unwrap();
 
     // Cleans up a stale socket file safely.
-    {
-        let stale = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
-        drop(stale);
-    }
-    assert!(sock_path.exists());
+    leave_stale_socket(&sock_path);
+    assert!(std::fs::symlink_metadata(&sock_path).is_ok());
 
     let mut sock_server =
         ouro_daemon::SenseSocketServer::bind(&sock_path, Arc::clone(&host)).unwrap();
-    let mode = std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
 
     let mut server = ControlServer::start(
         Arc::clone(&daemon),
@@ -1222,7 +1244,7 @@ fn sense_socket_proactive_send_message_tool_and_control_api_work_end_to_end() {
     });
     let sense_client = SenseClient::start(
         ClientConfig::new("teams", token.trim(), Capabilities::default()),
-        Arc::new(unix_connector(sock_path.clone())),
+        Arc::new(sense_socket_connector(&sock_path)),
         Arc::clone(&handler) as Arc<dyn SenseHandler>,
         Arc::new(NullSink),
     );
@@ -1321,7 +1343,7 @@ fn sense_socket_proactive_send_message_tool_and_control_api_work_end_to_end() {
     sense_client.shutdown();
     server.shutdown();
     sock_server.stop();
-    assert!(!sock_path.exists());
+    assert!(std::fs::symlink_metadata(&sock_path).is_err());
 }
 
 fn spawn_delayed_http_server(
@@ -1459,7 +1481,7 @@ fn control_client_uses_distinct_snappy_read_and_generous_turn_timeouts() {
 /// A daemon must stop even when its sense socket file is already gone (a test's temp folder
 /// deleted, a newer daemon taking the path). Waking the accept loop through the file hung
 /// `stop()` forever, leaving `ouro-v2 up --foreground` processes running after `down`.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn the_sense_socket_stops_after_its_file_is_removed() {
     let dir = tempfile::tempdir().unwrap();
@@ -1472,7 +1494,10 @@ fn the_sense_socket_stops_after_its_file_is_removed() {
     let mut server = ouro_daemon::SenseSocketServer::bind(&sock_path, host).unwrap();
 
     // Still accepting sense connections before it stops.
-    std::os::unix::net::UnixStream::connect(&sock_path).unwrap();
+    {
+        use ouro_sense_sdk::transport::Connector;
+        sense_socket_connector(&sock_path).connect().unwrap();
+    }
 
     std::fs::remove_file(&sock_path).unwrap();
     let (done, stopped) = std::sync::mpsc::channel();
