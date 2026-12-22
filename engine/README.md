@@ -205,6 +205,8 @@ Both native desktop companions share one action declaration ([`actions/ouro-v2.a
 
 ## Verification & Release Packaging
 
+On a Mac that agents share, install [`tools/cargo`](tools/cargo) as `cargo` (its first lines say how). `cargo test`, `check` and `clippy` then run on a GitHub runner with your uncommitted files and print the result here, usually within a minute. `cargo on-macos test …` picks a macOS runner, for code Linux doesn't compile, and `cargo on-host test …` stays on the Mac. It pushes your uncommitted changes to tracked files, and new files under `engine/`, to this public repository. Setting `RUSTFLAGS` or another toolchain variable keeps the run on the Mac.
+
 ```bash
 # Acyclic layer & public crates.io lockfile checks
 python3 engine/tools/check-dag.py
