@@ -388,8 +388,9 @@ impl Drop for Sleeper {
 }
 
 fn unique_sleep() -> String {
-    // A distinct duration per test process, long enough to outlive the checks.
-    format!("60.{}", std::process::id() % 100_000)
+    // A distinct duration per test process. It must outlive the checks on a busy machine too: the
+    // sandbox lets a signal to a process that has ended through.
+    format!("3600.{}", std::process::id() % 100_000)
 }
 
 #[test]
