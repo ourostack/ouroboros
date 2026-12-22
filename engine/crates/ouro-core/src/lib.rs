@@ -4,6 +4,7 @@
 //! (sense host, sandbox); `Clock` and `Rng` are here because the turn loop, approvals and
 //! sub-agent deadlines already depend on deterministic time and entropy.
 
+pub mod accept;
 pub mod breaker;
 pub mod build;
 pub mod exec;

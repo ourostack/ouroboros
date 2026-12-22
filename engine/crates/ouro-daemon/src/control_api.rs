@@ -13,6 +13,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 mod turns;
 
 use ouro_arc::{DEFAULT_BACKUP_KEEP, MAX_BACKUP_KEEP, OnlineBackupReceipt};
+use ouro_core::accept::{AcceptLoop, bind_loopback};
 use ouro_core::policy::ApprovalAnswer;
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::turn::TurnError;
@@ -28,12 +29,12 @@ use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
-use std::thread::{JoinHandle, ThreadId};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 use turns::{ApiTurn, ApiTurns, TurnHandle};
 
@@ -208,9 +209,8 @@ struct ServerState {
     started_at_ms: u64,
     events: Arc<EventBus>,
     stop: Arc<AtomicBool>,
-    listen_addr: SocketAddr,
+    accept: OnceLock<AcceptLoop>,
     write_descriptor: bool,
-    active: AtomicUsize,
     scheduler: Mutex<Option<SchedulerHandle>>,
     /// The turns the Control API runs, so `POST /v1/turns/{session}/cancel` can stop them.
     turns: ApiTurns,
@@ -238,7 +238,9 @@ impl ServerState {
         if self.write_descriptor {
             remove_descriptor(self.daemon.bundle().root(), std::process::id());
         }
-        let _ = TcpStream::connect_timeout(&self.listen_addr, Duration::from_millis(200));
+        if let Some(accept) = self.accept.get() {
+            accept.stop();
+        }
     }
 }
 
@@ -246,7 +248,6 @@ pub struct ControlServer {
     addr: SocketAddr,
     token: String,
     state: Arc<ServerState>,
-    thread: Option<JoinHandle<()>>,
 }
 
 impl ControlServer {
@@ -271,22 +272,8 @@ impl ControlServer {
         sense_host: Option<Host>,
         config: ControlConfig,
     ) -> std::result::Result<Self, DaemonError> {
-        let resolved: Vec<SocketAddr> = config
-            .bind_addr
-            .to_socket_addrs()
-            .map_err(|e| {
-                DaemonError::ControlApi(format!("cannot resolve `{}`: {e}", config.bind_addr))
-            })?
-            .collect();
-        if resolved.is_empty() || resolved.iter().any(|a| !a.ip().is_loopback()) {
-            return Err(DaemonError::ControlApi(format!(
-                "refusing to bind non-loopback address `{}`",
-                config.bind_addr
-            )));
-        }
-        let listener = TcpListener::bind(resolved.as_slice()).map_err(|e| {
-            DaemonError::ControlApi(format!("bind `{}` failed: {e}", config.bind_addr))
-        })?;
+        let listener =
+            bind_loopback(&config.bind_addr).map_err(|e| DaemonError::ControlApi(e.to_string()))?;
         let addr = listener
             .local_addr()
             .map_err(|e| DaemonError::ControlApi(format!("local_addr failed: {e}")))?;
@@ -317,9 +304,8 @@ impl ControlServer {
             started_at_ms,
             events: Arc::clone(&events),
             stop: Arc::clone(&stop),
-            listen_addr: addr,
+            accept: OnceLock::new(),
             write_descriptor: config.write_descriptor,
-            active: AtomicUsize::new(0),
             scheduler: Mutex::new(None),
             turns: ApiTurns::default(),
         });
@@ -361,46 +347,27 @@ impl ControlServer {
         let watched = Arc::downgrade(&state);
         std::thread::spawn(move || recheck_turns(&watched, RECHECK_TURNS));
 
-        let accept_state = Arc::clone(&state);
-        let thread = std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                if accept_state.stop.load(Ordering::SeqCst) {
-                    return;
-                }
-                let Ok(stream) = stream else { continue };
-                if accept_state.active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
-                    accept_state.active.fetch_sub(1, Ordering::SeqCst);
-                    let mut s = stream;
-                    let _ = write_http(
-                        &mut s,
-                        &HttpResp::json(
-                            503,
-                            "Service Unavailable",
-                            &json!({"error": {"code": "overloaded", "message": "too many concurrent control connections"}}),
-                        ),
-                    );
-                    continue;
-                }
-                let conn_state = Arc::clone(&accept_state);
-                std::thread::spawn(move || {
-                    struct ActiveGuard(Arc<ServerState>);
-                    impl Drop for ActiveGuard {
-                        fn drop(&mut self) {
-                            self.0.active.fetch_sub(1, Ordering::SeqCst);
-                        }
-                    }
-                    let _guard = ActiveGuard(Arc::clone(&conn_state));
-                    handle_connection(&conn_state, stream);
-                });
-            }
-        });
+        let conn_state = Arc::clone(&state);
+        let accept = AcceptLoop::start(
+            listener,
+            stop,
+            MAX_CONNECTIONS,
+            |mut stream| {
+                let _ = write_http(
+                    &mut stream,
+                    &HttpResp::json(
+                        503,
+                        "Service Unavailable",
+                        &json!({"error": {"code": "overloaded", "message": "too many concurrent control connections"}}),
+                    ),
+                );
+            },
+            move |stream| handle_connection(&conn_state, stream),
+        )
+        .map_err(|e| DaemonError::ControlApi(format!("cannot serve `{addr}`: {e}")))?;
+        let _ = state.accept.set(accept);
 
-        Ok(Self {
-            addr,
-            token,
-            state,
-            thread: Some(thread),
-        })
+        Ok(Self { addr, token, state })
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -433,9 +400,6 @@ impl ControlServer {
 
     pub fn shutdown(&mut self) {
         self.state.request_shutdown();
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
     }
 }
 

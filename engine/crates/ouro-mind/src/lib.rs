@@ -23,7 +23,7 @@ pub use bundle::{
     PSYCHE_FILES, PsycheFile, SenseConfig, ShellConfig, ShellNetworkMode, Skill, VaultCoordinates,
     expand_tilde, user_home_dir,
 };
-pub use context::{TrimReport, message_turns, trim_messages};
+pub use context::{TrimReport, trim_messages};
 pub use desk::{DeskEntry, DeskError, DeskKind, DeskRecord};
 pub use diagnostics::{Diagnostic, RepairActor, Severity};
 pub use prompt::{AssembledPrompt, CacheBreakpoints, PromptInput, ToolCatalogBreakpoint, assemble};

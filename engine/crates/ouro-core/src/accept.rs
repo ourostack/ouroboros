@@ -1,0 +1,179 @@
+//! The accept loop the loopback HTTP servers share: one thread per connection up to a limit, and
+//! a stop that always ends.
+
+use std::io;
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+/// The pause before trying again when the system refuses a connection, on either side.
+const RETRY: Duration = Duration::from_millis(10);
+
+/// Listens on `addr`, refusing any address that isn't loopback.
+pub fn bind_loopback(addr: &str) -> io::Result<TcpListener> {
+    let say = |e: io::Error, what: &str| io::Error::new(e.kind(), format!("{what} `{addr}`: {e}"));
+    let resolved: Vec<SocketAddr> = addr
+        .to_socket_addrs()
+        .map_err(|e| say(e, "cannot resolve"))?
+        .collect();
+    if resolved.is_empty() || resolved.iter().any(|a| !a.ip().is_loopback()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing to bind non-loopback address `{addr}`"),
+        ));
+    }
+    TcpListener::bind(resolved.as_slice()).map_err(|e| say(e, "cannot bind"))
+}
+
+/// A listener served on its own thread until [`AcceptLoop::stop`].
+pub struct AcceptLoop {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl AcceptLoop {
+    /// Runs `serve` on a thread of its own for each connection, or `refuse` in place of it while
+    /// `max` are being served. Once `stop` is set no further connection is served.
+    pub fn start(
+        listener: TcpListener,
+        stop: Arc<AtomicBool>,
+        max: usize,
+        refuse: impl Fn(TcpStream) + Send + 'static,
+        serve: impl Fn(TcpStream) + Send + Sync + 'static,
+    ) -> io::Result<Self> {
+        struct Serving(Arc<AtomicUsize>);
+        impl Drop for Serving {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let addr = listener.local_addr()?;
+        let stopped = Arc::clone(&stop);
+        let serve = Arc::new(serve);
+        let active = Arc::new(AtomicUsize::new(0));
+        let thread = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stopped.load(Ordering::SeqCst) {
+                    return;
+                }
+                let Ok(stream) = stream else {
+                    std::thread::sleep(RETRY);
+                    continue;
+                };
+                let busy = active.fetch_add(1, Ordering::SeqCst) >= max;
+                let serving = Serving(Arc::clone(&active));
+                if busy {
+                    refuse(stream);
+                    continue;
+                }
+                let serve = Arc::clone(&serve);
+                std::thread::spawn(move || {
+                    let _serving = serving;
+                    serve(stream);
+                });
+            }
+        });
+        Ok(Self {
+            addr,
+            stop,
+            thread: Mutex::new(Some(thread)),
+        })
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Stops accepting and returns once the listener is closed. Connections being served finish
+    /// on their own.
+    pub fn stop(&self) {
+        self.stop_waking(|addr| TcpStream::connect_timeout(addr, Duration::from_millis(200)));
+    }
+
+    /// Only a connection wakes a blocked `accept`, and the system can refuse one, for example
+    /// while every outgoing port is taken, so this tries until one gets through.
+    fn stop_waking(&self, mut wake: impl FnMut(&SocketAddr) -> io::Result<TcpStream>) {
+        self.stop.store(true, Ordering::SeqCst);
+        // Held to the end, so a second caller also returns only once the listener is closed.
+        let mut thread = self.thread.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(thread) = thread.take() {
+            while !thread.is_finished() && wake(&self.addr).is_err() {
+                std::thread::sleep(RETRY);
+            }
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for AcceptLoop {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    fn answering(max: usize) -> AcceptLoop {
+        AcceptLoop::start(
+            bind_loopback("127.0.0.1:0").unwrap(),
+            Arc::default(),
+            max,
+            |mut stream| stream.write_all(b"busy").unwrap(),
+            |mut stream| {
+                stream.write_all(b"hello").unwrap();
+                let _ = stream.read(&mut [0]);
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_stop_whose_first_connections_are_refused_still_ends() {
+        let accept = answering(1);
+        let mut tries = 0;
+        accept.stop_waking(|addr| {
+            tries += 1;
+            if tries < 4 {
+                return Err(io::ErrorKind::AddrNotAvailable.into());
+            }
+            TcpStream::connect(addr)
+        });
+        assert_eq!(tries, 4);
+        assert!(TcpStream::connect(accept.local_addr()).is_err(), "closed");
+        accept.stop();
+    }
+
+    #[test]
+    fn a_connection_past_the_limit_is_refused_and_the_place_comes_back() {
+        let accept = answering(1);
+        let greeting = |stream: &mut TcpStream| {
+            let mut said = [0; 4];
+            stream.read_exact(&mut said).unwrap();
+            said
+        };
+        let connect = || TcpStream::connect(accept.local_addr()).unwrap();
+        let mut first = connect();
+        assert_eq!(&greeting(&mut first), b"hell");
+        assert_eq!(&greeting(&mut connect()), b"busy");
+        drop(first);
+        while &greeting(&mut connect()) == b"busy" {}
+    }
+
+    #[test]
+    fn only_a_loopback_address_is_bound() {
+        let refused = bind_loopback("0.0.0.0:0").unwrap_err().to_string();
+        assert!(refused.contains("non-loopback"), "{refused}");
+        let unknown = bind_loopback("nowhere").unwrap_err().to_string();
+        assert!(unknown.contains("cannot resolve `nowhere`"), "{unknown}");
+        let taken = bind_loopback("127.0.0.1:0").unwrap();
+        let addr = taken.local_addr().unwrap().to_string();
+        let error = bind_loopback(&addr).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
+    }
+}

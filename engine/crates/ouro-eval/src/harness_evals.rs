@@ -8,6 +8,7 @@
 use crate::evals::EvalCaseReport;
 use crate::fixtures::{FixtureOptions, create_synthetic_bundle};
 use ouro_arc::{ArcStore, KIND_OBLIGATIONS};
+use ouro_core::accept::{AcceptLoop, bind_loopback};
 use ouro_core::breaker::{BreakReason, BreakerConfig};
 use ouro_core::exec::{
     CancelToken, Clock, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
@@ -36,10 +37,9 @@ use ouro_sense_host::identity;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::net::TcpStream;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::thread::JoinHandle;
 use std::time::Duration;
 
 fn pass(id: &str, assertions: u32, detail: impl Into<String>) -> EvalCaseReport {
@@ -737,39 +737,26 @@ pub fn prefix_reuse(turn1: &Value, turn2: &Value) -> PrefixReuseReport {
 /// `/v1/messages` body byte-for-byte as the real provider client serialized it and streams a short
 /// reply.
 struct WireCapture {
-    addr: SocketAddr,
+    accept: AcceptLoop,
     bodies: Arc<Mutex<Vec<Vec<u8>>>>,
-    stop: Arc<AtomicBool>,
-    worker: Option<JoinHandle<()>>,
 }
 
 impl WireCapture {
     fn start() -> std::io::Result<Self> {
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        let addr = listener.local_addr()?;
         let bodies = Arc::new(Mutex::new(Vec::new()));
-        let stop = Arc::new(AtomicBool::new(false));
-        let (seen, stopping) = (Arc::clone(&bodies), Arc::clone(&stop));
-        let worker = std::thread::spawn(move || {
-            for conn in listener.incoming() {
-                if stopping.load(Ordering::SeqCst) {
-                    break;
-                }
-                if let Ok(stream) = conn {
-                    serve_wire_request(stream, &seen);
-                }
-            }
-        });
-        Ok(Self {
-            addr,
-            bodies,
-            stop,
-            worker: Some(worker),
-        })
+        let seen = Arc::clone(&bodies);
+        let accept = AcceptLoop::start(
+            bind_loopback("127.0.0.1:0")?,
+            Arc::default(),
+            usize::MAX,
+            drop,
+            move |stream| serve_wire_request(stream, &seen),
+        )?;
+        Ok(Self { accept, bodies })
     }
 
     fn base_url(&self) -> String {
-        format!("http://{}", self.addr)
+        format!("http://{}", self.accept.local_addr())
     }
 
     fn payloads(&self) -> Vec<Vec<u8>> {
@@ -777,16 +764,6 @@ impl WireCapture {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
-    }
-}
-
-impl Drop for WireCapture {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        let _ = TcpStream::connect(self.addr);
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
     }
 }
 
