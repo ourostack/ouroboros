@@ -516,10 +516,10 @@ fn cycle(root: &Path, to: &Settings, stopped: &AtomicBool) -> Result<Value, Stri
     // A work remote may refuse a commit under an address it doesn't know. With none set for this
     // repository, one the remote already took is right: this agent's, or else the last.
     let theirs = format!("refs/remotes/{remote}/{branch}");
-    let mine = format!("--author={} <", to.agent);
+    let mine = format!("--author=^{} <", to.agent);
     let known: [&[&str]; 3] = [
         &["config", "--local", "--get", "user.email"],
-        &["log", "-1", "--format=%ae", "-F", &mine, &theirs, "--"],
+        &["log", "-1", "--format=%ae", &mine, &theirs, "--"],
         &["log", "-1", "--format=%ae", &theirs, "--"],
     ];
     repo.email = known
@@ -799,7 +799,7 @@ mod tests {
         assert_eq!(w.sh(last), "twin o@x", "the last one the remote took");
         w.sh(
             "cd other && git pull -q origin main && echo hi > theirs.md && git add -A
-              git -c user.name=p -c user.email=p@y commit -qm theirs && git push -q origin HEAD:main
+              git -c user.name=not-twin -c user.email=p@y commit -qm theirs && git push -q origin HEAD:main
               cd ../twin.ouro && git fetch -q && echo again > diary.md",
         );
         assert!(w.sync());
