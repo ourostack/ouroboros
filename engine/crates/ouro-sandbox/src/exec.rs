@@ -3,6 +3,7 @@
 
 use crate::procinfo;
 use crate::spec::{BackendKind, ContainerRuntime, Limits, SandboxError};
+use crate::stop::Foreground;
 use ouro_core::CancelToken;
 use serde::Serialize;
 use std::io::Read;
@@ -118,7 +119,10 @@ pub fn run(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let (mut child, container, backend) = start(launch)?;
+    let ((mut child, container, backend), _foreground) = Foreground::start(
+        || start(launch),
+        |(child, container, _)| (child.id(), container.clone()),
+    )?;
     let pid = child.id();
     let out = child
         .stdout

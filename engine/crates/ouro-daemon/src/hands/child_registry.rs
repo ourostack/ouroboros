@@ -50,11 +50,13 @@ fn boot_id() -> &'static str {
 }
 
 /// This process as the process table shows it, or `None` when this platform cannot inspect
-/// processes, so no other process can be judged dead either.
+/// processes, so no other process can be judged dead either. A look that fails is tried again.
 fn own_process() -> Option<&'static ProcInfo> {
-    static OWN: OnceLock<Option<ProcInfo>> = OnceLock::new();
-    OWN.get_or_init(|| inspect_process(std::process::id()))
-        .as_ref()
+    static OWN: OnceLock<ProcInfo> = OnceLock::new();
+    if OWN.get().is_none() {
+        let _ = OWN.set(inspect_process(std::process::id())?);
+    }
+    OWN.get()
 }
 
 /// A process's start token as records keep it: 53 bits, so any JSON reader reads it exactly;

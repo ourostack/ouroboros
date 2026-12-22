@@ -1855,6 +1855,8 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
                 }
             }
         }
+        // Before any turn runs, so a stop leaves none of their commands behind.
+        ouro_daemon::watch_for_stop();
         let bind_addr = flag(p, "addr").unwrap_or("127.0.0.1:0").to_string();
         let server = match ControlServer::start(
             Arc::clone(&daemon),
@@ -1893,6 +1895,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         let syncing = sync::start(daemon.bundle().root());
         while !server.is_stopped() {
             std::thread::sleep(Duration::from_millis(50));
+            ouro_daemon::stop_if_told();
             let _ = daemon.flush_snapshots_if_due();
         }
         if let Some(mut srv) = sense_socket_server {
@@ -1904,6 +1907,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         drop(server);
         syncing.stop();
         drop(beating);
+        let _stopped = ouro_daemon::stop_foreground();
         let mut out = OutcomeBuilder::done("up", format!("Daemon for `{agent}` stopped cleanly."));
         out.data = Some(json!({"agent": agent, "stopped": true}));
         return ExecResult::Outcome {

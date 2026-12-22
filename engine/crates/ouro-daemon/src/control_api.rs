@@ -32,7 +32,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread::{JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 use turns::{ApiTurn, ApiTurns, TurnHandle};
@@ -358,6 +358,8 @@ impl ControlServer {
                 }
             }
         });
+        let watched = Arc::downgrade(&state);
+        std::thread::spawn(move || recheck_turns(&watched, RECHECK_TURNS));
 
         let accept_state = Arc::clone(&state);
         let thread = std::thread::spawn(move || {
@@ -1580,6 +1582,25 @@ fn resume_turns(state: &Arc<ServerState>, turns: Vec<TurnRequest>) {
     }
 }
 
+/// How often the turns whose process may still live are looked at again.
+const RECHECK_TURNS: Duration = Duration::from_secs(60);
+
+/// Goes on with each turn that was in doubt at start once the process that ran it is gone for
+/// certain, looking every `pause` until none is left or the server stops.
+fn recheck_turns(state: &Weak<ServerState>, pause: Duration) {
+    let still = || {
+        let state = state.upgrade()?;
+        let watch = !state.stop.load(Ordering::SeqCst) && state.daemon.has_turns_in_doubt();
+        watch.then_some(state)
+    };
+    while still().is_some() {
+        std::thread::sleep(pause);
+        let Some(state) = still() else { return };
+        // A look that fails leaves them in doubt, so the next one finds them.
+        resume_turns(&state, state.daemon.interrupted_turns().unwrap_or_default());
+    }
+}
+
 /// A failed turn as an `error` event carries it. `code` is `cancelled` when the turn was
 /// stopped in the middle of a step, as `POST /v1/turns/{session}/cancel` does.
 fn turn_error(e: &DaemonError) -> Value {
@@ -2559,6 +2580,57 @@ mod tests {
         )
         .unwrap();
         fs::write(root.join("psyche").join("SOUL.md"), "I keep promises.").unwrap();
+    }
+
+    #[test]
+    fn a_turn_in_doubt_at_start_runs_once_its_process_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("keeper.ouro");
+        write_bundle(&root);
+        let daemon = Arc::new(Daemon::open(&root).unwrap());
+        let store = daemon.arc_store().unwrap();
+        let (program, args) = if cfg!(windows) {
+            ("cmd", ["/C", "pause"])
+        } else {
+            ("sh", ["-c", "read x"])
+        };
+        let mut old = std::process::Command::new(program)
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut payload = json!(TurnRequest::new("desk", "hello"));
+        payload["inbound_key"] = json!("k");
+        payload["owner"] = json!({"boot": "gone", "owner_pid": old.id()});
+        let event = ouro_arc::InboundEvent {
+            transport: "test",
+            idempotency_key: "k",
+            payload: &payload,
+        };
+        store.record_inbound(&event, T0).unwrap();
+        store.begin_turn("k", 3, T0).unwrap();
+        let turn = || store.turn_attempt("k").unwrap().unwrap();
+
+        let model = Arc::new(SyntheticModel);
+        let config = ControlConfig::default();
+        let server = ControlServer::start(Arc::clone(&daemon), model, None, config).unwrap();
+        let state = Arc::downgrade(&server.state);
+        let watching = std::thread::spawn(move || recheck_turns(&state, Duration::from_millis(5)));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!watching.is_finished());
+        assert_eq!(turn().attempts, 1, "its process may still run it");
+        drop(old.stdin.take());
+        old.wait().unwrap();
+        watching.join().unwrap();
+        while turn().status != ouro_arc::TurnStatus::Completed {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(turn().attempts, 2);
+
+        // Nothing is looked at for a server that is gone.
+        drop(server);
+        recheck_turns(&Weak::new(), Duration::from_secs(60));
     }
 
     /// A daemon on a fresh bundle at `T0`, with one care, serving the Control API.
