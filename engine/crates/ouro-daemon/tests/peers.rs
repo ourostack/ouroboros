@@ -6,10 +6,11 @@ use ouro_arc::{events_log_path, parse_iso8601_utc_ms};
 use ouro_core::ManualClock;
 use ouro_daemon::Daemon;
 use ouro_daemon::senses::peers::{
-    DARK_AFTER, Peer, Seen, check, dark_prompt, observe, peers, probe_card, recovery, report, spawn,
+    DARK_AFTER, Peer, READ_EVERY, Seen, check, dark_prompt, observe, peers, probe_card, recovery,
+    report, spawn, told,
 };
-use serde_json::json;
-use std::cell::Cell;
+use serde_json::{Value, json};
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -39,6 +40,10 @@ fn bundle(dir: &Path, peers: Option<serde_json::Value>) -> PathBuf {
 
 fn no_kvm(_: &str) -> bool {
     false
+}
+
+fn no_doctor(_: &str, _: &str) -> Result<Vec<Value>, String> {
+    Err("no ssh here".into())
 }
 
 const MINI: &str = "https://aris-mac-mini.tail.ts.net:18921";
@@ -195,10 +200,14 @@ fn a_dark_peer_wakes_the_agent_once_and_its_return_is_heard() {
     )
     .unwrap();
     for _ in 1..DARK_AFTER {
-        assert!(check(&daemon, &probe, &no_kvm).unwrap().is_empty());
+        assert!(
+            check(&daemon, &probe, &no_kvm, &no_doctor)
+                .unwrap()
+                .is_empty()
+        );
     }
     assert_eq!(
-        check(&daemon, &probe, &no_kvm).unwrap(),
+        check(&daemon, &probe, &no_kvm, &no_doctor).unwrap(),
         vec!["a2a Ouroboros dark aris-mac-mini"]
     );
     let tasks = daemon.arc_store().unwrap().list_scheduled_tasks().unwrap();
@@ -218,7 +227,11 @@ fn a_dark_peer_wakes_the_agent_once_and_its_return_is_heard() {
 
     // A daemon that starts again reads what was seen: no second wake while it stays dark.
     let again = Daemon::open(&root).unwrap();
-    assert!(check(&again, &probe, &no_kvm).unwrap().is_empty());
+    assert!(
+        check(&again, &probe, &no_kvm, &no_doctor)
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         again
             .arc_store()
@@ -231,7 +244,7 @@ fn a_dark_peer_wakes_the_agent_once_and_its_return_is_heard() {
 
     mini_up.set(true);
     assert_eq!(
-        check(&again, &probe, &no_kvm).unwrap(),
+        check(&again, &probe, &no_kvm, &no_doctor).unwrap(),
         vec!["a2a Ouroboros back aris-mac-mini"]
     );
     let log = std::fs::read_to_string(events_log_path(&root)).unwrap();
@@ -256,7 +269,7 @@ fn a_peer_whose_senses_outlive_its_daemon_is_dark() {
                     ..peer.clone()
                 })
             };
-            check(&daemon, &probe, &no_kvm).unwrap()
+            check(&daemon, &probe, &no_kvm, &no_doctor).unwrap()
         })
         .collect();
     assert_eq!(lines.len(), 2, "{lines:?}");
@@ -274,9 +287,17 @@ fn a_dark_peer_behind_a_proxy_is_named_by_its_last_card() {
     let root = daemon.bundle().root();
     let says = |machine: &str| {
         let card = json!({"metadata": {"ouro": {"machine": machine}}});
-        check(&daemon, &|_: &Peer| Ok(card.clone()), &no_kvm).unwrap()
+        check(&daemon, &|_: &Peer| Ok(card.clone()), &no_kvm, &no_doctor).unwrap()
     };
-    let miss = || check(&daemon, &|_: &Peer| Err("refused".into()), &no_kvm).unwrap();
+    let miss = || {
+        check(
+            &daemon,
+            &|_: &Peer| Err("refused".into()),
+            &no_kvm,
+            &no_doctor,
+        )
+        .unwrap()
+    };
     // The name goes into commands the agent is told to run, so only a hostname is taken.
     for bad in ["x; rm -rf ~", "`id`", "--json", ""] {
         says(bad);
@@ -301,9 +322,14 @@ fn a_bundle_without_peers_writes_nothing() {
     let root = bundle(dir.path(), None);
     let daemon = Daemon::open(&root).unwrap();
     assert!(
-        check(&daemon, &|_: &Peer| Err("unused".into()), &no_kvm)
-            .unwrap()
-            .is_empty()
+        check(
+            &daemon,
+            &|_: &Peer| Err("unused".into()),
+            &no_kvm,
+            &no_doctor
+        )
+        .unwrap()
+        .is_empty()
     );
     assert!(!root.join("state/events/a2a-peers.json").exists());
 }
@@ -389,7 +415,7 @@ fn doctor_sees_the_watched_peers_only_with_the_a2a_sense_on() {
     assert_eq!(report(&off, None, &probe, &no_kvm), None);
     let daemon = a2a_daemon(dir.path(), two_peers());
     for _ in 0..DARK_AFTER {
-        check(&daemon, &probe, &no_kvm).unwrap();
+        check(&daemon, &probe, &no_kvm, &no_doctor).unwrap();
     }
     let got = report(&daemon, None, &probe, &no_kvm).unwrap();
     assert_eq!(got["peers"][0]["dark"], true);
@@ -397,6 +423,93 @@ fn doctor_sees_the_watched_peers_only_with_the_a2a_sense_on() {
     assert_eq!(fix, recovery("aris-mac-mini", None, &no_kvm));
     assert_eq!(
         got["peers"][1],
-        json!({"name": "The-Butler", "host": "sanctuary", "dark": false, "elsewhere": null, "fix": null, "error": null})
+        json!({"name": "The-Butler", "host": "sanctuary", "dark": false, "elsewhere": null, "fix": null, "error": null,
+            "doctor_read_ago_ms": null, "doctor_error": null})
     );
+}
+
+#[test]
+fn a_peers_red_doctor_line_wakes_the_agent_once_and_doctor_says_when_it_was_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(
+        parse_iso8601_utc_ms("2026-12-22T17:10:00Z").unwrap(),
+    ));
+    let daemon = a2a_daemon(dir.path(), two_peers()).with_clock(clock.clone());
+    // The Butler's card names no machine, so there is nowhere to read its doctor.
+    let probe = |peer: &Peer| match peer.host.as_str() {
+        "aris-mac-mini" => Ok(json!({"name": "ouroboros",
+            "metadata": {"ouro": {"machine": "Aris-Mac-Mini"}}})),
+        _ => Ok(json!({"name": "butler"})),
+    };
+    let asked = RefCell::new(Vec::new());
+    let answer = RefCell::new(Ok(vec![]));
+    let doctor = |host: &str, agent: &str| {
+        asked.borrow_mut().push(format!("{agent} on {host}"));
+        answer.borrow().clone()
+    };
+    let red = |area: &str, says: &str| {
+        json!({"area": area, "ok": false, "says": says,
+            "fix": "restart the sense", "actor": "agent-runnable"})
+    };
+    let green = json!({"area": "lanes", "ok": true, "says": "answered"});
+    // Each round is one check, half an hour after the last; it answers every wake so far.
+    let round = |lines: Result<Vec<Value>, String>| {
+        *answer.borrow_mut() = lines;
+        clock.advance(READ_EVERY.as_millis() as u64);
+        assert!(check(&daemon, &probe, &no_kvm, &doctor).unwrap().is_empty());
+        let mut tasks = daemon.arc_store().unwrap().list_scheduled_tasks().unwrap();
+        tasks.sort_by_key(|t| t.created_at_ms);
+        tasks
+    };
+
+    let teams = "latest message 12 min ago, no reply";
+    // Failed turns are the peer's own to report, and a person decides how many copies it has.
+    let work = red("work", "2 turn(s) failed");
+    let mut copies = red("copies", "one copy");
+    copies["actor"] = json!("human-choice");
+    let first = round(Ok(vec![green.clone(), red("teams", teams), work, copies]));
+    assert_eq!(*asked.borrow(), ["ouroboros on aris-mac-mini"]);
+    assert_eq!(first.len(), 1);
+    assert_eq!(
+        first[0].title,
+        "Ouroboros on aris-mac-mini has a red doctor line"
+    );
+    let line = format!("\n- teams: {teams}. Fix (agent-runnable): restart the sense\n");
+    assert!(first[0].prompt.contains(&line), "{}", first[0].prompt);
+    assert!(first[0].prompt.contains("has 1 line(s)"));
+
+    // Within the half hour it isn't asked again.
+    check(&daemon, &probe, &no_kvm, &doctor).unwrap();
+    assert_eq!(asked.borrow().len(), 1);
+
+    // The same problem, older, wakes nobody; nor does a read that fails, which doctor shows.
+    let older = red("teams", "latest message 2 h ago, no reply");
+    assert_eq!(round(Ok(vec![older.clone()])).len(), 1);
+    assert_eq!(round(Err("ssh aris-mac-mini: timed out".into())).len(), 1);
+    let got = report(&daemon, None, &probe, &no_kvm).unwrap();
+    let half_hour = READ_EVERY.as_millis() as u64;
+    assert_eq!(got["peers"][0]["doctor_read_ago_ms"], half_hour);
+    assert_eq!(
+        got["peers"][0]["doctor_error"],
+        "ssh aris-mac-mini: timed out"
+    );
+    assert_eq!(round(Ok(vec![older.clone()])).len(), 1);
+
+    // Another line does, with only the new one; so does the first when it comes back.
+    let both = round(Ok(vec![older.clone(), red("sync", "not pushed")]));
+    assert_eq!(both.len(), 2);
+    assert!(both[1].prompt.contains("- sync: not pushed"));
+    assert!(!both[1].prompt.contains("- teams"));
+    assert_eq!(round(Ok(vec![green])).len(), 2);
+    assert_eq!(round(Ok(vec![older.clone()])).len(), 3);
+
+    // This machine's fleet doctor just told the agent about it, so it isn't read again.
+    let before = asked.borrow().len();
+    clock.advance(half_hour);
+    let now_ms = daemon.clock().now_ms();
+    told(daemon.bundle().root(), &["ouroboros"], now_ms).unwrap();
+    check(&daemon, &probe, &no_kvm, &doctor).unwrap();
+    assert_eq!(asked.borrow().len(), before);
+    let got = report(&daemon, None, &probe, &no_kvm).unwrap();
+    assert_eq!(got["peers"][0]["doctor_read_ago_ms"], 0);
 }

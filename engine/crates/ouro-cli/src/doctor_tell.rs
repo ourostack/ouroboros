@@ -6,6 +6,7 @@
 
 use crate::doctor_fleet::Member;
 use crate::doctor_report::Line;
+use ouro_daemon::senses::peers;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -15,26 +16,10 @@ pub(crate) fn told_path(home: &Path) -> PathBuf {
     home.join(".ouro-cli").join("doctor-told.json")
 }
 
-/// `text` without its numbers, commits and the units of its ages, so "64 min ago" becoming
-/// "2 h ago" reads the same.
-pub(crate) fn steady(text: &str) -> String {
-    text.split_whitespace()
-        .filter(|w| !w.contains(|c: char| c.is_ascii_digit()))
-        .filter(|w| {
-            !matches!(
-                w.trim_matches(|c: char| !c.is_alphabetic()),
-                "s" | "min" | "h" | "d"
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// A red line's identity across runs: its agent, its area and which problem it is, else what it
-/// says without the parts that change on their own ([`steady`]).
+/// A red line's identity across runs: its agent and which [`peers::problem`] it is.
 fn key(agent: &str, l: &Line) -> String {
-    let problem = l.problem.clone().unwrap_or_else(|| steady(&l.says));
-    format!("{agent} {}: {problem}", l.area)
+    let problem = peers::problem(&l.area, l.problem.as_deref(), &l.says);
+    format!("{agent} {problem}")
 }
 
 /// What is new since `told`: each red line not yet told (with its key), and each told key whose
@@ -48,7 +33,10 @@ pub(crate) fn news<'a>(
         .flat_map(|(m, lines)| {
             lines
                 .iter()
-                .filter(|l| !l.ok)
+                .filter(|l| {
+                    !l.ok
+                        && (m.ssh.is_none() || peers::concerns_a_peer(&l.area, l.actor.as_deref()))
+                })
                 .map(move |l| (key(&m.agent, l), m.agent.as_str(), l))
         })
         .collect();
@@ -111,7 +99,21 @@ pub(crate) fn tell(
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default();
     let (fresh, cleared) = news(results, &told);
+    // Its own watch on these agents needn't read them again, once this run has told what it read.
+    let heard = || {
+        let read = results
+            .iter()
+            .filter(|(m, lines)| m.ssh.is_some() && lines.iter().any(|l| l.area == "lanes"));
+        let read: Vec<&str> = read.map(|(m, _)| m.agent.as_str()).collect();
+        if let Some(m) = members
+            .iter()
+            .find(|m| m.agent == target && m.ssh.is_none())
+        {
+            let _ = peers::told(&m.local_root(Some(home)), &read, now_ms());
+        }
+    };
     if fresh.is_empty() && cleared.is_empty() {
+        heard();
         return json!({"agent": target, "sent": false, "new_red": 0, "cleared": 0});
     }
     let sent = send(target, members, home, &message(&fresh, &cleared, &told));
@@ -119,6 +121,7 @@ pub(crate) fn tell(
         return json!({"agent": target, "sent": false, "error": error,
             "new_red": fresh.len(), "cleared": cleared.len()});
     }
+    heard();
     let mut next = told;
     for k in &cleared {
         next.remove(k);
@@ -132,6 +135,12 @@ pub(crate) fn tell(
         "recorded": written.is_ok()})
 }
 
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
 /// Posts `text` to `target`'s running daemon as a turn in its `mcp:local:doctor` conversation.
 fn send(target: &str, members: &[Member], home: &Path, text: &str) -> Result<(), String> {
     let m = members
@@ -141,9 +150,6 @@ fn send(target: &str, members: &[Member], home: &Path, text: &str) -> Result<(),
     let root = m.local_root(Some(home));
     let (_, client) =
         crate::live_client_for(&root).ok_or_else(|| format!("{target}'s daemon isn't running"))?;
-    let at = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis());
     client
         .post_message(
             "mcp:local:doctor",
@@ -151,7 +157,7 @@ fn send(target: &str, members: &[Member], home: &Path, text: &str) -> Result<(),
                 "message": text,
                 "lane": "outward",
                 "trust": "friend",
-                "inbound_key": format!("doctor:{at}"),
+                "inbound_key": format!("doctor:{}", now_ms()),
                 "transport": "mcp",
             }),
         )
@@ -232,6 +238,30 @@ mod tests {
              - slugger imessage: latest message 12 min ago, no reply\n\
              The whole picture: `ouro-v2 doctor --all`."
         );
+    }
+
+    #[test]
+    fn of_an_agent_elsewhere_only_what_a_peer_can_act_on_is_told() {
+        let known = Line {
+            actor: Some("human-choice".into()),
+            ..line("copies", false, "one copy")
+        };
+        let lines = vec![
+            known,
+            line("work", false, "a turn failed"),
+            line("teams", false, "no reply"),
+        ];
+        let told = |ssh: Option<&str>| -> Vec<String> {
+            let m = Member {
+                ssh: ssh.map(String::from),
+                ..member("ouroboros")
+            };
+            let results = vec![(m, lines.clone())];
+            let (fresh, _) = news(&results, &BTreeMap::new());
+            fresh.iter().map(|(_, _, l)| l.area.clone()).collect()
+        };
+        assert_eq!(told(Some("aris-mac-mini")), ["teams"]);
+        assert_eq!(told(None), ["copies", "work", "teams"]);
     }
 
     #[test]
