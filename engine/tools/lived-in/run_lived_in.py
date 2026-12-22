@@ -1342,9 +1342,10 @@ def heart_tapback(guid: str, target_guid: str, target_text: str,
     return {"type": "new-message", "data": data}
 
 
-def _ignore_sockets(directory: str, names: List[str]) -> List[str]:
-    """`shutil.copytree` filter: a Unix socket cannot be copied or uploaded."""
-    skipped = []
+def _ignore_uncopyable(directory: str, names: List[str]) -> List[str]:
+    """`shutil.copytree` filter: a Unix socket cannot be copied or uploaded, and the world's
+    download cache says nothing about the scenario, while Desk may still be unpacking into it."""
+    skipped = [name for name in names if name == ".cache"]
     for name in names:
         try:
             if stat.S_ISSOCK(os.lstat(os.path.join(directory, name)).st_mode):
@@ -1579,7 +1580,7 @@ class World:
         if self.ctx.artifacts_dir:
             dest = self.ctx.artifacts_dir / self.label
             shutil.rmtree(dest, ignore_errors=True)
-            shutil.copytree(self.root, dest, ignore=_ignore_sockets,
+            shutil.copytree(self.root, dest, ignore=_ignore_uncopyable,
                             copy_function=_copy_if_there)
             log(f"scenario {self.label}: artifacts copied to {dest}")
         if self.ctx.keep_artifacts:
