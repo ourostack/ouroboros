@@ -4323,10 +4323,16 @@ impl Daemon {
         if let Some(text) = self.social_picture(req) {
             push_line(&mut evidence, &self.redactor.redact(&text));
         }
-        if board && let Some(arc) = arc_ref {
+        if let Some(arc) = arc_ref {
             let session = self.canonical_session(&req.session);
             let view = self.view(req, arc, &session);
-            for text in proprioception::inner::shared_now(&view, None, self.clock.now_ms()) {
+            let now_ms = self.clock.now_ms();
+            let limits = proprioception::limits::told(&view, &evidence, now_ms, &self.redactor);
+            push_line(&mut evidence, &limits.unwrap_or_default());
+            if !board {
+                return evidence;
+            }
+            for text in proprioception::inner::shared_now(&view, None, now_ms) {
                 push_line(&mut evidence, &self.redactor.redact(&text));
             }
         }
@@ -4971,9 +4977,10 @@ impl Daemon {
             .as_ref()
             .and_then(|desk| desk.related(&topic, &history, &self.redactor));
         push_line(&mut evidence, &related.unwrap_or_default());
+        // The message counts too: a scheduled prompt that names a card gets it as it reads now.
         let changed = desk
             .as_ref()
-            .and_then(|desk| desk.changed(&history, &self.redactor));
+            .and_then(|desk| desk.changed(history.iter().chain([&user_message]), &self.redactor));
         push_line(&mut evidence, &changed.unwrap_or_default());
         let user_message = resume::mark(user_message, key);
         let started = ouro_core::turn::turn_start(&opening, &cfg, sense, &user_message);

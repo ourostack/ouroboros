@@ -601,7 +601,7 @@ impl ToolExecutor for ScheduleTools {
                     "required": ["title", "prompt"],
                     "properties": {
                         "title": {"type": "string", "description": "Short human-readable title for the reminder or scheduled task."},
-                        "prompt": {"type": "string", "description": "Instructions or reminder context executed when the task wakes up."},
+                        "prompt": {"type": "string", "description": "What to do when it wakes. This text stays as you write it now, so name a card (`track/slug`) or file instead of copying its state or asks: a card you name is shown as it reads then, if that is news."},
                         "run_at": {"type": "string", "description": "One-shot ISO-8601 UTC timestamp (for example `2026-12-10T17:00:00Z`). Mutually exclusive with `in_minutes`, `every_minutes`, and `cron`."},
                         "in_minutes": {"type": "integer", "minimum": 1, "description": "One-shot delay in minutes from the current time. Mutually exclusive with `run_at`, `every_minutes`, and `cron`."},
                         "every_minutes": {"type": "integer", "minimum": 1, "description": "Recurring interval in minutes. Mutually exclusive with `run_at`, `in_minutes`, and `cron`."},

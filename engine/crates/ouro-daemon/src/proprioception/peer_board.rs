@@ -4,9 +4,11 @@
 //! text, so nothing polls and no machine has to answer for the other to look. [`publish`] leaves
 //! the board where the A2A sense finds it; the peer's daemon reads the newest one back from its
 //! own journal with [`boards`]. What is on it is information: nobody waits for it, and only its
-//! owner writes it. It says what a card says, never what someone said in a chat.
+//! owner writes it. It says what a card says, and the limits people set, never what else someone
+//! said in a chat.
 
 use super::lessons;
+use super::limits::{self, Limit};
 use super::now_board::View;
 use super::related::{Page, cards_in};
 use ouro_core::Trust;
@@ -55,6 +57,8 @@ pub(crate) struct Board {
     pub serves: Vec<String>,
     /// The lessons it keeps, so that one learned twice shows.
     pub lessons: Vec<String>,
+    /// The limits people set with it.
+    pub rulings: Vec<Limit>,
 }
 
 /// What was last left for the peers, so that only a change is written again.
@@ -95,7 +99,7 @@ fn marks(friend: &FriendRecord) -> impl Iterator<Item = String> {
 
 /// The first names of the Family people that a peer who `serves` those marks serves too. A name
 /// that anyone else here has as well is left out: a quote says only a first name.
-fn shared(friends: &[FriendRecord], serves: &[String]) -> Vec<String> {
+pub(super) fn shared(friends: &[FriendRecord], serves: &[String]) -> Vec<String> {
     let first = |f: &FriendRecord| f.name.split_whitespace().next().map(str::to_string);
     let (both, others): (Vec<_>, Vec<_>) = friends.iter().filter(|f| !is_agent(f)).partition(|f| {
         f.trust_level == Trust::Family && marks(f).any(|mark| serves.contains(&mark))
@@ -150,18 +154,23 @@ fn row(id: &str, dir: &Path, people: &[String], redactor: &SecretRedactor) -> Op
     })
 }
 
-/// A lesson as a peer may have it: without what anyone quoted on it said, unless both agents serve
-/// them, and not at all if it names someone on record here whom the peer doesn't serve.
-fn lesson(line: &str, friends: &[FriendRecord], people: &[String]) -> Option<String> {
+/// Whether `text` names someone on record here who is not one of `people`.
+fn names_others(text: &str, friends: &[FriendRecord], people: &[String]) -> bool {
     let names = friends
         .iter()
         .filter(|f| !is_agent(f))
         .filter_map(|f| f.name.split_whitespace().next());
-    let others: Vec<&str> = names.filter(|n| !people.iter().any(|p| p == n)).collect();
-    if line
-        .split(|c: char| !c.is_alphanumeric())
-        .any(|word| others.contains(&word))
-    {
+    let others = names.filter(|n| !people.iter().any(|p| p == n));
+    let others: Vec<String> = others.map(str::to_lowercase).collect();
+    // A person types a name in any case.
+    text.split(|c: char| !c.is_alphanumeric())
+        .any(|word| others.contains(&word.to_lowercase()))
+}
+
+/// A lesson as a peer may have it: without what anyone quoted on it said, unless both agents serve
+/// them, and not at all if it names someone on record here whom the peer doesn't serve.
+fn lesson(line: &str, friends: &[FriendRecord], people: &[String]) -> Option<String> {
+    if names_others(line, friends, people) {
         return None;
     }
     let theirs = words(line, people).unwrap_or_default();
@@ -175,8 +184,8 @@ fn lesson(line: &str, friends: &[FriendRecord], people: &[String]) -> Option<Str
 }
 
 /// Leaves this agent's board for each Family peer where the A2A sense reads it: the cards touched
-/// in the hours the now board looks back, newest first. Without a change to a card, a lesson, a friend or
-/// whom a peer serves, nothing is read or written. With no such peer there is no file. `sent` is the
+/// in the hours the now board looks back, newest first, with its lessons and the limits people set.
+/// Without a change to one of those, a friend or whom a peer serves, nothing is read or written. With no such peer there is no file. `sent` is the
 /// boards this turn read, when it could.
 pub(crate) fn publish(
     view: &View<'_>,
@@ -211,8 +220,10 @@ pub(crate) fn publish(
     if let Some(sent) = sent {
         left.serves.clone_from(sent);
     }
+    let limits = limits::own(view.bundle_root, &friends, now_ms);
     let from = json!([
         friends,
+        limits,
         cards,
         left.serves,
         written(&lessons::file(view.bundle_root))
@@ -234,6 +245,17 @@ pub(crate) fn publish(
             room = room.saturating_sub(size);
             fits
         };
+        // First, so that no card crowds one out. Whom it is about and who said it are both shared.
+        let limits: Vec<Limit> = limits
+            .iter()
+            .filter(|limit| limit.rests_on(&people))
+            .filter(|limit| !names_others(&limit.text, &friends, &people))
+            .map(|limit| Limit {
+                text: redactor.redact(&limit.text),
+                ..limit.clone()
+            })
+            .take_while(|limit| fits(limit.text.len()))
+            .collect();
         let rows: Vec<Row> = cards
             .iter()
             .filter_map(|(_, id, dir)| row(id, dir, &people, redactor))
@@ -246,7 +268,7 @@ pub(crate) fn publish(
             .map(|line| redactor.redact(&line))
             .take_while(|line| fits(line.len()))
             .collect();
-        json!({"cards": rows, "serves": serves, "lessons": lessons})
+        json!({"cards": rows, "serves": serves, "lessons": lessons, "limits": limits})
     };
     let boards: BTreeMap<&str, _> = peers(&friends)
         .flat_map(|peer| {
@@ -295,6 +317,7 @@ pub(crate) fn boards(view: &View<'_>) -> Vec<Board> {
             // One that has none, or an older peer, sends none.
             serves: serde_json::from_value(sent.board["serves"].take()).unwrap_or_default(),
             lessons: serde_json::from_value(sent.board["lessons"].take()).unwrap_or_default(),
+            rulings: serde_json::from_value(sent.board["limits"].take()).unwrap_or_default(),
         };
         if let Some(other) = newest.remove(&peer.id) {
             let heard_ms = board.heard_ms.max(other.heard_ms);
