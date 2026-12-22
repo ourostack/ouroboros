@@ -210,6 +210,31 @@ fn a_dark_peer_wakes_the_agent_once_and_its_return_is_heard() {
 }
 
 #[test]
+fn a_peer_whose_senses_outlive_its_daemon_is_dark() {
+    let dir = tempfile::tempdir().unwrap();
+    let list = json!([{"name": "Slugger", "did": "did:key:a", "url": "http://127.0.0.1:9"}]);
+    let daemon = a2a_daemon(dir.path(), list);
+    let lines: Vec<String> = (0..=DARK_AFTER)
+        .flat_map(|n| {
+            let ouro = json!({"machine": "slugger-mac", "daemonAnswers": n == DARK_AFTER});
+            let url = serve_once(json!({"did": "did:key:a", "metadata": {"ouro": ouro}}));
+            let probe = |peer: &Peer| {
+                probe_card(&Peer {
+                    card_url: url.clone(),
+                    ..peer.clone()
+                })
+            };
+            check(&daemon, &probe).unwrap()
+        })
+        .collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[0].starts_with("a2a Slugger dark"), "{lines:?}");
+    assert!(lines[1].starts_with("a2a Slugger back"), "{lines:?}");
+    let tasks = daemon.arc_store().unwrap().list_scheduled_tasks().unwrap();
+    assert!(tasks[0].prompt.contains("its daemon does not"));
+}
+
+#[test]
 fn a_dark_peer_behind_a_proxy_is_named_by_its_last_card() {
     let dir = tempfile::tempdir().unwrap();
     let proxied = json!([{"name": "Slugger", "did": "did:key:a", "url": "http://127.0.0.1:18922"}]);

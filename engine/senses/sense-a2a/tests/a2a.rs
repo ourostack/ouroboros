@@ -273,6 +273,7 @@ fn a2a_sense_http_edge_hardening_signed_roundtrip_and_relay_fallback() {
         json!({
             "machineId": ouro_sense_sdk::read_local_machine_id(),
             "machine": ouro_sense_sdk::read_local_machine_name(),
+            "daemonAnswers": true,
         })
     );
 
