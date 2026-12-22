@@ -74,6 +74,6 @@ export function keychainRefused(name: string): CliErrorCard {
   return {
     code: "keychain-refused",
     means: `ouro ${name} got as far as this computer's keychain, which refused it; the message says what blocked it and why.`,
-    fix: "Run the same command in a terminal on this computer, outside any sandbox, with its owner logged in.",
+    fix: "Run ouro vault unlock in a terminal on this computer, outside any sandbox, with its owner logged in. A vault this command just made is already there.",
   }
 }
