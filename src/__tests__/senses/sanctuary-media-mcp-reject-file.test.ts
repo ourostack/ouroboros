@@ -155,6 +155,15 @@ describe("media MCP: media_blocklist reject_file", () => {
     expect(out.next_step).toMatch(/new search was started/u)
   })
 
+  it("does not search again for a film that is not out on digital yet", async () => {
+    radarr.movie = { ...radarr.movie, isAvailable: false } as any
+    const out = await mod.mediaBlocklist({ kind: "movie", service_id: 313, action: "reject_file", owner_words: OWNER, research: true })
+    expect(out.result).toBe("rejected")
+    expect(out.steps).toContainEqual({ step: "search again", ok: true, detail: expect.stringMatching(/^not searched: .*not out on digital yet/u) })
+    expect(out.next_step).toMatch(/not out on digital yet/u)
+    expect(calls.some((c) => c.url.endsWith("/command"))).toBe(false)
+  })
+
   it("deletes a file no grab produced, and says there was no release to blocklist", async () => {
     radarr.history = []
     const out = await mod.mediaBlocklist({ kind: "movie", service_id: 313, action: "reject_file", owner_words: OWNER })

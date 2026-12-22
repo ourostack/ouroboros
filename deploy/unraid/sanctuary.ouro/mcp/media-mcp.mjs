@@ -848,6 +848,7 @@ async function mediaDiagnoseAndFix(a) {
   if (!svcId) return { action, result: "manual_required", before, after: null, human_action_required: true,
                        human_action_reason: "This request is not yet mapped into Sonarr/Radarr, so no search can be triggered." }
 
+  const early = action === "force_import_scan" ? null : await notOutYet(kind, svcId)
   let commanded = null
   if (action === "rescan" || action === "enable_monitoring" || action === "force_import_scan") {
     if (action === "enable_monitoring") {
@@ -857,7 +858,7 @@ async function mediaDiagnoseAndFix(a) {
     const cmd = kind === "series"
       ? (action === "force_import_scan" ? { name: "RescanSeries", seriesId: svcId } : { name: "SeriesSearch", seriesId: svcId })
       : (action === "force_import_scan" ? { name: "RescanMovie", movieIds: [svcId] } : { name: "MoviesSearch", movieIds: [svcId] })
-    commanded = kind === "series" ? await sonarr("/command", { method: "POST", body: cmd }) : await radarr("/command", { method: "POST", body: cmd })
+    if (!early) commanded = kind === "series" ? await sonarr("/command", { method: "POST", body: cmd }) : await radarr("/command", { method: "POST", body: cmd })
   } else if (action === "blocklist_and_research") {
     // Removing with blocklist=true is what stops the same dead release being
     // grabbed straight back. The search that follows is then free to pick a
@@ -873,10 +874,14 @@ async function mediaDiagnoseAndFix(a) {
       await client(`/queue/${item.queue_id}`, { method: "DELETE", query: { removeFromClient: true, blocklist: true, skipRedownload: true } })
     }
     const cmd = kind === "series" ? { name: "SeriesSearch", seriesId: svcId } : { name: "MoviesSearch", movieIds: [svcId] }
-    commanded = kind === "series" ? await sonarr("/command", { method: "POST", body: cmd }) : await radarr("/command", { method: "POST", body: cmd })
+    if (!early) commanded = kind === "series" ? await sonarr("/command", { method: "POST", body: cmd }) : await radarr("/command", { method: "POST", body: cmd })
   } else {
     return { action, result: "unsupported_action", before, after: null, human_action_required: true,
              human_action_reason: `Action "${action}" is not implemented. Supported: rescan, enable_monitoring, force_import_scan, blocklist_and_research, report_only.` }
+  }
+
+  if (early) {
+    return { action, dry_run: false, result: "not_out_yet", not_out_yet: early, before: { diagnosis: before.diagnosis }, human_action_required: false, human_action_reason: null }
   }
 
   await new Promise((r) => setTimeout(r, 12_000))
@@ -1104,6 +1109,18 @@ export async function mediaQueue(a) {
   }
 }
 
+// Radarr treats a search started over its API as a person's own and skips Minimum Availability for it. For a film still
+// only in cinemas every match is a fake or a cinema recording, so each search here asks first (2026-12-22: Avengers: Doomsday).
+async function notOutYet(kind, serviceId) {
+  if (kind !== "movie") return null
+  const m = await radarr(`/movie/${serviceId}`).catch(() => null) // unreadable: carry on as if it is out
+  if (m?.isAvailable !== false) return null
+  const day = (d) => (typeof d === "string" ? d.slice(0, 10) : null)
+  const digital = day(m.digitalRelease)
+  return { in_cinemas: day(m.inCinemas), digital_release: digital,
+           message: `It is not out on digital yet${digital ? ` (digital release ${digital})` : ""}, so anything offered now is a fake or a cinema recording. It stays wanted, and Radarr grabs it when it is out.` }
+}
+
 async function runSearch(kind, serviceId) {
   const body = kind === "series" ? { name: "SeriesSearch", seriesId: serviceId } : { name: "MoviesSearch", movieIds: [serviceId] }
   const c = await arrFor(kind)("/command", { method: "POST", body })
@@ -1115,8 +1132,13 @@ export async function mediaSearchNow(a) {
   const found = await resolveLibraryItem(a)
   if (!found.item) return { result: found.result, kind: a.kind, candidates: found.candidates }
   const { item } = found
-  const command = await runSearch(a.kind, item.id)
+  const early = await notOutYet(a.kind, item.id)
+  const command = early ? null : await runSearch(a.kind, item.id)
   const queue = queueReport(await itemQueue(a.kind, item.id), a.kind)
+  if (early) {
+    const { message, ...dates } = early
+    return { result: "not_out_yet", kind: a.kind, service_id: item.id, title: item.title, ...dates, queue, summary: `No search was started for ${item.title}. ${message}` }
+  }
   const rows = queue.length
   const summary = `${a.kind === "series" ? "Sonarr" : "Radarr"} started a search for ${item.title}; ${rows === 0 ? "nothing is downloading for it yet" : `${rows} download${rows === 1 ? " is" : "s are"} in its queue`}.`
   return { result: "search_started", kind: a.kind, service_id: item.id, title: item.title, command, queue, summary }
@@ -1196,9 +1218,10 @@ export async function mediaBlocklistStalled(a) {
       else failed.push({ queue_id: row.id, error: e.message })
     }
   }
-  const command = a.research === false ? null : await runSearch(a.kind, serviceId)
-  return { result: failed.length ? "partly_removed" : "removed", removed, ...(failed.length ? { failed } : {}), ...(kept.length ? { kept } : {}), ...(goAhead ? { removed_on_go_ahead: goAhead } : {}), command,
-           summary: `Removed and blocklisted ${removed.length} download${removed.length === 1 ? "" : "s"}; monitoring is unchanged. ${command ? "A new search started: check media_queue in a few minutes for the new grab, or none if no release is left." : "No new search was started (research false)."}`,
+  const early = a.research === false ? null : await notOutYet(a.kind, serviceId)
+  const command = a.research === false || early ? null : await runSearch(a.kind, serviceId)
+  return { result: failed.length ? "partly_removed" : "removed", removed, ...(failed.length ? { failed } : {}), ...(kept.length ? { kept } : {}), ...(goAhead ? { removed_on_go_ahead: goAhead } : {}), command, ...(early ? { not_out_yet: early } : {}),
+           summary: `Removed and blocklisted ${removed.length} download${removed.length === 1 ? "" : "s"}; monitoring is unchanged. ${command ? "A new search started: check media_queue in a few minutes for the new grab, or none if no release is left." : early ? `No new search was started. ${early.message}` : "No new search was started (research false)."}`,
            queue: queueReport(await itemQueue(a.kind, serviceId), a.kind) }
 }
 
@@ -1350,6 +1373,7 @@ export async function mediaReleaseSearch(a) {
   if (!kindOk(a)) return invalidKind()
   if (a.service_id === undefined || a.service_id === null) return { result: "service_id_required" }
   const serviceId = Number(a.service_id)
+  const early = await notOutYet(a.kind, serviceId)
   let raw = []
   if (a.kind === "movie") {
     raw = await radarr("/release", { query: { movieId: serviceId }, timeoutMs: SEARCH_TIMEOUT_MS })
@@ -1377,7 +1401,7 @@ export async function mediaReleaseSearch(a) {
     cacheRelease(`${a.kind}:${r.guid}`, { ...r, service_id: serviceId, season_number: a.season_number ?? null,
       quality_raw: source?.quality ?? null, languages_raw: source?.languages ?? null })
   }
-  return { kind: a.kind, service_id: serviceId, total_found: total, matched: rows.length, releases: rows.slice(0, limit) }
+  return { kind: a.kind, service_id: serviceId, ...(early ? { not_out_yet: early } : {}), total_found: total, matched: rows.length, releases: rows.slice(0, limit) }
 }
 
 export async function mediaReleaseGrab(a) {
@@ -1586,8 +1610,14 @@ async function rejectFile(a) {
     await step("keep monitored", () => sonarr("/episode/monitor", { method: "PUT", body: { episodeIds, monitored: true } })
       .then(() => (wereOff.length ? `episodes monitored; turned on for ${wereOff.join(", ")}, which were off` : "episodes monitored")))
   }
+  let early = null
   if (a.research === true) {
-    await step("search again", () => arr("/command", { method: "POST", body: kind === "movie" ? { name: "MoviesSearch", movieIds: [serviceId] } : { name: "EpisodeSearch", episodeIds } }).then((c) => `command ${c?.id ?? "queued"}`))
+    await step("search again", async () => {
+      early = await notOutYet(kind, serviceId)
+      if (early) return `not searched: ${early.message}`
+      const c = await arr("/command", { method: "POST", body: kind === "movie" ? { name: "MoviesSearch", movieIds: [serviceId] } : { name: "EpisodeSearch", episodeIds } })
+      return `command ${c?.id ?? "queued"}`
+    })
   }
 
   const auditError = auditQualityChange({ at: new Date().toISOString(), tool: "media_blocklist", action: "reject_file", kind, service_id: serviceId, title,
@@ -1599,7 +1629,7 @@ async function rejectFile(a) {
     : []
   // Read back what the house now says, rather than trusting the calls above. A failed read-back is reported, not thrown: the changes above happened.
   try {
-    return { ...(await readBackRejection({ a, kind, serviceId, arr, plan, grabIds, episodeIds, steps, setting, title })),
+    return { ...(await readBackRejection({ a, kind, serviceId, arr, plan, grabIds, episodeIds, steps, setting, title, early })),
       ...(alsoFromRelease.length ? { also_from_this_release: { episode_ids: alsoFromRelease, note: "These episodes came from the same release and keep their files; name them in episode_ids to remove them too." } } : {}),
       ...(auditError ? { audit_error: auditError } : {}) }
   } catch (e) {
@@ -1609,7 +1639,7 @@ async function rejectFile(a) {
   }
 }
 
-async function readBackRejection({ a, kind, serviceId, arr, plan, grabIds, episodeIds, steps, setting, title }) {
+async function readBackRejection({ a, kind, serviceId, arr, plan, grabIds, episodeIds, steps, setting, title, early }) {
   const blocklist = await itemBlocklist(kind, serviceId)
   const releases = new Set(plan.map((f) => looseTitle(f.grab?.release)).filter(Boolean))
   const queue = await arr("/queue", { query: kind === "movie" ? { movieIds: serviceId } : { seriesIds: serviceId } }).catch(() => null)
@@ -1637,7 +1667,7 @@ async function readBackRejection({ a, kind, serviceId, arr, plan, grabIds, episo
     ...(setting ? { redownload_setting: setting } : {}),
     ...(grabIds.length ? {} : { no_grab_found: "No grab in the history produced this file (imported by hand?), so there was no release to blocklist; the file was still deleted." }),
     owner_words_note: OWNER_WORDS_NOTE,
-    next_step: a.research === true ? "A new search was started; media_queue shows what it grabs."
+    next_step: early ? `No new search was started. ${early.message}` : a.research === true ? "A new search was started; media_queue shows what it grabs."
       : `It stays wanted and will be grabbed when a good release appears. Pass research: true to search now.${kind === "series" && !after.series_monitored ? " The series itself is not monitored, so Sonarr will not look on its own; media_monitor can change that." : ""}`,
   }
 }
@@ -2458,7 +2488,7 @@ const TOOL_LIST = [
   },
   {
     name: "media_search_now",
-    description: "Asks Sonarr or Radarr to search again for a series or movie already in the library (by service_id, tmdb_id or title) and returns what it started and the item's queue.",
+    description: "Asks Sonarr or Radarr to search again for a series or movie already in the library (by service_id, tmdb_id or title) and returns what it started and the item's queue. A film not out on digital yet is not searched for (result not_out_yet, with its dates): it stays wanted and Radarr grabs it when it is out.",
     inputSchema: { type: "object", properties: {
       kind: { type: "string", enum: ["series", "movie"] },
       service_id: { type: "number", description: "Sonarr series id or Radarr movie id." },

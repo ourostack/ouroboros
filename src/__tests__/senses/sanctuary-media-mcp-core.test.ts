@@ -258,6 +258,8 @@ describe("media MCP — search_now and blocklist_stalled", () => {
       if (url.includes("/movie/lookup")) return json(lookups.movie)
       if (url.startsWith("http://jellyfin/Items")) return json({ Items: jellyfinItems })
       if (url.includes("/api/v3/series")) return json(series)
+      const oneMovie = /\/api\/v3\/movie\/(\d+)$/u.exec(url)
+      if (oneMovie) return json(movies.find((m) => m.id === Number(oneMovie[1])))
       if (url.includes("/api/v3/movie")) return json(movies)
       if (url.includes("/api/v3/queue/") && method === "DELETE") {
         const status = deleteStatus[Number(url.split("/queue/")[1].split("?")[0])] ?? 204
@@ -311,6 +313,41 @@ describe("media MCP — search_now and blocklist_stalled", () => {
     const out = await mod.mediaSearchNow({ kind: "movie", title: "Autumn in New York" })
     expect(commands()[0]).toMatchObject({ url: "http://radarr/api/v3/command", body: { name: "MoviesSearch", movieIds: [3] } })
     expect(out.service_id).toBe(3)
+  })
+
+  // Live 2026-12-17 to 22: Radarr skips Minimum Availability for a search started over its API, so a daily search
+  // kept grabbing a fake of a film that was only in cinemas.
+  describe("a film that is not out on digital yet", () => {
+    beforeEach(() => { movies = [{ id: 3, title: "Avengers: Doomsday", year: 2026, tmdbId: 5, isAvailable: false, inCinemas: "2026-12-15T00:00:00Z" }] })
+
+    it("is not searched for, and the reply says why", async () => {
+      const out = await mod.mediaSearchNow({ kind: "movie", service_id: 3 })
+      expect(out).toMatchObject({ result: "not_out_yet", service_id: 3, in_cinemas: "2026-12-15", digital_release: null, queue: [] })
+      expect(out.summary).toMatch(/not out on digital yet.*Radarr grabs it when it is/u)
+      expect(commands()).toEqual([])
+    })
+
+    it("gives the digital date when Radarr has one", async () => {
+      movies[0].digitalRelease = "2027-02-20T00:00:00Z"
+      const out = await mod.mediaSearchNow({ kind: "movie", service_id: 3 })
+      expect(out).toMatchObject({ digital_release: "2027-02-20" })
+      expect(out.summary).toContain("(digital release 2027-02-20)")
+    })
+
+    it("still has a stalled download cleared, without a new search", async () => {
+      queues.radarr = [stalledRow(1)]
+      const out = await mod.mediaBlocklistStalled({ kind: "movie", service_id: 3 })
+      expect(out).toMatchObject({ result: "removed", removed: [1], command: null, not_out_yet: { in_cinemas: "2026-12-15" } })
+      expect(out.summary).toMatch(/not out on digital yet/u)
+      expect(commands()).toEqual([])
+    })
+
+    it("is flagged in a release search, whose results can only be fakes or cinema recordings", async () => {
+      const base = (globalThis as any).fetch
+      vi.stubGlobal("fetch", async (url: string, init: any) => (url.includes("/api/v3/release") ? json([{ guid: "g", indexerId: 1, title: "Avengers Doomsday 2026 1080p WEB h264 GRP" }]) : base(url, init)))
+      const out = await mod.mediaReleaseSearch({ kind: "movie", service_id: 3 })
+      expect(out).toMatchObject({ total_found: 1, not_out_yet: { in_cinemas: "2026-12-15", message: expect.stringMatching(/fake/u) } })
+    })
   })
 
   describe("media_queue (read-only)", () => {
