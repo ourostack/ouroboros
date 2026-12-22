@@ -514,22 +514,23 @@ export function beginDockerManAuthorityHandoff(plan, options = {}) {
   return writeAuthorityHandoff(current, { plan, state: "installing", completed: [], rollbackCompleted: [], cancelled: [], pending: null }, state).authority
 }
 
-async function withAuthorityLease(options, work) {
+async function besideNoOlderWork(options, work) {
   const state = paths(options)
   validateParents(state)
-  const withLease = options.withLease ?? (await import("../../dist/mind/session-transaction.js")).withSessionTurnLease
-  return withLease(state.journalPath, () => work(state), { timeoutMs: 0, confinementRoot: state.journalParent })
+  const refuseBesideOlderWork = options.refuseBesideOlderWork ?? (await import("../../dist/heart/daemon/sanctuary-root-work.js")).refuseBesideOlderSanctuaryRootWork
+  refuseBesideOlderWork()
+  return work(state)
 }
 
 export async function runDockerManAuthorityEffect(name, effect, options = {}) {
-  return withAuthorityLease(options, (state) => runAuthorityEffectLocked(name, effect, state))
+  return besideNoOlderWork(options, (state) => applyAuthorityEffect(name, effect, state))
 }
 
 export async function beginDockerManAuthorityRollback(readback, options = {}) {
-  return withAuthorityLease(options, (state) => beginAuthorityRollbackLocked(readback, state))
+  return besideNoOlderWork(options, (state) => beginAuthorityRollback(readback, state))
 }
 
-async function beginAuthorityRollbackLocked(readback, state) {
+async function beginAuthorityRollback(readback, state) {
     const current = readJournal(state)
     if (!current?.authority) throw new Error("authority handoff is absent")
     const handoff = current.authority
@@ -546,7 +547,7 @@ async function beginAuthorityRollbackLocked(readback, state) {
     }, state).authority
 }
 
-async function runAuthorityEffectLocked(name, effect, state) {
+async function applyAuthorityEffect(name, effect, state) {
   let current = readJournal(state)
   if (!current?.authority) throw new Error("authority handoff is absent")
   assertJellyfinUnchanged(current.jellyfin)
@@ -702,7 +703,7 @@ async function runRootLifecycle(operation, options) {
     "authority-restore": AUTHORITY_ROLLBACK_STEPS.slice(6).map((step) => `rollback:${step}`),
   }[operation]
   if (!selected) throw new Error("authority lifecycle operation is invalid")
-  return withAuthorityLease(options, async (state) => {
+  return besideNoOlderWork(options, async (state) => {
   let record = readJournal(state)
   if (!record) throw new Error("authority lifecycle requires the prepared deployment transaction")
   const RootLifecycle = options.RootLifecycle ?? (await import("../../dist/heart/daemon/sanctuary-authority-root-lifecycle.js")).SanctuaryAuthorityRootLifecycle
@@ -714,7 +715,7 @@ async function runRootLifecycle(operation, options) {
   if (operation === "authority-restore" && record.authority.rollbackCompleted.length < 6) throw new Error("authority retirement must finish before resident restoration")
   if (operation === "authority-retire") {
     const pending = record.authority.pending
-    await beginAuthorityRollbackLocked(pending ? lifecycle.effect(pending.step).readback : null, state)
+    await beginAuthorityRollback(pending ? lifecycle.effect(pending.step).readback : null, state)
   }
   for (const name of selected) {
     const rollback = name.startsWith("rollback:")
@@ -724,7 +725,7 @@ async function runRootLifecycle(operation, options) {
     // steps (a frozen resident becomes running). Recheck the next real boundary,
     // never replay earlier physical work merely to reproduce a historical hash.
     if (current[rollback ? "rollbackCompleted" : "completed"].some((entry) => entry.step === step)) continue
-    await runAuthorityEffectLocked(name, lifecycle.effect(name), state)
+    await applyAuthorityEffect(name, lifecycle.effect(name), state)
   }
   return readJournal(state).authority
   })

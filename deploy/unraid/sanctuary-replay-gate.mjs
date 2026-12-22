@@ -2766,13 +2766,13 @@ function hostWork(argv) {
  * The oldest other upgrade, rollback or gate that started before this one, or null. Two gates at once would close each
  * other's window and judge each other's traffic, so of two that start together the older goes on and the younger stops
  * before it changes anything. A process belongs to the work that started it (an upgrade's gate is as old as its upgrade).
- * Read from /proc, so a dead process holds nobody up.
+ * Read from /proc, so a dead process holds nobody up. Only this user's processes count, so nothing in a container can pose as one.
  */
 export function olderWork({ proc = "/proc", pid = process.pid } = {}) {
   const read = (id) => {
     try {
       const what = hostWork(readFileSync(`${proc}/${id}/cmdline`, "utf8").split("\0"))
-      if (!what) return null
+      if (!what || statSync(`${proc}/${id}`).uid !== process.getuid()) return null
       // The parent and the start time are fields 4 and 22 of stat. The command name before them may hold spaces, so count from its closing bracket.
       const stat = readFileSync(`${proc}/${id}/stat`, "utf8")
       const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ")

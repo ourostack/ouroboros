@@ -4,7 +4,7 @@ import * as os from "node:os"
 import * as path from "node:path"
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest"
 import { BUTLER_RENAME_PREDECESSOR_MARKERS, SANCTUARY_KEEPER_BOOT_LINES, SanctuaryAuthorityRootLifecycle, predecessorExpectsPsycheMount, predecessorHasBundleSync, recordSanctuaryRootLifecycleFailure, runSanctuaryAuthorityRootCli, sanctuaryRootLifecycleFailureText } from "../../../heart/daemon/sanctuary-authority-root-lifecycle"
-import { withSessionTurnLease } from "../../../mind/session-transaction"
+import * as rootWork from "../../../heart/daemon/sanctuary-root-work"
 import { createLogger, type LogEvent } from "../../../nerves"
 import { setRuntimeLogger } from "../../../nerves/runtime"
 
@@ -100,7 +100,7 @@ async function transactionOptionsFor(f: ReturnType<typeof fixture>) {
   const module = await import("../../../../deploy/unraid/docker-man-template-transaction.mjs")
   const journalPath = f.p("/boot/config/custom/ouro-butler/docker-man-template-transaction.json")
   const targetPath = f.p("/boot/config/plugins/dockerMan/templates-user/my-ouro-butler.xml")
-  const options = { targetPath, journalPath, expectedUid: process.getuid!(), expectedGid: process.getgid!(), withLease: withSessionTurnLease, RootLifecycle: SanctuaryAuthorityRootLifecycle, rootLifecycleOptions: f.rootOptions }
+  const options = { targetPath, journalPath, expectedUid: process.getuid!(), expectedGid: process.getgid!(), refuseBesideOlderWork: () => undefined, RootLifecycle: SanctuaryAuthorityRootLifecycle, rootLifecycleOptions: f.rootOptions }
   return { module, options, journalPath }
 }
 function resignTransactionJournal(journalPath: string): void {
@@ -125,7 +125,6 @@ function snapshotDirectory(root: string): DirectorySnapshot {
   const files: DirectorySnapshot["files"] = []
   const walk = (dir: string) => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      if (entry.name.endsWith(".turn.lock") || entry.name.endsWith(".turn.lock-journal")) continue
       const full = path.join(dir, entry.name)
       const rel = full.slice(root.length)
       const stat = fs.lstatSync(full)
@@ -307,8 +306,6 @@ describe("fixed root installation effects", () => {
     await f.lifecycle.effect("rollback:freeze-resident").apply()
     expect(fsControl.fsyncCalls).toBeGreaterThan(afterWrites)
     expect(fs.existsSync(f.p(`${rootPath}/activation.json`))).toBe(false)
-    await withSessionTurnLease(f.p(`${rootPath}/real-lease.json`), () => undefined, { timeoutMs: 0 })
-    expect(fs.existsSync(f.p(`${rootPath}/real-lease.json.turn.lock`))).toBe(true)
   })
 
   it("refreshes only explicitly reviewed execution pins and preserves authority, cursor and owner state", async () => {
@@ -575,12 +572,11 @@ describe("fixed root installation effects", () => {
       else process.env.OURO_AUTHORITY_REMOVE_INTERLOCK = previous
     }
   })
-  it("fences boot under the existing deployment lease and constructs the root default owner only with an activation", async () => {
+  it("refuses a boot or repin beside older root work, and constructs the root default owner only with an activation", async () => {
     const f = fixture()
-    const sessions = await import("../../../mind/session-transaction")
     const boot = vi.spyOn(SanctuaryAuthorityRootLifecycle.prototype, "boot").mockResolvedValue(true)
     const repin = vi.spyOn(SanctuaryAuthorityRootLifecycle.prototype, "repinExecution").mockImplementation(() => undefined)
-    vi.spyOn(sessions, "withSessionTurnLease").mockImplementation(async (_file, work) => work({} as never))
+    const refuse = vi.spyOn(rootWork, "refuseBesideOlderSanctuaryRootWork").mockImplementation(() => undefined)
     vi.spyOn(process, "getuid").mockReturnValue(0)
     vi.spyOn(process, "getgid").mockReturnValue(0)
     const exists = fs.existsSync
@@ -604,7 +600,11 @@ describe("fixed root installation effects", () => {
     await runSanctuaryAuthorityRootCli(["repin-execution", digest("prlimit"), digest("setsid")], write)
     expect(repin).toHaveBeenCalledWith(digest("prlimit"), digest("setsid"))
     expect(write).toHaveBeenCalledWith('{"repinned":true,"gatewayRestartRequired":true}\n')
-    expect(sessions.withSessionTurnLease).toHaveBeenCalledWith("/boot/config/custom/ouro-butler/docker-man-template-transaction.json", expect.any(Function), { timeoutMs: 0, confinementRoot: "/boot/config/custom/ouro-butler" })
+    refuse.mockImplementation(() => { throw new Error("an upgrade is already running") })
+    await expect(runSanctuaryAuthorityRootCli(["boot"])).rejects.toThrow(/already running/u)
+    await expect(runSanctuaryAuthorityRootCli(["repin-execution", digest("prlimit"), digest("setsid")])).rejects.toThrow(/already running/u)
+    expect(boot).toHaveBeenCalledOnce()
+    expect(repin).toHaveBeenCalledOnce()
   })
   it("preserves unrelated running containers and refuses rollback before the token and health are restored", async () => {
     const f = await preparedFixture()
@@ -1471,9 +1471,9 @@ describe("fixed root installation effects", () => {
     f.write("/source/sanctuary.xml", `<?xml version="1.0"?>\n<Container version="2"><Name>ouro-butler</Name><Repository>ghcr.io/ourostack/ouroboros-butler:0.1.0-alpha.816</Repository><TemplateURL>https://raw.githubusercontent.com/ourostack/ouroboros/main/deploy/unraid/sanctuary.xml</TemplateURL><Icon>https://raw.githubusercontent.com/ourostack/ouroboros/main/assets/ouroboros.png</Icon><WebUI/><Config Target="/run/ouro-authority" Type="Path" Mode="ro">/run/ouro-authority</Config></Container>`)
     f.write("/boot/config/plugins/dockerMan/templates-user/my-ouro-butler.xml", "old-template")
     fs.mkdirSync(path.dirname(path.dirname(journalPath)), { recursive: true, mode: 0o700 })
-    const options = { targetPath, journalPath, expectedUid: process.getuid!(), expectedGid: process.getgid!(), withLease: withSessionTurnLease, RootLifecycle: SanctuaryAuthorityRootLifecycle, rootLifecycleOptions: f.rootOptions }
+    const options = { targetPath, journalPath, expectedUid: process.getuid!(), expectedGid: process.getgid!(), refuseBesideOlderWork: () => undefined, RootLifecycle: SanctuaryAuthorityRootLifecycle, rootLifecycleOptions: f.rootOptions }
     module.prepareDockerManTemplateTransaction({ ...f.transaction, sourceTemplatePath: f.p("/source/sanctuary.xml"), reviewedManifestDigest: digest("manifest"), canonicalVersionTag: "ghcr.io/ourostack/ouroboros-butler:0.1.0-alpha.816" }, options)
-    await expect(module.runDockerManTemplateTransactionCli(["authority-install"], { ...options, withLease: async () => { throw new Error("root driver busy") } }, () => undefined)).rejects.toThrow("root driver busy")
+    await expect(module.runDockerManTemplateTransactionCli(["authority-install"], { ...options, refuseBesideOlderWork: () => { throw new Error("root driver busy") } }, () => undefined)).rejects.toThrow("root driver busy")
     expect(JSON.parse(fs.readFileSync(journalPath, "utf8")).authority).toBeUndefined()
     // Missing human-entered token interrupts the concrete third effect. Its
     // pending intent, not a mock effect log, must survive for exact retry.
@@ -2306,12 +2306,11 @@ describe("in-place authority upgrade", () => {
     expect(fs.readFileSync(f.p("/boot/config/custom/ouro-authority/start.sh"), "utf8")).toBe(next("deploy/unraid/sanctuary-authority-service.sh"))
   })
 
-  it("dispatches upgrade and upgrade-rollback from the root CLI under a waiting deployment lease", async () => {
+  it("dispatches upgrade and upgrade-rollback from the root CLI once older root work has ended", async () => {
     const f = fixture()
-    const sessions = await import("../../../mind/session-transaction")
     const upgrade = vi.spyOn(SanctuaryAuthorityRootLifecycle.prototype, "upgrade").mockResolvedValue(undefined)
     const rollback = vi.spyOn(SanctuaryAuthorityRootLifecycle.prototype, "rollbackUpgrade").mockResolvedValue(true)
-    vi.spyOn(sessions, "withSessionTurnLease").mockImplementation(async (_file, work) => work({} as never))
+    const wait = vi.spyOn(rootWork, "waitForOlderSanctuaryRootWork").mockResolvedValue(undefined)
     vi.spyOn(process, "getuid").mockReturnValue(0)
     vi.spyOn(process, "getgid").mockReturnValue(0)
     for (const args of [["upgrade"], ["upgrade", digest("x")], ["upgrade", digest("x"), nextReference, "--fail-after"], ["upgrade", digest("x"), nextReference, "--other", "stop"], ["upgrade", digest("x"), nextReference, "--hold-commit", "extra"], ["upgrade-rollback", "extra"]]) await expect(runSanctuaryAuthorityRootCli(args)).rejects.toThrow(/Usage/u)
@@ -2339,7 +2338,14 @@ describe("in-place authority upgrade", () => {
     await runSanctuaryAuthorityRootCli(["upgrade-rollback"], write)
     expect(rollback).toHaveBeenCalledOnce()
     expect(write.mock.calls).toEqual([[`{"upgraded":"${nextReference}"}\n`], [`{"upgraded":"${nextReference}"}\n`], [`{"upgraded":"${nextReference}","held":true,"rollbackUndoes":"a rollback puts agent.json, state/attachments/recent.json, state/replay-client/provision.json, skills/*.md and house/HOUSE.md back as they were before the migrate, so edits made to them during the hold are lost"}\n`], ['{"rolledBack":true}\n']])
-    expect(sessions.withSessionTurnLease).toHaveBeenLastCalledWith("/boot/config/custom/ouro-butler/docker-man-template-transaction.json", expect.any(Function), { timeoutMs: 1_800_000, confinementRoot: "/boot/config/custom/ouro-butler" })
+    let ended = () => undefined as void
+    wait.mockReturnValue(new Promise<void>((resolve) => { ended = resolve }))
+    const waiting = runSanctuaryAuthorityRootCli(["upgrade-rollback"], write)
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(rollback).toHaveBeenCalledOnce()
+    ended()
+    await waiting
+    expect(rollback).toHaveBeenCalledTimes(2)
   })
 })
 
