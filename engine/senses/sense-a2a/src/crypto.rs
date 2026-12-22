@@ -11,6 +11,7 @@ use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sha2::Sha256;
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
@@ -351,8 +352,14 @@ fn scalarmult(secret: &[u8; 32], public: &[u8; 32]) -> Option<[u8; 32]> {
     shared.was_contributory().then(|| shared.to_bytes())
 }
 
-/// Sign-then-seal: attaches signed `binding: { to, kind, id }`, signs with Ed25519, and seals
-/// with ephemeral X25519 + BLAKE2b-256 + XChaCha20-Poly1305 to `recipient_x25519_public`.
+/// The id of `text` sent under `key`: the same for each try, so the peer takes only the first.
+/// Other words under the same key are another message and must never be dropped as a repeat.
+pub fn message_id(from_did: &str, recipient_did: &str, key: &str, text: &str) -> String {
+    let named = jcs_bytes(&json!([from_did, recipient_did, key, text]));
+    URL_SAFE_NO_PAD.encode(&Sha256::digest(named)[..16])
+}
+
+/// Seals an envelope under a new id of its own (see [`seal_envelope_as`]).
 pub fn seal_envelope(
     envelope: &Value,
     kind: FriendsKind,
@@ -360,19 +367,39 @@ pub fn seal_envelope(
     recipient_did: &str,
     recipient_x25519_public: &[u8; 32],
 ) -> Result<SealedEnvelope, String> {
+    let mut id = [0u8; 16];
+    getrandom::fill(&mut id).map_err(|e| format!("rng failed: {e}"))?;
+    let id = URL_SAFE_NO_PAD.encode(id);
+    seal_envelope_as(
+        envelope,
+        kind,
+        from,
+        recipient_did,
+        recipient_x25519_public,
+        &id,
+    )
+}
+
+/// Sign-then-seal: attaches signed `binding: { to, kind, id }`, signs with Ed25519, and seals
+/// with ephemeral X25519 + BLAKE2b-256 + XChaCha20-Poly1305 to `recipient_x25519_public`.
+pub fn seal_envelope_as(
+    envelope: &Value,
+    kind: FriendsKind,
+    from: &A2AIdentity,
+    recipient_did: &str,
+    recipient_x25519_public: &[u8; 32],
+    binding_id: &str,
+) -> Result<SealedEnvelope, String> {
     let Value::Object(fields) = envelope else {
         return Err("envelope must be a JSON object".into());
     };
     if fields.contains_key("binding") {
         return Err("`binding` is a reserved envelope field".into());
     }
-    let mut id_bytes = [0u8; 16];
     let mut eph_secret = Zeroizing::new([0u8; 32]);
     let mut nonce = [0u8; 24];
-    getrandom::fill(&mut id_bytes).map_err(|e| format!("rng failed: {e}"))?;
     getrandom::fill(&mut *eph_secret).map_err(|e| format!("rng failed: {e}"))?;
     getrandom::fill(&mut nonce).map_err(|e| format!("rng failed: {e}"))?;
-    let binding_id = URL_SAFE_NO_PAD.encode(id_bytes);
 
     let mut bound = fields.clone();
     bound.insert(

@@ -1,0 +1,1 @@
+An agent's A2A message that is sent again, because the first answer was lost or the agent restarted, reaches another v2 agent once. Its id is now built from its idempotency key and text, so the peer drops the repeat and the sender counts it as delivered. Until now each try had a new id, so the peer heard the message again.
