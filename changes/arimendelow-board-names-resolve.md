@@ -1,0 +1,3 @@
+- A session name on a v2 agent's now board always works in `peek_session` and `steer_session`, even when several sessions share it. It means the one newest on the board, never the session asking, and the result lists the others in `same_name`. It used to be refused as ambiguous.
+- Part of an id is enough when only one session has it: `doctor` finds `mcp:local:doctor`.
+- The list of closest sessions for a wrong name gives each name one line, with a count when several sessions share it, and leaves out sessions that share none of its words. When none shares any, it says so and lists the newest.

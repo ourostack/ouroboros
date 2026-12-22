@@ -552,6 +552,18 @@ impl ModelExecutor for Drafting {
     }
 }
 
+/// A [`Drafting`] model, what says it has started and what releases it.
+fn drafting() -> (Drafting, mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let model = Drafting {
+        started: Mutex::new(Some(started_tx)),
+        release: Mutex::new(release_rx),
+        seen: Mutex::new(Vec::new()),
+    };
+    (model, started_rx, release_tx)
+}
+
 #[test]
 fn the_owner_holds_a_groups_reply_from_their_own_chat() {
     let dir = tempfile::tempdir().unwrap();
@@ -570,13 +582,7 @@ fn the_owner_holds_a_groups_reply_from_their_own_chat() {
     );
     let group = format!("imessage:{GROUP}");
 
-    let (started_tx, started_rx) = mpsc::channel();
-    let (release_tx, release_rx) = mpsc::channel();
-    let drafting = Drafting {
-        started: Mutex::new(Some(started_tx)),
-        release: Mutex::new(release_rx),
-        seen: Mutex::new(Vec::new()),
-    };
+    let (drafting, started_rx, release_tx) = drafting();
     let one_to_one = Recording(Mutex::new(Vec::new()));
     std::thread::scope(|s| {
         let group_turn = s.spawn(|| {
@@ -639,7 +645,7 @@ fn steering_refuses_only_an_unknown_session_itself_a_blank_or_low_trust() {
         json!({"session": "imessage:g", "guidance": "skip"}),
     );
     assert!(
-        gone.contains("no session `imessage:g` has run") && !gone.contains("harness gap"),
+        gone.contains("no session is called `imessage:g`") && !gone.contains("harness gap"),
         "{gone}"
     );
     let me = run(
@@ -841,7 +847,7 @@ fn a_session_answers_to_its_board_name_and_a_wrong_name_gets_the_closest() {
     }
     let vague = peek("imessage").to_string();
     assert!(
-        vague.contains("no session `imessage` has run")
+        vague.contains("no session is called `imessage`; the closest")
             && vague.contains(&format!("- imessage chat with Pat ({id})"))
             && vague.contains(&format!("Book club\\\" (imessage:{GROUP})")),
         "{vague}"
@@ -867,21 +873,124 @@ fn a_session_answers_to_its_board_name_and_a_wrong_name_gets_the_closest() {
     assert!(sam.contains("no session"), "{sam}");
     assert_eq!(peek("IMESSAGE:unnamed")["session"], "imessage:unnamed");
 
-    // Pat writes from a second chat, so the name alone fits both.
-    inbound(&d, "A2", "chat-email", OWNER, None, "from my laptop");
-    let steer = |name: &str| {
+    let steer = |from: &str, name: &str| {
         let input = json!({"session": name, "guidance": "skip it"});
-        call(&d, "cli", "steer_session", input)
+        call(&d, from, "steer_session", input)
     };
-    let both = steer("imessage chat with Pat").to_string();
-    assert!(
-        both.contains("names 2 sessions")
-            && both.contains(&id)
-            && both.contains("imessage:chat-email"),
-        "{both}"
-    );
-    let club = steer("imessage group \"Book club\"");
+    let club = steer("cli", "imessage group \"Book club\"");
     assert_eq!(club["steered"], format!("imessage:{GROUP}"), "{club}");
+}
+
+#[test]
+fn a_name_two_chats_share_means_the_one_on_the_board() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    let (phone, email) = (format!("imessage:{OWNER_CHAT}"), "imessage:chat-email");
+    let said = |id: &str, conv: &str| {
+        clock.advance(MIN);
+        inbound(&d, id, conv, OWNER, None, &format!("to {conv}"));
+        delivered(&d, &format!("out:{id}"), conv, &format!("from {conv}"));
+    };
+    said("A1", OWNER_CHAT);
+    said("A2", "chat-email");
+    said("A3", OWNER_CHAT);
+    // Neither a message nobody answered nor a steer puts a chat on the board.
+    clock.advance(MIN);
+    inbound(&d, "A4", "chat-email", OWNER, None, "still there?");
+    let run = |from: &str, tool: &str, name: &str| {
+        let input = json!({"session": name, "guidance": "skip it", "limit": 1});
+        call(&d, from, tool, input)
+    };
+    run("cli", "steer_session", email);
+
+    let name = "imessage chat with Pat";
+    let peeked = run("cli", "peek_session", name);
+    assert_eq!(peeked["session"], phone, "{peeked}");
+    assert_eq!(peeked["same_name"], json!([email]), "{peeked}");
+    assert_eq!(
+        peeked["older"]["session"], phone,
+        "pages stay put: {peeked}"
+    );
+    let steered = run("cli", "steer_session", name);
+    assert_eq!(steered["steered"], phone, "{steered}");
+    assert_eq!(steered["same_name"], json!([email]), "{steered}");
+    // The board leaves the asker off, so from the phone's chat the name is the other one.
+    let steered = run(&phone, "steer_session", name);
+    assert_eq!(steered["steered"], email, "{steered}");
+    // The board names a chat that sent elsewhere too.
+    clock.advance(MIN);
+    let key = format!("tool:send_message:{email}:toolu_1:abcd");
+    delivered(&d, &key, GROUP, APOLOGY);
+    assert_eq!(run("cli", "peek_session", name)["session"], email);
+    // A turn already in flight when the asker started comes first.
+    let (first, first_started, first_release) = drafting();
+    std::thread::scope(|s| {
+        s.spawn(|| d.run_turn(&TurnRequest::new(&phone, "hi"), &first).unwrap());
+        first_started.recv_timeout(Duration::from_secs(30)).unwrap();
+        clock.advance(MIN);
+        let peeked = run("cli", "peek_session", name);
+        first_release.send(()).unwrap();
+        assert_eq!(peeked["session"], phone, "{peeked}");
+    });
+    // One that began after the asker was never on its board, so it can't take the name.
+    let (asker, asker_started, asker_release) = drafting();
+    let (late, late_started, late_release) = drafting();
+    let mut ask = TurnRequest::new(
+        "acp:fresh",
+        &format!("/tool peek_session {}", json!({"session": name})),
+    );
+    ask.trust = Trust::Family;
+    std::thread::scope(|s| {
+        let asking = s.spawn(|| d.run_turn(&ask, &asker).unwrap());
+        asker_started.recv_timeout(Duration::from_secs(30)).unwrap();
+        clock.advance(MIN);
+        s.spawn(|| d.run_turn(&TurnRequest::new(&phone, "hi"), &late).unwrap());
+        late_started.recv_timeout(Duration::from_secs(30)).unwrap();
+        asker_release.send(()).unwrap();
+        asking.join().unwrap();
+        late_release.send(()).unwrap();
+    });
+    let result = serde_json::to_string(&asker.seen.lock().unwrap()[1].messages).unwrap();
+    assert!(
+        result.contains(&format!("\\\"session\\\":\\\"{email}\\\"")),
+        "{result}"
+    );
+    // An id says which, with nothing to add.
+    assert!(run("cli", "peek_session", email).get("same_name").is_none());
+
+    let lost = run("cli", "peek_session", "chat with nobody");
+    let lost = lost.as_str().unwrap();
+    assert_eq!(lost.matches("chat with Pat").count(), 1, "{lost}");
+    assert!(lost.contains("and 1 more with that name"), "{lost}");
+}
+
+#[test]
+fn one_part_of_an_id_is_enough_when_only_one_session_has_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let d = Daemon::open(&root).unwrap();
+    for session in ["mcp:local:doctor", "mcp:local:other", "scheduled:doctors"] {
+        d.run_turn(&TurnRequest::new(session, "hi"), &SyntheticModel)
+            .unwrap();
+    }
+    let peek = |name: &str| call(&d, "cli", "peek_session", json!({"session": name}));
+    for name in ["doctor", "local:Doctor"] {
+        assert_eq!(peek(name)["session"], "mcp:local:doctor", "{name}");
+    }
+    let odd = peek("+").to_string();
+    assert!(odd.contains("or anything like it; the newest are"), "{odd}");
+    let shared = peek("local");
+    let shared = shared.as_str().unwrap();
+    assert!(
+        shared.contains("- mcp:local:doctor") && shared.contains("- mcp:local:other"),
+        "{shared}"
+    );
+    assert!(
+        !shared.contains("scheduled"),
+        "only what is close: {shared}"
+    );
 }
 
 #[test]
