@@ -23,7 +23,7 @@ All prompt constants and tool descriptors across `engine/crates/` were scanned:
   - `ouro-mind/src/compaction.rs`: `SUMMARY_SYSTEM` (`"Summarize ONLY the span"`) and `FLUSH_SYSTEM` (`"using ONLY your durable memory write tools"`) rewritten in plain, direct language while preserving the `"beforeTrim memory flush"` contract and required output sections verbatim.
 - **1a/1c/1d — Clean base instructions & no duplicated tool lists**:
   - `ouro-daemon/src/lib.rs`: `STATIC_INSTRUCTIONS` stays concise (one sentence), adds grounded verification ("inspect, act, and verify before reporting results"), lists zero hardcoded tool names, and contains no procedural scaffolding.
-  - `ouro-core/src/subagent.rs`: `subagent_spawn` tool description and schema properties concisely document the unhobbled defaults (`24` steps, `160000` tokens, `300000` ms) without duplicating tool inventories.
+  - `ouro-core/src/subagent.rs`: `subagent_spawn` tool description and schema properties say a child has no limit unless the parent sets one, without duplicating tool inventories.
   - `ouro-providers/src/failover.rs`: mid-stream continuation prompt verified plain and minimal.
 - **Group 3 — Security/trust/redaction boundaries preserved**:
   - Approval digest binding (`ouro-core/src/policy.rs`), trust ceiling clamping (`effective_trust`), `beforeTrim` tool allow-list (`BEFORE_TRIM_TOOLS`), secret redaction (`SecretRedactor`), and non-mutating bundle load diagnostics remain untouched and enforced in code, not prose.
@@ -34,8 +34,8 @@ All prompt constants and tool descriptors across `engine/crates/` were scanned:
 |---|---|---|
 | Default `TurnConfig` / `ModelRequest` `max_tokens` | `4,096` | `16,384` (clamped safely to catalog limit per model) |
 | Default context window (`gemini-4-neon` / unknown model) | `128,000` / `128,000` | `1,048,576` / `200,000` |
-| Sub-agent defaults (`max_steps` / `max_tokens` / `timeout_ms`) | `8` / `20,000` / `60,000` (`120,000` in tool) | `24` / `160,000` / `300,000` |
-| `LoopBreaker` defaults (`max_steps` / `repeat_limit` / `poll_limit`) | `40` / `4` / `3` | `100` / `5` / `8` |
+| Sub-agent defaults (`max_steps` / `max_tokens` / `timeout_ms`) | `8` / `20,000` / `60,000` (`120,000` in tool) | none unless the parent sets one |
+| `LoopBreaker` defaults (`max_steps` / `repeat_limit` / `poll_limit`) | `40` / `4` / `3` | no step limit / `5` / `8` |
 | Breakpoint 2 (tool sort) & Breakpoint 3 (conversation cache) in live turn loop | Discarded / absent | Active on every turn & step; stored `history.json` stays clean |
 | `python3 engine/tools/check-dag.py` | 22 crates acyclic | `dependency graph ok: 22 crates, acyclic, no forbidden edges` |
 | `cargo fmt --all --check` & `cargo clippy --workspace --all-targets --locked -- -D warnings` | — | Green (0 warnings) |

@@ -3390,6 +3390,24 @@ mod tests {
     }
 
     #[test]
+    fn a_sub_agent_that_stands_still_is_stopped_while_its_parent_waits() {
+        use crate::hands::tools::child_registry::ChildRegistry;
+        let dir = tempfile::tempdir().unwrap();
+        let (model, clock, daemon, server, _client) = stalled(dir.path());
+        let children = ChildRegistry::for_store(&daemon.arc_store().unwrap());
+        let child = CancelToken::new();
+        children.start("sub-1", "desk", child.clone(), json!({"id": "sub-1"}));
+        pass_minutes(&clock, &server, 15);
+        assert!(!child.is_cancelled());
+        pass_minutes(&clock, &server, 1);
+        assert!(child.is_cancelled());
+        model.go.store(true, Ordering::SeqCst);
+        until("the turn done", || {
+            server.state.turns.steps("desk").is_none()
+        });
+    }
+
+    #[test]
     fn cancel_stops_one_turn_keeps_why_and_names_the_others_running() {
         let dir = tempfile::tempdir().unwrap();
         let (_model, _clock, daemon, server, mut client) = stalled(dir.path());

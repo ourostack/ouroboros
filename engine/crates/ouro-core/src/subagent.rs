@@ -18,10 +18,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-/// Sensible default sub-agent budgets for modern long-horizon tasks.
-pub const DEFAULT_SUBAGENT_MAX_STEPS: u32 = 24;
-pub const DEFAULT_SUBAGENT_MAX_TOKENS: u64 = 160_000;
-pub const DEFAULT_SUBAGENT_TIMEOUT_MS: u64 = 300_000;
 /// How long one `subagent_wait` blocks by default, and at most.
 pub const DEFAULT_SUBAGENT_WAIT_MS: u64 = 300_000;
 pub const MAX_SUBAGENT_WAIT_MS: u64 = 600_000;
@@ -339,9 +335,11 @@ impl SubagentSpawner for LoopSubagentSpawner {
         cfg.session_id = format!("{}/{id}", parent.session_id);
         cfg.trust = parent.trust.min(self.rt.base.trust);
         cfg.subagent_depth = parent.subagent_depth + 1;
-        cfg.step_budget = Some(spec.max_steps);
-        cfg.token_budget = Some(spec.max_tokens);
-        cfg.deadline_ms = Some(self.rt.clock.now_ms().saturating_add(spec.timeout_ms));
+        cfg.step_budget = spec.max_steps;
+        cfg.token_budget = spec.max_tokens;
+        cfg.deadline_ms = spec
+            .timeout_ms
+            .map(|ms| self.rt.clock.now_ms().saturating_add(ms));
 
         let rt = self.rt.clone();
         let children = self.children.clone();
@@ -453,15 +451,9 @@ impl SubagentTools {
             max_steps: a
                 .get("max_steps")
                 .and_then(Value::as_u64)
-                .unwrap_or(u64::from(DEFAULT_SUBAGENT_MAX_STEPS)) as u32,
-            max_tokens: a
-                .get("max_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(DEFAULT_SUBAGENT_MAX_TOKENS),
-            timeout_ms: a
-                .get("timeout_ms")
-                .and_then(Value::as_u64)
-                .unwrap_or(DEFAULT_SUBAGENT_TIMEOUT_MS),
+                .map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
+            max_tokens: a.get("max_tokens").and_then(Value::as_u64),
+            timeout_ms: a.get("timeout_ms").and_then(Value::as_u64),
             sandbox_profile: a
                 .get("sandbox_profile")
                 .and_then(Value::as_str)
@@ -544,16 +536,16 @@ impl ToolExecutor for SubagentTools {
         let mut all = self.inner.descriptors();
         all.push(ToolDescriptor::new(
             "subagent_spawn",
-            "Start a child agent on a self-contained task, with its own history and bounded steps, tokens and time (defaults: 24 steps, 160000 tokens, 300000 ms). It can use your read-only tools, or exactly the tools allowed_tools names, which must be tools you hold. Returns the child's id at once; pass it to subagent_wait for the result.",
+            "Start a child agent on a self-contained task, with its own history. It runs until it is done, however long that takes, and is stopped only if it stands still or goes round in circles. It can use your read-only tools, or exactly the tools allowed_tools names, which must be tools you hold. Returns the child's id at once; pass it to subagent_wait for the result.",
             json!({
                 "type": "object",
                 "required": ["task"],
                 "properties": {
                     "task": {"type": "string", "description": "Self-contained objective for the sub-agent."},
                     "allowed_tools": {"type": "array", "items": {"type": "string"}, "description": "Names of your tools the child may use. Omit to grant all your read-only tools."},
-                    "max_steps": {"type": "integer", "description": "Maximum model steps (default 24)."},
-                    "max_tokens": {"type": "integer", "description": "Maximum combined input+output tokens (default 160000)."},
-                    "timeout_ms": {"type": "integer", "description": "Wall-clock timeout in milliseconds (default 300000)."},
+                    "max_steps": {"type": "integer", "description": "Most model steps it may take. Omit for no limit."},
+                    "max_tokens": {"type": "integer", "description": "Most input and output tokens it may use together. Omit for no limit."},
+                    "timeout_ms": {"type": "integer", "description": "Milliseconds it may run. Omit for no limit."},
                     "sandbox_profile": {"type": "string"}
                 }
             }),

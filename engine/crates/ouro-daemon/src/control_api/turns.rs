@@ -9,6 +9,7 @@
 
 use super::{ServerState, lock};
 use crate::Daemon;
+use crate::hands::tools::child_registry::{ChildRegistry, IdleMeter};
 use crate::imessage_health::{STOOD_STILL, STOPPED_ON_REQUEST};
 use ouro_core::CancelToken;
 use ouro_core::telemetry::{Level, TelemetryEvent};
@@ -21,8 +22,6 @@ use std::time::Duration;
 
 /// How often the running turns are looked at.
 pub(super) const SWEEP_EVERY: Duration = Duration::from_secs(5);
-/// The most idle time one look adds, so a Mac that slept does not wake to find its turns idle.
-const MAX_IDLE_STEP_MS: u64 = 60_000;
 const MINUTE_MS: u64 = 60_000;
 
 /// The turns the Control API is running, by canonical session, so
@@ -52,8 +51,7 @@ impl ApiTurns {
             key,
             state: Mutex::new(Progress {
                 client,
-                seen_ms: now_ms,
-                progress_ms: now_ms,
+                idle: IdleMeter::new(now_ms),
                 ..Progress::default()
             }),
         });
@@ -120,7 +118,7 @@ impl ApiTurns {
                     "session": run.session,
                     "transport": run.transport,
                     "running_ms": now_ms.saturating_sub(run.started_ms),
-                    "since_progress_ms": now_ms.saturating_sub(state.progress_ms),
+                    "since_progress_ms": now_ms.saturating_sub(state.idle.progress_ms),
                     "model_steps": state.steps,
                     "last_tool": state.tool,
                     "stopping_ms": state.stopped.as_ref().map(|s| now_ms.saturating_sub(s.at_ms)),
@@ -131,6 +129,7 @@ impl ApiTurns {
 }
 
 /// Stops each detached turn that has stood still for the bundle's limit, and tells the agent.
+/// A sub-agent that has stood as still is stopped too, whoever waits for it: its result says why.
 pub(super) fn sweep(state: &ServerState) {
     let now_ms = state.daemon.clock().now_ms();
     let limit = state
@@ -139,6 +138,14 @@ pub(super) fn sweep(state: &ServerState) {
         .agent
         .scheduler
         .detached_turn_idle_minutes;
+    if let Ok(arc) = state.daemon.arc_store() {
+        for id in ChildRegistry::for_store(&arc).stop_idle(limit, now_ms) {
+            state.daemon.telemetry_sink().emit(
+                TelemetryEvent::new("subagents", "subagent_stood_still", Level::Warn, now_ms)
+                    .attr("subagent_id", id),
+            );
+        }
+    }
     for run in state.turns.running() {
         let idle_ms = run.observe(now_ms);
         // One with no model step yet waits for its session, behind a turn that may be working.
@@ -185,11 +192,7 @@ struct Progress {
     tokens: Vec<CancelToken>,
     steps: u64,
     tool: Option<String>,
-    /// The tokens' beats at the last look, when that was, and when they last moved.
-    beats: u64,
-    seen_ms: u64,
-    progress_ms: u64,
-    idle_ms: u64,
+    idle: IdleMeter,
     stopped: Option<Stopped>,
 }
 
@@ -205,16 +208,7 @@ impl Running {
     fn observe(&self, now_ms: u64) -> u64 {
         let mut state = lock(&self.state);
         let beats = state.steps + state.tokens.iter().map(CancelToken::beats).sum::<u64>();
-        if beats == state.beats {
-            let since = now_ms.saturating_sub(state.seen_ms);
-            state.idle_ms += since.min(MAX_IDLE_STEP_MS);
-        } else {
-            state.beats = beats;
-            state.progress_ms = now_ms;
-            state.idle_ms = 0;
-        }
-        state.seen_ms = now_ms;
-        state.idle_ms
+        state.idle.observe(beats, now_ms)
     }
 
     /// Whether it has begun its first model step and nothing has stopped it.
