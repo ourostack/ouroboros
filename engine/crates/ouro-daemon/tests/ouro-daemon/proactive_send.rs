@@ -833,7 +833,7 @@ fn run_running_turn(stall: bool) -> Result<(), String> {
         .args([
             "--ignored",
             "--exact",
-            "running_turn_process",
+            "proactive_send::running_turn_process",
             "--nocapture",
         ])
         .current_dir(dir.path())
