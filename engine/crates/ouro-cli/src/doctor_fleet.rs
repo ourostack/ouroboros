@@ -616,21 +616,27 @@ mod tests {
         assert!(lines[0].says.starts_with("can't open"));
         let root = dir.path().join("me.ouro");
         std::fs::create_dir_all(root.join("psyche")).unwrap();
-        // One copy on purpose, so a healthy agent here reads green.
         std::fs::write(
             root.join("agent.json"),
             json!({"name": "me", "outward": {"provider": "synthetic", "model": "m"},
                    "inner": {"provider": "synthetic", "model": "m"},
-                   "senses": {"cli": {"enabled": true}}, "copies": false})
+                   "senses": {"cli": {"enabled": true}}})
             .to_string(),
         )
         .unwrap();
         std::fs::write(root.join("psyche/SOUL.md"), "hi").unwrap();
         m.bundle = Some(root.to_string_lossy().into_owned());
         let (out, text) = outcome(&[m], &[], None, Mode::default(), None);
-        assert!(!out.findings, "{text}");
-        assert_eq!(text.lines().next().unwrap(), "fleet: all 1 agents green");
+        // On one machine alone, its one red line is its copies.
+        assert!(out.findings, "{text}");
+        assert_eq!(text.lines().next().unwrap(), "fleet: 1 of 1 agents red");
         assert!(text.contains("  nobody  lanes   green"), "{text}");
+        let red: Vec<&str> = text.lines().filter(|l| l.contains("  red  ")).collect();
+        assert_eq!(red.len(), 1, "{text}");
+        assert!(
+            red[0].starts_with("  nobody  copies  red    `sync` is off"),
+            "{text}"
+        );
         assert_eq!(out.data.unwrap()["agents"][0]["where"], "local");
     }
 }

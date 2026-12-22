@@ -747,9 +747,37 @@ class HelperTests(unittest.TestCase):
                 (bundle / rel).write_text(text)
             self.assertEqual(li.effect_files(bundle, "a.txt"), ["top", "deep"])
 
+    def test_a_takeover_counts_late_by_the_unrounded_time(self) -> None:
+        self.assertTrue(li.finished_within(100.0, 340.0, 240.0))
+        # 240.04s rounds to 240.0, and is still late.
+        self.assertFalse(li.finished_within(100.0, 340.04, 240.0))
+        self.assertFalse(li.finished_within(100.0, 400.0, 240.0))
+
+    def test_one_effect_means_one_run_of_the_tool_in_the_whole_world(self) -> None:
+        self.assertTrue(li.one_effect({"first": [], "second": ["run 1 by second-copy"]},
+                                      "second-copy"))
+        repeated = {"first": [], "second": ["run 1 by second-copy", "run 2 by second-copy"]}
+        self.assertFalse(li.one_effect(repeated, "second-copy"), "a repeat on one machine")
+        both = {"first": ["run 1 by first-copy"], "second": ["run 1 by second-copy"]}
+        self.assertFalse(li.one_effect(both, "second-copy"), "a repeat on the other machine")
+        self.assertFalse(li.one_effect({"first": [], "second": []}, "second-copy"), "none at all")
+
+    def test_one_machine_waives_nothing_but_the_copies_line(self) -> None:
+        def run(exit: int, *red: str) -> Dict[str, Any]:
+            lines = [{"area": "lanes", "ok": True}]
+            lines += [{"area": a, "ok": False, "says": "`sync` is off in agent.json, so ..."}
+                      for a in red]
+            return {"exit": exit, "data": {"lines": lines}}
+
+        self.assertTrue(li.one_machine(run(li.DOCTOR_FINDINGS_EXIT, "copies")))
+        self.assertFalse(li.one_machine(run(li.DOCTOR_FINDINGS_EXIT, "copies", "a2a")))
+        self.assertFalse(li.one_machine(run(li.DOCTOR_FINDINGS_EXIT)))
+        self.assertFalse(li.one_machine(run(0, "copies")))
+        self.assertEqual(li.red_lines(run(li.DOCTOR_FINDINGS_EXIT, "copies", "a2a")),
+                         ["copies", "a2a"])
+
     def test_extra_senses_are_enabled_only_when_asked(self) -> None:
         self.assertEqual(set(li.agent_json(1)["senses"]), {"cli", "imessage"})
-        self.assertIs(li.agent_json(1)["copies"], False, "one machine, on purpose")
         senses = li.agent_json(1, (li.SECOND_SENSE,))["senses"]
         self.assertEqual(senses[li.SECOND_SENSE], {"enabled": True})
         self.assertEqual(senses["imessage"], {"enabled": True, "port": 1})

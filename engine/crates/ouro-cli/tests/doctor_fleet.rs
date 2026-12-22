@@ -37,12 +37,11 @@ fn all_checks_each_agent_where_it_lives() {
     assert!(text.contains("needs --all"), "{text}");
 
     let root = h.join("AgentBundles/here.ouro");
-    // One copy on purpose, so a healthy agent here reads all green.
     write(
         &root.join("agent.json"),
         &json!({"name": "here", "outward": {"provider": "synthetic", "model": "m1"},
                 "inner": {"provider": "synthetic", "model": "m1"},
-                "senses": {"cli": {"enabled": true}}, "copies": false})
+                "senses": {"cli": {"enabled": true}}})
         .to_string(),
     );
     write(&root.join("psyche/SOUL.md"), "I answer.");
@@ -54,9 +53,19 @@ fn all_checks_each_agent_where_it_lives() {
     let (code, text) = doctor(h, &["--all"]);
     assert_eq!(code, 3, "{text}");
     let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines[0], "fleet: 1 of 2 agents red");
+    // `here` runs on this one machine alone, so its copies line is its one red line.
+    assert_eq!(lines[0], "fleet: 2 of 2 agents red");
     assert!(
         lines.contains(&"  here  lanes   green  outward synthetic/m1, inner synthetic/m1"),
+        "{text}"
+    );
+    let here_red: Vec<&&str> = lines
+        .iter()
+        .filter(|l| l.starts_with("  here  ") && l.contains("  red  "))
+        .collect();
+    assert_eq!(here_red.len(), 1, "{text}");
+    assert!(
+        here_red[0].starts_with("  here  copies  red    `sync` is off"),
         "{text}"
     );
     assert!(
@@ -75,8 +84,9 @@ fn all_checks_each_agent_where_it_lives() {
     assert_eq!(code, 3, "{text}");
     assert!(text.starts_with("fleet: 1 of 1 agents red"), "{text}");
     let (code, text) = doctor(h, &["--agent", "here"]);
-    assert_eq!(code, 0, "{text}");
-    assert!(text.starts_with("here: all green"), "{text}");
+    assert_eq!(code, 3, "{text}");
+    assert!(text.starts_with("here: 1 red\n"), "{text}");
+    assert!(text.contains("\n  copies  red    `sync` is off"), "{text}");
 
     // --all --fix runs each agent's own `doctor --fix`: here, this binary on the bundle, which
     // makes its safe repairs and reports the same lines.
