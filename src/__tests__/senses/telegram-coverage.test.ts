@@ -46,8 +46,8 @@ vi.mock("../../senses/telegram-client", async (importActual) => ({
   sendTelegramText: mocks.sendTelegramText,
 }))
 
+import { createSabQueueProtectiveStateVerifier } from "../../products/butler-telegram"
 import {
-  createSabQueueProtectiveStateVerifier,
   createTelegramSenseApp,
   loadTelegramSenseCredentials,
   migrateTelegramFriendIdentity,

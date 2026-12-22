@@ -2,7 +2,7 @@ import { emitNervesEvent } from "../../nerves/runtime"
 import { readContainerRuntimePolicy } from "../daemon/container-runtime"
 import type { ToolDefinition } from "../../repertoire/tools-base"
 import type {
-  OuroProduct, ProductAcceptanceMarker, ProductEventSource, ProductNotice, ProductOwnerReply, ProductHabit, ProductSense, ProductSenseReadiness, ProductSenseReadinessInput, ProductSenses, ProductStatusInput,
+  OuroProduct, ProductAcceptanceMarker, ProductEventSource, ProductNotice, ProductOwnerReply, ProductHabit, ProductSense, ProductSenseReadiness, ProductSenseReadinessInput, ProductSenses, ProductStatusInput, ProductTelegramGateway, ProductTelegramGatewayInput,
   ProductToolSelectionInput, ProductTools, ProductTurnContracts, ProductTurnContractsInput, ProductTurnContext, ProductTurnContextInput,
 } from "./types"
 
@@ -298,6 +298,24 @@ export async function productSenseTurnContracts(sense: keyof ProductSenses, inpu
     return await own(input)
   } catch (error) {
     hookFailed(product!, "senses.turnContracts", input.agentName, error, "the product's turn contracts failed, so the turn fails")
+    throw error
+  }
+}
+
+/** Whether the product opens this agent's Telegram through a gateway of its own (J6), so core never looks for a bot token. */
+export function productOpensTelegramGateway(agentName: string): boolean {
+  return productFor(agentName)?.senses?.telegram?.openGateway !== undefined
+}
+
+/** The product's Telegram gateway for this agent (J6), or null when it opens none. A rejection fails the sense's start. */
+export async function productTelegramGateway(input: ProductTelegramGatewayInput): Promise<ProductTelegramGateway | null> {
+  const product = productFor(input.agentName)
+  const own = product?.senses?.telegram?.openGateway
+  if (!own) return null
+  try {
+    return await own(input)
+  } catch (error) {
+    hookFailed(product!, "senses.openGateway", input.agentName, error, "the product's Telegram gateway can't be opened, so the sense doesn't start")
     throw error
   }
 }

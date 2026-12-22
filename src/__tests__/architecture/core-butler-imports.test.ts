@@ -35,11 +35,9 @@ const ALLOWED: Record<string, readonly string[]> = {
   "senses/telegram": [
     "heart/butler-agent",
     "repertoire/tools-sanctuary-host",
-    "senses/sanctuary-authority-resident",
     "senses/sanctuary-grounding",
     "senses/sanctuary-interactive-control",
     "senses/sanctuary-runtime",
-    "senses/sanctuary-sab",
   ],
   "senses/telegram-authority-transport": [
     "heart/daemon/sanctuary-authority-codec",
