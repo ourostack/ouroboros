@@ -88,7 +88,9 @@ For `ourostack/ouroboros` release lookups, `update` uses `GITHUB_TOKEN` first, t
 
 ### Check what is running
 
-Restart the daemon and senses after installing. `ouro-v2 --version` identifies the CLI. `ouro-v2 status` and `ouro-v2 doctor` compare the running daemon with its launch file, the senses installed alongside it and the commits connected senses report. `data.build.sense_issues` in `--json` distinguishes an older installed file from a running sense that still needs a restart.
+After installing, run `ouro-v2 restart --agent <agent>`. It lets running turns finish, for up to 10 minutes, then reloads the daemon's LaunchAgent and those of its senses. Nothing is stopped unless `ouro-v2 up --check` says the daemon would start again. A launchd job outside the daemon does the restart and writes what it did to `state/restart.log`, so an agent can run it from its own shell once `shell.familyNetwork` in `agent.json` is `"loopback"` or `"allow"`, which lets that shell reach the daemon.
+
+`ouro-v2 --version` identifies the CLI. `ouro-v2 status` and `ouro-v2 doctor` compare the running daemon with its launch file, the senses installed alongside it and the commits connected senses report. `data.build.sense_issues` in `--json` distinguishes an older installed file from a running sense that still needs a restart.
 
 `doctor` flags off-main builds and older running code, naming commits it can prove are missing. A missing launch file or a daemon too old to identify its replacement shows as unverified. If neither release tags nor the last 64 first-parent commits establish which build is newer, compare them before restarting.
 
@@ -104,6 +106,7 @@ ouro-v2 auth --bundle ~/AgentBundles/<agent>.ouro --provider anthropic --check -
 ouro-v2 up --bundle ~/AgentBundles/<agent>.ouro --json
 ouro-v2 status --bundle ~/AgentBundles/<agent>.ouro --json
 ouro-v2 run-turn --bundle ~/AgentBundles/<agent>.ouro --synthetic --message "status check" --json
+ouro-v2 restart --agent <agent> --json   # restart the daemon and its senses
 ouro-v2 senses --bundle ~/AgentBundles/<agent>.ouro --pause --json
 ouro-v2 approvals --bundle ~/AgentBundles/<agent>.ouro --json
 ouro-v2 mcp-serve --agent <agent> --synthetic

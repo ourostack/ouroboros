@@ -21,6 +21,7 @@ mod doctor_report;
 mod doctor_tell;
 mod launchd_check;
 mod memory_cli;
+mod restart_cli;
 mod serve;
 mod serve_v1;
 mod sync;
@@ -267,6 +268,10 @@ const COMMANDS: &[Command] = &[
                 "foreground",
                 "Run the daemon in the foreground until shutdown instead of detaching",
             ),
+            Flag::bool_opt(
+                "check",
+                "Say whether the daemon would start with these flags and the settings now on disk, and start nothing",
+            ),
             LANE,
             SYNTHETIC,
             CRED_FILE,
@@ -293,6 +298,25 @@ const COMMANDS: &[Command] = &[
         flags: &[BUNDLE],
         refusals: &["bundle_unreadable", "control_api_error"],
         example: "ouro-v2 down --bundle ~/AgentBundles/me.ouro --json",
+    },
+    Command {
+        name: "restart",
+        aliases: &[],
+        summary: "Restart the daemon and its senses under launchd, on the binaries and settings now on disk; safe to run from inside the agent, whose running turns get 10 minutes to finish",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        args: &[],
+        flags: &[
+            BUNDLE,
+            AGENT,
+            Flag::str_opt(
+                "replacing",
+                "Set by the launchd job this command starts: when the daemon being replaced started",
+            ),
+        ],
+        refusals: &["bundle_unreadable", "restart_failed"],
+        example: "ouro-v2 restart --agent me --json",
     },
     Command {
         name: "doctor",
@@ -1695,9 +1719,30 @@ enum ExecResult {
     ProtocolDone,
 }
 
+fn refused(outcome: Box<OutcomeBuilder>) -> ExecResult {
+    let line = outcome.error.as_ref().map(|e| error_line(TOOL_NAME, e));
+    ExecResult::Outcome {
+        text: line.unwrap_or_default(),
+        outcome,
+    }
+}
+
 fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> ExecResult {
     let root = daemon.bundle().root().to_path_buf();
     let agent = daemon.bundle().agent.name.clone();
+    if has(p, "check") {
+        return match model_for(p, &daemon, lane, stdin) {
+            Ok(_) => {
+                let text = format!("The daemon for `{agent}` would start.");
+                let out = OutcomeBuilder::done("up", &text);
+                ExecResult::Outcome {
+                    text,
+                    outcome: Box::new(out),
+                }
+            }
+            Err(o) => refused(o),
+        };
+    }
     if let Some((desc, _)) = live_client_for(&root) {
         let mut out = OutcomeBuilder::done(
             "up",
@@ -1739,22 +1784,11 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
             outcome: Box::new(out),
         };
     }
-    // Recover stale descriptor if a previous daemon exited ungracefully.
-    if read_descriptor(&root).is_some() {
-        remove_descriptor(&root);
-    }
 
     if has(p, "foreground") {
         let model = match model_for(p, &daemon, lane, stdin) {
             Ok(m) => m,
-            Err(o) => {
-                let text = o
-                    .error
-                    .as_ref()
-                    .map(|e| error_line(TOOL_NAME, e))
-                    .unwrap_or_default();
-                return ExecResult::Outcome { outcome: o, text };
-            }
+            Err(o) => return refused(o),
         };
         let daemon = Arc::new(daemon);
         daemon.log_unread_agent_json_keys();
@@ -1898,12 +1932,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         None => model_for(p, &daemon, lane, stdin),
     };
     if let Err(o) = model_check {
-        let text = o
-            .error
-            .as_ref()
-            .map(|e| error_line(TOOL_NAME, e))
-            .unwrap_or_default();
-        return ExecResult::Outcome { outcome: o, text };
+        return refused(o);
     }
     let exe = match std::env::current_exe() {
         Ok(e) => e,
@@ -2275,7 +2304,7 @@ fn run_down(daemon: &Daemon) -> ExecResult {
     while Instant::now() < deadline && read_descriptor(root).is_some() {
         std::thread::sleep(Duration::from_millis(25));
     }
-    remove_descriptor(root);
+    remove_descriptor(root, desc.pid);
     let mut out = OutcomeBuilder::done(
         "down",
         if shut_ok {
@@ -3306,6 +3335,7 @@ fn execute(
         }
         "up" => run_up(p, daemon, lane, stdin),
         "down" => run_down(&daemon),
+        "restart" => restart_cli::run(p, &daemon),
         "doctor" if has(p, "fix") => {
             doctor_fix::run(&daemon, agent, has(p, "dry-run"), has(p, "probe"))
         }

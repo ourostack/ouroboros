@@ -3,6 +3,7 @@
 //! live `WS /v1/events`, and the typed [`ControlClient`] used by `ouro-cli` and companion apps.
 
 use crate::hands::outbound_record::SessionRecord;
+use crate::heart::launchd;
 use crate::heart::scheduler::{BackgroundScheduler, SchedulerConfig, SchedulerHandle};
 use crate::{
     Daemon, DaemonError, ENGINE_NAME, ENGINE_VERSION, LaneExecutorRegistry, TurnReport, TurnRequest,
@@ -100,8 +101,12 @@ pub fn read_descriptor(bundle_root: &Path) -> Option<DaemonDescriptor> {
     serde_json::from_str(&text).ok()
 }
 
-pub fn remove_descriptor(bundle_root: &Path) {
-    let _ = std::fs::remove_file(DaemonDescriptor::path_for(bundle_root));
+/// Removes the descriptor the daemon at `pid` wrote; another daemon's stays, or nothing could
+/// find that daemon any more.
+pub fn remove_descriptor(bundle_root: &Path, pid: u32) {
+    if read_descriptor(bundle_root).is_some_and(|desc| desc.pid == pid) {
+        let _ = std::fs::remove_file(DaemonDescriptor::path_for(bundle_root));
+    }
 }
 
 /// Broadcast bus delivering live JSON event frames to every connected `WS /v1/events` subscriber.
@@ -229,7 +234,7 @@ impl ServerState {
         );
         self.events.close_all();
         if self.write_descriptor {
-            remove_descriptor(self.daemon.bundle().root());
+            remove_descriptor(self.daemon.bundle().root(), std::process::id());
         }
         let _ = TcpStream::connect_timeout(&self.listen_addr, Duration::from_millis(200));
     }
@@ -1353,6 +1358,16 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq) -> HttpResp {
                     }),
                 );
             }
+            if action == "restart" {
+                let bundle = state.daemon.bundle();
+                return restart_reply(launchd::submit_restart(
+                    &launchd::system,
+                    &launchd::agents_dir(),
+                    &bundle.agent.name,
+                    bundle.root(),
+                    state.started_at_ms,
+                ));
+            }
             match state.daemon.execute_action_with_lanes(
                 &action,
                 &body,
@@ -1416,6 +1431,14 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq) -> HttpResp {
             "not_found",
             &format!("no route for {} {}", req.method, req.path),
         ),
+    }
+}
+
+/// What `POST /v1/actions/restart` answers: whether the job that restarts this daemon started.
+fn restart_reply(submitted: std::result::Result<(), String>) -> HttpResp {
+    match submitted {
+        Ok(()) => HttpResp::json(200, "OK", &json!({"ok": true, "action": "restart"})),
+        Err(e) => HttpResp::err(409, "Conflict", "restart_unavailable", &e),
     }
 }
 
@@ -2803,6 +2826,35 @@ mod tests {
         let (code, reply) = client.post("/v1/usage", &json!({"kind": "cli"})).unwrap();
         assert_eq!(code, 400, "{reply}");
         assert_eq!(reply["error"]["code"], "invalid_usage");
+    }
+
+    #[test]
+    fn a_daemon_leaves_the_descriptor_another_daemon_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let desc = DaemonDescriptor {
+            pid: 7,
+            addr: "127.0.0.1:1".into(),
+            token: "t".into(),
+            agent: "keeper".into(),
+            started_at_ms: T0,
+            sense_socket: None,
+        };
+        write_descriptor(dir.path(), &desc).unwrap();
+        remove_descriptor(dir.path(), 8);
+        assert_eq!(read_descriptor(dir.path()), Some(desc));
+        remove_descriptor(dir.path(), 7);
+        assert_eq!(read_descriptor(dir.path()), None);
+    }
+
+    #[test]
+    fn a_restart_says_whether_launchd_took_it_and_the_daemon_stays_up_when_not() {
+        assert_eq!(restart_reply(Ok(())).code, 200);
+        let dir = tempfile::tempdir().unwrap();
+        let (_root, _clock, _daemon, server) = serve(dir.path());
+        let api = server.client();
+        let e = api.action("restart", &json!({})).unwrap_err();
+        assert!(e.starts_with("HTTP 409: no LaunchAgent in"), "{e}");
+        assert!(api.health().is_ok());
     }
 
     #[test]

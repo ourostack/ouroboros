@@ -825,7 +825,7 @@ pub fn runtime_diagnostics(
         return out;
     }
 
-    let restart = format!("`ouro-v2 down --bundle {root}`, then `ouro-v2 up --bundle {root}`");
+    let restart = format!("`ouro-v2 restart --bundle {root}`");
     let oldest = |since: Option<u64>| {
         since
             .map(|ms| format!(" (the oldest for {})", age_text(now_ms.saturating_sub(ms))))
@@ -1895,7 +1895,7 @@ mod tests {
             diagnostics[0].message
         );
         assert!(
-            diagnostics[0].repair.contains("ouro-v2 down --bundle"),
+            diagnostics[0].repair.contains("ouro-v2 restart --bundle"),
             "{}",
             diagnostics[0].repair
         );

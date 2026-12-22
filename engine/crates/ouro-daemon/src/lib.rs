@@ -2513,7 +2513,10 @@ impl Daemon {
                     "agent.json changed the `{lane}` lane, but turns run on the lanes the daemon started with until it restarts"
                 ),
                 RepairActor::AgentRunnable,
-                "Restart the daemon to run on the new lane settings.".to_string(),
+                format!(
+                    "Run `ouro-v2 restart --bundle {}` to use the new lane settings.",
+                    self.bundle().root().display()
+                ),
             ));
         }
         let plugin_ok = self.extensions().plugin_diagnostics.is_empty();

@@ -1271,3 +1271,21 @@ fn background_up_forwards_credential_stdin_and_rejects_oversized_stdin() {
     let down_json: Value = serde_json::from_slice(&down.stdout).unwrap();
     assert_eq!(down_json["data"]["was_running"], true);
 }
+
+#[test]
+fn up_check_says_whether_the_daemon_would_start_and_starts_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let check = |provider: &str| {
+        let root = bundle(dir.path(), provider);
+        let root = root.to_str().unwrap();
+        let out = call(&["up", "--foreground", "--check", "--bundle", root, "--json"]);
+        assert!(!Path::new(root).join("state/daemon.json").exists());
+        (out.exit, json_of(&out))
+    };
+    let (exit, v) = check("synthetic");
+    assert_eq!(exit, EXIT_DONE, "{v}");
+    assert_eq!(v["summary"], "The daemon for `synthetic` would start.");
+    let (exit, v) = check("no-such-provider");
+    assert_ne!(exit, EXIT_DONE);
+    assert_eq!(v["error"]["code"], "credential_required");
+}

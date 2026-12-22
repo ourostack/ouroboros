@@ -771,6 +771,7 @@ dependencies = [
  "ouro-mcp",
  "ouro-mind",
  "ouro-providers",
+ "ouro-sandbox",
  "serde",
  "serde_json",
  "sha2",
