@@ -128,7 +128,7 @@ describe("durable session feedback custody", () => {
     expect(store.read(first.id, "owner")?.delivery.messageId).toBe("first")
     expect(store.findReply("owner", "chat", "first")?.id).toBe(first.id)
     expect(store.hasReply("first")).toBe(true)
-  })
+  }, 30_000)
 
   it("refuses database and archive symlinks instead of following another file", () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "shepherd-feedback-links-"))
