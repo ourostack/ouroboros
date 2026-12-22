@@ -39,9 +39,8 @@ export const SHEPHERD_WAKE_TRIGGER = "shepherd"
 export const READ_LINES = 200
 export const SCREEN_LINES = 80
 export const JUDGE_TIMEOUT_MS = 20_000
-/** Automatic answers in a row with no human focus in between, and per session per hour. */
+/** Automatic answers in a row with no human focus in between. */
 export const STREAK_MAX = 3
-export const HOURLY_MAX = 10
 /** A session the human focused this recently is theirs: Shepherd does not type into it. */
 export const FOCUS_HOLD_MS = 60_000
 const ESCALATION_TTL_MS = 30 * 60_000
@@ -124,7 +123,7 @@ export function humanName(agentRoot: string, username: string = os.userInfo().us
 export function escalationContent(record: ReturnRecord, human: string): string {
   const who = `${record.agent ? field(record.agent) : "A coding agent"}${record.cwd ? ` in ${field(path.basename(record.cwd))}` : ""}`
   const what = record.kind === "loop_guard"
-    ? `Shepherd answered it ${STREAK_MAX} times in a row (or ${HOURLY_MAX} in an hour) and stopped`
+    ? `Shepherd answered it ${STREAK_MAX} times in a row and stopped`
     : record.kind === "gate" ? `it needs ${human}` : record.kind === "waiting" ? "it is waiting on an outside dependency, not delivered done" : "it says the work is done"
   return [
     record.kind === "working" ? "[Shepherd update]" : "[Shepherd return]",
@@ -207,10 +206,10 @@ export async function startShepherdSenseApp(options: ShepherdSenseOptions): Prom
   const dispatchOwner = randomUUID()
   const feedback = (options.feedbackWorker ?? startFeedbackWorker)({ agent, agentRoot, now, schedule })
   /**
-   * Per session: automatic answers in a row and in the last hour, whether the loop guard has tripped (it stays tripped until
+   * Per session: automatic answers in a row, whether the loop guard has tripped (it stays tripped until
    * the human focuses the session), when the human last focused it, and the last message of a background stop already judged.
    */
-  const guard = new Map<string, { streak: number; answers: number[]; tripped: boolean; focusedAt: number; backgroundBody?: string | null }>()
+  const guard = new Map<string, { streak: number; tripped: boolean; focusedAt: number; backgroundBody?: string | null }>()
   const wakeIds: string[] = []
   let cancelWake: (() => void) | null = null
   let chain: Promise<void> = Promise.resolve()
@@ -382,7 +381,7 @@ export async function startShepherdSenseApp(options: ShepherdSenseOptions): Prom
 
   const guardFor = (session: string) => {
     let entry = guard.get(session)
-    if (!entry) guard.set(session, entry = { streak: 0, answers: [], tripped: false, focusedAt: -Infinity })
+    if (!entry) guard.set(session, entry = { streak: 0, tripped: false, focusedAt: -Infinity })
     return entry
   }
 
@@ -578,7 +577,6 @@ export async function startShepherdSenseApp(options: ShepherdSenseOptions): Prom
       notice = true
       // A terminal that keeps going quiet without needing anything is checked less often.
       if (!periodic) host.pace?.(event.sessionId, kind === "working" || kind === "unclear")
-      state.answers = state.answers.filter((at) => now() - at < 3_600_000)
       if (kind === "working") {
         // Still working: a progress update, never an answer. It reaches the Ouro agent only when it carries news, and wakes nothing.
         if (news) escalateOutcome = true
@@ -599,7 +597,7 @@ export async function startShepherdSenseApp(options: ShepherdSenseOptions): Prom
         } else if (guidance.paused) {
           record.actionBlockReason = "guidance"
           record.reason = `Shepherd guidance has this session paused, so nothing was sent: ${verdict.reason}`
-        } else if (state.streak >= STREAK_MAX || state.answers.length >= HOURLY_MAX) {
+        } else if (state.streak >= STREAK_MAX) {
           Object.assign(record, { kind: "loop_guard", reason: `loop guard: ${verdict.reason}` })
           record.actionBlockReason = "loop_guard"
           state.tripped = true
@@ -646,7 +644,6 @@ export async function startShepherdSenseApp(options: ShepherdSenseOptions): Prom
                 // Shepherd moved the session on, so what the owner was told no longer describes it.
                 lastNoticed.delete(event.sessionId)
                 state.streak += 1
-                state.answers.push(now())
                 status = `answered for ${human}: ${verdict.reason}`
               }
             }

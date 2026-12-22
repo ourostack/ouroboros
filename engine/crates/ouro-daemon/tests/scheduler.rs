@@ -616,111 +616,129 @@ fn presence_owners_habits_skips_foreign_habits_while_running_local_one_shot_remi
     assert_eq!(r_mini.habits_ran, vec!["inbox-sweep"]);
 }
 
-#[test]
-fn habit_paid_turns_per_day_defers_recurring_habits_allows_one_shots_and_resets_next_utc_day() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = make_bundle(
-        dir.path(),
-        "budget-agent",
-        json!({
-            "habitPaidTurnsPerDay": 1
-        }),
-    );
-    write_file(
-        &root,
-        "habits/alpha.md",
-        "---\ntitle: Alpha Habit\ncadence: 1h\nstatus: active\n---\nRun alpha.\n",
-    );
-    write_file(
-        &root,
-        "habits/beta.md",
-        "---\ntitle: Beta Habit\ncadence: 1h\nstatus: active\n---\nRun beta.\n",
-    );
+fn due_task(id: &str, at: u64, one_shot: bool) -> ScheduledTask {
+    ScheduledTask {
+        id: id.into(),
+        title: id.into(),
+        prompt: format!("Run {id}"),
+        schedule: "1h".into(),
+        next_run_ms: Some(at),
+        last_run_ms: None,
+        enabled: true,
+        one_shot,
+        target_sense: None,
+        target_conversation_id: None,
+        created_by_session: None,
+        status: "active".into(),
+        claim_token: None,
+        claimed_at_ms: None,
+        created_at_ms: Some(at),
+        trust: Some("friend".into()),
+    }
+}
 
-    let day1 = parse_iso8601_utc_ms("2026-12-10T10:00:00Z").unwrap();
-    let clock = Arc::new(ManualClock::new(day1));
+const HEARTBEAT: &str =
+    "---\ntitle: Heartbeat\ncadence: 2h\nstatus: active\n---\nSweep the lanes.\n";
+
+#[test]
+fn no_number_of_turns_in_a_day_holds_a_habit_or_a_recurring_task() {
+    let dir = tempfile::tempdir().unwrap();
+    // The removed daily cap, as a bundle may still set it.
+    let root = make_bundle(dir.path(), "busy", json!({"habitPaidTurnsPerDay": 1}));
+    write_file(&root, "habits/heartbeat.md", HEARTBEAT);
+    let start = parse_iso8601_utc_ms("2026-12-10T00:00:00Z").unwrap();
+    let clock = Arc::new(ManualClock::new(start));
     let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
     let store = daemon.arc_store().unwrap();
-
-    // Add a recurring scheduled task too.
     store
-        .create_scheduled_task(&ScheduledTask {
-            id: "rec-bg".into(),
-            title: "Background poll".into(),
-            prompt: "Poll status".into(),
-            schedule: "1h".into(),
-            next_run_ms: Some(day1),
-            last_run_ms: None,
-            enabled: true,
-            one_shot: false,
-            target_sense: None,
-            target_conversation_id: None,
-            created_by_session: None,
-            status: "active".into(),
-            claim_token: None,
-            claimed_at_ms: None,
-            created_at_ms: Some(day1),
-            trust: Some("friend".into()),
-        })
+        .create_scheduled_task(&due_task("poll", start, false))
         .unwrap();
-
-    let model = Arc::new(RecordingModel::new());
     let scheduler = BackgroundScheduler::new(
-        Arc::clone(&daemon),
-        Arc::clone(&model) as Arc<dyn ModelExecutor>,
+        daemon,
+        Arc::new(RecordingModel::new()) as Arc<dyn ModelExecutor>,
         SchedulerConfig::default(),
     );
+    let (mut wakes, mut beats, mut polls) = (0, 0, 0);
+    for hour in 0..24 {
+        for n in 0..5 {
+            let wake = due_task(&format!("wake-{hour}-{n}"), start + hour * 3_600_000, true);
+            store.create_scheduled_task(&wake).unwrap();
+        }
+        let report = scheduler.tick();
+        polls += report.tasks_ran.iter().filter(|id| *id == "poll").count();
+        wakes += report.tasks_ran.len();
+        beats += report.habits_ran.len();
+        clock.advance(3_600_000);
+    }
+    assert_eq!((wakes - polls, polls, beats), (120, 24, 12));
+}
 
-    // Tick 1 on 2026-12-10: `rec-bg` consumes the 1 paid turn for the day; alpha & beta defer!
-    let r1 = scheduler.tick();
-    assert_eq!(r1.tasks_ran, vec!["rec-bg"]);
-    assert!(r1.habits_ran.is_empty());
-    assert_eq!(r1.deferred_by_cap, 2);
-    assert_eq!(
-        store.count_paid_habit_turns_for_day("2026-12-10").unwrap(),
-        1
-    );
-    assert!(
-        daemon
-            .telemetry()
+/// Holds a scheduled task's turn open until the heartbeat's has started.
+struct StuckTask {
+    inner: RecordingModel,
+    beat: Mutex<bool>,
+    started: std::sync::Condvar,
+    overlapped: std::sync::atomic::AtomicBool,
+}
+
+impl ModelExecutor for StuckTask {
+    fn complete(
+        &self,
+        request: &ModelRequest,
+        cancel: &CancelToken,
+    ) -> Result<ModelStream, ModelError> {
+        let reply = self.inner.complete(request, cancel);
+        let mut beat = self.beat.lock().unwrap();
+        if request
+            .messages
             .iter()
-            .any(|e| e.name == "habit_daily_cap_reached")
-    );
+            .any(|m| m.text().contains("Sweep the lanes"))
+        {
+            *beat = true;
+            self.started.notify_all();
+        } else {
+            let wait = Duration::from_secs(20);
+            let (_beat, late) = self
+                .started
+                .wait_timeout_while(beat, wait, |beat| !*beat)
+                .unwrap();
+            self.overlapped.store(!late.timed_out(), Ordering::SeqCst);
+        }
+        reply
+    }
+}
 
-    // Even after the cap is reached, a user one-shot reminder STILL runs (never silently dropped!).
+#[test]
+fn the_heartbeat_runs_while_a_scheduled_tasks_turn_is_still_going() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "stuck", json!({}));
+    write_file(&root, "habits/heartbeat.md", HEARTBEAT);
+    let daemon = Arc::new(Daemon::open(&root).unwrap());
+    let store = daemon.arc_store().unwrap();
     store
-        .create_scheduled_task(&ScheduledTask {
-            id: "rem-urgent".into(),
-            title: "Urgent reminder".into(),
-            prompt: "Take medication".into(),
-            schedule: format_iso8601_utc(day1),
-            next_run_ms: Some(day1),
-            last_run_ms: None,
-            enabled: true,
-            one_shot: true,
-            target_sense: None,
-            target_conversation_id: None,
-            created_by_session: None,
-            status: "active".into(),
-            claim_token: None,
-            claimed_at_ms: None,
-            created_at_ms: Some(day1),
-            trust: Some("family".into()),
-        })
+        .create_scheduled_task(&due_task("long", daemon.clock().now_ms(), true))
         .unwrap();
-    let r2 = scheduler.tick();
-    assert_eq!(r2.tasks_ran, vec!["rem-urgent"]);
-    assert!(r2.habits_ran.is_empty());
-
-    // Advance past UTC midnight to 2026-12-11T00:05:00Z -> budget resets, 1 recurring run allowed!
-    let day2 = parse_iso8601_utc_ms("2026-12-11T00:05:00Z").unwrap();
-    clock.advance(day2 - day1);
-    let r3 = scheduler.tick();
-    assert_eq!(r3.tasks_ran.len() + r3.habits_ran.len(), 1);
-    assert_eq!(
-        store.count_paid_habit_turns_for_day("2026-12-11").unwrap(),
-        1
-    );
+    let model = Arc::new(StuckTask {
+        inner: RecordingModel::new(),
+        beat: Mutex::new(false),
+        started: std::sync::Condvar::new(),
+        overlapped: std::sync::atomic::AtomicBool::new(false),
+    });
+    let handle = BackgroundScheduler::new(
+        daemon,
+        Arc::clone(&model) as Arc<dyn ModelExecutor>,
+        SchedulerConfig::default(),
+    )
+    .spawn();
+    for _ in 0..600 {
+        let task = store.get_scheduled_task("long").unwrap().unwrap().body;
+        if task.status == "completed" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(handle);
+    assert!(model.overlapped.load(Ordering::SeqCst));
 }
 
 #[test]
@@ -803,13 +821,7 @@ fn a_recurring_task_runs_while_the_chat_that_made_it_is_busy_and_only_its_own_se
 #[test]
 fn all_four_schedule_tools_trust_validation_cancel_and_run_habit_now_work_end_to_end() {
     let dir = tempfile::tempdir().unwrap();
-    let root = make_bundle(
-        dir.path(),
-        "tools-agent",
-        json!({
-            "habitPaidTurnsPerDay": 5
-        }),
-    );
+    let root = make_bundle(dir.path(), "tools-agent", json!({}));
     write_file(
         &root,
         "habits/daily-brief.md",
@@ -852,8 +864,7 @@ fn all_four_schedule_tools_trust_validation_cancel_and_run_habit_now_work_end_to
     let (l_out, l_err) = last_tool_result_for_session(&root, "stranger-sess");
     assert!(!l_err, "{l_out}");
     let listed: Value = serde_json::from_str(&l_out).unwrap();
-    assert_eq!(listed["budget"]["daily_cap"], 5);
-    assert_eq!(listed["budget"]["remaining_today"], 5);
+    assert_eq!(listed["budget"], Value::Null);
     assert!(
         listed["habits"]
             .as_array()
@@ -986,8 +997,6 @@ fn all_four_schedule_tools_trust_validation_cancel_and_run_habit_now_work_end_to
     let (after_raw, after_err) = last_tool_result_for_session(&root, "friend-sess");
     assert!(!after_err, "{after_raw}");
     let after_json: Value = serde_json::from_str(&after_raw).unwrap();
-    assert_eq!(after_json["budget"]["used_today"], 1);
-    assert_eq!(after_json["budget"]["remaining_today"], 4);
     // Only the active cron task appears when include_completed=false (cancelled task filtered out).
     assert_eq!(after_json["scheduled_tasks"].as_array().unwrap().len(), 1);
     let brief = after_json["habits"]
@@ -1158,7 +1167,7 @@ fn a_manual_heartbeat_can_end_in_one_recorded_rest() {
 }
 
 #[test]
-fn only_an_owned_inner_heartbeat_can_spend_one_available_turn_on_a_fix() {
+fn only_an_owned_inner_heartbeat_starts_one_fix_for_each_streak() {
     let dir = tempfile::tempdir().unwrap();
     let root = make_bundle(dir.path(), "incident-agent", json!({}));
     write_file(
@@ -1177,37 +1186,21 @@ fn only_an_owned_inner_heartbeat_can_spend_one_available_turn_on_a_fix() {
     let clock = Arc::new(ManualClock::new(now));
     let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
     let model = Arc::new(RecordingModel::new());
-    let run = |cap| {
-        let scheduler = BackgroundScheduler::new(
-            daemon.clone(),
-            model.clone(),
-            SchedulerConfig {
-                habit_paid_turns_per_day: Some(cap),
-                ..SchedulerConfig::default()
-            },
-        );
+    let run = || {
+        let scheduler =
+            BackgroundScheduler::new(daemon.clone(), model.clone(), SchedulerConfig::default());
         let report = scheduler.tick();
         assert!(report.errors.is_empty(), "{report:?}");
         clock.advance(11 * 60_000);
     };
     friction(1, 0);
-    run(1);
+    run();
     assert_eq!(model.count(), 1);
     friction(2, 0);
-    run(2);
-    assert_eq!(model.count(), 2, "the heartbeat used the last paid turn");
-    run(4);
-    assert_eq!(model.count(), 4);
-    assert_eq!(
-        daemon
-            .arc_store()
-            .unwrap()
-            .count_paid_habit_turns_for_day("2026-12-10")
-            .unwrap(),
-        4
-    );
+    run();
+    assert_eq!(model.count(), 3, "the heartbeat, then its fix");
     friction(3, 0);
-    run(6);
+    run();
     assert!(
         model
             .evidence
@@ -1219,14 +1212,14 @@ fn only_an_owned_inner_heartbeat_can_spend_one_available_turn_on_a_fix() {
     );
     assert_eq!(
         model.count(),
-        5,
+        4,
         "another report in the same streak is already owned"
     );
     friction(5, now);
-    run(7);
+    run();
     assert_eq!(
         model.count(),
-        7,
+        6,
         "a new streak after recovery needs its own fix"
     );
     let prompts = model.prompts();

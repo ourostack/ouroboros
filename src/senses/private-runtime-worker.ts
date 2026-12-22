@@ -247,7 +247,7 @@ function externalEventStorm(agentName: string): AutonomyStormInput {
 const EXTERNAL_EVENT_BLOCKED_DEFER_MS = 30 * 60_000
 
 function reserveExternalEventAutonomyBudget(event: ExternalEventLeaseContext, nowIso: string): AutonomyBudgetDecision | null {
-  // Disk, parity and array failures always get a turn: the owner must hear about them even on a busy day.
+  // Disk, parity and array failures always get a turn: the owner must hear about them even while the breaker is on.
   if ([event, ...(event.relatedEvents ?? [])].some((member) => isCriticalNoticeKey(member.eventId))) return null
   const agentRoot = getAgentRoot()
   const agentName = getAgentName()
@@ -663,7 +663,7 @@ export function createPrivateRuntimeWorker(
             clearHeartbeatRestShield()
           } else if (autonomyDecision && !autonomyDecision.allowed) {
             blockedAutonomyTurn = true
-            const reason = `autonomy budget blocked: ${autonomyDecision.reason}`
+            const reason = `event turn blocked: ${autonomyDecision.reason}`
             turnErrors.push(reason)
             turnResult = {
               turnOutcome: "blocked",

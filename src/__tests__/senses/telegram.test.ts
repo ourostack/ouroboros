@@ -90,7 +90,6 @@ function fixture(input: {
   runWithToolReceiptCollection?: any
   afterAcceptanceLedgerPreReadStat?: (filePath: string) => void
   authorizeEffect?: any
-  proactivePacing?: any
   ownerRoute?: any
   agentRoot?: string
   authorizeRelationshipEffect?: any
@@ -135,7 +134,6 @@ function fixture(input: {
     credentials: { botToken: input.botToken ?? "test-token", authorizedUserId: "42", authorizedChatId: "42" },
     identityKey: "k".repeat(43),
     migrateIdentity: async () => undefined,
-    ...(input.proactivePacing ? { proactivePacing: input.proactivePacing } : {}),
     ...(input.ownerRoute ? { ownerRoute: input.ownerRoute } : {}),
     api,
     offsetStore: { load: () => 0, save: vi.fn() },
@@ -2123,48 +2121,17 @@ describe("Telegram sense", () => {
     }
   })
 
-  it("sends unprompted messages at any hour, holds those past three a day and folds them into one, and lets critical ones through", async () => {
+  it("sends every unprompted message when it comes, at any hour and however many went out that day", async () => {
     vi.useFakeTimers({ toFake: ["Date"] })
     vi.setSystemTime(Date.parse("2026-10-20T07:00:00.000Z")) // midnight in Los Angeles
     try {
-      const f = fixture({ proactivePacing: { timeZone: "America/Los_Angeles" } })
-      const sends = () => f.api.request.mock.calls.filter(([method]: [string]) => method === "sendMessage").map(([, body]: [string, any]) => body.text)
-      const held = () => JSON.parse(fs.readFileSync(path.join(f.agentRoot, "state", "telegram", "held-owner-notices.json"), "utf8"))
-      const critical = (eventId: string, text: string) => f.app.sendExternalEventDecision({ source: "sanctuary-health", eventId, generation: 1, text })
+      const f = fixture({})
+      const notes = Array.from({ length: 12 }, (_, n) => `Note ${n}.`)
+      for (const note of notes) await f.app.sendProactive(note)
       await expect(f.app.sendOwnerNotice({ noticeId: "night-1", text: "iMessage is down.", nowOrNever: true })).resolves.toBe("sent")
-      await f.app.sendProactive("Sonarr restarted itself.")
-      await critical("parity:stale-or-failed", "The parity check failed.")
-      const night = ["iMessage is down.", "Sonarr restarted itself.", "The parity check failed."]
-      expect(sends()).toEqual(night)
-
-      // That was three today (the critical one counts too), so the rest wait for tomorrow, and now-or-never is dropped.
-      await expect(f.app.sendOwnerNotice({ noticeId: "day-1", text: "Too late by tomorrow.", nowOrNever: true })).resolves.toBe("not_sent")
-      await f.app.sendProactive("A fourth note.")
-      await f.app.sendExternalEventDecision({ source: "sanctuary-health", eventId: "endpoint:media", generation: 2, text: "The shelf is down." })
-      expect(sends()).toEqual(night)
-      expect(held()).toHaveLength(2)
-      // A critical event anywhere in a batch goes out now, and sending it does not release what the cap is holding.
-      await f.app.sendExternalEventDecision({
-        source: "sanctuary-health", eventId: "endpoint:books", generation: 1, text: "Books is down and disk sdb is failing SMART.",
-        relatedEvents: [{ source: "sanctuary-health", eventId: "disk:sdb:smart", generation: 1 }],
-      })
-      expect(sends().slice(3)).toEqual(["Books is down and disk sdb is failing SMART."])
-      expect(held()).toHaveLength(2)
-
-      vi.setSystemTime(Date.parse("2026-10-21T07:00:00.000Z")) // the next midnight
-      await f.app.sendOwnerNotice({ noticeId: "day-2", text: "Downloads are flowing again." })
-      expect(sends().slice(4)).toEqual(["Earlier:\n• A fourth note.\n• The shelf is down.", "Downloads are flowing again."])
-      // A retry of a decision that went out inside the folded message is already sent; nothing is reworded and resent.
-      await expect(f.app.sendExternalEventDecision({ source: "sanctuary-health", eventId: "endpoint:media", generation: 2, text: "The shelf is still down." }))
-        .resolves.toEqual({ status: "already_sent", effectKey: expect.stringContaining("endpoint:media") })
-
-      // One held on its own goes out in its own words.
-      await f.app.sendProactive("Third today.")
-      await f.app.sendProactive("Held alone.")
-      expect(held()).toHaveLength(1)
-      vi.setSystemTime(Date.parse("2026-10-22T07:00:00.000Z"))
-      await f.app.sendProactive("A new day.")
-      expect(sends().slice(6)).toEqual(["Third today.", "Held alone.", "A new day."])
+      const sends = f.api.request.mock.calls.filter(([method]: [string]) => method === "sendMessage").map(([, body]: [string, any]) => body.text)
+      expect(sends).toEqual([...notes, "iMessage is down."])
+      expect(fs.existsSync(path.join(f.agentRoot, "state", "telegram", "held-owner-notices.json"))).toBe(false)
     } finally {
       vi.useRealTimers()
     }
@@ -2204,26 +2171,7 @@ describe("Telegram sense", () => {
         expect(fs.existsSync(heldPath(f))).toBe(false)
       })
 
-      it("is sent with sound at any hour and past the daily cap, with no route", async () => {
-        vi.useFakeTimers({ toFake: ["Date"] })
-        vi.setSystemTime(Date.parse("2026-10-20T07:00:00.000Z")) // midnight in Los Angeles
-        try {
-          const f = fixture({ proactivePacing: { timeZone: "America/Los_Angeles" } })
-          await f.app.sendDelegatedAuditNotice({ noticeId: "delegated:night", text: "At midnight a peer asked me to restart Plex." })
-          vi.setSystemTime(Date.parse("2026-10-20T17:00:00.000Z")) // 10am
-          for (const n of [1, 2, 3]) await f.app.sendProactive(`Note ${n}.`)
-          await f.app.sendDelegatedAuditNotice({ noticeId: "delegated:cap", text: "A fourth message: a peer asked me to restart Sonarr." })
-          expect(bodies(f).map((body) => [body.text, body.disable_notification])).toEqual([
-            ["At midnight a peer asked me to restart Plex.", undefined], ["Note 1.", undefined], ["Note 2.", undefined], ["Note 3.", undefined],
-            ["A fourth message: a peer asked me to restart Sonarr.", undefined],
-          ])
-          expect(fs.existsSync(heldPath(f))).toBe(false)
-        } finally {
-          vi.useRealTimers()
-        }
-      })
-
-      it("is sent with sound in the day when there is no route", async () => {
+      it("is sent with sound when there is no route", async () => {
         const f = fixture({})
         await f.app.sendDelegatedAuditNotice({ noticeId: "delegated:cmd-3", text: "A peer asked me to restart Plex." })
         const [body] = bodies(f)
@@ -2269,7 +2217,7 @@ describe("Telegram sense", () => {
     it("while the primary agent can't be reached, sends only urgent messages to Telegram, saying so, and holds the rest until it is back", async () => {
       let reachable = false
       const ownerRoute = vi.fn(async () => reachable ? { status: "delivered" as const } : { status: "unreachable" as const, detail: "connect ECONNREFUSED" })
-      const f = fixture({ ownerRoute, proactivePacing: { timeZone: "America/Los_Angeles" } })
+      const f = fixture({ ownerRoute })
       await f.app.sendOwnerNotice({ noticeId: "failure-fixed:7", text: "Plex is back up." })
       await f.app.sendExternalEventDecision({ source: "sanctuary-health", eventId: "parity:stale-or-failed", generation: 1, text: "The parity check failed." })
       expect(sends(f)).toEqual(["Slugger can't be reached, so this comes to you directly.\n\nThe parity check failed."])

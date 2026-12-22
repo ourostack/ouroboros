@@ -9,10 +9,11 @@
 //! 1. Non-LLM `paused` control flag (`control_flags` `"paused"`) skips cleanly while paused.
 //! 2. `presence.owners.habits` prevents double-running recurring habits owned by another machine
 //!    while still allowing local one-shot user reminders to fire.
-//! 3. `habitPaidTurnsPerDay` daily cap defers recurring habits until the next UTC day and logs a
-//!    telemetry event while never silently dropping user one-shot reminders.
+//! 3. No daily count of turns limits what runs: a habit's cadence and a task's schedule set its
+//!    pace.
 //! 4. A run waits only for its own session (`scheduled:<id>`, `habit:<id>`), never for the chat
-//!    that made it or the one it writes to: a send there reaches a turn already running.
+//!    that made it or the one it writes to: a send there reaches a turn already running. Habits
+//!    run on a thread of their own, so none waits for a task's turn to end either.
 //!
 //! Each tick first picks up edits to the bundle, as a turn does when it starts, so the scheduler
 //! never runs on a stale copy when no chat turn came between. A habit paused or edited in
@@ -31,8 +32,7 @@ use crate::{
 };
 use ouro_arc::{
     ArcStore, DebouncedSnapshotExporter, HabitInput, HabitReceipt, KIND_HABITS,
-    KIND_SCHEDULED_TASKS, Record, ScheduleExpr, ScheduledTask, bundle_db_path, day_from_ms,
-    format_iso8601_utc, next_utc_day_start_ms,
+    KIND_SCHEDULED_TASKS, Record, ScheduleExpr, ScheduledTask, bundle_db_path, format_iso8601_utc,
 };
 use ouro_core::hooks::Hooks;
 use ouro_core::policy::PolicyEngine;
@@ -50,7 +50,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub const DEFAULT_SCHEDULER_TICK: Duration = Duration::from_secs(30);
 /// How often the scheduler thread reads job monitors between ticks.
@@ -69,8 +69,6 @@ pub struct SchedulerConfig {
     pub tick_interval: Duration,
     /// Optional explicit local machine ID override (defaults to `~/.ouro-cli/machine.json`).
     pub local_machine_id: Option<String>,
-    /// Optional override for `agent.json`'s `habitPaidTurnsPerDay`.
-    pub habit_paid_turns_per_day: Option<u32>,
     /// Maximum due tasks/habits run in a single tick so shutdown remains responsive.
     pub max_runs_per_tick: usize,
     /// Whether to run an initial tick immediately when the background thread starts.
@@ -82,7 +80,6 @@ impl Default for SchedulerConfig {
         Self {
             tick_interval: DEFAULT_SCHEDULER_TICK,
             local_machine_id: None,
-            habit_paid_turns_per_day: None,
             max_runs_per_tick: DEFAULT_MAX_RUNS_PER_TICK,
             run_on_start: true,
         }
@@ -96,7 +93,6 @@ pub struct TickReport {
     pub skipped_not_owner: bool,
     pub tasks_ran: Vec<String>,
     pub habits_ran: Vec<String>,
-    pub deferred_by_cap: usize,
     pub skipped_session_busy: usize,
     pub errors: Vec<String>,
     /// Tasks whose job monitor fired ([`crate::heart::monitors`]).
@@ -111,9 +107,8 @@ const HELD_TASKS_RELEASED: (&str, &str) = ("migrations", "quiet_hours_tasks_rele
 
 /// Puts each task that quiet hours moved later back on its schedule, so one whose time has passed
 /// runs now, and deletes the urgencies that let them wait. Only a one-shot task with an urgency
-/// other than `now` could be held; a recurring one could be held without any. Runs once per store,
-/// because the daily cap also moves a recurring task later and must not be undone. Returns how many
-/// tasks moved.
+/// other than `now` could be held; a recurring one could be held without any, by quiet hours or by
+/// the daily cap older builds had. Runs once per store. Returns how many tasks moved.
 fn release_held_tasks(arc: &ArcStore) -> ouro_arc::Result<usize> {
     arc.transaction(|tx| {
         let (kind, id) = HELD_TASKS_RELEASED;
@@ -521,7 +516,6 @@ pub struct BackgroundScheduler {
     /// When the last `state/` sweep ran ([`crate::heart::upkeep`]), in ms; 0 before the first.
     swept_at_ms: AtomicU64,
     ownership_logged: AtomicBool,
-    deferred_logged: Mutex<HashMap<String, String>>,
 }
 
 impl BackgroundScheduler {
@@ -550,7 +544,6 @@ impl BackgroundScheduler {
             reconciled: AtomicBool::new(false),
             swept_at_ms: AtomicU64::new(0),
             ownership_logged: AtomicBool::new(false),
-            deferred_logged: Mutex::new(HashMap::new()),
         }
     }
 
@@ -576,43 +569,6 @@ impl BackgroundScheduler {
             .or_else(ouro_core::turn::read_local_machine_id)
     }
 
-    fn effective_daily_cap(&self) -> Option<u32> {
-        self.config
-            .habit_paid_turns_per_day
-            .or(self.daemon.bundle().agent.habit_paid_turns_per_day)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn note_cap_deferral(
-        &self,
-        id: &str,
-        kind: &str,
-        day_utc: &str,
-        used_today: u32,
-        daily_cap: u32,
-        now_ms: u64,
-        deferred_until_ms: u64,
-    ) {
-        let mut logged = self
-            .deferred_logged
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let already = logged.get(id).is_some_and(|d| d == day_utc);
-        if !already {
-            logged.insert(id.to_string(), day_utc.to_string());
-            drop(logged);
-            self.emit(
-                TelemetryEvent::new("scheduler", "habit_daily_cap_reached", Level::Warn, now_ms)
-                    .attr("id", id)
-                    .attr("kind", kind)
-                    .attr("day_utc", day_utc)
-                    .attr("used_today", used_today)
-                    .attr("daily_cap", daily_cap)
-                    .attr("deferred_until_ms", deferred_until_ms),
-            );
-        }
-    }
-
     /// Reloads the bundle, then says whether the habit listed as `rec` is still in the store
     /// as it was listed: not edited, paused or removed since.
     fn habit_unchanged_since_listed(&self, arc: &ArcStore, rec: &Record) -> bool {
@@ -628,14 +584,35 @@ impl BackgroundScheduler {
     /// copy: a habit paused, edited or removed in `habits/` is synced into the store. Then it runs
     /// the due scheduled tasks and habits.
     pub fn tick(&self) -> TickReport {
+        let mut report = self.tick_tasks();
+        self.tick_habits(&mut report);
+        report
+    }
+
+    /// The half of a tick that keeps the store and runs due scheduled tasks.
+    fn tick_tasks(&self) -> TickReport {
         self.daemon.refresh_bundle();
         self.sweep_state();
         let now_ms = self.daemon.clock().now_ms();
         let monitors = crate::heart::monitors::scan(&self.daemon, now_ms);
-        let mut report = self.run_due();
-        report.monitors_fired = monitors.fired;
-        report.errors.extend(monitors.errors);
+        let mut report = TickReport {
+            monitors_fired: monitors.fired,
+            errors: monitors.errors,
+            ..TickReport::default()
+        };
+        if let Some(arc) = self.ready(now_ms, &mut report) {
+            self.run_tasks(&arc, now_ms, &mut report);
+        }
         report
+    }
+
+    /// The half that runs due habits, on a thread of its own in [`BackgroundScheduler::spawn`].
+    fn tick_habits(&self, report: &mut TickReport) {
+        self.daemon.refresh_bundle();
+        let now_ms = self.daemon.clock().now_ms();
+        if let Some(arc) = self.ready(now_ms, report) {
+            self.run_habits(&arc, now_ms, report);
+        }
     }
 
     /// At most once an hour, deletes week-old shell overflow logs and cuts oversized log files
@@ -698,11 +675,8 @@ impl BackgroundScheduler {
         }
     }
 
-    /// Runs the due scheduled tasks and habits.
-    fn run_due(&self) -> TickReport {
-        let mut report = TickReport::default();
-        let now_ms = self.daemon.clock().now_ms();
-
+    /// The store to run from, or `None` while paused or with nothing to run from.
+    fn ready(&self, now_ms: u64, report: &mut TickReport) -> Option<ArcStore> {
         // Invariant 1: non-LLM `paused` control flag suppresses all background runs cleanly.
         if self.daemon.is_paused() {
             report.skipped_paused = true;
@@ -712,23 +686,47 @@ impl BackgroundScheduler {
                 Level::Debug,
                 now_ms,
             ));
-            return report;
+            return None;
         }
 
         // Avoid creating state/ouro.db on an untouched bundle that has no habits yet.
         let db_exists = bundle_db_path(self.daemon.bundle().root()).exists();
         if !db_exists && self.daemon.bundle().habits.is_empty() {
-            return report;
+            return None;
         }
 
-        let arc = match self.daemon.arc_store() {
-            Ok(a) => a,
+        match self.daemon.arc_store() {
+            Ok(arc) => Some(arc),
             Err(e) => {
                 report.errors.push(e.to_string());
-                return report;
+                None
             }
-        };
+        }
+    }
 
+    /// Whether this machine runs the recurring work: `presence.owners.habits` names one machine.
+    fn owns_habits(&self, now_ms: u64, report: &mut TickReport) -> bool {
+        let habits_owner = self.daemon.bundle().agent.presence.habits_owner();
+        let local_machine = self.resolve_local_machine_id();
+        let owns_habits = match habits_owner {
+            None => true,
+            Some(owner) => local_machine.as_deref() == Some(owner),
+        };
+        if !owns_habits {
+            report.skipped_not_owner = true;
+            if !self.ownership_logged.swap(true, Ordering::SeqCst) {
+                self.emit(
+                    TelemetryEvent::new("scheduler", "habits_owned_elsewhere", Level::Info, now_ms)
+                        .attr("owner_machine_id", habits_owner.unwrap_or_default())
+                        .attr("local_machine_id", local_machine.as_deref().unwrap_or("")),
+                );
+            }
+        }
+        owns_habits
+    }
+
+    /// Runs the due scheduled tasks.
+    fn run_tasks(&self, arc: &ArcStore, now_ms: u64, report: &mut TickReport) {
         // Reconcile any tasks left in `"running"` by a prior crashed process once per instance.
         if !self.reconciled.swap(true, Ordering::SeqCst) {
             match arc.reconcile_interrupted_scheduled_tasks() {
@@ -746,81 +744,24 @@ impl BackgroundScheduler {
                 Ok(_) => {}
                 Err(e) => report.errors.push(e.to_string()),
             }
-            self.undo_quiet_hours(&arc, now_ms, &mut report);
+            self.undo_quiet_hours(arc, now_ms, report);
         }
 
-        // Invariant 2: `presence.owners.habits` multi-machine ownership guard.
-        let habits_owner = self.daemon.bundle().agent.presence.habits_owner();
-        let local_machine = self.resolve_local_machine_id();
-        let owns_habits = match habits_owner {
-            None => true,
-            Some(owner) => local_machine.as_deref() == Some(owner),
-        };
-        if !owns_habits {
-            report.skipped_not_owner = true;
-            if !self.ownership_logged.swap(true, Ordering::SeqCst) {
-                self.emit(
-                    TelemetryEvent::new("scheduler", "habits_owned_elsewhere", Level::Info, now_ms)
-                        .attr("owner_machine_id", habits_owner.unwrap_or_default())
-                        .attr("local_machine_id", local_machine.as_deref().unwrap_or("")),
-                );
-            }
-        }
-
-        // Invariant 3: `habitPaidTurnsPerDay` daily budget tracking.
-        let daily_cap = self.effective_daily_cap();
-        let day_utc = day_from_ms(now_ms);
-        let mut used_today = match arc.count_paid_habit_turns_for_day(&day_utc) {
-            Ok(c) => c,
-            Err(e) => {
-                report.errors.push(e.to_string());
-                return report;
-            }
-        };
-        let next_day_ms = next_utc_day_start_ms(now_ms);
+        // Invariant 2: a recurring task runs only on the machine that owns habits.
+        let owns_habits = self.owns_habits(now_ms, report);
         let max_runs = self.config.max_runs_per_tick.max(1);
         let mut runs = 0usize;
-
-        // Phase A: Due `scheduled_tasks` (one-shot reminders always run; recurring obey cap + ownership).
         let mut skipped_task_ids: Vec<String> = Vec::new();
         while runs < max_runs {
             if self.daemon.is_paused() {
                 report.skipped_paused = true;
-                return report;
+                return;
             }
-            let cap_reached = daily_cap.is_some_and(|cap| used_today >= cap);
-            if cap_reached
-                && owns_habits
-                && let Some(cap) = daily_cap
-                && let Ok(all_tasks) = arc.list_scheduled_tasks()
-            {
-                for task in all_tasks {
-                    if !task.one_shot
-                        && task.enabled
-                        && task.status == "active"
-                        && task.next_run_ms.is_some_and(|t| t <= now_ms)
-                    {
-                        let _ = arc.defer_scheduled_task(&task.id, next_day_ms);
-                        self.note_cap_deferral(
-                            &task.id,
-                            "scheduled_task",
-                            &day_utc,
-                            used_today,
-                            cap,
-                            now_ms,
-                            next_day_ms,
-                        );
-                        report.deferred_by_cap += 1;
-                    }
-                }
-            }
-
-            let one_shot_only = !owns_habits || cap_reached;
             let claim_token = format!("sched-{now_ms}-{}", random_hex(&OsRng, 4));
             let claimed = match arc.claim_due_scheduled_task(
                 now_ms,
                 &claim_token,
-                one_shot_only,
+                !owns_habits,
                 &skipped_task_ids,
             ) {
                 Ok(Some(c)) => c,
@@ -835,14 +776,14 @@ impl BackgroundScheduler {
             let occurrence_ms = claimed.previous_next_run_ms.unwrap_or(now_ms);
             let target = reminder_target(&claimed.task)
                 .map(|(sense, conv)| (sense.to_string(), conv.to_string()));
-            let monitor = crate::heart::monitors::of(&arc, &claimed.task.id);
+            let monitor = crate::heart::monitors::of(arc, &claimed.task.id);
             // Each wake of a monitor is delivered afresh: only its own runs count as attempts.
             let wake_ms = monitor
                 .as_ref()
                 .and_then(|m| m.wake.as_ref())
                 .map_or(0, |w| w.at_ms);
             let attempt = if target.is_some() {
-                reminder_attempt(&arc, &claimed.task.id, wake_ms).unwrap_or_else(|e| {
+                reminder_attempt(arc, &claimed.task.id, wake_ms).unwrap_or_else(|e| {
                     report.errors.push(e);
                     MAX_REMINDER_ATTEMPTS
                 })
@@ -1098,9 +1039,6 @@ impl BackgroundScheduler {
                 }
             }
             self.daemon.mark_snapshots_dirty();
-            if paid_turn {
-                used_today = used_today.saturating_add(1);
-            }
             let delivered_to_target = verdict
                 .as_ref()
                 .map(|v| matches!(v, ReminderVerdict::Delivered));
@@ -1132,17 +1070,20 @@ impl BackgroundScheduler {
             report.tasks_ran.push(claimed.task.id);
             runs += 1;
         }
+    }
 
-        // Phase B: Synced recurring `habits` (only when this machine owns habits).
-        if !owns_habits || runs >= max_runs {
-            return report;
+    /// Runs the due habits, only on the machine that owns them.
+    fn run_habits(&self, arc: &ArcStore, now_ms: u64, report: &mut TickReport) {
+        if !self.owns_habits(now_ms, report) {
+            return;
         }
-
+        let max_runs = self.config.max_runs_per_tick.max(1);
+        let mut runs = 0usize;
         let habit_records = match arc.list(KIND_HABITS) {
             Ok(list) => list,
             Err(e) => {
                 report.errors.push(e.to_string());
-                return report;
+                return;
             }
         };
 
@@ -1152,7 +1093,7 @@ impl BackgroundScheduler {
             }
             if self.daemon.is_paused() {
                 report.skipped_paused = true;
-                return report;
+                return;
             }
             let due = arc.habit_due(&rec, now_ms);
             if due.invalid_cadence {
@@ -1182,22 +1123,6 @@ impl BackgroundScheduler {
                 }
             };
 
-            if let Some(cap) = daily_cap
-                && used_today >= cap
-            {
-                self.note_cap_deferral(
-                    &rec.id,
-                    "habit",
-                    &day_utc,
-                    used_today,
-                    cap,
-                    now_ms,
-                    next_day_ms,
-                );
-                report.deferred_by_cap += 1;
-                continue;
-            }
-
             let run_session = format!("habit:{}", rec.id);
             if self.daemon.is_session_busy(&run_session) {
                 report.skipped_session_busy += 1;
@@ -1211,7 +1136,7 @@ impl BackgroundScheduler {
             // A run earlier in this tick can take minutes, and the habit may have been paused,
             // edited or removed on disk meanwhile: run it only as it still stands, and leave a
             // changed one for the next tick to judge afresh.
-            if runs > 0 && !self.habit_unchanged_since_listed(&arc, &rec) {
+            if runs > 0 && !self.habit_unchanged_since_listed(arc, &rec) {
                 self.emit(
                     TelemetryEvent::new(
                         "scheduler",
@@ -1239,41 +1164,25 @@ impl BackgroundScheduler {
             let prompt =
                 build_habit_prompt(&rec.id, &title, due.rhythm().as_deref(), &body, now_ms);
             let inbound_key = format!("habit:{}:{due_ms}", rec.id);
-            if let Some((paid_turn, completed)) = self.run_habit_turn(
-                &arc,
-                &rec.id,
-                &title,
-                &prompt,
-                trust,
-                inbound_key,
-                &mut report,
-            ) {
-                used_today = used_today.saturating_add(u32::from(paid_turn));
+            if let Some(completed) =
+                self.run_habit_turn(arc, &rec.id, &title, &prompt, trust, inbound_key, report)
+            {
                 runs += 1;
                 if rec.id == "heartbeat"
                     && completed
                     && trust == Trust::Family
                     && runs < max_runs
-                    && daily_cap.is_none_or(|cap| used_today < cap)
-                    && self.habit_unchanged_since_listed(&arc, &rec)
+                    && self.habit_unchanged_since_listed(arc, &rec)
                     && !self.daemon.is_paused()
                     && scheduler_lane(&self.daemon) == LaneName::Inner
-                    && self
-                        .daemon
-                        .bundle()
-                        .agent
-                        .presence
-                        .habits_owner()
-                        .is_none_or(|owner| local_machine.as_deref() == Some(owner))
+                    && self.owns_habits(now_ms, report)
                 {
                     match crate::proprioception::inner::fix::dispatch(
                         &self.daemon,
-                        &arc,
+                        arc,
                         self.lanes.executor(LaneName::Inner),
-                        self.effective_daily_cap(),
                     ) {
                         Ok(true) => {
-                            used_today = used_today.saturating_add(1);
                             runs += 1;
                         }
                         Ok(false) => {}
@@ -1281,18 +1190,16 @@ impl BackgroundScheduler {
                             report
                                 .errors
                                 .push(self.daemon.redactor().redact(&e.to_string()));
-                            return report;
+                            return;
                         }
                     }
                 }
             }
         }
-
-        report
     }
 
     /// Runs one habit turn in `habit:<habit_id>` and records its receipt. `None` when the
-    /// session turned out busy; otherwise whether the turn was paid and whether it completed.
+    /// session turned out busy; otherwise whether the turn completed.
     #[allow(clippy::too_many_arguments)]
     fn run_habit_turn(
         &self,
@@ -1303,7 +1210,7 @@ impl BackgroundScheduler {
         trust: Trust,
         inbound_key: String,
         report: &mut TickReport,
-    ) -> Option<(bool, bool)> {
+    ) -> Option<bool> {
         let mut req = TurnRequest::new(&format!("habit:{habit_id}"), prompt);
         req.lane = scheduler_lane(&self.daemon);
         req.trust = trust;
@@ -1362,7 +1269,7 @@ impl BackgroundScheduler {
             finished_ms,
         );
         report.habits_ran.push(habit_id.to_string());
-        Some((paid_turn, outcome_str == "completed" && steps > 0))
+        Some(outcome_str == "completed" && steps > 0)
     }
 
     /// Spawns the scheduler on a dedicated background thread (`"ouro-scheduler"`) and returns a
@@ -1380,27 +1287,22 @@ impl BackgroundScheduler {
             .name("ouro-scheduler".into())
             .spawn(move || {
                 let (lock, cvar) = &*bg_pair;
-                if run_on_start {
-                    let stopped = *lock.lock().unwrap_or_else(PoisonError::into_inner);
-                    if stopped {
-                        return;
-                    }
-                    let _ = self.tick();
-                }
-                // Job monitors are read every second on a thread of their own, so a turn that
-                // runs on this one doesn't hold them up, and one that fires ticks at once.
-                let kicked = AtomicBool::new(false);
+                // Waits up to `time`, or until `woken` or stopped; false once stopped.
+                let wait = |time: Duration, woken: &AtomicBool| {
+                    let stopped = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                    let (stopped, _) = cvar
+                        .wait_timeout_while(stopped, time, |stopped| {
+                            !*stopped && !woken.swap(false, Ordering::SeqCst)
+                        })
+                        .unwrap_or_else(PoisonError::into_inner);
+                    !*stopped
+                };
+                let (kicked, never) = (AtomicBool::new(run_on_start), AtomicBool::new(false));
                 std::thread::scope(|threads| {
+                    // Job monitors are read every second on a thread of their own, so a turn
+                    // that runs on another doesn't hold them up, and one that fires runs at once.
                     threads.spawn(|| {
-                        loop {
-                            let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                            let (guard, _) = cvar
-                                .wait_timeout(guard, interval.min(MONITOR_SCAN_INTERVAL))
-                                .unwrap_or_else(PoisonError::into_inner);
-                            if *guard {
-                                return;
-                            }
-                            drop(guard);
+                        while wait(interval.min(MONITOR_SCAN_INTERVAL), &never) {
                             let now_ms = self.daemon.clock().now_ms();
                             if !crate::heart::monitors::scan(&self.daemon, now_ms)
                                 .fired
@@ -1412,24 +1314,16 @@ impl BackgroundScheduler {
                             }
                         }
                     });
-                    loop {
-                        let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                        let started = Instant::now();
-                        while !*guard && !kicked.load(Ordering::SeqCst) {
-                            let Some(left) = interval.checked_sub(started.elapsed()) else {
-                                break;
-                            };
-                            guard = cvar
-                                .wait_timeout(guard, left)
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .0;
+                    // Habits have a thread of their own too: wakes that follow one another all
+                    // day never make the heartbeat wait its turn behind them.
+                    threads.spawn(|| {
+                        let start = AtomicBool::new(run_on_start);
+                        while wait(interval, &start) {
+                            self.tick_habits(&mut TickReport::default());
                         }
-                        if *guard {
-                            return;
-                        }
-                        kicked.store(false, Ordering::SeqCst);
-                        drop(guard);
-                        let _ = self.tick();
+                    });
+                    while wait(interval, &kicked) {
+                        self.tick_tasks();
                     }
                 });
             })

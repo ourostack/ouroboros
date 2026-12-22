@@ -427,7 +427,7 @@ describe("runHouseSweep reporting ledger", () => {
   })
 })
 
-describe("sanitizing, pruning, and the daily cap", () => {
+describe("sanitizing, pruning, and one digest a day", () => {
   it("strips links, control characters and newlines from outside text", async () => {
     expect(safe("a\nb\u0007 https://evil.example/x?y=1 c")).toBe("a b c")
     const report = await sweep({}, { sonarr: { queue: [{ id: 1, seriesId: 2, series: { title: "Evil\nShow http://x.test/p" }, title: "R", size: 10, sizeleft: 5, status: "failed" }] } })

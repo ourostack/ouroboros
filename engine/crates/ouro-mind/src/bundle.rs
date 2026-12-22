@@ -173,8 +173,6 @@ pub struct AgentConfig {
     /// Opt-in automatic provider fallback; `None` when absent or disabled.
     pub provider_fallback: Option<Value>,
     pub desks: BTreeMap<String, Value>,
-    /// Optional daily cap on paid recurring habit turns (`habitPaidTurnsPerDay` in `agent.json`).
-    pub habit_paid_turns_per_day: Option<u32>,
     /// Multi-machine sense/habit ownership roster (`presence.owners` in `agent.json`).
     pub presence: PresenceConfig,
 }
@@ -473,9 +471,6 @@ const READ_KEYS: &[&str] = &[
     "senses",
     "vault",
     "desks",
-    "habitPaidTurnsPerDay",
-    "habit_paid_turns_per_day",
-    "habits",
     "presence",
     "mcpServers",
     "integrations",
@@ -900,24 +895,6 @@ fn parse_phrases(root: &Map<String, Value>) -> BTreeMap<String, Vec<String>> {
         .unwrap_or_default()
 }
 
-fn parse_habit_paid_turns_per_day(root: &Map<String, Value>) -> Option<u32> {
-    let raw =
-        first_key(root, &["habitPaidTurnsPerDay", "habit_paid_turns_per_day"]).or_else(|| {
-            root.get("habits").and_then(Value::as_object).and_then(|h| {
-                first_key(
-                    h,
-                    &[
-                        "paidTurnsPerDay",
-                        "paid_turns_per_day",
-                        "habitPaidTurnsPerDay",
-                        "habit_paid_turns_per_day",
-                    ],
-                )
-            })
-        })?;
-    raw.as_u64().and_then(|n| u32::try_from(n).ok())
-}
-
 fn parse_presence(root: &Map<String, Value>) -> PresenceConfig {
     let mut owners = BTreeMap::new();
     if let Some(obj) = root
@@ -1087,7 +1064,6 @@ impl Bundle {
                 .and_then(Value::as_object)
                 .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
                 .unwrap_or_default(),
-            habit_paid_turns_per_day: parse_habit_paid_turns_per_day(&obj),
             presence: parse_presence(&obj),
         };
         diagnostics.extend(agent_json_diagnostics(&obj, &name, &root));

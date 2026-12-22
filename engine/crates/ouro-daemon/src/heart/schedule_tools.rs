@@ -1,11 +1,11 @@
 //! Agent tools for scheduling durable one-shot reminders and recurring autonomous tasks,
-//! inspecting synced habits and daily budgets, cancelling scheduled tasks, and manually
+//! inspecting synced habits, cancelling scheduled tasks, and manually
 //! triggering a synced habit (`schedule_task`, `list_scheduled_tasks`, `cancel_scheduled_task`,
 //! `run_habit_now`).
 
 use crate::heart::scheduler::resolve_habit_trust;
 use ouro_arc::{
-    ArcStore, CronExpr, HabitReceipt, KIND_HABITS, ScheduleExpr, ScheduledTask, day_from_ms,
+    ArcStore, CronExpr, HabitReceipt, KIND_HABITS, ScheduleExpr, ScheduledTask,
     extract_habit_status, format_iso8601_utc, parse_interval_ms, parse_iso8601_utc_ms,
     sync_bundle_habits_dir,
 };
@@ -78,7 +78,6 @@ pub struct ScheduleTools {
     clock: Arc<dyn Clock>,
     redactor: Arc<SecretRedactor>,
     on_arc_write: Option<Arc<dyn Fn() + Send + Sync>>,
-    habit_paid_turns_per_day: Option<u32>,
     habits_owner: Option<String>,
     runner: HabitRunnerSlot,
     bundle_root: Option<std::path::PathBuf>,
@@ -115,7 +114,6 @@ impl ScheduleTools {
             clock,
             redactor: Arc::new(SecretRedactor::new()),
             on_arc_write: None,
-            habit_paid_turns_per_day: None,
             habits_owner: None,
             runner: HabitRunnerSlot::new(),
             bundle_root: None,
@@ -135,11 +133,6 @@ impl ScheduleTools {
 
     pub fn with_arc_write_hook(mut self, hook: Arc<dyn Fn() + Send + Sync>) -> Self {
         self.on_arc_write = Some(hook);
-        self
-    }
-
-    pub fn with_habit_paid_turns_per_day(mut self, cap: Option<u32>) -> Self {
-        self.habit_paid_turns_per_day = cap;
         self
     }
 
@@ -346,16 +339,7 @@ impl ScheduleTools {
             .and_then(Value::as_bool)
             .unwrap_or(true);
         let now_ms = self.clock.now_ms();
-        let day_utc = day_from_ms(now_ms);
         let paused = self.store.flag("paused").unwrap_or(false);
-        let used_today = self
-            .store
-            .count_paid_habit_turns_for_day(&day_utc)
-            .map_err(|e| e.to_string())?;
-        let remaining_today = self
-            .habit_paid_turns_per_day
-            .map(|cap| cap.saturating_sub(used_today));
-
         let all_tasks = self
             .store
             .list_scheduled_tasks()
@@ -420,13 +404,6 @@ impl ScheduleTools {
             "now_utc": format_iso8601_utc(now_ms),
             "paused": paused,
             "habits_owner": self.habits_owner,
-            "budget": {
-                "day_utc": day_utc,
-                "used_today": used_today,
-                "daily_cap": self.habit_paid_turns_per_day,
-                "remaining_today": remaining_today,
-                "unlimited": self.habit_paid_turns_per_day.is_none(),
-            },
             "scheduled_tasks": scheduled_tasks,
             "habits": habits,
         });
@@ -571,7 +548,6 @@ impl ScheduleTools {
             "rhythm": due.rhythm(),
             "status": extract_habit_status(&rec.body),
             "next_run": next,
-            "note": "paid habit turns still count against habitPaidTurnsPerDay; list_scheduled_tasks shows the day's budget",
         })
         .to_string())
     }

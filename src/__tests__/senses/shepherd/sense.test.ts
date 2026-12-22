@@ -609,7 +609,7 @@ describe("Shepherd sense: answering premature returns", () => {
     expect(notices.map((record) => [record.transition, record.kind])).toEqual([["1", "premature"], ["2", "premature"], ["3", "premature"], ["4", "loop_guard"], ["5", "premature"]])
   })
 
-  it("also caps automatic answers per session per hour", async () => {
+  it("never counts automatic answers by the hour, only the ones in a row", async () => {
     const { host, returned, last } = await start(async () => verdict())
     host.screens.S1 = [SCREENS.claudePremature]
     for (let index = 0; index < 11; index += 1) {
@@ -619,8 +619,8 @@ describe("Shepherd sense: answering premature returns", () => {
       host.screens.S1 = [`${SCREENS.claudePremature}\nNew progress before return ${index}`]
       await returned({ sessionId: "S1", transitionId: `h${index}` })
     }
-    expect(host.actions.filter((action) => action.startsWith("prompt"))).toHaveLength(10)
-    expect(last()).toMatchObject({ kind: "loop_guard" })
+    expect(host.actions.filter((action) => action.startsWith("prompt"))).toHaveLength(11)
+    expect(last()).toMatchObject({ action: "respond" })
   })
 })
 

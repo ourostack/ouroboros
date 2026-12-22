@@ -61,7 +61,7 @@ import { createTelegramApprovalRuntime, type TelegramApprovalRuntime } from "./t
 import { createTelegramAuditLedger, type TelegramAuditLedger } from "./telegram-audit-ledger"
 import { extractEventText, loadSessionEnvelopeFile, selectEffectiveSessionEvents } from "../heart/session-events"
 import { OWNER_ROUTE_BACK_TEXT, OWNER_ROUTE_DOWN_TEXT, OWNER_ROUTE_FALLBACK_PREFIX, OWNER_ROUTE_WATCH_FAILURES, OWNER_ROUTE_WATCH_INTERVAL_MS, ownerRouteForAgent, ownerRouteItem, ownerRouteRetry, type OwnerRoute } from "./telegram-owner-route"
-import { foldHeldNotices, isCriticalNoticeKey, ownerChatHandedOff, proactiveHoldReason, readHeldNotices, readReleasedHeldKeys, recordProactiveSend, recordReleasedHeldKeys, writeHeldNotices, type ProactivePacing } from "./telegram-handoff"
+import { isCriticalNoticeKey, ownerChatHandedOff, readHeldNotices, readReleasedHeldKeys, recordReleasedHeldKeys, writeHeldNotices } from "./telegram-handoff"
 import type { ToolContext } from "../repertoire/tools-base"
 import { ExternalEventScanCache, getExternalEventRoot, type PrivilegedProtectiveAction } from "../heart/external-events/router"
 import { withSessionTurnLease } from "../mind/session-transaction"
@@ -206,7 +206,7 @@ export interface TelegramSenseApp {
   sendOwnerNotice(input: { noticeId: string; text: string; signal?: AbortSignal; nowOrNever?: boolean }): Promise<TelegramOwnerNoticeOutcome>
   /**
    * Posts a delegated command's audit notice (`delegated:<commandId>`) to the owner's own chat, now. It never goes to the owner
-   * route, which could hand it to the peer that sent the command, and never waits for the daily cap or a handoff:
+   * route, which could hand it to the peer that sent the command, and never waits for a handoff:
    * it is silent when there is an owner route, since that agent does the telling, and it throws when it can't be sent
    * (including while the chat is handed to someone else), so the command is refused.
    */
@@ -535,8 +535,6 @@ export interface CreateTelegramSenseAppOptions {
   subjectIndexHooks?: { afterCreateTemporary?: (temporaryPath: string) => void }
   acceptanceMarker?: () => { scenarioHandleDigest: string; label?: string } | null
   acceptanceReceiptRoot?: string
-  /** Daily cap for unprompted owner messages; production turns it on, tests opt in. */
-  proactivePacing?: ProactivePacing
   /**
    * Where the messages this agent starts itself go instead of the owner's Telegram: the owner's primary agent over A2A
    * (`senses.telegram.ownerNoticesTo`). Replies to the owner stay on Telegram. While the peer can't be reached, only an
@@ -1336,17 +1334,11 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
     const sessionPath = getSenseSessionPath(options.agentName, configuredOwnerFriendId, "telegram", configuredOwnerSessionKey, agentRoot)
     return ownerChatHandedOff(loadSessionEnvelopeFile(sessionPath)?.events ?? [], Date.now())
   }
-  const proactiveLedgerPath = path.join(agentRoot, "state", "telegram", "proactive-sends.json")
-  const countProactiveSend = (): void => { if (options.proactivePacing) recordProactiveSend(proactiveLedgerPath, new Date(), options.proactivePacing) }
-  const releasedHeldKeysPath = path.join(agentRoot, "state", "telegram", "released-held-keys.json")
-  const holdNoticeDuringHandoff = (text: string, key: string, critical = isCriticalNoticeKey(key)): boolean => {
-    const handedOff = ownerChatIsHandedOff()
-    const pacingReason = !handedOff && options.proactivePacing && !critical ? proactiveHoldReason(proactiveLedgerPath, new Date(), options.proactivePacing) : null
-    if (!handedOff && !pacingReason) return false
+  const holdNoticeDuringHandoff = (text: string, key: string): boolean => {
+    if (!ownerChatIsHandedOff()) return false
     const held = readHeldNotices(heldNoticesPath)
     if (!held.some((notice) => notice.key === key)) writeHeldNotices(heldNoticesPath, [...held, { key, text }])
-    if (handedOff) emitNervesEvent({ component: "senses", event: "senses.telegram_notice_held_for_handoff", message: "held a house notice while the owner's chat is handed to someone else", meta: { agentName: options.agentName } })
-    else emitNervesEvent({ component: "senses", event: "senses.telegram_notice_held_for_pacing", message: "held a house notice for the daily message cap", meta: { agentName: options.agentName, reason: pacingReason } })
+    emitNervesEvent({ component: "senses", event: "senses.telegram_notice_held_for_handoff", message: "held a house notice while the owner's chat is handed to someone else", meta: { agentName: options.agentName } })
     return true
   }
   // A delegated command's audit notice (see `TelegramSenseApp.sendDelegatedAuditNotice`): sent now, or it throws.
@@ -1453,18 +1445,6 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
       const held = readHeldNotices(heldNoticesPath)
       if (ownerChatIsHandedOff()) return
       const sessionPath = getSenseSessionPath(options.agentName, configuredOwnerFriendId, "telegram", configuredOwnerSessionKey, agentRoot)
-      if (options.proactivePacing) {
-        // Held notices go out as one message, and only when an unprompted message is allowed now (the daily cap).
-        if (proactiveHoldReason(proactiveLedgerPath, new Date(), options.proactivePacing)) return
-        /* v8 ignore next -- the caller already saw held notices; only a concurrent release can empty the file before this re-read @preserve */
-        if (held.length === 0) return
-        const folded = foldHeldNotices(held)
-        if (held.length > 1) recordReleasedHeldKeys(releasedHeldKeysPath, held.map((notice) => notice.key))
-        writeHeldNotices(heldNoticesPath, readHeldNotices(heldNoticesPath).filter((entry) => !held.some((notice) => notice.key === entry.key)))
-        await recordAcceptedEffects(sessionPath, [await deliverButlerEffect(folded.text, folded.key, signal)])
-        countProactiveSend()
-        return
-      }
       for (const notice of held) {
         writeHeldNotices(heldNoticesPath, readHeldNotices(heldNoticesPath).filter((entry) => entry.key !== notice.key))
         await recordAcceptedEffects(sessionPath, [await deliverButlerEffect(notice.text, notice.key, signal)])
@@ -2390,7 +2370,6 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
         if (holdNoticeDuringHandoff(telegramText, key)) return
         await releaseHeldNotices(signal)
         const effect = await deliverButlerEffect(telegramText, key, signal)
-        countProactiveSend()
         const sessionPath = getSenseSessionPath(options.agentName, configuredOwnerFriendId, "telegram", configuredOwnerSessionKey, agentRoot)
         await recordAcceptedEffects(sessionPath, [effect])
       })
@@ -2408,10 +2387,8 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
         const text = requiredText(input.text, "external event decision")
         const sessionPath = getSenseSessionPath(options.agentName, configuredOwnerFriendId, "telegram", configuredOwnerSessionKey, agentRoot)
         const held = readHeldNotices(heldNoticesPath)
-        const releasedKeys = readReleasedHeldKeys(releasedHeldKeysPath)
         const routedKeys = readReleasedHeldKeys(routedKeysPath)
         const ownerMessageExists = (candidate: string): boolean => held.some((notice) => notice.key === candidate)
-          || releasedKeys.includes(candidate)
           || routedKeys.includes(candidate)
           || getEffectJournal().readByIdempotencyKey(candidate) !== null
         if (ownerMessageExists(key)) {
@@ -2439,10 +2416,9 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
         const critical = [key, ...relatedKeys].some(isCriticalNoticeKey)
         const telegramText = await routeSelfStarted(text, key, critical, input.signal)
         if (telegramText === null) return { status: "sent", effectKey: key }
-        if (holdNoticeDuringHandoff(telegramText, key, critical)) return { status: "sent", effectKey: key }
+        if (holdNoticeDuringHandoff(telegramText, key)) return { status: "sent", effectKey: key }
         await releaseHeldNotices(input.signal)
         const effect = await deliverButlerEffect(telegramText, key, input.signal)
-        countProactiveSend()
         await recordAcceptedEffects(sessionPath, [effect])
         return { status: "sent", effectKey: key }
       })
@@ -2460,7 +2436,7 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
       let outcome: TelegramOwnerNoticeOutcome = "not_sent"
       await runWithAcceptanceAuditOwner(async () => {
         const text = requiredText(input.text, "owner notice")
-        if (input.nowOrNever && (options.ownerRoute || ownerChatIsHandedOff() || (options.proactivePacing && !isCriticalNoticeKey(`owner-notice:${noticeId}`) && proactiveHoldReason(proactiveLedgerPath, new Date(), options.proactivePacing)))) {
+        if (input.nowOrNever && (options.ownerRoute || ownerChatIsHandedOff())) {
           emitNervesEvent({ component: "senses", event: "senses.telegram_owner_notice_dropped", message: "an owner notice that had to go now couldn't, so it was dropped rather than held", meta: { agentName: options.agentName } })
           return
         }
@@ -2470,7 +2446,6 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
         await releaseHeldNotices(input.signal)
         const effect = await deliverButlerEffect(telegramText, `owner-notice:${noticeId}`, input.signal)
         outcome = "sent"
-        countProactiveSend()
         const sessionPath = getSenseSessionPath(options.agentName, configuredOwnerFriendId, "telegram", configuredOwnerSessionKey, agentRoot)
         await recordAcceptedEffects(sessionPath, [effect])
       })
@@ -2743,7 +2718,6 @@ export async function startTelegramSenseApp(agentName: string, waitForAuthority 
       authorityTransport,
       productContext: await productTurnContext({ agentName, channel: "telegram" }),
       // The owner is in Los Angeles; a container without TZ would otherwise count the daily cap's days in UTC.
-      proactivePacing: { timeZone: process.env.TZ || "America/Los_Angeles" },
       ...((): { ownerRoute?: OwnerRoute } => { const ownerRoute = ownerRouteForAgent(agentName, getAgentRoot(agentName)); return ownerRoute ? { ownerRoute } : {} })(),
       ...(await createProductionTelegramRelationshipComposition(agentName, credentials, undefined, authorityTransport)),
       ...(isButlerAgent(agentName) ? { privilegedFailsafe: {
