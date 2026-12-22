@@ -281,7 +281,7 @@ impl World {
 fn first_of(machines: &[&'static str]) -> &'static str {
     let place =
         |machine: &str| -> [u8; 32] { Sha256::digest(format!("teams-endpoint\n{machine}")).into() };
-    machines.iter().copied().min_by_key(|m| place(*m)).unwrap()
+    machines.iter().copied().min_by_key(|&m| place(m)).unwrap()
 }
 
 /// Held by the copy `holder`, whose machine id is its name here.
