@@ -66,10 +66,10 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: 
         home.as_deref(),
         daemon.clock().now_ms(),
     ) {
-        if copies_lines(&copies).iter().any(|l| !l.ok) {
+        if histories_lines(&copies).iter().any(|l| !l.ok) {
             data["ok"] = json!(false);
         }
-        data["copies"] = copies;
+        data["histories"] = copies;
     }
     if let Some(memory) = crate::memory::read() {
         data["memory"] = memory;
@@ -240,10 +240,10 @@ fn sync_line(sync: &Value) -> Line {
     line("sync", crate::sync::says(sync))
 }
 
-/// A `copies` line for each other machine the agent runs on.
-fn copies_lines(copies: &Value) -> Vec<Line> {
+/// A `histories` line for each other machine the agent runs on.
+fn histories_lines(copies: &Value) -> Vec<Line> {
     let all = copies.as_array().into_iter().flatten();
-    all.map(|c| line("copies", crate::copies::says(c)))
+    all.map(|c| line("histories", crate::copies::says(c)))
         .collect()
 }
 
@@ -377,7 +377,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     if data["sync"].is_object() {
         out.push(sync_line(&data["sync"]));
     }
-    out.extend(copies_lines(&data["copies"]));
+    out.extend(histories_lines(&data["histories"]));
 
     // A send with no receipt is already red on its sense's line; one problem, one red line.
     let sends_on_a_sense = sense_codes.contains(&"sense_sends_unconfirmed");

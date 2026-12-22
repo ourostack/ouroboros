@@ -3,7 +3,7 @@
 //! ([`ouro_daemon::heart::histories`]).
 //!
 //! The other machines are the entries in `~/.ouro-cli/fleet.json` with this agent's name and an
-//! `ssh` host. How each one's last try went is in `state/copies.json`, which `ouro-v2 doctor`
+//! `ssh` host. How each one's last try went is in `state/histories.json`, which `ouro-v2 doctor`
 //! reads.
 
 use crate::ax::{OutcomeBuilder, Postcondition};
@@ -104,7 +104,7 @@ fn ask(daemon: &Daemon, from: &Member, stop: &AtomicBool) -> Result<(), String> 
 }
 
 fn record_path(root: &Path) -> PathBuf {
-    root.join("state/copies.json")
+    root.join("state/histories.json")
 }
 
 fn last(root: &Path) -> Value {
@@ -137,7 +137,7 @@ fn round(daemon: &Daemon, others: &[Member], since: u64, stop: &AtomicBool) {
     if let Err(e) = std::fs::write(&pending, format!("{now:#}\n"))
         .and_then(|()| std::fs::rename(&pending, record_path(root)))
     {
-        eprintln!("copies: could not record what happened: {e}");
+        eprintln!("histories: could not record what happened: {e}");
     }
 }
 
@@ -194,7 +194,7 @@ pub(crate) fn report(root: &Path, agent: &str, home: Option<&Path>, now_ms: u64)
     (!said.is_empty()).then(|| json!(said))
 }
 
-/// The `copies` line: whether it works, what it says, and what to do about it.
+/// The `histories` line: whether it works, what it says, and what to do about it.
 pub(crate) fn says(one: &Value) -> (bool, String, Option<String>) {
     let ok = one["ok"] == json!(true);
     let Some(host) = one["host"].as_str() else {
