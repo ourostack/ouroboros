@@ -7,13 +7,16 @@
 //! owner writes it. It says what a card says, never what someone said in a chat.
 
 use super::now_board::View;
-use super::related::{Page, cards_in, quote};
+use super::related::{Page, cards_in};
 use ouro_core::Trust;
 use ouro_core::redact::SecretRedactor;
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 use std::time::UNIX_EPOCH;
 
 /// The most a board takes in a message. Chosen by this lane's agent on 2026-12-22: half of what a
@@ -35,23 +38,85 @@ pub(crate) struct Row {
     pub next: String,
     /// Its steps that are blocked or in review: what is about to be settled.
     pub waiting: Vec<String>,
-    /// Lines on the card that quote a person.
+    /// What people whom both agents serve said on the card.
     pub said: Vec<String>,
 }
 
-/// What one peer was working on when it last wrote.
+/// What one peer was working on when it last sent its board.
 pub(crate) struct Board {
     pub who: String,
     pub friend_id: String,
     pub at_ms: u64,
+    /// When its last message came, with a board or without.
+    pub heard_ms: u64,
     pub rows: Vec<Row>,
+    /// The people it serves, as [`marks`] has them.
+    pub serves: Vec<String>,
+}
+
+/// What was last left for the peers, so that only a change is written again.
+#[derive(Default)]
+pub(crate) struct Left {
+    from: String,
+    /// The people each peer serves, by the peer's friend id, as its last board said.
+    serves: BTreeMap<String, Vec<String>>,
+}
+
+/// Whether this record is another agent's. An older record has no `kind`; a DID is an agent's.
+pub(super) fn is_agent(friend: &FriendRecord) -> bool {
+    match friend.kind.as_deref() {
+        Some(kind) => kind == "agent",
+        None => dids(friend).next().is_some(),
+    }
+}
+
+fn dids(friend: &FriendRecord) -> impl Iterator<Item = &str> {
+    let ids = friend.external_ids.iter().map(|e| e.external_id.as_str());
+    ids.filter(|id| id.starts_with("did:"))
 }
 
 /// The Family agents this bundle knows, who may see its board and whose boards it reads.
 fn peers(friends: &[FriendRecord]) -> impl Iterator<Item = &FriendRecord> {
     friends
         .iter()
-        .filter(|f| f.trust_level == Trust::Family && f.kind.as_deref() == Some("agent"))
+        .filter(|f| f.trust_level == Trust::Family && is_agent(f))
+}
+
+/// A person's ids, hashed: two agents that know the same person find a mark in common, and neither
+/// tells the other an id it didn't have.
+fn marks(friend: &FriendRecord) -> impl Iterator<Item = String> {
+    let ids = friend.external_ids.iter().map(|e| e.external_id.trim());
+    ids.filter(|id| !id.is_empty())
+        .map(|id| format!("{:x}", Sha256::digest(id.to_lowercase())))
+}
+
+/// The first names of the Family people that a peer who `serves` those marks serves too. A name
+/// that anyone else here has as well is left out: a quote says only a first name.
+fn shared(friends: &[FriendRecord], serves: &[String]) -> Vec<String> {
+    let first = |f: &FriendRecord| f.name.split_whitespace().next().map(str::to_string);
+    let (both, others): (Vec<_>, Vec<_>) = friends.iter().filter(|f| !is_agent(f)).partition(|f| {
+        f.trust_level == Trust::Family && marks(f).any(|mark| serves.contains(&mark))
+    });
+    let others: Vec<_> = others.into_iter().filter_map(first).collect();
+    let both = both.into_iter().filter_map(first);
+    both.filter(|name| !others.contains(name)).collect()
+}
+
+/// What `line` quotes one of `people` saying, and nothing else on it. The sentence up to the quote
+/// must name them and nobody else, so that no one else's words go out as theirs.
+fn words(line: &str, people: &[String]) -> Option<String> {
+    let pieces: Vec<&str> = line.split(['"', '\u{201c}', '\u{201d}']).collect();
+    // Each with the quote after it, if that closes on this line.
+    let closed = &pieces[..(pieces.len() - 1) / 2 * 2];
+    closed.as_chunks().0.iter().find_map(|[before, said]| {
+        let sentence = before.rsplit(". ").next()?;
+        let mut names = sentence
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.starts_with(char::is_uppercase));
+        let name = names.next().filter(|_| names.next().is_none())?;
+        let theirs = people.iter().any(|p| p == name) && said.split_whitespace().count() > 2;
+        theirs.then(|| format!("{name}: \"{said}\""))
+    })
 }
 
 fn row(id: &str, dir: &Path, people: &[String], redactor: &SecretRedactor) -> Option<Row> {
@@ -75,85 +140,130 @@ fn row(id: &str, dir: &Path, people: &[String], redactor: &SecretRedactor) -> Op
             .map(clean)
             .collect(),
         said: quoted
-            .filter(|line| quote(line, people).is_some())
+            .filter_map(|line| words(line, people))
             .take(SAID)
-            .map(clean)
+            .map(|said| clean(&said))
             .collect(),
     })
 }
 
-/// Leaves this agent's board for its Family peers where the A2A sense reads it: the cards touched
-/// in the hours the now board looks back, newest first. With no such peer there is no file.
-pub(crate) fn publish(view: &View<'_>, now_ms: u64, redactor: &SecretRedactor) {
+/// Leaves this agent's board for each Family peer where the A2A sense reads it: the cards touched
+/// in the hours the now board looks back, newest first. Without a change to a card, a friend or whom
+/// a peer serves, nothing is read or written. With no such peer there is no file. `sent` is the
+/// boards this turn read, when it could.
+pub(crate) fn publish(
+    view: &View<'_>,
+    now_ms: u64,
+    redactor: &SecretRedactor,
+    sent: Option<&BTreeMap<String, Vec<String>>>,
+    left: &Mutex<Left>,
+) {
+    let mut left = left.lock().unwrap_or_else(PoisonError::into_inner);
     let file = view.bundle_root.join("state/senses/a2a/board.json");
     let friends = BundleFriends::new(view.bundle_root).records();
-    let to: Vec<&str> = peers(&friends)
-        .flat_map(|f| &f.external_ids)
-        .map(|e| e.external_id.as_str())
-        .filter(|id| id.starts_with("did:"))
-        .collect();
-    let Some(dir) = file.parent().filter(|_| !to.is_empty()) else {
+    let Some(dir) = file
+        .parent()
+        .filter(|_| peers(&friends).flat_map(dids).next().is_some())
+    else {
         let _ = std::fs::remove_file(&file);
+        left.from.clear();
         return;
     };
     let since = now_ms.saturating_sub(view.hours.saturating_mul(60 * 60 * 1000));
     let touched = |dir: &Path| {
         let times = ["task.md", "log.md"].into_iter().filter_map(|name| {
             let at = std::fs::metadata(dir.join(name)).ok()?.modified().ok()?;
-            u64::try_from(at.duration_since(UNIX_EPOCH).ok()?.as_millis()).ok()
+            u64::try_from(at.duration_since(UNIX_EPOCH).ok()?.as_nanos()).ok()
         });
         times.max().unwrap_or(0)
     };
     let mut cards: Vec<_> = cards_in(view.bundle_root)
         .into_iter()
         .map(|(id, dir)| (touched(&dir), id, dir))
-        .filter(|(at, ..)| *at >= since)
+        .filter(|(at, ..)| *at / 1_000_000 >= since)
         .collect();
     cards.sort_by(|a, b| b.cmp(a));
-    let people = super::related::people(&friends);
-    let mut room = BOARD_BYTES;
-    let rows: Vec<Row> = cards
+    if let Some(sent) = sent {
+        left.serves.clone_from(sent);
+    }
+    let from = json!([friends, cards, left.serves]).to_string();
+    if from == left.from && file.exists() {
+        return;
+    }
+    let humans = friends
         .iter()
-        .filter_map(|(_, id, dir)| row(id, dir, &people, redactor))
-        .take_while(|row| {
-            let size = serde_json::to_vec(row).map_or(usize::MAX, |v| v.len());
-            let fits = size <= room;
-            room = room.saturating_sub(size);
-            fits
+        .filter(|f| f.trust_level == Trust::Family && !is_agent(f));
+    let serves: Vec<String> = humans.flat_map(marks).collect();
+    let board = |peer: &FriendRecord| {
+        let theirs = left.serves.get(&peer.id).map_or(&[][..], Vec::as_slice);
+        let people = shared(&friends, theirs);
+        let mut room = BOARD_BYTES;
+        let rows: Vec<Row> = cards
+            .iter()
+            .filter_map(|(_, id, dir)| row(id, dir, &people, redactor))
+            .take_while(|row| {
+                let size = serde_json::to_vec(row).map_or(usize::MAX, |v| v.len());
+                let fits = size <= room;
+                room = room.saturating_sub(size);
+                fits
+            })
+            .collect();
+        json!({"cards": rows, "serves": serves})
+    };
+    let boards: BTreeMap<&str, _> = peers(&friends)
+        .flat_map(|peer| {
+            let board = board(peer);
+            dids(peer).map(move |did| (did, board.clone()))
         })
         .collect();
-    let text = json!({"to": to, "board": {"cards": rows}}).to_string();
-    // What was left there last goes on serving if this fails; the next step writes again.
+    let text = json!({"boards": boards}).to_string();
+    // What was left there last goes on serving if this fails; the next step tries again.
     let tmp = crate::unique_temp_path(&file);
-    let left = std::fs::create_dir_all(dir)
+    let written = std::fs::create_dir_all(dir)
         .and_then(|()| std::fs::write(&tmp, text))
         .and_then(|()| std::fs::rename(&tmp, &file));
-    if left.is_err() {
+    if written.is_ok() {
+        left.from = from;
+    } else {
         let _ = std::fs::remove_file(&tmp);
     }
 }
 
-/// The newest board from each peer that is a Family agent here, on a turn only Family reads.
+/// The newest board from each Family agent, on a turn only Family reads. Copies of one agent, or
+/// one that changed its key, may sign as several DIDs: a friend has one board, the newest.
 pub(crate) fn boards(view: &View<'_>) -> Vec<Board> {
     if !view.whole {
         return Vec::new();
     }
     let friends = BundleFriends::new(view.bundle_root).records();
-    let sent = view.arc.peer_boards().unwrap_or_default();
-    sent.into_iter()
-        .filter_map(|(did, at_ms, mut board)| {
-            let from = |f: &&FriendRecord| {
-                let ids = &f.external_ids;
-                ids.iter().any(|e| e.matches("a2a", &did, None))
-            };
-            let peer = peers(&friends).find(from)?;
-            let rows = board["cards"].take();
-            Some(Board {
-                who: peer.name.clone(),
-                friend_id: peer.id.clone(),
-                at_ms,
-                rows: serde_json::from_value(rows).ok()?,
-            })
-        })
-        .collect()
+    let mut newest: BTreeMap<String, Board> = BTreeMap::new();
+    for mut sent in view.arc.peer_boards().unwrap_or_default() {
+        let from = |f: &&FriendRecord| {
+            let ids = &f.external_ids;
+            ids.iter().any(|e| e.matches("a2a", &sent.peer, None))
+        };
+        let Some(peer) = peers(&friends).find(from) else {
+            continue;
+        };
+        let Ok(rows) = serde_json::from_value(sent.board["cards"].take()) else {
+            continue;
+        };
+        let mut board = Board {
+            who: peer.name.clone(),
+            friend_id: peer.id.clone(),
+            at_ms: sent.at_ms,
+            heard_ms: sent.heard_ms,
+            rows,
+            serves: serde_json::from_value(sent.board["serves"].take()).unwrap_or_default(),
+        };
+        if let Some(other) = newest.remove(&peer.id) {
+            let heard_ms = board.heard_ms.max(other.heard_ms);
+            if other.at_ms > board.at_ms {
+                board = other;
+            }
+            board.heard_ms = heard_ms;
+        }
+        newest.insert(peer.id.clone(), board);
+    }
+    newest.into_values().collect()
 }

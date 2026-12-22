@@ -146,12 +146,11 @@ pub fn board_file_in(peers_file: &Path) -> PathBuf {
     peers_file.with_file_name("board.json")
 }
 
-/// The board for `did`, when the daemon's file names it as one to send it to.
+/// The board the daemon left for `did`, if it left one.
 pub fn board_for(file: &Path, did: &str) -> Option<serde_json::Value> {
     let text = std::fs::read_to_string(file).ok()?;
     let mut left: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let to = left["to"].as_array()?;
-    let board = to.iter().any(|d| d == did).then(|| left["board"].take())?;
+    let board = left["boards"].get_mut(did)?.take();
     board.is_object().then_some(board)
 }
 

@@ -327,17 +327,18 @@ impl ArcStore {
         })
     }
 
-    /// The newest board each A2A peer sent with a message: the peer's id, when it came, the board.
-    pub fn peer_boards(&self) -> Result<Vec<(String, u64, Value)>> {
+    /// The newest board each A2A peer sent with a message.
+    pub fn peer_boards(&self) -> Result<Vec<PeerBoard>> {
         self.transaction(|tx| {
             let mut stmt = tx.conn().prepare(PEER_BOARDS_SQL)?;
             let rows = stmt.query_map([], |r| {
                 let board = serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or(Value::Null);
-                Ok((
-                    r.get(0)?,
-                    u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
+                Ok(PeerBoard {
+                    peer: r.get(0)?,
+                    at_ms: u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
+                    heard_ms: u64::try_from(r.get::<_, i64>(4)?).unwrap_or(0),
                     board,
-                ))
+                })
             })?;
             Ok(rows.collect::<std::result::Result<_, _>>()?)
         })
@@ -368,8 +369,24 @@ impl ArcStore {
 
 /// `peer` marks a sender in the agent's own peers file. With `max`, SQLite takes the other columns
 /// from the same row.
+/// A board an A2A peer sent with a message.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PeerBoard {
+    /// The id the peer signs as.
+    pub peer: String,
+    pub at_ms: u64,
+    /// When its last message came, with a board or without.
+    pub heard_ms: u64,
+    pub board: Value,
+}
+
 const PEER_BOARDS_SQL: &str = "SELECT json_extract(payload, '$.params.sender_external_id') AS peer,
-        received_at_ms, json_extract(payload, '$.params.transport_meta.board'), max(seq)
+        received_at_ms, json_extract(payload, '$.params.transport_meta.board'), max(seq),
+        (SELECT max(heard.received_at_ms) FROM inbound_journal heard
+         WHERE heard.transport = 'a2a'
+           AND json_extract(heard.payload, '$.params.sender_external_id')
+             = json_extract(inbound_journal.payload, '$.params.sender_external_id')
+           AND json_extract(heard.payload, '$.params.transport_meta.peer') = 1)
     FROM inbound_journal
     WHERE transport = 'a2a'
       AND json_type(payload, '$.params.transport_meta.board') = 'object'
