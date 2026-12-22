@@ -1486,11 +1486,9 @@ export async function mediaBlocklist(a) {
 
 // ------------------------------------------------- reject a file on the shelf
 
-// A copy already imported that turns out fake or bad (a 26-minute "film", a cam, the wrong language): blocklist the
-// release it came from (the apps' history "mark as failed") and delete the file, keeping the item wanted, so a good copy
-// is still looked for and this one is never grabbed again. Radarr/Sonarr start a new search on their own when a grab is
-// marked failed and "redownload failed" is on; that is switched off for the one call and put back, so a search happens
-// only when the caller asks (research: true), and what the setting was is read back afterwards.
+// A copy already imported that turns out fake or bad: blocklist the release it came from (the apps' history "mark as
+// failed") and delete the file, keeping the item wanted. The apps search again on their own when "redownload failed" is
+// on; that is switched off for the one call and put back, so a search happens only when the caller asks (research: true).
 
 const looseTitle = (t) => String(t ?? "").toLowerCase().replace(/[^a-z0-9]+/gu, " ").trim()
 
@@ -1509,7 +1507,7 @@ export function grabForFile(history, file) {
   return grabs.sort((x, y) => Date.parse(y.date ?? 0) - Date.parse(x.date ?? 0))[0] ?? null
 }
 
-const grabView = (g) => (g ? { history_id: g.id, release: g.sourceTitle ?? null, indexer: g.data?.indexer ?? null, grabbed_at: g.date ?? null, download_id: g.downloadId ?? null } : null)
+const grabView = (g) => (g && { history_id: g.id, release: g.sourceTitle ?? null, indexer: g.data?.indexer ?? null, grabbed_at: g.date ?? null, download_id: g.downloadId ?? null })
 const minutesOf = (runTime) => {
   const m = /^(\d+):(\d+)(?::(\d+))?$/u.exec(String(runTime ?? ""))
   if (!m) return null
@@ -1518,22 +1516,29 @@ const minutesOf = (runTime) => {
 const fileView = (f, episodes = []) => ({ file_id: f.id, path: f.path ?? null, size_bytes: f.size ?? null, release: f.sceneName ?? f.relativePath ?? null,
   runtime_minutes: minutesOf(f.mediaInfo?.runTime), ...(episodes.length ? { episodes: episodes.map((e) => ({ episode_id: e.id, code: sxe(e) })) } : {}) })
 
-/** Runs fn with the app's "redownload failed" switched off, and puts it back. Returns what fn returned and what happened to the setting. */
-async function withoutAutoRedownload(kind, fn) {
-  const arr = arrFor(kind)
+/**
+ * What the import check on the host (reject_fake_import.sh) refuses unasked, measured on a file already here: a film under
+ * 70% or an episode file under 30% of its runtime, or a film not out on digital that nobody picked by hand. As there, only
+ * a downloaded file counts, and never one tagged runtime-ok. An unaired episode is no evidence: real ones come out early.
+ */
+function measuredFault(kind, file, grab, expected, early) {
+  const plays = minutesOf(file.mediaInfo?.runTime)
+  const source = grab?.data?.releaseSource
+  if (grab && plays && (plays + 1) * 100 <= expected * (kind === "movie" ? 70 : 30)) return `plays ${plays} of ${expected} minutes`
+  return early && source && source !== "InteractiveSearch" ? "downloaded before its digital release" : undefined
+}
+
+/** Runs fn with the app's "redownload failed" switched off and puts it back; fn must not throw. Returns what happened to the setting. */
+async function withoutAutoRedownload(arr, fn) {
   const config = await arr("/config/downloadclient")
-  if (!config?.autoRedownloadFailed) return { out: await fn(), setting: { auto_redownload_failed: Boolean(config?.autoRedownloadFailed), paused: false } }
-  await arr(`/config/downloadclient/${config.id}`, { method: "PUT", body: { ...config, autoRedownloadFailed: false } })
-  let out
-  let failure = null
-  try { out = await fn() } catch (e) { failure = e }
-  let restoreError = null
-  try { await arr(`/config/downloadclient/${config.id}`, { method: "PUT", body: config }) } catch (e) { restoreError = e.message }
+  const paused = Boolean(config?.autoRedownloadFailed)
+  const put = (on) => arr(`/config/downloadclient/${config.id}`, { method: "PUT", body: { ...config, autoRedownloadFailed: on } })
+  if (paused) await put(false)
+  await fn()
+  if (!paused) return { auto_redownload_failed: false, paused }
+  const restoreError = await put(true).then(() => null, (e) => e.message)
   const after = restoreError ? null : await arr("/config/downloadclient").catch(() => null)
-  const setting = { auto_redownload_failed: true, paused: true, restored: !restoreError && after?.autoRedownloadFailed === true,
-    ...(restoreError ? { restore_error: restoreError } : {}) }
-  if (failure) { failure.setting = setting; throw failure }
-  return { out, setting }
+  return { auto_redownload_failed: true, paused, restored: after?.autoRedownloadFailed === true, ...(restoreError ? { restore_error: restoreError } : {}) }
 }
 
 async function rejectFile(a) {
@@ -1547,7 +1552,7 @@ async function rejectFile(a) {
   if (kind === "movie") {
     if (a.episode_ids !== undefined) return { result: "episode_ids_are_for_series", message: "A movie has one file; leave episode_ids out." }
     if (!item.hasFile || !item.movieFile) return { result: "no_file_on_shelf", service_id: serviceId, title: item.title ?? null, monitored: item.monitored === true }
-    files = [{ file: item.movieFile, episodes: [] }]
+    files = [{ file: item.movieFile, episodes: [], expected: item.runtime }]
   } else {
     episodeIds = Array.isArray(a.episode_ids) ? [...new Set(a.episode_ids.map(Number))] : []
     if (!episodeIds.length) return { result: "episode_ids_required", message: "Name the episodes whose file is bad (episode_id from media_episodes)." }
@@ -1558,17 +1563,22 @@ async function rejectFile(a) {
     const picked = episodeIds.map((id) => own.get(id))
     const withoutFile = picked.filter((e) => !e.hasFile || !e.episodeFileId)
     if (withoutFile.length) return { result: "no_file_on_shelf", series_id: serviceId, episodes: withoutFile.map((e) => ({ episode_id: e.id, code: sxe(e) })) }
-    const fileIds = [...new Set(picked.map((e) => e.episodeFileId))]
     files = []
-    for (const fileId of fileIds) files.push({ file: await sonarr(`/episodefile/${fileId}`), episodes: picked.filter((e) => e.episodeFileId === fileId) })
+    for (const fileId of new Set(picked.map((e) => e.episodeFileId))) files.push({ file: await sonarr(`/episodefile/${fileId}`), episodes: picked.filter((e) => e.episodeFileId === fileId),
+      expected: all.filter((e) => e.episodeFileId === fileId).reduce((sum, e) => sum + (e.runtime || item.runtime || 0), 0) })
   }
   const history = await (kind === "movie" ? radarr("/history/movie", { query: { movieId: serviceId } }) : sonarr("/history/series", { query: { seriesId: serviceId } }))
-  const plan = files.map(({ file, episodes }) => ({ ...fileView(file, episodes), grab: grabView(grabForFile(history, file)) }))
-  const title = item.title ?? null
-  const ownerWords = typeof a.owner_words === "string" ? a.owner_words.trim() : ""
-  if (!ownerWords) {
-    return { result: "owner_words_required", kind, service_id: serviceId, title, files: plan, research: a.research === true,
-      message: "Nothing was changed. This deletes the file(s) above and blocklists the release each came from; pass owner_words with the owner's own words asking to remove it." }
+  const early = await notOutYet(kind, serviceId)
+  const exempt = item.tags?.length ? (await arr("/tag")).some((t) => t.label === "runtime-ok" && item.tags.includes(t.id)) : false
+  const plan = files.map(({ file, episodes, expected }) => {
+    const grab = grabForFile(history, file)
+    return { ...fileView(file, episodes), evidence: exempt ? undefined : measuredFault(kind, file, grab, expected, early), grab: grabView(grab) }
+  })
+  const base = { kind, service_id: serviceId, title: item.title ?? null, files: plan }
+  // Every file needs its own evidence, and a guest's call only previews: taking a file off the shelf stays with the family.
+  if (!ownerWordsOf(a) && (a.caller_rung === "friend" || !plan.every((f) => f.evidence))) {
+    return { result: "owner_words_required", ...base, research: a.research === true,
+      message: "Nothing was changed. Removing the file(s) above is a judgement call, or a guest asked: pass owner_words with the owner's own words asking to remove it." }
   }
 
   const steps = []
@@ -1580,21 +1590,16 @@ async function rejectFile(a) {
   let setting = null
   if (grabIds.length) {
     try {
-      const done = await withoutAutoRedownload(kind, async () => {
+      setting = await withoutAutoRedownload(arr, async () => {
         for (const id of grabIds) await step(`blocklist release (history ${id})`, () => arr(`/history/failed/${id}`, { method: "POST" }))
       })
-      setting = done.setting
     } catch (e) {
-      setting = e.setting ?? null
       steps.push({ step: "pause automatic re-search", ok: false, error: e.message })
     }
   }
   // A file whose release could not be blocklisted stays: deleting it would leave the item wanted with the same fake still grabbable.
   if (steps.some((x) => !x.ok)) {
-    const auditError = auditQualityChange({ at: new Date().toISOString(), tool: "media_blocklist", action: "reject_file", kind, service_id: serviceId, title,
-      files: plan, owner_words: ownerWords, owner_words_note: OWNER_WORDS_NOTE_AUDIT, caller: typeof a.caller === "string" ? a.caller : "unknown", result: "not_rejected", steps })
-    return { result: "not_rejected", kind, service_id: serviceId, title, files: plan, steps, ...(setting ? { redownload_setting: setting } : {}),
-      ...(auditError ? { audit_error: auditError } : {}),
+    return { result: "not_rejected", ...base, steps, ...(setting ? { redownload_setting: setting } : {}), ...auditChange(a, "media_blocklist", { action: "reject_file", ...base, result: "not_rejected", steps }),
       message: "The release could not be blocklisted, so no file was deleted: without the blocklist the same copy could be grabbed again. steps says what failed; call again once it is fixed." }
   }
   for (const f of plan) await step(`delete file ${f.file_id}`, () => arr(`/${kind === "movie" ? "moviefile" : "episodefile"}/${f.file_id}`, { method: "DELETE" }))
@@ -1610,18 +1615,15 @@ async function rejectFile(a) {
     await step("keep monitored", () => sonarr("/episode/monitor", { method: "PUT", body: { episodeIds, monitored: true } })
       .then(() => (wereOff.length ? `episodes monitored; turned on for ${wereOff.join(", ")}, which were off` : "episodes monitored")))
   }
-  let early = null
   if (a.research === true) {
     await step("search again", async () => {
-      early = await notOutYet(kind, serviceId)
       if (early) return `not searched: ${early.message}`
       const c = await arr("/command", { method: "POST", body: kind === "movie" ? { name: "MoviesSearch", movieIds: [serviceId] } : { name: "EpisodeSearch", episodeIds } })
       return `command ${c?.id ?? "queued"}`
     })
   }
 
-  const auditError = auditQualityChange({ at: new Date().toISOString(), tool: "media_blocklist", action: "reject_file", kind, service_id: serviceId, title,
-    files: plan, owner_words: ownerWords, owner_words_note: OWNER_WORDS_NOTE_AUDIT, caller: typeof a.caller === "string" ? a.caller : "unknown", steps })
+  const audited = auditChange(a, "media_blocklist", { action: "reject_file", ...base, steps })
   // The same release may also have brought episodes that were not named; they keep their files, and the reply says so.
   const downloadIds = new Set(plan.map((f) => f.grab?.download_id).filter(Boolean))
   const alsoFromRelease = kind === "series"
@@ -1629,17 +1631,16 @@ async function rejectFile(a) {
     : []
   // Read back what the house now says, rather than trusting the calls above. A failed read-back is reported, not thrown: the changes above happened.
   try {
-    return { ...(await readBackRejection({ a, kind, serviceId, arr, plan, grabIds, episodeIds, steps, setting, title, early })),
-      ...(alsoFromRelease.length ? { also_from_this_release: { episode_ids: alsoFromRelease, note: "These episodes came from the same release and keep their files; name them in episode_ids to remove them too." } } : {}),
-      ...(auditError ? { audit_error: auditError } : {}) }
+    return { ...(await readBackRejection({ a, base, arr, grabIds, episodeIds, steps, setting, early })), ...audited,
+      ...(alsoFromRelease.length ? { also_from_this_release: { episode_ids: alsoFromRelease, note: "These episodes came from the same release and keep their files; name them in episode_ids to remove them too." } } : {}) }
   } catch (e) {
-    return { result: "partly_rejected", kind, service_id: serviceId, title, files: plan, steps, ...(setting ? { redownload_setting: setting } : {}),
-      read_back_error: e.message, ...(auditError ? { audit_error: auditError } : {}), owner_words_note: OWNER_WORDS_NOTE,
+    return { result: "partly_rejected", ...base, steps, ...(setting ? { redownload_setting: setting } : {}), read_back_error: e.message, ...audited,
       message: "The steps above ran, but reading the result back failed; check with media_play_or_resolve and media_blocklist before telling anyone it is gone." }
   }
 }
 
-async function readBackRejection({ a, kind, serviceId, arr, plan, grabIds, episodeIds, steps, setting, title, early }) {
+async function readBackRejection({ a, base, arr, grabIds, episodeIds, steps, setting, early }) {
+  const { kind, service_id: serviceId, files: plan } = base
   const blocklist = await itemBlocklist(kind, serviceId)
   const releases = new Set(plan.map((f) => looseTitle(f.grab?.release)).filter(Boolean))
   const queue = await arr("/queue", { query: kind === "movie" ? { movieIds: serviceId } : { seriesIds: serviceId } }).catch(() => null)
@@ -1662,12 +1663,11 @@ async function readBackRejection({ a, kind, serviceId, arr, plan, grabIds, episo
   }
   const ok = steps.every((x) => x.ok) && Object.values(checks).every((v) => v !== false)
   return {
-    result: ok ? "rejected" : "partly_rejected", kind, service_id: serviceId, title, files: plan, steps, checks, after,
+    result: ok ? "rejected" : "partly_rejected", ...base, steps, checks, after,
     blocklist_entries: blocklistReport(blocklisted), queue: queueRows.map((r) => ({ title: r.title ?? null, status: r.status ?? null })),
     ...(setting ? { redownload_setting: setting } : {}),
     ...(grabIds.length ? {} : { no_grab_found: "No grab in the history produced this file (imported by hand?), so there was no release to blocklist; the file was still deleted." }),
-    owner_words_note: OWNER_WORDS_NOTE,
-    next_step: early ? `No new search was started. ${early.message}` : a.research === true ? "A new search was started; media_queue shows what it grabs."
+    next_step: early && a.research === true ? `No new search was started. ${early.message}` : a.research === true ? "A new search was started; media_queue shows what it grabs."
       : `It stays wanted and will be grabbed when a good release appears. Pass research: true to search now.${kind === "series" && !after.series_monitored ? " The series itself is not monitored, so Sonarr will not look on its own; media_monitor can change that." : ""}`,
   }
 }
@@ -2272,18 +2272,20 @@ async function getItem(kind, serviceId) {
   try { return await arrFor(kind)(`/${kind === "series" ? "series" : "movie"}/${serviceId}`) } catch (e) { if (isHttp404(e)) return null; throw e }
 }
 
-// One line per applied change: what changed, the owner's words that asked for it, who called, and when.
-const qualityAuditPath = () => process.env.SANCTUARY_MEDIA_AUDIT ?? BUNDLE_PATHS.qualityAudit
-function auditQualityChange(entry) {
+// One line per applied change: what changed, the owner's words that asked for it, who called, and when. Returns what the reply says of it.
+const ownerWordsOf = (a) => (typeof a.owner_words === "string" ? a.owner_words.trim() : "")
+function auditChange(a, tool, entry) {
+  const path = process.env.SANCTUARY_MEDIA_AUDIT ?? BUNDLE_PATHS.qualityAudit
+  const words = ownerWordsOf(a)
+  const line = { at: new Date().toISOString(), tool, kind: a.kind, ...(words ? { owner_words: words, owner_words_note: "claimed by the caller; not verified" } : {}), caller: typeof a.caller === "string" ? a.caller : "unknown", ...entry }
+  const note = words ? { owner_words_note: "owner_words is logged as the caller's claim in the audit file; the tool cannot verify the owner said it." } : {}
   try {
-    mkdirSync(dirname(qualityAuditPath()), { recursive: true })
-    appendFileSync(qualityAuditPath(), `${JSON.stringify(entry)}\n`)
-    return null
-  } catch (e) { return `${e.code ?? e.message}` }
+    mkdirSync(dirname(path), { recursive: true })
+    appendFileSync(path, `${JSON.stringify(line)}\n`)
+    return note
+  } catch (e) { return { ...note, audit_error: `${e.code ?? e.message}` } }
 }
 const titlesUsing = async (kind, profileId) => (await arrFor(kind)(kind === "series" ? "/series" : "/movie")).filter((t) => t.qualityProfileId === profileId).length
-const OWNER_WORDS_NOTE = "owner_words is logged as the caller's claim in the audit file; the tool cannot verify the owner said it."
-const OWNER_WORDS_NOTE_AUDIT = "claimed by the caller; not verified"
 const OWNER_WORDS_REQUIRED = { result: "owner_words_required", message: "Pass owner_words with the owner's own words asking for this change (a verbatim quote), or leave dry_run true. Nothing was changed." }
 
 const itemView = (item) => ({ service_id: item.id, title: item.title ?? null, quality_profile_id: item.qualityProfileId ?? null })
@@ -2317,15 +2319,12 @@ export async function mediaReleaseProfile(a) {
     required: a.required !== undefined ? required : [].concat(current?.required ?? []) }
   const after = releaseProfileView({ ...next, id: current?.id ?? null })
   if (a.dry_run !== false) return { kind: a.kind, result: "dry_run", before, after, message: "Nothing changed. Pass dry_run false with owner_words to apply." }
-  const ownerWords = typeof a.owner_words === "string" ? a.owner_words.trim() : ""
-  if (!ownerWords) return OWNER_WORDS_REQUIRED
+  if (!ownerWordsOf(a)) return OWNER_WORDS_REQUIRED
   const saved = current
     ? await client(`/releaseprofile/${current.id}`, { method: "PUT", body: next })
     : await client("/releaseprofile", { method: "POST", body: next })
-  const failed = auditQualityChange({ at: new Date().toISOString(), tool: "media_release_profile", action, kind: a.kind, owner_words: ownerWords,
-    owner_words_note: OWNER_WORDS_NOTE_AUDIT, caller: typeof a.caller === "string" ? a.caller : "unknown", before, after })
   return { kind: a.kind, result: current ? "updated" : "created", before, after: releaseProfileView({ ...next, ...(saved ?? {}) }),
-    applied_at: new Date().toISOString(), owner_words_note: OWNER_WORDS_NOTE, ...(failed ? { audit_error: failed } : {}) }
+    applied_at: new Date().toISOString(), ...auditChange(a, "media_release_profile", { action, before, after }) }
 }
 
 export async function mediaQualityProfile(a) {
@@ -2335,12 +2334,8 @@ export async function mediaQualityProfile(a) {
   const hasProfileId = a.profile_id !== undefined && a.profile_id !== null
   const hasServiceId = a.service_id !== undefined && a.service_id !== null
   const client = arrFor(a.kind)
-  const ownerWords = typeof a.owner_words === "string" ? a.owner_words.trim() : ""
-  if (!dryRun && action !== "read" && !ownerWords) return OWNER_WORDS_REQUIRED
-  const audit = (entry) => {
-    const failed = auditQualityChange({ at: new Date().toISOString(), tool: "media_quality_profile", action, kind: a.kind, owner_words: ownerWords, owner_words_note: OWNER_WORDS_NOTE_AUDIT, caller: typeof a.caller === "string" ? a.caller : "unknown", ...entry })
-    return failed ? { audit_error: failed, owner_words_note: OWNER_WORDS_NOTE } : { owner_words_note: OWNER_WORDS_NOTE }
-  }
+  if (!dryRun && action !== "read" && !ownerWordsOf(a)) return OWNER_WORDS_REQUIRED
+  const audit = (entry) => auditChange(a, "media_quality_profile", { action, ...entry })
 
   if (action === "read") {
     let profiles
@@ -2590,7 +2585,7 @@ const TOOL_LIST = [
   },
   {
     name: "media_blocklist",
-    description: "The blocklist of a series or movie in Sonarr/Radarr: releases it will not grab again. action list (default) lists it, and remove_ids takes entries off so the release can be grabbed again (each id must belong to the item). action reject_file is for a copy already on the shelf that is fake or bad (a film that plays 26 minutes, a cam, the wrong language): it blocklists the release the file came from, deletes the file, keeps the movie or episodes monitored so a good copy is still wanted, and starts no new search unless research is true. Series: name the episodes in episode_ids. Without owner_words it changes nothing and shows the files, sizes, runtimes and releases it would remove; with the owner's words it acts and reads back file_gone, release_blocklisted, still_monitored and nothing_regrabbed.",
+    description: "The blocklist of a series or movie in Sonarr/Radarr: releases it will not grab again. action list (default) lists it, and remove_ids takes entries off so the release can be grabbed again (each id must belong to the item). action reject_file is for a copy already on the shelf that is fake or bad (a film that plays 26 minutes, a cam, the wrong language): it blocklists the release the file came from, deletes the file, keeps the movie or episodes monitored so a good copy is still wanted, and starts no new search unless research is true. Series: name the episodes in episode_ids. It acts without asking when every file carries measured evidence: a downloaded film under 70% (an episode file under 30%) of its runtime, or a film downloaded before its digital release. Anything else (a cam, the wrong language, a title tagged runtime-ok) is a judgement call: without owner_words it changes nothing and shows what it would remove. After acting it reads back file_gone, release_blocklisted, still_monitored and nothing_regrabbed.",
     inputSchema: { type: "object", properties: {
       kind: { type: "string", enum: ["series", "movie"] },
       service_id: { type: "number", description: "Radarr movie id or Sonarr series id (media_search returns it)." },
@@ -2598,8 +2593,9 @@ const TOOL_LIST = [
       remove_ids: { type: "array", items: { type: "number" }, description: "list: blocklist ids to take off." },
       episode_ids: { type: "array", items: { type: "number" }, description: "reject_file, series only: the episodes whose file is bad (from media_episodes)." },
       research: { type: "boolean", description: "reject_file: search for another release straight away. Default false: it stays wanted and is grabbed when a good release appears." },
-      owner_words: { type: "string", description: "reject_file: the owner's own words asking to remove this copy. Without it nothing is deleted." },
+      owner_words: { type: "string", description: "reject_file: the owner's own words asking to remove this copy. Only needed when the files carry no measured evidence." },
       caller: { type: "string", description: "Filled in by the runtime for the audit line; leave it out." },
+      caller_rung: { type: "string", enum: ["family", "friend"], description: "Filled in by the runtime from who is asking; leave it out. A guest's reject_file only previews." },
     }, required: ["kind", "service_id"] },
   },
   {
