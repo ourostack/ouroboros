@@ -1,0 +1,1 @@
+Automatic vault unlock now uses an explicitly saved local sealed or plaintext recovery copy when the normal OS credential store is missing or unreadable. Vault status reports the store actually available, and selecting a store explicitly remains strict.

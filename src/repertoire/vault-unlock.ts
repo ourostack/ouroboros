@@ -735,15 +735,38 @@ function deleteFromStoreExact(
   return deleteFromPlaintextFileExact(config, deps)
 }
 
-function readFromAutoPlaintextFallback(
+function readFromApprovedFile(
   config: VaultUnlockConfig,
   deps: VaultUnlockDeps,
-): (VaultUnlockReadResult & { source: VaultUnlockConfig }) | null {
+): LocatedVaultUnlock | null {
   if (requestedStoreKind(deps) !== "auto") return null
-  const store = resolveVaultUnlockStore(config, { ...deps, store: "plaintext-file" })
-  const loaded = readFromStore(config, store, deps)
-  if (!loaded) return null
-  return { secret: loaded.secret, store, source: loaded.source }
+  const stores = platform(deps) === "darwin" || platform(deps) === "linux"
+    ? ["sealed-file", "plaintext-file"] as const
+    : ["plaintext-file"] as const
+  for (const kind of stores) {
+    const store = resolveVaultUnlockStore(config, { ...deps, store: kind })
+    const loaded = readFromStore(config, store, deps)
+    if (loaded) return { store, loaded }
+  }
+  return null
+}
+
+interface LocatedVaultUnlock {
+  store: VaultUnlockStoreSelection
+  loaded: StoredVaultUnlockSecret | null
+}
+
+function locateVaultUnlock(config: VaultUnlockConfig, deps: VaultUnlockDeps): LocatedVaultUnlock {
+  let primary: LocatedVaultUnlock
+  try {
+    const store = resolveVaultUnlockStore(config, deps)
+    primary = { store, loaded: readFromStore(config, store, deps) }
+  } catch (error) {
+    const fallback = readFromApprovedFile(config, deps)
+    if (!fallback) throw error
+    return fallback
+  }
+  return primary.loaded ? primary : readFromApprovedFile(config, deps) ?? primary
 }
 
 export function clearVaultUnlockSecret(
@@ -776,34 +799,8 @@ export function readVaultUnlockSecret(
   deps: VaultUnlockDeps = {},
 ): VaultUnlockReadResult {
   const canonicalConfig = canonicalizeVaultUnlockConfig(config)
-  let store: VaultUnlockStoreSelection
-  try {
-    store = resolveVaultUnlockStore(canonicalConfig, deps)
-  } catch (error) {
-    const fallback = readFromAutoPlaintextFallback(canonicalConfig, deps)
-    if (!fallback) throw error
-    emitNervesEvent({
-      component: "repertoire",
-      event: "repertoire.vault_unlock_loaded",
-      message: "loaded vault unlock material from local store",
-      meta: { store: fallback.store.kind, secure: fallback.store.secure, hasAgentName: !!config.agentName, sourceServerUrl: fallback.source.serverUrl },
-    })
-    return fallback
-  }
-  const loaded = readFromStore(canonicalConfig, store, deps)
-  if (!loaded) {
-    const fallback = readFromAutoPlaintextFallback(canonicalConfig, deps)
-    if (fallback) {
-      emitNervesEvent({
-        component: "repertoire",
-        event: "repertoire.vault_unlock_loaded",
-        message: "loaded vault unlock material from local store",
-        meta: { store: fallback.store.kind, secure: fallback.store.secure, hasAgentName: !!config.agentName, sourceServerUrl: fallback.source.serverUrl },
-      })
-      return fallback
-    }
-    throw new Error(lockedMessage(canonicalConfig, store))
-  }
+  const { store, loaded } = locateVaultUnlock(canonicalConfig, deps)
+  if (!loaded) throw new Error(lockedMessage(canonicalConfig, store))
 
   emitNervesEvent({
     component: "repertoire",
@@ -909,8 +906,8 @@ export function getVaultUnlockStatus(
 ): VaultUnlockStatus {
   try {
     const canonicalConfig = canonicalizeVaultUnlockConfig(config)
-    const store = resolveVaultUnlockStore(canonicalConfig, deps)
-    const stored = !!readFromStore(canonicalConfig, store, deps)
+    const { store, loaded } = locateVaultUnlock(canonicalConfig, deps)
+    const stored = !!loaded
     return {
       configured: true,
       stored,
