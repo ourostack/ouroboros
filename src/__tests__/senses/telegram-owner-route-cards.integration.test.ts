@@ -17,6 +17,9 @@ import { FileTelegramUpdateInboxStore, type TelegramLongPollOptions } from "../.
 import { APPROVAL_RELAY_FILE } from "../../a2a/approval-relay"
 import { operatorTrustDir } from "../../a2a/operator-trust"
 import type { OwnerRouteItem } from "../../senses/telegram-owner-route"
+import { useRelationshipRoles } from "../test-helpers/relationship-roles"
+
+useRelationshipRoles()
 
 const CARD_URL_FOR_RELAY = "https://slugger.example/.well-known/agent-card.json"
 const PROFILES = JSON.parse(fs.readFileSync("deploy/unraid/sanctuary.ouro/tool-profiles.json", "utf8"))

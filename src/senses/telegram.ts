@@ -48,7 +48,7 @@ import {
   type TelegramUpdate,
 } from "./telegram-client"
 import { MAX_INBOUND_ATTEMPTS, openInboundJournal, readInboundOutcome, type InboundJournal, type InboundOutcome, type PendingInbound } from "./inbound-journal"
-import { productAcceptanceEventMeta, productAcceptanceMarker, productOpensTelegramGateway, productSenseOwnerName, productSenseOwnerReply, productSenseTurnContracts, productTelegramGateway, productTelegramOwnerSession, productTurnContext } from "../heart/product/active"
+import { productAcceptanceEventMeta, productAcceptanceMarker, productOpensTelegramGateway, productSenseOwnerName, productSenseOwnerReply, productSenseTurnContracts, productTelegramGateway, productTelegramOwnerSession, productTurnContext, requiredRelationshipProfileId } from "../heart/product/active"
 import type { ProductHostApprovals, ProductOwnerSession, ProductToolReceipts, ProductTurnContext } from "../heart/product/types"
 import { createTelegramApprovalRuntime, type TelegramApprovalRuntime } from "./telegram-approval-runtime"
 import { createTelegramAuditLedger, type TelegramAuditLedger } from "./telegram-audit-ledger"
@@ -2445,6 +2445,8 @@ export async function createProductionTelegramRelationshipComposition(
   const ownerChatId = canonicalTelegramId(credentials.authorizedChatId, "authorized chat id")
   if (ownerUserId !== ownerChatId) throw new Error("Telegram owner relationship requires a private user-bound chat")
   const ownerSessionKey = `telegram:${opaqueTelegramSubject(readOrCreateTelegramIdentityKey(agentRoot), botId, ownerUserId, ownerChatId)}`
+  const ownerProfileId = requiredRelationshipProfileId("owner")
+  const householdProfileId = requiredRelationshipProfileId("household")
   const store = new FileFriendStore(path.join(agentRoot, "friends"))
   const sameBotTelegramBindings = (friend: NonNullable<Awaited<ReturnType<FileFriendStore["get"]>>>) => friend.externalIds.filter((external) =>
     external.provider === "telegram-user" && external.tenantId === botId)
@@ -2454,16 +2456,16 @@ export async function createProductionTelegramRelationshipComposition(
   }
   const canonicalOwner = (friend: Awaited<ReturnType<FileFriendStore["get"]>>): boolean => Boolean(friend
     && exactTelegramIdentity(friend, ownerUserId) && friend.admissionState === "active" && friend.trustLevel === "family"
-    && friend.initiativePolicy === "proactive" && friend.capabilityProfileId === "sanctuary-owner")
+    && friend.initiativePolicy === "proactive" && friend.capabilityProfileId === ownerProfileId)
   const canonicalHousehold = (friend: Awaited<ReturnType<FileFriendStore["get"]>>, userId: string): boolean => Boolean(friend
     && exactTelegramIdentity(friend, userId) && friend.admissionState === "active" && friend.trustLevel === "friend"
-    && friend.initiativePolicy === "request_follow_up_only" && friend.capabilityProfileId === "sanctuary-household")
+    && friend.initiativePolicy === "request_follow_up_only" && friend.capabilityProfileId === householdProfileId)
   const owner = await store.findByExternalId("telegram-user", ownerUserId, botId)
   if (!owner || !canonicalOwner(owner)) {
-    throw new Error("Telegram owner Friend must be active with the sanctuary-owner profile and exact bot identity")
+    throw new Error(`Telegram owner Friend must be active with the ${ownerProfileId} profile and exact bot identity`)
   }
   const registry = loadRelationshipCapabilityRegistry(agentRoot)
-  if (!registry.profiles["sanctuary-owner"] || !registry.profiles["sanctuary-household"]) {
+  if (!registry.profiles[ownerProfileId] || !registry.profiles[householdProfileId]) {
     throw new Error("Telegram relationship capability registry is missing canonical profiles")
   }
   const assertLiveOwner = async (actorFriendId: string): Promise<void> => {

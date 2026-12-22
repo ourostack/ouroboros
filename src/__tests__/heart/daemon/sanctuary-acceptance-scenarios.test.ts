@@ -37,6 +37,9 @@ import {
 import { SANCTUARY_SCENARIO_SOURCES, SANCTUARY_UNIT_16_EVIDENCE_LABELS, validateSanctuaryUnit16EvidenceAssertions } from "../../../heart/daemon/sanctuary-acceptance-harness"
 import { readSanctuaryAcceptanceMarker, secureRenameBoundInodeSync } from "../../../heart/daemon/sanctuary-acceptance-marker"
 import { createSanctuaryAcceptanceScenarioFinalizer } from "../../../heart/daemon/sanctuary-acceptance-adapter"
+import { useRelationshipRoles } from "../../test-helpers/relationship-roles"
+
+useRelationshipRoles()
 
 const createSanctuaryScenarioCapture = (
   dependencies: Omit<SanctuaryScenarioCaptureDependencies, "agentRoot"> & { agentRoot?: string },

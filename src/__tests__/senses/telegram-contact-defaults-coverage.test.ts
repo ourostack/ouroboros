@@ -26,6 +26,9 @@ vi.mock("@ouro.bot/friends", async (importActual) => {
 })
 
 import { createProductionTelegramRelationshipComposition } from "../../senses/telegram"
+import { useRelationshipRoles } from "../test-helpers/relationship-roles"
+
+useRelationshipRoles()
 
 afterEach(() => {
   if (root.value) fs.rmSync(root.value, { recursive: true, force: true })

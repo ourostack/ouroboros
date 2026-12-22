@@ -61,6 +61,9 @@ import { resetIdentity, setAgentName } from "../../heart/identity"
 import { patchRuntimeConfig, resetConfigCache } from "../../heart/config"
 import { getSenseSessionPath } from "../../senses/shared-turn"
 import { awaitingToolDefinitions } from "../../repertoire/tools-awaiting"
+import { useRelationshipRoles } from "../test-helpers/relationship-roles"
+
+useRelationshipRoles()
 
 const roots: string[] = []
 afterEach(() => {

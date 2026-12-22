@@ -19,6 +19,9 @@ import { getSenseSessionPath } from "../../senses/shared-turn"
 import { createLogger, type DurableLogSink, type LogEvent } from "../../nerves"
 import { setRuntimeLogger } from "../../nerves/runtime"
 import { FileTelegramEffectJournal, recordTelegramEffectsInSession } from "../../senses/telegram-effect-adapter"
+import { useRelationshipRoles } from "../test-helpers/relationship-roles"
+
+useRelationshipRoles()
 
 // Hardware fsync barriers and OS boot/process probes are tested in atomic-file, session-transaction,
 // habit-lifecycle, telegram-effect-adapter, and nerves durability suites. This suite writes ephemeral

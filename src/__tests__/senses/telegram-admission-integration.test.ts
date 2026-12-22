@@ -13,6 +13,9 @@ import { FileTelegramAdmissionStore, FIXED_ADMISSION_ACKNOWLEDGEMENT } from "../
 import { openApprovalStore } from "../../heart/approval-store"
 import { FileApprovalCheckpointStore, FileApprovalTokenStore } from "../../heart/approval-files"
 import { commitApprovalProposal } from "../../heart/tool-approval"
+import { useRelationshipRoles } from "../test-helpers/relationship-roles"
+
+useRelationshipRoles()
 
 const roots: string[] = []
 afterEach(() => {

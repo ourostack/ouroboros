@@ -12,7 +12,7 @@ import { getAgentRoot, getAgentName, getRepoRoot, loadAgentConfig, type AgentSen
 import { recoverRuntimeCwd } from "../heart/runtime-cwd";
 import { loadConfig } from "../heart/config";
 import { readMachineRuntimeCredentialConfig, readRuntimeCredentialConfig } from "../heart/runtime-credentials";
-import { productSenseReadiness } from "../heart/product/active";
+import { productSenseReadiness, isRelationshipProfile } from "../heart/product/active";
 import { detectRuntimeMode } from "../heart/daemon/runtime-mode";
 import { isTrustedLevel, describeTrustContext, getChannelCapabilities, isRemoteChannel, channelToFacing, type Channel, type ChannelCapabilities, type ResolvedContext } from "@ouro.bot/friends";
 import { emitNervesEvent } from "../nerves/runtime";
@@ -1573,7 +1573,7 @@ export async function buildSystem(channel: Channel = "cli", options?: BuildSyste
 
   const relationshipScoped = options?.relationshipContextScopes !== undefined
   if (relationshipScoped) {
-    const authorizedPsyche = (options.relationshipProfileId?.startsWith("sanctuary-") === true || context?.friend?.capabilityProfileId?.startsWith("sanctuary-") === true)
+    const authorizedPsyche = (isRelationshipProfile(options.relationshipProfileId) || isRelationshipProfile(context?.friend?.capabilityProfileId))
       && options.relationshipContextScopes!.some((scope) => scope === "household.status" || scope === "household.policy" || scope === "household.private")
     // The owner may ask which model is answering; other relationships never learn the provider.
     const ownerScoped = authorizedPsyche && options.relationshipContextScopes!.includes("household.private")

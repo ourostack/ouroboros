@@ -4,8 +4,10 @@ import type { TelegramTurnHouse } from "../../eval/transport/telegram-turn"
 import type { ToolDefinition } from "../../repertoire/tools-base"
 import type {
   OuroProduct, ProductAcceptanceMarker, ProductEventSource, ProductNotice, ProductOwnerReply, ProductOwnerSession, ProductHabit, ProductSense, ProductSenseReadiness, ProductSenseReadinessInput, ProductSenses, ProductStatusInput, ProductTelegramGateway, ProductTelegramGatewayInput,
-  ProductToolSelectionInput, ProductTools, ProductTurnContracts, ProductTurnContractsInput, ProductTurnContext, ProductTurnContextInput,
+  ProductRelationshipRole, ProductToolSelectionInput, ProductTools, ProductTurnContracts, ProductTurnContractsInput, ProductTurnContext, ProductTurnContextInput,
 } from "./types"
+
+const RELATIONSHIP_ROLES: readonly ProductRelationshipRole[] = ["owner", "household", "event", "agentPeer"]
 
 /** The seam version this harness runs. A product built for another stops the start. */
 export const PRODUCT_SEAM_VERSION = 1
@@ -50,6 +52,13 @@ function validProduct(value: unknown, modulePath: string): OuroProduct {
     const names = (definitions as Array<{ tool: { function: { name: string } } }>).map((definition) => definition.tool.function.name)
     if (new Set(names).size !== names.length) throw invalid(modulePath, "its tools list a name twice")
   }
+  const { relationships, a2a } = product as { relationships?: Record<string, unknown> | null; a2a?: { delegation?: unknown } }
+  if (relationships !== undefined) {
+    const ids = RELATIONSHIP_ROLES.map((role) => relationships?.[role])
+    if (!ids.every((id) => typeof id === "string" && id.trim().length > 0)) throw invalid(modulePath, `its relationships do not name a profile for each of ${RELATIONSHIP_ROLES.join(", ")}`)
+    if (new Set(ids).size !== ids.length) throw invalid(modulePath, "its relationships give one profile two roles")
+  }
+  if (a2a?.delegation !== undefined && relationships === undefined) throw invalid(modulePath, "it takes delegated commands but its relationships do not say who the owner is")
   return product as OuroProduct
 }
 
@@ -164,6 +173,29 @@ export function productTools(agentName: unknown): ProductTools | null {
 export function productToolDefinitions(): readonly ToolDefinition[] {
   settle()
   return active?.tools?.definitions ?? []
+}
+
+/** The capability profile the loaded product gives this role (J3), or undefined when no product here gives people roles. Asked for the whole process, as friend records and profiles carry no agent name. */
+export function relationshipProfileId(role: ProductRelationshipRole): string | undefined {
+  settle()
+  return active?.relationships?.[role]
+}
+
+/** The capability profile that holds this role, for a caller that can't go on without one. Throws when no product here gives people roles. */
+export function requiredRelationshipProfileId(role: ProductRelationshipRole): string {
+  const id = relationshipProfileId(role)
+  if (id === undefined) throw new Error(`no product here says which capability profile is the ${role}'s; run this on the product's own image`)
+  return id
+}
+
+/** Whether a capability profile holds this role. No profile holds one when the product gives none, so a missing product never makes anyone the owner. */
+export function hasRelationshipRole(profileId: string | undefined, role: ProductRelationshipRole): boolean {
+  return profileId !== undefined && relationshipProfileId(role) === profileId
+}
+
+/** Whether the loaded product gives this capability profile any role at all. */
+export function isRelationshipProfile(profileId: string | undefined): boolean {
+  return RELATIONSHIP_ROLES.some((role) => hasRelationshipRole(profileId, role))
 }
 
 /** The tools the product adds to this turn's menu (J3), or none. A throw from the product fails the selection. */

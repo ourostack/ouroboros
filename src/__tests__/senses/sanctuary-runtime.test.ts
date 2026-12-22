@@ -107,6 +107,9 @@ vi.mock("../../senses/sanctuary-grounding", async (importOriginal) => {
 
 import type { UnraidRestartAttempt } from "../../repertoire/unraid-restart"
 import { createSanctuaryToolContext, ensureSanctuarySourceRuntimeReady, runWithSanctuaryToolReceiptCollection, sanctuaryJellyfinDeviceId } from "../../senses/sanctuary-runtime"
+import { useRelationshipRoles } from "../test-helpers/relationship-roles"
+
+useRelationshipRoles()
 
 function availableConfig(config: Record<string, unknown>) {
   return {

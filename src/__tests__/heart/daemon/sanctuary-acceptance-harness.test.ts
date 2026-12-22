@@ -21,6 +21,9 @@ import {
   executeSanctuaryAcceptanceVaultProbe,
   type SanctuaryAcceptanceAdapterDependencies,
 } from "../../../heart/daemon/sanctuary-acceptance-adapter"
+import { useRelationshipRoles } from "../../test-helpers/relationship-roles"
+
+useRelationshipRoles()
 
 const roots: string[] = []
 

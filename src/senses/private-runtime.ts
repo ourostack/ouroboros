@@ -10,7 +10,7 @@ import { getSharedMcpManager } from "../repertoire/mcp-manager"
 import { getToolsForChannel } from "../repertoire/tools"
 import { SELF_FRIEND_ID } from "../repertoire/tools-base"
 import { cancelStaleAwait, failBrokenAwait, readOwnerAskForAwait, hasActiveExternalEventAwait, inspectPeerAwait, inspectRelationshipFollowUp, isBrokenBindingReason } from "../repertoire/tools-awaiting"
-import { A2A_PRINCIPAL_PROFILE_ID, DELEGABLE_TOOLS, delegatedCommandWasNoticed } from "../a2a/delegated-command"
+import { DELEGABLE_TOOLS, delegatedCommandWasNoticed } from "../a2a/delegated-command"
 import { checkDelegatedCommandGrant } from "../a2a/delegated-command-grants"
 import { friendDid } from "../a2a/resolution-proof"
 import { renderRelationshipPreferences } from "../repertoire/relationship-authorization"
@@ -60,7 +60,7 @@ import { readFlightRecorderResume, formatFlightRecorderResume } from "../arc/fli
 import { deskRecordOrientationSection } from "../mind/desk-section"
 import type { HabitSessionToolContext, ToolContext } from "../repertoire/tools-base"
 import type { ExternalEventLeaseContext } from "../heart/external-events/router"
-import { productEventSource, productTurnContext } from "../heart/product/active"
+import { productEventSource, productTurnContext, hasRelationshipRole, requiredRelationshipProfileId } from "../heart/product/active"
 import type { ProductTurnContext } from "../heart/product/types"
 import { getSenseSessionPath } from "./shared-turn"
 import { capabilityProfileIdOf, createRelationshipAuthorizationEvaluator, loadRelationshipCapabilityRegistry, resolveProfileScopedRelationshipAuthorization } from "../repertoire/relationship-authorization"
@@ -213,7 +213,7 @@ async function resolveA2APrincipal(agentRoot: string, store: FileFriendStore, pe
   const entries = fs.readdirSync(path.join(agentRoot, "friends")).filter((entry) => entry.endsWith(".json"))
   const friends = await store.listAll()
   if (friends.length !== entries.length) throw new Error("Relationship await authority friends could not be read completely")
-  const owners = friends.filter((candidate) => candidate.capabilityProfileId === A2A_PRINCIPAL_PROFILE_ID
+  const owners = friends.filter((candidate) => hasRelationshipRole(candidate.capabilityProfileId, "owner")
     && candidate.trustLevel === "family" && candidate.admissionState === "active")
   if (owners.length !== 1 || owners[0]!.id === peer.id) throw new StaleRelationshipAwaitError("delegating owner cannot be resolved")
   const owner = owners[0]!
@@ -230,7 +230,7 @@ async function resolveRelationshipAwaitAuthority(agentRoot: string, store: FileF
   if (friend.id !== coordinates.friendId) throw new Error("Relationship await authority friend record is ambiguous")
   const profileId = capabilityProfileIdOf(friend)
   if (friend.admissionState !== "active" || !profileId || !registry.profiles[profileId]) throw new StaleRelationshipAwaitError("admission or profile is not active")
-  if (coordinates.channel === "external-event" && (profileId !== "sanctuary-owner" || !registry.profiles["sanctuary-event"])) {
+  if (coordinates.channel === "external-event" && (!hasRelationshipRole(profileId, "owner") || !registry.profiles[requiredRelationshipProfileId("event")])) {
     throw new StaleRelationshipAwaitError("admission or profile is not active")
   }
   // A plain peer await carries the peer's own authority and nobody else's: no principal, no delegation grant.
@@ -239,7 +239,7 @@ async function resolveRelationshipAwaitAuthority(agentRoot: string, store: FileF
   if (plainPeerAwait && friend.initiativePolicy === "none") throw new StaleRelationshipAwaitError("initiative policy denies contact")
   const subjectFriend = coordinates.channel === "a2a" && !plainPeerAwait ? await resolveA2APrincipal(agentRoot, store, friend, coordinates.requestId!) : friend
   const authorization = coordinates.channel === "external-event"
-    ? createRelationshipAuthorizationEvaluator({ friend, registry, profileId: "sanctuary-event", requestPhase: "follow_up" })
+    ? createRelationshipAuthorizationEvaluator({ friend, registry, profileId: requiredRelationshipProfileId("event"), requestPhase: "follow_up" })
     : plainPeerAwait
       // The peer's own profile and trust, nothing wider. Following up is reading its own outbox, not contacting it, so the
       // follow-up phase is opened with an internal request id that exists only for this await and is never shown to the peer.
@@ -1480,8 +1480,8 @@ export async function runPrivateRuntimeTurn(options?: RunPrivateRuntimeTurnOptio
           const current = await resolveProfileScopedRelationshipAuthorization({
             store,
             registry: loadRelationshipCapabilityRegistry(agentRoot),
-            relationshipProfileId: "sanctuary-owner",
-            profileId: "sanctuary-event",
+            relationshipProfileId: requiredRelationshipProfileId("owner"),
+            profileId: requiredRelationshipProfileId("event"),
           })
           if (current.subject.trustLevel !== "family") throw new Error("external event requires the current owner relationship")
           return current
@@ -1489,7 +1489,7 @@ export async function runPrivateRuntimeTurn(options?: RunPrivateRuntimeTurnOptio
         const initial = await resolve()
         const initialDisposition = initial.authorizeTool("external_event_disposition")
         if (!initialDisposition.allowed) throw new Error(`external event relationship authority denied: ${initialDisposition.reason}`)
-        const owners = (await store.listAll()).filter((friend) => friend.capabilityProfileId === "sanctuary-owner")
+        const owners = (await store.listAll()).filter((friend) => hasRelationshipRole(friend.capabilityProfileId, "owner"))
         const [owner] = owners
         if (owners.length !== 1 || !owner) throw new Error("external event owner presentation context must resolve to exactly one Friend")
         return {

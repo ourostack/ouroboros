@@ -59,6 +59,9 @@ import { readObligations } from "../../arc/obligations"
 import { claimExternalEvent, readExternalEventRecord, recordExternalEvent } from "../../heart/external-events/router"
 import * as relationshipAuthorizationOwner from "../../repertoire/relationship-authorization"
 import type { ToolContext } from "../../repertoire/tools-base"
+import { useRelationshipRoles } from "../test-helpers/relationship-roles"
+
+useRelationshipRoles()
 
 const LIVE_SERVER_ID = `${"a".repeat(64)}:vars`
 

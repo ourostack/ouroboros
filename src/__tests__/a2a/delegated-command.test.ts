@@ -18,6 +18,9 @@ import { mockOwners } from "../test-helpers/replay-owners"
 import { loadRelationshipCapabilityRegistry } from "../../repertoire/relationship-authorization"
 import { stewardPolicyToolDefinition } from "../../repertoire/tools-steward-policy"
 import { readStewardPolicy } from "../../heart/steward-policy"
+import { useRelationshipRoles } from "../test-helpers/relationship-roles"
+
+useRelationshipRoles()
 
 vi.mock("node:fs", async (original) => ({ ...await original<typeof fs>() }))
 

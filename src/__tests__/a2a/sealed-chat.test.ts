@@ -12,6 +12,9 @@ import { sendSealedA2AChat } from "../../a2a/client"
 import { EMPTY_CHAT_REPLY, openChatMessage, sealChatMessage } from "../../a2a/sealed-chat"
 import { loadOrMintA2AIdentityFile, type A2AIdentity } from "../../a2a/identity"
 import { FileA2ASeenLedger } from "../../a2a/seen-ledger"
+import { useRelationshipRoles } from "../test-helpers/relationship-roles"
+
+useRelationshipRoles()
 
 let sodium: Sodium
 let tmp: TmpBundleHandle | null = null

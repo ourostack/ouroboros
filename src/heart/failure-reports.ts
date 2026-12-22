@@ -13,6 +13,7 @@ import { verifyResolution } from "../a2a/resolution-proof"
 import { isReplayIdentity, isReplayWindowOpen } from "../a2a/replay-harness"
 import { emitNervesEvent } from "../nerves/runtime"
 import { withFileLock } from "./file-lock"
+import { hasRelationshipRole } from "./product/active"
 
 /**
  * The agent files a failure report when it cannot do what its owner asked: a tool is missing, a tool errors in a way it
@@ -169,7 +170,7 @@ export function reportBody(record: Pick<FailureReportRecord, "shortId" | "severi
 /** The origin friend, read from the friend store: only an active family friend on the owner profile is the owner. */
 async function resolveOrigin(store: FriendStore, origin: FailureReportInput["origin"]): Promise<ReportOrigin> {
   const friend = origin.friendId ? await store.get(origin.friendId) : null
-  const ownerOrigin = Boolean(friend && friend.admissionState === "active" && friend.trustLevel === "family" && friend.capabilityProfileId === "sanctuary-owner")
+  const ownerOrigin = Boolean(friend && friend.admissionState === "active" && friend.trustLevel === "family" && hasRelationshipRole(friend.capabilityProfileId, "owner"))
   return { ...origin, friendName: friend ? friend.name : null, trustLevel: friend ? String(friend.trustLevel) : null, ownerOrigin }
 }
 

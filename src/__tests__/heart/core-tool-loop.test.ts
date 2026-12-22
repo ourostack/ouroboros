@@ -93,6 +93,9 @@ import * as fs from "fs"
 import * as identity from "../../heart/identity"
 import type { ChannelCallbacks, ProviderRuntime, RunAgentOptions } from "../../heart/core"
 import type { TurnResult } from "../../heart/streaming"
+import { useRelationshipRoles } from "../test-helpers/relationship-roles"
+
+useRelationshipRoles()
 
 async function setupMinimax() {
   vi.mocked(identity.loadAgentConfig).mockReturnValue({

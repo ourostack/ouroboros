@@ -11,6 +11,7 @@ import {
 } from "./telegram-effect-adapter"
 import { escapeTelegramHtml } from "./telegram-client"
 import { writeJsonAtomicSync } from "../heart/atomic-file"
+import { requiredRelationshipProfileId } from "../heart/product/active"
 
 export { FIXED_ADMISSION_ACKNOWLEDGEMENT }
 
@@ -118,7 +119,8 @@ export interface TelegramAdmissionFriendClaim {
     trustLevel: "friend"
     admissionState: "active"
     initiativePolicy: "request_follow_up_only"
-    capabilityProfileId: "sanctuary-household"
+    /** The profile the product gives the household. */
+    capabilityProfileId: string
   }
 }
 
@@ -706,7 +708,7 @@ export function createTelegramAdmissionController(options: TelegramAdmissionCont
           trustLevel: "friend",
           admissionState: "active",
           initiativePolicy: "request_follow_up_only",
-          capabilityProfileId: "sanctuary-household",
+          capabilityProfileId: requiredRelationshipProfileId("household"),
         },
       })
       if (claim.kind === "collision") {

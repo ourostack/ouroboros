@@ -33,6 +33,9 @@ vi.mock("../../senses/telegram", () => ({ sendTelegramOwnerNotice: mockSendTeleg
 import { FileFriendStore } from "@ouro.bot/friends"
 import { readVerifiedPendingObligations } from "../../arc/obligations"
 import { awaitingToolDefinitions, readOwnerAskForAwait, resetAwaitToolDeps, setAwaitToolDeps } from "../../repertoire/tools-awaiting"
+import { useRelationshipRoles } from "../test-helpers/relationship-roles"
+
+useRelationshipRoles()
 
 const fileAwaitDef = awaitingToolDefinitions.find((d) => d.tool.function.name === "await_condition")!
 const resolveAwaitDef = awaitingToolDefinitions.find((d) => d.tool.function.name === "resolve_await")!

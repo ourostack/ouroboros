@@ -102,6 +102,9 @@ import {
   runSanctuaryProductionBoundaryProbe,
 } from "../../../heart/daemon/sanctuary-acceptance-adapter"
 import { SANCTUARY_SCENARIO_GATES, SANCTUARY_SCENARIO_SOURCES } from "../../../heart/daemon/sanctuary-acceptance-harness"
+import { useRelationshipRoles } from "../../test-helpers/relationship-roles"
+
+useRelationshipRoles()
 
 function readDefaultSanctuaryScenarioFacts(...[label, scenario, dependencies, root, options]: Parameters<typeof readScenarioFacts>) {
   return readScenarioFacts(label, scenario, {
