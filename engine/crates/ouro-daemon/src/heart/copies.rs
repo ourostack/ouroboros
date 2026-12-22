@@ -26,8 +26,11 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use ouro_arc::{ArcStore, HabitReceipt, KIND_SCHEDULED_TASKS, RecentTurn, ScheduledTask};
+use ouro_arc::{
+    ArcStore, HabitReceipt, KIND_SCHEDULED_TASKS, RecentTurn, ScheduledTask, format_iso8601_utc,
+};
 use ouro_core::exec::{Clock, Progress};
+use ouro_core::telemetry::{EchoSink, Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_host::host::{Copies as OtherCopies, Host, Say};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -61,6 +64,8 @@ const FORGOTTEN: u64 = 7 * 24 * 60 * MINUTE;
 /// How long work stays in a note.
 const NOTE_WINDOW: u64 = 24 * 60 * MINUTE;
 const NOTE_TURNS: u32 = 300;
+/// The cut-off runs this copy gave up ([`Copies::give_up_old_runs`]).
+const KIND_GIVEN_UP: &str = "given_up_runs";
 const GIT_LIMIT: Duration = Duration::from_secs(20);
 /// How long the vault may take, first sign-in included. Shorter than [`SILENT`], since no note
 /// goes out meanwhile.
@@ -93,6 +98,20 @@ struct Note {
     /// Chats where it asked for an approval that is still open.
     #[serde(default)]
     asking: Vec<String>,
+    /// `turns` has every turn that came in since then.
+    #[serde(default)]
+    turns_since_ms: u64,
+    #[serde(default)]
+    given_up: Vec<GivenUp>,
+}
+
+/// A run a restart cut off that won't be gone on with.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct GivenUp {
+    /// `habit:<id>` or `scheduled:<id>`.
+    what: String,
+    due_ms: u64,
+    at_ms: u64,
 }
 
 /// What this machine's senses are doing now.
@@ -183,15 +202,21 @@ impl State {
         peers.any(|p| now.saturating_sub(p.moved_ms) < window)
     }
 
-    /// Whether another copy may be on something this one can't know of yet. Not for ever: past
-    /// a while without the remote, acting twice is better than not at all.
+    /// Whether another copy may be on something this one can't know of yet. Not for ever: one
+    /// that can't reach the remote acts after about 3 minutes (90 s when it has just started) on
+    /// the notes it last had. They may miss what another copy did since, so work can be late or
+    /// done twice, but never lost.
     fn unsure(&self, now: u64) -> bool {
         now < self.settle_until
-            || self.heard_within(now, FORGOTTEN)
-                && now.saturating_sub(self.read_ms) >= SILENT
+            || self.misses_word(now)
                 && self
                     .blind_since
                     .is_none_or(|since| now.saturating_sub(since) < SETTLE)
+    }
+
+    /// Whether there are others, and what they did lately isn't known here.
+    fn misses_word(&self, now: u64) -> bool {
+        self.heard_within(now, FORGOTTEN) && now.saturating_sub(self.read_ms) >= SILENT
     }
 }
 
@@ -210,6 +235,8 @@ struct State {
     unread: bool,
     /// Since when the notes can't be read.
     blind_since: Option<u64>,
+    /// It has been logged that this copy acts all the same.
+    acts_blind: bool,
     /// Work this copy is on, with its chat and when it began.
     acting: HashMap<String, (String, u64)>,
     /// When each piece of shared work was first and last asked about here.
@@ -275,6 +302,7 @@ pub struct Copies {
     store: ArcStore,
     clock: Arc<dyn Clock>,
     here: Box<dyn Fn() -> Here + Send + Sync>,
+    log: Arc<dyn TelemetrySink>,
     state: Mutex<State>,
     /// Held while git runs, so two never do at once.
     git: Mutex<()>,
@@ -382,6 +410,7 @@ impl Copies {
         store: ArcStore,
         clock: Arc<dyn Clock>,
         here: Box<dyn Fn() -> Here + Send + Sync>,
+        log: Arc<dyn TelemetrySink>,
     ) -> Self {
         let state = State {
             settle_until: clock.now_ms() + SETTLE,
@@ -392,6 +421,7 @@ impl Copies {
             store,
             clock,
             here,
+            log,
             state: Mutex::new(state),
             git: Mutex::new(()),
             stop: AtomicBool::new(false),
@@ -480,6 +510,15 @@ impl Copies {
         let err = |e: ouro_arc::ArcError| e.to_string();
         let mut ended = Vec::new();
         let mut turns = store.recent_turns(since, NOTE_TURNS).map_err(err)?;
+        // A full list starts at its oldest turn.
+        let full = turns.len() >= NOTE_TURNS as usize;
+        let oldest = turns.iter().filter_map(|t| t.started_ms).min();
+        let turns_since_ms = oldest.filter(|_| full).unwrap_or(since);
+        let given_up = store.list(KIND_GIVEN_UP).map_err(err)?.into_iter();
+        let given_up = given_up
+            .filter_map(|r| serde_json::from_value(r.body).ok())
+            .filter(|g: &GivenUp| now.saturating_sub(g.at_ms) < FORGOTTEN)
+            .collect();
         let acted_ms = turns.iter().filter_map(|t| t.started_ms).max();
         for turn in &mut turns {
             let Some((_, began)) = acting.remove(&turn.key) else {
@@ -563,6 +602,8 @@ impl Copies {
             turns,
             receipts,
             tasks,
+            turns_since_ms,
+            given_up,
         })
     }
 
@@ -644,10 +685,24 @@ impl Copies {
             }
             state.read_ms = from;
             state.blind_since = None;
+            state.acts_blind = false;
         } else {
             state.blind_since = state.blind_since.or(Some(now));
         }
+        let blind = state.misses_word(now) && !state.unsure(now) && !state.acts_blind;
+        state.acts_blind |= blind;
+        let last_note = state.peers.values().map(|p| p.note.at_ms).max();
         drop(state);
+        if let Some(at) = last_note.filter(|_| blind) {
+            self.log.emit(
+                TelemetryEvent::new("copies", "acting_without_remote", Level::Warn, now)
+                    .attr("notes_age_s", now.saturating_sub(at) / 1_000)
+                    .attr(
+                        "message",
+                        "can't read the other copies' notes, so work may be done twice",
+                    ),
+            );
+        }
         for r in receipts {
             if self
                 .store
@@ -670,6 +725,45 @@ impl Copies {
             }
         }
         fetched.map(|_| ())
+    }
+
+    /// Gives up the runs of `session` a restart cut off so long ago that the others' notes can't
+    /// show whether one of them finished it, and returns their keys. Gone on with, such a run
+    /// could be done twice; the next one goes ahead as usual. Only for work that comes round
+    /// again: a one-shot task is told as ended for as long as any copy has it open.
+    pub fn give_up_old_runs(&self, session: &str) -> ouro_arc::Result<Vec<String>> {
+        let now = self.clock.now_ms();
+        let known_since = {
+            let state = lock(&self.state);
+            let others = state.peers.values();
+            others
+                .filter(|p| now.saturating_sub(p.moved_ms) < FORGOTTEN)
+                .map(|p| p.note.turns_since_ms.max(now.saturating_sub(NOTE_WINDOW)))
+                .max()
+        };
+        let mut given_up = Vec::new();
+        let Some(known_since) = known_since else {
+            return Ok(given_up);
+        };
+        while let Some(key) = self.store.cut_off_turn(session)? {
+            let ran_ms = self.store.received_ms(&key)?.unwrap_or(0);
+            if ran_ms >= known_since {
+                break;
+            }
+            let why = "a restart cut this run off too long ago to tell whether another copy \
+                       finished it, so it was given up; the next one runs as usual";
+            self.store.fail_turn(&key, why, 0)?;
+            let when = key.rsplit(':').next();
+            let gone = GivenUp {
+                what: session.into(),
+                due_ms: when.and_then(|at| at.parse().ok()).unwrap_or(ran_ms),
+                at_ms: now,
+            };
+            self.store
+                .put_record(KIND_GIVEN_UP, &key, &serde_json::to_value(gone)?)?;
+            given_up.push(key);
+        }
+        Ok(given_up)
     }
 
     /// Whether this copy runs the due habit `id` now. When it does, [`Self::habit_ended`] says
@@ -863,6 +957,7 @@ pub fn meet(daemon: &Arc<Daemon>, host: Option<&Arc<Host>>) -> Option<Beating> {
             }
             here
         }),
+        Arc::new(EchoSink::stderr(daemon.telemetry_sink(), Level::Warn)),
     ));
     daemon.set_copies(Arc::clone(&copies));
     if let Some(host) = host {
@@ -1007,6 +1102,9 @@ pub fn report(bundle: &Path, now: u64) -> Option<Value> {
                 "seen_s_ago": ago(n.at_ms),
                 "acted_s_ago": n.acted_ms.map(ago),
                 "senses": n.senses,
+                "given_up": n.given_up.iter().map(|g| {
+                    json!({"what": g.what, "due": format_iso8601_utc(g.due_ms)})
+                }).collect::<Vec<_>>(),
             })
         })
         .collect();

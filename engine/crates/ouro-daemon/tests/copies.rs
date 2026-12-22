@@ -135,6 +135,7 @@ struct Copy {
     host: Host,
     sense: SenseClient,
     sent: Arc<Mutex<Vec<String>>>,
+    daemon: Arc<Daemon>,
 }
 
 impl World {
@@ -234,6 +235,7 @@ impl World {
                 here.senses = on.then(|| "imessage".to_string()).into_iter().collect();
                 here
             }),
+            daemon.telemetry_sink(),
         ));
         daemon.set_copies(copies.clone());
         host.set_copies(copies.clone());
@@ -254,7 +256,7 @@ impl World {
             machine,
             copies,
             scheduler: Arc::new(BackgroundScheduler::new(
-                daemon,
+                daemon.clone(),
                 executor,
                 SchedulerConfig::default(),
             )),
@@ -263,6 +265,7 @@ impl World {
             host,
             sense,
             sent,
+            daemon,
         }
     }
 
@@ -874,4 +877,152 @@ fn a_vault_out_of_reach_at_first_is_asked_again_and_its_key_wins() {
     std::fs::remove_file(&locked).unwrap();
     w.pass(17 * MINUTE, &[&a, &b]);
     assert!(!a.copies.alone() && !b.copies.alone());
+}
+
+#[test]
+fn a_copy_back_within_a_minute_leaves_the_run_it_was_cut_off_in_to_the_one_that_finished_it() {
+    for (dies, stays) in [("mini", "studio"), ("studio", "mini")] {
+        let w = World::new();
+        let (gone, left) = (w.start(dies), w.start(stays));
+        let due = T0 + 6 * MINUTE;
+        gone.remind("bins", due);
+        w.pass(5 * MINUTE, &[&gone, &left]);
+
+        // It dies just after it began the reminder.
+        let store = gone.store.clone();
+        drop(gone);
+        store
+            .claim_due_scheduled_task(due, "cut-off", false, &[])
+            .unwrap()
+            .unwrap();
+        let run = format!("scheduled:bins:{due}");
+        let event = ouro_arc::InboundEvent {
+            transport: "scheduler",
+            idempotency_key: &run,
+            payload: &json!({"session": "scheduled:bins", "message": "remember bins"}),
+        };
+        store.record_inbound(&event, due).unwrap();
+        store.begin_turn(&run, 5, due).unwrap();
+        store.recover_incomplete(5).unwrap();
+        while left.asked("remember bins") == 0 {
+            assert!(w.clock.now_ms() < due + 10 * MINUTE, "{dies} died");
+            w.pass(15 * SECOND, &[&left]);
+        }
+
+        // Back at once, its scheduler looks for work before it has read a note.
+        let back = w.start(dies);
+        back.scheduler.tick();
+        assert_eq!(back.asked("remember bins"), 0, "{dies} died");
+        w.pass(5 * MINUTE, &[&back, &left]);
+        assert_eq!(total(&[&back, &left], "remember bins"), 1, "{dies} died");
+        let turn = back.store.turn_attempt(&run).unwrap().unwrap();
+        assert_eq!(turn.status, ouro_arc::TurnStatus::Completed);
+    }
+}
+
+/// Leaves `store` as a daemon does that a restart cut off in the run `key` of `session`.
+fn cut_off_in(store: &ArcStore, session: &str, key: &str, at_ms: u64) {
+    let event = ouro_arc::InboundEvent {
+        transport: "scheduler",
+        idempotency_key: key,
+        payload: &json!({"session": session, "message": "go on"}),
+    };
+    store.record_inbound(&event, at_ms).unwrap();
+    store.begin_turn(key, 5, at_ms).unwrap();
+    store.recover_incomplete(5).unwrap();
+}
+
+#[test]
+fn a_cut_off_run_the_notes_no_longer_reach_is_given_up_and_the_next_one_runs() {
+    // It was down for long, or next to a copy with much to do.
+    for (down, others) in [(26 * 60 * MINUTE, 0), (3 * 60 * MINUTE, 300)] {
+        let w = World::new();
+        let (gone, left) = (w.start("mini"), w.start("studio"));
+        w.pass(5 * MINUTE, &[&gone, &left]);
+        let cut = w.clock.now_ms();
+        let run = format!("habit:pulse:{cut}");
+        cut_off_in(&gone.store, "habit:pulse", &run, cut);
+        drop(gone);
+
+        w.clock.advance(down);
+        for n in 0..others {
+            let key = format!("chat:{n}");
+            cut_off_in(&left.store, "chat", &key, w.clock.now_ms());
+        }
+        w.pass(5 * MINUTE, &[&left]);
+        let back = w.start("mini");
+        w.pass(5 * MINUTE, &[&back, &left]);
+        drop(left);
+        w.clock.advance(60 * MINUTE);
+        // A copy on its own publishes every 15 minutes.
+        w.pass(20 * MINUTE, &[&back]);
+
+        let turn = back.store.turn_attempt(&run).unwrap().unwrap();
+        assert_eq!(turn.status, ouro_arc::TurnStatus::Abandoned, "{others}");
+        assert!(turn.last_error.unwrap().contains("given up"));
+        assert_eq!(
+            back.asked("Take the pulse"),
+            1,
+            "{others}: the next one ran"
+        );
+        let doctor = ouro_daemon::heart::copies::report(&w.root("mini"), w.clock.now_ms());
+        let doctor = doctor.unwrap();
+        let here = doctor
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "mini");
+        assert_eq!(
+            here.unwrap()["given_up"],
+            json!([{"what": "habit:pulse", "due": ouro_arc::format_iso8601_utc(cut)}])
+        );
+    }
+}
+
+#[test]
+fn a_recurring_task_cut_off_long_ago_waits_for_its_next_time() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    w.pass(5 * MINUTE, &[&a, &b]);
+    drop(b);
+    // The other copy never heard of this task, so its account of it can't move it on.
+    let cut = w.clock.now_ms();
+    let task: ScheduledTask = serde_json::from_value(json!({
+        "id": "water", "title": "water", "prompt": "remember water", "schedule": "1h",
+        "next_run_ms": cut, "last_run_ms": null, "enabled": true, "one_shot": false,
+        "status": "active",
+    }))
+    .unwrap();
+    a.store.create_scheduled_task(&task).unwrap();
+    let run = format!("scheduled:water:{cut}");
+    cut_off_in(&a.store, "scheduled:water", &run, cut);
+    w.clock.advance(26 * 60 * MINUTE);
+    w.pass(10 * MINUTE, &[&a]);
+    let turn = a.store.turn_attempt(&run).unwrap().unwrap();
+    assert_eq!(turn.status, ouro_arc::TurnStatus::Abandoned);
+    assert_eq!(a.asked("remember water"), 0);
+    w.clock.advance(60 * MINUTE);
+    w.pass(5 * MINUTE, &[&a]);
+    assert_eq!(a.asked("remember water"), 1);
+}
+
+#[test]
+fn a_copy_that_acts_without_the_remote_logs_it_once_each_time() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    w.pass(3 * MINUTE, &[&a, &b]);
+    let (remote, away) = (w.dir.path().join("remote.git"), w.dir.path().join("away"));
+    for times in 1..=2 {
+        std::fs::rename(&remote, &away).unwrap();
+        w.pass(6 * MINUTE, &[&a, &b]);
+        for copy in [&a, &b] {
+            let mut said = copy.daemon.telemetry();
+            said.retain(|e| e.name == "acting_without_remote");
+            assert_eq!(said.len(), times, "{}", copy.machine);
+            let age = said[times - 1].attrs["notes_age_s"].as_u64().unwrap();
+            assert!((180..300).contains(&age), "{age}");
+        }
+        std::fs::rename(&away, &remote).unwrap();
+        w.pass(3 * MINUTE, &[&a, &b]);
+    }
 }
