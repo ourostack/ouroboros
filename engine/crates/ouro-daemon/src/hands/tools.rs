@@ -1037,7 +1037,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "arc_query",
-                "Read-only query over `state/ouro.db`: a `SELECT`, `WITH ... SELECT` or `PRAGMA table_info(...)` statement, or a lookup by `table`. Returns columns and rows with secrets redacted: 100 rows or 64 KiB by default, at most 500 rows or 128 KiB. An app's App Store or TestFlight state is its newest `flight_events` row whose `body` has `\"event\":\"appstore\"` and the app's name: look before you say what state it is in.",
+                "Read-only query over `state/ouro.db`: a `SELECT`, `WITH ... SELECT` or `PRAGMA table_info(...)` statement, or a lookup by `table`. Returns columns and rows with secrets redacted: 100 rows or 64 KiB by default, at most 500 rows or 128 KiB. Before you say what state an app is in, look it up: its App Store state is in the newest `flight_events` rows whose `body` holds `appstore <app> appStoreVersion`, and its TestFlight builds in those holding `appstore <app> build`.",
                 json!({
                     "type": "object",
                     "properties": {
