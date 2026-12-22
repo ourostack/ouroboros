@@ -205,6 +205,22 @@ impl ArcStore {
         self.set_flag(&settled_flag(inbound_key), true, now_ms)
     }
 
+    /// Forgets what was recorded before `before_ms` about how messages were answered: which turn
+    /// each joined, and which were settled or left unanswered. Nothing reads it once a message is
+    /// older than the window for owed ones. Returns how many records it dropped.
+    pub fn forget_answers(&self, before_ms: u64) -> Result<usize> {
+        let before = to_i64(before_ms, "before_ms")?;
+        self.transaction(|tx| {
+            Ok(tx.conn().execute(
+                "DELETE FROM control_flags WHERE changed_at_ms < ?1 AND (\
+                 (name > 'joined:' AND name < 'joined;') \
+                 OR (name > 'owed-settled:' AND name < 'owed-settled;') \
+                 OR (name > 'unanswered:' AND name < 'unanswered;'))",
+                params![before],
+            )?)
+        })
+    }
+
     /// Whether [`Self::settle_owed`] marked `inbound_key`.
     pub fn owed_settled(&self, inbound_key: &str) -> Result<bool> {
         self.flag(&settled_flag(inbound_key))

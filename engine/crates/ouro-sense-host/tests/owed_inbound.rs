@@ -415,14 +415,31 @@ fn a_failure_older_than_the_window_is_not_owed() {
     let d = start(None, "v1", runner, T15);
     let (client, _) = connected(&d);
     send(&d, &client, &in_group("e1", "ephy-ext", "Old news"));
+    let later = T15 + OWED_WINDOW_MS + HOUR;
+    let store = &d.rig.store;
+    for (key, at) in [("old", T15), ("new", later)] {
+        store.join_turn("turn", key, at).unwrap();
+        store.settle_owed(key, at).unwrap();
+        store.mark_unanswered(key, at).unwrap();
+    }
+    store.set_flag("someone-elses", true, T15).unwrap();
     let dir = stop(d, client);
 
     let (runner, seen) = fixed_build();
-    let d = start(Some(dir), "v2", runner, T15 + OWED_WINDOW_MS + HOUR);
+    let d = start(Some(dir), "v2", runner, later);
     let (client, _) = connected(&d);
     assert!(d.rig.host.wait_idle(T));
     assert!(owed(&d).is_empty());
     assert!(owed_turns(&seen).is_empty());
+
+    // What was recorded about answering messages that old is gone, and nothing else is.
+    let store = &d.rig.store;
+    for (key, kept) in [("old", false), ("new", true)] {
+        assert_eq!(store.joined_turn(key).unwrap().is_some(), kept);
+        assert_eq!(store.owed_settled(key).unwrap(), kept);
+        assert_eq!(store.flag(&format!("unanswered:{key}")).unwrap(), kept);
+    }
+    assert!(store.flag("someone-elses").unwrap());
     stop(d, client);
 }
 
