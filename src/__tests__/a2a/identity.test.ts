@@ -68,6 +68,11 @@ describe("a2a Ed25519 identity mint/load", () => {
     await expect(loadOrMintA2AIdentity({ agentName: "lost-key", sodium, config: harness.read(), upsert: harness.upsert, publishedDid: "did:key:z6MkKnown" }))
       .rejects.toThrow(/A2A key for did:key:z6MkKnown is missing .* No new key was made/)
     expect(harness.upsertCalls).toBe(0)
+
+    // Once the key is back, the same identity loads.
+    const known = await loadOrMintA2AIdentity({ agentName: "lost-key", sodium, config: {}, upsert: harness.upsert })
+    const restored = await loadOrMintA2AIdentity({ agentName: "lost-key", sodium, config: harness.read(), upsert: harness.upsert, publishedDid: known.did })
+    expect(restored.did).toBe(known.did)
   })
 
   it("mints into an EXISTING a2a.identity block (no seed yet), preserving the block's other keys", async () => {
