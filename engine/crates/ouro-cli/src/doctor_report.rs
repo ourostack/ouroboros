@@ -8,7 +8,7 @@
 //! who fixes it.
 
 use ouro_daemon::{Daemon, nerves::imessage_health};
-use ouro_mind::{Diagnostic, LaneName, RepairActor, Severity};
+use ouro_mind::{Diagnostic, RepairActor, Severity};
 use serde_json::{Value, json};
 
 /// Every finding a doctor report can hold, gathered: bundle, lanes and their live `/models`
@@ -42,7 +42,7 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: 
     let agent_cfg = &daemon.bundle().agent;
     data["lanes"] = json!({"outward": lane(&agent_cfg.outward), "inner": lane(&agent_cfg.inner)});
     let mut custody = if probe {
-        custody_findings(daemon)
+        crate::doctor_custody::findings(daemon)
     } else {
         Vec::new()
     };
@@ -154,38 +154,6 @@ fn unheld(held: Option<&Value>, finding: &Diagnostic) -> bool {
         .iter()
         .filter_map(Value::as_str)
         .any(|p| finding.message.contains(&format!("`{p}`")))
-}
-
-fn custody_findings(daemon: &Daemon) -> Vec<Diagnostic> {
-    let agent = &daemon.bundle().agent;
-    let providers: std::collections::BTreeSet<_> = [LaneName::Outward, LaneName::Inner]
-        .into_iter()
-        .flat_map(|lane| {
-            agent.lane(lane).provider.clone().into_iter().chain(
-                ouro_daemon::parse_lane_fallbacks(agent, lane)
-                    .into_iter()
-                    .map(|target| target.provider),
-            )
-        })
-        .filter(|provider| provider != ouro_daemon::SYNTHETIC_PROVIDER)
-        .collect();
-    providers
-        .into_iter()
-        .filter_map(|provider| {
-            let problem = match daemon.credentials().provider_has_vault_copy(&provider) {
-                Ok(true) => return None,
-                Ok(false) => "has no copy in the vault available to v2",
-                Err(_) => "has no verifiable vault copy because the vault could not be read",
-            };
-            Some(Diagnostic::new(
-                Severity::Error,
-                "custody_provider_not_backed_up",
-                format!("the `{provider}` credential {problem}"),
-                RepairActor::AgentRunnable,
-                "verify or restore the credential in the agent's Bitwarden vault and connect that vault to the runtime before relying on keychain recovery",
-            ))
-        })
-        .collect()
 }
 
 fn login_password_unverified() -> bool {

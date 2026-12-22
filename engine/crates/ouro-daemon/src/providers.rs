@@ -422,7 +422,7 @@ pub fn model_offer_diagnostics(
                         format!("the `{}` lane's stored `{provider}` credential {why}", lane.as_str()),
                         RepairActor::AgentRunnable,
                         format!(
-                            "restore access to the credential store or pass the credential to `ouro-v2 auth --bundle <bundle> --provider {provider} --credential-stdin`; restart the agent if it had cached an invalid credential"
+                            "restore access to the credential store or pass the credential to `ouro-v2 auth --bundle <bundle> --provider {provider} --credential-stdin`; restart the agent if it had cached an invalid credential. `ouro-v2 doctor --probe` says whether the agent's vault holds a copy"
                         ),
                     ));
                     continue;

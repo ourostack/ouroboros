@@ -15,6 +15,7 @@ mod backup_cli;
 mod cancel_cli;
 pub mod chat;
 mod doctor_build;
+mod doctor_custody;
 mod doctor_fix;
 mod doctor_fleet;
 mod doctor_infra;
