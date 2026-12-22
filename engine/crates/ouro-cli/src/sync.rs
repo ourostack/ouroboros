@@ -6,6 +6,7 @@
 //!
 //! What happened last is in `state/bundle-sync.json`, which `ouro-v2 doctor` reads.
 
+use ouro_mind::origins::unowned_limits;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -175,15 +176,31 @@ impl Repo<'_> {
         Ok(())
     }
 
+    /// Why `agent.json` stays out: it has a limit that no commit has yet and nobody owns.
+    fn new_limits(&self) -> Option<String> {
+        let unowned = |text: &str| {
+            let agent: Value = serde_json::from_str(text).unwrap_or_default();
+            agent.as_object().map(unowned_limits).unwrap_or_default()
+        };
+        let before = unowned(&self.git(&["show", "HEAD:./agent.json"]).unwrap_or_default());
+        let mut now = unowned(&fs::read_to_string(self.root.join("agent.json")).ok()?);
+        now.retain(|limit| !before.contains(limit));
+        let named: Vec<String> = now.iter().map(|(p, v)| format!("`{p}`: {v}")).collect();
+        (!named.is_empty()).then(|| format!("agent.json (nobody owns {})", named.join(", ")))
+    }
+
     /// Commits what changed. Returns what it left out, each with why.
     fn commit(&self) -> Result<Vec<String>, String> {
         let big = |bytes: u64| bytes > FILE_LIMIT;
-        let mut left_out = Vec::new();
+        let mut left_out = Vec::from_iter(self.new_limits());
+        let unowned = !left_out.is_empty();
         let mut add = vec!["add".to_string(), "-A".into(), "--".into(), ".".into()];
         for path in self.list(&["ls-files", "-z", "-m", "-o", "--exclude-standard"])? {
             // Listed as a folder: a git repository of its own, of which git would keep a link.
             let nested = path.ends_with('/');
-            if nested || fs::metadata(self.root.join(&path)).is_ok_and(|m| big(m.len())) {
+            if unowned && path == "agent.json" {
+                add.push(":(exclude,literal)agent.json".into());
+            } else if nested || fs::metadata(self.root.join(&path)).is_ok_and(|m| big(m.len())) {
                 add.push(format!(":(exclude,literal){}", path.trim_end_matches('/')));
                 left_out.push(why_out(&path, nested));
             }
@@ -222,7 +239,9 @@ impl Repo<'_> {
         let mut unstage = vec!["--literal-pathspecs", "reset", "--quiet", "--"];
         for ((mode, _, path), size) in staged.iter().zip(sizes.lines()) {
             let nested = *mode == "160000";
-            if nested || size.parse().is_ok_and(big) {
+            if unowned && *path == "agent.json" {
+                unstage.push(path);
+            } else if nested || size.parse().is_ok_and(big) {
                 unstage.push(path);
                 let said = why_out(path, nested);
                 if !left_out.contains(&said) {
@@ -617,7 +636,11 @@ pub(crate) fn says(report: &Value) -> (bool, String, Option<String>) {
     if !left_out.is_empty() {
         said.push_str(&format!(". Warning: left out: {}", left_out.join(", ")));
         fix.get_or_insert_with(|| {
-            "add them to the bundle's `.gitignore`, or make them small enough and part of the bundle".to_string()
+            if left_out.iter().any(|f| f.contains("nobody owns")) {
+                "who chose that limit? If nobody, delete it; if someone did, record it under `origins` (`ouro-v2 doctor --json` shows how)".to_string()
+            } else {
+                "add them to the bundle's `.gitignore`, or make them small enough and part of the bundle".to_string()
+            }
         });
     }
     if report["kept"] == json!(true) {
@@ -818,6 +841,50 @@ mod tests {
             ok && said.contains("big [1].bin") && fix.is_some(),
             "{said}"
         );
+    }
+
+    #[test]
+    fn a_limit_nobody_owns_is_not_committed_until_someone_does() {
+        let w = World::new();
+        let agent = |rest: &str| {
+            let text = format!(r#"{{"sync": {{"enabled": true}}{rest}}}"#);
+            fs::write(w.bundle().join("agent.json"), text).unwrap();
+        };
+        let remote = || w.sh("git -C remote.git show main:agent.json");
+        agent(r#", "habitPaidTurnsPerDay": 48"#);
+        // Staged by hand or not, it stays out, and everything else goes.
+        for file in ["one.md", "two.md"] {
+            w.sh(&format!("cd twin.ouro && echo hi > {file}"));
+            assert!(w.sync());
+            assert!(
+                w.sh("git -C remote.git ls-tree --name-only main")
+                    .contains(file)
+            );
+            assert!(!remote().contains("48"));
+            w.sh("cd twin.ouro && git add agent.json");
+        }
+        let (ok, said, fix) = w.line();
+        assert!(
+            ok && said.contains("nobody owns `habitPaidTurnsPerDay`: 48"),
+            "{said}"
+        );
+        assert!(
+            fix.unwrap()
+                .starts_with("who chose that limit? If nobody, delete it")
+        );
+
+        let owned = r#", "habitPaidTurnsPerDay": 48, "origins": {"habitPaidTurnsPerDay": "Ari 12-22, a try; guess"}"#;
+        agent(owned);
+        assert!(w.sync());
+        assert!(remote().contains("Ari 12-22"));
+        assert!(!w.line().1.contains("left out"));
+
+        // One the bundle already has stays as it is: doctor names it, and sync goes on.
+        agent(r#", "habitPaidTurnsPerDay": 48"#);
+        w.sh("cd twin.ouro && git -c user.name=o -c user.email=o@x commit -qam old");
+        agent(r#", "habitPaidTurnsPerDay": 48, "phrases": {}"#);
+        assert!(w.sync());
+        assert!(remote().contains("phrases"));
     }
 
     #[test]
