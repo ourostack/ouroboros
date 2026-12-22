@@ -740,6 +740,102 @@ fn a_task_the_agent_set_for_itself_outlasts_a_model_outage() {
 }
 
 #[test]
+fn a_run_whose_history_is_refused_tells_the_next_one_what_it_did() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "refused-agent", json!({}));
+    let t0 = ms("2026-12-10T17:00:00Z");
+    let clock = Arc::new(ManualClock::new(t0));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+    let sense = TeamsSense::connect(&daemon, &root);
+    let store = daemon.arc_store().unwrap();
+    let mut task = reminder("rem-refused", t0);
+    task.target_sense = None;
+    task.target_conversation_id = None;
+    store.create_scheduled_task(&task).unwrap();
+    let other = ouro_arc::ArcStore::open_bundle(&root).unwrap();
+    let model = ScriptedModel::new(move |step, _| match step {
+        0 => {
+            // Another writer moves the history on while this run works.
+            let theirs = serde_json::to_string(&[Message::user_text("theirs")]).unwrap();
+            other
+                .put_session_history_blob_cas("scheduled:rem-refused", &theirs, 0)
+                .unwrap()
+                .unwrap();
+            Ok(send_reminder("call-refused"))
+        }
+        1 => Ok(say("I reminded them.")),
+        _ => Ok(say("Nothing left to do.")),
+    });
+    let scheduler = BackgroundScheduler::new(
+        Arc::clone(&daemon),
+        Arc::clone(&model) as Arc<dyn ModelExecutor>,
+        SchedulerConfig::default(),
+    );
+    let refused = scheduler.tick();
+    assert!(
+        refused
+            .errors
+            .iter()
+            .any(|e| e.contains("stale session history")),
+        "{refused:?}"
+    );
+    clock.advance(60_000);
+    assert_eq!(scheduler.tick().tasks_ran, ["rem-refused"]);
+    let read = model.requests()[2]
+        .messages
+        .iter()
+        .map(Message::text)
+        .collect::<String>();
+    for told in [
+        "theirs",
+        "you called send_message",
+        "Time to stand up",
+        "I reminded them.",
+    ] {
+        assert!(read.contains(told), "{told}: {read}");
+    }
+    assert_eq!(sense.sent().len(), 1);
+    sense.close(&daemon);
+}
+
+#[test]
+fn a_habit_started_by_hand_whose_history_is_refused_tells_its_next_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "by-hand-agent", json!({}));
+    write_pulse_habit(&root);
+    let clock = Arc::new(ManualClock::new(ms("2026-12-10T08:15:00Z")));
+    let daemon = Daemon::open(&root).unwrap().with_clock(clock);
+    daemon.arc_store().unwrap();
+    let other = ouro_arc::ArcStore::open_bundle(&root).unwrap();
+    let inner = ScriptedModel::new(move |step, _| {
+        if step == 0 {
+            other
+                .put_session_history_blob_cas("habit:pulse", "[]", 0)
+                .unwrap()
+                .unwrap();
+        }
+        Ok(say("Pulse checked."))
+    });
+    let model = Arc::clone(&inner) as Arc<dyn ModelExecutor>;
+    daemon.set_lane_executors(LaneExecutorRegistry::new(Arc::clone(&model)).with_inner(model));
+    for session in ["first", "second"] {
+        let mut by_hand = TurnRequest::new(session, r#"/tool run_habit_now {"id":"pulse"}"#);
+        by_hand.trust = Trust::Family;
+        daemon.run_turn(&by_hand, &SyntheticModel).unwrap();
+    }
+    let requests = inner.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests[1]
+            .messages
+            .iter()
+            .any(|m| m.text().contains("you wrote: Pulse checked.")),
+        "{:?}",
+        requests[1].messages
+    );
+}
+
+#[test]
 fn a_reminder_whose_turn_fails_after_the_send_is_not_sent_again() {
     let dir = tempfile::tempdir().unwrap();
     let root = make_bundle(dir.path(), "late-failure-agent", json!({}));
