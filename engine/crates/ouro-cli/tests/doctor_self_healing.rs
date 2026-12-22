@@ -24,6 +24,7 @@ fn write(root: &Path, rel: &str, text: &str) {
 
 fn bundle(dir: &Path, name: &str, senses: Value) -> PathBuf {
     let root = dir.join(format!("{name}.ouro"));
+    // One copy on purpose: these are about the senses and the work, not the copies.
     write(
         &root,
         "agent.json",
@@ -32,6 +33,7 @@ fn bundle(dir: &Path, name: &str, senses: Value) -> PathBuf {
             "outward": {"provider": "synthetic", "model": "m1"},
             "inner": {"provider": "synthetic", "model": "m1"},
             "senses": senses,
+            "copies": false,
         })
         .to_string(),
     );
