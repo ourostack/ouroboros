@@ -209,9 +209,6 @@ describe("buildDefaultAgentTemplate", () => {
       enabled: true,
       humanFacing: { provider: "anthropic", model: "claude-opus-5-5" },
       agentFacing: { provider: "anthropic", model: "claude-opus-5-5" },
-      context: {
-        contextMargin: 20,
-      },
       phrases: {
         thinking: ["working"],
         tool: ["running tool"],

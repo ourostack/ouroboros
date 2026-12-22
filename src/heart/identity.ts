@@ -480,7 +480,6 @@ export function buildDefaultAgentTemplate(_agentName: string): AgentConfigTempla
     enabled: true,
     humanFacing: { provider: "anthropic", model: "claude-opus-5-5" },
     agentFacing: { provider: "anthropic", model: "claude-opus-5-5" },
-    context: { contextMargin: DEFAULT_AGENT_CONTEXT.contextMargin },
     senses: {
       cli: { ...DEFAULT_AGENT_SENSES.cli },
       teams: { ...DEFAULT_AGENT_SENSES.teams },

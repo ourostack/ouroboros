@@ -1101,7 +1101,6 @@ def agent_json(webhook_port: int, extra_senses: Tuple[str, ...] = (),
         "name": AGENT_NAME,
         "outward": {"provider": "github-copilot", "model": MODEL_ID},
         "inner": {"provider": "github-copilot", "model": MODEL_ID},
-        "context": {"contextMargin": 20},
         "phrases": {
             "thinking": ["looking into it..."],
             "followup": ["circling back on this"],
