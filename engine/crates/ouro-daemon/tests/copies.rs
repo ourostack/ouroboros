@@ -1142,12 +1142,16 @@ struct Reply {
     at_ms: u64,
 }
 
-/// The machine whose model wrote `text`.
+/// The machine whose model wrote `text`, by the name its [`Model`] signs its words with. The
+/// harness may add a line after them, such as what the turn ran on a message to another agent.
 fn writer(text: &str) -> String {
-    let signed = text
-        .rsplit_once(" (")
-        .and_then(|(_, m)| m.strip_suffix(')'));
-    signed.unwrap_or("nobody").to_string()
+    let mut signed = ["mini", "studio"]
+        .into_iter()
+        .filter(|machine| text.contains(&format!(" ({machine})")));
+    match (signed.next(), signed.next()) {
+        (Some(machine), None) => machine.into(),
+        _ => "nobody".into(),
+    }
 }
 
 /// The machines that wrote `replies`, in order.
