@@ -61,6 +61,10 @@ pub struct DaemonDescriptor {
     pub started_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sense_socket: Option<String>,
+    /// The sense socket file's id on Windows (`<volume>:<id>` in hex), so a later daemon removes
+    /// only that very file after this one dies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sense_socket_id: Option<String>,
 }
 
 impl DaemonDescriptor {
@@ -184,6 +188,9 @@ pub struct ControlConfig {
     pub default_lane: LaneName,
     /// Optional Unix domain socket path served by `SenseSocketServer` for out-of-process senses.
     pub sense_socket: Option<String>,
+    /// The id of the socket file that server bound (`SenseSocketServer::socket_id`), recorded in
+    /// `state/daemon.json`.
+    pub sense_socket_id: Option<String>,
 }
 
 impl Default for ControlConfig {
@@ -194,6 +201,7 @@ impl Default for ControlConfig {
             write_descriptor: true,
             default_lane: LaneName::Outward,
             sense_socket: None,
+            sense_socket_id: None,
         }
     }
 }
@@ -317,6 +325,7 @@ impl ControlServer {
                 token: token.clone(),
                 agent: daemon.bundle().agent.name.clone(),
                 started_at_ms,
+                sense_socket_id: config.sense_socket_id.clone(),
                 sense_socket,
             };
             write_descriptor(daemon.bundle().root(), &desc).map_err(|e| {
@@ -2872,6 +2881,7 @@ mod tests {
             agent: "keeper".into(),
             started_at_ms: T0,
             sense_socket: None,
+            sense_socket_id: None,
         };
         write_descriptor(dir.path(), &desc).unwrap();
         remove_descriptor(dir.path(), 8);

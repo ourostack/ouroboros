@@ -376,6 +376,7 @@ fn control_api_enforces_auth_serves_all_routes_composed_ui_and_live_websocket() 
             write_descriptor: true,
             default_lane: LaneName::Outward,
             sense_socket: None,
+            sense_socket_id: None,
         },
     )
     .unwrap();
@@ -799,6 +800,7 @@ fn companion_wire_contract_actions_and_responses_work_end_to_end() {
             write_descriptor: false,
             default_lane: LaneName::Outward,
             sense_socket: None,
+            sense_socket_id: None,
         },
     )
     .unwrap();
@@ -1227,6 +1229,7 @@ fn sense_socket_proactive_send_message_tool_and_control_api_work_end_to_end() {
             write_descriptor: true,
             default_lane: LaneName::Outward,
             sense_socket: Some(sock_path.to_string_lossy().into_owned()),
+            sense_socket_id: sock_server.socket_id(),
         },
     )
     .unwrap();
@@ -1526,8 +1529,9 @@ fn the_sense_socket_stops_after_its_file_is_removed() {
     );
 }
 
-/// Re-entered by `a_crashed_daemons_sense_socket`: binds the sense socket of the bundle named on
-/// stdin, then ends without `stop()`, as a crashed daemon does.
+/// Re-entered by `a_crashed_daemons_sense_socket`: starts the sense socket and the control API
+/// (which records the daemon in `state/daemon.json`) for the bundle named on stdin, as `up` does,
+/// then ends without stopping either, as a crashed daemon does.
 #[cfg(any(unix, windows))]
 #[test]
 #[ignore = "child-process helper; run by a_crashed_daemons_sense_socket"]
@@ -1537,15 +1541,38 @@ fn sense_socket_left_by_a_crash() {
     let root = PathBuf::from(root.trim());
     let daemon = Arc::new(Daemon::open(&root).unwrap());
     let model: Arc<dyn ModelExecutor> = Arc::new(SyntheticModel);
-    let host = Arc::new(build_sense_host(daemon, model, LaneName::Outward, vec![]).unwrap());
+    let host = Arc::new(
+        build_sense_host(
+            Arc::clone(&daemon),
+            Arc::clone(&model),
+            LaneName::Outward,
+            vec![],
+        )
+        .unwrap(),
+    );
     let sock_path = ouro_daemon::default_sense_socket_path(&root);
-    let server = ouro_daemon::SenseSocketServer::bind(&sock_path, host).unwrap();
+    let server = ouro_daemon::SenseSocketServer::bind(&sock_path, Arc::clone(&host)).unwrap();
+    let control = ControlServer::start(
+        daemon,
+        model,
+        Some((*host).clone()),
+        ControlConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            bearer_token: None,
+            write_descriptor: true,
+            default_lane: LaneName::Outward,
+            sense_socket: Some(sock_path.to_string_lossy().into_owned()),
+            sense_socket_id: server.socket_id(),
+        },
+    )
+    .unwrap();
     std::mem::forget(server);
+    std::mem::forget(control);
     std::process::exit(0);
 }
 
-/// A daemon that dies without stopping leaves its socket file. Unix takes it over; on Windows the
-/// next daemon can't tell it from anyone else's file, so it refuses it and keeps it.
+/// A daemon that dies without stopping leaves its socket file. Unix's `bind` takes it over; on
+/// Windows `clear_dead_sense_socket` removes it, having matched it to the dead daemon's record.
 #[cfg(any(unix, windows))]
 #[test]
 fn a_crashed_daemons_sense_socket() {
@@ -1587,16 +1614,12 @@ fn a_crashed_daemons_sense_socket() {
     );
 
     let daemon = Arc::new(Daemon::open(&root).unwrap());
+    assert_eq!(
+        ouro_daemon::clear_dead_sense_socket(&daemon, &sock_path),
+        cfg!(windows)
+    );
     let model: Arc<dyn ModelExecutor> = Arc::new(SyntheticModel);
     let host = Arc::new(build_sense_host(daemon, model, LaneName::Outward, vec![]).unwrap());
-    #[cfg(windows)]
-    {
-        let refused = ouro_daemon::SenseSocketServer::bind(&sock_path, Arc::clone(&host));
-        assert!(refused.err().unwrap().to_string().contains("it is kept"));
-        assert!(std::fs::symlink_metadata(&sock_path).is_ok());
-        // The owner checked: it is this test's crashed daemon's socket.
-        std::fs::remove_file(&sock_path).unwrap();
-    }
     let mut server = ouro_daemon::SenseSocketServer::bind(&sock_path, host).unwrap();
     {
         use ouro_sense_sdk::transport::Connector;
@@ -1667,4 +1690,91 @@ fn the_sense_socket_leaves_a_symlink_at_its_path_alone() {
             .is_symlink()
     );
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "kept");
+}
+
+/// On Windows a socket file at the sense socket path is removed only when it is provably the one
+/// this bundle's dead daemon left; every other case keeps the file.
+#[cfg(windows)]
+#[test]
+fn a_windows_daemon_removes_only_its_own_dead_sense_socket() {
+    use ouro_daemon::{DaemonDescriptor, write_descriptor};
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(dir.path());
+    let daemon = Arc::new(Daemon::open(&root).unwrap());
+    daemon.migrate_arc().unwrap();
+    let sock_path = ouro_daemon::default_sense_socket_path(&root);
+    std::fs::create_dir_all(sock_path.parent().unwrap()).unwrap();
+    let path = sock_path.to_string_lossy().into_owned();
+    let mut finished = std::process::Command::new("cmd")
+        .args(["/C", "exit 0"])
+        .spawn()
+        .unwrap();
+    let dead = finished.id();
+    finished.wait().unwrap();
+    let record_as = |agent: &str, pid: u32, path: &str, id: &str| {
+        write_descriptor(
+            &root,
+            &DaemonDescriptor {
+                pid,
+                addr: "127.0.0.1:1".into(),
+                token: "t".into(),
+                agent: agent.into(),
+                started_at_ms: 1,
+                sense_socket: Some(path.into()),
+                sense_socket_id: Some(id.into()),
+            },
+        )
+        .unwrap();
+    };
+    let record = |pid: u32, path: &str, id: &str| record_as("companion", pid, path, id);
+    let kept = |why: &str| {
+        assert!(
+            !ouro_daemon::clear_dead_sense_socket(&daemon, &sock_path),
+            "removed: {why}"
+        );
+        assert!(std::fs::symlink_metadata(&sock_path).is_ok(), "{why}");
+    };
+
+    // A regular file, even one recorded with its own id.
+    std::fs::write(&sock_path, "someone's").unwrap();
+    let file = ouro_sandbox::windows_file(&sock_path).unwrap();
+    record(dead, &path, &file.id_text());
+    kept("a regular file");
+    std::fs::remove_file(&sock_path).unwrap();
+
+    // A socket nothing answers on, but not this bundle's dead daemon's.
+    leave_stale_socket(&sock_path);
+    let stale = ouro_sandbox::windows_file(&sock_path).unwrap();
+    assert!(stale.af_unix_socket);
+    let descriptor = ouro_daemon::DaemonDescriptor::path_for(&root);
+    let _ = std::fs::remove_file(&descriptor);
+    kept("no record");
+    std::fs::write(&descriptor, "{not json").unwrap();
+    kept("an unreadable record");
+    record_as("someone-else", dead, &path, &stale.id_text());
+    kept("another agent's record");
+    record(std::process::id(), &path, &stale.id_text());
+    kept("a live process");
+    record(7, &path, &stale.id_text());
+    kept("a pid no process can have");
+    record(
+        dead,
+        &path,
+        "0000000000000000:00000000000000000000000000000000",
+    );
+    kept("another file's id");
+    record(dead, &format!("{path}.old"), &stale.id_text());
+    kept("another path");
+
+    // Exactly the dead daemon's socket.
+    record(dead, &path, &stale.id_text());
+    assert!(ouro_daemon::clear_dead_sense_socket(&daemon, &sock_path));
+    assert!(std::fs::symlink_metadata(&sock_path).is_err());
+
+    // A socket something answers on, even with the dead daemon's record.
+    let live = uds_windows::UnixListener::bind(&sock_path).unwrap();
+    let answering = ouro_sandbox::windows_file(&sock_path).unwrap();
+    record(dead, &path, &answering.id_text());
+    kept("a socket that answers");
+    drop(live);
 }
