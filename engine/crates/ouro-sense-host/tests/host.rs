@@ -1584,8 +1584,7 @@ fn connected_with(rig: &Rig, handler: Arc<dyn SenseHandler>) -> SenseClient {
         std::thread::spawn(move || h.serve_connection(host_end));
         Ok(plugin_end)
     };
-    let mut cfg = ClientConfig::new("chat", "tok-chat", text_caps());
-    cfg.request_timeout = Duration::from_secs(3);
+    let cfg = ClientConfig::new("chat", "tok-chat", text_caps());
     let client = SenseClient::start(
         cfg,
         Arc::new(connector),

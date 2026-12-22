@@ -18,7 +18,6 @@ use ouro_sense_sdk::*;
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 /// A sense that numbers what it sends: `sent-1`, `sent-2`, ...
 #[derive(Default)]
@@ -81,8 +80,7 @@ impl Chat {
             media_upload: true,
             ..Capabilities::default()
         };
-        let mut cfg = ClientConfig::new("imessage", "tok-imessage", caps);
-        cfg.request_timeout = Duration::from_secs(3);
+        let cfg = ClientConfig::new("imessage", "tok-imessage", caps);
         let client = SenseClient::start(
             cfg,
             Arc::new(connector),

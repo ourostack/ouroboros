@@ -235,7 +235,6 @@ pub fn connect(
         base: Duration::from_millis(10),
         max: Duration::from_millis(40),
     };
-    cfg.request_timeout = Duration::from_secs(3);
     let client = SenseClient::start(
         cfg,
         Arc::new(connector),

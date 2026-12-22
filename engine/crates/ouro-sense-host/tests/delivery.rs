@@ -12,7 +12,6 @@ use ouro_sense_host::runner::TurnReply;
 use ouro_sense_sdk::transport::{Connection, duplex};
 use ouro_sense_sdk::*;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 const ANSWER: &str = "Here is the whole long answer, every word of it.";
 
@@ -106,8 +105,7 @@ fn connect_as(rig: &Rig, sense: &str, handler: Arc<Scripted>) -> SenseClient {
         streaming_edits: sense == "chat",
         ..Capabilities::default()
     };
-    let mut cfg = ClientConfig::new(sense, &format!("tok-{sense}"), caps);
-    cfg.request_timeout = Duration::from_secs(3);
+    let cfg = ClientConfig::new(sense, &format!("tok-{sense}"), caps);
     let client = SenseClient::start(
         cfg,
         Arc::new(connector),
