@@ -1,0 +1,1 @@
+Stopping the v2 daemon no longer hangs when the Mac is briefly out of outgoing connections. The daemon wakes its own listener with a connection to stop it, and used to try only once: if the system refused that one, the daemon never exited. It now tries until one gets through. The MCP HTTP server had the same flaw and shares the fix.

@@ -5,14 +5,13 @@ use crate::SUPPORTED_VERSIONS;
 use crate::error::{McpError, Result};
 use crate::jsonrpc::{INVALID_REQUEST, PARSE_ERROR, RpcError, response_err};
 use crate::util::{Url, lock};
+use ouro_core::accept::{AcceptLoop, bind_loopback};
 use ouro_core::{OsRng, random_hex};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::net::{SocketAddr, TcpStream};
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
 use std::time::Duration;
 
 const MCP_PATH: &str = "/mcp";
@@ -28,7 +27,6 @@ struct State {
     sessions: Mutex<HashMap<String, Arc<Connection>>>,
     max_body: usize,
     bearer_token: Option<String>,
-    active: AtomicUsize,
 }
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
@@ -43,9 +41,7 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 pub struct HttpServer {
-    addr: SocketAddr,
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+    accept: AcceptLoop,
 }
 
 impl HttpServer {
@@ -65,80 +61,36 @@ impl HttpServer {
         bearer_token: Option<String>,
         max_body: usize,
     ) -> Result<Self> {
-        let resolved: Vec<SocketAddr> = addr
-            .to_socket_addrs()
-            .map_err(|e| McpError::Config(format!("cannot resolve `{addr}`: {e}")))?
-            .collect();
-        if resolved.is_empty() || resolved.iter().any(|a| !a.ip().is_loopback()) {
-            return Err(McpError::Config(format!(
-                "refusing to bind non-loopback address `{addr}`"
-            )));
-        }
-        let listener = TcpListener::bind(resolved.as_slice())?;
-        let addr = listener.local_addr()?;
-        let stop = Arc::new(AtomicBool::new(false));
+        let listener = bind_loopback(addr).map_err(|e| McpError::Config(e.to_string()))?;
         let state = Arc::new(State {
             server,
             sessions: Mutex::new(HashMap::new()),
             max_body,
             bearer_token,
-            active: AtomicUsize::new(0),
         });
-        let stop_flag = Arc::clone(&stop);
-        let thread = std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                if stop_flag.load(Ordering::SeqCst) {
-                    return;
-                }
-                let Ok(stream) = stream else { continue };
-                if state.active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
-                    state.active.fetch_sub(1, Ordering::SeqCst);
-                    let mut s = stream;
-                    let _ = write_response(&mut s, &Resp::status(503, "Service Unavailable"));
-                    continue;
-                }
-                let state = Arc::clone(&state);
-                std::thread::spawn(move || {
-                    struct ActiveGuard(Arc<State>);
-                    impl Drop for ActiveGuard {
-                        fn drop(&mut self) {
-                            self.0.active.fetch_sub(1, Ordering::SeqCst);
-                        }
-                    }
-                    let _guard = ActiveGuard(Arc::clone(&state));
-                    serve_connection(&state, stream);
-                });
-            }
-        });
-        Ok(Self {
-            addr,
-            stop,
-            thread: Some(thread),
-        })
+        let accept = AcceptLoop::start(
+            listener,
+            Arc::default(),
+            MAX_CONNECTIONS,
+            |mut stream| {
+                let _ = write_response(&mut stream, &Resp::status(503, "Service Unavailable"));
+            },
+            move |stream| serve_connection(&state, stream),
+        )?;
+        Ok(Self { accept })
     }
 
     pub fn local_addr(&self) -> SocketAddr {
-        self.addr
+        self.accept.local_addr()
     }
 
     /// The endpoint clients should use.
     pub fn url(&self) -> String {
-        format!("http://{}{MCP_PATH}", self.addr)
+        format!("http://{}{MCP_PATH}", self.local_addr())
     }
 
     pub fn shutdown(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        // A throwaway connection wakes the blocking accept.
-        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_secs(1));
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
-    }
-}
-
-impl Drop for HttpServer {
-    fn drop(&mut self) {
-        self.shutdown();
+        self.accept.stop();
     }
 }
 
