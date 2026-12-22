@@ -2,7 +2,7 @@
 //! only the bundle's git remote. Whatever starts, stops or sleeps, each piece of work is done
 //! once while the copies can tell each other what they did. The last tests count what the people
 //! and peers the copies answer see, in the cases where they get two answers too (engine README,
-//! "One voice, message by message").
+//! "One answer per message").
 
 use ouro_arc::{ArcStore, ScheduledTask};
 use ouro_core::redact::SecretRedactor;
@@ -1343,7 +1343,8 @@ fn each_teams_or_a2a_message_is_answered_once_where_it_arrived_and_both_copies_a
         );
     }
     let (chat, (took, refused)) = (reach.teams(), reach.peer());
-    assert_eq!((by(&chat), by(&took)), (vec!["mini"], vec!["studio"]));
+    assert_eq!(by(&chat), ["mini"]);
+    assert_eq!(by(&took), ["studio"]);
     assert_eq!(
         (chat[0].at_ms, took[0].at_ms),
         (now, now),
