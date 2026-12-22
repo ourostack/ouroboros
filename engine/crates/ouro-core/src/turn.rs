@@ -45,6 +45,9 @@ const CONTINUE_PROMPT: &str = "Your reply was cut off at the output token limit.
 /// Result text for calls skipped because guidance arrived before a consequential call ran.
 const STEERED_SKIP: &str = "new guidance from the user arrived before this ran; re-plan with it";
 
+/// Added when the skipped call could have said it is safe to finish first.
+const STEERED_FINISH: &str = "If it still stands, run it now; with `repeatable: true` a call that is safe to run twice is finished before new guidance is read";
+
 /// Prefix and text recorded when an approved tool call was interrupted mid-flight by a crash.
 const INTERRUPTED_TOOL_RESULT_PREFIX: &str = "interrupted:";
 const INTERRUPTED_TOOL_RESULT: &str = "interrupted: the process crashed while this approved tool \
@@ -6281,9 +6284,9 @@ struct CallStep {
 /// Hooks and policy run for each call in order. Consecutive read-only calls run together, up
 /// to `max_parallel_reads` at a time; every other call runs alone. `forced` carries the
 /// approval decision for the call at `start` when resuming: that call runs (or is refused)
-/// exactly as decided, without hooks or policy. A consequential call never runs while
-/// steering guidance is queued: it and the calls after it are skipped so the model can
-/// re-plan.
+/// exactly as decided, without hooks or policy. While steering guidance is queued, a
+/// consequential call runs only when it says it is safe to run twice; otherwise it and the
+/// calls after it are skipped so the model can re-plan.
 fn process_calls(
     deps: &TurnDeps,
     cfg: &TurnConfig,
@@ -6365,16 +6368,23 @@ fn process_calls(
                 }
             }
         } else {
-            let consequential = descriptors
+            let yielding = descriptors
                 .iter()
-                .any(|d| d.name == calls[i].name && d.effect == Effect::Consequential);
-            if consequential && deps.cancel.has_steering() {
+                .find(|d| d.name == calls[i].name && d.yields_to_guidance(&calls[i].input));
+            if let Some(tool) = yielding
+                && deps.cancel.has_steering()
+            {
                 deps.telemetry.emit(
                     event(deps, cfg, "tool_calls_preempted", Level::Info)
                         .attr("tool", calls[i].name.as_str())
                         .attr("skipped", calls.len() - i),
                 );
-                skipped(calls, i, &mut results, STEERED_SKIP);
+                let why = if tool.takes_repeatable {
+                    format!("{STEERED_SKIP}. {STEERED_FINISH}")
+                } else {
+                    STEERED_SKIP.into()
+                };
+                skipped(calls, i, &mut results, &why);
                 return CallStep {
                     step: Step::Steered(results),
                     forced_disposition,

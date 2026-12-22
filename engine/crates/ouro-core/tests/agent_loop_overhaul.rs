@@ -201,6 +201,9 @@ impl ToolExecutor for Lab {
             ToolDescriptor::new("write_note", "note", json!({})).with_effect(Effect::Write, false),
             ToolDescriptor::new("deploy", "deploy", json!({}))
                 .with_effect(Effect::Consequential, false),
+            ToolDescriptor::new("run", "run a command", json!({}))
+                .with_effect(Effect::Consequential, false)
+                .with_repeatable(),
             ToolDescriptor::new("send_money", "pay", json!({}))
                 .with_effect(Effect::Consequential, true),
         ]
@@ -707,6 +710,33 @@ fn guidance_pending_before_a_consequential_call_skips_it_and_the_calls_after_it(
     assert_eq!(preempted[0].attrs.get("tool"), Some(&json!("deploy")));
     assert_eq!(preempted[0].attrs.get("skipped"), Some(&json!(2)));
     assert_eq!(rig.events("turn_steered").len(), 1);
+}
+
+#[test]
+fn a_call_safe_to_run_twice_is_finished_before_new_guidance_is_read() {
+    let rig = Rig::new(Scripted::new(vec![
+        calls(&[
+            ("t1", "steer", json!({"text": "shift left"})),
+            ("k1", "run", json!({"repeatable": true})),
+            ("w1", "write_note", json!({})),
+            // An argument of the same name on a tool that doesn't take it says nothing.
+            ("d1", "deploy", json!({"repeatable": true})),
+        ]),
+        calls(&[
+            ("t2", "steer", json!({"text": "and the logs"})),
+            ("u1", "run", json!({})),
+        ]),
+        say("done"),
+    ]));
+    let mut history = Vec::new();
+    rig.run(&cfg(), &mut history);
+    assert!(rig.tools.started("k1") && rig.tools.started("w1"));
+    assert!(!rig.tools.started("d1") && !rig.tools.started("u1"));
+    assert_eq!(texts(&history[2]), ["shift left"]);
+    let plain = &tool_results(&history[2])[3].1;
+    assert!(!plain.contains("repeatable"), "{plain}");
+    let taught = &tool_results(&history[4])[1].1;
+    assert!(taught.contains("`repeatable: true`"), "{taught}");
 }
 
 #[test]

@@ -471,6 +471,7 @@ impl ToolExecutor for ShellTools {
                         "cwd": {"type": "string", "description": "Optional working directory relative to the workspace root."},
                         "timeout_ms": {"type": "integer", "minimum": 1, "maximum": MAX_SHELL_TIMEOUT_MS, "description": "Optional execution timeout in milliseconds (clamped up to 600000)."},
                         "background": {"type": "boolean", "description": "Set true to launch a persistent background job tracked by `ouro-arc` (default false)."},
+                        "repeatable": {"type": "boolean", "description": "Set true when running it twice does no harm: it only reads, or a key or name makes a repeat a no-op. If a message arrives before it starts, it still runs and you read the message after. Leave it out for anything a \"wait, don't\" should stop."},
                         "wake_on": {"type": "string", "enum": ["exit", "line"], "description": "Run it in the background and wake you with a turn when it exits (`exit`) or a line of its output matches `match` (`line`). No turn is spent while it waits. Make the command block until the thing happens: `until ping -c1 -t2 host; do sleep 60; done`, `gh run watch 123 --interval 120`, `tail -f app.log | grep --line-buffered ERROR`. It stops the job after the first wake unless `max_wakes` says more, and wakes you once more if the job expires or crashes."},
                         "match": {"type": "string", "description": "With `wake_on: line`, the regex a line of output must match."},
                         "prompt": {"type": "string", "description": "What to do when it wakes you. The wake also carries the exit code, the matched lines and the end of the output."},
@@ -482,7 +483,8 @@ impl ToolExecutor for ShellTools {
                     }
                 }),
             )
-            .with_effect(Effect::Consequential, false),
+            .with_effect(Effect::Consequential, false)
+            .with_repeatable(),
             ToolDescriptor::new(
                 "job_status",
                 "Show a background shell job: status (`running`, `exited`, `dead` or `killed`), exit code, PID, command and the recent log tail.",

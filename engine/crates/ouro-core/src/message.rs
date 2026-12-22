@@ -784,7 +784,15 @@ pub struct ToolDescriptor {
     pub confirm: bool,
     #[serde(default)]
     pub defer_loading: bool,
+    /// The tool takes [`REPEATABLE`]: a call that says it is safe to run twice is finished
+    /// when new guidance arrives, not skipped. A tool's own hint that it is idempotent does not
+    /// count: a delete is idempotent, and "don't delete it" must still stop it.
+    #[serde(default)]
+    pub takes_repeatable: bool,
 }
+
+/// The argument a call sets when running it twice does no harm.
+pub const REPEATABLE: &str = "repeatable";
 
 impl ToolDescriptor {
     pub fn new(name: impl Into<String>, description: impl Into<String>, schema: Value) -> Self {
@@ -795,7 +803,20 @@ impl ToolDescriptor {
             effect: Effect::Read,
             confirm: false,
             defer_loading: false,
+            takes_repeatable: false,
         }
+    }
+
+    /// Lets a call of this tool say it is [`REPEATABLE`].
+    pub fn with_repeatable(mut self) -> Self {
+        self.takes_repeatable = true;
+        self
+    }
+
+    /// Whether a call with `input` waits for guidance that arrived before it ran.
+    pub fn yields_to_guidance(&self, input: &Value) -> bool {
+        self.effect == Effect::Consequential
+            && !(self.takes_repeatable && input[REPEATABLE] == true)
     }
 
     pub fn with_effect(mut self, effect: Effect, confirm: bool) -> Self {

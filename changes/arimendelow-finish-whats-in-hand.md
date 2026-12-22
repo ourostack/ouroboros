@@ -1,0 +1,1 @@
+A message that arrives while an agent is about to run a command no longer throws the command away when it is safe to run twice. The agent marks such a `shell` call `repeatable`, the call finishes, and the message is read right after. Anything not marked, and any booking, payment or delete, still stops for the new message, and the skipped call now says how to finish it.
