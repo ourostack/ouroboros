@@ -44,8 +44,7 @@ pub(crate) fn check(entry: &Value, home: Option<&Path>) -> Line {
             area: name.into(),
             ok: true,
             says,
-            fix: None,
-            actor: None,
+            ..Line::default()
         },
         Err(says) => Line {
             area: name.into(),
@@ -58,6 +57,7 @@ pub(crate) fn check(entry: &Value, home: Option<&Path>) -> Line {
                     .into(),
             ),
             actor: Some(entry["actor"].as_str().unwrap_or("agent-runnable").into()),
+            ..Line::default()
         },
     }
 }

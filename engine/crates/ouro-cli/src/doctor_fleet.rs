@@ -164,6 +164,7 @@ fn red(area: &str, says: String, fix: String) -> Line {
         says,
         fix: Some(fix),
         actor: Some("agent-runnable".into()),
+        ..Line::default()
     }
 }
 
@@ -500,8 +501,7 @@ mod tests {
             area: "a".into(),
             ok,
             says: "s".into(),
-            fix: None,
-            actor: None,
+            ..Line::default()
         };
         let results = vec![
             (member("slugger", None), vec![line(true)]),

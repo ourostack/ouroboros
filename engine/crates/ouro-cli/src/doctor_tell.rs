@@ -15,12 +15,26 @@ pub(crate) fn told_path(home: &Path) -> PathBuf {
     home.join(".ouro-cli").join("doctor-told.json")
 }
 
-/// A red line's identity across runs: its agent, its area and what it says with the numbers
-/// left out, so "12 min ago" becoming "27 min ago" is the same problem and another problem in
-/// the same area is a new one.
+/// `text` without its numbers, commits and the units of its ages, so "64 min ago" becoming
+/// "2 h ago" reads the same.
+pub(crate) fn steady(text: &str) -> String {
+    text.split_whitespace()
+        .filter(|w| !w.contains(|c: char| c.is_ascii_digit()))
+        .filter(|w| {
+            !matches!(
+                w.trim_matches(|c: char| !c.is_alphabetic()),
+                "s" | "min" | "h" | "d"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A red line's identity across runs: its agent, its area and which problem it is, else what it
+/// says without the parts that change on their own ([`steady`]).
 fn key(agent: &str, l: &Line) -> String {
-    let says: String = l.says.chars().filter(|c| !c.is_ascii_digit()).collect();
-    format!("{agent} {}: {says}", l.area)
+    let problem = l.problem.clone().unwrap_or_else(|| steady(&l.says));
+    format!("{agent} {}: {problem}", l.area)
 }
 
 /// What is new since `told`: each red line not yet told (with its key), and each told key whose
@@ -166,6 +180,7 @@ mod tests {
             says: says.into(),
             fix: (!ok).then(|| "answer the person".into()),
             actor: (!ok).then(|| "agent-runnable".into()),
+            ..Line::default()
         }
     }
 
@@ -202,6 +217,11 @@ mod tests {
         let (fresh, cleared) = news(&later, &told);
         assert!(fresh.is_empty() && cleared.is_empty());
 
+        // Nor is its age reaching the next unit.
+        let hours = run("latest message 2 h ago, no reply", true);
+        let (fresh, cleared) = news(&hours, &told);
+        assert!(fresh.is_empty() && cleared.is_empty());
+
         // Green again: it cleared, and says what it was.
         let green = run("connected", false);
         let (fresh, cleared) = news(&green, &told);
@@ -212,6 +232,48 @@ mod tests {
              - slugger imessage: latest message 12 min ago, no reply\n\
              The whole picture: `ouro-v2 doctor --all`."
         );
+    }
+
+    #[test]
+    fn a_failed_turn_is_news_when_another_fails_not_when_it_ages_or_the_count_drops() {
+        let keys = |started: u64, message: &str, main: &str| -> Vec<String> {
+            let data = json!({
+                "diagnostics": [{"severity": "warning", "code": "turn_failed_recently",
+                    "message": message, "repair": "fix it", "actor": "agent-runnable"}],
+                "self_healing": {"failed_turns": {"latest_started_ms": started}},
+                "build": {"ok": false, "says": format!("daemon runs a81c7d826, {main}"),
+                    "fix": format!("install main {main}: update")},
+            });
+            crate::doctor_report::lines(&data)
+                .iter()
+                .filter(|l| matches!(l.area.as_str(), "work" | "build"))
+                .map(|l| key("slugger", l))
+                .collect()
+        };
+        let first = keys(
+            7,
+            "2 turn(s) failed; the latest 64 min ago: step cap",
+            "9c564ab06",
+        );
+        assert_eq!(
+            first,
+            [
+                "slugger work: turn failed at 7",
+                "slugger build: install main update"
+            ]
+        );
+        let aged = keys(
+            7,
+            "1 turn(s) failed; the latest 2 h ago: step cap",
+            "5213fbf66",
+        );
+        assert_eq!(aged, first);
+        let another = keys(
+            9,
+            "2 turn(s) failed; the latest 1 min ago: step cap",
+            "5213fbf66",
+        );
+        assert_ne!(another[0], first[0]);
     }
 
     #[test]
