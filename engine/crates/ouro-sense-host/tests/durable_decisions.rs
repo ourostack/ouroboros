@@ -2175,7 +2175,8 @@ fn typed_reply_that_steers_before_any_card_existed_approves_nothing() {
     client.send_inbound(&dm("m1", "ship chain")).unwrap();
     model.wait_entered();
     // With no mode, the "1" reaches the running turn as the person's words, before its
-    // consequential step: it is guidance, never an answer to a card opened after it.
+    // consequential step. That turn asks for approval, so the "1" then gets an answer of its
+    // own: it can't approve a card opened after it.
     client.send_inbound(&dm("m2", "1")).unwrap();
     assert_eq!(host_events(&rig, "turn_steered").len(), 1);
     model.release();
@@ -2186,7 +2187,7 @@ fn typed_reply_that_steers_before_any_card_existed_approves_nothing() {
     let remaining = rig.store.list_approvals(None).unwrap();
     assert_eq!(remaining.len(), 1);
     assert!(remaining[0].stage.is_pending());
-    assert!(host_events(&rig, "approval_binding_mismatch").is_empty());
+    assert_eq!(host_events(&rig, "approval_binding_mismatch").len(), 1);
     stop(rig, client);
 }
 
