@@ -184,6 +184,18 @@ describe("cooldown recovery", () => {
     expect(manager.getAgentSnapshot("test-agent")?.status).toBe("running")
   })
 
+  it("keeps a running worker when its process reports an error without exiting", async () => {
+    now.mockImplementation(stableTime())
+    const child = new MockChild()
+    spawn.mockReturnValue(child)
+    const manager = new DaemonProcessManager({ agents, spawn, now, setTimeoutFn, clearTimeoutFn })
+    await manager.startAgent("test-agent")
+    child.emit("error", new Error("kill EPERM"))
+    expect(manager.getAgentSnapshot("test-agent")).toMatchObject({ status: "running", pid: 4321 })
+    expect(timers).toHaveLength(0)
+    expect(spawn).toHaveBeenCalledOnce()
+  })
+
   it("leaves a worker stopped when its config check fails after the stop", async () => {
     now.mockImplementation(stableTime())
     let failCheck!: (error: Error) => void
