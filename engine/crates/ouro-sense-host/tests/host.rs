@@ -52,7 +52,7 @@ fn pause_works_while_the_provider_is_rate_limited() {
     // A real message now hits the 429; the person is told once, then deduped by the ladder.
     client.send_inbound(&dm("k2", "hello")).unwrap();
     wait_for("outage notice", || rec.texts().len() == 2);
-    assert!(rec.texts()[1].contains("couldn't reach my model"));
+    assert!(rec.texts()[1].contains("couldn't reach my model (rate limited)"));
     client.send_inbound(&dm("k3", "hello again")).unwrap();
     assert!(rig.host.wait_idle(T));
     assert_eq!(rec.texts().len(), 2, "second outage notice is suppressed");

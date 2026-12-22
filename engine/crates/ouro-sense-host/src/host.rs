@@ -547,6 +547,9 @@ fn short_reason(detail: &str, outage: bool) -> String {
     if let Some(code) = status {
         return format!("HTTP {code} from the model");
     }
+    if outage && detail.contains("rate limited") {
+        return "rate limited".into();
+    }
     if outage {
         return "model unreachable".into();
     }

@@ -1,7 +1,8 @@
 //! Multi-account pools (quota cooldowns within one provider) and opt-in, lane-guarded failover
 //! across providers. Neither ever runs unless explicitly constructed from configuration.
 
-use crate::wire::{prime_stream, quota_retry_after_ms};
+use crate::retry::is_retryable;
+use crate::wire::{prime_stream, quota_retry_after_ms, retry_after_hint_ms};
 use ouro_core::exec::{
     CancelToken, Clock, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream,
 };
@@ -439,7 +440,7 @@ impl ModelExecutor for FailoverChain {
                 request.lane, self.state.lane
             )));
         }
-        let mut last = ModelError::Invalid("failover chain has no entries".into());
+        let mut last: Option<ModelError> = None;
         for (i, entry) in self.state.entries.iter().enumerate() {
             let mut req = request.clone();
             req.model = entry.model.clone();
@@ -459,11 +460,15 @@ impl ModelExecutor for FailoverChain {
                 Err(e) if e.fails_over() => {
                     self.state
                         .record(entry, self.state.entries.get(i + 1), &e, false);
-                    last = e;
+                    // The model that can be tried again soonest decides whether waiting helps.
+                    let rank = |e: &ModelError| (!is_retryable(e), retry_after_hint_ms(e));
+                    if last.as_ref().is_none_or(|held| rank(&e) <= rank(held)) {
+                        last = Some(e);
+                    }
                 }
                 Err(other) => return Err(other),
             }
         }
-        Err(last)
+        Err(last.unwrap_or_else(|| ModelError::Invalid("failover chain has no entries".into())))
     }
 }

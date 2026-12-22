@@ -886,8 +886,7 @@ pub fn measure_prompt_prefix_reuse() -> Result<PrefixReuseReport, String> {
     };
     let model = daemon
         .build_lane_executor(LaneName::Outward, &lookup)
-        .map_err(|e| format!("lane executor: {e}"))?
-        .as_arc();
+        .map_err(|e| format!("lane executor: {e}"))?;
 
     let turn = |key: &str, text: &str| {
         let mut req = TurnRequest::new("wire-sess", text);
