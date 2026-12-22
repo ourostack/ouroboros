@@ -1,8 +1,8 @@
 //! `sense-a2a`: the signed Ed25519/X25519 A2A sense, plus `send` (one message to a peer) and
 //! `identity` (which key an identity signs with, and where that key is kept).
 //!
-//! Signing keys are kept in the OS keychain. A plaintext key file is used only with
-//! `--plaintext-key-dir` on a machine that has no keychain, and an old key file, such as v1's
+//! Signing keys default to the OS keychain. An operator can make an existing DID independent
+//! of the login keychain with `identity --keep-off-keychain <did>`. An old key file, such as v1's
 //! `~/.ouro-cli/a2a/client-identity.json`, is moved into the keychain with
 //! `sense-a2a identity --move-key-file <path>` (`#1692`).
 
@@ -11,8 +11,8 @@ use ouro_sense_sdk::transport::{Connector, stdio_connector};
 use sense_a2a::crypto::A2AIdentity;
 use sense_a2a::keystore::{
     A2AKeyStore, DEFAULT_IDENTITY_ID, DEFAULT_KEYCHAIN_SERVICE, KeyMove, OpenedIdentity,
-    OsKeychainKeyStore, choose_store, move_key_file, open_identity, reject_plaintext_key_path,
-    v1_client_identity_file,
+    OsKeychainKeyStore, canonical_store, choose_store, keep_off_keychain, move_key_file,
+    open_identity, reject_plaintext_key_path, v1_client_identity_file,
 };
 use sense_a2a::seen::FileSeenLedger;
 use sense_a2a::{
@@ -32,7 +32,7 @@ const USAGE: &str = "usage:
     [--keychain-service <svc>] [--identity-id <id>] [--plaintext-key-dir <dir>] \\
     [--to-did <did>] [--conversation-id <id>] [--ephemeral]
   sense-a2a identity [--agent-name <name>] [--identity-id <id>] [--keychain-service <svc>] \\
-    [--plaintext-key-dir <dir>] [--move-key-file <path>] [--json]
+    [--plaintext-key-dir <dir>] [--move-key-file <path> | --keep-off-keychain <expected-did>] [--json]
 
   --peers-file  the agents this one can message: {\"peers\": [{\"did\": \"did:key:...\",
                 \"url\": \"https://...\"}]}, with optional relayHandle and relaySendCredential;
@@ -45,7 +45,10 @@ const USAGE: &str = "usage:
   --move-key-file <path>
                 move the key in a plaintext key file, such as v1's
                 ~/.ouro-cli/a2a/client-identity.json, into the key store; the file is left
-                holding only where the key went";
+                holding only where the key went
+  --keep-off-keychain <expected-did>
+                keep this exact identity in a private local file instead of the login keychain;
+                readable by this OS user and root, never by the peer";
 
 struct StderrSink;
 
@@ -133,6 +136,17 @@ fn key_store(
     plaintext_key_dir: Option<&Path>,
     identity_id: &str,
 ) -> Result<Box<dyn A2AKeyStore>, String> {
+    if let Some(home) = std::env::home_dir()
+        && let Some(store) = canonical_store(&home, identity_id).map_err(|e| e.to_string())?
+    {
+        if plaintext_key_dir.is_some() {
+            return Err(
+                "this identity already has a canonical off-keychain file; drop --plaintext-key-dir"
+                    .into(),
+            );
+        }
+        return Ok(Box::new(store));
+    }
     let service = keychain_service.unwrap_or_else(|| DEFAULT_KEYCHAIN_SERVICE.into());
     choose_store(
         OsKeychainKeyStore::new(&service),
@@ -250,6 +264,7 @@ struct IdentityArgs {
     keychain_service: Option<String>,
     plaintext_key_dir: Option<PathBuf>,
     move_key_file: Option<PathBuf>,
+    keep_off_keychain: Option<String>,
     json: bool,
     plaintext_key_file: Option<PathBuf>,
 }
@@ -264,6 +279,7 @@ fn parse_identity(mut it: impl Iterator<Item = String>) -> Result<IdentityArgs, 
             "--keychain-service" => a.keychain_service = Some(val("--keychain-service")?),
             "--plaintext-key-dir" => a.plaintext_key_dir = Some(val("--plaintext-key-dir")?.into()),
             "--move-key-file" => a.move_key_file = Some(val("--move-key-file")?.into()),
+            "--keep-off-keychain" => a.keep_off_keychain = Some(val("--keep-off-keychain")?),
             "--json" => a.json = true,
             "--key-file" | "--plaintext-key-file" | "--client-identity-file" => {
                 a.plaintext_key_file = Some(val(&flag)?.into());
@@ -280,7 +296,22 @@ fn run_identity(args: Vec<String>) -> Result<(), String> {
         reject_plaintext_key_path(p).map_err(|e| e.to_string())?;
     }
     let id = client_identity_id(a.identity_id, a.agent_name.as_ref());
-    let store = key_store(a.keychain_service, a.plaintext_key_dir.as_deref(), &id)?;
+    let store: Box<dyn A2AKeyStore> = if let Some(expected) = &a.keep_off_keychain {
+        if a.move_key_file.is_some() || a.plaintext_key_dir.is_some() {
+            return Err("--keep-off-keychain cannot be combined with --move-key-file or --plaintext-key-dir".into());
+        }
+        let home = std::env::home_dir().ok_or("cannot find the home for the canonical A2A key")?;
+        let service = a
+            .keychain_service
+            .as_deref()
+            .unwrap_or(DEFAULT_KEYCHAIN_SERVICE);
+        Box::new(
+            keep_off_keychain(&home, &OsKeychainKeyStore::new(service), &id, expected)
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        key_store(a.keychain_service, a.plaintext_key_dir.as_deref(), &id)?
+    };
     let report = identity_report(
         store.as_ref(),
         &id,

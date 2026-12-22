@@ -1,0 +1,1 @@
+An operator can keep a v2 A2A identity outside the login keychain with `sense-a2a identity --agent-name <agent> --keep-off-keychain <expected-did>`. The sense keeps the same DID if a different login keychain returns, and refuses to replace an unreadable or missing adopted key. The local file is private to the OS user and root, not an encrypted vault backup.

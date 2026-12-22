@@ -217,6 +217,7 @@ pub(crate) fn key_path(dir: &Path, identity_id: &str) -> Result<PathBuf, KeyStor
 pub struct FileKeyStore {
     dir: PathBuf,
     why: String,
+    required: bool,
 }
 
 impl FileKeyStore {
@@ -225,7 +226,13 @@ impl FileKeyStore {
         Self {
             dir: dir.into(),
             why: why.into(),
+            required: false,
         }
+    }
+
+    pub(super) fn require_existing(mut self) -> Self {
+        self.required = true;
+        self
     }
 }
 
@@ -233,6 +240,10 @@ impl A2AKeyStore for FileKeyStore {
     fn load_seed(&self, identity_id: &str) -> Result<Option<Zeroizing<[u8; 32]>>, KeyStoreError> {
         let path = key_path(&self.dir, identity_id)?;
         match read_key_file(&path)? {
+            None if self.required => Err(KeyStoreError::key_file(
+                &path,
+                "is missing: restore the canonical A2A key from a backup; no replacement was made",
+            )),
             None => Ok(None),
             Some(KeyFileContent::Key { seed, .. }) => Ok(Some(seed)),
             Some(KeyFileContent::Moved { moved_to }) => Err(KeyStoreError::key_file(
