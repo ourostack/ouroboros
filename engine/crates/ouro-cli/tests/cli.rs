@@ -1176,6 +1176,8 @@ fn background_up_forwards_credential_stdin_and_rejects_oversized_stdin() {
             "outward": {"provider": "github-copilot", "model": "gemini-4-neon"},
             "inner": {"provider": "synthetic", "model": "m1"},
             "senses": {"cli": {"enabled": true}},
+            // Or it downloads the real one.
+            "desk": false,
         })
         .to_string(),
     );
