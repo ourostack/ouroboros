@@ -36,8 +36,16 @@ use ouro_sense_sdk::Capabilities;
 use serde_json::json;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex, PoisonError};
+use std::time::Duration;
 
 const SCENARIO: Scenario = Scenario::ConcurrentTurnsSubagentBudgets;
+
+fn wait_for_replies(
+    expected: usize,
+    mut wait_outbound: impl FnMut(usize, Duration) -> bool,
+) -> bool {
+    wait_outbound(expected, WAIT_TIMEOUT)
+}
 
 struct SubagentToolsMock {
     secret_tool_runs: AtomicUsize,
@@ -324,7 +332,8 @@ pub fn run(seed: u64) -> Result<ScenarioReport, SimFailure> {
     check(
         seed,
         SCENARIO,
-        rec.wait_outbound(count_a + 1, WAIT_TIMEOUT) && host.wait_idle(WAIT_TIMEOUT),
+        wait_for_replies(count_a + 1, |n, timeout| rec.wait_outbound(n, timeout))
+            && host.wait_idle(WAIT_TIMEOUT),
         "concurrent conversations completed without deadlock",
         || {
             format!(
@@ -592,4 +601,27 @@ pub fn run(seed: u64) -> Result<ScenarioReport, SimFailure> {
         checks_passed: checks,
         faults_injected: faults,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slow_fifo_progress_is_not_a_deadlock() {
+        // Seed 1 has seven replies. Replay their arrival times without sleeping.
+        let replay = |arrivals: &[u64]| {
+            let mut now = 0;
+            let complete = wait_for_replies(7, |n, timeout| {
+                let deadline = now + timeout.as_secs();
+                let at = arrivals.get(n - 1).copied().unwrap_or(u64::MAX);
+                now = at.min(deadline);
+                at <= deadline
+            });
+            (complete, arrivals.partition_point(|&at| at <= now))
+        };
+        assert_eq!(replay(&[1, 6, 11, 16, 21, 26, 31]), (true, 7));
+        assert_eq!(replay(&[1, 6, 11, 16, 21, 26]), (false, 6));
+        assert_eq!(replay(&[1, 6, 11, 16, 21, 26, 57]), (false, 6));
+    }
 }
