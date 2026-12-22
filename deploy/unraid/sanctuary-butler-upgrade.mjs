@@ -1558,7 +1558,7 @@ async function refuseBesideOlderWork() {
 /** Undoes a pending upgrade with the root lifecycle. True when it rolled back; false when the lifecycle found it past its commit and finished it. */
 function rollBack() {
   const said = JSON.parse(sh("/usr/local/bin/node", [LIFECYCLE, "upgrade-rollback"], { stdio: ["ignore", "pipe", "pipe"] }).trim())
-  ok(`rollback: ${JSON.stringify(said)}`)
+  if (said.rolledBack) ok(`rollback: ${JSON.stringify(said)}`)
   return said.rolledBack
 }
 
@@ -1637,7 +1637,11 @@ async function upgrade(version, rehearse, { noGate = false, plant } = {}) {
   const planned = Boolean(failure && rehearse && reason.includes(`rehearsal stopped after ${rehearse}`))
   if (failure) {
     console.log(`\n!! ${planned ? "rehearsal stopped as planned" : "upgrade FAILED"}: ${reason}\n!! rolling back to the predecessor`)
-    try { rollBack() }
+    try {
+      const undone = rollBack()
+      if (!undone && butlerState().split(" ")[0] === image(version)) fail(`the upgrade failed, but only after ${version} was committed, so it stays live; ship it again to finish`)
+      if (!undone) ok("rollback: the upgrade had not begun, so there was nothing to undo")
+    }
     catch (e) { fail(ROLLBACK_FAILED(e, LIFECYCLE)) }
   } else if (!gated) { pinTemplate(version); pruneButlerImages() }
   // A held upgrade stays paused through the gate; commit or rollback resumes it.
@@ -1772,7 +1776,11 @@ async function run(argv) {
   else if (args.phase === "prepare") await prepare(args.version, { fresh: args.fresh, ownerId: args.ownerId })
   else if (args.phase === "install") install(args.version)
   else if (args.phase === "verify") verify(args.gate)
-  else if (args.phase === "recover") { await refuseBesideOlderWork(); recover() }
+  else if (args.phase === "recover") {
+    await refuseBesideOlderWork()
+    if (existsSync(UPGRADE_JOURNAL)) recover()
+    else console.log(`\nRECOVERED — nothing was left to undo; the Butler runs ${butlerState()}`)
+  }
   else if (args.phase === "upgrade") await upgrade(args.version, args.rehearse, { noGate: args.noGate, plant: args.plant })
 }
 
