@@ -110,7 +110,8 @@ WITH moments AS (
                    WHERE json_extract(b.value, '$.kind') = 'text'),
                   json_extract(payload, '$.message')),
          json_array_length(payload, '$.params.attachments'), received_at_ms
-  FROM inbound_journal WHERE NOT ?6 AND received_at_ms BETWEEN ?2 AND ?4
+  FROM inbound_journal
+  WHERE NOT ?6 AND idempotency_key NOT LIKE 'owed:%' AND received_at_ms BETWEEN ?2 AND ?4
 ), placed AS (
   SELECT *, coalesce(named, transport || ':' || conv || CASE
     WHEN thread IS NULL OR transport IN (SELECT value FROM json_each(?8)) THEN ''
@@ -135,7 +136,7 @@ ORDER BY t.last_started_ms DESC";
 const CHAT_SQL: &str = "\
 SELECT json_extract(payload, '$.params.transport_meta.chat_name'),
        json_extract(payload, '$.params.sender_external_id') FROM inbound_journal
-WHERE transport = ?1 AND json_extract(payload, '$.params.conversation_id') = ?2
+WHERE transport = ?1 AND json_extract(payload, '$.params.conversation_id') IN (?2, ?3)
 ORDER BY seq DESC LIMIT 1";
 
 impl ArcStore {
@@ -322,7 +323,11 @@ impl ArcStore {
     ) -> Result<(Option<String>, Option<String>)> {
         self.transaction(|tx| {
             let mut stmt = tx.conn().prepare(CHAT_SQL)?;
-            let mut rows = stmt.query(params![transport, conversation_id])?;
+            // A thread is its own session, in the chat it is part of.
+            let chat = conversation_id
+                .rsplit_once('#')
+                .map_or(conversation_id, |(chat, _)| chat);
+            let mut rows = stmt.query(params![transport, conversation_id, chat])?;
             Ok(match rows.next()? {
                 Some(row) => (row.get(0)?, row.get(1)?),
                 None => (None, None),

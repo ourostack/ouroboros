@@ -279,8 +279,31 @@ fn guidance_left_during_an_approval_reaches_the_turn_it_resumes_once() {
         approved: true,
         actor_trust: Trust::Family,
     };
+    // What another chat was sent meanwhile. A Family member approves, but whoever asked reads on.
+    let arc = d.arc_store().unwrap();
+    let now = d.clock().now_ms();
+    let attempt = ouro_arc::SideEffectAttempt {
+        idempotency_key: "notice:1",
+        action: "sense.outbound",
+        digest: "d",
+        supports_idempotency: true,
+        can_reconcile: false,
+    };
+    let text = format!("private {} the end", "x".repeat(300));
+    let sent = json!({"transport": "imessage", "conversation_id": "c", "text": text});
+    arc.begin_side_effect_with_payload(&attempt, &sent, None, now)
+        .unwrap();
+    arc.record_receipt("notice:1", &json!({}), now).unwrap();
+
     let model = Heard(Mutex::new(String::new()));
-    d.resume(&req, &answer, &model).unwrap();
+    let mut resumed = req.clone();
+    resumed.trust = Trust::Family;
+    d.resume(&resumed, &answer, &model).unwrap();
+    let heard = model.0.lock().unwrap().clone();
+    assert!(
+        heard.contains("private xxx") && !heard.contains("the end"),
+        "{heard}"
+    );
     assert_eq!(
         ran.load(Ordering::SeqCst),
         1,

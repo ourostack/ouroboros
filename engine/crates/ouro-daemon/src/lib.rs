@@ -926,7 +926,7 @@ fn push_line(text: &mut String, line: &str) {
     text.push_str(line);
 }
 
-/// What a message says, without the `<turn_context>` evidence the harness put in front of a
+/// What a message says, without the `<turn_context>` evidence and the news the harness put in a
 /// user turn.
 fn spoken_text(message: &Message) -> String {
     let skip = usize::from(turn_context_of(message).is_some());
@@ -938,6 +938,7 @@ fn spoken_text(message: &Message) -> String {
             ContentBlock::Text { text, .. } => Some(text.as_str()),
             _ => None,
         })
+        .filter(|text| !text.starts_with(ouro_mind::now::NEWS_PREFIX))
         .collect()
 }
 
@@ -3786,9 +3787,17 @@ impl Daemon {
     /// while a stale writer never overwrites newer history. A save that fails is reported
     /// (`history_checkpoint_failed`) and the turn goes on; the post-turn save tries again under
     /// the same expected generation (so a stale conflict still fails cleanly at turn end).
-    fn checkpoint_history(&self, session: &str, history: &[Message], history_gen: &Cell<u64>) {
+    fn checkpoint_history(
+        &self,
+        session: &str,
+        history: &[Message],
+        history_gen: &Cell<u64>,
+    ) -> bool {
         match self.save_history_cas(session, history, history_gen.get()) {
-            Ok(new_gen) => history_gen.set(new_gen),
+            Ok(new_gen) => {
+                history_gen.set(new_gen);
+                true
+            }
             Err(error) => {
                 self.sink.emit(
                     TelemetryEvent::new(
@@ -3800,6 +3809,7 @@ impl Daemon {
                     .attr("session_id", session)
                     .attr("error", error.to_string()),
                 );
+                false
             }
         }
     }
@@ -4100,9 +4110,24 @@ impl Daemon {
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty()),
-            trust: req.trust,
+            whole: req.trust == Trust::Family
+                && req.group.as_ref().is_none_or(|g| self.all_family(g)),
             hours: self.bundle().agent.context.now_board_hours,
         }
+    }
+
+    /// Whether `group` names who is in it and all of them are Family.
+    fn all_family(&self, group: &ouro_sense_host::identity::GroupChat) -> bool {
+        use ouro_sense_host::friends::FriendDirectory;
+        let friends = ouro_sense_host::friends::BundleFriends::new(self.bundle().root()).records();
+        !group.participants.is_empty()
+            && group.participants.iter().all(|p| {
+                p.friend.as_ref().is_some_and(|(_, id)| {
+                    friends
+                        .iter()
+                        .any(|f| f.id == *id && f.trust_level == Trust::Family)
+                })
+            })
     }
 
     /// What the agent's other sessions said since the running turn `req` last looked. A sub-agent
@@ -4745,9 +4770,10 @@ impl Daemon {
             &rng,
         );
         let mut checkpoint = |history: &[Message]| {
-            self.checkpoint_history(&req.session, &stored(looped.saved(history)), &history_gen);
-            self.view(req, &shared.arc, &req.session)
-                .saved(self.clock.now_ms());
+            if self.checkpoint_history(&req.session, &stored(looped.saved(history)), &history_gen) {
+                self.view(req, &shared.arc, &req.session)
+                    .saved(self.clock.now_ms());
+            }
         };
         let mut news = || Vec::from_iter(self.news(req, &shared.arc));
         let observer = TurnObserver {
@@ -5158,6 +5184,10 @@ impl Daemon {
             &cancel,
             &rng,
         );
+        let view = proprioception::now_board::View {
+            whole: self.steering.whole(&req.session),
+            ..self.view(req, &shared.arc, &req.session)
+        };
         // History persistence during approval resume is fatal and serialized with SQLite
         // checkpoint ownership AND expected-generation CAS: never retire a checkpoint if
         // persisting fails, and never let a stalled writer overwrite history after another
@@ -5167,8 +5197,7 @@ impl Daemon {
             match self.save_history_fenced(shared, &req.session, &saved, history_gen.get(), fence) {
                 Ok(new_gen) => {
                     history_gen.set(new_gen);
-                    self.view(req, &shared.arc, &req.session)
-                        .saved(self.clock.now_ms());
+                    view.saved(self.clock.now_ms());
                     Ok(())
                 }
                 Err(error) => {
@@ -5189,10 +5218,12 @@ impl Daemon {
             }
         };
         // Not steering, which would skip the call that was just approved.
-        let mut waiting = outbound_record::waiting_guidance(self.bundle().root(), &req.session);
+        let mut waiting =
+            outbound_record::waiting_guidance(self.bundle().root(), &req.session, &history);
         let mut news = || {
             let mut news = std::mem::take(&mut waiting);
-            news.extend(self.news(req, &shared.arc));
+            let said = view.news(self.clock.now_ms());
+            news.extend(said.map(|text| self.redactor.redact(&text)));
             news
         };
         let observer = TurnObserver {

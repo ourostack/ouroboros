@@ -406,6 +406,7 @@ impl DaemonTools {
         let mark = |key: &str| -> Result<Option<Mark>, String> {
             let raw = match &input[key] {
                 Value::Null => return Ok(None),
+                Value::String(raw) if raw.trim().is_empty() => return Ok(None),
                 Value::String(raw) => raw.trim(),
                 other => return Err(format!("`{key}` must be a string, not {other}")),
             };
@@ -430,7 +431,13 @@ impl DaemonTools {
                 )),
             }
         };
-        let limit = input["limit"].as_u64().unwrap_or(PEEK_DEFAULT).max(1);
+        let limit = match &input["limit"] {
+            Value::Null => PEEK_DEFAULT,
+            n => n
+                .as_u64()
+                .filter(|n| *n > 0)
+                .ok_or_else(|| format!("`limit` must be a whole number above 0, not {n}"))?,
+        };
         let mut moments = store
             .timeline(&Span {
                 session: session.as_deref(),
@@ -479,7 +486,9 @@ impl DaemonTools {
             .collect();
         let mut out = json!({"newest_first": entries});
         if let Some(older) = older {
-            out["older"] = json!({"until": older});
+            // The whole next call, so its session and since aren't lost.
+            out["older"] = input.clone();
+            out["older"]["until"] = json!(older);
         }
         if let Some(session) = &session {
             out["session"] = json!(session);
@@ -586,7 +595,17 @@ impl DaemonTools {
                 &idempotency_key,
                 Some(&ctx.session_id),
             )
-            .map_err(harness_gap)?;
+            .map_err(|error| {
+                // Only when it certainly didn't go out: "carry on another way" after a send that
+                // may have would send it twice.
+                let never_tried = !host.is_connected(sense)
+                    && matches!(host.store().get_side_effect(&idempotency_key), Ok(None));
+                if never_tried {
+                    harness_gap(error)
+                } else {
+                    error
+                }
+            })?;
         let mut receipt = sent.receipt(sense, conversation_id);
         if !attachments.is_empty() {
             receipt["attachments"] = attachments
@@ -623,14 +642,11 @@ impl DaemonTools {
     /// from turn to turn. Without a call id there is nothing to retry against, so the key is
     /// unique.
     fn call_key(&self, tool: &str, session_id: &str, call_id: &str, content: &str) -> String {
-        let call_id = call_id.trim();
-        if call_id.is_empty() {
-            return format!(
-                "tool:{tool}:{session_id}:{}-{}",
-                self.clock.now_ms(),
-                random_hex(&OsRng, 8)
-            );
-        }
+        // The now board splits the key at its colons to find the session.
+        let call_id = match call_id.trim() {
+            "" => format!("{}-{}", self.clock.now_ms(), random_hex(&OsRng, 8)),
+            id => id.replace(':', "_"),
+        };
         let digest = Sha256::digest(content.as_bytes());
         let short: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
         format!("tool:{tool}:{session_id}:{call_id}:{short}")
@@ -695,15 +711,8 @@ impl DaemonTools {
 
     /// The sense host, for a send through `sense`.
     fn connected_host(&self, sense: &str) -> Result<Host, String> {
-        self.sense_host
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-            .ok_or_else(|| {
-                harness_gap(format!(
-                    "sense `{sense}` is not connected (no active sense host)"
-                ))
-            })
+        self.host()
+            .ok_or_else(|| harness_gap(format!("sense `{sense}` is not connected")))
     }
 
     fn arc_query(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
@@ -1258,7 +1267,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "peek_session",
-                "Read what a session was sent, received and rested on, in full, newest first, with who said each and whether a turn is running there now. You choose the window: `since`, `until` and `limit` have no maximum, and `older` in the result is the next page. Family trust.",
+                "Read what a session was sent, received and rested on, in full, newest first, with who said each and whether a turn is running there now. You choose the window: `since`, `until` and `limit` have no maximum, and `older` in the result is the call for the next page. Family trust.",
                 json!({
                     "type": "object",
                     "properties": {

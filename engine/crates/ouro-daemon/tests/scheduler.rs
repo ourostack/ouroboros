@@ -1128,12 +1128,8 @@ fn a_manual_heartbeat_can_end_in_one_recorded_rest() {
         |request, _| {
             if request.lane == "inner" {
                 assert!(request.tools.iter().any(|t| t.name == "rest"));
-                assert!(
-                    request
-                        .system
-                        .iter()
-                        .any(|b| b.text.contains("body: steady") && b.text.contains("call rest"))
-                );
+                let context = request.messages.iter().find_map(turn_context_of).unwrap();
+                assert!(context.contains("body: steady") && context.contains("call rest"));
                 return Ok(vec![
                     ModelEvent::TextDelta("NO_REPLY".into()),
                     ModelEvent::Stop(StopReason::EndTurn),

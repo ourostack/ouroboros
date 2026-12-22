@@ -105,7 +105,7 @@ impl NowBoard {
             "now (your other sessions, last {}h; you are one being, so keep what they promised and \
              don't repeat or contradict them{}):",
             self.hours,
-            // Below Family trust the tool would refuse.
+            // Someone below Family reads this chat.
             if self.gist {
                 ""
             } else {
@@ -128,17 +128,6 @@ impl NowBoard {
             out.push(line);
         }
         out.extend(self.said());
-        for e in &self.earlier {
-            let mut line = format!("- {} earlier in {}", e.count, clean(&e.chat));
-            if !self.gist {
-                line.push_str(&format!(
-                    ": peek_session {{\"session\": \"{}\", \"until\": \"{}\"}}",
-                    clean(&e.session),
-                    clean(&e.until)
-                ));
-            }
-            out.push(line);
-        }
         for d in &self.due {
             let when = if d.overdue { "overdue since" } else { "due" };
             out.push(format!(
@@ -202,7 +191,18 @@ impl NowBoard {
                 self.quote(&r.reason)
             )
         });
-        sent.chain(rested).collect()
+        let earlier = self.earlier.iter().map(|e| {
+            let line = format!("- {} earlier in {}", e.count, clean(&e.chat));
+            if self.gist {
+                return line;
+            }
+            format!(
+                "{line}: peek_session {{\"session\": \"{}\", \"until\": \"{}\"}}",
+                clean(&e.session),
+                clean(&e.until)
+            )
+        });
+        sent.chain(rested).chain(earlier).collect()
     }
 
     /// Another session's words on one line, whole unless this board gives the [`Self::gist`].

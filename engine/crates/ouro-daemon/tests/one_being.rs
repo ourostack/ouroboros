@@ -1034,6 +1034,44 @@ fn a_refusal_the_harness_caused_says_to_fix_it_now() {
     assert!(!slip.contains("harness gap"), "{slip}");
 }
 
+#[test]
+fn a_chat_a_friend_reads_keeps_only_the_gist_of_other_chats() {
+    use ouro_sense_host::identity::{GroupChat, Participant};
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    let secret = format!("{} the end", "x".repeat(300));
+    delivered(&d, "notice:1", "chat-elsewhere", &secret);
+    let who = |handle: &str, id: &str| Participant {
+        handle: handle.into(),
+        friend: Some((id.into(), id.into())),
+    };
+    let pat = who(OWNER, "friend-owner");
+    let sam = who(SAM, "friend-sam");
+    let context = |session: &str, participants: Vec<Participant>| {
+        clock.advance(1);
+        let mut req = TurnRequest::new(session, "hi");
+        req.trust = Trust::Family;
+        req.group = Some(GroupChat {
+            name: Some("Book club".into()),
+            participants,
+        });
+        let model = Recording(Mutex::new(Vec::new()));
+        d.run_turn(&req, &model).unwrap();
+        turn_context(&model.0.lock().unwrap()[0])
+    };
+    let mixed = context("imessage:mixed", vec![pat.clone(), sam]);
+    assert!(
+        mixed.contains("xxx") && !mixed.contains("the end"),
+        "{mixed}"
+    );
+    let unnamed = context("imessage:unnamed", vec![]);
+    assert!(!unnamed.contains("the end"), "{unnamed}");
+    let family = context("imessage:family", vec![pat]);
+    assert!(family.contains("the end"), "{family}");
+}
+
 /// A habit's turn as the scheduler runs it.
 fn habit_turn(d: &Daemon, model: &Recording) -> String {
     let mut req = TurnRequest::new(

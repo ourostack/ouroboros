@@ -15,7 +15,6 @@ use crate::proprioception::steering::Steering;
 use ouro_arc::{
     ArcStore, Mark, MomentKind, Span, day_from_ms, lifecycle_open, record_due_ms, record_time_ms,
 };
-use ouro_core::Trust;
 use ouro_mind::now::{Due, Earlier, Held, NowBoard, Rested, Sent, Working};
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
 use serde_json::Value;
@@ -34,7 +33,9 @@ pub(crate) struct View<'a> {
     pub session: &'a str,
     /// Whom its turn answers; their own promises are already in its turn context.
     pub friend_id: Option<&'a str>,
-    pub trust: Trust,
+    /// Everyone who reads this session is Family, so other chats' words may show whole. They stay
+    /// in its history, where anyone who writes in the chat can get at them.
+    pub whole: bool,
     /// How far back to read (`context.nowBoardHours`).
     pub hours: u64,
 }
@@ -99,22 +100,12 @@ impl View<'_> {
 
     /// The turn's history is saved, so what [`Self::board`] and [`Self::news`] showed is read.
     pub(crate) fn saved(&self, now_ms: u64) {
-        self.steering.saved(&self.reader(), now_ms);
-    }
-
-    /// Whose reading this is. A turn that got the gist hasn't read the words whole.
-    fn reader(&self) -> String {
-        let gist = if self.gist() { " (gist)" } else { "" };
-        format!("{}{gist}", self.session)
-    }
-
-    fn gist(&self) -> bool {
-        self.trust < Trust::Family
+        self.steering.saved((self.session, self.whole), now_ms);
     }
 
     /// The sends and rests this session has not seen, newest first, and the sessions sent to.
-    /// At a turn's `start`, each chat's last send is there even when it has been seen, and a
-    /// session with nothing read yet gets each chat's newest and a count of the older ones.
+    /// At a turn's `start`, each chat's last send is there even when it has been seen. A first
+    /// look, or a gist, has each chat's newest and a count of the older ones.
     fn said(&self, now_ms: u64, start: bool) -> (NowBoard, Vec<String>) {
         let since = now_ms.saturating_sub(self.hours.saturating_mul(60 * 60 * 1000));
         let mut moments = self
@@ -131,11 +122,13 @@ impl View<'_> {
                 // A rest that gives no reason says nothing.
                 && !(m.kind == MomentKind::Rested && ouro_core::is_silent_reply(&m.text))
         });
-        let (unseen, first) = self.steering.look(&self.reader(), &moments, since, start);
+        let (unseen, first) =
+            self.steering
+                .look((self.session, self.whole), &moments, (since, now_ms), start);
         let labels = Labels::new(self.arc, self.bundle_root);
         let mut board = NowBoard {
             hours: self.hours,
-            gist: self.gist(),
+            gist: !self.whole,
             ..NowBoard::default()
         };
         // Per chat: its newest moment, whether a send came by, and how many were only counted.
@@ -147,7 +140,7 @@ impl View<'_> {
                 .entry(m.session.clone())
                 .or_insert_with(|| (m.key.clone(), false, 0));
             let new = unseen.contains(&m.key);
-            let whole = new && (newest || !(start && first));
+            let whole = new && (newest || (self.whole && !first));
             let last_send = m.kind == MomentKind::Sent && !std::mem::replace(sent, true) && start;
             if m.kind == MomentKind::Sent && (whole || last_send) {
                 board.sent.push(Sent {

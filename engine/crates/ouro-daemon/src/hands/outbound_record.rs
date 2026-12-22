@@ -472,13 +472,18 @@ fn load_pending(
     Ok(pending)
 }
 
-/// Guidance waiting for `session`, for a turn that goes on from an approval: the history takes no
-/// record until that approval is settled.
-pub(crate) fn waiting_guidance(bundle_root: &Path, session: &str) -> Vec<String> {
+/// Guidance waiting for `session` that `history` doesn't hold, for a turn that goes on from an
+/// approval: the history takes no record until that approval is settled.
+pub(crate) fn waiting_guidance(
+    bundle_root: &Path,
+    session: &str,
+    history: &[Message],
+) -> Vec<String> {
     load_pending(bundle_root, session)
         .unwrap_or_default()
         .into_iter()
         .filter_map(|(_, record)| record.guidance)
+        .filter(|guidance| !holds_guidance(history, guidance))
         .collect()
 }
 
@@ -586,6 +591,19 @@ mod tests {
             guidance: None,
             note: false,
         }
+    }
+
+    #[test]
+    fn guidance_a_turn_already_took_does_not_wait_for_it_again() {
+        let dir = tempfile::tempdir().unwrap();
+        for (id, text) in [("a", "taken"), ("b", "still waiting")] {
+            let mut pending = record("s", id, text, 1);
+            pending.guidance = Some(text.into());
+            write_pending(dir.path(), &pending).unwrap();
+        }
+        let history = [Message::user_text("taken")];
+        let waiting = waiting_guidance(dir.path(), "s", &history);
+        assert_eq!(waiting, ["still waiting"]);
     }
 
     fn history_texts(root: &Path, session: &str) -> Vec<String> {

@@ -674,6 +674,16 @@ fn a_retried_send_message_call_neither_sends_nor_records_twice() {
 }
 
 #[test]
+fn a_refused_repeat_is_not_called_a_harness_gap() {
+    let world = World::new();
+    world.send_message("one", "chat-6", "Dinner is at 7.");
+    let refused = world.send_message_text("two", "chat-6", "Dinner is at 7.");
+    assert!(refused.contains("not sent"), "{refused}");
+    assert!(!refused.contains("harness gap"), "{refused}");
+    assert_eq!(world.outbox.sent().len(), 1);
+}
+
+#[test]
 fn a_workers_message_to_a_quiet_chat_is_sent_and_starts_no_turn_there() {
     let world = World::new();
     world.deliver_from(FAMILY_PHONE, "chat-9", "free for the npm sign-in?");
