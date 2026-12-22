@@ -1122,6 +1122,7 @@ impl SelfHealingScorecard {
             },
             "failed_turns": {
                 "count": runtime.failed_turns.count,
+                "latest_started_ms": runtime.failed_turns.latest.first().and_then(|f| f.started_ms),
                 "window_ms": self.thresholds.recent_failure_window_ms,
             },
             "unresolved_outbound_sends": {
