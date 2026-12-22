@@ -76,6 +76,7 @@ vi.mock("../../../repertoire/vault-unlock", async () => {
   const actual = await vi.importActual<typeof import("../../../repertoire/vault-unlock")>("../../../repertoire/vault-unlock")
   return {
     promptConfirmedVaultUnlockSecret: actual.promptConfirmedVaultUnlockSecret,
+    vaultUnlockSecretName: actual.vaultUnlockSecretName,
     credentialVaultNotConfiguredError: (agentName: string, configPath: string) =>
       `credential vault is not configured in ${configPath}. Run 'ouro vault create --agent ${agentName}' to create this agent's vault before loading or storing credentials.`,
     storeVaultUnlockSecret: (...args: unknown[]) => mockVaultDeps.storeVaultUnlockSecret(...args),
@@ -4236,8 +4237,8 @@ describe("provider CLI command execution", () => {
 	    expect(result).toContain("vault created for Slugger")
 	    expect(result).toContain("vault: slugger@ouro.bot at https://vault.ouro.bot")
 	    expect(promptQuestions).toEqual([
-	      "Choose Ouro vault unlock secret for slugger@ouro.bot: ",
-	      "Confirm Ouro vault unlock secret for slugger@ouro.bot: ",
+	      "Choose Slugger's Ouro vault unlock secret (slugger@ouro.bot): ",
+	      "Confirm Slugger's Ouro vault unlock secret (slugger@ouro.bot): ",
 	    ])
 	    expect(mockVaultDeps.createVaultAccount).toHaveBeenCalledWith(
       "Ouro credential vault",
@@ -4292,7 +4293,7 @@ describe("provider CLI command execution", () => {
         return "1"
       },
       promptSecret: async (question) => {
-        expect(question).toBe("Ouro vault unlock secret for slugger@ouro.bot: ")
+        expect(question).toBe("Slugger's Ouro vault unlock secret (slugger@ouro.bot): ")
         return "saved-unlock-secret"
       },
     }))
@@ -4398,8 +4399,8 @@ describe("provider CLI command execution", () => {
 	    expect(result).toContain("repair step finished for Slugger.")
 	    expect(prompts).toContain("Choose [1-3]: ")
 	    expect(secretPrompts).toEqual([
-	      "Choose Ouro vault unlock secret for slugger@ouro.bot: ",
-	      "Confirm Ouro vault unlock secret for slugger@ouro.bot: ",
+	      "Choose Slugger's Ouro vault unlock secret (slugger@ouro.bot): ",
+	      "Confirm Slugger's Ouro vault unlock secret (slugger@ouro.bot): ",
 	    ])
 	    expect(mockVaultDeps.createVaultAccount).toHaveBeenCalledWith(
       "Ouro credential vault",
@@ -4549,8 +4550,8 @@ describe("provider CLI command execution", () => {
     expect(result).toContain("local unlock store: macos-keychain")
 	    expect(result).not.toContain("explicit plaintext fallback")
 	    expect(prompts).toEqual([
-	      "secret:Choose Ouro vault unlock secret for operator@example.com: ",
-	      "secret:Confirm Ouro vault unlock secret for operator@example.com: ",
+	      "secret:Choose Slugger's Ouro vault unlock secret (operator@example.com): ",
+	      "secret:Confirm Slugger's Ouro vault unlock secret (operator@example.com): ",
 	    ])
     expect(mockVaultDeps.createVaultAccount).toHaveBeenCalledWith(
       "Ouro credential vault",
@@ -4623,8 +4624,8 @@ describe("provider CLI command execution", () => {
 	    expect(result).toContain("Keep the vault unlock secret saved outside Ouro")
 	    expect(result).not.toContain("Chosen-replacement-secret1!")
 	    expect(promptQuestions).toEqual([
-	      "Choose new Ouro vault unlock secret for slugger@ouro.bot: ",
-	      "Confirm new Ouro vault unlock secret for slugger@ouro.bot: ",
+	      "Choose new Slugger's Ouro vault unlock secret (slugger@ouro.bot): ",
+	      "Confirm new Slugger's Ouro vault unlock secret (slugger@ouro.bot): ",
 	    ])
 	    expect(mockVaultDeps.createVaultAccount).toHaveBeenCalledWith(
       "Ouro credential vault",
@@ -4726,8 +4727,8 @@ describe("provider CLI command execution", () => {
 
 	    expect(result).toContain("vault: slugger@ouro.bot at https://vault.example.com")
 	    expect(promptQuestions).toEqual([
-	      "Choose new Ouro vault unlock secret for slugger@ouro.bot: ",
-	      "Confirm new Ouro vault unlock secret for slugger@ouro.bot: ",
+	      "Choose new Slugger's Ouro vault unlock secret (slugger@ouro.bot): ",
+	      "Confirm new Slugger's Ouro vault unlock secret (slugger@ouro.bot): ",
 	    ])
 	    expect(result).not.toContain("+replaced-20260412201000")
     expect(result).not.toContain("+replaced-20260415233600")
@@ -4769,8 +4770,8 @@ describe("provider CLI command execution", () => {
 	    expect(prompted).not.toContain("explicit plaintext fallback")
 	    expect(prompted).not.toContain("Chosen-replacement-secret1!")
 	    expect(promptQuestions).toEqual([
-	      "Choose new Ouro vault unlock secret for slugger+manual@example.com: ",
-	      "Confirm new Ouro vault unlock secret for slugger+manual@example.com: ",
+	      "Choose new Slugger's Ouro vault unlock secret (slugger+manual@example.com): ",
+	      "Confirm new Slugger's Ouro vault unlock secret (slugger+manual@example.com): ",
 	    ])
 
     await expect(runOuroCli([
@@ -5019,8 +5020,8 @@ describe("provider CLI command execution", () => {
 	    expect(prompted).not.toContain("Chosen-recovery-secret1!")
 	    expect(prompted).not.toContain("ignored-secret")
 	    expect(promptQuestions).toEqual([
-	      "Choose new Ouro vault unlock secret for slugger+manual@example.com: ",
-	      "Confirm new Ouro vault unlock secret for slugger+manual@example.com: ",
+	      "Choose new Slugger's Ouro vault unlock secret (slugger+manual@example.com): ",
+	      "Confirm new Slugger's Ouro vault unlock secret (slugger+manual@example.com): ",
 	    ])
 
     await expect(runOuroCli([

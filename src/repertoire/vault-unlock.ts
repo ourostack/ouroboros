@@ -61,6 +61,12 @@ function vaultKey(config: VaultUnlockConfig): string {
   return `${config.serverUrl}:${config.email}`
 }
 
+/** What to ask a person for, by whose it is, so nobody reaches for another password: "Slugger's Ouro vault unlock secret (slugger@ouro.bot)". */
+export function vaultUnlockSecretName({ agentName, email }: Pick<VaultUnlockConfig, "agentName" | "email">): string {
+  const owner = agentName ? `${agentName.charAt(0).toUpperCase()}${agentName.slice(1)}'s ` : ""
+  return `${owner}Ouro vault unlock secret (${email})`
+}
+
 function vaultLabel(config: VaultUnlockConfig): string {
   return `${config.email} at ${config.serverUrl}`
 }
@@ -183,11 +189,9 @@ function lockedMessage(config: VaultUnlockConfig, store: VaultUnlockStoreSelecti
     `Vault: ${vaultLabel(config)}`,
     `Local unlock store: ${store.kind} (${store.location})`,
     "",
-    "Provider credentials are still stored in the agent vault.",
-    "This computer does not currently have usable local unlock material for that vault.",
-    "This can happen on a new computer, after a local profile or hostname migration, after a macOS password reset that replaced the login keychain, or if the local unlock entry was removed.",
+    "Provider credentials are still stored in the agent vault; only this machine's saved copy of the secret that opens it is missing.",
     "",
-    `Run \`${command}\` and enter the saved agent vault unlock secret from the human/operator who controls that vault.`,
+    `Run \`${command}\` and enter ${vaultUnlockSecretName(config)}: the one chosen when this vault was created. It is not this computer's login password.`,
     lostUnlockSecretGuidance(config),
   ].join("\n")
 }

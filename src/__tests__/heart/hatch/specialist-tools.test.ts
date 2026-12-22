@@ -37,6 +37,7 @@ vi.mock("../../../repertoire/vault-unlock", async () => {
   const actual = await vi.importActual<typeof import("../../../repertoire/vault-unlock")>("../../../repertoire/vault-unlock")
   return {
     promptConfirmedVaultUnlockSecret: actual.promptConfirmedVaultUnlockSecret,
+    vaultUnlockSecretName: actual.vaultUnlockSecretName,
     storeVaultUnlockSecret: mockStoreVaultUnlockSecret,
     resolveVaultUnlockStore: mockResolveVaultUnlockStore,
   }
@@ -381,8 +382,8 @@ describe("complete_adoption via createSpecialistExecTool", () => {
       expect.objectContaining({ agentName: "TestAgent" }),
       "Human-chosen-hatch-secret1!",
     )
-    expect(promptSecret).toHaveBeenCalledWith("Choose Ouro vault unlock secret for testagent@ouro.bot: ")
-    expect(promptSecret).toHaveBeenCalledWith("Confirm Ouro vault unlock secret for testagent@ouro.bot: ")
+    expect(promptSecret).toHaveBeenCalledWith("Choose TestAgent's Ouro vault unlock secret (testagent@ouro.bot): ")
+    expect(promptSecret).toHaveBeenCalledWith("Confirm TestAgent's Ouro vault unlock secret (testagent@ouro.bot): ")
     expect(promptSecret).toHaveBeenCalledTimes(2)
     expect(mockStoreProviderCredentials).toHaveBeenCalledWith(
       "TestAgent",
