@@ -64,8 +64,8 @@ describe("guardMcpArgs", () => {
       expect(guardMcpArgs({ toolName, declaresDryRun: false, args: {}, ctx: ctxFor("replay-1", "sanctuary-owner") }), toolName).toMatchObject({ rejected: expect.stringContaining("no dry run") })
       // The owner never sees this refusal, so it must not become a hedge in the rehearsed reply.
       expect(guardMcpArgs({ toolName, declaresDryRun: false, args: {}, ctx: ctxFor("replay-1", "sanctuary-owner") }), toolName).toMatchObject({ rejected: expect.stringMatching(/Nothing ran\..*leave this limit out of the reply/) })
-      // media_blocklist stamps the caller for its audit line.
-      expect(guardMcpArgs({ toolName, declaresDryRun: false, args: {}, ctx: ctxFor("someone") }), toolName).toEqual({ args: toolName === "media_blocklist" ? { caller: "someone (Friend)" } : {} })
+      // media_blocklist gets the caller for its audit line, and the rung because it removes a measured fake unasked for family only.
+      expect(guardMcpArgs({ toolName, declaresDryRun: false, args: {}, ctx: ctxFor("someone") }), toolName).toEqual({ args: toolName === "media_blocklist" ? { caller: "someone (Friend)", caller_rung: "friend" } : {} })
     }
   })
 
