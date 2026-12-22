@@ -464,9 +464,16 @@ describe("vault unlock local stores", () => {
       expect(refused).toMatchObject({ code: "keychain-refused" })
       const { message } = refused as Error
       expect(message).toContain(`failed to store vault unlock secret in macOS Keychain: ${detail.replace(/\.$/, "")}. ${blocked}`)
-      expect(message).toContain(" Fix: run the same command in a terminal")
+      expect(message).toContain(" Fix: run it in a terminal")
       expect(message).not.toContain("a secret")
     }
+  })
+
+  it("takes a sandboxed keychain read for a refusal, not for a secret that was never saved", () => {
+    emitTestEvent("vault unlock sandboxed keychain read")
+    const detail = "security: SecKeychainSearchCreateFromAttributes: One or more parameters passed to a function were not valid.\nsecurity: SecKeychainSearchCopyNext: The specified item could not be found in the keychain."
+    const spawnSync = vi.fn(() => ({ ...fail(detail), status: 44 })) as VaultUnlockDeps["spawnSync"]
+    expect(() => readVaultUnlockSecret(config, { platform: "darwin", spawnSync })).toThrow("Blocked by the sandbox this command runs in")
   })
 
   it("renders no-agent repair guidance for missing secure stores and locked stores", () => {
