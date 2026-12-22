@@ -175,7 +175,7 @@ function trustAlarmBody(runUrl) {
     "",
     "npm no longer accepts this repository's GitHub Actions token for @ouro.bot/cli or ouro.bot, so nothing publishes until the trusted publisher on npmjs.com is repaired. Last time: #2458.",
     "",
-    "No one needs to act: the npm trust healer on the Mac that holds Slugger's vault picks this up within 30 minutes. It signs in as the npm owner with the vault's password and security key, replaces both trusted publishers, re-runs this run and closes this issue when that passes. If it can't, it says why here.",
+    "No one needs to act: the npm trust healer on the Mac that holds Slugger's vault picks this up within 30 minutes. It signs in as the npm owner with the vault's password and security key, replaces both trusted publishers and closes this issue. The publish job waits for that, then publishes. If the healer can't repair it, it says why here.",
     "",
     "To run it now, on that Mac: `node scripts/npm-trusted-publishers.cjs heal`.",
   ].join("\n")
@@ -228,21 +228,31 @@ async function probeTrust({ env = process.env, fetchImpl = fetch } = {}) {
   return results
 }
 
-async function runProbe(runUrl, { probe = probeTrust, alarm = raiseTrustAlarm } = {}) {
-  const results = await probe()
-  const refused = results.filter((result) => !result.accepted)
-  if (refused.length === 0) {
-    console.log(`npm trusted publishing: npm accepts this workflow's token for ${results.map((r) => r.packageName).join(" and ")}`)
-    return 0
+/**
+ * Fails only when npm still refuses after the healer has had its turn (30 minutes to look, 15 to repair), so a refusal
+ * raises the alarm and waits here instead of failing this push and every one after it. Later publishes queue behind it.
+ */
+async function runProbe(runUrl, { probe = probeTrust, alarm = raiseTrustAlarm, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), minutes = 50 } = {}) {
+  const refusedBy = async () => (await probe()).filter((result) => !result.accepted)
+  let refused = await refusedBy()
+  if (refused.length > 0) {
+    for (const result of refused) console.error(`npm refused this workflow's token for ${result.packageName}: HTTP ${result.status} ${result.message}`)
+    const raised = alarm({ runUrl })
+    console.error(`npm trusted-publisher alarm: ${raised.action}${raised.issue ? ` #${raised.issue}` : ""}; waiting up to ${minutes} minutes for the healer`)
   }
-  console.error(
-    `npm trusted publishing: npm refused this workflow's token for ${refused.map((r) => r.packageName).join(" and ")}, so nothing can publish. ` +
-      "Repair: the steps in the alarm issue (npm run release:trust:repair, with the npm owner's 2FA approval).",
-  )
-  for (const result of refused) console.error(`${result.packageName}: HTTP ${result.status} ${result.message}`)
-  const raised = alarm({ runUrl })
-  console.error(`npm trusted-publisher alarm: ${raised.action}${raised.issue ? ` #${raised.issue}` : ""}`)
-  return 1
+  for (let minute = 0; refused.length > 0 && minute < minutes; minute++) {
+    await sleep(60000)
+    // One failed look (npm or the network down for a moment) doesn't end the wait.
+    refused = await refusedBy().catch((error) => (console.error(error.message), refused))
+  }
+  if (refused.length > 0) {
+    // The healer may have closed the alarm after a repair that didn't take, and it only acts on an open one.
+    alarm({ runUrl })
+    console.error("npm trusted publishing: npm still refuses, so nothing can publish. The healer tries again on its next look and says on the alarm issue what stops it.")
+    return 1
+  }
+  console.log("npm trusted publishing: npm accepts this workflow's token for both packages")
+  return 0
 }
 
 /** Runs work, or rejects once ms pass, so a hung browser or npm never holds the next launchd run back for good. */
@@ -289,8 +299,8 @@ function signInNpm(browser, { start = (args) => spawn(args[0], args.slice(1), { 
 /**
  * Repairs npm trusted publishing with no one's phone once the canary or a publish has raised the alarm. Runs on the Mac
  * that holds the npm owner's vault item, where a launchd job (install-healer) calls it every 30 minutes. It signs npm in
- * with the owner's password and software security key, replaces both trusted publishers, re-runs the refused run and
- * closes the alarm when that passes. With no open alarm it does nothing, unless forced.
+ * with the owner's password and software security key, replaces both trusted publishers, closes the alarm and re-runs any
+ * refused run that stopped waiting. With no open alarm it does nothing, unless forced.
  */
 async function heal({
   // launchd starts it in /, where gh can't tell the repository from the folder.
@@ -299,7 +309,6 @@ async function heal({
   signIn = signInNpm,
   repair = runRepair,
   log = console.log,
-  pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   force = false,
   deadlineMs = 15 * 60 * 1000,
 } = {}) {
@@ -317,10 +326,6 @@ async function heal({
   }
   const say = (body) => {
     if (alarm && !same(alarm.comments?.at(-1)?.body, body)) gh(["issue", "comment", String(alarm.number), "--body", body])
-  }
-  const close = (body) => {
-    const closed = gh(["issue", "close", String(alarm.number), "--comment", body])
-    if (closed.status !== 0) throw new Error(`gh issue close failed: ${closed.output.trim()}`)
   }
 
   // Its own npm sign-in and cache, thrown away afterwards: nothing is left signed in, and ~/.npm can be root-owned.
@@ -352,40 +357,15 @@ async function heal({
   }
   if (!alarm) return 0
 
-  // Every refused run named on the alarm, oldest first: the push whose publish was refused as well as later canaries.
+  // Close first: a re-run that npm still refuses then opens a fresh alarm, instead of commenting on one about to close.
+  const closed = gh(["issue", "close", String(alarm.number), "--comment", "Repaired with no one's phone: the healer signed in with the npm owner's vault password and security key and replaced both trusted publishers. Publish jobs that are still waiting go on by themselves; if npm still refuses the next one, it opens this alarm again."])
+  if (closed.status !== 0) throw new Error(`gh issue close failed: ${closed.output.trim()}`)
+  // While one is still going it publishes the others' commits too, and re-running an older push after it would fail.
   const runIds = [...new Set([...JSON.stringify(alarm).matchAll(/actions\/runs\/(\d+)/g)].map((match) => match[1]))]
-  const rerun = runIds.filter((runId) => gh(["run", "rerun", runId, "--failed"]).status === 0)
-  if (rerun.length === 0) {
-    close(`Repaired with no one's phone: the healer signed in with the npm owner's vault password and security key and replaced both trusted publishers. No refused run could be re-run (${runIds.join(", ") || "none named"}), so the next push or the 06:17 UTC canary checks it, and opens this alarm again if npm still refuses.`)
-    log(`npm trusted publishing: repaired, nothing to re-run, alarm #${alarm.number} closed`)
-    return 0
-  }
-  log(`re-running ${rerun.join(", ")}; waiting for the trust check`)
-  const outcomes = []
-  for (const runId of rerun) outcomes.push(await trustCheckOutcome(runId, { gh, pause }))
-  const passed = rerun.filter((_, index) => outcomes[index] === "success")
-  if (passed.length === 0) {
-    say(`The healer replaced both trusted publishers, but npm still refused the token in the re-run of ${rerun.join(", ")} (trust check: ${outcomes.map((outcome) => outcome ?? "did not finish").join(", ")}). It tries again in 30 minutes.`)
-    throw new Error(`npm still refused after the repair (re-runs ${rerun.join(", ")})`)
-  }
-  close(`Repaired with no one's phone: the healer signed in with the npm owner's vault password and security key, replaced both trusted publishers, and npm accepted the token in the re-run of ${passed.join(", ")}.`)
-  log(`npm trusted publishing: repaired, npm accepted the re-run of ${passed.join(", ")}, alarm #${alarm.number} closed`)
+  const over = runIds.every((runId) => gh(["run", "view", runId, "--json", "status", "--jq", ".status"]).stdout.trim() === "completed")
+  const rerun = over ? runIds.filter((runId) => gh(["run", "rerun", runId, "--failed"]).status === 0) : []
+  log(`npm trusted publishing: repaired, alarm #${alarm.number} closed, re-ran ${rerun.join(", ") || "nothing"}`)
   return 0
-}
-
-const TRUST_CHECK_STEP = "Check npm still trusts this workflow to publish"
-
-/** Waits for a re-run's trust check step: "success", "failure", or null when it doesn't finish within about 15 minutes. */
-async function trustCheckOutcome(runId, { gh, pause, attempts = 60 }) {
-  for (let attempt = 0; attempt < attempts; attempt++) {
-    await pause(15000)
-    const viewed = gh(["run", "view", runId, "--json", "status,jobs"])
-    if (viewed.status !== 0) continue
-    const steps = JSON.parse(viewed.stdout).jobs.flatMap((job) => job.steps ?? [])
-    const check = steps.find((step) => step.name === TRUST_CHECK_STEP && step.status === "completed")
-    if (check) return check.conclusion
-  }
-  return null
 }
 
 const HEALER_LABEL = "bot.ouro.npm-trust-healer"
@@ -452,7 +432,7 @@ async function runCli(argv = process.argv.slice(2)) {
 
   if (command === "repair") {
     await runRepair()
-    console.log("npm trusted-publisher repair: done. Re-run the failed publish job to publish.")
+    console.log("npm trusted-publisher repair: done. A waiting publish job goes on by itself; re-run one that failed.")
     return 0
   }
 

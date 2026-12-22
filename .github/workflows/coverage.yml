@@ -595,7 +595,8 @@ jobs:
   trust-canary:
     if: github.event_name == 'schedule'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    # Room for the 50 minutes the check waits for the healer.
+    timeout-minutes: 55
     permissions:
       contents: read
       id-token: write
@@ -611,7 +612,8 @@ jobs:
   publish:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # 15 to publish, after the 50 at most that the trust check waits for the healer.
+    timeout-minutes: 65
     concurrency:
       group: npm-publish-${{ github.repository }}
       cancel-in-progress: false
@@ -633,8 +635,8 @@ jobs:
           fetch-depth: 0
 
       # On every push, releasing or not: swaps this job's token for an npm publish token and throws it away. When npm
-      # refuses (its trusted publisher for this workflow is gone or stale, #2458, #2768), it fails here, before anything
-      # is built, and opens one blocked issue with the repair, or comments on the open one.
+      # refuses (its trusted publisher for this workflow is gone or stale, #2458, #2768), it opens one blocked issue, or
+      # comments on the open one, and waits here, before anything is built, for the healer to repair it.
       - name: Check npm still trusts this workflow to publish
         env:
           GH_TOKEN: ${{ github.token }}
