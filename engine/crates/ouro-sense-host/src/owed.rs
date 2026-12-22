@@ -13,7 +13,6 @@
 //!   [`OWED_ORIENT_AFTER_MS`] ([`owed_orientation`]).
 
 use super::{Ctx, Host, conv_key, lock, replay_job, sense_pause_flag};
-use crate::relay;
 use ouro_arc::{
     InboundEvent, InboundOutcome, OWED_REPLAY_PREFIX, OwedChat, OwedMessage, REPLY_UNCONFIRMED,
     ReplayTurn,
@@ -117,9 +116,6 @@ fn clip(text: &str, max: usize) -> String {
 impl Host {
     /// The owed messages in `p`'s chat, other than `except` (the turn running now).
     pub(super) fn owed_here(&self, p: &InboundParams, except: &str) -> Vec<OwedMessage> {
-        if relay::is_relay(&p.transport_meta) {
-            return Vec::new();
-        }
         let since = self.now().saturating_sub(OWED_WINDOW_MS);
         match self
             .inner

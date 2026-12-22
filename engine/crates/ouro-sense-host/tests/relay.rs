@@ -1,18 +1,38 @@
-//! One voice per chat: a message another session hands to a chat joins the turn running there,
-//! or is declined so the caller sends it itself, and the same text never goes to a chat twice
-//! in a short window.
+//! One voice per chat: a message another session hands to a chat goes out through the turn
+//! running there, once and with no model turn of its own, or is declined so the caller sends it
+//! itself. The same text never goes to a chat twice in a short window.
 
 use crate::common::*;
-use ouro_arc::{ArcStore, TurnStatus};
+use ouro_arc::{ArcStore, InboundEvent, SideEffectAttempt, TurnStatus};
 use ouro_core::exec::{Clock, ManualClock, Trust};
 use ouro_core::telemetry::MemorySink;
+use ouro_sense_host::config::{SenseBinding, TransportBinding};
 use ouro_sense_host::friends::StaticFriends;
+use ouro_sense_host::host::{Copies, Say};
 use ouro_sense_host::host::{Host, HostParts, REPEAT_WINDOW_MS};
-use ouro_sense_host::relay::{Relayed, framed};
-use ouro_sense_host::runner::TurnReply;
+use ouro_sense_host::relay::{Handed, Relayed};
+use ouro_sense_host::runner::{ApprovalPrompt, TurnReply, TurnRequest};
+use serde_json::json;
 use std::sync::{Arc, Condvar, Mutex};
 
-const FROM: &str = "mcp:alice:worker-1";
+const FROM: &str = "a2a:did:key:zPeer";
+const LINK: &str = "approve this: https://x/2fa";
+
+fn handed<'a>(text: &'a str, key: &'a str) -> Handed<'a> {
+    Handed {
+        from: FROM,
+        text,
+        in_reply_to: None,
+        key,
+    }
+}
+
+fn relay(rig: &Rig, text: &str, key: &str) -> Relayed {
+    let handed = handed(text, key);
+    rig.host
+        .relay("chat", "c1", &handed, Trust::Family)
+        .unwrap()
+}
 
 fn dm(key: &str, text: &str) -> ouro_sense_sdk::InboundParams {
     inbound("chat-dm", "c1", "alice-ext", key, text)
@@ -49,21 +69,10 @@ fn a_hand_off_to_a_quiet_chat_is_declined_and_leaves_nothing_behind() {
     let rig = rig_with(runner, |_| {});
     let (client, rec) = chat_with_alice(&rig);
 
-    let relayed = rig
-        .host
-        .relay(
-            "chat",
-            "c1",
-            "here's the sign-in link",
-            FROM,
-            Trust::Family,
-            "h1",
-        )
-        .unwrap();
+    let relayed = relay(&rig, "here's the sign-in link", "h1");
     // No turn is running to say it, so the caller sends it itself: nothing is journaled as
     // the person's words and no turn starts whose failure would swallow it.
     assert_eq!(relayed, Relayed::NoRunningTurn);
-    assert_eq!(relayed.status(), "no_running_turn");
     assert!(rig.host.wait_idle(T));
     assert_eq!(
         rig.host.idle_counts(),
@@ -107,202 +116,329 @@ impl Hold {
     }
 }
 
-#[test]
-fn a_hand_off_joins_the_turn_running_in_the_chat_and_goes_out_in_its_one_reply() {
-    let hold = Arc::new(Hold::default());
-    let h = hold.clone();
-    let rig = rig_with(
-        FnRunner::new(move |req, _| {
-            if req.text == "is it done?" {
-                h.arrive_and_wait();
-                // The turn's next step reads what was handed to it.
-                let guidance = req.cancel.take_steering().join(" | ");
-                return TurnReply::Text(format!("reply covering: {guidance}"));
-            }
-            TurnReply::Text(format!("echo: {}", req.text))
-        }),
-        |_| {},
-    );
-    let (client, rec) = chat_with_alice(&rig);
+/// What a turn that read a hand-off does next.
+type Then = Box<dyn Fn(&Rig, &[String]) -> TurnReply + Send + Sync>;
 
-    client.send_inbound(&dm("k2", "is it done?")).unwrap();
-    hold.wait_arrived();
-    let relayed = rig
-        .host
-        .relay(
-            "chat",
-            "c1",
-            "approve this: https://x/2fa",
-            FROM,
-            Trust::Family,
-            "h2",
-        )
-        .unwrap();
-    assert_eq!(relayed, Relayed::JoinedRunningTurn);
+/// Alice's chat, with a turn that waits to be let go, reads what it was handed by then if
+/// `reads`, and ends with `then`. `texts` are what every turn was asked, so a test can show no
+/// other turn ran.
+struct Chat {
+    rig: Arc<Rig>,
+    client: ouro_sense_sdk::SenseClient,
+    rec: Arc<Recorder>,
+    hold: Arc<Hold>,
+    asked: Arc<Mutex<Vec<String>>>,
+}
+
+impl Chat {
+    fn running(reads: bool, then: Then) -> Self {
+        let hold = Arc::new(Hold::default());
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::new(std::sync::OnceLock::<std::sync::Weak<Rig>>::new());
+        let (h, a, r) = (hold.clone(), asked.clone(), seen.clone());
+        let run = move |req: &TurnRequest, _: &mut dyn FnMut(&str)| {
+            a.lock().unwrap().push(req.text.clone());
+            if req.text != "is it done?" {
+                return TurnReply::Text(format!("echo: {}", req.text));
+            }
+            h.arrive_and_wait();
+            assert!(!req.cancel.has_steering(), "a hand-off skips no tool call");
+            let read = if reads {
+                req.cancel.take_steering()
+            } else {
+                Vec::new()
+            };
+            then(&r.get().unwrap().upgrade().unwrap(), &read)
+        };
+        let rig = Arc::new(rig_with(FnRunner::new(run), |_| {}));
+        assert!(seen.set(Arc::downgrade(&rig)).is_ok());
+        let (client, rec) = chat_with_alice(&rig);
+        client.send_inbound(&dm("k2", "is it done?")).unwrap();
+        hold.wait_arrived();
+        Self {
+            rig,
+            client,
+            rec,
+            hold,
+            asked,
+        }
+    }
+
+    /// Lets the turn end; returns what the chat got after "echo: hi", having checked that no
+    /// model turn ran but the person's own.
+    fn end(self) -> Vec<String> {
+        self.hold.release();
+        assert!(self.rig.host.wait_idle(T));
+        assert_eq!(self.rig.host.idle_counts(), (0, 0), "a slot was kept");
+        assert_eq!(*self.asked.lock().unwrap(), ["hi", "is it done?"]);
+        self.client.shutdown();
+        self.rec.texts().split_off(1)
+    }
+}
+
+#[test]
+fn a_hand_off_joins_the_running_turn_and_goes_out_in_its_one_reply() {
+    let chat = Chat::running(
+        true,
+        Box::new(|_, read| TurnReply::Text(format!("covering: {}", read.join(" | ")))),
+    );
+    assert_eq!(relay(&chat.rig, LINK, "h2"), Relayed::Handed);
     // Handing the same item over again does nothing new.
-    let again = rig
-        .host
-        .relay(
-            "chat",
-            "c1",
-            "approve this: https://x/2fa",
-            FROM,
-            Trust::Family,
-            "h2",
-        )
-        .unwrap();
-    assert_eq!(again, Relayed::AlreadyHanded);
-    hold.release();
-    assert!(rig.host.wait_idle(T));
-    assert_eq!(
-        rig.host.idle_counts(),
-        (0, 0),
-        "every hand-off let go of its slot"
-    );
-
-    let words = framed(FROM, "approve this: https://x/2fa");
-    assert_eq!(
-        rec.texts(),
-        vec!["echo: hi".to_string(), format!("reply covering: {words}")],
-        "one reply, in order, carrying the hand-off"
-    );
-    assert_eq!(
-        rig.store
-            .turn_attempt("chat:chat-dm:relay:h2")
-            .unwrap()
-            .map(|t| t.status),
-        Some(TurnStatus::Completed),
-        "the hand-off settled with the turn that took it"
-    );
-    client.shutdown();
+    assert_eq!(relay(&chat.rig, LINK, "h2"), Relayed::AlreadyHanded);
+    let rig = chat.rig.clone();
+    let words = handed(LINK, "h2").framed();
+    assert_eq!(chat.end(), [format!("covering: {words}")]);
+    let settled = rig.store.turn_attempt("chat:chat-dm:relay:h2").unwrap();
+    assert_eq!(settled.map(|t| t.status), Some(TurnStatus::Completed));
+    // Nor does it once the turn is over.
+    assert_eq!(relay(&rig, LINK, "h2"), Relayed::AlreadyHanded);
 }
 
 #[test]
-fn a_less_trusted_sender_never_joins_the_persons_turn() {
+fn a_hand_off_the_turn_ends_without_saying_is_sent_once_as_written() {
+    let ask = || {
+        TurnReply::NeedsApproval(ApprovalPrompt {
+            checkpoint_id: "cp".into(),
+            digest: "d".into(),
+            summary: "Run `deploy`".into(),
+            min_trust: Trust::Friend,
+            expires_at_ms: u64::MAX,
+        })
+    };
+    let cases: [(&str, bool, Then); 4] = [
+        // It came after the turn's last step.
+        (
+            "late",
+            false,
+            Box::new(|_, _| TurnReply::Text("done".into())),
+        ),
+        ("rested", true, Box::new(|_, _| TurnReply::Silent)),
+        // It wrote with `send_message` before it read the hand-off, and nothing after.
+        ("wrote before", true, Box::new(|_, _| TurnReply::Sent)),
+        ("asks", true, Box::new(move |_, _| ask())),
+    ];
+    for (case, reads, then) in cases {
+        let chat = Chat::running(reads, then);
+        assert_eq!(relay(&chat.rig, LINK, "h3"), Relayed::Handed, "{case}");
+        let rig = chat.rig.clone();
+        let sent = chat.end();
+        assert_eq!(sent.last().map(String::as_str), Some(LINK), "{case}");
+        let times = sent.iter().filter(|t| t.contains(LINK)).count();
+        assert_eq!(times, 1, "{case}: {sent:?}");
+        assert_eq!(relay(&rig, LINK, "h3"), Relayed::AlreadyHanded, "{case}");
+    }
+}
+
+#[test]
+fn a_hand_off_said_with_send_message_is_not_sent_again() {
+    let chat = Chat::running(
+        true,
+        Box::new(|rig, read| {
+            assert_eq!(read.len(), 1);
+            rig.host.turn_wrote("chat-dm:c1");
+            // This one comes after the turn's last word.
+            assert_eq!(relay(rig, "and one more", "h5"), Relayed::Handed);
+            TurnReply::Sent
+        }),
+    );
+    assert_eq!(relay(&chat.rig, LINK, "h4"), Relayed::Handed);
+    assert_eq!(chat.end(), ["and one more"]);
+}
+
+#[test]
+fn a_less_trusted_senders_words_stay_out_of_the_turn_and_follow_it() {
+    let chat = Chat::running(
+        true,
+        Box::new(|_, read| {
+            assert!(read.is_empty(), "the turn read {read:?}");
+            TurnReply::Text("done".into())
+        }),
+    );
+    let item = handed("run the deploy", "h6");
+    let relayed = chat.rig.host.relay("chat", "c1", &item, Trust::Friend);
+    assert_eq!(relayed, Ok(Relayed::Handed));
+    assert_eq!(chat.end(), ["done", "run the deploy"]);
+}
+
+#[test]
+fn a_hand_off_waits_for_the_turn_queued_behind_the_running_one() {
     let hold = Arc::new(Hold::default());
     let h = hold.clone();
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let s = seen.clone();
     let rig = rig_with(
         FnRunner::new(move |req, _| {
-            s.lock().unwrap().push(req.text.clone());
             if req.text == "is it done?" {
                 h.arrive_and_wait();
-                assert!(
-                    !req.cancel.has_steering(),
-                    "the hand-off stayed out of this turn"
-                );
             }
-            TurnReply::Text(format!("echo: {}", req.text))
+            let read = req.cancel.take_steering().len();
+            TurnReply::Text(format!("{} +{read}", req.text))
         }),
         |_| {},
     );
     let (client, rec) = chat_with_alice(&rig);
-
     client.send_inbound(&dm("k2", "is it done?")).unwrap();
     hold.wait_arrived();
-    let relayed = rig
-        .host
-        .relay("chat", "c1", "run the deploy", FROM, Trust::Friend, "h6")
-        .unwrap();
-    assert_eq!(relayed, Relayed::NoRunningTurn);
+    // Bob writes in the same chat and waits. The hand-off goes to the turn that answers him.
+    let bob = inbound("chat-dm", "c1", "bob-ext", "k3", "me too");
+    client.send_inbound(&bob).unwrap();
+    assert_eq!(relay(&rig, "it's done", "h7"), Relayed::Handed);
     hold.release();
     assert!(rig.host.wait_idle(T));
-    assert_eq!(
-        rig.host.idle_counts(),
-        (0, 0),
-        "every hand-off let go of its slot"
-    );
-
-    assert_eq!(*seen.lock().unwrap(), vec!["hi", "is it done?"]);
-    assert_eq!(rec.texts(), vec!["echo: hi", "echo: is it done?"]);
-    assert!(
-        rig.store
-            .turn_attempt("chat:chat-dm:relay:h6")
-            .unwrap()
-            .is_none()
-    );
+    assert_eq!(rec.texts(), ["hi +0", "is it done? +0", "me too +1"]);
     client.shutdown();
 }
 
 #[test]
-fn a_hand_off_never_waits_behind_a_turn_it_cannot_join() {
+fn the_chats_own_session_and_a_send_that_already_went_are_not_handed() {
+    let chat = Chat::running(true, Box::new(|_, _| TurnReply::Text("done".into())));
+    let own = Handed {
+        from: "chat-dm:c1",
+        ..handed(LINK, "h8")
+    };
+    let relayed = chat.rig.host.relay("chat", "c1", &own, Trust::Family);
+    assert_eq!(relayed, Ok(Relayed::NoRunningTurn));
+    let host = &chat.rig.host;
+    host.send_proactive("chat", "c1", LINK, "h9").unwrap();
+    assert_eq!(relay(&chat.rig, LINK, "h9"), Relayed::NoRunningTurn);
+    // Nor are the same words under another key: the send refuses the repeat.
+    assert_eq!(relay(&chat.rig, LINK, "h9b"), Relayed::NoRunningTurn);
+    // Nor is one to a chat or a sense with no turn at all.
+    for (sense, conversation) in [("chat", "nobody-here"), ("ghost", "c1")] {
+        let item = handed("hello", "h10");
+        let relayed = host.relay(sense, conversation, &item, Trust::Family);
+        assert_eq!(relayed, Ok(Relayed::NoRunningTurn), "{sense}");
+    }
+    assert_eq!(chat.end(), [LINK, "done"]);
+}
+
+#[test]
+fn a_hand_off_settles_nothing_the_person_is_owed() {
+    let down = || TurnReply::Failed {
+        retryable: true,
+        outage: true,
+        detail: "provider unreachable".into(),
+    };
+    let chat = Chat::running(false, Box::new(move |_, _| down()));
+    assert_eq!(relay(&chat.rig, LINK, "h14"), Relayed::Handed);
+    let rig = chat.rig.clone();
+    let sent = chat.end();
+    assert_eq!(sent.iter().filter(|t| *t == LINK).count(), 1, "{sent:?}");
+    let failed = "chat:chat-dm:k2";
+    rig.store.fail_turn(failed, "gave up", 0).unwrap();
+    let owed = rig.store.owed_in_chat("chat-dm", "c1", 0).unwrap();
+    let keys: Vec<_> = owed.iter().map(|m| m.inbound_key.as_str()).collect();
+    assert_eq!(keys, [failed]);
+}
+
+/// Another copy of the agent that answers whatever this one is working on.
+struct AnswersFirst;
+
+impl Copies for AnswersFirst {
+    fn alone(&self) -> bool {
+        false
+    }
+    fn done(&self, _: &str) -> bool {
+        true
+    }
+    fn say(&self, _: &str, _: &str, _: Option<&str>) -> Say {
+        Say::Act
+    }
+    fn nobody_on(&self, _: &str, _: u64) -> bool {
+        true
+    }
+}
+
+#[test]
+fn a_hand_off_still_goes_when_another_copy_answers_the_person() {
     let hold = Arc::new(Hold::default());
     let h = hold.clone();
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let s = seen.clone();
-    let rig = rig_with(
-        FnRunner::new(move |req, _| {
-            s.lock().unwrap().push(req.text.clone());
-            if req.text == "is it done?" {
-                h.arrive_and_wait();
-            }
-            TurnReply::Text(format!("echo: {}", req.text))
-        }),
-        |_| {},
-    );
-    let (client, rec) = chat_with_alice(&rig);
-
-    // Alice's turn runs; Bob writes in the same chat and waits behind it. The chat's turns
-    // now answer Bob, whose turn is not running, so the hand-off has no turn to join.
-    client.send_inbound(&dm("k2", "is it done?")).unwrap();
+    let run = move |req: &TurnRequest, _: &mut dyn FnMut(&str)| {
+        h.arrive_and_wait();
+        TurnReply::Text(req.cancel.take_steering().join(" | "))
+    };
+    let rig = rig_with(FnRunner::new(run), |c| {
+        let transports = vec![TransportBinding {
+            transport: "imessage".into(),
+            trust_ceiling: Trust::Family,
+        }];
+        c.senses
+            .push(SenseBinding::new("imessage", "tok-im", transports, true));
+    });
+    rig.host.set_copies(Arc::new(AnswersFirst));
+    let (client, rec) = connect(&rig.host, "imessage", "tok-im", text_caps());
+    assert!(client.wait_connected(T));
+    let asked = inbound("imessage", "c1", "dana-ext", "k1", "is it done?");
+    client.send_inbound(&asked).unwrap();
     hold.wait_arrived();
-    client
-        .send_inbound(&inbound("chat-dm", "c1", "bob-ext", "k3", "me too"))
-        .unwrap();
-    let relayed = rig
-        .host
-        .relay("chat", "c1", "it's done", FROM, Trust::Family, "h7")
-        .unwrap();
-    assert_eq!(relayed, Relayed::NoRunningTurn);
+    let item = handed(LINK, "h15");
+    let relayed = rig.host.relay("imessage", "c1", &item, Trust::Family);
+    assert_eq!(relayed, Ok(Relayed::Handed));
     hold.release();
     assert!(rig.host.wait_idle(T));
-    assert_eq!(
-        rig.host.idle_counts(),
-        (0, 0),
-        "every hand-off let go of its slot"
-    );
-
-    assert_eq!(*seen.lock().unwrap(), vec!["hi", "is it done?", "me too"]);
-    assert_eq!(rec.texts().len(), 3);
-    assert!(
-        rig.store
-            .turn_attempt("chat:chat-dm:relay:h7")
-            .unwrap()
-            .is_none()
-    );
+    assert_eq!(rec.texts(), [LINK]);
     client.shutdown();
 }
 
 #[test]
-fn a_hand_off_needs_someone_to_have_written_in_the_chat() {
-    let (runner, heard) = listening();
-    let rig = rig_with(runner, |_| {});
+fn a_hand_off_held_by_a_pause_goes_out_after_it() {
+    let chat = Chat::running(false, Box::new(|_, _| TurnReply::Silent));
+    assert_eq!(relay(&chat.rig, LINK, "h11"), Relayed::Handed);
+    let store = chat.rig.store.clone();
+    store.set_flag("paused", true, 1).unwrap();
+    let rig = chat.rig.clone();
+    assert!(chat.end().is_empty());
+    let kept = store.turn_attempt("chat:chat-dm:relay:h11").unwrap();
+    assert_eq!(kept.map(|t| t.status), Some(TurnStatus::Pending));
+
+    // The sense comes back after the pause.
+    store.set_flag("paused", false, 2).unwrap();
     let (client, rec) = connect(&rig.host, "chat", "tok-chat", text_caps());
     assert!(client.wait_connected(T));
+    wait_for("the hand-off", || rec.texts() == [LINK]);
+    client.shutdown();
+}
 
-    let err = rig
-        .host
-        .relay("chat", "nobody-here", "hello", FROM, Trust::Family, "h3")
-        .unwrap_err();
-    assert!(err.contains("no one has written in `nobody-here`"), "{err}");
-    assert!(
-        rig.host
-            .relay("chat", "c1", " ", FROM, Trust::Family, "h3")
-            .is_err()
-    );
-    assert!(
-        rig.host
-            .relay("chat", "c1", "hi", FROM, Trust::Family, " ")
-            .is_err()
-    );
-    assert!(
-        rig.host
-            .relay("ghost", "c1", "hi", FROM, Trust::Family, "h3")
-            .is_err()
-    );
-    assert!(heard.lock().unwrap().is_empty());
-    assert!(rec.texts().is_empty());
+#[test]
+fn a_restart_sends_a_hand_off_no_turn_said_and_only_that() {
+    let (runner, heard) = listening();
+    let rig = rig_with(runner, |_| {});
+    for (key, said) in [("h12", false), ("h13", true)] {
+        let item = Handed {
+            in_reply_to: Some("m7"),
+            ..handed(LINK, key)
+        };
+        let mut params = dm(&item.journal_key(), &item.framed());
+        params.transport_meta = json!({"relay": item.meta()});
+        let journaled = format!("chat:chat-dm:{}", item.journal_key());
+        let event = InboundEvent {
+            transport: "chat-dm",
+            idempotency_key: &journaled,
+            payload: &json!({"sense_id": "chat", "key": journaled, "params": params, "bound_approval": null}),
+        };
+        rig.store.record_inbound(&event, 1).unwrap();
+        if said {
+            // The turn that read it answered.
+            let store = &rig.store;
+            store.join_turn("chat:chat-dm:k0", &journaled, 1).unwrap();
+            let answer = SideEffectAttempt {
+                idempotency_key: "out:chat:chat-dm:k0:1",
+                action: "outbound",
+                digest: "d",
+                supports_idempotency: false,
+                can_reconcile: false,
+            };
+            store.begin_side_effect(&answer, 1).unwrap();
+            let receipt = json!({"external_message_id": "e", "delivered_at": 1});
+            store
+                .record_receipt(answer.idempotency_key, &receipt, 1)
+                .unwrap();
+        }
+    }
+    let (client, rec) = connect(&rig.host, "chat", "tok-chat", text_caps());
+    assert!(client.wait_connected(T));
+    wait_for("the hand-off", || !rec.texts().is_empty());
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rec.texts(), [LINK]);
+    assert!(heard.lock().unwrap().is_empty(), "a model turn ran");
     client.shutdown();
 }
 

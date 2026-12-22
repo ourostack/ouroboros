@@ -25,7 +25,7 @@ use crate::link::{LinkError, SenseLink, lock};
 use crate::media::{self, AttachmentError, OutboundFile, OutboundMedia, StagedMedia};
 use crate::notice::{Notice, NoticeOutcome, NoticeRouter};
 use crate::outage_replay::{Booking, Replays};
-use crate::relay::{self, Relayed};
+use crate::relay::{self, Handed, Relayed};
 use crate::runner::{
     ApprovalDecision, ApprovalPrompt, FrictionNote, ReplyTo, TurnReply, TurnRequest, TurnRunner,
     is_already_claimed_approval_reply,
@@ -159,6 +159,13 @@ struct Job {
     bound_approval: IngressApprovalContext,
 }
 
+impl Job {
+    /// Whether another of the agent's sessions handed it over (see [`relay`]).
+    fn is_handed(&self) -> bool {
+        relay::is_relay(&self.params.transport_meta)
+    }
+}
+
 /// A conversation with a worker: the turn in progress and the messages waiting behind it. It
 /// exists exactly while its worker runs, so a status read never finds one without a turn.
 struct Conv {
@@ -220,9 +227,10 @@ impl Turn {
     }
 
     /// Whether `job` comes from the person this turn answers, through the same sense, in the
-    /// same session.
+    /// same session. A handed message the turn may not read is no one's: it holds nothing up.
     fn same_voice(&self, job: &Job, ck: &str) -> bool {
-        job.sense_id == self.sense_id
+        (job.steer.is_some() || !job.is_handed())
+            && job.sense_id == self.sense_id
             && job.params.sender_external_id == self.sender
             && session_of(ck, &job.params) == self.session_id
     }
@@ -235,8 +243,12 @@ impl Turn {
 
 impl Mailbox {
     fn push(&mut self, job: Job) {
-        if let Some(words) = &job.steer {
-            self.token.steer(words.clone());
+        // The person's words can change what the turn does next; a handed message only adds to
+        // what it says, so it costs the turn no step.
+        match &job.steer {
+            Some(words) if job.is_handed() => self.token.note(words.clone()),
+            Some(words) => self.token.steer(words.clone()),
+            None => {}
         }
         self.steers.push(Some(job));
     }
@@ -257,7 +269,7 @@ impl Conv {
         let (mut rest, mut more) = (VecDeque::new(), Vec::new());
         let mut over = false;
         for job in &self.queue {
-            let theirs = self.turn.same_voice(job, ck);
+            let theirs = self.turn.same_voice(job, ck) && !job.is_handed();
             over |= theirs && job.burst != first.burst;
             if theirs && !over {
                 more.push(Job {
@@ -350,6 +362,18 @@ impl Conv {
             }
         }
         unseen
+    }
+
+    /// Puts what the turn took in but does not settle back at the front of the queue, in order.
+    fn give_back(&mut self, settles: impl Fn(usize, &Job) -> bool) {
+        let absorbed = std::mem::take(&mut self.turn.absorbed);
+        for (at, job) in absorbed.into_iter().enumerate().rev() {
+            if settles(at, &job) {
+                self.turn.absorbed.insert(0, job);
+            } else {
+                self.queue.push_front(job);
+            }
+        }
     }
 
     /// Cancels the running turn and closes its mailbox, so it can neither take more guidance
@@ -847,62 +871,59 @@ impl Host {
         Ok(SteerReceipt { session_id })
     }
 
-    /// Hands `text` to the turn running in a chat, for the agent to tell the person there in
-    /// its own words, instead of sending it past that turn (see [`relay`]). `from` is the
-    /// session it came from, trusted at `trust`, and `key` makes a retry of the same hand-off a
-    /// no-op. When no turn there can take it, answers [`Relayed::NoRunningTurn`] having
-    /// journaled nothing, and the caller sends it. Refused when outbound messaging is paused,
-    /// the sense is not connected, or no friend has written in the chat yet, since its turns
-    /// answer the person who did.
+    /// Hands a message to the turn running in a chat instead of sending it past that turn (see
+    /// [`relay`]). The session it comes from is trusted at `trust`. With no turn there, or from
+    /// the chat's own session, answers [`Relayed::NoRunningTurn`] having journaled nothing, and
+    /// the caller sends it. Refused while outbound messaging is paused.
     pub fn relay(
         &self,
         sense_id: &str,
         conversation_id: &str,
-        text: &str,
-        from: &str,
+        handed: &Handed<'_>,
         trust: Trust,
-        key: &str,
     ) -> Result<Relayed, String> {
-        if text.trim().is_empty() {
-            return Err("text must not be empty".into());
-        }
-        if key.trim().is_empty() {
-            return Err("key must not be empty".into());
-        }
         self.check_unprompted(sense_id)?;
-        let link = self.link_for(sense_id).map_err(|e| e.to_string())?;
         let transport = self.unprompted_transport(sense_id);
-        let person = self.chat_person(&transport, conversation_id).ok_or_else(|| {
-            format!(
-                "no one has written in `{conversation_id}` on `{sense_id}` yet, so it has no turn \
-                 to hand this to"
-            )
-        })?;
-        let binding = self
-            .inner
-            .config
-            .binding(sense_id)
-            .ok_or_else(|| format!("sense `{sense_id}` is not configured"))?;
-        let mut bound = identity::bind_in_tenant(
+        let ck = conv_key(&transport, conversation_id);
+        let key = format!("{sense_id}:{transport}:{}", handed.journal_key());
+        let unread = |e| format!("could not read the hand-off journal: {e}");
+        let store = &self.inner.store;
+        if store.turn_attempt(&key).map_err(unread)?.is_some() {
+            return Ok(Relayed::AlreadyHanded);
+        }
+        // Sent before a turn started here: the caller's send says so.
+        let (text, answers) = (handed.text, handed.in_reply_to);
+        if store.get_side_effect(handed.key).map_err(unread)?.is_some()
+            || (self.sent_recently(&transport, conversation_id, answers, text, handed.key))
+                .is_some()
+            || !lock(&self.inner.convs).contains_key(&ck)
+            || self.inner.queued.load(Ordering::SeqCst) >= self.inner.config.max_queued_turns
+        {
+            return Ok(Relayed::NoRunningTurn);
+        }
+        let (Some(binding), Some(person)) = (
+            self.inner.config.binding(sense_id),
+            self.chat_person(&transport, conversation_id),
+        ) else {
+            return Ok(Relayed::NoRunningTurn);
+        };
+        let Ok(mut bound) = identity::bind_in_tenant(
             binding,
             self.inner.friends.as_ref(),
             &transport,
             &person.sender_external_id,
             tenant_of(&person),
-        )
-        .map_err(|e| {
-            format!("the last person who wrote in `{conversation_id}` can't be answered: {e}")
-        })?;
+        ) else {
+            return Ok(Relayed::NoRunningTurn);
+        };
         identity::cap_unlisted_peer(sense_id, &mut bound, &person.transport_meta);
-        if self.inner.queued.load(Ordering::SeqCst) >= self.inner.config.max_queued_turns {
-            return Err("too many turns queued; try again shortly".into());
-        }
-        // A running turn has the person's trust, so only a sender trusted as much joins it.
-        if trust < bound.effective {
-            return Ok(self.relay_declined(sense_id, "sender_trust"));
-        }
-        let mut transport_meta = json!({relay::RELAY_META: relay::meta(from, trust)});
-        transport_meta["mode"] = json!(steer::STEER_MODE);
+        // A running turn has the person's trust, so only a sender trusted as much speaks into it.
+        let mode = if trust < bound.effective {
+            steer::QUEUE_MODE
+        } else {
+            steer::STEER_MODE
+        };
+        let mut transport_meta = json!({relay::RELAY_META: handed.meta(), "mode": mode});
         for field in [
             "tenant_id",
             "tenantId",
@@ -916,105 +937,120 @@ impl Host {
             }
         }
         let params = InboundParams {
-            idempotency_key: format!("relay:{key}"),
-            transport,
+            idempotency_key: handed.journal_key(),
+            transport: transport.clone(),
             conversation_id: conversation_id.to_string(),
             thread_id: None,
             sender_external_id: person.sender_external_id,
             sent_at: self.now(),
             content_blocks: vec![ContentBlock::Text {
-                text: relay::framed(from, text),
+                text: handed.framed(),
             }],
             attachments: Vec::new(),
             transport_meta,
         };
-        let relayed = self.join_running_turn(&link.sense_id, params)?;
-        if relayed == Relayed::NoRunningTurn {
-            return Ok(self.relay_declined(sense_id, "no_running_turn"));
-        }
-        self.emit(
-            "relay_handed",
-            Level::Info,
-            &[
-                ("sense_id", json!(sense_id)),
-                ("status", json!(relayed.status())),
-            ],
-        );
-        Ok(relayed)
-    }
-
-    /// Puts a relayed item into the turn running in its chat, journaling it only once that turn
-    /// is known to take it: the check and the hand-off happen under one lock, so the item never
-    /// ends up waiting behind a turn or starting one of its own.
-    fn join_running_turn(&self, sense_id: &str, p: InboundParams) -> Result<Relayed, String> {
-        let key = format!("{sense_id}:{}:{}", p.transport, p.idempotency_key);
-        let handed_before = self
-            .inner
-            .store
-            .turn_attempt(&key)
-            .map_err(|e| format!("could not read the hand-off journal: {e}"))?
-            .is_some();
-        if handed_before || !lock(&self.inner.active_keys).insert(key.clone()) {
-            return Ok(Relayed::AlreadyHanded);
-        }
-        let ck = conv_key(&p.transport, &p.conversation_id);
-        let transport = p.transport.clone();
         let payload = json!({
             "sense_id": sense_id,
             "key": key,
-            "params": p,
+            "params": params,
             "bound_approval": Option::<InboundApprovalBinding>::None,
         });
         let job = Job {
             sense_id: sense_id.to_string(),
             key: key.clone(),
-            steer: self.steer_guidance(&p),
+            steer: self.steer_guidance(&params),
             burst: None,
             at: Instant::now(),
-            params: p,
+            params,
             bound_approval: IngressApprovalContext::NoneOpen,
         };
-        let joined = {
-            let mut convs = lock(&self.inner.convs);
-            match convs.get_mut(&ck).filter(|conv| conv.joinable(&job, &ck)) {
-                None => Ok(Relayed::NoRunningTurn),
-                Some(conv) => {
-                    let recorded = self.inner.store.record_inbound(
-                        &InboundEvent {
-                            transport: &transport,
-                            idempotency_key: &key,
-                            payload: &payload,
-                        },
-                        self.now(),
-                    );
-                    match recorded {
-                        Ok(InboundOutcome::Fresh { .. }) => {
-                            self.inner.queued.fetch_add(1, Ordering::SeqCst);
-                            conv.admit(job, &ck);
-                            Ok(Relayed::JoinedRunningTurn)
-                        }
-                        Ok(_) => Ok(Relayed::AlreadyHanded),
-                        Err(e) => Err(format!("could not journal the hand-off: {e}")),
-                    }
-                }
-            }
+        // The turn can't end between this look and the hand-off: ending takes the same lock.
+        let mut convs = lock(&self.inner.convs);
+        let Some(conv) = convs
+            .get_mut(&ck)
+            .filter(|conv| handed.from != ck && handed.from != conv.turn.session_id)
+        else {
+            return Ok(Relayed::NoRunningTurn);
         };
-        if joined != Ok(Relayed::JoinedRunningTurn) {
+        if !lock(&self.inner.active_keys).insert(key.clone()) {
+            return Ok(Relayed::AlreadyHanded);
+        }
+        let event = InboundEvent {
+            transport: &transport,
+            idempotency_key: &key,
+            payload: &payload,
+        };
+        let recorded = store.record_inbound(&event, self.now());
+        if !matches!(recorded, Ok(InboundOutcome::Fresh { .. })) {
             lock(&self.inner.active_keys).remove(&key);
-        } else {
+            return recorded
+                .map(|_| Relayed::AlreadyHanded)
+                .map_err(|e| format!("could not journal the hand-off: {e}"));
+        }
+        self.inner.queued.fetch_add(1, Ordering::SeqCst);
+        let joined = conv.admit(job, &ck);
+        drop(convs);
+        if joined {
             self.emit_steered(&transport, 1);
         }
-        joined
+        self.emit(
+            "relay_handed",
+            Level::Info,
+            &[("sense_id", json!(sense_id)), ("joined", json!(joined))],
+        );
+        Ok(Relayed::Handed)
     }
 
-    /// Reports a hand-off no turn could take, so its caller sends it instead.
-    fn relay_declined(&self, sense_id: &str, reason: &str) -> Relayed {
-        self.emit(
-            "relay_declined",
-            Level::Info,
-            &[("sense_id", json!(sense_id)), ("reason", json!(reason))],
+    /// Notes that the turn running in the chat `ck` (`transport:conversation`) just wrote there
+    /// with `send_message`: what it had been handed by then is said.
+    pub fn turn_wrote(&self, ck: &str) {
+        let mut convs = lock(&self.inner.convs);
+        let Some(conv) = convs.get_mut(ck) else {
+            return;
+        };
+        let Some(mailbox) = conv.turn.mailbox.as_mut() else {
+            return;
+        };
+        let read = (mailbox.steers.len()).saturating_sub(mailbox.token.steering_len());
+        for job in mailbox.steers.drain(..read).flatten() {
+            if job.is_handed() {
+                let _ = self.inner.store.complete_turn(&job.key);
+            }
+            conv.turn.absorbed.push(job);
+        }
+    }
+
+    /// Sends a handed message that no turn in its chat said, as written and once.
+    fn send_handed(&self, ctx: &Ctx<'_>, handed: &Handed<'_>) -> bool {
+        let (job, store) = (ctx.job, &self.inner.store);
+        let joined = store.joined_turn(&job.key).ok().flatten();
+        if joined.is_some_and(|turn| self.answered(&turn)) {
+            // The turn that read it went on after a restart, and its answer landed.
+            return true;
+        }
+        let conversation_id = &job.params.conversation_id;
+        let they_have_it = self.sent_recently(
+            &job.params.transport,
+            conversation_id,
+            handed.in_reply_to,
+            handed.text,
+            handed.key,
         );
-        Relayed::NoRunningTurn
+        if they_have_it.is_some() {
+            return true;
+        }
+        let sent = (self.inner.runner).send_handed(self, &job.sense_id, conversation_id, handed);
+        let Err(error) = sent else {
+            return true;
+        };
+        if matches!(store.get_side_effect(handed.key), Ok(None)) {
+            // It certainly didn't go out (a pause, a sense that left), so it can go later.
+            let _ = store.fail_turn(&job.key, &error, self.inner.config.max_turn_attempts);
+            self.book_replay(ctx);
+            return false;
+        }
+        self.alert("handed_message_unconfirmed", &job.key, &error);
+        true
     }
 
     /// The last message someone wrote in a chat (not one the agent relayed into it): its
@@ -1686,9 +1722,6 @@ impl Host {
         };
         let mut sender = sender;
         identity::cap_unlisted_peer(&job.sense_id, &mut sender, &p.transport_meta);
-        if let Some(cap) = relay::trust_cap(&p.transport_meta) {
-            sender.effective = sender.effective.min(cap);
-        }
         let mut ctx = Ctx {
             link: &link,
             job,
@@ -1714,6 +1747,9 @@ impl Host {
     /// Returns whether the turn is finished (false leaves it incomplete for replay).
     fn run_job(&self, ctx: &mut Ctx<'_>) -> bool {
         let p = &ctx.job.params;
+        if let Some(handed) = Handed::of(p) {
+            return self.send_handed(ctx, &handed);
+        }
         let ck = conv_key(&p.transport, &p.conversation_id);
         if owed::is_owed_replay(&ctx.job.key) {
             // The turn that answers the chat's owed messages: nothing of its own to classify.
@@ -1818,9 +1854,7 @@ impl Host {
         if let Some((request_id, digest, decision)) = answer {
             return self.handle_answer(ctx, &ck, &request_id, &digest, decision);
         }
-        // A relayed item is the agent's own, not the person's: it never answers a card or runs
-        // a control phrase, whatever it says.
-        if has_words && !relay::is_relay(&p.transport_meta) {
+        if has_words {
             let one_text = p.content_blocks.len() == 1 && p.attachments.is_empty();
             if one_text
                 && let Some(intent) = control::classify(&text)
@@ -1998,7 +2032,7 @@ impl Host {
             drop(turn_done);
             reply
         });
-        self.close_mailbox(ck, &reply);
+        self.close_mailbox(ck, &reply, &cancel);
         self.typing(ctx.link, &job.params, TypingState::Stop);
         let reply = if cancel.is_cancelled() {
             // A barge-in retracts the unfinished speech; rest keeps any visible progress.
@@ -2291,7 +2325,8 @@ impl Host {
              JOIN turn_attempts t ON t.inbound_key = i.idempotency_key \
              WHERE i.transport = {transport} \
              AND json_extract(i.payload, '$.params.conversation_id') = {conversation} \
-             AND t.attempts > 0) \
+             AND t.attempts > 0 \
+             AND json_type(i.payload, '$.params.transport_meta.relay') IS NULL) \
              SELECT count(*) AS n FROM chat \
              WHERE (status = 'abandoned' OR (status <> 'pending' AND last_error IS NOT NULL)) \
              AND seq > coalesce((SELECT max(seq) FROM chat \
@@ -2846,7 +2881,7 @@ impl Host {
             },
             &cancel,
         );
-        self.close_mailbox(ck, &resumed.reply);
+        self.close_mailbox(ck, &resumed.reply, &cancel);
         let reconcilable = resumed.is_reconcilable();
         // Atomically inspect `(checkpoint, shared_disposition)` in a single SQLite read
         // transaction so a concurrent retirement cannot be torn across two reads.
@@ -3194,23 +3229,22 @@ impl Host {
 
     /// Closes the conversation's mailbox once the turn's model loop has returned `reply`. A failed
     /// turn has no answer to share, so what it took in joins nothing and runs again on its own.
-    fn close_mailbox(&self, ck: &str, reply: &TurnReply) {
+    fn close_mailbox(&self, ck: &str, reply: &TurnReply, cancel: &CancelToken) {
+        let heard = !cancel.is_cancelled();
+        let answers = heard && matches!(reply, TurnReply::Text(_));
+        let asks = matches!(reply, TurnReply::NeedsApproval(_));
         let closed = lock(&self.inner.convs).get_mut(ck).map(|conv| {
+            // Everything it took in before it last wrote here with `send_message`.
+            let said = if heard { conv.turn.absorbed.len() } else { 0 };
             let unseen = conv.close();
-            if matches!(reply, TurnReply::NeedsApproval(_)) {
-                // Nothing answers what this turn took in if nobody approves, so each runs next,
-                // as a message sent while the card waits does. The burst it opened with is part of
-                // what it asks about.
-                let burst = Some(conv.turn.key.clone());
-                let (kept, steers) = std::mem::take(&mut conv.turn.absorbed)
-                    .into_iter()
-                    .partition(|job| job.burst == burst);
-                conv.turn.absorbed = kept;
-                let steers: Vec<Job> = steers;
-                for job in steers.into_iter().rev() {
-                    conv.queue.push_front(job);
-                }
-            }
+            // A handed message it never said goes out next, as written. Nothing answers what a
+            // turn took in if nobody approves, so each runs next, as a message sent while the
+            // card waits does. The burst it opened with is part of what it asks about.
+            let burst = Some(conv.turn.key.clone());
+            conv.give_back(|at, job| match job.is_handed() {
+                true => answers || at < said,
+                false => !asks || job.burst == burst,
+            });
             let joined = conv.turn.absorbed.iter().map(|job| job.key.clone());
             (unseen, joined.collect::<Vec<_>>())
         });
@@ -3430,6 +3464,11 @@ impl Host {
     ) -> bool {
         ctx.sent += 1;
         if ctx.sent == 1 && self.answered_elsewhere(ctx.job) {
+            // The other copy was never handed what this one was.
+            let ck = conv_key(&ctx.job.params.transport, &ctx.job.params.conversation_id);
+            if let Some(conv) = lock(&self.inner.convs).get_mut(&ck) {
+                conv.give_back(|_, job| !job.is_handed());
+            }
             return true;
         }
         let key = answer_key(&ctx.job.key, ctx.sent);

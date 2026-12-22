@@ -12,6 +12,7 @@
 //! step or consequential tool call, and a barge-in cancels the turn at its next step. Guidance
 //! the turn never saw is the host's to requeue or report, so the daemon leaves it on the token.
 
+use crate::hands::outbound_record::{Sent, sent_text};
 use crate::proprioception::receipts;
 use crate::{Daemon, TurnRequest};
 use ouro_core::telemetry::{EchoSink, Level, RedactingSink, TelemetryEvent, TelemetrySink};
@@ -21,6 +22,7 @@ use ouro_sense_host::config::{HostConfig, SenseBinding, TransportBinding, token_
 use ouro_sense_host::friends::BundleFriends;
 use ouro_sense_host::host::{Host, HostParts};
 use ouro_sense_host::media::MediaPolicy;
+use ouro_sense_host::relay::Handed;
 use ouro_sense_host::runner::{
     ApprovalDecision, ApprovalPrompt, FrictionNote, ReplyTo, ResumeReply, TurnReply,
     TurnRequest as SenseTurnRequest, TurnRunner,
@@ -247,6 +249,32 @@ impl TurnRunner for DaemonTurnRunner {
             checkpoint_unknown,
             checkpoint_already_claimed,
         }
+    }
+
+    /// Sends it as `send_message` would have, recorded in the chat it went to.
+    fn send_handed(
+        &self,
+        host: &Host,
+        sense: &str,
+        conversation_id: &str,
+        handed: &Handed<'_>,
+    ) -> Result<(), String> {
+        let recorder = self.daemon.outbound_recorder("send_message");
+        let sent = recorder.send_through(host, handed.key, Some(handed.from), |host| {
+            let message_id = host.send_proactive_with_attachments(
+                sense,
+                conversation_id,
+                handed.in_reply_to,
+                handed.text,
+                &[],
+                handed.key,
+            )?;
+            Ok(Sent {
+                message_id,
+                said: sent_text(handed.text, &[]),
+            })
+        });
+        sent.map(|_| ())
     }
 
     /// Writes `note` to `desk/_friction/` as a `high` report, as `report_friction` would.

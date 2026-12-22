@@ -15,7 +15,8 @@ pub const MAX_SHELL_TIMEOUT_MS: u64 = 600_000;
 #[derive(Debug, Default)]
 struct TurnSignals {
     cancelled: AtomicBool,
-    steering: Mutex<Vec<String>>,
+    /// Each piece of guidance, and whether it should change what the turn is about to do.
+    steering: Mutex<Vec<(String, bool)>>,
     beats: AtomicU64,
     /// The limit of each tool call under way that can say nothing for long, by its number.
     limits: Mutex<Vec<(u64, Duration)>>,
@@ -111,24 +112,40 @@ impl CancelToken {
 
     /// Queues guidance for the running turn. Blank text is ignored.
     pub fn steer(&self, text: impl Into<String>) {
-        let text = text.into();
+        self.queue(text.into(), true);
+    }
+
+    /// Queues words for the turn to read with its next step, skipping and interrupting nothing.
+    pub fn note(&self, text: impl Into<String>) {
+        self.queue(text.into(), false);
+    }
+
+    fn queue(&self, text: String, urgent: bool) {
         if !text.trim().is_empty() {
-            self.steering().push(text);
+            self.steering().push((text, urgent));
         }
     }
 
-    /// True while guidance is queued and not yet delivered.
+    /// True while guidance queued with [`Self::steer`] is not yet delivered.
     pub fn has_steering(&self) -> bool {
-        !self.steering().is_empty()
+        self.steering().iter().any(|(_, urgent)| *urgent)
+    }
+
+    /// How many pieces of guidance are queued and not yet delivered.
+    pub fn steering_len(&self) -> usize {
+        self.steering().len()
     }
 
     /// Drains queued guidance in arrival order. The turn loop calls this to deliver it; a host
     /// calls it after a turn returns to pick up guidance that arrived too late for that turn.
     pub fn take_steering(&self) -> Vec<String> {
         std::mem::take(&mut *self.steering())
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect()
     }
 
-    fn steering(&self) -> MutexGuard<'_, Vec<String>> {
+    fn steering(&self) -> MutexGuard<'_, Vec<(String, bool)>> {
         self.0
             .root()
             .steering
