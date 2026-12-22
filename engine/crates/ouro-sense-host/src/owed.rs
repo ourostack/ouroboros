@@ -292,7 +292,11 @@ impl Host {
             return 0;
         }
         let now = self.now();
-        let chats = match store.owed_inbound(now.saturating_sub(OWED_WINDOW_MS)) {
+        let since = now.saturating_sub(OWED_WINDOW_MS);
+        let read = store
+            .forget_answers(since)
+            .and_then(|_| store.owed_inbound(since));
+        let chats = match read {
             Ok(chats) => chats,
             Err(e) => {
                 self.alert("owed_replay_failed", sense_id, &e.to_string());
