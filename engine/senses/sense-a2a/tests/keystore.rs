@@ -13,8 +13,7 @@ use sense_a2a::crypto::A2AIdentity;
 use sense_a2a::keystore::{
     A2AKeyStore, DelegatedCommandScope, FileKeyStore, KeyCustody, KeyStoreError, KeychainKind,
     KeychainTool, MemoryKeyStore, NEVER_DELEGABLE_VERBS, OsKeychainKeyStore, ToolOutput,
-    VaultBackend, VaultKeyStore, canonical_store, choose_store, keep_off_keychain,
-    load_or_mint_seed, open_identity,
+    VaultBackend, VaultKeyStore, choose_store, load_or_mint_seed, open_identity,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -37,6 +36,7 @@ fn did(seed: &[u8; 32]) -> String {
 #[cfg(unix)]
 #[test]
 fn adopted_identity_ignores_a_restored_old_keychain_and_never_remints() {
+    use sense_a2a::keystore::{canonical_store, keep_off_keychain};
     let home = tempfile::tempdir().unwrap();
     let login = MemoryKeyStore::new();
     let id = "slugger";
