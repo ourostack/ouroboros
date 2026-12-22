@@ -899,7 +899,10 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(schema::read_version(&opener).unwrap(), SCHEMA_VERSION);
+        assert_eq!(
+            schema::read_version(&opener).unwrap(),
+            schema::SCHEMA_VERSION
+        );
         let authoritative: bool = opener
             .query_row("SELECT authoritative FROM runtime_blobs", [], |r| r.get(0))
             .unwrap();
