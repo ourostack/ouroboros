@@ -294,6 +294,9 @@ fn an_interrupted_wake_does_not_hide_a_working_event_monitor() {
     }
     assert_eq!(w.status(&ids[0]), "interrupted");
     assert_eq!(w.record(&ids[0]), before);
+    w.clock.advance(86_400_000);
+    let (active, _) = w.call("list_scheduled_tasks", json!({"include_completed": false}));
+    assert_eq!(active["scheduled_tasks"], json!([]));
     assert!(
         arc.claim_due_scheduled_task(now + 60_000, "again", true, &[])
             .unwrap()

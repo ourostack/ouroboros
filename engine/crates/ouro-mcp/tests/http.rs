@@ -108,6 +108,34 @@ fn expired_session_reinitializes_once_and_retries() {
 }
 
 #[test]
+fn expired_discovery_cannot_request_another_page() {
+    let script = Script::start(|req| {
+        let body = req.json();
+        match body["method"].as_str() {
+            Some("initialize") => Response::json(200, &init_result(&body["id"])),
+            Some("tools/list") => Response::json(
+                200,
+                &json!({"jsonrpc":"2.0","id":body["id"],"result":{"tools":[],"nextCursor":"more"}}),
+            ),
+            _ => Response::empty(202),
+        }
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    let http = HttpTransport::new(&script.url("/mcp"), quiet()).start_before(deadline);
+    let client = Client::connect(
+        Box::new(http),
+        Arc::new(DefaultHandler),
+        ClientOptions::default(),
+    )
+    .unwrap();
+    let page = client.request("tools/list", Value::Null).unwrap();
+    std::thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()));
+    let next = client.request("tools/list", json!({"cursor":page["nextCursor"]}));
+    assert!(matches!(next, Err(McpError::Timeout { .. })));
+    assert_eq!(script.count("POST"), 3);
+}
+
+#[test]
 fn pagination_follows_next_cursor() {
     let script = Script::start(|req| {
         let body = req.json();
