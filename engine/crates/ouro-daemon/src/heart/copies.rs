@@ -1,0 +1,888 @@
+//! The agent's other copies: the same agent running on more than one machine at once.
+//!
+//! No copy is in charge, none waits for permission, and nothing records who should do what. A
+//! chat only one machine's sense reaches is answered there. What every copy has (a habit, a
+//! scheduled task, a message in an account two machines are signed in to) is done at once by the
+//! first copy in an order worked out afresh from the habit, task or chat; each later one waits a
+//! little longer and then does it, unless it is done by then.
+//!
+//! A run under way holds the others off only while its transcript grows. One that stands still
+//! for [`SILENT`] is not waited for, however well the rest of its daemon does. Just before an
+//! answer goes out the chat itself is read (`ouro_sense_host`'s `copies`).
+//!
+//! Each copy tells the others what it did by publishing a small note to a ref of its own on the
+//! bundle's git remote, `refs/ouro/copies/<machine>`. Nobody else writes it, and it grants
+//! nothing: a copy whose note stops moving is simply not counted on any more. Notes name chats and
+//! hold task prompts, so they are encrypted with `state/copies.key`, which never goes to git: a
+//! new copy needs that file from the first. With `sync` off in
+//! `agent.json`, or no remote, there are no copies and none of this runs.
+
+use crate::Daemon;
+use crate::canonical_session;
+use crate::heart::git::{git_in, run_until};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use ouro_arc::{ArcStore, HabitReceipt, KIND_SCHEDULED_TASKS, RecentTurn, ScheduledTask};
+use ouro_core::exec::Clock;
+use ouro_sense_host::host::{Copies as OtherCopies, Host, Say};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+const REFS: &str = "refs/ouro/copies/";
+const MINUTE: u64 = 60_000;
+/// How often a copy with company publishes its note and reads the others'.
+const BEAT: u64 = 30_000;
+/// How often a copy on its own looks for company.
+const LONE_LOOK: u64 = MINUTE;
+/// How often a copy on its own publishes, so a new one finds it.
+const LONE_NOTE: u64 = 15 * MINUTE;
+/// How long each copy after the first waits before it acts: longer than a beat, so the word of
+/// a copy that is on it arrives first.
+const TURN_TO_ACT: u64 = 45_000;
+/// A copy whose note has not moved for this long is not counted on.
+const SILENT: u64 = 3 * MINUTE;
+/// A copy not heard for this long is no company.
+const GONE: u64 = 60 * MINUTE;
+/// How long a copy that starts next to others, or for the first time, reads before it acts: long
+/// enough for a lone copy to notice it and say what it is on.
+const SETTLE: u64 = 90_000;
+/// A copy not heard for this long no longer makes the others careful when they start.
+const FORGOTTEN: u64 = 7 * 24 * 60 * MINUTE;
+/// How long work stays in a note.
+const NOTE_WINDOW: u64 = 24 * 60 * MINUTE;
+const NOTE_TURNS: u32 = 300;
+const GIT_LIMIT: Duration = Duration::from_secs(20);
+/// Notes published between tidy-ups of the notes' own repository.
+const TIDY_EVERY: u32 = 1_000;
+
+/// What a copy says of itself.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct Note {
+    machine: String,
+    name: String,
+    at_ms: u64,
+    /// When it last started a turn.
+    #[serde(default)]
+    acted_ms: Option<u64>,
+    /// It stopped on purpose, so nobody needs to wait for it.
+    #[serde(default)]
+    stopped: bool,
+    #[serde(default)]
+    senses: Vec<String>,
+    #[serde(default)]
+    turns: Vec<RecentTurn>,
+    #[serde(default)]
+    receipts: Vec<HabitReceipt>,
+    #[serde(default)]
+    tasks: Vec<ScheduledTask>,
+    /// Chats where it asked for an approval that is still open.
+    #[serde(default)]
+    asking: Vec<String>,
+}
+
+/// What this machine's senses are doing now.
+#[derive(Default)]
+pub struct Here {
+    /// The connected senses.
+    pub senses: Vec<String>,
+    /// The session of each chat turn under way, by its key.
+    pub sessions: HashMap<String, String>,
+    /// Chats with an approval open.
+    pub asking: Vec<String>,
+}
+
+impl Here {
+    pub fn of(host: &Host) -> Self {
+        Self {
+            senses: Vec::new(),
+            sessions: host.running_sessions(),
+            asking: host.chats_asking(),
+        }
+    }
+}
+
+struct Peer {
+    note: Note,
+    /// When this machine last saw its note change, by this machine's own clock.
+    moved_ms: u64,
+    /// The trail of each run under way there, and when this machine last saw it grow.
+    trails: HashMap<String, (u64, u64)>,
+}
+
+impl Peer {
+    fn new(note: Note, moved_ms: u64, before: &HashMap<String, (u64, u64)>) -> Self {
+        let running = note.turns.iter().filter(|t| t.state == "running");
+        let trails = running.map(|t| {
+            let known = before.get(&t.key).filter(|(trail, _)| *trail == t.trail);
+            (t.key.clone(), *known.unwrap_or(&(t.trail, moved_ms)))
+        });
+        Self {
+            trails: trails.collect(),
+            note,
+            moved_ms,
+        }
+    }
+
+    fn alive(&self, now: u64) -> bool {
+        !self.note.stopped && now.saturating_sub(self.moved_ms) < SILENT
+    }
+
+    /// How long the run it has under way in `chat` has stood still, if it has one.
+    fn still(&self, chat: &str, now: u64) -> Option<u64> {
+        let turns = self.note.turns.iter();
+        turns
+            .filter(|t| same_chat(&t.chat) == same_chat(chat))
+            .filter_map(|t| self.trails.get(&t.key))
+            .map(|(_, grew)| now.saturating_sub(*grew))
+            .min()
+    }
+}
+
+impl State {
+    fn heard_within(&self, now: u64, window: u64) -> bool {
+        let mut peers = self.peers.values();
+        peers.any(|p| now.saturating_sub(p.moved_ms) < window)
+    }
+
+    /// Whether another copy may be on something this one can't know of yet. Not for ever: past
+    /// a while without the remote, acting twice is better than not at all.
+    fn unsure(&self, now: u64) -> bool {
+        now < self.settle_until
+            || self.heard_within(now, FORGOTTEN)
+                && now.saturating_sub(self.read_ms) >= SILENT
+                && self
+                    .blind_since
+                    .is_none_or(|since| now.saturating_sub(since) < SETTLE)
+    }
+}
+
+#[derive(Default)]
+struct State {
+    peers: BTreeMap<String, Peer>,
+    /// When the other notes were last read.
+    read_ms: u64,
+    /// When this copy's own note last reached the remote.
+    noted_ms: u64,
+    notes: u32,
+    settle_until: u64,
+    /// Since when the notes can't be read.
+    blind_since: Option<u64>,
+    /// Work this copy is on, with its chat and when it began.
+    acting: HashMap<String, (String, u64)>,
+    /// When each piece of shared work was first and last asked about here.
+    asked: HashMap<String, (u64, u64)>,
+}
+
+/// Where the notes go.
+pub struct Place {
+    pub bundle: PathBuf,
+    pub remote: String,
+    pub machine: String,
+    pub name: String,
+}
+
+impl Place {
+    /// This machine's place among the copies of the agent in `bundle`, when its bundle is synced.
+    pub fn of(bundle: &Path) -> Option<Self> {
+        let agent = std::fs::read_to_string(bundle.join("agent.json")).ok()?;
+        let agent: Value = serde_json::from_str(&agent).ok()?;
+        if agent["sync"]["enabled"] != true {
+            return None;
+        }
+        let remote = agent["sync"]["remote"].as_str().unwrap_or("origin");
+        let config = std::fs::read_to_string(bundle.join(".git/config")).ok()?;
+        if !remote.contains(['/', ':']) && !config.contains(&format!("[remote \"{remote}\"]")) {
+            return None;
+        }
+        let machine = ouro_core::turn::local_machine_id().ok()?;
+        Some(Self {
+            bundle: bundle.to_path_buf(),
+            remote: remote.into(),
+            name: ouro_core::turn::read_local_machine_name()
+                .unwrap_or_else(|| ouro_core::turn::local_host_id().into()),
+            machine,
+        })
+    }
+
+    /// The notes' own repository: the bundle's would fill with old notes.
+    fn repo(&self) -> PathBuf {
+        self.bundle.join("state/copies.git")
+    }
+}
+
+pub struct Copies {
+    place: Place,
+    store: ArcStore,
+    clock: Arc<dyn Clock>,
+    here: Box<dyn Fn() -> Here + Send + Sync>,
+    state: Mutex<State>,
+    /// Held while git runs, so two never do at once.
+    git: Mutex<()>,
+    stop: AtomicBool,
+    kicked: (Mutex<bool>, Condvar),
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// One machine may write a chat `iMessage;-;+1555…` where another writes `any;-;+1555…`.
+fn same_chat(chat: &str) -> &str {
+    chat.rsplit(';').next().unwrap_or(chat)
+}
+
+/// Where `machine` stands in the fixed order of copies for `chat`: lowest first.
+fn place_in_line(machine: &str, chat: &str) -> [u8; 32] {
+    Sha256::digest(format!("{}\n{machine}", same_chat(chat))).into()
+}
+
+/// The key of the run of task `id` due at `at_ms`.
+pub fn task_run(id: &str, at_ms: u64) -> String {
+    format!("scheduled:{id}:{at_ms}")
+}
+
+/// Which of two copies' accounts of one task is the later.
+fn how_far(t: &ScheduledTask) -> (bool, Option<u64>, bool, Option<u64>) {
+    (
+        t.status == "cancelled",
+        t.last_run_ms,
+        !t.enabled,
+        t.next_run_ms,
+    )
+}
+
+/// The key the copies share.
+fn key(bundle: &Path) -> Option<XChaCha20Poly1305> {
+    let text = std::fs::read_to_string(bundle.join("state/copies.key")).ok()?;
+    XChaCha20Poly1305::new_from_slice(&BASE64.decode(text.trim()).ok()?).ok()
+}
+
+/// Makes the key, unless this machine has one.
+fn make_key(bundle: &Path) -> std::io::Result<()> {
+    use std::io::Write;
+    let path = bundle.join("state/copies.key");
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = match options.open(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+        file => file?,
+    };
+    let mut bytes = [0; 32];
+    getrandom::fill(&mut bytes).map_err(|e| std::io::Error::other(e.to_string()))?;
+    writeln!(file, "{}", BASE64.encode(bytes))
+}
+
+fn seal(note: &Note, key: &XChaCha20Poly1305) -> Option<String> {
+    let mut sealed = vec![0; 24];
+    getrandom::fill(&mut sealed).ok()?;
+    let text = serde_json::to_vec(note).ok()?;
+    let text = key.encrypt(XNonce::from_slice(&sealed), text.as_slice());
+    sealed.extend(text.ok()?);
+    Some(BASE64.encode(sealed))
+}
+
+fn unseal(line: &str, key: &XChaCha20Poly1305) -> Option<Note> {
+    let sealed = BASE64.decode(line).ok()?;
+    let (nonce, text) = sealed.split_at_checked(24)?;
+    let text = key.decrypt(XNonce::from_slice(nonce), text).ok()?;
+    serde_json::from_slice(&text).ok()
+}
+
+/// Machines whose note can't be read, with when each wrote it.
+type Unread = Vec<(String, u64)>;
+
+/// Every copy's note as last fetched, and the machines whose note can't be read, with when it
+/// was written.
+fn read_notes(place: &Place) -> Option<(Vec<Note>, Unread)> {
+    let mut c = git_in(&place.repo());
+    c.args(["--git-dir=.", "for-each-ref"]);
+    c.arg("--format=%(refname) %(committerdate:unix) %(contents:subject)");
+    c.arg(REFS);
+    let said = run_until(c, None, GIT_LIMIT, &AtomicBool::new(false)).ok()?;
+    let key = key(&place.bundle);
+    let (mut notes, mut unread) = (Vec::new(), Vec::new());
+    for line in said.lines() {
+        let mut parts = line.splitn(3, ' ');
+        let machine = parts.next()?.trim_start_matches(REFS);
+        let at: u64 = parts.next()?.parse().ok()?;
+        let note = key.as_ref().and_then(|k| unseal(parts.next()?, k));
+        match note.filter(|n| n.machine == machine) {
+            Some(note) => notes.push(note),
+            None => unread.push((machine.to_string(), at * 1_000)),
+        }
+    }
+    Some((notes, unread))
+}
+
+impl Copies {
+    pub fn new(
+        place: Place,
+        store: ArcStore,
+        clock: Arc<dyn Clock>,
+        here: Box<dyn Fn() -> Here + Send + Sync>,
+    ) -> Self {
+        let state = State {
+            settle_until: clock.now_ms() + SETTLE,
+            ..State::default()
+        };
+        Self {
+            place,
+            store,
+            clock,
+            here,
+            state: Mutex::new(state),
+            git: Mutex::new(()),
+            stop: AtomicBool::new(false),
+            kicked: (Mutex::new(false), Condvar::new()),
+        }
+    }
+
+    fn git(&self, args: &[&str], stdin: Option<&str>) -> Result<String, String> {
+        let mut c = git_in(&self.place.repo());
+        c.args(["-c", "user.name=ouro", "-c", "user.email=ouro@localhost"]);
+        // The bundle's own settings say how to reach and sign in to its remote, and which address
+        // it takes commits from.
+        let config = self.place.bundle.join(".git/config");
+        c.arg("-c")
+            .arg(format!("include.path={}", config.display()));
+        c.args(["-c", "core.bare=true", "--git-dir=."]);
+        c.args(args);
+        run_until(c, stdin, GIT_LIMIT, &self.stop).map(|s| s.trim().to_string())
+    }
+
+    /// Makes the notes' repository.
+    fn open(&self) -> Result<(), String> {
+        // The key must never reach git.
+        ouro_arc::assert_state_ignored(&self.place.bundle).map_err(|e| e.to_string())?;
+        let _git = lock(&self.git);
+        let repo = self.place.repo();
+        if !repo.join("HEAD").exists() {
+            std::fs::create_dir_all(&repo).map_err(|e| e.to_string())?;
+            self.git(&["init", "-q", "--bare"], None)?;
+        }
+        make_key(&self.place.bundle).map_err(|e| e.to_string())
+    }
+
+    /// This copy's note as things stand.
+    fn note(&self, now: u64, stopped: bool) -> Result<Note, String> {
+        // Taken before the store is read: work that ends in between still reads as going on.
+        let mut acting = lock(&self.state).acting.clone();
+        let since = now.saturating_sub(NOTE_WINDOW);
+        let store = &self.store;
+        let err = |e: ouro_arc::ArcError| e.to_string();
+        let mut ended = Vec::new();
+        let mut turns = store.recent_turns(since, NOTE_TURNS).map_err(err)?;
+        let acted_ms = turns.iter().filter_map(|t| t.started_ms).max();
+        for turn in &mut turns {
+            let Some((_, began)) = acting.remove(&turn.key) else {
+                continue;
+            };
+            if turn.state == "queued" {
+                turn.state = "running".into();
+                turn.started_ms = Some(began);
+            } else if turn.state != "running" {
+                ended.push(turn.key.clone());
+            }
+        }
+        for key in acting.keys() {
+            // An old message, answered late: its turn is in the store, not in the note.
+            let turn = store.turn_attempt(key).map_err(err)?;
+            if turn.is_some_and(|t| t.attempts > 0 && t.status != ouro_arc::TurnStatus::Running) {
+                ended.push(key.clone());
+            }
+        }
+        acting.retain(|key, _| !ended.contains(key));
+        turns.extend(acting.into_iter().map(|(key, (chat, began))| RecentTurn {
+            key,
+            chat,
+            started_ms: Some(began),
+            state: "running".into(),
+            trail: 0,
+        }));
+        let here = (self.here)();
+        for turn in turns.iter_mut().filter(|t| t.state == "running") {
+            if let Some(session) = here.sessions.get(&turn.key) {
+                let kept = store.session_history_blob_with_generation(session);
+                turn.trail = kept.map_err(err)?.map_or(0, |h| h.generation);
+            }
+        }
+        let mut receipts = store.list_habit_receipts(None).map_err(err)?;
+        receipts.retain(|r| r.kind == "habit" && r.ran_at_ms >= since);
+        for r in &mut receipts {
+            r.summary.clear();
+        }
+        let mut tasks = store.list_scheduled_tasks().map_err(err)?;
+        // A monitor watches a job on its own machine.
+        tasks.retain(|t| crate::heart::monitors::of(store, &t.id).is_none());
+        // Until the task is settled, how its run ended is not the last word on it.
+        for t in tasks.iter().filter(|t| t.status == "running") {
+            let mut runs = turns.iter_mut();
+            if let Some(run) = runs.find(|r| r.chat == format!("scheduled:{}", t.id)) {
+                run.state = "running".into();
+            }
+        }
+        {
+            let mut state = lock(&self.state);
+            // One that ended or was cancelled is told while another copy still has it open.
+            tasks.retain(|t| {
+                let mut theirs = state.peers.values().flat_map(|p| &p.note.tasks);
+                matches!(t.status.as_str(), "active" | "running")
+                    || t.status != "interrupted"
+                        && theirs.any(|o| o.id == t.id && how_far(o) < how_far(t))
+            });
+            for key in ended {
+                state.acting.remove(&key);
+            }
+        }
+        Ok(Note {
+            machine: self.place.machine.clone(),
+            name: self.place.name.clone(),
+            at_ms: now,
+            acted_ms,
+            stopped,
+            senses: here.senses,
+            asking: here.asking,
+            turns,
+            receipts,
+            tasks,
+        })
+    }
+
+    /// Publishes this copy's note.
+    fn publish(&self, stopped: bool) -> Result<(), String> {
+        let _git = lock(&self.git);
+        let now = self.clock.now_ms();
+        let note = self.note(now, stopped)?;
+        let key = key(&self.place.bundle).ok_or("state/copies.key can't be read")?;
+        let text = seal(&note, &key).ok_or("the note can't be encrypted")?;
+        let tree = self.git(&["mktree"], Some(""))?;
+        let commit = self.git(&["commit-tree", &tree, "-F", "-"], Some(&text))?;
+        let to = format!("+{commit}:{REFS}{}", self.place.machine);
+        self.git(&["push", "-q", &self.place.remote, &to], None)?;
+        let tidy = {
+            let mut state = lock(&self.state);
+            state.noted_ms = now;
+            state.notes += 1;
+            state.notes % TIDY_EVERY == 1
+        };
+        if tidy {
+            let _ = self.git(&["gc", "-q", "--prune=now"], None);
+        }
+        Ok(())
+    }
+
+    /// Reads the other copies' notes, and takes in the habit runs they tell of.
+    fn read(&self) -> Result<(), String> {
+        let _git = lock(&self.git);
+        let from = self.clock.now_ms();
+        let refs = format!("+{REFS}*:{REFS}*");
+        let fetched = self.git(
+            &[
+                "fetch",
+                "-q",
+                "--prune",
+                "--no-tags",
+                &self.place.remote,
+                &refs,
+            ],
+            None,
+        );
+        // Offline, what was last read still says who is around.
+        let notes = read_notes(&self.place).unwrap_or_default().0;
+        let now = self.clock.now_ms();
+        let mut receipts = Vec::new();
+        let mut state = lock(&self.state);
+        let known_here = notes.iter().any(|n| n.machine == self.place.machine);
+        for note in notes {
+            if note.machine == self.place.machine {
+                continue;
+            }
+            receipts.extend(note.receipts.iter().cloned());
+            match state.peers.get_mut(&note.machine) {
+                Some(peer) if peer.note.at_ms == note.at_ms => {}
+                Some(peer) => {
+                    *peer = Peer::new(note, now, &peer.trails);
+                }
+                None => {
+                    let moved_ms = now.min(note.at_ms);
+                    let peer = Peer::new(note, moved_ms, &HashMap::new());
+                    state.peers.insert(peer.note.machine.clone(), peer);
+                }
+            }
+        }
+        let others = state.heard_within(now, FORGOTTEN);
+        if known_here && !others && state.noted_ms == 0 {
+            state.settle_until = 0;
+        }
+        if fetched.is_ok() {
+            // Back from sleep or an outage: the others may be back only now too.
+            if others && from.saturating_sub(state.read_ms) >= SILENT {
+                state.settle_until = now + SETTLE;
+            }
+            state.read_ms = from;
+            state.blind_since = None;
+        } else {
+            state.blind_since = state.blind_since.or(Some(now));
+        }
+        drop(state);
+        for r in receipts {
+            if self
+                .store
+                .get_record(ouro_arc::KIND_HABIT_RECEIPTS, &r.id)
+                .is_ok_and(|known| known.is_none())
+            {
+                let _ = self.store.record_habit_receipt(&r);
+            }
+        }
+        fetched.map(|_| ())
+    }
+
+    /// Whether this copy runs the due habit `id` now. When it does, [`Self::habit_ended`] says
+    /// so once the run is on record.
+    pub fn runs_habit(&self, id: &str) -> bool {
+        let key = format!("habit:{id}");
+        self.say(&key, &key, None) == Say::Act
+    }
+
+    pub fn habit_ended(&self, id: &str) {
+        self.ended(&format!("habit:{id}"));
+    }
+
+    /// Work begun with [`Say::Act`] whose end the store doesn't show has ended.
+    fn ended(&self, key: &str) {
+        lock(&self.state).acting.remove(key);
+        self.kick();
+    }
+
+    /// Whether another copy finished the run `key` ([`task_run`]).
+    pub fn ran(&self, key: &str) -> bool {
+        self.done(key)
+    }
+
+    /// Has the note go out now.
+    fn kick(&self) {
+        *lock(&self.kicked.0) = true;
+        self.kicked.1.notify_all();
+    }
+
+    /// Brings this copy's tasks up to date with what the others say of them.
+    pub fn take_in_tasks(&self) -> ouro_arc::Result<()> {
+        let theirs: Vec<ScheduledTask> = {
+            let state = lock(&self.state);
+            let mut theirs = Vec::new();
+            for note in state.peers.values().map(|p| &p.note) {
+                for task in &note.tasks {
+                    let mut task = task.clone();
+                    if task.status == "running" {
+                        // The run may not end, so it is known here as still to do.
+                        let session = format!("scheduled:{}", task.id);
+                        let run = note.turns.iter().find(|t| t.chat == session);
+                        let due = run.and_then(|t| t.key.rsplit(':').next()?.parse().ok());
+                        task.next_run_ms = due.or(task.last_run_ms);
+                        task.last_run_ms = None;
+                        task.enabled = true;
+                        task.status = "active".into();
+                    }
+                    task.claim_token = None;
+                    task.claimed_at_ms = None;
+                    theirs.push(task);
+                }
+            }
+            theirs
+        };
+        for task in theirs {
+            match self.store.get_scheduled_task(&task.id)? {
+                Some(known) => {
+                    if known.body.status != "running" && how_far(&task) > how_far(&known.body) {
+                        let (id, gen_) = (&known.id, known.generation);
+                        let body = serde_json::to_value(&task)?;
+                        self.store
+                            .cas_update(KIND_SCHEDULED_TASKS, id, gen_, &body)?;
+                    }
+                }
+                None => {
+                    self.store.create_scheduled_task(&task)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The due tasks to leave for now, asked before each run: all but the first that is this
+    /// copy's to run.
+    pub fn tasks_to_leave(&self) -> ouro_arc::Result<Vec<String>> {
+        let mut leave = Vec::new();
+        if self.alone() {
+            return Ok(leave);
+        }
+        let now = self.clock.now_ms();
+        let mut on = None;
+        for task in self.store.list_scheduled_tasks()? {
+            let due = task.next_run_ms.filter(|at| *at <= now);
+            let Some(due) = due.filter(|_| task.enabled && task.status == "active") else {
+                continue;
+            };
+            if crate::heart::monitors::of(&self.store, &task.id).is_some() {
+                continue;
+            }
+            let key = task_run(&task.id, due);
+            let chat = format!("scheduled:{}", task.id);
+            if on.is_some() || self.say(&key, &chat, None) == Say::Wait {
+                leave.push(task.id);
+            } else {
+                on = Some(key);
+            }
+        }
+        // One this copy was to run and that is no longer due.
+        let mut state = lock(&self.state);
+        state
+            .acting
+            .retain(|key, _| !key.starts_with("scheduled:") || on.as_ref() == Some(key));
+        Ok(leave)
+    }
+
+    /// Publishes and reads until stopped, then says goodbye.
+    fn run(&self) {
+        while !self.stop.load(Ordering::SeqCst) {
+            self.beat();
+            let wait = if self.alone() { LONE_LOOK } else { BEAT };
+            let guard = lock(&self.kicked.0);
+            let (mut kicked, _) = self
+                .kicked
+                .1
+                .wait_timeout_while(guard, Duration::from_millis(wait), |kicked| {
+                    !*kicked && !self.stop.load(Ordering::SeqCst)
+                })
+                .unwrap_or_else(PoisonError::into_inner);
+            *kicked = false;
+        }
+        let reached = lock(&self.state).blind_since.is_none();
+        if reached {
+            self.stop.store(false, Ordering::SeqCst);
+            let _ = self.publish(true);
+        }
+    }
+
+    /// One round. This copy speaks before it listens, so of two copies that start together at
+    /// least one hears the other.
+    pub fn beat(&self) {
+        let first = lock(&self.state).noted_ms == 0;
+        if first {
+            if self.open().is_err() {
+                return;
+            }
+            // Whether this machine was here before shows only until its first note.
+            let _ = self.read();
+        }
+        let noted = lock(&self.state).noted_ms;
+        if first || !self.alone() || self.clock.now_ms().saturating_sub(noted) >= LONE_NOTE {
+            let _ = self.publish(false);
+        }
+        let alone = self.alone();
+        let _ = self.read();
+        if alone && !self.alone() {
+            // Company, new or back: it must hear what happened before it starts to act.
+            let _ = self.publish(false);
+        }
+    }
+
+    /// Runs the beats on a thread of their own until the handle is dropped.
+    pub fn start(self: &Arc<Self>) -> Beating {
+        let copies = Arc::clone(self);
+        Beating {
+            thread: std::thread::Builder::new()
+                .name("ouro-copies".into())
+                .spawn(move || copies.run())
+                .ok(),
+            copies: Arc::clone(self),
+        }
+    }
+}
+
+/// Has the agent's copies on other machines and this one know of each other, when its bundle is
+/// synced.
+pub fn meet(daemon: &Arc<Daemon>, host: Option<&Arc<Host>>) -> Option<Beating> {
+    let place = Place::of(daemon.bundle().root())?;
+    let senses: Vec<String> = daemon.bundle().agent.senses.keys().cloned().collect();
+    let connected = host.map(Arc::downgrade);
+    let bundle = daemon.bundle().root().to_path_buf();
+    let copies = Arc::new(Copies::new(
+        place,
+        daemon.arc_store().ok()?,
+        daemon.clock(),
+        Box::new(move || {
+            let host = connected.as_ref().and_then(std::sync::Weak::upgrade);
+            host.map_or_else(Here::default, |host| {
+                let mut here = Here::of(&host);
+                here.senses.clone_from(&senses);
+                here.senses.retain(|s| host.is_connected(s));
+                for session in here.sessions.values_mut() {
+                    *session = canonical_session(&bundle, session).into_owned();
+                }
+                here
+            })
+        }),
+    ));
+    daemon.set_copies(Arc::clone(&copies));
+    if let Some(host) = host {
+        host.set_copies(copies.clone());
+    }
+    Some(copies.start())
+}
+
+/// The running beats; dropping it stops them after a last note.
+pub struct Beating {
+    copies: Arc<Copies>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Beating {
+    fn drop(&mut self) {
+        self.copies.stop.store(true, Ordering::SeqCst);
+        self.copies.kick();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl OtherCopies for Copies {
+    fn alone(&self) -> bool {
+        let now = self.clock.now_ms();
+        let state = lock(&self.state);
+        // A machine that slept, or can't read the others, doesn't know.
+        now >= state.settle_until
+            && now.saturating_sub(state.read_ms) < SILENT
+            && !state.heard_within(now, GONE)
+    }
+
+    fn done(&self, key: &str) -> bool {
+        let state = lock(&self.state);
+        state.peers.values().any(|p| {
+            let mut turns = p.note.turns.iter();
+            turns.any(|t| t.key == key && t.state == "done")
+        })
+    }
+
+    fn say(&self, key: &str, chat: &str, sense: Option<&str>) -> Say {
+        if self.done(key) {
+            return Say::Done;
+        }
+        let now = self.clock.now_ms();
+        let asking = sense.is_some() && {
+            let here = (self.here)().asking;
+            here.iter().any(|c| same_chat(c) == same_chat(chat))
+        };
+        let mut state = lock(&self.state);
+        if state.acting.contains_key(key) {
+            return Say::Act;
+        }
+        // Work asked about long ago is asked about afresh.
+        state
+            .asked
+            .retain(|_, (_, last)| now.saturating_sub(*last) < 2 * MINUTE);
+        let first = {
+            let asked = state.asked.entry(key.into()).or_insert((now, now));
+            asked.1 = now;
+            asked.0
+        };
+        if state.unsure(now) {
+            // Its turn to act is counted from when it can tell.
+            state.asked.insert(key.into(), (now, now));
+            return Say::Wait;
+        }
+        let own = place_in_line(&self.place.machine, chat);
+        let (mut ahead, mut on_it) = (0, false);
+        for peer in state.peers.values().filter(|p| p.alive(now)) {
+            match peer.still(chat, now) {
+                Some(still) if still < SILENT => on_it = true,
+                // It hangs, so it is no reason to wait.
+                Some(_) => continue,
+                None => {}
+            }
+            let has = |asking: &[String]| asking.iter().any(|c| same_chat(c) == same_chat(chat));
+            // The word on an approval goes to the copy that asked for it.
+            let before = match (has(&peer.note.asking), asking) {
+                (true, false) => true,
+                (false, true) => false,
+                _ => {
+                    place_in_line(&peer.note.machine, chat) < own
+                        && sense.is_none_or(|s| peer.note.senses.iter().any(|has| has == s))
+                }
+            };
+            ahead += u64::from(before);
+        }
+        if on_it {
+            // Should it stop before it is done, the wait begins there.
+            state.asked.insert(key.into(), (now, now));
+            return Say::Wait;
+        }
+        if now.saturating_sub(first) < ahead * TURN_TO_ACT {
+            return Say::Wait;
+        }
+        // The first in line answers a person at once. Any other work can wait for a fresh look:
+        // another copy may have done it while this one was busy.
+        let look = ahead > 0 || (sense.is_none() && state.heard_within(now, SILENT));
+        if look && state.read_ms < first + ahead * TURN_TO_ACT {
+            drop(state);
+            self.kick();
+            return Say::Wait;
+        }
+        state.asked.remove(key);
+        state.acting.insert(key.into(), (chat.into(), now));
+        drop(state);
+        self.kick();
+        Say::Act
+    }
+
+    fn nobody_on(&self, key: &str, since_ms: u64) -> bool {
+        let now = self.clock.now_ms();
+        let state = lock(&self.state);
+        let mut others = state.peers.values().filter(|p| p.alive(now));
+        others.all(|p| p.moved_ms >= since_ms + BEAT && !p.trails.contains_key(key))
+    }
+}
+
+/// Which copies of the agent are alive, from their notes, for doctor. `None` when it never had
+/// another one.
+pub fn report(bundle: &Path, now: u64) -> Option<Value> {
+    let place = Place::of(bundle)?;
+    let (mut notes, mut unread) = read_notes(&place)?;
+    unread.retain(|(m, at)| *m != place.machine && now.saturating_sub(*at) < FORGOTTEN);
+    notes.retain(|n| n.machine == place.machine || now.saturating_sub(n.at_ms) < FORGOTTEN);
+    let ago = |at: u64| now.saturating_sub(at) / 1000;
+    let mut copies: Vec<Value> = notes
+        .iter()
+        .map(|n| {
+            let here = n.machine == place.machine;
+            // One on its own writes seldom.
+            let late = SILENT + if here { LONE_NOTE } else { 2 * MINUTE };
+            json!({
+                "machine": n.machine,
+                "name": n.name,
+                "here": here,
+                "alive": !n.stopped && now.saturating_sub(n.at_ms) < late,
+                "stopped": n.stopped,
+                "seen_s_ago": ago(n.at_ms),
+                "acted_s_ago": n.acted_ms.map(ago),
+                "senses": n.senses,
+            })
+        })
+        .collect();
+    let others = !unread.is_empty() || notes.iter().any(|n| n.machine != place.machine);
+    copies.extend(unread.iter().map(|(machine, at)| {
+        json!({"machine": machine, "name": "another copy", "here": false, "unreadable": true,
+            "seen_s_ago": ago(*at)})
+    }));
+    others.then_some(json!(copies))
+}

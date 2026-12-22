@@ -818,6 +818,10 @@ impl SenseHandler for IMessageHandler {
         }
     }
 
+    fn answered(&self, conversation_id: &str, after_ms: u64) -> Result<bool, RpcError> {
+        self.api.sent_after(conversation_id, after_ms)
+    }
+
     /// Registers this sense's webhook with BlueBubbles again when it is missing, as it went
     /// missing when BlueBubbles kept posting to an old address.
     fn repair(&self) -> Result<String, RpcError> {

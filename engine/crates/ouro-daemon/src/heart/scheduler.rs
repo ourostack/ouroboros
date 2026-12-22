@@ -7,11 +7,9 @@
 //!
 //! Enforces every safety invariant before firing a turn:
 //! 1. Non-LLM `paused` control flag (`control_flags` `"paused"`) skips cleanly while paused.
-//! 2. `presence.owners.habits` prevents double-running recurring habits owned by another machine
-//!    while still allowing local one-shot user reminders to fire.
-//! 3. No daily count of turns limits what runs: a habit's cadence and a task's schedule set its
+//! 2. No daily count of turns limits what runs: a habit's cadence and a task's schedule set its
 //!    pace.
-//! 4. A run waits only for its own session (`scheduled:<id>`, `habit:<id>`), never for the chat
+//! 3. A run waits only for its own session (`scheduled:<id>`, `habit:<id>`), never for the chat
 //!    that made it or the one it writes to: a send there reaches a turn already running. Habits
 //!    run on a thread of their own, so none waits for a task's turn to end either.
 //!
@@ -67,8 +65,6 @@ const REMINDER_RETRY_BACKOFF_MS: [u64; 2] = [60_000, 300_000];
 pub struct SchedulerConfig {
     /// Wall-clock interval between background ticks (default 30s).
     pub tick_interval: Duration,
-    /// Optional explicit local machine ID override (defaults to `~/.ouro-cli/machine.json`).
-    pub local_machine_id: Option<String>,
     /// Maximum due tasks/habits run in a single tick so shutdown remains responsive.
     pub max_runs_per_tick: usize,
     /// Whether to run an initial tick immediately when the background thread starts.
@@ -79,7 +75,6 @@ impl Default for SchedulerConfig {
     fn default() -> Self {
         Self {
             tick_interval: DEFAULT_SCHEDULER_TICK,
-            local_machine_id: None,
             max_runs_per_tick: DEFAULT_MAX_RUNS_PER_TICK,
             run_on_start: true,
         }
@@ -90,7 +85,6 @@ impl Default for SchedulerConfig {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TickReport {
     pub skipped_paused: bool,
-    pub skipped_not_owner: bool,
     pub tasks_ran: Vec<String>,
     pub habits_ran: Vec<String>,
     pub skipped_session_busy: usize,
@@ -515,7 +509,6 @@ pub struct BackgroundScheduler {
     reconciled: AtomicBool,
     /// When the last `state/` sweep ran ([`crate::heart::upkeep`]), in ms; 0 before the first.
     swept_at_ms: AtomicU64,
-    ownership_logged: AtomicBool,
 }
 
 impl BackgroundScheduler {
@@ -543,7 +536,6 @@ impl BackgroundScheduler {
             events: None,
             reconciled: AtomicBool::new(false),
             swept_at_ms: AtomicU64::new(0),
-            ownership_logged: AtomicBool::new(false),
         }
     }
 
@@ -560,13 +552,6 @@ impl BackgroundScheduler {
         if let Some(bus) = &self.events {
             bus.publish(event_type, payload, now_ms);
         }
-    }
-
-    fn resolve_local_machine_id(&self) -> Option<String> {
-        self.config
-            .local_machine_id
-            .clone()
-            .or_else(ouro_core::turn::read_local_machine_id)
     }
 
     /// Reloads the bundle, then says whether the habit listed as `rec` is still in the store
@@ -706,27 +691,6 @@ impl BackgroundScheduler {
         }
     }
 
-    /// Whether this machine runs the recurring work: `presence.owners.habits` names one machine.
-    fn owns_habits(&self, now_ms: u64, report: &mut TickReport) -> bool {
-        let habits_owner = self.daemon.bundle().agent.presence.habits_owner();
-        let local_machine = self.resolve_local_machine_id();
-        let owns_habits = match habits_owner {
-            None => true,
-            Some(owner) => local_machine.as_deref() == Some(owner),
-        };
-        if !owns_habits {
-            report.skipped_not_owner = true;
-            if !self.ownership_logged.swap(true, Ordering::SeqCst) {
-                self.emit(
-                    TelemetryEvent::new("scheduler", "habits_owned_elsewhere", Level::Info, now_ms)
-                        .attr("owner_machine_id", habits_owner.unwrap_or_default())
-                        .attr("local_machine_id", local_machine.as_deref().unwrap_or("")),
-                );
-            }
-        }
-        owns_habits
-    }
-
     /// Runs the due scheduled tasks.
     fn run_tasks(&self, arc: &ArcStore, now_ms: u64, report: &mut TickReport) {
         // Reconcile any tasks left in `"running"` by a prior crashed process once per instance.
@@ -749,21 +713,34 @@ impl BackgroundScheduler {
             self.undo_quiet_hours(arc, now_ms, report);
         }
 
-        // Invariant 2: a recurring task runs only on the machine that owns habits.
-        let owns_habits = self.owns_habits(now_ms, report);
+        // Every copy of the agent has its tasks: one of them runs each.
+        let copies = self.daemon.copies();
         let max_runs = self.config.max_runs_per_tick.max(1);
         let mut runs = 0usize;
-        let mut skipped_task_ids: Vec<String> = Vec::new();
+        let mut busy_task_ids: Vec<String> = Vec::new();
         while runs < max_runs {
             if self.daemon.is_paused() {
                 report.skipped_paused = true;
                 return;
             }
+            // Asked again before each run: the one before may have taken a while.
+            let mut skipped_task_ids = busy_task_ids.clone();
+            let left = copies.map_or(Ok(Vec::new()), |c| {
+                c.take_in_tasks()?;
+                c.tasks_to_leave()
+            });
+            match left {
+                Ok(ids) => skipped_task_ids.extend(ids),
+                Err(e) => {
+                    report.errors.push(e.to_string());
+                    return;
+                }
+            }
             let claim_token = format!("sched-{now_ms}-{}", random_hex(&OsRng, 4));
             let claimed = match arc.claim_due_scheduled_task(
                 now_ms,
                 &claim_token,
-                !owns_habits,
+                false,
                 &skipped_task_ids,
             ) {
                 Ok(Some(c)) => c,
@@ -776,6 +753,12 @@ impl BackgroundScheduler {
 
             let run_session = format!("scheduled:{}", claimed.task.id);
             let occurrence_ms = claimed.previous_next_run_ms.unwrap_or(now_ms);
+            let run_key = crate::heart::copies::task_run(&claimed.task.id, occurrence_ms);
+            if copies.is_some_and(|c| c.ran(&run_key)) {
+                let done = arc.complete_scheduled_task(&claimed.task.id, &claim_token, "completed");
+                report.errors.extend(done.err().map(|e| e.to_string()));
+                continue;
+            }
             let target = reminder_target(&claimed.task)
                 .map(|(sense, conv)| (sense.to_string(), conv.to_string()));
             let monitor = crate::heart::monitors::of(arc, &claimed.task.id);
@@ -816,7 +799,7 @@ impl BackgroundScheduler {
             req.lane = scheduler_lane(&self.daemon);
             req.trust = resolve_task_trust(&claimed.task);
             req.transport = Some("scheduler".into());
-            req.inbound_key = Some(format!("scheduled:{}:{occurrence_ms}", claimed.task.id));
+            req.inbound_key = Some(run_key);
 
             let (mut outcome_str, steps, mut summary, paid_turn, delivered, waiting_on) = match self
                 .daemon
@@ -836,7 +819,7 @@ impl BackgroundScheduler {
                 // Invariant 4: the run's own session is still in a turn.
                 Ok(None) => {
                     let _ = arc.release_scheduled_task_claim(&claimed);
-                    skipped_task_ids.push(claimed.task.id.clone());
+                    busy_task_ids.push(claimed.task.id.clone());
                     report.skipped_session_busy += 1;
                     self.emit(
                         TelemetryEvent::new("scheduler", "session_busy", Level::Debug, now_ms)
@@ -1074,11 +1057,10 @@ impl BackgroundScheduler {
         }
     }
 
-    /// Runs the due habits, only on the machine that owns them.
+    /// Runs the due habits.
     fn run_habits(&self, arc: &ArcStore, now_ms: u64, report: &mut TickReport) {
-        if !self.owns_habits(now_ms, report) {
-            return;
-        }
+        // Every copy of the agent has the same habits: one of them runs each.
+        let copies = self.daemon.copies();
         let max_runs = self.config.max_runs_per_tick.max(1);
         let mut runs = 0usize;
         let habit_records = match arc.list(KIND_HABITS) {
@@ -1151,6 +1133,19 @@ impl BackgroundScheduler {
                 continue;
             }
 
+            // Every copy of the agent has the same habits: one of them runs each.
+            if let Some(copies) = copies {
+                if !copies.runs_habit(&rec.id) {
+                    continue;
+                }
+                // Asking may have brought word that another copy just ran it.
+                let due = arc.habit_due(&rec, now_ms).next_ms;
+                if due.is_none_or(|at| at > now_ms) {
+                    copies.habit_ended(&rec.id);
+                    continue;
+                }
+            }
+
             let title = rec
                 .body
                 .get("title")
@@ -1166,9 +1161,12 @@ impl BackgroundScheduler {
             let prompt =
                 build_habit_prompt(&rec.id, &title, due.rhythm().as_deref(), &body, now_ms);
             let inbound_key = format!("habit:{}:{due_ms}", rec.id);
-            if let Some(completed) =
-                self.run_habit_turn(arc, &rec.id, &title, &prompt, trust, inbound_key, report)
-            {
+            let ran =
+                self.run_habit_turn(arc, &rec.id, &title, &prompt, trust, inbound_key, report);
+            if let Some(copies) = copies {
+                copies.habit_ended(&rec.id);
+            }
+            if let Some(completed) = ran {
                 runs += 1;
                 if rec.id == "heartbeat"
                     && completed
@@ -1177,7 +1175,6 @@ impl BackgroundScheduler {
                     && self.habit_unchanged_since_listed(arc, &rec)
                     && !self.daemon.is_paused()
                     && scheduler_lane(&self.daemon) == LaneName::Inner
-                    && self.owns_habits(now_ms, report)
                 {
                     match crate::proprioception::inner::fix::dispatch(
                         &self.daemon,

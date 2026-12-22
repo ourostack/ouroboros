@@ -2613,6 +2613,7 @@ impl McpClientTools {
                 trust: Trust::Family,
                 approved: false,
                 subagent_depth: 0,
+                action_key: None,
             },
         );
         let parsed = serde_json::from_str::<Value>(&outcome.content);
@@ -2708,7 +2709,11 @@ impl ToolExecutor for McpClientTools {
                 ));
             }
         };
-        let lost = match first.client.call_tool(&contract.name, args.clone()) {
+        let lost = match first.client.call_tool_keyed(
+            &contract.name,
+            args.clone(),
+            ctx.action_key.as_deref(),
+        ) {
             Ok(result) => {
                 let note = first.restarted_because.map(|why| {
                     format!(
@@ -2768,7 +2773,7 @@ impl ToolExecutor for McpClientTools {
                 }
             },
         };
-        match second.client.call_tool(&again.name, args) {
+        match second.client.call_tool_keyed(&again.name, args, ctx.action_key.as_deref()) {
             Ok(result) => self.outcome(
                 &result,
                 Some(format!(

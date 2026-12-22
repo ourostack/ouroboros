@@ -116,21 +116,6 @@ impl Default for ContextSettings {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PresenceConfig {
-    pub owners: BTreeMap<String, String>,
-}
-
-impl PresenceConfig {
-    pub fn owner(&self, sense: &str) -> Option<&str> {
-        self.owners.get(sense).map(String::as_str)
-    }
-
-    pub fn habits_owner(&self) -> Option<&str> {
-        self.owner("habits")
-    }
-}
-
 /// Network scope opted into for `Trust::Family` shell turns via `agent.json` `"shell"`.
 /// Defaults to [`ShellNetworkMode::Deny`] (fail-closed).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -176,8 +161,6 @@ pub struct AgentConfig {
     /// Opt-in automatic provider fallback; `None` when absent or disabled.
     pub provider_fallback: Option<Value>,
     pub desks: BTreeMap<String, Value>,
-    /// Multi-machine sense/habit ownership roster (`presence.owners` in `agent.json`).
-    pub presence: PresenceConfig,
 }
 
 impl AgentConfig {
@@ -937,23 +920,6 @@ fn parse_phrases(root: &Map<String, Value>) -> BTreeMap<String, Vec<String>> {
         .unwrap_or_default()
 }
 
-fn parse_presence(root: &Map<String, Value>) -> PresenceConfig {
-    let mut owners = BTreeMap::new();
-    if let Some(obj) = root
-        .get("presence")
-        .and_then(Value::as_object)
-        .and_then(|p| p.get("owners"))
-        .and_then(Value::as_object)
-    {
-        for (sense, val) in obj {
-            if let Some(machine_id) = non_blank(Some(val)) {
-                owners.insert(sense.clone(), machine_id);
-            }
-        }
-    }
-    PresenceConfig { owners }
-}
-
 fn unquote(s: &str) -> String {
     let s = s.trim();
     for q in ['"', '\''] {
@@ -1106,7 +1072,6 @@ impl Bundle {
                 .and_then(Value::as_object)
                 .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
                 .unwrap_or_default(),
-            presence: parse_presence(&obj),
         };
         diagnostics.extend(agent_json_diagnostics(&obj, &name, &root));
         diagnostics.extend(unread_key_diagnostics(&obj));

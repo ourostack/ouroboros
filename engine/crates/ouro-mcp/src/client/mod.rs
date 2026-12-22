@@ -210,7 +210,7 @@ impl Client {
     }
 
     pub fn call_tool(&self, name: &str, arguments: Value) -> Result<ToolResult> {
-        self.call_tool_with(name, arguments, None)
+        self.call_tool_with(name, arguments, None, None)
     }
 
     pub fn call_tool_cancellable(
@@ -219,16 +219,31 @@ impl Client {
         arguments: Value,
         cancel: &CancelToken,
     ) -> Result<ToolResult> {
-        self.call_tool_with(name, arguments, Some(cancel))
+        self.call_tool_with(name, arguments, None, Some(cancel))
+    }
+
+    /// [`Self::call_tool`] with a key that is the same when the same action is asked for again,
+    /// so a server that keeps track can do it once.
+    pub fn call_tool_keyed(
+        &self,
+        name: &str,
+        arguments: Value,
+        key: Option<&str>,
+    ) -> Result<ToolResult> {
+        self.call_tool_with(name, arguments, key, None)
     }
 
     fn call_tool_with(
         &self,
         name: &str,
         arguments: Value,
+        key: Option<&str>,
         cancel: Option<&CancelToken>,
     ) -> Result<ToolResult> {
-        let params = json!({"name": name, "arguments": arguments});
+        let mut params = json!({"name": name, "arguments": arguments});
+        if let Some(key) = key {
+            params["_meta"] = json!({"bot.ouroboros/idempotency-key": key});
+        }
         decode(self.inner.request("tools/call", params, cancel)?)
     }
 

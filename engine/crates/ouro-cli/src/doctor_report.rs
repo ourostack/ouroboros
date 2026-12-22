@@ -64,6 +64,19 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: 
     }
     let status = crate::live_client_for(daemon.bundle().root())
         .and_then(|(_, c)| crate::live_status(&c).ok().or_else(|| c.health().ok()));
+    if let Some(mut copies) =
+        ouro_daemon::heart::copies::report(daemon.bundle().root(), daemon.clock().now_ms())
+    {
+        // Its last note outlives a daemon that died.
+        let here = copies.as_array_mut().into_iter().flatten();
+        for c in here.filter(|c| c["here"] == true && status.is_none()) {
+            c["alive"] = json!(false);
+        }
+        if !copies_line(&copies).ok {
+            data["ok"] = json!(false);
+        }
+        data["copies"] = copies;
+    }
     let github: crate::doctor_build::Github = &crate::doctor_build::gh_api;
     data["build"] = crate::doctor_build::report(status.as_ref(), live, probe.then_some(github));
     if data["build"]["ok"] == json!(false) {
@@ -236,6 +249,74 @@ fn sync_line(sync: &Value) -> Line {
     }
 }
 
+/// The `copies` line, for an agent that runs on several machines: when each was last heard from
+/// and last started a turn. A silent one is no fault, since the others do its work; it is red
+/// when this one can't tell the others what it does.
+fn copies_line(copies: &Value) -> Line {
+    let empty = Vec::new();
+    let ago = |s: &Value| {
+        let s = s.as_u64().unwrap_or(0);
+        match s {
+            0..60 => format!("{s} s ago"),
+            60..3_600 => format!("{} min ago", s / 60),
+            3_600..172_800 => format!("{} h ago", s / 3_600),
+            _ => format!("{} days ago", s / 86_400),
+        }
+    };
+    let known = copies.as_array().unwrap_or(&empty);
+    let mut lost = !known.is_empty() && known.iter().all(|c| c["here"] != true);
+    let mut unread = false;
+    let mut says: Vec<String> = Vec::new();
+    for c in known {
+        let (here, seen) = (c["here"] == true, ago(&c["seen_s_ago"]));
+        lost |= here && c["alive"] != true;
+        unread |= c["unreadable"] == true;
+        let state = if c["unreadable"] == true {
+            format!("wrote {seen}, and this copy can't read it")
+        } else if c["alive"] == true {
+            let acted = c["acted_s_ago"].is_u64().then(|| ago(&c["acted_s_ago"]));
+            acted.map_or("alive, no turn yet today".into(), |a| {
+                format!("alive, last turn {a}")
+            })
+        } else if c["stopped"] == true {
+            format!("stopped {seen}")
+        } else {
+            format!("last heard from {seen}")
+        };
+        let name = text(&c["name"]);
+        says.push(format!(
+            "{name}{}: {state}",
+            if here { " (here)" } else { "" }
+        ));
+    }
+    let says = says.join("; ");
+    if !lost && !unread {
+        return Line::green("copies", says);
+    }
+    let fix = if unread {
+        "copy `state/copies.key` in the bundle from the copy that ran first to the others; they use it at their next look, within a minute"
+    } else {
+        "start it with `ouro-v2 up`; if it runs, check that `git push` to the bundle's remote works from this machine"
+    };
+    Line {
+        area: "copies".into(),
+        ok: false,
+        says: format!(
+            "{says}. The copies can't all see what the others do, so work may be done twice"
+        ),
+        fix: Some(fix.into()),
+        actor: Some("agent-runnable".into()),
+        problem: Some(
+            if unread {
+                "copy_unreadable"
+            } else {
+                "copy_not_heard"
+            }
+            .into(),
+        ),
+    }
+}
+
 fn text(v: &Value) -> String {
     v.as_str().unwrap_or_default().to_string()
 }
@@ -350,6 +431,9 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
 
     if data["peers"].is_object() {
         out.push(peers_line(&data["peers"]));
+    }
+    if data["copies"].is_array() {
+        out.push(copies_line(&data["copies"]));
     }
 
     if data["sync"].is_object() {
@@ -664,6 +748,33 @@ mod tests {
         let printed = render("butler", &lines(&d));
         assert_eq!(printed[0], "butler: all green");
         assert_eq!(printed[3], "  bundle  green  loads cleanly");
+    }
+
+    #[test]
+    fn the_copies_line_is_red_only_when_this_one_is_not_heard() {
+        let mut d = data();
+        let here = json!({"name": "mini", "here": true, "alive": true, "stopped": false,
+            "seen_s_ago": 5, "acted_s_ago": 120});
+        d["copies"] = json!([
+            here,
+            {"name": "studio", "alive": true, "seen_s_ago": 9, "acted_s_ago": null},
+            {"name": "attic", "alive": false, "stopped": true, "seen_s_ago": 7_200},
+            {"name": "shed", "alive": false, "stopped": false, "seen_s_ago": 259_200},
+        ]);
+        let line = copies_line(&d["copies"]);
+        assert!(line.ok);
+        assert_eq!(
+            line.says,
+            "mini (here): alive, last turn 2 min ago; studio: alive, no turn yet today; \
+             attic: stopped 2 h ago; shed: last heard from 3 days ago"
+        );
+        assert!(lines(&d).iter().any(|l| l.area == "copies"));
+        d["copies"][0]["alive"] = json!(false);
+        let line = copies_line(&d["copies"]);
+        assert!(!line.ok && line.fix.unwrap().contains("ouro-v2 up"));
+        d["copies"] = json!([{"name": "x", "here": false, "unreadable": true, "seen_s_ago": 5}]);
+        let line = copies_line(&d["copies"]);
+        assert!(!line.ok && line.fix.unwrap().contains("copies.key"));
     }
 
     #[test]

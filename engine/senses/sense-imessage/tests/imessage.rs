@@ -1782,3 +1782,26 @@ fn an_app_message_without_its_archive_fetches_it_once_and_fails_open() {
             .contains("bb-pass")
     );
 }
+
+#[test]
+fn the_chat_shows_whether_the_agent_wrote_after_a_message() {
+    use ouro_sense_sdk::SenseHandler;
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let addr = server.server_addr().to_ip().unwrap();
+    std::thread::spawn(move || {
+        for req in server.incoming_requests() {
+            let data = json!([
+                {"isFromMe": false, "dateCreated": 900},
+                {"isFromMe": true, "dateCreated": 800, "associatedMessageGuid": "p:0/m1"},
+                {"isFromMe": true, "dateCreated": 500},
+            ]);
+            let body = json!({"status": 200, "data": data}).to_string();
+            let _ = req.respond(tiny_http::Response::from_string(body));
+        }
+    });
+    let handler = stream_handler(addr).unwrap();
+    let chat = "iMessage;-;+15550177777";
+    assert!(handler.answered(chat, 400).unwrap());
+    // Neither the person's own message nor a tapback is one.
+    assert!(!handler.answered(chat, 500).unwrap());
+}

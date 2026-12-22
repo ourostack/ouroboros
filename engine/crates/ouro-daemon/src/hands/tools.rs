@@ -76,7 +76,6 @@ pub struct RuntimeIntrospection {
     pub plugin_diagnostics: Vec<String>,
     pub skill_count: usize,
     pub skill_notes: Vec<String>,
-    pub habits_owner: Option<String>,
     pub habit_runner: HabitRunnerSlot,
 }
 
@@ -543,8 +542,13 @@ impl DaemonTools {
         let attachments = host
             .prepare_attachments(&files, &self.attachment_reads.scope())
             .map_err(|e| attachment_refusal(&e))?;
-        let idempotency_key =
-            self.send_message_key(&ctx.session_id, call_id, &to, text, &attachments);
+        let idempotency_key = self.send_message_key(
+            &ctx.session_id,
+            action_id(ctx, call_id),
+            &to,
+            text,
+            &attachments,
+        );
         // One voice per chat: a worker's message to a chat where a turn is running joins that
         // turn rather than landing beside its reply. With no turn there to take it, it is sent
         // directly below, never left to a turn that might fail. Files can't be handed over, so
@@ -663,7 +667,7 @@ impl DaemonTools {
         let key = self.call_key(
             "voice_call",
             &ctx.session_id,
-            call_id,
+            action_id(ctx, call_id),
             &format!("{to}\0{purpose}"),
         );
         let request = host
@@ -1079,6 +1083,12 @@ impl DaemonTools {
             .collect();
         json!({"query": query, "matches": matches, "truncated": truncated})
     }
+}
+
+/// What tells a repeat of this call: the key from what caused the turn, which another copy of
+/// the agent on the same message gets too, else the call's own id.
+fn action_id<'a>(ctx: &'a ToolContext, call_id: &'a str) -> &'a str {
+    ctx.action_key.as_deref().unwrap_or(call_id)
 }
 
 impl ToolExecutor for DaemonTools {
@@ -1649,7 +1659,6 @@ pub fn build_base_tools_with_credentials(
         Arc::clone(&spec.sandbox),
         jobs_dir,
     ));
-    let habits_owner = spec.runtime_info.habits_owner.clone();
     let habit_runner = spec.runtime_info.habit_runner.clone();
     let mut daemon_tools =
         DaemonTools::new(spec.bundle_root.to_path_buf(), Arc::clone(&spec.clock))
@@ -1663,7 +1672,6 @@ pub fn build_base_tools_with_credentials(
             .with_attachment_reads(spec.workspace_root, &spec.shell_config);
     let mut schedule_tools = ScheduleTools::new(Arc::clone(&spec.store), Arc::clone(&spec.clock))
         .with_redactor(Arc::clone(&spec.redactor))
-        .with_habits_owner(habits_owner)
         .with_runner_slot(habit_runner)
         .with_bundle_root(spec.bundle_root.to_path_buf());
     if let Some(hook) = spec.on_arc_write {

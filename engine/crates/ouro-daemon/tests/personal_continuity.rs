@@ -118,6 +118,7 @@ impl Harness {
                 trust: Trust::Family,
                 approved: false,
                 subagent_depth: 0,
+                action_key: None,
             },
         );
         if outcome.is_error {

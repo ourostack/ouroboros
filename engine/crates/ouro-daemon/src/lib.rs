@@ -638,6 +638,7 @@ pub struct Daemon {
     policy: PolicyEngine,
     /// Lazily opened so pure read operations (`inspect`, `status`, `doctor`) never create `state/`.
     state: OnceLock<Arc<SharedState>>,
+    copies: OnceLock<Arc<heart::copies::Copies>>,
     /// Serializes cold initialization of [`Self::state`] (and cold [`Self::open_arc_readonly`]
     /// checks) so concurrent callers inside one daemon open a single shared SQLite connection.
     state_init: Mutex<()>,
@@ -804,6 +805,11 @@ fn record_session_id(bundle_root: &Path, session: &str) -> std::result::Result<(
         return Err(e.to_string());
     }
     Ok(())
+}
+
+/// The one session `session` is kept under in `bundle`.
+pub(crate) fn canonical_session<'s>(bundle: &Path, session: &'s str) -> Cow<'s, str> {
+    recorded_session_id(bundle, session).map_or(Cow::Borrowed(session), Cow::Owned)
 }
 
 /// The canonical id of the session saved under file name `name`: the id recorded for it, when
@@ -1816,6 +1822,7 @@ impl Daemon {
             extra_tools: Vec::new(),
             policy: PolicyEngine::default(),
             state: OnceLock::new(),
+            copies: OnceLock::new(),
             state_init: Mutex::new(()),
             sense_host: Arc::clone(&sense_host),
             session_locks: Arc::new(Mutex::new(HashMap::new())),
@@ -2038,12 +2045,6 @@ impl Daemon {
             plugin_diagnostics: self.extensions().plugin_diagnostics.clone(),
             skill_count: self.extensions().skill_names().len(),
             skill_notes: self.extensions().skill_notes.clone(),
-            habits_owner: self
-                .bundle()
-                .agent
-                .presence
-                .habits_owner()
-                .map(str::to_string),
             habit_runner: self.habit_runner_slot.clone(),
         }
     }
@@ -2230,6 +2231,16 @@ impl Daemon {
         }
     }
 
+    /// The agent's other copies, when its bundle is synced.
+    pub fn copies(&self) -> Option<&heart::copies::Copies> {
+        self.copies.get().map(Arc::as_ref)
+    }
+
+    /// Tells the scheduler about the agent's other copies.
+    pub fn set_copies(&self, copies: Arc<heart::copies::Copies>) {
+        let _ = self.copies.set(copies);
+    }
+
     pub fn arc_store(&self) -> Result<ArcStore> {
         Ok((*self.ensure_state()?.arc).clone())
     }
@@ -2272,6 +2283,7 @@ impl Daemon {
             trust,
             approved: false,
             subagent_depth: 0,
+            action_key: None,
         };
         Ok(tools.execute(call, &ctx))
     }
@@ -3462,6 +3474,7 @@ impl Daemon {
             trust,
             approved: false,
             subagent_depth: 0,
+            action_key: None,
         };
         let spec = SubagentSpec {
             task: task.into(),
@@ -3491,10 +3504,7 @@ impl Daemon {
     /// id (`teams_x-1a2b3c4d` for `teams:x`). That name opens the same history, so it resolves
     /// here to the id its turns lock, record approvals and drain sends under.
     pub fn canonical_session<'s>(&self, session: &'s str) -> Cow<'s, str> {
-        match recorded_session_id(self.bundle().root(), session) {
-            Some(id) => Cow::Owned(id),
-            None => Cow::Borrowed(session),
-        }
+        canonical_session(self.bundle().root(), session)
     }
 
     /// `req` with its session under its canonical id.
@@ -4207,6 +4217,7 @@ impl Daemon {
             model,
         );
         cfg.trust = req.trust;
+        cfg.cause = req.inbound_key.as_deref().map(ouro_core::turn::Cause::new);
         let lane_cfg = self.running_agent().lane(req.lane);
         if let Some(mt) = lane_cfg.max_tokens {
             cfg.max_tokens = mt;
@@ -6427,6 +6438,7 @@ mod skill_usage_tests {
             trust: Trust::Family,
             approved: false,
             subagent_depth: 0,
+            action_key: None,
         };
         let load = |name: &str| ouro_core::ToolCall {
             id: "c1".into(),

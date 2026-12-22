@@ -1,0 +1,170 @@
+//! Messages that reach the agent on more than one machine.
+//!
+//! Most senses deliver a message to one machine, and the copy of the agent there answers it. The
+//! senses in [`HEARD_BY_EVERY_COPY`] read an account that several machines can be signed in to,
+//! so every copy hears the same message. Those are held here until this copy knows it is the one
+//! to answer: at once when it is alone or first in line, later when the copies ahead of it stay
+//! silent, never when another copy has answered.
+
+use super::*;
+
+/// Senses whose account several machines can read at once.
+const HEARD_BY_EVERY_COPY: [&str; 2] = ["imessage", "mail"];
+
+/// How often held messages are judged again.
+const JUDGE_EVERY: Duration = Duration::from_secs(2);
+
+/// How long an answer is held, at most, while a message newer than the question may be another
+/// copy's answer to it.
+const HELD_BACK: u64 = 180_000;
+
+/// What to do about work every copy of the agent sees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Say {
+    Act,
+    /// Another copy has it, or comes first: ask again shortly.
+    Wait,
+    /// Another copy did it.
+    Done,
+}
+
+/// What a copy of the agent knows of its other copies.
+pub trait Copies: Send + Sync {
+    /// Whether no other copy is around, so there is nothing to ask.
+    fn alone(&self) -> bool;
+    /// Whether another copy did the work `key`.
+    fn done(&self, key: &str) -> bool;
+    /// Who does the work `key` in `chat`. Once it is `Act`, the other copies are told this one
+    /// is on it. Only copies with `sense` connected come first.
+    fn say(&self, key: &str, chat: &str, sense: Option<&str>) -> Say;
+    /// Whether every other copy that is up has said since `since_ms` what it is on, and none is
+    /// on the work `key`.
+    fn nobody_on(&self, key: &str, since_ms: u64) -> bool;
+}
+
+impl Host {
+    /// Tells this host about the agent's other copies.
+    pub fn set_copies(&self, copies: Arc<dyn Copies>) {
+        let _ = self.inner.copies.set(copies);
+    }
+
+    /// Admits a job now, or holds it while another copy may be the one to answer it.
+    pub(super) fn enqueue(&self, job: Job) {
+        let held = self.inner.copies.get().filter(|copies| {
+            HEARD_BY_EVERY_COPY.contains(&job.sense_id.as_str())
+                && (!copies.alone() || !lock(&self.inner.held).is_empty())
+        });
+        let Some(copies) = held else {
+            return self.start(job);
+        };
+        let mut waiting = lock(&self.inner.held);
+        if waiting.iter().any(|held| held.key == job.key) {
+            return;
+        }
+        waiting.push(job);
+        if waiting.len() == 1 {
+            let (host, copies) = (self.clone(), Arc::clone(copies));
+            std::thread::spawn(move || host.judge_held(copies.as_ref()));
+        }
+    }
+
+    /// Judges the held messages in the order they came, until none is left.
+    fn judge_held(&self, copies: &dyn Copies) {
+        loop {
+            let round: Vec<Job> = lock(&self.inner.held).clone();
+            let mut chats_waiting = HashSet::new();
+            for job in round {
+                let chat = conv_key(&job.params.transport, &job.params.conversation_id);
+                let say = if chats_waiting.contains(&chat) {
+                    Say::Wait
+                } else {
+                    self.judge(copies, &job, &chat)
+                };
+                if say == Say::Wait {
+                    chats_waiting.insert(chat);
+                    continue;
+                }
+                if say == Say::Act {
+                    self.start(job.clone());
+                } else {
+                    let _ = self.inner.store.complete_turn(&job.key);
+                    self.emit(
+                        "answered_by_another_copy",
+                        Level::Info,
+                        &[("key", json!(job.key))],
+                    );
+                }
+                lock(&self.inner.held).retain(|held| held.key != job.key);
+            }
+            // Checked and left under one lock, so a message held now starts its own round.
+            if lock(&self.inner.held).is_empty() || self.inner.closed.load(Ordering::SeqCst) {
+                return;
+            }
+            std::thread::sleep(JUDGE_EVERY);
+        }
+    }
+
+    fn judge(&self, copies: &dyn Copies, job: &Job, chat: &str) -> Say {
+        let p = &job.params;
+        // What this copy failed to answer may have been answered by another one since.
+        let since = self.now().saturating_sub(owed::OWED_WINDOW_MS);
+        let owed = self
+            .inner
+            .store
+            .owed_in_chat(&p.transport, &p.conversation_id, since);
+        for m in owed.unwrap_or_default() {
+            if copies.done(&m.inbound_key) {
+                let _ = self.inner.store.settle_owed(&m.inbound_key, self.now());
+            }
+        }
+        copies.say(&job.key, chat, Some(&job.sense_id))
+    }
+
+    /// Whether another copy answered `job` while this one worked on it, asked just before the
+    /// answer goes out. Only that copy's word on this very message settles it. A newer message
+    /// from the agent in the chat may be the answer, sent moments ago, or something else: the
+    /// answer is held until the others have said, and no longer than [`HELD_BACK`]. A wrong guess
+    /// makes an answer late or double, never lost.
+    pub(super) fn answered_elsewhere(&self, job: &Job) -> bool {
+        let Some(copies) = self.inner.copies.get().filter(|copies| {
+            HEARD_BY_EVERY_COPY.contains(&job.sense_id.as_str())
+                && !owed::is_owed_replay(&job.key)
+                && !copies.alone()
+        }) else {
+            return false;
+        };
+        let p = &job.params;
+        let own = self.inner.store.last_sent(&p.conversation_id, p.sent_at);
+        let after = p.sent_at.max(own.ok().flatten().unwrap_or(0));
+        let began = self.now();
+        loop {
+            if copies.done(&job.key) {
+                self.emit(
+                    "answered_by_another_copy",
+                    Level::Info,
+                    &[("key", json!(job.key))],
+                );
+                return true;
+            }
+            if self.now().saturating_sub(began) >= HELD_BACK
+                || self.inner.closed.load(Ordering::SeqCst)
+                || copies.nobody_on(&job.key, began)
+                || !self.answered_in_chat(&job.sense_id, &p.conversation_id, after)
+            {
+                return false;
+            }
+            std::thread::sleep(JUDGE_EVERY);
+        }
+    }
+
+    /// Whether the chat shows a message from the agent after `after_ms`; `false` when the sense
+    /// can't tell.
+    fn answered_in_chat(&self, sense_id: &str, conversation_id: &str, after_ms: u64) -> bool {
+        let Ok(link) = self.link_for(sense_id) else {
+            return false;
+        };
+        let asked = json!({ "conversation_id": conversation_id, "after_ms": after_ms });
+        link.request(method::ANSWERED, &asked, PROBE_TIMEOUT)
+            .is_ok_and(|v| v["answered"] == json!(true))
+    }
+}

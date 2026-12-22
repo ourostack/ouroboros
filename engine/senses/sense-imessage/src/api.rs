@@ -382,6 +382,23 @@ impl BlueBubblesApi {
         })
     }
 
+    /// Whether the chat has a message sent from this account after `after_ms`, by any of its
+    /// machines (`GET api/v1/chat/<guid>/message`).
+    pub fn sent_after(&self, chat_guid: &str, after_ms: u64) -> Result<bool, RpcError> {
+        let path = format!("api/v1/chat/{}/message", encode_segment(chat_guid));
+        let url = format!(
+            "{}&after={after_ms}&sort=DESC&limit=50",
+            self.endpoint(&path)?
+        );
+        let body = handle_json_response(&path, self.agent.get(&url).call(), &self.password)?;
+        // A tapback names the message it is on: it is no answer.
+        Ok(body["data"].as_array().into_iter().flatten().any(|m| {
+            m["isFromMe"] == true
+                && m["associatedMessageGuid"].is_null()
+                && m["dateCreated"].as_u64().is_some_and(|at| at > after_ms)
+        }))
+    }
+
     /// An app message's archive, decoded to JSON (`GET api/v1/message/<guid>?with=payloadData`):
     /// webhooks leave it out.
     pub fn fetch_payload_data(&self, message_guid: &str) -> Result<Value, RpcError> {
