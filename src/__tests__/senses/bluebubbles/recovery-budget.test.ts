@@ -77,7 +77,6 @@ import {
   AUTONOMY_BUDGET_DEFAULT_POLICY,
   autonomyReceiptsDir,
   readAutonomyStormBreakers,
-  reserveAutonomyBudget,
 } from "../../../heart/autonomy-budget"
 import {
   buildBlueBubblesSemanticCapture,
@@ -159,85 +158,14 @@ describe("BlueBubbles recovery autonomy budget", () => {
     vi.useRealTimers()
   })
 
-  it("skips over-budget recovery before the provider path and leaves a receipt", async () => {
-    vi.useFakeTimers({ toFake: ["Date"] })
-    vi.setSystemTime(new Date("2026-07-09T17:00:00.000Z"))
-    const agentRoot = tempAgentRoot()
-    mockGetAgentRoot.mockReturnValue(agentRoot)
-    for (let index = 0; index < AUTONOMY_BUDGET_DEFAULT_POLICY.senseRecoveryPaidTurnsPer15m; index++) {
-      reserveAutonomyBudget(agentRoot, {
-        agent: "testagent",
-        triggerType: "recovery",
-        sourceKind: "sense",
-        senseOrHabit: "bluebubbles",
-        target: { messageGuid: `prior-${index}`, text: "do not store prior text" },
-        idempotencyKey: `bb-recovery:prior-${index}`,
-        now: "2026-07-09T17:00:00.000Z",
-      })
-    }
-    recordSemanticMessage("blocked-message-guid")
-    const runAgent = vi.fn()
-
-    const result = await recoverCapturedBlueBubblesInboundMessages({
-      getAgentName: () => "testagent",
-      createClient: () => ({
-        repairEvent: vi.fn(async () => repairedMessage("blocked-message-guid")),
-      } as any),
-      runAgent: runAgent as any,
-    })
-
-    expect(result).toEqual(expect.objectContaining({ recovered: 0, skipped: 1, failed: 0 }))
-    expect(runAgent).not.toHaveBeenCalled()
-    expect(fs.readdirSync(autonomyReceiptsDir(agentRoot)).some((name) => name.endsWith(".json"))).toBe(true)
-    expect(JSON.stringify(result)).not.toContain("who is pending")
-  })
-
-  it("keeps an over-budget message pending so a later recovery pass retries it", async () => {
-    vi.useFakeTimers({ toFake: ["Date"] })
-    vi.setSystemTime(new Date("2026-07-09T17:00:00.000Z"))
-    const agentRoot = tempAgentRoot()
-    mockGetAgentRoot.mockReturnValue(agentRoot)
-    for (let index = 0; index < AUTONOMY_BUDGET_DEFAULT_POLICY.senseRecoveryPaidTurnsPer15m; index++) {
-      reserveAutonomyBudget(agentRoot, {
-        agent: "testagent",
-        triggerType: "recovery",
-        sourceKind: "sense",
-        senseOrHabit: "bluebubbles",
-        target: { messageGuid: `prior-release-${index}`, text: "do not store prior text" },
-        idempotencyKey: `bb-recovery:prior-release-${index}`,
-        now: "2026-07-09T17:00:00.000Z",
-      })
-    }
-    recordSemanticMessage("blocked-release-guid")
-    const repairEvent = vi.fn(async () => repairedMessage("blocked-release-guid"))
-
-    const first = await recoverCapturedBlueBubblesInboundMessages({
-      getAgentName: () => "testagent",
-      createClient: () => ({ repairEvent } as any),
-      runAgent: vi.fn() as any,
-    })
-    const second = await recoverCapturedBlueBubblesInboundMessages({
-      getAgentName: () => "testagent",
-      createClient: () => ({ repairEvent } as any),
-      runAgent: vi.fn() as any,
-    })
-
-    expect(first).toEqual(expect.objectContaining({ recovered: 0, skipped: 1, failed: 0 }))
-    expect(second).toEqual(expect.objectContaining({ recovered: 0, skipped: 1, failed: 0 }))
-    expect(repairEvent).toHaveBeenCalledTimes(2)
-    expect(listPendingBlueBubblesSemanticCaptures("testagent").map((capture) => capture.event.eventGuid))
-      .toContain("blocked-release-guid")
-    // A deferral is not an attempt: the message still has all of its tries once the budget allows it.
-    const blocked = listPendingBlueBubblesSemanticCaptures("testagent").find((capture) => capture.event.eventGuid === "blocked-release-guid")!
-    expect(openTurnAttempts(agentRoot, "bluebubbles").get(blocked.keyHash)?.attempts).toBe(0)
-  })
-
   it("keeps a storm-breaker-blocked message pending and recovers it after the breaker lifts", async () => {
     vi.useFakeTimers({ toFake: ["Date"] })
     vi.setSystemTime(new Date("2026-10-26T15:00:00.000Z"))
     const agentRoot = tempAgentRoot()
     mockGetAgentRoot.mockReturnValue(agentRoot)
     recordSemanticMessage("storm-blocked-guid")
+    const [captured] = listPendingBlueBubblesSemanticCaptures("testagent")
+    const attempts = (): number | undefined => openTurnAttempts(agentRoot, "bluebubbles").get(captured!.keyHash)?.attempts
     const failingRepair = vi.fn(async () => {
       throw new Error("identity resolution failed")
     })
@@ -253,6 +181,7 @@ describe("BlueBubbles recovery autonomy budget", () => {
     expect(breaker).toBeDefined()
     expect(Date.parse(breaker.blockedUntil)).toBeGreaterThan(Date.now())
 
+    const attemptsBefore = attempts()
     const repairEvent = vi.fn(async () => repairedMessage("storm-blocked-guid"))
     const blocked = await recoverCapturedBlueBubblesInboundMessages({
       getAgentName: () => "testagent",
@@ -262,6 +191,9 @@ describe("BlueBubbles recovery autonomy budget", () => {
     expect(blocked).toEqual(expect.objectContaining({ recovered: 0, skipped: 1, failed: 0 }))
     expect(listPendingBlueBubblesSemanticCaptures("testagent").map((capture) => capture.event.eventGuid))
       .toContain("storm-blocked-guid")
+    expect(fs.readdirSync(autonomyReceiptsDir(agentRoot)).some((name) => name.endsWith(".json"))).toBe(true)
+    // A deferral is not an attempt: the message still has all of its tries once the breaker lifts.
+    expect(attempts() ?? 0).toBe(attemptsBefore ?? 0)
 
     vi.setSystemTime(Date.parse(breaker.blockedUntil) + 1_000)
     mockEmitNervesEvent.mockClear()
@@ -277,22 +209,11 @@ describe("BlueBubbles recovery autonomy budget", () => {
     }))
   })
 
-  it("fails an unresolved repaired route before starting over-budget recovery work", async () => {
+  it("fails an unresolved repaired route before starting recovery work", async () => {
     vi.useFakeTimers({ toFake: ["Date"] })
     vi.setSystemTime(new Date("2026-07-09T17:00:00.000Z"))
     const agentRoot = tempAgentRoot()
     mockGetAgentRoot.mockReturnValue(agentRoot)
-    for (let index = 0; index < AUTONOMY_BUDGET_DEFAULT_POLICY.senseRecoveryPaidTurnsPer15m; index++) {
-      reserveAutonomyBudget(agentRoot, {
-        agent: "testagent",
-        triggerType: "recovery",
-        sourceKind: "sense",
-        senseOrHabit: "bluebubbles",
-        target: { messageGuid: `prior-route-missing-${index}`, text: "do not store prior text" },
-        idempotencyKey: `bb-recovery:prior-route-missing-${index}`,
-        now: "2026-07-09T17:00:00.000Z",
-      })
-    }
     recordSemanticMessage("route-missing-guid")
     const runAgent = vi.fn()
 

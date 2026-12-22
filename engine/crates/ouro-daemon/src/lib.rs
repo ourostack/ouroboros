@@ -2037,7 +2037,6 @@ impl Daemon {
             plugin_diagnostics: self.extensions().plugin_diagnostics.clone(),
             skill_count: self.extensions().skill_names().len(),
             skill_notes: self.extensions().skill_notes.clone(),
-            habit_paid_turns_per_day: self.bundle().agent.habit_paid_turns_per_day,
             habits_owner: self
                 .bundle()
                 .agent

@@ -88,6 +88,7 @@ export type ResolveReportResult =
   | { ok: true; id: string; status: "resolved" }
   | { ok: false; reason: "unknown_report" | "not_recipient" | "already_closed" | "bad_version" | "bad_note" }
 
+/** These hold only reports other people's conversations cause; the owner's and the agent's own are never counted. */
 export const REPORTS_PER_HOUR = 5
 export const REPORTS_PER_DAY = 20
 export const REPORTS_PER_ORIGIN_HOUR = 3
@@ -240,11 +241,13 @@ export async function fileFailureReport(agentRoot: string, store: FriendStore, i
 
     if (holders.length === 0 && replay) return { ok: false, reason: "no_escalation_peer", detail: "no replay escalation peer" } as const
     // Replay identities (the same check that keeps them out of owner policy) have no budget: every gate run files its reports, and the gate acknowledges them.
-    const real = existing.filter((record) => !record.replay)
-    if (!replay && overBudget(real.map((record) => Date.parse(record.createdAt)), now, REPORTS_PER_HOUR, REPORTS_PER_DAY)) {
+    const fromOthers = (from: ReportOrigin): boolean => from.friendId !== null && from.friendId !== "self" && !from.ownerOrigin
+    const limited = !replay && fromOthers(origin)
+    const real = existing.filter((record) => !record.replay && fromOthers(record.origin))
+    if (limited && overBudget(real.map((record) => Date.parse(record.createdAt)), now, REPORTS_PER_HOUR, REPORTS_PER_DAY)) {
       return { ok: false, reason: "rate_limited", detail: `at most ${REPORTS_PER_HOUR} new reports an hour and ${REPORTS_PER_DAY} a day` } as const
     }
-    if (!replay && overBudget(real.filter((record) => record.origin.friendId === origin.friendId).map((record) => Date.parse(record.createdAt)), now, REPORTS_PER_ORIGIN_HOUR, REPORTS_PER_ORIGIN_DAY)) {
+    if (limited && overBudget(real.filter((record) => record.origin.friendId === origin.friendId).map((record) => Date.parse(record.createdAt)), now, REPORTS_PER_ORIGIN_HOUR, REPORTS_PER_ORIGIN_DAY)) {
       return { ok: false, reason: "rate_limited", detail: `at most ${REPORTS_PER_ORIGIN_HOUR} new reports an hour and ${REPORTS_PER_ORIGIN_DAY} a day from one origin` } as const
     }
 

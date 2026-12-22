@@ -70,98 +70,28 @@ describe("autonomy budget", () => {
     }))
   })
 
-  it("blocks narrow recovery budgets without blocking unrelated inbound/manual work", () => {
+  it("never blocks a new trigger for how many came before it", () => {
     const agentRoot = tempAgentRoot()
-    const now = "2026-07-09T17:00:00.000Z"
-    for (let index = 0; index < AUTONOMY_BUDGET_DEFAULT_POLICY.senseRecoveryPaidTurnsPer15m; index++) {
+    for (let index = 0; index < 50; index++) {
       expect(reserveAutonomyBudget(agentRoot, baseRequest({
         idempotencyKey: `bb-recovery:msg-${index}`,
-        target: { messageGuid: `msg-${index}`, transcript: "never store this" },
-        now,
+        target: { messageGuid: `msg-${index}` },
       })).allowed).toBe(true)
     }
-
-    const blocked = reserveAutonomyBudget(agentRoot, baseRequest({
-      idempotencyKey: "bb-recovery:overflow",
-      target: { messageGuid: "overflow", transcript: "never store this" },
-      now: "2026-07-09T17:10:00.000Z",
-    }))
-    const unrelated = reserveAutonomyBudget(agentRoot, baseRequest({
-      triggerType: "manual",
-      sourceKind: "cli",
-      senseOrHabit: "operator",
-      idempotencyKey: "manual:operator",
-      target: { command: "status", transcript: "still not stored" },
-      now: "2026-07-09T17:10:00.000Z",
-    }))
-
-    expect(blocked).toMatchObject({
-      allowed: false,
-      status: "blocked",
-      actor: "agent-runnable",
-      reason: expect.stringContaining("sense recovery paid turn budget exceeded"),
-    })
-    expect(unrelated.allowed).toBe(true)
-    expect(fs.existsSync(path.join(autonomyReceiptsDir(agentRoot), `${blocked.receiptId}.json`))).toBe(true)
-    expect(JSON.stringify(blocked)).not.toContain("never store this")
   })
 
-  it("enforces rolling hour, agent day, and sense day budgets independently", () => {
-    const hourlyRoot = tempAgentRoot()
-    const hourlyPolicy = {
-      ...AUTONOMY_BUDGET_DEFAULT_POLICY,
-      agentProactivePaidTurnsPerHour: 1,
-      agentProactivePaidTurnsPerDay: 10,
-      senseRecoveryPaidTurnsPer15m: 10,
-      senseRecoveryPaidTurnsPerDay: 10,
+  it("forgets triggers and failures too old to matter, so its file stays small", () => {
+    const agentRoot = tempAgentRoot()
+    for (let day = 1; day <= 5; day++) {
+      const now = `2026-07-0${day}T17:00:00.000Z`
+      expect(reserveAutonomyBudget(agentRoot, baseRequest({ idempotencyKey: `day-${day}`, now }))).toMatchObject({ allowed: true })
+      recordAutonomyFailure(agentRoot, {
+        ...baseRequest(), provider: "p", normalizedErrorName: "E", normalizedErrorCode: "c", codeLocation: "l", idempotencyBucket: "b", occurredAt: now,
+      })
     }
-    expect(reserveAutonomyBudget(hourlyRoot, baseRequest({
-      idempotencyKey: "bb-recovery:hour-1",
-      target: { messageGuid: "hour-1" },
-    }), hourlyPolicy).allowed).toBe(true)
-    expect(reserveAutonomyBudget(hourlyRoot, baseRequest({
-      idempotencyKey: "bb-recovery:hour-2",
-      target: { messageGuid: "hour-2" },
-      now: "2026-07-09T17:30:00.000Z",
-    }), hourlyPolicy).reason).toContain("rolling hour")
-
-    const agentDayRoot = tempAgentRoot()
-    const agentDayPolicy = {
-      ...AUTONOMY_BUDGET_DEFAULT_POLICY,
-      agentProactivePaidTurnsPerHour: 10,
-      agentProactivePaidTurnsPerDay: 1,
-      senseRecoveryPaidTurnsPer15m: 10,
-      senseRecoveryPaidTurnsPerDay: 10,
-    }
-    expect(reserveAutonomyBudget(agentDayRoot, baseRequest({
-      idempotencyKey: "bb-recovery:day-1",
-      target: { messageGuid: "day-1" },
-      now: "2026-07-09T00:00:00.000Z",
-    }), agentDayPolicy).allowed).toBe(true)
-    expect(reserveAutonomyBudget(agentDayRoot, baseRequest({
-      idempotencyKey: "bb-recovery:day-2",
-      target: { messageGuid: "day-2" },
-      now: "2026-07-09T23:00:00.000Z",
-    }), agentDayPolicy).reason).toContain("exceeded for day")
-
-    const senseDayRoot = tempAgentRoot()
-    const senseDayPolicy = {
-      ...AUTONOMY_BUDGET_DEFAULT_POLICY,
-      agentProactivePaidTurnsPerHour: 10,
-      agentProactivePaidTurnsPerDay: 10,
-      senseRecoveryPaidTurnsPer15m: 10,
-      senseRecoveryPaidTurnsPerDay: 1,
-    }
-    expect(reserveAutonomyBudget(senseDayRoot, baseRequest({
-      idempotencyKey: "bb-recovery:sense-day-1",
-      target: { messageGuid: "sense-day-1" },
-      now: "2026-07-09T00:00:00.000Z",
-    }), senseDayPolicy).allowed).toBe(true)
-    expect(reserveAutonomyBudget(senseDayRoot, baseRequest({
-      idempotencyKey: "bb-recovery:sense-day-2",
-      target: { messageGuid: "sense-day-2" },
-      now: "2026-07-09T23:00:00.000Z",
-    }), senseDayPolicy).reason).toContain("sense recovery paid turn budget exceeded for day")
+    const state = readAutonomyBudgetState(agentRoot)
+    expect(state.reservations.map((row) => row.idempotencyKey)).toEqual(["day-5"])
+    expect(state.failures).toHaveLength(1)
   })
 
   it("deduplicates idempotency keys within their ttl and writes a skipped receipt", () => {
@@ -277,7 +207,7 @@ describe("autonomy budget", () => {
     expect(fs.readFileSync(path.join(autonomyReceiptsDir(agentRoot), `${duplicate.receiptId}.json`), "utf-8")).not.toContain("never store habit text")
   })
 
-  it("marks failed reservations retryable while still counting the attempted turn", () => {
+  it("marks failed reservations retryable and keeps the attempted turn", () => {
     const agentRoot = tempAgentRoot()
     const failure = {
       agent: "slugger",

@@ -1794,7 +1794,7 @@ export function settleExternalEventFailureIfOwned(recordPath: string, input: {
   expectedGeneration: number
   error: string
   failureClass?: ExternalEventFailureClass
-  /** The turn never ran (autonomy budget or breaker): wait until this time without spending a retry attempt. */
+  /** The turn never ran (a storm breaker is open): wait until this time without spending a retry attempt. */
   deferUntil?: string
   now?: () => string
 }): { settled: boolean; record: ExternalEventRecord } {

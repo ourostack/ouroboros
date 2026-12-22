@@ -80,10 +80,8 @@ vi.mock("../../arc/flight-recorder", () => ({
 }))
 
 import {
-  AUTONOMY_BUDGET_DEFAULT_POLICY,
   autonomyReceiptsDir,
   readAutonomyBudgetState,
-  reserveAutonomyBudget,
 } from "../../heart/autonomy-budget"
 import { createPrivateRuntimeWorker } from "../../senses/private-runtime-worker"
 import { settleExternalEventFailureIfOwned } from "../../heart/external-events/router"
@@ -117,20 +115,9 @@ describe("private-runtime autonomy budget", () => {
     mockReadHabitSessionSummary.mockReset().mockReturnValue(null)
   })
 
-  it("runs a habit without reserving any autonomy budget, even when the shared allowance is spent", async () => {
+  it("runs a habit without a reservation", async () => {
     const agentRoot = tempAgentRoot()
     mockGetAgentRoot.mockReturnValue(agentRoot)
-    for (let index = 0; index < AUTONOMY_BUDGET_DEFAULT_POLICY.agentProactivePaidTurnsPerHour; index++) {
-      expect(reserveAutonomyBudget(agentRoot, {
-        agent: "slugger",
-        triggerType: "proactive",
-        sourceKind: "private-runtime",
-        senseOrHabit: "instinct",
-        target: { run: index },
-        idempotencyKey: `proactive:${index}`,
-        now: "2026-07-09T16:30:00.000Z",
-      }).allowed).toBe(true)
-    }
     const runTurn = vi.fn().mockResolvedValue({
       usage: { input_tokens: 1, output_tokens: 1, reasoning_tokens: 0, total_tokens: 2 },
     })
@@ -139,13 +126,12 @@ describe("private-runtime autonomy budget", () => {
     await worker.handleMessage({ type: "habit", habitName: "rsvp", trigger: "scheduled" })
 
     expect(runTurn).toHaveBeenCalledTimes(1)
-    expect(readAutonomyBudgetState(agentRoot).reservations).toHaveLength(AUTONOMY_BUDGET_DEFAULT_POLICY.agentProactivePaidTurnsPerHour)
-    expect(JSON.stringify(mockWriteHabitRunReceipt.mock.calls)).not.toContain("autonomy budget blocked")
+    expect(readAutonomyBudgetState(agentRoot).reservations).toEqual([])
   })
 
   const eventLease = (claimOwner: string) => ({ schemaVersion: 1 as const, recordPath: "/events/slugger/health/books.json", agent: "slugger", source: "health", eventId: "books", generation: 1, observationRevision: "rev-1", claimOwner })
 
-  it("puts external-event turns under the agent's shared hourly allowance", async () => {
+  it("runs every external-event turn, however many came in the last hour", async () => {
     const agentRoot = tempAgentRoot()
     mockGetAgentRoot.mockReturnValue(agentRoot)
     // Each turn settles its event itself, so no failure feeds the storm breaker.
@@ -153,13 +139,13 @@ describe("private-runtime autonomy budget", () => {
     const runTurn = vi.fn().mockResolvedValue({ usage: { input_tokens: 1, output_tokens: 1, reasoning_tokens: 0, total_tokens: 2 } })
     let clock = new Date("2026-07-09T01:00:00.000Z").getTime()
     const worker = createPrivateRuntimeWorker(runTurn, undefined, () => clock)
-    for (let index = 0; index <= AUTONOMY_BUDGET_DEFAULT_POLICY.agentProactivePaidTurnsPerHour; index++) {
+    for (let index = 0; index < 50; index++) {
       clock += 60_000
       await worker.handleMessage({ type: "message", externalEvent: eventLease(`lease-${index}`) })
     }
-    expect(runTurn).toHaveBeenCalledTimes(AUTONOMY_BUDGET_DEFAULT_POLICY.agentProactivePaidTurnsPerHour)
+    expect(runTurn).toHaveBeenCalledTimes(50)
     const reservations = readAutonomyBudgetState(agentRoot).reservations
-    expect(reservations).toHaveLength(AUTONOMY_BUDGET_DEFAULT_POLICY.agentProactivePaidTurnsPerHour)
+    expect(reservations).toHaveLength(50)
     expect(reservations.every((row) => row.senseOrHabit === "external-events")).toBe(true)
     vi.mocked(settleExternalEventFailureIfOwned).mockReturnValue({ settled: true } as any)
   })

@@ -224,7 +224,7 @@ Before scheduled input, require all of:
 2. Positively idle state, no active background work, positively empty composer.
 3. Current `premature` verdict with plain text, no approval/menu key.
 4. Current guidance permits it and has not changed revision or scope.
-5. Existing streak/hourly guard has not tripped; time does not reset the streak.
+5. Existing streak guard has not tripped; time does not reset the streak.
 6. No current focus or recent human-focus hold.
 7. A fresh final observation agrees with the judged screen, process identity,
    composer and activity. A return/resume/focus event or shutdown during awaited

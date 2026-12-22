@@ -10,10 +10,6 @@ export type AutonomyRepairActor = "agent-runnable" | "human-required" | "human-c
 export type AutonomyReservationStatus = "reserved" | "failed"
 
 export interface AutonomyBudgetPolicy {
-  agentProactivePaidTurnsPerHour: number
-  agentProactivePaidTurnsPerDay: number
-  senseRecoveryPaidTurnsPer15m: number
-  senseRecoveryPaidTurnsPerDay: number
   duplicateRecoveryTtlMs: number
   duplicateHabitTtlMs: number
   stormFailureThreshold: number
@@ -22,10 +18,6 @@ export interface AutonomyBudgetPolicy {
 }
 
 export const AUTONOMY_BUDGET_DEFAULT_POLICY: AutonomyBudgetPolicy = {
-  agentProactivePaidTurnsPerHour: 6,
-  agentProactivePaidTurnsPerDay: 40,
-  senseRecoveryPaidTurnsPer15m: 3,
-  senseRecoveryPaidTurnsPerDay: 12,
   duplicateRecoveryTtlMs: 10 * 60 * 1000,
   duplicateHabitTtlMs: 24 * 60 * 60 * 1000,
   stormFailureThreshold: 3,
@@ -172,10 +164,6 @@ function parseMs(value: string): number {
   return Date.parse(value)
 }
 
-function sameCivilDay(left: string, right: string): boolean {
-  return left.slice(0, 10) === right.slice(0, 10)
-}
-
 function emptyState(): AutonomyBudgetState {
   return {
     schemaVersion: 1,
@@ -272,10 +260,6 @@ function writeReceipt(agentRoot: string, decision: Omit<AutonomyBudgetDecision, 
 function duplicateTtlMs(triggerType: AutonomyTriggerType, policy: AutonomyBudgetPolicy): number {
   if (triggerType === "habit") return policy.duplicateHabitTtlMs
   return policy.duplicateRecoveryTtlMs
-}
-
-function paidAutonomyTrigger(triggerType: AutonomyTriggerType): boolean {
-  return triggerType === "proactive" || triggerType === "recovery" || triggerType === "habit" || triggerType === "reload"
 }
 
 function inWindow(at: string, now: string, windowMs: number): boolean {
@@ -403,41 +387,6 @@ function blockDecision(
   return { allowed: false, ...base, receiptId: receipt.receiptId }
 }
 
-function budgetBlockReason(state: AutonomyBudgetState, request: AutonomyBudgetRequest, now: string, policy: AutonomyBudgetPolicy): string | null {
-  if (!paidAutonomyTrigger(request.triggerType)) return null
-  const agentRecentHour = state.reservations.filter((row) =>
-    row.agent === request.agent
-    && paidAutonomyTrigger(row.triggerType)
-    && inWindow(row.reservedAt, now, 60 * 60 * 1000),
-  ).length
-  if (agentRecentHour >= policy.agentProactivePaidTurnsPerHour) return "agent proactive paid turn budget exceeded for rolling hour"
-  const agentToday = state.reservations.filter((row) =>
-    row.agent === request.agent
-    && paidAutonomyTrigger(row.triggerType)
-    && sameCivilDay(row.reservedAt, now),
-  ).length
-  if (agentToday >= policy.agentProactivePaidTurnsPerDay) return "agent proactive paid turn budget exceeded for day"
-  if (request.triggerType === "recovery" && request.sourceKind === "sense") {
-    const recentRecovery = state.reservations.filter((row) =>
-      row.agent === request.agent
-      && row.triggerType === "recovery"
-      && row.sourceKind === request.sourceKind
-      && row.senseOrHabit === request.senseOrHabit
-      && inWindow(row.reservedAt, now, 15 * 60 * 1000),
-    ).length
-    if (recentRecovery >= policy.senseRecoveryPaidTurnsPer15m) return "sense recovery paid turn budget exceeded for rolling 15 minutes"
-    const recoveryToday = state.reservations.filter((row) =>
-      row.agent === request.agent
-      && row.triggerType === "recovery"
-      && row.sourceKind === request.sourceKind
-      && row.senseOrHabit === request.senseOrHabit
-      && sameCivilDay(row.reservedAt, now),
-    ).length
-    if (recoveryToday >= policy.senseRecoveryPaidTurnsPerDay) return "sense recovery paid turn budget exceeded for day"
-  }
-  return null
-}
-
 export function reserveAutonomyBudget(
   agentRoot: string,
   request: AutonomyBudgetRequest,
@@ -455,14 +404,13 @@ export function reserveAutonomyBudget(
   if (request.storm && activeStormBreaker(agentRoot, request.storm, decidedAt)) {
     return blockDecision(agentRoot, request, decidedAt, "blocked", "storm breaker active for this trigger fingerprint")
   }
-  const reason = budgetBlockReason(state, request, decidedAt, policy)
-  if (reason) return blockDecision(agentRoot, request, decidedAt, "blocked", reason)
   const reservation = reservationFor(request, decidedAt)
   const nextState: AutonomyBudgetState = {
     schemaVersion: 1,
     updatedAt: decidedAt,
-    reservations: [...state.reservations, reservation],
-    failures: state.failures,
+    // Only what can still suppress a duplicate or trip the breaker is kept, so the file stays small.
+    reservations: [...state.reservations.filter((row) => inWindow(row.reservedAt, decidedAt, duplicateTtlMs(row.triggerType, policy))), reservation],
+    failures: state.failures.filter((row) => inWindow(row.occurredAt, decidedAt, policy.stormFailureWindowMs)),
   }
   writeAutonomyBudgetState(agentRoot, nextState)
   emitNervesEvent({

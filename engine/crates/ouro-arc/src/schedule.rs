@@ -138,11 +138,6 @@ pub fn start_of_utc_day_ms(ms: u64) -> u64 {
     (ms / MS_PER_DAY) * MS_PER_DAY
 }
 
-/// Returns `00:00:00Z` of the next UTC day after `ms`.
-pub fn next_utc_day_start_ms(ms: u64) -> u64 {
-    ((ms / MS_PER_DAY).saturating_add(1)).saturating_mul(MS_PER_DAY)
-}
-
 fn parse_digits(s: &str) -> Option<u32> {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -1291,34 +1286,6 @@ impl ArcStore {
         })
     }
 
-    /// Defers an active recurring scheduled task until at least `until_ms` (e.g. next UTC day
-    /// when `habitPaidTurnsPerDay` is reached).
-    pub fn defer_scheduled_task(&self, id: &str, until_ms: u64) -> Result<Option<ScheduledTask>> {
-        self.transaction(|tx| {
-            let Some(rec) = tx.get_record(KIND_SCHEDULED_TASKS, id)? else {
-                return Ok(None);
-            };
-            let mut task: ScheduledTask =
-                serde_json::from_value(rec.body).map_err(|e| ArcError::CorruptRow {
-                    table: KIND_SCHEDULED_TASKS.into(),
-                    id: id.into(),
-                    detail: e.to_string(),
-                })?;
-            if !task.enabled || task.status != "active" || task.one_shot {
-                return Ok(Some(task));
-            }
-            let new_next = task.next_run_ms.map_or(until_ms, |cur| cur.max(until_ms));
-            task.next_run_ms = Some(new_next);
-            tx.cas_update(
-                KIND_SCHEDULED_TASKS,
-                id,
-                rec.generation,
-                &serde_json::to_value(&task)?,
-            )?;
-            Ok(Some(task))
-        })
-    }
-
     /// Reconciles tasks left in `"running"` state by a previous crashed daemon process.
     ///
     /// One-shot tasks become `"interrupted"` and stay disabled (never double-firing); recurring
@@ -1371,22 +1338,10 @@ impl ArcStore {
 
     /// Reserve a paid follow-up once, including across overlapping ticks or a restart.
     /// An interrupted dispatch keeps its reservation: it may already have spent the turn.
-    pub fn reserve_habit_turn(
-        &self,
-        receipt: &HabitReceipt,
-        cap: Option<u32>,
-    ) -> Result<Option<u64>> {
+    pub fn reserve_habit_turn(&self, receipt: &HabitReceipt) -> Result<Option<u64>> {
         validate_id("habit receipt id", &receipt.id)?;
         self.transaction(|tx| {
             if !receipt.paid_turn || tx.get_record(KIND_HABIT_RECEIPTS, &receipt.id)?.is_some() {
-                return Ok(None);
-            }
-            if let Some(cap) = cap
-                && paid_turns(
-                    tx.list_records(KIND_HABIT_RECEIPTS)?,
-                    &day_from_ms(receipt.ran_at_ms),
-                ) >= cap
-            {
                 return Ok(None);
             }
             tx.put_record(
@@ -1474,20 +1429,6 @@ impl ArcStore {
             Ok(at.and_then(|v| u64::try_from(v).ok()))
         })
     }
-
-    /// Counts paid habit/scheduled turns recorded on the given UTC day (`YYYY-MM-DD`).
-    pub fn count_paid_habit_turns_for_day(&self, day_utc: &str) -> Result<u32> {
-        Ok(paid_turns(self.list(KIND_HABIT_RECEIPTS)?, day_utc))
-    }
-}
-
-fn paid_turns(records: Vec<Record>, day_utc: &str) -> u32 {
-    let count = records
-        .into_iter()
-        .filter_map(parse_receipt_record)
-        .filter(|r| r.paid_turn && (r.day_utc == day_utc || day_from_ms(r.ran_at_ms) == day_utc))
-        .count();
-    u32::try_from(count).unwrap_or(u32::MAX)
 }
 
 #[cfg(test)]
@@ -1900,7 +1841,7 @@ mod tests {
     }
 
     #[test]
-    fn habit_receipts_and_daily_paid_turn_counting() {
+    fn habit_receipts_are_kept_and_listed() {
         let dir = tempfile::tempdir().unwrap();
         let store = ArcStore::open_bundle(dir.path()).unwrap();
         let day1 = parse_iso8601_utc_ms("2026-12-10T08:00:00Z").unwrap();
@@ -1955,18 +1896,6 @@ mod tests {
             ))
             .unwrap();
 
-        assert_eq!(
-            store.count_paid_habit_turns_for_day("2026-12-10").unwrap(),
-            2
-        );
-        assert_eq!(
-            store.count_paid_habit_turns_for_day("2026-12-11").unwrap(),
-            1
-        );
-        assert_eq!(
-            store.count_paid_habit_turns_for_day("2026-12-12").unwrap(),
-            0
-        );
         let latest = store
             .latest_habit_receipt("morning-check")
             .unwrap()
