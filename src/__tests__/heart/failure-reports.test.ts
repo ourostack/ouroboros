@@ -11,6 +11,9 @@ import {
   closeFailureReport, confirmResolvedReports, dispatchPendingFailureReports, findFailureReport, reportDispatchLog, errorClass, fileFailureReport, fixLiveNoticeText, failureFingerprint, listFailureReports, readFailureReport,
   reportBody, reportsDir, resolveFailureReport, pruneClosedReports, CLOSED_REPORT_RETENTION_MS, REPLAY_REPORT_CLOSED_REASON, REPORTS_PER_DAY, REPORTS_PER_HOUR, REPORTS_PER_ORIGIN_DAY, REPORTS_PER_ORIGIN_HOUR, type FailureReportInput,
 } from "../../heart/failure-reports"
+import { useRelationshipRoles } from "../test-helpers/relationship-roles"
+
+useRelationshipRoles()
 
 const replay = vi.hoisted(() => ({ open: new Set<string>(), identities: new Set<string>() }))
 const filesystem = vi.hoisted(() => ({ afterReportRename: null as ((file: string) => void) | null }))

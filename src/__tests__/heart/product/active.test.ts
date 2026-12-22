@@ -4,7 +4,7 @@ import * as path from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import {
   loadImageProduct, loadProduct, productAcceptanceEventMeta, productAcceptanceMarker, productRunAcceptanceApproved, PRODUCT_SEAM_VERSION, productActiveWorkSections, productAgentAmong, productEventSource, productFor, productHabit,
-  productOpensTelegramGateway, productSense, productSenseOwnerName, productSenseOwnerReply, productSenseReadiness, productSenseRepairHint, productToolDefinitions, productTelegramGateway, productTelegramOwnerSession, productEvalHouse, productTools, productToolSelection, productTurnContext,
+  productOpensTelegramGateway, productSense, productSenseOwnerName, productSenseOwnerReply, productSenseReadiness, productSenseRepairHint, productToolDefinitions, productTelegramGateway, productTelegramOwnerSession, productEvalHouse, hasRelationshipRole, isRelationshipProfile, relationshipProfileId, requiredRelationshipProfileId, productTools, productToolSelection, productTurnContext,
 } from "../../../heart/product/active"
 import type { ProductToolSelectionInput } from "../../../heart/product/types"
 import type { ToolDefinition } from "../../../repertoire/tools-base"
@@ -14,6 +14,8 @@ import { cacheMachineRuntimeCredentialConfig } from "../../../heart/runtime-cred
 
 const PATH = "/opt/example/dist/product.js"
 const product = { seamVersion: PRODUCT_SEAM_VERSION, id: "example", agents: ["helper", "old-helper"] }
+
+const relationships = { owner: "boss", household: "guest", event: "alarm", agentPeer: "colleague" }
 
 afterEach(() => { loadProduct(undefined) })
 
@@ -52,12 +54,36 @@ describe("the product seam", () => {
       [{ product: { ...product, tools: { definitions: [{ tool: { function: { name: "probe" } }, ax: { id: "tool:other" } }] } } }, /its tool probe has no Ouro AX card/u],
       [{ product: { ...product, tools: { definitions: [0, 1].map(() => ({ tool: { function: { name: "probe" } }, ax: { id: "tool:probe" } })) } } }, /its tools list a name twice/u],
       [{ product: { ...product, agents: ["helper", "helper"] } }, /list a name twice/u],
+      [{ product: { ...product, relationships: null } }, /relationships do not name a profile for each of owner, household, event, agentPeer/u],
+      [{ product: { ...product, relationships: { ...relationships, event: undefined } } }, /relationships do not name a profile for each/u],
+      [{ product: { ...product, relationships: { ...relationships, household: " " } } }, /relationships do not name a profile for each/u],
+      [{ product: { ...product, relationships: { ...relationships, household: "boss" } } }, /relationships give one profile two roles/u],
+      [{ product: { ...product, a2a: { delegation: { notifyPrincipal: async () => {} } } } }, /takes delegated commands but its relationships do not say who the owner is/u],
     ]
     for (const [exported, problem] of cases) {
       expect(() => loadProduct(PATH, () => exported)).toThrow(problem)
     }
     expect(() => loadProduct(PATH, () => { throw "boom" })).toThrow(/did not load \(boom\)/u)
     expect(() => loadProduct(PATH, () => ({}))).toThrow(/Rebuild the image/u)
+  })
+
+  it("gives a friend's profile the role the product names for it, and nobody a role when there is no product", () => {
+    loadProduct(PATH, () => ({ product: { ...product, relationships } }))
+    expect(relationshipProfileId("household")).toBe("guest")
+    expect(requiredRelationshipProfileId("owner")).toBe("boss")
+    expect(hasRelationshipRole("boss", "owner")).toBe(true)
+    expect(hasRelationshipRole("guest", "owner")).toBe(false)
+    expect(isRelationshipProfile("colleague")).toBe(true)
+    expect(isRelationshipProfile("sanctuary-owner")).toBe(false)
+    for (const none of [undefined, () => ({ product })]) {
+      loadProduct(none ? PATH : undefined, none)
+      expect(relationshipProfileId("owner")).toBeUndefined()
+      // No profile must not match no role: a friend with no profile is never the owner.
+      expect(hasRelationshipRole(undefined, "owner")).toBe(false)
+      expect(hasRelationshipRole("boss", "owner")).toBe(false)
+      expect(isRelationshipProfile("boss")).toBe(false)
+      expect(() => requiredRelationshipProfileId("owner")).toThrow(/no product here says which capability profile is the owner's/u)
+    }
   })
 
   it("loads the product the image's runtime policy names, and none when the policy names none or is absent", () => {

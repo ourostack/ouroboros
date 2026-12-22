@@ -57,6 +57,9 @@ import { claimExternalEvent, commitExternalEventDisposition, readExternalEventRe
 import { acquireSessionTurnLease, currentSessionTurnLease } from "../../mind/session-transaction"
 import { authorizeRoutineActionRequester } from "../../repertoire/relationship-authorization"
 import type { ToolContext } from "../../repertoire/tools-base"
+import { useRelationshipRoles } from "../test-helpers/relationship-roles"
+
+useRelationshipRoles()
 
 const running = (id = "Docker:abc", name = "calibre-web") => ({
   ok: true as const,

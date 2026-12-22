@@ -72,6 +72,16 @@ describe("a product's tools", () => {
     expect(select("cli", { relationshipAuthorization } as never).ordinary).toEqual([])
   })
 
+  it("scope any turn whose friend holds a profile, and give it no tools when no product knows that profile", () => {
+    const offered = (profileId: string) => names(select("cli", { relationshipAuthorization: { profileId, authorizedContextScopes: [], advertisedToolNames: ["query_active_work"], authorizeTool: vi.fn() } } as never))
+    expect(offered("boss")).toEqual([])
+    loadProduct(PATH, () => ({ product: {
+      seamVersion: PRODUCT_SEAM_VERSION, id: "example", agents: ["helper"], relationships: { owner: "boss", household: "guest", event: "alarm", agentPeer: "colleague" },
+    } }))
+    expect(offered("boss")).toEqual(["query_active_work"])
+    expect(offered("stranger")).toEqual([])
+  })
+
   it("re-select a relationship turn's tools at dispatch for a relationship-scoped product", async () => {
     useProduct({ definitions: [], relationshipScoped: true })
     const authorizeTool = vi.fn(async () => ({ allowed: true as const, receiptId: "r", profileVersion: 1 }))

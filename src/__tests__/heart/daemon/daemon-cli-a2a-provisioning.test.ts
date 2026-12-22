@@ -3,6 +3,9 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSyn
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { parseOuroCommand, runOuroCli, type OuroCliDeps } from "../../../heart/daemon/daemon-cli"
+import { useRelationshipRoles } from "../../test-helpers/relationship-roles"
+
+useRelationshipRoles()
 
 const merged = vi.hoisted(() => vi.fn())
 vi.mock("../../../heart/runtime-credentials", async (original) => ({

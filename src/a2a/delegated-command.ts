@@ -50,9 +50,6 @@ export type DelegatedCommandAdmission =
 
 const NOTICE_EXCERPT_CHARS = 200
 
-/** The relationship profile that names the principal a delegated peer acts for. */
-export const A2A_PRINCIPAL_PROFILE_ID = "sanctuary-owner"
-
 /**
  * True when the owner was told about delegated command `commandId` in their own chat: admission only runs a command
  * after that notice is delivered, and the Telegram effect journal keeps the notice under a key derived from the

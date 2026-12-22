@@ -10,6 +10,9 @@ vi.mock("../../nerves/runtime", () => ({
 }))
 
 import { mcpToolsAsDefinitions, splitMcpContent } from "../../repertoire/mcp-tools"
+import { useRelationshipRoles } from "../test-helpers/relationship-roles"
+
+useRelationshipRoles()
 afterEach(shutdownMcpFixtures)
 
 describe("mcpToolsAsDefinitions", () => {

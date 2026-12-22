@@ -15,6 +15,9 @@ import { setEscalationGrant } from "../../a2a/escalation-grants"
 import { FileOutboxStore } from "../../a2a/outbox-store"
 import { fileFailureReport, readFailureReport } from "../../heart/failure-reports"
 import { signedResolution } from "../test-helpers/resolution-signing"
+import { useRelationshipRoles } from "../test-helpers/relationship-roles"
+
+useRelationshipRoles()
 
 let sodium: Sodium
 let tmp: TmpBundleHandle | null = null

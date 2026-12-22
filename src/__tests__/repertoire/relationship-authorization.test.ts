@@ -12,6 +12,9 @@ import {
   withRelationshipPreference,
   type RelationshipCapabilityProfile,
 } from "../../repertoire/relationship-authorization"
+import { useRelationshipRoles } from "../test-helpers/relationship-roles"
+
+useRelationshipRoles()
 
 const household: RelationshipCapabilityProfile = {
   id: "sanctuary-household",
