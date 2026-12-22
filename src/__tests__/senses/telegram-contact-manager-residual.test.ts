@@ -18,6 +18,7 @@ vi.mock("../../heart/approval-store", async (importActual) => {
 import { openApprovalStore } from "../../heart/approval-store"
 import { createObligation, markObligationReturnReady, readObligation } from "../../arc/obligations"
 import { createProductionTelegramRelationshipComposition, createTelegramSenseApp } from "../../senses/telegram"
+import { butlerOwnerSession } from "../../products/butler-telegram"
 import type { TelegramLongPollOptions } from "../../senses/telegram-client"
 import { withSessionTurnLease } from "../../mind/session-transaction"
 import { getSenseSessionPath } from "../../senses/shared-turn"
@@ -128,6 +129,7 @@ describe("Telegram contact manager residual boundaries", () => {
     markObligationReturnReady(root, obligation.id, "verified:result")
     let pollOptions!: TelegramLongPollOptions
     const app = createTelegramSenseApp({
+      ownerSession: butlerOwnerSession,
       agentName: "sanctuary",
       credentials: { botToken: "777:secret", botId: "777", authorizedUserId: "42", authorizedChatId: "42" },
       identityKey,

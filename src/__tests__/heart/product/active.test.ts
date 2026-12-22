@@ -4,7 +4,7 @@ import * as path from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import {
   loadImageProduct, loadProduct, productAcceptanceEventMeta, productAcceptanceMarker, productRunAcceptanceApproved, PRODUCT_SEAM_VERSION, productActiveWorkSections, productAgentAmong, productEventSource, productFor, productHabit,
-  productOpensTelegramGateway, productSense, productSenseOwnerName, productSenseOwnerReply, productSenseReadiness, productSenseRepairHint, productToolDefinitions, productTelegramGateway, productTools, productToolSelection, productTurnContext,
+  productOpensTelegramGateway, productSense, productSenseOwnerName, productSenseOwnerReply, productSenseReadiness, productSenseRepairHint, productToolDefinitions, productTelegramGateway, productTelegramOwnerSession, productTools, productToolSelection, productTurnContext,
 } from "../../../heart/product/active"
 import type { ProductToolSelectionInput } from "../../../heart/product/types"
 import type { ToolDefinition } from "../../../repertoire/tools-base"
@@ -285,6 +285,26 @@ describe("the product seam", () => {
 
     openGateway.mockRejectedValueOnce(new Error("pins unsafe"))
     await expect(productTelegramGateway(input)).rejects.toThrow("pins unsafe")
+  })
+
+  it("asks the product how its own agent serves its owner on Telegram, and fails the sense's start when it can't say", async () => {
+    const session = { profileId: "owner" } as never
+    const ownerSession = vi.fn(async () => session)
+    const load = (telegram: object) => loadProduct("/p.js", () => ({
+      product: { seamVersion: 1, id: "p", agents: ["helper"], senses: { telegram: { needsMachineConfig: false, readiness: () => ({ configured: true, detail: "" }), repairHint: () => "", ...telegram } } },
+    }))
+    expect(await productTelegramOwnerSession("helper")).toBeNull()
+    load({})
+    expect(await productTelegramOwnerSession("helper")).toBeNull()
+
+    load({ ownerSession })
+    expect(await productTelegramOwnerSession("helper")).toBe(session)
+    expect(ownerSession).toHaveBeenCalledWith("helper")
+    expect(await productTelegramOwnerSession("slugger")).toBeNull()
+    expect(ownerSession).toHaveBeenCalledOnce()
+
+    ownerSession.mockRejectedValueOnce(new Error("house unreadable"))
+    await expect(productTelegramOwnerSession("helper")).rejects.toThrow("house unreadable")
   })
 
   it("lets the product present its own agent's replies to the owner, sends others unchanged, and fails the send when it fails", () => {

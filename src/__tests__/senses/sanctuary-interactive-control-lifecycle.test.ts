@@ -9,6 +9,7 @@ vi.mock("node:fs", async (importActual) => ({ ...await importActual<typeof impor
 
 import { createSanctuaryInteractiveControl, sanctuaryInteractiveControlReady } from "../../senses/sanctuary-interactive-control"
 import { createTelegramSenseApp } from "../../senses/telegram"
+import { butlerOwnerSession } from "../../products/butler-telegram"
 import { FileTelegramEffectJournal } from "../../senses/telegram-effect-adapter"
 import type { TelegramApprovalTransport } from "../../senses/telegram-client"
 
@@ -310,6 +311,7 @@ describe("D-007 same-public-app cleanup", () => {
     const poll = { pollOnce: vi.fn(async () => 0), run: vi.fn(async () => { observedPolling(); await stopped }), stop: vi.fn(() => finishPolling()) }
     const api = { request: vi.fn(async (): Promise<never> => { throw new Error("unexpected external send") }), stop: vi.fn() }
     const instance = createTelegramSenseApp({
+      ownerSession: butlerOwnerSession,
       agentName: "sanctuary", _agentRoot: directory, productContext: {},
       credentials: { botToken: "777:fixture", botId: "777", authorizedUserId: "42", authorizedChatId: "42" },
       identityKey: "k".repeat(43), api, createLongPoll: () => poll,

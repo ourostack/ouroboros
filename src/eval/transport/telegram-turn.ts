@@ -38,6 +38,7 @@ import type { ProviderRuntime, ProviderTurnRequest, RunAgentOptions } from "../.
 import type { ToolContext } from "../../repertoire/tools-base"
 import { getAgentRoot, setAgentName } from "../../heart/identity"
 import { saveSession } from "../../mind/context"
+import { productTelegramOwnerSession } from "../../heart/product/active"
 import { emitNervesEvent } from "../../nerves/runtime"
 import { runSenseTurn, getSenseSessionPath, type RunSenseTurnResult } from "../../senses/shared-turn"
 import { createProductionTelegramRelationshipComposition, createTelegramSenseApp, opaqueTelegramSubject } from "../../senses/telegram"
@@ -203,6 +204,7 @@ export async function runTelegramTurn(input: TelegramTurnInput): Promise<Telegra
       identityKey,
       _agentRoot: agentRoot,
       productContext: { agentRoot, ...house.toolContext } as never,
+      ownerSession: await productTelegramOwnerSession(agent),
       api,
       createLongPoll: (options) => {
         onMessage = options.onMessage

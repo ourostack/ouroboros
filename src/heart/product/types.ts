@@ -6,7 +6,9 @@ import type { ExternalEventInput, PrivilegedProtectiveAction } from "../external
 import type { ToolContext, ToolDefinition } from "../../repertoire/tools-base"
 import type { ProviderCapability, RunAgentOptions } from "../core"
 import type { CareRecord } from "../../arc/cares"
-import type { TelegramGatewaySenseCredentials, TelegramGatewayTransport } from "../../senses/telegram-client"
+import type { ApprovalCoordinator } from "../core"
+import type { RootHostApprovalPort } from "../../senses/root-host-approval-port"
+import type { TelegramApprovalTransport, TelegramAuthorityTransportMetadata, TelegramGatewaySenseCredentials, TelegramGatewayTransport, TelegramUpdate } from "../../senses/telegram-client"
 
 /**
  * The product seam: how a product built on the harness (the Butler is the first) tells core what it adds, so core files
@@ -95,6 +97,82 @@ export interface ProductTelegramSense extends ProductSense {
    * With `waitForAuthority` it waits for a gateway that hasn't started yet; without it, that is a rejection.
    */
   openGateway?(input: ProductTelegramGatewayInput): Promise<ProductTelegramGateway>
+  /**
+   * How the product's agent serves its owner on Telegram. With it, core builds the owner's approvals, acceptance evidence
+   * and tool context for the sense; without it, a turn is an ordinary Telegram turn.
+   */
+  ownerSession?(agentName: string): Promise<ProductOwnerSession>
+}
+
+export interface ProductOwnerSession {
+  /** The relationship profile that makes a friend this agent's owner. */
+  profileId: string
+  /** Runs a turn and records, on `receipts`, the digest of every tool result it used and the facts a reply may rest on. */
+  collectToolReceipts<T>(operation: () => Promise<T>, receipts: ProductToolReceipts): Promise<{ result: T }>
+  /** The digest a grounding's facts must have. */
+  groundingDigest(facts: Record<string, unknown>): string
+  /** The reply to send for one tool's facts, in place of the model's own words. */
+  groundedReply(toolName: string, facts: Record<string, unknown>): string
+  /** Commands on the host, each approved by the owner through the gateway. */
+  hostApprovals: {
+    /** The tool whose calls these approvals decide; core's own approvals decide every other tool's. */
+    toolName: string
+    start(options: ProductHostApprovalOptions): ProductHostApprovals
+  }
+  /** A local door that acts as the owner in an acceptance run. */
+  control(options: ProductOwnerControlOptions): { start(): Promise<void>; stop(): Promise<void> }
+}
+
+export interface ProductToolReceipts {
+  toolResultDigests: string[]
+  toolGroundings?: ProductToolGrounding[]
+}
+
+export interface ProductToolGrounding {
+  toolName: string
+  resultDigest: string
+  groundingDigest: string
+  sourceIdentityDigest: string
+  observedAt: string
+  facts: Record<string, unknown>
+}
+
+/** Which session a host command was asked for in, so an approval that comes later resumes that one. */
+export interface ProductHostApprovalBinding {
+  agentRoot: string
+  friendId: string
+  requestId: string
+  sessionEventId: string
+  sessionKey: string
+  sessionPath: string
+}
+
+export interface ProductHostApprovalOptions {
+  agentRoot: string
+  port: RootHostApprovalPort
+  effectBarrier(): void
+  approvalCoordinatorFactory(context: { sessionPath: string; baseSessionRevision: string }): ApprovalCoordinator
+  /** The owner's current tool context for a bound session; rejects when the session is no longer the owner's. */
+  resolveContext(binding: ProductHostApprovalBinding): Promise<ToolContext>
+  deliver(text: string, approvalId: string): Promise<void>
+}
+
+export interface ProductHostApprovals {
+  coordinator(context: { sessionPath: string; baseSessionRevision: string }): ApprovalCoordinator
+  /** Settles a tap on an approval card; false when the update isn't one of its own. */
+  handleUpdate(update: TelegramUpdate): Promise<boolean>
+  /** Finishes approvals a restart interrupted. */
+  recover(): Promise<void>
+  /** Offers host commands on this owner turn, or leaves the context as it is when the gateway can't vouch for the turn. */
+  offer(context: ToolContext, observation: TelegramAuthorityTransportMetadata): Promise<void>
+}
+
+export interface ProductOwnerControlOptions {
+  agentRoot: string
+  transport: TelegramApprovalTransport
+  authorizedUserId: string
+  authorizedChatId: string
+  runRequest<T>(operation: () => T | Promise<T>): Promise<T>
 }
 
 export interface ProductTelegramGatewayInput {

@@ -7,6 +7,7 @@ import { describe, expect, it, vi } from "vitest"
 import { createLogger } from "../../nerves"
 import { emitNervesEvent, setRuntimeLogger } from "../../nerves/runtime"
 import { createTelegramSenseApp, opaqueTelegramSubject, sanctuaryTelegramApprovalEvidenceMac, sanctuaryTelegramTurnReceiptDigest, sanctuaryTelegramTurnReceiptMac, telegramAcceptanceAuditOwnerDigest } from "../../senses/telegram"
+import { butlerOwnerSession } from "../../products/butler-telegram"
 import { TELEGRAM_ACCEPTANCE_AUDIT_HEAD_RELATIVE_PATH, TELEGRAM_ACCEPTANCE_AUDIT_RELATIVE_PATH, verifyTelegramAuditLedger } from "../../senses/telegram-audit-ledger"
 import { splitTelegramText, type TelegramBotApi, type TelegramInboundMessage, type TelegramLongPoll } from "../../senses/telegram-client"
 import { splitTelegramMarkdown } from "../../senses/telegram-markdown"
@@ -131,6 +132,8 @@ function fixture(input: {
   }
   const app = createTelegramSenseApp({
     agentName: input.agentName ?? "slugger",
+    // As in production, only the Butler gets the Butler's owner session.
+    ownerSession: input.agentName === "sanctuary" ? butlerOwnerSession : null,
     credentials: { botToken: input.botToken ?? "test-token", authorizedUserId: "42", authorizedChatId: "42" },
     identityKey: "k".repeat(43),
     migrateIdentity: async () => undefined,
@@ -414,6 +417,7 @@ describe("Telegram sense", () => {
     const metadataForUpdate = vi.fn(() => null)
     let pollOptions: any
     const app = createTelegramSenseApp({
+      ownerSession: butlerOwnerSession,
       agentName: "sanctuary",
       credentials: { botId: "777", authorizedUserId: "42", authorizedChatId: "42" },
       authorityTransport: { api, settleTransport, downloadFile: vi.fn(), admitChat: vi.fn(), revokeChat: vi.fn(), metadataForUpdate },
@@ -435,11 +439,13 @@ describe("Telegram sense", () => {
     expect(api.stop).toHaveBeenCalledOnce()
 
     expect(() => createTelegramSenseApp({
+      ownerSession: butlerOwnerSession,
       agentName: "sanctuary",
       credentials: { authorizedUserId: "42", authorizedChatId: "42" },
       identityKey: "k".repeat(43),
     })).toThrow(/gateway transport/u)
     expect(() => createTelegramSenseApp({
+      ownerSession: butlerOwnerSession,
       agentName: "sanctuary",
       credentials: { botToken: "resident-secret", botId: "777", authorizedUserId: "42", authorizedChatId: "42" },
       authorityTransport: { api, settleTransport, downloadFile: vi.fn(), admitChat: vi.fn(), revokeChat: vi.fn(), metadataForUpdate: vi.fn(() => null) },
@@ -458,6 +464,7 @@ describe("Telegram sense", () => {
       .toBe(sanctuaryTelegramTurnReceiptMac("k".repeat(43), {}))
     expect(() => sanctuaryTelegramTurnReceiptMac("k".repeat(43), { unsupported: () => undefined })).toThrow("unsupported value")
     expect(() => createTelegramSenseApp({
+      ownerSession: butlerOwnerSession,
       agentName: "sanctuary", credentials: { botToken: "test-token", authorizedUserId: "42", authorizedChatId: "42" },
       identityKey: "k".repeat(43), _agentRoot: fs.mkdtempSync(path.join(os.tmpdir(), "telegram-invalid-marker-")), productContext: {} as never,
       acceptanceMarker: () => ({ scenarioHandleDigest: "invalid" }),
@@ -469,6 +476,7 @@ describe("Telegram sense", () => {
     let marker: { scenarioHandleDigest: string; label?: string } | null = null
     let acceptanceEventMeta!: (update: any, distinct: boolean) => Record<string, unknown>
     const app = createTelegramSenseApp({
+      ownerSession: butlerOwnerSession,
       agentName: "sanctuary", credentials: { botToken: "test-token", authorizedUserId: "42", authorizedChatId: "42" },
       identityKey: "k".repeat(43), _agentRoot: root, productContext: {} as never, acceptanceMarker: () => marker,
       migrateIdentity: async () => undefined, api: { request: vi.fn(async () => ({ message_id: 71 })), stop: vi.fn() }, offsetStore: { load: () => 0, save: vi.fn() },
@@ -522,6 +530,7 @@ describe("Telegram sense", () => {
       coordinator: vi.fn(), recover: vi.fn(), close: vi.fn(),
     }
     const app = createTelegramSenseApp({
+      ownerSession: butlerOwnerSession,
       agentName: "sanctuary",
       credentials: { botToken: "test-token", authorizedUserId: "42", authorizedChatId: "42" },
       identityKey: "k".repeat(43),
@@ -590,6 +599,7 @@ describe("Telegram sense", () => {
       coordinator: vi.fn(), recover: vi.fn(), close: vi.fn(),
     }
     const app = createTelegramSenseApp({
+      ownerSession: butlerOwnerSession,
       agentName: "sanctuary",
       credentials: { botToken: "test-token", authorizedUserId: "42", authorizedChatId: "42" },
       identityKey: "k".repeat(43), _agentRoot: root, acceptanceReceiptRoot: root,
@@ -626,6 +636,7 @@ describe("Telegram sense", () => {
       coordinator: vi.fn(), recover: vi.fn(), close: vi.fn(),
     }
     const app = createTelegramSenseApp({
+      ownerSession: butlerOwnerSession,
       agentName: "sanctuary",
       credentials: { botToken: "test-token", authorizedUserId: "42", authorizedChatId: "42" },
       identityKey: "k".repeat(43), _agentRoot: root, acceptanceReceiptRoot: root,
@@ -666,6 +677,7 @@ describe("Telegram sense", () => {
       coordinator: vi.fn(), recover: vi.fn(), close: vi.fn(),
     }
     const app = createTelegramSenseApp({
+      ownerSession: butlerOwnerSession,
       agentName: "sanctuary",
       credentials: { botToken: "test-token", authorizedUserId: "42", authorizedChatId: "42" },
       identityKey: "k".repeat(43), _agentRoot: root, acceptanceReceiptRoot: root,
@@ -695,6 +707,7 @@ describe("Telegram sense", () => {
     const released = vi.fn()
     const apps: ReturnType<typeof createTelegramSenseApp>[] = []
     const create = (identityKey: string, scenario = scenarioHandleDigest) => createTelegramSenseApp({
+      ownerSession: butlerOwnerSession,
       agentName: "sanctuary",
       credentials: { botToken: "test-token", authorizedUserId: "42", authorizedChatId: "42" },
       identityKey, _agentRoot: root, acceptanceReceiptRoot: root, productContext: {} as never,
@@ -728,6 +741,7 @@ describe("Telegram sense", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "telegram-event-scenario-drift-"))
     const identityKey = "k".repeat(43)
     const app = createTelegramSenseApp({
+      ownerSession: butlerOwnerSession,
       agentName: "sanctuary", credentials: { botToken: "test-token", authorizedUserId: "42", authorizedChatId: "42" },
       identityKey, _agentRoot: root, acceptanceReceiptRoot: root, productContext: {} as never,
       acceptanceMarker: () => ({ scenarioHandleDigest: "a".repeat(64) }), migrateIdentity: async () => undefined,
@@ -757,6 +771,7 @@ describe("Telegram sense", () => {
       coordinator: vi.fn(), recover: vi.fn(), close: vi.fn(),
     }
     const app = createTelegramSenseApp({
+      ownerSession: butlerOwnerSession,
       agentName: "sanctuary",
       credentials: { botToken: "test-token", authorizedUserId: "42", authorizedChatId: "42" },
       identityKey: "k".repeat(43), _agentRoot: root, acceptanceReceiptRoot: root,
@@ -801,6 +816,7 @@ describe("Telegram sense", () => {
     const door = { start: vi.fn(async () => undefined), stop: vi.fn(async () => undefined) }
     const createDoor = vi.fn(() => door)
     const app = createTelegramSenseApp({
+      ownerSession: butlerOwnerSession,
       agentName: "sanctuary",
       credentials: { botToken: "test-token", authorizedUserId: "42", authorizedChatId: "42" },
       identityKey: "k".repeat(43), _agentRoot: root, acceptanceReceiptRoot: root,
@@ -840,6 +856,7 @@ describe("Telegram sense", () => {
       close: vi.fn(),
     }
     const app = createTelegramSenseApp({
+      ownerSession: butlerOwnerSession,
       agentName: "sanctuary", credentials: { botToken: "test-token", authorizedUserId: "42", authorizedChatId: "42" },
       identityKey, _agentRoot: root, productContext: {} as never, acceptanceReceiptRoot: root, acceptanceMarker: () => ({ scenarioHandleDigest }),
       migrateIdentity: async () => undefined, api: { request: vi.fn(), stop: vi.fn() }, offsetStore: { load: () => 0, save: vi.fn() },
@@ -872,6 +889,7 @@ describe("Telegram sense", () => {
       coordinator: vi.fn(), recover: vi.fn(), close: vi.fn(),
     }
     const app = createTelegramSenseApp({
+      ownerSession: butlerOwnerSession,
       agentName: "sanctuary", credentials: { botToken: "test-token", authorizedUserId: "42", authorizedChatId: "42" },
       identityKey, _agentRoot: root, productContext: {} as never, acceptanceReceiptRoot: root, acceptanceMarker: () => marker,
       migrateIdentity: async () => undefined, api: { request: vi.fn(), stop: vi.fn() }, offsetStore: { load: () => 0, save: vi.fn() },
@@ -908,6 +926,7 @@ describe("Telegram sense", () => {
       coordinator: vi.fn(), recover: vi.fn(), close: vi.fn(),
     }
     const app = createTelegramSenseApp({
+      ownerSession: butlerOwnerSession,
       agentName: "sanctuary", credentials: { botToken: "test-token", authorizedUserId: "42", authorizedChatId: "42" },
       identityKey: "k".repeat(43), _agentRoot: root, productContext: {} as never, acceptanceReceiptRoot: root,
       acceptanceMarker: () => ({ scenarioHandleDigest }),
@@ -946,6 +965,7 @@ describe("Telegram sense", () => {
       coordinator: vi.fn(), recover: vi.fn(), close: vi.fn(),
     }
     const app = createTelegramSenseApp({
+      ownerSession: butlerOwnerSession,
       agentName: "sanctuary", credentials: { botToken: "test-token", authorizedUserId: "42", authorizedChatId: "42" },
       identityKey: "k".repeat(43), _agentRoot: root, productContext: {} as never, acceptanceMarker: () => null,
       migrateIdentity: async () => undefined, api: { request: vi.fn(), stop: vi.fn() }, offsetStore: { load: () => 0, save: vi.fn() },
@@ -969,6 +989,7 @@ describe("Telegram sense", () => {
 
   it("surfaces release-hook failures alone and aggregates them with construction failures", async () => {
     const make = (root: string, failConstruction: boolean) => () => createTelegramSenseApp({
+      ownerSession: butlerOwnerSession,
       agentName: "sanctuary", credentials: { botToken: "test-token", authorizedUserId: "42", authorizedChatId: "42" },
       identityKey: "k".repeat(43), _agentRoot: root, productContext: {} as never,
       acceptanceMarker: () => ({ scenarioHandleDigest: "a".repeat(64) }),
@@ -998,6 +1019,7 @@ describe("Telegram sense", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "telegram-retirement-errors-"))
     const identityKey = "k".repeat(43)
     const app = createTelegramSenseApp({
+      ownerSession: butlerOwnerSession,
       agentName: "sanctuary", credentials: { botToken: "test-token", authorizedUserId: "42", authorizedChatId: "42" },
       identityKey, _agentRoot: root, acceptanceReceiptRoot: root, productContext: {} as never,
       acceptanceMarker: () => ({ scenarioHandleDigest: "a".repeat(64) }), migrateIdentity: async () => undefined,
@@ -1242,7 +1264,7 @@ describe("Telegram sense", () => {
       observer.toolGroundings?.push({ toolName: "unraid_get_system", resultDigest: HEX_DIGEST, groundingDigest: groundingHash, sourceIdentityDigest: "9".repeat(64), observedAt: "2026-08-20T16:00:00.000Z", facts: grounding })
       return { result: await operation(), toolResultDigests: [...observer.toolResultDigests], toolGroundings: [...(observer.toolGroundings ?? [])] }
     }
-    const f = fixture({ acceptanceMarker: () => ({ scenarioHandleDigest: "a".repeat(64), label: "unit-16d-whats-up" }), acceptanceReceiptRoot: root, runTurn, runWithToolReceiptCollection })
+    const f = fixture({ agentName: "sanctuary", acceptanceMarker: () => ({ scenarioHandleDigest: "a".repeat(64), label: "unit-16d-whats-up" }), acceptanceReceiptRoot: root, runTurn, runWithToolReceiptCollection })
 
     await f.getOnMessage()({ updateId: 9, messageId: "10", userId: "42", chatId: "42", text: "status" })
 
@@ -1265,7 +1287,7 @@ describe("Telegram sense", () => {
       observer.toolGroundings?.push({ toolName: "unraid_get_system", resultDigest: HEX_DIGEST, groundingDigest: groundingHash, sourceIdentityDigest: "9".repeat(64), observedAt: "2026-08-20T16:00:00.000Z", facts: grounding })
       return { result: await operation(), toolResultDigests: [...observer.toolResultDigests], toolGroundings: [...(observer.toolGroundings ?? [])] }
     }
-    const ordinary = fixture({
+    const ordinary = fixture({ agentName: "sanctuary",
       runWithToolReceiptCollection: collect,
       runTurn: async (options: any) => {
         await options.deliverySink.onDelivery({ kind: "settle", text: "Ordinary grounded prose remains under agent control." })
@@ -1276,7 +1298,7 @@ describe("Telegram sense", () => {
     expect(ordinary.api.request).toHaveBeenCalledWith("sendMessage", { chat_id: "42", text: "Ordinary grounded prose remains under agent control.", parse_mode: "HTML" }, undefined)
 
     const duplicateRoot = fs.mkdtempSync(path.join(os.tmpdir(), "telegram-grounded-duplicate-"))
-    const duplicate = fixture({
+    const duplicate = fixture({ agentName: "sanctuary",
       acceptanceMarker: () => ({ scenarioHandleDigest: "d".repeat(64), label: "unit-16d-whats-up" }),
       acceptanceReceiptRoot: duplicateRoot,
       runWithToolReceiptCollection: collect,
@@ -1300,7 +1322,7 @@ describe("Telegram sense", () => {
       observer.toolGroundings?.push({ toolName: "unraid_get_storage", resultDigest: HEX_DIGEST, groundingDigest: createHash("sha256").update(JSON.stringify(storage)).digest("hex"), sourceIdentityDigest: "9".repeat(64), observedAt: "2026-08-20T16:00:00.000Z", facts: storage })
       return { result: await operation(), toolResultDigests: [], toolGroundings: [...(observer.toolGroundings ?? [])] }
     }
-    const grounded = fixture({
+    const grounded = fixture({ agentName: "sanctuary",
       acceptanceMarker: () => ({ scenarioHandleDigest: HEX_DIGEST, label: "unit-16d-1-space" }),
       acceptanceReceiptRoot: path.dirname(sessionPath),
       runWithToolReceiptCollection: collect,
@@ -1309,7 +1331,7 @@ describe("Telegram sense", () => {
     await grounded.getOnMessage()({ updateId: 24, messageId: "25", userId: "42", chatId: "42", text: "how much space is left?" })
     expect(grounded.api.request).toHaveBeenCalledWith("sendMessage", { chat_id: "42", text: "There is 2 TB free and the array is 80% used.", parse_mode: "HTML" }, undefined)
 
-    const missing = fixture({
+    const missing = fixture({ agentName: "sanctuary",
       acceptanceMarker: () => ({ scenarioHandleDigest: "e".repeat(64), label: "unit-16d-whats-up" }),
       acceptanceReceiptRoot: fs.mkdtempSync(path.join(os.tmpdir(), "telegram-missing-grounding-")),
       runWithToolReceiptCollection: async (operation) => ({ result: await operation(), toolResultDigests: [], toolGroundings: [] }),
@@ -1922,6 +1944,7 @@ describe("Telegram sense", () => {
       coordinator: vi.fn(), recover: vi.fn(async () => undefined), close: vi.fn(), legacySubjects: vi.fn(() => []), migrateIdentity: vi.fn(),
     }
     const app = createTelegramSenseApp({
+      ownerSession: butlerOwnerSession,
       agentName: "sanctuary",
       credentials: { botToken: "test-token", authorizedUserId: "42", authorizedChatId: "42" },
       identityKey: "k".repeat(43),

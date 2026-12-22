@@ -20,6 +20,7 @@ import { routineActionRequester } from "../../repertoire/relationship-authorizat
 import { stewardPolicyToolDefinition } from "../../repertoire/tools-steward-policy"
 import { createApprovedUnraidRestartExecutor, type ApprovedUnraidRestartOptions, type UnraidRestartAttempt } from "../../repertoire/unraid-restart"
 import { createProductionTelegramRelationshipComposition, createTelegramSenseApp, opaqueTelegramSubject, readOrCreateTelegramIdentityKey, sanctuaryTelegramApprovalEvidenceMac } from "../../senses/telegram"
+import { butlerOwnerSession } from "../../products/butler-telegram"
 import { createTelegramApprovalRuntime as createNativeTelegramApprovalRuntime } from "../../senses/telegram-approval-runtime"
 import { approvalRelayToken } from "../../a2a/approval-relay"
 import { FileApprovalTokenStore } from "../../heart/approval-files"
@@ -1279,6 +1280,7 @@ describe("production-composed Telegram approval lifecycle", { timeout: 20_000 },
     const owner = await ownerFixture(agentRoot, vi.fn())
     let runtimeInput: Parameters<typeof createTelegramApprovalRuntime>[0] | undefined
     const app = createTelegramSenseApp({
+      ownerSession: butlerOwnerSession,
       agentName: "sanctuary", credentials: owner.credentials, ...owner.composition,
       _agentRoot: agentRoot, productContext: owner.runtimeContext, identityKey: owner.runtimeOptions.identityKey,
       api: { request: vi.fn(), stop: vi.fn() }, offsetStore: { load: () => 0, save: vi.fn() },

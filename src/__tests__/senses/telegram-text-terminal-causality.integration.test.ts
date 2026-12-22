@@ -46,6 +46,7 @@ import { resetIdentity } from "../../heart/identity"
 import { loadSessionEnvelopeFile } from "../../heart/session-events"
 import { saveSession } from "../../mind/context"
 import { createTelegramSenseApp, opaqueTelegramSubject } from "../../senses/telegram"
+import { butlerOwnerSession } from "../../products/butler-telegram"
 import { getSenseSessionPath } from "../../senses/shared-turn"
 import type { TelegramInboundMessage, TelegramLongPollOptions } from "../../senses/telegram-client"
 import * as nervesRuntime from "../../nerves/runtime"
@@ -110,6 +111,7 @@ describe("Telegram text-terminal delivery causality", () => {
   function createAuthorizedApp(apiRequest: ReturnType<typeof vi.fn>) {
     let onMessage!: (message: TelegramInboundMessage) => Promise<void>
     const app = createTelegramSenseApp({
+      ownerSession: butlerOwnerSession,
       agentName: "sanctuary",
       credentials: { botToken, authorizedUserId: userId, authorizedChatId: chatId },
       identityKey,

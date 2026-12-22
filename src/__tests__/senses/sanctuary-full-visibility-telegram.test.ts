@@ -4,6 +4,7 @@ import path from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
 import { createTelegramSenseApp } from "../../senses/telegram"
+import { butlerOwnerSession } from "../../products/butler-telegram"
 import type { TelegramInboundMessage, TelegramLongPollOptions } from "../../senses/telegram-client"
 import { useButlerProduct } from "../test-helpers/butler-product"
 
@@ -24,6 +25,7 @@ describe("Sanctuary owner full-visibility activation", () => {
     let prepared: any
     const apiRequest = vi.fn(async () => ({ message_id: 71 }))
     const app = createTelegramSenseApp({
+      ownerSession: butlerOwnerSession,
       agentName: "sanctuary",
       credentials: { botToken: "test-token", authorizedUserId: "42", authorizedChatId: "42" },
       identityKey: "k".repeat(43),

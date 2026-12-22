@@ -6,6 +6,7 @@ import { createHash } from "node:crypto"
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest"
 import { FileFriendStore } from "@ouro.bot/friends"
 import { createProductionTelegramRelationshipComposition, createTelegramSenseApp, opaqueTelegramSubject, readOrCreateTelegramIdentityKey } from "../../senses/telegram"
+import { butlerOwnerSession } from "../../products/butler-telegram"
 import { createTelegramApprovalRuntime, type TelegramApprovalRuntime } from "../../senses/telegram-approval-runtime"
 import { createMinimaxProviderRuntime } from "../../heart/providers/minimax"
 import { loadSessionEnvelopeFile, projectProviderMessages } from "../../heart/session-events"
@@ -166,7 +167,7 @@ describe("configured-owner Telegram approval authority", { timeout: 20_000 }, ()
       let faultActive = false
       let runtime!: TelegramApprovalRuntime
       const appOptions: Parameters<typeof createTelegramSenseApp>[0] = {
-        agentName: "sanctuary", credentials, identityKey, _agentRoot: root, ...composition, api,
+        agentName: "sanctuary", ownerSession: butlerOwnerSession, credentials, identityKey, _agentRoot: root, ...composition, api,
         resolveRelationshipAuthorization: async (input) => {
           const authorization = await composition.resolveRelationshipAuthorization!(input)
           if (faultActive && change === "late-missing-friend") fs.unlinkSync(path.join(root, "friends", `${friendId}.json`))

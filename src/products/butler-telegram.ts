@@ -1,11 +1,15 @@
 import { createHash } from "node:crypto"
 
 import type { PrivilegedProtectiveAction } from "../heart/external-events/router"
-import type { ProductTelegramGateway, ProductTelegramGatewayInput } from "../heart/product/types"
+import type { ProductHostApprovals, ProductOwnerSession, ProductTelegramGateway, ProductTelegramGatewayInput } from "../heart/product/types"
 import { readMachineRuntimeCredentialConfig, readRuntimeCredentialConfig } from "../heart/runtime-credentials"
 import { emitNervesEvent } from "../nerves/runtime"
+import { authorizeRootHostContext, rootHostToolDefinition } from "../repertoire/tools-sanctuary-host"
+import { createRootHostApprovalRuntime } from "../senses/root-host-approval-runtime"
 import { openSanctuaryResidentAuthority } from "../senses/sanctuary-authority-resident"
-import { loadSanctuarySabApiKey } from "../senses/sanctuary-runtime"
+import { renderSanctuaryGroundedResponse, sanctuaryGroundingDigest, type SanctuaryGroundingToolName } from "../senses/sanctuary-grounding"
+import { createSanctuaryInteractiveControl } from "../senses/sanctuary-interactive-control"
+import { loadSanctuarySabApiKey, runWithSanctuaryToolReceiptCollection, type SanctuaryToolReceiptObserver } from "../senses/sanctuary-runtime"
 import { createSanctuarySabClient } from "../senses/sanctuary-sab"
 
 export function createSabQueueProtectiveStateVerifier(options: {
@@ -45,4 +49,30 @@ export async function openButlerTelegramGateway({ agentName, waitForAuthority }:
       await new Promise((resolve) => setTimeout(resolve, 1000))
     }
   }
+}
+
+/** The Butler's owner on Telegram: receipts and replies from the house's own facts, and host commands through the root authority. */
+export const butlerOwnerSession: ProductOwnerSession = {
+  profileId: "sanctuary-owner",
+  collectToolReceipts: (operation, receipts) => runWithSanctuaryToolReceiptCollection(operation, receipts as SanctuaryToolReceiptObserver),
+  groundingDigest: (facts) => sanctuaryGroundingDigest(facts),
+  groundedReply: (toolName, facts) => renderSanctuaryGroundedResponse(toolName as SanctuaryGroundingToolName, facts),
+  hostApprovals: {
+    toolName: rootHostToolDefinition.tool.function.name,
+    start: (options): ProductHostApprovals => {
+      const runtime = createRootHostApprovalRuntime(options)
+      return {
+        coordinator: runtime.coordinator,
+        handleUpdate: (update) => runtime.handleUpdate(update),
+        recover: () => runtime.recover(),
+        offer: async (context, observation) => {
+          if (!await options.port.refresh()) return
+          context.rootHost = { port: options.port, observation }
+          try { await authorizeRootHostContext(context) }
+          catch { delete context.rootHost }
+        },
+      }
+    },
+  },
+  control: (options) => createSanctuaryInteractiveControl(options),
 }

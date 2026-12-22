@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import * as nerves from "../../nerves/runtime"
 import { openInboundJournal, readInboundOutcome, type InboundOutcomeRecord, type PendingInbound } from "../../senses/inbound-journal"
 import { createTelegramSenseApp, opaqueTelegramSubject } from "../../senses/telegram"
+import { butlerOwnerSession } from "../../products/butler-telegram"
 import type { TelegramBotApi, TelegramInboundMessage, TelegramLongPoll, TelegramLongPollOptions, TelegramUpdate } from "../../senses/telegram-client"
 import { FileTelegramEffectJournal, abandonTelegramEffect, prepareTelegramEffect, recoverTelegramEffectOutbox } from "../../senses/telegram-effect-adapter"
 
@@ -37,6 +38,7 @@ function butler(agentRoot: string, runTurn: RunTurn, api?: TelegramBotApi) {
   const telegram: TelegramBotApi = api ?? { request: vi.fn(async () => ({ message_id: 71 })) as TelegramBotApi["request"], stop: vi.fn() }
   const turn = vi.fn(runTurn)
   const app = createTelegramSenseApp({
+    ownerSession: butlerOwnerSession,
     agentName: "butler",
     credentials: { botToken: "test-token", authorizedUserId: "42", authorizedChatId: "42" },
     identityKey: "k".repeat(43),
@@ -498,6 +500,7 @@ describe("Telegram household Friend outcomes", () => {
     const api: TelegramBotApi = { request: vi.fn(async (method: string) => method === "sendMessage" ? { message_id: 100 } : true) as TelegramBotApi["request"], stop: vi.fn() }
     const turn = vi.fn(runTurn)
     const app = createTelegramSenseApp({
+      ownerSession: butlerOwnerSession,
       agentName: "sanctuary",
       credentials: { botToken: "777:secret", botId: "777", authorizedUserId: "42", authorizedChatId: "42" },
       identityKey,
