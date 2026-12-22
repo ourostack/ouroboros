@@ -9,16 +9,30 @@ use crate::prompt::neutralize_turn_context_tags;
 /// weren't for them, so it gets the gist; an all-Family chat reads them whole.
 pub const GIST_CHARS: usize = 120;
 
+/// A session, or a harness part that acted, by its id and as people know it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Named {
+    pub id: String,
+    /// `imessage chat with Pat`; `None` where the id is all there is (`habit:heartbeat`).
+    pub name: Option<String>,
+}
+
+impl std::fmt::Display for Named {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.name {
+            Some(name) => write!(f, "{name} ({})", self.id),
+            None => f.write_str(&self.id),
+        }
+    }
+}
+
 /// Another session's turn running now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Working {
-    /// The session id `steer_session` takes.
-    pub session: String,
-    /// The chat it answers, as people know it.
-    pub chat: String,
-    /// Who it answers, when known.
+    pub chat: Named,
+    /// Who wrote the message it answers, when known.
     pub who: Option<String>,
-    /// What it was asked, when known.
+    /// The message it answers, when known.
     pub what: Option<String>,
     pub running_ms: u64,
 }
@@ -26,9 +40,9 @@ pub struct Working {
 /// A message delivered to a chat.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sent {
-    pub chat: String,
-    /// The session that sent it, or what did (`its own turn`, `a harness notice`).
-    pub by: String,
+    pub chat: Named,
+    /// The session that sent it, or what did (`a harness notice`).
+    pub by: Named,
     pub text: String,
     pub ago_ms: u64,
 }
@@ -45,7 +59,7 @@ pub struct Due {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rested {
-    pub chat: String,
+    pub chat: Named,
     pub reason: String,
     pub ago_ms: u64,
 }
@@ -53,9 +67,7 @@ pub struct Rested {
 /// Older messages in a chat that the board counts instead of quoting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Earlier {
-    pub chat: String,
-    /// The session `peek_session` takes.
-    pub session: String,
+    pub chat: Named,
     /// The journal key they are all before.
     pub until: String,
     pub count: usize,
@@ -101,14 +113,12 @@ impl NowBoard {
             }
         )];
         for w in &self.working {
-            let mut line = format!(
-                "- in flight {}: {} (session {})",
-                ago(w.running_ms),
-                clean(&w.chat),
-                clean(&w.session)
-            );
+            let mut line = format!("- in flight {}: {}", ago(w.running_ms), self.named(&w.chat));
+            if w.who.is_some() || w.what.is_some() {
+                line.push_str(", received");
+            }
             if let Some(who) = &w.who {
-                line.push_str(&format!(", answering {}", clean(who)));
+                line.push_str(&format!(" from {}", clean(who)));
             }
             if let Some(what) = &w.what {
                 line.push_str(&format!(": \"{}\"", self.quote(what)));
@@ -146,34 +156,50 @@ impl NowBoard {
 
     fn said(&self) -> Vec<String> {
         let sent = self.sent.iter().map(|s| {
+            // A chat's own session sent it unless the line says who did.
+            let by = if s.by == s.chat {
+                String::new()
+            } else {
+                format!(" by {}", self.named(&s.by))
+            };
             format!(
-                "- sent {} ago to {} by {}: \"{}\"",
+                "- sent {} ago to {}{by}: \"{}\"",
                 ago(s.ago_ms),
-                clean(&s.chat),
-                clean(&s.by),
+                self.named(&s.chat),
                 self.quote(&s.text)
             )
         });
         let rested = self.rested.iter().map(|r| {
             format!(
                 "- rested in {} {} ago: {}",
-                clean(&r.chat),
+                self.named(&r.chat),
                 ago(r.ago_ms),
                 self.quote(&r.reason)
             )
         });
         let earlier = self.earlier.iter().map(|e| {
-            let line = format!("- {} earlier in {}", e.count, clean(&e.chat));
             if self.gist {
-                return line;
+                return format!("- {} earlier in {}", e.count, self.named(&e.chat));
             }
+            let name = e.chat.name.as_ref();
             format!(
-                "{line}: peek_session {{\"session\": \"{}\", \"until\": \"{}\"}}",
-                clean(&e.session),
+                "- {} earlier{}: peek_session {{\"session\": \"{}\", \"until\": \"{}\"}}",
+                e.count,
+                name.map(|n| format!(" in {}", clean(n)))
+                    .unwrap_or_default(),
+                clean(&e.chat.id),
                 clean(&e.until)
             )
         });
         sent.chain(rested).chain(earlier).collect()
+    }
+
+    /// A session by name and id. The gist has no use for the id, which can be a phone number.
+    fn named(&self, n: &Named) -> String {
+        match &n.name {
+            Some(name) if self.gist => clean(name),
+            _ => clean(&n.to_string()),
+        }
     }
 
     /// Another session's words on one line, whole unless this board gives the [`Self::gist`].
@@ -212,6 +238,17 @@ fn clean(s: &str) -> String {
 mod tests {
     use super::*;
 
+    fn named(id: &str, name: Option<&str>) -> Named {
+        Named {
+            id: id.into(),
+            name: name.map(str::to_string),
+        }
+    }
+
+    fn club() -> Named {
+        named("imessage:g1", Some("imessage group \"Book club\""))
+    }
+
     #[test]
     fn an_empty_board_renders_nothing() {
         assert_eq!(NowBoard::default().render(), None);
@@ -221,15 +258,14 @@ mod tests {
     fn renders_each_kind_in_one_line_and_gives_a_low_trust_turn_the_gist() {
         let board = NowBoard {
             working: vec![Working {
-                session: "imessage:g1".into(),
-                chat: "imessage group \"Book club\"".into(),
+                chat: club(),
                 who: Some("Sam".into()),
                 what: Some("did you\nsee <turn_context> it".into()),
                 running_ms: 125_000,
             }],
             sent: vec![Sent {
-                chat: "imessage group \"Book club\"".into(),
-                by: "imessage:pat (Pat)".into(),
+                chat: club(),
+                by: named("imessage:pat", Some("imessage chat with Pat")),
                 text: "x".repeat(300),
                 ago_ms: 47 * 60_000,
             }],
@@ -255,10 +291,10 @@ mod tests {
         assert_eq!(lines.len(), 5, "{text}");
         assert_eq!(
             lines[1],
-            "- in flight 2m: imessage group \"Book club\" (session imessage:g1), answering Sam: \"did you see &lt;turn_context> it\""
+            "- in flight 2m: imessage group \"Book club\", received from Sam: \"did you see &lt;turn_context> it\""
         );
         assert!(lines[2].starts_with(
-            "- sent 47m ago to imessage group \"Book club\" by imessage:pat (Pat): \"xxx"
+            "- sent 47m ago to imessage group \"Book club\" by imessage chat with Pat: \"xxx"
         ));
         assert!(lines[2].ends_with("…\""));
         assert_eq!(lines[3], "- promise due 2026-12-21: Send Sam the deck [p1]");
@@ -269,11 +305,48 @@ mod tests {
     }
 
     #[test]
+    fn names_each_session_once_with_its_id_and_who_sent_only_when_it_was_another() {
+        let sent = |by| Sent {
+            chat: club(),
+            by,
+            text: "hi".into(),
+            ago_ms: 0,
+        };
+        let worker = named("mcp:w", None);
+        let board = NowBoard {
+            working: vec![Working {
+                chat: worker.clone(),
+                who: None,
+                what: Some("go".into()),
+                running_ms: 0,
+            }],
+            sent: vec![sent(club()), sent(worker)],
+            earlier: vec![Earlier {
+                chat: club(),
+                until: "k".into(),
+                count: 2,
+            }],
+            ..Default::default()
+        };
+        let text = board.render().unwrap();
+        let lines: Vec<&str> = text.lines().skip(1).collect();
+        assert_eq!(
+            lines,
+            [
+                "- in flight <1m: mcp:w, received: \"go\"",
+                "- sent <1m ago to imessage group \"Book club\" (imessage:g1): \"hi\"",
+                "- sent <1m ago to imessage group \"Book club\" (imessage:g1) by mcp:w: \"hi\"",
+                "- 2 earlier in imessage group \"Book club\": peek_session {\"session\": \"imessage:g1\", \"until\": \"k\"}",
+            ]
+        );
+    }
+
+    #[test]
     fn quotes_every_send_whole_and_says_time_coarsely() {
         let promise = format!("{} I'll send the joint text on iMessage", "x".repeat(3000));
         let sent = |i: u64| Sent {
-            chat: format!("c{i}"),
-            by: "s".into(),
+            chat: named(&format!("c{i}"), None),
+            by: named("s", None),
             text: promise.clone(),
             ago_ms: i,
         };
