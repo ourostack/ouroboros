@@ -10,6 +10,7 @@ import {
   refreshMachineRuntimeCredentialConfig,
   type RuntimeCredentialConfig,
 } from "../heart/runtime-credentials"
+import { getAgentRoot } from "../heart/identity"
 import { loadOrCreateMachineIdentity } from "../heart/machine-identity"
 import { writeJsonAtomicSync } from "../heart/atomic-file"
 import { withFileLock } from "../heart/file-lock"
@@ -91,6 +92,8 @@ export interface LoadOrMintA2AIdentityInput {
   config: RuntimeCredentialConfig
   /** Persist the merged machine config when a fresh seed is minted. */
   upsert: (config: RuntimeCredentialConfig) => Promise<void>
+  /** The DID this agent's bundle already publishes, if any. With one, a missing seed is a lost key, so no new one is made. */
+  publishedDid?: string | null
 }
 
 /**
@@ -112,6 +115,17 @@ export async function loadOrMintA2AIdentity(input: LoadOrMintA2AIdentityInput): 
       meta: { agentName: input.agentName, did: identity.did },
     })
     return identity
+  }
+
+  if (input.publishedDid) {
+    emitNervesEvent({
+      level: "error",
+      component: "channels",
+      event: "channel.a2a_identity_key_missing",
+      message: "this agent's A2A key is missing; no new one was made",
+      meta: { agentName: input.agentName, did: input.publishedDid },
+    })
+    throw new Error(`${input.agentName}'s A2A key for ${input.publishedDid} is missing from this machine's config. No new key was made, because every peer that knows ${input.publishedDid} would refuse it. Put the key back as a2a.identity.ed25519Seed, from the agent's vault or from another machine that runs this agent. If it is gone for good, delete ${PUBLIC_A2A_IDENTITY_FILE} in the agent's bundle to start a new identity, then re-link each peer.`)
   }
 
   // Mint path: generate a seed, persist it under a2a.identity.*, then derive.
@@ -161,6 +175,7 @@ export async function loadSelfA2AIdentity(input: { agentName: string; sodium?: S
     agentName: input.agentName,
     sodium,
     config,
+    publishedDid: readPublishedA2ADid(getAgentRoot(input.agentName)),
     upsert: async (next) => {
       const seed = readStoredA2ASeed(next) as string
       await mergeMachineRuntimeCredentialConfig(input.agentName, machineId, { a2a: { identity: { ed25519Seed: seed } } })

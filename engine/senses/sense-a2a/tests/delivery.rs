@@ -12,7 +12,7 @@ use sense_a2a::seen::MemorySeenLedger;
 use sense_a2a::{
     A2AConfig, A2AHandler, A2AIdentity, A2ASense, PeerEndpoint, RelayClient, RelayConfig,
     ShutdownSignal, board_file_in, bundle_state_dir, load_peers_file, peers_file_in,
-    publish_own_did, resolve_peers_file,
+    publish_own_did, published_own_did, resolve_peers_file,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -1016,10 +1016,15 @@ fn the_sense_publishes_its_own_did_in_its_bundle_for_buddies_to_read_over_ssh() 
     assert!(publish_own_did(&state, "did:key:z6MkNew").unwrap());
     assert_eq!(read()["did"], "did:key:z6MkNew");
     assert!(!publish_own_did(&state, "did:key:z6MkNew").unwrap());
+    assert_eq!(
+        published_own_did(&state).as_deref(),
+        Some("did:key:z6MkNew")
+    );
 
     // A state directory that isn't a bundle's `state` publishes nothing.
     let loose = dir.path().join("elsewhere");
     std::fs::create_dir_all(&loose).unwrap();
     assert!(!publish_own_did(&loose, "did:key:z6MkNew").unwrap());
     assert!(!dir.path().join("a2a").exists());
+    assert_eq!(published_own_did(&loose), None);
 }

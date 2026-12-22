@@ -62,6 +62,14 @@ describe("a2a Ed25519 identity mint/load", () => {
     expect((seed ?? "").length).toBeGreaterThan(0)
   })
 
+  // 2026-12-22: Slugger's key was lost with its keychain and a new one was made, so its peers refused it.
+  it("makes no new key when the bundle already names this agent's DID", async () => {
+    const harness = makeConfigHarness()
+    await expect(loadOrMintA2AIdentity({ agentName: "lost-key", sodium, config: harness.read(), upsert: harness.upsert, publishedDid: "did:key:z6MkKnown" }))
+      .rejects.toThrow(/A2A key for did:key:z6MkKnown is missing .* No new key was made/)
+    expect(harness.upsertCalls).toBe(0)
+  })
+
   it("mints into an EXISTING a2a.identity block (no seed yet), preserving the block's other keys", async () => {
     // A pre-existing a2a.identity block WITHOUT a seed → the mint path must merge
     // the new seed onto the existing block (not clobber it).

@@ -11,6 +11,7 @@ use sense_a2a::crypto::A2AIdentity;
 use sense_a2a::keystore::{
     A2AKeyStore, FileKeyStore, KeyCustody, KeyStoreError, KeychainKind, KeychainTool,
     MemoryKeyStore, OsKeychainKeyStore, ToolOutput, choose_store, load_or_mint_seed, open_identity,
+    open_known_identity,
 };
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -609,6 +610,28 @@ fn this_machine_reports_the_keychain_it_has() {
         assert!(matches!(kind, KeychainKind::Unsupported(_)));
     }
     assert_eq!(OsKeychainKeyStore::new(SERVICE).kind(), kind);
+}
+
+// 2026-12-22: Slugger's key was lost with its keychain and a new one was made, so its peers
+// refused it.
+#[test]
+fn a_lost_key_whose_did_the_bundle_names_is_never_replaced() {
+    let store = MemoryKeyStore::new();
+    let known = did(&SEED);
+    let err = open_known_identity(&store, "alice", None, Some(&known))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains(&format!("the key for {known} is missing")),
+        "{err}"
+    );
+    assert!(err.contains("No new key was made"), "{err}");
+    assert!(store.load_seed("alice").unwrap().is_none());
+
+    // Once the key is back, the same identity opens.
+    store.store_seed("alice", &SEED).unwrap();
+    let opened = open_known_identity(&store, "alice", None, Some(&known)).unwrap();
+    assert_eq!(opened.identity.did, known);
 }
 
 #[test]
