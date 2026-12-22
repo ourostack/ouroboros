@@ -1,0 +1,1 @@
+An agent keeps its name whatever path `--bundle` is given. With `ouro-v2 up --bundle .`, or any command run inside the bundle without `--bundle`, an agent whose `agent.json` has no name was called nothing: bundle sync failed with `empty ident name`, and `status` and `doctor` left the name blank. Every command now works out the bundle's full path first.

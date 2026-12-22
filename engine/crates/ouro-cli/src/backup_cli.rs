@@ -16,7 +16,7 @@ use crate::ax::{
     next_step,
 };
 use crate::memory_cli::shell_word;
-use crate::{ExecResult, Parsed, Usage, arg, flag, live_client_for, resolve_bundle_dir};
+use crate::{ExecResult, Parsed, Usage, absolute, arg, flag, live_client_for, resolve_bundle_dir};
 use ouro_arc::{
     ArcError, ArcStore, BACKUPS_DIR, BackupReceipt, DEFAULT_BACKUP_KEEP, DEFAULT_QUERY_MAX_BYTES,
     OnlineBackupReceipt, QueryOptions, bundle_db_path, format_iso8601_utc, parse_iso8601_utc_ms,
@@ -177,8 +177,8 @@ pub(crate) fn backup(p: &Parsed, daemon: &Daemon, agent: &str) -> Result<ExecRes
 
 /// The reply for a backup made.
 fn backed_up(root: &Path, agent: &str, receipt: Receipt, via: &Via) -> ExecResult {
-    let path = absolute(&receipt.path);
-    let shown_path = shown(root, &path);
+    let path = &receipt.path;
+    let shown_path = shown(root, path);
     let integrity = if receipt.integrity_ok {
         "integrity check ok"
     } else {
@@ -236,7 +236,7 @@ fn backed_up(root: &Path, agent: &str, receipt: Receipt, via: &Via) -> ExecResul
         "created_at_ms": receipt.created_at_ms,
         "created_at": format_iso8601_utc(receipt.created_at_ms),
         "keep": receipt.keep,
-        "pruned": receipt.pruned.iter().map(|p| absolute(p).display().to_string()).collect::<Vec<_>>(),
+        "pruned": receipt.pruned.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
         "via": match via {
             Via::Daemon(_) => "daemon",
             Via::Here => "local",
@@ -461,11 +461,11 @@ pub(crate) fn list(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
         ),
     };
     out.data = Some(json!({
-        "dir": absolute(&dir).display().to_string(),
+        "dir": dir.display().to_string(),
         "count": backups.len(),
         "backups": backups.iter().map(|b| json!({
             "name": b.name,
-            "path": absolute(&b.path).display().to_string(),
+            "path": b.path.display().to_string(),
             "bytes": b.bytes,
             "created_at_ms": b.created_at_ms,
             "created_at": format_iso8601_utc(b.created_at_ms),
@@ -922,7 +922,7 @@ fn bundle_scope(p: &Parsed, root: &Path) -> String {
 /// (`state/backups/…`); elsewhere, in full.
 fn shown(root: &Path, path: &Path) -> String {
     let path = absolute(path);
-    [Some(absolute(root)), fs::canonicalize(root).ok()]
+    [Some(root.to_path_buf()), fs::canonicalize(root).ok()]
         .into_iter()
         .flatten()
         .find_map(|r| {
@@ -931,11 +931,6 @@ fn shown(root: &Path, path: &Path) -> String {
                 .map(|rel| rel.display().to_string())
         })
         .unwrap_or_else(|| path.display().to_string())
-}
-
-/// `path` from the root of the file system: a bundle named by a relative path keeps it relative.
-fn absolute(path: &Path) -> PathBuf {
-    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// `ouro-<UTC time>Z.db`, the name `state/backups/` gives a backup taken at `ms`.
@@ -1062,27 +1057,6 @@ mod tests {
         assert_eq!(size(12_500_000), "12.5 MB");
         assert_eq!(size(2_000_000_000), "2.0 GB");
         assert_eq!(size(7_000_000_000_000_000), "7000.0 TB");
-    }
-
-    #[test]
-    fn paths_in_a_bundle_named_by_a_relative_path_read_from_its_folder() {
-        let root = Path::new("keeper.ouro");
-        let kept = backups_dir(root).join("ouro-20261214T103000.123Z.db");
-        assert!(kept.is_relative());
-        assert_eq!(
-            shown(root, &kept),
-            Path::new("state")
-                .join("backups")
-                .join("ouro-20261214T103000.123Z.db")
-                .display()
-                .to_string()
-        );
-        assert_eq!(shown(root, &absolute(&kept)), shown(root, &kept));
-        let elsewhere = Path::new("elsewhere").join("copy.db");
-        assert_eq!(
-            shown(root, &elsewhere),
-            absolute(&elsewhere).display().to_string()
-        );
     }
 
     #[test]
