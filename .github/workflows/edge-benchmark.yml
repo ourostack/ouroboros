@@ -163,8 +163,6 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: edge-benchmark-${{ matrix.host }}
-          path: |
-            ${{ runner.temp }}/edge-benchmark.json
-            ${{ runner.temp }}/baseline/edge-benchmark.json
+          path: ${{ runner.temp }}/edge-benchmark.json
           if-no-files-found: ignore
           retention-days: 90
