@@ -261,6 +261,13 @@ describe("butler-ship orchestrator", () => {
     expect((await gate.run()).result).toMatchObject({ result: "kept", baseline: { log: BASELINE_LOG } })
   })
 
+  it("stops, rather than starting again and again, when what refused it can't be seen", async () => {
+    const refused = "\\nREFUSING: a replay gate is already running (pid 7); nothing was changed"
+    const h = await harness(runsEnding([state(before)], [refused, refused, refused]), { noBaseline: true })
+    await expect(h.run()).rejects.toThrow(/something this ship can't follow is upgrading or replaying on sanctuary/)
+    expect(started(h.calls)).toHaveLength(1)
+  })
+
   it("prepares again when the host changed under it after its preflight", async () => {
     const h = await harness(runsEnding([state(before), state(before, "@@UNFINISHED"), state(before, "@@UNFINISHED"), state(before)], ["x\nRECOVERED — rolled back"]), { noBaseline: true })
     expect((await h.run()).result.result).toBe("kept")

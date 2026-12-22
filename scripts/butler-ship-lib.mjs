@@ -369,9 +369,12 @@ export async function ship(opts, deps, timing = {}) {
   // Nothing is reserved on the host. Each turn reads what runs there now and takes one step, so another ship of this
   // release is joined wherever it stands. Two that start together settle on the host: the older process goes on.
   let ready = false
+  let refused = false
   let baseline = noGate ? { skipped: "--no-gate" } : noBaseline ? { skipped: "--no-baseline" } : undefined
   for (;;) {
     const found = await releaseState(version, host, deps)
+    // Whatever refused the last step should show up now. If it doesn't, starting again would only be refused again.
+    if (refused && ["absent", "unfinished"].includes(found.state)) throw new ShipError(`something this ship can't follow is upgrading or replaying on ${host}, and refused it; nothing was changed. Ship ${version} again when it ends`)
     // A step answers with the ship's result, or with nothing when the host has to be read again.
     let result
     if (plant && ["live", "upgrading"].includes(found.state)) throw new ShipError(`${version} is already ${found.state}, too late to plant a failure; nothing was changed`)
@@ -400,15 +403,20 @@ export async function ship(opts, deps, timing = {}) {
       const log = baselineLogPath(version, deps.now())
       const started = await deps.ssh(host, `setsid nohup timeout -s KILL ${BASELINE_RUN_SECONDS} ${REMOTE_NODE} ${gateScript} run > ${log} 2>&1 < /dev/null & echo started`)
       baseline = started.code === 0 ? await followBaseline(log, host, deps, t) : { skipped: `the live run did not start (exit ${started.code})` }
-      if (baseline?.skipped) deps.log(`  WARN no live baseline (${baseline.skipped}); every gate failure will block the release`)
-      else if (baseline) deps.log(`  ok   live baseline: ${baseline.cases.filter((c) => c.status === "fail").length} of ${baseline.cases.length} cases fail on the live version too`)
+      if (baseline === REFUSED) deps.log("  another gate started first")
+      else if (baseline.skipped) deps.log(`  WARN no live baseline (${baseline.skipped}); every gate failure will block the release`)
+      else deps.log(`  ok   live baseline: ${baseline.cases.filter((c) => c.status === "fail").length} of ${baseline.cases.length} cases fail on the live version too`)
     } else result = await upgrade(baseline)
-    if (result) return result
+    refused = [result, baseline].includes(REFUSED)
+    if (baseline === REFUSED) baseline = undefined
+    if (result && !refused) return result
   }
 }
 
 // How a detached run ends when it isn't the ship's answer: it met older work and stopped, or it rolled back a dead upgrade.
-const READ_AGAIN = /is already running \(pid \d+\)[^\n]*\s*$|\nRECOVERED[^\n]*\s*$/
+const REFUSED = "refused beside older work"
+const endsRefused = (text) => /is already running \(pid \d+\)[^\n]*\s*$/.test(text)
+const endsRecovered = (text) => /\nRECOVERED[^\n]*\s*$/.test(text)
 
 /** Follows a log until no upgrade or gate process writes to it, passing each new line to `show`; returns its text. */
 async function tail({ host, log, deps, poll, limit, show }) {
@@ -428,13 +436,14 @@ async function tail({ host, log, deps, poll, limit, show }) {
   }
 }
 
-/** Follows a release's detached upgrade to its end, whichever ship started it, then verifies. Answers nothing when the host has to be read again. */
+/** Follows a release's detached upgrade to its end, whichever ship started it, then verifies. Answers REFUSED when it met older work, and nothing once it rolled back a dead upgrade. */
 async function follow({ version, host, deps, t, log, baseline }) {
   deps.log(`\n== 8. follow ${log}`)
   const show = (l) => { if (isCaseLine(l) || isSummaryLine(l) || /^(GATE|UPGRADE|REFUSING|PREFLIGHT|BASELINE)|FAILED|FAILING ON LIVE TOO/.test(l)) deps.log(l) }
   // Only a finished process has a final answer: FAILED and "rolling back" lines appear before the rollback runs.
   const text = await tail({ host, log, deps, poll: t.poll, limit: t.upgrade, show })
-  if (READ_AGAIN.test(text)) return undefined
+  if (endsRefused(text)) return REFUSED
+  if (endsRecovered(text)) return undefined
   const { terminal } = classifyLog(text)
   if (!terminal) deps.log(`  the upgrade process exited without a terminal line; ship ${version} again to roll it back and retry`)
   return finish({ version, host, deps, log, text, terminal: terminal ?? "failed", baseline })
@@ -457,12 +466,12 @@ async function finish({ version, host, deps, log, text, terminal, baseline }) {
 
 /**
  * Follows a gate run against the live Butler. Returns { log, cases, summary }, or { skipped } when no usable baseline came
- * out of it, in which case the upgrade's gate stays strict, or nothing when it met older work and stopped.
+ * out of it, in which case the upgrade's gate stays strict, or REFUSED when it met older work.
  */
 async function followBaseline(log, host, deps, t) {
   const show = (l) => { if (isCaseLine(l) || isSummaryLine(l)) deps.log(`  live ${l}`) }
   const text = await tail({ host, log, deps, poll: t.poll, limit: t.baseline, show })
-  if (READ_AGAIN.test(text)) return undefined
+  if (endsRefused(text)) return REFUSED
   const { cases, summary } = parseCases(text)
   const usable = cases.filter((c) => typeof c.id === "string")
   if (usable.length === 0) return { skipped: `the live run wrote no case results to ${log}` }
