@@ -16,11 +16,21 @@ thiserror.workspace = true
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Threading",
+] }
+
 [dev-dependencies]
 tempfile.workspace = true
 
-# Only this crate may use `unsafe` (RFC 0001 section 1): syscall FFI for Landlock, seccomp and
-# process groups. Every block carries a safety comment.
+[target.'cfg(windows)'.dev-dependencies]
+uds_windows.workspace = true
+
+# Only this crate may use `unsafe` (RFC 0001 section 1): syscall FFI for Landlock, seccomp,
+# process groups and the Windows file facts in `winfile`. Every block carries a safety comment.
 [lints.rust]
 unsafe_code = "deny"
 

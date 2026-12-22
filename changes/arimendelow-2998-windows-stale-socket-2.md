@@ -1,0 +1,1 @@
+- On Windows, `ouro-v2 up` now starts again after a crash or a power loss: it removes the sense socket file the dead daemon left, once it has matched that file's id to what the daemon recorded and nothing answers on it. Any other file at that path is still kept.
