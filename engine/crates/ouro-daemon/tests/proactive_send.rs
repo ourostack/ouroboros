@@ -502,6 +502,18 @@ fn a_reply_to_a_send_message_arrives_in_a_conversation_that_holds_the_sent_messa
     assert!(world.records("cli:owner").is_empty());
 }
 
+/// An agent that knows the chat only by its session id (from peek_session or a friend's handle)
+/// reaches the same conversation as one that passes the bare id.
+#[test]
+fn a_send_message_to_a_session_id_reaches_that_sessions_conversation() {
+    let world = World::new();
+    let text = "Same chat, named by its session.";
+    let receipt = world.send_message("cli:owner", "imessage:chat-1", text);
+    assert_eq!(receipt["delivered"], true, "{receipt}");
+    assert_eq!(receipt["session"], "imessage:chat-1");
+    assert_eq!(world.outbox.sent(), vec![("chat-1".into(), text.into())]);
+}
+
 #[cfg(unix)]
 #[test]
 fn a_delivered_send_message_whose_history_cannot_be_saved_says_so() {
