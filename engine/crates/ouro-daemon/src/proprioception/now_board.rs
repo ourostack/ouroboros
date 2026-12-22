@@ -9,14 +9,14 @@
 //! a session already read is in its history, so it is not shown again, except the last thing each
 //! chat was sent. The current session's own chat and sends are left off: its history holds them.
 
-use crate::heart::obligations::{DUE_SOON_MS, PROMISE_KINDS, due_ms};
+use crate::heart::obligations::{ASKED, DUE_SOON_MS, PROMISE_KINDS, due_ms};
 use crate::local_time;
 use crate::proprioception::steering::Steering;
 use ouro_arc::{
-    ArcStore, Mark, Moment, MomentKind, Span, day_from_ms, lifecycle_open, record_due_ms,
-    record_time_ms,
+    ArcStore, KIND_OBLIGATIONS, Mark, Moment, MomentKind, Span, day_from_ms, lifecycle_open,
+    record_due_ms, record_time_ms,
 };
-use ouro_mind::now::{Due, Earlier, Named, NowBoard, Rested, Sent, Working};
+use ouro_mind::now::{Asked, Due, Earlier, Named, NowBoard, Rested, Sent, Working};
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
 use ouro_sense_host::steer::ActiveTurn;
 use serde_json::Value;
@@ -83,6 +83,7 @@ impl View<'_> {
         let (said, sent_sessions) = self.said(now_ms, true);
         NowBoard {
             working,
+            asked: self.asked(&labels),
             due: due_promises(arc, friend_id, now_ms),
             people: people_times(
                 arc,
@@ -94,6 +95,42 @@ impl View<'_> {
             ),
             ..said
         }
+    }
+
+    /// What people asked for that is still open, oldest first: everyone's where only Family reads,
+    /// else only what the person this turn answers asked.
+    fn asked(&self, labels: &Labels<'_>) -> Vec<Asked> {
+        let mut asked: Vec<(Option<u64>, Asked)> = self
+            .arc
+            .list(KIND_OBLIGATIONS)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| r.body["status"] == ASKED)
+            .filter_map(|r| {
+                let friend = r.body["origin"]["friendId"].as_str()?;
+                let steps = r.body["steps"].as_array().map_or(&[][..], Vec::as_slice);
+                let left = steps.iter().filter(|s| s["done"].is_null());
+                let left: Vec<String> = left
+                    .filter_map(|s| s["step"].as_str().map(str::to_string))
+                    .collect();
+                (self.whole || self.friend_id == Some(friend)).then(|| {
+                    let at = r.body["createdAt"].as_str();
+                    let at = at.and_then(|at| ouro_arc::parse_iso8601_utc_ms(at).ok());
+                    let asked = Asked {
+                        who: labels.friend(friend).unwrap_or_else(|| friend.to_string()),
+                        words: r.body["words"].as_str().unwrap_or_default().to_string(),
+                        done: steps.len() - left.len(),
+                        left,
+                        kept_by: r.body["keptBy"].as_str().map(str::to_string),
+                        due: record_due_ms(&r.body).map(day_from_ms),
+                        id: r.id.clone(),
+                    };
+                    (at, asked)
+                })
+            })
+            .collect();
+        asked.sort_by_key(|(at, _)| *at);
+        asked.into_iter().map(|(_, a)| a).collect()
     }
 
     /// What the other sessions said and decided since this one last looked, for its running turn.
@@ -293,6 +330,11 @@ impl<'a> Labels<'a> {
         }
     }
 
+    fn friend(&self, id: &str) -> Option<String> {
+        let mut records = self.friends.records().into_iter();
+        records.find(|f| f.id == id).map(|f| f.name)
+    }
+
     pub(crate) fn person(&self, transport: &str, external_id: &str) -> Option<String> {
         self.friends.lookup(transport, external_id).map(|f| f.name)
     }
@@ -480,6 +522,7 @@ fn due_promises(arc: &ArcStore, friend_id: Option<&str>, now_ms: u64) -> Vec<Due
                 .map(move |r| (*kind, r))
         })
         .filter(|(kind, r)| lifecycle_open(kind, &r.body) == Some(true))
+        .filter(|(_, r)| r.body["status"] != ASKED)
         .filter(|(_, r)| friend_id.is_none_or(|f| r.body["origin"]["friendId"].as_str() != Some(f)))
         .filter_map(|(_, r)| {
             let at = due_ms(record_due_ms(&r.body), record_time_ms(&r.body))?;

@@ -34,6 +34,10 @@ pub const PRUNE_CLOSED_AFTER_MS: u64 = 30 * DAY_MS;
 /// The kinds that hold promises.
 pub const PROMISE_KINDS: [&str; 2] = [KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER];
 
+/// The status of an open promise to do what a person asked, kept in their own words. It is on
+/// every turn's now board until it is closed, so it needs no date, and it never lapses.
+pub const ASKED: &str = "asked";
+
 /// When a promise is due: its own due time, else [`DEFAULT_DUE_MS`] after `changed_ms`, its own
 /// time. `None` when it has neither.
 pub fn due_ms(due: Option<u64>, changed_ms: Option<u64>) -> Option<u64> {
@@ -226,6 +230,7 @@ pub fn sweep(arc: &ArcStore, bundle_root: &Path, now_ms: u64) -> Swept {
                 .or_else(|| record.body["delegatedContent"].as_str())
                 .unwrap_or_default()
                 .to_string();
+            let asked = record.body["status"] == ASKED;
             let due = due_ms(record_due_ms(&record.body), record_time_ms(&record.body));
             let mut body = record.body;
             let by = body["keptBy"]
@@ -245,6 +250,9 @@ pub fn sweep(arc: &ArcStore, bundle_root: &Path, now_ms: u64) -> Swept {
                         record.id
                     ));
                 }
+                continue;
+            }
+            if asked {
                 continue;
             }
             let Some(due) = due else {

@@ -1,0 +1,1 @@
+When a person asks an agent for something that takes more than one turn, the agent can now keep it in that person's exact words, one step for each thing they asked. Every turn shows what is left until each step is done, with no date and no lapse. Words the person never sent, and another agent's report of what they said, are refused.
