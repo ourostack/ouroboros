@@ -254,6 +254,14 @@ describe("start-of-turn packet", () => {
       expect(packet.resumeHint.length).toBeGreaterThan(0)
     })
 
+    it("names every open intention with the id that closes it", () => {
+      const openIntentions = [1, 2, 3, 4, 5].map((n) => makeIntention({ id: `int-${n}`, content: `write article ${n}` }))
+      const packet = buildStartOfTurnPacket(makeView({ openIntentions }))
+      for (const n of [1, 2, 3, 4, 5]) {
+        expect(packet.resumeHint).toContain(`write article ${n} [intention int-${n}]`)
+      }
+    })
+
     it("carries tempo from view", () => {
       const view = makeView({ tempo: "crisis" })
       const packet = buildStartOfTurnPacket(view)
