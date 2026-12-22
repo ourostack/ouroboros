@@ -146,7 +146,7 @@ pub enum WindowsProcess {
     Running,
     /// No process has this id, or the one that had it has exited.
     Gone,
-    /// Not a process id, or the check itself failed.
+    /// Zero or an id Windows doesn't hand out, or the check itself failed.
     Unknown,
 }
 
@@ -155,7 +155,8 @@ const STILL_ACTIVE: u32 = 0x103;
 
 /// Whether the process `pid` is running, gone, or can't be told.
 pub fn windows_process(pid: u32) -> WindowsProcess {
-    // Windows process ids are non-zero multiples of four; any other number names no process.
+    // Zero is never a process, and Windows hands out multiples of four in practice (not a
+    // documented guarantee). Either way such an id is only ever unknown, never gone.
     if pid == 0 || !pid.is_multiple_of(4) {
         return WindowsProcess::Unknown;
     }
