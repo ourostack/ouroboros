@@ -3,6 +3,7 @@
 //! web, plugins, skills) are in `ouro-hands`.
 
 pub(crate) mod chat_history;
+pub mod desk;
 pub mod mcp_client;
 pub mod memory_tools;
 pub mod outbound_record;

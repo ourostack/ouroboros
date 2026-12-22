@@ -27,8 +27,6 @@ pub enum McpError {
     Config(String),
     #[error("oauth: {0}")]
     Oauth(String),
-    #[error("desk: {0}")]
-    Desk(String),
     #[error("connection closed")]
     Closed,
 }

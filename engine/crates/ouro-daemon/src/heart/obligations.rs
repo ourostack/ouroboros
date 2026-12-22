@@ -83,7 +83,7 @@ pub(crate) fn keeper(arc: &ArcStore, bundle_root: &Path, kept_by: &str) -> Keepe
         }
         let card = ouro_mind::bundle::desk_roots(bundle_root)
             .iter()
-            .flat_map(|desk| [desk.join(track), desk.join("_archive").join(track)])
+            .flat_map(|(_, desk)| [desk.join(track), desk.join("_archive").join(track)])
             .flat_map(|track| [track.join(slug), track.join("_archive").join(slug)])
             .find_map(|dir| std::fs::read_to_string(dir.join("task.md")).ok());
         let Some(card) = card else {

@@ -882,7 +882,8 @@ impl PluginStore {
     }
 }
 
-fn git(dir: &Path, args: &[&str]) -> Result<String, PluginError> {
+/// Runs git in `dir` with hooks, prompts and submodules off, and returns what it printed.
+pub fn git(dir: &Path, args: &[&str]) -> Result<String, PluginError> {
     let null_device = if cfg!(windows) { "NUL" } else { "/dev/null" };
     let hooks = format!("core.hooksPath={null_device}");
     let output = Command::new("git")
