@@ -1,0 +1,1 @@
+When an A2A peer stops answering but its machine is still up, the wake now says to check for a running upgrade or restart and let it finish before restarting the agent's daemon. On 2026-12-22 all four "Butler is dark" wakes came during planned Butler upgrades, and the old text said to restart the daemon, which could have broken them.

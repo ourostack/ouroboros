@@ -144,6 +144,7 @@ fn the_dark_prompt_tells_a_dead_agent_from_a_gone_machine() {
         }
     }
     assert!(up.contains("still on the tailnet, so the machine is up and its agent is not: ssh in"));
+    assert!(up.contains("If an upgrade or restart of the agent is running there, let it finish"));
     assert!(gone.contains("off the tailnet too, so the machine is down or frozen"));
     assert!(gone.contains("`tailscale ping aris-mac-mini`"));
     assert!(unknown.contains("`tailscale ping aris-mac-mini`"));
