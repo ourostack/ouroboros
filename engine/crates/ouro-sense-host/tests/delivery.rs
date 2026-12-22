@@ -284,12 +284,74 @@ fn when_nothing_gets_through_the_agent_is_told_on_its_next_turn_there() {
     client.shutdown();
 }
 
+/// A sense that restarts mid-turn leaves that turn's answer unconfirmed until it is resent. The
+/// turn and the message that joined it are answered all the same: neither runs again.
+#[test]
+fn a_turn_whose_answer_is_unconfirmed_is_over_and_so_are_the_messages_that_joined_it() {
+    let (began, start) = std::sync::mpsc::channel();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let wait = Mutex::new(wait);
+    let runner = FnRunner::new(move |req, _| {
+        began.send(()).unwrap();
+        wait.lock().unwrap().recv().unwrap();
+        assert_eq!(req.cancel.take_steering(), ["and this"]);
+        TurnReply::Text(ANSWER.into())
+    });
+    let rig = rig_with(runner, |_| {});
+    // It may have sent the answer: it says neither yes nor no.
+    let lost = Scripted::new(|_, _| Err(RpcError::new(code::INTERNAL_ERROR, "closed")));
+    let client = connect_scripted(&rig, lost);
+    client.send_inbound(&dm("t1", "review this")).unwrap();
+    start.recv_timeout(T).unwrap();
+    client.send_inbound(&dm("t2", "and this")).unwrap();
+    go.send(()).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(attempted(&rig), 1, "the answer waits to be resent");
+    for key in ["chat:chat-dm:t1", "chat:chat-dm:t2"] {
+        let turn = rig.store.turn_attempt(key).unwrap().unwrap();
+        assert_eq!(turn.status, TurnStatus::Completed, "{key}");
+    }
+    client.shutdown();
+
+    let turns = Arc::new(Mutex::new(Vec::new()));
+    let rig = reopen(rig, streaming_runner(turns.clone()));
+    let sense = Scripted::new(|_, _| Ok(()));
+    let client = connect_scripted(&rig, sense.clone());
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(sense.whole(OutboundKind::Message), 1, "resent once");
+    assert_eq!(attempted(&rig), 0);
+    assert!(turns.lock().unwrap().is_empty(), "and never answered again");
+    client.shutdown();
+}
+
+/// A sense that can't tell a resend from a new message never gets one: the agent hears on its
+/// next turn there that the answer may be lost.
+#[test]
+fn an_answer_that_may_have_landed_and_cannot_be_resent_is_told_to_the_agent() {
+    let (rig, turns) = rig_and_turns();
+    stuck_sending(&rig, "chat-dm", "out:chat:chat-dm:t0:1", now_ms(), false);
+    let client = connect_scripted(&rig, Scripted::new(|_, _| Ok(())));
+    client.send_inbound(&dm("t1", "hello?")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let turns = turns.lock().unwrap();
+    assert_eq!(turns.len(), 1, "{turns:?}");
+    assert!(
+        turns[0].contains("(the sense cannot confirm it)") && turns[0].ends_with("hello?"),
+        "{turns:?}"
+    );
+    client.shutdown();
+}
+
 /// Journals an answer as `attempted` at `at_ms`, as a send that timed out leaves it.
 fn stuck_answer(rig: &Rig, key: &str, at_ms: u64) {
     stuck_on(rig, "chat-dm", key, at_ms);
 }
 
 fn stuck_on(rig: &Rig, transport: &str, key: &str, at_ms: u64) {
+    stuck_sending(rig, transport, key, at_ms, true);
+}
+
+fn stuck_sending(rig: &Rig, transport: &str, key: &str, at_ms: u64, supports_idempotency: bool) {
     use sha2::{Digest, Sha256};
     let payload = serde_json::to_value(OutboundParams {
         in_reply_to: None,
@@ -318,7 +380,7 @@ fn stuck_on(rig: &Rig, transport: &str, key: &str, at_ms: u64) {
                 idempotency_key: key,
                 action: method::OUTBOUND,
                 digest: &digest,
-                supports_idempotency: true,
+                supports_idempotency,
                 can_reconcile: false,
             },
             &payload,
