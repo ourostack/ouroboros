@@ -6060,7 +6060,10 @@ fn execute_group(
                     approved: *approved,
                     ..base.clone()
                 };
-                Ok(Some(tools.execute_cancellable(&member.call, &ctx, cancel)))
+                cancel.beat();
+                let out = tools.execute_cancellable(&member.call, &ctx, cancel);
+                cancel.beat();
+                Ok(Some(out))
             }
         }
     };

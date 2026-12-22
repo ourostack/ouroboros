@@ -231,9 +231,27 @@ fn a_bundle_without_the_block_keeps_quiet_hours_off_and_warns_of_nothing() {
 }
 
 #[test]
+fn a_detached_turns_idle_limit_is_fifteen_minutes_unless_the_block_sets_another() {
+    let minutes = |block| {
+        let bundle = load_with(block);
+        (
+            bundle.agent.scheduler.detached_turn_idle_minutes,
+            scheduler_warnings(&bundle).len(),
+        )
+    };
+    assert_eq!(minutes(json!({})), (15, 0));
+    assert_eq!(minutes(json!({"detachedTurnIdleMinutes": 40})), (40, 0));
+    assert_eq!(minutes(json!({"detached_turn_idle_minutes": 20})), (20, 0));
+    for wrong in [json!(10), json!(1441), json!("40"), json!(false)] {
+        assert_eq!(minutes(json!({"detachedTurnIdleMinutes": wrong})), (15, 1));
+    }
+}
+
+#[test]
 fn camel_case_and_snake_case_set_the_same_quiet_hours() {
     let expected = SchedulerSettings {
         quiet_hours: Some(pacific_quiet()),
+        ..SchedulerSettings::default()
     };
     let spellings = [
         ("camelCase", pacific_block()),
@@ -273,6 +291,7 @@ fn camel_case_and_snake_case_set_the_same_quiet_hours() {
         both.agent.scheduler,
         SchedulerSettings {
             quiet_hours: Some(QuietHours::new(23, 6, 60).unwrap()),
+            ..SchedulerSettings::default()
         }
     );
     assert!(scheduler_warnings(&both).is_empty());
@@ -282,6 +301,7 @@ fn camel_case_and_snake_case_set_the_same_quiet_hours() {
 fn each_setting_the_block_gets_wrong_stays_off_with_a_warning_that_says_why() {
     let quiet_on = SchedulerSettings {
         quiet_hours: Some(pacific_quiet()),
+        ..SchedulerSettings::default()
     };
     let off = SchedulerSettings::default();
     // The block, what it leaves on, what its one warning says, and what the repair says.
@@ -363,7 +383,7 @@ fn each_setting_the_block_gets_wrong_stays_off_with_a_warning_that_says_why() {
             json!({"quietHour": {"startHour": 22, "endHour": 7, "utcOffsetMinutes": -480}}),
             off,
             "`scheduler.quietHour` in agent.json is not a scheduler setting and is ignored",
-            "Remove `quietHour` from `scheduler`, which takes `quietHours`.",
+            "Remove `quietHour` from `scheduler`, which takes `quietHours` and `detachedTurnIdleMinutes`.",
         ),
         // So does the idle reflection setting this engine no longer has.
         (

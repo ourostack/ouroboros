@@ -219,6 +219,7 @@ impl SchedulerConfig {
             Some(live) => live.get(),
             None => SchedulerSettings {
                 quiet_hours: self.quiet_hours,
+                ..SchedulerSettings::default()
             },
         }
     }

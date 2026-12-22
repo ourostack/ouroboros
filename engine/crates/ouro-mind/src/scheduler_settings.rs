@@ -1,9 +1,10 @@
 //! `agent.json`'s `scheduler` block: the owner's quiet hours, which the background scheduler in
-//! `ouro-daemon` keeps.
+//! `ouro-daemon` keeps, and how long a turn nobody waits on may stand still.
 //!
 //! ```json
 //! "scheduler": {
-//!   "quietHours": { "startHour": 22, "endHour": 7, "utcOffsetMinutes": -480 }
+//!   "quietHours": { "startHour": 22, "endHour": 7, "utcOffsetMinutes": -480 },
+//!   "detachedTurnIdleMinutes": 15
 //! }
 //! ```
 //!
@@ -12,6 +13,10 @@
 //! also takes `"enabled": false`, which turns the hours off and keeps them written down. Quiet
 //! hours are off unless the block sets them, so a bundle without the block runs as before. A setting the block gets wrong stays off, with a `scheduler_settings_invalid`
 //! warning that says why and how to fix it.
+//!
+//! `detachedTurnIdleMinutes` (15 unless set, 11 to 1440) is how long a turn whose client has gone
+//! may make no tool call or model step before it is stopped. It never limits a turn that works, so
+//! it is always longer than the 10 minutes one shell command may take.
 
 use crate::diagnostics::{Diagnostic, RepairActor, Severity, codes};
 use serde_json::{Map, Value};
@@ -23,6 +28,9 @@ const QUIET_HOURS_KEYS: [&str; 2] = ["quietHours", "quiet_hours"];
 const START_KEYS: [&str; 2] = ["startHour", "start_hour"];
 const END_KEYS: [&str; 2] = ["endHour", "end_hour"];
 const OFFSET_KEYS: [&str; 2] = ["utcOffsetMinutes", "utc_offset_minutes"];
+const IDLE_KEYS: [&str; 2] = ["detachedTurnIdleMinutes", "detached_turn_idle_minutes"];
+const DEFAULT_IDLE_MINUTES: u64 = 15;
+const IDLE_RANGE: std::ops::RangeInclusive<u64> = 11..=1440;
 const ENABLED_KEY: &str = "enabled";
 
 /// The owner's quiet hours: a daily stretch of local time, from `start_hour` until `end_hour`,
@@ -108,10 +116,22 @@ impl QuietHours {
 
 /// What `agent.json`'s `scheduler` block sets. The default, for a bundle without the block, has
 /// quiet hours off.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SchedulerSettings {
     /// `scheduler.quietHours`: while they last, the scheduler holds a due task that can wait.
     pub quiet_hours: Option<QuietHours>,
+    /// `scheduler.detachedTurnIdleMinutes`: how long a turn whose client has gone may make no
+    /// progress before it is stopped.
+    pub detached_turn_idle_minutes: u64,
+}
+
+impl Default for SchedulerSettings {
+    fn default() -> Self {
+        Self {
+            quiet_hours: None,
+            detached_turn_idle_minutes: DEFAULT_IDLE_MINUTES,
+        }
+    }
 }
 
 /// Reads `agent.json`'s `scheduler` block. Each setting it can't use stays off, with a
@@ -137,19 +157,37 @@ pub(crate) fn parse_scheduler(
         }
     };
     for key in block.keys() {
-        if !QUIET_HOURS_KEYS.contains(&key.as_str()) {
+        if !QUIET_HOURS_KEYS.contains(&key.as_str()) && !IDLE_KEYS.contains(&key.as_str()) {
             diags.push(invalid(
                 format!(
                     "`scheduler.{key}` in agent.json is not a scheduler setting and is ignored"
                 ),
-                format!("Remove `{key}` from `scheduler`, which takes `quietHours`."),
+                format!("Remove `{key}` from `scheduler`, which takes `quietHours` and `detachedTurnIdleMinutes`."),
             ));
         }
     }
     SchedulerSettings {
         quiet_hours: first_entry(block, &QUIET_HOURS_KEYS)
             .and_then(|(key, raw)| parse_quiet_hours(key, raw, diags)),
+        detached_turn_idle_minutes: first_entry(block, &IDLE_KEYS)
+            .and_then(|(key, raw)| parse_idle_minutes(key, raw, diags))
+            .unwrap_or(DEFAULT_IDLE_MINUTES),
     }
+}
+
+fn parse_idle_minutes(key: &str, raw: &Value, diags: &mut Vec<Diagnostic>) -> Option<u64> {
+    let minutes = raw.as_u64().filter(|n| IDLE_RANGE.contains(n));
+    if minutes.is_none() {
+        diags.push(invalid(
+            format!(
+                "`scheduler.{key}` in agent.json must be a whole number of minutes from 11 to 1440 \
+                 (one command may take 10), \
+                 not `{raw}`, so it stays {DEFAULT_IDLE_MINUTES}"
+            ),
+            format!("Set `scheduler.{key}` to a whole number from 11 to 1440, or remove it."),
+        ));
+    }
+    minutes
 }
 
 fn parse_quiet_hours(key: &str, raw: &Value, diags: &mut Vec<Diagnostic>) -> Option<QuietHours> {

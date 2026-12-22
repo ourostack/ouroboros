@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 struct TurnSignals {
     cancelled: AtomicBool,
     steering: Mutex<Vec<String>>,
+    beats: AtomicU64,
     parent: Option<Arc<TurnSignals>>,
 }
 
@@ -57,6 +58,7 @@ impl CancelToken {
         Self(Arc::new(TurnSignals {
             cancelled: AtomicBool::new(false),
             steering: Mutex::new(Vec::new()),
+            beats: AtomicU64::new(0),
             parent: Some(Arc::clone(&self.0)),
         }))
     }
@@ -67,6 +69,17 @@ impl CancelToken {
 
     pub fn is_cancelled(&self) -> bool {
         self.0.is_cancelled()
+    }
+
+    /// Marks progress: the turn loop beats as each tool call starts and ends, and a host may
+    /// beat for what it sees of the turn's model calls.
+    pub fn beat(&self) {
+        self.0.root().beats.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// How many times the turn has beaten. A count that stands still is a turn that does too.
+    pub fn beats(&self) -> u64 {
+        self.0.root().beats.load(Ordering::SeqCst)
     }
 
     /// Queues guidance for the running turn. Blank text is ignored.

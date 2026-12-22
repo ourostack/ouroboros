@@ -786,7 +786,7 @@ fn habit_streaks_sql(threshold: u32) -> String {
 }
 
 /// A duration in its largest whole unit: `45 s`, `12 min`, `3 h`, `2 d`.
-fn age_text(ms: u64) -> String {
+pub fn age_text(ms: u64) -> String {
     let secs = ms / 1_000;
     match secs {
         0..=119 => format!("{secs} s"),

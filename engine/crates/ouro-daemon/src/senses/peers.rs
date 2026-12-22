@@ -11,9 +11,7 @@
 
 use crate::Daemon;
 use crate::senses::events::{TAILNET, append, remember, remembered};
-use ouro_arc::ScheduledTask;
 use ouro_core::telemetry::{Level, TelemetryEvent};
-use ouro_core::{OsRng, random_hex};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -186,29 +184,13 @@ pub fn check(
 }
 
 fn wake(daemon: &Daemon, peer: &Peer, why: &str, tailnet: Option<bool>) -> std::io::Result<()> {
-    let now_ms = daemon.clock().now_ms();
-    let task = ScheduledTask {
-        id: format!("task-{now_ms}-{}", random_hex(&OsRng, 4)),
-        title: format!("{} on {} is dark", peer.name, peer.host),
-        prompt: dark_prompt(peer, &daemon.redactor().redact(why), tailnet),
-        schedule: ouro_arc::format_iso8601_utc(now_ms),
-        next_run_ms: Some(now_ms),
-        last_run_ms: None,
-        enabled: true,
-        one_shot: true,
-        target_sense: None,
-        target_conversation_id: None,
-        created_by_session: None,
-        status: "active".into(),
-        claim_token: None,
-        claimed_at_ms: None,
-        created_at_ms: Some(now_ms),
-        trust: Some("family".into()),
-    };
-    let arc = daemon.arc_store().map_err(std::io::Error::other)?;
-    arc.create_scheduled_task(&task)
+    daemon
+        .wake_agent(
+            format!("{} on {} is dark", peer.name, peer.host),
+            dark_prompt(peer, &daemon.redactor().redact(why), tailnet),
+        )
         .map_err(std::io::Error::other)?;
-    daemon.mark_snapshots_dirty();
+    let now_ms = daemon.clock().now_ms();
     daemon.telemetry_sink().emit(
         TelemetryEvent::new("senses", "a2a_peer_dark", Level::Warn, now_ms)
             .attr("peer", peer.name.clone())
