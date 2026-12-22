@@ -3621,9 +3621,16 @@ async function executeVaultSharedLogin(
 ): Promise<string> {
   const { readSharedLogin } = await import("../../repertoire/tools-shared-logins")
   const { text, code } = await readSharedLogin(command.agent, command.item ?? "")
-  if (code) throw Object.assign(new Error(text), { code })
-  deps.writeStdout(text)
-  return text
+  switch (code) {
+    case "shared-logins-not-set-up":
+    case "shared-login-not-found":
+    case "shared-login-ambiguous":
+    case "shared-logins-read-failed":
+      throw Object.assign(new Error(text), { code })
+    case undefined:
+      deps.writeStdout(text)
+      return text
+  }
 }
 
 async function executeVaultItemSet(

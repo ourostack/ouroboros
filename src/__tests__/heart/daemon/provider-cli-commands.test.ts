@@ -5802,9 +5802,11 @@ describe("provider CLI command execution", () => {
     readSharedLogin.mockResolvedValueOnce({ text: "the list" })
     expect(await run()).toBe("the list")
     expect(readSharedLogin).toHaveBeenLastCalledWith("Slugger", "")
-    readSharedLogin.mockResolvedValueOnce({ text: "no such login", code: "shared-login-not-found" })
-    await expect(run("--item", "github.com")).rejects.toMatchObject({ message: "no such login", code: "shared-login-not-found" })
-    expect(readSharedLogin).toHaveBeenLastCalledWith("Slugger", "github.com")
+    for (const code of ["shared-logins-not-set-up", "shared-login-not-found", "shared-login-ambiguous", "shared-logins-read-failed"]) {
+      readSharedLogin.mockResolvedValueOnce({ text: "why", code })
+      await expect(run("--item", "github.com")).rejects.toMatchObject({ message: "why", code })
+      expect(readSharedLogin).toHaveBeenLastCalledWith("Slugger", "github.com")
+    }
     expect(parseOuroCommand(["vault", "shared-login"])).toEqual({ kind: "vault.shared-login" })
     for (const args of [["--item"], ["github.com"], ["--item", "github.com", "extra"]]) {
       expect(() => parseOuroCommand(["vault", "shared-login", ...args])).toThrow("Usage: ouro vault shared-login")

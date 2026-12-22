@@ -9,11 +9,13 @@ function sharingHint(account: string): string {
   return `Nothing is shared with ${account} yet. A person shares a login by moving it from their Bitwarden into a collection of an organization ${account} belongs to.`
 }
 
+type SharedLoginFailure = "shared-logins-not-set-up" | "shared-login-not-found" | "shared-login-ambiguous" | "shared-logins-read-failed"
+
 /**
  * What `shared_login` answers, here and through `ouro vault shared-login`, which the v2 tool runs:
  * the list for a blank `login`, else that one login with its password. `code` marks a failure.
  */
-export async function readSharedLogin(agentName: string, login: string): Promise<{ text: string; code?: string }> {
+export async function readSharedLogin(agentName: string, login: string): Promise<{ text: string; code?: SharedLoginFailure }> {
   const query = login.trim()
   emitNervesEvent({
     component: "repertoire",
