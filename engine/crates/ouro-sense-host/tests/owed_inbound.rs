@@ -357,8 +357,8 @@ fn a_later_turn_in_the_chat_is_shown_its_owed_messages_and_answers_them() {
     let last = seen.lock().unwrap().last().unwrap().text.clone();
     assert!(
         last.starts_with(
-            "[harness: owed] Before the message below, your turns on these earlier messages in \
-             this chat failed, so they never got an answer:\n- 5 min ago, ephy:\n  > please break\n"
+            "[harness: owed] Before the message below, these earlier messages in this chat never \
+             got an answer that is known to have arrived:\n- 5 min ago, ephy:\n  > please break\n"
         ),
         "{last}"
     );
@@ -537,10 +537,9 @@ fn the_owner_is_oriented_about_a_chat_owed_for_more_than_ten_minutes() {
     let note = owed_orientation(&chats, T15 + 2 * HOUR).unwrap();
     assert_eq!(
         note,
-        "owed answers (chats whose messages went unanswered because turns failed; the host \
+        "owed answers (chats whose turns failed or whose replies may not have arrived; the host \
          replays them when a new build starts, or you can answer them yourself):\n- \"Consciousness \
-         TBD\" (chat-dm): 1 unanswered message(s), the oldest 2 h ago, because turns there \
-         failed; last error: turn failed: provider refused the request: [stored history item 41] \
+         TBD\" (chat-dm): 1 unanswered message(s), the oldest 2 h ago; last error: turn failed: provider refused the request: [stored history item 41] \
          HTTP 400: messages.41.content.0: text content blocks must be non-empty"
     );
     stop(d, client);
@@ -635,4 +634,29 @@ fn an_owed_turn_is_shown_what_the_agent_already_sent_the_chat_since() {
         "a proactive send alone does not confirm which question was answered"
     );
     stop(d, client);
+}
+
+/// The agent is asked once whether to repeat a reply that may not have arrived. Resting means it
+/// judged the reply did, so no later build asks again.
+#[test]
+fn resting_on_a_reply_that_may_have_arrived_settles_it_for_every_build() {
+    let (runner, _) = fixed_build();
+    let d = start_with(None, "v1", runner, T15, |c| {
+        c.senses[0].idempotent_outbound = false;
+    });
+    let (client, rec) = connected(&d);
+    *rec.refusal.lock().unwrap() = Some(RpcError::new(code::INTERNAL_ERROR, "closed"));
+    send(&d, &client, &in_group("e1", "ephy-ext", "Thursday?"));
+    let mut dir = stop(d, client);
+
+    for (build, woken) in [("v1", 1), ("v2", 0)] {
+        let (runner, seen) = model(|_| TurnReply::Silent);
+        let d = start(Some(dir), build, runner, T15 + HOUR);
+        let (client, rec) = connected(&d);
+        assert!(d.rig.host.wait_idle(T));
+        assert_eq!(owed_turns(&seen).len(), woken, "on {build}");
+        assert!(sent_to(&rec, GROUP).is_empty());
+        assert!(owed(&d).is_empty(), "on {build}");
+        dir = stop(d, client);
+    }
 }

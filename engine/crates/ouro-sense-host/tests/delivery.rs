@@ -265,17 +265,11 @@ fn when_nothing_gets_through_the_agent_is_told_on_its_next_turn_there() {
     assert!(rig.host.wait_idle(T));
     let next = turns.lock().unwrap()[1].clone();
     assert!(
-        next.starts_with("[Ouro: your earlier reply here may not have fully arrived"),
+        next.contains("you replied, but it may not have arrived"),
         "{next}"
     );
-    assert!(
-        next.contains("connector unreachable: Network Error"),
-        "{next}"
-    );
-    assert!(
-        next.contains("It began: \"Here is the whole long answer"),
-        "{next}"
-    );
+    assert!(next.contains("> tell me"), "{next}");
+    assert!(!next.contains("[Ouro:"), "told one way: {next}");
     assert!(next.ends_with("hello?"), "{next}");
     // Told once.
     client.send_inbound(&dm("t3", "still there?")).unwrap();
@@ -324,22 +318,41 @@ fn a_turn_whose_answer_is_unconfirmed_is_over_and_so_are_the_messages_that_joine
     client.shutdown();
 }
 
-/// A sense that can't tell a resend from a new message never gets one: the agent hears on its
-/// next turn there that the answer may be lost.
+/// A crash mid-send on a sense that can't tell a resend from a new message. The answer is never
+/// resent. The agent is woken once to decide, though the first restart finds it paused, and
+/// nothing about it is held in memory.
 #[test]
-fn an_answer_that_may_have_landed_and_cannot_be_resent_is_told_to_the_agent() {
-    let (rig, turns) = rig_and_turns();
-    stuck_sending(&rig, "chat-dm", "out:chat:chat-dm:t0:1", now_ms(), false);
-    let client = connect_scripted(&rig, Scripted::new(|_, _| Ok(())));
-    client.send_inbound(&dm("t1", "hello?")).unwrap();
+fn an_answer_a_crash_left_unconfirmable_wakes_the_agent_once_however_often_it_restarts() {
+    let turns: Arc<Mutex<Vec<String>>> = Arc::default();
+    let mut rig = rig_with(streaming_runner(Arc::default()), |c| {
+        c.senses[0].idempotent_outbound = false;
+    });
+    let lost = Scripted::new(|_, _| Err(RpcError::new(code::INTERNAL_ERROR, "closed")));
+    let client = connect_scripted(&rig, lost);
+    client.send_inbound(&dm("t1", "is it safe?")).unwrap();
     assert!(rig.host.wait_idle(T));
-    let turns = turns.lock().unwrap();
-    assert_eq!(turns.len(), 1, "{turns:?}");
-    assert!(
-        turns[0].contains("(the sense cannot confirm it)") && turns[0].ends_with("hello?"),
-        "{turns:?}"
-    );
+    assert_eq!(attempted(&rig), 1);
     client.shutdown();
+
+    for (paused, woken) in [(true, 0), (false, 1), (false, 1)] {
+        rig.store.set_flag("paused", paused, now_ms()).unwrap();
+        rig = reopen(rig, streaming_runner(turns.clone()));
+        let client = connect_scripted(&rig, Scripted::new(|_, _| Ok(())));
+        assert!(rig.host.wait_idle(T));
+        assert_eq!(turns.lock().unwrap().len(), woken, "paused: {paused}");
+        client.shutdown();
+    }
+    let brief = turns.lock().unwrap()[0].clone();
+    assert!(
+        brief.contains("(you replied, but it may not have arrived; if it still matters, say it again):\n  > is it safe?"),
+        "{brief}"
+    );
+    let first = rig.store.get_side_effect("out:chat:chat-dm:t1:1").unwrap();
+    assert_eq!(
+        first.unwrap().status,
+        SideEffectStatus::Unknown,
+        "never resent"
+    );
 }
 
 /// Journals an answer as `attempted` at `at_ms`, as a send that timed out leaves it.
