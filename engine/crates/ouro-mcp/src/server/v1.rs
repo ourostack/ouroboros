@@ -76,7 +76,7 @@ fn turn_card(code: &str, agent: &str) -> (String, String) {
         "daemon-not-running" => (
             "The Ouro daemon isn't running, so the agent never got this.".into(),
             format!(
-                "Start it with `ouro-v2 up --agent {agent}` (or restart the service that runs it), then \
+                "Start it with `ouro-v2 up --bundle ~/AgentBundles/{agent}.ouro` (or restart the service that runs it), then \
                  call send_message again."
             ),
         ),
@@ -139,7 +139,7 @@ pub struct V1Backend<B: ServerBackend, D: V1Driver> {
 }
 
 impl<B: ServerBackend, D: V1Driver> V1Backend<B, D> {
-    /// `agent` names the agent in fixes, such as `ouro-v2 up --agent <agent>`.
+    /// `agent` names the agent in fixes, such as `ouro-v2 up --bundle <bundle>`.
     pub fn new(inner: B, driver: D, agent: &str) -> Self {
         Self {
             inner,
@@ -568,7 +568,10 @@ mod tests {
             "{t}"
         );
         assert!(t.contains("\nno daemon.json\n"), "{t}");
-        assert!(t.contains("`ouro-v2 up --agent keeper`"), "{t}");
+        assert!(
+            t.contains("`ouro-v2 up --bundle ~/AgentBundles/keeper.ouro`"),
+            "{t}"
+        );
         assert_eq!(out["structuredContent"]["code"], "daemon-not-running");
     }
 
