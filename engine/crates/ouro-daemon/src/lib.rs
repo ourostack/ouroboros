@@ -37,8 +37,8 @@ use crate::hands::tools::{
 use crate::heart::schedule_tools::HabitRunnerSlot;
 use crate::heart::scheduler::LiveHabitRunner;
 use crate::proprioception::peer_board;
+use crate::proprioception::receipts;
 use crate::proprioception::related::{Desk, Topic};
-use crate::providers::LaneExecutor;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use ouro_arc::{
@@ -50,7 +50,7 @@ use ouro_arc::{
 use ouro_core::hooks::Hooks;
 use ouro_core::policy::{ApprovalAnswer, ApprovalStore, PolicyEngine};
 use ouro_core::redact::SecretRedactor;
-use ouro_core::telemetry::{EchoSink, Level, TelemetryEvent, TelemetrySink};
+use ouro_core::telemetry::{EchoSink, Level, RedactingSink, TelemetryEvent, TelemetrySink};
 use ouro_core::turn::{
     ApprovalDisposition, HistoryCommitError, HistoryOwnershipFence, TurnConfig, TurnDeps,
     TurnError, TurnObserver, TurnOutcome, resume_turn_durable, run_turn_observed,
@@ -127,7 +127,7 @@ pub const ENGINE_VERSION: &str = ouro_core::build::VERSION;
 const MAX_TURN_ATTEMPTS: u32 = 3;
 const DEFAULT_SNAPSHOT_DEBOUNCE_MS: u64 = 2_000;
 const PAUSE_CONTROL_FLAG: &str = "paused";
-pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the psyche above. Use your tools to inspect, act, and verify before reporting results; keep durable memory in the desk record. When a message needs no answer (a closing \"👍\", \"thanks\" or \"sounds good\"), call rest alone with a short reason and no text. If rest is unavailable, reply with exactly NO_REPLY. When someone on a chat waits on you, say a word with send_message before work that will take more than a few seconds, and a short update now and then while it runs; each batch of tool results tells you how long they have waited. Once you've written there with send_message, only send_message reaches that chat for the rest of the turn: send the answer with it too, then call rest. A person's own password, 2FA and recovery codes stay theirs on every account: you don't reset, change or rotate them, since a reset signs them out everywhere and takes the account from them. Add your own access beside theirs (an extra passkey or security key, a token, a signed-in browser profile, a password they already stored) or ask them in plain words. When you write down or pass on what someone asked or ruled out, keep their words and the time it covers; don't widen it into a broader rule. When they ask for something you won't finish this turn, track_promise it in their own words, one step for each thing they asked. A session you delegate to gets its goal, the facts it can check and the limits on its own actions, not your retelling of the conversation. A person left unanswered comes first: when their chat breaks, answer them by any send path that works, then fix the system. In a group chat you are one participant, not an assistant: speak when addressed or when you have something worth saying, and let the people talk to each other.";
+pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the psyche above. Use your tools to inspect, act, and verify before reporting results; keep durable memory in the desk record. When a message needs no answer (a closing \"👍\", \"thanks\" or \"sounds good\"), call rest alone with a short reason and no text. If rest is unavailable, reply with exactly NO_REPLY. When someone on a chat waits on you, say a word with send_message before work that will take more than a few seconds, and a short update now and then while it runs; each batch of tool results tells you how long they have waited. Once you've written there with send_message, only send_message reaches that chat for the rest of the turn: send the answer with it too, then call rest. A person's own password, 2FA and recovery codes stay theirs on every account: you don't reset, change or rotate them, since a reset signs them out everywhere and takes the account from them. Add your own access beside theirs (an extra passkey or security key, a token, a signed-in browser profile, a password they already stored) or ask them in plain words. When you write down or pass on what someone asked or ruled out, keep their words and the time it covers; don't widen it into a broader rule. Another agent agreeing with you is not a check: when you tell a person how something in the world stands, say what you or they ran that shows it, or that it's a guess. When they ask for something you won't finish this turn, track_promise it in their own words, one step for each thing they asked. A session you delegate to gets its goal, the facts it can check and the limits on its own actions, not your retelling of the conversation. A person left unanswered comes first: when their chat breaks, answer them by any send path that works, then fix the system. In a group chat you are one participant, not an assistant: speak when addressed or when you have something worth saying, and let the people talk to each other.";
 
 /// Chats where `send_message` reaches the person while a turn is still working, and whether the
 /// text the model writes between tool calls shows up to them live (`streaming_edits`). Mail and
@@ -681,6 +681,8 @@ pub struct Daemon {
     habit_runner_slot: HabitRunnerSlot,
     /// Whether this process is the agent's daemon. A command that runs one turn itself isn't.
     serves: AtomicBool,
+    /// Whether stderr is a log ([`Self::log_provider_events`]).
+    logs_providers: AtomicBool,
     /// The running turns whose process wasn't gone for certain when [`Self::interrupted_turns`]
     /// last looked, each with its session. `None` until it first does.
     in_doubt: Mutex<Option<BTreeMap<String, Value>>>,
@@ -1864,6 +1866,7 @@ impl Daemon {
             lane_lookup: Mutex::new(CredentialLookup::default()),
             habit_runner_slot: HabitRunnerSlot::new(),
             serves: AtomicBool::new(false),
+            logs_providers: AtomicBool::new(false),
             in_doubt: Mutex::default(),
         })
     }
@@ -2075,6 +2078,22 @@ impl Daemon {
 
     pub fn telemetry_sink(&self) -> Arc<dyn TelemetrySink> {
         Arc::clone(&self.sink) as Arc<dyn TelemetrySink>
+    }
+
+    /// Writes the waits, fallbacks and refusals of the lanes built from here on to stderr too,
+    /// scrubbed. For a daemon, whose stderr is its log; in a chat it is the person's terminal.
+    pub fn log_provider_events(&self) {
+        self.logs_providers.store(true, Ordering::SeqCst);
+    }
+
+    fn provider_sink(&self) -> Arc<dyn TelemetrySink> {
+        if !self.logs_providers.load(Ordering::SeqCst) {
+            return self.telemetry_sink();
+        }
+        Arc::new(RedactingSink::new(
+            EchoSink::stderr(self.telemetry_sink(), Level::Warn),
+            self.redactor(),
+        ))
     }
 
     pub fn telemetry(&self) -> Vec<TelemetryEvent> {
@@ -2401,13 +2420,13 @@ impl Daemon {
         )?)
     }
 
-    /// Builds a [`LaneExecutor`] for `lane` using the daemon's credential manager, Copilot token
+    /// Builds the executor for `lane` using the daemon's credential manager, Copilot token
     /// exchange, and opt-in single-lane `providerFallback` chain.
     pub fn build_lane_executor(
         &self,
         lane: LaneName,
         lookup: &CredentialLookup,
-    ) -> Result<LaneExecutor> {
+    ) -> Result<Arc<dyn ModelExecutor>> {
         // A lane built later (see `lane_executors_for`) looks its credential up the same way.
         *self
             .lane_lookup
@@ -2422,7 +2441,7 @@ impl Daemon {
             lookup,
             transport,
             Arc::clone(&self.clock),
-            self.telemetry_sink(),
+            self.provider_sink(),
         )
     }
 
@@ -2451,7 +2470,7 @@ impl Daemon {
                 self.running_agent().clone(),
                 Arc::clone(&self.credentials),
                 Arc::clone(&self.clock),
-                self.telemetry_sink(),
+                self.provider_sink(),
             )
             .with_lookup(lookup),
         )
@@ -4216,6 +4235,9 @@ impl Daemon {
             lines.push(self.redactor.redact(&neutralize_turn_context_tags(&line)));
         }
         lines.push(format!("sense: {sense}"));
+        if sense == receipts::PEERS {
+            lines.push(receipts::COUNT.into());
+        }
         if let Some(to) = &req.reply_to {
             // The exact `send_message` arguments for a word in this conversation mid-turn.
             let args = json!({"sense": to.sense, "conversation_id": to.conversation_id});
@@ -5034,7 +5056,15 @@ impl Daemon {
             &cancel,
             &rng,
         );
+        // Trimming only drops messages from before the turn's own.
+        let mine = own - trim.messages_dropped;
+        let note_ran = |history: &[Message]| {
+            let tools = receipts::ran(history.get(mine..).unwrap_or_default());
+            self.steering.note_ran(&req.session, tools);
+        };
+        note_ran(&history);
         let mut checkpoint = |history: &[Message]| {
+            note_ran(history);
             if self.checkpoint_history(&req.session, &stored(looped.saved(history)), &history_gen) {
                 let view = self.view(req, &shared.arc, &req.session);
                 view.saved(self.clock.now_ms());

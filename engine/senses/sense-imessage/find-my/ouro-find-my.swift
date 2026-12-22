@@ -97,7 +97,9 @@ func locate(_ who: [String], _ name: String, until end: Date) async throws -> [S
     var clicked = Date.distantPast, last = [String](), why = "its list of people did not load"
     while Date() < end {
         try await Task.sleep(for: .seconds(1))
-        let (w, image) = try await capture()
+        let w: SCWindow, image: CGImage
+        // Just launched, it has no window yet.
+        do { (w, image) = try await capture() } catch { why = (error as? Failure)?.why ?? error.localizedDescription; continue }
         let sheet = CGRect(x: (w.frame.width - 620) / 2, y: 55, width: 560, height: 420)
         let lines = try read(image, sheet)
         if lines.contains(where: { $0.text == "Notify Me" || $0.text == "My Location" || $0.text == "Directions" }) {
@@ -141,10 +143,19 @@ func locate(_ who: [String], _ name: String, until end: Date) async throws -> [S
     throw Failure(why: why)
 }
 
-func answer(_ out: [String: String]) -> Never {
-    print(String(data: try! JSONSerialization.data(withJSONObject: out, options: [.sortedKeys, .withoutEscapingSlashes]), encoding: .utf8)!)
-    exit(out["error"] == nil ? 0 : 1)
+/// Quits Find My, which grows past 2 GB in two hours when left open (measured 2026-12-22), and
+/// waits for it to go, so the next request in line never opens one that is closing.
+func quit() async {
+    let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundle)
+    running.forEach { $0.terminate() }
+    for _ in 0..<20 where running.contains(where: { !$0.isTerminated }) { try? await Task.sleep(for: .milliseconds(250)) }
 }
+
+func say(_ out: [String: String]) {
+    print(String(data: try! JSONSerialization.data(withJSONObject: out, options: [.sortedKeys, .withoutEscapingSlashes]), encoding: .utf8)!)
+    fflush(stdout)
+}
+func answer(_ out: [String: String]) -> Never { say(out); exit(out["error"] == nil ? 0 : 1) }
 
 _ = NSApplication.shared
 let args = CommandLine.arguments.dropFirst()
@@ -169,7 +180,11 @@ Task {
             guard Date() < end else { throw Failure(why: "it is busy with another request; try again") }
             try await Task.sleep(for: .milliseconds(500))
         }
-        answer(try await locate(Array(request.dropFirst()), request[0], until: end))
+        do { say(try await locate(Array(request.dropFirst()), request[0], until: end)) } catch {
+            say(["error": (error as? Failure)?.why ?? error.localizedDescription])
+        }
+        await quit()
+        exit(0)
     } catch { answer(["error": (error as? Failure)?.why ?? error.localizedDescription]) }
 }
 RunLoop.main.run()

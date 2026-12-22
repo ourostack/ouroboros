@@ -22,7 +22,7 @@ use crate::control::{self, CONTROL_MIN_TRUST, ControlIntent};
 use crate::friends::{FriendDirectory, FriendRecord};
 use crate::identity::{self, BoundSender};
 use crate::link::{LinkError, SenseLink, lock};
-use crate::media::{self, AttachmentError, OutboundFile, OutboundMedia, ReadScope, StagedMedia};
+use crate::media::{self, AttachmentError, OutboundFile, OutboundMedia, StagedMedia};
 use crate::notice::{Notice, NoticeOutcome, NoticeRouter};
 use crate::outage_replay::{Booking, Replays};
 use crate::relay::{self, Relayed};
@@ -88,6 +88,9 @@ const CALL_RETRY_MS: [u64; 60] = [1_000; 60];
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long the same text to the same chat counts as a repeat, and is not sent again.
 pub const REPEAT_WINDOW_MS: u64 = 10 * 60 * 1000;
+/// What comes between a message to another agent and the tools its turn ran before it wrote. The
+/// agent's harness adds it, so the same words are a repeat whatever ran.
+pub const RAN_MARK: &str = "\n\n[harness: before this, its turn ran ";
 const ACTION_ACTION_TTL_MS: u64 = 60_000;
 
 /// Most characters of a replied-to message the turn text quotes.
@@ -578,6 +581,9 @@ fn short_reason(detail: &str, outage: bool) -> String {
     });
     if let Some(code) = status {
         return format!("HTTP {code} from the model");
+    }
+    if outage && detail.contains("rate limited") {
+        return "rate limited".into();
     }
     if outage {
         return "model unreachable".into();
@@ -3930,18 +3936,16 @@ impl Host {
         )
     }
 
-    /// Checks the local files a proactive message attaches, reading only inside `scope`, and
-    /// stages a copy of each (see [`media::prepare_outbound`]). The error names the file and
-    /// says what is wrong with it.
+    /// Checks the local files a proactive message attaches, and stages a copy of each (see
+    /// [`media::prepare_outbound`]). The error names the file and says what is wrong with it.
     pub fn prepare_attachments(
         &self,
         files: &[OutboundFile],
-        scope: &ReadScope,
     ) -> Result<Vec<OutboundMedia>, AttachmentError> {
         files
             .iter()
             .map(|f| {
-                media::prepare_outbound(&self.inner.config.media, scope, f).map_err(|error| {
+                media::prepare_outbound(&self.inner.config.media, f).map_err(|error| {
                     self.emit(
                         "outbound_attachment_refused",
                         Level::Warn,
@@ -4041,7 +4045,7 @@ impl Host {
         text: &str,
         idempotency_key: &str,
     ) -> Option<(String, u64)> {
-        let text = text.trim();
+        let text = text.split(RAN_MARK).next().unwrap_or_default().trim();
         let answers = in_reply_to.unwrap_or_default();
         if [transport, conversation_id, answers, text, idempotency_key]
             .iter()
@@ -4059,7 +4063,8 @@ impl Host {
              AND json_extract(p.payload, '$.transport') = {transport} \
              AND json_extract(p.payload, '$.conversation_id') = {conversation} \
              AND coalesce(json_extract(p.payload, '$.in_reply_to'), '') = {answers} \
-             AND trim(json_extract(p.payload, '$.text'), ' ' || char(9, 10, 13)) = {text} \
+             AND (trim(json_extract(p.payload, '$.text'), ' ' || char(9, 10, 13)) = {text} \
+             OR instr(json_extract(p.payload, '$.text'), {marked}) = 1) \
              ORDER BY j.attempted_at_ms DESC LIMIT 1",
             action = sql_text(method::OUTBOUND),
             key = sql_text(idempotency_key),
@@ -4068,6 +4073,7 @@ impl Host {
             conversation = sql_text(conversation_id),
             answers = sql_text(answers),
             text = sql_text(text),
+            marked = sql_text(&format!("{text}{RAN_MARK}")),
         );
         let found = self.inner.store.query_readonly(
             &sql,

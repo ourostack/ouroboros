@@ -240,44 +240,11 @@ impl OutboundRecorder {
         idempotency_key: &str,
         current_session: Option<&str>,
     ) -> Result<ProactiveSend, String> {
-        self.send_with_attachments(
-            host,
-            sense,
-            conversation_id,
-            None,
-            text,
-            &[],
-            idempotency_key,
-            current_session,
-        )
-    }
-
-    /// [`Self::send`] with files the host checked and staged ([`Host::prepare_attachments`]).
-    /// The text may be empty when there is at least one file.
-    #[allow(clippy::too_many_arguments)]
-    pub fn send_with_attachments(
-        &self,
-        host: &Host,
-        sense: &str,
-        conversation_id: &str,
-        in_reply_to: Option<&str>,
-        text: &str,
-        attachments: &[OutboundMedia],
-        idempotency_key: &str,
-        current_session: Option<&str>,
-    ) -> Result<ProactiveSend, String> {
         self.send_through(host, idempotency_key, current_session, |host| {
-            let message_id = host.send_proactive_with_attachments(
-                sense,
-                conversation_id,
-                in_reply_to,
-                text,
-                attachments,
-                idempotency_key,
-            )?;
+            let message_id = host.send_proactive(sense, conversation_id, text, idempotency_key)?;
             Ok(Sent {
                 message_id,
-                said: sent_text(text, attachments),
+                said: sent_text(text, &[]),
             })
         })
     }

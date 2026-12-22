@@ -7,6 +7,12 @@
 //! agent is woken at once by a one-shot scheduled task that names the machine and how to bring
 //! it back. When the peer answers again the log gets `a2a <peer> back <machine>`. What it last saw
 //! is kept in `state/events/a2a-peers.json`, so a restart neither repeats a wake nor misses one.
+//!
+//! A peer can also answer and still be half alive: a sense down, a lane without its credential. So
+//! each peer's own doctor is read too, on its machine over ssh, by the agent and machine its card
+//! names ([`READ_EVERY`]). A line that turned red wakes the agent once, with its fix. A machine
+//! this one can't ssh into is only not read, which doctor's `peers` line says.
+//!
 //! It is on whenever the bundle has an A2A peers file; there is nothing to set.
 
 use crate::Daemon;
@@ -14,7 +20,7 @@ use crate::senses::events::{TAILNET, append, remember, remembered};
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Condvar, Mutex};
@@ -27,6 +33,13 @@ pub const DARK_AFTER: u32 = 3;
 /// What this watch remembers, beside the tailnet watch's.
 const A2A: &str = "a2a-peers";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often each peer's doctor is read. Slugger and Ouroboros chose 30 minutes for the scripts
+/// this replaces (2026-12-22): soon enough to help, rare enough not to load the peer.
+pub const READ_EVERY: Duration = Duration::from_secs(30 * 60);
+/// How long a peer's doctor gets to answer, as `ouro-v2 doctor --all` gives one.
+const READ_TIMEOUT: Duration = Duration::from_secs(90);
+/// When this machine's `ouro-v2 doctor --all --tell` last told the agent about each peer, by name.
+const TOLD: &str = "doctor-told";
 
 /// A peer the watch can ask: its name for people, its DID, its card URL and the machine it is on,
 /// as its last good card named it or, failing that, as its URL does (which can be a local proxy).
@@ -45,6 +58,104 @@ pub struct Seen {
     pub dark: bool,
     /// The machine its last good card named.
     pub machine: Option<String>,
+    /// What was last read of its own doctor.
+    #[serde(default)]
+    pub doctor: Doctor,
+}
+
+/// What the watch last read of a peer's own doctor.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Doctor {
+    /// When it was last asked for, and when it last answered.
+    tried_ms: Option<u64>,
+    read_ms: Option<u64>,
+    /// Why the last try got no answer.
+    error: Option<String>,
+    /// The red lines the agent was woken for and that are still red ([`problem`]).
+    red: BTreeSet<String>,
+}
+
+/// `text` without its numbers, commits and the units of its ages, so "64 min ago" becoming
+/// "2 h ago" reads the same.
+pub fn steady(text: &str) -> String {
+    let unit = |w: &str| {
+        let w = w.trim_matches(|c: char| !c.is_alphabetic());
+        matches!(w, "s" | "min" | "h" | "d")
+    };
+    let words = text.split_whitespace();
+    let kept = words.filter(|w| !w.contains(|c: char| c.is_ascii_digit()) && !unit(w));
+    kept.collect::<Vec<_>>().join(" ")
+}
+
+/// A red doctor line's identity across runs: its area and which problem it is, else what it says
+/// without the parts that change on their own.
+pub fn problem(area: &str, problem: Option<&str>, says: &str) -> String {
+    format!(
+        "{area}: {}",
+        problem.map_or_else(|| steady(says), str::to_string)
+    )
+}
+
+/// Whether a peer's red line is news to this agent. Its failed turns are its own to report, and
+/// one a person decides on, such as running on one machine, is known and not a peer's to fix.
+pub fn concerns_a_peer(area: &str, actor: Option<&str>) -> bool {
+    area != "work" && actor != Some("human-choice")
+}
+
+/// Keeps that this machine's fleet doctor just told the agent in `root` about `peers`, so the
+/// watch doesn't read them again.
+pub fn told(root: &Path, peers: &[&str], now_ms: u64) -> std::io::Result<()> {
+    let mut known: BTreeMap<String, u64> = remembered(root, TOLD);
+    known.extend(peers.iter().map(|p| (p.to_lowercase(), now_ms)));
+    remember(root, TOLD, &known)
+}
+
+/// Reads the doctor of an agent, given its machine and its name, as its lines.
+pub type ReadDoctor<'a> = &'a dyn Fn(&str, &str) -> Result<Vec<Value>, String>;
+
+/// Runs `agent`'s own doctor on `host` over ssh and answers its lines.
+pub fn read_doctor(host: &str, agent: &str) -> Result<Vec<Value>, String> {
+    let mut cmd = Command::new("ssh");
+    cmd.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host])
+        .arg(format!(
+            "~/.local/bin/ouro-v2 doctor --bundle ~/AgentBundles/{agent}.ouro --json"
+        ));
+    let out = crate::credentials::output_by(&mut cmd, Some(Instant::now() + READ_TIMEOUT))
+        .map_err(|e| format!("ssh {host}: {e}"))?;
+    // It exits 3 when a line is red, which is an answer.
+    let report: Value = serde_json::from_slice(&out.stdout)
+        .map_err(|_| format!("`ssh {host}` got no doctor report ({})", out.status))?;
+    let lines = report["data"]["lines"].as_array();
+    lines
+        .cloned()
+        .ok_or_else(|| format!("the doctor on {host} listed no lines"))
+}
+
+/// The lines in `lines` that turned red since `seen`, which then holds those red now.
+pub fn turned_red(seen: &mut Doctor, lines: &[Value]) -> Vec<String> {
+    let mut fresh = Vec::new();
+    let mut red = BTreeSet::new();
+    for line in lines.iter().filter(|l| l["ok"] == false) {
+        let text = |key: &str| line[key].as_str();
+        let (area, says) = (
+            text("area").unwrap_or_default(),
+            text("says").unwrap_or_default(),
+        );
+        if !concerns_a_peer(area, text("actor")) {
+            continue;
+        }
+        let key = problem(area, text("problem"), says);
+        if !seen.red.contains(&key) && !red.contains(&key) {
+            let fix = text("fix").map_or_else(String::new, |fix| {
+                let actor = text("actor").map_or_else(String::new, |a| format!(" ({a})"));
+                format!(" Fix{actor}: {fix}")
+            });
+            fresh.push(format!("- {area}: {says}.{fix}"));
+        }
+        red.insert(key);
+    }
+    seen.red = red;
+    fresh
 }
 
 /// A machine's own name from a hostname or URL host: a tailnet or LAN name is shortened, an
@@ -193,13 +304,17 @@ pub fn dark_prompt(peer: &Peer, why: &str, recovery: &str) -> String {
 
 /// Checks every peer once with `probe` (`Ok` when its card answered), writes the lines for
 /// those that flipped, wakes the agent for each that went dark (`kvm` as in [`recovery`]) and
-/// keeps what it saw. Returns the lines written.
+/// for each whose own `doctor`, by its machine and agent, has a line that turned red, and keeps
+/// what it saw. Returns the lines written.
 pub fn check(
     daemon: &Daemon,
     probe: &dyn Fn(&Peer) -> Result<Value, String>,
     kvm: &dyn Fn(&str) -> bool,
+    doctor: ReadDoctor<'_>,
 ) -> std::io::Result<Vec<String>> {
     let root = daemon.bundle().root();
+    let told: BTreeMap<String, u64> = remembered(root, TOLD);
+    let now_ms = daemon.clock().now_ms();
     let mut known: BTreeMap<String, Seen> = remembered(root, A2A);
     let tailnet: BTreeMap<String, bool> = remembered(root, TAILNET);
     let before = known.clone();
@@ -210,6 +325,33 @@ pub fn check(
         if let Ok(card) = &result {
             let machine = card["metadata"]["ouro"]["machine"].as_str();
             seen.machine = machine.and_then(machine_name);
+            let plain = |n: &&str| {
+                let mut chars = n.chars();
+                !n.is_empty() && chars.all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
+            };
+            let agent = card["name"].as_str().filter(plain);
+            let due = |at: Option<u64>| {
+                at.is_none_or(|at| now_ms.saturating_sub(at) >= READ_EVERY.as_millis() as u64)
+            };
+            if let Some((host, agent)) = seen.machine.clone().zip(agent)
+                && due(seen.doctor.tried_ms)
+                && due(told.get(&peer.name.to_lowercase()).copied())
+            {
+                seen.doctor.tried_ms = Some(now_ms);
+                let read = doctor(&host, agent);
+                seen.doctor.error = read.as_ref().err().map(|e| daemon.redactor().redact(e));
+                if let Ok(lines) = read {
+                    seen.doctor.read_ms = Some(now_ms);
+                    let fresh = turned_red(&mut seen.doctor, &lines);
+                    if !fresh.is_empty() {
+                        let title = format!("{} on {host} has a red doctor line", peer.name);
+                        let prompt = red_prompt(&peer.name, &host, agent, &fresh);
+                        daemon
+                            .wake_agent(title, daemon.redactor().redact(&prompt))
+                            .map_err(std::io::Error::other)?;
+                    }
+                }
+            }
         }
         let Some(line) = observe(seen, &peer, result.is_ok()) else {
             continue;
@@ -226,6 +368,17 @@ pub fn check(
         remember(root, A2A, &known)?;
     }
     Ok(lines)
+}
+
+/// What the agent is told when lines of a peer's doctor turned red.
+fn red_prompt(name: &str, host: &str, agent: &str, fresh: &[String]) -> String {
+    format!(
+        "{name}'s own doctor on {host} has {} line(s) that turned red:\n{}\n{name} may not have \
+         noticed. Ask it whether it is on this, and fix what it can't. Each is sent once. Now: \
+         `ssh {host} '~/.local/bin/ouro-v2 doctor --bundle ~/AgentBundles/{agent}.ouro'`.",
+        fresh.len(),
+        fresh.join("\n"),
+    )
 }
 
 fn wake(daemon: &Daemon, peer: &Peer, why: &str, how: &str) -> std::io::Result<()> {
@@ -266,7 +419,7 @@ pub fn spawn(daemon: Arc<Daemon>, stop: Arc<(Mutex<bool>, Condvar)>) {
         .name("ouro-peer-watch".into())
         .spawn(move || {
             while !crate::senses::events::wait_stopped(&stop, CHECK_EVERY) {
-                if let Err(error) = check(&daemon, &probe_card, &kvm_here) {
+                if let Err(error) = check(&daemon, &probe_card, &kvm_here, &read_doctor) {
                     let now_ms = daemon.clock().now_ms();
                     daemon.telemetry_sink().emit(
                         TelemetryEvent::new("senses", "a2a_peer_watch_failed", Level::Warn, now_ms)
@@ -279,8 +432,9 @@ pub fn spawn(daemon: Arc<Daemon>, stop: Arc<(Mutex<bool>, Condvar)>) {
 
 /// What doctor shows: each watched peer, whether the watch has it dark, and from its card,
 /// fetched now, whether its machine is another than `here` (this machine's id). `elsewhere` is
-/// null when the card can't settle that, `error` says why a peer didn't answer and `fix` how to
-/// bring back a dark one ([`recovery`]). `None` when the A2A sense is off, since then there are no
+/// null when the card can't settle that, `error` says why a peer didn't answer, `fix` how to
+/// bring back a dark one ([`recovery`]), `doctor_read_ago_ms` how long ago its doctor was last read and
+/// `doctor_error` why the last try to failed. `None` when the A2A sense is off, since then there are no
 /// peers to watch.
 pub fn report(
     daemon: &Daemon,
@@ -297,10 +451,14 @@ pub fn report(
         .filter(|s| s.enabled)?;
     let known: BTreeMap<String, Seen> = remembered(root, A2A);
     let tailnet: BTreeMap<String, bool> = remembered(root, TAILNET);
+    let told: BTreeMap<String, u64> = remembered(root, TOLD);
+    let now_ms = daemon.clock().now_ms();
     let list: Vec<Value> = peers(root)
         .into_iter()
         .map(|p| {
-            let dark = known.get(&p.name).is_some_and(|s| s.dark);
+            let seen = known.get(&p.name).cloned().unwrap_or_default();
+            let (dark, doctor) = (seen.dark, seen.doctor);
+            let told_ms = told.get(&p.name.to_lowercase()).copied();
             let card = if dark { Ok(Value::Null) } else { probe(&p) };
             let there = card.as_ref().ok();
             let there = there.and_then(|c| c["metadata"]["ouro"]["machineId"].as_str());
@@ -309,6 +467,8 @@ pub fn report(
                 "elsewhere": there.zip(here).map(|(there, here)| there != here),
                 "fix": dark.then(|| recovery(&p.host, tailnet.get(&p.host).copied(), kvm)),
                 "error": card.err().map(|e| daemon.redactor().redact(&e)),
+                "doctor_read_ago_ms": doctor.read_ms.max(told_ms).map(|at| now_ms.saturating_sub(at)),
+                "doctor_error": doctor.error.filter(|_| told_ms <= doctor.tried_ms),
             })
         })
         .collect();

@@ -225,7 +225,7 @@ describe("runTelegramTurn", () => {
 
   it("refuses a bundle that is not where the agent's own turn would look for it", async () => {
     await expect(runTelegramTurn({
-      agentRoot: path.join(home, "elsewhere"),
+      agentRoot: path.join(home, "elsewhere", "sanctuary.ouro"),
       prefix: [],
       userText: "hello",
       providerRuntime: scriptedRuntime([], []),

@@ -1,0 +1,142 @@
+//! Picks up the messages BlueBubbles' webhook never delivered.
+//!
+//! BlueBubbles posts each message once and never again, whatever the answer. Each time the
+//! Messages database changes, it posts only what is dated within 30 seconds of its last look, so
+//! a message that lands late may never be posted.
+//! So the webhook is only the fast way in: every pass also reads BlueBubbles' message list and
+//! puts each row through the webhook's own path, which drops what already arrived. Rows are
+//! followed by row number, not date, because a late message gets the next row number whatever
+//! its date says. Passes have a thread of their own, so a slow one never holds up a webhook; a
+//! message both bring at once is one message to the host, which knows it by its key.
+
+use crate::webhook::Webhook;
+use ouro_sense_sdk::telemetry::{Level, TelemetryEvent};
+use ouro_sense_sdk::{OffsetFile, now_ms};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::sync::Arc;
+
+/// How many rows behind the first unhandled one each pass looks again: Messages links a row to
+/// its chat after writing it, and BlueBubbles lists it only then.
+const LOOK_BACK: u64 = 50;
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct Place {
+    /// The first row the host may not have.
+    next_row: u64,
+    /// When this sense first ran. Anything dated earlier is history, such as an iCloud sync
+    /// brings to a new Mac, and starts no turn.
+    since_ms: u64,
+}
+
+pub struct CatchUp {
+    webhook: Arc<Webhook>,
+    created_ms: u64,
+    file: OffsetFile<Place>,
+    place: Option<Place>,
+    /// The rows the last pass saw. A row waits one pass, so the webhook goes first and Messages
+    /// has finished writing it.
+    noted: HashSet<u64>,
+    handled: HashSet<u64>,
+    failing: bool,
+}
+
+impl CatchUp {
+    pub fn new(webhook: Arc<Webhook>) -> Self {
+        Self {
+            file: OffsetFile::new(webhook.cfg.staging_dir.join("catch-up.json")),
+            webhook,
+            created_ms: now_ms(),
+            place: None,
+            noted: HashSet::new(),
+            handled: HashSet::new(),
+            failing: false,
+        }
+    }
+
+    pub fn pass(&mut self) {
+        let outcome = self.try_pass();
+        if let Err(error) = &outcome
+            && !self.failing
+        {
+            self.log("catch_up_failed", Level::Warn, "error", json!(error));
+        }
+        self.failing = outcome.is_err();
+    }
+
+    fn try_pass(&mut self) -> Result<(), String> {
+        let place = match self.place.clone() {
+            Some(place) => place,
+            None => self.start()?,
+        };
+        let from = place.next_row.saturating_sub(LOOK_BACK);
+        let rows = (self.webhook.api.messages_from(from)).map_err(|e| e.message)?;
+        self.handled.retain(|id| *id >= from);
+        for (id, message) in &rows {
+            if !self.noted.contains(id) || self.handled.contains(id) {
+                continue;
+            }
+            if message["dateCreated"].as_u64() >= Some(place.since_ms) {
+                let guid = message["guid"].clone();
+                let reply = self
+                    .webhook
+                    .accept(json!({"type": "new-message", "data": message}));
+                match reply.status {
+                    200 if reply.body == "ok" => {
+                        self.log("inbound_caught_up", Level::Warn, "guid", guid);
+                    }
+                    200 | 400 => {}
+                    // The host can't take it now: this row and those after it wait their turn.
+                    _ => break,
+                }
+            }
+            self.handled.insert(*id);
+        }
+        self.noted = rows.iter().map(|(id, _)| *id).collect();
+        // The rows looked at again are behind the place, and never move it back.
+        let waiting = rows
+            .iter()
+            .find(|(id, _)| *id >= place.next_row && !self.handled.contains(id));
+        let next_row = match (waiting, rows.last()) {
+            (Some((id, _)), _) => *id,
+            (None, Some((id, _))) => place.next_row.max(id + 1),
+            (None, None) => place.next_row,
+        };
+        let place = Place { next_row, ..place };
+        if self.place.as_ref() != Some(&place) {
+            self.file.save(&place).map_err(|e| e.to_string())?;
+            self.place = Some(place);
+        }
+        Ok(())
+    }
+
+    /// Where the last run stopped. The first run starts after the newest message, and so does a
+    /// run that finds the Messages database started over.
+    fn start(&self) -> Result<Place, String> {
+        let after_newest = (self.webhook.api.newest_row())
+            .map_err(|e| e.message)?
+            .map_or(0, |id| id + 1);
+        let saved = self.file.load().unwrap_or_else(|e| {
+            self.log(
+                "catch_up_failed",
+                Level::Error,
+                "error",
+                json!(e.to_string()),
+            );
+            None
+        });
+        let mut place = saved.unwrap_or(Place {
+            next_row: after_newest,
+            since_ms: self.created_ms,
+        });
+        place.next_row = place.next_row.min(after_newest);
+        Ok(place)
+    }
+
+    fn log(&self, name: &str, level: Level, key: &str, value: Value) {
+        self.webhook
+            .telemetry
+            .emit(TelemetryEvent::new("sense_imessage", name, level, now_ms()).attr(key, value));
+    }
+}

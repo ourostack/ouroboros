@@ -8,12 +8,12 @@ use crate::credentials::{CredentialError, CredentialLookup, CredentialManager};
 use crate::synthetic::{SYNTHETIC_PROVIDER, SyntheticModel};
 use crate::{DaemonError, Result};
 use ouro_core::telemetry::{Level, NullSink, TelemetryEvent, TelemetrySink};
-use ouro_core::{CancelToken, Clock, ModelError, ModelExecutor, ModelRequest, ModelStream};
+use ouro_core::{CancelToken, Clock, ModelError, ModelExecutor, ModelRequest, ModelStream, OsRng};
 use ouro_mind::{AgentConfig, Diagnostic, LaneName, RepairActor, Severity};
 use ouro_providers::{
-    AnthropicConfig, BuildContext, CopilotConfig, FailoverChain, FailoverEntry, FailoverTransition,
-    HttpTransport, OpenAiCompatConfig, ProviderSettings, ResponsesConfig, TransportConfig,
-    UreqTransport, build_executor, model_catalog,
+    AnthropicConfig, BuildContext, CopilotConfig, FailoverChain, FailoverEntry, HttpTransport,
+    OpenAiCompatConfig, ProviderSettings, ResponsesConfig, RetryPolicy, RetryingExecutor,
+    ThreadSleeper, TransportConfig, UreqTransport, build_executor, model_catalog,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -89,53 +89,6 @@ pub fn parse_lane_fallbacks(agent: &AgentConfig, lane: LaneName) -> Vec<Fallback
         .collect()
 }
 
-/// An executor for one lane, optionally wrapped in a single-lane [`FailoverChain`].
-pub struct LaneExecutor {
-    inner: Arc<dyn ModelExecutor>,
-    failover: Option<Arc<FailoverChain>>,
-}
-
-impl LaneExecutor {
-    pub fn single(executor: Arc<dyn ModelExecutor>) -> Self {
-        Self {
-            inner: executor,
-            failover: None,
-        }
-    }
-
-    pub fn with_failover(chain: Arc<FailoverChain>) -> Self {
-        Self {
-            inner: chain.clone(),
-            failover: Some(chain),
-        }
-    }
-
-    pub fn take_transitions(&self) -> Vec<FailoverTransition> {
-        self.failover
-            .as_ref()
-            .map(|c| c.take_transitions())
-            .unwrap_or_default()
-    }
-
-    pub fn as_arc(&self) -> Arc<dyn ModelExecutor> {
-        Arc::clone(&self.inner)
-    }
-}
-
-impl ModelExecutor for LaneExecutor {
-    fn cached_token_expiry_ms(&self) -> Option<u64> {
-        self.inner.cached_token_expiry_ms()
-    }
-
-    fn complete(
-        &self,
-        request: &ModelRequest,
-        cancel: &CancelToken,
-    ) -> std::result::Result<ModelStream, ModelError> {
-        self.inner.complete(request, cancel)
-    }
-}
-
 fn build_one(
     provider: &str,
     creds: &CredentialManager,
@@ -172,7 +125,7 @@ pub(crate) fn lookup_without_inline(lookup: &CredentialLookup) -> CredentialLook
     }
 }
 
-/// Builds the [`LaneExecutor`] for one lane from `agent.json` + resolved credentials,
+/// Builds the executor for one lane from `agent.json` + resolved credentials,
 /// wrapping in a single-lane [`FailoverChain`] only when opt-in `providerFallback` is configured.
 pub fn build_lane_executor(
     agent: &AgentConfig,
@@ -182,7 +135,7 @@ pub fn build_lane_executor(
     transport: Arc<dyn HttpTransport>,
     clock: Arc<dyn Clock>,
     sink: Arc<dyn TelemetrySink>,
-) -> Result<LaneExecutor> {
+) -> Result<Arc<dyn ModelExecutor>> {
     let selected = agent.lane(lane);
     let (Some(primary_provider), Some(primary_model)) = (&selected.provider, &selected.model)
     else {
@@ -195,10 +148,6 @@ pub fn build_lane_executor(
     };
     let primary_exec = build_one(primary_provider, creds, lookup, &ctx)?;
     let fallbacks = parse_lane_fallbacks(agent, lane);
-    if fallbacks.is_empty() {
-        return Ok(LaneExecutor::single(primary_exec));
-    }
-
     // Fallback entries never use an inline primary credential meant only for the primary provider.
     let fallback_lookup = lookup_without_inline(lookup);
     let mut entries = vec![FailoverEntry::new(
@@ -217,12 +166,21 @@ pub fn build_lane_executor(
             ));
         }
     }
-    if entries.len() == 1 {
-        return Ok(LaneExecutor::single(entries.remove(0).executor));
-    }
-    let chain = FailoverChain::new(lane.as_str(), entries, sink, clock)
-        .map_err(|e| DaemonError::Turn(ouro_core::turn::TurnError::Model(e)))?;
-    Ok(LaneExecutor::with_failover(Arc::new(chain)))
+    let models: Arc<dyn ModelExecutor> = if entries.len() == 1 {
+        entries.remove(0).executor
+    } else {
+        let chain = FailoverChain::new(lane.as_str(), entries, sink.clone(), clock.clone())
+            .map_err(|e| DaemonError::Turn(ouro_core::turn::TurnError::Model(e)))?;
+        Arc::new(chain)
+    };
+    Ok(Arc::new(RetryingExecutor::new(
+        models,
+        RetryPolicy::default(),
+        clock,
+        Arc::new(OsRng),
+        Arc::new(ThreadSleeper),
+        sink,
+    )))
 }
 
 /// One model executor per lane, so each request runs on the provider its own lane names.
@@ -327,7 +285,6 @@ impl DeferredLaneExecutor {
             Arc::clone(&self.sink),
         ) {
             Ok(exec) => {
-                let exec = exec.as_arc();
                 *built = Some(Arc::clone(&exec));
                 Ok(exec)
             }
@@ -414,10 +371,10 @@ pub fn model_offer_diagnostics(
                 Err(why) if i == 0 => {
                     out.push(Diagnostic::new(
                         Severity::Error,
-                        if *why == "is missing" {
-                            "lane_credential_not_stored"
-                        } else {
-                            "lane_credential_unavailable"
+                        match *why {
+                            "is missing" => "lane_credential_not_stored",
+                            "could not be read" => "lane_credential_unreadable",
+                            _ => "lane_credential_unavailable",
                         },
                         format!("the `{}` lane's stored `{provider}` credential {why}", lane.as_str()),
                         RepairActor::AgentRunnable,

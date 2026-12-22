@@ -322,7 +322,8 @@ export function usage(): string {
     "  ouro vault create [--agent <name>] --email <email> [--server <url>] [--store <store>]",
     "  ouro vault replace [--agent <name>] [--email <email>] [--server <url>] [--store <store>]",
     "  ouro vault recover [--agent <name>] --from <json> [--from <json>] [--email <email>] [--server <url>] [--store <store>]",
-    "  ouro vault unlock [--agent <name>] [--store auto|macos-keychain|windows-dpapi|linux-secret-service|plaintext-file|sealed-file]",
+    "  ouro vault unlock [--agent <name>] [--store auto|macos-keychain|windows-dpapi|linux-secret-service|plaintext-file|sealed-file] [--from-escrow <buddy>]",
+    "  ouro vault escrow [--agent <name>] [--json]",
     "  ouro vault status [--agent <name>] [--store auto|macos-keychain|windows-dpapi|linux-secret-service|plaintext-file|sealed-file]",
     "  ouro vault config set [--agent <name>] --key <path> [--value <value> | --value-file <path>] [--scope agent|machine]",
     "  ouro vault config status [--agent <name>] [--scope agent|machine|all]",
@@ -439,7 +440,6 @@ export function usage(): string {
     "  ouro service uninstall",
     "  ouro git install [--force]",
     "  ouro git status",
-    "  ouro sanctuary git-exclude --print",
     "  ouro setup --tool claude-code|codex [--agent <name>]",
     "  ouro hook <event> --agent <name>",
     "  ouro plugin install <source> [--agent <name>] [--version <version>]",
@@ -1017,6 +1017,7 @@ function parseVaultCommand(args: string[]): OuroCliCommand {
   const sub = args[0]
   if (sub === "config") return parseVaultConfigCommand(args.slice(1))
   if (sub === "copies-key") return parseVaultCopiesKeyCommand(args.slice(1))
+  if (sub === "escrow") return parseVaultEscrowCommand(args.slice(1))
   if (sub === "share") return parseVaultShareCommand(args.slice(1))
   if (sub === "item") return parseVaultItemCommand(args.slice(1))
   if (sub === "ops") return parseVaultOpsCommand(args.slice(1))
@@ -1026,6 +1027,7 @@ function parseVaultCommand(args: string[]): OuroCliCommand {
   let store: VaultUnlockStoreKind | undefined
   let generateUnlockSecret = false
   let secretFile: string | undefined
+  let fromEscrow: string | undefined
   const sources: string[] = []
 
   for (let i = 0; i < rest.length; i += 1) {
@@ -1056,6 +1058,13 @@ function parseVaultCommand(args: string[]): OuroCliCommand {
       const value = rest[i + 1]
       if (!value) throw new Error("Usage: ouro vault recover [--agent <name>] --from <json> [--from <json> ...]")
       sources.push(value)
+      i += 1
+      continue
+    }
+    if (token === "--from-escrow" && sub === "unlock") {
+      const value = rest[i + 1]
+      if (!value || value.startsWith("--") || fromEscrow !== undefined) throw new Error("Usage: ouro vault unlock [--agent <name>] --from-escrow <buddy>")
+      fromEscrow = value
       i += 1
       continue
     }
@@ -1115,7 +1124,8 @@ function parseVaultCommand(args: string[]): OuroCliCommand {
     }
   }
   if (sub === "unlock") {
-    return { kind: "vault.unlock", ...(agent ? { agent } : {}), ...(store ? { store } : {}), ...(secretFile ? { secretFile } : {}) }
+    if (fromEscrow && secretFile) throw new Error("ouro vault unlock takes --from-escrow or --secret-file, not both: the secret comes from one place.")
+    return { kind: "vault.unlock", ...(agent ? { agent } : {}), ...(store ? { store } : {}), ...(secretFile ? { secretFile } : {}), ...(fromEscrow ? { fromEscrow } : {}) }
   }
   return { kind: "vault.status", ...(agent ? { agent } : {}), ...(store ? { store } : {}) }
 }
@@ -1125,6 +1135,13 @@ function parseVaultCopiesKeyCommand(args: string[]): OuroCliCommand {
   const fresh = rest[0] === "--new"
   if (rest.length > (fresh ? 1 : 0)) throw new Error("Usage: ouro vault copies-key [--agent <name>] [--new]")
   return { kind: "vault.copies-key", ...(agent ? { agent } : {}), ...(fresh ? { fresh } : {}) }
+}
+
+function parseVaultEscrowCommand(args: string[]): OuroCliCommand {
+  const { agent, rest } = extractAgentFlag(args)
+  const json = rest[0] === "--json"
+  if (rest.length > (json ? 1 : 0)) throw new Error("Usage: ouro vault escrow [--agent <name>] [--json]")
+  return { kind: "vault.escrow", ...(agent ? { agent } : {}), ...(json ? { json } : {}) }
 }
 
 function parseVaultShareCommand(args: string[]): OuroCliCommand {
@@ -3130,10 +3147,6 @@ export function parseOuroCommand(args: string[]): OuroCliCommand {
   if (head === "nerves-review") return parseNervesReviewCommand(args.slice(1))
   if (head === "service") return parseServiceCommand(args.slice(1))
   if (head === "git") return parseGitCommand(args.slice(1))
-  if (head === "sanctuary") {
-    if (args.length === 3 && args[1] === "git-exclude" && args[2] === "--print") return { kind: "sanctuary.git-exclude" }
-    throw new Error("Usage: ouro sanctuary git-exclude --print")
-  }
   if (head === "link") return parseLinkCommand(args.slice(1))
   if (head === "acp-serve") return parseAcpServeCommand(args.slice(1))
   if (head === "mcp-serve") return parseMcpServeCommand(args.slice(1))

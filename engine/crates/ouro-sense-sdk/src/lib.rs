@@ -9,12 +9,14 @@ pub mod client;
 pub mod gate;
 pub mod health_publisher;
 pub mod media;
+pub mod offset;
 pub mod protocol;
 pub mod testing;
 pub mod transport;
 
 pub use client::{ClientConfig, ClientError, ReconnectPolicy, SenseClient, SenseHandler, now_ms};
 pub use health_publisher::HealthPublisher;
+pub use offset::OffsetFile;
 pub use ouro_core::telemetry::{self, MemorySink, NullSink, TelemetrySink};
 pub use ouro_core::turn::{read_local_machine_id, read_local_machine_name};
 pub use protocol::*;

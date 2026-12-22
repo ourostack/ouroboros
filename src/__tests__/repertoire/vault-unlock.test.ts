@@ -437,15 +437,44 @@ describe("vault unlock local stores", () => {
       message = error instanceof Error ? error.message : String(error)
     }
 
-    expect(message).toContain("Provider credentials are still stored in the agent vault.")
-    expect(message).toContain("This computer does not currently have usable local unlock material")
-    expect(message).toContain("new computer")
-	    expect(message).toContain("local profile or hostname migration")
-	    expect(message).toContain("enter the saved agent vault unlock secret")
-	    expect(message).toContain("ouro vault replace --agent slugger")
+    expect(message).toContain("Provider credentials are still stored in the agent vault; only this machine's saved copy")
+    expect(message).toContain("Run `ouro vault unlock --agent slugger` and enter Slugger's Ouro vault unlock secret (")
+    expect(message).toContain("It is not this computer's login password.")
+    expect(message).not.toContain("macOS password")
+    expect(message).toContain("ouro vault replace --agent slugger")
 	    expect(message).toContain("ouro vault recover --agent slugger --from <json>")
 	    expect(message).not.toContain("operator password manager")
 	  })
+
+  it("says what blocked the keychain and what to run when it refuses the unlock secret", () => {
+    emitTestEvent("vault unlock keychain refusal")
+    const refusals = [
+      ["security: SecKeychainItemCreateFromContent (<default>): UNIX[Operation not permitted]", "Blocked by the sandbox this command runs in"],
+      ["security: SecKeychainItemCreateFromContent (<default>): Unable to obtain authorization for this operation.", "Blocked by the sandbox this command runs in"],
+      ["security: SecKeychainItemCreateFromContent (<default>): User interaction is not allowed.", "Blocked by macOS: the login keychain is locked"],
+    ]
+    for (const [detail, blocked] of refusals) {
+      const spawnSync = vi.fn(() => fail(detail)) as VaultUnlockDeps["spawnSync"]
+      let refused: unknown
+      try {
+        storeVaultUnlockSecret(config, "a secret", { platform: "darwin", spawnSync })
+      } catch (error) {
+        refused = error
+      }
+      expect(refused).toMatchObject({ code: "keychain-refused" })
+      const { message } = refused as Error
+      expect(message).toContain(`failed to store vault unlock secret in macOS Keychain: ${detail.replace(/\.$/, "")}. ${blocked}`)
+      expect(message).toContain(" Fix: run it in a terminal")
+      expect(message).not.toContain("a secret")
+    }
+  })
+
+  it("takes a sandboxed keychain read for a refusal, not for a secret that was never saved", () => {
+    emitTestEvent("vault unlock sandboxed keychain read")
+    const detail = "security: SecKeychainSearchCreateFromAttributes: One or more parameters passed to a function were not valid.\nsecurity: SecKeychainSearchCopyNext: The specified item could not be found in the keychain."
+    const spawnSync = vi.fn(() => ({ ...fail(detail), status: 44 })) as VaultUnlockDeps["spawnSync"]
+    expect(() => readVaultUnlockSecret(config, { platform: "darwin", spawnSync })).toThrow("Blocked by the sandbox this command runs in")
+  })
 
   it("renders no-agent repair guidance for missing secure stores and locked stores", () => {
     emitTestEvent("vault unlock no agent repair guidance")
@@ -610,7 +639,7 @@ describe("vault unlock local stores", () => {
     })).toMatchObject({
       configured: false,
       stored: false,
-      error: "failed to read vault unlock secret from macOS Keychain: User interaction is not allowed.",
+      error: expect.stringContaining("failed to read vault unlock secret from macOS Keychain: User interaction is not allowed. Blocked by macOS: "),
     })
   })
 

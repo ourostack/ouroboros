@@ -7,7 +7,7 @@ use ouro_core::telemetry::MemorySink;
 use ouro_sense_host::config::{SenseBinding, TransportBinding};
 use ouro_sense_host::host::{QUOTE_SNIPPET_CHARS, snippet};
 use ouro_sense_host::identity::{GroupChat, Participant};
-use ouro_sense_host::media::{OutboundFile, ReadScope};
+use ouro_sense_host::media::OutboundFile;
 use ouro_sense_host::runner::TurnReply;
 use ouro_sense_sdk::transport::{Connection, duplex};
 use ouro_sense_sdk::*;
@@ -261,9 +261,7 @@ fn a_reply_to_a_photo_the_agent_sent_names_the_file() {
         ..OutboundFile::default()
     };
     let host = &chat.rig.host;
-    let media = host
-        .prepare_attachments(&[file], &ReadScope::Within(vec![dir]))
-        .unwrap();
+    let media = host.prepare_attachments(&[file]).unwrap();
     let id = host
         .send_proactive_with_attachments("imessage", DM, None, "", &media, "k-photo")
         .unwrap();
@@ -311,7 +309,7 @@ fn snippets_are_one_line_and_cut_with_an_ellipsis() {
 fn a_group_message_tells_the_turn_who_is_in_the_chat() {
     let chat = Chat::open("hi all");
     let group = "any;+;group-1";
-    let meta = json!({"is_group": true, "chat_name": "Dinner", "participants": ["dana-ext", "+18452742204"]});
+    let meta = json!({"is_group": true, "chat_name": "Dinner", "participants": ["dana-ext", "+15550102204"]});
     chat.say(group, "dana-ext", "in-1", "hey everyone", meta);
     chat.say(
         DM,
@@ -332,7 +330,7 @@ fn a_group_message_tells_the_turn_who_is_in_the_chat() {
                         friend: Some(("dana".into(), "dana".into())),
                     },
                     Participant {
-                        handle: "+18452742204".into(),
+                        handle: "+15550102204".into(),
                         friend: None,
                     },
                 ],

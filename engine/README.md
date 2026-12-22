@@ -129,7 +129,20 @@ With `"sync": {"enabled": true}` in `agent.json`, the running daemon commits the
 
 ### One agent on several machines (`ouro-v2`)
 
-An agent whose bundle has `sync.enabled` in `agent.json` can run on several machines at once. Every copy runs everything, and none is in charge. For each habit, scheduled task and iMessage or mail chat, the copies work out the same order. The first acts at once; each later one waits 45 seconds longer and acts only if the work isn't done by then. A copy that is working on something holds the others off only while the work gets on: its transcript, a command's output, a sub-agent's steps, an MCP server's progress reports or the model's answer grows. After 3 minutes without growth, the next one goes ahead. A command or a wait that says nothing for longer is left alone until its own time limit, and the 3 minutes count from there. When a copy comes back and finds a habit or recurring task it was cut off in more than a day ago, or before the start of a busy copy's note, it can't tell whether another copy finished that run. It gives the run up, `ouro-v2 doctor` says so, and the next one runs as usual. Just before a copy answers an iMessage, it reads the chat. If a newer message from the agent is there, it waits up to 3 minutes for the other copies to say whether that was the answer, and keeps quiet if it was. If the copies can't reach the git remote, or one stops between doing something and saying so, a reply can come late and work can be done twice.
+An agent whose bundle has `sync.enabled` in `agent.json` can run on several machines at once. Every copy runs everything, and none is in charge. For each habit, scheduled task and iMessage or mail chat, the copies work out the same order. The first acts at once; each later one waits 45 seconds longer and acts only if the work isn't done by then. A copy that is working on something holds the others off only while the work gets on: its transcript, a command's output, a sub-agent's steps, an MCP server's progress reports or the model's answer grows. After 3 minutes without growth, the next one goes ahead. A command or a wait that says nothing for longer is left alone until its own time limit, and the 3 minutes count from there. When a copy comes back and finds a habit or recurring task it was cut off in more than a day ago, or before the start of a busy copy's note, it can't tell whether another copy finished that run. It gives the run up, `ouro-v2 doctor` says so, and the next one runs as usual. Just before a copy answers an iMessage, it reads the chat. If a newer message from the agent is there, it waits up to 3 minutes for the other copies to say whether that was the answer, and keeps quiet if it was. When a reply can come late or twice is set out next.
+
+#### One answer per message
+
+No copy answers for the agent as a whole: there is no lease, leader or standby, and two copies can be answering two people at the same moment. A deployment that needs exactly one machine answering at a time can't get it from the copies.
+
+What a piece of work gets depends on how it reaches the copies:
+
+- **A habit, a scheduled task, or a message every copy hears (iMessage, mail)** is done once if every copy can read the others' notes on the bundle's git remote, each copy's note goes out before it stops, and no run stands still for 3 minutes and then gets going again. When one of those fails, the work can be done twice. With the remote out of reach, the next copy in line answers once the first has been silent for 3 minutes, and the daemon logs `acting_without_remote` once a copy has gone 3 minutes without reading the notes. A copy that acts and stops before its note goes out leaves no word of it, so the next copy in line does it again. A stuck run that gets going after another copy took it over does a habit's or task's work twice; an iMessage or mail answer still goes out once if the other copy's note has reached the stuck copy, which reads the notes just before it sends.
+- **A Teams or A2A message** is answered by the copy it reaches, and nothing stops a second copy it reaches from answering it too. Bot Framework posts each Teams message to the bot's one messaging address, and a peer posts each A2A message to the address it has for the agent; sense-a2a reads no relay inbox. A message keeps one id on every machine: its Teams activity id, or the id its sender signs into an A2A message. The copies never look for that id in each other's notes, so a message delivered to two copies, for example retried after the bot was pointed at another machine or at the agent's new address, can be answered by both, even after the first copy's note says it was answered. While the copy a message reached is stuck on its answer, no other copy takes it over.
+
+**Who a reply comes from.** Teams shows a reply from the account Bot Framework named as the message's recipient, whichever copy sends it. An A2A reply is signed with the key that machine's sense-a2a holds, in the keychain or in a file kept off it, so every copy must hold the agent's key, moved there as the [cutover guide](../docs/migrations/v1-to-v2-cutover.md) says in section 3.5. A copy that holds a key of its own is another agent to peers: it can't open their messages to this one, and its replies come from a DID they don't know. Nothing compares the copies' keys yet.
+
+**What has been checked.** `cargo test -p ouro-daemon --test ouro-daemon copies::` runs synthetic copies on one machine and counts what each receiver gets: Teams through sense-teams' own adapter and a loopback Bot Framework connector, A2A through sense-a2a itself and a loopback peer, and iMessage through a recording sense. The remote-out-of-reach and stopped-before-its-note cases are checked for iMessage. For Teams and A2A they are checked with a message delivered to both copies, which both answered there, as they did with the notes fine. Mail, real machines, a real bot and a real peer are unchecked.
 
 The copies tell each other what they did in small encrypted notes on the bundle's git remote, under `refs/ouro/copies/`. `ouro-v2 doctor` reads them and lists each copy and when it was last seen.
 
@@ -150,6 +163,30 @@ ouro vault copies-key --agent <agent> --new
 ```
 
 The other copies fetch the new key within about 20 minutes. Until then `ouro-v2 doctor` says a copy can't be read. For an agent without a vault, put a new key in `state/copies.key` on every machine: `(umask 077; openssl rand -base64 32 > ~/AgentBundles/<agent>.ouro/state/copies.key)` on one, then copy the file.
+
+#### Teams on several copies
+
+A Teams bot sends every message to one address, so one copy at a time takes Teams. Each copy set up for it tells the others which copy the bot points at, whether that copy works, and which copies are ready to take Teams over by hand, and `ouro-v2 doctor` has a `teams bot` line that says so. The line is green only when a live copy that proves its own address holds Teams, the copies agree on which one that is, and another live copy is ready for a handoff for the same bot.
+
+A holder counts as lost only on proof. Its address must fail outright 3 looks in a row, 30 seconds apart: its name doesn't resolve, nothing takes the connection, or the tunnel in front of it says its machine is gone. The copy that sees this must prove its own address, read the bot and hear the other copies, the holder must not be heard proving its own address, and no other copy may reach it. A timeout, a silent copy or a copy's note is never proof. Doctor then names the copy first in the copies' order that is ready to take Teams for that bot. In the simulation a dead holder is found lost 3 minutes after its last note; on real machines the reads and answers add their own time.
+
+**No copy moves the bot.** The interfaces that could move it document no conditional write: the Bot Service API's `Bots_Update` (2022-09-15) takes no `If-Match`, and `az bot update` reads the bot and then writes it whole, so a move could undo another made in between. Pointing the bot at the copy doctor names stays a person's decision, and automatic failover waits for a conditional write (ourostack/ouroboros#2996).
+
+**To set a machine up**, its operator, not the agent, writes `~/.ouro-cli/teams-endpoint/<agent>.json`, outside the bundle so sync never carries it and the agent's sandboxed tools can't write it:
+
+```json
+{
+  "url": "https://<this machine's stable address>/api/messages",
+  "health": "http://127.0.0.1:<sense-teams' port>/health",
+  "bot": {"subscription": "<id>", "resource_group": "<group>", "name": "<bot>", "app_id": "<the bot's Microsoft app id>"}
+}
+```
+
+It must be a regular file, in a folder, both owned by you and writable by nobody else; on Windows it isn't trusted yet. The machine's Azure CLI must be signed in to read the bot (`az bot show`), and the address must reach this machine's sense-teams: a copy proves it by sending a fresh nonce through it and finding the nonce in sense-teams' loopback `/health`, so sense-teams must be a build that reports probe nonces. The copies' notes carry digests of the addresses and the app id, never the addresses or Azure names.
+
+**v1's tunnel controller** (launchd's `bot.ouro.teams-tunnel`) points the bot too, so a copy on a machine where launchd has it, or any job with `teams-tunnel` in its label, or where launchd can't be asked, can't take Teams, and doctor says why.
+
+**Not proved live yet**: no real bot, tunnel or second machine has run this. The tests use a made-up registration and made-up addresses.
 
 ### Run via distroless container
 

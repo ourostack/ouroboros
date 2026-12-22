@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 /// Fixed read order of the stable system-prompt prefix.
@@ -144,10 +144,8 @@ impl ShellNetworkMode {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ShellConfig {
     pub family_network: ShellNetworkMode,
-    pub extra_read_roots: Vec<String>,
-    pub extra_write_roots: Vec<String>,
     /// `shell.ownerExecution`: what the owner's own commands may also reach on this machine
-    /// (process list, their `PATH`, reads anywhere). The strict sandbox unless opted in.
+    /// (process list, their `PATH`, their Keychain). The strict sandbox unless opted in.
     pub owner_execution: OwnerExecution,
 }
 
@@ -651,76 +649,6 @@ pub fn expand_tilde(raw: &str, home: Option<&Path>) -> Option<PathBuf> {
     Some(PathBuf::from(trimmed))
 }
 
-fn parse_shell_roots(
-    obj: &Map<String, Value>,
-    keys: &[&str],
-    field_label: &str,
-    home: Option<&Path>,
-    diags: &mut Vec<Diagnostic>,
-) -> Vec<String> {
-    let Some(raw) = first_key(obj, keys) else {
-        return Vec::new();
-    };
-    if raw.is_null() {
-        return Vec::new();
-    }
-    let Some(items) = raw.as_array() else {
-        diags.push(Diagnostic::new(
-            Severity::Warning,
-            codes::SHELL_CONFIG_INVALID,
-            format!("`shell.{field_label}` must be an array of absolute directory paths; ignoring it"),
-            RepairActor::AgentRunnable,
-            format!("Set `shell.{field_label}` in agent.json to an array of strings such as [\"~/code\"]."),
-        ));
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for item in items {
-        let Some(text) = item.as_str() else {
-            diags.push(Diagnostic::new(
-                Severity::Warning,
-                codes::SHELL_CONFIG_INVALID,
-                format!("an entry in `shell.{field_label}` is not a string and was skipped"),
-                RepairActor::AgentRunnable,
-                format!("Use absolute or `~/...` path strings in `shell.{field_label}`."),
-            ));
-            continue;
-        };
-        let Some(expanded) = expand_tilde(text, home) else {
-            diags.push(Diagnostic::new(
-                Severity::Warning,
-                codes::SHELL_CONFIG_INVALID,
-                format!(
-                    "`shell.{field_label}` entry `{text}` could not be expanded and was skipped"
-                ),
-                RepairActor::AgentRunnable,
-                format!(
-                    "Replace `{text}` in `shell.{field_label}` with an absolute path or `~/...`."
-                ),
-            ));
-            continue;
-        };
-        let has_parent = expanded
-            .components()
-            .any(|c| matches!(c, Component::ParentDir));
-        if !expanded.is_absolute() || has_parent {
-            diags.push(Diagnostic::new(
-                Severity::Warning,
-                codes::SHELL_CONFIG_INVALID,
-                format!("`shell.{field_label}` entry `{text}` must be a clean absolute path (no `..`); skipped"),
-                RepairActor::AgentRunnable,
-                format!("Use an absolute directory path without `..` in `shell.{field_label}`."),
-            ));
-            continue;
-        }
-        let s = expanded.to_string_lossy().into_owned();
-        if !out.contains(&s) {
-            out.push(s);
-        }
-    }
-    out
-}
-
 fn parse_shell(root: &Map<String, Value>, diags: &mut Vec<Diagnostic>) -> ShellConfig {
     let Some(raw) = root.get("shell") else {
         return ShellConfig::default();
@@ -734,7 +662,7 @@ fn parse_shell(root: &Map<String, Value>, diags: &mut Vec<Diagnostic>) -> ShellC
             codes::SHELL_CONFIG_INVALID,
             "`shell` in agent.json must be an object; defaulting to fail-closed deny",
             RepairActor::AgentRunnable,
-            "Set `shell` in agent.json to an object with optional `familyNetwork`, `extraReadRoots`, `extraWriteRoots`, and `ownerExecution`.",
+            "Set `shell` in agent.json to an object with optional `familyNetwork` and `ownerExecution`.",
         ));
         return ShellConfig::default();
     };
@@ -768,30 +696,13 @@ fn parse_shell(root: &Map<String, Value>, diags: &mut Vec<Diagnostic>) -> ShellC
             ShellNetworkMode::Deny
         }
     };
-    let home = user_home_dir();
-    let extra_read_roots = parse_shell_roots(
-        obj,
-        &["extraReadRoots", "extra_read_roots"],
-        "extraReadRoots",
-        home.as_deref(),
-        diags,
-    );
-    let extra_write_roots = parse_shell_roots(
-        obj,
-        &["extraWriteRoots", "extra_write_roots"],
-        "extraWriteRoots",
-        home.as_deref(),
-        diags,
-    );
     ShellConfig {
         family_network,
-        extra_read_roots,
-        extra_write_roots,
         owner_execution: parse_owner_execution(obj, diags),
     }
 }
 
-const OWNER_EXECUTION_FIX: &str = "Set `shell.ownerExecution` in agent.json to `\"sandboxed\"`, `\"full\"`, `\"unrestricted_read\"`, or an object such as {\"allowProcessList\": true, \"inheritPath\": true}.";
+const OWNER_EXECUTION_FIX: &str = "Set `shell.ownerExecution` in agent.json to `\"sandboxed\"`, `\"full\"`, or an object such as {\"allowProcessList\": true, \"inheritPath\": true}.";
 
 /// `shell.ownerExecution`: a preset name or explicit flags. Anything unrecognized keeps the
 /// strict sandbox and says how to fix it.
@@ -817,10 +728,6 @@ fn parse_owner_execution(obj: &Map<String, Value>, diags: &mut Vec<Diagnostic>) 
             match key.as_str() {
                 "sandboxed" | "" => OwnerExecution::SANDBOXED,
                 "full" => OwnerExecution::FULL,
-                "unrestrictedread" => OwnerExecution {
-                    unrestricted_read: true,
-                    ..OwnerExecution::SANDBOXED
-                },
                 _ => {
                     warn(format!(
                         "`shell.ownerExecution` value `{name}` is unrecognized; keeping the strict sandbox"
@@ -830,13 +737,11 @@ fn parse_owner_execution(obj: &Map<String, Value>, diags: &mut Vec<Diagnostic>) 
             }
         }
         Some(Value::Object(flags)) => {
-            const KNOWN: [&str; 8] = [
+            const KNOWN: [&str; 6] = [
                 "allowProcessList",
                 "allow_process_list",
                 "inheritPath",
                 "inherit_path",
-                "unrestrictedRead",
-                "unrestricted_read",
                 "allowKeychain",
                 "allow_keychain",
             ];
@@ -859,7 +764,6 @@ fn parse_owner_execution(obj: &Map<String, Value>, diags: &mut Vec<Diagnostic>) 
             OwnerExecution {
                 process_list: flag(["allowProcessList", "allow_process_list"]),
                 inherit_path: flag(["inheritPath", "inherit_path"]),
-                unrestricted_read: flag(["unrestrictedRead", "unrestricted_read"]),
                 keychain: flag(["allowKeychain", "allow_keychain"]),
             }
         }

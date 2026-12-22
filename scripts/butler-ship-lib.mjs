@@ -4,13 +4,17 @@ import semver from "semver"
 
 export const REPO = "ourostack/ouroboros"
 export const IMAGE_REPO = "ghcr.io/ourostack/ouroboros-butler"
-export const REMOTE_UPGRADE = "/tmp/butler-upgrade.mjs"
-export const REMOTE_GATE = "/tmp/sanctuary-replay-gate.mjs"
 export const REMOTE_NODE = "/usr/local/bin/node"
-// The host lock (deploy/unraid/ouro-host-lock.mjs) keeps a ship and an eval run apart on the Butler's host (#1760).
-export const REMOTE_LOCK = "/tmp/ouro-host-lock.mjs"
-// Long enough for the baseline and the upgrade together; a ship that dies holding it frees the host when it expires.
-export const HOST_LOCK_TTL_S = 4 * 60 * 60
+const AUTHORITY = "/mnt/user/appdata/ouro-authority"
+// The live release's own copy of the upgrade script. It verifies whatever is live, and a dry run's preflight uses it.
+export const INSTALLED_UPGRADE = `${AUTHORITY}/package/deploy/unraid/sanctuary-butler-upgrade.mjs`
+/** Where a ship stages a release's scripts: a folder per release, so two ships never run each other's. */
+export const stagedScript = (version, name) => `/tmp/ouro-ship-${version}/${name}`
+// Every upgrade, rollback and replay gate process on the host. Its stdout is its log, and the log's name carries the release.
+const WORK_PIDS = "$(pgrep -f '^[^ ]*node [^ ]*(butler-upgrade[.]mjs (upgrade|recover)|authority-root-lifecycle[.]js upgrade|replay-gate[.]mjs run)')"
+// What the host is doing now: the live image and health, the image its template names, whether an
+// upgrade is unfinished, and the work running with the log each process writes.
+export const HOST_STATE_PROBE = `echo "@@LIVE:$(docker inspect -f '{{.Config.Image}} {{.State.Status}}/{{.State.Health.Status}}' ouro-butler 2>/dev/null)"; echo "@@PINNED:$(sed -n 's|.*<Repository>\\(.*\\)</Repository>.*|\\1|p' /boot/config/plugins/dockerMan/templates-user/my-ouro-butler.xml 2>/dev/null)"; [ -e ${AUTHORITY}/upgrade.json ] && echo @@UNFINISHED; for p in ${WORK_PIDS}; do echo "@@RUNNING:$p:$(readlink /proc/$p/fd/1)"; done; echo @@END`
 // Written by sanctuary-sync-cutover.sh once the bundle owns its own git. From then on the Butler's image must have git.
 export const CUTOVER_MARKER = "/mnt/user/appdata/ouro-butler/bundle-backup/cutover-done"
 // While either of these exists, a cutover apply is running or a rollback did not finish, so no image may change under it.
@@ -36,12 +40,13 @@ export async function assertNoEvalContainers(host, deps, when) {
   deps.log(`  ok   no eval containers running ${when}`)
 }
 
-export function logPath(version) {
-  return `/var/log/ouro-upgrade-${version}.log`
+/** Each attempt writes its own log, so one that stops at once can't overwrite the log of the one that goes on. */
+export function logPath(version, attempt) {
+  return `/var/log/ouro-upgrade-${version}.${attempt}.log`
 }
 
-export function baselineLogPath(version) {
-  return `/var/log/ouro-baseline-${version}.log`
+export function baselineLogPath(version, attempt) {
+  return `/var/log/ouro-baseline-${version}.${attempt}.log`
 }
 
 // The release's own gate, run against the live version before the upgrade, must finish inside the upgrade's own gate cap.
@@ -224,55 +229,36 @@ export function buildResult({ version, terminal, log, logText, verifyText, verif
 export class ShipError extends Error {}
 
 /**
- * The host lock as one ship holds it: taken before anything changes, and freed on the way out unless something this
- * ship started (the baseline or the upgrade) may still be running, in which case it is left to expire.
+ * Where this release stands on the host: "upgrading" or "baseline" (an earlier ship of it is at work, writing `log`),
+ * "unfinished" (some release's upgrade died partway), "live" (healthy), "unpinned" (live, but it died before its template
+ * was pinned) or "absent". Throws when other work is running.
  */
-function shipHostLock(host, deps) {
-  const lock = {
-    token: undefined,
-    running: false,
-    async take(version, t) {
-      const must = (r, what) => { if (r.code !== 0) throw new ShipError(`${what} failed (exit ${r.code}): ${String(r.stderr || r.stdout).trim().split("\n").slice(-3).join(" | ")}`) }
-      must(await deps.scp(deps.writeTemp("ouro-host-lock.mjs", deps.hostLockScript()), host, REMOTE_LOCK), "copying ouro-host-lock.mjs to the host")
-      const start = deps.now()
-      let waiting = false
-      for (;;) {
-        const r = await deps.ssh(host, `${REMOTE_NODE} ${REMOTE_LOCK} acquire --holder 'butler:ship ${version}' --ttl ${HOST_LOCK_TTL_S} --wait 0`)
-        const token = /^@@LOCK acquired ([0-9a-f]{32})$/m.exec(r.stdout)?.[1]
-        if (r.code === 0 && token) { lock.token = token; return deps.log("  ok   holding the host lock") }
-        const busy = r.code === 1 && /guard .* is busy/.test(String(r.stderr))
-        const held = busy ? "someone taking or freeing it (its guard is busy)" : /^@@LOCK held (.+)$/m.exec(r.stdout)?.[1]
-        if (!busy && (r.code !== 3 || !held)) must({ ...r, code: r.code || 1 }, "taking the host lock")
-        if (deps.now() - start >= t.lock) throw new ShipError(`the host lock is held by ${held}, so nothing was changed. Ship ${version} again once it is released or expires.`)
-        if (!waiting) { deps.log(`  waiting: the host lock is held by ${held}`); waiting = true }
-        await deps.sleep(t.poll)
-      }
-    },
-    async free() {
-      const token = lock.token
-      if (!token) return
-      lock.token = undefined
-      if (lock.running) return deps.log(`  the host lock stays with what this ship started: a running upgrade holds it until it exits, and otherwise it expires ${HOST_LOCK_TTL_S / 3600} hours after it was taken`)
-      const r = await deps.ssh(host, `${REMOTE_NODE} ${REMOTE_LOCK} release --token ${token}`)
-      deps.log(r.code === 0 ? "  ok   freed the host lock" : `  WARN could not free the host lock (exit ${r.code}); it expires ${HOST_LOCK_TTL_S / 3600} hours after it was taken`)
-    },
-  }
-  return lock
+export async function releaseState(version, host, deps) {
+  const probe = await deps.ssh(host, HOST_STATE_PROBE)
+  const said = (key) => new RegExp(`^@@${key}:(.*)$`, "m").exec(probe.stdout)?.[1] ?? ""
+  if (probe.code !== 0 || !/^@@END$/m.test(probe.stdout)) throw new ShipError(`couldn't read what ${host} is running (exit ${probe.code}); nothing was changed`)
+  const mine = [logPath, baselineLogPath].map((name) => name(version, "").slice(0, -".log".length))
+  // A process that ended between the two looks has no log any more.
+  const running = [...probe.stdout.matchAll(/^@@RUNNING:(\d+):(.+)$/gm)].map(([, pid, log]) => ({ pid, log, kind: mine.findIndex((prefix) => log.startsWith(prefix)) }))
+  const work = running.filter((p) => p.kind >= 0).sort((a, b) => a.kind - b.kind)[0]
+  // The upgrade reads its own lifecycle through a pipe, so beside this release's work a pipe is part of it.
+  const other = running.find((p) => p.kind < 0 && !(work && p.log.startsWith("pipe:")))
+  if (other) throw new ShipError(`${host} is busy with another upgrade, rollback or gate (pid ${other.pid}, writing ${other.log}); nothing was changed. Ship ${version} again when it ends`)
+  if (work) return { state: work.kind === 0 ? "upgrading" : "baseline", log: work.log }
+  if (/^@@UNFINISHED$/m.test(probe.stdout)) return { state: "unfinished" }
+  const [live, health] = said("LIVE").split(" ")
+  if (imageFromConfig(live) !== version || health !== "running/healthy") return { state: "absent" }
+  return { state: said("PINNED") && imageFromConfig(said("PINNED")) !== version ? "unpinned" : "live" }
 }
 
 /**
  * deps: { gh(args), ssh(host, cmd), scp(local, host, remote), writeTemp(name, content) -> path,
- *         hostLockScript() -> this checkout's deploy/unraid/ouro-host-lock.mjs, sleep(ms), log(line), now() -> ms }
+ *         sleep(ms), log(line), now() -> ms }
  * Each of gh/ssh/scp resolves to { code, stdout, stderr }.
  */
 export async function ship(opts, deps, timing = {}) {
-  const lock = shipHostLock(opts.host, deps)
-  try { return await shipHolding(opts, deps, timing, lock) } finally { await lock.free() }
-}
-
-async function shipHolding(opts, deps, timing, lock) {
   const { version, host, noGate, noBaseline, plant, dryRun } = opts
-  const t = { poll: 30_000, coverage: 45 * 60_000, image: 30 * 60_000, baseline: 100 * 60_000, upgrade: 90 * 60_000, lock: 30 * 60_000, ...timing }
+  const t = { poll: 30_000, coverage: 45 * 60_000, image: 30 * 60_000, baseline: 100 * 60_000, upgrade: 90 * 60_000, ...timing }
   const say = (m) => deps.log(`\n== ${m}`)
   const must = (r, what) => {
     if (r.code !== 0) throw new ShipError(`${what} failed (exit ${r.code}): ${String(r.stderr || r.stdout).trim().split("\n").slice(-3).join(" | ")}`)
@@ -289,7 +275,7 @@ async function shipHolding(opts, deps, timing, lock) {
   }
 
   say(`plan for ${version} on ${host}${dryRun ? " (dry run: read-only steps only)" : ""}`)
-  for (const step of ["resolve the release merge commit", "wait for its coverage-gate", `wait for ${IMAGE_REPO}:${version} on the host`, "take the host lock, waiting while an eval run holds it", "back up and stage the release's upgrade and gate scripts", "preflight", ...(noGate || noBaseline ? [] : ["run the release's gate against the live version (the baseline)"]), `start the detached ${noGate ? "UNGATED " : ""}upgrade${plant ? ` (plant ${plant})` : ""}`, "follow the log to a terminal line", "verify", "free the host lock"]) deps.log(`  - ${step}`)
+  for (const step of ["resolve the release merge commit", "wait for its coverage-gate", `wait for ${IMAGE_REPO}:${version} on the host`, "read what the host runs before each step: a release already live is only verified, one still shipping is followed, and an upgrade that died partway is rolled back", "stage the release's upgrade and gate scripts", "preflight", ...(noGate || noBaseline ? [] : ["run the release's gate against the live version (the baseline)"]), `start the detached ${noGate ? "UNGATED " : ""}upgrade${plant ? ` (plant ${plant})` : ""}`, "follow the log to a terminal line", "verify"]) deps.log(`  - ${step}`)
 
   say("1. resolve the release commit")
   const commits = JSON.parse(must(await deps.gh(["api", `repos/${REPO}/commits?sha=main&per_page=100`]), "listing main commits"))
@@ -337,80 +323,140 @@ async function shipHolding(opts, deps, timing, lock) {
   await waitFor(`${IMAGE_REPO}:${version} to resolve on the host`, t.image, async () => (await deps.ssh(host, `docker manifest inspect ${IMAGE_REPO}:${version} >/dev/null 2>&1`)).code === 0)
   deps.log("  ok   image resolves")
 
-  if (!dryRun) {
-    say("take the host lock")
-    await lock.take(version, t)
-    say("4. back up and stage scripts")
-    const current = (await deps.ssh(host, "docker inspect -f '{{.Config.Image}}' ouro-butler 2>/dev/null")).stdout
-    const previous = imageFromConfig(current) || "previous"
-    must(await deps.ssh(host, `for f in ${REMOTE_UPGRADE} ${REMOTE_GATE}; do [ -f "$f" ] && cp -p "$f" "$f.bak-${previous}"; done; true`), "backing up host scripts")
-    for (const [src, remote] of [["deploy/unraid/sanctuary-butler-upgrade.mjs", REMOTE_UPGRADE], ["deploy/unraid/sanctuary-replay-gate.mjs", REMOTE_GATE]]) {
+  const preflight = async (script) => {
+    say("5. preflight")
+    const pre = await deps.ssh(host, `${REMOTE_NODE} ${script} preflight ${version}`)
+    pre.stdout.split("\n").forEach((l) => deps.log(l))
+    if (pre.code !== 0 || /^PREFLIGHT RED/m.test(pre.stdout) || !/^PREFLIGHT GREEN/m.test(pre.stdout)) throw new ShipError("preflight is not green; nothing was changed")
+    await assertNoEvalContainers(host, deps, "before the gate")
+  }
+  const upgradeScript = stagedScript(version, "sanctuary-butler-upgrade.mjs")
+  const gateScript = stagedScript(version, "sanctuary-replay-gate.mjs")
+  const stage = async () => {
+    say("4. stage scripts")
+    must(await deps.ssh(host, `mkdir -p ${stagedScript(version, "")}`), "making the release's script folder")
+    for (const remote of [upgradeScript, gateScript]) {
+      const src = `deploy/unraid/${remote.split("/").pop()}`
       const body = must(await deps.gh(["api", "-H", "Accept: application/vnd.github.raw", `repos/${REPO}/contents/${src}?ref=${sha}`]), `fetching ${src} at ${sha}`)
-      must(await deps.scp(deps.writeTemp(src.split("/").pop(), body), host, remote), `copying ${src} to the host`)
+      // Moved into place whole, because another ship of this release may be starting the same script.
+      const arriving = `${remote}.${deps.now()}`
+      must(await deps.scp(deps.writeTemp(src.split("/").pop(), body), host, arriving), `copying ${src} to the host`)
+      must(await deps.ssh(host, `mv -f ${arriving} ${remote}`), `placing ${src} on the host`)
     }
-    deps.log(`  ok   staged scripts from ${sha} (backups: .bak-${previous})`)
-  } else deps.log("\n== 4. staging skipped (dry run); preflight runs the scripts already on the host")
-
-  say("5. preflight")
-  const pre = await deps.ssh(host, `${REMOTE_NODE} ${REMOTE_UPGRADE} preflight ${version}`)
-  pre.stdout.split("\n").forEach((l) => deps.log(l))
-  if (pre.code !== 0 || /^PREFLIGHT RED/m.test(pre.stdout) || !/^PREFLIGHT GREEN/m.test(pre.stdout)) throw new ShipError("preflight is not green; nothing was changed")
-  await assertNoEvalContainers(host, deps, "before the gate")
-  if (dryRun) { deps.log("\ndry run complete: steps 1 to 3 and 5 passed"); return { dryRun: true, exitCode: 0 } }
-
-  // A case can only show the candidate is worse if it passes on the live version: run the release's own gate (staged in step 4)
-  // against the live Butler first, then hand its results to the upgrade's gate.
-  let baseline
-  if (noGate) baseline = { skipped: "--no-gate" }
-  else if (noBaseline) baseline = { skipped: "--no-baseline" }
-  else {
-    say("6. baseline: run the release's gate against the live version")
-    lock.running = true
-    baseline = await runBaseline(version, host, deps, t)
-    lock.running = false
-    if (baseline.skipped) deps.log(`  WARN no live baseline (${baseline.skipped}); every gate failure will block the release`)
-    else {
-      deps.log(`  ok   live baseline: ${baseline.cases.filter((c) => c.status === "fail").length} of ${baseline.cases.length} cases fail on the live version too`)
-    }
+    deps.log(`  ok   staged scripts from ${sha}`)
+  }
+  /** Starts the staged upgrade script detached, with its own log, and follows it. */
+  const detach = async (args, baseline) => {
+    await assertNoEvalContainers(host, deps, "before the upgrade")
+    const log = logPath(version, deps.now())
+    const env = baseline.cases ? `OURO_REPLAY_BASELINE=${baseline.log} ` : ""
+    must(await deps.ssh(host, `${env}setsid nohup ${REMOTE_NODE} ${upgradeScript} ${args} > ${log} 2>&1 < /dev/null & echo started`), "starting the upgrade")
+    return follow({ version, host, deps, t, log, baseline })
+  }
+  const upgrade = (baseline) => {
+    say("7. start the detached upgrade")
+    return detach(`upgrade ${version}${noGate ? " --no-gate" : ""}${plant ? ` --plant ${plant}` : ""}`, baseline)
   }
 
-  say("7. start the detached upgrade")
-  await assertNoEvalContainers(host, deps, "before the upgrade")
-  const log = logPath(version)
-  const flags = `${noGate ? " --no-gate" : ""}${plant ? ` --plant ${plant}` : ""}`
-  const env = `OURO_HOST_LOCK_TOKEN=${lock.token} ${baseline.cases ? `OURO_REPLAY_BASELINE=${baseline.log} ` : ""}`
-  lock.running = true
-  must(await deps.ssh(host, `: > ${log}; ${env}setsid nohup ${REMOTE_NODE} ${REMOTE_UPGRADE} upgrade ${version}${flags} > ${log} 2>&1 < /dev/null & echo started`), "starting the upgrade")
+  if (dryRun) {
+    const { state } = await releaseState(version, host, deps)
+    deps.log(`  ok   on ${host}, ${version} is ${state}`)
+    if (state === "absent") await preflight(INSTALLED_UPGRADE)
+    deps.log("\ndry run complete: only read-only steps ran")
+    return { dryRun: true, exitCode: 0 }
+  }
 
-  say(`8. follow ${log}`)
-  let seen = 0
-  let text = ""
-  let empty = 0
-  const start = deps.now()
-  let terminal
+  // Nothing is reserved on the host. Each turn reads what runs there now and takes one step, so another ship of this
+  // release is joined wherever it stands. Two that start together settle on the host: the older process goes on.
+  let ready = false
+  let refused = false
+  let refusedAgain = false
+  const noLiveRun = noGate ? { skipped: "--no-gate" } : noBaseline ? { skipped: "--no-baseline" } : undefined
+  let baseline = noLiveRun
   for (;;) {
-    const poll = await deps.ssh(host, `cat ${log} 2>/dev/null; echo "@@RUNNING:$(pgrep -f '[b]utler-upgrade.mjs upgrade' >/dev/null && echo 1 || echo 0)"`)
-    const m = /@@RUNNING:([01])\s*$/.exec(poll.stdout)
-    if (poll.code !== 0 || !m) throw new ShipError(`could not read the upgrade log on the host (exit ${poll.code})`)
-    text = poll.stdout.slice(0, m.index)
-    const lines = splitLines(text)
-    lines.slice(seen).filter((l) => isCaseLine(l) || isSummaryLine(l) || /^(GATE|UPGRADE|REFUSING|PREFLIGHT|BASELINE)|FAILED|FAILING ON LIVE TOO/.test(l)).forEach((l) => deps.log(l))
-    seen = lines.length
-    // Only a finished process has a final answer: FAILED and "rolling back" lines appear before the rollback runs.
-    if (m[1] === "0") {
-      // The detached process may not have started yet on the very first polls.
-      if (text.trim() === "" && (empty += 1) <= 3) { await deps.sleep(t.poll); continue }
-      lock.running = false
-      terminal = classifyLog(text).terminal
-      if (!terminal) { terminal = "failed"; deps.log("  the upgrade process exited without a terminal line") }
-      break
-    }
-    if (deps.now() - start >= t.upgrade) throw new ShipError(`timed out following ${log}; the upgrade may still be running, inspect the host`)
-    await deps.sleep(t.poll)
+    const found = await releaseState(version, host, deps)
+    // Work that refused a step either shows up now, or ended meanwhile and lets the next try through. If neither, stop.
+    if (refusedAgain && !["live", "upgrading", "baseline"].includes(found.state)) throw new ShipError(`something this ship can't follow is upgrading or replaying on ${host}, and refused it; nothing was changed. Ship ${version} again when it ends`)
+    // A step answers with the ship's result, or with nothing when the host has to be read again.
+    let result
+    if (plant && ["live", "upgrading"].includes(found.state)) throw new ShipError(`${version} is already ${found.state}, too late to plant a failure; nothing was changed`)
+    if (found.state === "live") {
+      deps.log(`  ok   ${version} is already live and healthy, so there is nothing to ship`)
+      result = await finish({ version, host, deps, log: null, text: "", terminal: "kept", baseline: baseline ?? { skipped: "already live" } })
+    } else if (found.state === "upgrading") {
+      deps.log(`  an earlier ship of ${version} is upgrading; following it`)
+      result = await follow({ version, host, deps, t, log: found.log, baseline: baseline ?? { skipped: "an earlier ship ran it" } })
+    } else if (found.state === "baseline") {
+      deps.log(`  an earlier ship of ${version} is running the baseline; following it`)
+      baseline = await followBaseline(found.log, host, deps, t)
+    } else if (!ready) {
+      await stage()
+      if (found.state === "absent") await preflight(upgradeScript)
+      ready = found.state === "absent"
+      if (found.state === "unfinished") {
+        say("an earlier upgrade stopped partway: roll it back")
+        result = await detach("recover", {})
+      } else if (found.state === "unpinned") result = await upgrade({ skipped: "already live" })
+    } else if (found.state !== "absent") ready = false
+    else if (!baseline) {
+      // A case can only show the candidate is worse if it passes on the live version, so the release's own gate runs there
+      // first and the upgrade's gate judges against its results.
+      say("6. baseline: run the release's gate against the live version")
+      const log = baselineLogPath(version, deps.now())
+      const started = await deps.ssh(host, `setsid nohup timeout -s KILL ${BASELINE_RUN_SECONDS} ${REMOTE_NODE} ${gateScript} run > ${log} 2>&1 < /dev/null & echo started`)
+      baseline = started.code === 0 ? await followBaseline(log, host, deps, t) : { skipped: `the live run did not start (exit ${started.code})` }
+      if (baseline === REFUSED) deps.log("  another gate started first")
+      else if (baseline.skipped) deps.log(`  WARN no live baseline (${baseline.skipped}); every gate failure will block the release`)
+      else deps.log(`  ok   live baseline: ${baseline.cases.filter((c) => c.status === "fail").length} of ${baseline.cases.length} cases fail on the live version too`)
+    } else result = await upgrade(baseline)
+    const wasRefused = refused
+    refused = [result, baseline].includes(REFUSED)
+    refusedAgain = wasRefused && refused
+    if (baseline === REFUSED) baseline = noLiveRun
+    if (result && !refused) return result
   }
+}
 
+// How a detached run ends when it isn't the ship's answer: it met older work and stopped, or it rolled back a dead upgrade.
+const REFUSED = "refused beside older work"
+const endsRefused = (text) => /is already running \(pid \d+\)[^\n]*\s*$/.test(text)
+const endsRecovered = (text) => /\nRECOVERED[^\n]*\s*$/.test(text)
+
+/** Follows a log until no upgrade or gate process writes to it, passing each new line to `show`; returns its text. */
+async function tail({ host, log, deps, poll, limit, show }) {
+  const start = deps.now()
+  // The host looks for the process before it reads the log, so the last lines of one that just ended are never missed.
+  for (let seen = 0, empty = 0; ; await deps.sleep(poll)) {
+    const res = await deps.ssh(host, `r=0; for p in ${WORK_PIDS}; do [ "$(readlink /proc/$p/fd/1)" = ${log} ] && r=1; done; cat ${log} 2>/dev/null; echo "@@RUNNING:$r"`)
+    const m = /@@RUNNING:([01])\s*$/.exec(res.stdout)
+    if (res.code !== 0 || !m) throw new ShipError(`could not read ${log} on the host (exit ${res.code}); its process may still be running`)
+    const text = res.stdout.slice(0, m.index)
+    const lines = splitLines(text)
+    lines.slice(seen).forEach(show)
+    seen = lines.length
+    // The detached process may not have started yet on the very first polls.
+    if (m[1] === "0" && (text.trim() !== "" || (empty += 1) > 3)) return text
+    if (deps.now() - start >= limit) throw new ShipError(`timed out following ${log}; its process may still be running, inspect the host`)
+  }
+}
+
+/** Follows a release's detached upgrade to its end, whichever ship started it, then verifies. Answers REFUSED when it met older work, and nothing once it rolled back a dead upgrade. */
+async function follow({ version, host, deps, t, log, baseline }) {
+  deps.log(`\n== 8. follow ${log}`)
+  const show = (l) => { if (isCaseLine(l) || isSummaryLine(l) || /^(GATE|UPGRADE|REFUSING|PREFLIGHT|BASELINE)|FAILED|FAILING ON LIVE TOO/.test(l)) deps.log(l) }
+  // Only a finished process has a final answer: FAILED and "rolling back" lines appear before the rollback runs.
+  const text = await tail({ host, log, deps, poll: t.poll, limit: t.upgrade, show })
+  if (endsRefused(text)) return REFUSED
+  if (endsRecovered(text)) return undefined
+  const { terminal } = classifyLog(text)
+  if (!terminal) deps.log(`  the upgrade process exited without a terminal line; ship ${version} again to roll it back and retry`)
+  return finish({ version, host, deps, log, text, terminal: terminal ?? "failed", baseline })
+}
+
+async function finish({ version, host, deps, log, text, terminal, baseline }) {
+  const say = (m) => deps.log(`\n== ${m}`)
   say("9. verify")
-  const ver = await deps.ssh(host, `${REMOTE_NODE} ${REMOTE_UPGRADE} verify`)
+  const ver = await deps.ssh(host, `${REMOTE_NODE} ${INSTALLED_UPGRADE} verify`)
   ver.stdout.split("\n").forEach((l) => deps.log(l))
   const { result, exitCode } = buildResult({ version, terminal, log, logText: text, verifyText: ver.stdout, verifyCode: ver.code, baseline })
   if (result.comparison) {
@@ -418,36 +464,18 @@ async function shipHolding(opts, deps, timing, lock) {
     formatComparison(result.comparison).forEach((l) => deps.log(l))
   }
   // The result stays the last line, for whatever reads it.
-  await lock.free()
   deps.log(JSON.stringify(result))
   return { result, exitCode }
 }
 
 /**
- * Runs the staged gate against the live Butler, detached (it takes as long as the upgrade's gate), and follows its log until the
- * process exits. Returns { log, cases, summary }, or { skipped } when no usable baseline came out of it, in which case the
- * upgrade's gate stays strict. Throws only when the run might still be going, because the upgrade must not start beside it.
+ * Follows a gate run against the live Butler. Returns { log, cases, summary }, or { skipped } when no usable baseline came
+ * out of it, in which case the upgrade's gate stays strict, or REFUSED when it met older work.
  */
-async function runBaseline(version, host, deps, t) {
-  const log = baselineLogPath(version)
-  const started = await deps.ssh(host, `: > ${log}; setsid nohup timeout -s KILL ${BASELINE_RUN_SECONDS} ${REMOTE_NODE} ${REMOTE_GATE} run > ${log} 2>&1 < /dev/null & echo "@@PID:$!"`)
-  const pid = /@@PID:(\d+)/.exec(started.stdout)?.[1]
-  if (started.code !== 0 || !pid) return { skipped: `the live run did not start (exit ${started.code})` }
-  const start = deps.now()
-  let seen = 0
-  let text = ""
-  for (;;) {
-    const poll = await deps.ssh(host, `cat ${log} 2>/dev/null; echo "@@RUNNING:$(kill -0 ${pid} 2>/dev/null && echo 1 || echo 0)"`)
-    const m = /@@RUNNING:([01])\s*$/.exec(poll.stdout)
-    if (poll.code !== 0 || !m) throw new ShipError(`could not read the live baseline log ${log} on the host (exit ${poll.code}); nothing was upgraded`)
-    text = poll.stdout.slice(0, m.index)
-    const lines = splitLines(text)
-    lines.slice(seen).filter((l) => isCaseLine(l) || isSummaryLine(l)).forEach((l) => deps.log(`  live ${l}`))
-    seen = lines.length
-    if (m[1] === "0") break
-    if (deps.now() - start >= t.baseline) throw new ShipError(`timed out following the live baseline ${log}; it may still be running (pid ${pid}), so nothing was upgraded`)
-    await deps.sleep(t.poll)
-  }
+async function followBaseline(log, host, deps, t) {
+  const show = (l) => { if (isCaseLine(l) || isSummaryLine(l)) deps.log(`  live ${l}`) }
+  const text = await tail({ host, log, deps, poll: t.poll, limit: t.baseline, show })
+  if (endsRefused(text)) return REFUSED
   const { cases, summary } = parseCases(text)
   const usable = cases.filter((c) => typeof c.id === "string")
   if (usable.length === 0) return { skipped: `the live run wrote no case results to ${log}` }

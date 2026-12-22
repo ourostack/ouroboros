@@ -18,6 +18,8 @@ use std::time::Duration;
 use tiny_http::{Header, Method, Request, Response, Server};
 
 const HEALTH_PATH: &str = "/health";
+/// The header the daemon's probe of this machine's public address carries its nonce in.
+const PROBE_HEADER: &str = "X-Ouro-Probe";
 const MAX_BODY: usize = 1024 * 1024;
 const MAX_CONNECTIONS: usize = 64;
 const LOCAL_ONLY: &str = r#"{"ok":false,"problem":"GET /health answers loopback callers only"}"#;
@@ -140,8 +142,18 @@ fn serve(mut request: Request, webhook: &Webhook, health: &HealthSources) {
         return;
     }
     // Teams delivers by POST. Anything else is someone else knocking (a scanner fetching
-    // `/wp-login.php`), so it is refused without being counted as a webhook Teams sent.
+    // `/wp-login.php`), so it is refused without being counted as a webhook Teams sent. A `GET`
+    // of the webhook may carry the daemon's probe nonce, which only the loopback report shows.
     let delivery = *request.method() == Method::Post;
+    if path == MESSAGES_PATH && *request.method() == Method::Get {
+        let probe = request
+            .headers()
+            .iter()
+            .find(|h| h.field.equiv(PROBE_HEADER));
+        if let Some(probe) = probe {
+            health.probes.record(probe.value.as_str());
+        }
+    }
     let reply = if path != MESSAGES_PATH {
         Reply::refused(404, "unknown path")
     } else if !delivery {

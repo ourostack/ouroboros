@@ -1,0 +1,15 @@
+name: private-details
+
+# Fails a pull request whose title, description, commits or added lines hold a real phone number or a real place's
+# coordinates. The check lives in ourostack/.github (tools/private-details) and is never copied here.
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+  merge_group:
+
+permissions:
+  contents: read
+
+jobs:
+  private-details:
+    uses: ourostack/.github/.github/workflows/private-details-pr.yml@main

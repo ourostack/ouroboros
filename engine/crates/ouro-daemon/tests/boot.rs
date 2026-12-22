@@ -1572,3 +1572,67 @@ fn sense_bridge_writes_the_hosts_friction_where_report_friction_does() {
     assert_eq!(record["occurrences"], 2, "the same chat adds to one record");
     assert_eq!(record["evidence"][0], note.evidence.as_str());
 }
+
+/// The 2026-12-22 incident: every model of the lane answered 429 asking for a one-second wait,
+/// and the turn was abandoned without waiting.
+#[test]
+fn a_turn_whose_every_model_is_rate_limited_midway_waits_and_completes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(
+        dir.path(),
+        &agent(json!({
+            "outward": {"provider": "anthropic", "model": "claude-opus-4-7"},
+            "inner": {"provider": "anthropic", "model": "claude-opus-4-7"},
+            "providerFallback": {"outward": [
+                {"provider": "anthropic", "model": "claude-sonnet-4-6"},
+            ]},
+        })),
+    );
+    let creds = CredentialManager::new("limited-agent", Arc::new(SecretRedactor::new()))
+        .with_keychain(Arc::new(MemoryKeychain::new()));
+    creds.store("anthropic", "sk-ant-synthetic-key").unwrap();
+    let reply = |block: Value, delta: Value, stop: &str| {
+        let events = [
+            json!({"type":"message_start","message":{"usage":{"input_tokens":5}}}),
+            json!({"type":"content_block_start","index":0,"content_block":block}),
+            json!({"type":"content_block_delta","index":0,"delta":delta}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":stop},"usage":{"output_tokens":9}}),
+            json!({"type":"message_stop"}),
+        ];
+        let body: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
+        FakeResponse::sse(&body)
+    };
+    let transport = Arc::new(FakeTransport::new());
+    transport.push(reply(
+        json!({"type":"tool_use","id":"toolu_1","name":"synthetic_step","input":{}}),
+        json!({"type":"input_json_delta","partial_json":"{}"}),
+        "tool_use",
+    ));
+    // Two rounds of both models refusing, then an answer.
+    for _ in 0..4 {
+        transport.push(FakeResponse::new(429, "busy").with_header("retry-after-ms", "1"));
+    }
+    transport.push(reply(
+        json!({"type":"text","text":""}),
+        json!({"type":"text_delta","text":"finished"}),
+        "end_turn",
+    ));
+    let model = build_lane_executor(
+        &Bundle::load(&root).unwrap().agent,
+        LaneName::Outward,
+        &creds,
+        &CredentialLookup::default(),
+        transport.clone(),
+        Arc::new(ouro_core::SystemClock),
+        Arc::new(MemorySink::default()),
+    )
+    .unwrap();
+    let report = Daemon::open(&root)
+        .unwrap()
+        .run_turn(&TurnRequest::new("s1", "do the work"), model.as_ref())
+        .unwrap();
+    assert_eq!(report.status, "completed");
+    assert_eq!(report.text, "finished");
+    assert_eq!(transport.requests().len(), 6);
+}

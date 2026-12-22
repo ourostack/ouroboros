@@ -125,11 +125,8 @@ MARKDOWN_MARKERS = ("#", "**", "](")
 # the owner hears nothing about it.
 RETRY_AFTER_SECONDS = 1
 OWNER_FAILURE_NOTE = "A turn in "
-# How long scenario O waits for each failure to be journaled, then for the answer. The sense host
-# replays a turn the provider failed 15s after its first failure and 60s after its second
-# (`OutageReplayPolicy`); these leave room on top of those waits.
-FAILURE_SECONDS = 30.0
-OUTAGE_ANSWER_SECONDS = 120.0
+# How long scenario O waits for the answer: both waits are inside the turn, about 2s together.
+FAULTED_ANSWER_SECONDS = 30.0
 # Scenario P: the synthetic stdio MCP server in the bundle's `agent.json`, its one tool as the
 # daemon names it for the model, and the exit code of its first process, which dies right after
 # answering its first call.
@@ -3434,13 +3431,7 @@ def scenario_o(ctx: Context) -> ScenarioResult:
         w.start()
         started = time.monotonic()
         w.deliver("li-o-1", ask)
-        # Each failure as the turn journal keeps it, while the turn waits for another try.
-        failures = []
-        for attempt in (1, 2):
-            wait_until(lambda n=attempt: w.turn(key) == {"status": "pending", "attempts": n},
-                       FAILURE_SECONDS)
-            failures.append({**(w.turn(key) or {}), "error": w.turn_error(key)})
-        answered = wait_until(lambda: w.bb.agent_bubbles_with(answer), OUTAGE_ANSWER_SECONDS, 0.25)
+        answered = wait_until(lambda: w.bb.agent_bubbles_with(answer), FAULTED_ANSWER_SECONDS, 0.25)
         seconds = round(time.monotonic() - started, 1) if answered else None
         settled = w.wait_turn_settled(key)
         time.sleep(GRACE_SECONDS)
@@ -3465,7 +3456,6 @@ def scenario_o(ctx: Context) -> ScenarioResult:
         r.metrics.update({
             "model_answers": [{"rule": q.rule, "status": q.status, "cut": q.cut} for q in asks],
             "seconds_before_retry": gap,
-            "journal_failures": failures,
             "seconds_to_answer": seconds,
             "files_written": files,
             "last_try_roles": [m.get("role") for m in whole.messages],
@@ -3483,17 +3473,17 @@ def scenario_o(ctx: Context) -> ScenarioResult:
                 f"mid-event inside write_file's arguments (no finish_reason, no [DONE]), then "
                 f"answered whole" if struck
                 else f"the model's answers to the friend's message: {r.metrics['model_answers']}")
-        first_error, second_error = failures[0].get("error") or "", failures[1].get("error") or ""
-        kept = failures[0].get("status") == "pending" and failures[0].get("attempts") == 1 \
-            and "rate limited" in first_error and str(RETRY_AFTER_SECONDS * 1000) in first_error \
-            and failures[1].get("status") == "pending" and failures[1].get("attempts") == 2 \
-            and "stream ended" in second_error
+        retries = [(e.get("error"), e.get("wait_ms"))
+                   for e in telemetry(w.logs / "ouro-v2.log", "provider_retry")]
+        error = w.turn_error(key)
+        kept = turn == {"status": "completed", "attempts": 1} and error is None \
+            and [kind for kind, _ in retries] == ["rate_limited", "unavailable"] \
+            and retries[0][1] == RETRY_AFTER_SECONDS * 1000
         r.check("each_fault_kept_the_turn", kept,
-                f"the turn journal kept the turn for another try after each failure: after the "
-                f"429, {first_error!r} (Retry-After: {RETRY_AFTER_SECONDS} read as "
-                f"{RETRY_AFTER_SECONDS * 1000} ms); after the cut, {second_error!r}" if kept
-                else f"the turn journal said {failures[0]} after the 429 and {failures[1]} after "
-                     "the cut")
+                f"both faults were retried inside the turn's only attempt, with no failure "
+                f"journaled: the 429 after the {retries[0][1]} ms it asked for, the cut stream "
+                f"after {retries[1][1]} ms" if kept
+                else f"turn {turn}, journaled error {error!r}, retries (error, wait_ms) {retries}")
         waited = gap is not None and gap >= RETRY_AFTER_SECONDS
         r.check("waited_out_retry_after", waited,
                 f"the next try came {gap}s after the 429, no sooner than its Retry-After of "
@@ -3523,36 +3513,21 @@ def scenario_o(ctx: Context) -> ScenarioResult:
                 "message" if once
                 else f"the try that answered showed the friend's message {mentions} time(s), "
                      f"ending with a {whole.final_role() or 'missing'!r} message")
-        owner = bundle_owner(w.bundle)
         notes = [b.text for b in w.bb.snapshot_bubbles() if b.sender == "agent"
                  and b.text.startswith(OWNER_FAILURE_NOTE)]
-        friend_sees = [t for t in texts if not t.startswith(OWNER_FAILURE_NOTE)]
         daemon_log = w.logs / "ouro-v2.log"
-        withheld = [e for e in telemetry(daemon_log, "failure_notice_withheld")
-                    if e.get("reason") == "no_owner_chat"]
-        alerted = [e for e in telemetry(daemon_log, "alert")
-                   if e.get("kind") == "turn_failed_unreported"]
-        r.metrics.update({"owner": owner, "owner_notes": notes,
-                          "notices_withheld": len(withheld), "alerts": len(alerted)})
-        answered_only = [norm(t) for t in friend_sees] == [norm(answer)]
-        if owner is None:
-            quiet = answered_only and not notes and bool(withheld) and bool(alerted)
-            r.check("friend_answered_only_owner_told_once", quiet,
-                    f"the friend got only the whole answer, {seconds}s after asking; the bundle "
-                    f"has no owner, so no failure note went anywhere and the host raised "
-                    f"{len(alerted)} alert(s) instead" if quiet
-                    else f"the friend sees {texts!r}; owner notes {notes!r}; withheld "
-                         f"{len(withheld)}, alerts {len(alerted)}")
-        else:
-            told = answered_only and len(notes) == 1
-            r.check("friend_answered_only_owner_told_once", told,
-                    f"the friend got only the whole answer, {seconds}s after asking, and the "
-                    f"owner ({owner}) got one brief note: {notes[0]!r}" if told
-                    else f"the friend sees {texts!r}; the owner's notes are {notes!r}")
-        done = settled and turn == {"status": "completed", "attempts": 3} \
+        raised = telemetry(daemon_log, "failure_notice_withheld") + telemetry(daemon_log, "alert")
+        r.metrics.update({"owner_notes": notes, "notices_raised": len(raised)})
+        quiet = [norm(t) for t in texts] == [norm(answer)] and not notes and not raised
+        r.check("friend_answered_only_owner_told_once", quiet,
+                f"the friend got only the whole answer, {seconds}s after asking, and no failure "
+                "note or alert was raised" if quiet
+                else f"the friend sees {texts!r}; owner notes {notes!r}; notices and alerts "
+                     f"{raised!r}")
+        done = settled and turn == {"status": "completed", "attempts": 1} \
             and sends == [("receipt", 1)]
         r.check("turn_completed", done,
-                "the turn journal completed the turn after 3 attempts, and its answer was sent "
+                "the turn journal completed the turn on its only attempt, and its answer was sent "
                 "once, with a receipt" if done
                 else f"turn {turn}, answer sends {sends} (status, attempts)")
     return r

@@ -3393,3 +3393,70 @@ describe("the Butler's name in the container follows the live image", () => {
     } finally { fs.rmSync(root, { recursive: true, force: true }) }
   })
 })
+
+describe("upgrades and gates that meet on one host", () => {
+  const procs = (entries: Record<number, { cmd: string[]; started: number; ppid?: number }>) => {
+    const proc = fs.mkdtempSync(path.join(os.tmpdir(), "proc-"))
+    fs.mkdirSync(path.join(proc, "sys"))
+    for (const [pid, { cmd, started, ppid = 0 }] of Object.entries(entries)) {
+      fs.mkdirSync(path.join(proc, pid))
+      fs.writeFileSync(path.join(proc, pid, "cmdline"), `${cmd.join("\0")}\0`)
+      fs.writeFileSync(path.join(proc, pid, "stat"), `${pid} (no de) S ${ppid} ${Array.from({ length: 17 }, () => "0").join(" ")} ${started} 0`)
+    }
+    return proc
+  }
+  const upgrading = (version: string, started: number) => ({ cmd: ["/usr/local/bin/node", "/tmp/x/sanctuary-butler-upgrade.mjs", "upgrade", version], started })
+  const gating = (started: number, wrapper: string[] = []) => ({ cmd: [...wrapper, "/usr/local/bin/node", "/tmp/x/sanctuary-replay-gate.mjs", "run"], started })
+
+  it("lets the one that started first go on, whatever the pids, and a tie to the lower pid", () => {
+    const proc = procs({ 50: upgrading("1.0.1", 900), 60: gating(800), 70: upgrading("1.0.2", 900) })
+    expect(gate.olderWork({ proc, pid: 60 })).toBeNull()
+    expect(gate.olderWork({ proc, pid: 50 })).toMatchObject({ pid: 60, what: "a replay gate" })
+    fs.rmSync(path.join(proc, "60"), { recursive: true })
+    expect(gate.olderWork({ proc, pid: 50 })).toBeNull()
+    expect(gate.olderWork({ proc, pid: 70 })).toMatchObject({ pid: 50, what: "an upgrade to 1.0.1" })
+  })
+
+  it("counts a process as part of the work that started it, so two gates behind their timeouts still have one winner", () => {
+    const timeout = ["timeout", "-s", "KILL", "5700"]
+    const proc = procs({ 10: gating(100, timeout), 11: { ...gating(100), ppid: 10 }, 20: gating(100, timeout), 21: { ...gating(100), ppid: 20 } })
+    expect(gate.olderWork({ proc, pid: 11 })).toBeNull()
+    expect(gate.olderWork({ proc, pid: 21 })).toMatchObject({ pid: 10 })
+    // A second upgrade that starts between an upgrade and its gate doesn't stop that gate.
+    const own = procs({ 30: upgrading("1.0.0", 300), 40: upgrading("1.0.1", 350), 31: { ...gating(400), ppid: 30 } })
+    expect(gate.olderWork({ proc: own, pid: 31 })).toBeNull()
+    expect(gate.olderWork({ proc: own, pid: 40 })).toMatchObject({ pid: 30 })
+  })
+
+  it("sees a rollback, and a root lifecycle whose upgrade script died", () => {
+    const lifecycle = "/x/dist/heart/daemon/sanctuary-authority-root-lifecycle.js"
+    const proc = procs({
+      1: { cmd: ["node", lifecycle, "upgrade", "sha256:a", "ouroboros-butler:1.0.0"], started: 100 },
+      2: { cmd: ["node", lifecycle, "upgrade-rollback"], started: 200 },
+      3: { cmd: ["node", "/tmp/x/sanctuary-butler-upgrade.mjs", "recover"], started: 300 },
+      4: { cmd: ["node", lifecycle, "boot"], started: 1 },
+    })
+    expect(gate.olderWork({ proc, pid: 3 })).toMatchObject({ pid: 1, what: "an upgrade to sha256:a" })
+    fs.rmSync(path.join(proc, "1"), { recursive: true })
+    expect(gate.olderWork({ proc, pid: 3 })).toMatchObject({ pid: 2, what: "a rollback" })
+  })
+
+  it("counts only upgrades and gates: not a preflight, a shell, or a process that just ended", () => {
+    const proc = procs({
+      9: gating(900),
+      1: { cmd: ["node", "/tmp/butler-upgrade.mjs", "preflight", "1.0.0"], started: 1 },
+      3: { cmd: ["sh", "-c", "node /tmp/butler-upgrade.mjs upgrade 1.0.0"], started: 1 },
+      4: { cmd: [""], started: 1 },
+    })
+    fs.mkdirSync(path.join(proc, "5"))
+    expect(gate.olderWork({ proc, pid: 9 })).toBeNull()
+    expect(gate.olderWork({ proc, pid: 1 })).toBeNull()
+  })
+
+  it("runs nothing beside an older gate", async () => {
+    const err: string[] = []
+    const makeHost = () => { throw new Error("must not be reached") }
+    expect(await gate.main(["run"], { out: () => undefined, err: (t: string) => err.push(t) }, { butlerName: () => "butler", makeHost, provision: () => undefined, olderWork: () => ({ pid: 7, what: "a replay gate" }) })).toBe(1)
+    expect(err).toEqual(["a replay gate is already running (pid 7), and two gates would spoil each other's results; nothing was run"])
+  })
+})

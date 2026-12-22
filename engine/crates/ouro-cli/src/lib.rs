@@ -1552,7 +1552,7 @@ fn model_for(
         raw.zeroize();
     }
     match built {
-        Ok(exec) => Ok(exec.as_arc()),
+        Ok(exec) => Ok(exec),
         Err(DaemonError::CredentialRequired { provider }) => Err(Box::new(OutcomeBuilder::failed(
             &p.command,
             AxErrorShape {
@@ -1800,6 +1800,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
     }
 
     if has(p, "foreground") {
+        daemon.log_provider_events();
         let model = if explicit_model {
             match model_for(p, &daemon, lane, stdin) {
                 Ok(m) => m,

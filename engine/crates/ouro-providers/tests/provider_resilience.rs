@@ -15,11 +15,11 @@ use ouro_providers::wire::{
 };
 use ouro_providers::{
     AccountPool, AnthropicConfig, AnthropicProvider, CopilotConfig, CopilotProvider, FailoverChain,
-    FailoverEntry, FakeResponse, FakeTransport, GiveUpReason, HttpRequest, MAX_RETRY_AFTER_MS,
+    FailoverEntry, FakeResponse, FakeTransport, HttpRequest, MAX_RETRY_AFTER_MS,
     OpenAiCompatConfig, OpenAiCompatibleProvider, OpenAiResponsesProvider, PooledExecutor,
-    RecordingSleeper, ResponsesConfig, RetryDecision, RetryPolicy, RetryingExecutor, Sleeper,
-    ThreadSleeper, map_http_error_at, parse_http_date_ms, quota_retry_after_ms,
-    retry_after_hint_ms, retry_after_ms_at,
+    RecordingSleeper, ResponsesConfig, RetryPolicy, RetryingExecutor, Sleeper, ThreadSleeper,
+    map_http_error_at, parse_http_date_ms, quota_retry_after_ms, retry_after_hint_ms,
+    retry_after_ms_at,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -478,65 +478,22 @@ fn policy_retries_only_what_a_wait_can_fix() {
         ModelError::InvalidRequest("HTTP 400: refused".into()),
         ModelError::Cancelled,
     ] {
-        assert_eq!(
-            p.decide(&terminal, 0, 0, 0),
-            RetryDecision::GiveUp(GiveUpReason::NotRetryable),
-            "{terminal:?}"
-        );
+        assert_eq!(p.wait_ms(&terminal, 0, 0, 0), None, "{terminal:?}");
     }
-    assert_eq!(
-        p.decide(&limited(Some(2_000)), 0, 0, 0),
-        RetryDecision::Retry { wait_ms: 2_000 }
-    );
+    assert_eq!(p.wait_ms(&limited(Some(2_000)), 0, 0, 0), Some(2_000));
     // No wait given (or "now"): the backoff applies.
-    assert_eq!(
-        p.decide(&limited(None), 1, 0, 0),
-        RetryDecision::Retry { wait_ms: 1_000 }
-    );
-    assert_eq!(
-        p.decide(&limited(Some(0)), 0, 0, 0),
-        RetryDecision::Retry { wait_ms: 500 }
-    );
+    assert_eq!(p.wait_ms(&limited(None), 1, 0, 0), Some(1_000));
+    assert_eq!(p.wait_ms(&limited(Some(0)), 0, 0, 0), Some(500));
     let unavailable = map_http_error_at(503, &h(&[("retry-after", "4")]), "down", 0);
+    assert_eq!(p.wait_ms(&unavailable, 0, 0, 0), Some(4_000));
+    // Asked for one second again and again: the backoff takes over.
+    assert_eq!(p.wait_ms(&limited(Some(1_000)), 5, 0, 0), Some(8_000));
+    // Waits up to the budget, never past it.
     assert_eq!(
-        p.decide(&unavailable, 0, 0, 0),
-        RetryDecision::Retry { wait_ms: 4_000 }
+        p.wait_ms(&limited(Some(60_000)), 0, 60_000, 0),
+        Some(60_000)
     );
-    // Asked to wait 2 minutes: give up at once so failover can move on.
-    assert_eq!(
-        p.decide(&limited(Some(120_000)), 0, 0, 0),
-        RetryDecision::GiveUp(GiveUpReason::RetryAfterTooLong)
-    );
-    assert_eq!(
-        p.decide(&limited(None), 2, 0, 0),
-        RetryDecision::GiveUp(GiveUpReason::RetriesExhausted)
-    );
-    assert_eq!(
-        p.decide(&limited(Some(2_000)), 1, 59_000, 0),
-        RetryDecision::GiveUp(GiveUpReason::BudgetExhausted)
-    );
-    assert_eq!(
-        RetryPolicy::none().decide(&limited(None), 0, 0, 0),
-        RetryDecision::GiveUp(GiveUpReason::RetriesExhausted)
-    );
-    let names: Vec<_> = [
-        GiveUpReason::NotRetryable,
-        GiveUpReason::RetriesExhausted,
-        GiveUpReason::RetryAfterTooLong,
-        GiveUpReason::BudgetExhausted,
-    ]
-    .iter()
-    .map(|r| r.as_str())
-    .collect();
-    assert_eq!(
-        names,
-        [
-            "not_retryable",
-            "retries_exhausted",
-            "retry_after_too_long",
-            "budget_exhausted"
-        ]
-    );
+    assert_eq!(p.wait_ms(&limited(Some(60_000)), 0, 60_001, 0), None);
 }
 
 struct Harness {
@@ -656,63 +613,41 @@ fn retrying_executor_never_spends_a_retry_on_auth_overflow_or_quota() {
 }
 
 #[test]
-fn retry_after_longer_than_the_policy_allows_gives_up_at_once() {
+fn retry_after_longer_than_the_budget_gives_up_at_once() {
     let x = harness(RetryPolicy::default());
     x.transport
-        .push(FakeResponse::new(429, "busy").with_header("retry-after", "120"));
+        .push(FakeResponse::new(429, "busy").with_header("retry-after", "300"));
     let e = fail(&x.exec, &req("claude-opus-4-7"));
     assert_eq!(
-        e,
-        ModelError::RateLimited {
-            retry_after_ms: Some(120_000)
-        }
+        e.to_string(),
+        "rate limited by the model provider, which asked for a 300 s wait"
     );
     assert_eq!(x.transport.request_count(), 1);
-    assert!(x.sleeper.waits().is_empty(), "no 120 s stall");
+    assert!(x.sleeper.waits().is_empty(), "no 300 s stall");
     let gave_up = attrs(&x.sink, "provider_retry_gave_up");
     assert_eq!(gave_up.len(), 1);
-    assert_eq!(gave_up[0]["reason"], json!("retry_after_too_long"));
     assert_eq!(gave_up[0]["retries"], json!(0));
 }
 
 #[test]
-fn retries_and_time_budget_are_bounded() {
-    let x = harness(RetryPolicy::default());
-    for _ in 0..3 {
-        x.transport.push(FakeResponse::new(503, "down"));
-    }
-    let e = fail(&x.exec, &req("claude-opus-4-7"));
-    assert!(matches!(e, ModelError::Unavailable(_)));
-    assert_eq!(x.transport.request_count(), 3);
-    assert_eq!(x.sleeper.waits().len(), 2);
-    assert_eq!(
-        attrs(&x.sink, "provider_retry_gave_up")[0]["reason"],
-        json!("retries_exhausted")
-    );
-
+fn an_outage_that_outlasts_the_budget_says_what_was_tried() {
     let x = harness(RetryPolicy {
         max_elapsed_ms: 1_000,
         ..RetryPolicy::default()
     });
     for _ in 0..2 {
         x.transport
-            .push(FakeResponse::new(429, "busy").with_header("retry-after-ms", "800"));
+            .push(FakeResponse::new(503, "down").with_header("retry-after-ms", "800"));
     }
-    assert!(matches!(
-        fail(&x.exec, &req("claude-opus-4-7")),
-        ModelError::RateLimited { .. }
-    ));
-    assert_eq!(x.transport.request_count(), 2);
-    assert_eq!(x.sleeper.waits(), vec![800]);
-    assert_eq!(
-        attrs(&x.sink, "provider_retry_gave_up")[0]["reason"],
-        json!("budget_exhausted")
+    let e = fail(&x.exec, &req("claude-opus-4-7"));
+    assert!(e.is_outage());
+    let said = e.to_string();
+    assert!(
+        said.starts_with("provider unavailable: HTTP 503: down"),
+        "{said}"
     );
-
-    let x = harness(RetryPolicy::none());
-    x.transport.push(FakeResponse::new(503, "down"));
-    assert!(fail(&x.exec, &req("claude-opus-4-7")).is_outage());
-    assert_eq!(x.transport.request_count(), 1);
+    assert!(said.ends_with("; gave up after 2 tries over 0 s"), "{said}");
+    assert_eq!(x.sleeper.waits(), vec![800]);
 }
 
 struct CancellingSleeper;
@@ -790,45 +725,62 @@ fn stream_dropped_before_any_output_is_retried_and_the_tool_runs_once() {
     assert_eq!(x.sleeper.waits().len(), 2);
 }
 
-#[test]
-fn failover_moves_on_when_a_provider_asks_for_a_long_wait_but_not_on_401() {
-    let clock = Arc::new(ManualClock::new(0));
-    let sleeper = Arc::new(RecordingSleeper::advancing(clock.clone()));
-    let sink = Arc::new(MemorySink::default());
-    let retrying = |t: &Arc<FakeTransport>| -> Arc<dyn ModelExecutor> {
-        Arc::new(RetryingExecutor::new(
-            Arc::new(anthropic(t)),
-            RetryPolicy::default(),
-            clock.clone(),
-            Arc::new(SeqRng::default()),
-            sleeper.clone(),
-            sink.clone(),
-        ))
-    };
-    let chain = |primary: &Arc<FakeTransport>, backup: &Arc<FakeTransport>| {
-        FailoverChain::new(
-            "outward",
-            vec![
-                FailoverEntry::new("outward", "anthropic", "claude-opus-4-7", retrying(primary)),
-                FailoverEntry::new("outward", "backup", "claude-sonnet-4-6", retrying(backup)),
-            ],
-            sink.clone(),
-            clock.clone(),
-        )
-        .unwrap()
-    };
+/// A lane as the daemon builds it: retries around a chain of two models.
+struct Lane {
+    primary: Arc<FakeTransport>,
+    backup: Arc<FakeTransport>,
+    sleeper: Arc<RecordingSleeper>,
+    chain: Arc<FailoverChain>,
+    exec: RetryingExecutor,
+}
 
+fn lane() -> Lane {
     let (primary, backup) = (
         Arc::new(FakeTransport::new()),
         Arc::new(FakeTransport::new()),
     );
-    primary.push(FakeResponse::new(429, "busy").with_header("retry-after", "300"));
-    backup.push(FakeResponse::sse(&ok_stream("from backup")));
-    let c = chain(&primary, &backup);
-    assert_eq!(text_of(&events(&c, &req("claude-opus-4-7"))), "from backup");
-    assert_eq!(primary.request_count(), 1);
-    assert!(sleeper.waits().is_empty(), "did not stall for 300 s");
-    let moved = c.transitions();
+    let clock = Arc::new(ManualClock::new(0));
+    let sleeper = Arc::new(RecordingSleeper::advancing(clock.clone()));
+    let sink = Arc::new(MemorySink::default());
+    let entry = |name: &str, model: &str, t: &Arc<FakeTransport>| {
+        FailoverEntry::new("outward", name, model, Arc::new(anthropic(t)))
+    };
+    let entries = vec![
+        entry("anthropic", "claude-opus-4-7", &primary),
+        entry("backup", "claude-sonnet-4-6", &backup),
+    ];
+    let chain =
+        Arc::new(FailoverChain::new("outward", entries, sink.clone(), clock.clone()).unwrap());
+    let exec = RetryingExecutor::new(
+        chain.clone(),
+        RetryPolicy::default(),
+        clock,
+        Arc::new(SeqRng::default()),
+        sleeper.clone(),
+        sink,
+    );
+    Lane {
+        primary,
+        backup,
+        sleeper,
+        chain,
+        exec,
+    }
+}
+
+fn limited(retry_after: &str) -> FakeResponse {
+    FakeResponse::new(429, "busy").with_header("retry-after", retry_after)
+}
+
+#[test]
+fn a_fallback_that_can_answer_does_so_without_a_wait_but_not_on_401() {
+    let x = lane();
+    x.primary.push(limited("1"));
+    x.backup.push(FakeResponse::sse(&ok_stream("from backup")));
+    let ev = events(&x.exec, &req("claude-opus-4-7"));
+    assert_eq!(text_of(&ev), "from backup");
+    assert!(x.sleeper.waits().is_empty());
+    let moved = x.chain.transitions();
     assert_eq!(moved.len(), 1);
     assert!(
         moved[0].reason.contains("rate limited"),
@@ -836,19 +788,55 @@ fn failover_moves_on_when_a_provider_asks_for_a_long_wait_but_not_on_401() {
         moved[0].reason
     );
 
-    let (primary, backup) = (
-        Arc::new(FakeTransport::new()),
-        Arc::new(FakeTransport::new()),
-    );
-    primary.push(FakeResponse::new(401, "invalid x-api-key"));
-    backup.push(FakeResponse::sse(&ok_stream("never")));
-    let c = chain(&primary, &backup);
+    let x = lane();
+    x.primary.push(FakeResponse::new(401, "invalid x-api-key"));
     assert!(matches!(
-        fail(&c, &req("claude-opus-4-7")),
+        fail(&x.exec, &req("claude-opus-4-7")),
         ModelError::Invalid(_)
     ));
-    assert_eq!(primary.request_count(), 1);
-    assert_eq!(backup.request_count(), 0);
+    assert_eq!(x.primary.request_count(), 1);
+    assert_eq!(x.backup.request_count(), 0);
+}
+
+#[test]
+fn a_lane_limited_on_every_model_waits_for_the_soonest_and_answers() {
+    let x = lane();
+    x.primary.push(limited("2"));
+    x.backup.push(limited("300"));
+    // A fallback that is gone doesn't hide that the primary only needs a wait.
+    x.primary.push(limited("3"));
+    x.backup
+        .push(FakeResponse::new(402, "credit balance too low"));
+    x.primary.push(FakeResponse::sse(&ok_stream("made it")));
+    let ev = events(&x.exec, &req("claude-opus-4-7"));
+    assert_eq!(text_of(&ev), "made it");
+    assert_eq!(x.sleeper.waits(), vec![2_000, 3_000]);
+}
+
+#[test]
+fn a_lane_that_stays_limited_backs_off_within_one_shared_budget_then_says_so() {
+    let x = lane();
+    for _ in 0..40 {
+        x.primary.push(limited("1"));
+        x.backup.push(limited("1"));
+    }
+    let e = fail(&x.exec, &req("claude-opus-4-7"));
+    let (waits, total) = (x.sleeper.waits(), x.sleeper.total_ms());
+    assert_eq!(waits[..2], [1_000, 1_000]);
+    assert!(waits[5..].iter().all(|w| (6_000..=8_000).contains(w)));
+    assert!((112_000..=120_000).contains(&total), "{total}");
+    let tries = waits.len() + 1;
+    assert_eq!(x.primary.request_count(), tries);
+    assert_eq!(x.backup.request_count(), tries);
+    assert!(e.is_outage());
+    assert_eq!(
+        e.to_string(),
+        format!(
+            "provider unavailable: rate limited by the model provider, which asked for a 1 s \
+             wait; gave up after {tries} tries over {} s",
+            total / 1000
+        )
+    );
 }
 
 #[test]
