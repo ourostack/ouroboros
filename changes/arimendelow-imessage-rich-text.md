@@ -1,0 +1,3 @@
+iMessage replies on the v2 engine now show real bold, italic, underline and strikethrough. The agent keeps writing Markdown: `**bold**` and headings arrive bold, `*italic*` italic, `~~struck~~` struck through and `<u>underlined</u>` underlined, on exactly those words even when a long reply splits into several messages. Links, lists, tables and code read as before.
+
+Formatting goes only to blue-bubble chats. SMS and RCS chats, groups with anyone on SMS, and BlueBubbles servers that refuse it get the same words as plain text. It needs macOS 15 or later on the Mac that runs BlueBubbles, and a BlueBubbles server and Private API helper that support `textFormatting`; one that ignores it delivers plain text, as before.
