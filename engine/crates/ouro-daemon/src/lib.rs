@@ -126,7 +126,7 @@ pub const ENGINE_VERSION: &str = ouro_core::build::VERSION;
 const MAX_TURN_ATTEMPTS: u32 = 3;
 const DEFAULT_SNAPSHOT_DEBOUNCE_MS: u64 = 2_000;
 const PAUSE_CONTROL_FLAG: &str = "paused";
-pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the psyche above. Use your tools to inspect, act, and verify before reporting results; keep durable memory in the desk record. When a message needs no answer (a closing \"👍\", \"thanks\" or \"sounds good\"), call rest alone with a short reason and no text. If rest is unavailable, reply with exactly NO_REPLY. When someone on a chat waits on you, say a word with send_message before work that will take more than a few seconds, and a short update now and then while it runs; each batch of tool results tells you how long they have waited. A person's own password, 2FA and recovery codes stay theirs on every account: you don't reset, change or rotate them, since a reset signs them out everywhere and takes the account from them. Add your own access beside theirs (an extra passkey or security key, a token, a signed-in browser profile, a password they already stored) or ask them in plain words. When you write down or pass on what someone asked or ruled out, keep their words and the time it covers; don't widen it into a broader rule. When they ask for something you won't finish this turn, track_promise it in their own words, one step for each thing they asked. A session you delegate to gets its goal, the facts it can check and the limits on its own actions, not your retelling of the conversation. A person left unanswered comes first: when their chat breaks, answer them by any send path that works, then fix the system. In a group chat you are one participant, not an assistant: speak when addressed or when you have something worth saying, and let the people talk to each other.";
+pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the psyche above. Use your tools to inspect, act, and verify before reporting results; keep durable memory in the desk record. When a message needs no answer (a closing \"👍\", \"thanks\" or \"sounds good\"), call rest alone with a short reason and no text. If rest is unavailable, reply with exactly NO_REPLY. When someone on a chat waits on you, say a word with send_message before work that will take more than a few seconds, and a short update now and then while it runs; each batch of tool results tells you how long they have waited. Once you've written there with send_message, only send_message reaches that chat for the rest of the turn: send the answer with it too, then call rest. A person's own password, 2FA and recovery codes stay theirs on every account: you don't reset, change or rotate them, since a reset signs them out everywhere and takes the account from them. Add your own access beside theirs (an extra passkey or security key, a token, a signed-in browser profile, a password they already stored) or ask them in plain words. When you write down or pass on what someone asked or ruled out, keep their words and the time it covers; don't widen it into a broader rule. When they ask for something you won't finish this turn, track_promise it in their own words, one step for each thing they asked. A session you delegate to gets its goal, the facts it can check and the limits on its own actions, not your retelling of the conversation. A person left unanswered comes first: when their chat breaks, answer them by any send path that works, then fix the system. In a group chat you are one participant, not an assistant: speak when addressed or when you have something worth saying, and let the people talk to each other.";
 
 /// Chats where `send_message` reaches the person while a turn is still working, and whether the
 /// text the model writes between tool calls shows up to them live (`streaming_edits`). Mail and
@@ -138,14 +138,12 @@ const MID_TURN_CHATS: &[(&str, bool)] = &[
     ("voice", false),
 ];
 
-/// The person a turn answers one-to-one on a chat in [`MID_TURN_CHATS`], when they may be
-/// written to mid-turn: shown to the model as how long they have waited.
+/// The chat a turn answers. One person on a chat in [`MID_TURN_CHATS`] who may be written to
+/// mid-turn is shown to the model as how long they have waited.
 fn waiting(req: &TurnRequest, now_ms: u64) -> Option<ouro_core::waiting::Waiting> {
     let to = req.reply_to.as_ref()?;
-    if req.group.is_some() || req.trust < Trust::Friend {
-        return None;
-    }
-    let (_, streams) = MID_TURN_CHATS.iter().find(|(s, _)| *s == to.sense)?;
+    let chat = MID_TURN_CHATS.iter().find(|(s, _)| *s == to.sense);
+    let waits = chat.is_some() && req.group.is_none() && req.trust >= Trust::Friend;
     let who = req
         .sender_name
         .as_deref()
@@ -153,11 +151,12 @@ fn waiting(req: &TurnRequest, now_ms: u64) -> Option<ouro_core::waiting::Waiting
         .filter(|s| !s.is_empty())
         .unwrap_or("The person");
     Some(ouro_core::waiting::Waiting {
-        who: who.into(),
+        who: waits.then(|| who.into()),
         since_ms: now_ms,
         sense: to.sense.clone(),
         conversation_id: to.conversation_id.clone(),
-        streams: *streams,
+        streams: chat.is_some_and(|(_, streams)| *streams),
+        wrote: false,
     })
 }
 
@@ -371,6 +370,13 @@ impl Delivered {
             "conversation_id": self.conversation_id,
             "message_id": self.message_id,
         })
+    }
+}
+
+/// Has a turn that goes on know it already wrote to the chat it answers, if `sent` says so.
+fn wrote_already(cfg: &mut TurnConfig, sent: &[Delivered]) {
+    if let Some(w) = &mut cfg.waiting {
+        w.wrote = (sent.iter()).any(|d| d.is_to(&w.sense, &w.conversation_id));
     }
 }
 
@@ -4897,7 +4903,10 @@ impl Daemon {
                 Arc::clone(&chat_history) as Arc<dyn ToolExecutor>,
             ])),
         );
-        let cfg = self.conversation_turn_config(req, model_name);
+        let mut cfg = self.conversation_turn_config(req, model_name);
+        if cut_off.is_some() {
+            wrote_already(&mut cfg, &resume::delivered(&history, key));
+        }
         let model = SessionMediaExecutor::new(
             model,
             self.bundle().root(),
@@ -5405,7 +5414,9 @@ impl Daemon {
             ])),
         );
         // The resumed turn goes on under the evidence its own user message already carries.
-        let cfg = self.conversation_turn_config(req, &model_name);
+        let mut cfg = self.conversation_turn_config(req, &model_name);
+        let opened = resume::opened(&history);
+        wrote_already(&mut cfg, &deliveries(&history[opened..]));
         let model = SessionMediaExecutor::new(
             model,
             self.bundle().root(),
@@ -5523,7 +5534,7 @@ impl Daemon {
         let _ = shared.exporter.flush_if_due();
         let mut report = self.render("resume", outcome, 0);
         looped.annotate(&mut report);
-        report.delivered = deliveries(history.get(turn_start..).unwrap_or_default());
+        report.delivered = deliveries(history.get(opened..).unwrap_or_default());
         report.rest = rest.decision(&hooks);
         report.undelivered_guidance = undelivered;
         DaemonResumeOutcome {
@@ -6623,31 +6634,34 @@ mod waiting_tests {
     fn a_one_to_one_chat_turn_shows_who_is_waiting() {
         let w = waiting(&dm("teams"), 7).unwrap();
         assert_eq!(
-            (w.who.as_str(), w.since_ms, w.conversation_id.as_str()),
-            ("Ari", 7, "chat-1")
+            (w.who.as_deref(), w.since_ms, w.conversation_id.as_str()),
+            (Some("Ari"), 7, "chat-1")
         );
         assert!(w.streams);
         assert!(!waiting(&dm("imessage"), 0).unwrap().streams);
         assert!(waiting(&dm("voice"), 0).is_some());
         let mut unnamed = dm("telegram");
         unnamed.sender_name = None;
-        assert_eq!(waiting(&unnamed, 0).unwrap().who, "The person");
+        assert_eq!(
+            waiting(&unnamed, 0).unwrap().who.as_deref(),
+            Some("The person")
+        );
     }
 
     #[test]
     fn mail_a2a_groups_strangers_and_turns_with_no_chat_show_no_one() {
         for sense in ["mail", "a2a", "cli"] {
-            assert!(waiting(&dm(sense), 0).is_none(), "{sense}");
+            assert!(waiting(&dm(sense), 0).unwrap().who.is_none(), "{sense}");
         }
         let mut group = dm("teams");
         group.group = Some(GroupChat {
             name: None,
             participants: Vec::new(),
         });
-        assert!(waiting(&group, 0).is_none());
+        assert!(waiting(&group, 0).unwrap().who.is_none());
         let mut stranger = dm("teams");
         stranger.trust = Trust::Acquaintance;
-        assert!(waiting(&stranger, 0).is_none());
+        assert!(waiting(&stranger, 0).unwrap().who.is_none());
         assert!(waiting(&TurnRequest::new("s", "hi"), 0).is_none());
     }
 }

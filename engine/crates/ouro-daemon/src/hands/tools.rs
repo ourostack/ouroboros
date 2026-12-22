@@ -1222,7 +1222,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "send_message",
-                "Send a message to a conversation through a connected sense. Files go before the text, by absolute path: images, PDF, plain text, audio or MP4, up to 25 MiB each and 10 per message, on a sense that sends files. With `in_reply_to` it answers one earlier message inline; then end your turn with NO_REPLY so it isn't answered twice. The same text to the same chat within 10 minutes is refused. From a worker's session (`mcp:`), a text to a chat with a running turn goes to that turn, and the receipt says `handed`; otherwise the receipt gives `message_id` and the files sent.",
+                "Send a message to a conversation through a connected sense. Files go before the text, by absolute path: images, PDF, plain text, audio or MP4, up to 25 MiB each and 10 per message, on a sense that sends files. With `in_reply_to` it answers one earlier message inline. In the chat you are answering it replaces your final text, so send the answer with it. The same text to the same chat within 10 minutes is refused. From a worker's session (`mcp:`), a text to a chat with a running turn goes to that turn, and the receipt says `handed`; otherwise the receipt gives `message_id` and the files sent.",
                 json!({
                     "type": "object",
                     "required": ["sense", "conversation_id"],

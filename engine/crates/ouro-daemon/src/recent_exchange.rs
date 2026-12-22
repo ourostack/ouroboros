@@ -150,7 +150,12 @@ fn plain_messages(
                     && !text.starts_with(crate::outbound_record::NOTE_PREFIX)
             })
             .collect();
-        let words = text.join(" ");
+        let mut words = text.join(" ");
+        if let Some(steer) = words.strip_prefix(ouro_core::waiting::NOT_SENT) {
+            // The text before it reached no one.
+            out.pop();
+            words = steer.trim().into();
+        }
         let text = one_line(if m.role == Role::User {
             spoken(&words)
         } else {
@@ -462,6 +467,22 @@ mod tests {
                 .0
                 .contains("asked the room")
         );
+    }
+
+    #[test]
+    fn a_text_handed_back_unsent_was_never_said() {
+        let history = vec![
+            inbound("Ari", t0(), "When is it?"),
+            Message::assistant_text("At 4."),
+            Message::user_text(ouro_core::waiting::NOT_SENT),
+            Message::assistant_text("NO_REPLY"),
+        ];
+        let text = render_recent_exchange("teams:c", &history, t0());
+        assert!(
+            text.contains("When is it?") && !text.contains("At 4"),
+            "{text}"
+        );
+        assert!(!text.contains("Not sent"), "{text}");
     }
 
     #[test]

@@ -2150,3 +2150,31 @@ fn a_sense_that_goes_silent_is_dropped_and_one_that_beats_stays() {
     assert!(rig.host.is_connected("chat"));
     drop(plugin);
 }
+
+#[test]
+fn an_approval_typed_with_a_file_never_waits_for_a_burst() {
+    // Far past the test's patience: an approval gathered as talk would never be read.
+    let rig = rig_with(approval_runner(), |c| c.settle_ms = 3_600_000);
+    let (plain, first) = connected(&rig, text_caps());
+    plain.send_inbound(&dm("ask", "deploy it")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(first.texts().len(), 1);
+    plain.shutdown();
+    let caps = Capabilities {
+        typing: true,
+        ..text_caps()
+    };
+    let (client, rec) = connected(&rig, caps);
+    let mut yes = dm("yes", "1");
+    yes.attachments = vec![AttachmentRef {
+        handle: "a1".into(),
+        mime: "image/jpeg".into(),
+        bytes: 1,
+        name: Some("card.jpg".into()),
+        path: None,
+    }];
+    client.send_inbound(&yes).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert!(!rec.texts().is_empty());
+    client.shutdown();
+}

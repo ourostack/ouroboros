@@ -9,7 +9,7 @@ use ouro_core::policy::*;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::*;
 use ouro_core::turn::*;
-use ouro_core::waiting::Waiting;
+use ouro_core::waiting::{NOT_SENT, Waiting};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -56,11 +56,12 @@ impl ToolExecutor for Tools {
 
 fn ari(streams: bool) -> Waiting {
     Waiting {
-        who: "Ari".into(),
+        who: Some("Ari".into()),
         since_ms: 0,
         sense: "teams".into(),
         conversation_id: "c1".into(),
         streams,
+        wrote: false,
     }
 }
 
@@ -172,7 +173,7 @@ fn each_batch_says_how_long_they_have_waited_and_nothing_is_held() {
             (20_000, calls("", &[shell("s1")])),
             (30_000, calls("", &[word("w1", false), shell("s2")])),
             (90_000, calls("", &[shell("s3")])),
-            (95_000, done()),
+            (95_000, says("NO_REPLY")),
         ],
     );
     assert_eq!(ran, ["s1", "w1", "s2", "s3"]);
@@ -180,8 +181,8 @@ fn each_batch_says_how_long_they_have_waited_and_nothing_is_held() {
         lines(&history),
         [
             "[Ari has waited 20 s for your reply; you have not written to them yet this turn.]",
-            "[Ari has waited 30 s for your reply; you last wrote to them 0 s ago.]",
-            "[Ari has waited 90 s for your reply; you last wrote to them 60 s ago.]",
+            "[Ari has waited 30 s for your reply; you last wrote to them 0 s ago. Only send_message reaches them now, so send anything more with it, then call rest.]",
+            "[Ari has waited 90 s for your reply; you last wrote to them 60 s ago. Only send_message reaches them now, so send anything more with it, then call rest.]",
         ]
     );
 }
@@ -229,4 +230,77 @@ fn a_turn_no_one_is_waiting_on_gets_no_line() {
     );
     assert_eq!(ran, ["s1"]);
     assert!(lines(&history).is_empty());
+}
+
+/// The assistant's words and the notes handing them back, in order.
+fn handed(history: &[Message]) -> Vec<String> {
+    let text = history.iter().skip(1).map(Message::text);
+    text.filter(|t| !t.is_empty() && !t.starts_with("[Ari "))
+        .collect()
+}
+
+fn says(text: &str) -> Vec<ModelEvent> {
+    vec![
+        ModelEvent::TextDelta(text.into()),
+        ModelEvent::Stop(StopReason::EndTurn),
+    ]
+}
+
+#[test]
+fn an_answer_after_a_word_is_handed_back_so_it_is_sent_and_not_lost() {
+    let (history, ran) = run(
+        Some(ari(false)),
+        false,
+        vec![
+            (1_000, calls("", &[word("ack", false)])),
+            (2_000, says("Your flight is at 4.")),
+            (3_000, calls("", &[word("answer", false)])),
+            // A second unsent text, after more was sent, is handed back too.
+            (4_000, says("And check-in opens at 1.")),
+            (5_000, says("NO_REPLY")),
+        ],
+    );
+    assert_eq!(ran, ["ack", "answer"]);
+    assert_eq!(
+        handed(&history),
+        [
+            "Your flight is at 4.",
+            NOT_SENT,
+            "And check-in opens at 1.",
+            NOT_SENT,
+            "NO_REPLY"
+        ]
+    );
+}
+
+#[test]
+fn a_send_named_by_session_id_reaches_the_same_chat() {
+    let send = |conversation: &str| ToolCall {
+        id: "s".into(),
+        name: "send_message".into(),
+        input: json!({"sense": "teams", "conversation_id": conversation, "text": "hi"}),
+    };
+    assert!(ari(false).reaches_them(&send("c1")));
+    assert!(ari(false).reaches_them(&send("teams:c1")));
+    assert!(!ari(false).reaches_them(&send("teams:c2")));
+    assert!(!ari(false).reaches_them(&send("imessage:c1")));
+}
+
+#[test]
+fn a_text_that_is_all_there_is_or_repeats_after_the_note_ends_the_turn() {
+    // Nothing was sent, so the text is the reply.
+    let (history, _) = run(Some(ari(false)), false, vec![(1_000, says("4."))]);
+    assert_eq!(handed(&history), ["4."]);
+    let failed = vec![(1_000, calls("", &[word("w", true)])), (2_000, says("4."))];
+    let (history, _) = run(Some(ari(false)), false, failed);
+    assert_eq!(handed(&history), ["4."]);
+    // Told once and still only text: the turn ends rather than going round.
+    let resumed = Waiting {
+        who: None,
+        wrote: true,
+        ..ari(false)
+    };
+    let stubborn = vec![(1_000, says("4.")), (2_000, says("As I said."))];
+    let (history, _) = run(Some(resumed), false, stubborn);
+    assert_eq!(handed(&history), ["4.", NOT_SENT, "As I said."]);
 }

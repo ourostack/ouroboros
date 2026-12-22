@@ -21,7 +21,7 @@ use ouro_sense_host::friends::BundleFriends;
 use ouro_sense_host::host::{Host, HostParts};
 use ouro_sense_host::media::MediaPolicy;
 use ouro_sense_host::runner::{
-    ApprovalDecision, ApprovalPrompt, FrictionNote, ResumeReply, TurnReply,
+    ApprovalDecision, ApprovalPrompt, FrictionNote, ReplyTo, ResumeReply, TurnReply,
     TurnRequest as SenseTurnRequest, TurnRunner,
 };
 use ouro_sense_host::transcribe::{Transcriber, Unavailable, WhisperCpp};
@@ -52,7 +52,17 @@ impl DaemonTurnRunner {
     }
 }
 
-fn reply_from_report(report: crate::TurnReport) -> TurnReply {
+/// Whether the turn wrote to `to`, the chat it answers, with `send_message`.
+fn wrote_to(report: &crate::TurnReport, to: Option<&ReplyTo>) -> bool {
+    to.is_some_and(|to| {
+        let mut sent = report.delivered.iter();
+        sent.any(|d| d.is_to(&to.sense, &to.conversation_id))
+    })
+}
+
+/// A turn has one voice in the chat it answers (`to`): what it wrote there with `send_message`,
+/// or else its final text.
+fn reply_from_report(report: crate::TurnReport, to: Option<&ReplyTo>) -> TurnReply {
     if let Some(a) = report.approval {
         let min_trust = a
             .get("min_approver_trust")
@@ -67,6 +77,7 @@ fn reply_from_report(report: crate::TurnReport) -> TurnReply {
         });
     }
     match report.status.as_str() {
+        "completed" | "completed_truncated" if wrote_to(&report, to) => TurnReply::Sent,
         "completed" | "completed_truncated" => TurnReply::from_text(report.text),
         "cancelled" => TurnReply::Silent,
         other => TurnReply::Failed {
@@ -92,12 +103,7 @@ fn observe_answer(req: &TurnRequest, report: &crate::TurnReport) -> bool {
             .rest
             .as_ref()
             .is_some_and(|r| !r.via_hook && r.react.is_none())
-            || req.reply_to.as_ref().is_some_and(|to| {
-                report
-                    .delivered
-                    .iter()
-                    .any(|d| d.is_to(&to.sense, &to.conversation_id))
-            }))
+            || wrote_to(report, req.reply_to.as_ref()))
 }
 
 fn reply_from_error(err: crate::DaemonError) -> TurnReply {
@@ -157,7 +163,7 @@ impl TurnRunner for DaemonTurnRunner {
                 if observe_answer(&turn, &report) {
                     self.daemon.observe_turn(&turn, Some(&report));
                 }
-                reply_from_report(report)
+                reply_from_report(report, turn.reply_to.as_ref())
             }
             Err(err) => reply_from_error(err),
         }
@@ -188,6 +194,7 @@ impl TurnRunner for DaemonTurnRunner {
         let mut req = TurnRequest::new(session_id, "");
         req.lane = self.lane;
         req.trust = decision.actor_trust;
+        req.reply_to = decision.reply_to.clone();
         let outcome = self.daemon.resume_with_cancel_arc_detailed(
             &req,
             &answer,
@@ -209,7 +216,7 @@ impl TurnRunner for DaemonTurnRunner {
             ))
         );
         let reply = match outcome.result {
-            Ok(report) => reply_from_report(report),
+            Ok(report) => reply_from_report(report, req.reply_to.as_ref()),
             Err(err) => reply_from_error(err),
         };
         ResumeReply {

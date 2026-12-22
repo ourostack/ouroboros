@@ -70,6 +70,8 @@ pub struct ApprovalDecision {
     pub digest: String,
     pub approved: bool,
     pub actor_trust: Trust,
+    /// As [`TurnRequest::reply_to`].
+    pub reply_to: Option<ReplyTo>,
 }
 
 pub use ouro_core::{SILENT_REPLY, is_silent_reply, may_become_silent};
@@ -80,6 +82,8 @@ pub enum TurnReply {
     NeedsApproval(ApprovalPrompt),
     /// Nothing to say (tool-only turn, empty, [`SILENT_REPLY`] or cancelled): never send filler.
     Silent,
+    /// The turn answered with `send_message` to its own chat, so its final text is not sent.
+    Sent,
     Failed {
         retryable: bool,
         outage: bool,

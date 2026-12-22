@@ -18,7 +18,7 @@ const OUTCOME_UNKNOWN: &str = "interrupted: this call was running when the turn 
      it again.";
 
 const GO_ON: &str = "[You were cut off before you finished. The steps you completed are saved \
-     above. Go on from there without repeating them, and finish with the reply you owe.]";
+     above. Go on from there without repeating them, until they have the reply you owe.]";
 
 const MARK: &str = "turn:";
 
@@ -47,6 +47,12 @@ fn span(history: &[Message], key: &str) -> Option<(usize, usize, usize)> {
 /// failed keeps every step it finished).
 pub(crate) fn delivered(history: &[Message], key: &str) -> Vec<Delivered> {
     span(history, key).map_or_else(Vec::new, |(start, _, end)| deliveries(&history[start..end]))
+}
+
+/// Where the turn that `history` ends in opened.
+pub(crate) fn opened(history: &[Message]) -> usize {
+    let opening = |m: &Message| m.id.as_deref().is_some_and(|id| id.starts_with(MARK));
+    history.iter().rposition(opening).unwrap_or(history.len())
 }
 
 /// What an earlier attempt of a turn left.

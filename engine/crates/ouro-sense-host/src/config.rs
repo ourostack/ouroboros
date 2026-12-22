@@ -92,6 +92,9 @@ pub struct HostConfig {
     /// last start (Teams, iMessage and Telegram after two minutes) in case the host dies, so
     /// this stays under that or a long turn looks like the agent stopped answering.
     pub typing_renew_ms: u64,
+    /// How long someone typing must have been quiet before their message starts a turn, so a
+    /// quick burst runs as one. Mid-turn messages don't wait.
+    pub settle_ms: u64,
     /// The build this host runs: its release version and commit. A chat's owed messages are
     /// replayed once per build, so a new build (often the one with the fix) answers them.
     pub build: String,
@@ -115,6 +118,9 @@ impl HostConfig {
             turn_replay_window_ms: 1_800_000,
             redactor: Arc::new(SecretRedactor::new()),
             typing_renew_ms: 60_000,
+            // 3 s: this lane 12-22, Ari's "**4" fix came 2.6 s after its typo; one sample measured,
+            // the margin a guess.
+            settle_ms: 3_000,
             build: format!(
                 "{}+{}",
                 ouro_core::build::VERSION,
