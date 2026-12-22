@@ -12,7 +12,7 @@
 //! - The owner's turns are told of any chat that has owed a message for more than
 //!   [`OWED_ORIENT_AFTER_MS`] ([`owed_orientation`]).
 
-use super::{Ctx, Host, conv_key, lock, replay_job, sense_pause_flag};
+use super::{Ctx, Host, conv_key, lock, sense_pause_flag};
 use crate::relay;
 use ouro_arc::{
     InboundEvent, InboundOutcome, OWED_REPLAY_PREFIX, OwedChat, OwedMessage, REPLY_UNCONFIRMED,
@@ -340,7 +340,7 @@ impl Host {
             if !matches!(recorded, Ok(InboundOutcome::Fresh { .. })) {
                 continue;
             }
-            let Some(job) = replay_job(
+            let Some(job) = self.replay_job(
                 sense_id,
                 ReplayTurn {
                     inbound_key: key.clone(),

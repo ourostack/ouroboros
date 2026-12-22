@@ -4524,7 +4524,7 @@ impl Host {
                     self.alert("turn_abandoned", &t.inbound_key, STALE_TURN_REASON);
                     continue;
                 }
-                replays.extend(replay_job(sense_id, t));
+                replays.extend(self.replay_job(sense_id, t));
             }
         }
         (retries, replays)
@@ -4577,6 +4577,36 @@ impl Host {
         for job in replays {
             self.replay(job);
         }
+    }
+
+    /// The job that runs `t`, a turn recovery handed back, again through `sense_id`, with its
+    /// ingress-time approval binding from the inbound journal. A message that never started joins
+    /// the turn ahead of it, as when it first arrived: were each to run alone, everything sent
+    /// after a restart would wait behind them one turn at a time. One that started runs again on
+    /// its own, for its steps are its own, and so does one that may answer an approval card.
+    fn replay_job(&self, sense_id: &str, t: ReplayTurn) -> Option<Job> {
+        let params = t
+            .payload
+            .get("params")
+            .and_then(|v| serde_json::from_value::<InboundParams>(v.clone()).ok())?;
+        let bound_approval = match t.payload.get("bound_approval") {
+            None => IngressApprovalContext::Unrecorded,
+            Some(Value::Null) => IngressApprovalContext::NoneOpen,
+            Some(v) => match serde_json::from_value::<InboundApprovalBinding>(v.clone()) {
+                Ok(binding) => IngressApprovalContext::Open(binding),
+                Err(_) => IngressApprovalContext::NoneOpen,
+            },
+        };
+        let joins = t.attempts == 0 && matches!(bound_approval, IngressApprovalContext::NoneOpen);
+        Some(Job {
+            sense_id: sense_id.to_string(),
+            key: t.inbound_key,
+            steer: joins.then(|| self.steer_guidance(&params)).flatten(),
+            params,
+            burst: None,
+            at: Instant::now(),
+            bound_approval,
+        })
     }
 
     /// Queues a turn recovery handed back to run again, and returns whether it did. A turn
@@ -4727,7 +4757,7 @@ impl Host {
                 continue;
             };
             let attempts = t.attempts;
-            let Some(job) = replay_job(&booking.sense_id, t) else {
+            let Some(job) = self.replay_job(&booking.sense_id, t) else {
                 continue;
             };
             let key = job.key.clone();
@@ -5033,33 +5063,6 @@ fn sense_pause_flag(sense_id: &str) -> String {
 /// Why a recovered turn whose last attempt is older than the replay window is abandoned.
 const STALE_TURN_REASON: &str =
     "its last attempt is older than the replay window; not answering it again";
-
-/// The job that runs `t`, a turn recovery handed back, again through `sense_id`. A replayed
-/// message runs as its own turn: the turn it steered is gone, while its ingress-time approval
-/// binding is preserved from the inbound journal payload.
-fn replay_job(sense_id: &str, t: ReplayTurn) -> Option<Job> {
-    let params = t
-        .payload
-        .get("params")
-        .and_then(|v| serde_json::from_value::<InboundParams>(v.clone()).ok())?;
-    let bound_approval = match t.payload.get("bound_approval") {
-        None => IngressApprovalContext::Unrecorded,
-        Some(Value::Null) => IngressApprovalContext::NoneOpen,
-        Some(v) => match serde_json::from_value::<InboundApprovalBinding>(v.clone()) {
-            Ok(binding) => IngressApprovalContext::Open(binding),
-            Err(_) => IngressApprovalContext::NoneOpen,
-        },
-    };
-    Some(Job {
-        sense_id: sense_id.to_string(),
-        key: t.inbound_key,
-        params,
-        steer: None,
-        burst: None,
-        at: Instant::now(),
-        bound_approval,
-    })
-}
 
 fn approval_binding_matches(ctx: &IngressApprovalContext, pending: &PendingApproval) -> bool {
     if !pending.delivered {

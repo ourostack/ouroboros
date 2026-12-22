@@ -363,6 +363,77 @@ fn a_follow_up_the_turn_never_saw_runs_next_as_its_own_turn() {
     client.shutdown();
 }
 
+/// Messages that waited out a restart join the turn ahead of them, and so does what comes next. One
+/// whose turn had started, or that was sent while an approval card was open, keeps its own turn.
+#[test]
+fn messages_that_waited_out_a_restart_are_not_answered_one_turn_at_a_time() {
+    let gate = Arc::new(Gate::default());
+    let g = gate.clone();
+    let rig = rig_with(
+        Scripted::new(move |req, _| {
+            if req.text == "one" {
+                g.pass();
+            }
+            let joined = req.cancel.take_steering();
+            TurnReply::Text(format!("{} + {joined:?}", req.text))
+        }),
+        |_| {},
+    );
+    let journal = |id: &str, text: &str, card: Value| {
+        let key = format!("chat:chat-dm:{id}");
+        let payload = json!({"sense_id": "chat", "key": key, "params": dm(id, text),
+            "bound_approval": card});
+        let event = ouro_arc::InboundEvent {
+            transport: "chat-dm",
+            idempotency_key: &key,
+            payload: &payload,
+        };
+        rig.store.record_inbound(&event, 1).unwrap();
+        key
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let mut keys = vec![
+        journal("k1", "one", Value::Null),
+        journal("k2", "two", Value::Null),
+        journal("k3", "three", Value::Null),
+    ];
+    rig.store.begin_turn(&keys[0], 3, now).unwrap();
+
+    let (client, rec) = connected(&rig, text_caps());
+    gate.wait_reached(1);
+    wait_for("both to join", || {
+        snapshot(&rig).first().is_some_and(|t| t.queued_count == 0)
+            && counts(&host_events(&rig, "turn_steered"))
+                .iter()
+                .filter_map(Value::as_u64)
+                .sum::<u64>()
+                == 2
+    });
+    client.send_inbound(&dm("k4", "four")).unwrap();
+    keys.push("chat:chat-dm:k4".into());
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rec.texts(), [r#"one + ["two", "three", "four"]"#]);
+    for key in &keys {
+        assert_eq!(status(&rig, key), Some(TurnStatus::Completed), "{key}");
+    }
+    client.shutdown();
+
+    let started = journal("k5", "five", Value::Null);
+    let also_started = journal("k6", "six", Value::Null);
+    for key in [&started, &also_started] {
+        rig.store.begin_turn(key, 3, now).unwrap();
+    }
+    journal("k7", "yes", json!({"checkpoint_id": "cp", "digest": "d"}));
+    let (client, rec) = connected(&rig, text_caps());
+    wait_for("their own turns", || rec.texts().len() == 3);
+    assert_eq!(rec.texts(), ["five + []", "six + []", "yes + []"]);
+    client.shutdown();
+}
+
 #[test]
 fn barge_in_cancels_the_turn_and_its_mailbox_and_the_next_message_starts_fresh() {
     let gate = Arc::new(Gate::default());
