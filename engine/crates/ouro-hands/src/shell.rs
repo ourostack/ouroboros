@@ -1,17 +1,18 @@
 //! The built-in shell: `shell` (foreground or `background: true`), `job_status`, `job_kill`.
-//! Every command runs through `ouro-sandbox`; when the host cannot enforce the profile the tool
-//! returns the typed refusal and runs nothing.
+//! Family turns act as the owner, so their commands run as the owner's own terminal runs them.
+//! Everyone else's run in `ouro-sandbox`; when the host cannot enforce the profile the tool returns
+//! the typed refusal and runs nothing.
 
-use crate::fs::contain;
-use crate::jobs::JobManager;
+use crate::fs::{contain, reach};
+use crate::jobs::{JobManager, mode};
+use ouro_arc::JobRecord;
 use ouro_core::exec::MAX_SHELL_TIMEOUT_MS;
-use ouro_core::policy::OwnerExecution;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
     CancelToken, Clock, Effect, SystemClock, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
     ToolOutcome, Trust,
 };
-use ouro_sandbox::{CommandSpec, NetworkScope, Sandbox, SandboxSpec};
+use ouro_sandbox::{CommandSpec, Sandbox, SandboxSpec};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -39,41 +40,19 @@ fn size(bytes: usize) -> String {
     }
 }
 
-fn user_home_dir() -> Option<PathBuf> {
-    #[cfg(windows)]
-    let vars = ["USERPROFILE", "HOME"];
-    #[cfg(not(windows))]
-    let vars = ["HOME", "USERPROFILE"];
-    vars.iter().find_map(|key| {
-        std::env::var_os(key)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
+/// What a sandboxed turn is told when its command fails. A refusal reads differently in every program
+/// (or not at all), so this states the limits instead of guessing from the output.
+fn if_blocked() -> Value {
+    json!({
+        "by": "the shell sandbox",
+        "why": "only Family turns (the owner and their family) run outside it; this one reaches the workspace, system files, and no network or keychain",
+        "fix": "work inside the workspace without the network, or have the owner ask in their own chat",
     })
-}
-
-/// Opt-in shell elevation applied ONLY when `ctx.trust == Trust::Family`.
-/// Defaults to no network and no owner grants. Files need no opt-in: see
-/// [`ShellTools::effective_spec`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FamilyShellProfile {
-    pub network: NetworkScope,
-    /// The bundle's owner-machine execution grant, gated by [`OwnerExecution::for_trust`].
-    pub owner_execution: OwnerExecution,
-}
-
-impl Default for FamilyShellProfile {
-    fn default() -> Self {
-        Self {
-            network: NetworkScope::Deny,
-            owner_execution: OwnerExecution::SANDBOXED,
-        }
-    }
 }
 
 pub struct ShellTools {
     workspace: PathBuf,
     spec: SandboxSpec,
-    family_profile: Option<FamilyShellProfile>,
     sandbox: Arc<Sandbox>,
     jobs: Arc<JobManager>,
     redactor: Arc<SecretRedactor>,
@@ -83,7 +62,7 @@ pub struct ShellTools {
 }
 
 impl ShellTools {
-    /// `spec` is the sandbox profile commands run under; the workspace is added to its read
+    /// `spec` is the sandbox profile commands below Family trust run under; the workspace is added to its read
     /// and write scope.
     pub fn new(
         workspace: impl Into<PathBuf>,
@@ -96,7 +75,6 @@ impl ShellTools {
         Self {
             workspace,
             spec,
-            family_profile: None,
             sandbox,
             jobs,
             redactor: Arc::new(SecretRedactor::new()),
@@ -106,15 +84,8 @@ impl ShellTools {
         }
     }
 
-    /// Configures an opt-in profile elevated strictly for `Trust::Family` turns; `Trust::Friend`
-    /// remains on the base `locked_down` profile and `Trust::Stranger` remains denied.
-    pub fn with_family_profile(mut self, profile: FamilyShellProfile) -> Self {
-        self.family_profile = Some(profile);
-        self
-    }
-
     /// Attaches the daemon's [`SecretRedactor`] so stdout/stderr remain scrubbed under all
-    /// trust levels, including elevated `Trust::Family` dev shells.
+    /// trust levels, including unsandboxed `Trust::Family` shells.
     pub fn with_redactor(mut self, redactor: Arc<SecretRedactor>) -> Self {
         self.redactor = redactor;
         self
@@ -136,74 +107,16 @@ impl ShellTools {
         &self.jobs
     }
 
-    /// Returns the effective [`SandboxSpec`] for a turn at `trust`.
-    /// The owner's turns (`Trust::Family`) read and write wherever the owner's account can, and
-    /// receive the opted-in [`FamilyShellProfile`]; every lower trust level receives the base
-    /// locked-down workspace spec.
+    /// The [`SandboxSpec`] a turn at `trust` runs under: none for Family, the workspace profile for
+    /// everyone else.
     pub fn effective_spec(&self, trust: Trust) -> SandboxSpec {
-        let mut spec = self.spec.clone();
         if trust == Trust::Family {
-            spec = spec.writes("/");
-            if let Some(profile) = &self.family_profile {
-                spec.network = profile.network;
-                spec.owner = profile.owner_execution;
+            SandboxSpec {
+                limits: self.spec.limits.clone(),
+                ..SandboxSpec::unsandboxed("owner")
             }
-        }
-        spec
-    }
-
-    /// The sentence telling the agent what this bundle's owner grant adds, if anything. Only the
-    /// macOS sandbox applies the grant today, so other hosts say nothing.
-    fn owner_execution_note(&self) -> Option<String> {
-        if !cfg!(target_os = "macos") {
-            return None;
-        }
-        let owner = self.family_profile.as_ref()?.owner_execution;
-        let mut grants = Vec::new();
-        if owner.process_list {
-            grants.push("see other processes (ps, pgrep, top)");
-        }
-        if owner.inherit_path {
-            grants.push("run tools from Homebrew and ~/.local/bin by name");
-        }
-        if owner.keychain {
-            grants.push("use the owner's login Keychain (gh, hey)");
-        }
-        let list = match grants.as_slice() {
-            [] => return None,
-            [one] => one.to_string(),
-            [first, second] => format!("{first} and {second}"),
-            [rest @ .., last] => format!("{}, and {last}", rest.join(", ")),
-        };
-        Some(format!(
-            " On this machine the owner's commands (Family trust) can also {list}."
-        ))
-    }
-
-    /// The working directory `requested` names: relative to the workspace, absolute or `~/...`.
-    /// The owner's turns (Family) work anywhere; everyone else's stay in the workspace.
-    fn resolve_cwd(
-        &self,
-        requested: &str,
-        trust: Trust,
-        home: Option<&Path>,
-    ) -> Result<PathBuf, String> {
-        let path = match requested.strip_prefix('~') {
-            None => self.workspace.join(requested),
-            Some(rest) => home
-                .filter(|_| rest.is_empty() || rest.starts_with(['/', '\\']))
-                .map(|home| home.join(rest.trim_start_matches(['/', '\\'])))
-                .ok_or_else(|| {
-                    format!("cannot expand `{requested}`; use `~/` or an absolute path")
-                })?,
-        };
-        let real = ouro_sandbox::canonical(&path)
-            .map_err(|_| format!("`{requested}` is not a folder that exists"))?;
-        let workspace = ouro_sandbox::canonical(&self.workspace).map_err(|e| e.to_string())?;
-        if trust == Trust::Family || real.starts_with(workspace) {
-            Ok(real)
         } else {
-            Err(format!("`{requested}` is outside the workspace"))
+            self.spec.clone()
         }
     }
 
@@ -223,7 +136,8 @@ impl ShellTools {
             .filter(|s| !s.trim().is_empty())
             .ok_or("`command` (non-empty string) is required")?;
         let cwd = match a.get("cwd").and_then(Value::as_str) {
-            Some(c) => self.resolve_cwd(c, trust, user_home_dir().as_deref())?,
+            Some(c) => ouro_sandbox::canonical(&reach(&self.workspace, c, trust)?)
+                .map_err(|e| format!("`cwd` {c}: {e}"))?,
             None => self.workspace.canonicalize().map_err(|e| e.to_string())?,
         };
         let mut spec = self.effective_spec(trust);
@@ -239,7 +153,10 @@ impl ShellTools {
             let cwd = cwd.to_string_lossy();
             let now_ms = self.clock.now_ms();
             return match monitor.register(self.jobs.store(), ctx, now_ms, &id, command, &cwd) {
-                Ok(body) => Ok(ToolOutcome::ok(body.to_string())),
+                Ok(mut body) => {
+                    body["sandbox"] = json!(self.sandbox_of(&id)?);
+                    Ok(ToolOutcome::ok(body.to_string()))
+                }
                 Err(e) => {
                     let _ = self.jobs.kill(&id);
                     Err(format!(
@@ -259,6 +176,7 @@ impl ShellTools {
             return Ok(ToolOutcome::ok(
                 json!({
                     "job_id": id,
+                    "sandbox": self.sandbox_of(&id)?,
                     "note": "running in the background; check it with job_status, stop it with job_kill, or start it with wake_on to be woken instead"
                 })
                 .to_string(),
@@ -287,8 +205,11 @@ impl ShellTools {
             "cancelled": out.cancelled,
             "output_truncated": out.stdout_truncated || out.stderr_truncated,
             "full_output": out.overflow_artifact.map(|p| p.to_string_lossy().into_owned()),
-            "sandbox": out.backend,
+            "sandbox": mode(&out.backend),
         });
+        if !spec.unsandboxed && out.exit_code != Some(0) {
+            body["if_blocked"] = if_blocked();
+        }
         if out.timed_out {
             body["note"] = json!(format!(
                 "stopped at the {} ms time limit; raise timeout_ms (up to {MAX_SHELL_TIMEOUT_MS}) or run it with background: true",
@@ -347,6 +268,20 @@ impl ShellTools {
         ))
     }
 
+    fn sandbox_of(&self, id: &str) -> Result<String, String> {
+        let job = self.jobs.status(id).map_err(|e| e.to_string())?;
+        Ok(mode(&job.sandbox_profile))
+    }
+
+    fn show_job(&self, job: &JobRecord, tail_bytes: usize) -> ToolOutcome {
+        let mut body = self.jobs.describe(job, tail_bytes);
+        if job.exit_code.is_some_and(|code| code != 0) && !job.sandbox_profile.starts_with("none:")
+        {
+            body["if_blocked"] = if_blocked();
+        }
+        ToolOutcome::ok(self.redactor.redact(&body.to_string()))
+    }
+
     fn job_id(a: &Value) -> Result<&str, String> {
         a.get("job_id")
             .and_then(Value::as_str)
@@ -393,13 +328,10 @@ impl ToolExecutor for ShellTools {
                 "job_id": {"type": "string", "description": "Job identifier returned by `shell` when started with `background: true`."}
             }
         });
-        let mut shell_description = format!(
-            "Run a shell command. In the foreground it returns exit code, stdout and stderr; output over {} per stream is cut and saved in the file `full_output` names. With background true it returns a job_id that survives restarts. With wake_on it runs in the background and wakes you when it exits or prints a matching line: use it instead of polling. Temp files go in $TMPDIR. The owner's turns (Family trust) read and write anywhere the owner's account can; other turns only in the workspace, not /tmp. Only the owner's turns get network, set by `shell.familyNetwork` in agent.json.",
+        let shell_description = format!(
+            "Run a shell command. In a Family turn (the owner and their family) it runs unsandboxed, like the owner's own terminal. In any other turn a sandbox keeps it to the workspace and $TMPDIR, with no network; `sandbox` in the result says which. Returns exit code, stdout and stderr; output over {} per stream is saved in the file `full_output` names. background true returns a job_id that survives restarts. wake_on runs it in the background and wakes you when it exits or prints a matching line: use it instead of polling. Optional cwd and timeout_ms (at most 600000).",
             size(self.spec.limits.max_capture_bytes)
         );
-        if let Some(note) = self.owner_execution_note() {
-            shell_description.push_str(&note);
-        }
         vec![
             ToolDescriptor::new(
                 "shell",
@@ -409,7 +341,7 @@ impl ToolExecutor for ShellTools {
                     "required": ["command"],
                     "properties": {
                         "command": {"type": "string", "description": "Shell command line to run."},
-                        "cwd": {"type": "string", "description": "Optional working directory: relative to the workspace, absolute or `~/...`."},
+                        "cwd": {"type": "string", "description": "Optional working directory: workspace-relative, `~/...` or absolute. The workspace when left out."},
                         "timeout_ms": {"type": "integer", "minimum": 1, "maximum": MAX_SHELL_TIMEOUT_MS, "description": "Optional execution timeout in milliseconds (clamped up to 600000)."},
                         "background": {"type": "boolean", "description": "Set true to launch a persistent background job tracked by `ouro-arc` (default false)."},
                         "repeatable": {"type": "boolean", "description": "Set true when running it twice does no harm: it only reads, or a key or name makes a repeat a no-op. If a message arrives before it starts, it still runs and you read the message after. Leave it out for anything a \"wait, don't\" should stop."},
@@ -464,10 +396,7 @@ impl ToolExecutor for ShellTools {
             }
             "job_status" => Self::job_id(&call.input).and_then(|id| {
                 let job = self.jobs.status(id).map_err(|e| e.to_string())?;
-                Ok(ToolOutcome::ok(
-                    self.redactor
-                        .redact(&self.jobs.describe(&job, 8000).to_string()),
-                ))
+                Ok(self.show_job(&job, 8000))
             }),
             "job_kill" => {
                 if ctx.trust < Trust::Friend {
@@ -478,10 +407,7 @@ impl ToolExecutor for ShellTools {
                 } else {
                     Self::job_id(&call.input).and_then(|id| {
                         let job = self.jobs.kill(id).map_err(|e| e.to_string())?;
-                        Ok(ToolOutcome::ok(
-                            self.redactor
-                                .redact(&self.jobs.describe(&job, 2000).to_string()),
-                        ))
+                        Ok(self.show_job(&job, 2000))
                     })
                 }
             }
@@ -494,108 +420,6 @@ impl ToolExecutor for ShellTools {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ouro_arc::ArcStore;
-
-    fn make_shell(
-        work: &std::path::Path,
-        state: &std::path::Path,
-        profile: Option<FamilyShellProfile>,
-        redactor: Arc<SecretRedactor>,
-    ) -> ShellTools {
-        let store = Arc::new(ArcStore::open(&state.join("state/ouro.db")).unwrap());
-        let sandbox = Arc::new(Sandbox::detect());
-        let jobs = Arc::new(JobManager::new(
-            store,
-            Arc::clone(&sandbox),
-            state.join("jobs"),
-        ));
-        let mut shell = ShellTools::new(work, SandboxSpec::locked_down("workspace"), sandbox, jobs)
-            .with_redactor(redactor);
-        if let Some(p) = profile {
-            shell = shell.with_family_profile(p);
-        }
-        shell
-    }
-
-    #[test]
-    fn only_the_owners_turns_write_anywhere_and_get_the_family_profile() {
-        let work = tempfile::tempdir().unwrap();
-        let state = tempfile::tempdir().unwrap();
-        for profile in [
-            None,
-            Some(FamilyShellProfile {
-                network: NetworkScope::Unrestricted,
-                ..FamilyShellProfile::default()
-            }),
-        ] {
-            let network = profile
-                .as_ref()
-                .map_or(NetworkScope::Deny, |profile| profile.network);
-            let redactor = Arc::new(SecretRedactor::new());
-            let shell = make_shell(work.path(), state.path(), profile, redactor);
-
-            let friend = shell.effective_spec(Trust::Friend);
-            assert_eq!(friend.network, NetworkScope::Deny);
-            assert_eq!(friend.read_paths, vec![work.path().to_path_buf()]);
-            assert_eq!(friend.write_paths, vec![work.path().to_path_buf()]);
-
-            let family = shell.effective_spec(Trust::Family);
-            assert_eq!(family.network, network);
-            assert!(family.write_paths.contains(&PathBuf::from("/")));
-
-            // The owner's commands still can't type into a terminal (TIOCSTI).
-            let sbpl = ouro_sandbox::seatbelt_profile(
-                &ouro_sandbox::resolve_paths(&family).unwrap(),
-                &ouro_sandbox::system_read_paths(),
-                family.network,
-            );
-            assert!(sbpl.contains("(deny file-ioctl (literal \"/dev/tty\"))"));
-
-            for low in [Trust::Stranger, Trust::Acquaintance] {
-                let out = shell.execute(
-                    &ToolCall {
-                        id: "c1".into(),
-                        name: "shell".into(),
-                        input: json!({"command": "echo hi"}),
-                    },
-                    &ToolContext {
-                        bundle_id: "b".into(),
-                        session_id: "s".into(),
-                        trust: low,
-                        approved: false,
-                        subagent_depth: 0,
-                        action_key: None,
-                    },
-                );
-                assert!(out.is_error, "{low:?}");
-                assert!(out.content.contains("Friend or Family"), "{}", out.content);
-            }
-        }
-    }
-
-    #[test]
-    fn family_loopback_profile_applies_only_to_family() {
-        let work = tempfile::tempdir().unwrap();
-        let state = tempfile::tempdir().unwrap();
-        let profile = FamilyShellProfile {
-            network: NetworkScope::Loopback,
-            ..FamilyShellProfile::default()
-        };
-        let shell = make_shell(
-            work.path(),
-            state.path(),
-            Some(profile),
-            Arc::new(SecretRedactor::new()),
-        );
-        assert_eq!(
-            shell.effective_spec(Trust::Family).network,
-            NetworkScope::Loopback
-        );
-        assert_eq!(
-            shell.effective_spec(Trust::Friend).network,
-            NetworkScope::Deny
-        );
-    }
 
     #[test]
     fn saved_output_is_measured_and_capped_streams_are_named() {
@@ -611,42 +435,5 @@ mod tests {
         assert_eq!(size(4 << 20), "4 MiB");
         assert_eq!(size(64 << 10), "64 KiB");
         assert_eq!(size(100), "100 bytes");
-    }
-
-    #[test]
-    fn the_owner_works_in_any_folder_and_a_friend_only_in_the_workspace() {
-        let home = tempfile::tempdir().unwrap();
-        let work = home.path().join("AgentBundles/ouro.ouro");
-        let sub = work.join("sub");
-        let code = home.path().join("code");
-        for d in [&sub, &code] {
-            std::fs::create_dir_all(d).unwrap();
-        }
-        let state = tempfile::tempdir().unwrap();
-        let redactor = Arc::new(SecretRedactor::new());
-        let shell = make_shell(&work, state.path(), None, redactor);
-        let resolve = |path: &str, trust| shell.resolve_cwd(path, trust, Some(home.path()));
-
-        let absolute = code.to_string_lossy().into_owned();
-        for trust in [Trust::Friend, Trust::Family] {
-            for path in ["sub", "~/AgentBundles/ouro.ouro/sub"] {
-                let want = ouro_sandbox::canonical(&sub).unwrap();
-                assert_eq!(resolve(path, trust), Ok(want), "{trust:?} {path}");
-            }
-            assert!(resolve("~other/code", trust).is_err());
-            assert!(resolve("~/missing", trust).is_err());
-            assert!(shell.resolve_cwd("~/code", trust, None).is_err());
-        }
-        for path in ["~/code", "../../code", &absolute] {
-            let want = ouro_sandbox::canonical(&code).unwrap();
-            assert_eq!(resolve(path, Trust::Family), Ok(want), "{path}");
-            assert!(resolve(path, Trust::Friend).is_err(), "{path}");
-        }
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&code, work.join("escape")).unwrap();
-            assert!(resolve("escape", Trust::Family).is_ok());
-            assert!(resolve("escape", Trust::Friend).is_err());
-        }
     }
 }

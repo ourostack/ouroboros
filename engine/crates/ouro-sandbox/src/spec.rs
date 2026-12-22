@@ -1,35 +1,12 @@
 //! The sandbox contract: what a profile asks for, what a backend can guarantee, and the typed
 //! refusal when the two do not match.
 
-use ouro_core::policy::OwnerExecution;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-/// The `PATH` every sandboxed child gets, after any of the owner's tool directories.
+/// The `PATH` every sandboxed child gets.
 pub const SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
-
-/// The owner's tool directories that exist on this host, in lookup order: Homebrew's, the
-/// user's own installs under `home`, then `/usr/local/bin`.
-pub fn owner_tool_dirs(home: Option<&Path>) -> Vec<PathBuf> {
-    let mut dirs = vec![PathBuf::from("/opt/homebrew/bin")];
-    if let Some(home) = home {
-        dirs.push(home.join(".local/bin"));
-    }
-    dirs.push(PathBuf::from("/usr/local/bin"));
-    dirs.retain(|d| d.is_dir());
-    dirs
-}
-
-/// The child's `PATH`: `tool_dirs` first, then [`SYSTEM_PATH`].
-pub fn child_path(tool_dirs: &[PathBuf]) -> String {
-    tool_dirs
-        .iter()
-        .map(|d| d.to_string_lossy().into_owned())
-        .chain([SYSTEM_PATH.to_string()])
-        .collect::<Vec<_>>()
-        .join(":")
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -133,11 +110,10 @@ pub struct SandboxSpec {
     pub network: NetworkScope,
     pub limits: Limits,
     pub container: ContainerPolicy,
-    /// What the owner's own commands may also reach (process list, their `PATH`, their
-    /// Keychain). Granted only through [`OwnerExecution::for_trust`]; the strict sandbox by
-    /// default. The macOS Seatbelt backend applies it; the other backends keep the strict profile.
+    /// Runs the command as the owner's own terminal would, with no confinement: every file, the
+    /// keychain and the network. The scopes above and `container` don't apply then.
     #[serde(default)]
-    pub owner: OwnerExecution,
+    pub unsandboxed: bool,
     /// Where the child's temp files go, since the machine's `/tmp` is outside every profile.
     #[serde(default)]
     pub temp_dir: Option<PathBuf>,
@@ -154,8 +130,16 @@ impl SandboxSpec {
             network: NetworkScope::Deny,
             limits: Limits::default(),
             container: ContainerPolicy::Never,
-            owner: OwnerExecution::SANDBOXED,
+            unsandboxed: false,
             temp_dir: None,
+        }
+    }
+
+    /// No confinement at all: see [`SandboxSpec::unsandboxed`].
+    pub fn unsandboxed(profile: &str) -> Self {
+        Self {
+            unsandboxed: true,
+            ..Self::locked_down(profile)
         }
     }
 
@@ -188,11 +172,6 @@ impl SandboxSpec {
 
     pub fn timeout_ms(mut self, ms: u64) -> Self {
         self.limits.timeout_ms = ms;
-        self
-    }
-
-    pub fn owner_execution(mut self, owner: OwnerExecution) -> Self {
-        self.owner = owner;
         self
     }
 
@@ -240,15 +219,20 @@ impl CommandSpec {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BackendKind {
+    /// No sandbox: the command ran as the owner's own terminal would run it.
+    Unsandboxed,
     Seatbelt,
     Landlock,
     Windows,
-    Container { runtime: ContainerRuntime },
+    Container {
+        runtime: ContainerRuntime,
+    },
 }
 
 impl BackendKind {
     pub fn name(&self) -> String {
         match self {
+            BackendKind::Unsandboxed => "none".into(),
             BackendKind::Seatbelt => "seatbelt".into(),
             BackendKind::Landlock => "landlock".into(),
             BackendKind::Windows => "windows".into(),
@@ -277,7 +261,10 @@ impl BackendReport {
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 pub enum SandboxError {
     /// A required guarantee cannot be enforced here; nothing was run.
-    #[error("sandbox unavailable: {}", .missing.join("; "))]
+    #[error(
+        "sandbox unavailable: {}. Fix: `ouro-v2 doctor` shows what this machine lacks; a turn from the owner's own chat (Family trust) needs no sandbox.",
+        .missing.join("; ")
+    )]
     Unavailable { missing: Vec<String> },
     #[error("invalid sandbox spec: {0}")]
     InvalidSpec(String),

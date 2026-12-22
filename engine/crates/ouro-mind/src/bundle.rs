@@ -5,7 +5,6 @@ use crate::fsutil::{join_rel, list_files_recursive, read_dir_names, read_text};
 use crate::migration::{EXTRACTED_VERTICALS, agent_json_diagnostics};
 use crate::origins::unowned_limit_diagnostics;
 use crate::scheduler_settings::{SchedulerSettings, parse_scheduler};
-use ouro_core::policy::OwnerExecution;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -119,36 +118,6 @@ impl Default for ContextSettings {
     }
 }
 
-/// Network scope opted into for `Trust::Family` shell turns via `agent.json` `"shell"`.
-/// Defaults to [`ShellNetworkMode::Deny`] (fail-closed).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum ShellNetworkMode {
-    #[default]
-    Deny,
-    Loopback,
-    Allow,
-}
-
-impl ShellNetworkMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Deny => "deny",
-            Self::Loopback => "loopback",
-            Self::Allow => "allow",
-        }
-    }
-}
-
-/// Optional `agent.json` `"shell"` configuration elevating `Trust::Family` shell turns while
-/// keeping `Trust::Friend` locked down and `Trust::Stranger` denied.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ShellConfig {
-    pub family_network: ShellNetworkMode,
-    /// `shell.ownerExecution`: what the owner's own commands may also reach on this machine
-    /// (process list, their `PATH`, their Keychain). The strict sandbox unless opted in.
-    pub owner_execution: OwnerExecution,
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct AgentConfig {
     pub name: String,
@@ -156,7 +125,6 @@ pub struct AgentConfig {
     pub senses: BTreeMap<String, SenseConfig>,
     pub vault: VaultCoordinates,
     pub context: ContextSettings,
-    pub shell: ShellConfig,
     pub outward: Lane,
     pub inner: Lane,
     /// Opt-in automatic provider fallback; `None` when absent or disabled.
@@ -456,7 +424,6 @@ const READ_KEYS: &[&str] = &[
     "humanFacing",
     "agentFacing",
     "context",
-    "shell",
     "providerFallback",
     "phrases",
     "senses",
@@ -647,134 +614,6 @@ pub fn expand_tilde(raw: &str, home: Option<&Path>) -> Option<PathBuf> {
         return None;
     }
     Some(PathBuf::from(trimmed))
-}
-
-fn parse_shell(root: &Map<String, Value>, diags: &mut Vec<Diagnostic>) -> ShellConfig {
-    let Some(raw) = root.get("shell") else {
-        return ShellConfig::default();
-    };
-    if raw.is_null() {
-        return ShellConfig::default();
-    }
-    let Some(obj) = raw.as_object() else {
-        diags.push(Diagnostic::new(
-            Severity::Warning,
-            codes::SHELL_CONFIG_INVALID,
-            "`shell` in agent.json must be an object; defaulting to fail-closed deny",
-            RepairActor::AgentRunnable,
-            "Set `shell` in agent.json to an object with optional `familyNetwork` and `ownerExecution`.",
-        ));
-        return ShellConfig::default();
-    };
-    let family_network = match first_key(obj, &["familyNetwork", "family_network"]) {
-        None | Some(Value::Null) => ShellNetworkMode::Deny,
-        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
-            "deny" | "" => ShellNetworkMode::Deny,
-            "loopback" => ShellNetworkMode::Loopback,
-            "allow" => ShellNetworkMode::Allow,
-            other => {
-                diags.push(Diagnostic::new(
-                    Severity::Warning,
-                    codes::SHELL_CONFIG_INVALID,
-                    format!(
-                        "`shell.familyNetwork` value `{other}` is unrecognized; defaulting fail-closed to `deny`"
-                    ),
-                    RepairActor::AgentRunnable,
-                    "Set `shell.familyNetwork` in agent.json to `\"deny\"`, `\"loopback\"`, or `\"allow\"`.",
-                ));
-                ShellNetworkMode::Deny
-            }
-        },
-        Some(_) => {
-            diags.push(Diagnostic::new(
-                Severity::Warning,
-                codes::SHELL_CONFIG_INVALID,
-                "`shell.familyNetwork` must be a string (`deny`, `loopback`, or `allow`); defaulting fail-closed to `deny`",
-                RepairActor::AgentRunnable,
-                "Set `shell.familyNetwork` in agent.json to `\"deny\"`, `\"loopback\"`, or `\"allow\"`.",
-            ));
-            ShellNetworkMode::Deny
-        }
-    };
-    ShellConfig {
-        family_network,
-        owner_execution: parse_owner_execution(obj, diags),
-    }
-}
-
-const OWNER_EXECUTION_FIX: &str = "Set `shell.ownerExecution` in agent.json to `\"sandboxed\"`, `\"full\"`, or an object such as {\"allowProcessList\": true, \"inheritPath\": true}.";
-
-/// `shell.ownerExecution`: a preset name or explicit flags. Anything unrecognized keeps the
-/// strict sandbox and says how to fix it.
-fn parse_owner_execution(obj: &Map<String, Value>, diags: &mut Vec<Diagnostic>) -> OwnerExecution {
-    let mut warn = |message: String| {
-        diags.push(Diagnostic::new(
-            Severity::Warning,
-            codes::SHELL_CONFIG_INVALID,
-            message,
-            RepairActor::AgentRunnable,
-            OWNER_EXECUTION_FIX,
-        ));
-    };
-    match first_key(obj, &["ownerExecution", "owner_execution"]) {
-        None | Some(Value::Null) => OwnerExecution::SANDBOXED,
-        Some(Value::String(name)) => {
-            let key: String = name
-                .trim()
-                .chars()
-                .filter(|c| !matches!(c, '_' | '-'))
-                .collect::<String>()
-                .to_ascii_lowercase();
-            match key.as_str() {
-                "sandboxed" | "" => OwnerExecution::SANDBOXED,
-                "full" => OwnerExecution::FULL,
-                _ => {
-                    warn(format!(
-                        "`shell.ownerExecution` value `{name}` is unrecognized; keeping the strict sandbox"
-                    ));
-                    OwnerExecution::SANDBOXED
-                }
-            }
-        }
-        Some(Value::Object(flags)) => {
-            const KNOWN: [&str; 6] = [
-                "allowProcessList",
-                "allow_process_list",
-                "inheritPath",
-                "inherit_path",
-                "allowKeychain",
-                "allow_keychain",
-            ];
-            for key in flags.keys().filter(|k| !KNOWN.contains(&k.as_str())) {
-                warn(format!(
-                    "`shell.ownerExecution.{key}` is not a known setting and was ignored"
-                ));
-            }
-            let mut flag = |keys: [&str; 2]| match first_key(flags, &keys) {
-                None | Some(Value::Null) => false,
-                Some(Value::Bool(on)) => *on,
-                Some(_) => {
-                    warn(format!(
-                        "`shell.ownerExecution.{}` must be true or false; keeping it off",
-                        keys[0]
-                    ));
-                    false
-                }
-            };
-            OwnerExecution {
-                process_list: flag(["allowProcessList", "allow_process_list"]),
-                inherit_path: flag(["inheritPath", "inherit_path"]),
-                keychain: flag(["allowKeychain", "allow_keychain"]),
-            }
-        }
-        Some(_) => {
-            warn(
-                "`shell.ownerExecution` must be a preset name or an object of flags; keeping the strict sandbox"
-                    .to_string(),
-            );
-            OwnerExecution::SANDBOXED
-        }
-    }
 }
 
 fn parse_senses(root: &Map<String, Value>) -> BTreeMap<String, SenseConfig> {
@@ -970,7 +809,6 @@ impl Bundle {
         let outward = parse_lane(&obj, LaneName::Outward, &name, &mut diagnostics);
         let inner = parse_lane(&obj, LaneName::Inner, &name, &mut diagnostics);
         let context = parse_context(&obj, &mut diagnostics);
-        let shell = parse_shell(&obj, &mut diagnostics);
         let provider_fallback = obj
             .get("providerFallback")
             .filter(|v| !matches!(v, Value::Null | Value::Bool(false)))
@@ -982,7 +820,6 @@ impl Bundle {
             senses: parse_senses(&obj),
             vault: parse_vault(&obj),
             context,
-            shell,
             outward,
             inner,
             provider_fallback,

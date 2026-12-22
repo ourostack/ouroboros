@@ -20,8 +20,7 @@ pub mod testing;
 pub use budget::{BudgetReport, ContextBudget, DEFAULT_CONTEXT_MARGIN, DEFAULT_CONTEXT_WINDOW};
 pub use bundle::{
     AgentConfig, Bundle, BundleError, BundleMeta, ContextSettings, Habit, Lane, LaneName,
-    PSYCHE_FILES, PsycheFile, SenseConfig, ShellConfig, ShellNetworkMode, Skill, VaultCoordinates,
-    expand_tilde, user_home_dir,
+    PSYCHE_FILES, PsycheFile, SenseConfig, Skill, VaultCoordinates, expand_tilde, user_home_dir,
 };
 pub use context::{TrimReport, trim_messages};
 pub use desk::{DeskEntry, DeskError, DeskKind, DeskRecord};

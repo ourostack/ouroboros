@@ -2188,7 +2188,6 @@ impl Daemon {
                 runtime_info: self.runtime_introspection(),
                 session_locks: Arc::clone(&self.session_locks),
                 steering: Some(Arc::clone(&self.steering)),
-                shell_config: self.bundle().agent.shell.clone(),
                 extra: self.extra_tools.clone(),
             },
             Some(Arc::clone(&self.credentials)),

@@ -31,6 +31,15 @@ impl From<ouro_arc::ArcError> for JobError {
     }
 }
 
+/// What confined a command, from its backend (`seatbelt`) or a job's recorded profile
+/// (`seatbelt:workspace`), for the `sandbox` field of what the agent reads.
+pub(crate) fn mode(profile: &str) -> String {
+    match profile.split(':').next().unwrap_or(profile) {
+        "none" => "none: ran like the owner's own terminal (Family trust)".into(),
+        backend => format!("{backend}: workspace files only, no network"),
+    }
+}
+
 pub struct JobManager {
     store: Arc<ArcStore>,
     sandbox: Arc<Sandbox>,
@@ -233,7 +242,7 @@ impl JobManager {
             "status": job.status.as_str(),
             "exit_code": job.exit_code,
             "command": job.command,
-            "sandbox": job.sandbox_profile,
+            "sandbox": mode(&job.sandbox_profile),
             "log_tail": self.log_tail(job, tail_bytes),
         })
     }

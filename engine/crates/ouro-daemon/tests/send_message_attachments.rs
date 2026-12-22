@@ -311,7 +311,7 @@ fn a_friend_turn_cannot_attach_files() {
 }
 
 #[test]
-fn a_family_turn_sends_a_file_from_anywhere_on_the_machine() {
+fn a_file_anywhere_on_the_machine_can_be_attached() {
     let elsewhere = tempfile::tempdir().unwrap();
     let photo = write(elsewhere.path(), "Downloads/label.png", PNG);
     let call = json!({"sense": "imessage", "conversation_id": CHAT, "attachments": [photo]});
