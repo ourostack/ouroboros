@@ -1207,7 +1207,7 @@ pub fn kill_group(pid: u32) {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
-        if sent.is_ok() {
+        if sent.is_ok_and(|status| status.success()) {
             return;
         }
     }
