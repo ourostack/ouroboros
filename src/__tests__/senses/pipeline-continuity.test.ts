@@ -668,14 +668,14 @@ describe("pipeline continuity integration", () => {
     it("emits episodes via pipeline when obligation state changes between turns", async () => {
       // Also test through the full pipeline to ensure the extracted function is wired correctly
       mockReadPendingObligations.mockReturnValue([
-        { id: "ob-1", content: "review PR", status: "pending", createdAt: "2026-04-01T10:00:00Z", updatedAt: "2026-04-01T10:00:00Z" },
+        { id: "ob-1", origin: { friendId: "ari", channel: "telegram", key: "k" }, content: "review PR", status: "pending", createdAt: "2026-04-01T10:00:00Z", updatedAt: "2026-04-01T10:00:00Z" },
       ])
 
       const originalRunAgent = vi.fn().mockResolvedValue({ usage: usageData, outcome: "settled" })
       const runAgentWrapper = async (...args: any[]) => {
         const result = await originalRunAgent(...args)
         mockReadPendingObligations.mockReturnValue([
-          { id: "ob-1", content: "review PR", status: "fulfilled", createdAt: "2026-04-01T10:00:00Z", updatedAt: "2026-04-02T10:00:00Z" },
+          { id: "ob-1", origin: { friendId: "ari", channel: "telegram", key: "k" }, content: "review PR", status: "fulfilled", createdAt: "2026-04-01T10:00:00Z", updatedAt: "2026-04-02T10:00:00Z" },
         ])
         return result
       }
@@ -689,6 +689,7 @@ describe("pipeline continuity integration", () => {
         expect.objectContaining({
           kind: "obligation_shift",
           salience: "medium",
+          relatedEntities: ["obligation:ob-1", "friend:ari"],
         }),
       )
     })
