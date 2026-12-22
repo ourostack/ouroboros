@@ -912,10 +912,11 @@ fn a_first_look_quotes_each_chats_newest_and_says_where_the_rest_are() {
     assert!(first.contains(&rest), "{first}");
 
     delivered(&d, "notice:n:10", GROUP, "send 10");
-    delivered(&d, "notice:n:11", GROUP, "send 11");
+    let long = format!("send 11 {}the end", "and more ".repeat(2_000));
+    delivered(&d, "notice:n:11", GROUP, &long);
     let second = look("two");
     assert!(
-        second.contains("\"send 10\"") && second.contains("\"send 11\""),
+        second.contains("\"send 10\"") && second.contains(&format!("\"{long}\"")),
         "a later look quotes everything new: {second}"
     );
     assert!(
@@ -924,7 +925,7 @@ fn a_first_look_quotes_each_chats_newest_and_says_where_the_rest_are() {
     );
     let third = look("three");
     assert!(
-        third.contains("\"send 11\"") && !third.contains("send 10"),
+        third.contains(&long) && !third.contains("send 10"),
         "the chat's last send stays: {third}"
     );
 }

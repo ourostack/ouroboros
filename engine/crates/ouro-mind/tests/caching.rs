@@ -9,9 +9,9 @@ use ouro_core::{
     apply_conversation_cache_checkpoint,
 };
 use ouro_mind::prompt::{
-    TURN_CONTEXT_CLOSE, TURN_CONTEXT_CONTRACT, TURN_CONTEXT_MAX_BYTES, TURN_CONTEXT_OPEN,
-    VolatilePlacement, assemble_cache_friendly, attach_turn_context, cache_friendly_system_text,
-    current_user_turn, stable_system_text, turn_context_of,
+    TURN_CONTEXT_CLOSE, TURN_CONTEXT_CONTRACT, TURN_CONTEXT_OPEN, VolatilePlacement,
+    assemble_cache_friendly, attach_turn_context, cache_friendly_system_text, current_user_turn,
+    stable_system_text, turn_context_of,
 };
 use ouro_mind::{AssembledPrompt, Bundle, ContextBudget, PromptInput, assemble};
 use serde_json::json;
@@ -326,7 +326,7 @@ fn with_no_user_turn_to_carry_it_the_evidence_becomes_a_trailing_system_block() 
 }
 
 #[test]
-fn oversized_evidence_is_bounded_and_counted_in_the_budget() {
+fn large_evidence_is_whole_and_counted_in_the_budget() {
     let (_d, b) = load();
     let msgs = vec![Message::user_text("hi")];
     let huge = "friend note: likes detail\n".repeat(1_000);
@@ -335,10 +335,7 @@ fn oversized_evidence_is_bounded_and_counted_in_the_budget() {
         &PromptInput::new(&b, RULES, catalog(), &msgs, prompt_budget()).with_turn_volatile(&huge),
     );
     let block = p.turn_context_prefix.as_deref().unwrap();
-    assert!(block.starts_with(&format!("{TURN_CONTEXT_OPEN} truncated=\"true\">\n")));
-    assert!(block.ends_with(TURN_CONTEXT_CLOSE));
-    assert!(block.len() < TURN_CONTEXT_MAX_BYTES + 200);
-    assert!(block.contains("more bytes of turn context omitted]"));
+    assert!(block.contains(huge.trim()));
     // The budget counts the block where it rides.
     let added = p.budget.used_tokens - bare.budget.used_tokens;
     let expected = block.len() / 4;
