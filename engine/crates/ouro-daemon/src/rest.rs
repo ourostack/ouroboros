@@ -4,8 +4,7 @@ use crate::{Daemon, TurnRequest, push_line, recent_exchange};
 use ouro_arc::ArcStore;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
-    Clock, ContentBlock, Effect, Message, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
-    ToolOutcome, Trust,
+    Clock, Effect, Message, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
 };
 use ouro_mind::prompt::neutralize_turn_context_tags;
 use ouro_sense_host::host::{Host, OWED_WINDOW_MS};
@@ -38,45 +37,6 @@ impl Rest {
         let mut choice = self.decision.get()?.clone();
         choice.via_hook = hooks.has_command(ouro_core::hooks::HookEvent::PostToolUse, "rest");
         Some(choice)
-    }
-
-    /// A crash after the receipt but before the history checkpoint must not rerun the
-    /// model, hook or reaction. Repair only a missing pair under the session's normal CAS.
-    pub(crate) fn recover(
-        daemon: &Daemon,
-        store: &ArcStore,
-        req: &TurnRequest,
-        key: &str,
-        history: &mut Vec<Message>,
-        generation: u64,
-    ) -> crate::Result<bool> {
-        let Some(row) = store.get_side_effect(&format!("rest:{key}"))? else {
-            return Ok(false);
-        };
-        let Some(receipt) = row.receipt.filter(|r| r["session"] == req.session) else {
-            return Ok(false);
-        };
-        let (Some(id), Some(result)) = (receipt["call_id"].as_str(), receipt["result"].as_str())
-        else {
-            return Ok(false);
-        };
-        if !history.windows(2).any(|pair| {
-            pair[0].tool_uses().iter().any(|(call, name, _)| *name == "rest" && *call == id)
-                && pair[1].content.iter().any(|b| matches!(b, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == id))
-        }) {
-            let mut args = json!({"reason":receipt["reason"]});
-            if let Some(react) = receipt.get("react") {
-                args["react"] = react.clone();
-            }
-            let user = daemon.build_user_message(req);
-            if history.last() != Some(&user) {
-                history.push(user);
-            }
-            history.push(Message::assistant(vec![ContentBlock::tool_use(id, "rest", args)]));
-            history.push(Message::user(vec![ContentBlock::tool_result(id, result, false)]));
-            daemon.save_history_cas(&req.session, history, generation)?;
-        }
-        Ok(true)
     }
 
     pub(crate) fn local(

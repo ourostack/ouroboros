@@ -9,7 +9,7 @@
 //! bundle shares through one registry (`child_registry`).
 
 #[path = "child_registry.rs"]
-mod child_registry;
+pub(crate) mod child_registry;
 
 use crate::ENGINE_NAME;
 use crate::ENGINE_VERSION;
@@ -612,10 +612,7 @@ impl DaemonTools {
         text: &str,
         attachments: &[OutboundMedia],
     ) -> String {
-        let mut sent = format!("{}\0{}\0{text}", to.sense, to.conversation_id);
-        if let Some(id) = to.in_reply_to {
-            sent.push_str(&format!("\0in_reply_to\0{id}"));
-        }
+        let mut sent = sent_content(to, text);
         for m in attachments {
             sent.push_str(&format!("\0{}\0{}", m.sha256, m.name));
         }
@@ -628,14 +625,13 @@ impl DaemonTools {
     /// from turn to turn. Without a call id there is nothing to retry against, so the key is
     /// unique.
     fn call_key(&self, tool: &str, session_id: &str, call_id: &str, content: &str) -> String {
-        // The now board splits the key at its colons to find the session.
-        let call_id = match call_id.trim() {
-            "" => format!("{}-{}", self.clock.now_ms(), random_hex(&OsRng, 8)),
-            id => id.replace(':', "_"),
-        };
-        let digest = Sha256::digest(content.as_bytes());
-        let short: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
-        format!("tool:{tool}:{session_id}:{call_id}:{short}")
+        match call_id.trim() {
+            "" => {
+                let once = format!("{}-{}", self.clock.now_ms(), random_hex(&OsRng, 8));
+                retry_key(tool, session_id, &once, content)
+            }
+            id => retry_key(tool, session_id, id, content),
+        }
     }
 
     /// Phones `to` through the voice sense and waits to hear whether they picked up. The call
@@ -1402,6 +1398,64 @@ struct Destination<'a> {
     sense: &'a str,
     conversation_id: &'a str,
     in_reply_to: Option<&'a str>,
+}
+
+/// The key every retry of call `call_id` of `tool` shares (see [`DaemonTools::call_key`]).
+fn retry_key(tool: &str, session_id: &str, call_id: &str, content: &str) -> String {
+    // The now board splits the key at its colons to find the session.
+    let call_id = call_id.replace(':', "_");
+    let digest = Sha256::digest(content.as_bytes());
+    let short: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    format!("tool:{tool}:{session_id}:{call_id}:{short}")
+}
+
+/// What a `send_message` without files sends, as its idempotency key digests it.
+fn sent_content(to: &Destination<'_>, text: &str) -> String {
+    let reply = to
+        .in_reply_to
+        .map(|id| format!("\0in_reply_to\0{id}"))
+        .unwrap_or_default();
+    format!("{}\0{}\0{text}{reply}", to.sense, to.conversation_id)
+}
+
+/// The key `send_message` call `call_id` without files sends under, or `None` when `input` names
+/// no destination.
+pub(crate) fn sent_key(session_id: &str, call_id: &str, input: &Value) -> Option<String> {
+    let content = sent_content(
+        &destination(input).ok()?,
+        input["text"].as_str().unwrap_or_default(),
+    );
+    Some(retry_key(
+        "send_message",
+        session_id,
+        call_id.trim(),
+        &content,
+    ))
+}
+
+/// The result of `send_message` call `call_id` when the journal has its receipt: the message
+/// went out, though the turn was cut off before it was told. `None` when nothing proves it, as
+/// for a message with files, whose key needs the files as they were.
+pub(crate) fn sent_receipt(
+    store: &ArcStore,
+    session_id: &str,
+    call_id: &str,
+    input: &Value,
+) -> ouro_arc::Result<Option<String>> {
+    let Some(key) = sent_key(session_id, call_id, input) else {
+        return Ok(None);
+    };
+    let receipt = store.get_side_effect(&key)?.and_then(|row| row.receipt);
+    Ok(receipt.map(|receipt| {
+        json!({
+            "delivered": true,
+            "sense": input["sense"],
+            "conversation_id": input["conversation_id"],
+            "message_id": receipt["external_message_id"],
+            "replayed": true,
+        })
+        .to_string()
+    }))
 }
 
 fn destination(input: &Value) -> Result<Destination<'_>, String> {

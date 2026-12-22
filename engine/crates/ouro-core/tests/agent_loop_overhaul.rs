@@ -776,8 +776,9 @@ fn each_completed_step_is_reported_before_the_next_request() {
     )
     .unwrap();
     assert!(matches!(out, TurnOutcome::Completed { .. }));
-    // (history length, requests made so far) at each checkpoint.
-    assert_eq!(seen, [(3, 1), (5, 2), (6, 3)]);
+    // (history length, requests made so far) at each checkpoint: the calls before they run, then
+    // their results.
+    assert_eq!(seen, [(2, 1), (3, 1), (4, 2), (5, 2), (6, 3)]);
 }
 
 #[test]
@@ -805,6 +806,35 @@ fn a_provider_failure_after_tools_leaves_a_checkpoint_with_their_results() {
     let saved = saved.expect("a checkpoint before the failed request");
     assert_eq!(saved.len(), 3);
     assert_eq!(tool_results(&saved[2]), [result("w1", "written", false)]);
+}
+
+#[test]
+fn a_saved_turn_says_the_reply_it_ended_with() {
+    let user = |text: &str| Message::user_text(text);
+    let said = |text: &str| Message::assistant_text(text);
+    let call = |name: &str| Message::assistant(vec![ContentBlock::tool_use("c", name, json!({}))]);
+    let done = |error| Message::user(vec![ContentBlock::tool_result("c", "ok", error)]);
+    let reply = |turn: &[Message]| ouro_core::turn::finished_reply(turn);
+
+    let more = "Your reply was cut off at the output token limit. Continue exactly where it stopped, without repeating anything.";
+    assert_eq!(
+        reply(&[done(false), said("One, "), user(more), said("two.")]).as_deref(),
+        Some("One, two.")
+    );
+    assert_eq!(
+        reply(&[call("rest"), done(false)]).as_deref(),
+        Some(ouro_core::SILENT_REPLY)
+    );
+    for unfinished in [
+        vec![],
+        vec![done(false)],
+        vec![call("note")],
+        vec![call("note"), done(false)],
+        vec![call("rest"), done(true)],
+        vec![said("One, "), user(more)],
+    ] {
+        assert_eq!(reply(&unfinished), None, "{unfinished:?}");
+    }
 }
 
 // ---- Cut-off replies ----

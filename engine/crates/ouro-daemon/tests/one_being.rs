@@ -227,6 +227,14 @@ fn retried_inbound_reuses_the_decision_but_separate_unkeyed_turns_do_not() {
     assert!(ouro_core::is_silent_reply(&again.text));
     let store = d.arc_store().unwrap();
     store.record_rest("interrupted", &json!({"session":"acp:two","call_id":"last","reason":"listening","result":"rested: listening"}), T1430).unwrap();
+    // The daemon stopped after the rest and before its result was saved.
+    let mut asked = Message::user_text("Thanks!");
+    asked.id = Some("turn:interrupted".into());
+    let rest = ContentBlock::tool_use("last", "rest", json!({"reason":"listening"}));
+    let cut_off = json!([asked, Message::assistant(vec![rest])]).to_string();
+    store
+        .put_session_history_blob_cas_if_no_active_approval("acp:two", &cut_off, 0)
+        .unwrap();
     let mut recovery = TurnRequest::new("acp:two", "Thanks!");
     recovery.inbound_key = Some("interrupted".into());
     assert!(ouro_core::is_silent_reply(&run(&recovery).text));
@@ -234,7 +242,7 @@ fn retried_inbound_reuses_the_decision_but_separate_unkeyed_turns_do_not() {
         serde_json::from_str(&store.session_history_blob("acp:two").unwrap().unwrap()).unwrap();
     assert_eq!(history[1].tool_uses()[0].0, "last");
     assert!(
-        matches!(&history[2].content[0], ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == "last")
+        matches!(&history[2].content[0], ContentBlock::ToolResult { tool_use_id, content, .. } if tool_use_id == "last" && content == "rested: listening")
     );
     assert_eq!(model.0.lock().unwrap().len(), 2);
 }
