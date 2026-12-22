@@ -611,38 +611,22 @@ impl ArcStore {
         })
     }
 
-    /// When the message or occurrence of turn `inbound_key` first came in.
-    pub fn received_ms(&self, inbound_key: &str) -> Result<Option<u64>> {
+    /// The turns of `session` keyed `<session>:<when>` that were cut off and wait to run again,
+    /// newest first, each with when it first came in.
+    pub fn cut_off_turns(&self, session: &str) -> Result<Vec<(String, u64)>> {
         self.transaction(|tx| {
-            let at: Option<i64> = tx
-                .conn()
-                .query_row(
-                    "SELECT received_at_ms FROM inbound_journal WHERE idempotency_key = ?1",
-                    params![inbound_key],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            Ok(at.and_then(|ms| u64::try_from(ms).ok()))
-        })
-    }
-
-    /// The newest turn of `session` keyed `<session>:<when>` that was cut off and waits to run
-    /// again.
-    pub fn cut_off_turn(&self, session: &str) -> Result<Option<String>> {
-        self.transaction(|tx| {
-            Ok(tx
-                .conn()
-                .query_row(
-                    "SELECT t.inbound_key FROM turn_attempts t \
-                     JOIN inbound_journal i ON i.idempotency_key = t.inbound_key \
-                     WHERE t.status = 'pending' AND t.attempts > 0 AND t.last_error IS NULL \
-                     AND json_extract(i.payload, '$.session') = ?1 \
-                     AND substr(t.inbound_key, 1, length(?1) + 1) = ?1 || ':' \
-                     ORDER BY i.seq DESC LIMIT 1",
-                    params![session],
-                    |r| r.get(0),
-                )
-                .optional()?)
+            let mut stmt = tx.conn().prepare(
+                "SELECT t.inbound_key, i.received_at_ms FROM turn_attempts t \
+                 JOIN inbound_journal i ON i.idempotency_key = t.inbound_key \
+                 WHERE t.status = 'pending' AND t.attempts > 0 AND t.last_error IS NULL \
+                 AND json_extract(i.payload, '$.session') = ?1 \
+                 AND substr(t.inbound_key, 1, length(?1) + 1) = ?1 || ':' \
+                 ORDER BY i.seq DESC",
+            )?;
+            let rows = stmt.query_map(params![session], |r| {
+                Ok((r.get(0)?, r.get::<_, i64>(1)?.unsigned_abs()))
+            })?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
         })
     }
 

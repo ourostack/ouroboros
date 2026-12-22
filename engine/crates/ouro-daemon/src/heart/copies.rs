@@ -718,8 +718,8 @@ impl Copies {
             let session = key.rsplit_once(':').map_or("", |(session, _)| session);
             if self
                 .store
-                .cut_off_turn(session)
-                .is_ok_and(|cut_off| cut_off.as_ref() == Some(&key))
+                .cut_off_turns(session)
+                .is_ok_and(|cut_off| cut_off.iter().any(|(k, _)| *k == key))
             {
                 let _ = self.store.complete_turn(&key);
             }
@@ -745,10 +745,9 @@ impl Copies {
         let Some(known_since) = known_since else {
             return Ok(given_up);
         };
-        while let Some(key) = self.store.cut_off_turn(session)? {
-            let ran_ms = self.store.received_ms(&key)?.unwrap_or(0);
+        for (key, ran_ms) in self.store.cut_off_turns(session)? {
             if ran_ms >= known_since {
-                break;
+                continue;
             }
             let why = "a restart cut this run off too long ago to tell whether another copy \
                        finished it, so it was given up; the next one runs as usual";

@@ -809,11 +809,14 @@ fn a_run_cut_off_here_and_finished_by_another_copy_is_not_gone_on_with() {
     a.store.record_inbound(&event, T0).unwrap();
     a.store.begin_turn(&ran.key, 5, T0).unwrap();
     a.store.recover_incomplete(5).unwrap();
-    let cut_off = || a.store.cut_off_turn("habit:pulse").unwrap();
-    assert_eq!(cut_off().as_ref(), Some(&ran.key));
+    let cut_off = || a.store.cut_off_turns("habit:pulse").unwrap();
+    // A newer one of its own doesn't hide it.
+    let newer = format!("habit:pulse:{}", w.clock.now_ms());
+    cut_off_in(&a.store, "habit:pulse", &newer, w.clock.now_ms());
+    assert_eq!(cut_off().len(), 2);
 
     w.pass(MINUTE, &[&a, &b]);
-    assert_eq!(cut_off(), None);
+    assert!(cut_off().iter().all(|(key, _)| *key != ran.key));
 }
 
 /// A made-up agent's vault, and an `ouro` that treats it as `ouro vault copies-key` does.
@@ -1025,4 +1028,26 @@ fn a_copy_that_acts_without_the_remote_logs_it_once_each_time() {
         std::fs::rename(&away, &remote).unwrap();
         w.pass(3 * MINUTE, &[&a, &b]);
     }
+}
+
+#[test]
+fn every_old_cut_off_run_is_given_up_at_once_though_a_recent_one_waits() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    w.pass(3 * MINUTE, &[&a, &b]);
+    let cut_off = |at_ms: u64| {
+        let run = format!("habit:pulse:{at_ms}");
+        cut_off_in(&a.store, "habit:pulse", &run, at_ms);
+        run
+    };
+    let mut old = [0, 60, 120].map(|m| cut_off(T0 + m * MINUTE)).to_vec();
+    w.clock.advance(30 * 60 * MINUTE);
+    let recent = cut_off(w.clock.now_ms());
+
+    let mut given_up = a.copies.give_up_old_runs("habit:pulse").unwrap();
+    given_up.sort();
+    old.sort();
+    assert_eq!(given_up, old);
+    let left = a.store.cut_off_turns("habit:pulse").unwrap();
+    assert_eq!(left, [(recent, w.clock.now_ms())]);
 }
