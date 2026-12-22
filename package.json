@@ -117,6 +117,9 @@
     "vitest": "^4.1.8"
   },
   "overrides": {
+    "axios": "^1.21.0",
+    "domutils": "^4.1.0",
+    "htmlparser2": "^12.0.0",
     "papaparse": "^5.7.2",
     "parse5": "^8.1.1",
     "deepmerge-ts": "^8.0.1",
