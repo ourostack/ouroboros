@@ -241,9 +241,7 @@ impl LiveLanes {
     /// inner lane that `agent.json` leaves out runs on the outward lane's.
     pub(crate) fn executor(&self, lane: LaneName) -> Option<Arc<dyn ModelExecutor>> {
         match lane {
-            LaneName::Inner if self.agent.lane(LaneName::Inner).is_complete() => {
-                self.inner.clone()
-            }
+            LaneName::Inner if self.agent.lane(LaneName::Inner).is_complete() => self.inner.clone(),
             _ => self.outward.clone(),
         }
     }
