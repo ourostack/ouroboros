@@ -24,8 +24,9 @@ use child_registry::{ChildRegistry, ended};
 use ouro_arc::{
     ArcStore, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, KIND_CARES, KIND_COMMITMENTS,
     KIND_EPISODES, KIND_INTENTIONS, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, MAX_QUERY_BYTES_CAP,
-    MAX_QUERY_ROWS_CAP, QUERYABLE_TABLES, QueryOptions, TableLookupFilter, inspect_db_stats,
-    query_readonly_sql, query_readonly_table,
+    MAX_QUERY_ROWS_CAP, QUERYABLE_TABLES, QueryOptions, TableLookupFilter, dated_lines,
+    day_from_ms, inspect_db_stats, query_readonly_sql, query_readonly_table, record_file_ms,
+    record_time_ms,
 };
 use ouro_core::hooks::Hooks;
 use ouro_core::policy::{MemoryApprovalStore, PolicyEngine};
@@ -925,29 +926,29 @@ impl DaemonTools {
         .map(|v| v.to_string())
     }
 
-    /// Searches `desk/_record/diary`, `desk/_record/notes`, and live `arc` records.
+    /// A note that starts with its day, today's unless it names one, so a search can tell its age.
+    fn dated(&self, text: &str) -> String {
+        let first = text.lines().next().unwrap_or_default();
+        if dated_lines("", first, u64::MAX).any(|(at_ms, _)| at_ms < u64::MAX) {
+            return text.to_string();
+        }
+        let note = text.trim_start().trim_start_matches("- ");
+        format!("- {}: {note}", day_from_ms(self.clock.now_ms()))
+    }
+
+    /// Searches `desk/_record/diary`, `desk/_record/notes`, and live `arc` records, newest first.
     pub fn search(&self, query: &str) -> Value {
         let needle = query.trim().to_ascii_lowercase();
-        let mut matches = Vec::new();
-        if needle.is_empty() {
-            return json!({"query": query, "matches": matches});
-        }
+        let hit = |text: &str| !needle.is_empty() && text.to_ascii_lowercase().contains(&needle);
+        // (day, source, line, text): sorting backwards puts the last line of the last day first.
+        let mut found: Vec<(String, String, usize, String)> = Vec::new();
         for (kind, label) in [(DeskKind::Diary, "diary"), (DeskKind::Notes, "notes")] {
-            if let Ok(entries) = self.desk.entries(kind) {
-                for entry in entries {
-                    for (idx, line) in entry.content.lines().enumerate() {
-                        if line.to_ascii_lowercase().contains(&needle) {
-                            let snippet = self.redactor.redact(line);
-                            matches.push(json!({
-                                "source": format!("desk/{label}/{}", entry.name),
-                                "line": idx + 1,
-                                "snippet": snippet.chars().take(240).collect::<String>(),
-                            }));
-                            if matches.len() >= MAX_SEARCH_MATCHES {
-                                return json!({"query": query, "matches": matches, "truncated": true});
-                            }
-                        }
-                    }
+            for entry in self.desk.entries(kind).unwrap_or_default() {
+                let file_ms = record_file_ms(&entry.name, &entry.path).unwrap_or(0);
+                let lines = dated_lines(&entry.name, &entry.content, file_ms).enumerate();
+                for (idx, (at_ms, line)) in lines.filter(|(_, (_, line))| hit(line)) {
+                    let source = format!("desk/{label}/{}", entry.name);
+                    found.push((day_from_ms(at_ms), source, idx + 1, line.to_string()));
                 }
             }
         }
@@ -960,37 +961,37 @@ impl DaemonTools {
             }
             None => None,
         };
-        if let Some(store) = store {
-            for kind in [
-                KIND_OBLIGATIONS,
-                KIND_OBLIGATIONS_INNER,
-                KIND_CARES,
-                KIND_INTENTIONS,
-                KIND_COMMITMENTS,
-                KIND_EPISODES,
-            ] {
-                if let Ok(records) = store.list(kind) {
-                    for r in records {
-                        let serialized = r.body.to_string();
-                        if r.id.to_ascii_lowercase().contains(&needle)
-                            || serialized.to_ascii_lowercase().contains(&needle)
-                        {
-                            let snippet = self.redactor.redact(&serialized);
-                            matches.push(json!({
-                                "source": format!("arc/{kind}/{}", r.id),
-                                "id": r.id,
-                                "kind": kind,
-                                "snippet": snippet.chars().take(240).collect::<String>(),
-                            }));
-                            if matches.len() >= MAX_SEARCH_MATCHES {
-                                return json!({"query": query, "matches": matches, "truncated": true});
-                            }
-                        }
-                    }
+        for kind in [
+            KIND_OBLIGATIONS,
+            KIND_OBLIGATIONS_INNER,
+            KIND_CARES,
+            KIND_INTENTIONS,
+            KIND_COMMITMENTS,
+            KIND_EPISODES,
+        ] {
+            for r in store.and_then(|s| s.list(kind).ok()).unwrap_or_default() {
+                let body = r.body.to_string();
+                if hit(&r.id) || hit(&body) {
+                    let day = record_time_ms(&r.body).map_or_else(String::new, day_from_ms);
+                    found.push((day, format!("arc/{kind}/{}", r.id), 0, body));
                 }
             }
         }
-        json!({"query": query, "matches": matches, "truncated": false})
+        found.sort_by(|a, b| b.cmp(a));
+        let truncated = found.len() > MAX_SEARCH_MATCHES;
+        let matches: Vec<Value> = found
+            .into_iter()
+            .take(MAX_SEARCH_MATCHES)
+            .map(|(day, source, line, text)| {
+                let snippet: String = self.redactor.redact(&text).chars().take(240).collect();
+                let mut found = json!({"date": day, "source": source, "snippet": snippet});
+                if line > 0 {
+                    found["line"] = json!(line);
+                }
+                found
+            })
+            .collect();
+        json!({"query": query, "matches": matches, "truncated": truncated})
     }
 }
 
@@ -1011,7 +1012,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "friend_note_write",
-                "Append a note about one person to `desk/_record/notes/friend-<friend>.md` and return the file path. Earlier notes are kept.",
+                "Append a note about one person, dated today unless it starts with a date, to `desk/_record/notes/friend-<friend>.md` and return the file path. Earlier notes are kept.",
                 json!({
                     "type": "object",
                     "required": ["friend", "text"],
@@ -1024,7 +1025,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "desk_search",
-                "Case-insensitive exact substring search across `desk/_record/diary/`, `desk/_record/notes/` and the typed records in `state/ouro.db`. Returns up to 50 redacted snippets, each with where it came from.",
+                "Case-insensitive exact substring search across `desk/_record/diary/`, `desk/_record/notes/` and the typed records in `state/ouro.db`. Returns up to 50 redacted snippets, newest first, each with its `date` and where it came from. For how something stands now (an app, a pull request, a release), check its live source, such as App Store Connect, `gh` or CI; this is history.",
                 json!({
                     "type": "object",
                     "required": ["query"],
@@ -1200,7 +1201,11 @@ impl ToolExecutor for DaemonTools {
                 match (call.input["friend"].as_str(), call.input["text"].as_str()) {
                     (Some(friend), Some(text)) => self
                         .desk
-                        .append(DeskKind::Notes, &format!("friend-{friend}"), text)
+                        .append(
+                            DeskKind::Notes,
+                            &format!("friend-{friend}"),
+                            &self.dated(text),
+                        )
                         .map(|p| format!("appended to {}", p.display()))
                         .map_err(|e| e.to_string()),
                     _ => Err("`friend` and `text` are required".into()),

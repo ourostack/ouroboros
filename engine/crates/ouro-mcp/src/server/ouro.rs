@@ -148,7 +148,7 @@ impl<D: TurnDriver> ServerBackend for OuroBackend<D> {
             .with_view(STATUS_VIEW_URI),
             ToolSpec::new(
                 "ouro_search",
-                "Search the agent's memory and diary.",
+                "Search the agent's memory and diary, newest first, each hit dated. This is history: check a live source for how something stands now.",
                 json!({
                     "type": "object",
                     "properties": {"query": {"type": "string"}},

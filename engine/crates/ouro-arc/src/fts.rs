@@ -66,6 +66,7 @@ pub const MEMORY_KINDS: &[&str] = &[
     KIND_FRIENDS,
 ];
 
+/// Upper bound on one JSON record's flattened text; diary and notes files are indexed whole.
 const MAX_INDEXED_BODY_BYTES: usize = 128 * 1024;
 const MAX_SNIPPET_CHARS: usize = 320;
 const MAX_TITLE_CHARS: usize = 180;
@@ -241,6 +242,9 @@ pub struct MemoryHit {
     /// Names, ids or handles listed in person fields (`person`, `who`, `for`, `participants`,
     /// `relatedEntities`, ...), verbatim; a `friend-<x>.md` note lists `<x>`.
     pub people: Vec<String>,
+    /// The day of the newest hit on the same subject, when that is a later day than this one's:
+    /// this hit may be out of date.
+    pub newer_entry: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -272,21 +276,21 @@ struct PendingDoc {
 impl PendingDoc {
     fn new(kind: &str, id: &str, title: String, body: String, explicit_ts_ms: Option<u64>) -> Self {
         let clean_title = truncate_chars(title.trim(), MAX_TITLE_CHARS);
-        let bounded_body = truncate_utf8_bytes(body.trim(), MAX_INDEXED_BODY_BYTES);
+        let body = body.trim().to_string();
         let doc_id = format!("{kind}:{id}");
         let mut digest_input =
-            String::with_capacity(kind.len() + clean_title.len() + bounded_body.len() + 4);
+            String::with_capacity(kind.len() + clean_title.len() + body.len() + 4);
         digest_input.push_str(kind);
         digest_input.push('\0');
         digest_input.push_str(&clean_title);
         digest_input.push('\0');
-        digest_input.push_str(&bounded_body);
+        digest_input.push_str(&body);
         let content_sha256 = sha256_hex(digest_input.as_bytes());
         Self {
             doc_id,
             kind: kind.to_string(),
             title: clean_title,
-            body: bounded_body,
+            body,
             explicit_ts_ms,
             content_sha256,
         }
@@ -295,17 +299,6 @@ impl PendingDoc {
 
 fn is_bundle_kind(kind: &str) -> bool {
     matches!(kind, KIND_DIARY | KIND_NOTES | KIND_FRIENDS)
-}
-
-fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_string();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].to_string()
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -575,26 +568,53 @@ fn extract_markdown_title(markdown: &str, rel_path: &str) -> String {
         .to_string()
 }
 
-fn diary_timestamp_ms(rel_path: &str, full_path: &Path) -> Option<u64> {
+/// When a diary or notes file was written: the day its name starts with, else its mtime.
+pub fn record_file_ms(rel_path: &str, full_path: &Path) -> Option<u64> {
     let stem = Path::new(rel_path)
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or(rel_path);
     let mtime = file_mtime_ms(full_path);
-    if stem.len() >= 10
-        && let Some(day_start_ms) = parse_iso_timestamp_ms(&stem[..10])
+    if let Some(day) = stem.get(..10)
+        && let Some(day_start_ms) = parse_iso_timestamp_ms(day)
     {
         // If mtime falls on the exact same UTC calendar day as the filename, preserve intra-day
         // mtime ordering; otherwise anchor at 12:00Z of the diary's date so copied historical
         // diary files retain their real date instead of today's copy mtime.
         if let Some(mt) = mtime
-            && day_from_ms(mt) == stem[..10]
+            && day_from_ms(mt) == day
         {
             return Some(mt);
         }
         return Some(day_start_ms + 12 * 3_600_000);
     }
     mtime
+}
+
+/// Each line of a diary or notes file with when it was written. A file named for a day was written
+/// that day. Any other is dated by the ISO day that starts a line, or a JSON line's `createdAt`, at
+/// or above this one, never later than the file itself, so an old line in a note I still add to
+/// keeps its age.
+pub fn dated_lines<'a>(
+    rel_path: &str,
+    text: &'a str,
+    file_ms: u64,
+) -> impl Iterator<Item = (u64, &'a str)> {
+    let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    let day = |s: &str| parse_iso_timestamp_ms(s.get(..10)?);
+    let by_name = day(name).is_some();
+    let line_ms = move |line: &str| {
+        let stamp = line
+            .split_once("\"createdAt\":\"")
+            .map_or(line, |(_, stamp)| stamp);
+        let ms = day(stamp.trim_start_matches(['-', '*', '#', '[', '(', ' ']))?;
+        (!by_name).then_some(ms.min(file_ms))
+    };
+    let mut at_ms = text.lines().find_map(line_ms).unwrap_or(file_ms);
+    text.lines().map(move |line| {
+        at_ms = line_ms(line).unwrap_or(at_ms);
+        (at_ms, line)
+    })
 }
 
 fn collect_markdown_files(base: &Path, dir: &Path, out: &mut Vec<(String, std::path::PathBuf)>) {
@@ -683,7 +703,7 @@ fn collect_bundle_docs(bundle_root: &Path) -> Vec<PendingDoc> {
             && !text.trim().is_empty()
         {
             let title = extract_markdown_title(&text, &rel);
-            let ts = diary_timestamp_ms(&rel, &path);
+            let ts = record_file_ms(&rel, &path);
             docs.push(PendingDoc::new(KIND_DIARY, &rel, title, text, ts));
         }
     }
@@ -1120,6 +1140,7 @@ fn record_hit(kind: &str, id: &str, body: &Value, fallback_ms: u64) -> MemoryHit
         due_at_ms,
         friend_ids,
         people,
+        newer_entry: None,
     }
 }
 
@@ -1149,6 +1170,7 @@ fn bundle_hit(kind: &str, id: &str, title: &str, updated_at_ms: u64) -> MemoryHi
         due_at_ms: None,
         friend_ids,
         people,
+        newer_entry: None,
     }
 }
 
@@ -1275,22 +1297,56 @@ fn ranked_rows(
     Some(ranked)
 }
 
-/// The FTS snippet around the match in one row, falling back to the start of its body.
-fn ranked_snippet(conn: &Connection, fts_query: &str, rowid: i64, title: &str) -> String {
-    let row = conn
+/// The latest diary or notes line about the query: the file's last word on the subject, not its
+/// first. A line counts when it matches more than half as well as the best one, and longer words
+/// weigh more, so "Gatefold is live" outlasts an earlier "watching the Gatefold review". `None`
+/// when only word stems match.
+fn latest_line(fts_query: &str, name: &str, body: &str, file_ms: u64) -> Option<(u64, String)> {
+    let words: Vec<String> = extract_alnum_tokens(fts_query)
+        .into_iter()
+        .filter(|w| w != "OR")
+        .map(|w| w.to_lowercase())
+        .collect();
+    let weighed: Vec<(usize, u64, &str)> = dated_lines(name, body, file_ms)
+        .map(|(at_ms, line)| {
+            let lower = line.to_lowercase();
+            let matched = words.iter().filter(|w| lower.contains(w.as_str()));
+            (matched.map(|w| w.len().pow(2)).sum(), at_ms, line)
+        })
+        .collect();
+    let best = weighed.iter().map(|(weight, ..)| *weight).max()?;
+    let (_, at_ms, line) = weighed
+        .into_iter()
+        .rfind(|(weight, ..)| weight * 2 > best)?;
+    // Keep the match in view on a long line, cutting between words so redaction still sees tokens.
+    let lower = line.to_lowercase();
+    let longest = words.iter().filter(|w| lower.contains(w.as_str()));
+    let start = lower.find(longest.max_by_key(|w| w.len())?.as_str())?;
+    let before = lower[..start].chars().count();
+    let head: String = line.chars().take(before.saturating_sub(80)).collect();
+    let shown = match head.rfind(char::is_whitespace) {
+        Some(cut) if before > MAX_SNIPPET_CHARS / 2 => format!("...{}", line[cut..].trim_start()),
+        _ => line.to_string(),
+    };
+    Some((at_ms, clean_snippet(&shown, "", "")))
+}
+
+/// Fills a hit's snippet from its indexed row: the latest matching line of a diary or notes file,
+/// with the time that line was written, else the FTS snippet around the match.
+fn fill_ranked_snippet(conn: &Connection, fts_query: &str, rowid: i64, hit: &mut MemoryHit) {
+    let (snip, body) = conn
         .query_row(
             "SELECT snippet(memory_fts, -1, '', '', '...', 32), body \
              FROM memory_fts WHERE memory_fts MATCH ?1 AND rowid = ?2",
             params![fts_query, rowid],
-            |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?)),
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
         )
-        .optional()
-        .ok()
+        .unwrap_or_default();
+    let line = matches!(hit.kind.as_str(), KIND_DIARY | KIND_NOTES)
+        .then(|| latest_line(fts_query, &hit.id, &body, hit.updated_at_ms))
         .flatten();
-    match row {
-        Some((snip, body)) => clean_snippet(snip.as_deref().unwrap_or(""), &body, title),
-        None => clean_snippet("", "", title),
-    }
+    (hit.updated_at_ms, hit.snippet) =
+        line.unwrap_or_else(|| (hit.updated_at_ms, clean_snippet(&snip, &body, &hit.title)));
 }
 
 fn ranked_recall(
@@ -1306,8 +1362,18 @@ fn ranked_recall(
         let Some(rows) = ranked_rows(conn, &fts_query, kinds, now_ms) else {
             continue;
         };
+        // Hits that match every word are about one subject; the prefix-OR fallback's may not be.
+        let same_subject = !fts_query.contains("* OR \"");
         let mut hits: Vec<MemoryHit> = Vec::new();
+        // A profile's or habit's time is its last touch, not news on the subject.
+        let is_news = |kind: &str| !matches!(kind, KIND_FRIENDS | KIND_HABITS);
+        let mut newest_ms = 0;
         for row in rows {
+            // Past the limit, only a newer entry on the subject still earns a place.
+            let full = hits.len() >= limit;
+            if full && !(same_subject && is_news(&row.kind) && row.indexed_ms > newest_ms) {
+                continue;
+            }
             let mut hit = if is_bundle_kind(&row.kind) {
                 bundle_hit(&row.kind, &row.id, &row.title, row.indexed_ms)
             } else {
@@ -1318,13 +1384,27 @@ fn ranked_recall(
                 }
             };
             hit.score = row.score;
-            if !keep(&hit) {
+            // A note's matching line may be older than its file, so a note is judged once dated.
+            if hit.kind != KIND_NOTES && !keep(&hit) {
                 continue;
             }
-            hit.snippet = ranked_snippet(conn, &fts_query, row.rowid, &hit.title);
+            fill_ranked_snippet(conn, &fts_query, row.rowid, &mut hit);
+            if !keep(&hit) || (full && hit.updated_at_ms <= newest_ms) {
+                continue;
+            }
+            if full {
+                hits.pop();
+            }
+            if is_news(&hit.kind) {
+                newest_ms = newest_ms.max(hit.updated_at_ms);
+            }
             hits.push(hit);
-            if hits.len() >= limit {
-                break;
+        }
+        if same_subject {
+            hits.sort_by_key(|hit| std::cmp::Reverse(hit.updated_at_ms));
+            let newest = day_from_ms(newest_ms);
+            for hit in &mut hits {
+                hit.newer_entry = (day_from_ms(hit.updated_at_ms) < newest).then(|| newest.clone());
             }
         }
         if !hits.is_empty() {
@@ -1589,13 +1669,14 @@ impl ArcStore {
 
     /// Recalls memories with provenance, keeping only hits `keep` accepts.
     ///
-    /// With a query, ranks `memory_fts` matches by BM25 relevance with a recency boost, trying
-    /// exact AND, then prefix AND, then prefix OR until one keeps a hit. Without a query (`None`
-    /// or blank), lists records newest first: continuity records straight from their tables,
-    /// diary, notes and friend profiles from the index. `keep` sees each hit's provenance before
-    /// truncation to `options.limit` (its snippet is filled afterwards), and a hit whose
-    /// canonical record is gone or unreadable is dropped. Call [`ArcStore::sync_memory_index`]
-    /// first when ranked recall should see the latest writes.
+    /// With a query, picks `memory_fts` matches by BM25 relevance with a recency boost, trying
+    /// exact AND, then prefix AND, then prefix OR until one keeps a hit. Matches on every word are
+    /// one subject: its newest entry always gets a place, they come newest first, and older days
+    /// carry `newer_entry`. Without a query (`None` or blank), lists records newest first:
+    /// continuity records straight from their tables, diary, notes and friend profiles from the
+    /// index. `keep` sees each hit's provenance before truncation to `options.limit`, and a hit
+    /// whose canonical record is gone or unreadable is dropped. Call
+    /// [`ArcStore::sync_memory_index`] first when ranked recall should see the latest writes.
     pub fn recall_memory(
         &self,
         query: Option<&str>,

@@ -185,6 +185,49 @@ fn tools_skills_fs_search_and_in_process_subagent_work_end_to_end() {
         .unwrap();
     let hits = daemon.search("Ada");
     assert_eq!(hits["matches"].as_array().unwrap().len(), 1);
+    // Newest first, so the 50-hit cap drops the oldest; a line in an undated note keeps its age.
+    let record = root.join("desk/_record");
+    std::fs::create_dir_all(record.join("notes")).unwrap();
+    std::fs::write(
+        record.join("diary/2026-01-20.md"),
+        "Gatefold is in review\n".repeat(60),
+    )
+    .unwrap();
+    std::fs::write(
+        record.join("diary/2026-01-21.md"),
+        "watching Gatefold's review\nGatefold is live\n",
+    )
+    .unwrap();
+    std::fs::write(
+        record.join("notes/friend-ada.md"),
+        "- 2026-01-22: Ada likes tea\n- asked about Gatefold\n- 2026-01-23: Ada is away\n",
+    )
+    .unwrap();
+    std::fs::write(
+        record.join("diary/facts.jsonl"),
+        "{\"text\":\"Gatefold began\",\"createdAt\":\"2025-03-01T00:00:00Z\"}\n",
+    )
+    .unwrap();
+    assert_eq!(
+        daemon.search("Gatefold began")["matches"][0]["date"],
+        "2025-03-01"
+    );
+    let dated = daemon.search("gatefold");
+    let shown: Vec<_> = dated["matches"].as_array().unwrap().iter().collect();
+    assert_eq!((shown.len(), &dated["truncated"]), (50, &json!(true)));
+    let top: Vec<_> = shown[..4]
+        .iter()
+        .map(|m| (&m["date"], &m["snippet"]))
+        .collect();
+    assert_eq!(
+        json!(top),
+        json!([
+            ["2026-01-22", "- asked about Gatefold"],
+            ["2026-01-21", "Gatefold is live"],
+            ["2026-01-21", "watching Gatefold's review"],
+            ["2026-01-20", "Gatefold is in review"]
+        ])
+    );
     let arc_hits = daemon.search("Follow up");
     assert_eq!(arc_hits["matches"].as_array().unwrap().len(), 1);
 

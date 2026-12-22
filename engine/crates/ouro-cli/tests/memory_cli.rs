@@ -314,7 +314,7 @@ fn memory_search_ranks_cites_and_redacts_as_recall_memory_does() {
     assert_eq!(v["target"], json!({"kind": "agent", "id": "mem-agent"}));
     let data = &v["data"];
     assert_eq!(data["query"], "coffee order");
-    assert_eq!(data["order"], "relevance");
+    assert_eq!(data["order"], "newest first");
     assert_eq!(data["db_present"], true);
     assert_eq!(data["limit"], 10);
     let hits = data["hits"].as_array().unwrap();
@@ -347,12 +347,12 @@ fn memory_search_ranks_cites_and_redacts_as_recall_memory_does() {
     assert_eq!(
         lines[0],
         format!(
-            "{} memories match `coffee order`, most relevant first:",
+            "{} memories match `coffee order`, newest first:",
             hits.len()
         )
     );
     assert!(
-        lines.contains(&"  [episode:ep-coffee 2026-12-01] Jordan settled the coffee order; the vendor key [REDACTED:anthropic] was pasted by mistake"),
+        lines.contains(&"  [episode:ep-coffee 2026-12-01] Jordan settled the coffee order; the vendor key [REDACTED:anthropic] was pasted by mistake (newer entry: 2026-12-02)"),
         "{}",
         text.stdout
     );

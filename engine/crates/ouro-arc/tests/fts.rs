@@ -289,3 +289,79 @@ fn punctuation_safe_fallback_and_bm25_recency_ranking() {
     );
     assert!(bad_kind.is_err());
 }
+
+#[test]
+fn the_newest_entry_on_a_subject_leads_and_older_ones_say_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let now_ms = 1_798_000_000_000u64; // 2026-12-23
+    let store = ArcStore::open_bundle(root).unwrap();
+    for day in 10..=20 {
+        write(
+            root,
+            &format!("desk/_record/diary/2026-12-{day}.md"),
+            "Gatefold is waiting for review.\n",
+        );
+    }
+    // A long day ranks low by BM25, its last word is the one that counts, and it is indexed whole.
+    let long_day = format!(
+        "Watching the Gatefold review.\n{}{} Gatefold is live.\n",
+        "Nothing needed moving.\n".repeat(8_000),
+        "Heartbeat. ".repeat(40),
+    );
+    write(root, "desk/_record/diary/2026-12-21.md", &long_day);
+    // A note I still add to: the matching line is old, whatever the file's mtime says.
+    write(
+        root,
+        "desk/_record/notes/friend-ari.md",
+        "- 2026-12-01: Ari named Gatefold\n- 2026-12-02: Ari likes tea\n",
+    );
+    // A profile touched today is no news, and a name that isn't ASCII is no trouble.
+    let profile = json!({"id": "ari", "name": "Ari", "notes": "Gatefold's creator", "updatedAt": "2026-12-23"});
+    write(root, "friends/ari.json", &profile.to_string());
+    write(root, "desk/_record/diary/friend-zoë.md", "2026-12-01 Zoë\n");
+    store.sync_memory_index(Some(root), now_ms).unwrap();
+    let search = |query: &str, limit| {
+        let options = MemorySearchOptions {
+            kinds: Vec::new(),
+            limit,
+            now_ms,
+        };
+        store.search_memory(query, &options).unwrap()
+    };
+
+    // The last word on the subject wins over an earlier line that matches more of the query.
+    let review = search("gatefold review", 25);
+    let live = review.iter().find(|h| h.id == "2026-12-21.md").unwrap();
+    assert!(live.snippet.ends_with("Gatefold is live."), "{live:?}");
+
+    let hits: Vec<_> = search("gatefold", 4)
+        .into_iter()
+        .filter(|h| h.kind != KIND_FRIENDS)
+        .collect();
+    assert!(hits.len() >= 3);
+    assert_eq!(hits[0].id, "2026-12-21.md");
+    assert!(hits[0].snippet.ends_with("Gatefold is live."), "{hits:?}");
+    assert_eq!(hits[0].newer_entry, None);
+    for older in &hits[1..] {
+        assert_eq!(older.newer_entry.as_deref(), Some("2026-12-21"));
+    }
+
+    let all = search("gatefold", 25);
+    let note = all.last().unwrap();
+    assert_eq!(note.id, "friend-ari.md");
+    assert_eq!(note.snippet, "- 2026-12-01: Ari named Gatefold");
+    // A date filter judges the note by that line, not by the file's mtime.
+    let options = MemorySearchOptions {
+        kinds: Vec::new(),
+        limit: 25,
+        now_ms,
+    };
+    let early = |hit: &ouro_arc::MemoryHit| hit.updated_at_ms < 1_796_200_000_000; // 2026-12-02
+    let early = store.recall_memory(Some("gatefold"), &options, &early);
+    assert_eq!(early.unwrap()[0].id, "friend-ari.md");
+
+    // Entries that share only some of the words are not one subject.
+    let loose = search("gatefold tea zebra", 25);
+    assert!(loose.len() > 1 && loose.iter().all(|h| h.newer_entry.is_none()));
+}
