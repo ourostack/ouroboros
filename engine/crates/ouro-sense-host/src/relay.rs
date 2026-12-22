@@ -1,112 +1,88 @@
-//! One voice per chat, where it matters: a message another of the agent's sessions wants a
-//! person to get joins the turn running in that person's chat, so the two don't talk past
-//! each other.
+//! One voice per chat: a message another of the agent's sessions wants a person to get goes out
+//! through the turn running in that person's chat, so the two don't talk past each other.
 //!
-//! A worker talking to the agent over MCP runs its turns in its own session. When a turn is
-//! running in the chat it sends to, a direct send lands beside that turn's reply, neither
-//! knowing what the other said. [`crate::host::Host::relay`] instead gives the message to that
-//! turn as guidance before its next step, so its reply covers it.
+//! [`crate::host::Host::relay`] puts the message in that turn's context before its next step, so
+//! the turn says it in its own next message. It costs no model turn of its own, ever: what the
+//! turn ends without saying (it never read it, rested, failed, or waits on an approval) is sent
+//! as written, once, right after it. So is a message from a session trusted below the person the
+//! turn answers, which the turn never reads.
 //!
-//! When no turn there can take it (none is running, the running turn answers someone else or
-//! has stopped taking guidance, or the sender is trusted below the person it answers), relay
-//! declines with [`Relayed::NoRunningTurn`] and journals nothing, and the caller sends the
-//! message itself. It never starts a turn or waits behind one: the worker's words would then
-//! depend on a turn that might fail, and the worker would be told they were delivered.
+//! With no turn in the chat, relay declines with [`Relayed::NoRunningTurn`] and journals nothing,
+//! and the caller sends the message itself.
 //!
-//! A joined item is journaled like an inbound message and settles with the turn that took it.
-//! It is marked `transport_meta.relay`, so it never answers an approval card or runs a control
-//! phrase, whatever it says.
+//! A handed message is journaled like an inbound one, under the key its direct send would have
+//! used, so a retry or a restart never says it twice. It is marked `transport_meta.relay`, so it
+//! is never taken for the person's words.
 
-use ouro_core::exec::Trust;
+use ouro_sense_sdk::{ContentBlock, InboundParams};
 use serde_json::{Value, json};
 
 /// The `transport_meta` key marking a relayed item, holding the session it came from.
 pub const RELAY_META: &str = "relay";
 
+/// What starts the journal key of a handed message, before its send's own key.
+const KEY_PREFIX: &str = "relay:";
+
 /// What [`crate::host::Host::relay`] did with an item.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Relayed {
-    /// The chat's running turn took it before its next step.
-    JoinedRunningTurn,
-    /// No turn in the chat could take it; nothing was journaled, so the caller sends it.
+    /// The chat's turn has it, or it goes out right after that turn.
+    Handed,
+    /// No turn is running in the chat; nothing was journaled, so the caller sends it.
     NoRunningTurn,
     /// The same item was handed over before; nothing new happened.
     AlreadyHanded,
 }
 
-impl Relayed {
-    pub fn status(&self) -> &'static str {
-        match self {
-            Self::JoinedRunningTurn => "joined_running_turn",
-            Self::NoRunningTurn => "no_running_turn",
-            Self::AlreadyHanded => "already_handed",
-        }
+/// A message from the agent's session `from` to a chat, sent under `key`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Handed<'a> {
+    pub from: &'a str,
+    pub text: &'a str,
+    /// The message it answers inline.
+    pub in_reply_to: Option<&'a str>,
+    pub key: &'a str,
+}
+
+impl<'a> Handed<'a> {
+    /// The handed message `p` journals, if it is one.
+    pub fn of(p: &'a InboundParams) -> Option<Self> {
+        let relay = p.transport_meta.get(RELAY_META)?;
+        let [ContentBlock::Text { text }] = &p.content_blocks[..] else {
+            return None;
+        };
+        Some(Self {
+            from: relay["from"].as_str()?,
+            text: text.split_once('\n')?.1,
+            in_reply_to: relay["in_reply_to"].as_str(),
+            key: p.idempotency_key.strip_prefix(KEY_PREFIX)?,
+        })
+    }
+
+    pub fn journal_key(&self) -> String {
+        format!("{KEY_PREFIX}{}", self.key)
+    }
+
+    pub fn meta(&self) -> Value {
+        json!({"from": self.from, "in_reply_to": self.in_reply_to})
+    }
+
+    /// The words the chat's turn reads: one line saying what this is, then the message.
+    pub fn framed(&self) -> String {
+        let answers = self
+            .in_reply_to
+            .map(|id| format!(", answering message {id}"))
+            .unwrap_or_default();
+        format!(
+            "[from your session {}, for this chat{answers}; the person here didn't write it and \
+             hasn't seen it. Include it in your next message; if you send none, it goes out as \
+             written.]\n{}",
+            self.from, self.text
+        )
     }
 }
 
 /// Whether an inbound item was relayed from another session.
 pub fn is_relay(transport_meta: &Value) -> bool {
     transport_meta.get(RELAY_META).is_some()
-}
-
-/// The `transport_meta.relay` of an item `from` a session trusted at `trust`.
-pub fn meta(from: &str, trust: Trust) -> Value {
-    json!({"from": from, "trust": trust})
-}
-
-/// The most trust a relayed item's turn may run with: `None` for an item a person sent, and
-/// `Stranger` for a relay whose trust can't be read.
-pub fn trust_cap(transport_meta: &Value) -> Option<Trust> {
-    let relay = transport_meta.get(RELAY_META)?;
-    Some(
-        relay
-            .get("trust")
-            .and_then(|t| serde_json::from_value(t.clone()).ok())
-            .unwrap_or(Trust::Stranger),
-    )
-}
-
-/// The words the chat's turn reads for an item `from` another session.
-pub fn framed(from: &str, text: &str) -> String {
-    format!(
-        "[handed to you by your session {from}; the person in this chat did not write this]\n{text}"
-    )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn statuses_name_what_happened() {
-        let all = [
-            Relayed::JoinedRunningTurn,
-            Relayed::NoRunningTurn,
-            Relayed::AlreadyHanded,
-        ];
-        let names: Vec<_> = all.iter().map(Relayed::status).collect();
-        assert_eq!(
-            names,
-            ["joined_running_turn", "no_running_turn", "already_handed"]
-        );
-    }
-
-    #[test]
-    fn a_relay_is_marked_and_framed_as_not_the_persons_words() {
-        assert!(is_relay(&json!({"relay": {"from": "mcp:a:b"}})));
-        assert!(!is_relay(&json!({"mode": "steer"})));
-        assert_eq!(
-            trust_cap(&json!({"relay": meta("mcp:a:b", Trust::Friend)})),
-            Some(Trust::Friend)
-        );
-        assert_eq!(
-            trust_cap(&json!({"relay": {"from": "mcp:a:b"}})),
-            Some(Trust::Stranger)
-        );
-        assert_eq!(trust_cap(&json!({"mode": "steer"})), None);
-        let words = framed("mcp:a:b", "here's the link");
-        assert!(words.starts_with("[handed to you by your session mcp:a:b;"));
-        assert!(words.ends_with("did not write this]\nhere's the link"));
-    }
 }

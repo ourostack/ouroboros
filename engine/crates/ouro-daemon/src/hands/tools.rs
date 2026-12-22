@@ -58,7 +58,7 @@ use ouro_sandbox::{Sandbox, SandboxSpec};
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use ouro_sense_host::host::Host;
 use ouro_sense_host::media::{OutboundFile, OutboundMedia};
-use ouro_sense_host::relay::Relayed;
+use ouro_sense_host::relay::{Handed, Relayed};
 use ouro_sense_host::steer::ActiveTurn;
 use ouro_sense_sdk::{ActionName, ActionStatus};
 use serde_json::{Value, json};
@@ -135,9 +135,6 @@ fn required_str<'v>(input: &'v Value, key: &str) -> Result<&'v str, String> {
 
 /// Most files one `send_message` call attaches.
 const MAX_ATTACHMENTS: usize = 10;
-/// Sessions a worker talks to the agent in over MCP (`mcp:<who>:<key>`, see `ouro-cli`'s
-/// `serve_v1`). Their messages to a chat join the turn running there, if any (see `Host::relay`).
-const WORKER_SESSION_PREFIX: &str = "mcp:";
 
 fn trust_label(trust: Trust) -> &'static str {
     match trust {
@@ -657,30 +654,6 @@ impl DaemonTools {
             text,
             &attachments,
         );
-        // One voice per chat: a worker's message to a chat where a turn is running joins that
-        // turn rather than landing beside its reply. With no turn there to take it, it is sent
-        // directly below, never left to a turn that might fail. Files can't be handed over, so
-        // a message with files is always sent directly.
-        if ctx.session_id.starts_with(WORKER_SESSION_PREFIX) && attachments.is_empty() {
-            let relayed = host.relay(
-                sense,
-                conversation_id,
-                text,
-                &ctx.session_id,
-                ctx.trust,
-                &idempotency_key,
-            )?;
-            if relayed != Relayed::NoRunningTurn {
-                return Ok(json!({
-                    "handed": true,
-                    "sense": sense,
-                    "conversation_id": conversation_id,
-                    "status": relayed.status(),
-                    "note": "not sent separately: the turn running in this chat took it as guidance for its reply",
-                })
-                .to_string());
-            }
-        }
         // Another agent also gets what this turn ran before it wrote; a retry, what went first.
         let ran = (self.steering.as_ref())
             .filter(|_| sense == receipts::PEERS)
@@ -691,6 +664,34 @@ impl DaemonTools {
             .and_then(|sent| sent.payload["text"].as_str().map(str::to_string))
             .or_else(|| ran.as_ref().map(|ran| receipts::with(text, ran)));
         let goes = goes.as_deref().unwrap_or(text);
+        // One voice per chat: a message from any other session goes out through the turn running
+        // there (see `Host::relay`). Files can't be handed over, so those are sent directly.
+        if attachments.is_empty() {
+            let handed = Handed {
+                from: &ctx.session_id,
+                text: goes,
+                in_reply_to: to.in_reply_to,
+                key: &idempotency_key,
+            };
+            let note = match host.relay(sense, conversation_id, &handed, ctx.trust)? {
+                Relayed::NoRunningTurn => None,
+                Relayed::Handed => Some(
+                    "the turn running in this chat says it, or it goes out as written right after; don't resend it",
+                ),
+                Relayed::AlreadyHanded => {
+                    Some("already handed over by this same call; don't resend it")
+                }
+            };
+            if let Some(note) = note {
+                return Ok(json!({
+                    "handed": true,
+                    "sense": sense,
+                    "conversation_id": conversation_id,
+                    "note": note,
+                })
+                .to_string());
+            }
+        }
         let sent = self
             .recorder()
             .send_through(&host, &idempotency_key, Some(&ctx.session_id), |host| {
@@ -718,6 +719,9 @@ impl DaemonTools {
                     error
                 }
             })?;
+        if sent.record == SessionRecord::SkippedCurrentSession && !text.trim().is_empty() {
+            host.turn_wrote(&ctx.session_id);
+        }
         let mut receipt = sent.receipt(sense, conversation_id);
         if let Some((_, ran)) = goes.split_once(receipts::RAN_MARK) {
             receipt["they_see_you_ran"] = json!(ran.trim_end_matches(']'));
@@ -1312,7 +1316,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "send_message",
-                "Send a message to a conversation through a connected sense. Files go before the text, by absolute path: images, PDF, plain text, audio or MP4, up to 25 MiB each and 10 per message, on a sense that sends files. With `in_reply_to` it answers one earlier message inline. In the chat you are answering it replaces your final text, so send the answer with it. The same text to the same chat within 10 minutes is refused. From a worker's session (`mcp:`), a text to a chat with a running turn goes to that turn, and the receipt says `handed`; otherwise the receipt gives `message_id` and the files sent.",
+                "Send a message to a conversation through a connected sense. Files go before the text, by absolute path: images, PDF, plain text, audio or MP4, up to 25 MiB each and 10 per message, on a sense that sends files. With `in_reply_to` it answers one earlier message inline. In the chat you are answering it replaces your final text, so send the answer with it. The same text to the same chat within 10 minutes is refused. From another session, text alone to a chat with a running turn goes out in or right after that turn (receipt `handed`); otherwise the receipt has `message_id` and the files sent.",
                 json!({
                     "type": "object",
                     "required": ["sense", "conversation_id"],
