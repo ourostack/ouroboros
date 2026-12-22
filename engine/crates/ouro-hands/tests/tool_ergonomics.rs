@@ -988,11 +988,9 @@ fn each_write_to_tacit_asks_whether_every_agent_needs_it_and_no_other_file_does(
             ),
         ];
         for said in said {
-            assert_eq!(
-                said.contains("does it apply to every agent?"),
-                asks,
-                "{said}"
-            );
+            for ask in ["does it apply to every agent?", "say until when"] {
+                assert_eq!(said.contains(ask), asks, "{said}");
+            }
         }
     }
 }

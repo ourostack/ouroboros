@@ -72,6 +72,16 @@ pub(crate) enum Keeper {
     Gone(String),
 }
 
+/// What a desk card's frontmatter gives for `name`, or nothing.
+pub(crate) fn card_field(card: &str, name: &str) -> String {
+    let lines = card.lines().skip(1).take_while(|l| l.trim_end() != "---");
+    let value = lines
+        .filter_map(|l| l.strip_prefix(name)?.strip_prefix(':'))
+        .next()
+        .unwrap_or_default();
+    value.trim().trim_matches(['\'', '"']).to_string()
+}
+
 /// Reads `kept_by`: a desk card as `track/slug`, archived or not, or the id of a scheduled task
 /// that sends to a chat, whose run counts only once the message is delivered.
 pub(crate) fn keeper(arc: &ArcStore, bundle_root: &Path, kept_by: &str) -> Keeper {
@@ -93,16 +103,11 @@ pub(crate) fn keeper(arc: &ArcStore, bundle_root: &Path, kept_by: &str) -> Keepe
         let Some(card) = card else {
             return gone("is not a card on any of my desks");
         };
-        let field = |name: &str| {
-            let lines = card.lines().skip(1).take_while(|l| l.trim_end() != "---");
-            let value = lines
-                .filter_map(|l| l.strip_prefix(name)?.strip_prefix(':'))
-                .next()
-                .unwrap_or_default();
-            value.trim().trim_matches(['\'', '"']).to_string()
-        };
-        return match field("status").as_str() {
-            "done" => Keeper::Done(format!("card {kept_by} done, updated {}", field("updated"))),
+        return match card_field(&card, "status").as_str() {
+            "done" => Keeper::Done(format!(
+                "card {kept_by} done, updated {}",
+                card_field(&card, "updated")
+            )),
             "cancelled" => gone("was cancelled"),
             _ => Keeper::Working,
         };

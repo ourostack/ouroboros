@@ -2,6 +2,7 @@
 
 pub(crate) mod fix;
 
+use crate::heart::notes::{self, Past};
 use crate::heart::obligations::{ASKED, PROMISE_KINDS, due_ms, unkept};
 use crate::proprioception::now_board::View;
 use ouro_arc::{
@@ -14,7 +15,7 @@ use ouro_sense_host::host::{OWED_ORIENT_AFTER_MS, OWED_WINDOW_MS};
 use ouro_sense_host::steer::ActiveTurn;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 const HOUR_MS: u64 = 60 * 60 * 1000;
@@ -36,6 +37,7 @@ pub(crate) fn shared_now(
             view.session,
             disk_of(view.bundle_root),
             model.cached_token_expiry_ms(),
+            &|| notes::past(view.arc, view.bundle_root, now_ms, &notes::on_github),
             now_ms,
         )
     });
@@ -179,26 +181,8 @@ impl Changes {
     }
 }
 
-/// The body reading for a caller without a provider attached. Quiet readings say “steady”.
-pub fn body_sense(
-    arc: &ArcStore,
-    bundle_root: &Path,
-    active: &[ActiveTurn],
-    current_session: &str,
-    disk: Option<Disk>,
-    now_ms: u64,
-) -> Option<String> {
-    Some(sense(
-        arc,
-        bundle_root,
-        active,
-        current_session,
-        disk,
-        None,
-        now_ms,
-    ))
-}
-
+/// What changed in the body since this session's last reading. Quiet readings say “steady”.
+#[allow(clippy::too_many_arguments)]
 fn sense(
     arc: &ArcStore,
     root: &Path,
@@ -206,13 +190,15 @@ fn sense(
     session: &str,
     disk: Option<Disk>,
     expires: Option<u64>,
+    past: &dyn Fn() -> Vec<Past>,
     now: u64,
 ) -> String {
-    read_body(arc, root, active, session, disk, expires, now).unwrap_or_else(|_| {
+    read_body(arc, root, active, session, disk, expires, past, now).unwrap_or_else(|_| {
         "body: incomplete — check unanswered turns and open promises with arc_query before resting.".into()
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_body(
     arc: &ArcStore,
     root: &Path,
@@ -220,6 +206,7 @@ fn read_body(
     session: &str,
     disk: Option<Disk>,
     expires: Option<u64>,
+    past: &dyn Fn() -> Vec<Past>,
     now: u64,
 ) -> ouro_arc::Result<String> {
     let running = active.iter().filter(|t| t.session_id != session).count()
@@ -258,6 +245,7 @@ fn read_body(
         chats,
         streaks,
         due,
+        past: if heartbeat { past() } else { Vec::new() },
         disk,
         expires,
         now,
@@ -275,6 +263,8 @@ struct Reading {
     streaks: Vec<fix::Streak>,
     /// When each promise is due, its kind and id, and why nothing is set to keep it.
     due: Vec<(u64, &'static str, String, Option<String>)>,
+    /// Notes past what they waited for.
+    past: Vec<Past>,
     disk: Option<Disk>,
     expires: Option<u64>,
     now: u64,
@@ -290,6 +280,7 @@ impl Reading {
             chats,
             streaks,
             due,
+            past,
             disk,
             expires,
             now,
@@ -386,6 +377,38 @@ impl Reading {
                 "follow up on {} open promise(s) in Now and arc_query: {ids}",
                 still_due.len()
             ));
+        }
+        // By its words, since a line's number moves when another is edited.
+        let mut told: BTreeMap<String, Vec<&Past>> = BTreeMap::new();
+        for p in &past {
+            let place = p.place.split(':').next().unwrap_or_default();
+            let tag = key(&["past", place, &p.what]);
+            told.entry(tag).or_default().push(p);
+        }
+        let (new, left): (Vec<_>, Vec<_>) =
+            told.into_iter().partition(|(tag, _)| fresh(tag.clone()));
+        let new: Vec<&Past> = new.into_iter().flat_map(|(_, p)| p).collect();
+        if !new.is_empty() {
+            let count = format!("{} note(s) to settle", new.len());
+            let list: String = new
+                .iter()
+                .map(|p| format!("\n  - {}", neutralize_turn_context_tags(&p.to_string())))
+                .collect();
+            let action = format!(
+                "{count} — rewrite or delete a psyche line, take a card's next step, keep or close a promise:{list}"
+            );
+            changes.add("past_note", new.len() as u64, count, action);
+        }
+        if !left.is_empty() {
+            let places: BTreeSet<&str> = left
+                .iter()
+                .flat_map(|(_, p)| p)
+                .map(|p| p.place.as_str())
+                .collect();
+            let places: Vec<&str> = places.into_iter().collect();
+            changes
+                .obligations
+                .push(format!("notes still to settle: {}", places.join(", ")));
         }
         if let Some(at) = expires.filter(|&at| at <= now.saturating_add(TOKEN_SOON_MS)) {
             let expired = at <= now;
@@ -518,6 +541,7 @@ mod tests {
                     total_bytes: 100,
                 }),
                 expiry,
+                &Vec::new,
                 now,
             )
         };
@@ -557,7 +581,18 @@ mod tests {
             arc.begin_side_effect(&attempt, at).unwrap();
             arc.recover_side_effects(at).unwrap();
         };
-        let read = |now| sense(&arc, dir.path(), &[], "habit:heartbeat", None, None, now);
+        let read = |now| {
+            sense(
+                &arc,
+                dir.path(),
+                &[],
+                "habit:heartbeat",
+                None,
+                None,
+                &Vec::new,
+                now,
+            )
+        };
         let day = 24 * HOUR_MS;
         blind("stale", 1);
         for now in [day + 2, day + 3] {
@@ -572,6 +607,31 @@ mod tests {
         read(day + 5);
         let body = read(day + 6);
         assert!(body.contains("1 unconfirmed sends in 24h"), "{body}");
+    }
+
+    #[test]
+    fn a_note_past_its_time_is_told_once_to_the_heartbeat_then_only_named_while_it_stands() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open_bundle(dir.path()).unwrap();
+        let read = |session: &str, line: u8| {
+            let note = || Past {
+                place: format!("psyche/TACIT.md:{line}"),
+                what: "\"until 2026-12-20\", which has passed".into(),
+                ago: None,
+            };
+            let past = || vec![note()];
+            sense(&arc, dir.path(), &[], session, None, None, &past, 1)
+        };
+        assert!(!read("habit:other", 5).contains("TACIT"));
+        let first = read("habit:heartbeat", 5);
+        assert!(
+            first.contains("\n  - psyche/TACIT.md:5: \"until 2026-12-20\", which has passed"),
+            "{first}"
+        );
+        assert_eq!(
+            read("habit:heartbeat", 4),
+            "body: steady — notes still to settle: psyche/TACIT.md:4"
+        );
     }
 
     #[test]
@@ -594,8 +654,7 @@ mod tests {
         arc.put_record("obligations", "p1", &promise).unwrap();
         let now = ouro_arc::parse_iso8601_utc_ms("2026-12-20T12:00:00Z").unwrap();
         let told = |session: &str| {
-            body_sense(&arc, dir.path(), &[], session, None, now)
-                .unwrap()
+            sense(&arc, dir.path(), &[], session, None, None, &Vec::new, now)
                 .contains("coming due: promise [p1] overdue")
         };
         // With no heartbeat to run, whichever habit runs hears it.
