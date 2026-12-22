@@ -10,6 +10,7 @@ use std::path::Path;
 pub const READER_SOCKET: &str = "/Users/Shared/bot.ouro.find-my.sock";
 
 /// The reader ends by itself at 55 seconds, its place in line included.
+#[cfg(unix)]
 const READER_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The place of the person with `handles` (phone numbers and emails), who may be shown as `name`:
