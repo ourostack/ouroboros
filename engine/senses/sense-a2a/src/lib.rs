@@ -36,7 +36,8 @@ pub use keystore::{
     A2AKeyStore, KeyStoreError, MemoryKeyStore, OsKeychainKeyStore, reject_plaintext_key_path,
 };
 pub use peers::{
-    board_file_in, board_for, bundle_state_dir, load_peers_file, peers_file_in, resolve_peers_file,
+    board_file_in, board_for, bundle_state_dir, load_peers_file, peers_file_in, publish_own_did,
+    resolve_peers_file,
 };
 pub use relay::{RelayClient, RelayConfig, RelayMessage};
 pub use seen::{FileSeenLedger, MemorySeenLedger, SEEN_RETENTION_MS, SeenLedger};
