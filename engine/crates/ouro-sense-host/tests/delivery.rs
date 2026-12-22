@@ -265,17 +265,11 @@ fn when_nothing_gets_through_the_agent_is_told_on_its_next_turn_there() {
     assert!(rig.host.wait_idle(T));
     let next = turns.lock().unwrap()[1].clone();
     assert!(
-        next.starts_with("[Ouro: your earlier reply here may not have fully arrived"),
+        next.contains("you replied, but it may not have arrived"),
         "{next}"
     );
-    assert!(
-        next.contains("connector unreachable: Network Error"),
-        "{next}"
-    );
-    assert!(
-        next.contains("It began: \"Here is the whole long answer"),
-        "{next}"
-    );
+    assert!(next.contains("> tell me"), "{next}");
+    assert!(!next.contains("[Ouro:"), "told one way: {next}");
     assert!(next.ends_with("hello?"), "{next}");
     // Told once.
     client.send_inbound(&dm("t3", "still there?")).unwrap();
@@ -284,12 +278,150 @@ fn when_nothing_gets_through_the_agent_is_told_on_its_next_turn_there() {
     client.shutdown();
 }
 
+/// A sense that restarts mid-turn leaves that turn's answer unconfirmed until it is resent. The
+/// turn and the message that joined it are answered all the same: neither runs again.
+#[test]
+fn a_turn_whose_answer_is_unconfirmed_is_over_and_so_are_the_messages_that_joined_it() {
+    let (began, start) = std::sync::mpsc::channel();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let wait = Mutex::new(wait);
+    let runner = FnRunner::new(move |req, _| {
+        began.send(()).unwrap();
+        wait.lock().unwrap().recv().unwrap();
+        assert_eq!(req.cancel.take_steering(), ["and this"]);
+        TurnReply::Text(ANSWER.into())
+    });
+    let rig = rig_with(runner, |_| {});
+    // It may have sent the answer: it says neither yes nor no.
+    let lost = Scripted::new(|_, _| Err(RpcError::new(code::INTERNAL_ERROR, "closed")));
+    let client = connect_scripted(&rig, lost);
+    client.send_inbound(&dm("t1", "review this")).unwrap();
+    start.recv_timeout(T).unwrap();
+    client.send_inbound(&dm("t2", "and this")).unwrap();
+    go.send(()).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(attempted(&rig), 1, "the answer waits to be resent");
+    for key in ["chat:chat-dm:t1", "chat:chat-dm:t2"] {
+        let turn = rig.store.turn_attempt(key).unwrap().unwrap();
+        assert_eq!(turn.status, TurnStatus::Completed, "{key}");
+    }
+    client.shutdown();
+
+    let turns = Arc::new(Mutex::new(Vec::new()));
+    let rig = reopen(rig, streaming_runner(turns.clone()));
+    let sense = Scripted::new(|_, _| Ok(()));
+    let client = connect_scripted(&rig, sense.clone());
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(sense.whole(OutboundKind::Message), 1, "resent once");
+    assert_eq!(attempted(&rig), 0);
+    assert!(turns.lock().unwrap().is_empty(), "and never answered again");
+    client.shutdown();
+}
+
+/// A crash mid-send on a sense that can't tell a resend from a new message. The answer is never
+/// resent. The agent is woken once to decide, though the first restart finds it paused, and
+/// nothing about it is held in memory.
+#[test]
+fn an_answer_a_crash_left_unconfirmable_wakes_the_agent_once_however_often_it_restarts() {
+    let turns: Arc<Mutex<Vec<String>>> = Arc::default();
+    let mut rig = rig_with(streaming_runner(Arc::default()), |c| {
+        c.senses[0].idempotent_outbound = false;
+    });
+    let lost = Scripted::new(|_, _| Err(RpcError::new(code::INTERNAL_ERROR, "closed")));
+    let client = connect_scripted(&rig, lost);
+    client.send_inbound(&dm("t1", "is it safe?")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(attempted(&rig), 1);
+    client.shutdown();
+
+    for (paused, woken) in [(true, 0), (false, 1), (false, 1)] {
+        rig.store.set_flag("paused", paused, now_ms()).unwrap();
+        rig = reopen(rig, streaming_runner(turns.clone()));
+        let client = connect_scripted(&rig, Scripted::new(|_, _| Ok(())));
+        assert!(rig.host.wait_idle(T));
+        assert_eq!(turns.lock().unwrap().len(), woken, "paused: {paused}");
+        client.shutdown();
+    }
+    let brief = turns.lock().unwrap()[0].clone();
+    assert!(
+        brief.contains("(you replied, but it may not have arrived; if it still matters, say it again):\n  > is it safe?"),
+        "{brief}"
+    );
+    let first = rig.store.get_side_effect("out:chat:chat-dm:t1:1").unwrap();
+    assert_eq!(
+        first.unwrap().status,
+        SideEffectStatus::Unknown,
+        "never resent"
+    );
+}
+
+/// The same, for a message with another added while the agent worked. The crash comes after the
+/// turn closed, or with its reply still on the way out.
+#[test]
+fn a_lost_answer_wakes_the_agent_once_for_its_message_and_the_one_added_to_it() {
+    for mid_send in [false, true] {
+        let (began, start) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let runner = FnRunner::new(move |req, _| {
+            began.send(()).unwrap();
+            wait.lock().unwrap().recv().unwrap();
+            assert_eq!(req.cancel.take_steering(), ["and the dog?"]);
+            TurnReply::Text(ANSWER.into())
+        });
+        let mut rig = rig_with(runner, |c| c.senses[0].idempotent_outbound = false);
+        let (sending, sent) = std::sync::mpsc::channel();
+        let (end, ended) = std::sync::mpsc::channel::<()>();
+        let ended = Mutex::new(ended);
+        let lost = Scripted::new(move |_, _| {
+            sending.send(()).unwrap();
+            if mid_send {
+                let _ = ended.lock().unwrap().recv();
+            }
+            Err(RpcError::new(code::INTERNAL_ERROR, "closed"))
+        });
+        let before = connect_scripted(&rig, lost);
+        // Dropped before the client, so a failed assertion never waits on the held send.
+        let end = end;
+        before.send_inbound(&dm("t1", "is it safe?")).unwrap();
+        start.recv_timeout(T).unwrap();
+        before.send_inbound(&dm("t2", "and the dog?")).unwrap();
+        go.send(()).unwrap();
+        sent.recv_timeout(T).unwrap();
+        // The host whose reply is still on its way out is left as it is: only what it stored
+        // reaches the next one.
+        let died = rig.host.clone();
+        if !mid_send {
+            assert!(died.wait_idle(T));
+            before.shutdown();
+        }
+
+        let turns: Arc<Mutex<Vec<String>>> = Arc::default();
+        for _ in 0..2 {
+            rig = reopen(rig, streaming_runner(turns.clone()));
+            let client = connect_scripted(&rig, Scripted::new(|_, _| Ok(())));
+            assert!(rig.host.wait_idle(T));
+            client.shutdown();
+        }
+        let turns = turns.lock().unwrap();
+        assert_eq!(turns.len(), 1, "mid send: {mid_send}: {turns:#?}");
+        for asked in ["> is it safe?", "> and the dog?"] {
+            assert!(turns[0].contains(asked), "{asked}: {}", turns[0]);
+        }
+        drop(end);
+    }
+}
+
 /// Journals an answer as `attempted` at `at_ms`, as a send that timed out leaves it.
 fn stuck_answer(rig: &Rig, key: &str, at_ms: u64) {
     stuck_on(rig, "chat-dm", key, at_ms);
 }
 
 fn stuck_on(rig: &Rig, transport: &str, key: &str, at_ms: u64) {
+    stuck_sending(rig, transport, key, at_ms, true);
+}
+
+fn stuck_sending(rig: &Rig, transport: &str, key: &str, at_ms: u64, supports_idempotency: bool) {
     use sha2::{Digest, Sha256};
     let payload = serde_json::to_value(OutboundParams {
         in_reply_to: None,
@@ -318,7 +450,7 @@ fn stuck_on(rig: &Rig, transport: &str, key: &str, at_ms: u64) {
                 idempotency_key: key,
                 action: method::OUTBOUND,
                 digest: &digest,
-                supports_idempotency: true,
+                supports_idempotency,
                 can_reconcile: false,
             },
             &payload,

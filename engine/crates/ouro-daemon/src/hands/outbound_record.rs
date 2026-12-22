@@ -34,7 +34,7 @@ use crate::{
     SessionLocks, load_session_history_authoritative, lock_for_session, sanitize,
     session_history_path, write_session_history_raw,
 };
-use ouro_arc::{ArcStore, OutboundHistoryCommit};
+use ouro_arc::{ArcStore, Moment, OutboundHistoryCommit};
 use ouro_core::{Clock, ContentBlock, Message, OsRng, Role, random_hex};
 use ouro_mind::prompt::neutralize_turn_context_tags;
 use ouro_sense_host::host::Host;
@@ -124,6 +124,38 @@ pub(crate) const NOTE_PREFIX: &str = "[from your own session ";
 /// The agent's message a recorded send leaves in its conversation.
 pub fn recorded_text(via: &str, text: &str) -> String {
     format!("[you sent this via {via}] {text}")
+}
+
+/// The words a turn reads for a note, as its history keeps them.
+fn note_text(from: &str, at_ms: u64, guidance: &str) -> String {
+    let at = crate::format_utc_iso8601(at_ms);
+    neutralize_turn_context_tags(&format!("{NOTE_PREFIX}{from} at {at}] {guidance}")).into_owned()
+}
+
+/// Whether `session` has read the note `steer`, which came from `from`: the agent has spoken
+/// since it entered the history, or it has left both the queue and the history.
+pub(crate) fn note_read(
+    bundle_root: &Path,
+    arc: &ArcStore,
+    from: &str,
+    steer: &Moment,
+) -> Result<bool, String> {
+    // The queue first: a note leaves it only once the history holds it.
+    let queued = load_pending(bundle_root, &steer.session)?
+        .iter()
+        .any(|(_, record)| record.delivery_id == steer.key);
+    let path = session_history_path(bundle_root, &steer.session);
+    let history = load_session_history_authoritative(arc, &steer.session, &path)?.messages;
+    let text = note_text(from, steer.at_ms, &steer.text);
+    let after = (0..history.len())
+        .rev()
+        .find(|i| holds_guidance(&history[*i..=*i], &text));
+    Ok(match after {
+        Some(at) => history[at..]
+            .iter()
+            .any(|m| m.role == Role::Assistant && !m.proactive_outbound),
+        None => !queued,
+    })
 }
 
 /// The guidance a turn running in the conversation gets for a send, written as the turn's history
@@ -320,26 +352,29 @@ impl OutboundRecorder {
         })
     }
 
-    /// Leaves `guidance` from the agent's session `from` for `session`, and returns the words its
-    /// turn reads with how they were kept: `Recorded` in its history for its next turn, or
+    /// Leaves `guidance` from the agent's session `from` for `session`, and returns its id, the
+    /// words its turn reads and how they were kept: `Recorded` in its history for its next turn, or
     /// `Deferred` while a turn holds the session, which the caller then hands them to. Words that
     /// turn never takes are appended when it ends.
-    pub fn note(&self, session: &str, from: &str, guidance: &str) -> (String, SessionRecord) {
-        let sent_at_ms = self.clock.now_ms();
-        let at = crate::format_utc_iso8601(sent_at_ms);
-        let text =
-            neutralize_turn_context_tags(&format!("{NOTE_PREFIX}{from} at {at}] {guidance}"))
-                .into_owned();
+    pub fn note(
+        &self,
+        session: &str,
+        from: &str,
+        guidance: &str,
+        sent_at_ms: u64,
+    ) -> (String, String, SessionRecord) {
+        let text = note_text(from, sent_at_ms, guidance);
+        let id = format!("note:{from}:{}", random_hex(&OsRng, 8));
         let record = self.keep(PendingRecord {
             session: session.to_string(),
-            delivery_id: format!("note:{from}:{}", random_hex(&OsRng, 8)),
+            delivery_id: id.clone(),
             via: self.via.clone(),
             text: text.clone(),
             sent_at_ms,
             guidance: Some(text.clone()),
             note: true,
         });
-        (text, record)
+        (id, text, record)
     }
 
     fn keep(&self, pending: PendingRecord) -> SessionRecord {

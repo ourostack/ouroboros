@@ -63,6 +63,22 @@ fn start_token(info: &ProcInfo) -> u64 {
     info.start_token & ((1 << 53) - 1)
 }
 
+/// This process, as the record of work it runs names it: its `boot` id, `owner_pid` and
+/// `owner_start`.
+pub(crate) fn owner() -> Value {
+    json!({
+        "boot": boot_id(),
+        "owner_pid": std::process::id(),
+        "owner_start": own_process().map_or(0, start_token),
+    })
+}
+
+/// Whether another process ran the work that names `owner` and is gone for certain. Work that
+/// names no owner is from before owners were saved, so from an earlier run.
+pub(crate) fn owner_stopped(owner: &Value) -> bool {
+    owner["boot"].as_str() != Some(boot_id()) && owner_gone(owner, true)
+}
+
 /// Whether the process that ran a `running` child is gone for certain, so no result will ever
 /// come for it: this process when it no longer holds it ([`ChildRegistry::interrupt_unheld`]
 /// still checks), a pid no live process has, or a pid a later process now has. `legacy` is the
@@ -164,12 +180,7 @@ impl ChildRegistry {
         if let Some(fields) = record.as_object_mut() {
             fields.insert("parent_session".into(), json!(session));
             fields.insert("state".into(), json!("running"));
-            fields.insert("boot".into(), json!(boot_id()));
-            fields.insert("owner_pid".into(), json!(std::process::id()));
-            fields.insert(
-                "owner_start".into(),
-                json!(own_process().map_or(0, start_token)),
-            );
+            fields.extend(owner().as_object().cloned().unwrap_or_default());
         }
         {
             let mut children = self.lock();

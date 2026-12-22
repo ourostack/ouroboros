@@ -537,7 +537,7 @@ impl V1Driver for V1Link {
                     reason.clone(),
                     if state == "not-running" {
                         format!(
-                            "fix: start it with `ouro-v2 up --agent {}` (or restart the service that \
+                            "fix: start it with `ouro-v2 up --bundle ~/AgentBundles/{}.ouro` (or restart the service that \
                              runs it); until then the conversation tools answer daemon-not-running",
                             self.agent
                         )
@@ -1033,7 +1033,11 @@ mod tests {
             "{}",
             status.text
         );
-        assert!(status.text.contains("ouro-v2 up --agent keeper"));
+        assert!(
+            status
+                .text
+                .contains("ouro-v2 up --bundle ~/AgentBundles/keeper.ouro")
+        );
         assert_eq!(status.data["daemon"]["running"], false);
 
         // A peer that reset the connection while we read the reply may have acted on the turn.

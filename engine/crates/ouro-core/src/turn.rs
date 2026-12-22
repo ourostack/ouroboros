@@ -146,9 +146,9 @@ type News<'a> = &'a mut dyn FnMut() -> Vec<String>;
 pub struct TurnObserver<'a> {
     /// Receives assistant text as it streams.
     pub on_delta: Option<OnDelta<'a>>,
-    /// Receives the whole history each time the turn adds a complete step to it: tool results,
-    /// delivered guidance, a continuation request, or the final reply. It runs before the next
-    /// provider request, so a host that saves history here loses at most the step in flight.
+    /// Receives the whole history each time the turn adds to it: tool calls about to run, their
+    /// results, delivered guidance, a continuation request, or the final reply. A host that saves
+    /// history here knows, after a crash, which calls may have run without a result.
     pub on_step_complete: Option<OnStep<'a>>,
     /// Asked before each model step for what the turn should know that happened since the last
     /// one. It joins the history with the step's results; it never skips a tool call or waits.
@@ -5868,6 +5868,10 @@ fn drive(
         {
             last_word_ms = Some(deps.clock.now_ms());
         }
+        // Saved before any call runs. A resumed approval saves under its own fence instead.
+        if dctx.ownership_fence.is_none() {
+            commit_step(history, dctx.observer, dctx.commit_history, None)?;
+        }
         let assistant_message_index = history.len() - 1;
         let assistant_message_id = history.last().and_then(|m| m.id.as_deref());
         let batch = CallBatch {
@@ -5916,15 +5920,11 @@ fn drive(
                 )?;
             }
             Step::Suspended(cp, succ_generation) => {
+                // A top-level turn saved the tool-call message before the batch ran. When resuming
+                // a predecessor under an ownership fence, the caller commits under a
+                // dual-checkpoint heartbeat covering BOTH predecessor A and held successor B
+                // before atomically retiring A and clearing B's `pending_hold`.
                 dctx.suspended_successor_generation = succ_generation;
-                // When suspending from a top-level turn (no predecessor fence), flush the
-                // assistant tool-call message to history now. When resuming a predecessor under
-                // an ownership fence, the caller commits under a dual-checkpoint heartbeat
-                // covering BOTH predecessor A and held successor B before atomically retiring A
-                // and clearing B's `pending_hold`.
-                if dctx.ownership_fence.is_none() {
-                    commit_step(history, dctx.observer, dctx.commit_history, None)?;
-                }
                 return Ok(TurnOutcome::AwaitingApproval(cp));
             }
             Step::Broken(reason, results) => {
@@ -5961,6 +5961,29 @@ fn drive(
             Step::OwnershipLost(err) => return Err(err),
         }
     }
+}
+
+/// The reply a saved turn ended with ([`crate::SILENT_REPLY`] when it rested), or `None` when
+/// `turn`, the messages it added to history, stops before the end.
+pub fn finished_reply(turn: &[Message]) -> Option<String> {
+    let mut said = turn.iter().rev().filter(|m| !m.proactive_outbound);
+    let last = said.next()?;
+    if last.role == Role::User {
+        let calls = said.next()?.tool_uses();
+        let rested = matches!(calls[..], [(id, "rest", _)] if last.content.iter().any(|b| {
+            matches!(b, ContentBlock::ToolResult { tool_use_id, is_error: false, .. }
+                if tool_use_id == id)
+        }));
+        return rested.then(|| crate::SILENT_REPLY.into());
+    }
+    if last.has_tool_use() {
+        return None;
+    }
+    let mut reply = last.text();
+    while said.next().is_some_and(|m| m.text() == CONTINUE_PROMPT) {
+        reply.insert_str(0, &said.next()?.text());
+    }
+    Some(reply)
 }
 
 /// Whether a call in this batch delivered a message to the waiting person.

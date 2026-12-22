@@ -32,7 +32,8 @@ use crate::{
 };
 use ouro_arc::{
     ArcStore, DebouncedSnapshotExporter, HabitInput, HabitReceipt, KIND_HABITS,
-    KIND_SCHEDULED_TASKS, Record, ScheduleExpr, ScheduledTask, bundle_db_path, format_iso8601_utc,
+    KIND_SCHEDULED_TASKS, Record, ScheduleExpr, ScheduledTask, bundle_db_path,
+    extract_habit_status, format_iso8601_utc,
 };
 use ouro_core::hooks::Hooks;
 use ouro_core::policy::PolicyEngine;
@@ -84,6 +85,30 @@ impl Default for SchedulerConfig {
             run_on_start: true,
         }
     }
+}
+
+/// The key of the turn `session` runs for the occurrence due at `due_ms`: the key of the one a
+/// restart cut off when there is one, so that turn goes on even if its due time has moved.
+fn occurrence_key(arc: &ArcStore, session: &str, due_ms: u64) -> String {
+    let cut_off = arc.cut_off_turn(session).ok().flatten();
+    cut_off.unwrap_or_else(|| format!("{session}:{due_ms}"))
+}
+
+/// Whether the habit or scheduled task that turn `key` ran for will run again. `None` when the
+/// scheduler didn't start that turn.
+pub(crate) fn still_scheduled(arc: &ArcStore, key: &str) -> ouro_arc::Result<Option<bool>> {
+    let id = |kind: &str| Some(key.strip_prefix(kind)?.rsplit_once(':')?.0);
+    if let Some(id) = id("scheduled:") {
+        let task = arc.get_scheduled_task(id)?;
+        return Ok(Some(task.is_some_and(|t| t.body.enabled)));
+    }
+    let Some(id) = id("habit:") else {
+        return Ok(None);
+    };
+    let habit = arc.get_record(KIND_HABITS, id)?;
+    Ok(Some(habit.is_some_and(|h| {
+        extract_habit_status(&h.body) == "active"
+    })))
 }
 
 /// Summary of one [`BackgroundScheduler::tick`] pass.
@@ -775,7 +800,7 @@ impl BackgroundScheduler {
             };
 
             let run_session = format!("scheduled:{}", claimed.task.id);
-            let occurrence_ms = claimed.previous_next_run_ms.unwrap_or(now_ms);
+            let occurrence_ms = claimed.task.next_run_ms.unwrap_or(now_ms);
             let target = reminder_target(&claimed.task)
                 .map(|(sense, conv)| (sense.to_string(), conv.to_string()));
             let monitor = crate::heart::monitors::of(arc, &claimed.task.id);
@@ -816,7 +841,8 @@ impl BackgroundScheduler {
             req.lane = scheduler_lane(&self.daemon);
             req.trust = resolve_task_trust(&claimed.task);
             req.transport = Some("scheduler".into());
-            req.inbound_key = Some(format!("scheduled:{}:{occurrence_ms}", claimed.task.id));
+            let key = occurrence_key(arc, &run_session, occurrence_ms);
+            req.inbound_key = Some(key.clone());
 
             let (mut outcome_str, steps, mut summary, paid_turn, delivered, waiting_on) = match self
                 .daemon
@@ -831,7 +857,12 @@ impl BackgroundScheduler {
                         .and_then(|a| a.get("tool"))
                         .and_then(Value::as_str)
                         .map(str::to_string);
-                    (r.status, r.steps, summary, paid, r.delivered, waiting_on)
+                    // The daemon stopped after the turn finished and before the task was settled.
+                    let status = match r.status.as_str() {
+                        "duplicate" => "completed".into(),
+                        _ => r.status,
+                    };
+                    (status, r.steps, summary, paid, r.delivered, waiting_on)
                 }
                 // Invariant 4: the run's own session is still in a turn.
                 Ok(None) => {
@@ -850,7 +881,7 @@ impl BackgroundScheduler {
                     report.errors.push(err_msg.clone());
                     // A turn that failed keeps the steps it finished, a delivery among them.
                     let delivered = if target.is_some() {
-                        self.daemon.saved_turn_deliveries(&run_session, &prompt)
+                        self.daemon.saved_turn_deliveries(&run_session, &key)
                     } else {
                         Vec::new()
                     };
@@ -1165,7 +1196,7 @@ impl BackgroundScheduler {
                 .to_string();
             let prompt =
                 build_habit_prompt(&rec.id, &title, due.rhythm().as_deref(), &body, now_ms);
-            let inbound_key = format!("habit:{}:{due_ms}", rec.id);
+            let inbound_key = occurrence_key(arc, &run_session, due_ms);
             if let Some(completed) =
                 self.run_habit_turn(arc, &rec.id, &title, &prompt, trust, inbound_key, report)
             {

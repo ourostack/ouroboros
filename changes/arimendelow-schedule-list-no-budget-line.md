@@ -1,0 +1,1 @@
+- `list_scheduled_tasks` no longer says it shows today's remaining habit turns. There is no such limit any more.

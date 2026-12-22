@@ -19,6 +19,12 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: 
     let mut data = daemon.doctor();
     imessage_health::extend_doctor(daemon, live, &mut data);
     crate::launchd_check::extend_doctor(agent, daemon.bundle().root(), &mut data);
+    if let Some(failed) = crate::restart_cli::last_failure(daemon.bundle().root()) {
+        if failed.severity == ouro_mind::Severity::Error {
+            data["ok"] = json!(false);
+        }
+        crate::doctor_fix::add_findings(&mut data, &[failed]);
+    }
     let unoffered = daemon.model_offer_diagnostics();
     if !unoffered.is_empty() {
         data["ok"] = json!(false);
@@ -58,6 +64,9 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: 
             data["ok"] = json!(false);
         }
         data["sync"] = sync;
+    }
+    if let Some(memory) = crate::memory::read() {
+        data["memory"] = memory;
     }
     let status = crate::live_client_for(daemon.bundle().root())
         .and_then(|(_, c)| crate::live_status(&c).ok().or_else(|| c.health().ok()));
@@ -499,6 +508,9 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
             actor: Some("agent-runnable".into()),
             ..Line::default()
         });
+    }
+    if data["memory"].is_object() {
+        out.push(crate::memory::line(&data["memory"]));
     }
     let build = &data["build"];
     if build.is_object() {

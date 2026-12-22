@@ -15,7 +15,8 @@
 use super::{Ctx, Host, conv_key, lock, replay_job, sense_pause_flag};
 use crate::relay;
 use ouro_arc::{
-    InboundEvent, InboundOutcome, OWED_REPLAY_PREFIX, OwedChat, OwedMessage, ReplayTurn,
+    InboundEvent, InboundOutcome, OWED_REPLAY_PREFIX, OwedChat, OwedMessage, REPLY_UNCONFIRMED,
+    ReplayTurn,
 };
 use ouro_core::telemetry::Level;
 use ouro_sense_sdk::InboundParams;
@@ -93,8 +94,7 @@ pub fn owed_orientation(chats: &[OwedChat], now_ms: u64) -> Option<String> {
                 .map(|e| format!("; last error: {}", clip(e, 160)))
                 .unwrap_or_default();
             format!(
-                "- {}: {n} unanswered message(s), the oldest {oldest}, because turns there \
-                 failed{why}",
+                "- {}: {n} unanswered message(s), the oldest {oldest}{why}",
                 chat_name(c)
             )
         })
@@ -103,7 +103,7 @@ pub fn owed_orientation(chats: &[OwedChat], now_ms: u64) -> Option<String> {
         return None;
     }
     Some(format!(
-        "owed answers (chats whose messages went unanswered because turns failed; the host \
+        "owed answers (chats whose turns failed or whose replies may not have arrived; the host \
          replays them when a new build starts, or you can answer them yourself):\n{}",
         lines.join("\n")
     ))
@@ -153,7 +153,13 @@ impl Host {
         for m in &owed[skip..] {
             let params = &m.payload["params"];
             let who = self.sender_name(params);
-            out.push_str(&format!("- {}, {who}:\n", ago(now, m.received_at_ms)));
+            let replied = if m.last_error.as_deref() == Some(REPLY_UNCONFIRMED) {
+                " (you replied, but it may not have arrived; if it still matters, say it again)"
+            } else {
+                ""
+            };
+            let when = ago(now, m.received_at_ms);
+            out.push_str(&format!("- {when}, {who}{replied}:\n"));
             for line in clip(&message_text(&m.payload), OWED_QUOTE_CHARS).lines() {
                 out.push_str(&format!("  > {line}\n"));
             }
@@ -174,8 +180,8 @@ impl Host {
     /// What a turn in a chat with owed messages is told before the message it answers.
     pub(super) fn owed_preface(&self, owed: &[OwedMessage]) -> String {
         format!(
-            "[harness: owed] Before the message below, your turns on these earlier messages in \
-             this chat failed, so they never got an answer:\n{}Answer them along with this one, \
+            "[harness: owed] Before the message below, these earlier messages in this chat never \
+             got an answer that is known to have arrived:\n{}Answer them along with this one, \
              in the same reply, unless they no longer need it. Don't mention the failure.",
             self.quote_owed(owed)
         )
@@ -185,8 +191,8 @@ impl Host {
     pub(super) fn owed_replay_brief(&self, owed: &[OwedMessage]) -> String {
         let now = self.now();
         let mut brief = format!(
-            "[harness: owed] These messages in this chat never got an answer: your turns on \
-             them failed. You are now running on build {}, which may have fixed the cause, so \
+            "[harness: owed] These messages in this chat never got an answer that is known to \
+             have arrived: your turn on each failed, or its reply was lost. You are now running on build {}, which may have fixed the cause, so \
              answer them now, in your own voice, in one reply to the chat. Don't mention the \
              failure or quote any error there.\n{}",
             self.inner.config.build,
@@ -230,6 +236,17 @@ impl Host {
             );
         }
         brief
+    }
+
+    /// The agent was woken for answers that may not have arrived, and rested: it judged they did,
+    /// so a later build doesn't ask again. A message whose turn failed stays owed.
+    pub(super) fn settle_judged(&self, p: &InboundParams, turn: &str) {
+        let owed = self.owed_here(p, turn);
+        let replied = |m: &OwedMessage| m.last_error.as_deref() == Some(REPLY_UNCONFIRMED);
+        // Settling a message also settles the ones before it.
+        for m in owed.iter().take_while(|m| replied(m)) {
+            let _ = self.inner.store.settle_owed(&m.inbound_key, self.now());
+        }
     }
 
     /// For a recovery turn: the message that failed and the chat's other owed messages. A
@@ -327,6 +344,7 @@ impl Host {
                     payload,
                     attempts: 0,
                     last_started_ms: None,
+                    last_error: None,
                 },
             ) else {
                 continue;

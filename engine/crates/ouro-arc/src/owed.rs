@@ -1,9 +1,11 @@
 //! Messages the agent still owes an answer: inbound turns that failed and that nothing has
 //! answered since.
 //!
-//! A message is owed when its turn failed (abandoned, or settled with an error) and no answer
-//! reached its chat: no answer of its own landed, no recovery turn settled it, and no later turn
-//! in the same chat finished with an answer. A later speaking turn counts as answering what came before,
+//! A message is owed when its turn failed (abandoned, or settled with an error), or any part of
+//! its answer may not have arrived ([`REPLY_UNCONFIRMED`], read from the send journal), and
+//! nothing answered it since: no answer of its own landed, no recovery turn settled it, and no
+//! later turn in the same chat finished with an answer. A message that joined a running turn
+//! ([`ArcStore::join_turn`]) shares that turn's answer. A later speaking turn counts as answering what came before,
 //! because the sense host shows a chat's owed messages to every turn it runs there. Only turns
 //! received since a cut-off are read, so an old failure never haunts a chat forever.
 //!
@@ -20,9 +22,17 @@ use serde_json::Value;
 /// is never itself owed; when it finishes cleanly it answers the chat's owed messages.
 pub const OWED_REPLAY_PREFIX: &str = "owed:";
 
+/// Why a message is owed though its turn answered: part of the answer may not have arrived.
+pub const REPLY_UNCONFIRMED: &str = "the reply was sent and may not have arrived";
+
 /// The flag that marks a failed turn as settled by an answer from its recovery turn.
 pub(crate) fn settled_flag(inbound_key: &str) -> String {
     format!("owed-settled:{inbound_key}")
+}
+
+/// The flag that says `inbound_key` joined the running turn `turn_key`. No key holds a newline.
+fn joined_flag(turn_key: &str, inbound_key: &str) -> String {
+    format!("joined:{inbound_key}\n{turn_key}")
 }
 
 /// One owed message.
@@ -58,35 +68,51 @@ impl OwedChat {
 
 /// Every turn received since `?1`, with what decides whether it is owed or answers what is.
 const OWED_SQL: &str = "\
-WITH chat AS (
+WITH joined AS (
+  SELECT substr(name, 8, instr(name, char(10)) - 8) AS k, substr(name, instr(name, char(10)) + 1) AS turn
+  FROM control_flags WHERE name > 'joined:' AND name < 'joined;'
+),
+turns AS (
+  SELECT t.*, CASE WHEN t.attempts = 0 THEN coalesce(jn.turn, t.inbound_key) ELSE t.inbound_key END AS answerer
+  FROM turn_attempts t LEFT JOIN joined jn ON jn.k = t.inbound_key
+),
+chat AS (
   SELECT i.seq, i.idempotency_key AS k, i.transport AS tr,
          json_extract(i.payload, '$.params.conversation_id') AS conv,
          i.payload, i.received_at_ms AS at, t.status, t.last_error, t.attempts,
          EXISTS (SELECT 1 FROM control_flags f
                  WHERE f.name = 'owed-settled:' || i.idempotency_key AND f.value = 1) AS settled,
          EXISTS (SELECT 1 FROM side_effect_journal j
-                 WHERE j.idempotency_key > 'out:' || i.idempotency_key || ':'
-                 AND j.idempotency_key < 'out:' || i.idempotency_key || ';'
-                 AND j.receipt IS NOT NULL) AS replied,
+                 WHERE j.idempotency_key > 'out:' || t.answerer || ':'
+                 AND j.idempotency_key < 'out:' || t.answerer || ';'
+                 AND j.status = 'unknown'
+                 -- A stream that could not be finished is sent again whole, under its own key.
+                 AND NOT EXISTS (SELECT 1 FROM side_effect_journal w
+                                 WHERE w.idempotency_key = j.idempotency_key || ':whole'
+                                 AND (w.receipt IS NOT NULL OR w.status = 'attempted'))) AS lost,
+         EXISTS (SELECT 1 FROM side_effect_journal j
+                 WHERE j.idempotency_key > 'out:' || t.answerer || ':'
+                 AND j.idempotency_key < 'out:' || t.answerer || ';'
+                 AND (j.receipt IS NOT NULL OR j.status = 'attempted')) AS replied,
          (EXISTS (SELECT 1 FROM json_each(i.payload, '$.params.content_blocks') b
                   WHERE json_extract(b.value, '$.kind') = 'text')
           OR coalesce(json_array_length(i.payload, '$.params.attachments'), 0) > 0) AS words
-  FROM inbound_journal i JOIN turn_attempts t ON t.inbound_key = i.idempotency_key
+  FROM inbound_journal i JOIN turns t ON t.inbound_key = i.idempotency_key
   WHERE i.received_at_ms >= ?1
 ),
 answered AS (
   SELECT tr, conv, max(seq) AS s FROM chat
-  WHERE settled OR replied
+  WHERE settled OR (NOT lost AND (replied
      OR (status = 'completed' AND last_error IS NULL AND attempts > 0
          AND NOT EXISTS (SELECT 1 FROM control_flags f WHERE f.name = 'unanswered:' || k AND f.value = 1)
-         AND (words OR substr(k, 1, 5) = 'owed:'))
+         AND (words OR substr(k, 1, 5) = 'owed:'))))
   GROUP BY tr, conv
 )
-SELECT c.k, c.tr, c.conv, c.payload, c.at, c.last_error FROM chat c
+SELECT c.k, c.tr, c.conv, c.payload, c.at, CASE WHEN c.lost THEN ?2 ELSE c.last_error END FROM chat c
 LEFT JOIN answered a ON a.tr = c.tr AND a.conv IS c.conv
 WHERE substr(c.k, 1, 5) <> 'owed:' AND c.words AND c.conv IS NOT NULL
-  AND (c.status = 'abandoned' OR (c.status = 'completed' AND c.last_error IS NOT NULL))
-  AND NOT c.settled AND NOT c.replied
+  AND (c.status = 'abandoned' OR (c.status = 'completed' AND (c.lost OR c.last_error IS NOT NULL)))
+  AND NOT c.settled AND (c.lost OR NOT c.replied)
   AND c.seq > coalesce(a.s, 0)
 ORDER BY c.seq";
 
@@ -98,7 +124,7 @@ impl ArcStore {
         self.transaction(|tx| {
             let mut stmt = tx.conn().prepare(OWED_SQL)?;
             let rows = stmt
-                .query_map(params![since], |r| {
+                .query_map(params![since, REPLY_UNCONFIRMED], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
@@ -147,6 +173,26 @@ impl ArcStore {
             .find(|c| c.transport == transport && c.conversation_id == conversation_id)
             .map(|c| c.messages)
             .unwrap_or_default())
+    }
+
+    /// Records that a message joined a running turn, before that turn's answer is sent: whatever
+    /// becomes of the answer is then true of the message too, across a crash.
+    pub fn join_turn(&self, turn_key: &str, inbound_key: &str, now_ms: u64) -> Result<()> {
+        self.set_flag(&joined_flag(turn_key, inbound_key), true, now_ms)
+    }
+
+    /// The turn a message joined.
+    pub fn joined_turn(&self, inbound_key: &str) -> Result<Option<String>> {
+        let prefix = joined_flag("", inbound_key);
+        let end = prefix.replace('\n', "\u{b}");
+        self.transaction(|tx| {
+            let mut stmt = tx.conn().prepare(
+                "SELECT substr(name, length(?1) + 1) FROM control_flags \
+                 WHERE name >= ?1 AND name < ?2 ORDER BY name LIMIT 1",
+            )?;
+            let mut rows = stmt.query_map([&prefix, &end], |r| r.get(0))?;
+            Ok(rows.next().transpose()?)
+        })
     }
 
     /// A silent turn completed successfully, but did not answer earlier messages.

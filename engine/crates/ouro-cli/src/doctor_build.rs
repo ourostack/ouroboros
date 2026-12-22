@@ -208,6 +208,10 @@ pub(crate) fn report(
     if out["ok"] == true && (behind || unknown || off_main || !issues.is_empty()) {
         out["ok"] = json!(false);
         out["actor"] = json!("agent-runnable");
+        let restart = format!(
+            "run `ouro-v2 restart --agent {}`, which restarts the daemon and senses on the installed build",
+            status["agent"].as_str().unwrap_or("<agent>")
+        );
         out["fix"] = json!(
             if unknown && !off_main && !unverified && installed["commit"].is_string() {
                 "compare the commits in a full checkout before restarting: `git log --oneline <running>...<installed>`"
@@ -219,10 +223,8 @@ pub(crate) fn report(
                 }
             } else if unverified || off_main || installed["on_main"] == false {
                 RELEASE_REPAIR
-            } else if !issues.is_empty() {
-                "run `ouro-v2 restart --agent <agent>`, which restarts the daemon and senses on the installed build, then `ouro-v2 doctor`"
             } else {
-                "run `ouro-v2 restart --agent <agent>`, which restarts the daemon on the installed build, then `ouro-v2 doctor`"
+                &restart
             }
         );
     }
@@ -503,6 +505,7 @@ mod tests {
     #[test]
     fn a_running_sense_can_lag_after_the_files_are_updated() {
         let mut status = json!({
+            "agent": "slugger",
             "engine":{"commit": MAIN}, "installed_engine":{"commit": MAIN},
             "installed_senses":{"sense-imessage":{"commit": MAIN}},
         });
@@ -519,7 +522,7 @@ mod tests {
                 {"binary":"sense-imessage", "source":"running", "commit":OLD, "problem":"different"}
             ])
         );
-        assert!(result["fix"].as_str().unwrap().contains("ouro-v2 restart"));
+        assert!(result["fix"].to_string().contains("--agent slugger`"));
         status["installed_build_unknown"] = json!(true);
         assert_eq!(
             report(Some(&status), Some(&live), None)["fix"],

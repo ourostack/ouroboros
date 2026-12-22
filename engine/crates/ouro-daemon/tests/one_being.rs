@@ -189,7 +189,7 @@ fn rest_ends_the_turn_and_other_sessions_can_see_why() {
     let seen = model.0.lock().unwrap();
     let board = turn_context(&seen[0]);
     assert!(
-        board.contains("rested in imessage group \"Book club\" 2m ago: already answered"),
+        board.contains("rested in imessage group \"Book club\" (imessage:chat-consciousness-tbd) 2m ago: already answered"),
         "{board}"
     );
     assert!(!board.contains("NO_REPLY"), "{board}");
@@ -227,6 +227,14 @@ fn retried_inbound_reuses_the_decision_but_separate_unkeyed_turns_do_not() {
     assert!(ouro_core::is_silent_reply(&again.text));
     let store = d.arc_store().unwrap();
     store.record_rest("interrupted", &json!({"session":"acp:two","call_id":"last","reason":"listening","result":"rested: listening"}), T1430).unwrap();
+    // The daemon stopped after the rest and before its result was saved.
+    let mut asked = Message::user_text("Thanks!");
+    asked.id = Some("turn:interrupted".into());
+    let rest = ContentBlock::tool_use("last", "rest", json!({"reason":"listening"}));
+    let cut_off = json!([asked, Message::assistant(vec![rest])]).to_string();
+    store
+        .put_session_history_blob_cas_if_no_active_approval("acp:two", &cut_off, 0)
+        .unwrap();
     let mut recovery = TurnRequest::new("acp:two", "Thanks!");
     recovery.inbound_key = Some("interrupted".into());
     assert!(ouro_core::is_silent_reply(&run(&recovery).text));
@@ -234,7 +242,7 @@ fn retried_inbound_reuses_the_decision_but_separate_unkeyed_turns_do_not() {
         serde_json::from_str(&store.session_history_blob("acp:two").unwrap().unwrap()).unwrap();
     assert_eq!(history[1].tool_uses()[0].0, "last");
     assert!(
-        matches!(&history[2].content[0], ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == "last")
+        matches!(&history[2].content[0], ContentBlock::ToolResult { tool_use_id, content, .. } if tool_use_id == "last" && content == "rested: listening")
     );
     assert_eq!(model.0.lock().unwrap().len(), 2);
 }
@@ -446,13 +454,14 @@ fn a_scheduled_check_sees_the_apology_another_session_already_sent() {
         "[Scheduled Task: check Sam got answered]\nIf Sam still hasn't had a reply, reply now.",
     );
     req.transport = Some("scheduler".into());
+    req.trust = Trust::Family;
     d.run_turn(&req, &model).unwrap();
 
     let seen = turn_context(&model.0.lock().unwrap()[0]);
     assert!(seen.contains("now (your other sessions"), "{seen}");
     assert!(
         seen.contains(&format!(
-            "- sent 48m ago to imessage group \"Book club\" by imessage chat with Pat via send_message: \"{APOLOGY}\""
+            "- sent 48m ago to imessage group \"Book club\" (imessage:{GROUP}) by imessage chat with Pat (imessage:{OWNER_CHAT}): \"{APOLOGY}\""
         )),
         "{seen}"
     );
@@ -507,7 +516,7 @@ fn a_chat_turn_leaves_its_own_chat_off_the_board_and_promises_show_once() {
     d.run_turn(&req, &model).unwrap();
     let seen = turn_context(model.0.lock().unwrap().last().unwrap());
     assert!(
-        seen.contains("to imessage group \"Book club\" by that chat's own turn: \"hey sam\""),
+        seen.contains("to imessage group \"Book club\": \"hey sam\""),
         "{seen}"
     );
     assert!(
@@ -586,14 +595,18 @@ fn the_owner_holds_a_groups_reply_from_their_own_chat() {
         req.trust = Trust::Family;
         let report = d.run_turn(&req, &one_to_one).unwrap();
         assert_eq!(report.status, "completed");
+        let peek = call(&d, "cli", "peek_session", json!({"session": group}));
+        assert_eq!(peek["newest_first"][0]["kind"], "steer_pending", "{peek}");
 
         release_tx.send(()).unwrap();
         group_turn.join().unwrap();
     });
 
+    let peek = call(&d, "cli", "peek_session", json!({"session": group}));
+    assert_eq!(peek["newest_first"][0]["kind"], "steer_delivered", "{peek}");
     let board = turn_context(&one_to_one.0.lock().unwrap()[0]);
     assert!(
-        board.contains(&format!("(session {group})")) && board.contains("in flight"),
+        board.contains(&format!("({group})")) && board.contains("in flight"),
         "{board}"
     );
     let results = serde_json::to_string(&one_to_one.0.lock().unwrap()[1].messages).unwrap();
@@ -691,18 +704,31 @@ fn peek_shows_a_chats_recent_sends_and_who_sent_them() {
     );
     req.trust = Trust::Family;
     d.run_turn(&req, &model).unwrap();
-    let out = serde_json::to_string(&model.0.lock().unwrap()[1].messages).unwrap();
+    let seen = model.0.lock().unwrap();
+    let ContentBlock::ToolResult { content: out, .. } =
+        &seen[1].messages.last().unwrap().content[0]
+    else {
+        panic!()
+    };
     assert!(out.contains("Book club"), "{out}");
     let newest = out.find("glad you liked it").unwrap();
     let older = out.find("sam!! sorry").unwrap();
     assert!(newest < older, "{out}");
-    assert!(
-        out.contains("imessage chat with Pat via send_message"),
-        "{out}"
-    );
-    assert!(
-        out.contains("that chat's own turn") && !out.contains("elsewhere"),
-        "{out}"
+    // One shape for each session, whether it sent through its own turn or `send_message`.
+    let peeked: serde_json::Value = serde_json::from_str(out).unwrap();
+    let by: Vec<&str> = peeked["newest_first"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["by"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        by,
+        [
+            &format!("imessage group \"Book club\" (imessage:{GROUP})"),
+            &format!("imessage chat with Pat (imessage:{OWNER_CHAT})"),
+            "Sam"
+        ]
     );
 }
 
@@ -790,6 +816,109 @@ fn peek_reads_any_window_by_time_id_count_and_page() {
         .unwrap();
     assert_eq!(received["session"], format!("imessage:{OWNER_CHAT}"));
     assert_eq!(received["by"], "Pat");
+}
+
+#[test]
+fn a_session_answers_to_its_board_name_and_a_wrong_name_gets_the_closest() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    inbound(&d, "E1", GROUP, SAM, Some("Book club"), "hi club");
+    clock.advance(MIN);
+    inbound(&d, "A1", OWNER_CHAT, OWNER, None, "yo");
+    let id = format!("imessage:{OWNER_CHAT}");
+    let peek = |name: &str| call(&d, "cli", "peek_session", json!({"session": name}));
+    for name in [
+        "imessage chat with Pat",
+        "iMessage  chat with pat",
+        &format!("imessage chat with Pat ({id})"),
+        &id,
+    ] {
+        let out = peek(name);
+        assert_eq!(out["session"], id, "{name}: {out}");
+        assert_eq!(out["newest_first"][0]["text"], "yo", "{name}: {out}");
+    }
+    let vague = peek("imessage").to_string();
+    assert!(
+        vague.contains("no session `imessage` has run")
+            && vague.contains(&format!("- imessage chat with Pat ({id})"))
+            && vague.contains(&format!("Book club\\\" (imessage:{GROUP})")),
+        "{vague}"
+    );
+    assert!(!vague.contains("hi club"), "names only: {vague}");
+    let typo = peek("the club").to_string();
+    let (club, pat) = (typo.find("Book club"), typo.find("with Pat"));
+    assert!(club.is_some() && (pat.is_none() || club < pat), "{typo}");
+
+    // An unnamed group is not a chat with whoever wrote there last.
+    let payload = json!({"params": {
+        "conversation_id": "unnamed", "transport": "imessage", "sender_external_id": SAM,
+        "content_blocks": [{"kind": "text", "text": "hi all"}], "transport_meta": {"is_group": true},
+    }});
+    let event = InboundEvent {
+        transport: "imessage",
+        idempotency_key: "unnamed-1",
+        payload: &payload,
+    };
+    let arc = d.arc_store().unwrap();
+    arc.record_inbound(&event, clock.now_ms()).unwrap();
+    let sam = peek("imessage chat with Sam").to_string();
+    assert!(sam.contains("no session"), "{sam}");
+    assert_eq!(peek("IMESSAGE:unnamed")["session"], "imessage:unnamed");
+
+    // Pat writes from a second chat, so the name alone fits both.
+    inbound(&d, "A2", "chat-email", OWNER, None, "from my laptop");
+    let steer = |name: &str| {
+        let input = json!({"session": name, "guidance": "skip it"});
+        call(&d, "cli", "steer_session", input)
+    };
+    let both = steer("imessage chat with Pat").to_string();
+    assert!(
+        both.contains("names 2 sessions")
+            && both.contains(&id)
+            && both.contains("imessage:chat-email"),
+        "{both}"
+    );
+    let club = steer("imessage group \"Book club\"");
+    assert_eq!(club["steered"], format!("imessage:{GROUP}"), "{club}");
+}
+
+#[test]
+fn a_steer_is_listed_as_pending_until_the_session_reads_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let d = Daemon::open(&root).unwrap();
+    inbound(&d, "A1", OWNER_CHAT, OWNER, None, "yo");
+    let id = format!("imessage:{OWNER_CHAT}");
+    let steered = call(
+        &d,
+        "a2a:peer",
+        "steer_session",
+        json!({"session": id, "guidance": "skip it"}),
+    );
+    let listed = || {
+        let out = call(&d, "cli", "peek_session", json!({"session": id}));
+        let entries = out["newest_first"].as_array().unwrap().clone();
+        let steers = entries.iter().filter(|e| e["id"] == steered["id"]);
+        let found: Vec<serde_json::Value> = steers.cloned().collect();
+        assert_eq!(found.len(), 1, "{out}");
+        found[0].clone()
+    };
+    let pending = listed();
+    assert_eq!(pending["kind"], "steer_pending", "{pending}");
+    assert_eq!(pending["text"], "skip it");
+    assert_eq!(pending["by"], "a2a:peer");
+    // A turn whose model never answered hasn't read it.
+    let down = Down(Mutex::new(Vec::new()));
+    let mut failed = TurnRequest::new(&id, "so?");
+    failed.inbound_key = Some("failed".into());
+    d.run_turn(&failed, &down).unwrap_err();
+    assert_eq!(listed()["kind"], "steer_pending");
+
+    d.run_turn(&TurnRequest::new(&id, "so?"), &SyntheticModel)
+        .unwrap();
+    assert_eq!(listed()["kind"], "steer_delivered");
 }
 
 #[test]
@@ -907,24 +1036,25 @@ fn a_first_look_quotes_each_chats_newest_and_says_where_the_rest_are() {
         "{first}"
     );
     let rest = format!(
-        "- 8 earlier in imessage:{GROUP}: peek_session {{\"session\": \"imessage:{GROUP}\", \"until\": \"notice:n:8\"}}"
+        "- 8 earlier: peek_session {{\"session\": \"imessage:{GROUP}\", \"until\": \"notice:n:8\"}}"
     );
     assert!(first.contains(&rest), "{first}");
 
     delivered(&d, "notice:n:10", GROUP, "send 10");
-    delivered(&d, "notice:n:11", GROUP, "send 11");
+    let long = format!("send 11 {}the end", "and more ".repeat(2_000));
+    delivered(&d, "notice:n:11", GROUP, &long);
     let second = look("two");
     assert!(
-        second.contains("\"send 10\"") && second.contains("\"send 11\""),
+        second.contains("\"send 10\"") && second.contains(&format!("\"{long}\"")),
         "a later look quotes everything new: {second}"
     );
     assert!(
-        !second.contains("send 8") && !second.contains("earlier in"),
+        !second.contains("send 8") && !second.contains(" earlier"),
         "{second}"
     );
     let third = look("three");
     assert!(
-        third.contains("\"send 11\"") && !third.contains("send 10"),
+        third.contains(&long) && !third.contains("send 10"),
         "the chat's last send stays: {third}"
     );
 }

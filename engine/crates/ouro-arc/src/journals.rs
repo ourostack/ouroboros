@@ -87,6 +87,8 @@ pub struct ReplayTurn {
     /// When the turn's last attempt started, if it ever did. Lets a caller tell a message
     /// that was never answered from one that already ran and is only now being recovered.
     pub last_started_ms: Option<u64>,
+    /// Why its last attempt failed. A turn that never failed was cut off, or never started.
+    pub last_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -510,21 +512,36 @@ impl ArcStore {
         self.recover_incomplete_where(max_attempts, |_| true)
     }
 
-    /// Daemon start: a turn no sense replays (a habit, MCP or CLI turn) that is still
-    /// `running` was cut off by the previous run and will never settle. Marks each one
-    /// `abandoned` with `reason` and returns their keys. Sense turns are left to sense recovery.
-    pub fn abandon_interrupted_turns(&self, reason: &str) -> Result<Vec<String>> {
+    /// Names the process running a turn, as `owner` in its inbound payload, so another process
+    /// can tell a turn that was cut off from one still running.
+    pub fn set_turn_owner(&self, inbound_key: &str, owner: &Value) -> Result<()> {
         self.transaction(|tx| {
-            let mut stmt = tx.conn().prepare(
-                "UPDATE turn_attempts SET status = 'abandoned', last_error = ?1, \
-                 generation = generation + 1 WHERE status = 'running' AND inbound_key IN \
-                 (SELECT idempotency_key FROM inbound_journal \
-                  WHERE json_extract(payload, '$.sense_id') IS NULL) RETURNING inbound_key",
+            tx.conn().execute(
+                "UPDATE inbound_journal SET payload = json_set(payload, '$.owner', json(?1)) \
+                 WHERE idempotency_key = ?2",
+                params![owner.to_string(), inbound_key],
             )?;
-            let keys = stmt
-                .query_map(params![reason], |r| r.get(0))?
-                .collect::<std::result::Result<Vec<String>, _>>()?;
-            Ok(keys)
+            Ok(())
+        })
+    }
+
+    /// The newest turn of `session` keyed `<session>:<when>` that was cut off and waits to run
+    /// again.
+    pub fn cut_off_turn(&self, session: &str) -> Result<Option<String>> {
+        self.transaction(|tx| {
+            Ok(tx
+                .conn()
+                .query_row(
+                    "SELECT t.inbound_key FROM turn_attempts t \
+                     JOIN inbound_journal i ON i.idempotency_key = t.inbound_key \
+                     WHERE t.status = 'pending' AND t.attempts > 0 AND t.last_error IS NULL \
+                     AND json_extract(i.payload, '$.session') = ?1 \
+                     AND substr(t.inbound_key, 1, length(?1) + 1) = ?1 || ':' \
+                     ORDER BY i.seq DESC LIMIT 1",
+                    params![session],
+                    |r| r.get(0),
+                )
+                .optional()?)
         })
     }
 
@@ -538,7 +555,8 @@ impl ArcStore {
     ) -> Result<TurnRecovery> {
         self.transaction(|tx| {
             let mut stmt = tx.conn().prepare(
-                "SELECT t.inbound_key, t.attempts, i.transport, i.payload, t.last_started_ms \
+                "SELECT t.inbound_key, t.attempts, i.transport, i.payload, t.last_started_ms, \
+                 t.last_error \
                  FROM turn_attempts t JOIN inbound_journal i ON i.idempotency_key = t.inbound_key \
                  WHERE t.status IN ('pending','running') ORDER BY i.seq",
             )?;
@@ -550,12 +568,13 @@ impl ArcStore {
                         r.get::<_, String>(2)?,
                         r.get::<_, String>(3)?,
                         r.get::<_, Option<i64>>(4)?,
+                        r.get::<_, Option<String>>(5)?,
                     ))
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             drop(stmt);
             let mut out = TurnRecovery::default();
-            for (key, attempts, transport, payload, last_started_ms) in rows {
+            for (key, attempts, transport, payload, last_started_ms, last_error) in rows {
                 let attempts =
                     u32::try_from(from_i64(attempts, "turn_attempts", &key, "attempts")?).map_err(
                         |_| corrupt("turn_attempts", &key, "attempts out of range".into()),
@@ -568,6 +587,7 @@ impl ArcStore {
                     payload,
                     attempts,
                     last_started_ms: last_started_ms.and_then(|v| u64::try_from(v).ok()),
+                    last_error,
                 };
                 if !claim(&turn) {
                     continue;
@@ -1001,22 +1021,32 @@ impl ArcStore {
 
     /// A rest is a local decision. It has no outstanding delivery for recovery to retry.
     pub fn record_rest(&self, inbound: &str, choice: &Value, now_ms: u64) -> Result<()> {
-        let key = format!("rest:{inbound}");
+        self.record_local("rest", &format!("rest:{inbound}"), choice, now_ms)
+    }
+
+    /// Guidance one of the agent's sessions left for another, listed in the other's timeline
+    /// under `id`. Its words travel by the session's history, not from here.
+    pub fn record_steer(&self, id: &str, session: &str, text: &str, now_ms: u64) -> Result<()> {
+        let note = serde_json::json!({"session": session, "text": text});
+        self.record_local("steer", id, &note, now_ms)
+    }
+
+    fn record_local(&self, action: &str, key: &str, receipt: &Value, now_ms: u64) -> Result<()> {
         self.transaction(|tx| {
             let attempt = SideEffectAttempt {
-                idempotency_key: &key,
-                action: "rest",
-                digest: &crate::util::sha256_hex(&serde_json::to_vec(choice)?),
+                idempotency_key: key,
+                action,
+                digest: &crate::util::sha256_hex(&serde_json::to_vec(receipt)?),
                 supports_idempotency: true,
                 can_reconcile: false,
             };
             if let AttemptOutcome::Started { .. } = begin_side_effect_in_tx(tx, &attempt, now_ms)? {
-                set_side_effect(tx, &key, SideEffectStatus::Receipt, Some(choice), now_ms)?;
+                set_side_effect(tx, key, SideEffectStatus::Receipt, Some(receipt), now_ms)?;
                 flight(
                     tx,
                     now_ms,
                     "side_effect.receipt",
-                    &require_side_effect(tx, &key)?,
+                    &require_side_effect(tx, key)?,
                 )?;
             }
             Ok(())

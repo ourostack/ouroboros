@@ -5,7 +5,7 @@
 use crate::error::Result;
 use crate::store::ArcStore;
 use crate::util::to_i64;
-use rusqlite::{ToSql, params};
+use rusqlite::{Row, ToSql, params};
 use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,13 +16,15 @@ pub enum MomentKind {
     Received,
     /// The session's turn ended on a decision to say nothing.
     Rested,
+    /// Guidance another of the agent's sessions left for this one.
+    Steered,
 }
 
 /// One thing that happened in a session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Moment {
     pub kind: MomentKind,
-    /// The journal key it was recorded under. A send's names the session that sent it.
+    /// The journal key it was recorded under. A send's or a steer's names the session it came from.
     pub key: String,
     /// The transport's id for the message, where it gave one.
     pub message_id: Option<String>,
@@ -61,7 +63,7 @@ pub struct Span<'a> {
     pub since: Option<Mark>,
     /// Up to this mark, itself left out.
     pub until: Option<Mark>,
-    /// Leaves out received messages: only what the agent said or decided.
+    /// Leaves out what the session was sent or told: only what the agent said or decided.
     pub own: bool,
     /// The newest this many; all of them when `None`.
     pub limit: Option<u64>,
@@ -91,11 +93,12 @@ WITH moments AS (
          json_extract(p.payload, '$.conversation_id') AS conv,
          json_extract(p.payload, '$.thread_id') AS thread,
          NULL AS sender,
-         coalesce(json_extract(p.payload, '$.text'), json_extract(j.receipt, '$.reason')) AS text,
+         coalesce(json_extract(p.payload, '$.text'), json_extract(j.receipt, '$.reason'),
+                  json_extract(j.receipt, '$.text')) AS text,
          json_array_length(p.payload, '$.attachments') AS files,
          coalesce(j.resolved_at_ms, j.attempted_at_ms) AS at
   FROM side_effect_journal j LEFT JOIN side_effect_payloads p USING (idempotency_key)
-  WHERE j.action IN ('sense.outbound', 'rest') AND j.status = 'receipt'
+  WHERE (j.action IN ('sense.outbound', 'rest') OR j.action = 'steer' AND NOT ?6) AND j.status = 'receipt'
     AND coalesce(j.resolved_at_ms, j.attempted_at_ms) BETWEEN ?2 AND ?4
   UNION ALL
   SELECT 'received', idempotency_key,
@@ -135,7 +138,9 @@ ORDER BY t.last_started_ms DESC";
 
 const CHAT_SQL: &str = "\
 SELECT json_extract(payload, '$.params.transport_meta.chat_name'),
-       json_extract(payload, '$.params.sender_external_id') FROM inbound_journal
+       CASE WHEN json_extract(payload, '$.params.transport_meta.is_group') THEN NULL
+            ELSE json_extract(payload, '$.params.sender_external_id') END
+FROM inbound_journal
 WHERE transport = ?1 AND json_extract(payload, '$.params.conversation_id') IN (?2, ?3)
 ORDER BY seq DESC LIMIT 1";
 
@@ -167,7 +172,47 @@ impl ArcStore {
         )
     }
 
+    /// Every session that has a moment or a history, the one with the newest moment first.
+    pub fn sessions(&self) -> Result<Vec<String>> {
+        self.spanned(
+            &Span::default(),
+            "SELECT session FROM (
+               SELECT session, at FROM spanned
+               UNION ALL
+               SELECT substr(key, length('session_history:') + 1), 0 FROM runtime_blobs
+               WHERE key GLOB 'session_history:*')
+             GROUP BY session ORDER BY max(at) DESC, session",
+            &"",
+            |r| r.get(0),
+        )
+    }
+
     fn moments(&self, span: &Span<'_>, tail: &str, arg: &dyn ToSql) -> Result<Vec<Moment>> {
+        self.spanned(span, tail, arg, |r| {
+            Ok(Moment {
+                kind: match r.get::<_, String>(0)?.as_str() {
+                    "received" => MomentKind::Received,
+                    "rest" => MomentKind::Rested,
+                    "steer" => MomentKind::Steered,
+                    _ => MomentKind::Sent,
+                },
+                key: r.get(1)?,
+                message_id: r.get(2)?,
+                session: r.get(3)?,
+                sender: r.get(4)?,
+                text: r.get(5)?,
+                at_ms: u64::try_from(r.get::<_, i64>(6)?).unwrap_or(0),
+            })
+        })
+    }
+
+    fn spanned<T>(
+        &self,
+        span: &Span<'_>,
+        tail: &str,
+        arg: &dyn ToSql,
+        read: impl Fn(&Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Vec<T>> {
         let since = span.since.clone().unwrap_or_else(|| Mark::at(0));
         let until = span
             .until
@@ -187,21 +232,7 @@ impl ArcStore {
                     arg,
                     unified
                 ],
-                |r| {
-                    Ok(Moment {
-                        kind: match r.get::<_, String>(0)?.as_str() {
-                            "received" => MomentKind::Received,
-                            "rest" => MomentKind::Rested,
-                            _ => MomentKind::Sent,
-                        },
-                        key: r.get(1)?,
-                        message_id: r.get(2)?,
-                        session: r.get(3)?,
-                        sender: r.get(4)?,
-                        text: r.get(5)?,
-                        at_ms: u64::try_from(r.get::<_, i64>(6)?).unwrap_or(0),
-                    })
-                },
+                &read,
             )?;
             Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
         })
@@ -280,8 +311,9 @@ impl ArcStore {
         })
     }
 
-    /// What the chat's newest inbound message says of it: the chat's name (a group's), and the
-    /// sender's id on the transport. Both `None` when nothing has arrived there.
+    /// What the chat's newest inbound message says of it: a group's name, and in
+    /// a 1:1 chat the sender's id on the transport. Both `None` for a group without a name, and
+    /// when nothing has arrived there.
     pub fn chat_identity(
         &self,
         transport: &str,

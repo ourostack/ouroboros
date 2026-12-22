@@ -9,7 +9,7 @@
 //! bundle shares through one registry (`child_registry`).
 
 #[path = "child_registry.rs"]
-mod child_registry;
+pub(crate) mod child_registry;
 
 use crate::ENGINE_NAME;
 use crate::ENGINE_VERSION;
@@ -17,8 +17,9 @@ use crate::SessionLocks;
 use crate::credentials::{CredentialLookup, CredentialManager};
 use crate::hands::mcp_client::McpClientTools;
 use crate::hands::memory_tools::MemoryTools;
-use crate::hands::outbound_record::{OutboundRecorder, SessionRecord};
+use crate::hands::outbound_record::{OutboundRecorder, SessionRecord, note_read};
 use crate::heart::schedule_tools::{HabitRunnerSlot, ScheduleTools};
+use crate::proprioception::now_board::Labels;
 use crate::proprioception::steering::Steering;
 use child_registry::{ChildRegistry, ended};
 use ouro_arc::{
@@ -54,6 +55,7 @@ use ouro_sandbox::{NetworkScope, Sandbox, SandboxSpec};
 use ouro_sense_host::host::Host;
 use ouro_sense_host::media::{AttachmentError, MediaError, OutboundFile, OutboundMedia, ReadScope};
 use ouro_sense_host::relay::Relayed;
+use ouro_sense_host::steer::ActiveTurn;
 use ouro_sense_sdk::{ActionName, ActionStatus};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -270,8 +272,11 @@ impl DaemonTools {
         }
         let session = required_str(input, "session")?;
         let guidance = required_str(input, "guidance")?;
-        let session = crate::recorded_session_id(&self.bundle_root, session)
-            .unwrap_or_else(|| session.to_string());
+        let store = self
+            .store
+            .as_ref()
+            .ok_or_else(|| harness_gap("the store is not open"))?;
+        let session = Labels::new(store, &self.bundle_root).resolve(session, &self.running())?;
         if session == ctx.session_id {
             return Err("that is this session: act on it here".into());
         }
@@ -279,38 +284,29 @@ impl DaemonTools {
             .steering
             .as_ref()
             .ok_or_else(|| harness_gap("this process can't reach other sessions"))?;
-        let store = self
-            .store
-            .as_ref()
-            .ok_or_else(|| harness_gap("the store is not open"))?;
-        let known = steering
-            .active(self.host().as_ref())
-            .iter()
-            .any(|t| t.session_id == session)
-            || store
-                .session_history_blob(&session)
-                .map_err(|e| e.to_string())?
-                .is_some()
-            || crate::session_history_path(&self.bundle_root, &session).is_file();
-        if !known {
-            return Err(format!(
-                "no session `{session}` has run; call peek_session without a session to see the ones that have"
-            ));
-        }
-        let (tap, record) = self.recorder().note(&session, &ctx.session_id, guidance);
+        let now = self.clock.now_ms();
+        let (id, tap, record) = self
+            .recorder()
+            .note(&session, &ctx.session_id, guidance, now);
         if let SessionRecord::Failed(error) = record {
             return Err(harness_gap(error));
         }
+        let listed = store.record_steer(&id, &session, guidance, now);
         let running = record == SessionRecord::Deferred
             && steering
-                .steer(self.host().as_ref(), &session, &tap, self.clock.now_ms())
+                .steer(self.host().as_ref(), &session, &tap, now)
                 .is_ok();
         Ok(json!({
             "steered": session,
+            "id": id,
             "seen": if running {
                 "before its running turn's next step; nobody in the chat sees it"
             } else {
                 "when it next runs; nobody in the chat sees it"
+            },
+            "check": match listed {
+                Ok(()) => "peek_session lists it as steer_pending, then steer_delivered".into(),
+                Err(e) => format!("it is on its way, but peek_session can't list it: {e}"),
             },
         })
         .to_string())
@@ -382,13 +378,14 @@ impl DaemonTools {
             .store
             .as_ref()
             .ok_or_else(|| harness_gap("the store is not open"))?;
+        let labels = Labels::new(store, &self.bundle_root);
+        let running = self.running();
         let session = input["session"]
             .as_str()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| {
-                crate::recorded_session_id(&self.bundle_root, s).unwrap_or_else(|| s.to_string())
-            });
+            .map(|s| labels.resolve(s, &running))
+            .transpose()?;
         let mark = |key: &str| -> Result<Option<Mark>, String> {
             let raw = match &input[key] {
                 Value::Null => return Ok(None),
@@ -438,13 +435,23 @@ impl DaemonTools {
             moments.pop();
         }
         let now = self.clock.now_ms();
-        let labels = crate::proprioception::now_board::Labels::new(store, &self.bundle_root);
         let older = more.then(|| moments.last().map(|m| m.key.clone()));
         let entries: Vec<Value> = moments
             .into_iter()
             .map(|m| {
+                let sender = || labels.sender(&m.key, &m.session);
                 let (kind, by) = match m.kind {
-                    MomentKind::Sent => ("sent", Some(labels.sender(&m.key))),
+                    MomentKind::Sent => ("sent", Some(sender().to_string())),
+                    MomentKind::Steered => {
+                        let from = sender();
+                        let read = note_read(&self.bundle_root, store, &from.id, &m)?;
+                        let kind = if read {
+                            "steer_delivered"
+                        } else {
+                            "steer_pending"
+                        };
+                        (kind, Some(from.to_string()))
+                    }
                     MomentKind::Rested => ("rested", None),
                     MomentKind::Received => (
                         "received",
@@ -465,11 +472,13 @@ impl DaemonTools {
                 }
                 if session.is_none() {
                     entry["session"] = json!(m.session);
-                    entry["chat"] = json!(labels.session(&m.session));
+                    if let Some(chat) = labels.session(&m.session).name {
+                        entry["chat"] = json!(chat);
+                    }
                 }
-                entry
+                Ok(entry)
             })
-            .collect();
+            .collect::<Result<_, String>>()?;
         let mut out = json!({"newest_first": entries});
         if let Some(older) = older {
             // The whole next call, so its session and since aren't lost.
@@ -478,16 +487,25 @@ impl DaemonTools {
         }
         if let Some(session) = &session {
             out["session"] = json!(session);
-            out["chat"] = json!(labels.session(session));
-            out["running"] = self
-                .steering
-                .as_ref()
-                .and_then(|st| st.active(self.host().as_ref()).into_iter().find(|t| &t.session_id == session))
+            if let Some(chat) = labels.session(session).name {
+                out["chat"] = json!(chat);
+            }
+            out["running"] = running
+                .iter()
+                .find(|t| &t.session_id == session)
                 .map_or(Value::Null, |t| {
                     json!({"for_s": now.saturating_sub(t.started_ms) / 1000, "steerable": t.steerable})
                 });
         }
         Ok(out.to_string())
+    }
+
+    /// The turns running now, in any session.
+    fn running(&self) -> Vec<ActiveTurn> {
+        self.steering
+            .as_ref()
+            .map(|s| s.active(self.host().as_ref()))
+            .unwrap_or_default()
     }
 
     fn host(&self) -> Option<Host> {
@@ -612,10 +630,7 @@ impl DaemonTools {
         text: &str,
         attachments: &[OutboundMedia],
     ) -> String {
-        let mut sent = format!("{}\0{}\0{text}", to.sense, to.conversation_id);
-        if let Some(id) = to.in_reply_to {
-            sent.push_str(&format!("\0in_reply_to\0{id}"));
-        }
+        let mut sent = sent_content(to, text);
         for m in attachments {
             sent.push_str(&format!("\0{}\0{}", m.sha256, m.name));
         }
@@ -628,14 +643,13 @@ impl DaemonTools {
     /// from turn to turn. Without a call id there is nothing to retry against, so the key is
     /// unique.
     fn call_key(&self, tool: &str, session_id: &str, call_id: &str, content: &str) -> String {
-        // The now board splits the key at its colons to find the session.
-        let call_id = match call_id.trim() {
-            "" => format!("{}-{}", self.clock.now_ms(), random_hex(&OsRng, 8)),
-            id => id.replace(':', "_"),
-        };
-        let digest = Sha256::digest(content.as_bytes());
-        let short: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
-        format!("tool:{tool}:{session_id}:{call_id}:{short}")
+        match call_id.trim() {
+            "" => {
+                let once = format!("{}-{}", self.clock.now_ms(), random_hex(&OsRng, 8));
+                retry_key(tool, session_id, &once, content)
+            }
+            id => retry_key(tool, session_id, id, content),
+        }
     }
 
     /// Phones `to` through the voice sense and waits to hear whether they picked up. The call
@@ -1225,12 +1239,12 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "steer_session",
-                "Tap another of your sessions on the shoulder with guidance (\"already answered Sam, skip it\", \"I told Pat you'd send the deck\"). A turn running there sees it before its next step; an idle session, at the start of its next turn. Nobody in its chat sees it. Use it when you commit another session to something or change what it said. Family trust.",
+                "Tap another of your sessions on the shoulder with guidance (\"already answered Sam, skip it\", \"I told Pat you'd send the deck\"). A turn running there sees it before its next step; an idle session, at the start of its next turn; `peek_session` shows which has happened, under the `id` this returns. Nobody in its chat sees it. Use it when you commit another session to something or change what it said. Family trust.",
                 json!({
                     "type": "object",
                     "required": ["session", "guidance"],
                     "properties": {
-                        "session": {"type": "string", "description": "The session to steer, as the now board names it (for example `imessage:any;+;421f…`)."},
+                        "session": {"type": "string", "description": "The session to steer, by its name or its id on the now board (`imessage chat with Pat` or `imessage:any;+;421f…`)."},
                         "guidance": {"type": "string", "description": "What it should know or do, in your own words."}
                     }
                 }),
@@ -1252,11 +1266,11 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "peek_session",
-                "Read what a session was sent, received and rested on, in full, newest first, with who said each and whether a turn is running there now. You choose the window: `since`, `until` and `limit` have no maximum, and `older` in the result is the call for the next page. Family trust.",
+                "Read what happened in a session, in full, newest first, and whether a turn is running there now. Each entry has a `kind`: `sent` is yours, and `by` is which of your sessions sent it; `received` came in, `by` that person; `rested` is why you said nothing; `steer_pending` is guidance from `steer_session` the session has not acted on yet, `steer_delivered` once it has taken a step with it. You choose the window: `since`, `until` and `limit` have no maximum, and `older` in the result is the call for the next page. Family trust.",
                 json!({
                     "type": "object",
                     "properties": {
-                        "session": {"type": "string", "description": "The session, as the now board names it. Leave it out to read every session together."},
+                        "session": {"type": "string", "description": "The session, by its name or its id on the now board. Leave it out to read every session together."},
                         "since": {"type": "string", "description": "From here on: a time (`2026-12-22T00:13:00Z`) or a message id. From the beginning by default."},
                         "until": {"type": "string", "description": "Before here: a time or a message id. Now by default."},
                         "limit": {"type": "integer", "minimum": 1, "description": "How many; 20 by default."}
@@ -1409,6 +1423,64 @@ struct Destination<'a> {
     sense: &'a str,
     conversation_id: &'a str,
     in_reply_to: Option<&'a str>,
+}
+
+/// The key every retry of call `call_id` of `tool` shares (see [`DaemonTools::call_key`]).
+fn retry_key(tool: &str, session_id: &str, call_id: &str, content: &str) -> String {
+    // The now board splits the key at its colons to find the session.
+    let call_id = call_id.replace(':', "_");
+    let digest = Sha256::digest(content.as_bytes());
+    let short: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    format!("tool:{tool}:{session_id}:{call_id}:{short}")
+}
+
+/// What a `send_message` without files sends, as its idempotency key digests it.
+fn sent_content(to: &Destination<'_>, text: &str) -> String {
+    let reply = to
+        .in_reply_to
+        .map(|id| format!("\0in_reply_to\0{id}"))
+        .unwrap_or_default();
+    format!("{}\0{}\0{text}{reply}", to.sense, to.conversation_id)
+}
+
+/// The key `send_message` call `call_id` without files sends under, or `None` when `input` names
+/// no destination.
+pub(crate) fn sent_key(session_id: &str, call_id: &str, input: &Value) -> Option<String> {
+    let content = sent_content(
+        &destination(input).ok()?,
+        input["text"].as_str().unwrap_or_default(),
+    );
+    Some(retry_key(
+        "send_message",
+        session_id,
+        call_id.trim(),
+        &content,
+    ))
+}
+
+/// The result of `send_message` call `call_id` when the journal has its receipt: the message
+/// went out, though the turn was cut off before it was told. `None` when nothing proves it, as
+/// for a message with files, whose key needs the files as they were.
+pub(crate) fn sent_receipt(
+    store: &ArcStore,
+    session_id: &str,
+    call_id: &str,
+    input: &Value,
+) -> ouro_arc::Result<Option<String>> {
+    let Some(key) = sent_key(session_id, call_id, input) else {
+        return Ok(None);
+    };
+    let receipt = store.get_side_effect(&key)?.and_then(|row| row.receipt);
+    Ok(receipt.map(|receipt| {
+        json!({
+            "delivered": true,
+            "sense": input["sense"],
+            "conversation_id": input["conversation_id"],
+            "message_id": receipt["external_message_id"],
+            "replayed": true,
+        })
+        .to_string()
+    }))
 }
 
 fn destination(input: &Value) -> Result<Destination<'_>, String> {

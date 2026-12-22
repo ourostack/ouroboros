@@ -941,12 +941,11 @@ pub struct ScheduledTask {
     pub trust: Option<String>,
 }
 
-/// A scheduled task atomically claimed for execution, including its pre-claim `next_run_ms` so
-/// a busy-session retry can cleanly release the claim without losing the occurrence.
+/// A scheduled task atomically claimed for execution; its `next_run_ms` is the occurrence it was
+/// claimed for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaimedScheduledTask {
     pub task: ScheduledTask,
-    pub previous_next_run_ms: Option<u64>,
     pub previous_last_run_ms: Option<u64>,
     pub claim_token: String,
 }
@@ -1091,11 +1090,9 @@ impl ArcStore {
 
     /// Atomically claims the earliest due active scheduled task inside an `IMMEDIATE` transaction.
     ///
-    /// Double-fire prevention:
-    /// - One-shot tasks are immediately marked `status = "running"`, `enabled = false`,
-    ///   `next_run_ms = None`, so even a crash before completion can never fire them again.
-    /// - Recurring tasks immediately advance `next_run_ms = schedule.next_run_after(now_ms)` and
-    ///   set `status = "running"`, so crash recovery never replays the crashed occurrence.
+    /// `status = "running"` keeps anyone else from claiming it. `next_run_ms` stays at the claimed
+    /// occurrence until the run ends, so one a restart cuts off is claimed again as the same
+    /// occurrence, whose turn then resumes instead of starting over.
     pub fn claim_due_scheduled_task(
         &self,
         now_ms: u64,
@@ -1125,26 +1122,12 @@ impl ArcStore {
             let Some((mut task, generation)) = candidates.into_iter().next() else {
                 return Ok(None);
             };
-            let previous_next_run_ms = task.next_run_ms;
             let previous_last_run_ms = task.last_run_ms;
 
             task.status = "running".into();
             task.last_run_ms = Some(now_ms);
             task.claim_token = Some(claim_token.to_string());
             task.claimed_at_ms = Some(now_ms);
-            if task.one_shot {
-                task.enabled = false;
-                task.next_run_ms = None;
-            } else {
-                let next = ScheduleExpr::parse(&task.schedule)
-                    .ok()
-                    .and_then(|expr| expr.next_run_after(now_ms));
-                task.next_run_ms = next;
-                if next.is_none() {
-                    task.enabled = false;
-                }
-            }
-
             tx.cas_update(
                 KIND_SCHEDULED_TASKS,
                 &task.id,
@@ -1153,7 +1136,6 @@ impl ArcStore {
             )?;
             Ok(Some(ClaimedScheduledTask {
                 task,
-                previous_next_run_ms,
                 previous_last_run_ms,
                 claim_token: claim_token.to_string(),
             }))
@@ -1180,7 +1162,6 @@ impl ArcStore {
             }
             task.status = "active".into();
             task.enabled = true;
-            task.next_run_ms = claimed.previous_next_run_ms;
             task.last_run_ms = claimed.previous_last_run_ms;
             task.claim_token = None;
             task.claimed_at_ms = None;
@@ -1228,12 +1209,12 @@ impl ArcStore {
                 } else {
                     "failed".into()
                 };
-            } else if task.next_run_ms.is_some() {
-                task.enabled = true;
-                task.status = "active".into();
             } else {
-                task.enabled = false;
-                task.status = "completed".into();
+                task.next_run_ms = ScheduleExpr::parse(&task.schedule)
+                    .ok()
+                    .and_then(|expr| expr.next_run_after(task.last_run_ms.unwrap_or(0)));
+                task.enabled = task.next_run_ms.is_some();
+                task.status = if task.enabled { "active" } else { "completed" }.into();
             }
             tx.cas_update(
                 KIND_SCHEDULED_TASKS,
@@ -1288,8 +1269,8 @@ impl ArcStore {
 
     /// Reconciles tasks left in `"running"` state by a previous crashed daemon process.
     ///
-    /// One-shot tasks become `"interrupted"` and stay disabled (never double-firing); recurring
-    /// tasks return to `"active"` with the already-advanced `next_run_ms`.
+    /// Each is `"active"` again and due at the occurrence it was claimed for. One with no
+    /// occurrence left (claimed by a version that cleared it) is `"interrupted"`.
     pub fn reconcile_interrupted_scheduled_tasks(&self) -> Result<Vec<String>> {
         self.transaction(|tx| {
             let mut reconciled = Vec::new();
@@ -1302,17 +1283,13 @@ impl ArcStore {
                 }
                 task.claim_token = None;
                 task.claimed_at_ms = None;
-                if task.one_shot {
-                    task.enabled = false;
-                    task.next_run_ms = None;
-                    task.status = "interrupted".into();
-                } else if task.next_run_ms.is_some() {
-                    task.enabled = true;
-                    task.status = "active".into();
+                task.enabled = task.next_run_ms.is_some();
+                task.status = if task.enabled {
+                    "active"
                 } else {
-                    task.enabled = false;
-                    task.status = "interrupted".into();
+                    "interrupted"
                 }
+                .into();
                 tx.cas_update(
                     KIND_SCHEDULED_TASKS,
                     &task.id,
@@ -1682,7 +1659,6 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(c1.task.id, "rem-1");
-        assert!(!c1.task.enabled);
         assert_eq!(c1.task.status, "running");
         assert!(
             store
@@ -1691,13 +1667,19 @@ mod tests {
                 .is_none()
         );
 
-        // Simulate crash before completion + daemon restart reconciliation:
-        // one-shot task becomes "interrupted" and NEVER double-fires!
+        // A restart before it completes: it is due again, as the same occurrence.
         let reconciled = store.reconcile_interrupted_scheduled_tasks().unwrap();
         assert_eq!(reconciled, vec!["rem-1"]);
         let after = store.get_scheduled_task("rem-1").unwrap().unwrap().body;
-        assert_eq!(after.status, "interrupted");
-        assert!(!after.enabled);
+        assert_eq!(after.status, "active");
+        let again = store
+            .claim_due_scheduled_task(t0, "claim-c", false, &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(again.task.next_run_ms, c1.task.next_run_ms);
+        store
+            .complete_scheduled_task("rem-1", "claim-c", "completed")
+            .unwrap();
         assert!(
             store
                 .claim_due_scheduled_task(t0, "claim-c", false, &[])
@@ -1705,25 +1687,34 @@ mod tests {
                 .is_none()
         );
 
-        // Claim recurring at t0 + 1_000 -> advances next_run_ms to t0 + 1_000 + 1h immediately.
+        // A recurring task keeps its occurrence until the run ends, then moves to the next.
         let c2 = store
             .claim_due_scheduled_task(t0 + 1_000, "claim-d", false, &[])
             .unwrap()
             .unwrap();
         assert_eq!(c2.task.id, "rec-1");
-        assert_eq!(c2.task.next_run_ms, Some(t0 + 1_000 + MS_PER_HOUR));
-        // Crash recovery on recurring returns it to "active" with the advanced next_run_ms (no replay!).
+        assert_eq!(c2.task.next_run_ms, Some(t0 + 1_000));
         let rec2 = store.reconcile_interrupted_scheduled_tasks().unwrap();
         assert_eq!(rec2, vec!["rec-1"]);
+        let resumed = store
+            .claim_due_scheduled_task(t0 + 2_000, "claim-e", false, &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(resumed.task.next_run_ms, Some(t0 + 1_000));
+        let done = store
+            .complete_scheduled_task("rec-1", "claim-e", "completed")
+            .unwrap()
+            .unwrap();
+        assert_eq!(done.next_run_ms, Some(t0 + 2_000 + MS_PER_HOUR));
         assert!(
             store
-                .claim_due_scheduled_task(t0 + 2_000, "claim-e", false, &[])
+                .claim_due_scheduled_task(t0 + 3_000, "claim-e", false, &[])
                 .unwrap()
                 .is_none()
         );
         // Fires again at the next hour.
         let c3 = store
-            .claim_due_scheduled_task(t0 + 1_000 + MS_PER_HOUR, "claim-f", false, &[])
+            .claim_due_scheduled_task(t0 + 2_000 + MS_PER_HOUR, "claim-f", false, &[])
             .unwrap()
             .unwrap();
         assert_eq!(c3.task.id, "rec-1");
@@ -1733,6 +1724,16 @@ mod tests {
         let cancelled = store.cancel_scheduled_task("rec-1").unwrap();
         assert!(!cancelled.enabled);
         assert_eq!(cancelled.status, "cancelled");
+
+        // One an older version claimed has no occurrence left to go back to, and says so.
+        let mut old = one_shot;
+        old.id = "old-1".into();
+        old.status = "running".into();
+        old.next_run_ms = None;
+        store.create_scheduled_task(&old).unwrap();
+        store.reconcile_interrupted_scheduled_tasks().unwrap();
+        let old = store.get_scheduled_task("old-1").unwrap().unwrap().body;
+        assert_eq!((old.status.as_str(), old.enabled), ("interrupted", false));
     }
 
     #[test]

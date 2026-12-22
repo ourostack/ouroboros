@@ -24,6 +24,12 @@ pub fn label_for(agent: &str) -> String {
     format!("bot.ouro.v2.{agent}")
 }
 
+/// The command that restarts `bundle`'s daemon and senses, or starts a stopped daemon.
+pub fn restart_command(bundle: &Path) -> String {
+    let agent = bundle.file_stem().unwrap_or_default().to_string_lossy();
+    format!("`ouro-v2 restart --agent {agent}`")
+}
+
 /// `ProgramArguments` from a plist converted to JSON (`plutil -convert json`).
 pub fn plist_arguments(json_text: &str) -> Option<Vec<String>> {
     let value: Value = serde_json::from_str(json_text).ok()?;
@@ -181,6 +187,43 @@ pub fn senses(run: Runner<'_>, agents_dir: &Path, bundle: &Path) -> Vec<(String,
         .filter(|path| path.extension().is_some_and(|e| e == "plist"))
         .filter_map(sense)
         .collect()
+}
+
+/// The daemons running on `bundle`, whoever started them, by pid with their command lines: the
+/// `ouro-v2 up` processes that name it. One that names its bundle no full way counts when it is
+/// `described`, the pid in the bundle's `daemon.json`.
+pub fn daemons(run: Runner<'_>, bundle: &Path, described: Option<u32>) -> Vec<(String, String)> {
+    let listed = run("ps", &["-axww", "-o", "pid=,comm="]).unwrap_or_default();
+    let programs = listed.lines().filter_map(|l| l.trim().split_once(' '));
+    let real = |path: &Path| std::fs::canonicalize(path).ok();
+    let daemon = |(pid, program): (&str, &str)| {
+        let program = program.trim();
+        // A shell whose own command line mentions `ouro-v2 up` is another program.
+        let name = Path::new(program).file_name()?.to_str()?;
+        if !name.starts_with("ouro-v2") {
+            return None;
+        }
+        let command = run("ps", &["-ww", "-p", pid, "-o", "command="]).ok()?;
+        let command = command.trim();
+        let args = command.strip_prefix(program)?.strip_prefix(" up")?;
+        if !(args.is_empty() || args.starts_with(' ')) || args.contains(" --check") {
+            return None;
+        }
+        // `ps` joins the arguments with spaces, which a path may hold, so the path ends at the
+        // next flag.
+        let named = args.split_once(" --bundle ").map(|(_, rest)| {
+            let path = rest.split_once(" --").map_or(rest, |(path, _)| path);
+            Path::new(path.trim())
+        });
+        let ours = match named {
+            Some(path) if path.is_absolute() => {
+                path == bundle || real(path).is_some_and(|path| Some(path) == real(bundle))
+            }
+            _ => described.is_some_and(|known| known.to_string() == pid),
+        };
+        ours.then(|| (pid.to_string(), command.to_string()))
+    };
+    programs.filter_map(daemon).collect()
 }
 
 /// This user's LaunchAgents folder.
@@ -358,6 +401,70 @@ mod tests {
             assert!(e.contains(why), "{e}");
         }
         assert!(!calls.borrow().iter().any(|c| c.contains("submit")));
+    }
+
+    #[test]
+    fn the_daemons_of_a_bundle_are_found_in_the_process_list() {
+        let bundle = "/h/AgentBundles/me.ouro";
+        let ours = [
+            "/x y/ouro-v2 up --foreground --bundle /h/AgentBundles/me.ouro/ --lane inner",
+            "ouro-v2 up --bundle /h/AgentBundles/me.ouro",
+        ];
+        let described = "ouro-v2 up --bundle ../me.ouro";
+        let others = [
+            "zsh -c ouro-v2 up --bundle /h/AgentBundles/me.ouro",
+            "ouro-v2 run-turn --bundle /h/AgentBundles/me.ouro --message clean up the list",
+            "ouro-v2 restart --bundle /h/AgentBundles/me.ouro",
+            "ouro-v2 update --bundle /h/AgentBundles/me.ouro",
+            "ouro-v2 up --bundle /h/AgentBundles/me.ouro --check",
+            "ouro-v2 up --bundle /h/AgentBundles/me.ouro copy.ouro",
+            "ouro-v2 up --bundle /h/AgentBundles/me.ouro.old --lane inner",
+            "ouro-v2 up",
+        ];
+        let all: Vec<&str> = [&ours[..], &[described], &others[..]].concat();
+        let run = |_: &str, args: &[&str]| match args {
+            [_, _, "pid=,comm="] => {
+                let program = |c: &str| match c.find("ouro-v2") {
+                    Some(at) if !c.starts_with("zsh") => c[..at + 7].to_string(),
+                    _ => "/bin/zsh".to_string(),
+                };
+                let lines = all.iter().enumerate();
+                Ok(lines
+                    .map(|(n, c)| format!("  {n} {}\n", program(c)))
+                    .collect())
+            }
+            [_, _, pid, ..] => Ok(format!("{}\n", all[pid.parse::<usize>().unwrap()])),
+            _ => Err("not asked".into()),
+        };
+        let found = |known| {
+            let found = daemons(&run, Path::new(bundle), known);
+            found.into_iter().map(|(_, c)| c).collect::<Vec<_>>()
+        };
+        assert_eq!(found(None), ours);
+        assert_eq!(
+            found(Some(2)),
+            all[..3],
+            "`daemon.json` settles a relative path"
+        );
+        // A `daemon.json` left behind may name a pid that is another program's now.
+        for pid in 3..10 {
+            assert_eq!(found(Some(pid)), ours, "{}", all[pid as usize]);
+        }
+    }
+
+    #[test]
+    fn a_daemon_started_through_a_link_to_the_bundle_is_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("link.ouro");
+        let bundle = dir.path().join("me.ouro");
+        std::fs::create_dir(&bundle).unwrap();
+        std::os::unix::fs::symlink(&bundle, &link).unwrap();
+        let run = |_: &str, args: &[&str]| match args[0] {
+            "-axww" => Ok("7 ouro-v2\n".to_string()),
+            _ => Ok(format!("ouro-v2 up --bundle {}\n", link.display())),
+        };
+        assert_eq!(daemons(&run, &bundle, None).len(), 1);
+        assert_eq!(daemons(&run, dir.path(), None).len(), 0);
     }
 
     #[test]

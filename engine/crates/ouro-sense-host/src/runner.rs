@@ -46,7 +46,7 @@ pub struct TurnRequest {
 }
 
 /// Where `send_message` reaches a turn's own conversation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ReplyTo {
     pub sense: String,
     pub conversation_id: String,

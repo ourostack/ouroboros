@@ -15,14 +15,18 @@ use crate::proprioception::steering::Steering;
 use ouro_arc::{
     ArcStore, Mark, MomentKind, Span, day_from_ms, lifecycle_open, record_due_ms, record_time_ms,
 };
-use ouro_mind::now::{Due, Earlier, NowBoard, Rested, Sent, Working};
+use ouro_mind::now::{Due, Earlier, Named, NowBoard, Rested, Sent, Working};
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
+use ouro_sense_host::steer::ActiveTurn;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::Path;
 
 /// How far back a running turn's message is looked for.
 const RUNNING_WINDOW_MS: u64 = 6 * 60 * 60 * 1000;
+
+/// How many sessions a refusal lists.
+const CLOSEST: usize = 5;
 
 /// One session's view of the agent's other sessions.
 pub(crate) struct View<'a> {
@@ -72,7 +76,6 @@ impl View<'_> {
                     who: ext.and_then(|ext| labels.person(&t.transport, &ext)),
                     what: asked.and_then(|r| asked_text(&r.payload)),
                     running_ms: now_ms.saturating_sub(t.started_ms),
-                    session: t.session_id,
                 }
             })
             .collect();
@@ -144,7 +147,7 @@ impl View<'_> {
             if m.kind == MomentKind::Sent && (whole || last_send) {
                 board.sent.push(Sent {
                     chat: labels.session(&m.session),
-                    by: labels.sender(&m.key),
+                    by: labels.sender(&m.key, &m.session),
                     text: m.text,
                     ago_ms,
                 });
@@ -163,7 +166,6 @@ impl View<'_> {
             .filter(|(_, (_, _, counted))| *counted > 0)
             .map(|(session, (newest, _, count))| Earlier {
                 chat: labels.session(session),
-                session: session.clone(),
                 until: newest.clone(),
                 count: *count,
             })
@@ -177,12 +179,14 @@ impl View<'_> {
     }
 }
 
-/// The session a `send_message` key was sent from: `tool:send_message:<session>:<call id>:<digest>`,
-/// where the session itself may hold colons.
+/// The session a tool's send or a steer came from: `tool:<tool>:<session>:<call id>:<digest>` or
+/// `note:<session>:<random>`, where the session itself may hold colons.
 fn sender_of(key: &str) -> Option<&str> {
-    key.strip_prefix("tool:send_message:")?
-        .rsplitn(3, ':')
-        .nth(2)
+    match key.split_once(':')? {
+        ("tool", rest) => rest.split_once(':')?.1.rsplitn(3, ':').nth(2),
+        ("note", rest) => rest.rsplit_once(':').map(|(session, _)| session),
+        _ => None,
+    }
 }
 
 /// Each person the board names (the sender a turn in flight answers, the other side of a 1:1
@@ -273,13 +277,15 @@ fn asked_text(payload: &Value) -> Option<String> {
 /// Names sessions, people and senders as people know them.
 pub(crate) struct Labels<'a> {
     arc: &'a ArcStore,
+    bundle_root: &'a Path,
     friends: BundleFriends,
 }
 
 impl<'a> Labels<'a> {
-    pub(crate) fn new(arc: &'a ArcStore, bundle_root: &Path) -> Self {
+    pub(crate) fn new(arc: &'a ArcStore, bundle_root: &'a Path) -> Self {
         Self {
             arc,
+            bundle_root,
             friends: BundleFriends::new(bundle_root),
         }
     }
@@ -289,32 +295,101 @@ impl<'a> Labels<'a> {
     }
 
     /// A session as people know it: `imessage group "Book club"`, `imessage chat with Pat`, or
-    /// the session id itself for sessions that are not chats (`habit:heartbeat`).
-    pub(crate) fn session(&self, session: &str) -> String {
-        let Some((transport, conv)) = session.split_once(':') else {
-            return session.to_string();
-        };
-        match self.arc.chat_identity(transport, conv) {
-            Ok((Some(name), _)) => format!("{transport} group \"{name}\""),
-            Ok((None, Some(ext))) => match self.person(transport, &ext) {
-                Some(name) => format!("{transport} chat with {name}"),
-                None => session.to_string(),
-            },
-            _ => session.to_string(),
+    /// no name for sessions that are not chats (`habit:heartbeat`).
+    pub(crate) fn session(&self, session: &str) -> Named {
+        let name = session.split_once(':').and_then(|(transport, conv)| {
+            match self.arc.chat_identity(transport, conv).ok()? {
+                (Some(name), _) => Some(format!("{transport} group \"{name}\"")),
+                (None, ext) => Some(format!(
+                    "{transport} chat with {}",
+                    self.person(transport, &ext?)?
+                )),
+            }
+        });
+        Named {
+            id: session.to_string(),
+            name,
         }
     }
 
-    /// Who sent a message, from the key it was sent under.
-    pub(crate) fn sender(&self, key: &str) -> String {
-        if let Some(session) = sender_of(key) {
-            return format!("{} via send_message", self.session(session));
+    /// Who sent a message to `session`, or steered it, from the key it is recorded under.
+    pub(crate) fn sender(&self, key: &str, session: &str) -> Named {
+        let kind = key.split(':').next().unwrap_or(key);
+        match sender_of(key) {
+            Some(from) => self.session(from),
+            None if kind == "out" => self.session(session),
+            None => Named {
+                id: if kind == "notice" {
+                    "a harness notice"
+                } else {
+                    kind
+                }
+                .into(),
+                name: None,
+            },
         }
-        match key.split(':').next() {
-            Some("out") => "that chat's own turn".into(),
-            Some("notice") => "a harness notice".into(),
-            Some(other) => other.to_string(),
-            None => key.to_string(),
+    }
+
+    /// The session `asked` names: by its id, its name, or both as the board writes them. A name
+    /// that fits none or several is refused with the closest ones, never guessed.
+    pub(crate) fn resolve(&self, asked: &str, running: &[ActiveTurn]) -> Result<String, String> {
+        if let Some(id) = crate::recorded_session_id(self.bundle_root, asked) {
+            return Ok(id);
         }
+        let mut ids = self.arc.sessions().map_err(|e| e.to_string())?;
+        for turn in running {
+            if !ids.contains(&turn.session_id) {
+                ids.insert(0, turn.session_id.clone());
+            }
+        }
+        if ids.iter().any(|id| id == asked) {
+            return Ok(asked.to_string());
+        }
+        let flat = |s: &str| {
+            let words: Vec<&str> = s.split_whitespace().collect();
+            words.join(" ").to_lowercase()
+        };
+        let wanted = flat(asked);
+        let mut all: Vec<Named> = ids.iter().map(|id| self.session(id)).collect();
+        let fits = |n: &Named| {
+            [n.name.as_deref().unwrap_or(&n.id), &n.id, &n.to_string()]
+                .iter()
+                .any(|s| flat(s) == wanted)
+        };
+        let named: Vec<&Named> = all.iter().filter(|n| fits(n)).collect();
+        let list = |some: &[&Named]| {
+            let lines: Vec<String> = some
+                .iter()
+                .take(CLOSEST)
+                .map(|n| format!("- {n}"))
+                .collect();
+            lines.join("\n")
+        };
+        match named[..] {
+            [one] => return Ok(one.id.clone()),
+            // A history from before the store kept them.
+            [] if crate::session_history_path(self.bundle_root, asked).is_file() => {
+                return Ok(asked.to_string());
+            }
+            [] => {}
+            _ => {
+                return Err(format!(
+                    "`{asked}` names {} sessions; pass the id of one. The newest are:\n{}",
+                    named.len(),
+                    list(&named)
+                ));
+            }
+        }
+        // Newest first among those that share as many of the words.
+        all.sort_by_cached_key(|n| {
+            let text = flat(&n.to_string());
+            std::cmp::Reverse(wanted.split(' ').filter(|w| text.contains(w)).count())
+        });
+        let closest: Vec<&Named> = all.iter().collect();
+        Err(format!(
+            "no session `{asked}` has run; the closest are:\n{}",
+            list(&closest)
+        ))
     }
 }
 

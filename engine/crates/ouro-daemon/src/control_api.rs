@@ -24,6 +24,7 @@ use ouro_sense_host::steer::SteerError;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
@@ -65,12 +66,6 @@ impl DaemonDescriptor {
 
     pub fn base_url(&self) -> String {
         format!("http://{}", self.addr)
-    }
-
-    /// Whether the process that wrote this still runs. Always false inside an agent's sandbox,
-    /// which can't look at processes.
-    pub fn is_running(&self) -> bool {
-        ouro_sandbox::is_alive(self.pid)
     }
 }
 
@@ -303,7 +298,7 @@ impl ControlServer {
             daemon.attach_sense_host(host.clone());
         }
         daemon.set_lane_executors(lanes.clone());
-        daemon.abandon_interrupted_turns()?;
+        let interrupted = daemon.interrupted_turns()?;
         let started_at_ms = daemon.clock().now_ms();
         let stop = Arc::new(AtomicBool::new(false));
         let events = Arc::new(EventBus::new());
@@ -348,6 +343,8 @@ impl ControlServer {
             .scheduler
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(sched_handle);
+
+        resume_turns(&state, interrupted);
 
         let accept_state = Arc::clone(&state);
         let thread = std::thread::spawn(move || {
@@ -1502,6 +1499,29 @@ fn finished_turn(state: &ServerState, report: &TurnReport, session: &str) -> Val
     payload
 }
 
+/// Goes on with the turns the previous daemon was cut off in, each conversation's in order. A
+/// caller that sends one again meanwhile hears it is in progress.
+fn resume_turns(state: &Arc<ServerState>, turns: Vec<TurnRequest>) {
+    let mut by_session: BTreeMap<String, Vec<TurnRequest>> = BTreeMap::new();
+    for turn in turns {
+        by_session
+            .entry(turn.session.clone())
+            .or_default()
+            .push(turn);
+    }
+    for turns in by_session.into_values() {
+        let state = Arc::clone(state);
+        std::thread::spawn(move || {
+            for req in turns {
+                let model = state.lanes.executor(req.lane);
+                let ran = state.daemon.run_turn_arc(&req, model);
+                // A failure is saved with the turn, where `doctor` reads it.
+                let _ = ran.map(|report| finished_turn(&state, &report, &req.session));
+            }
+        });
+    }
+}
+
 /// A failed turn as an `error` event carries it. `code` is `cancelled` when the turn was
 /// stopped in the middle of a step, as `POST /v1/turns/{session}/cancel` does.
 fn turn_error(e: &DaemonError) -> Value {
@@ -2619,8 +2639,10 @@ mod tests {
             },
         )
         .unwrap();
+        // An older version saved too little of the turn to run it again, and it says so.
         let turn = arc.turn_attempt("habit:heartbeat:1").unwrap().unwrap();
         assert_eq!(turn.status, ouro_arc::TurnStatus::Abandoned);
+        assert!(turn.last_error.unwrap().contains("older version"));
     }
 
     fn backups(root: &Path) -> PathBuf {

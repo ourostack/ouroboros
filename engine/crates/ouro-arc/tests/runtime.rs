@@ -187,41 +187,26 @@ fn recover_incomplete_replays_under_bound_and_abandons_at_bound() {
 }
 
 #[test]
-fn a_new_run_abandons_the_turns_only_it_could_settle() {
+fn recovery_says_which_turns_failed_and_which_process_ran_them() {
     let b = bundle();
     let s = store_in(b.path());
-    for (i, (k, payload)) in [
-        ("habit-cut-off", json!({"session": "habit:heartbeat"})),
-        ("sense-cut-off", json!({"sense_id": "teams"})),
-        ("habit-waiting", json!({"session": "habit:heartbeat"})),
-        ("habit-done", json!({"session": "habit:heartbeat"})),
-    ]
-    .iter()
-    .enumerate()
-    {
-        s.record_inbound(&inbound(k, payload), i as u64).unwrap();
+    let payload = json!({"session": "desk", "owner": {"boot": "first"}});
+    for k in ["cut-off", "failed"] {
+        s.record_inbound(&inbound(k, &payload), 1).unwrap();
+        s.begin_turn(k, 3, 10).unwrap();
     }
-    for k in ["habit-cut-off", "sense-cut-off", "habit-done"] {
-        s.begin_turn(k, 2, 10).unwrap();
-    }
-    s.complete_turn("habit-done").unwrap();
+    s.set_turn_owner("cut-off", &json!({"boot": "second"}))
+        .unwrap();
+    s.fail_turn("failed", "provider down", 3).unwrap();
+
+    let found = s.recover_incomplete_where(3, |t| t.last_error.is_none());
+    let replay = found.unwrap().replay;
+    assert_eq!(replay.len(), 1);
+    assert_eq!(replay[0].inbound_key, "cut-off");
     assert_eq!(
-        s.abandon_interrupted_turns("cut off").unwrap(),
-        ["habit-cut-off"]
+        replay[0].payload,
+        json!({"session": "desk", "owner": {"boot": "second"}})
     );
-    let turn = s.turn_attempt("habit-cut-off").unwrap().unwrap();
-    assert_eq!(
-        (turn.status, turn.last_error.as_deref()),
-        (TurnStatus::Abandoned, Some("cut off"))
-    );
-    for (k, status) in [
-        ("sense-cut-off", TurnStatus::Running),
-        ("habit-waiting", TurnStatus::Pending),
-        ("habit-done", TurnStatus::Completed),
-    ] {
-        assert_eq!(s.turn_attempt(k).unwrap().unwrap().status, status, "{k}");
-    }
-    assert!(s.abandon_interrupted_turns("again").unwrap().is_empty());
 }
 
 #[test]
@@ -307,6 +292,41 @@ fn attempt<'a>(key: &'a str, idem: bool, reconcile: bool) -> SideEffectAttempt<'
         supports_idempotency: idem,
         can_reconcile: reconcile,
     }
+}
+
+/// One part of an answer landed and a later one may not have: the message is still owed, and so
+/// is one that joined its turn, until the lost part turns out to have arrived.
+#[test]
+fn a_message_is_owed_while_any_part_of_its_answer_is_unconfirmed() {
+    let b = bundle();
+    let s = store_in(b.path());
+    let payload = json!({"params": {"conversation_id": "c", "content_blocks": [{"kind":"text","text":"Hi"}]}});
+    for key in ["a:1", "a:2"] {
+        s.record_inbound(&inbound(key, &payload), 98).unwrap();
+    }
+    s.begin_turn("a:1", 1, 99).unwrap();
+    s.join_turn("a:1", "a:2", 99).unwrap();
+    assert_eq!(s.joined_turn("a:2").unwrap().as_deref(), Some("a:1"));
+    assert_eq!(s.joined_turn("a:1").unwrap(), None);
+    for part in ["out:a:1:1", "out:a:1:2"] {
+        s.begin_side_effect(&attempt(part, false, false), 100)
+            .unwrap();
+    }
+    s.record_receipt("out:a:1:1", &json!({}), 101).unwrap();
+    s.complete_turn("a:1").unwrap();
+    s.complete_turn("a:2").unwrap();
+    assert!(s.owed_inbound(0).unwrap().is_empty(), "still being sent");
+
+    s.quarantine_side_effect("out:a:1:2", 102).unwrap();
+    let owed = s.owed_inbound(0).unwrap();
+    let keys: Vec<_> = (owed[0].messages.iter())
+        .map(|m| (m.inbound_key.as_str(), m.last_error.as_deref()))
+        .collect();
+    let lost = Some(ouro_arc::REPLY_UNCONFIRMED);
+    assert_eq!(keys, [("a:1", lost), ("a:2", lost)]);
+
+    s.record_receipt("out:a:1:2", &json!({}), 103).unwrap();
+    assert!(s.owed_inbound(0).unwrap().is_empty());
 }
 
 #[test]

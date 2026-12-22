@@ -5,7 +5,7 @@ import childProcess from "node:child_process"
 import { createHash } from "node:crypto"
 import Database from "better-sqlite3"
 
-import { afterEach, describe, expect, it, vi } from "vitest"
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest"
 import { D004_INODE_A, D004_INODE_B, d004IdentityKey, installD004StatMetadata } from "../fixtures/d004-native-stats"
 
 vi.mock("node:fs", async (original) => ({ ...await original<typeof import("node:fs")>() }))
@@ -79,6 +79,27 @@ async function subject(): Promise<any> {
   return import("../../mind/session-transaction")
 }
 
+let childBuild: string
+let modulePath: string
+
+beforeAll(() => {
+  // Compile the current sources once, outside the lease deadlines and without relying on dist/.
+  childBuild = fs.mkdtempSync(path.join(os.tmpdir(), "lease-child-"))
+  const src = path.resolve(__dirname, "../..")
+  childProcess.execFileSync(process.execPath, [
+    require.resolve("typescript/bin/tsc"), "--noCheck", "--lib", "ES2022", "--target", "ES2022", "--module", "commonjs",
+    "--esModuleInterop", "--rootDir", src, "--outDir", childBuild,
+    path.join(src, "mind/session-transaction.ts"),
+  ], { cwd: childBuild, timeout: 8_000, killSignal: "SIGKILL", encoding: "utf8" })
+  fs.mkdirSync(path.join(childBuild, "node_modules"))
+  fs.symlinkSync(path.dirname(require.resolve("better-sqlite3/package.json")), path.join(childBuild, "node_modules/better-sqlite3"), "junction")
+  modulePath = path.join(childBuild, "mind/session-transaction.js")
+})
+
+afterAll(() => {
+  if (childBuild) fs.rmSync(childBuild, { recursive: true, force: true })
+})
+
 function childScript(): string {
   return String.raw`
 // Fixed-label phase marks for runLeaseChild's failure reports, on fd 3 only when it opened one.
@@ -86,15 +107,6 @@ const phase = process.argv[5] === "phases"
   ? (label) => { try { require("fs").writeSync(3, label + "@" + Math.round(performance.now()) + "\n") } catch {} }
   : () => {}
 phase("start")
-const ts = require("typescript")
-require.extensions[".ts"] = (module, filename) => {
-  const source = require("fs").readFileSync(filename, "utf8")
-  const output = ts.transpileModule(source, {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
-    fileName: filename,
-  }).outputText
-  module._compile(output, filename)
-}
 const runtime = require(process.argv[1])
 phase("loaded")
 const fs = require("fs")
@@ -138,6 +150,7 @@ const mode = process.argv[3]
     phase("wrote")
     process.stdout.write("WROTE\n")
   } catch (error) {
+    if (!(error instanceof runtime.SessionTransactionError) || !/revision/i.test(error.message)) throw error
     phase("stale")
     process.stdout.write("STALE:" + error.name + "\n")
   } finally {
@@ -148,7 +161,6 @@ const mode = process.argv[3]
 `
 }
 
-const modulePath = path.resolve(__dirname, "../../mind/session-transaction.ts")
 const childOptions = { timeout: 4_000, killSignal: "SIGKILL" } as const
 const CHILD_PHASE = /^(start|loaded|acquired|wrote|stale|released)@\d+$/
 
@@ -245,20 +257,19 @@ async function runLeaseChild(
     record.stderrBytes += Buffer.byteLength(chunk)
   })
 
+  const childFailure = () => failure ?? new Error(`${stderr || `child exited ${child.signalCode ?? child.exitCode}: ${stdout}`}\n${leaseChildPhases(record)}`)
   try {
     if (mode === "hold") {
       await Promise.race([ready.promise, closed, abandoned.promise])
       if (stdout.includes("READY\n")) {
-        await Promise.race([input(), abandoned.promise])
+        const completed = await Promise.race([input().then(() => true), closed, abandoned.promise])
+        if (!completed) throw childFailure()
         child.stdin?.end()
       }
     }
     await Promise.race([closed, abandoned.promise])
     if (record.isAbandoned) await abandoned.promise
-    if (failure) throw failure
-    if (stderr || child.exitCode !== 0) {
-      throw new Error(`${stderr || `child exited ${child.signalCode ?? child.exitCode}: ${stdout}`}\n${leaseChildPhases(record)}`)
-    }
+    if (failure || stderr || child.exitCode !== 0) throw childFailure()
     expect(stdout).toContain({ hold: "READY\nRELEASED", reclaim: "RECLAIMED", "stale-write": "STALE:" }[mode])
     return child.pid
   } finally {
@@ -1359,6 +1370,16 @@ describe("cross-process session turn transaction contract", () => {
     expect(await reapAbandonedLeaseChildren()).toBeNull()
   })
 
+  it("reports a killed lease child even while the parent is waiting for work that never finishes", async () => {
+    const pending = runLeaseChild(makeSession(), "hold", async () => {
+      const [holder] = liveLeaseChildren
+      holder.child.kill("SIGKILL")
+      await new Promise<never>(() => undefined)
+    })
+    await expect(pending).rejects.toThrow(/child exited SIGKILL: READY\s+phases reached \[start@\d+,loaded@\d+,acquired@\d+\]/)
+    expect(await reapAbandonedLeaseChildren()).toBeNull()
+  })
+
   it("preserves the spawn error when the child has no pipes", async () => {
     const child = new childProcess.ChildProcess()
     vi.spyOn(childProcess, "spawn").mockReturnValueOnce(child)
@@ -1372,7 +1393,7 @@ describe("cross-process session turn transaction contract", () => {
     }
   })
 
-  it("exits with the release error even when Node only warns about unhandled rejections", () => {
+  it("exits with the release error without a compiler, even when Node only warns about unhandled rejections", () => {
     const sessionPath = makeSession()
     const db = new Database(writeLock(sessionPath))
     try {
@@ -1381,8 +1402,8 @@ describe("cross-process session turn transaction contract", () => {
       db.close()
     }
     const child = childProcess.spawnSync(process.execPath, [
-      "--unhandled-rejections=warn", "-e", childScript(), modulePath, sessionPath, "hold",
-    ], { ...childOptions, input: "", encoding: "utf8" })
+      "--no-global-search-paths", "--unhandled-rejections=warn", "-e", childScript(), modulePath, sessionPath, "hold",
+    ], { ...childOptions, cwd: path.dirname(sessionPath), input: "", encoding: "utf8" })
     expect(child.error).toBeUndefined()
     expect(child.stdout).toBe("READY\n")
     expect(child.stderr).toContain("release refused")

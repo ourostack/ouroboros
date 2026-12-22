@@ -498,8 +498,9 @@ fn clear_dead_lock(root: &Path) {
     }
 }
 
-/// One try. Returns what it pushed, `null` when the remote was level already.
-fn cycle(root: &Path, to: &Settings, stopped: &AtomicBool) -> Result<Value, String> {
+/// One try, and `again` more if another copy pushes first. Returns what it pushed, `null` when the
+/// remote was level already.
+fn cycle(root: &Path, to: &Settings, stopped: &AtomicBool, again: u8) -> Result<Value, String> {
     let (remote, branch) = (to.remote.as_str(), to.branch.as_str());
     if !root.join(".git").is_dir() {
         return Err("the bundle is not a git repository of its own".into());
@@ -583,7 +584,18 @@ fn cycle(root: &Path, to: &Settings, stopped: &AtomicBool) -> Result<Value, Stri
             .long(&["rev-list", "--objects", "--disk-usage", &ahead])?
             .parse::<u64>()
             .unwrap_or(0);
-        repo.long(&["push", "--quiet", remote, &format!("{commit}:{head}")])?;
+        let fetched = repo.git(&["rev-parse", &theirs])?;
+        if let Err(why) = repo.long(&["push", "--quiet", remote, &format!("{commit}:{head}")]) {
+            // The other copy's push may still be landing.
+            thread::sleep(Duration::from_secs(1));
+            let moved = repo
+                .long(&["ls-remote", remote, &head])
+                .is_ok_and(|now| !now.starts_with(&fetched));
+            if moved && again > 0 {
+                return cycle(root, to, stopped, again - 1);
+            }
+            return Err(why);
+        }
         pushed = json!({"commit": commit, "commits": commits, "bytes": bytes, "at_ms": SystemClock.now_ms()});
     }
     let sizes = repo.git(&["count-objects", "-v"])?;
@@ -610,7 +622,7 @@ fn last(root: &Path) -> Value {
 /// Runs one try and records it. Returns whether it worked.
 fn sync(root: &Path, to: &Settings, stopped: &AtomicBool) -> bool {
     let before = last(root);
-    let done = cycle(root, to, stopped);
+    let done = cycle(root, to, stopped, 3);
     if stopped.load(Ordering::SeqCst) {
         // Cut short, not failed: the next daemon says how it stands.
         return false;
@@ -815,6 +827,39 @@ mod tests {
         assert!(!w.sync(), "a first push is its owner's");
         let here = "git -C twin.ouro log -1 --format=%ae";
         assert_eq!(w.sh(here), "twin@ouro.local");
+    }
+
+    #[test]
+    fn a_push_that_another_copy_beat_is_merged_and_pushed_at_once() {
+        let w = World::new();
+        // The other copy's push lands while the remote is taking this one.
+        w.sh("cd other && echo hi > theirs.md && git add -A && git commit -qm theirs
+              git push -q origin HEAD:refs/heads/next
+              cd ../remote.git && printf '%s\n' '#!/bin/sh' 'unset GIT_QUARANTINE_PATH' \
+                'git show-ref -q refs/heads/next || exit 0' \
+                'git update-ref refs/heads/main refs/heads/next && git update-ref -d refs/heads/next' \
+                > hooks/pre-receive && chmod +x hooks/pre-receive
+              echo hi > ../twin.ouro/ours.md");
+        assert!(w.sync(), "{:?}", w.line());
+        assert_eq!(
+            w.sh("git -C remote.git ls-tree --name-only main ours.md theirs.md"),
+            "ours.md\ntheirs.md"
+        );
+        assert_eq!(
+            w.sh("git -C remote.git for-each-ref --format='%(refname)' refs/heads/next"),
+            ""
+        );
+    }
+
+    #[test]
+    fn a_push_the_remote_refuses_is_said_after_one_try() {
+        let w = World::new();
+        w.sh("cd remote.git && printf '%s\n' '#!/bin/sh' 'echo x >> tries' 'echo not today >&2' 'exit 1' \
+                > hooks/pre-receive && chmod +x hooks/pre-receive
+              echo hi > ../twin.ouro/ours.md");
+        assert!(!w.sync());
+        assert!(w.line().1.contains("not today"), "{:?}", w.line());
+        assert_eq!(w.sh("cat remote.git/tries"), "x");
     }
 
     #[test]

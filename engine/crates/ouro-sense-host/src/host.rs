@@ -33,7 +33,7 @@ use crate::runner::{
 use crate::steer::{self, ActiveTurn, SteerError, SteerReceipt};
 use crate::transcribe;
 use ouro_arc::{
-    ArcStore, DEFAULT_QUERY_MAX_BYTES, InboundEvent, InboundOutcome, QueryOptions,
+    ArcStore, DEFAULT_QUERY_MAX_BYTES, InboundEvent, InboundOutcome, OwedMessage, QueryOptions,
     RecoveryDecision, ReplayTurn, SideEffectAttempt, SideEffectPayloadKind, SideEffectRecord,
     SideEffectStatus, SideEffectWithPayloadOutcome, StoredSideEffectPayload, TurnRecovery,
     TurnStart, TurnStatus,
@@ -388,7 +388,7 @@ struct Inner {
     replays: Replays,
     /// Answers that never reached their conversation, by `{transport}:{conversation_id}`: the
     /// agent reads them at the top of its next turn there.
-    undelivered: Mutex<HashMap<String, Vec<String>>>,
+    undelivered: Mutex<HashMap<String, Vec<(String, String)>>>,
 }
 
 #[derive(Clone)]
@@ -1595,7 +1595,7 @@ impl Host {
                 // Answered since it was queued.
                 return true;
             }
-            let brief = self.owed_replay_brief(&owed);
+            let brief = self.take_notes(&ck, &owed) + &self.owed_replay_brief(&owed);
             let session_id = ctx.session_id.clone();
             return self.run_model(ctx, &ck, &session_id, brief, Vec::new());
         }
@@ -1803,10 +1803,8 @@ impl Host {
             text.push('\n');
             text.push_str(note);
         }
-        if let Some(notes) = lock(&self.inner.undelivered).remove(&ck) {
-            text = format!("{}\n{text}", notes.join("\n"));
-        }
         let owed = self.owed_here(p, &ctx.job.key);
+        text.insert_str(0, &self.take_notes(&ck, &owed));
         if !owed.is_empty() {
             ctx.preface = Some(self.owed_preface(&owed));
         }
@@ -1961,6 +1959,9 @@ impl Host {
                         Some(id),
                         &started.buffer,
                     );
+                }
+                if owed::is_owed_replay(&ctx.job.key) {
+                    self.settle_judged(&ctx.job.params, &ctx.job.key);
                 }
                 self.inner
                     .store
@@ -2131,6 +2132,7 @@ impl Host {
         if finished
             && !ctx.recovery_failed
             && ctx.sent > 0
+            && !self.in_doubt(&answer_key(&ctx.job.key, ctx.sent))
             && let Err(e) = self.inner.store.settle_owed(&ctx.job.key, self.now())
         {
             self.emit(
@@ -3047,8 +3049,18 @@ impl Host {
 
     /// Closes the conversation's mailbox once the turn's model loop has returned.
     fn close_mailbox(&self, ck: &str) {
-        let unseen = lock(&self.inner.convs).get_mut(ck).map(Conv::close);
-        if let Some(unseen) = unseen {
+        let closed = lock(&self.inner.convs).get_mut(ck).map(|conv| {
+            let unseen = conv.close();
+            let joined = conv.turn.absorbed.iter().map(|job| job.key.clone());
+            (unseen, joined.collect::<Vec<_>>())
+        });
+        if let Some((unseen, joined)) = closed {
+            for key in joined {
+                let _ = self
+                    .inner
+                    .store
+                    .join_turn(&unseen.turn_key, &key, self.now());
+            }
             self.report_unseen(&unseen);
         }
     }
@@ -3257,7 +3269,9 @@ impl Host {
     ) -> bool {
         ctx.sent += 1;
         let key = answer_key(&ctx.job.key, ctx.sent);
-        self.deliver_keyed(ctx, &key, kind, stream_id, text, ui, None)
+        // A journaled answer is resent under its key until it lands or the agent is told it
+        // didn't, so the turn is over either way. Left open, its messages would be answered twice.
+        self.deliver_keyed(ctx, &key, kind, stream_id, text, ui, None) || self.plain_answer(&key)
     }
 
     /// What the call waiting on `p` would run with, read from the stored request its digest binds,
@@ -3606,6 +3620,13 @@ impl Host {
         true
     }
 
+    /// Whether a send is still being tried or was given up as unconfirmed.
+    fn in_doubt(&self, key: &str) -> bool {
+        use SideEffectStatus::{Attempted, Unknown};
+        let sent = self.inner.store.get_side_effect(key);
+        matches!(sent, Ok(Some(rec)) if matches!(rec.status, Attempted | Unknown))
+    }
+
     /// Whether `key`'s stored payload is known to carry no approval.
     fn plain_answer(&self, key: &str) -> bool {
         matches!(
@@ -3667,8 +3688,10 @@ impl Host {
     }
 
     /// Leaves the agent a note, read at the top of its next turn in the conversation, that an
-    /// answer of its there never arrived. Only answers: the agent already hears of a send of its
-    /// own that failed, and a notice is the host's.
+    /// answer of its there may not have arrived. When nothing else reached that chat either, the
+    /// store owes its message again (`ouro_arc::REPLY_UNCONFIRMED`), which wakes the agent and
+    /// replaces the note ([`Self::take_notes`]). Only answers: the agent already hears of a send
+    /// of its own that failed, and a notice is the host's.
     fn tell_agent(&self, params: &OutboundParams, reason: &str) {
         let key = params.idempotency_key.as_str();
         self.alert("outbound_failed", key, reason);
@@ -3695,7 +3718,19 @@ impl Host {
         lock(&self.inner.undelivered)
             .entry(conv_key(&params.transport, &params.conversation_id))
             .or_default()
-            .push(note);
+            .push((key.to_string(), note));
+    }
+
+    /// The notes [`Self::tell_agent`] left in a conversation, one per line, without those about
+    /// a message in `owed`, which the turn is shown as owed instead.
+    fn take_notes(&self, ck: &str, owed: &[OwedMessage]) -> String {
+        let notes = lock(&self.inner.undelivered).remove(ck).unwrap_or_default();
+        let told = |key: &str| {
+            let of = |m: &OwedMessage| key.starts_with(&format!("out:{}:", m.inbound_key));
+            owed.iter().any(of)
+        };
+        let left = notes.into_iter().filter(|(key, _)| !told(key));
+        left.map(|(_, note)| note + "\n").collect()
     }
 
     /// Broadcasts a pause/resume notification to all connected senses.
@@ -4198,6 +4233,11 @@ impl Host {
             }
         }
         self.inner.replays.end_sweep(requests, waiting);
+        if handled > 0 {
+            for link in &links {
+                self.replay_owed(&link.sense_id);
+            }
+        }
         handled
     }
 
@@ -4243,6 +4283,7 @@ impl Host {
                         &eff.idempotency_key,
                         "a send was in flight at the crash and the sense cannot confirm it; not resending",
                     );
+                    self.tell_agent(&params, "the sense cannot confirm it");
                     continue;
                 }
                 if !self.owns_transport(sense_id, &params.transport) {
@@ -4389,7 +4430,9 @@ impl Host {
             );
             return false;
         }
-        if self.answered(&job.key) {
+        // A message that joined a turn was answered by that turn's answer.
+        let joined = self.inner.store.joined_turn(&job.key).ok().flatten();
+        if self.answered(&job.key) || joined.is_some_and(|turn| self.answered(&turn)) {
             let completed = self.inner.store.complete_turn(&job.key).is_ok();
             self.emit(
                 "turn_already_answered",
@@ -4583,17 +4626,19 @@ impl Host {
             && !self.has_unresolved_approval_outbound(&t.inbound_key)
     }
 
-    /// Whether some `out:<turn>:<n>` holds a receipt: the turn's answer reached the person.
+    /// Whether some `out:<turn>:<n>` holds an answer the turn is over with ([`Self::deliver`]):
+    /// it reached the person, or the journal is still resending it or gave it up as unconfirmed.
     fn answered(&self, turn_key: &str) -> bool {
         (1u32..)
-            .map_while(|n| {
-                self.inner
-                    .store
-                    .get_side_effect(&answer_key(turn_key, n))
-                    .ok()
-                    .flatten()
+            .map(|n| answer_key(turn_key, n))
+            .map_while(|key| {
+                let rec = self.inner.store.get_side_effect(&key).ok().flatten()?;
+                Some((key, rec))
             })
-            .any(|rec| rec.receipt.is_some())
+            .any(|(key, rec)| {
+                rec.receipt.is_some()
+                    || (rec.status != SideEffectStatus::Cleared && self.plain_answer(&key))
+            })
     }
 
     /// Asks a connected sense for its live round trip ([`method::PROBE`]) or its own repair

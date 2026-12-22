@@ -72,13 +72,13 @@ pub fn cap_unlisted_peer(
 
 /// A group conversation as its sense reported it in `transport_meta` (`is_group`, optional
 /// `chat_name`, `participants` handles), each handle resolved through the friend directory.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GroupChat {
     pub name: Option<String>,
     pub participants: Vec<Participant>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Participant {
     pub handle: String,
     /// `(name, friend_id)` when a friend record claims the handle.

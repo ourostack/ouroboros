@@ -18,6 +18,7 @@ pub mod proprioception;
 pub mod providers;
 pub mod recent_exchange;
 mod rest;
+mod resume;
 pub mod sampling;
 pub mod sense_bridge;
 pub mod senses;
@@ -75,6 +76,7 @@ use ouro_sense_host::host::Host;
 use ouro_sense_host::media::{DEFAULT_MAX_VLM_BYTES, StagedMedia, magic_matches};
 use ouro_sense_host::steer::{ActiveTurn, SteerError, SteerReceipt};
 use proprioception::steering::Steering;
+use resume::Found;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
@@ -82,8 +84,8 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 pub use control_api::{
     ControlClient, ControlConfig, ControlServer, DaemonDescriptor, EventBus, read_descriptor,
@@ -237,7 +239,7 @@ fn ax_review_habit(agent: &str, counting_since: &str) -> HabitInput {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TurnRequest {
     pub session: String,
     pub message: String,
@@ -660,6 +662,8 @@ pub struct Daemon {
     lane_lookup: Mutex<CredentialLookup>,
     /// Shared runner slot populated once `SharedState` initializes (uses `Weak` to avoid cycles).
     habit_runner_slot: HabitRunnerSlot,
+    /// Whether this process is the agent's daemon. A command that runs one turn itself isn't.
+    serves: AtomicBool,
 }
 
 /// Maps a session id to a filesystem-safe filename. Pure ASCII `[A-Za-z0-9_-]` ids up to 64
@@ -1829,6 +1833,7 @@ impl Daemon {
             lanes,
             lane_lookup: Mutex::new(CredentialLookup::default()),
             habit_runner_slot: HabitRunnerSlot::new(),
+            serves: AtomicBool::new(false),
         })
     }
 
@@ -2576,8 +2581,8 @@ impl Daemon {
                 ),
                 RepairActor::AgentRunnable,
                 format!(
-                    "Run `ouro-v2 restart --bundle {}` to use the new lane settings.",
-                    self.bundle().root().display()
+                    "Run {} to use the new lane settings.",
+                    crate::heart::launchd::restart_command(self.bundle().root())
                 ),
             ));
         }
@@ -2713,21 +2718,69 @@ impl Daemon {
         }
     }
 
-    /// At start: a turn the previous run left `running` that no sense replays never settles.
-    pub fn abandon_interrupted_turns(&self) -> Result<()> {
-        let turns = self.arc_store()?.abandon_interrupted_turns(
-            "the daemon stopped while this turn ran; it was not retried",
-        )?;
-        if !turns.is_empty() {
+    /// At start: the turns the previous run was cut off in, ready to run again, oldest first.
+    /// The scheduler runs its own again when it claims their occurrence, and each sense its own
+    /// when it connects. One that can't run again is told in the log and by `doctor`.
+    pub fn interrupted_turns(&self) -> Result<Vec<TurnRequest>> {
+        self.serves.store(true, Ordering::SeqCst);
+        let arc = self.arc_store()?;
+        let found = arc.recover_incomplete_where(MAX_TURN_ATTEMPTS, |t| {
+            t.payload["sense_id"].is_null()
+                && t.last_error.is_none()
+                && hands::tools::child_registry::owner_stopped(&t.payload["owner"])
+        })?;
+        let mut turns = Vec::new();
+        let mut lost: Vec<(String, String)> = found
+            .abandoned
+            .into_iter()
+            .map(|key| {
+                let why = format!(
+                    "the daemon stopped each of the {MAX_TURN_ATTEMPTS} times this turn ran; it \
+                     won't be tried again"
+                );
+                (key, why)
+            })
+            .collect();
+        for turn in found.replay {
+            let scheduled = if turn.payload["owner"].is_null() {
+                None
+            } else {
+                heart::scheduler::still_scheduled(&arc, &turn.inbound_key)?
+            };
+            let why = match (scheduled, serde_json::from_value(turn.payload.clone())) {
+                (Some(true), _) => continue,
+                (Some(false), _) => {
+                    "the daemon stopped while this turn ran, and its habit or task is no longer on"
+                }
+                (None, Ok(_)) if turn.payload["command"] == true => {
+                    "the command running this turn was stopped; send the message again if it is \
+                     still wanted"
+                }
+                (None, Ok(req)) => {
+                    turns.push(req);
+                    continue;
+                }
+                (None, Err(_)) => {
+                    "the daemon stopped while this turn ran, and an older version had saved too \
+                     little of it to run it again"
+                }
+            };
+            lost.push((turn.inbound_key, why.into()));
+        }
+        for (key, why) in &lost {
+            arc.fail_turn(key, why, 0)?;
+        }
+        if !lost.is_empty() {
+            let keys: Vec<String> = lost.into_iter().map(|(key, _)| key).collect();
             let event = TelemetryEvent::new(
                 "daemon",
                 "turns_abandoned",
                 Level::Warn,
                 self.clock.now_ms(),
             );
-            EchoSink::stderr(self.telemetry_sink(), Level::Warn).emit(event.attr("turns", turns));
+            EchoSink::stderr(self.telemetry_sink(), Level::Warn).emit(event.attr("turns", keys));
         }
-        Ok(())
+        Ok(turns)
     }
 
     pub fn migrate_arc(&self) -> Result<ImportReceipt> {
@@ -3880,20 +3933,10 @@ impl Daemon {
         }
     }
 
-    /// The deliveries the latest run of `prompt` on `session` made, read from the saved history
-    /// (a turn that failed keeps every step it finished). The saved prompt carries its turn's
-    /// evidence in front and any look-alike tags neutralized, so it is compared without them.
-    pub(crate) fn saved_turn_deliveries(&self, session: &str, prompt: &str) -> Vec<Delivered> {
-        let Ok(history) = self.load_history(session) else {
-            return Vec::new();
-        };
-        let prompt = neutralize_turn_context_tags(prompt);
-        history
-            .iter()
-            .rposition(|m| m.role == Role::User && spoken_text(m) == prompt)
-            .and_then(|start| history.get(start..))
-            .map(deliveries)
-            .unwrap_or_default()
+    /// What turn `key` on `session` delivered, read from the saved history.
+    pub(crate) fn saved_turn_deliveries(&self, session: &str, key: &str) -> Vec<Delivered> {
+        self.load_history(session)
+            .map_or_else(|_| Vec::new(), |history| resume::delivered(&history, key))
     }
 
     /// The hooks a turn runs: `<bundle>/hooks.json`, then each plugin's hooks file. A broken
@@ -4463,13 +4506,44 @@ impl Daemon {
         if let Some(ref m) = child_model {
             self.adopt_turn_executor(req.lane, m);
         }
+        self.run_journaled(
+            req,
+            &model_name,
+            shared,
+            model,
+            child_model,
+            None,
+            "cli",
+            on_delta,
+        )
+    }
+
+    /// Records `req` with who runs it, runs one attempt and settles it. `held` is the session's
+    /// lock when the caller already has it, and `by` is who asked when `req` names no transport.
+    #[allow(clippy::too_many_arguments)]
+    fn run_journaled(
+        &self,
+        req: &TurnRequest,
+        model_name: &str,
+        shared: &Arc<SharedState>,
+        model: &dyn ModelExecutor,
+        child_model: Option<Arc<dyn ModelExecutor>>,
+        held: Option<MutexGuard<'_, ()>>,
+        by: &str,
+        on_delta: Option<&mut dyn FnMut(&str)>,
+    ) -> Result<TurnReport> {
         let arc = &shared.arc;
         let now = self.clock.now_ms();
         let key = req
             .inbound_key
             .clone()
-            .unwrap_or_else(|| format!("cli:{}:{now}", sanitize(&req.session)));
-        let payload = json!({"session": req.session, "message": req.message});
+            .unwrap_or_else(|| format!("{by}:{}:{now}", sanitize(&req.session)));
+        let owner = hands::tools::child_registry::owner();
+        // The whole request, so the next daemon can run the turn again if this one stops.
+        let mut payload = serde_json::to_value(req).map_err(ouro_arc::ArcError::from)?;
+        payload["inbound_key"] = json!(key);
+        payload["owner"] = owner.clone();
+        payload["command"] = json!(!self.serves.load(Ordering::SeqCst));
         arc.record_inbound(
             &InboundEvent {
                 transport: turn_sense(req),
@@ -4478,34 +4552,44 @@ impl Daemon {
             },
             now,
         )?;
+        // A turn that won't run again: what it left says whether it waits on a person, and what it
+        // sent before it was cut off.
+        let ended = |status: &str, text: &str| {
+            let mut history = self.load_history(&req.session)?;
+            if let Found::Approval(cp) = resume::find(arc, req, &key, &mut history)? {
+                return Ok(self.render(&key, TurnOutcome::AwaitingApproval(cp), 0));
+            }
+            let mut ended = report(&key, status, text);
+            ended.delivered = resume::delivered(&history, &key);
+            Ok(ended)
+        };
         let attempt = match arc.begin_turn(&key, MAX_TURN_ATTEMPTS, now)? {
             TurnStart::Started { attempt } => attempt,
             TurnStart::AlreadyRunning => return Ok(report(&key, "in_progress", "")),
             TurnStart::AlreadyCompleted => {
-                return Ok(report(
-                    &key,
+                return ended(
                     "duplicate",
                     "already handled; the model was not called again",
-                ));
+                );
             }
             TurnStart::Exhausted { attempts } => {
-                return Ok(report(
-                    &key,
-                    "abandoned",
-                    &format!("gave up after {attempts} attempts"),
-                ));
+                return ended("abandoned", &format!("gave up after {attempts} attempts"));
             }
         };
+        if attempt > 1 {
+            arc.set_turn_owner(&key, &owner)?;
+        }
         let session_lock = self.session_lock(&req.session);
-        let _guard = session_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let _guard =
+            held.unwrap_or_else(|| session_lock.lock().unwrap_or_else(PoisonError::into_inner));
         match self.attempt(
             req,
-            &model_name,
+            model_name,
             shared,
             model,
             child_model,
             &key,
-            TurnMailbox::own(req, "cli", Some(attempt)),
+            TurnMailbox::own(req, by, Some(attempt)),
             on_delta,
         ) {
             Ok(r) => {
@@ -4568,64 +4652,22 @@ impl Daemon {
         let model_name = self.lane_model(req.lane)?;
         let shared = self.ensure_state()?;
         let session_lock = self.session_lock(&req.session);
-        let Ok(_guard) = session_lock.try_lock() else {
+        let Ok(guard) = session_lock.try_lock() else {
             return Ok(None);
         };
         self.adopt_turn_executor(req.lane, &model);
-        let arc = &shared.arc;
-        let now = self.clock.now_ms();
-        let key = req
-            .inbound_key
-            .clone()
-            .unwrap_or_else(|| format!("sched:{}:{now}", sanitize(&req.session)));
-        let payload = json!({"session": req.session, "message": req.message});
-        arc.record_inbound(
-            &InboundEvent {
-                transport: req.transport.as_deref().unwrap_or("scheduler"),
-                idempotency_key: &key,
-                payload: &payload,
-            },
-            now,
-        )?;
-        let attempt = match arc.begin_turn(&key, MAX_TURN_ATTEMPTS, now)? {
-            TurnStart::Started { attempt } => attempt,
-            TurnStart::AlreadyRunning => return Ok(Some(report(&key, "in_progress", ""))),
-            TurnStart::AlreadyCompleted => {
-                return Ok(Some(report(
-                    &key,
-                    "duplicate",
-                    "already handled; the model was not called again",
-                )));
-            }
-            TurnStart::Exhausted { attempts } => {
-                return Ok(Some(report(
-                    &key,
-                    "abandoned",
-                    &format!("gave up after {attempts} attempts"),
-                )));
-            }
-        };
         let m_ref = Arc::clone(&model);
-        match self.attempt(
+        self.run_journaled(
             req,
             &model_name,
             shared,
             m_ref.as_ref(),
             Some(model),
-            &key,
-            TurnMailbox::own(req, "scheduler", Some(attempt)),
+            Some(guard),
+            "scheduler",
             None,
-        ) {
-            Ok(r) => {
-                arc.complete_turn(&key)?;
-                let _ = shared.exporter.flush_if_due();
-                Ok(Some(r))
-            }
-            Err(e) => {
-                arc.fail_turn(&key, &e.to_string(), MAX_TURN_ATTEMPTS)?;
-                Err(e)
-            }
-        }
+        )
+        .map(Some)
     }
 
     fn build_user_message(&self, req: &TurnRequest) -> Message {
@@ -4692,11 +4734,19 @@ impl Daemon {
         let loaded = self.load_history_with_generation(&req.session)?;
         let mut history = loaded.messages;
         let history_gen = Cell::new(loaded.generation);
-        if req.inbound_key.is_some()
-            && rest::Rest::recover(self, &shared.arc, req, key, &mut history, loaded.generation)?
-        {
-            return Ok(report(key, "completed", ouro_core::SILENT_REPLY));
-        }
+        let cut_off = match resume::find(&shared.arc, req, key, &mut history)? {
+            Found::Nothing => None,
+            Found::Steps { start, ask } => Some((start, ask)),
+            Found::Reply(text) => {
+                self.save_history_cas(&req.session, &history, loaded.generation)?;
+                let mut done = report(key, "completed", &text);
+                done.delivered = resume::delivered(&history, key);
+                return Ok(done);
+            }
+            Found::Approval(checkpoint) => {
+                return Ok(self.render(key, TurnOutcome::AwaitingApproval(checkpoint), 0));
+            }
+        };
         let mut evidence = self.turn_evidence(req, !req.inner_habit());
         let inner_model = req.inner_habit().then_some(model);
         let rest = Arc::new(rest::Rest::new(
@@ -4717,6 +4767,8 @@ impl Daemon {
         } else {
             Vec::new()
         };
+        // Where the turn's own messages start: at its first step when it goes on from one.
+        let own = cut_off.as_ref().map_or(history.len(), |(start, _)| *start);
         let stored = |turn: Cow<'_, [Message]>| -> Vec<Message> {
             let mut saved: Vec<Message> =
                 kept.iter().cloned().chain(turn.iter().cloned()).collect();
@@ -4759,7 +4811,11 @@ impl Daemon {
         );
         let injected = ouro_core::turn::session_start(&opening, &cfg);
         push_line(&mut evidence, &injected.join("\n"));
-        let user_message = self.build_user_message(req);
+        let user_message = match cut_off {
+            Some((_, ask)) => Message::user_text(ask),
+            None => self.build_user_message(req),
+        };
+        let user_message = resume::mark(user_message, key);
         let started = ouro_core::turn::turn_start(&opening, &cfg, sense, &user_message);
         if let Some(reason) = started.blocked {
             // The prompt never reaches the model, and is not kept.
@@ -4801,8 +4857,7 @@ impl Daemon {
                 "estimate",
             ),
         };
-        let keep = history.len();
-        let trim = trim_messages(&mut history, &budget, measured, keep);
+        let trim = trim_messages(&mut history, &budget, measured, own);
         if trim.trimmed() {
             self.sink.emit(
                 TelemetryEvent::new(
@@ -4870,7 +4925,8 @@ impl Daemon {
         let mut report = self.render(key, outcome, trim.messages_dropped);
         looped.annotate(&mut report);
         // The loop's own history keeps every message of the turn, trimmed or not.
-        report.delivered = deliveries(history.get(turn_start..).unwrap_or_default());
+        let own = own - trim.messages_dropped;
+        report.delivered = deliveries(history.get(own..).unwrap_or_default());
         report.rest = rest.decision(&hooks);
         report.undelivered_guidance = undelivered;
         Ok(self.finish(&cfg, report))
