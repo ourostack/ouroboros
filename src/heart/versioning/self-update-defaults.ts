@@ -10,7 +10,7 @@ import { DAEMON_PLIST_LABEL } from "../daemon/launchd"
 import { HANDOFF_HEALTH_REFUSED_EXIT_CODE, handoffSnapshot, judgeRestartAfterUpFailure, unsettledReason, type HandoffSnapshot } from "../daemon/handoff-blockers"
 import { isRuntimeReplacementStranded, runtimeReplacementMarkerPath } from "../daemon/runtime-replacement-handoff"
 import { activateVersion, cliVersionAtLeast, getCurrentVersion, getOuroCliHome, pruneOldVersions, validateInstalledVersionForActivation } from "./ouro-version-manager"
-import { failureTail, installRelease, lookupLatestRelease, readGhToken, selfUpdateE2eOverrides, type ReleaseSourceDeps } from "./release-sources"
+import { commandFailure, failureTail, installRelease, lookupLatestRelease, readGhToken, selfUpdateE2eOverrides, type ReleaseSourceDeps } from "./release-sources"
 import type { SelfUpdateDeps } from "./self-update"
 import { acquireSelfUpdateLock, isSelfUpdateLockHeld } from "./self-update-lock"
 import { readUpdateState, writeUpdateState } from "./update-state"
@@ -26,8 +26,7 @@ function execFileText(command: string, args: string[], options: { timeoutMs: num
     execFileCb(command, args, { timeout: options.timeoutMs, maxBuffer: 16 * 1024 * 1024, env: process.env }, (error, stdout, stderr) => {
       if (error) {
         // All of stderr: the caller picks the lines that matter (npm names the failing file near the top).
-        const detail = String(stderr || "").trim()
-        reject(new Error(`${command} ${args[0] ?? ""} failed: ${detail || error.message}`))
+        reject(new Error(commandFailure(command, args, error, String(stderr || ""), options.timeoutMs)))
         return
       }
       resolve(String(stdout))

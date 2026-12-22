@@ -183,6 +183,13 @@ export function failureTail(output: string): string {
   return (lines.length === 0 ? text.split("\n")[0] : [...kept].join(" | ")).slice(0, 400)
 }
 
+/** Why a child command failed. One stopped at its time limit prints no error of its own, so say that instead of its half-finished output. */
+export function commandFailure(command: string, args: string[], error: { killed?: boolean; message: string }, stderr: string, timeoutMs: number): string {
+  const name = [command, ...args.slice(0, 1)].join(" ")
+  if (error.killed) return `${name} was stopped after ${Math.round(timeoutMs / 1000)} s without finishing. Fix: try again when this machine is less busy`
+  return `${name} failed: ${stderr.trim() || error.message}`
+}
+
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
