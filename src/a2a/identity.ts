@@ -303,7 +303,7 @@ function readMovedIdentity(sodium: Sodium, filePath: string, file: IdentityFile)
     return { ...spare, keptIn: restored ? slot.describe : slot.spare!(spare.did).describe }
   }
   if (problem) throw problem
-  if (!stored) throw new Error(`A2A identity file ${filePath} says its key (${file.did}) is in ${slot.describe}, which has none now. No new key was made, because that would change this identity's DID. If the store is locked or out of this session's sight (as over SSH), unlock it or run where it is; if the key is gone for good, delete the file to start a new identity.`)
+  if (!stored) throw new Error(`A2A identity file ${filePath} says its key (${file.did ?? "DID not recorded"}) is in ${slot.describe}, which has none now. No new key was made, because that would change this identity's DID. If the store is locked or out of this session's sight (as over SSH), unlock it or run where it is; if the key is gone for good, delete the file to start a new identity.`)
   throw new Error(`A2A identity file ${filePath} is for ${file.did}, but ${slot.describe} holds ${stored.did}. Nothing was changed. Delete the file to use the stored key, or put the right key back in the store.`)
 }
 
