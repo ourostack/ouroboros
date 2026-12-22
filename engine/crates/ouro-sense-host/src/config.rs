@@ -75,6 +75,7 @@ pub struct HostConfig {
     /// Waits before resending an answer its sense refused with a retryable error, under the
     /// same idempotency key, one per retry. When the last fails, a streamed answer goes out
     /// whole as a new message once; if that fails too, the agent hears of it on its next turn.
+    /// Voice doesn't use these: it retries every second for a minute.
     pub outbound_retry_ms: Vec<u64>,
     /// The oldest an unconfirmed answer may be and still be resent on its own. Older, the host
     /// gives it up and tells the agent instead of sending a stale reply out of the blue.

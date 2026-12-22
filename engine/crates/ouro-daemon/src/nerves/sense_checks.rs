@@ -12,7 +12,8 @@
 //!   happened to the turn for the latest message.
 //!
 //! A sense is red when the daemon isn't running or is paused, when the sense isn't connected,
-//! when it reports `error` or `needs_config`, when its replies went out with no receipt, or, on
+//! when it reports `error` or `needs_config`, when its replies went out with no receipt (on Voice,
+//! only while the call could still be up), or, on
 //! a chat sense, when the latest message has waited [`UNANSWERED_AFTER_MS`] with no reply.
 
 use crate::Daemon;
@@ -41,6 +42,9 @@ pub mod codes {
 pub const UNANSWERED_AFTER_MS: u64 = 10 * 60 * 1_000;
 /// A reply attempted this long ago with no receipt counts as unconfirmed.
 const SEND_UNCONFIRMED_AFTER_MS: u64 = 5 * 60 * 1_000;
+/// Twilio ends a phone call after 4 hours by default, so a reply older than this has no call left
+/// to arrive on and nothing about it can still be fixed.
+const CALL_OVER_AFTER_MS: u64 = 4 * 60 * 60 * 1_000;
 /// Senses where a person writes and expects an answer. Agents, mail and calls don't always
 /// need one, so silence there is not a fault.
 const CHAT_SENSES: [&str; 4] = ["teams", "imessage", "bluebubbles", "telegram"];
@@ -56,6 +60,8 @@ pub struct SenseActivity {
     pub last_reply_ms: Option<u64>,
     /// Replies since the last delivered one that never got a receipt.
     pub unconfirmed_sends: u64,
+    /// Voice replies since the last delivered one that their call ended without.
+    pub call_ended_replies: u64,
     /// The turn status for the latest message: `pending`, `running`, `completed`, `abandoned`,
     /// or `failed` (it completed with an error, so nothing was said).
     pub latest_turn: Option<String>,
@@ -95,6 +101,7 @@ impl SenseVerdict {
             "last_inbound_ms": a.last_inbound_ms,
             "last_reply_ms": a.last_reply_ms,
             "unconfirmed_sends": a.unconfirmed_sends,
+            "call_ended_replies": a.call_ended_replies,
             "latest_turn": a.latest_turn,
         })
     }
@@ -284,11 +291,16 @@ fn verdict(
 
 fn green_says(a: &SenseActivity, now_ms: u64) -> String {
     let ago = |t: Option<u64>| t.map(|t| format!("{} ago", age(now_ms.saturating_sub(t))));
-    match (ago(a.last_inbound_ms), ago(a.last_reply_ms)) {
+    let says = match (ago(a.last_inbound_ms), ago(a.last_reply_ms)) {
         (None, None) => "connected; nothing in or out yet".into(),
         (Some(i), None) => format!("connected; last message {i}, no replies yet"),
         (None, Some(r)) => format!("connected; last reply {r}"),
         (Some(i), Some(r)) => format!("connected; last message {i}, last reply {r}"),
+    };
+    match a.call_ended_replies {
+        0 => says,
+        1 => format!("{says}; the call ended before 1 reply was confirmed spoken"),
+        n => format!("{says}; calls ended before {n} replies were confirmed spoken"),
     }
 }
 
@@ -317,6 +329,10 @@ pub fn read_activity(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
     // Keys carry the sense id (`<id>:<transport>:...` in, `out:<id>:...` out); a payload's
     // `transport` need not be the id (sense-voice says `voice_pstn`). `send_message` keys name
     // the calling session, not where the message went, so only the host's own sends count.
+    let call_over = match id {
+        "voice" => now_ms.saturating_sub(CALL_OVER_AFTER_MS),
+        _ => 0,
+    };
     let like = id.replace('_', "\\_");
     let ours =
         format!("action = 'sense.outbound' AND idempotency_key LIKE 'out:{like}:%' ESCAPE '\\'");
@@ -330,15 +346,20 @@ pub fn read_activity(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
          ), reply AS ( \
            SELECT MAX(COALESCE(resolved_at_ms, attempted_at_ms)) AS at FROM side_effect_journal \
            WHERE {ours} AND status = 'receipt' \
+         ), missed AS ( \
+           SELECT status, attempted_at_ms AS at FROM side_effect_journal \
+           WHERE {ours} AND status <> 'receipt' AND attempted_at_ms > COALESCE((SELECT at FROM reply), 0) \
          ) \
          SELECT (SELECT at FROM latest) AS last_inbound_ms, \
                 (SELECT at FROM reply) AS last_reply_ms, \
                 (SELECT CASE WHEN status = 'completed' AND last_error IS NOT NULL THEN 'failed' \
                   ELSE status END FROM turn_attempts WHERE inbound_key = (SELECT k FROM latest)) \
                   AS latest_turn, \
-                (SELECT COUNT(*) FROM side_effect_journal WHERE {ours} \
-                  AND (status = 'unknown' OR (status = 'attempted' AND attempted_at_ms <= {cutoff})) \
-                  AND attempted_at_ms > COALESCE((SELECT at FROM reply), 0)) AS unconfirmed_sends"
+                (SELECT COUNT(*) FROM missed WHERE at > {call_over} \
+                  AND (status = 'unknown' OR (status = 'attempted' AND at <= {cutoff}))) \
+                  AS unconfirmed_sends, \
+                (SELECT COUNT(*) FROM missed WHERE '{id}' = 'voice' \
+                  AND (status = 'cleared' OR at <= {call_over})) AS call_ended_replies"
     );
     let opts = QueryOptions {
         max_rows: 1,
@@ -355,6 +376,7 @@ pub fn read_activity(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
         last_inbound_ms: ms("last_inbound_ms"),
         last_reply_ms: ms("last_reply_ms"),
         unconfirmed_sends: ms("unconfirmed_sends").unwrap_or(0),
+        call_ended_replies: ms("call_ended_replies").unwrap_or(0),
         latest_turn: row["latest_turn"].as_str().map(str::to_string),
     }
 }
@@ -610,6 +632,47 @@ mod tests {
         assert_eq!(
             v.says,
             "2 replies were sent with no delivery receipt, so people may not have them"
+        );
+    }
+
+    /// 2026-12-20: a test call was hung up while slugger's last reply waited for the line, and
+    /// doctor stayed red about it for a day, with no call left to fix.
+    #[test]
+    fn a_voice_reply_is_red_only_while_its_call_could_still_be_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = bundle(dir.path(), json!({"voice": {"enabled": true}}));
+        let (arc, db) = store(&b);
+        let l = live(json!([connected("voice")]), false);
+        let check_at = |now| check(&b, Some(&l), &db, now, &SecretRedactor::new()).remove(0);
+        reply(&arc, "out:voice:ok", NOW - 40 * MIN, true);
+        reply(&arc, "out:voice:lost", NOW - 30 * MIN, false);
+
+        let during = check_at(NOW);
+        assert_eq!(during.problem.unwrap().code, codes::SENSE_SENDS_UNCONFIRMED);
+
+        let after = check_at(NOW + 4 * 60 * MIN);
+        assert!(after.ok(), "{after:?}");
+        assert_eq!(
+            after.says,
+            "connected; last reply 4 h ago; the call ended before 1 reply was confirmed spoken"
+        );
+        assert_eq!(after.to_json()["call_ended_replies"], 1);
+
+        // One the sense says its call ended before is never red.
+        reply(&arc, "out:voice:late", NOW + 4 * 60 * MIN, false);
+        arc.record_refusal("out:voice:late", None, NOW + 4 * 60 * MIN)
+            .unwrap();
+        assert!(
+            check_at(NOW + 4 * 60 * MIN)
+                .says
+                .ends_with("; calls ended before 2 replies were confirmed spoken")
+        );
+
+        // The next reply that plays closes the matter.
+        reply(&arc, "out:voice:next", NOW + 5 * 60 * MIN, true);
+        assert_eq!(
+            check_at(NOW + 5 * 60 * MIN).says,
+            "connected; last reply 0 s ago"
         );
     }
 

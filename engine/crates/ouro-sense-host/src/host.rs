@@ -76,6 +76,9 @@ use decisions::{
 };
 
 const SEND_TIMEOUT: Duration = Duration::from_secs(15);
+/// A reply held while someone on the call is talking is offered again every second for a
+/// minute, so it plays in the first pause instead of after the line has gone quiet, or hung up.
+const CALL_RETRY_MS: [u64; 60] = [1_000; 60];
 /// A probe may refresh a credential over the network, so it gets longer than a send.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How many heartbeat intervals a plugin may send nothing before the host drops its link
@@ -3462,7 +3465,8 @@ impl Host {
     }
 
     /// Sends a journaled outbound and settles it. A refusal the sense calls retryable is resent
-    /// under the same key after each of [`HostConfig::outbound_retry_ms`]'s waits. Past them,
+    /// under the same key after each of [`HostConfig::outbound_retry_ms`]'s waits
+    /// ([`CALL_RETRY_MS`]'s on a call). Past them,
     /// the answer is given up ([`Host::give_up`]). A send with no answer stays `attempted` for
     /// [`Host::sweep_stuck_outbound`]. Returns whether the outbound is settled.
     fn send_and_settle(
@@ -3473,10 +3477,12 @@ impl Host {
     ) -> bool {
         let key = params.idempotency_key.as_str();
         // An approval card keeps recovery's own budget: the sweep and reconnects resend it.
-        let waits = if self.idempotent(link) && approval.is_none() {
-            self.inner.config.outbound_retry_ms.as_slice()
-        } else {
+        let waits = if !self.idempotent(link) || approval.is_some() {
             &[]
+        } else if link.sense_id == "voice" {
+            CALL_RETRY_MS.as_slice()
+        } else {
+            self.inner.config.outbound_retry_ms.as_slice()
         };
         let mut waits = waits.iter();
         loop {
@@ -3512,13 +3518,15 @@ impl Host {
                     ],
                 );
                 std::thread::sleep(Duration::from_millis(wait_ms));
-                if self
-                    .inner
-                    .store
-                    .retry_with_same_key(key, self.now())
-                    .is_ok()
-                {
+                let store = &self.inner.store;
+                if store.retry_with_same_key(key, self.now()).is_ok() {
                     continue;
+                }
+                // A reconnect's recovery settled it during the wait, so there is nothing to tell.
+                if let Ok(Some(rec)) = store.get_side_effect(key)
+                    && rec.status != SideEffectStatus::Attempted
+                {
+                    return true;
                 }
             }
             self.emit(
@@ -3563,14 +3571,15 @@ impl Host {
         {
             return false;
         }
-        let Ok(status) = self.inner.store.record_refusal(key, turn, self.now()) else {
+        if self
+            .inner
+            .store
+            .record_refusal(key, turn, self.now())
+            .is_err()
+        {
             return false;
-        };
-        self.emit(
-            "outbound_call_ended",
-            Level::Info,
-            &[("key", json!(key)), ("status", json!(status.as_str()))],
-        );
+        }
+        self.emit("outbound_call_ended", Level::Info, &[("key", json!(key))]);
         true
     }
 
@@ -4086,8 +4095,12 @@ impl Host {
     /// failing (and is not resent on every reconnect forever), or it is old enough that a resend
     /// would arrive out of the blue.
     /// An approval card is never too old: until it lands, its request cannot be answered.
+    /// A reply on a call is refused many times while someone talks, and Voice says whether it was
+    /// spoken or the call ended, so only its age counts.
     fn too_late_to_resend(&self, rec: &SideEffectRecord, now: u64) -> Option<&'static str> {
-        if rec.attempts >= self.inner.config.max_turn_attempts {
+        if rec.attempts >= self.inner.config.max_turn_attempts
+            && !rec.idempotency_key.starts_with("out:voice:")
+        {
             Some("a send failed on every attempt; stopped resending it")
         } else if now.saturating_sub(rec.attempted_at_ms)
             > self.inner.config.outbound_resend_window_ms

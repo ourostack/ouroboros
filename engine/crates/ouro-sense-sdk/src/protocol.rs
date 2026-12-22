@@ -77,7 +77,7 @@ impl RpcError {
         self.code == code::RETRYABLE || self.code == code::BACKPRESSURE
     }
 
-    /// Voice knows the call ended before this attempt reached the speaker.
+    /// Voice knows the call ended and no attempt at this reply was ever spoken.
     pub fn call_ended() -> Self {
         Self {
             code: code::TERMINAL,

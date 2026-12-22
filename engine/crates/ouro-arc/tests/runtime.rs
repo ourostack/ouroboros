@@ -310,7 +310,7 @@ fn attempt<'a>(key: &'a str, idem: bool, reconcile: bool) -> SideEffectAttempt<'
 }
 
 #[test]
-fn a_refused_retry_cannot_rule_out_an_earlier_delivery() {
+fn a_refusal_settles_a_reply_on_any_attempt() {
     let b = bundle();
     let s = store_in(b.path());
     let payload = json!({"params": {"conversation_id": "ended", "content_blocks": [{"kind":"text","text":"Hi"}]}});
@@ -322,19 +322,14 @@ fn a_refused_retry_cannot_rule_out_an_earlier_delivery() {
     assert_eq!(s.recover_incomplete(1).unwrap().abandoned, ["call"]);
     assert_eq!(s.owed_inbound(0).unwrap().len(), 1);
     s.retry_with_same_key("reply", 101).unwrap();
+    s.record_refusal("reply", Some("call"), 102).unwrap();
     assert_eq!(
-        s.record_refusal("reply", Some("call"), 102).unwrap(),
-        SideEffectStatus::Unknown
+        s.get_side_effect("reply").unwrap().unwrap().status,
+        SideEffectStatus::Cleared
     );
     assert!(s.owed_inbound(0).unwrap().is_empty());
     assert!(s.recover_side_effects(103).unwrap().is_empty());
-    s.record_receipt("reply", &json!({"id": "late"}), 104)
-        .unwrap();
-    assert!(s.record_refusal("reply", None, 105).is_err());
-    assert_eq!(
-        s.get_side_effect("reply").unwrap().unwrap().status,
-        SideEffectStatus::Receipt
-    );
+    assert!(s.record_refusal("reply", None, 104).is_err());
 }
 
 #[test]

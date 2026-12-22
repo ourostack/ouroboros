@@ -62,7 +62,7 @@ fn floor_gate_blocks_post_hangup_speech() {
     let mut ctrl = VoiceFloorController::new("CA456", "voice_sip", BargeInConfig::default());
     ctrl.on_call_connected();
 
-    // Queue a response while caller speaks, then hangup immediately: queued response MUST be suppressed.
+    // A reply held while the caller speaks is refused for good once the call hangs up.
     ctrl.on_calibrated_caller_speech(0.25);
     assert_eq!(
         ctrl.gate_response_create("resp-delayed").action,
@@ -75,7 +75,6 @@ fn floor_gate_blocks_post_hangup_speech() {
         ctrl.gate_response_create("resp-after-hangup").action,
         GateAction::Suppress
     );
-    assert!(ctrl.flush_queued_response().is_none());
 }
 
 #[test]
@@ -432,20 +431,16 @@ fn voice_edge_cases_energy_exhaustion_and_queued_flush() {
     assert!(mgr.on_socket_drop(150).is_none());
     assert_eq!(mgr.state(), LinkState::Exhausted);
 
-    // Delayed response flushes cleanly once caller finishes their turn.
+    // A held reply is allowed as soon as the caller finishes their turn.
     let mut ctrl = VoiceFloorController::new("CA-Q", "voice_pstn", BargeInConfig::default());
     ctrl.on_call_connected();
     ctrl.on_calibrated_caller_speech(0.3);
     assert_eq!(
-        ctrl.gate_response_create("r-queued").action,
+        ctrl.gate_response_create("r-held").action,
         GateAction::Delay
     );
     ctrl.on_caller_transcript_final();
-    let (rid, dec) = ctrl
-        .flush_queued_response()
-        .expect("queued response should flush");
-    assert_eq!(rid, "r-queued");
-    assert!(dec.allowed);
+    assert!(ctrl.gate_response_create("r-held").allowed);
 }
 
 #[test]

@@ -260,7 +260,6 @@ pub struct VoiceFloorController {
     hangup_requested: bool,
     active_response_id: Option<String>,
     pending_response_id: Option<String>,
-    queued_response_id: Option<String>,
     detector: BargeInDetector,
     consecutive_transcription_failures: u32,
     barge_in_count: u64,
@@ -278,7 +277,6 @@ impl VoiceFloorController {
             hangup_requested: false,
             active_response_id: None,
             pending_response_id: None,
-            queued_response_id: None,
             detector: BargeInDetector::new(barge_in),
             consecutive_transcription_failures: 0,
             barge_in_count: 0,
@@ -334,35 +332,17 @@ impl VoiceFloorController {
                 VoiceFloorPhase::CallerSpeaking | VoiceFloorPhase::Interrupted
             )
         {
-            self.queued_response_id = Some(response_id.into());
             return FloorDecision::delay("caller_has_floor");
         }
         if self.owner == VoiceFloorOwner::Assistant || self.active_response_id.is_some() {
-            self.queued_response_id = Some(response_id.into());
             return FloorDecision::delay("assistant_has_floor");
         }
         if self.pending_response_id.is_some() {
-            self.queued_response_id = Some(response_id.into());
             return FloorDecision::delay("response_pending");
         }
         self.pending_response_id = Some(response_id.into());
         self.phase = VoiceFloorPhase::Thinking;
         FloorDecision::allow("ready_for_response")
-    }
-
-    /// Flushes a previously delayed response request ONLY if the floor gate now allows it.
-    /// Never bypasses `hangup_requested` or caller floor ownership.
-    pub fn flush_queued_response(&mut self) -> Option<(String, FloorDecision)> {
-        let candidate = self.queued_response_id.take()?;
-        let decision = self.gate_response_create(&candidate);
-        if decision.allowed {
-            Some((candidate, decision))
-        } else {
-            if decision.action == GateAction::Suppress {
-                self.queued_response_id = None;
-            }
-            Some((candidate, decision))
-        }
     }
 
     pub fn on_assistant_speech_started(&mut self, response_id: &str) -> FloorDecision {
@@ -421,7 +401,6 @@ impl VoiceFloorController {
             .active_response_id
             .take()
             .or_else(|| self.pending_response_id.take());
-        self.queued_response_id = None;
         self.owner = VoiceFloorOwner::Caller;
 
         if interrupted_response.is_some() {
@@ -452,7 +431,6 @@ impl VoiceFloorController {
                 self.pending_response_id = None;
             }
         }
-        self.queued_response_id = None;
         let reply_holds_floor =
             self.active_response_id.is_some() || self.pending_response_id.is_some();
         if !self.is_terminal() && self.owner != VoiceFloorOwner::Caller && !reply_holds_floor {
@@ -501,7 +479,6 @@ impl VoiceFloorController {
         self.terminal = true;
         self.owner = VoiceFloorOwner::Terminal;
         self.phase = VoiceFloorPhase::Hangup;
-        self.queued_response_id = None;
         let interrupted = self
             .active_response_id
             .take()
@@ -524,7 +501,6 @@ impl VoiceFloorController {
         self.phase = VoiceFloorPhase::Ended;
         self.active_response_id = None;
         self.pending_response_id = None;
-        self.queued_response_id = None;
     }
 
     fn build_barge_in_cancel(&self, response_id: Option<String>, energy: f64) -> BargeInCancel {
