@@ -166,7 +166,7 @@ describe("upgrade script contract", () => {
   it("holds the commit, preserves, then gates, and only the gate or --no-gate path pins and prunes", () => {
     const body = source.slice(at("function upgrade(version, rehearse"), at("// ---- verify"))
     expect(body).toContain('rehearse ? ["--fail-after", rehearse] : gated ? ["--hold-commit"] : []')
-    const order = [body.indexOf('"--hold-commit"'), body.indexOf("if (!gated || failure) resumeSupervision()\n  say(\"preservation\")"), body.indexOf("completeGatedUpgrade({")]
+    const order = [body.indexOf('"--hold-commit"'), body.indexOf("if (!gated || failure) resumeSupervision()\n"), body.indexOf("completeGatedUpgrade({")]
     expect(order.every((n) => n >= 0)).toBe(true)
     expect([...order].sort((a, b) => a - b)).toEqual(order)
     // The third is the release already live, whose earlier upgrade may have died before its pin.

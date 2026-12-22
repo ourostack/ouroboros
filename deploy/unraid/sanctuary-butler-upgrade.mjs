@@ -1635,17 +1635,16 @@ async function upgrade(version, rehearse, { noGate = false, plant } = {}) {
   // even during a rehearsal (the first 830 -> 835 rehearsal was mislabelled "as planned").
   const reason = failure ? lifecycleFailure(failure) : ""
   const planned = Boolean(failure && rehearse && reason.includes(`rehearsal stopped after ${rehearse}`))
+  let undone = true
   if (failure) {
     console.log(`\n!! ${planned ? "rehearsal stopped as planned" : "upgrade FAILED"}: ${reason}\n!! rolling back to the predecessor`)
-    try {
-      const undone = rollBack()
-      if (!undone && butlerState().split(" ")[0] === image(version)) fail(`the upgrade failed, but only after ${version} was committed, so it stays live; ship it again to finish`)
-      if (!undone) ok("rollback: the upgrade had not begun, so there was nothing to undo")
-    }
+    try { undone = rollBack() }
     catch (e) { fail(ROLLBACK_FAILED(e, LIFECYCLE)) }
   } else if (!gated) { pinTemplate(version); pruneButlerImages() }
   // A held upgrade stays paused through the gate; commit or rollback resumes it.
   if (!gated || failure) resumeSupervision()
+  if (!undone && butlerState().split(" ")[0] === image(version)) fail(`the upgrade failed, but only after ${version} was committed, so it stays live; ship it again to finish`)
+  if (!undone) ok("rollback: the upgrade had not begun, so there was nothing to undo")
   say("preservation")
   const preserved = []
   const jellyfinNow = jellyfinState()

@@ -370,11 +370,13 @@ export async function ship(opts, deps, timing = {}) {
   // release is joined wherever it stands. Two that start together settle on the host: the older process goes on.
   let ready = false
   let refused = false
-  let baseline = noGate ? { skipped: "--no-gate" } : noBaseline ? { skipped: "--no-baseline" } : undefined
+  let refusedAgain = false
+  const noLiveRun = noGate ? { skipped: "--no-gate" } : noBaseline ? { skipped: "--no-baseline" } : undefined
+  let baseline = noLiveRun
   for (;;) {
     const found = await releaseState(version, host, deps)
-    // Whatever refused the last step should show up now. If it doesn't, starting again would only be refused again.
-    if (refused && ["absent", "unfinished"].includes(found.state)) throw new ShipError(`something this ship can't follow is upgrading or replaying on ${host}, and refused it; nothing was changed. Ship ${version} again when it ends`)
+    // Work that refused a step either shows up now, or ended meanwhile and lets the next try through. If neither, stop.
+    if (refusedAgain && !["live", "upgrading", "baseline"].includes(found.state)) throw new ShipError(`something this ship can't follow is upgrading or replaying on ${host}, and refused it; nothing was changed. Ship ${version} again when it ends`)
     // A step answers with the ship's result, or with nothing when the host has to be read again.
     let result
     if (plant && ["live", "upgrading"].includes(found.state)) throw new ShipError(`${version} is already ${found.state}, too late to plant a failure; nothing was changed`)
@@ -407,8 +409,10 @@ export async function ship(opts, deps, timing = {}) {
       else if (baseline.skipped) deps.log(`  WARN no live baseline (${baseline.skipped}); every gate failure will block the release`)
       else deps.log(`  ok   live baseline: ${baseline.cases.filter((c) => c.status === "fail").length} of ${baseline.cases.length} cases fail on the live version too`)
     } else result = await upgrade(baseline)
+    const wasRefused = refused
     refused = [result, baseline].includes(REFUSED)
-    if (baseline === REFUSED) baseline = undefined
+    refusedAgain = wasRefused && refused
+    if (baseline === REFUSED) baseline = noLiveRun
     if (result && !refused) return result
   }
 }
