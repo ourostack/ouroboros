@@ -158,10 +158,9 @@ describe("each tool runs its Shepherd verb", () => {
     expect(readArchiveLog(agentRoot)).toEqual([expect.objectContaining({ id: "s1", name: "Now", reason: "requested", note: "Work finished" })])
   })
 
-  it("passes on Shepherd's answer when it did not archive, sends no worktree choice unless asked, and logs nothing", async () => {
-    const answer = { ok: false, session_id: "s1", reason: "a turn is running", fix: "wait for the turn to finish, then archive again" }
-    replies({ session: { body: { id: "s1", name: "Now" } }, archive: { body: answer } })
-    expect(await call(tools.archiveSessionTool, { session_id: "s1", why: "Work finished" })).toEqual(answer)
+  it("passes on Shepherd's fact and fix when it did not archive, sends no worktree choice unless asked, and logs nothing", async () => {
+    replies({ session: { body: { id: "s1", name: "Now" } }, archive: { code: 1, body: { ok: false, code: "turn-running", error: "a turn is running. Fix: wait for it to finish, then archive again" } } })
+    expect(await call(tools.archiveSessionTool, { session_id: "s1", why: "Work finished" })).toEqual({ error: expect.stringContaining("a turn is running"), code: "turn-running" })
     expect(calls().at(-1)).toEqual({ argv: ["archive", "s1", "--json", "--why", "Ouroboros archives Now: Work finished"] })
     expect(readArchiveLog(agentRoot)).toEqual([])
   })
