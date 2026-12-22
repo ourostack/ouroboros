@@ -225,7 +225,7 @@ export const runtimeToolDefinitions: ToolDefinition[] = [
       function: {
         name: "revive_sense",
         description:
-          "revive one of my managed senses after it has wedged or landed in permanent failure. this only works for my own senses, requires family trust, and sends the daemon a one-line reason for the audit log. use restart_runtime instead if the daemon is too old to support sense-level revive.",
+          "revive one of my managed senses after it has wedged, or to retry a crashed one now instead of at its next cooldown. this only works for my own senses, requires family trust, and sends the daemon a one-line reason for the audit log. use restart_runtime instead if the daemon is too old to support sense-level revive.",
         parameters: {
           type: "object",
           properties: {

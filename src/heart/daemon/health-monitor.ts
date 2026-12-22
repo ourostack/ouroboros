@@ -159,7 +159,8 @@ export class HealthMonitor {
         status: "critical",
         message: `non-running agents: ${unhealthySummary}`,
       })
-      for (const agent of unhealthy) {
+      // The process manager already retries a crashed worker on its own cooldown.
+      for (const agent of unhealthy.filter((snapshot) => snapshot.status !== "crashed")) {
         try {
           emitNervesEvent({
             level: "warn",

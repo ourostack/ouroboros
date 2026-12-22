@@ -28,7 +28,6 @@ type AgentRuntimeStateForTest = {
   respawnLoopTripped: boolean
   restartTimer: unknown | null
   cooldownTimer: unknown | null
-  cooldownRetryCount: number
   fastCrashCount: number
 }
 
@@ -1802,7 +1801,6 @@ describe("daemon process manager", () => {
     const states = (manager as unknown as { agents: Map<string, AgentRuntimeStateForTest> }).agents
     const state = states.get("slugger:bluebubbles")
     if (!state) throw new Error("missing bluebubbles state")
-    state.cooldownRetryCount = 3
     state.crashTimestamps = [1_000, 2_000]
     state.fastCrashCount = 2
     state.respawnLoopTripped = true
@@ -1816,7 +1814,6 @@ describe("daemon process manager", () => {
 
     expect(clearTimeoutFn).toHaveBeenCalledWith(cooldownTimer)
     expect(clearTimeoutFn).toHaveBeenCalledWith(restartTimer)
-    expect(state.cooldownRetryCount).toBe(0)
     expect(state.crashTimestamps).toEqual([])
     expect(state.fastCrashCount).toBe(0)
     expect(state.respawnLoopTripped).toBe(false)
