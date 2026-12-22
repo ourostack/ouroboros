@@ -968,10 +968,7 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
         expiresAt: new Date(Date.now() + 5 * 60_000).toISOString(), transport: { chatId: authorizedChatId },
       }
     }
-    if (options.authorizeRelationshipEffect) {
-      if (target.friendId === configuredOwnerFriendId && target.sessionKey !== configuredOwnerSessionKey) return { allowed: false, reason: "owner relationship session binding changed" }
-      return options.authorizeRelationshipEffect(input)
-    }
+    if (options.authorizeRelationshipEffect) return options.authorizeRelationshipEffect(input)
     if (target.friendId !== `telegram-user:${subject}` || target.sessionKey !== `telegram:${subject}`) {
       return { allowed: false, reason: "effect target is not the configured owner relationship" }
     }
