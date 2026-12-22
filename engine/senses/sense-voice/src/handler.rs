@@ -674,6 +674,23 @@ fn floor_refusal(decision: &FloorDecision) -> RpcError {
     }
 }
 
+/// `text` with each code block replaced by a sentence, since code read aloud helps nobody.
+fn without_code(text: &str) -> String {
+    let mut said = Vec::new();
+    let mut in_code = false;
+    for line in text.lines() {
+        if line.starts_with("```") {
+            in_code = !in_code;
+            if in_code {
+                said.push("There's code here that I won't read aloud.");
+            }
+        } else if !in_code {
+            said.push(line);
+        }
+    }
+    said.join("\n")
+}
+
 impl SenseHandler for VoiceHandler {
     fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
         let response_id = format!("resp:{}", p.idempotency_key);
@@ -687,7 +704,7 @@ impl SenseHandler for VoiceHandler {
         match self.speak_through_floor(
             &p.conversation_id,
             &response_id,
-            &p.text,
+            &without_code(&p.text),
             SpeakerRole::Assistant,
         )? {
             Speech::Spoken => {
@@ -809,5 +826,19 @@ impl SenseHandler for VoiceHandler {
 
     fn shutdown(&self, _reason: &str) {
         self.shutdown.trigger();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn code_is_not_read_aloud() {
+        assert_eq!(
+            without_code("Run `shell`\n\n```\n{\"command\":\"ls\"}\n```\nReply 1 to Approve"),
+            "Run `shell`\n\nThere's code here that I won't read aloud.\nReply 1 to Approve"
+        );
+        assert_eq!(without_code("Hello"), "Hello");
     }
 }

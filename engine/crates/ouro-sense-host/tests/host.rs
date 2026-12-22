@@ -376,6 +376,9 @@ fn composed_ui_degrades_to_numbered_text_and_back_to_a_card() {
     assert!(rig.host.wait_idle(T));
     let ui = rec.outbound.lock().unwrap()[0].composed_ui.clone().unwrap();
     assert_eq!(ui.actions[0].approval_digest.as_deref(), Some("dig1"));
+    // This runner stores no request, so the card says so and where to look before approving.
+    assert!(ui.body.contains("couldn't be read here"), "{}", ui.body);
+    assert!(ui.body.contains("ouro-v2 approvals"), "{}", ui.body);
     assert_eq!(ui.actions[1].style, ouro_sense_sdk::UiStyle::Destructive);
     // A digest-bound answer for a different digest changes nothing.
     let mut stale = dm("b2", "");

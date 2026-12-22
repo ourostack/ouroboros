@@ -3948,9 +3948,9 @@ fn execute(
                 };
                 match res {
                     Ok(data) => {
-                        let n = data["approvals"].as_array().map_or(0, Vec::len);
-                        let text = format!("{n} pending approval(s)");
-                        let mut out = OutcomeBuilder::done("approvals", &text);
+                        let text = approvals_text(&data);
+                        let count = text.lines().next().unwrap_or_default();
+                        let mut out = OutcomeBuilder::done("approvals", count);
                         out.target = Some(AxRef {
                             kind: "agent".into(),
                             id: agent,
@@ -4441,6 +4441,22 @@ fn execute(
     })
 }
 
+/// Every pending approval in full, since a person comes here for what a card had to cut.
+fn approvals_text(data: &Value) -> String {
+    let pending = data["approvals"].as_array().map_or(&[][..], Vec::as_slice);
+    let mut text = format!("{} pending approval(s)", pending.len());
+    for a in pending {
+        let of = |k: &str| a[k].as_str().unwrap_or_default();
+        text.push_str(&format!(
+            "\n\n{}\n  {}\n  digest: {}",
+            of("checkpoint_id"),
+            of("summary"),
+            of("digest")
+        ));
+    }
+    text
+}
+
 fn render_outcome(outcome: &OutcomeBuilder, text: String, json_mode: bool) -> Output {
     let exit = outcome.exit_code();
     if json_mode {
@@ -4714,5 +4730,24 @@ mod tests {
         assert_eq!(utc_offset_label(-720), "UTC-12:00");
         assert_eq!(utc_offset_label(840), "UTC+14:00");
         assert_eq!(utc_offset_label(-30), "UTC-00:30");
+    }
+}
+
+#[cfg(test)]
+mod approvals_text_tests {
+    use super::*;
+
+    #[test]
+    fn each_pending_approval_is_listed_in_full() {
+        let long = "x".repeat(5000);
+        let data = json!({"approvals": [{"checkpoint_id": "c1", "digest": "d1",
+            "summary": format!("Session `s` requested `shell` ({long})")}]});
+        assert_eq!(
+            approvals_text(&data),
+            format!(
+                "1 pending approval(s)\n\nc1\n  Session `s` requested `shell` ({long})\n  digest: d1"
+            )
+        );
+        assert_eq!(approvals_text(&json!({})), "0 pending approval(s)");
     }
 }
