@@ -1570,6 +1570,23 @@ impl HabitRunner for LiveHabitRunner {
             return Err(format!("habit `{habit_id}` is already running"));
         };
 
+        // What other sessions told this one while it was idle.
+        if let Err(error) = crate::outbound_record::drain_pending_with_store(
+            self.bundle.root(),
+            &self.store,
+            &session,
+        ) {
+            self.sink.emit(
+                TelemetryEvent::new(
+                    "daemon",
+                    "outbound_record_failed",
+                    Level::Warn,
+                    self.clock.now_ms(),
+                )
+                .attr("session_id", session.as_str())
+                .attr("error", error),
+            );
+        }
         let hist_path = self.history_path(&session);
         let loaded = load_session_history_authoritative(&self.store, &session, &hist_path)?;
         let mut history: Vec<Message> = loaded.messages;
@@ -1619,31 +1636,34 @@ impl HabitRunner for LiveHabitRunner {
             None => model_window,
         };
         let budget = ContextBudget::from_settings(context_window, &self.bundle.agent.context);
-        let mut volatile = format!(
+        let mut evidence = format!(
             "time_utc: {}\nsense: habit\ntrust: {}",
             format_utc_iso8601(now_ms),
             format_trust(trust)
         );
+        let view = crate::proprioception::now_board::View {
+            arc: &self.store,
+            bundle_root: self.bundle.root(),
+            steering: &self.steering,
+            session: &session,
+            friend_id: None,
+            whole: trust == Trust::Family,
+            hours: self.bundle.agent.context.now_board_hours,
+        };
         for text in crate::proprioception::inner::shared_now(
-            &self.store,
-            self.bundle.root(),
-            &self.steering.active(None),
-            &session,
-            None,
+            &view,
             (lane == LaneName::Inner).then_some(model.as_ref()),
             now_ms,
         ) {
-            volatile.push('\n');
-            volatile.push_str(&self.redactor.redact(&text));
+            crate::push_line(&mut evidence, &self.redactor.redact(&text));
         }
-        let mut prompt_input = ouro_mind::PromptInput::new(
+        let prompt_input = ouro_mind::PromptInput::new(
             &self.bundle,
             STATIC_INSTRUCTIONS,
             tools.descriptors(),
             &history,
             budget,
         );
-        prompt_input.volatile_context = Some(&volatile);
         cfg.system = ouro_mind::assemble(&prompt_input).system;
         if cfg.system.is_empty() {
             cfg.system
@@ -1651,7 +1671,6 @@ impl HabitRunner for LiveHabitRunner {
                     &self.bundle,
                     STATIC_INSTRUCTIONS,
                 )));
-            cfg.system.push(SystemBlock::plain(volatile));
         }
 
         let rng = OsRng;
@@ -1690,7 +1709,10 @@ impl HabitRunner for LiveHabitRunner {
             self.sink.as_ref(),
             self.clock.as_ref(),
         ) {
-            Ok(new_gen) => history_gen.set(new_gen),
+            Ok(new_gen) => {
+                history_gen.set(new_gen);
+                view.saved(self.clock.now_ms());
+            }
             Err(error) => {
                 self.sink.emit(
                     TelemetryEvent::new(
@@ -1704,15 +1726,20 @@ impl HabitRunner for LiveHabitRunner {
                 );
             }
         };
+        let mut news = || {
+            let news = view.news(self.clock.now_ms());
+            Vec::from_iter(news.map(|text| self.redactor.redact(&text)))
+        };
         let observer = TurnObserver {
             on_delta: None,
             on_step_complete: Some(&mut checkpoint),
+            news: Some(&mut news),
         };
         let outcome = run_turn_observed(
             &deps,
             &cfg,
             &mut history,
-            Message::user_text(prompt),
+            ouro_mind::prompt::attach_turn_context(&Message::user_text(prompt), &evidence),
             observer,
         )
         .map_err(|e| e.to_string())?;

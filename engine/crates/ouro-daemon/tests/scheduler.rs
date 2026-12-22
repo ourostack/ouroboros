@@ -1128,12 +1128,8 @@ fn a_manual_heartbeat_can_end_in_one_recorded_rest() {
         |request, _| {
             if request.lane == "inner" {
                 assert!(request.tools.iter().any(|t| t.name == "rest"));
-                assert!(
-                    request
-                        .system
-                        .iter()
-                        .any(|b| b.text.contains("body: steady") && b.text.contains("call rest"))
-                );
+                let context = request.messages.iter().find_map(turn_context_of).unwrap();
+                assert!(context.contains("body: steady") && context.contains("call rest"));
                 return Ok(vec![
                     ModelEvent::TextDelta("NO_REPLY".into()),
                     ModelEvent::Stop(StopReason::EndTurn),
@@ -1154,7 +1150,12 @@ fn a_manual_heartbeat_can_end_in_one_recorded_rest() {
         .unwrap();
     let messages: Vec<ouro_core::Message> = serde_json::from_str(&history).unwrap();
     assert_eq!(messages[1].tool_uses()[0].1, "rest");
-    assert_eq!(store.last_rests(0).unwrap()[0].session, "habit:heartbeat");
+    let rested = store.timeline(&Default::default()).unwrap();
+    assert!(
+        rested
+            .iter()
+            .any(|m| m.kind == ouro_arc::MomentKind::Rested && m.session == "habit:heartbeat")
+    );
 }
 
 #[test]

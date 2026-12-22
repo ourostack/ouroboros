@@ -539,6 +539,7 @@ fn an_approval_after_a_read_batch_suspends_with_its_results_then_resumes_in_orde
     let mut on_step = |h: &[Message]| checkpoints.push(h.len());
     let observer = TurnObserver {
         on_step_complete: Some(&mut on_step),
+        news: None,
         ..TurnObserver::default()
     };
     let out = resume_turn_observed(&rig.deps(), &cfg(), &mut history, &answer, observer).unwrap();
@@ -762,6 +763,7 @@ fn each_completed_step_is_reported_before_the_next_request() {
     let mut on_step = |h: &[Message]| seen.push((h.len(), rig.model.requests().len()));
     let observer = TurnObserver {
         on_step_complete: Some(&mut on_step),
+        news: None,
         ..TurnObserver::default()
     };
     let mut history = Vec::new();
@@ -788,6 +790,7 @@ fn a_provider_failure_after_tools_leaves_a_checkpoint_with_their_results() {
     let mut on_step = |h: &[Message]| saved = Some(h.to_vec());
     let observer = TurnObserver {
         on_step_complete: Some(&mut on_step),
+        news: None,
         ..TurnObserver::default()
     };
     let err = run_turn_observed(

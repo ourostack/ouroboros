@@ -5,10 +5,11 @@
 
 use crate::OwnTurn;
 use crate::nerves::surface_usage::LedgerSink;
+use ouro_arc::Moment;
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_host::host::Host;
 use ouro_sense_host::steer::{ActiveTurn, SteerError, SteerReceipt};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 pub struct Steering {
@@ -16,6 +17,20 @@ pub struct Steering {
     own: Mutex<HashMap<String, OwnTurn>>,
     sense_host: Arc<Mutex<Option<Host>>>,
     sink: Arc<LedgerSink>,
+    /// What each session has read of the others, whole and as the gist. Kept in memory: after a
+    /// restart a session starts over with the board's first look.
+    read: Mutex<HashMap<(String, bool), Read>>,
+}
+
+/// Journal keys, and when each happened.
+#[derive(Default)]
+struct Read {
+    looked_ms: Option<u64>,
+    /// When a turn that looked was last saved.
+    saved_ms: Option<u64>,
+    saved: HashMap<String, u64>,
+    /// Shown to the running turn, which isn't saved yet: a turn that fails showed nothing.
+    shown: HashMap<String, u64>,
 }
 
 impl Steering {
@@ -24,7 +39,56 @@ impl Steering {
             own: Mutex::new(HashMap::new()),
             sense_host,
             sink,
+            read: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Shows `moments` to `session`'s turn, which `starts` or is running, and returns the keys the
+    /// session had not read, and whether this is its first look since `since_ms`, where the
+    /// board's window begins.
+    pub(crate) fn look(
+        &self,
+        reader: (&str, bool),
+        moments: &[Moment],
+        (since_ms, now_ms): (u64, u64),
+        starts: bool,
+    ) -> (HashSet<String>, bool) {
+        let old = |at: Option<u64>| at.is_none_or(|at| at < since_ms);
+        let mut readers = self.read.lock().unwrap_or_else(PoisonError::into_inner);
+        readers.retain(|_, read| {
+            read.saved.retain(|_, at| *at >= since_ms);
+            read.shown.retain(|_, at| *at >= since_ms);
+            !old(read.saved_ms) || !old(read.looked_ms)
+        });
+        let read = readers.entry((reader.0.into(), reader.1)).or_default();
+        if starts {
+            read.shown.clear();
+        }
+        let first = old(read.saved_ms) && (starts || old(read.looked_ms));
+        read.looked_ms = Some(now_ms);
+        let unseen = moments
+            .iter()
+            .filter(|m| !read.saved.contains_key(&m.key))
+            .filter(|m| read.shown.insert(m.key.clone(), m.at_ms).is_none())
+            .map(|m| m.key.clone())
+            .collect();
+        (unseen, first)
+    }
+
+    /// Whether `session` last looked with words whole, for a turn that goes on from an approval:
+    /// what it says of itself is who approved it, not who reads the chat.
+    pub(crate) fn whole(&self, session: &str) -> bool {
+        let readers = self.read.lock().unwrap_or_else(PoisonError::into_inner);
+        let looked = |whole| readers.get(&(session.into(), whole))?.looked_ms;
+        looked(true) > looked(false)
+    }
+
+    /// The history that holds what `reader`'s turn was shown is saved: it has read it.
+    pub(crate) fn saved(&self, reader: (&str, bool), now_ms: u64) {
+        let mut readers = self.read.lock().unwrap_or_else(PoisonError::into_inner);
+        let read = readers.entry((reader.0.into(), reader.1)).or_default();
+        read.saved_ms = Some(now_ms);
+        read.saved.extend(std::mem::take(&mut read.shown));
     }
 
     pub(crate) fn own(&self) -> MutexGuard<'_, HashMap<String, OwnTurn>> {

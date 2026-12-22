@@ -515,6 +515,7 @@ impl CoreRunner {
         let observer = TurnObserver {
             on_delta: None,
             on_step_complete: Some(&mut checkpoint),
+            news: None,
         };
         match step(&deps, &cfg, &mut history, observer) {
             Ok(outcome) => {
@@ -1256,6 +1257,7 @@ impl DiskCoreRunner {
         let observer = TurnObserver {
             on_delta: None,
             on_step_complete: Some(&mut checkpoint),
+            news: None,
         };
         match step(&deps, &cfg, &mut history, observer) {
             Ok(outcome) => {
@@ -1873,6 +1875,7 @@ impl TurnRunner for ChainDiskRunner {
         let observer = TurnObserver {
             on_delta: None,
             on_step_complete: Some(&mut checkpoint),
+            news: None,
         };
         match run_turn_observed(
             &deps,

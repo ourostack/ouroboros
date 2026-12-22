@@ -139,8 +139,9 @@ pub struct TurnDeps<'a> {
 
 type OnDelta<'a> = &'a mut dyn FnMut(&str);
 type OnStep<'a> = &'a mut dyn FnMut(&[Message]);
+type News<'a> = &'a mut dyn FnMut() -> Vec<String>;
 
-/// Optional callbacks into a running turn; both default to none.
+/// Optional callbacks into a running turn; all default to none.
 #[derive(Default)]
 pub struct TurnObserver<'a> {
     /// Receives assistant text as it streams.
@@ -149,6 +150,9 @@ pub struct TurnObserver<'a> {
     /// delivered guidance, a continuation request, or the final reply. It runs before the next
     /// provider request, so a host that saves history here loses at most the step in flight.
     pub on_step_complete: Option<OnStep<'a>>,
+    /// Asked before each model step for what the turn should know that happened since the last
+    /// one. It joins the history with the step's results; it never skips a tool call or waits.
+    pub news: Option<News<'a>>,
 }
 
 impl TurnObserver<'_> {
@@ -673,7 +677,7 @@ pub fn run_turn_streaming(
 ) -> Result<TurnOutcome, TurnError> {
     let observer = TurnObserver {
         on_delta: Some(on_delta),
-        on_step_complete: None,
+        ..TurnObserver::default()
     };
     run_turn_observed(deps, cfg, history, user, observer)
 }
@@ -730,7 +734,7 @@ pub fn resume_turn_streaming(
 ) -> Result<TurnOutcome, TurnError> {
     let observer = TurnObserver {
         on_delta: Some(on_delta),
-        on_step_complete: None,
+        ..TurnObserver::default()
     };
     resume_turn_observed(deps, cfg, history, answer, observer)
 }
@@ -5539,21 +5543,34 @@ fn format_bound_orientation(
     ))
 }
 
-/// Moves queued guidance into history as user text, after the step it arrived during; returns
-/// whether any was delivered. Guidance that arrives too late stays queued for the host.
-fn deliver_steering(deps: &TurnDeps, cfg: &TurnConfig, history: &mut Vec<Message>) -> bool {
+/// Moves queued guidance, and the host's news, into history as user text, after the step they
+/// arrived during; returns whether there was any. Guidance that arrives too late stays queued for
+/// the host.
+fn deliver_steering(
+    deps: &TurnDeps,
+    cfg: &TurnConfig,
+    history: &mut Vec<Message>,
+    observer: &mut TurnObserver<'_>,
+) -> bool {
     let guidance = deps.cancel.take_steering();
-    if guidance.is_empty() {
+    let news = observer
+        .news
+        .as_deref_mut()
+        .map(|news| news())
+        .unwrap_or_default();
+    if guidance.is_empty() && news.is_empty() {
         return false;
     }
     let count = guidance.len();
-    let blocks = guidance.into_iter().map(ContentBlock::text);
+    let blocks = guidance.into_iter().chain(news).map(ContentBlock::text);
     match history.last_mut() {
         Some(last) if last.role == Role::User => last.content.extend(blocks),
         _ => history.push(Message::user(blocks.collect())),
     }
-    deps.telemetry
-        .emit(event(deps, cfg, "turn_steered", Level::Info).attr("count", count));
+    if count > 0 {
+        deps.telemetry
+            .emit(event(deps, cfg, "turn_steered", Level::Info).attr("count", count));
+    }
     true
 }
 
@@ -5611,7 +5628,7 @@ fn drive(
                 usage: *usage,
             });
         }
-        if deliver_steering(deps, cfg, history) {
+        if deliver_steering(deps, cfg, history, dctx.observer) {
             commit_step(
                 history,
                 dctx.observer,
