@@ -3,6 +3,7 @@
 //! what is waiting, failing or due (`inner`).
 
 pub mod inner;
+pub(crate) mod lessons;
 pub mod now_board;
 pub(crate) mod peer_board;
 pub(crate) mod related;

@@ -1967,7 +1967,8 @@ const PEER: &str = "did:key:z6MkPeer";
 
 /// A message from `did`, journaled as the A2A sense's host journals it, with its board.
 fn from_peer(d: &Daemon, id: &str, did: &str, peer: bool, cards: serde_json::Value) {
-    let mut meta = json!({"board": {"cards": cards}});
+    let lessons = ["- Ask the harbourmaster before any boat leaves the marina at night."];
+    let mut meta = json!({"board": {"cards": cards, "lessons": lessons}});
     if peer {
         meta["peer"] = json!(true);
     }
@@ -2146,6 +2147,10 @@ fn a_board_quotes_only_people_the_peer_serves_too_and_is_written_only_when_somet
         - Kit: \"which Kit is this\"\n\
         - Noor: \"this quote never closes, says Omar\n";
     write(&root, "desk/home/boat/task.md", card);
+    let tacit = "- Never sail before Ines has checked the weather twice.\n\
+                 - Noor said \"no boats before noon\", so plan departures after lunch.\n\
+                 - Pack early: Omar said \"my bonus was cut\" while we rushed.\n";
+    write(&root, "psyche/TACIT.md", tacit);
     let d = Daemon::open(&root).unwrap();
     let mark = |id: &str| {
         use sha2::Digest;
@@ -2179,6 +2184,13 @@ fn a_board_quotes_only_people_the_peer_serves_too_and_is_written_only_when_somet
     assert_eq!(
         board["cards"][0]["said"],
         json!(["Noor: \"no boats before noon\"", "Noor: \"yes to that\""])
+    );
+    assert_eq!(
+        board["lessons"],
+        json!([
+            "- Noor said \"no boats before noon\", so plan departures after lunch.",
+            "- Pack early: Omar said … while we rushed."
+        ])
     );
     let serves = board["serves"].as_array().unwrap();
     assert!(serves.contains(&json!(mark("ines@example.com"))));
@@ -2225,4 +2237,90 @@ fn a_peer_that_changed_its_key_has_one_board_the_newest() {
     know_peer_as(&root, "family", &[REKEYED]);
     let seen = peer_chat("a2a:three");
     assert!(seen.contains("sea/lighthouse") && !seen.contains("sea/ferry"));
+}
+
+/// Makes one call on its first step, then answers.
+struct CallsFirst(Mutex<Vec<ModelRequest>>, String);
+
+impl ModelExecutor for CallsFirst {
+    fn complete(
+        &self,
+        req: &ModelRequest,
+        cancel: &CancelToken,
+    ) -> Result<ModelStream, ModelError> {
+        let mut seen = self.0.lock().unwrap();
+        seen.push(req.clone());
+        let mut req = req.clone();
+        if seen.len() == 1 {
+            req.messages = vec![Message::user_text(self.1.clone())];
+        }
+        SyntheticModel.complete(&req, cancel)
+    }
+}
+
+#[test]
+fn a_lesson_written_down_twice_asks_what_code_still_allows_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    know_peer(&root, "family");
+    let tacit = "# Tacit\n\n- Water the tomatoes before the sun reaches the greenhouse roof.\n\
+                 - Label every spare key with the door it opens.\n";
+    write(&root, "psyche/TACIT.md", tacit);
+    write(
+        &root,
+        "desk/_record/diary/2026-12-01.md",
+        "Lesson: never paint the shed while rain is forecast before evening.\n\
+         Bought more paint for the shed, and rain is forecast before evening.\n",
+    );
+    let d = Daemon::open(&root).unwrap();
+    from_peer(&d, "1", PEER, true, json!([]));
+    let news = |chat: &str, name: &str, input: serde_json::Value| {
+        let model = CallsFirst(Mutex::new(Vec::new()), format!("/tool {name} {input}"));
+        let mut req = TurnRequest::new(chat, "go on");
+        req.trust = Trust::Family;
+        d.run_turn(&req, &model).unwrap();
+        let seen = model.0.into_inner().unwrap();
+        assert!(seen.len() > 1, "{name} made no second step");
+        seen[1].messages.last().unwrap().text()
+    };
+    let diary = |chat: &str, text: &str| news(chat, "desk_record_write", json!({"text": text}));
+    let asks = "What code still allows it?";
+
+    let seen = diary(
+        "chat-a",
+        "Lesson: water the tomatoes before the sun reaches the greenhouse.",
+    );
+    assert!(
+        seen.contains("in your TACIT.md, and it didn't stick: \"Water the tomatoes"),
+        "{seen}"
+    );
+    assert!(seen.contains(asks), "{seen}");
+    // Its own words, noted again in the same chat, are not an earlier lesson.
+    let seen = diary(
+        "chat-b",
+        "Correction: the ferry timetable changes every second Tuesday.",
+    );
+    assert!(!seen.contains(asks), "{seen}");
+    let seen = diary(
+        "chat-b",
+        "Lesson: the ferry timetable changes every second Tuesday.",
+    );
+    assert!(!seen.contains(asks), "{seen}");
+    // From the diary, where only the lines about a lesson count, and from a peer.
+    let seen = diary(
+        "chat-c",
+        "Lesson: don't paint the shed when rain is forecast.",
+    );
+    assert!(seen.contains("your diary, 2026-12-01.md"), "{seen}");
+    let seen = diary(
+        "chat-d",
+        "Correction: ask the harbourmaster before a boat leaves at night.",
+    );
+    assert!(seen.contains("Biscuit's lessons"), "{seen}");
+    // Anything that isn't a lesson passes.
+    let seen = diary(
+        "chat-e",
+        "Watered the tomatoes before the sun reached the greenhouse roof.",
+    );
+    assert!(!seen.contains(asks), "{seen}");
 }

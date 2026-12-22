@@ -1,0 +1,1 @@
+When an agent writes down a lesson that it, one of its desks or another agent in its Family already had on record, its next step now says where, and that it didn't stick, and asks what code still allows it. The note is still written.
