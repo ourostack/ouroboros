@@ -172,7 +172,7 @@ describe("upgrade script contract", () => {
     // The third is the release already live, whose earlier upgrade may have died before its pin.
     expect(body.match(/pinTemplate\(version\)/g)).toHaveLength(3)
     expect(body).toContain("} else if (!gated) { pinTemplate(version); pruneButlerImages() }")
-    expect(body).toContain('"upgrade-rollback"')
+    expect(body).toContain("rollBack()")
     expect(body).toContain("pin: () => pinTemplate(version)")
     expect(body).toContain("--no-gate: this upgrade will NOT be replay-gated")
   })
@@ -403,7 +403,7 @@ describe("host supervision stays paused for the whole upgrade (the 945 rollback,
 
   it("leaves supervision paused after a failed rollback, so the keeper's boot does not race a manual retry", () => {
     const body = source.slice(source.indexOf("async function upgrade(version, rehearse"), source.indexOf("// ---- verify"))
-    for (const failure of body.split("fail(ROLLBACK_FAILED(e, lifecycle))").slice(0, -1)) expect(failure.slice(-200)).not.toContain("resumeSupervision()")
+    for (const failure of body.split("fail(ROLLBACK_FAILED(e, LIFECYCLE))").slice(0, -1)) expect(failure.slice(failure.lastIndexOf("rollBack()"))).not.toContain("resumeSupervision()")
     expect(body.match(/fail\(ROLLBACK_FAILED\(e, lifecycle\)\)/g)).toHaveLength(2)
     expect(body.slice(body.indexOf("rollback: () => {"), body.indexOf("confirmRollback: () => {"))).not.toContain("finally")
     expect(source).toContain("touch ${MAINTENANCE}; node ${lifecycle} upgrade-rollback")
@@ -459,38 +459,10 @@ describe("telegramApiReachable", () => {
   })
   it("is checked in the upgrade before host supervision is paused", () => {
     const body = source.slice(source.indexOf("async function upgrade(version, rehearse"))
-    const check = body.indexOf("await checkTelegramBeforePause(")
+    const check = body.indexOf("await telegramApiReachable()")
     expect(check).toBeGreaterThan(0)
     expect(check).toBeLessThan(body.indexOf("pauseSupervision()"))
     expect(body.slice(check, body.indexOf("pauseSupervision()"))).toContain("Nothing was paused or changed")
-  })
-})
-
-describe("checkTelegramBeforePause", () => {
-  it("probes Telegram on a fresh upgrade", async () => {
-    const probe = vi.fn(async () => ({ ok: true, detail: "HTTP 200" }))
-    await expect(upgrade.checkTelegramBeforePause({ journalExists: false, probe })).resolves.toEqual({ skipped: false, ok: true, detail: "HTTP 200" })
-    expect(probe).toHaveBeenCalledOnce()
-  })
-  it("passes a failed probe through", async () => {
-    const probe = async () => ({ ok: false, detail: "down (3 attempts)" })
-    await expect(upgrade.checkTelegramBeforePause({ journalExists: false, probe })).resolves.toEqual({ skipped: false, ok: false, detail: "down (3 attempts)" })
-  })
-  it("skips the probe when an upgrade journal exists, so a resume or rollback is never blocked by it", async () => {
-    const probe = vi.fn()
-    await expect(upgrade.checkTelegramBeforePause({ journalExists: true, probe })).resolves.toEqual({ skipped: true, ok: true, detail: "upgrade journal present" })
-    expect(probe).not.toHaveBeenCalled()
-  })
-  it("defaults to the real probe", async () => {
-    const real = globalThis.fetch
-    globalThis.fetch = vi.fn().mockResolvedValue(new Response("", { status: 200 })) as never
-    try { await expect(upgrade.checkTelegramBeforePause({ journalExists: false })).resolves.toMatchObject({ skipped: false, ok: true }) } finally { globalThis.fetch = real }
-  })
-  it("is what the upgrade calls before pausing, keyed on the upgrade journal", () => {
-    const body = source.slice(source.indexOf("async function upgrade(version, rehearse"))
-    const check = body.indexOf("await checkTelegramBeforePause({ journalExists: existsSync(UPGRADE_JOURNAL)")
-    expect(check).toBeGreaterThan(0)
-    expect(check).toBeLessThan(body.indexOf("pauseSupervision()"))
   })
 })
 
@@ -936,15 +908,20 @@ describe("upgrades that meet on one host", () => {
   it("looks for older work, and finishes a release already live, before it changes anything; its rollbacks wait for nothing", () => {
     const body = source.slice(source.indexOf("async function upgrade(version, rehearse"), source.indexOf("// ---- verify"))
     const live = body.indexOf("was already live and healthy")
-    expect(body.indexOf("olderWork()")).toBeGreaterThan(0)
-    expect(body.indexOf("olderWork()")).toBeLessThan(body.indexOf("pinTemplate(version)"))
+    expect(body.indexOf("refuseBesideOlderWork()")).toBeGreaterThan(0)
+    expect(body.indexOf("refuseBesideOlderWork()")).toBeLessThan(body.indexOf("pinTemplate(version)"))
     expect(body.indexOf("pinTemplate(version)")).toBeLessThan(live)
     for (const change of ['docker(["pull"', "stageIncomingPackage(version)", "pauseSupervision()"]) expect(live).toBeLessThan(body.indexOf(change))
-    expect([...body.matchAll(/try \{ ok\(`rollback: \$\{sh\("\/usr\/local\/bin\/node", \[lifecycle, "upgrade-rollback"\]/g)]).toHaveLength(2)
+    expect(body.match(/rollBack\(\)/g)).toHaveLength(2)
   })
 
-  it("rolls a resumed upgrade back to the version its journal names, not to the held one", () => {
-    expect(source).toContain('const priorImage = existsSync(UPGRADE_JOURNAL) ? JSON.parse(readFileSync(UPGRADE_JOURNAL, "utf8")).from.imageReference :')
+  it("never resumes an upgrade that died: it rolls it back first, then starts from the beginning", () => {
+    const body = source.slice(source.indexOf("async function upgrade(version, rehearse"), source.indexOf("// ---- verify"))
+    expect(body.indexOf("  recover()\n")).toBeGreaterThan(body.indexOf("await refuseBesideOlderWork()"))
+    expect(body.indexOf("  recover()\n")).toBeLessThan(body.indexOf("butlerState()"))
+    expect(source).toContain('else if (args.phase === "recover") { await refuseBesideOlderWork(); recover() }')
+    expect(upgrade.parseUpgradeArgs(["recover"])).toMatchObject({ phase: "recover", version: undefined })
+    expect(() => upgrade.parseUpgradeArgs(["recover", "1.0.0"])).toThrow(/Usage/)
   })
 })
 
