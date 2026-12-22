@@ -312,21 +312,39 @@ describe("npm trusted-publisher probe", () => {
     await expect(probeTrust({ env: ENV, fetchImpl: fakeFetch(() => 503).fetchImpl })).rejects.toThrow("npm's token exchange for @ouro.bot/cli failed: HTTP 503")
   })
 
-  it("passes quietly when npm accepts, and raises the alarm and fails when it refuses", async () => {
+  const accepted = [{ packageName: "@ouro.bot/cli", status: 201, accepted: true, message: "" }]
+  const refused = [
+    { packageName: "@ouro.bot/cli", status: 403, accepted: false, message: "OIDC token exchange error" },
+    { packageName: "ouro.bot", status: 201, accepted: true, message: "" },
+  ]
+  async function runProbeOver(looks: unknown[], minutes = 3) {
     const alarms: string[] = []
-    const alarm = ({ runUrl }: { runUrl: string }) => {
-      alarms.push(runUrl)
-      return { action: "commented", issue: 2768 }
-    }
-    const accepted = async () => [{ packageName: "@ouro.bot/cli", status: 201, accepted: true, message: "" }]
-    expect(await runProbe("https://run/1", { probe: accepted, alarm })).toBe(0)
-    expect(alarms).toEqual([])
+    const sleeps: number[] = []
+    const code = await runProbe("https://run/1", {
+      probe: async () => {
+        const look = looks.length > 1 ? looks.shift() : looks[0]
+        if (look instanceof Error) throw look
+        return look
+      },
+      alarm: ({ runUrl }: { runUrl: string }) => (alarms.push(runUrl), { action: "commented", issue: 2768 }),
+      sleep: async (ms: number) => { sleeps.push(ms) },
+      minutes,
+    })
+    return { code, alarms, sleeps }
+  }
 
-    const refused = async () => [
-      { packageName: "@ouro.bot/cli", status: 403, accepted: false, message: "OIDC token exchange error" },
-      { packageName: "ouro.bot", status: 201, accepted: true, message: "" },
-    ]
-    expect(await runProbe("https://run/2", { probe: refused, alarm })).toBe(1)
-    expect(alarms).toEqual(["https://run/2"])
+  it("passes at once, with no alarm, when npm accepts", async () => {
+    expect(await runProbeOver([accepted])).toEqual({ code: 0, alarms: [], sleeps: [] })
+  })
+
+  it("raises the alarm once when npm refuses, and passes when the healer's repair lands", async () => {
+    expect(await runProbeOver([refused, refused, new Error("npm answered 503"), accepted]))
+      .toEqual({ code: 0, alarms: ["https://run/1"], sleeps: [60000, 60000, 60000] })
+  })
+
+  it("fails when npm still refuses after the wait, even if its last look failed", async () => {
+    // The second alarm: the healer may have closed the first after a repair that didn't take.
+    expect(await runProbeOver([refused])).toEqual({ code: 1, alarms: ["https://run/1", "https://run/1"], sleeps: [60000, 60000, 60000] })
+    expect((await runProbeOver([refused, new Error("npm answered 503")])).code).toBe(1)
   })
 })
