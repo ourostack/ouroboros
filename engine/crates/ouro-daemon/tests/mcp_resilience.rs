@@ -26,6 +26,9 @@ const CRASH_ON_RESTART: &str = "crash_on_restart";
 /// The first process takes its first tool call (logging it, as if it acted) and exits with
 /// status 1 before answering.
 const DIE_MID_CALL: &str = "die_mid_call";
+/// The first four processes crash at startup like `CRASH_AT_STARTUP`, as a package that isn't
+/// published yet would; the fifth serves.
+const CRASH_UNTIL_FIFTH: &str = "crash_until_fifth";
 
 /// Re-entered by these tests: a stdio MCP server that answers `initialize`, `tools/list` and
 /// `tools/call`, and fails as `MOCK_MODE` says.
@@ -43,7 +46,10 @@ fn mock_mcp_server() {
         return;
     }
     let start = record_start(&dir);
-    if mode == CRASH_AT_STARTUP || (mode == CRASH_ON_RESTART && start > 1) {
+    if mode == CRASH_AT_STARTUP
+        || (mode == CRASH_ON_RESTART && start > 1)
+        || (mode == CRASH_UNTIL_FIFTH && start < 5)
+    {
         eprintln!("mock: starting");
         eprintln!("mock: fatal: cannot open its database");
         std::process::exit(3);
@@ -211,12 +217,23 @@ fn mock_entry(name: &str, dir: &Path, mode: &str) -> McpServerEntry {
     }
 }
 
-/// Restarts 10ms apart, at most 3 a minute: the default cap, without slow tests.
+/// Restarts 10ms apart, at most 3 a minute: the default cap, without slow tests. A server that
+/// never started waits the default minute before its next try, longer than any test here.
 fn quick_policy() -> RestartPolicy {
     RestartPolicy {
         backoff: Duration::from_millis(10),
         max_restarts: 3,
         window: Duration::from_secs(60),
+        ..RestartPolicy::default()
+    }
+}
+
+/// Like [`quick_policy`], with a server that never started tried again after 300ms, then 600ms.
+fn quick_boot_retry() -> RestartPolicy {
+    RestartPolicy {
+        boot_retry: Duration::from_millis(300),
+        boot_retry_max: Duration::from_millis(600),
+        ..quick_policy()
     }
 }
 
@@ -640,18 +657,92 @@ fn a_server_that_crashes_on_every_start_stops_at_the_restart_cap() {
         line.starts_with("mcpServers.crashy: the server process exited during startup ("),
         "{line}"
     );
+    // It says when Ouro tries again and where what the server printed is, without quoting it.
+    let stderr_file = dir.path().join("state").join("mcp").join("crashy.stderr");
     assert!(
-        line.ends_with(". Ouro restarted it 3 times and every start failed, so it stays down until the daemon restarts"),
+        line.contains(
+            ". Ouro restarted it 3 times and every start failed. The first turn after 60s tries it again, waiting longer after each failure, up to 1800s"
+        ),
         "{line}"
     );
+    assert!(
+        line.ends_with(&format!(
+            "; what it printed is in {}",
+            stderr_file.display()
+        )),
+        "{line}"
+    );
+    assert!(!line.contains("cannot open its database"), "{line}");
+    assert_eq!(crashy["retry_after_secs"], 60, "{crashy}");
+    assert_eq!(
+        crashy["stderr_file"],
+        json!(stderr_file.display().to_string())
+    );
+    let printed = std::fs::read_to_string(&stderr_file).unwrap();
+    assert!(
+        printed.contains("mock: fatal: cannot open its database"),
+        "{printed}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&stderr_file)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+    }
 
-    // Nothing starts it again behind the scenes, and a call can't reach it.
+    // Nothing starts it again before its wait is over, and a call can't reach it.
     std::thread::sleep(Duration::from_millis(200));
     assert!(mcp.descriptors().is_empty());
     let refused = call(&mcp, "mcp__crashy__echo", "hello");
     assert!(refused.is_error, "{}", refused.content);
     assert_eq!(server(&mcp, "crashy")["restarts"], 3);
     assert_eq!(started_pids(dir.path()).len(), 4);
+}
+
+#[test]
+fn a_server_that_never_started_comes_up_on_a_later_turn_without_a_daemon_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let mcp = mcp_tools(
+        dir.path(),
+        vec![mock_entry("late", dir.path(), CRASH_UNTIL_FIFTH)],
+        quick_boot_retry(),
+    );
+    let stderr_file = dir.path().join("state").join("mcp").join("late.stderr");
+
+    // The first turn: a start and 3 restarts, all crashing.
+    assert!(mcp.descriptors().is_empty());
+    assert_eq!(started_pids(dir.path()).len(), 4);
+    assert!(stderr_file.exists());
+    let late = server(&mcp, "late");
+    assert_eq!(late["status"], "failed", "{late}");
+    assert!(late["retry_after_secs"].as_u64().unwrap() >= 1, "{late}");
+
+    // A turn before the wait is over starts nothing.
+    assert!(mcp.descriptors().is_empty());
+    assert_eq!(started_pids(dir.path()).len(), 4);
+
+    // The first turn after it starts the server once, and it serves.
+    std::thread::sleep(Duration::from_millis(350));
+    let descriptors = mcp.descriptors();
+    assert!(
+        descriptors.iter().any(|d| d.name == "mcp__late__echo"),
+        "{descriptors:?}"
+    );
+    assert_eq!(started_pids(dir.path()).len(), 5);
+    let reply = call(&mcp, "mcp__late__echo", "hello");
+    assert!(!reply.is_error, "{}", reply.content);
+    assert_eq!(reply.content, "echo #5: hello");
+
+    let up = server(&mcp, "late");
+    assert_eq!(up["status"], "connected", "{up}");
+    assert_eq!(up["restarts"], 4, "{up}");
+    assert!(up.get("retry_after_secs").is_none(), "{up}");
+    assert!(up.get("stderr_file").is_none(), "{up}");
+    assert!(!stderr_file.exists(), "the old failure's output is gone");
+    mcp.close();
 }
 
 #[test]
