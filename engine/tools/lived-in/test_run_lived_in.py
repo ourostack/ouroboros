@@ -930,13 +930,14 @@ class HelperTests(unittest.TestCase):
         finally:
             os.rmdir(root)
 
-    def test_the_artifacts_dir_gets_a_copy_of_each_world_without_sockets(self) -> None:
+    def test_the_artifacts_dir_gets_a_copy_of_each_world_without_sockets_or_caches(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "worlds"
             out.mkdir()
             world = li.World("Q", li.Context(Path("."), artifacts_dir=out)).__enter__()
             world.state.mkdir(parents=True, exist_ok=True)
             (world.logs / "ouro-v2.log").write_text("daemon synthetic-slugger stopped\n")
+            (world.home / ".cache" / "desk").mkdir(parents=True)
             sock = world.state / "s.sock"
             listener = socket.socket(socket.AF_UNIX)
             try:
@@ -952,6 +953,7 @@ class HelperTests(unittest.TestCase):
                              "daemon synthetic-slugger stopped\n")
             self.assertTrue((kept / "synthetic-slugger.ouro" / "agent.json").is_file())
             self.assertFalse((kept / "synthetic-slugger.ouro" / "state" / "s.sock").exists())
+            self.assertFalse((kept / "home" / ".cache").exists())
             recorded = json.loads((kept / "artifacts.json").read_text())
             self.assertEqual(set(recorded), {"bluebubbles", "model_requests"})
 
