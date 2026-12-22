@@ -2,7 +2,7 @@ import type { ToolDefinition } from "./tools-base"
 import { withCode } from "./tool-error-code"
 import { getAgentName } from "../heart/identity"
 import { emitNervesEvent } from "../nerves/runtime"
-import { SHARED_LOGIN_ERRORS, SharedLoginsNotSetUpError, findSharedLogin, listSharedLogins } from "./shared-logins"
+import { SHARED_LOGIN_ERRORS, SharedLoginsNotSetUpError, findSharedLogin, listSharedLogins, loginLabel } from "./shared-logins"
 
 function sharingHint(account: string): string {
   return `Nothing is shared with ${account} yet. A person shares a login by moving it from their Bitwarden into a collection of an organization ${account} belongs to.`
@@ -29,7 +29,7 @@ export async function readSharedLogin(agentName: string, login: string): Promise
     const { account, login: found, candidates } = await findSharedLogin(agentName, query)
     if (found) return { text: JSON.stringify(found, null, 2) }
     if (candidates.length > 1) {
-      return { text: `${candidates.length} shared logins match "${query}": ${candidates.map((c) => JSON.stringify(c.name)).join(", ")}. Ask again with one exact name.`, code: "shared-login-ambiguous" }
+      return { text: `${candidates.length} shared logins match "${query}": ${candidates.map((c) => JSON.stringify(loginLabel(c))).join(", ")}. Ask again with one exact name.`, code: "shared-login-ambiguous" }
     }
     const { logins } = await listSharedLogins(agentName)
     if (logins.length === 0) return { text: `No shared login matches "${query}". ${sharingHint(account)}`, code: "shared-login-not-found" }

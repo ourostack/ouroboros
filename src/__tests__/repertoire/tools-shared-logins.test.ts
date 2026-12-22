@@ -59,7 +59,7 @@ describe("shared_login", () => {
 
   it("names the candidates when several match", async () => {
     findSharedLogin.mockResolvedValue({ account: ACCOUNT, candidates: LOGINS })
-    expect(await tool.handler({ login: "github.com" })).toBe('2 shared logins match "github.com": "GitHub", "notes only". Ask again with one exact name. (code: shared-login-ambiguous)')
+    expect(await tool.handler({ login: "github.com" })).toBe('2 shared logins match "github.com": "GitHub (octo-person)", "notes only". Ask again with one exact name. (code: shared-login-ambiguous)')
   })
 
   it("lists what is shared when nothing matches", async () => {
@@ -82,5 +82,9 @@ describe("shared_login", () => {
   it("is for family only", () => {
     expect(guardInvocation("shared_login", {}, { readPaths: new Set(), trustLevel: "family" }).allowed).toBe(true)
     expect(guardInvocation("shared_login", {}, { readPaths: new Set(), trustLevel: "friend" }).allowed).toBe(false)
+    const shell = (command: string, trustLevel?: "family" | "friend") => guardInvocation("shell", { command }, { readPaths: new Set(), trustLevel }).allowed
+    for (const command of ["ouro vault shared-login --item github.com", "env ~/.ouro-cli/bin/ouro vault shared-login"]) {
+      expect([shell(command, "family"), shell(command, "friend"), shell(command)]).toEqual([true, false, false])
+    }
   })
 })

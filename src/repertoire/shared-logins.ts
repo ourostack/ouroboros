@@ -24,7 +24,7 @@ export class SharedLoginsNotSetUpError extends Error {
   constructor(agentName: string, missing: string[]) {
     super([
       `Shared logins aren't set up for ${agentName}: its vault has no ${missing.join(" or ")}.`,
-      `Save ops/bitwarden/${agentName} with credential_store (username = the agent's own Bitwarden account email, password = its master password)`,
+      `Save ops/bitwarden/${agentName} (username = the agent's own Bitwarden account email, password = its master password)`,
       `and ops/bitwarden/${agentName}/api-key (username = the account's API key client_id, user.<uuid>; password = its client_secret, from Bitwarden's Settings > Security > Keys).`,
     ].join(" "))
     this.name = "SharedLoginsNotSetUpError"
@@ -33,10 +33,10 @@ export class SharedLoginsNotSetUpError extends Error {
 
 /** What can go wrong reading a shared login, for the cards of both doors to it. */
 export const SHARED_LOGIN_ERRORS = [
-  { code: "shared-logins-not-set-up", means: "The agent's vault lacks the items that name its own Bitwarden account; the text names which.", fix: "Save the items the text names with credential_store if you hold their values; otherwise ask the person for the account's email, master password and API key." },
+  { code: "shared-logins-not-set-up", means: "The agent's vault lacks the items that name its own Bitwarden account; the text names which.", fix: "Save the items the text names with credential_store if you hold their values and have that tool; otherwise ask the person to add them to your vault." },
   { code: "shared-login-not-found", means: "No shared login has that name or host; the text lists what is shared.", fix: "Retry with a name or host from the list, or ask the person to share the login you need." },
   { code: "shared-login-ambiguous", means: "Several shared logins match that host; the text names them.", fix: "Ask again with one exact name from the text." },
-  { code: "shared-logins-read-failed", means: "The agent's Bitwarden account couldn't be read; the text gives the reason, such as a rejected API key or master password.", fix: "Retry once if it was a network error; if a saved secret was rejected, check the ops/bitwarden items with credential_get and ask the person for the current value." },
+  { code: "shared-logins-read-failed", means: "The agent's Bitwarden account couldn't be read; the text gives the reason, such as a rejected API key or master password.", fix: "Retry once if it was a network error; if a saved secret was rejected, ask the person for the current value of the ops/bitwarden item it names." },
 ]
 
 export interface SharedLoginSummary {
@@ -87,27 +87,31 @@ function summary(item: NativeVaultItem): SharedLoginSummary {
   return { name: item.name, hosts, ...(login.username ? { username: login.username } : {}) }
 }
 
-/** An organization that shares with the agent, and its members, or why they can't be read. */
+/** An organization the agent's account belongs to, and its members, or why they can't be read. */
 export interface SharingOrganization {
   name: string
   people: NativeMember[] | string
+}
+
+/** The name that tells two logins called the same apart: "GitHub (octo-person)". */
+export function loginLabel(login: SharedLoginSummary): string {
+  return login.username ? `${login.name} (${login.username})` : login.name
 }
 
 /** Every login shared with the agent (names, hosts and usernames, never passwords) and who shares them. */
 export async function listSharedLogins(agentName: string, deps?: NativeVaultReaderDeps): Promise<{ account: string; organizations: SharingOrganization[]; logins: SharedLoginSummary[] }> {
   const { reader, email } = await sharedLoginsReader(agentName, deps)
   const items = await reader.items()
-  const names = new Map((await reader.collections()).map((collection) => [collection.organizationId, collection.organization]))
-  const organizations = await Promise.all([...names].map(async ([id, name]) => {
-    const people = await reader.members(id)
-    return { name, people: typeof people === "number" ? `can't be read by this account (HTTP ${people})` : people }
-  }))
+  const organizations = await Promise.all((await reader.organizations()).map(async ({ id, name }) => ({
+    name,
+    people: await reader.members(id).catch((error: Error) => `couldn't be read: ${error.message}`),
+  })))
   emitNervesEvent({ component: "repertoire", event: "repertoire.shared_logins_listed", message: "listed shared logins", meta: { agentName, count: items.length } })
   return { account: email, organizations, logins: items.filter((item) => item.login).map(summary) }
 }
 
 /**
- * The shared login whose name is `query` (any case), or else whose URI host is `query`'s host or
+ * The shared login whose name or label is `query` (any case), or else whose URI host is `query`'s host or
  * a subdomain of it ("github.com" finds https://github.com/login). `candidates` holds every match
  * when there is not exactly one.
  */
@@ -115,7 +119,7 @@ export async function findSharedLogin(agentName: string, query: string, deps?: N
   const { reader, email } = await sharedLoginsReader(agentName, deps)
   const logins = (await reader.items()).filter((item) => item.login)
   const wanted = query.trim().toLowerCase()
-  const byName = logins.filter((item) => item.name.trim().toLowerCase() === wanted)
+  const byName = logins.filter((item) => [item.name.trim(), loginLabel(summary(item))].some((name) => name.toLowerCase() === wanted))
   const host = hostOf(wanted)
   const matches = byName.length > 0
     ? byName

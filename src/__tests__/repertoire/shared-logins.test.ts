@@ -31,7 +31,10 @@ describe("shared logins", () => {
     const result = await listSharedLogins(configuredAgent(), server.deps)
     expect(result).toEqual({
       account: ACCOUNT_EMAIL,
-      organizations: [],
+      organizations: [
+        { name: "", people: "couldn't be read: HTTP 403" },
+        { name: "", people: "couldn't be read: HTTP 404" },
+      ],
       logins: [
         { name: "GitHub", hosts: ["github.com"], username: "octo-person" },
         { name: "npm", hosts: ["npmjs.com"], username: "npm-person" },
@@ -41,9 +44,10 @@ describe("shared logins", () => {
     expect(server.calls.every((call) => call.url.startsWith(`${SHARED_LOGINS_SERVER_URL}/`))).toBe(true)
   })
 
-  it("says who belongs to the organization that shares, or that it may not see that", async () => {
+  it("says who belongs to the agent's organization, even before anything is shared", async () => {
     const account = await syntheticAccount()
-    account.sync.collections = [{ id: "c1", organizationId: ORG_ID, name: encrypt("agents", account.orgKey) }]
+    account.sync.profile = { ...(account.sync.profile as object), organizations: [{ id: ORG_ID, name: "Home" }] }
+    account.sync.ciphers = []
     const members = {
       data: [
         { email: "person@example.test", name: "A Person", status: 2 },
@@ -51,17 +55,15 @@ describe("shared logins", () => {
         { status: 9 },
       ],
     }
-    const list = async (options: { members?: unknown }) =>
-      (await listSharedLogins(configuredAgent(), fakeBitwarden(account, options).deps)).organizations
-    expect(await list({ members })).toEqual([{
-      name: "",
+    const { organizations } = await listSharedLogins(configuredAgent(), fakeBitwarden(account, { members }).deps)
+    expect(organizations).toEqual([{
+      name: "Home",
       people: [
         { email: "person@example.test", name: "A Person", membership: "confirmed" },
         { email: "new@example.test", membership: "invited" },
         { email: "", membership: "unknown" },
       ],
     }])
-    expect(await list({})).toEqual([{ name: "", people: "can't be read by this account (HTTP 403)" }])
   })
 
   it("finds a login by host or URL, with its password and notes", async () => {
@@ -116,7 +118,7 @@ describe("shared logins", () => {
     await expect(listSharedLogins("bare")).rejects.toThrow(SharedLoginsNotSetUpError)
     await expect(listSharedLogins("bare")).rejects.toThrow("its vault has no ops/bitwarden/bare or ops/bitwarden/bare/api-key")
     vaultItems.set("ops/bitwarden/half", { username: ACCOUNT_EMAIL, password: MASTER_PASSWORD })
-    await expect(findSharedLogin("half", "github.com")).rejects.toThrow(/no ops\/bitwarden\/half\/api-key\. Save ops\/bitwarden\/half with credential_store/)
+    await expect(findSharedLogin("half", "github.com")).rejects.toThrow(/no ops\/bitwarden\/half\/api-key\. Save ops\/bitwarden\/half \(username/)
   })
 })
 

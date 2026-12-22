@@ -10,7 +10,7 @@ use std::process::Command;
 pub(super) fn descriptor() -> ToolDescriptor {
     ToolDescriptor::new(
         "shared_login",
-        "Read the logins your people share with you in Bitwarden. Leave `login` out to list them, without passwords, with the organization they are in and its members. Give `login` to get that one with its password, to sign in yourself; never repeat the password in a message, note or file. When a command needs it, keep it out of this conversation: pipe `ouro vault shared-login --agent <you> --item <name> | jq -r .password` into the command (a token this tool hides as `[REDACTED]` gets through that way too). Read-only. Family trust.",
+        "Read the logins your people share with you in Bitwarden. Leave `login` out to list them, without passwords, with the organization they are in and its members. Give `login` to get that one with its password, to sign in yourself; never repeat the password in a message, note or file. When a command needs it, keep it out of this conversation: pipe `~/.ouro-cli/bin/ouro vault shared-login --agent <you> --item <name> | jq -r .password` into the command (a token this tool hides as `[REDACTED]` gets through that way too). Read-only. Family trust.",
         json!({
             "type": "object",
             "properties": {

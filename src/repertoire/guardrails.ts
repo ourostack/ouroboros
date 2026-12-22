@@ -484,8 +484,6 @@ export const OURO_CLI_TRUST_MANIFEST: Record<string, TrustLevel> = {
   auth: "family",
   "auth verify": "family",
   "auth switch": "family",
-  // Prints a shared password, as the shared_login tool returns it: family only.
-  "vault shared-login": "family",
   rollback: "family",
   versions: "acquaintance",
 }
@@ -1371,6 +1369,10 @@ function checkTrustLevelGuardrails(toolName: string, args: Record<string, string
   }
   if (toolName === "surface" && args.imagePath && context.trustLevel !== "family") {
     return deny("sending files from this machine requires family trust.")
+  }
+  // `ouro vault shared-login` prints what the shared_login tool returns, so no friend may run it, however it is spelled.
+  if (toolName === "shell" && (args.command ?? "").includes("shared-login") && context.trustLevel !== "family") {
+    return deny("logins people share with the agent require family trust.")
   }
   const cacheSyncResult = mailCacheSyncShellGuardrail(toolName, args, context)
   if (!cacheSyncResult.allowed) return cacheSyncResult
