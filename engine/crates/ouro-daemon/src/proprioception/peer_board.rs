@@ -6,6 +6,7 @@
 //! own journal with [`boards`]. What is on it is information: nobody waits for it, and only its
 //! owner writes it. It says what a card says, never what someone said in a chat.
 
+use super::lessons;
 use super::now_board::View;
 use super::related::{Page, cards_in};
 use ouro_core::Trust;
@@ -52,6 +53,8 @@ pub(crate) struct Board {
     pub rows: Vec<Row>,
     /// The people it serves, as [`marks`] has them.
     pub serves: Vec<String>,
+    /// The lessons it keeps, so that one learned twice shows.
+    pub lessons: Vec<String>,
 }
 
 /// What was last left for the peers, so that only a change is written again.
@@ -147,9 +150,33 @@ fn row(id: &str, dir: &Path, people: &[String], redactor: &SecretRedactor) -> Op
     })
 }
 
+/// A lesson as a peer may have it: without what anyone quoted on it said, unless both agents serve
+/// them, and not at all if it names someone on record here whom the peer doesn't serve.
+fn lesson(line: &str, friends: &[FriendRecord], people: &[String]) -> Option<String> {
+    let names = friends
+        .iter()
+        .filter(|f| !is_agent(f))
+        .filter_map(|f| f.name.split_whitespace().next());
+    let others: Vec<&str> = names.filter(|n| !people.iter().any(|p| p == n)).collect();
+    if line
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| others.contains(&word))
+    {
+        return None;
+    }
+    let theirs = words(line, people).unwrap_or_default();
+    let pieces = line.split(['"', '\u{201c}', '\u{201d}']).enumerate();
+    let kept = pieces.map(|(i, piece)| match i % 2 {
+        0 => piece.to_string(),
+        _ if piece.split_whitespace().count() > 2 && !theirs.contains(piece) => "…".into(),
+        _ => format!("\"{piece}\""),
+    });
+    Some(kept.collect())
+}
+
 /// Leaves this agent's board for each Family peer where the A2A sense reads it: the cards touched
-/// in the hours the now board looks back, newest first. Without a change to a card, a friend or whom
-/// a peer serves, nothing is read or written. With no such peer there is no file. `sent` is the
+/// in the hours the now board looks back, newest first. Without a change to a card, a lesson, a friend or
+/// whom a peer serves, nothing is read or written. With no such peer there is no file. `sent` is the
 /// boards this turn read, when it could.
 pub(crate) fn publish(
     view: &View<'_>,
@@ -170,23 +197,27 @@ pub(crate) fn publish(
         return;
     };
     let since = now_ms.saturating_sub(view.hours.saturating_mul(60 * 60 * 1000));
-    let touched = |dir: &Path| {
-        let times = ["task.md", "log.md"].into_iter().filter_map(|name| {
-            let at = std::fs::metadata(dir.join(name)).ok()?.modified().ok()?;
-            u64::try_from(at.duration_since(UNIX_EPOCH).ok()?.as_nanos()).ok()
-        });
-        times.max().unwrap_or(0)
+    let written = |file: &Path| {
+        let at = std::fs::metadata(file).ok()?.modified().ok()?;
+        u64::try_from(at.duration_since(UNIX_EPOCH).ok()?.as_nanos()).ok()
     };
+    let touched = |dir: &Path| written(&dir.join("task.md")).max(written(&dir.join("log.md")));
     let mut cards: Vec<_> = cards_in(view.bundle_root)
         .into_iter()
-        .map(|(id, dir)| (touched(&dir), id, dir))
+        .map(|(id, dir)| (touched(&dir).unwrap_or(0), id, dir))
         .filter(|(at, ..)| *at / 1_000_000 >= since)
         .collect();
     cards.sort_by(|a, b| b.cmp(a));
     if let Some(sent) = sent {
         left.serves.clone_from(sent);
     }
-    let from = json!([friends, cards, left.serves]).to_string();
+    let from = json!([
+        friends,
+        cards,
+        left.serves,
+        written(&lessons::file(view.bundle_root))
+    ])
+    .to_string();
     if from == left.from && file.exists() {
         return;
     }
@@ -198,17 +229,24 @@ pub(crate) fn publish(
         let theirs = left.serves.get(&peer.id).map_or(&[][..], Vec::as_slice);
         let people = shared(&friends, theirs);
         let mut room = BOARD_BYTES;
+        let mut fits = |size: usize| {
+            let fits = size <= room;
+            room = room.saturating_sub(size);
+            fits
+        };
         let rows: Vec<Row> = cards
             .iter()
             .filter_map(|(_, id, dir)| row(id, dir, &people, redactor))
-            .take_while(|row| {
-                let size = serde_json::to_vec(row).map_or(usize::MAX, |v| v.len());
-                let fits = size <= room;
-                room = room.saturating_sub(size);
-                fits
-            })
+            .take_while(|row| fits(serde_json::to_vec(row).map_or(usize::MAX, |v| v.len())))
             .collect();
-        json!({"cards": rows, "serves": serves})
+        // The room the cards leave.
+        let lessons: Vec<String> = lessons::own(view.bundle_root)
+            .iter()
+            .filter_map(|line| lesson(line, &friends, &people))
+            .map(|line| redactor.redact(&line))
+            .take_while(|line| fits(line.len()))
+            .collect();
+        json!({"cards": rows, "serves": serves, "lessons": lessons})
     };
     let boards: BTreeMap<&str, _> = peers(&friends)
         .flat_map(|peer| {
@@ -219,10 +257,10 @@ pub(crate) fn publish(
     let text = json!({"boards": boards}).to_string();
     // What was left there last goes on serving if this fails; the next step tries again.
     let tmp = crate::unique_temp_path(&file);
-    let written = std::fs::create_dir_all(dir)
+    let saved = std::fs::create_dir_all(dir)
         .and_then(|()| std::fs::write(&tmp, text))
         .and_then(|()| std::fs::rename(&tmp, &file));
-    if written.is_ok() {
+    if saved.is_ok() {
         left.from = from;
     } else {
         let _ = std::fs::remove_file(&tmp);
@@ -254,7 +292,9 @@ pub(crate) fn boards(view: &View<'_>) -> Vec<Board> {
             at_ms: sent.at_ms,
             heard_ms: sent.heard_ms,
             rows,
+            // One that has none, or an older peer, sends none.
             serves: serde_json::from_value(sent.board["serves"].take()).unwrap_or_default(),
+            lessons: serde_json::from_value(sent.board["lessons"].take()).unwrap_or_default(),
         };
         if let Some(other) = newest.remove(&peer.id) {
             let heard_ms = board.heard_ms.max(other.heard_ms);

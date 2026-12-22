@@ -10,6 +10,7 @@
 //! A chat that has worked with a card also hears when another session changes its plan or closes
 //! it, so a person isn't left with a plan that was dropped.
 
+use crate::proprioception::lessons;
 use crate::proprioception::now_board::View;
 use crate::proprioception::peer_board::{Row, boards, is_agent};
 use ouro_core::redact::SecretRedactor;
@@ -75,6 +76,9 @@ pub(crate) struct Desk {
     peers: Vec<Theirs>,
     /// The people each peer serves, by the peer's friend id.
     pub(crate) serves: BTreeMap<String, Vec<String>>,
+    /// Each peer's name and the lessons it keeps.
+    pub(super) taught: Vec<(String, Vec<String>)>,
+    pub(super) bundle_root: PathBuf,
     /// How many cards use each word.
     used_by: HashMap<String, usize>,
 }
@@ -153,7 +157,7 @@ fn spoken(message: &Message) -> String {
     said.collect::<Vec<_>>().join("\n")
 }
 
-fn split(text: &str) -> impl Iterator<Item = String> + '_ {
+pub(super) fn split(text: &str) -> impl Iterator<Item = String> + '_ {
     text.split(|c: char| !c.is_alphanumeric())
         .filter(|w| w.chars().count() > 2)
         .map(str::to_lowercase)
@@ -327,7 +331,9 @@ impl Desk {
             let folders = cards_in(view.bundle_root);
             let mut peers = Vec::new();
             let mut serves = BTreeMap::new();
+            let mut taught = Vec::new();
             for board in boards(view) {
+                taught.push((board.who.clone(), board.lessons));
                 let here = view.friend_id == Some(&board.friend_id);
                 let ago = |at_ms| ago(now_ms.saturating_sub(at_ms));
                 let age = format!(
@@ -350,6 +356,8 @@ impl Desk {
             }
             Self {
                 serves,
+                taught,
+                bundle_root: view.bundle_root.to_path_buf(),
                 ..Self::of(folders, peers, &people)
             }
         })
@@ -371,6 +379,8 @@ impl Desk {
             folders,
             peers,
             serves: BTreeMap::new(),
+            taught: Vec::new(),
+            bundle_root: PathBuf::new(),
             used_by,
         }
     }
@@ -551,11 +561,12 @@ impl Desk {
         (!lines.is_empty()).then(|| lines.join("\n"))
     }
 
-    /// [`Self::changed`] and [`Self::related`] for a turn already running, as its news.
+    /// [`Self::changed`], [`Self::related`] and [`lessons::again`] for a turn already running, as its news.
     pub(crate) fn news(&self, history: &[Message], redactor: &SecretRedactor) -> Vec<String> {
         let changed = self.changed(history, redactor);
         let related = self.related(&Topic::step(history), history, redactor);
-        let news = changed.into_iter().chain(related);
+        let again = lessons::again(self, history, redactor);
+        let news = changed.into_iter().chain(related).chain(again);
         news.map(|text| format!("{NEWS_PREFIX} {text}")).collect()
     }
 }
