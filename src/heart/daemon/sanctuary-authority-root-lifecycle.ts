@@ -95,6 +95,8 @@ interface UpgradeJournal {
   completed: string[]
   /** Set once a rollback starts: from then on only a rollback may continue this journal. */
   rollingBack?: true
+  /** The bundle step begun last. It deletes its own record, so when this names a step whose record is gone, that step was done. */
+  closing?: "commit" | "finalize-rollback"
 }
 type LifecycleOptions = { prefix?: string; expectedUid?: number; expectedGid?: number; socketGroupId?: number }
 const digest = (value: string | Buffer) => `sha256:${createHash("sha256").update(value).digest("hex")}`
@@ -171,7 +173,7 @@ export class SanctuaryAuthorityRootLifecycle {
     if (!fs.existsSync(this.#p(`${ROOT}/activation.json`))) return false
     // An upgrade that never finished (process killed, host rebooted) is rolled back
     // here, so the Butler comes back on its known-good version without a human.
-    if (fs.existsSync(this.#p(UPGRADE))) return this.rollbackUpgrade()
+    if (fs.existsSync(this.#p(UPGRADE)) && await this.rollbackUpgrade()) return true
     this.#record(`${ROOT}/activation.json`, { ...this.#transaction, state: "active", epochId: this.#request.epochId })
     if (fs.existsSync(this.#p("/boot/config/custom/ouro-butler/docker-man-template-transaction.json"))) throw new Error("Sanctuary pending installation requires recovery, not boot")
     this.#assertNoForeignPoller()
@@ -774,8 +776,13 @@ export class SanctuaryAuthorityRootLifecycle {
     }
     // A held upgrade is live but uncommitted: its journal and the predecessor's records stay, so `upgrade-rollback`
     // still undoes it exactly. Running `upgrade` again without the hold commits it. A completed upgrade cannot be rolled back.
-    if (input.holdCommit) return
-    target().#bundle(["--operation", "commit"])
+    if (input.holdCommit && journal.closing !== "commit") return
+    this.#commitUpgrade(journal)
+  }
+
+  /** Past the bundle's commit there is no way back, so whoever finds this journal after a crash finishes it. */
+  #commitUpgrade(journal: UpgradeJournal): void {
+    this.#closeBundle(journal, "commit")
     // A copy of the live token must not linger as if it were a fresh rotation (D-044).
     this.#remove(`${ROOT}/incoming-token`)
     this.#remove(UPGRADE)
@@ -783,10 +790,29 @@ export class SanctuaryAuthorityRootLifecycle {
     emitNervesEvent({ component: "daemon", event: "daemon.sanctuary_upgraded", message: "Sanctuary authority upgraded in place", meta: { from: journal.from.imageReference, to: journal.to.imageReference } })
   }
 
-  /** Undo a pending in-place upgrade exactly, back to the recorded predecessor. */
+  /** Run a bundle step that deletes its own record, so a crash during or after it can be told from a record that was never there. */
+  #closeBundle(journal: UpgradeJournal, closing: NonNullable<UpgradeJournal["closing"]>): void {
+    this.#write(UPGRADE, JSON.stringify({ ...journal, closing }))
+    try { this.#bundle(["--operation", closing]) } catch (error) {
+      if (journal.closing !== closing || !String(error).includes("found no pending Sanctuary bundle transaction")) {
+        this.#write(UPGRADE, JSON.stringify(journal))
+        throw error
+      }
+      this.#ownBundle()
+    }
+  }
+
+  /**
+   * Undo a pending in-place upgrade exactly, back to the recorded predecessor. Answers false when there was nothing to
+   * undo: no upgrade is pending, or a crash caught one while it committed, which this then finishes.
+   */
   async rollbackUpgrade(): Promise<boolean> {
     if (!fs.existsSync(this.#p(UPGRADE))) return false
     let journal = this.#upgradeJournal()
+    if (journal.closing === "commit") {
+      this.#commitUpgrade(journal)
+      return false
+    }
     if (!journal.rollingBack) {
       journal = { ...journal, rollingBack: true }
       this.#write(UPGRADE, JSON.stringify(journal))
@@ -796,10 +822,10 @@ export class SanctuaryAuthorityRootLifecycle {
       // A migration interrupted before the journal recorded it may or may not be
       // pending; only a recorded migration must roll back. Once the bundle is back,
       // record that so a retried rollback does not demand it again.
-      try { this.#bundle(["--operation", "finalize-rollback"]) } catch (error) {
+      try { this.#closeBundle(journal, "finalize-rollback") } catch (error) {
         if (journal.completed.includes("migrate")) throw error
       }
-      journal = { ...journal, completed: journal.completed.filter((step) => step !== "migrate") }
+      journal = { ...journal, closing: undefined, completed: journal.completed.filter((step) => step !== "migrate") }
       this.#write(UPGRADE, JSON.stringify(journal))
     }
     if (fs.existsSync(this.#p(`${PREVIOUS}/package`))) {
@@ -829,6 +855,7 @@ export class SanctuaryAuthorityRootLifecycle {
     if (!journal || journal.schemaVersion !== 1 || journal.epochId !== this.#request.epochId || !Array.isArray(journal.completed)
       || !journal.completed.every((step) => (SANCTUARY_UPGRADE_STEPS as readonly string[]).includes(step))
       || (journal.rollingBack !== undefined && journal.rollingBack !== true)
+      || ![undefined, "commit", "finalize-rollback"].includes(journal.closing)
       || !sides.every((side) => side && DIGEST.test(side.imageId) && DIGEST.test(side.packageDigest) && IMAGE_REFERENCE.test(side.imageReference))
       || !(journal.from.rollbackImageId === null ? this.#fresh() : DIGEST.test(journal.from.rollbackImageId))) throw new Error("Sanctuary upgrade journal is invalid")
     return journal
@@ -949,6 +976,9 @@ export class SanctuaryAuthorityRootLifecycle {
       "--package-root", this.#p(`${ROOT}/package/deploy/unraid/sanctuary.ouro`), "--agent-root", this.#p(this.#hostBundle()), ...operation], {
       encoding: "utf8", timeout: 300_000, stdio: ["ignore", "pipe", "pipe"], env: { PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" }, cwd: "/",
     })
+    this.#ownBundle()
+  }
+  #ownBundle(): void {
     execFileSync("/bin/chown", ["-R", "10001:10001", this.#p(this.#hostBundle())], { stdio: "ignore" })
     this.#restoreReplayRoot()
   }
