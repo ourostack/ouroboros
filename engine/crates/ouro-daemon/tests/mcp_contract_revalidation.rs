@@ -389,6 +389,7 @@ fn mcp_tools(root: &Path, entries: Vec<McpServerEntry>) -> McpClientTools {
             backoff: Duration::from_millis(10),
             max_restarts: 3,
             window: Duration::from_secs(60),
+            ..RestartPolicy::default()
         })
 }
 

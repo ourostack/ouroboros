@@ -124,6 +124,12 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: 
             data["ok"] = json!(false);
         }
     }
+    if let Some(servers) = status.as_ref().map(|s| &s["mcp_servers"]["servers"]) {
+        data["mcp"] = json!({"servers": servers});
+        if mcp_lines(&data["mcp"]).iter().any(|line| !line.ok) {
+            data["ok"] = json!(false);
+        }
+    }
     let github: crate::doctor_build::Github = &crate::doctor_build::gh_api;
     data["build"] = crate::doctor_build::report(status.as_ref(), live, probe.then_some(github));
     if let Some(turns) = status.as_ref().and_then(|s| s["detached_turns"].as_array()) {
@@ -586,6 +592,68 @@ fn desk_line(desk: &Value) -> Option<Line> {
     ))
 }
 
+fn is_desk_server(server: &Value) -> bool {
+    let name = text(&server["name"]);
+    name == "desk" || name.starts_with("desk-")
+}
+
+/// The `mcp` lines for the running daemon's MCP servers other than Desk's, which `desk` covers:
+/// one red line per server that isn't running and won't come back on a call, saying when Ouro
+/// tries again, or one green line. None without a daemon or servers.
+fn mcp_lines(mcp: &Value) -> Vec<Line> {
+    let Some(servers) = mcp["servers"].as_array() else {
+        return Vec::new();
+    };
+    let servers: Vec<&Value> = servers.iter().filter(|s| !is_desk_server(s)).collect();
+    if servers.is_empty() {
+        return Vec::new();
+    }
+    let failed: Vec<Line> = servers
+        .iter()
+        .filter(|s| s["status"] == "failed")
+        .map(|s| {
+            let name = text(&s["name"]);
+            let mut says = format!("`{name}` isn't running: {}", text(&s["error"]));
+            if let Some(after) = s["retry_after_secs"].as_u64() {
+                says.push_str(&format!("; Ouro tries it again on the first turn after {after}s"));
+            } else if let Some(after) = s["restart_after_secs"].as_u64() {
+                says.push_str(&format!("; a call restarts it after {after}s"));
+            }
+            let fix = match s["stderr_file"].as_str() {
+                Some(file) => format!(
+                    "read what it printed in {file}, fix the cause or `mcpServers.{name}` in agent.json, then run ouro-v2 restart to try it at once"
+                ),
+                None => format!(
+                    "run the `mcpServers.{name}` command from agent.json by hand to see why it fails, fix it, then run ouro-v2 restart"
+                ),
+            };
+            Line {
+                area: "mcp".into(),
+                ok: false,
+                says,
+                fix: Some(fix),
+                actor: Some("agent-runnable".into()),
+                problem: Some(format!("mcp_server_failed:{name}")),
+            }
+        })
+        .collect();
+    if !failed.is_empty() {
+        return failed;
+    }
+    let connected = servers
+        .iter()
+        .filter(|s| s["status"] == "connected")
+        .count();
+    let mut says = format!("{connected} of {} servers connected", servers.len());
+    let waiting = servers.len() - connected;
+    if waiting > 0 {
+        says.push_str(&format!(
+            "; {waiting} start or restart on the next turn or call that needs them"
+        ));
+    }
+    vec![Line::green("mcp", says)]
+}
+
 fn text(v: &Value) -> String {
     v.as_str().unwrap_or_default().to_string()
 }
@@ -699,6 +767,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     }
 
     out.extend(desk_line(&data["desk"]));
+    out.extend(mcp_lines(&data["mcp"]));
     let custody = |d: &Value| text(&d["code"]).starts_with("custody_");
     out.extend(
         diagnostics
@@ -869,6 +938,65 @@ mod tests {
                 {"severity": "info", "code": "skill_note", "message": "m", "actor": "agent-runnable", "repair": ""},
             ],
         })
+    }
+
+    #[test]
+    fn the_mcp_line_is_red_for_a_server_that_wont_come_back_on_a_call_and_says_when_it_retries() {
+        let lines = |servers: Value| mcp_lines(&json!({"servers": servers}));
+        assert!(mcp_lines(&Value::Null).is_empty(), "no daemon, no line");
+        assert!(lines(json!([{"name": "desk", "status": "failed"}])).is_empty());
+
+        let green = lines(json!([
+            {"name": "friends", "status": "connected"},
+            {"name": "gh", "status": "configured"},
+            {"name": "desk", "status": "failed", "error": "covered by desk"},
+        ]));
+        assert_eq!(green.len(), 1);
+        assert!(green[0].ok);
+        assert_eq!(
+            green[0].says,
+            "1 of 2 servers connected; 1 start or restart on the next turn or call that needs them"
+        );
+
+        let red = lines(json!([
+            {"name": "friends", "status": "failed", "error": "the server process exited during startup (exit status: 1)",
+             "retry_after_secs": 60, "stderr_file": "/b/state/mcp/friends.stderr"},
+            {"name": "gh", "status": "failed", "error": "it kept stopping", "restart_after_secs": 12},
+            {"name": "web", "status": "connected"},
+        ]));
+        assert_eq!(red.len(), 2);
+        assert!(
+            red.iter()
+                .all(|l| !l.ok && l.actor.as_deref() == Some("agent-runnable"))
+        );
+        assert_eq!(
+            red[0].says,
+            "`friends` isn't running: the server process exited during startup (exit status: 1); Ouro tries it again on the first turn after 60s"
+        );
+        assert!(
+            red[0]
+                .fix
+                .as_deref()
+                .unwrap()
+                .starts_with("read what it printed in /b/state/mcp/friends.stderr"),
+            "{red:?}"
+        );
+        assert_eq!(red[0].problem.as_deref(), Some("mcp_server_failed:friends"));
+        assert_eq!(
+            red[1].says,
+            "`gh` isn't running: it kept stopping; a call restarts it after 12s"
+        );
+        assert!(
+            red[1]
+                .fix
+                .as_deref()
+                .unwrap()
+                .starts_with("run the `mcpServers.gh` command from agent.json by hand"),
+            "{red:?}"
+        );
+        let mut d = data();
+        d["mcp"] = json!({"servers": [{"name": "gh", "status": "failed", "error": "x"}]});
+        assert!(super::lines(&d).iter().any(|l| l.area == "mcp" && !l.ok));
     }
 
     #[test]
