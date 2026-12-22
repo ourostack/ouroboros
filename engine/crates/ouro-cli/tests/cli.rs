@@ -1421,3 +1421,22 @@ fn restart_stops_nothing_without_a_launch_agent_and_doctor_shows_the_last_one_th
         doctor.stdout
     );
 }
+
+#[test]
+fn models_says_why_it_cannot_list_and_which_lane_to_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), "synthetic");
+    let root = root.to_str().unwrap();
+    let out = call(&["models", "--bundle", root, "--json"]);
+    assert_eq!(out.exit, 1, "{out:?}");
+    let v = json_of(&out);
+    assert_eq!(v["error"]["code"], "models_unavailable", "{v}");
+
+    let out = call(&["models", "--bundle", root, "--use", "m2", "--json"]);
+    assert_eq!(out.exit, 1, "{out:?}");
+    let v = json_of(&out);
+    assert_eq!(v["error"]["code"], "lane_ambiguous", "{v}");
+    assert!(v.to_string().contains("--lane outward"), "{v}");
+    let unchanged = std::fs::read_to_string(Path::new(root).join("agent.json")).unwrap();
+    assert!(unchanged.contains("\"m1\""));
+}

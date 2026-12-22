@@ -1416,7 +1416,7 @@ fn doctor_names_a_lane_model_its_provider_does_not_offer_and_fails_open_otherwis
     );
     assert_eq!(
         found[0].1,
-        "pick a model it offers (`ouro use --agent synthetic --lane outward --provider github-copilot --model <model>`), or point the `github-copilot` credential at an endpoint that offers `gemini-4-neon`"
+        "pick a model it offers (`ouro-v2 models --agent synthetic --use <model> --lane outward` lists them and moves the lane), or point the `github-copilot` credential at an endpoint that offers `gemini-4-neon`"
     );
     assert!(
         found[1]

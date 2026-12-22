@@ -2414,7 +2414,7 @@ impl<'e> Chat<'e> {
             ),
             format!("  {} lane: {}", other.lane.as_str(), other.label()),
             format!(
-                "  to change it: ouro use --agent {} --lane {} --provider <provider> --model <model>",
+                "  to change it: ouro-v2 models --agent {} --use <model> --lane {}",
                 self.agent,
                 self.lane.as_str()
             ),
@@ -3282,7 +3282,7 @@ should-not-run
             "  senses: cli configured",
             "model: synthetic/synthetic-1 answers the outward lane (from agent.json); 200k window, oldest messages drop past 160k",
             "  inner lane: synthetic/synthetic-1",
-            "  to change it: ouro use --agent repl-agent --lane outward --provider <provider> --model <model>",
+            "  to change it: ouro-v2 models --agent repl-agent --use <model> --lane outward",
             "effort: provider default on the outward lane (synthetic/synthetic-1); agent.json sets none",
             "nothing to cancel: no turn in session `repl-main` is waiting on an approval.",
             "  Each message runs to completion before the next line is read.",
