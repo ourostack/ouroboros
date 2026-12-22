@@ -1190,15 +1190,24 @@ fn sense_socket_proactive_send_message_tool_and_control_api_work_end_to_end() {
     );
     let sock_path = ouro_daemon::default_sense_socket_path(&root);
 
-    // Refuses to overwrite a non-socket file at the socket path.
+    // Refuses to overwrite a non-socket file at the socket path, and leaves it as it was.
     std::fs::create_dir_all(sock_path.parent().unwrap()).unwrap();
     std::fs::write(&sock_path, "not a socket").unwrap();
     assert!(ouro_daemon::SenseSocketServer::bind(&sock_path, Arc::clone(&host)).is_err());
+    assert_eq!(std::fs::read_to_string(&sock_path).unwrap(), "not a socket");
     std::fs::remove_file(&sock_path).unwrap();
 
-    // Cleans up a stale socket file safely.
+    // A socket file nothing answers on. Unix takes any such socket over. Windows can't read a
+    // reparse tag, so it takes over only the file a daemon here made (see
+    // `a_crashed_daemons_sense_socket_is_taken_over`), and leaves this one.
     leave_stale_socket(&sock_path);
     assert!(std::fs::symlink_metadata(&sock_path).is_ok());
+    #[cfg(windows)]
+    {
+        assert!(ouro_daemon::SenseSocketServer::bind(&sock_path, Arc::clone(&host)).is_err());
+        assert!(std::fs::symlink_metadata(&sock_path).is_ok());
+        std::fs::remove_file(&sock_path).unwrap();
+    }
 
     let mut sock_server =
         ouro_daemon::SenseSocketServer::bind(&sock_path, Arc::clone(&host)).unwrap();
@@ -1499,7 +1508,9 @@ fn the_sense_socket_stops_after_its_file_is_removed() {
         sense_socket_connector(&sock_path).connect().unwrap();
     }
 
+    // Another file takes the path, as a newer daemon's socket would.
     std::fs::remove_file(&sock_path).unwrap();
+    std::fs::write(&sock_path, "a newer daemon's").unwrap();
     let (done, stopped) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         server.stop();
@@ -1509,4 +1520,100 @@ fn the_sense_socket_stops_after_its_file_is_removed() {
         stopped.recv_timeout(Duration::from_secs(5)).is_ok(),
         "stop() hung after the socket file was removed"
     );
+    assert_eq!(
+        std::fs::read_to_string(&sock_path).unwrap(),
+        "a newer daemon's",
+        "stop() removed a file it did not make"
+    );
+}
+
+/// Re-entered by `a_crashed_daemons_sense_socket_is_taken_over`: binds the sense socket of the
+/// bundle named on stdin, then ends without `stop()`, as a crashed daemon does.
+#[cfg(any(unix, windows))]
+#[test]
+#[ignore = "child-process helper; run by a_crashed_daemons_sense_socket_is_taken_over"]
+fn sense_socket_left_by_a_crash() {
+    let mut root = String::new();
+    std::io::stdin().read_line(&mut root).unwrap();
+    let root = PathBuf::from(root.trim());
+    let daemon = Arc::new(Daemon::open(&root).unwrap());
+    let model: Arc<dyn ModelExecutor> = Arc::new(SyntheticModel);
+    let host = Arc::new(build_sense_host(daemon, model, LaneName::Outward, vec![]).unwrap());
+    let sock_path = ouro_daemon::default_sense_socket_path(&root);
+    let server = ouro_daemon::SenseSocketServer::bind(&sock_path, host).unwrap();
+    std::mem::forget(server);
+    std::process::exit(0);
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn a_crashed_daemons_sense_socket_is_taken_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(dir.path());
+    Daemon::open(&root).unwrap().migrate_arc().unwrap();
+    let sock_path = ouro_daemon::default_sense_socket_path(&root);
+
+    let mut crashed = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "control_api::sense_socket_left_by_a_crash",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    writeln!(crashed.stdin.take().unwrap(), "{}", root.display()).unwrap();
+    assert!(crashed.wait().unwrap().success());
+    assert!(
+        std::fs::symlink_metadata(&sock_path).is_ok(),
+        "the crashed daemon left its socket file"
+    );
+
+    let daemon = Arc::new(Daemon::open(&root).unwrap());
+    let model: Arc<dyn ModelExecutor> = Arc::new(SyntheticModel);
+    let host = Arc::new(build_sense_host(daemon, model, LaneName::Outward, vec![]).unwrap());
+    let mut server = ouro_daemon::SenseSocketServer::bind(&sock_path, host).unwrap();
+    {
+        use ouro_sense_sdk::transport::Connector;
+        sense_socket_connector(&sock_path).connect().unwrap();
+    }
+    server.stop();
+    assert!(std::fs::symlink_metadata(&sock_path).is_err());
+}
+
+/// A symlink at the socket path is someone's link, never a stale socket: binding refuses it and
+/// leaves it and its target alone.
+#[cfg(any(unix, windows))]
+#[test]
+fn the_sense_socket_leaves_a_symlink_at_its_path_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(dir.path());
+    let daemon = Arc::new(Daemon::open(&root).unwrap());
+    daemon.migrate_arc().unwrap();
+    let model: Arc<dyn ModelExecutor> = Arc::new(SyntheticModel);
+    let host = Arc::new(build_sense_host(daemon, model, LaneName::Outward, vec![]).unwrap());
+    let sock_path = ouro_daemon::default_sense_socket_path(&root);
+    std::fs::create_dir_all(sock_path.parent().unwrap()).unwrap();
+    let target = dir.path().join("kept.txt");
+    std::fs::write(&target, "kept").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, &sock_path).unwrap();
+    #[cfg(windows)]
+    if let Err(e) = std::os::windows::fs::symlink_file(&target, &sock_path) {
+        // Creating a symlink needs Developer Mode or an administrator; CI runners have both.
+        eprintln!("skipped: this account cannot create symlinks ({e})");
+        return;
+    }
+
+    assert!(ouro_daemon::SenseSocketServer::bind(&sock_path, host).is_err());
+    assert!(
+        std::fs::symlink_metadata(&sock_path)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "kept");
 }
