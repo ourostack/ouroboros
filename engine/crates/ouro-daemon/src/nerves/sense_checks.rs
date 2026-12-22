@@ -139,6 +139,7 @@ pub fn check(
     now_ms: u64,
     redactor: &SecretRedactor,
 ) -> Vec<SenseVerdict> {
+    let restart = crate::heart::launchd::restart_command(bundle.root());
     let enabled = bundle
         .agent
         .senses
@@ -147,17 +148,7 @@ pub fn check(
     enabled
         .map(|(id, _)| {
             let activity = read_activity(db, id, now_ms);
-            let entry = live.and_then(|l| live_entry(l, id));
-            let agent_paused = live.is_some_and(|l| l["paused"] == json!(true));
-            verdict(
-                id,
-                live.is_some(),
-                agent_paused,
-                entry,
-                activity,
-                now_ms,
-                redactor,
-            )
+            verdict(id, live, &restart, activity, now_ms, redactor)
         })
         .collect()
 }
@@ -171,9 +162,8 @@ fn live_entry<'a>(live: &'a Value, id: &str) -> Option<&'a Value> {
 
 fn verdict(
     id: &str,
-    daemon_running: bool,
-    agent_paused: bool,
-    entry: Option<&Value>,
+    live: Option<&Value>,
+    restart: &str,
     activity: SenseActivity,
     now_ms: u64,
     redactor: &SecretRedactor,
@@ -184,16 +174,16 @@ fn verdict(
         problem: Some(Problem { code, fix, actor }),
         activity: activity.clone(),
     };
-    if !daemon_running {
+    let Some(live) = live else {
         return red(
             "the daemon isn't running, so nothing is answering here".into(),
             codes::DAEMON_NOT_RUNNING,
-            "run `ouro-v2 up` (or start the agent's launchd job) and check again".into(),
+            format!("run {restart}, which also starts it, then check again"),
             RepairActor::AgentRunnable,
         );
-    }
-    let entry = entry.cloned().unwrap_or(Value::Null);
-    if agent_paused || entry["paused"] == json!(true) {
+    };
+    let entry = live_entry(live, id).unwrap_or(&Value::Null);
+    if live["paused"] == json!(true) || entry["paused"] == json!(true) {
         return red(
             "paused, so messages wait unanswered".into(),
             codes::SENSE_PAUSED,
@@ -219,7 +209,7 @@ fn verdict(
             .unwrap_or_else(|| format!("sense-{id} reports {status} and gives no reason"));
         let fix = if status == "needs_config" {
             format!(
-                "finish setting up sense-{id} (`ouro-v2 connect` names what it needs), then restart it"
+                "finish setting up sense-{id} (`ouro-v2 connect` names what it needs), then run {restart}"
             )
         } else {
             format!("fix what sense-{id} names, then check again; its log has the details")

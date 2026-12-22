@@ -1,0 +1,1 @@
+- Every `ouro-v2 doctor` fix that needs a restart now gives the same command with the agent's name filled in: `ouro-v2 restart --agent <agent>`. A daemon that isn't running gets it too, instead of `ouro-v2 up`, which could start one outside launchd that kept launchd's own from starting.

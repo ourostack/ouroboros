@@ -2524,8 +2524,8 @@ impl Daemon {
                 ),
                 RepairActor::AgentRunnable,
                 format!(
-                    "Run `ouro-v2 restart --bundle {}` to use the new lane settings.",
-                    self.bundle().root().display()
+                    "Run {} to use the new lane settings.",
+                    crate::heart::launchd::restart_command(self.bundle().root())
                 ),
             ));
         }
