@@ -4,7 +4,7 @@
     {
       "id": "ourostack-ouro-ui-ax",
       "repository": "ourostack/ouro-ui",
-      "commit": "d90ba2ac0f8844441f730508cc1da1594d14ba5d",
+      "commit": "d19a7ddc33064e20543bdd5b3482ffbba0bf548b",
       "license": "MIT",
       "files": [
         {
@@ -35,7 +35,7 @@
         {
           "sourcePath": "registry/ouro/ax/component.ts",
           "generatedPath": "src/ouro-ax/component.ts",
-          "sha256": "dfb59197245fcf2c5e4d012bc43baaba24ae7391436f035aed3e9feef1203ba6"
+          "sha256": "fde99e37fe61cdb13b328f914444620d471ae4d0d687fbc283f05db88782daab"
         },
         {
           "sourcePath": "registry/ouro/ax/dev-commands.ts",
