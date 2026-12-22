@@ -184,7 +184,13 @@ A holder counts as lost only on proof. Its address must fail outright 3 looks in
 
 It must be a regular file, in a folder, both owned by you and writable by nobody else; on Windows it isn't trusted yet. The machine's Azure CLI must be signed in to read the bot (`az bot show`), and the address must reach this machine's sense-teams: a copy proves it by sending a fresh nonce through it and finding the nonce in sense-teams' loopback `/health`, so sense-teams must be a build that reports probe nonces. The copies' notes carry digests of the addresses and the app id, never the addresses or Azure names.
 
-**v1's tunnel controller** (launchd's `bot.ouro.teams-tunnel`) points the bot too, so a copy on a machine where launchd has it, or any job with `teams-tunnel` in its label, or where launchd can't be asked, can't take Teams, and doctor says why.
+**v1's tunnel controller** (launchd's `bot.ouro.teams-tunnel`) points the bot too, so a copy on a machine where launchd has it, or any job with `teams-tunnel` in its label, or where launchd can't be asked, can't take Teams, and doctor says why. When no copy is set up yet and launchd on a live copy's machine has that job loaded, the `teams bot` line says so. A loaded job shows v1 can point the bot from there, not that the bot points there now or that Teams works; the `teams` line checks sense-teams. To move such a machine to the copies, leave v1's job as it is while you prepare, in this order:
+
+1. Give the machine a stable public address that reaches its sense-teams. v1's quick tunnel gets a new address each time it starts, so it can't be that address.
+2. Its operator writes `~/.ouro-cli/teams-endpoint/<agent>.json` with that address, and the copies say the machine is ready.
+3. Cut over in one sitting: point the bot at the stable address, check that a message arrives through it, then retire v1's job.
+
+The cutover isn't seamless. Messages sent while the bot is switched can be missed. Stopping the job before the bot points elsewhere leaves the bot on an address that no longer answers, and until the job is retired it may point the bot back at its own tunnel when it restarts.
 
 **Not proved live yet**: no real bot, tunnel or second machine has run this. The tests use a made-up registration and made-up addresses.
 

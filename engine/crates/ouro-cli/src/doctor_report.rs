@@ -740,12 +740,7 @@ fn teams_bot_line(copies: &Value) -> Option<Line> {
     }
     let setup = "its operator writes `~/.ouro-cli/teams-endpoint/<agent>.json` (engine README, \"Teams on several copies\")";
     if !words.iter().any(|c| teams(c)["offers"].is_string()) {
-        return Some(red(
-            "no copy is set up to take Teams, so nobody can tell whether the bot's address works"
-                .into(),
-            format!("to watch Teams from a machine that runs sense-teams, {setup}"),
-            human,
-        ));
+        return Some(not_set_up(&words, setup));
     }
     // What a live copy made of the bot: the copy here, else the one heard from last.
     let judged = |c: &&Value| {
@@ -932,6 +927,94 @@ fn teams_bot_line(copies: &Value) -> Option<Line> {
         says.push_str(&format!("; {}", others.join("; ")));
     }
     Some(Line::green("teams bot", says))
+}
+
+/// The `teams bot` line when no copy is set up to take Teams. It says when launchd on a live copy
+/// has v1's Teams tunnel job, or another like it, loaded, and the order for moving to the copies.
+/// A loaded job shows a controller is there, not where the bot points now or that Teams works.
+fn not_set_up(words: &[&Value], setup: &str) -> Line {
+    use ouro_daemon::senses::teams_endpoint::V1_TUNNEL;
+    let live = |kind: &str| -> Vec<String> {
+        let copies = words.iter().copied();
+        let has = copies.filter(|c| c["alive"] == true && c["teams"]["controller"] == kind);
+        let named = has.map(|c| {
+            let here = if c["here"] == true { " (here)" } else { "" };
+            format!("{}{here}", text(&c["name"]))
+        });
+        named.collect()
+    };
+    let (v1, other, unknown) = (live("v1"), live("other"), live("unknown"));
+    let not_set = "no copy is set up to take Teams";
+    let order = |job: &str, on: &str| {
+        format!(
+            "leave {job} as it is while you prepare, in this order: 1) give the machine ({on}) a \
+             stable public address that reaches its sense-teams (a quick tunnel gets a new address \
+             each time it starts); 2) its operator writes `~/.ouro-cli/teams-endpoint/<agent>.json` \
+             with that address, and the copies say it is ready; 3) cut over in one sitting: point \
+             the bot at the stable address, check a message arrives through it, then retire \
+             {job}. Messages sent while the bot is switched can be missed; stopping the job \
+             before the bot points elsewhere leaves it on an address that no longer answers; and \
+             until the job is retired, it may point the bot back at its own tunnel when it \
+             restarts"
+        )
+    };
+    let unknown_too = match (v1.is_empty() && other.is_empty(), unknown.is_empty()) {
+        (false, false) => format!(
+            "; launchd on {} can't be asked about such jobs",
+            unknown.join(", ")
+        ),
+        _ => String::new(),
+    };
+    let (says, fix) = if !v1.is_empty() {
+        let on = v1.join(", ");
+        (
+            format!(
+                "{not_set}; launchd on {on} has v1's Teams tunnel job (`{V1_TUNNEL}`) loaded. That \
+                 shows v1 can point the bot from there, not that the bot points there now or that \
+                 Teams works (the `teams` line checks sense-teams){unknown_too}"
+            ),
+            order(&format!("v1's job (`{V1_TUNNEL}`)"), &on),
+        )
+    } else if !other.is_empty() {
+        let on = other.join(", ");
+        (
+            format!(
+                "{not_set}; launchd on {on} has a job with `teams-tunnel` in its label loaded, which \
+                 may point the bot. That doesn't show where the bot points now or that Teams works \
+                 (the `teams` line checks sense-teams){unknown_too}"
+            ),
+            format!(
+                "find out what that job does before changing anything; if it points the bot, {}",
+                order("that job", &on)
+            ),
+        )
+    } else if !unknown.is_empty() {
+        let on = unknown.join(", ");
+        (
+            format!(
+                "{not_set}, and launchd on {on} can't be asked whether v1's Teams tunnel job runs \
+                 there, so this can't tell what points the bot"
+            ),
+            format!(
+                "check `launchctl list` on {on} for `{V1_TUNNEL}` before changing anything; if it \
+                 runs, {}",
+                order("that job", &on)
+            ),
+        )
+    } else {
+        (
+            format!("{not_set}, so nobody can tell whether the bot's address works"),
+            format!("to watch Teams from a machine that runs sense-teams, {setup}"),
+        )
+    };
+    Line {
+        area: "teams bot".into(),
+        ok: false,
+        says,
+        problem: Some(fix.clone()),
+        fix: Some(fix),
+        actor: Some("human-choice".into()),
+    }
 }
 
 /// The `desk` line: whether the agent has Desk's skills, and whether its running daemon serves its
@@ -2113,6 +2196,105 @@ mod tests {
         let red = line(unset).unwrap();
         assert!(red.says.starts_with("no copy is set up to take Teams"));
         assert_eq!(red.actor.as_deref(), Some("human-choice"));
+    }
+
+    #[test]
+    fn with_no_copy_set_up_the_teams_bot_line_names_v1s_loaded_tunnel_job_and_the_order_to_move_off_it()
+     {
+        let copy = |name: &str, here: bool, alive: bool, controller: Option<&str>| {
+            let mut teams = json!({"why": "not_set_up", "verdict": {"kind": "off"}});
+            if let Some(c) = controller {
+                teams["controller"] = json!(c);
+            }
+            json!({"machine": format!("m-{name}"), "name": name, "here": here, "alive": alive,
+                "seen_s_ago": 5, "teams": teams})
+        };
+        let line = |copies: Value| teams_bot_line(&copies).unwrap();
+
+        let v1 = line(json!([
+            copy("mini", true, true, Some("v1")),
+            copy("studio", false, true, Some("none")),
+        ]));
+        assert!(!v1.ok);
+        assert_eq!(v1.actor.as_deref(), Some("human-choice"));
+        assert_eq!(
+            v1.says,
+            "no copy is set up to take Teams; launchd on mini (here) has v1's Teams tunnel job \
+             (`bot.ouro.teams-tunnel`) loaded. That shows v1 can point the bot from there, not \
+             that the bot points there now or that Teams works (the `teams` line checks \
+             sense-teams)"
+        );
+        let fix = v1.fix.unwrap();
+        let at = |what: &str| fix.find(what).unwrap_or_else(|| panic!("{what}: {fix}"));
+        assert!(
+            fix.starts_with("leave v1's job (`bot.ouro.teams-tunnel`) as it is while you prepare"),
+            "{fix}"
+        );
+        let steps = [
+            "1) give the machine (mini (here)) a stable public address",
+            "2) its operator writes `~/.ouro-cli/teams-endpoint/<agent>.json`",
+            "the copies say it is ready",
+            "3) cut over in one sitting: point the bot at the stable address",
+            "check a message arrives through it",
+            "then retire v1's job",
+        ];
+        for pair in steps.windows(2) {
+            assert!(at(pair[0]) < at(pair[1]), "{pair:?}: {fix}");
+        }
+        // It promises no unbroken service.
+        for gap in [
+            "Messages sent while the bot is switched can be missed",
+            "stopping the job before the bot points elsewhere leaves it on an address that no longer answers",
+            "it may point the bot back at its own tunnel when it restarts",
+        ] {
+            assert!(fix.contains(gap), "{gap}: {fix}");
+        }
+        for never in ["az bot", "launchctl bootout", "unload"] {
+            assert!(!fix.contains(never), "{never}: {fix}");
+        }
+
+        // A dead copy's word is old news; with nothing else known, the line is as it was.
+        let dead = line(json!([copy("mini", false, false, Some("v1"))]));
+        assert_eq!(
+            dead.says,
+            "no copy is set up to take Teams, so nobody can tell whether the bot's address works"
+        );
+        for absent in [None, Some("none")] {
+            let plain = line(json!([copy("mini", true, true, absent)]));
+            assert_eq!(plain.says, dead.says, "{absent:?}");
+        }
+
+        // launchd can't be asked: no claim either way.
+        let unknown = line(json!([copy("mini", true, true, Some("unknown"))]));
+        assert_eq!(
+            unknown.says,
+            "no copy is set up to take Teams, and launchd on mini (here) can't be asked whether \
+             v1's Teams tunnel job runs there, so this can't tell what points the bot"
+        );
+        assert!(unknown.fix.unwrap().starts_with(
+            "check `launchctl list` on mini (here) for `bot.ouro.teams-tunnel` before changing anything"
+        ));
+        let both = line(json!([
+            copy("mini", true, true, Some("v1")),
+            copy("studio", false, true, Some("unknown")),
+        ]));
+        assert!(
+            both.says
+                .ends_with("; launchd on studio can't be asked about such jobs"),
+            "{}",
+            both.says
+        );
+
+        let other = line(json!([copy("mini", true, true, Some("other"))]));
+        assert!(other.says.contains(
+            "has a job with `teams-tunnel` in its label loaded, which may point the bot"
+        ));
+        assert!(
+            other
+                .fix
+                .unwrap()
+                .starts_with("find out what that job does before changing anything")
+        );
     }
 
     #[test]

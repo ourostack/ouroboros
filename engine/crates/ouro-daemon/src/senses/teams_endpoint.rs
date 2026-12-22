@@ -173,6 +173,10 @@ pub struct Word {
     /// unclear.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answers: Option<bool>,
+    /// What else on its machine may move the bot, also when it isn't set up for Teams; `None`
+    /// from a copy too old to say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller: Option<Controller>,
     #[serde(default)]
     pub verdict: Verdict,
 }
@@ -343,11 +347,17 @@ pub enum Probe {
     Unclear,
 }
 
-/// Whether another job may move the bot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Whether another job may move the bot. That a job is loaded says nothing of whether Teams
+/// reaches the agent through it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Controller {
     None,
+    /// v1's tunnel job, [`V1_TUNNEL`], which points the bot at a quick tunnel of its own.
+    V1,
+    /// Another job with `teams-tunnel` in its label.
     Other,
+    /// launchd can't be asked.
     Unknown,
 }
 
@@ -507,8 +517,10 @@ fn controller_in(listed: Option<&str>) -> Controller {
         return Controller::Unknown;
     };
     let labels = listed.lines().filter_map(|l| l.split_whitespace().nth(2));
-    let mut labels = labels.map(str::to_ascii_lowercase);
-    if labels.any(|l| l == V1_TUNNEL || l.contains("teams-tunnel")) {
+    let labels: Vec<String> = labels.map(str::to_ascii_lowercase).collect();
+    if labels.iter().any(|l| l == V1_TUNNEL) {
+        Controller::V1
+    } else if labels.iter().any(|l| l.contains("teams-tunnel")) {
         Controller::Other
     } else {
         Controller::None
@@ -608,7 +620,8 @@ impl Endpoint {
     pub fn tick(&self, others: &[Other], observing: bool) {
         let now = self.clock.now_ms();
         let mut state = lock(&self.state).clone();
-        let word = match (self.setup)() {
+        let controller = self.look.controller();
+        let mut word = match (self.setup)() {
             Err(why) => {
                 state = State::default();
                 Word {
@@ -616,8 +629,9 @@ impl Endpoint {
                     ..Word::default()
                 }
             }
-            Ok(setup) => self.look_as(&setup, &mut state, others, observing, now),
+            Ok(setup) => self.look_as(&setup, controller, &mut state, others, observing, now),
         };
+        word.controller = Some(controller);
         match &word.verdict {
             Verdict::Lost {
                 holder,
@@ -646,6 +660,7 @@ impl Endpoint {
     fn look_as(
         &self,
         setup: &Setup,
+        controller: Controller,
         state: &mut State,
         others: &[Other],
         observing: bool,
@@ -661,7 +676,7 @@ impl Endpoint {
         let mut word = Word {
             bot: Some(bot_digest(&setup.bot)),
             offers: Some(digest("address", &setup.url)),
-            why: self.unready(setup),
+            why: self.unready(setup, controller),
             ..Word::default()
         };
         let stale = state
@@ -689,9 +704,9 @@ impl Endpoint {
     }
 
     /// Why this copy can't take Teams now, if it can't.
-    fn unready(&self, setup: &Setup) -> Option<Unready> {
-        match self.look.controller() {
-            Controller::Other => return Some(Unready::OtherController),
+    fn unready(&self, setup: &Setup, controller: Controller) -> Option<Unready> {
+        match controller {
+            Controller::V1 | Controller::Other => return Some(Unready::OtherController),
             Controller::Unknown => return Some(Unready::ControllerUnknown),
             Controller::None => {}
         }
@@ -1013,7 +1028,9 @@ mod tests {
         let quiet = listed(&["bot.ouro.v2.slugger", "com.apple.Finder"]);
         assert_eq!(controller_in(Some(&quiet)), Controller::None);
         let v1 = listed(&["bot.ouro.v2.slugger", V1_TUNNEL]);
-        assert_eq!(controller_in(Some(&v1)), Controller::Other);
+        assert_eq!(controller_in(Some(&v1)), Controller::V1);
+        let both = listed(&["com.example.teams-tunnel", V1_TUNNEL]);
+        assert_eq!(controller_in(Some(&both)), Controller::V1);
         let other = listed(&["com.example.Teams-Tunnel-Controller"]);
         assert_eq!(controller_in(Some(&other)), Controller::Other);
         assert_eq!(controller_in(None), Controller::Unknown);
