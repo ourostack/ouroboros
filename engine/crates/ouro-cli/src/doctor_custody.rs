@@ -758,10 +758,10 @@ mod probe_3017 {
         let busy = AtomicUsize::new(0);
         let other = std::sync::Mutex::new(Vec::new());
         std::thread::scope(|s| {
-            for t in 0..8 {
+            for t in 0..16 {
                 let (busy, other) = (&busy, &other);
                 s.spawn(move || {
-                    for i in 0..150 {
+                    for i in 0..500 {
                         let fake = make(&dir.join(format!("{tag}/{t}/{i}")), "exit 3");
                         let deadline = Instant::now() + VAULT_ASK_LIMIT;
                         match item_status(&fake, "keeper", "github-copilot", deadline) {
@@ -788,7 +788,7 @@ mod probe_3017 {
         let (old, old_said) = run(dir.path(), "old", old_fake);
         let (new, new_said) = run(dir.path(), "new", new_fake);
         panic!(
-            "PROBE-3017 start failures out of 1200 each: old fake {old} {old_said:?}; new fake {new} {new_said:?}"
+            "PROBE-3017 start failures out of 8000 each: old fake {old} {old_said:?}; new fake {new} {new_said:?}"
         );
     }
 }
