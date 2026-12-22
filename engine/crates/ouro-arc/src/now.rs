@@ -50,10 +50,10 @@ SELECT j.idempotency_key, json_extract(p.payload, '$.transport'),
        json_extract(p.payload, '$.conversation_id'), json_extract(p.payload, '$.text'),
        coalesce(j.resolved_at_ms, j.attempted_at_ms)
 FROM side_effect_journal j JOIN side_effect_payloads p ON p.idempotency_key = j.idempotency_key
-WHERE j.action = 'sense.outbound' AND j.status = 'receipt' AND j.attempted_at_ms >= ?1
-  AND json_extract(p.payload, '$.conversation_id') = ?2
+WHERE j.action = 'sense.outbound' AND j.status = 'receipt'
+  AND json_extract(p.payload, '$.conversation_id') = ?1
   AND trim(coalesce(json_extract(p.payload, '$.text'), '')) <> ''
-ORDER BY j.attempted_at_ms DESC LIMIT ?3";
+ORDER BY j.attempted_at_ms DESC, j.rowid DESC LIMIT ?2 OFFSET ?3";
 
 const RUNNING_SQL: &str = "\
 SELECT i.transport, i.payload, t.last_started_ms
@@ -110,19 +110,19 @@ impl ArcStore {
         })
     }
 
-    /// The newest `limit` messages delivered to `conversation_id` since `since_ms`, newest
-    /// first.
+    /// Up to `limit` messages delivered to `conversation_id`, newest first, after skipping the
+    /// newest `offset`.
     pub fn sends_to(
         &self,
         conversation_id: &str,
-        since_ms: u64,
-        limit: u32,
+        limit: u64,
+        offset: u64,
     ) -> Result<Vec<LastSend>> {
-        let since = to_i64(since_ms, "since_ms")?;
+        let (limit, offset) = (to_i64(limit, "limit")?, to_i64(offset, "offset")?);
         self.transaction(|tx| {
             let mut stmt = tx.conn().prepare(CHAT_SENDS_SQL)?;
             let rows = stmt
-                .query_map(params![since, conversation_id, limit], send_row)?
+                .query_map(params![conversation_id, limit, offset], send_row)?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             Ok(rows)
         })
