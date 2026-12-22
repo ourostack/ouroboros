@@ -309,7 +309,7 @@ fn snippets_are_one_line_and_cut_with_an_ellipsis() {
 fn a_group_message_tells_the_turn_who_is_in_the_chat() {
     let chat = Chat::open("hi all");
     let group = "any;+;group-1";
-    let meta = json!({"is_group": true, "chat_name": "Dinner", "participants": ["dana-ext", "+18452742204"]});
+    let meta = json!({"is_group": true, "chat_name": "Dinner", "participants": ["dana-ext", "+15550102204"]});
     chat.say(group, "dana-ext", "in-1", "hey everyone", meta);
     chat.say(
         DM,
@@ -330,7 +330,7 @@ fn a_group_message_tells_the_turn_who_is_in_the_chat() {
                         friend: Some(("dana".into(), "dana".into())),
                     },
                     Participant {
-                        handle: "+18452742204".into(),
+                        handle: "+15550102204".into(),
                         friend: None,
                     },
                 ],

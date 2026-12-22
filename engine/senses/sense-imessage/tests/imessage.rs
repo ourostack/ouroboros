@@ -1515,7 +1515,7 @@ fn a_group_webhook_without_members_is_filled_in_from_bluebubbles_once_and_fails_
             seen.lock().unwrap().push(url.clone());
             let (status, body) = if url.starts_with("/api/v1/chat/any%3B%2B%3Btrip?") {
                 let data = json!({"displayName": "Trip", "participants": [
-                    {"address": "+1 (973) 508-0289"}, {"address": "+18452742204"}, {}
+                    {"address": "+1 (555) 010-0289"}, {"address": "+15550102204"}, {}
                 ]});
                 (200, json!({"status": 200, "data": data}))
             } else {
@@ -1551,7 +1551,7 @@ fn a_group_webhook_without_members_is_filled_in_from_bluebubbles_once_and_fails_
     let post = |guid: &str, chat: &str| {
         let body = json!({"type": "new-message", "data": {
             "guid": guid, "isFromMe": false, "text": "hi",
-            "handle": {"address": "+19735080289"},
+            "handle": {"address": "+15550100289"},
             "chats": [{"guid": chat, "participants": []}],
         }});
         webhook
@@ -1566,7 +1566,7 @@ fn a_group_webhook_without_members_is_filled_in_from_bluebubbles_once_and_fails_
         200,
         "a failed lookup never drops the message"
     );
-    assert_eq!(post("m4", "iMessage;-;+19735080289"), 200);
+    assert_eq!(post("m4", "iMessage;-;+15550100289"), 200);
 
     let lookups = lookups.lock().unwrap().clone();
     assert_eq!(
@@ -1578,7 +1578,7 @@ fn a_group_webhook_without_members_is_filled_in_from_bluebubbles_once_and_fails_
     let forwarded = sink.0.lock().unwrap().clone();
     let meta: Vec<&Value> = forwarded.iter().map(|p| &p.transport_meta).collect();
     for m in &meta[..2] {
-        assert_eq!(m["participants"], json!(["+19735080289", "+18452742204"]));
+        assert_eq!(m["participants"], json!(["+15550100289", "+15550102204"]));
         assert_eq!(m["chat_name"], "Trip");
     }
     assert_eq!(meta[2]["is_group"], true);

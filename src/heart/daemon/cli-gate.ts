@@ -18,7 +18,7 @@ export const PARSER_FLAGS: readonly string[] = [
   "--category", "--channel", "--clone", "--clone-path", "--commit", "--component", "--context", "--cooldown-minutes", "--copy-for-v2",
   "--credential-item", "--delegated", "--deployment", "--desk", "--did", "--dry-run", "--email", "--endpoint",
   "--event", "--event-type", "--evidence", "--exit-code", "--expires", "--external-id", "--facing",
-  "--fixture", "--follow", "--force", "--foreground", "--format", "--friend", "--friend-id", "--from", "--full",
+  "--fixture", "--follow", "--force", "--foreground", "--format", "--friend", "--friend-id", "--from", "--from-escrow", "--full",
   "--gateway", "--generate-unlock-secret", "--github-token", "--habit", "--help", "--home", "--host",
   "--host-stall-observed", "--human", "--id", "--identity-file", "--idle-silence-ms", "--ids", "--init", "--initiative",
   "--input-file", "--into", "--item", "--json", "--keep-versions", "--key", "--keys-dir", "--lane", "--last",
