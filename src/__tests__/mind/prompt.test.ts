@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, onTestFinished } from "vitest"
+import { describe, it, expect, vi, beforeAll, beforeEach, onTestFinished } from "vitest"
 import * as path from "path"
 import * as nodeFs from "node:fs"
 
@@ -161,6 +161,13 @@ function makeOnboardingContext() {
     },
   }
 }
+
+// The first import compiles the whole prompt module, which on a busy CI runner takes longer than
+// one test's 5 seconds. Pay for it here, so no test is charged for it.
+beforeAll(async () => {
+  setupReadFileSync()
+  await import("../../mind/prompt")
+}, 60_000)
 
 describe("buildSystem", () => {
   beforeEach(() => {
