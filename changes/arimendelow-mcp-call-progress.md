@@ -1,0 +1,2 @@
+- When an agent runs on several machines, a long MCP call, such as a slow browser step, is no longer mistaken for a hang. Progress the server reports counts as the turn getting on, and a silent call is left alone until its own time limit.
+- Cancelling a turn on `ouro-v2` now also stops the MCP call it is waiting for.
