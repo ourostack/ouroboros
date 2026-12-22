@@ -9,7 +9,7 @@
       "parser": "parseOuroCommand",
       "kinds": "src/heart/daemon/cli-types.ts#OuroCliCommand",
       "cards": "dist/heart/daemon/cli-manifest.js#CLI_COMMANDS",
-      "handlers": ["src/heart/daemon/cli-exec.ts", "src/heart/daemon/cli-gate.ts", "src/heart/daemon/cli-parse.ts", "src/a2a/trust-commands.ts"]
+      "handlers": ["src/heart/daemon/cli-exec.ts", "src/heart/daemon/cli-gate.ts", "src/heart/daemon/cli-parse.ts", "src/a2a/trust-commands.ts", "src/repertoire/tools-shared-logins.ts"]
     },
     {
       "walker": "argv-entries",

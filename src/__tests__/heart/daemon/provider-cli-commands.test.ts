@@ -92,6 +92,11 @@ vi.mock("../../../repertoire/vault-unlock", async () => {
 })
 
 const shareSecret = vi.hoisted(() => vi.fn())
+const readSharedLogin = vi.hoisted(() => vi.fn())
+vi.mock("../../../repertoire/tools-shared-logins", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../../repertoire/tools-shared-logins")>()),
+  readSharedLogin,
+}))
 vi.mock("../../../repertoire/shared-logins", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../../repertoire/shared-logins")>()),
   shareSecret,
@@ -5787,6 +5792,22 @@ describe("provider CLI command execution", () => {
     expect(parseOuroCommand(["vault", "share", "--item", "ops/box"])).toEqual({ kind: "vault.share", item: "ops/box" })
     for (const args of [[], ["--item"], ["ops/box"], ["--item", "ops/box", "extra"]]) {
       expect(() => parseOuroCommand(["vault", "share", ...args])).toThrow("Usage: ouro vault share")
+    }
+  })
+
+  it("prints the logins shared with an agent, or fails with the reason and its code", async () => {
+    const { homeDir, bundlesRoot } = { homeDir: makeTempDir("shared-login-home"), bundlesRoot: makeTempDir("shared-login-bundles") }
+    writeAgentConfig(bundlesRoot, "Slugger")
+    const run = (...args: string[]) => runOuroCli(["vault", "shared-login", "--agent", "Slugger", ...args], makeCliDeps(homeDir, bundlesRoot))
+    readSharedLogin.mockResolvedValueOnce({ text: "the list" })
+    expect(await run()).toBe("the list")
+    expect(readSharedLogin).toHaveBeenLastCalledWith("Slugger", "")
+    readSharedLogin.mockResolvedValueOnce({ text: "no such login", code: "shared-login-not-found" })
+    await expect(run("--item", "github.com")).rejects.toMatchObject({ message: "no such login", code: "shared-login-not-found" })
+    expect(readSharedLogin).toHaveBeenLastCalledWith("Slugger", "github.com")
+    expect(parseOuroCommand(["vault", "shared-login"])).toEqual({ kind: "vault.shared-login" })
+    for (const args of [["--item"], ["github.com"], ["--item", "github.com", "extra"]]) {
+      expect(() => parseOuroCommand(["vault", "shared-login", ...args])).toThrow("Usage: ouro vault shared-login")
     }
   })
 

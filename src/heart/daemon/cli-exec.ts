@@ -675,6 +675,7 @@ type MissingAgentResolvableKind =
   | "vault.config.status"
   | "vault.copies-key"
   | "vault.share"
+  | "vault.shared-login"
   | "vault.item.set"
   | "vault.item.status"
   | "vault.item.list"
@@ -814,6 +815,7 @@ function agentResolutionFailureMode(command: OuroCliCommand): AgentResolutionFai
     case "vault.config.status":
     case "vault.copies-key":
     case "vault.share":
+    case "vault.shared-login":
     case "vault.item.set":
     case "vault.item.status":
     case "vault.item.list":
@@ -3611,6 +3613,17 @@ async function executeVaultShare(
   ].join("\n")
   deps.writeStdout(message)
   return message
+}
+
+async function executeVaultSharedLogin(
+  command: Extract<ResolvedOuroCliCommand, { kind: "vault.shared-login" }>,
+  deps: OuroCliDeps,
+): Promise<string> {
+  const { readSharedLogin } = await import("../../repertoire/tools-shared-logins")
+  const { text, code } = await readSharedLogin(command.agent, command.item ?? "")
+  if (code) throw Object.assign(new Error(text), { code })
+  deps.writeStdout(text)
+  return text
 }
 
 async function executeVaultItemSet(
@@ -9469,6 +9482,10 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
 
   if (command.kind === "vault.share") {
     return executeVaultShare(command, deps)
+  }
+
+  if (command.kind === "vault.shared-login") {
+    return executeVaultSharedLogin(command, deps)
   }
 
   if (command.kind === "vault.item.status") {
