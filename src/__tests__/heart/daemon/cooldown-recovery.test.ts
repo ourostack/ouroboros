@@ -169,7 +169,7 @@ describe("cooldown recovery", () => {
     timers.pop()!.cb()
     await new Promise((resolve) => setImmediate(resolve))
     const failed = spawn.mock.results[1]?.value as MockChild | undefined
-    if (failed && failed.pid === undefined) failed.emit("error", new Error("spawn EAGAIN"))
+    if (failed instanceof MockChild && failed.pid === undefined) failed.emit("error", new Error("spawn EAGAIN"))
     expect(manager.getAgentSnapshot("test-agent")?.status).toBe("crashed")
 
     const retry = timers.pop()!

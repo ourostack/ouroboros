@@ -447,7 +447,7 @@ describe("HealthMonitor", () => {
       const monitor = new HealthMonitor({
         processManager: {
           listAgentSnapshots: () => [
-            { name: "slugger", status: "crashed" },
+            { name: "slugger", status: "stopped" },
             { name: "ouroboros", status: "stopped" },
             { name: "helper", status: "running" },
           ],
@@ -462,6 +462,18 @@ describe("HealthMonitor", () => {
       expect(onCriticalAgent).toHaveBeenCalledTimes(2)
       expect(onCriticalAgent).toHaveBeenCalledWith("slugger")
       expect(onCriticalAgent).toHaveBeenCalledWith("ouroboros")
+    })
+
+    it("reports a crashed agent but leaves its restart to the process manager's cooldown", async () => {
+      const onCriticalAgent = vi.fn()
+      const monitor = new HealthMonitor({
+        processManager: { listAgentSnapshots: () => [{ name: "slugger", status: "crashed" }] },
+        scheduler: { listJobs: () => [] },
+        onCriticalAgent,
+      })
+
+      expect((await monitor.runChecks())[0]).toMatchObject({ name: "agent-processes", status: "critical" })
+      expect(onCriticalAgent).not.toHaveBeenCalled()
     })
 
     it("does not crash when onCriticalAgent callback throws", async () => {
