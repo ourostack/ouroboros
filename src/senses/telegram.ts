@@ -25,7 +25,6 @@ import { readRuntimeCredentialConfig } from "../heart/runtime-credentials"
 import { emitNervesEvent, emitNervesEventDurable } from "../nerves/runtime"
 import { renderChatInteraction, resolveChatInteractionTarget } from "../heart/chat-interaction"
 import { registerGlobalLogSink } from "../nerves"
-import { createSanctuaryInteractiveControl } from "./sanctuary-interactive-control"
 import { approvalRelayRequestFor, createApprovalRelayDoor, type ApprovalRelayDoor } from "./telegram-approval-relay"
 import { getSenseSessionPath, runSenseTurn, type RunSenseTurnOptions, type RunSenseTurnResult } from "./shared-turn"
 import { canonicalizeTelegramSessionKey } from "../heart/config"
@@ -49,13 +48,8 @@ import {
   type TelegramUpdate,
 } from "./telegram-client"
 import { MAX_INBOUND_ATTEMPTS, openInboundJournal, readInboundOutcome, type InboundJournal, type InboundOutcome, type PendingInbound } from "./inbound-journal"
-import type { RootHostApprovalPort } from "./root-host-approval-port"
-import { createRootHostApprovalRuntime } from "./root-host-approval-runtime"
-import { authorizeRootHostContext } from "../repertoire/tools-sanctuary-host"
-import { productAcceptanceEventMeta, productAcceptanceMarker, productOpensTelegramGateway, productSenseOwnerName, productSenseOwnerReply, productSenseTurnContracts, productTelegramGateway, productTurnContext } from "../heart/product/active"
-import type { ProductTurnContext } from "../heart/product/types"
-import { runWithSanctuaryToolReceiptCollection, type SanctuaryToolReceiptObserver } from "./sanctuary-runtime"
-import { renderSanctuaryGroundedResponse, sanctuaryGroundingDigest } from "./sanctuary-grounding"
+import { productAcceptanceEventMeta, productAcceptanceMarker, productOpensTelegramGateway, productSenseOwnerName, productSenseOwnerReply, productSenseTurnContracts, productTelegramGateway, productTelegramOwnerSession, productTurnContext } from "../heart/product/active"
+import type { ProductHostApprovals, ProductOwnerSession, ProductToolReceipts, ProductTurnContext } from "../heart/product/types"
 import { createTelegramApprovalRuntime, type TelegramApprovalRuntime } from "./telegram-approval-runtime"
 import { createTelegramAuditLedger, type TelegramAuditLedger } from "./telegram-audit-ledger"
 import { extractEventText, loadSessionEnvelopeFile, selectEffectiveSessionEvents } from "../heart/session-events"
@@ -107,7 +101,6 @@ import {
 import { createTelegramChatActions } from "./telegram-chat-actions"
 import { writeFileAtomicSync } from "../heart/atomic-file"
 import { whileRepeating } from "./repeat-while"
-import { isButlerAgent } from "../heart/butler-agent"
 
 interface FullVisibilityProgress { fallback?: () => string | undefined }
 
@@ -425,7 +418,7 @@ function readStableBoundedTelegramLedger(filePath: string, afterPreReadStat?: (f
   }
 }
 
-function validateSanctuaryTurnReceipt(value: Record<string, unknown>): void {
+function validateSanctuaryTurnReceipt(value: Record<string, unknown>, groundingDigest: ProductOwnerSession["groundingDigest"] | undefined): void {
   const grounded = value.schemaVersion === "sanctuary-telegram-turn-receipt-v4"
   const exactKeys = ["completedAt", "deliveries", "deliveryCount", "errorCategory", "providerInvocationCount", "responseDigest", "scenarioHandleDigest", "schemaVersion", "sequenceDigest", "status", "toolInvocationCount", "toolResultDigests", "updateDigest", ...(grounded ? ["receiptMac", "toolGroundings"] : [])].sort()
   const deliveries = value.deliveries
@@ -453,7 +446,7 @@ function validateSanctuaryTurnReceipt(value: Record<string, unknown>): void {
         || typeof record.resultDigest !== "string" || !/^[0-9a-f]{64}$/u.test(record.resultDigest) || typeof record.groundingDigest !== "string" || !/^[0-9a-f]{64}$/u.test(record.groundingDigest)
         || typeof record.sourceIdentityDigest !== "string" || !/^[0-9a-f]{64}$/u.test(record.sourceIdentityDigest) || typeof record.observedAt !== "string" || !Number.isFinite(Date.parse(record.observedAt)) || new Date(Date.parse(record.observedAt)).toISOString() !== record.observedAt
         || !record.facts || typeof record.facts !== "object" || Array.isArray(record.facts)) return false
-      return sanctuaryGroundingDigest(record.facts as Record<string, unknown>) === record.groundingDigest && (value.toolResultDigests as string[]).includes(record.resultDigest)
+      return groundingDigest?.(record.facts as Record<string, unknown>) === record.groundingDigest && (value.toolResultDigests as string[]).includes(record.resultDigest)
     })))
     || (grounded && (typeof value.receiptMac !== "string" || !/^[0-9a-f]{64}$/u.test(value.receiptMac)))
     || ![value.providerInvocationCount, value.toolInvocationCount].every((count) => Number.isSafeInteger(count) && Number(count) >= 0 && Number(count) <= 1_000)
@@ -464,6 +457,7 @@ function validateSanctuaryTurnReceipt(value: Record<string, unknown>): void {
 async function appendSanctuaryTurnReceipt(
   agentRoot: string,
   receipt: Record<string, unknown>,
+  groundingDigest: ProductOwnerSession["groundingDigest"] | undefined,
   afterPreReadStat?: (filePath: string) => void,
 ): Promise<void> {
   const filePath = path.join(agentRoot, "state", "acceptance", "telegram-turns.ndjson")
@@ -476,10 +470,10 @@ async function appendSanctuaryTurnReceipt(
       existing = raw.split("\n").filter(Boolean)
       if (existing.length > TELEGRAM_TURN_LEDGER_MAX_ROWS || existing.some((line) => Buffer.byteLength(line) > TELEGRAM_TURN_LEDGER_MAX_ROW_BYTES)) throw new Error("Telegram turn receipt ledger is invalid")
       for (const line of existing) {
-        validateSanctuaryTurnReceipt(JSON.parse(line) as Record<string, unknown>)
+        validateSanctuaryTurnReceipt(JSON.parse(line) as Record<string, unknown>, groundingDigest)
       }
     }
-    validateSanctuaryTurnReceipt(receipt)
+    validateSanctuaryTurnReceipt(receipt, groundingDigest)
     const serialized = JSON.stringify(receipt)
     if (Buffer.byteLength(serialized) > TELEGRAM_TURN_LEDGER_MAX_ROW_BYTES) throw new Error("Telegram turn receipt exceeds its bound")
     const lines = [...existing, serialized].slice(-TELEGRAM_TURN_LEDGER_MAX_ROWS)
@@ -516,7 +510,7 @@ export interface CreateTelegramSenseAppOptions {
    */
   ownerRoute?: OwnerRoute
   /** Test seam for observing receipt evidence across a rejected turn. */
-  _runWithToolReceiptCollection?: typeof runWithSanctuaryToolReceiptCollection
+  _runWithToolReceiptCollection?: ProductOwnerSession["collectToolReceipts"]
   /** Test seam for simulating a ledger mutation after its pre-read metadata check. */
   _afterAcceptanceLedgerPreReadStat?: (filePath: string) => void
   /** Test seam for proving constructor/stop release error aggregation. */
@@ -529,10 +523,12 @@ export interface CreateTelegramSenseAppOptions {
   _createApprovalRuntime?: typeof createTelegramApprovalRuntime
   /** The product's part of the tool context for this sense's turns; `startTelegramSenseApp` asks the product for it. */
   productContext?: ProductTurnContext
-  /** Test seam for exercising default Sanctuary selection with a deterministic turn body. */
+  /** How the product's agent serves its owner; `startTelegramSenseApp` asks the product for it. */
+  ownerSession?: ProductOwnerSession | null
+  /** Test seam for exercising the owner session with a deterministic turn body. */
   _runTurn?: TelegramTurnRunner
   /** Test seam for avoiding a real Unix control socket in lifecycle tests. */
-  _createInteractiveControl?: typeof createSanctuaryInteractiveControl
+  _createInteractiveControl?: ProductOwnerSession["control"]
   _createApprovalRelayDoor?: typeof createApprovalRelayDoor
   /** Revalidates relationship authority immediately before each Telegram effect. */
   authorizeEffect?: (input: TelegramEffectAuthorizationInput) => TelegramEffectAuthorization | Promise<TelegramEffectAuthorization>
@@ -798,8 +794,10 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
     ? new FileTelegramAdmissionStore(path.join(agentRoot, "state", "senses", "telegram", "admissions"))
     : undefined
   const runTurn = options.runTurn ?? options._runTurn ?? runSenseTurn
-  const collectToolReceipts = options._runWithToolReceiptCollection ?? runWithSanctuaryToolReceiptCollection
-  const useSanctuaryRuntime = isButlerAgent(options.agentName) && !options.runTurn
+  const collectToolReceipts: ProductOwnerSession["collectToolReceipts"] = options._runWithToolReceiptCollection
+    ?? options.ownerSession?.collectToolReceipts ?? (async (operation) => ({ result: await operation() }))
+  // An injected turn body brings its own approvals and context, so the product's owner session stays out of its way.
+  const ownerSession = options.runTurn ? undefined : options.ownerSession
   const readScenarioHandleDigest = (): string | undefined => (options.acceptanceMarker
     ? options.acceptanceMarker()
     : productAcceptanceMarker(options.agentName))?.scenarioHandleDigest
@@ -815,7 +813,7 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
     if (errors.length > 1) throw new AggregateError(errors, "Telegram acceptance audit retirement failed")
   }
   const ensureAcceptanceAudit = (): ReturnType<typeof acquireTelegramAcceptanceAudit> | undefined => {
-    if (!useSanctuaryRuntime) return undefined
+    if (!ownerSession) return undefined
     const scenarioHandleDigest = readScenarioHandleDigest()
     const effectScenarioHandleDigest = telegramAcceptanceAuditScenario.getStore()
     if (effectScenarioHandleDigest !== undefined && (scenarioHandleDigest ?? null) !== effectScenarioHandleDigest) {
@@ -900,7 +898,7 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
         throw new Error("Telegram durable acceptance settlement event is unsupported")
       }
   }
-  const commitAcceptanceEvidence = useSanctuaryRuntime ? async (event: string, meta: Record<string, unknown>): Promise<void> => {
+  const commitAcceptanceEvidence = ownerSession ? async (event: string, meta: Record<string, unknown>): Promise<void> => {
     acceptanceAuditBarrier()
     const lease = acceptanceAuditLease
     if (!lease) {
@@ -932,14 +930,12 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
   }
   let effectJournal: FileTelegramEffectJournal | undefined
   let approvalRuntime: TelegramApprovalRuntime | undefined
-  let rootHostRuntime: ReturnType<typeof createRootHostApprovalRuntime> | undefined
-  /** The port `rootHostRuntime` was started with. It refuses a turn that holds any other, so every owner turn gets this one. */
-  let rootHostPort: RootHostApprovalPort | undefined
+  let hostApprovals: ProductHostApprovals | undefined
   const approvalCoordinatorFactory = (context: { sessionPath: string; baseSessionRevision: string }): import("../heart/core").ApprovalCoordinator => ({
     propose: (request) => {
-      if (request.toolCall.type === "function" && request.toolCall.function.name === "sanctuary_host_execute") {
-        if (!rootHostRuntime) throw new Error("root host approval coordinator is unavailable")
-        return rootHostRuntime.coordinator(context).propose(request)
+      if (request.toolCall.type === "function" && request.toolCall.function.name === ownerSession?.hostApprovals.toolName) {
+        if (!hostApprovals) throw new Error("root host approval coordinator is unavailable")
+        return hostApprovals.coordinator(context).propose(request)
       }
       return approvalRuntime!.coordinator(context).propose(request)
     },
@@ -1095,19 +1091,19 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
   const approvalEffects = createTelegramApprovalEffectPort({ target: configuredOwnerTarget(), chatId: authorizedChatId, execute: executeAuthorizedEffect, record: recordConfiguredOwnerEffect })
   let toolContext: ProductTurnContext | undefined
   let approvalTransport: TelegramApprovalTransport | undefined
-  let interactiveControl: ReturnType<typeof createSanctuaryInteractiveControl> | undefined
+  let interactiveControl: ReturnType<ProductOwnerSession["control"]> | undefined
   let approvalRelayDoor: ApprovalRelayDoor | undefined
   try {
-    toolContext = useSanctuaryRuntime ? (options.productContext ?? {}) : undefined
+    toolContext = ownerSession ? (options.productContext ?? {}) : undefined
     if (toolContext && options.telegramContactManager) (toolContext as import("../repertoire/tools-base").ToolContext).telegramContactManager = options.telegramContactManager
-    approvalRuntime = options.approvalRuntime ?? (useSanctuaryRuntime ? (options._createApprovalRuntime ?? createTelegramApprovalRuntime)({
+    approvalRuntime = options.approvalRuntime ?? (ownerSession ? (options._createApprovalRuntime ?? createTelegramApprovalRuntime)({
       agentName: options.agentName,
       api,
       authorizedUserId,
       authorizedChatId,
       subject,
       identityKey,
-      // Set above whenever this sense runs the Sanctuary runtime, which is the only time an approval runtime is built.
+      // Set above whenever this sense has an owner session, which is the only time an approval runtime is built.
       toolContext: toolContext as ProductTurnContext,
       ...(options.resolveRelationshipAuthorization ? {
         resolveOwnerRelationship: (binding) => options.resolveRelationshipAuthorization!({
@@ -1129,7 +1125,7 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
           friendId: configuredOwnerFriendId, requestId: `approval:${record.approvalId}`, sessionEventId: ingress.id,
           botId: botId!, userId: authorizedUserId, chatId: authorizedChatId, sessionKey: configuredOwnerSessionKey,
         })
-        if (relationshipAuthorization.profileId !== "sanctuary-owner") throw new Error("approval owner profile is unavailable")
+        if (relationshipAuthorization.profileId !== ownerSession.profileId) throw new Error("approval owner profile is unavailable")
         const friendStore = new FileFriendStore(path.join(agentRoot, "friends"))
         const friend = await friendStore.get(configuredOwnerFriendId)
         if (!friend) throw new Error("approval owner Friend is unavailable")
@@ -1153,7 +1149,7 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
     }) : undefined)
     approvalTransport = options.approvalTransport ?? approvalRuntime?.transport
     const port = authorityTransport?.hostApproval
-    if (useSanctuaryRuntime && port?.pins.expectedBotId === botId
+    if (ownerSession && port?.pins.expectedBotId === botId
       && port.pins.expectedOwnerUserId === authorizedUserId && port.pins.expectedOwnerChatId === authorizedChatId) {
       // The root host sends the approval card when a proposal is registered, so that counts as a send for the message.
       const notingPort: typeof port = {
@@ -1169,8 +1165,7 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
         execute: (correlation) => port.execute(correlation),
         callbackForUpdate: (update) => port.callbackForUpdate(update),
       }
-      rootHostPort = notingPort
-      rootHostRuntime = createRootHostApprovalRuntime({
+      hostApprovals = ownerSession.hostApprovals.start({
         agentRoot, port: notingPort, effectBarrier: acceptanceAuditBarrier, approvalCoordinatorFactory,
         resolveContext: async (binding) => {
           const sessionPath = getSenseSessionPath(options.agentName, configuredOwnerFriendId, "telegram", configuredOwnerSessionKey, agentRoot)
@@ -1200,8 +1195,8 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
         },
       })
     }
-    interactiveControl = useSanctuaryRuntime && approvalTransport
-      ? (options._createInteractiveControl ?? createSanctuaryInteractiveControl)({
+    interactiveControl = ownerSession && approvalTransport
+      ? (options._createInteractiveControl ?? ownerSession.control)({
         agentRoot,
         transport: approvalTransport,
         authorizedUserId,
@@ -1210,7 +1205,7 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
       })
       : undefined
     // Ari's deny relayed through his primary agent is decided here, beside the taps, under the same lock.
-    approvalRelayDoor = useSanctuaryRuntime && approvalRuntime
+    approvalRelayDoor = ownerSession && approvalRuntime
       ? (options._createApprovalRelayDoor ?? createApprovalRelayDoor)({ agentName: options.agentName, agentRoot, runtime: approvalRuntime })
       : undefined
   } catch (error) {
@@ -1263,7 +1258,7 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
       scheduleApprovalReconcile()
       const reconciliation = runWithAcceptanceAuditOwner(async () => {
         await approvalTransport.reconcileExpired()
-        await rootHostRuntime?.recover()
+        await hostApprovals?.recover()
       }).catch((error) => {
         acceptanceAuditBarrier()
         emitNervesEvent({
@@ -1537,7 +1532,6 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
     const relationshipCoordinates = { ...input, botId: botId! }
     return async ({ runAgentOptions, activeCares = [], careEvidenceNow = Date.now() }) => {
       const relationshipAuthorization = await resolveLiveRelationshipAuthorization(relationshipCoordinates)
-      const isSanctuaryOwner = isButlerAgent(options.agentName) && relationshipAuthorization.profileId === "sanctuary-owner"
       const { contracts, emptyResponseFallback } = await productSenseTurnContracts("telegram", {
         agentName: options.agentName,
         profileId: relationshipAuthorization.profileId,
@@ -1575,11 +1569,7 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
         ).find((rejection) => rejection !== undefined),
       }
       const currentToolContext: ToolContext = { ...runAgentOptions.toolContext!, relationshipAuthorization }
-      if (isSanctuaryOwner && rootHostPort && input.authority && await rootHostPort.refresh()) {
-        currentToolContext.rootHost = { port: rootHostPort, observation: input.authority }
-        try { await authorizeRootHostContext(currentToolContext) }
-        catch { delete currentToolContext.rootHost }
-      }
+      if (hostApprovals && input.authority && relationshipAuthorization.profileId === ownerSession!.profileId) await hostApprovals.offer(currentToolContext, input.authority)
       return {
         ...runAgentOptions,
         ...(requiredToolCalls ? { requiredToolCalls } : {}),
@@ -1805,7 +1795,7 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
     let receiptStatus: "success" | "error" = "success"
     let errorCategory: string | null = null
     const turnMetricsObserver = { providerInvocationCount: 0, toolInvocationCount: 0 }
-    const toolReceiptObserver: SanctuaryToolReceiptObserver = { toolResultDigests: [], toolGroundings: [] }
+    const toolReceiptObserver: ProductToolReceipts = { toolResultDigests: [], toolGroundings: [] }
     const normalizedRequest = message.text.normalize("NFKC").trim().toLocaleLowerCase("en-US")
     const groundingIntentTool = groundedAcceptance
       ? /^(?:what['’]?s up|status)\??$/u.test(normalizedRequest) ? "unraid_get_system"
@@ -1884,7 +1874,7 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
             fullVisibilityProgress: fullVisibility.progress,
           }),
         } : {}),
-        ...(approvalRuntime ? { approvalCoordinatorFactory: rootHostRuntime ? approvalCoordinatorFactory : approvalRuntime.coordinator } : {}),
+        ...(approvalRuntime ? { approvalCoordinatorFactory: hostApprovals ? approvalCoordinatorFactory : approvalRuntime.coordinator } : {}),
       }), toolReceiptObserver)
       const result = collected.result
       let responseFallbackArtifactId: string | undefined
@@ -1894,7 +1884,7 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
         const grounding = toolReceiptObserver.toolGroundings?.length === 1 ? toolReceiptObserver.toolGroundings[0] : undefined
         if (!grounding || grounding.toolName !== groundingIntentTool || bufferedGroundedDeliveries.length > 1
           || (bufferedGroundedDeliveries.length === 1 && bufferedGroundedDeliveries[0] !== "settle")) throw new Error("Canonical Sanctuary query did not produce exactly one matching grounded settle")
-        const canonical = renderSanctuaryGroundedResponse(grounding.toolName, grounding.facts)
+        const canonical = options.ownerSession!.groundedReply(grounding.toolName, grounding.facts)
         turnEffects.push(await deliverButlerEffect(canonical, `turn:${subject}:${message.updateId}:delivery:${deliveryOrdinal++}`, undefined, (messageId, chunk) => { deliveredMessageIds.push(messageId); deliveredChunks.push(chunk) }))
       } else {
         const responseFallback = responseFallbackAfterDeliveries(result, turnEffects.length)
@@ -1976,7 +1966,7 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
             completedAt: new Date().toISOString(),
           }
           if (grounded) receipt.receiptMac = sanctuaryTelegramTurnReceiptMac(identityKey, receipt)
-          await appendSanctuaryTurnReceipt(options.acceptanceReceiptRoot ?? agentRoot, receipt, options._afterAcceptanceLedgerPreReadStat)
+          await appendSanctuaryTurnReceipt(options.acceptanceReceiptRoot ?? agentRoot, receipt, options.ownerSession?.groundingDigest, options._afterAcceptanceLedgerPreReadStat)
         } catch (error) {
           emitNervesEvent({ level: "error", component: "senses", event: "senses.telegram_acceptance_receipt_error", message: "Telegram acceptance receipt persistence failed", meta: { agentName: options.agentName, scenarioHandleDigest: acceptanceMarker.scenarioHandleDigest, category: error instanceof Error ? error.name : "unknown" } })
         }
@@ -2168,7 +2158,7 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
 
   const onUpdate = async (update: TelegramUpdate): Promise<boolean> => {
     const callback = update.callback_query
-    if (callback && rootHostRuntime && await runWithAcceptanceAuditOwner(() => rootHostRuntime.handleUpdate(update))) return true
+    if (callback && hostApprovals && await runWithAcceptanceAuditOwner(() => hostApprovals.handleUpdate(update))) return true
     if (callback?.data?.startsWith("admit:") && admissionController && callback.message) {
       return runWithAcceptanceAuditOwner(async () => {
         const actor = await options.admission?.resolveOwner({ botId: botId!, userId: String(callback.from.id), chatId: String(callback.message!.chat.id), sessionKey: configuredOwnerSessionKey })
@@ -2274,7 +2264,7 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
           emitNervesEvent({ level: "error", component: "senses", event: "senses.sanctuary_routine_recovery_error", message: "Sanctuary routine action recovery requires inspection", meta: { agentName: options.agentName, subject, category: error instanceof Error ? error.name : "unknown" } })
         }
         await runWithAcceptanceAuditOwner(async () => { await approvalRuntime?.recover() })
-        await runWithAcceptanceAuditOwner(async () => { await rootHostRuntime?.recover() })
+        await runWithAcceptanceAuditOwner(async () => { await hostApprovals?.recover() })
         await runWithAcceptanceAuditOwner(async () => { await interactiveControl?.start() })
         await runWithAcceptanceAuditOwner(async () => { await approvalRelayDoor?.start() })
         try {
@@ -2684,6 +2674,7 @@ export async function startTelegramSenseApp(agentName: string, waitForAuthority 
       credentials,
       authorityTransport,
       productContext: await productTurnContext({ agentName, channel: "telegram" }),
+      ownerSession: await productTelegramOwnerSession(agentName),
       ...((): { ownerRoute?: OwnerRoute } => { const ownerRoute = ownerRouteForAgent(agentName, getAgentRoot(agentName)); return ownerRoute ? { ownerRoute } : {} })(),
       ...(await createProductionTelegramRelationshipComposition(agentName, credentials, undefined, authorityTransport)),
       ...(gateway?.verifyProtectiveState ? { privilegedFailsafe: { eventRoot: getExternalEventRoot(), verifyProtectiveState: gateway.verifyProtectiveState } } : {}),

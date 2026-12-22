@@ -1,3 +1,4 @@
+import { butlerOwnerSession } from "../../products/butler-telegram"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
@@ -354,6 +355,7 @@ async function fixture(desired = "intentionally_off", grant = true) {
       message: { message_id: 1, from: { id: 43, first_name: "Sam" }, chat: { id: 43, type: "private" }, text: "Please restart Jellyfin." },
     })
     const app = createTelegramSenseApp({
+      ownerSession: butlerOwnerSession,
       agentName: "sanctuary", credentials,
       ...await createProductionTelegramRelationshipComposition("sanctuary", credentials),
       createLongPoll: (options) => {

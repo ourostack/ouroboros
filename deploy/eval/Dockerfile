@@ -17,6 +17,9 @@ WORKDIR /opt/ouro
 COPY package.json npm-shrinkwrap.json ./
 RUN npm ci --omit=dev --ignore-scripts --legacy-peer-deps --workspaces=false --no-audit --no-fund
 COPY dist ./dist
+# Names the Butler's product, as the Butler image does; without it the turn would run with none of the Butler's own behaviour.
+# Root owns it, so the agent (10001) can't change which code loads.
+COPY --chown=root:root --chmod=0444 deploy/unraid/container-runtime.json ./container-runtime.json
 RUN find dist/eval -mindepth 1 -maxdepth 1 ! -name guest-entry.js ! -name interview-guest-entry.js ! -name h-guest-entry.js ! -name sandbox ! -name transport ! -name domain ! -name interviews -exec rm -rf {} + \
   && find dist/eval/sandbox -mindepth 1 ! -name 'guest.js' -exec rm -rf {} + \
   # The interviews' neutral loop keeps only its guest and the protocol's brand scrub; the runner and grader stay out.

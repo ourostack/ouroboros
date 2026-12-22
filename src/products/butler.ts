@@ -182,6 +182,7 @@ export const product: OuroProduct = {
         : { configured: false, detail: "root authority migration requires available tokenless credential inventories" },
       // Loaded at the open, not with the product: it imports the Butler's runtime.
       openGateway: async (input) => (await import("./butler-telegram")).openButlerTelegramGateway(input),
+      ownerSession: async () => (await import("./butler-telegram")).butlerOwnerSession,
       repairHint: () => "Agent-runnable: complete or recover the root authority migration; do not restore a resident Telegram token.",
       // The owner's name is the household's own (house/house.json); a household that hasn't named one gets "Owner".
       ownerName: (agentName) => {

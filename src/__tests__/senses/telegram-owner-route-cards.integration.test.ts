@@ -11,6 +11,7 @@ import { createTmpBundle, type TmpBundleHandle } from "../test-helpers/tmpdir-bu
 import { startA2AServer, type A2AServerHandle } from "../../a2a/server"
 import { loadOrMintA2AIdentityFile, type A2AIdentity } from "../../a2a/identity"
 import { createTelegramSenseApp } from "../../senses/telegram"
+import { butlerOwnerSession } from "../../products/butler-telegram"
 import { createA2AOwnerRoute, OWNER_ROUTE_FALLBACK_PREFIX } from "../../senses/telegram-owner-route"
 import { FileTelegramUpdateInboxStore, type TelegramLongPollOptions } from "../../senses/telegram-client"
 import { APPROVAL_RELAY_FILE } from "../../a2a/approval-relay"
@@ -68,6 +69,7 @@ describe("approval cards go to the primary agent over A2A first", () => {
     const telegram = fakeTelegram()
     let effects!: { sendCard(input: { idempotencyKey: string; chatId: string; text: string; buttons: Array<Array<{ text: string; callbackData: string }>> }): Promise<number> }
     const app = createTelegramSenseApp({
+      ownerSession: butlerOwnerSession,
       agentName: "sanctuary", credentials: { botToken: "777:secret", authorizedUserId: "42", authorizedChatId: "42" },
       identityKey: "k".repeat(43), _agentRoot: root("telegram-route-approval-"), productContext: {} as never,
       migrateIdentity: async () => undefined, api: telegram.api, offsetStore: { load: () => 0, save: vi.fn() },
@@ -106,6 +108,7 @@ describe("approval cards go to the primary agent over A2A first", () => {
     const agentRoot = root("telegram-route-admission-")
     let pollOptions!: TelegramLongPollOptions
     const app = createTelegramSenseApp({
+      ownerSession: butlerOwnerSession,
       agentName: "butler", credentials: { botToken: "777:secret", authorizedUserId: "42", authorizedChatId: "42" },
       identityKey: "k".repeat(43), _agentRoot: agentRoot,
       api: telegram.api, offsetStore: { load: () => 0, save: vi.fn() },
@@ -146,6 +149,7 @@ describe("approval cards go to the primary agent over A2A first", () => {
     const approvalRelayRequest = vi.fn(() => ({ relayToken, prompt: "Restart calibre-web?", expiresAt: Date.now() + 300_000 }))
     let effects!: { sendCard(input: { idempotencyKey: string; chatId: string; text: string; buttons: Array<Array<{ text: string; callbackData: string }>> }): Promise<number> }
     const app = createTelegramSenseApp({
+      ownerSession: butlerOwnerSession,
       agentName: "sanctuary", credentials: { botToken: "777:secret", authorizedUserId: "42", authorizedChatId: "42" },
       identityKey: "k".repeat(43), _agentRoot: bundle.agentRoot, productContext: {} as never,
       migrateIdentity: async () => undefined, api: fakeTelegram().api, offsetStore: { load: () => 0, save: vi.fn() },

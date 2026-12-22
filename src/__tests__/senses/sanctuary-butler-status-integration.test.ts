@@ -49,6 +49,7 @@ vi.mock("../../heart/daemon/socket-client", () => ({
 import { patchRuntimeConfig, resetConfigCache } from "../../heart/config"
 import { readStewardPolicy } from "../../heart/steward-policy"
 import { createProductionTelegramRelationshipComposition, createTelegramSenseApp } from "../../senses/telegram"
+import { butlerOwnerSession } from "../../products/butler-telegram"
 import type { TelegramBotApi, TelegramInboundMessage, TelegramLongPoll } from "../../senses/telegram-client"
 
 function stream(chunks: unknown[]) {
@@ -117,6 +118,7 @@ describe("Sanctuary Telegram stored-status integration", () => {
     const poll: TelegramLongPoll = { pollOnce: vi.fn(), run: vi.fn(), stop: vi.fn() }
     const sendApproval = vi.fn()
     const app = createTelegramSenseApp({
+      ownerSession: butlerOwnerSession,
       agentName: "sanctuary",
       credentials,
       _agentRoot: harness.agentRoot,

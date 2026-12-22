@@ -24,6 +24,7 @@ import { getShellSession, listShellSessions, tailShellSession } from "../../repe
 import { createSanctuaryToolContext } from "../../senses/sanctuary-runtime"
 import { getSenseSessionPath, runSenseTurn } from "../../senses/shared-turn"
 import { createProductionTelegramRelationshipComposition, createTelegramSenseApp, readOrCreateTelegramIdentityKey } from "../../senses/telegram"
+import { butlerOwnerSession } from "../../products/butler-telegram"
 import type { TelegramLongPollOptions } from "../../senses/telegram-client"
 import { SANCTUARY_OWNER_ADDITIONS } from "../fixtures/sanctuary-containment"
 import { useButlerProduct } from "../test-helpers/butler-product"
@@ -192,6 +193,7 @@ async function residentFixture() {
     const api = { request: vi.fn(async (method: string) => method === "sendMessage" ? { message_id: 100 } : true), stop: vi.fn() }
     const composition = await createProductionTelegramRelationshipComposition("sanctuary", credentials, root)
     const app = createTelegramSenseApp({
+      ownerSession: butlerOwnerSession,
       agentName: "sanctuary", credentials, identityKey, _agentRoot: root, ...composition, api,
       productContext: native,
       offsetStore: { load: () => 0, save: vi.fn() }, migrateIdentity: async () => undefined, acceptanceMarker: () => null,

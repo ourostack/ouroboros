@@ -2,7 +2,7 @@ import { emitNervesEvent } from "../../nerves/runtime"
 import { readContainerRuntimePolicy } from "../daemon/container-runtime"
 import type { ToolDefinition } from "../../repertoire/tools-base"
 import type {
-  OuroProduct, ProductAcceptanceMarker, ProductEventSource, ProductNotice, ProductOwnerReply, ProductHabit, ProductSense, ProductSenseReadiness, ProductSenseReadinessInput, ProductSenses, ProductStatusInput, ProductTelegramGateway, ProductTelegramGatewayInput,
+  OuroProduct, ProductAcceptanceMarker, ProductEventSource, ProductNotice, ProductOwnerReply, ProductOwnerSession, ProductHabit, ProductSense, ProductSenseReadiness, ProductSenseReadinessInput, ProductSenses, ProductStatusInput, ProductTelegramGateway, ProductTelegramGatewayInput,
   ProductToolSelectionInput, ProductTools, ProductTurnContracts, ProductTurnContractsInput, ProductTurnContext, ProductTurnContextInput,
 } from "./types"
 
@@ -316,6 +316,19 @@ export async function productTelegramGateway(input: ProductTelegramGatewayInput)
     return await own(input)
   } catch (error) {
     hookFailed(product!, "senses.openGateway", input.agentName, error, "the product's Telegram gateway can't be opened, so the sense doesn't start")
+    throw error
+  }
+}
+
+/** How the product's agent serves its owner on Telegram (J6), or null when it has no way of its own. A rejection fails the sense's start. */
+export async function productTelegramOwnerSession(agentName: string): Promise<ProductOwnerSession | null> {
+  const product = productFor(agentName)
+  const own = product?.senses?.telegram?.ownerSession
+  if (!own) return null
+  try {
+    return await own(agentName)
+  } catch (error) {
+    hookFailed(product!, "senses.ownerSession", agentName, error, "the product's owner session can't be built, so the sense doesn't start")
     throw error
   }
 }

@@ -4,6 +4,7 @@ import * as path from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { FileFriendStore } from "@ouro.bot/friends"
 import { createProductionTelegramRelationshipComposition, createTelegramSenseApp, opaqueTelegramSubject, readOrCreateTelegramIdentityKey, telegramBotIdFromToken } from "../../senses/telegram"
+import { butlerOwnerSession } from "../../products/butler-telegram"
 import { FileTelegramUpdateInboxStore, type TelegramLongPollOptions } from "../../senses/telegram-client"
 import { loadSessionEnvelopeFile, projectProviderMessages } from "../../heart/session-events"
 import { getSenseSessionPath } from "../../senses/shared-turn"
@@ -49,6 +50,7 @@ describe("Telegram admission integration", () => {
       }
     })
     const app = createTelegramSenseApp({
+      ownerSession: butlerOwnerSession,
       agentName: "butler",
       credentials: { botToken: "777:secret", authorizedUserId: "42", authorizedChatId: "42" },
       identityKey: "k".repeat(43),
@@ -116,6 +118,7 @@ describe("Telegram admission integration", () => {
     const legacySession = path.join(root, "state", "sessions", "telegram-user:42")
     fs.mkdirSync(legacySession, { recursive: true })
     const createApp = async () => createTelegramSenseApp({
+      ownerSession: butlerOwnerSession,
       agentName: "butler",
       credentials,
       _agentRoot: root,
@@ -159,6 +162,7 @@ describe("Telegram admission integration", () => {
     const requests: Array<{ method: string; body: Record<string, unknown> }> = []
     const ownerRoute = vi.fn(async () => outcome)
     createTelegramSenseApp({
+      ownerSession: butlerOwnerSession,
       agentName: "butler",
       credentials: { botToken: "777:secret", authorizedUserId: "42", authorizedChatId: "42" },
       identityKey: "k".repeat(43),
@@ -209,6 +213,7 @@ describe("Telegram admission integration", () => {
     })
     const claimFriend = vi.fn(async () => { approvedFriend = true; return { kind: "created" as const, friendId: "household-friend" } })
     const app = createTelegramSenseApp({
+      ownerSession: butlerOwnerSession,
       agentName: "butler",
       credentials: { botToken: "777:secret", authorizedUserId: "42", authorizedChatId: "42" },
       identityKey: "k".repeat(43),
@@ -390,6 +395,7 @@ describe("Telegram admission integration", () => {
     const globalFetch = vi.fn(async () => new Response(new Uint8Array([1]), { status: 200 }))
     vi.stubGlobal("fetch", globalFetch)
     const app = createTelegramSenseApp({
+      ownerSession: butlerOwnerSession,
       agentName: "butler",
       credentials: { botToken: "777:secret", authorizedUserId: "42", authorizedChatId: "42" },
       identityKey: "k".repeat(43),
@@ -589,6 +595,7 @@ describe("Telegram admission integration", () => {
     let nextMessageId = 100
     const requests: Array<{ method: string; body: Record<string, unknown> }> = []
     const app = createTelegramSenseApp({
+      ownerSession: butlerOwnerSession,
       agentName: "butler",
       credentials: { botToken: "777:secret", authorizedUserId: "42", authorizedChatId: "42" },
       identityKey: "k".repeat(43),
@@ -648,6 +655,7 @@ describe("Telegram admission integration", () => {
       } : {}),
     }
     const app = createTelegramSenseApp({
+      ownerSession: butlerOwnerSession,
       agentName: "butler", credentials: { botToken: "777:secret", authorizedUserId: "42", authorizedChatId: "42" }, identityKey: "k".repeat(43), _agentRoot: root,
       api: { request: vi.fn(async (method: string, body: Record<string, unknown>) => { requests.push({ method, body }); return method === "sendMessage" ? { message_id: nextMessageId++ } : true }), stop: vi.fn() },
       offsetStore: { load: () => 0, save: vi.fn() }, inboxStore,
@@ -686,6 +694,7 @@ describe("Telegram admission integration", () => {
       fs.writeFileSync(path.join(effectRoot, file), JSON.stringify(artifact))
     }
     const app = createTelegramSenseApp({
+      ownerSession: butlerOwnerSession,
       agentName: "butler", credentials: { botToken: "777:secret", authorizedUserId: "42", authorizedChatId: "42" }, identityKey: "k".repeat(43), _agentRoot: root,
       api: { request: vi.fn(async (method: string, body: Record<string, unknown>) => { requests.push({ method, body }); return method === "sendMessage" ? { message_id: nextMessageId++ } : true }), stop: vi.fn() },
       offsetStore: { load: () => 0, save: vi.fn() }, createLongPoll: (options) => { pollOptions = options; return { pollOnce: vi.fn(), run: vi.fn(), stop: vi.fn() } },

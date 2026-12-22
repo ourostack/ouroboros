@@ -6,6 +6,7 @@ import * as hostRuntime from "../../senses/root-host-approval-runtime"
 import * as admission from "../../senses/telegram-admission"
 import * as attachments from "../../senses/telegram-attachments"
 import { createProductionTelegramRelationshipComposition, createTelegramSenseApp, readOrCreateTelegramIdentityKey } from "../../senses/telegram"
+import { butlerOwnerSession } from "../../products/butler-telegram"
 import { selectToolsForChannel } from "../../repertoire/tools"
 import { getSenseSessionPath } from "../../senses/shared-turn"
 import { loadSessionEnvelopeFile } from "../../heart/session-events"
@@ -52,6 +53,7 @@ async function fixture(enabled = true, duringCreate?: (options: Parameters<typeo
   })
   const transport = { api, settleTransport: vi.fn(), downloadFile: vi.fn(), admitChat: vi.fn(), revokeChat: vi.fn(), metadataForUpdate: vi.fn(() => observation), ...(enabled ? { hostApproval: port } : {}) }
   const app = createTelegramSenseApp({
+    ownerSession: butlerOwnerSession,
     agentName: "sanctuary", credentials, ...composition, _agentRoot: agentRoot, identityKey: readOrCreateTelegramIdentityKey(agentRoot),
     authorityTransport: transport,
     approvalRuntime: ordinary as any, productContext: {} as any, _runTurn: runTurn,
@@ -86,7 +88,7 @@ describe("root host Telegram production routing", () => {
   })
 
   it("refuses an unpinned gateway bot and a host proposal before its runtime exists", async () => {
-    expect(() => createTelegramSenseApp({ agentName: "sanctuary", credentials: { authorizedUserId: "42", authorizedChatId: "42" }, authorityTransport: {} as any })).toThrow("pinned bot id")
+    expect(() => createTelegramSenseApp({ ownerSession: butlerOwnerSession, agentName: "sanctuary", credentials: { authorizedUserId: "42", authorizedChatId: "42" }, authorityTransport: {} as any })).toThrow("pinned bot id")
     const f = await fixture(true, (options) => {
       const coordinator = options.approvalCoordinatorFactory!({ sessionPath: "/uninitialized", baseSessionRevision: "b".repeat(64) })
       expect(() => coordinator.propose({ toolCall: { type: "function", function: { name: "sanctuary_host_execute" } } } as any)).toThrow("coordinator is unavailable")
