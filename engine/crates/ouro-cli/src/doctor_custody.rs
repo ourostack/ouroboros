@@ -3,17 +3,19 @@
 //!
 //! A finding claims only what was checked:
 //! - **readable**: the vault v2 reads holds a copy. No finding.
-//! - **backup only** (`custody_provider_backup_only`): v2 reads no vault yet, so it has only this
-//!   machine's copy, but the agent's vault holds the provider's item.
+//! - **backup only** (`custody_provider_backup_only`): v2 reads no vault yet, and the agent's
+//!   vault holds the provider's item. That proves the backup, not a copy on this machine.
 //! - **absent** (`custody_provider_not_backed_up`): the vault was asked and holds no copy.
 //! - **not configured** (`custody_provider_vault_not_configured`): agent.json names no vault.
 //!   That says nothing about copies elsewhere.
 //! - **unknown** (`custody_provider_backup_unknown`): the vault couldn't be asked, or its answer
 //!   couldn't be read; the finding says which, never what was printed.
 //!
-//! While v2 reads no vault itself, the vault is asked with `ouro vault item status`, which says
-//! whether an item is there and never prints a value, as the copies fetch their key with `ouro`
-//! (`heart::copies`). None of this can bring a lost credential back: it reads no value.
+//! While v2 reads no vault itself, the vault is asked with the installed
+//! `~/.ouro-cli/bin/ouro vault item status`, which says whether an item is there and never prints
+//! a value. It is asked only for the bundle `ouro` knows by its folder, `~/AgentBundles/<name>.ouro`,
+//! and only that bundle's findings name `ouro` commands. None of this can bring a lost credential
+//! back: it reads no value.
 
 use ouro_daemon::Daemon;
 use ouro_daemon::credentials::{CredentialManager, output_by};
@@ -37,33 +39,107 @@ pub(crate) fn findings(daemon: &Daemon) -> Vec<Diagnostic> {
     let bundle = daemon.bundle();
     let home = ouro_mind::user_home_dir();
     let deadline = Instant::now() + VAULT_ASK_LIMIT;
-    check(bundle, daemon.credentials(), |agent, provider| {
-        ask_ouro(bundle.root(), home.as_deref(), agent, provider, deadline)
+    let known = known_as(bundle.root(), home.as_deref());
+    let ouro = match home.as_deref() {
+        Some(home) => trusted_ouro(home, bundle.root()),
+        None => Err("there is no home folder to find `~/.ouro-cli/bin/ouro` in".into()),
+    };
+    check(bundle, daemon.credentials(), known, |agent, provider| {
+        let ouro = ouro.as_ref().map_err(|why| Unasked {
+            why: why.clone(),
+            fix: "check `~/.ouro-cli/bin/ouro`: doctor runs only that `ouro`, and only when it resolves to a file outside every agent bundle. Then run `ouro-v2 doctor --probe` again".into(),
+        })?;
+        item_status(ouro, agent, provider, deadline).map_err(|why| Unasked {
+            why,
+            fix: see_why(agent, provider),
+        })
     })
 }
 
-/// Why the vault couldn't say, and what to run about it.
+/// Why the vault couldn't say, and what to do about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Unasked {
     why: String,
     fix: String,
 }
 
-/// The findings for `bundle`'s lane providers. `ask` says whether the agent's vault holds a
-/// provider's item; it runs only when v2 reads no vault itself and agent.json names one.
-fn check(
-    bundle: &Bundle,
-    creds: &CredentialManager,
-    mut ask: impl FnMut(&str, &str) -> Result<bool, Unasked>,
-) -> Vec<Diagnostic> {
-    let agent = &bundle.agent;
-    // `ouro` knows an agent by its folder.
+fn see_why(agent: &str, provider: &str) -> String {
+    format!(
+        "run `ouro vault item status --agent {agent} --item providers/{provider}` to see why, then `ouro-v2 doctor --probe` again"
+    )
+}
+
+/// A name doctor will put in a command: letters, digits, `.`, `_` and `-`, starting with a
+/// letter or digit, so it can't read as a flag or a path.
+fn plain(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// The name `ouro` knows `bundle`'s agent by: its folder's, but only when the bundle is
+/// `~/AgentBundles/<name>.ouro` itself, not another bundle with the same folder name.
+fn known_as(bundle: &Path, home: Option<&Path>) -> Result<String, String> {
     let name = bundle
-        .root()
         .file_name()
         .and_then(|n| n.to_str())
         .and_then(|n| n.strip_suffix(".ouro"))
-        .map_or_else(|| agent.name.clone(), str::to_string);
+        .filter(|n| plain(n))
+        .ok_or("the bundle's folder isn't `<name>.ouro` with a plain name")?;
+    let theirs = home
+        .map(|h| h.join("AgentBundles").join(format!("{name}.ouro")))
+        .ok_or("there is no home folder to find `~/AgentBundles` in")?;
+    match (theirs.canonicalize(), bundle.canonicalize()) {
+        (Ok(a), Ok(b)) if a == b => Ok(name.to_string()),
+        _ => Err(format!(
+            "`ouro` knows an agent only by its folder in `~/AgentBundles`, and this bundle isn't `~/AgentBundles/{name}.ouro`"
+        )),
+    }
+}
+
+/// `~/.ouro-cli/bin/ouro`, resolved. Refused when it is missing, can't be resolved, isn't a
+/// file, or resolves into an agent bundle, which anyone who can write to the bundle controls.
+fn trusted_ouro(home: &Path, bundle: &Path) -> Result<PathBuf, String> {
+    let installed = home.join(".ouro-cli/bin/ouro");
+    if installed.symlink_metadata().is_err() {
+        return Err("`ouro` isn't installed at `~/.ouro-cli/bin/ouro`".into());
+    }
+    let real = installed
+        .canonicalize()
+        .map_err(|_| "`~/.ouro-cli/bin/ouro` can't be resolved")?;
+    if !real.is_file() {
+        return Err("`~/.ouro-cli/bin/ouro` isn't a file".into());
+    }
+    let roots = [bundle.to_path_buf(), home.join("AgentBundles")];
+    let in_bundle = roots
+        .iter()
+        .filter_map(|r| r.canonicalize().ok())
+        .any(|r| real.starts_with(r))
+        || real.ancestors().any(|a| {
+            a.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".ouro"))
+        });
+    if in_bundle {
+        return Err(
+            "`~/.ouro-cli/bin/ouro` resolves into an agent bundle, so doctor won't run it".into(),
+        );
+    }
+    Ok(real)
+}
+
+/// The findings for `bundle`'s lane providers. `known` is the name `ouro` knows this very bundle
+/// by, or why it knows none; only then do findings name `ouro` commands. `ask` says whether the
+/// agent's vault holds a provider's item; it runs only when v2 reads no vault itself, agent.json
+/// names one, and `ouro` knows this bundle.
+fn check(
+    bundle: &Bundle,
+    creds: &CredentialManager,
+    known: Result<String, String>,
+    mut ask: impl FnMut(&str, &str) -> Result<bool, Unasked>,
+) -> Vec<Diagnostic> {
+    let agent = &bundle.agent;
     let providers: BTreeSet<String> = [LaneName::Outward, LaneName::Inner]
         .into_iter()
         .flat_map(|lane| {
@@ -77,15 +153,19 @@ fn check(
         .collect();
     let connected = creds.vault_connected();
     let configured = agent.vault.email.is_some();
-    let see_why = |p: &str| {
-        format!(
-            "run `ouro vault item status --agent {name} --item providers/{p}` to see why, then `ouro-v2 doctor --probe` again"
-        )
-    };
     providers
         .into_iter()
         .filter_map(|p| {
-            let (code, message, actor, repair) = if connected {
+            let (code, message, actor, repair) = if !plain(&p) {
+                (
+                    UNKNOWN,
+                    format!(
+                        "whether the agent's vault holds the `{p}` credential is unknown: the provider's name isn't one doctor will put in a command"
+                    ),
+                    RepairActor::AgentRunnable,
+                    "check the lanes' provider names in agent.json".to_string(),
+                )
+            } else if connected {
                 match creds.provider_has_vault_copy(&p) {
                     Ok(true) => return None,
                     Ok(false) => (
@@ -102,7 +182,10 @@ fn check(
                             "v2 couldn't read the agent's vault, so whether it holds the `{p}` credential is unknown"
                         ),
                         RepairActor::AgentRunnable,
-                        see_why(&p),
+                        match &known {
+                            Ok(name) => see_why(name, &p),
+                            Err(_) => "make the vault v2 reads answer again, then run `ouro-v2 doctor --probe` again".into(),
+                        },
                     ),
                 }
             } else if !configured {
@@ -112,23 +195,26 @@ fn check(
                         "the `{p}` credential can't be backed up to a vault: agent.json names no vault for this agent"
                     ),
                     RepairActor::HumanChoice,
-                    format!(
-                        "the owner decides whether this agent gets a vault; `ouro vault create --agent {name}` makes one"
-                    ),
+                    match &known {
+                        Ok(name) => format!(
+                            "the owner decides whether this agent gets a vault; `ouro vault create --agent {name}` makes one"
+                        ),
+                        Err(_) => "the owner decides whether this agent gets a vault".into(),
+                    },
                 )
             } else {
-                match ask(&name, &p) {
-                    Ok(true) => (
+                match known.as_ref().map(|name| (name, ask(name, &p))) {
+                    Ok((name, Ok(true))) => (
                         BACKUP_ONLY,
                         format!(
-                            "v2 can't read the agent's vault yet, so it has only this machine's copy of the `{p}` credential. The vault holds one (`providers/{p}`), but if this machine loses its copy the lane stops until someone puts it back"
+                            "the agent's vault holds a copy of the `{p}` credential (`providers/{p}`), but v2 can't read the vault yet: if this machine has no copy v2 can read, or loses it, the lane stops until someone puts one back"
                         ),
                         RepairActor::AgentRunnable,
                         format!(
                             "confirm the vault's copy still works with `ouro auth verify --agent {name} --provider {p}`; this clears once ouro-v2 reads the vault itself (ourostack/ouroboros#3017)"
                         ),
                     ),
-                    Ok(false) => (
+                    Ok((name, Ok(false))) => (
                         ABSENT,
                         format!(
                             "the `{p}` credential has no copy in the agent's vault: `ouro vault item status` says `providers/{p}` is missing"
@@ -138,7 +224,7 @@ fn check(
                             "the owner signs in with `ouro auth --agent {name} --provider {p}`, which stores the credential in the vault"
                         ),
                     ),
-                    Err(unasked) => (
+                    Ok((_, Err(unasked))) => (
                         UNKNOWN,
                         format!(
                             "v2 can't read the agent's vault yet, and whether it holds the `{p}` credential is unknown: {}",
@@ -147,48 +233,19 @@ fn check(
                         RepairActor::AgentRunnable,
                         unasked.fix,
                     ),
+                    Err(why) => (
+                        UNKNOWN,
+                        format!(
+                            "v2 can't read the agent's vault yet, and whether it holds the `{p}` credential is unknown: {why}"
+                        ),
+                        RepairActor::HumanChoice,
+                        "doctor asks the vault only for an agent's bundle in `~/AgentBundles`; the owner checks this bundle's vault another way".into(),
+                    ),
                 }
             };
             Some(Diagnostic::new(Severity::Error, code, message, actor, repair))
         })
         .collect()
-}
-
-/// Asks `ouro` whether `agent`'s vault holds `providers/<provider>`, when `bundle` is the one
-/// `ouro` knows by that name.
-fn ask_ouro(
-    bundle: &Path,
-    home: Option<&Path>,
-    agent: &str,
-    provider: &str,
-    deadline: Instant,
-) -> Result<bool, Unasked> {
-    let same = |a: &Path, b: &Path| matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b);
-    let Some(home) = home.filter(|h| {
-        same(
-            &h.join("AgentBundles").join(format!("{agent}.ouro")),
-            bundle,
-        )
-    }) else {
-        return Err(Unasked {
-            why: format!(
-                "`ouro` knows the agent only as `~/AgentBundles/{agent}.ouro`, and this bundle is elsewhere"
-            ),
-            fix: format!("run `ouro-v2 doctor --probe --bundle ~/AgentBundles/{agent}.ouro`"),
-        });
-    };
-    let installed = home.join(".ouro-cli/bin/ouro");
-    let ouro = if installed.exists() {
-        installed
-    } else {
-        PathBuf::from("ouro")
-    };
-    item_status(&ouro, agent, provider, deadline).map_err(|why| Unasked {
-        why,
-        fix: format!(
-            "run `ouro vault item status --agent {agent} --item providers/{provider}` to see why, then `ouro-v2 doctor --probe` again"
-        ),
-    })
 }
 
 /// Runs `ouro vault item status` for `providers/<provider>` with no shell, no stdin and its
@@ -227,20 +284,20 @@ fn item_status(
         .ok_or_else(|| format!("{asked} gave an answer doctor can't read"))
 }
 
-/// Whether `ouro vault item status`'s answer says `item` is present: `None` unless it names that
-/// item once and says `present` or `missing` once.
+/// Whether `ouro vault item status`'s answer says `item` is present: `None` unless it has
+/// exactly one `agent:`, `item:` and `status:` field, they name this agent and item, and the
+/// status is `present` or `missing`.
 fn present(stdout: &str, agent: &str, item: &str) -> Option<bool> {
     let lines: Vec<&str> = stdout.lines().map(str::trim_end).collect();
-    let named = format!("item: vault:{agent}:{item}");
-    if lines.iter().filter(|l| **l == named).count() != 1 {
+    let field = |key: &str| {
+        let mut found = lines.iter().filter_map(|l| l.strip_prefix(key));
+        let one = found.next()?.trim_start();
+        found.next().is_none().then_some(one)
+    };
+    if field("agent:")? != agent || field("item:")? != format!("vault:{agent}:{item}") {
         return None;
     }
-    let mut said = lines.iter().filter_map(|l| l.strip_prefix("status: "));
-    let status = said.next()?;
-    if said.next().is_some() {
-        return None;
-    }
-    match status {
+    match field("status:")? {
         "present" => Some(true),
         "missing" => Some(false),
         _ => None,
@@ -281,9 +338,14 @@ mod tests {
         )
     }
 
+    /// The keychain is empty: the original symptom, a credential this machine lost.
     fn creds() -> CredentialManager {
         CredentialManager::new("keeper", Arc::new(SecretRedactor::new()))
             .with_keychain(Arc::new(MemoryKeychain::new()))
+    }
+
+    fn keeper() -> Result<String, String> {
+        Ok("keeper".into())
     }
 
     struct RefusingVault;
@@ -327,17 +389,25 @@ mod tests {
             }
         };
 
-        let backup = one(check(&bundle, &creds(), answer(Ok(true))));
+        let backup = one(check(&bundle, &creds(), keeper(), answer(Ok(true))));
         assert_eq!(backup.code, BACKUP_ONLY);
         assert_eq!(backup.actor, RepairActor::AgentRunnable);
-        assert!(backup.message.contains("only this machine's copy"));
+        assert!(
+            backup
+                .message
+                .contains("if this machine has no copy v2 can read")
+        );
+        assert!(
+            !backup.message.contains("only this machine's copy"),
+            "a backup proves the backup, not a copy here"
+        );
         assert!(
             backup
                 .repair
                 .contains("ouro auth verify --agent keeper --provider github-copilot")
         );
 
-        let absent = one(check(&bundle, &creds(), answer(Ok(false))));
+        let absent = one(check(&bundle, &creds(), keeper(), answer(Ok(false))));
         assert_eq!(absent.code, ABSENT);
         assert!(
             absent
@@ -353,6 +423,7 @@ mod tests {
         let unknown = one(check(
             &bundle,
             &creds(),
+            keeper(),
             answer(Err(Unasked {
                 why: "`ouro vault item status` refused or failed (exit code 1)".into(),
                 fix: "see why".into(),
@@ -370,10 +441,51 @@ mod tests {
     }
 
     #[test]
+    fn a_bundle_ouro_doesnt_know_gets_no_ouro_command_and_is_not_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        vaulted(&home.join("AgentBundles"));
+        let namesake = vaulted(&dir.path().join("elsewhere"));
+        let known = known_as(namesake.root(), Some(&home));
+        assert!(
+            known
+                .as_ref()
+                .unwrap_err()
+                .contains("isn't `~/AgentBundles/keeper.ouro`")
+        );
+        let found = one(check(&namesake, &creds(), known, not_asked));
+        assert_eq!(found.code, UNKNOWN);
+        assert_eq!(found.actor, RepairActor::HumanChoice);
+        assert!(!found.repair.contains("--agent"), "{}", found.repair);
+
+        let loner = bundle(&dir.path().join("elsewhere"), "loner", None);
+        let found = one(check(&loner, &creds(), Err("elsewhere".into()), not_asked));
+        assert_eq!(found.code, NOT_CONFIGURED);
+        assert!(!found.repair.contains("--agent"), "{}", found.repair);
+    }
+
+    #[test]
+    fn only_plain_names_reach_a_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        for name in ["-rf", "a b", ".hidden"] {
+            let root = home.join("AgentBundles").join(format!("{name}.ouro"));
+            std::fs::create_dir_all(&root).unwrap();
+            assert!(known_as(&root, Some(&home)).is_err(), "{name}");
+        }
+        let root = home.join("AgentBundles/keeper.ouro");
+        std::fs::create_dir_all(&root).unwrap();
+        assert_eq!(known_as(&root, Some(&home)), keeper());
+        assert!(known_as(&root, None).is_err());
+        assert!(plain("github-copilot") && plain("openai.v1_2"));
+        assert!(!plain("--x") && !plain("a/b") && !plain("a b") && !plain(""));
+    }
+
+    #[test]
     fn no_vault_in_agent_json_is_not_configured_not_absent() {
         let dir = tempfile::tempdir().unwrap();
         let bundle = bundle(dir.path(), "loner", None);
-        let found = one(check(&bundle, &creds(), not_asked));
+        let found = one(check(&bundle, &creds(), Ok("loner".into()), not_asked));
         assert_eq!(found.code, NOT_CONFIGURED);
         assert_eq!(
             found.actor,
@@ -382,6 +494,7 @@ mod tests {
         );
         assert!(found.message.contains("agent.json names no vault"));
         assert!(!found.message.contains("no copy"));
+        assert!(found.repair.contains("ouro vault create --agent loner"));
     }
 
     #[test]
@@ -391,18 +504,22 @@ mod tests {
         let vault = Arc::new(MemoryVaultBackend::new());
         let reader = creds().with_vault(vault.clone() as Arc<dyn VaultSecretBackend>);
 
-        let absent = one(check(&bundle, &reader, not_asked));
+        let absent = one(check(&bundle, &reader, keeper(), not_asked));
         assert_eq!(absent.code, ABSENT);
         assert!(absent.message.contains("the vault v2 reads"));
 
         vault
             .set_secret("providers/github-copilot", "apiKey", "synthetic-copy")
             .unwrap();
-        assert!(check(&bundle, &reader, not_asked).is_empty(), "readable");
+        assert!(
+            check(&bundle, &reader, keeper(), not_asked).is_empty(),
+            "readable"
+        );
 
         let refused = one(check(
             &bundle,
             &creds().with_vault(Arc::new(RefusingVault)),
+            keeper(),
             not_asked,
         ));
         assert_eq!(refused.code, UNKNOWN);
@@ -412,9 +529,9 @@ mod tests {
     #[test]
     fn only_one_clear_answer_about_the_item_reads_as_present_or_missing() {
         let item = "providers/github-copilot";
-        let answer = |status: &str| {
+        let answer = |rest: &str| {
             format!(
-                "agent: keeper\nitem: vault:keeper:{item}\n{status}\nsecret values were not printed\n"
+                "agent: keeper\nitem: vault:keeper:{item}\n{rest}\nsecret values were not printed\n"
             )
         };
         assert_eq!(
@@ -434,33 +551,16 @@ mod tests {
             answer("status: present\nstatus: missing"),
             answer("status: missing\nstatus: missing"),
             answer(""),
+            answer("item: vault:keeper:providers/anthropic\nstatus: missing"),
+            answer("item:vault:keeper:providers/github-copilot\nstatus: missing"),
+            answer("agent: other\nstatus: missing"),
             answer("status: missing").replace("keeper:providers", "other:providers"),
+            answer("status: missing").replace("agent: keeper", "agent: other"),
             "status: missing\n".to_string(),
             String::new(),
         ] {
             assert_eq!(present(&unclear, "keeper", item), None, "{unclear:?}");
         }
-    }
-
-    #[test]
-    fn ouro_is_asked_only_for_the_bundle_it_knows_by_that_name() {
-        let dir = tempfile::tempdir().unwrap();
-        let elsewhere = vaulted(dir.path());
-        let home = dir.path().join("home");
-        std::fs::create_dir_all(home.join("AgentBundles")).unwrap();
-        let soon = Instant::now() + VAULT_ASK_LIMIT;
-        let unasked = ask_ouro(
-            elsewhere.root(),
-            Some(&home),
-            "keeper",
-            "github-copilot",
-            soon,
-        )
-        .unwrap_err();
-        assert!(unasked.why.contains("this bundle is elsewhere"));
-        assert!(unasked.fix.contains("--bundle ~/AgentBundles/keeper.ouro"));
-        let none = ask_ouro(elsewhere.root(), None, "keeper", "github-copilot", soon).unwrap_err();
-        assert_eq!(none, unasked);
     }
 
     #[cfg(unix)]
@@ -471,6 +571,44 @@ mod tests {
         std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_an_installed_ouro_outside_every_bundle_is_run() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let bundle = vaulted(&home.join("AgentBundles"));
+        let other = vaulted(&home.join("AgentBundles/nested"));
+        let installed = home.join(".ouro-cli/bin/ouro");
+        let refuse = |why: &str| {
+            let said = trusted_ouro(&home, bundle.root()).unwrap_err();
+            assert!(said.contains(why), "{said}");
+        };
+        refuse("isn't installed");
+        std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
+        symlink(home.join("gone"), &installed).unwrap();
+        refuse("can't be resolved");
+        std::fs::remove_file(&installed).unwrap();
+        std::fs::create_dir_all(&installed).unwrap();
+        refuse("isn't a file");
+        std::fs::remove_dir(&installed).unwrap();
+        for planted in [
+            fake_ouro(&bundle.root().join("bin"), "true"),
+            fake_ouro(&other.root().join("bin"), "true"),
+            fake_ouro(&dir.path().join("loose.ouro"), "true"),
+        ] {
+            symlink(&planted, &installed).unwrap();
+            refuse("resolves into an agent bundle");
+            std::fs::remove_file(&installed).unwrap();
+        }
+        let real = fake_ouro(&home.join(".ouro-cli/lib"), "true");
+        symlink(&real, &installed).unwrap();
+        assert_eq!(
+            trusted_ouro(&home, bundle.root()).unwrap(),
+            real.canonicalize().unwrap()
+        );
     }
 
     #[cfg(unix)]
@@ -488,22 +626,23 @@ mod tests {
                 args.display()
             ),
         );
+        let ouro = trusted_ouro(&home, bundle.root()).unwrap();
         let soon = Instant::now() + VAULT_ASK_LIMIT;
-        assert_eq!(
-            ask_ouro(bundle.root(), Some(&home), "keeper", "github-copilot", soon),
-            Ok(true)
+        let known = known_as(bundle.root(), Some(&home));
+        let found = format!(
+            "{:?}",
+            check(&bundle, &creds(), known, |agent, provider| {
+                item_status(&ouro, agent, provider, soon).map_err(|why| Unasked {
+                    why,
+                    fix: see_why(agent, provider),
+                })
+            })
         );
+        assert!(found.contains(BACKUP_ONLY), "{found}");
         assert_eq!(
             std::fs::read_to_string(&args).unwrap().trim(),
             "vault item status --agent keeper --item providers/github-copilot"
         );
-        let found = format!(
-            "{:?}",
-            check(&bundle, &creds(), |agent, provider| {
-                ask_ouro(bundle.root(), Some(&home), agent, provider, soon)
-            })
-        );
-        assert!(found.contains(BACKUP_ONLY), "{found}");
         for private in ["owner@synthetic.invalid", "sk-synthetic-stderr"] {
             assert!(!found.contains(private), "{found}");
         }
