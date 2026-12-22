@@ -564,12 +564,17 @@ async function measureIdleDaemon(root, parentDir, idleSeconds, index) {
 /** Extra idle readings: one reading flipped the ratchet twice with no change to what the daemon loads (+11% RSS, +17% PSS on a lock-file-only PR and on a prompt-text PR). */
 const EXTRA_IDLE_TAKES = 2
 
+async function idleReadings(count, take) {
+  const idles = Array.from({ length: count }, () => [])
+  for (let i = 0; i <= EXTRA_IDLE_TAKES; i += 1) {
+    for (const side of interleaveOrder(i, count)) idles[side].push(await take(side, i))
+  }
+  return idles
+}
+
 /** An agentless daemon per package root: idle memory as the median of several readings, time to socket in takes that alternate between the roots. */
 async function measureDaemon(roots, workDirs, idleSeconds) {
-  const idles = roots.map(() => [])
-  for (let i = 0; i <= EXTRA_IDLE_TAKES; i += 1) {
-    for (const side of interleaveOrder(i, roots.length)) idles[side].push(await measureIdleDaemon(roots[side], workDirs[side], idleSeconds, i))
-  }
+  const idles = await idleReadings(roots.length, (side, i) => measureIdleDaemon(roots[side], workDirs[side], idleSeconds, i))
   // The extra takes start only after every idle daemon is gone, so they never compete with one.
   const takes = idles.map((readings) => [readings[0].firstMs])
   for (let i = 1; i <= EXTRA_SOCKET_TAKES; i += 1) {
@@ -771,8 +776,7 @@ function seedAgent(home, baseUrl, vaultUrl) {
   }
 }
 
-async function measureStack(root, workDir, options) {
-  const stackDir = path.join(workDir, "stack")
+async function measureStack(root, stackDir, options, withTurn) {
   const home = path.join(stackDir, "home")
   const binDir = path.join(stackDir, "bin")
   fs.mkdirSync(binDir, { recursive: true })
@@ -818,9 +822,10 @@ async function measureStack(root, workDir, options) {
     if (up.status !== 0) throw new Error(`ouro up exited ${up.status}: ${(up.stdout + up.stderr).slice(-800)}`)
     daemonPid = Number(fs.readFileSync(pidFile, "utf8"))
     const upStarted = Date.now() - up.ms
-    // Idle: wait for the processes to settle, then read the tree once.
     await sleep(Math.max(0, options.idleSeconds * 1000 - (Date.now() - upStarted)) + 1000)
     const idle = treeMemory(daemonPid, binDir)
+    if (!withTurn) return { idle }
+
     const snapshots = latestSnapshots(fs.readFileSync(out, "utf8").split("\n"))
     const tree = new Set(treePids(psTable(), daemonPid))
     const inTree = snapshots.filter((record) => tree.has(record.pid) && !FAKES.has(record.role))
@@ -830,9 +835,6 @@ async function measureStack(root, workDir, options) {
       vaultLogins: vault.requests.filter((url) => url === "/identity/connect/token").length,
       vaultSyncs: vault.requests.filter((url) => url === "/api/sync").length,
       processes: idle.processes,
-      idleRssKb: idle.rssKb,
-      idlePssKb: idle.pssKb,
-      idleAnonKb: idle.anonKb,
       modules: inTree.reduce((sum, record) => sum + record.modules, 0) || null,
       roles: inTree.map((record) => ({ role: record.role, modules: record.modules, rssKb: Math.round(record.rss / 1024), topPackages: topPackages(record.byPackage) })),
     }
@@ -876,13 +878,41 @@ async function measureStack(root, workDir, options) {
       peakRoles: peak.peakRoles ?? [],
       moduleRoles: turnModuleRoles(),
     }
-    return { stack, turn }
+    return { idle, stack, turn }
   } finally {
     await cli(["stop"])
     if (daemonPid) await stopTree(daemonPid)
     await new Promise((resolve) => model.server.close(resolve))
     await new Promise((resolve) => vault.server.close(resolve))
   }
+}
+
+// The extra memory in #2932 was already present in the same process's earlier snapshot.
+// Start fresh each time, serially so the stacks don't share pages. Only the first runs a turn.
+async function measureStacks(sides, options, take = measureStack) {
+  const readings = await idleReadings(sides.length, async (side, i) => {
+    const { root, workDir, result } = sides[side]
+    const reading = await take(root, path.join(workDir, `s${i}`), options, i === 0)
+    const { processes, rssKb, pssKb } = reading.idle
+    if (!processes || !Number.isFinite(rssKb) || (result.host.platform === "linux" && !Number.isFinite(pssKb))) {
+      throw new Error(`incomplete idle memory for ${sides[side].name} stack, reading ${i + 1}`)
+    }
+    return reading
+  })
+  return readings.map((takes) => {
+    const { stack, turn } = takes[0]
+    const idleTakes = takes.map(({ idle: { rssKb, pssKb, anonKb } }) => ({ rssKb, pssKb, anonKb }))
+    return {
+      stack: {
+        ...stack,
+        idleTakes,
+        idleRssKb: median(idleTakes.map((take) => take.rssKb)),
+        idlePssKb: median(idleTakes.map((take) => take.pssKb)),
+        idleAnonKb: median(idleTakes.map((take) => take.anonKb)),
+      },
+      turn,
+    }
+  })
 }
 
 async function run(options) {
@@ -917,12 +947,7 @@ async function run(options) {
   }
   await scenario("cli", async () => (await measureCli(roots, workDirs, options.runs)).map((cli) => ({ cli })))
   await scenario("daemon", async () => (await measureDaemon(roots, workDirs, options.idleSeconds)).map((daemon) => ({ daemon })))
-  // The stack holds a daemon and an agent for its idle wait, so the sides take it one after the other.
-  await scenario("stack", async () => {
-    const parts = []
-    for (const side of sides) parts.push(await measureStack(side.root, side.workDir, options))
-    return parts
-  })
+  await scenario("stack", () => measureStacks(sides, options))
 
   for (const side of sides) {
     fs.writeFileSync(side.out, `${JSON.stringify(side.result, null, 2)}\n`)
@@ -962,4 +987,4 @@ if (require.main === module) {
   })
 }
 
-module.exports = { SOCKET_POLL_MS, engineOnlyChange, parseArgs, interleaveOrder, runSides, measureCli, unixSocketPath, median, medianBaseline, readBaseline, parsePsTable, processRole, treePids, procField, latestSnapshots, topPackages, compare, renderReport, formatValue, metricValue, METRICS, ratchetLimit, ratchetViolations, renderRatchet, report }
+module.exports = { SOCKET_POLL_MS, engineOnlyChange, parseArgs, interleaveOrder, runSides, measureCli, measureStacks, unixSocketPath, median, medianBaseline, readBaseline, parsePsTable, processRole, treePids, procField, latestSnapshots, topPackages, compare, renderReport, formatValue, metricValue, METRICS, ratchetLimit, ratchetViolations, renderRatchet, report }
