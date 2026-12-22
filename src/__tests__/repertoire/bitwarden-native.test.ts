@@ -428,6 +428,12 @@ describe("NativeVaultReader writes", () => {
     await expect(reader(fakeServer(keys)).saveLogin(write, "zzz")).rejects.toThrow("vault item zzz is not in the latest sync")
   })
 
+  it("refuses to write to an organization whose key it does not have", async () => {
+    const server = fakeServer(await vaultKeys())
+    const collection = { id: "c1", name: "agents", organizationId: "org", organization: "Home", readOnly: false }
+    await expect(reader(server).saveLogin(write, undefined, collection)).rejects.toThrow("the key of organization org is not in the latest sync")
+  })
+
   it("logs in again once when a write's token is rejected", async () => {
     const keys = await vaultKeys()
     let calls = 0
