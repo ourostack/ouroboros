@@ -6,12 +6,17 @@
 //! [`LAPSE_AFTER_DUE_MS`] past due closes itself, with one diary line, and a closed one is
 //! deleted [`PRUNE_CLOSED_AFTER_MS`] after it closed, so the table never grows without bound.
 //!
+//! A promise may name what keeps it ([`Keeper`], stored as `keptBy`): the desk card or one-time
+//! scheduled task doing the work. Once that is done, the sweep closes the promise with it as the
+//! evidence.
+//!
 //! No tool writes `intentions` any more, so the sweep closes any still open as `lapsed`, with
 //! one diary line for them all: nothing could ever close them otherwise.
 
 use ouro_arc::{
-    ArcStore, KIND_INTENTIONS, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, day_from_ms,
-    format_iso8601_utc, lifecycle_open, parse_iso8601_utc_ms, record_due_ms, record_time_ms,
+    ArcStore, KIND_INTENTIONS, KIND_JOB_MONITORS, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER,
+    day_from_ms, format_iso8601_utc, lifecycle_open, parse_iso8601_utc_ms, record_due_ms,
+    record_time_ms,
 };
 use ouro_mind::{DeskKind, DeskRecord};
 use serde_json::{Value, json};
@@ -57,9 +62,94 @@ pub(crate) fn close_obligation(
     }
 }
 
+/// How the work a promise names in `keptBy` stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Keeper {
+    /// It is done; the evidence, in a few words.
+    Done(String),
+    Working,
+    /// It will never keep the promise, and why.
+    Gone(String),
+}
+
+/// Reads `kept_by`: a desk card as `track/slug`, archived or not, or the id of a scheduled task
+/// that sends to a chat, whose run counts only once the message is delivered.
+pub(crate) fn keeper(arc: &ArcStore, bundle_root: &Path, kept_by: &str) -> Keeper {
+    let gone = |why: &str| Keeper::Gone(format!("{kept_by} {why}"));
+    if let Some((track, slug)) = kept_by.split_once('/') {
+        let plain = |s: &str| {
+            s.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+        };
+        if !plain(track) || !plain(slug) {
+            return gone("is not a desk card's track/slug");
+        }
+        let card = ouro_mind::bundle::desk_roots(bundle_root)
+            .iter()
+            .flat_map(|desk| [desk.join(track), desk.join("_archive").join(track)])
+            .flat_map(|track| [track.join(slug), track.join("_archive").join(slug)])
+            .find_map(|dir| std::fs::read_to_string(dir.join("task.md")).ok());
+        let Some(card) = card else {
+            return gone("is not a card on any of my desks");
+        };
+        let field = |name: &str| {
+            let lines = card.lines().skip(1).take_while(|l| l.trim_end() != "---");
+            let value = lines
+                .filter_map(|l| l.strip_prefix(name)?.strip_prefix(':'))
+                .next()
+                .unwrap_or_default();
+            value.trim().trim_matches(['\'', '"']).to_string()
+        };
+        return match field("status").as_str() {
+            "done" => Keeper::Done(format!("card {kept_by} done, updated {}", field("updated"))),
+            "cancelled" => gone("was cancelled"),
+            _ => Keeper::Working,
+        };
+    }
+    let Ok(Some(task)) = arc.get_scheduled_task(kept_by) else {
+        return gone("is not a scheduled task");
+    };
+    let task = task.body;
+    // A run proves only that a turn ended, unless it had someone to reach.
+    if task.target_sense.is_none() || task.target_conversation_id.is_none() {
+        return gone("sends to no one, so its run proves nothing");
+    }
+    if arc
+        .get_record(KIND_JOB_MONITORS, kept_by)
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return gone("watches a job and can wake more than once");
+    }
+    match task.status.as_str() {
+        "completed" => Keeper::Done(format!(
+            "scheduled task {kept_by} delivered, run {}",
+            task.last_run_ms.map(format_iso8601_utc).unwrap_or_default()
+        )),
+        "active" | "running" if task.one_shot => Keeper::Working,
+        "active" | "running" => gone("repeats, so it never completes"),
+        other => gone(&format!("ended {other}")),
+    }
+}
+
+/// Why nothing is set to keep the promise in `body`, or `None` while something is.
+pub(crate) fn unkept(arc: &ArcStore, bundle_root: &Path, body: &Value) -> Option<String> {
+    match body["keptBy"].as_str() {
+        None => Some("nothing is set to keep it".into()),
+        Some(by) => match keeper(arc, bundle_root, by) {
+            Keeper::Gone(why) => Some(format!("nothing is set to keep it now: {why}")),
+            _ => None,
+        },
+    }
+}
+
 /// What one [`sweep`] changed.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Swept {
+    /// One diary line for each promise closed because the work it named is done.
+    pub kept: Vec<String>,
     /// One diary line for each promise that closed itself.
     pub lapsed: Vec<String>,
     /// Closed promises deleted.
@@ -88,8 +178,9 @@ fn closed_ms(body: &Value) -> Option<u64> {
     .max()
 }
 
-/// Closes the promises in `arc` still open a week past due and deletes the ones closed more than
-/// 30 days ago, as of `now_ms`, and appends a diary line under `bundle_root` for each one closed.
+/// Closes the promises in `arc` whose [`Keeper`] is done and those still open a week past due, and
+/// deletes the ones closed more than 30 days ago, as of `now_ms`, and appends a diary line under
+/// `bundle_root` for each one closed.
 /// An open promise with no time of its own is given a due date 14 days from now. A record that
 /// changed meanwhile, or a kind that cannot be read, is left for the next sweep.
 pub fn sweep(arc: &ArcStore, bundle_root: &Path, now_ms: u64) -> Swept {
@@ -108,11 +199,37 @@ pub fn sweep(arc: &ArcStore, bundle_root: &Path, now_ms: u64) -> Swept {
                 }
                 continue;
             }
+            let label = if kind == KIND_OBLIGATIONS {
+                "obligation"
+            } else {
+                "inner-obligation"
+            };
+            let promise = record.body["content"]
+                .as_str()
+                .or_else(|| record.body["delegatedContent"].as_str())
+                .unwrap_or_default()
+                .to_string();
             let due = due_ms(record_due_ms(&record.body), record_time_ms(&record.body));
             let mut body = record.body;
+            let by = body["keptBy"]
+                .as_str()
+                .map(|by| keeper(arc, bundle_root, by));
             let Some(obj) = body.as_object_mut() else {
                 continue;
             };
+            if let Some(Keeper::Done(evidence)) = by {
+                close_obligation(obj, &now, false, Some(&evidence));
+                if arc
+                    .cas_update(kind, &record.id, record.generation, &body)
+                    .is_ok()
+                {
+                    swept.kept.push(format!(
+                        "- {now} closed kept promise [{label}:{}], {evidence}: {promise}",
+                        record.id
+                    ));
+                }
+                continue;
+            }
             let Some(due) = due else {
                 obj.insert(
                     "dueAt".into(),
@@ -131,15 +248,6 @@ pub fn sweep(arc: &ArcStore, bundle_root: &Path, now_ms: u64) -> Swept {
                 .cas_update(kind, &record.id, record.generation, &body)
                 .is_ok()
             {
-                let label = if kind == KIND_OBLIGATIONS {
-                    "obligation"
-                } else {
-                    "inner-obligation"
-                };
-                let promise = body["content"]
-                    .as_str()
-                    .or_else(|| body["delegatedContent"].as_str())
-                    .unwrap_or_default();
                 swept.lapsed.push(format!(
                     "- {now} closed unkept promise [{label}:{}], due {day}: {promise}",
                     record.id
@@ -168,7 +276,7 @@ pub fn sweep(arc: &ArcStore, bundle_root: &Path, now_ms: u64) -> Swept {
             swept.intentions_lapsed += 1;
         }
     }
-    let mut lines = swept.lapsed.clone();
+    let mut lines = [swept.kept.clone(), swept.lapsed.clone()].concat();
     if swept.intentions_lapsed > 0 {
         lines.push(format!(
             "- {now} closed {} open intention(s) as lapsed: no tool updates intentions any more, \
@@ -351,6 +459,116 @@ mod tests {
             2,
             "the overdue and the timeless one lapsed by then: {later:?}"
         );
+    }
+
+    #[test]
+    fn a_promise_closes_with_evidence_once_its_card_or_task_is_done_and_no_sooner() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, home_desk) = (dir.path().join("a.ouro"), dir.path().join("desk"));
+        let arc = ArcStore::open_bundle(&root).unwrap();
+        std::fs::write(
+            root.join("agent.json"),
+            json!({"desks": {"ari": home_desk}}).to_string(),
+        )
+        .unwrap();
+        let card = |dir: std::path::PathBuf, status: &str| {
+            std::fs::create_dir_all(&dir).unwrap();
+            let text = format!(
+                "---\ntitle: x\nstatus: {status}\nupdated: '2026-12-18T09:00:00Z'\n---\nstatus: done\n"
+            );
+            std::fs::write(dir.join("task.md"), text).unwrap();
+        };
+        card(root.join("desk/site/launch"), "done");
+        card(home_desk.join("site/_archive/art"), "done");
+        card(home_desk.join("_archive/old/_archive/gone"), "cancelled");
+        card(home_desk.join("site/busy"), "processing");
+        let task = |id: &str, status: &str, one_shot: bool| {
+            let mut task = json!({"id": id, "title": id, "prompt": id, "schedule": "1h",
+                "enabled": true, "one_shot": one_shot, "status": status, "last_run_ms": NOW,
+                "target_sense": "imessage", "target_conversation_id": "any;-;jordan"});
+            task["next_run_ms"] = Value::Null;
+            if id == "task-quiet" {
+                task["target_conversation_id"] = Value::Null;
+            }
+            arc.put_record("scheduled_tasks", id, &task).unwrap();
+        };
+        task("task-sent", "completed", true);
+        task("task-waiting", "active", true);
+        task("task-quiet", "completed", true);
+        task("task-watch", "completed", true);
+        arc.put_record(KIND_JOB_MONITORS, "task-watch", &json!({}))
+            .unwrap();
+        task("task-dead", "failed", true);
+        task("task-poll", "active", false);
+        for (id, by) in [
+            ("p1", "site/launch"),
+            ("p2", "site/art"),
+            ("p3", "task-sent"),
+            ("busy", "site/busy"),
+            ("waiting", "task-waiting"),
+            ("cancelled", "old/gone"),
+            ("dead", "task-dead"),
+            ("poll", "task-poll"),
+            ("quiet", "task-quiet"),
+            ("watch", "task-watch"),
+            ("missing", "site/nope"),
+            ("no-task", "task-nope"),
+            ("escape", "../site"),
+        ] {
+            let body =
+                json!({"content": id, "status": "pending", "dueAt": "2026-12-30", "keptBy": by});
+            arc.put_record(KIND_OBLIGATIONS, id, &body).unwrap();
+        }
+        let swept = sweep(&arc, &root, NOW);
+        assert_eq!(
+            swept.kept,
+            [
+                "- 2026-12-19T12:00:00Z closed kept promise [obligation:p1], card site/launch done, updated 2026-12-18T09:00:00Z: p1",
+                "- 2026-12-19T12:00:00Z closed kept promise [obligation:p2], card site/art done, updated 2026-12-18T09:00:00Z: p2",
+                "- 2026-12-19T12:00:00Z closed kept promise [obligation:p3], scheduled task task-sent delivered, run 2026-12-19T12:00:00Z: p3",
+            ]
+        );
+        assert_eq!(diary(&root), format!("{}\n", swept.kept.join("\n")));
+        let body = |id: &str| arc.get_record(KIND_OBLIGATIONS, id).unwrap().unwrap().body;
+        assert_eq!(body("p2")["status"], "fulfilled");
+        assert_eq!(body("p2")["cancelledAt"], Value::Null);
+        assert_eq!(
+            body("p2")["latestNote"],
+            "card site/art done, updated 2026-12-18T09:00:00Z"
+        );
+        for (id, why) in [
+            ("busy", None),
+            ("waiting", None),
+            ("cancelled", Some("old/gone was cancelled")),
+            ("dead", Some("task-dead ended failed")),
+            ("poll", Some("task-poll repeats, so it never completes")),
+            (
+                "quiet",
+                Some("task-quiet sends to no one, so its run proves nothing"),
+            ),
+            (
+                "watch",
+                Some("task-watch watches a job and can wake more than once"),
+            ),
+            (
+                "missing",
+                Some("site/nope is not a card on any of my desks"),
+            ),
+            ("no-task", Some("task-nope is not a scheduled task")),
+            ("escape", Some("../site is not a desk card's track/slug")),
+        ] {
+            assert_eq!(body(id)["status"], "pending", "{id}");
+            assert_eq!(
+                unkept(&arc, &root, &body(id)),
+                why.map(|w| format!("nothing is set to keep it now: {w}")),
+                "{id}"
+            );
+        }
+        assert_eq!(
+            unkept(&arc, &root, &json!({})).as_deref(),
+            Some("nothing is set to keep it")
+        );
+        assert_eq!(sweep(&arc, &root, NOW), Swept::default());
     }
 
     #[test]

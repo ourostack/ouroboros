@@ -749,7 +749,8 @@ fn the_heartbeat_feels_its_body_and_counts_what_it_caught() {
     assert!(!body.contains("blank-text-400 again"), "{body}");
     assert!(!body.contains("one-off"), "{body}");
     assert!(
-        body.contains("coming due: promise [p-soon] in 2h") && body.contains("track_promise"),
+        body.contains("coming due: promise [p-soon] in 2h, nothing is set to keep it")
+            && body.contains("track_promise"),
         "{body}"
     );
     assert!(!body.contains("p-later\" is due"), "{body}");

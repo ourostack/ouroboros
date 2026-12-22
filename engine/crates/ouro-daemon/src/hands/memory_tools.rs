@@ -9,9 +9,10 @@
 use crate::friend_context::{
     FriendIdentity, FriendRoster, cite, cite_tag, kind_from_label, kind_label,
 };
+use crate::heart::obligations::{Keeper, keeper};
 use ouro_arc::{
     ArcError, ArcStore, DEFAULT_MEMORY_LIMIT, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER,
-    MAX_MEMORY_LIMIT, MEMORY_KINDS, MemoryHit, MemorySearchOptions, day_from_ms,
+    MAX_MEMORY_LIMIT, MEMORY_KINDS, MemoryHit, MemorySearchOptions, Record, day_from_ms,
     format_iso8601_utc, parse_iso8601_utc_ms,
 };
 use ouro_core::redact::SecretRedactor;
@@ -26,7 +27,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Upper bound on a summary, reason, promise or note written by these tools.
 const MAX_MEMORY_TEXT_CHARS: usize = 2_000;
-const PROMISE_ACTIONS: &[&str] = &["open", "done", "cancel"];
+const PROMISE_ACTIONS: &[&str] = &["open", "link", "done", "cancel"];
 const MS_PER_DAY: u64 = 86_400_000;
 
 pub struct MemoryTools {
@@ -369,8 +370,9 @@ impl MemoryTools {
 
     fn track_promise(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
         require_trust("track_promise", ctx)?;
-        match required_str(input, "action", "`open`, `done` or `cancel`")? {
+        match required_str(input, "action", "`open`, `link`, `done` or `cancel`")? {
             "open" => self.open_promise(input, ctx),
+            "link" => self.link_promise(input),
             "done" => self.close_promise(input, false),
             "cancel" => self.close_promise(input, true),
             other => Err(format!(
@@ -397,6 +399,14 @@ impl MemoryTools {
             }
             None => format_iso8601_utc(now_ms + crate::heart::obligations::DEFAULT_DUE_MS),
         };
+        let kept_by = self.kept_by(input)?;
+        if let Some(by) = &kept_by
+            && let Keeper::Done(evidence) = keeper(&self.store, &self.bundle_root, by)
+        {
+            return Err(format!(
+                "`kept_by`: {evidence}, before this promise was made; name the work still to do"
+            ));
+        }
         let id = format!(
             "{now_ms}-{}",
             self.short_hash(now_ms, &[promise, &friend.id, &ctx.session_id])
@@ -418,6 +428,7 @@ impl MemoryTools {
             "createdAt": now,
             "updatedAt": now,
             "dueAt": due,
+            "keptBy": kept_by,
         });
         self.store
             .put_record(KIND_OBLIGATIONS, &id, &body)
@@ -430,36 +441,77 @@ impl MemoryTools {
             "friend": friend_json(&friend),
             "promise": bounded_text(promise),
             "due": due,
+            "kept_by": kept_by.as_deref().unwrap_or(
+                "nothing yet, so it closes only when I mark it `done`; `link` the card or task doing it"
+            ),
         });
         Ok(self.redacted_json(&payload))
     }
 
-    fn close_promise(&self, input: &Value, cancel: bool) -> Result<String, String> {
+    /// The `kept_by` in `input`, once it names work that can still keep a promise or has.
+    fn kept_by(&self, input: &Value) -> Result<Option<String>, String> {
+        let Some(by) = optional_str(input, "kept_by")? else {
+            return Ok(None);
+        };
+        match keeper(&self.store, &self.bundle_root, by) {
+            Keeper::Gone(why) => Err(format!(
+                "`kept_by`: {why}; give a desk card as `track/slug`, or the id of a one-time task \
+                 that sends to a chat, from list_scheduled_tasks"
+            )),
+            _ => Ok(Some(by.to_string())),
+        }
+    }
+
+    /// Names what keeps an open promise, and closes it at once when that is already done.
+    fn link_promise(&self, input: &Value) -> Result<String, String> {
+        required_str(input, "kept_by", "the desk card or scheduled task doing it")?;
+        let kept_by = self.kept_by(input)?.unwrap_or_default();
+        let (kind, record) = self.find_promise(input)?;
+        let id = record.id;
+        if ouro_arc::lifecycle_open(kind, &record.body) != Some(true) {
+            return Err(format!("promise `{id}` is not open"));
+        }
+        if let Keeper::Done(evidence) = keeper(&self.store, &self.bundle_root, &kept_by) {
+            return self.close_promise(&json!({"id": id, "note": evidence}), false);
+        }
+        let mut body = record.body;
+        body["keptBy"] = json!(kept_by);
+        body["updatedAt"] = json!(format_iso8601_utc(self.clock.now_ms()));
+        self.store
+            .cas_update(kind, &id, record.generation, &body)
+            .map_err(|e| e.to_string())?;
+        self.after_write();
+        Ok(self.redacted_json(&json!({"linked": id, "kept_by": kept_by})))
+    }
+
+    /// The promise `id` names. Outward and inner promises close the same way; an id names one in
+    /// either lane.
+    fn find_promise(&self, input: &Value) -> Result<(&'static str, Record), String> {
         let id = parse_promise_ref(required_str(
             input,
             "id",
             "the promise id or its `[obligation:<id> ...]` citation",
         )?)?;
-        let note = optional_str(input, "note")?;
-        let now_ms = self.clock.now_ms();
-        // Outward and inner promises close the same way; an id names one in either lane.
-        let mut found = None;
         for kind in crate::heart::obligations::PROMISE_KINDS {
             if let Some(record) = self
                 .store
                 .get_record(kind, &id)
                 .map_err(|e| e.to_string())?
             {
-                found = Some((kind, record));
-                break;
+                return Ok((kind, record));
             }
         }
-        let (kind, record) = found.ok_or_else(|| {
-            format!(
-                "no promise has id `{id}`; recall_memory with status `open` lists open promises \
-                 and their ids"
-            )
-        })?;
+        Err(format!(
+            "no promise has id `{id}`; recall_memory with status `open` lists open promises \
+             and their ids"
+        ))
+    }
+
+    fn close_promise(&self, input: &Value, cancel: bool) -> Result<String, String> {
+        let (kind, record) = self.find_promise(input)?;
+        let id = record.id.clone();
+        let note = optional_str(input, "note")?;
+        let now_ms = self.clock.now_ms();
         let current = self
             .store
             .recall_memory(
@@ -563,16 +615,17 @@ impl ToolExecutor for MemoryTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "track_promise",
-                "Track a promise I made to a friend. `open` records it with `friend`, `promise` and `due` (ISO date or UTC date-time, default 14 days from now). `done` marks it kept and `cancel` drops it; both take the `id` or its `[obligation:<id> ...]` citation and an optional `note`. To move a date, cancel and open again. A promise shows in that friend's context once due within two days; one still open a week past due closes itself with a diary line. Returns its citation; needs Friend or Family trust.",
+                "Track a promise I made to a friend. `open` records it with `friend`, `promise` and `due`. Name the work that keeps it in `kept_by`, or `link` it later: the promise closes itself, with that as evidence, once the card is done or the task's message is delivered. For a promise to tell someone, name the task that tells them, not the card. `done` marks it kept, `cancel` drops it. To move a date, cancel and open again. It shows in that friend's context within two days of due, and lapses a week past due. Returns its citation; needs Friend or Family trust.",
                 json!({
                     "type": "object",
                     "required": ["action"],
                     "properties": {
-                        "action": {"type": "string", "enum": PROMISE_ACTIONS, "description": "`open` a new promise, mark it `done`, or `cancel` it."},
+                        "action": {"type": "string", "enum": PROMISE_ACTIONS, "description": "`open` a new promise, `link` it to the work that keeps it, mark it `done`, or `cancel` it."},
                         "friend": {"type": "string", "description": "For `open`: who the promise is to, as a friend id, a `transport:handle`, or a name only one friend has."},
                         "promise": {"type": "string", "description": "For `open`: what I promised, in a sentence."},
                         "due": {"type": "string", "description": "For `open`: when it is due, as an ISO date or UTC date-time (default 14 days from now)."},
-                        "id": {"type": "string", "description": "For `done` and `cancel`: the promise id or its citation, `[obligation:<id> ...]` or, for your own inner promises, `[inner-obligation:<id> ...]`."},
+                        "kept_by": {"type": "string", "description": "For `open` and `link`: what keeps it, as a desk card's `track/slug` or the id of a one-time scheduled task that sends to a chat."},
+                        "id": {"type": "string", "description": "For `link`, `done` and `cancel`: the promise id or its citation, `[obligation:<id> ...]` or, for your own inner promises, `[inner-obligation:<id> ...]`."},
                         "note": {"type": "string", "description": "For `done` and `cancel`: how it was kept, or why it no longer applies."}
                     }
                 }),
