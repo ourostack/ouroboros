@@ -514,20 +514,24 @@ fn cycle(root: &Path, to: &Settings, stopped: &AtomicBool) -> Result<Value, Stri
         email: None,
     };
     // A work remote may refuse a commit under an address it doesn't know. With none set for this
-    // repository, the last one the remote took is right.
-    let last = format!("refs/remotes/{remote}/{branch}");
-    repo.email = Some(
-        repo.git(&["config", "--local", "--get", "user.email"])
-            .or_else(|_| repo.git(&["log", "-1", "--format=%ae", &last, "--"]))
-            .unwrap_or_else(|_| format!("{}@ouro.local", to.agent)),
-    );
+    // repository, one the remote already took is right: this agent's, or else the last.
+    let theirs = format!("refs/remotes/{remote}/{branch}");
+    let mine = format!("--author={} <", to.agent);
+    let known: [&[&str]; 3] = [
+        &["config", "--local", "--get", "user.email"],
+        &["log", "-1", "--format=%ae", "-F", &mine, &theirs, "--"],
+        &["log", "-1", "--format=%ae", &theirs, "--"],
+    ];
+    repo.email = known
+        .iter()
+        .find_map(|args| repo.git(args).ok().filter(|email| !email.trim().is_empty()))
+        .or_else(|| Some(format!("{}@ouro.local", to.agent)));
     clear_dead_lock(root);
     repo.settle_held()?;
     repo.ready()?;
     let left_out = repo.commit()?;
 
     let head = format!("refs/heads/{branch}");
-    let theirs = format!("refs/remotes/{remote}/{branch}");
     if repo.long(&["ls-remote", remote, &head])?.is_empty() {
         return Err(format!(
             "the remote has no `{branch}` yet, and a first push puts the whole bundle there. Once its owner agrees, run `git push {remote} {branch}` in the bundle"
@@ -787,15 +791,30 @@ mod tests {
     }
 
     #[test]
-    fn commits_carry_the_repositorys_address_or_the_last_one_the_remote_took() {
+    fn commits_carry_the_repositorys_address_or_one_the_remote_took() {
         let w = World::new();
         let last = "git -C remote.git log -1 --format='%an %ae' main";
         w.sh("echo hi > twin.ouro/diary.md");
         assert!(w.sync());
-        assert_eq!(w.sh(last), "twin o@x");
+        assert_eq!(w.sh(last), "twin o@x", "the last one the remote took");
+        w.sh(
+            "cd other && git pull -q origin main && echo hi > theirs.md && git add -A
+              git -c user.name=p -c user.email=p@y commit -qm theirs && git push -q origin HEAD:main
+              cd ../twin.ouro && git fetch -q && echo again > diary.md",
+        );
+        assert!(w.sync());
+        assert_eq!(w.sh(last), "twin o@x", "its own, not someone else's");
         w.sh("cd twin.ouro && git config user.email set@here && echo more > diary.md");
         assert!(w.sync());
         assert_eq!(w.sh(last), "twin set@here");
+        w.sh(
+            "cd twin.ouro && git config --unset user.email && echo new > diary.md
+              git -C ../remote.git update-ref -d refs/heads/main
+              git update-ref -d refs/remotes/origin/main",
+        );
+        assert!(!w.sync(), "a first push is its owner's");
+        let here = "git -C twin.ouro log -1 --format=%ae";
+        assert_eq!(w.sh(here), "twin@ouro.local");
     }
 
     #[test]
