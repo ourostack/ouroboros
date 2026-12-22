@@ -15,6 +15,7 @@ fn write(root: &Path, rel: &str, text: &str) {
 
 fn bundle(dir: &Path, provider: &str) -> PathBuf {
     let root = dir.join("synthetic.ouro");
+    // One copy on purpose: a healthy agent on this one machine reads green.
     write(
         &root,
         "agent.json",
@@ -23,6 +24,7 @@ fn bundle(dir: &Path, provider: &str) -> PathBuf {
             "humanFacing": {"provider": provider, "model": "m1"},
             "agentFacing": {"provider": provider, "model": "m1"},
             "senses": {"cli": {"enabled": true}},
+            "copies": false,
         })
         .to_string(),
     );
