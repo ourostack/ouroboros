@@ -4235,6 +4235,23 @@ describe("provider CLI command execution", () => {
     expect(mockVaultDeps.createVaultAccount).toHaveBeenCalledTimes(1)
   })
 
+  it("vault unlock keeps the code its card names and drops a file error's", async () => {
+    emitTestEvent("provider cli vault unlock refused keychain")
+    const bundlesRoot = makeTempDir("provider-cli-vault-unlock-refused-bundles")
+    const homeDir = makeTempDir("provider-cli-vault-unlock-refused-home")
+    writeAgentConfig(bundlesRoot, "Slugger")
+    for (const [code, kept] of [["keychain-refused", "keychain-refused"], ["EACCES", undefined]]) {
+      mockVaultDeps.storeVaultUnlockSecret.mockImplementationOnce(() => {
+        throw Object.assign(new Error("not saved"), { code })
+      })
+      const failed = await runOuroCli(["vault", "unlock", "--agent", "Slugger"], makeCliDeps(homeDir, bundlesRoot, {
+        promptSecret: async () => "Chosen-vault-secret1!",
+      })).catch((error: unknown) => error)
+      expect(failed).toMatchObject({ message: "not saved" })
+      expect((failed as { code?: string }).code).toBe(kept)
+    }
+  })
+
   it("vault create defaults to the stable agent email when no locator exists", async () => {
     emitTestEvent("provider cli vault create stable default")
 	    const bundlesRoot = makeTempDir("provider-cli-vault-create-default-bundles")
