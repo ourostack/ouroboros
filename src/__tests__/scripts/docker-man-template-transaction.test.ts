@@ -6,7 +6,6 @@ import { pathToFileURL } from "node:url"
 import * as filesystem from "node:fs"
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { withSessionTurnLease } from "../../mind/session-transaction"
 
 const execFileSync = vi.hoisted(() => vi.fn())
 
@@ -120,7 +119,7 @@ describe("authority handoff inside the DockerMan deployment transaction", () => 
     await expect(module.runDockerManAuthorityEffect("freeze-resident", { ...effect, readback: async () => observed, apply: async () => { observed = image("2"); replace() } }, other.options)).rejects.toThrow(/changed during effect/u)
     await expect(module.beginDockerManAuthorityRollback(async () => { replace(); return observed }, other.options)).rejects.toThrow(/changed during recovery/u)
   })
-  it("loads the package-owned lease and root lifecycle at their default invocation boundary", async () => {
+  it("loads the package-owned check for older work and root lifecycle at their default invocation boundary", async () => {
     const state = fixture("prior")
     const complete = new Set<string>()
     const RootLifecycle = class {
@@ -130,19 +129,21 @@ describe("authority handoff inside the DockerMan deployment transaction", () => 
         return { beforeDigest: image("1"), afterDigest: image("2"), readback: async () => complete.has(step) ? image("2") : image("1"), apply: async () => { complete.add(step) } }
       }
     }
-    vi.doMock("../../../dist/mind/session-transaction.js", () => ({ withSessionTurnLease }))
-    vi.doMock("/dist/mind/session-transaction.js", () => ({ withSessionTurnLease }))
+    const refuseBesideOlderSanctuaryRootWork = vi.fn()
+    vi.doMock("../../../dist/heart/daemon/sanctuary-root-work.js", () => ({ refuseBesideOlderSanctuaryRootWork }))
+    vi.doMock("/dist/heart/daemon/sanctuary-root-work.js", () => ({ refuseBesideOlderSanctuaryRootWork }))
     vi.doMock("../../../dist/heart/daemon/sanctuary-authority-root-lifecycle.js", () => ({ SanctuaryAuthorityRootLifecycle: RootLifecycle }))
     vi.doMock("/dist/heart/daemon/sanctuary-authority-root-lifecycle.js", () => ({ SanctuaryAuthorityRootLifecycle: RootLifecycle }))
     try {
       const module = await load()
       module.prepareDockerManTemplateTransaction(state.input, state.options)
-      const options = { ...state.options, withLease: undefined }
+      const options = { ...state.options, refuseBesideOlderWork: undefined }
       await module.runDockerManTemplateTransactionCli(["authority-install"], options, () => undefined)
       expect(complete.size).toBe(6)
+      expect(refuseBesideOlderSanctuaryRootWork).toHaveBeenCalledOnce()
     } finally {
-      vi.doUnmock("../../../dist/mind/session-transaction.js")
-      vi.doUnmock("/dist/mind/session-transaction.js")
+      vi.doUnmock("../../../dist/heart/daemon/sanctuary-root-work.js")
+      vi.doUnmock("/dist/heart/daemon/sanctuary-root-work.js")
       vi.doUnmock("../../../dist/heart/daemon/sanctuary-authority-root-lifecycle.js")
       vi.doUnmock("/dist/heart/daemon/sanctuary-authority-root-lifecycle.js")
     }
@@ -154,14 +155,17 @@ describe("authority handoff inside the DockerMan deployment transaction", () => 
     module.prepareDockerManTemplateTransaction(state.input, state.options)
     expect(() => module.markDockerManTemplateTransactionCommitting(state.options)).toThrow(/authority/u)
   })
-  it("uses the existing fenced deployment lease rather than reclaiming a PID file", async () => {
+  it("changes nothing beside older work on the authority", async () => {
     const module = await load()
     const state = fixture("prior-template\n")
     module.prepareDockerManTemplateTransaction(state.input, state.options)
     module.beginDockerManAuthorityHandoff(plan, state.options)
-    const withLease = vi.fn(async () => { throw new Error("fenced driver") })
-    await expect(module.runDockerManAuthorityEffect("freeze-resident", { beforeDigest: image("1"), afterDigest: image("2"), readback: async () => image("2"), apply: vi.fn() }, { ...state.options, withLease })).rejects.toThrow("fenced driver")
-    expect(withLease).toHaveBeenCalledOnce()
+    const before = readFileSync(state.journalPath, "utf8")
+    const apply = vi.fn()
+    const refuseBesideOlderWork = () => { throw new Error("an authority boot is already running") }
+    await expect(module.runDockerManAuthorityEffect("freeze-resident", { beforeDigest: image("1"), afterDigest: image("2"), readback: async () => image("2"), apply }, { ...state.options, refuseBesideOlderWork })).rejects.toThrow("already running")
+    expect(apply).not.toHaveBeenCalled()
+    expect(readFileSync(state.journalPath, "utf8")).toBe(before)
   })
   it.each(["before", "after", "ambiguous"])("recovers a pending failed install into rollback only with %s evidence", async (position) => {
     const module = await load()
@@ -250,21 +254,6 @@ describe("authority handoff inside the DockerMan deployment transaction", () => 
     expect(readFileSync(state.targetPath, "utf8")).toBe("prior-template\n")
   })
 
-  it("fences concurrent effect drivers before either can duplicate a side effect", async () => {
-    const module = await load()
-    const state = fixture("prior-template\n")
-    module.prepareDockerManTemplateTransaction(state.input, state.options)
-    module.beginDockerManAuthorityHandoff(plan, state.options)
-    let current = image("1")
-    let release!: () => void
-    const effect = { beforeDigest: image("1"), afterDigest: image("2"), readback: async () => current, apply: vi.fn(async () => { if (release) throw new Error("duplicate effect reached"); await new Promise<void>((resolve) => { release = resolve }); current = image("2") }) }
-    const first = module.runDockerManAuthorityEffect("freeze-resident", effect, state.options)
-    await vi.waitFor(() => expect(effect.apply).toHaveBeenCalledOnce())
-    await expect(module.runDockerManAuthorityEffect("freeze-resident", effect, state.options)).rejects.toThrow(/busy/u)
-    release()
-    await first
-    expect(effect.apply).toHaveBeenCalledOnce()
-  })
 
   it("refuses substituted plans, effects, ordering, duplicate identities, absent journals and readback failures", async () => {
     const module = await load()
@@ -341,7 +330,7 @@ function fixture(prior: string | null = null) {
     writeFileSync(targetPath, prior, { mode: 0o600 })
     chmodSync(targetPath, 0o600)
   }
-  const options = { targetPath, journalPath, expectedUid: process.getuid?.() ?? 0, expectedGid: process.getgid?.() ?? 0, withLease: withSessionTurnLease }
+  const options = { targetPath, journalPath, expectedUid: process.getuid?.() ?? 0, expectedGid: process.getgid?.() ?? 0, refuseBesideOlderWork: () => undefined }
   const input = {
     sourceTemplatePath,
     canonicalVersionTag,

@@ -3453,6 +3453,14 @@ describe("upgrades and gates that meet on one host", () => {
     expect(gate.olderWork({ proc, pid: 1 })).toBeNull()
   })
 
+  it("ignores another user's process, such as one the Butler started in its container", () => {
+    const proc = procs({ 1: upgrading("1.0.0", 1), 9: gating(900) })
+    const own = process.getuid!()
+    expect(gate.olderWork({ proc, pid: 9 })).toMatchObject({ pid: 1 })
+    vi.spyOn(process, "getuid").mockReturnValue(own + 1)
+    expect(gate.olderWork({ proc, pid: 9 })).toBeNull()
+  })
+
   it("runs nothing beside an older gate", async () => {
     const err: string[] = []
     const makeHost = () => { throw new Error("must not be reached") }

@@ -1,0 +1,1 @@
+- Butler on Unraid: the root authority's boot, upgrade, rollback and installation no longer share a lock file. Each looks at which of them is already running on the host: an upgrade or rollback waits for an earlier one to end, and a boot or installation gives way to it. One that dies holds nobody up. A process inside the Butler's container can't pass for one.

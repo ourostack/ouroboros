@@ -9,7 +9,7 @@ import { FileSanctuaryTelegramAuthorityGateway, sanctuaryTelegramAuthorityStateP
 import type { SanctuaryTelegramAuthorityConfig } from "./sanctuary-telegram-authority-entry"
 import { openSanctuaryResidentAuthority } from "../../senses/sanctuary-authority-resident"
 import { migrateSanctuaryAuthorityVault } from "./sanctuary-authority-vault-migration"
-import { withSessionTurnLease } from "../../mind/session-transaction"
+import { refuseBesideOlderSanctuaryRootWork, waitForOlderSanctuaryRootWork } from "./sanctuary-root-work"
 import { emitNervesEvent } from "../../nerves/runtime"
 import { failureCodeLine } from "./cli-commands/failure-code"
 import { BUTLER_AGENT_NAMES, butlerContainerPaths, butlerNameFromEntrypoint, butlerOnDisk, type ButlerAgentName } from "../butler-agent"
@@ -47,8 +47,6 @@ const GATEWAY_READY_TIMEOUT_MS = 900_000
 const RESIDENT_READY_TIMEOUT_MS = 300_000
 // A rolled-back predecessor older than 0.1.0-alpha.947 starts its senses behind a startup external-event turn and took about 8 minutes to become ready on 2026-10-25.
 const PREDECESSOR_READY_TIMEOUT_MS = 900_000
-// How long an operator upgrade or rollback waits for the deployment lease while a keeper boot holds it. A boot can be running the whole rollback: halt, bundle finalize, gateway readiness and the predecessor's 15 minutes.
-const OPERATOR_LEASE_WAIT_MS = 1_800_000
 const GATEWAY_START_BACKOFF_MS = [2_000, 10_000, 30_000]
 const GATEWAY_LOG_TAIL_CHARS = 2_000
 // Read more than is shown, so masking sees whole tokens before the tail is cut.
@@ -1244,24 +1242,24 @@ export async function runSanctuaryAuthorityRootCli(argv: string[], write = (text
   const rollback = argv.length === 1 && argv[0] === "upgrade-rollback"
   if (!repin && !upgrade && !rollback && (argv.length !== 1 || argv[0] !== "boot")) throw Object.assign(new Error("Usage: sanctuary-authority-root-lifecycle <boot|repin-execution <prlimit-sha256> <setsid-sha256>|upgrade <target-image-id> <image-reference> [--fail-after <step>|--hold-commit]|upgrade-rollback|vault snapshot|vault presence|vault remove|vault restore>"), { code: "usage" })
   // Boot never waits: the host keeper retries it. An operator upgrade waits out a boot in flight.
-  await withSessionTurnLease(TEMPLATE_JOURNAL, async () => {
-    const activationPath = `${ROOT}/activation.json`
-    if (!fs.existsSync(activationPath)) {
-      if (repin || upgrade || rollback) throw Object.assign(new Error("Sanctuary authority is not active"), { code: "not-active" })
-      return
-    }
-    const activation = JSON.parse(fs.readFileSync(activationPath, "utf8")) as Transaction
-    const lifecycle = new SanctuaryAuthorityRootLifecycle(activation)
-    if (repin) {
-      lifecycle.repinExecution(argv[1]!, argv[2]!)
-      write('{"repinned":true,"gatewayRestartRequired":true}\n')
-    } else if (upgrade) {
-      await lifecycle.upgrade({ targetImageId: argv[1]!, imageReference: argv[2]!, ...(argv[4] ? { failAfter: argv[4] } : {}), ...(holdCommit ? { holdCommit: true } : {}) })
-      write(`${JSON.stringify({ upgraded: argv[2], ...(holdCommit ? { held: true, rollbackUndoes: HELD_ROLLBACK_UNDOES } : {}) })}\n`)
-    } else if (rollback) {
-      write(`${JSON.stringify({ rolledBack: await lifecycle.rollbackUpgrade() })}\n`)
-    } else await lifecycle.boot()
-  }, { timeoutMs: upgrade || rollback ? OPERATOR_LEASE_WAIT_MS : 0, confinementRoot: "/boot/config/custom/ouro-butler" })
+  if (upgrade || rollback) await waitForOlderSanctuaryRootWork()
+  else refuseBesideOlderSanctuaryRootWork()
+  const activationPath = `${ROOT}/activation.json`
+  if (!fs.existsSync(activationPath)) {
+    if (repin || upgrade || rollback) throw Object.assign(new Error("Sanctuary authority is not active"), { code: "not-active" })
+    return
+  }
+  const activation = JSON.parse(fs.readFileSync(activationPath, "utf8")) as Transaction
+  const lifecycle = new SanctuaryAuthorityRootLifecycle(activation)
+  if (repin) {
+    lifecycle.repinExecution(argv[1]!, argv[2]!)
+    write('{"repinned":true,"gatewayRestartRequired":true}\n')
+  } else if (upgrade) {
+    await lifecycle.upgrade({ targetImageId: argv[1]!, imageReference: argv[2]!, ...(argv[4] ? { failAfter: argv[4] } : {}), ...(holdCommit ? { holdCommit: true } : {}) })
+    write(`${JSON.stringify({ upgraded: argv[2], ...(holdCommit ? { held: true, rollbackUndoes: HELD_ROLLBACK_UNDOES } : {}) })}\n`)
+  } else if (rollback) {
+    write(`${JSON.stringify({ rolledBack: await lifecycle.rollbackUpgrade() })}\n`)
+  } else await lifecycle.boot()
 }
 
 if (process.argv[1] && fs.existsSync(process.argv[1]) && fs.realpathSync(process.argv[1]) === __filename) {
