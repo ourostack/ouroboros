@@ -148,7 +148,7 @@ describe("createA2AOwnerRoute", () => {
     const other = createA2AOwnerRoute({ cardUrl: CARD_URL, did: SLUGGER_DID, loadIdentity: async () => identity, fetchCard: async () => card("did:key:z6MkOther") as never, send })
     await expect(other.probe!()).resolves.toMatchObject({ status: "unreachable" })
     const down = createA2AOwnerRoute({ cardUrl: CARD_URL, did: SLUGGER_DID, loadIdentity: async () => identity, fetchCard: async () => { throw new Error("connect ETIMEDOUT") }, send })
-    await expect(down.probe!()).resolves.toEqual({ status: "unreachable", detail: "connect ETIMEDOUT" })
+    await expect(down.probe!()).resolves.toEqual({ status: "unreachable", detail: `A2A to ${CARD_URL}: connect ETIMEDOUT` })
     expect(send).not.toHaveBeenCalled()
   })
 
