@@ -110,6 +110,11 @@ ouro-v2 restart --agent <agent> --json   # restart the daemon and its senses
 ouro-v2 cancel --agent <agent> --session <session> --json   # stop one running turn
 ouro-v2 models --agent <agent> --json   # models the agent's credential can use, and which are newer than its lanes
 ouro-v2 models --agent <agent> --use <model> --json   # test a model on each lane it moves, then switch; nothing changes if the test fails
+```
+
+A running daemon checks its lane providers' listings at startup and every six hours. When one lists a later release of a lane's model, the next Family turn is told once, with the `models --use` command; `state/models-told.json` remembers what it was told.
+
+```bash
 ouro-v2 senses --bundle ~/AgentBundles/<agent>.ouro --pause --json
 ouro-v2 approvals --bundle ~/AgentBundles/<agent>.ouro --json
 ouro-v2 mcp-serve --agent <agent> --synthetic
