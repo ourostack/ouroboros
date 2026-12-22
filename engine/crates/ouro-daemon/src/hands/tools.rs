@@ -1347,7 +1347,8 @@ pub struct BundleExtensions {
 }
 
 impl BundleExtensions {
-    pub fn load(bundle_root: &Path) -> Self {
+    /// The bundle's plugins and skills, with the built-in Desk when the agent has it.
+    pub fn load(bundle_root: &Path, desk: Option<Plugin>) -> Self {
         let mut plugins = Vec::new();
         let mut plugin_diagnostics = Vec::new();
         let mut skill_notes = Vec::new();
@@ -1389,6 +1390,12 @@ impl BundleExtensions {
             skill_notes.extend(loaded.notes);
             let merge_notes = skills.merge_bundle_skills(loaded.skills);
             skill_notes.extend(merge_notes);
+        }
+        if let Some(mut desk) = desk {
+            // A skill the agent already has under the same name is the one it chose.
+            desk.skills.retain(|s| skills.get(&s.name).is_none());
+            skills.merge_bundle_skills(desk.skills.clone());
+            plugins.push(desk);
         }
         Self {
             plugins,

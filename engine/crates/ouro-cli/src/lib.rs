@@ -2660,7 +2660,36 @@ fn read_bundle_manifest_meta(bundle_dir: &Path) -> Option<(Option<String>, bool)
     Some((name, is_library))
 }
 
-fn user_home_dir() -> Option<PathBuf> {
+/// Makes the agent's own desk and fetches the Desk this build pins, before a daemon starts. The
+/// daemon starts without Desk when the fetch is slow or fails; the fetch goes on, for next time.
+fn prepare_desk(daemon: &Daemon) {
+    let Some(home) = user_home_dir().filter(|_| daemon.bundle().agent.desk) else {
+        return;
+    };
+    let own = daemon.bundle().root().join("desk");
+    let (done, fetched) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let made = std::fs::create_dir_all(&own).map_err(|e| format!("{}: {e}", own.display()));
+        let _ = done.send(made.and_then(|()| ouro_daemon::hands::desk::fetch(&home)));
+    });
+    // Within the 15 seconds that `up` waits for the daemon it started.
+    let why = match fetched.recv_timeout(Duration::from_secs(10)) {
+        Ok(Ok(())) => return,
+        Ok(Err(why)) => why,
+        Err(_) => "the download is slow and goes on in the background".into(),
+    };
+    daemon.telemetry_sink().emit(
+        ouro_core::telemetry::TelemetryEvent::new(
+            "daemon",
+            "desk_not_ready",
+            ouro_core::telemetry::Level::Warn,
+            daemon.clock().now_ms(),
+        )
+        .attr("error", why),
+    );
+}
+
+pub(crate) fn user_home_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     let vars = ["USERPROFILE", "HOME"];
     #[cfg(not(windows))]
@@ -3234,6 +3263,16 @@ fn execute(
         }
     };
     let agent = daemon.bundle().agent.name.clone();
+    let offline = has(p, "synthetic")
+        || daemon.bundle().agent.lane(lane).provider.as_deref() == Some(SYNTHETIC_PROVIDER);
+    let daemon = if offline {
+        daemon
+    } else {
+        if p.command == "up" && has(p, "foreground") && !has(p, "check") {
+            prepare_desk(&daemon);
+        }
+        daemon.with_desk(user_home_dir())
+    };
 
     Ok(match p.command.as_str() {
         "status" => {
