@@ -8,6 +8,7 @@
 //! who fixes it.
 
 use ouro_daemon::{Daemon, nerves::imessage_health};
+use ouro_mind::{Diagnostic, LaneName, RepairActor, Severity};
 use serde_json::{Value, json};
 
 /// Every finding a doctor report can hold, gathered: bundle, lanes and their live `/models`
@@ -33,6 +34,20 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: 
     let lane = |l: &ouro_mind::Lane| json!({"provider": l.provider, "model": l.model, "complete": l.is_complete()});
     let agent_cfg = &daemon.bundle().agent;
     data["lanes"] = json!({"outward": lane(&agent_cfg.outward), "inner": lane(&agent_cfg.inner)});
+    let mut custody = custody_findings(daemon);
+    if probe && login_password_unverified() {
+        custody.push(Diagnostic::new(
+            Severity::Error,
+            "custody_login_password_unverified",
+            "macOS auto-login is configured, but this session does not prove that its password unlocks the login keychain",
+            RepairActor::HumanRequired,
+            "verify the current login password against the login keychain using macOS before relying on unattended login; do not change either password to run this check",
+        ));
+    }
+    if !custody.is_empty() {
+        data["ok"] = json!(false);
+        crate::doctor_fix::add_findings(&mut data, &custody);
+    }
     if probe {
         let probes = daemon.probe_lane_models();
         let failed: Vec<_> = probes
@@ -116,6 +131,50 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: 
         data["ok"] = json!(false);
     }
     data
+}
+
+fn custody_findings(daemon: &Daemon) -> Vec<Diagnostic> {
+    let agent = &daemon.bundle().agent;
+    let providers: std::collections::BTreeSet<_> = [LaneName::Outward, LaneName::Inner]
+        .into_iter()
+        .flat_map(|lane| {
+            agent.lane(lane).provider.clone().into_iter().chain(
+                ouro_daemon::parse_lane_fallbacks(agent, lane)
+                    .into_iter()
+                    .map(|target| target.provider),
+            )
+        })
+        .filter(|provider| provider != ouro_daemon::SYNTHETIC_PROVIDER)
+        .collect();
+    providers
+        .into_iter()
+        .filter_map(|provider| {
+            let problem = match daemon.credentials().provider_has_vault_copy(&provider) {
+                Ok(true) => return None,
+                Ok(false) => "has no copy in the vault available to v2",
+                Err(_) => "has no verifiable vault copy because the vault could not be read",
+            };
+            Some(Diagnostic::new(
+                Severity::Error,
+                "custody_provider_not_backed_up",
+                format!("the `{provider}` credential {problem}"),
+                RepairActor::AgentRunnable,
+                "verify or restore the credential in the agent's Bitwarden vault and connect that vault to the runtime before relying on keychain recovery",
+            ))
+        })
+        .collect()
+}
+
+fn login_password_unverified() -> bool {
+    cfg!(target_os = "macos")
+        && std::process::Command::new("/usr/bin/defaults")
+            .args([
+                "read",
+                "/Library/Preferences/com.apple.loginwindow",
+                "autoLoginUser",
+            ])
+            .output()
+            .is_ok_and(|out| out.status.success() && !out.stdout.trim_ascii().is_empty())
 }
 
 /// Asks each green sense for its live round trip (`sense.probe`; a Teams bot credential
@@ -575,6 +634,14 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     }
 
     out.extend(desk_line(&data["desk"]));
+    let custody = |d: &Value| text(&d["code"]).starts_with("custody_");
+    out.extend(
+        diagnostics
+            .iter()
+            .filter(finding)
+            .filter(|d| custody(d))
+            .map(|d| Line::red("custody", d)),
+    );
     if data["peers"].is_object() {
         out.push(peers_line(&data["peers"]));
     }
@@ -613,6 +680,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     let is_other = |d: &&Value| {
         let code = text(&d["code"]);
         !sense_codes.contains(&code.as_str())
+            && !custody(d)
             && !code.starts_with("imessage_")
             && !RUNTIME_CODES.contains(&code.as_str())
             && code != "outbound_send_unresolved"

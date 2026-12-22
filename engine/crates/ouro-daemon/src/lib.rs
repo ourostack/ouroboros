@@ -174,6 +174,13 @@ pub enum DaemonError {
     UnsupportedProvider(String),
     #[error("provider `{provider}` needs a credential; run `ouro-v2 auth --provider {provider}`")]
     CredentialRequired { provider: String },
+    #[error(
+        "provider `{provider}` cannot read its credential from `{backend}`; run `ouro-v2 doctor`"
+    )]
+    CredentialUnreadable {
+        provider: String,
+        backend: &'static str,
+    },
     #[error("invalid credential for provider `{provider}`: {detail}")]
     InvalidCredential { provider: String, detail: String },
     #[error("turn failed: {0}")]
@@ -202,6 +209,7 @@ impl DaemonError {
             Self::LaneIncomplete(_) => "lane_incomplete",
             Self::UnsupportedProvider(_) => "provider_unsupported",
             Self::CredentialRequired { .. } => "credential_required",
+            Self::CredentialUnreadable { .. } => "credential_unreadable",
             Self::InvalidCredential { .. } => "credential_error",
             Self::Turn(_) => "turn_failed",
             Self::History { .. } => "history_unreadable",
@@ -1883,16 +1891,7 @@ impl Daemon {
                 .lane_lookup
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            Some(Arc::new(
-                DeferredLaneExecutor::new(
-                    other,
-                    agent.clone(),
-                    Arc::clone(&self.credentials),
-                    Arc::clone(&self.clock),
-                    self.telemetry_sink(),
-                )
-                .with_lookup(&lookup),
-            ))
+            Some(self.make_deferred_executor(other, &lookup))
         };
         match (lane, other_executor) {
             (LaneName::Outward, Some(inner)) => {
@@ -2413,6 +2412,37 @@ impl Daemon {
         )
     }
 
+    /// Starts serving without waiting for stored credentials. A turn gets the provider error
+    /// if its lane cannot be built; other lanes and the sense host do not depend on that lookup.
+    pub fn deferred_lane_executor(
+        &self,
+        lane: LaneName,
+        lookup: &CredentialLookup,
+    ) -> Arc<dyn ModelExecutor> {
+        *self
+            .lane_lookup
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = providers::lookup_without_inline(lookup);
+        self.make_deferred_executor(lane, lookup)
+    }
+
+    fn make_deferred_executor(
+        &self,
+        lane: LaneName,
+        lookup: &CredentialLookup,
+    ) -> Arc<dyn ModelExecutor> {
+        Arc::new(
+            DeferredLaneExecutor::new(
+                lane,
+                self.running_agent().clone(),
+                Arc::clone(&self.credentials),
+                Arc::clone(&self.clock),
+                self.telemetry_sink(),
+            )
+            .with_lookup(lookup),
+        )
+    }
+
     fn open_arc_readonly(&self) -> Result<Option<ArcStore>> {
         if let Some(s) = self.state.get() {
             return Ok(Some((*s.arc).clone()));
@@ -2657,7 +2687,7 @@ impl Daemon {
         out
     }
 
-    /// Each lane model its provider's live `/models` does not offer
+    /// Unavailable lane credentials and models the provider's live `/models` does not offer
     /// ([`providers::model_offer_diagnostics`]). Short timeouts keep an unreachable provider from
     /// holding `doctor` up; it is skipped.
     pub fn model_offer_diagnostics(&self) -> Vec<Diagnostic> {
@@ -2691,20 +2721,14 @@ impl Daemon {
         )
     }
 
-    /// Logs each lane model its provider does not offer as a `model_not_offered` error, on
-    /// stderr too (the daemon's log): what `up` checks at startup, off its own thread.
-    pub fn log_unoffered_models(&self) {
+    /// Logs lane problems to stderr too, off the daemon's startup thread.
+    pub fn log_lane_problems(&self) {
         let log = EchoSink::stderr(self.telemetry_sink(), Level::Warn);
         for d in self.model_offer_diagnostics() {
             log.emit(
-                TelemetryEvent::new(
-                    "daemon",
-                    "model_not_offered",
-                    Level::Error,
-                    self.clock.now_ms(),
-                )
-                .attr("message", d.message)
-                .attr("repair", d.repair),
+                TelemetryEvent::new("daemon", &d.code, Level::Error, self.clock.now_ms())
+                    .attr("message", d.message)
+                    .attr("repair", d.repair),
             );
         }
     }

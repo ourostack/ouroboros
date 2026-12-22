@@ -7,7 +7,8 @@ use ouro_core::{
     ToolDescriptor, ToolExecutor, ToolOutcome, Trust, Usage,
 };
 use ouro_daemon::credentials::{
-    CredentialError, CredentialLookup, CredentialManager, CredentialSource, MemoryKeychain,
+    CredentialError, CredentialLookup, CredentialManager, CredentialSource, KeychainBackend,
+    MemoryKeychain, MemoryVaultBackend, VaultSecretBackend,
 };
 use ouro_daemon::{
     Daemon, DaemonError, DaemonTurnRunner, SyntheticModel, TurnRequest, build_lane_executor,
@@ -29,6 +30,34 @@ fn write(root: &Path, rel: &str, text: &str) {
     let path = root.join(rel);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, text).unwrap();
+}
+
+#[test]
+fn cached_or_keychain_only_credentials_are_not_counted_as_vault_copies() {
+    let vault = Arc::new(MemoryVaultBackend::new());
+    let keychain = Arc::new(MemoryKeychain::new());
+    let manager = CredentialManager::new("backup-test", Arc::new(SecretRedactor::new()))
+        .with_keychain(keychain.clone())
+        .with_vault(vault.clone());
+    keychain
+        .set(
+            "ouroboros-v2.backup-test",
+            "providers/anthropic",
+            "synthetic-keychain",
+        )
+        .unwrap();
+    assert!(matches!(
+        manager
+            .resolve("anthropic", &CredentialLookup::default())
+            .unwrap()
+            .source,
+        CredentialSource::Keychain
+    ));
+    assert!(!manager.provider_has_vault_copy("anthropic").unwrap());
+    vault
+        .set_secret("providers/anthropic", "apiKey", "synthetic-vault")
+        .unwrap();
+    assert!(manager.provider_has_vault_copy("anthropic").unwrap());
 }
 
 fn agent(extra: Value) -> Value {
