@@ -27,12 +27,17 @@ use ouro_sense_host::runner::{
 use ouro_sense_host::transcribe::{Transcriber, Unavailable, WhisperCpp};
 use serde_json::{Value, json};
 use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener as SocketListener, UnixStream as SocketStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::thread::JoinHandle;
+// Windows has AF_UNIX sockets since Windows 10 1803; std has them only on Unix.
+#[cfg(windows)]
+use uds_windows::{UnixListener as SocketListener, UnixStream as SocketStream};
 
 /// Implements `ouro_sense_host::runner::TurnRunner` directly against `Daemon`'s unified turn
 /// loop without double-journaling inbound or turn-attempt records.
@@ -453,16 +458,57 @@ pub fn host_config_from_daemon(daemon: &Daemon, extra_bindings: Vec<SenseBinding
 }
 
 /// How often the accept loop checks for `stop()` while no sense is connecting.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const ACCEPT_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 
-/// Unix domain socket listener bridging out-of-process sense plugins into `ouro_sense_host::Host`.
+/// Whether `meta` is a socket file a crashed daemon may have left behind.
+#[cfg(unix)]
+fn is_socket_file(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    meta.file_type().is_socket()
+}
+
+/// Whether `meta` is a socket file a crashed daemon may have left behind. Windows keeps an
+/// AF_UNIX socket file as a reparse point; an ordinary file there is someone else's.
+#[cfg(windows)]
+fn is_socket_file(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+/// Lets only the owner connect (`0600`). Windows has no mode bits: there the socket file keeps
+/// the ACL it inherits from the bundle's `state` folder.
+#[cfg(unix)]
+fn restrict_to_owner(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(windows)]
+fn restrict_to_owner(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// A Windows older than 10 1803 has no AF_UNIX (`WSAEAFNOSUPPORT`); `up` then runs without the
+/// sense socket, as it did before Windows had one.
+#[cfg(any(unix, windows))]
+fn no_af_unix_is_unsupported(e: std::io::Error) -> std::io::Error {
+    const WSAEAFNOSUPPORT: i32 = 10047;
+    if cfg!(windows) && e.raw_os_error() == Some(WSAEAFNOSUPPORT) {
+        return std::io::Error::new(std::io::ErrorKind::Unsupported, e);
+    }
+    e
+}
+
+/// Unix domain socket listener bridging out-of-process sense plugins into `ouro_sense_host::Host`
+/// (an AF_UNIX socket file on Windows too).
 pub struct SenseSocketServer {
     path: PathBuf,
     host: Arc<Host>,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     stop: Arc<AtomicBool>,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     thread: Option<JoinHandle<()>>,
 }
 
@@ -471,11 +517,9 @@ impl SenseSocketServer {
     /// file left by a crashed process, and spawns a background accept thread that hands each
     /// connection to `host.serve_connection`.
     pub fn bind(path: impl AsRef<Path>, host: Arc<Host>) -> std::io::Result<Self> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             use ouro_sense_sdk::transport::Connection;
-            use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-            use std::os::unix::net::{UnixListener, UnixStream};
 
             let path = path.as_ref().to_path_buf();
             if let Some(parent) = path.parent()
@@ -484,13 +528,13 @@ impl SenseSocketServer {
                 std::fs::create_dir_all(parent)?;
             }
             if let Ok(meta) = std::fs::symlink_metadata(&path) {
-                if !meta.file_type().is_socket() {
+                if !is_socket_file(&meta) {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::AlreadyExists,
                         format!("refusing to replace non-socket path `{}`", path.display()),
                     ));
                 }
-                match UnixStream::connect(&path) {
+                match SocketStream::connect(&path) {
                     Ok(_) => {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::AddrInUse,
@@ -508,8 +552,8 @@ impl SenseSocketServer {
                     Err(e) => return Err(e),
                 }
             }
-            let listener = UnixListener::bind(&path)?;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+            let listener = SocketListener::bind(&path).map_err(no_af_unix_is_unsupported)?;
+            restrict_to_owner(&path)?;
 
             // Accept without blocking and check `stop` between tries: `stop()` must not depend on
             // the socket file still existing, since nothing else can wake a blocked `accept`.
@@ -554,12 +598,12 @@ impl SenseSocketServer {
                 thread: Some(thread),
             })
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (path.as_ref(), host);
             Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
-                "unix domain sense sockets are only supported on Unix platforms",
+                "sense sockets need Unix or Windows",
             ))
         }
     }
@@ -573,7 +617,7 @@ impl SenseSocketServer {
     }
 
     pub fn stop(&mut self) {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             self.stop.store(true, Ordering::SeqCst);
             if let Some(t) = self.thread.take() {

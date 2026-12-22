@@ -1,0 +1,1 @@
+- On Windows 10 1803 and later, `ouro-v2 up` serves its sense socket at `<bundle>\state\sense.sock`, so a sense started with `--sense-socket <that path>` connects to the daemon. Before, no out-of-process sense could reach a Windows daemon. A pipe name passed to `--sense-socket` still opens `\\.\pipe\<name>`, and a whole `\\.\pipe\<name>` path now opens that pipe too.

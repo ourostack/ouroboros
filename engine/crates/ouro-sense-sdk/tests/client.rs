@@ -527,3 +527,21 @@ fn immediate_shutdown_racing_mock_host_handshake_completes_promptly() {
         stopper.join().unwrap();
     }
 }
+
+#[test]
+fn a_windows_sense_socket_on_a_drive_is_a_file_and_anything_else_is_a_pipe() {
+    use ouro_sense_sdk::transport::WindowsSenseSocket as Socket;
+    use ouro_sense_sdk::transport::WindowsSenseSocket::{File, Pipe};
+    for path in [
+        r"C:\Users\agent\slugger.ouro\state\sense.sock",
+        "d:/bundle/state/sense.sock",
+    ] {
+        assert_eq!(Socket::parse(path), File(path.into()));
+    }
+    for pipe in [r"\\.\pipe\ouro-sense", r"\\.\PIPE\ouro-sense"] {
+        assert_eq!(Socket::parse(pipe), Pipe(pipe.into()));
+    }
+    for name in ["ouro-sense", "sense.sock", "C:", r"C:\", ""] {
+        assert_eq!(Socket::parse(name), Pipe(format!(r"\\.\pipe\{name}")));
+    }
+}

@@ -30,6 +30,9 @@ tempfile.workspace = true
 ureq.workspace = true
 zeroize.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+uds_windows.workspace = true
+
 [dev-dependencies]
 rusqlite.workspace = true
 

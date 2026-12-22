@@ -1,5 +1,6 @@
 //! Newline-delimited framing and the transports a Sense Protocol connection can ride:
-//! Unix domain socket, Windows named pipe (client side), stdio, and an in-memory duplex.
+//! Unix domain socket (an AF_UNIX socket file on Windows too), Windows named pipe (client side),
+//! stdio, and an in-memory duplex.
 
 use crate::protocol::{Frame, FrameError};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -182,11 +183,58 @@ pub fn unix_connector(path: std::path::PathBuf) -> impl Connector {
     }
 }
 
-/// Client side of a Windows named pipe (`\\.\pipe\<name>`); a pipe opens like a file.
+/// What a Windows `--sense-socket` value names. Both a pipe path and a socket file path are
+/// absolute, so they are told apart by form: `\\.\pipe\…` is a pipe, a drive path is a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WindowsSenseSocket {
+    /// A named pipe, as its full `\\.\pipe\<name>` path: given whole, or a bare name.
+    Pipe(String),
+    /// An AF_UNIX socket file on a drive (`C:\…\sense.sock`), the form the daemon serves.
+    File(String),
+}
+
+impl WindowsSenseSocket {
+    pub fn parse(value: &str) -> Self {
+        const PIPES: &str = r"\\.\pipe\";
+        let b = value.as_bytes();
+        let pipe = value
+            .get(..PIPES.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(PIPES));
+        let drive = b.len() > 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && matches!(b[2], b'\\' | b'/');
+        if pipe {
+            Self::Pipe(value.to_string())
+        } else if drive {
+            Self::File(value.to_string())
+        } else {
+            Self::Pipe(format!("{PIPES}{value}"))
+        }
+    }
+}
+
+/// Client side of a Windows named pipe (`\\.\pipe\<name>`); a pipe opens like a file. A socket
+/// file on a drive ([`WindowsSenseSocket::File`]) reaches the daemon's AF_UNIX sense socket
+/// instead.
 #[cfg(windows)]
 pub fn pipe_connector(name: String) -> impl Connector {
     move || -> io::Result<Connection> {
-        let path = format!(r"\\.\pipe\{name}");
+        let path = match WindowsSenseSocket::parse(&name) {
+            WindowsSenseSocket::File(path) => {
+                let stream = uds_windows::UnixStream::connect(path)?;
+                let reader = stream.try_clone()?;
+                let closer = stream.try_clone()?;
+                return Ok(Connection {
+                    reader: Box::new(reader),
+                    writer: Box::new(stream),
+                    closer: Arc::new(move || {
+                        let _ = closer.shutdown(std::net::Shutdown::Both);
+                    }),
+                });
+            }
+            WindowsSenseSocket::Pipe(path) => path,
+        };
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
