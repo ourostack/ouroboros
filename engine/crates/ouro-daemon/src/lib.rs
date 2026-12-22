@@ -13,6 +13,7 @@ pub mod heart;
 pub mod installation;
 pub mod local_time;
 pub mod mcp_bridge;
+pub mod models;
 pub mod nerves;
 pub mod proprioception;
 pub mod providers;
@@ -2750,6 +2751,66 @@ impl Daemon {
             transport,
             self.clock(),
             &self.redactor(),
+        )
+    }
+
+    /// What each provider the lanes use lists for this agent's own credential
+    /// ([`providers::provider_offer`]), in lane order. The synthetic provider lists nothing.
+    pub fn provider_offers(
+        &self,
+    ) -> Vec<(
+        String,
+        std::result::Result<providers::ProviderOffer, String>,
+    )> {
+        let ctx = ouro_providers::BuildContext {
+            transport: Arc::new(UreqTransport::new(&TransportConfig {
+                connect_timeout_ms: 5_000,
+                read_timeout_ms: 30_000,
+                ..TransportConfig::default()
+            })),
+            clock: self.clock(),
+            sink: Arc::new(ouro_core::telemetry::NullSink),
+        };
+        let agent = &self.bundle().agent;
+        let mut out: Vec<(
+            String,
+            std::result::Result<providers::ProviderOffer, String>,
+        )> = Vec::new();
+        for lane in [LaneName::Outward, LaneName::Inner] {
+            let Some(provider) = agent.lane(lane).provider.clone() else {
+                continue;
+            };
+            if provider == SYNTHETIC_PROVIDER || out.iter().any(|(p, _)| *p == provider) {
+                continue;
+            }
+            let offer =
+                providers::provider_offer(&provider, &self.credentials, &ctx, &self.redactor());
+            out.push((provider, offer));
+        }
+        out
+    }
+
+    /// Moves lanes onto a new model once it answers a test request on each
+    /// ([`models::switch_lanes`]). A running daemon picks the edit up from its next turn.
+    pub fn switch_lanes(
+        &self,
+        switch: &models::Switch,
+    ) -> std::result::Result<Vec<models::Moved>, models::SwitchError> {
+        let transport = Arc::new(UreqTransport::new(&TransportConfig {
+            connect_timeout_ms: 5_000,
+            // 120 s: Copilot agent 12-22, a test request with high effort can think for a minute; guess, not measured
+            read_timeout_ms: 120_000,
+            ..TransportConfig::default()
+        }));
+        models::switch_lanes(
+            self.bundle().root(),
+            &self.bundle().agent,
+            switch,
+            &self.credentials,
+            transport,
+            self.clock(),
+            &self.redactor(),
+            self.telemetry_sink().as_ref(),
         )
     }
 

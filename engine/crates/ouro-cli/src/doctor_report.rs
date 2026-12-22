@@ -1194,7 +1194,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
                 ok: false,
                 says: format!("the {l} lane names no provider and model, so turns can't run"),
                 fix: Some(format!(
-                    "run `ouro-v2 use --lane {l} --provider <p> --model <m>`"
+                    "run `ouro-v2 models --use <model> --lane {l} --provider <provider>`"
                 )),
                 actor: Some("agent-runnable".into()),
                 ..Line::default()

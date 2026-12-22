@@ -395,7 +395,7 @@ pub fn model_offer_diagnostics(
                 (
                     "model",
                     format!(
-                        "pick a model it offers (`ouro use --agent {} --lane {lane} --provider {provider} --model <model>`)",
+                        "pick a model it offers (`ouro-v2 models --agent {} --use <model> --lane {lane}` lists them and moves the lane)",
                         agent.name
                     ),
                 )
@@ -471,7 +471,6 @@ pub fn probe_lane_models(
             let answered = seen
                 .entry((provider.clone(), model.clone()))
                 .or_insert_with(|| {
-                    let began = clock.now_ms();
                     let executor = build_one(&provider, creds, &CredentialLookup::default(), &ctx)
                         .map_err(|e| redactor.redact(&e.to_string()))?;
                     let mut request = ModelRequest::new(
@@ -480,11 +479,7 @@ pub fn probe_lane_models(
                         vec![ouro_core::Message::user_text("Reply with the word OK.")],
                     );
                     request.max_tokens = 16;
-                    executor
-                        .complete(&request, &CancelToken::new())
-                        .and_then(ouro_core::collect_response)
-                        .map_err(|e| redactor.redact(&e.to_string()))?;
-                    Ok(clock.now_ms().saturating_sub(began))
+                    ask_once(executor.as_ref(), &request, clock.as_ref(), redactor)
                 })
                 .clone();
             out.push(LaneProbe {
@@ -499,7 +494,91 @@ pub fn probe_lane_models(
     out
 }
 
-/// A [`LaneProbe`] that didn't answer, as an error finding (`lane_model_unanswered`).
+/// Sends `request` once and reads the whole answer: how long it took, or the provider's own
+/// error with secrets redacted.
+fn ask_once(
+    executor: &dyn ModelExecutor,
+    request: &ModelRequest,
+    clock: &dyn Clock,
+    redactor: &ouro_core::redact::SecretRedactor,
+) -> std::result::Result<u64, String> {
+    let began = clock.now_ms();
+    executor
+        .complete(request, &CancelToken::new())
+        .and_then(ouro_core::collect_response)
+        .map_err(|e| redactor.redact(&e.to_string()))?;
+    Ok(clock.now_ms().saturating_sub(began))
+}
+
+/// Asks `provider`'s `model` one short question with `lane`'s effort and thinking settings, on
+/// the agent's stored credential and with no fallback, so only that model can answer. How long
+/// it took, or the exact error.
+pub fn test_model(
+    agent: &AgentConfig,
+    lane: LaneName,
+    provider: &str,
+    model: &str,
+    creds: &CredentialManager,
+    ctx: &BuildContext,
+    redactor: &ouro_core::redact::SecretRedactor,
+) -> std::result::Result<u64, String> {
+    let executor = build_one(provider, creds, &CredentialLookup::default(), ctx)
+        .map_err(|e| redactor.redact(&e.to_string()))?;
+    let settings = agent.lane(lane);
+    let mut request = ModelRequest::new(
+        lane.as_str(),
+        model,
+        vec![ouro_core::Message::user_text("Reply with the word OK.")],
+    );
+    // 4096 tokens: Copilot agent 12-22, room for a high effort's thinking before a one-word answer; guess, not measured
+    request.max_tokens = settings.max_tokens.unwrap_or(4096).min(4096);
+    request.effort = settings.effort;
+    request.thinking = settings.thinking.clone();
+    ask_once(executor.as_ref(), &request, ctx.clock.as_ref(), redactor)
+}
+
+/// The models a provider lists for this agent's own credential, with what the listing says of
+/// each (window, effort) and what came from the static table instead.
+#[derive(Debug, Clone)]
+pub struct ProviderOffer {
+    pub provider: String,
+    pub url: String,
+    pub models: Vec<ouro_providers::ModelInfo>,
+}
+
+/// Asks `provider`'s live `/models` with the agent's stored credential.
+pub fn provider_offer(
+    provider: &str,
+    creds: &CredentialManager,
+    ctx: &BuildContext,
+    redactor: &ouro_core::redact::SecretRedactor,
+) -> std::result::Result<ProviderOffer, String> {
+    let secret = creds
+        .resolve(provider, &CredentialLookup::default())
+        .map_err(|error| match error {
+            CredentialError::Missing { .. } => format!("no `{provider}` credential is stored"),
+            CredentialError::Backend { .. } => {
+                format!("the stored `{provider}` credential could not be read")
+            }
+            CredentialError::Invalid { .. } => {
+                format!("the stored `{provider}` credential is invalid")
+            }
+        })?;
+    let settings = provider_settings(provider, secret.secret.as_str())
+        .map_err(|e| redactor.redact(&e.to_string()))?;
+    if let ProviderSettings::Copilot(ref cfg) = settings {
+        creds.register_redaction(cfg.credential_token());
+    }
+    let catalog = model_catalog(settings, ctx).map_err(|e| redactor.redact(&e.to_string()))?;
+    let (url, _) = catalog
+        .offered()
+        .map_err(|e| redactor.redact(&e.to_string()))?;
+    Ok(ProviderOffer {
+        provider: provider.to_string(),
+        url,
+        models: catalog.list(),
+    })
+}
 pub fn lane_probe_diagnostic(p: &LaneProbe) -> Option<Diagnostic> {
     let why = p.answered.as_ref().err()?;
     let which = if p.fallback {
@@ -516,7 +595,7 @@ pub fn lane_probe_diagnostic(p: &LaneProbe) -> Option<Diagnostic> {
         ),
         RepairActor::AgentRunnable,
         format!(
-            "check the `{}` credential (`ouro-v2 provider refresh`) and the provider's status; if the model is gone, pick another with `ouro-v2 use --lane {} --provider {} --model <model>`",
+            "check the `{}` credential (`ouro-v2 provider refresh`) and the provider's status; if the model is gone, pick another with `ouro-v2 models --use <model> --lane {} --provider {}`",
             p.provider, p.lane, p.provider
         ),
     ))

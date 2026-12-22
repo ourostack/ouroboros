@@ -24,6 +24,7 @@ mod doctor_tell;
 mod launchd_check;
 mod memory;
 mod memory_cli;
+mod models_cli;
 mod restart_cli;
 mod serve;
 mod serve_v1;
@@ -400,6 +401,44 @@ const COMMANDS: &[Command] = &[
         ],
         refusals: &["bundle_unreadable", "credential_error"],
         example: "ouro-v2 auth --provider anthropic --check --json",
+    },
+    Command {
+        name: "models",
+        aliases: &[],
+        summary: "List the models this agent's own credential can use and which are newer than its lanes; --use <model> moves lanes onto one after it answers a test request on each, and leaves agent.json as it was when it doesn't. A running daemon uses the new model from its next turn",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        args: &[],
+        flags: &[
+            BUNDLE,
+            AGENT,
+            Flag::str_opt(
+                "use",
+                "Model to move onto, as the provider lists it (e.g. claude-opus-5.7); tested before agent.json changes",
+            )
+            .shown_as("model"),
+            Flag::enum_opt(
+                "lane",
+                &["outward", "inner", "both"],
+                "With --use: which lane moves (default: each lane on an earlier release of the same model line)",
+            ),
+            Flag::str_opt(
+                "provider",
+                "With --use: the provider to move onto (default: the moving lane's own)",
+            ),
+        ],
+        refusals: &[
+            "bundle_unreadable",
+            "models_unavailable",
+            "lane_ambiguous",
+            "provider_missing",
+            "model_not_offered",
+            "model_test_failed",
+            "agent_json_changed",
+            "agent_json_write_failed",
+        ],
+        example: "ouro-v2 models --agent me --use claude-opus-5.7 --json",
     },
     Command {
         name: "bundle inspect",
@@ -3561,6 +3600,7 @@ fn execute(
             }
         }
         "auth" => run_auth(p, &daemon, stdin),
+        "models" => models_cli::run(p, &daemon),
         "bundle inspect" => {
             let data = daemon.inspect();
             let text = format!("bundle {agent}");
