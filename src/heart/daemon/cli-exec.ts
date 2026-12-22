@@ -2456,12 +2456,15 @@ function rejectGeneratedVaultUnlockSecret(action: "create" | "replace" | "recove
   throw new Error(`vault ${action} no longer supports --generate-unlock-secret. Re-run without that flag and enter a human-chosen unlock secret; Ouro will not print vault unlock secrets.`)
 }
 
-/** Keeps the unlock secret of a vault made a moment ago. When that fails the vault is still there, so making it again is the wrong next step. */
-function saveNewVaultUnlockSecret(...[config, secret, deps]: Parameters<typeof storeVaultUnlockSecret>): ReturnType<typeof storeVaultUnlockSecret> {
+/** Saves a vault's unlock secret. When that fails for a vault made a moment ago (`created`) the vault is still there, so making it again is the wrong next step. */
+function saveVaultUnlockSecret(created: boolean, ...[config, secret, deps]: Parameters<typeof storeVaultUnlockSecret>): ReturnType<typeof storeVaultUnlockSecret> {
   try {
     return storeVaultUnlockSecret(config, secret, deps)
   } catch (error) {
-    throw Object.assign(new Error(`The vault was created, but its unlock secret was not saved on this computer. Next, run \`ouro vault unlock --agent ${config.agentName}\` with the secret you just chose, not this command again. ${(error as Error).message}`), { code: (error as { code?: string }).code })
+    const { code, message } = error as { code?: string; message: string }
+    const failed = new Error(created ? `The vault was created, but its unlock secret was not saved on this computer. Next, run \`ouro vault unlock --agent ${config.agentName}\` with the secret you just chose, not this command again. ${message}` : message)
+    // The refusal the vault cards name keeps its code; anything else, such as a file error, is a failure without one.
+    throw code === "keychain-refused" ? Object.assign(failed, { code }) : failed
   }
 }
 
@@ -2503,7 +2506,7 @@ async function createRepairVaultForAgent(input: {
     "saving local unlock",
     () => {
       writeAgentVaultConfig(input.agentName, input.configPath, input.config, { email: input.email, serverUrl: input.serverUrl })
-      return saveNewVaultUnlockSecret({
+      return saveVaultUnlockSecret(true, {
         agentName: input.agentName,
         email: input.email,
         serverUrl: input.serverUrl,
@@ -2546,7 +2549,7 @@ async function executeVaultUnlock(
     store = await runCommandProgressPhase(
       progress,
       "saving local unlock",
-      () => storeVaultUnlockSecret({
+      () => saveVaultUnlockSecret(false, {
         agentName: command.agent,
         email: vault.email,
         serverUrl: vault.serverUrl,
@@ -2633,7 +2636,7 @@ async function executeVaultCreate(
       "saving local unlock",
       () => {
         writeAgentVaultConfig(command.agent, configPath, config, { email, serverUrl })
-        return saveNewVaultUnlockSecret({
+        return saveVaultUnlockSecret(true, {
           agentName: command.agent,
           email,
           serverUrl,
