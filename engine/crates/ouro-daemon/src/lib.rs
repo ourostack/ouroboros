@@ -3715,6 +3715,19 @@ impl Daemon {
         }
     }
 
+    /// Leaves what `turn` said and did for the next turn on `session`, as its save was refused.
+    fn keep_unsaved(&self, arc: &ArcStore, session: &str, turn: &[Message]) {
+        let now = self.clock.now_ms();
+        let root = self.bundle().root();
+        if let Err(error) = outbound_record::keep_unsaved(root, arc, session, turn, now) {
+            self.sink.emit(
+                TelemetryEvent::new("daemon", "outbound_record_failed", Level::Warn, now)
+                    .attr("session_id", session)
+                    .attr("error", error),
+            );
+        }
+    }
+
     /// Appends proactive sends that waited for `session` while a turn held it. The caller holds
     /// the session's lock. Never fails a turn: a record that can't be written keeps waiting for
     /// the next turn boundary, and the failure is reported as `outbound_record_failed`.
@@ -5006,7 +5019,12 @@ impl Daemon {
         let outcome =
             outcome.map_err(|e| self.name_refused_item(&req.session, e, &looped, before))?;
         let saved = stored(looped.saved(&history));
-        let new_gen = self.save_history_cas(&req.session, &saved, history_gen.get())?;
+        let new_gen = self
+            .save_history_cas(&req.session, &saved, history_gen.get())
+            .inspect_err(|_| {
+                let turn = history.get(own - trim.messages_dropped..);
+                self.keep_unsaved(&shared.arc, &req.session, turn.unwrap_or_default());
+            })?;
         history_gen.set(new_gen);
         self.view(req, &shared.arc, &req.session)
             .saved(self.clock.now_ms());
@@ -6070,6 +6088,10 @@ mod approval_durability_tests {
             "stale ordinary save conflict must emit daemon.history_save_stale_conflict telemetry"
         );
         assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert!(
+            !outbound_record::has_pending_records(&root, session).unwrap(),
+            "the history that won already holds the refused turn's one call"
+        );
 
         let shared_a = daemon_a.ensure_state().unwrap();
         let stored = shared_a

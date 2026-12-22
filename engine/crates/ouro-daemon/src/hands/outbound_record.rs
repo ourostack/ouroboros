@@ -30,6 +30,7 @@
 //! `steer_session`'s guidance to another session takes the same path as a [`OutboundRecorder::note`]:
 //! a running turn is handed it, and what no turn took is in the session's history for its next one.
 
+use crate::heart::scheduler::truncate_summary;
 use crate::{
     SessionLocks, load_session_history_authoritative, lock_for_session, sanitize,
     session_history_path, write_session_history_raw,
@@ -456,6 +457,61 @@ fn write_pending(bundle_root: &Path, pending: &PendingRecord) -> Result<(), Stri
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, text).map_err(fail)?;
     std::fs::rename(&tmp, &path).map_err(fail)
+}
+
+/// Tells `session`'s next turn what `turn`, whose history save was refused, said and did, so it
+/// neither repeats that nor is surprised by an answer to it. Steps the history already holds are
+/// left out.
+pub(crate) fn keep_unsaved(
+    bundle_root: &Path,
+    arc: &ArcStore,
+    session: &str,
+    turn: &[Message],
+    now_ms: u64,
+) -> Result<(), String> {
+    let path = session_history_path(bundle_root, session);
+    let held = load_session_history_authoritative(arc, session, &path)?.messages;
+    let mut lines = Vec::new();
+    for message in turn
+        .iter()
+        .filter(|m| m.role == Role::Assistant && !held.contains(m))
+    {
+        for block in &message.content {
+            match block {
+                ContentBlock::Text { text, .. } if !text.trim().is_empty() => {
+                    lines.push(format!("- you wrote: {}", text.trim()));
+                }
+                ContentBlock::ToolUse { name, input, .. } => {
+                    let input = truncate_summary(&input.to_string());
+                    lines.push(format!("- you called {name}: {input}"));
+                }
+                _ => {}
+            }
+        }
+    }
+    if lines.is_empty() {
+        return Ok(());
+    }
+    let at = crate::format_utc_iso8601(now_ms);
+    let text = neutralize_turn_context_tags(&format!(
+        "[an earlier turn here ended at {at}, but its history could not be saved. People may \
+         have seen what it wrote, and its calls may have taken effect: check before you repeat \
+         any of it]\n{}",
+        lines.join("\n")
+    ))
+    .into_owned();
+    write_pending(
+        bundle_root,
+        &PendingRecord {
+            session: session.to_string(),
+            delivery_id: format!("unsaved:{}", random_hex(&OsRng, 8)),
+            via: String::new(),
+            guidance: Some(text.clone()),
+            text,
+            sent_at_ms: now_ms,
+            note: true,
+        },
+    )
 }
 
 /// Returns `true` when at least one pending outbound record file exists for `session`.
