@@ -1,1 +1,3 @@
 `ouro-v2 doctor --probe` now goes red when an agent's Ouro vault unlock is kept only in this machine's login keychain, or only on this machine. It names the exact secret, for example "Slugger's Ouro vault unlock (slugger@ouro.bot at https://vault.ouro.bot)", never "the Mac password". It also says how to add the copy that is missing. A login keychain that macOS sets aside no longer silently strands the agent's vault.
+
+The v2 A2A sense now publishes the agent's own DID at `<bundle>/a2a/public-identity.json` each time it starts, and replaces a stale one after a re-key. A buddy holding the agent's vault escrow reads the DID there over ssh on the agent's own host, never from a message or the live agent card.
