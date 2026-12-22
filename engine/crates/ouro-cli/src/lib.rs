@@ -1858,6 +1858,8 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         daemon.log_unread_agent_json_keys();
         let checking = Arc::clone(&daemon);
         std::thread::spawn(move || checking.log_lane_problems());
+        let watching = Arc::downgrade(&daemon);
+        std::thread::spawn(move || Daemon::watch_for_newer_models(watching));
         let sense_host = build_sense_host(Arc::clone(&daemon), Arc::clone(&model), lane, vec![])
             .ok()
             .map(Arc::new);
