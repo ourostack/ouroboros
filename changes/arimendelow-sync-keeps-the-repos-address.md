@@ -1,0 +1,1 @@
+Bundle sync no longer commits as `<agent>@ouro.local` when the bundle's repository has no `user.email`: it uses the address on the remote's last commit. A work remote that only takes work addresses refused those commits, so nothing was pushed.
