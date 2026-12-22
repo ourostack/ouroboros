@@ -1,4 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! How replies read on a phone, what a tapback keeps about the message it reacted to, and that
 //! the typing indicator never outlives the work it shows.
 

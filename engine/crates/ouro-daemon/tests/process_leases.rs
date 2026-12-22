@@ -4,8 +4,6 @@
 //!
 //! The sibling daemon is a real second process: this test binary, run again on its own helper.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use ouro_arc::ArcStore;
 use ouro_core::{
     CancelToken, ContentBlock, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream,
@@ -190,7 +188,7 @@ fn helper(test_name: &str) -> Command {
         .args([
             "--ignored",
             "--exact",
-            test_name,
+            &format!("process_leases::{test_name}"),
             "--nocapture",
             "--test-threads=1",
         ])

@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 //! An MCP server that stops is reaped, restarted under the restart policy and reported
 //! truthfully. Each test runs a small stdio MCP server (this test binary, re-entered as
 //! `mock_mcp_server`) that fails in the way its `MOCK_MODE` says, and logs every start and
@@ -64,7 +62,12 @@ fn mock_mcp_server() {
         if (mode == "stall" || mode == "launcher") && method == "tools/list" {
             eprintln!("private-stderr");
             let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--ignored", "--exact", "mock_mcp_server", "--nocapture"])
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "mcp_resilience::mock_mcp_server",
+                    "--nocapture",
+                ])
                 .env("MOCK_MODE", "leaf")
                 .spawn()
                 .unwrap();
@@ -191,7 +194,7 @@ fn mock_entry(name: &str, dir: &Path, mode: &str) -> McpServerEntry {
             args: [
                 "--ignored",
                 "--exact",
-                "mock_mcp_server",
+                "mcp_resilience::mock_mcp_server",
                 "--nocapture",
                 "--test-threads=1",
             ]

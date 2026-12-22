@@ -1,4 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! Continuity and honest cancellation over a live loopback connection, with `MockHost`
 //! standing in for the Ouroboros host: a restart keeps every session and chat URI bound to
 //! the same conversation, and a client's cancel stops the host's turn. Synthetic data only.

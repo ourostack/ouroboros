@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+autotests = false
 build = "../../build-commit.rs"
 
 [lib]
@@ -33,3 +34,7 @@ tiny_http = "0.12"
 
 [lints]
 workspace = true
+
+[[test]]
+name = "ouro-cli"
+path = "tests/main.rs"

@@ -1,5 +1,4 @@
 #![cfg(unix)]
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! `shell.ownerExecution` in `agent.json` reaches the shell of the owner's turns through the
 //! daemon, and only theirs.
 

@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use ouro_core::policy::ApprovalAnswer;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::MemorySink;

@@ -1,4 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! `ouro-v2 memory search`, `obligations` and `sessions`, end to end over synthetic
 //! bundles: what each prints as text and as `outcome/1` JSON, how each refuses, and that a secret
 //! in a memory, a promise, a conversation or a typed word never reaches the output.

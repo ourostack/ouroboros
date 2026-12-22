@@ -2,8 +2,6 @@
 //! gets the host's staged copy; the receipt lists each file; and the conversation's history
 //! names them without holding them.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use ouro_core::{ModelExecutor, Trust};
 use ouro_daemon::{Daemon, SyntheticModel, TurnRequest, build_sense_host, ensure_sense_token};
 use ouro_mind::LaneName;

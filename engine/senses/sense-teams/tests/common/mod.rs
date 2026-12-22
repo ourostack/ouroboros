@@ -1,6 +1,3 @@
-#![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-//! Shared test fixtures: a throwaway RSA key, a token signer and a fake Bot Framework service.
-
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rsa::traits::PublicKeyParts;
@@ -99,7 +96,7 @@ struct Scripted {
     body: Option<String>,
 }
 
-type ServedFiles = Arc<Mutex<HashMap<String, (Vec<u8>, Option<String>)>>>;
+type ServedFiles = Arc<Mutex<HashMap<String, Vec<u8>>>>;
 
 /// Fake Bot Framework connector plus static file host, on a loopback port.
 pub struct Fake {
@@ -158,15 +155,7 @@ impl Fake {
                     }
                     let found = f.lock().unwrap().get(&path).cloned();
                     let _ = match found {
-                        Some((bytes, ct)) => {
-                            let mut resp = Response::from_data(bytes);
-                            if let Some(ct) = ct
-                                && let Ok(h) = Header::from_bytes("Content-Type", ct)
-                            {
-                                resp = resp.with_header(h);
-                            }
-                            req.respond(resp)
-                        }
+                        Some(bytes) => req.respond(Response::from_data(bytes)),
                         None => req.respond(Response::from_string("").with_status_code(404)),
                     };
                     continue;
@@ -235,14 +224,7 @@ impl Fake {
         self.files
             .lock()
             .unwrap()
-            .insert(path.into(), (bytes.to_vec(), None));
-    }
-
-    pub fn serve_file_with_ct(&self, path: &str, bytes: &[u8], content_type: &str) {
-        self.files
-            .lock()
-            .unwrap()
-            .insert(path.into(), (bytes.to_vec(), Some(content_type.into())));
+            .insert(path.into(), bytes.to_vec());
     }
 
     pub fn posts(&self) -> Vec<Req> {

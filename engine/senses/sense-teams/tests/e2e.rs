@@ -1,7 +1,4 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod common;
-
-use common::*;
+use crate::common::*;
 use ouro_sense_sdk::telemetry::{Level, NullSink};
 use ouro_sense_sdk::testing::MockHost;
 use ouro_sense_sdk::{

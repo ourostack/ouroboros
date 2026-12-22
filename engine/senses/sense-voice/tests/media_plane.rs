@@ -1,10 +1,8 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! The live media plane end to end: a fake Twilio dials in over `/media-stream`, the sense
 //! bridges the call to a fake OpenAI Realtime server, and the host (MockHost) hears the caller
 //! and speaks through the model. Hang-up and transfer reach a fake Twilio REST API.
 
-mod support;
-
+use crate::support::{recv_response, voiced_frames, wait_until};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use ouro_sense_sdk::testing::MockHost;
@@ -29,7 +27,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use support::{recv_response, voiced_frames, wait_until};
 use tungstenite::protocol::Role;
 use tungstenite::{Message, WebSocket};
 
@@ -435,7 +432,7 @@ fn stream(listen: SocketAddr, call_sid: &str, twiml: &str) -> TwilioPeer {
     let mut peer = TwilioPeer::connect(listen);
     peer.send(&json!({"event": "start", "start": {
         "callSid": call_sid, "streamSid": "MZ1",
-        "customParameters": {"OuroToken": support::twiml_token(twiml)}
+        "customParameters": {"OuroToken": crate::support::twiml_token(twiml)}
     }}));
     peer
 }

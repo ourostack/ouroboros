@@ -1,5 +1,4 @@
 #![cfg(unix)]
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! Owner-machine execution: the few Seatbelt rules a bundle can grant its owner's commands
 //! (process list, the owner's `PATH`, reads anywhere), pinned exactly, plus real-host runs on
 //! macOS proving each grant works and that writes and signals stay confined. The plan checks run

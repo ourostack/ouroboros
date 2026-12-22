@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use ouro_core::{ToolCall, ToolContext, ToolExecutor, Trust};
 use ouro_hands::skills::{
     SkillRegistry, SkillTools, Source, load_bundle_skills_lenient, parse_legacy_skill,

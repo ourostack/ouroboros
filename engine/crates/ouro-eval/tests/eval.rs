@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use ouro_arc::ArcStore;
 use ouro_eval::bench::{parse_linux_vm_rss_bytes, read_process_rss_bytes};
 use ouro_eval::evals::{

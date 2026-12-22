@@ -1,4 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! The same agent on two machines at once, each with its own bundle folder and store, sharing
 //! only the bundle's git remote. Whatever starts, stops or sleeps, each piece of work is done
 //! once.
@@ -602,7 +601,12 @@ fn mock_mcp_server() {
 }
 
 fn slow_mcp(root: &Path, limit: Duration) -> McpClientTools {
-    let args = ["--ignored", "--exact", "mock_mcp_server", "--nocapture"];
+    let args = [
+        "--ignored",
+        "--exact",
+        "copies::mock_mcp_server",
+        "--nocapture",
+    ];
     let go = root.join("go").to_string_lossy().into_owned();
     let server = McpServerEntry {
         name: "slow".into(),

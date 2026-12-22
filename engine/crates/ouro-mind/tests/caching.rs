@@ -1,9 +1,6 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! The cache-friendly prompt layout: each turn resends the earlier turns byte for byte.
 
-mod common;
-
-use common::*;
+use crate::common::*;
 use ouro_core::{
     CompactionKind, ContentBlock, Message, SystemBlock, ToolDescriptor,
     apply_conversation_cache_checkpoint,

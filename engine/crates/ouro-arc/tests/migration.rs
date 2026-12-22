@@ -1,8 +1,4 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
-mod common;
-
-use common::{bundle, store_in, synthetic_v1, tree, write, write_json};
+use crate::common::{bundle, store_in, synthetic_v1, tree, write, write_json};
 use ouro_arc::*;
 use serde_json::{Value, json};
 

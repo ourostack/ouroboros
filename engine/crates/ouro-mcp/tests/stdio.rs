@@ -1,8 +1,4 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
-mod common;
-
-use common::{TestBackend, server};
+use crate::common::{TestBackend, server};
 use ouro_mcp::{
     Client, ClientOptions, DefaultHandler, McpServerConfig, NoSecrets, RestartBudget,
     StdioTransport, connect_with_restarts, serve_stdio,
@@ -23,7 +19,7 @@ fn child_args() -> Vec<String> {
     [
         "--ignored",
         "--exact",
-        "serve_child",
+        "stdio::serve_child",
         "--nocapture",
         "--test-threads=1",
     ]

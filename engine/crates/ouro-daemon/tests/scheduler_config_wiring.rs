@@ -1,8 +1,6 @@
 //! `agent.json`'s `scheduler` block: the one setting it takes, and the warning for each entry it
 //! can't use, quiet hours from an older build among them.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use ouro_mind::diagnostics::codes;
 use ouro_mind::{Bundle, SchedulerSettings};
 use serde_json::{Value, json};

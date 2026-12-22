@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 //! A history holding whitespace-only text (a silent turn stored as "\n", an empty assistant
 //! message) must still serialize to a request every provider accepts: Anthropic answers a
 //! blank text block with HTTP 400 and the whole conversation stops answering.

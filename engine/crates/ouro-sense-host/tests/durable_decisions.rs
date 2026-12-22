@@ -1,13 +1,9 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 //! Durable decisions: a pending approval outlives a restart, and a turn that answered one is
 //! replayed from the decision its first attempt recorded. After a provider outage the approved
 //! step has run exactly once and the person gets the real answer, never "I did nothing". Every
 //! test runs on a manual clock and polls replays by hand.
 
-mod common;
-
-use common::*;
+use crate::common::*;
 use ouro_arc::{ArcStore, InboundEvent, SideEffectAttempt, TurnStatus};
 use ouro_core::exec::{
     CancelToken, Clock, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest,

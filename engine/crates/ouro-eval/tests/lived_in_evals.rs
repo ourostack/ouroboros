@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 //! Prompt-prefix reuse between two real turns, and the payload shapes its checks must catch.
 
 use ouro_eval::harness_evals::{

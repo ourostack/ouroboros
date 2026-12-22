@@ -5,6 +5,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+autotests = false
 build = "../../build-commit.rs"
 
 [lib]
@@ -36,3 +37,7 @@ ouro-mind.workspace = true
 
 [lints]
 workspace = true
+
+[[test]]
+name = "sense-ahp"
+path = "tests/main.rs"

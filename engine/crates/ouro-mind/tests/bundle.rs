@@ -1,8 +1,4 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
-mod common;
-
-use common::*;
+use crate::common::*;
 use ouro_mind::diagnostics::codes;
 use ouro_mind::{
     Bundle, BundleError, DeskKind, DeskRecord, LaneName, PSYCHE_FILES, RepairActor, Severity,

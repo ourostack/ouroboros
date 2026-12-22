@@ -1,11 +1,11 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! The voice sense is honest about its media actuator. Without one it refuses calls, advertises
 //! no realtime voice, reports `needs_config`, and answers every voice effect with an explicit
 //! `unavailable` error. With a loopback leg, synthetic caller audio reaches the model, replies
 //! play exactly as sent, and a barge-in stops playback on the frame that detects it.
 
-mod support;
-
+use crate::support::{
+    RecordingCallControl, media_frame, recv_response, twiml_token, voiced_frames, wait_until,
+};
 use ouro_sense_sdk::testing::MockHost;
 use ouro_sense_sdk::{
     ActionAuthorize, ActionName, ActionRequest, ActionStatus, Decision, Frame, HealthStatus,
@@ -30,9 +30,6 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
-use support::{
-    RecordingCallControl, media_frame, recv_response, twiml_token, voiced_frames, wait_until,
-};
 
 const TWILIO_SECRET: &str = "twilio-secret-key";
 const BASE_URL: &str = "https://voice.example.test";

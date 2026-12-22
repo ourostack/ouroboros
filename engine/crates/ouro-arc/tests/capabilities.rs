@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use ouro_arc::{
     ArcStore, HabitInput, KIND_HABITS, KIND_OBLIGATIONS, QueryOptions, TableLookupFilter,
     day_from_ms, inspect_db_stats, is_operational_habit_file, query_readonly_sql,

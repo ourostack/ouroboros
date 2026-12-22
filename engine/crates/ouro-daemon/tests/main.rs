@@ -1,0 +1,34 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod boot;
+mod capabilities;
+mod child_registry;
+mod control_api;
+mod copies;
+mod daemon_cache_and_context;
+mod events;
+mod experiments;
+mod hot_reload_and_hooks;
+mod lanes_reminders_checkpoints;
+mod live_steer_and_continuity;
+mod mcp_contract_revalidation;
+mod mcp_resilience;
+mod mcp_sampling;
+mod monitors;
+mod one_being;
+mod owed_inbound;
+mod owner_execution;
+mod peers;
+mod personal_continuity;
+mod proactive_send;
+mod process_leases;
+mod restart_resumes_turns;
+mod scheduler;
+mod scheduler_config_wiring;
+mod scheduler_hot_reload;
+mod search_memory_friend;
+mod send_message_attachments;
+mod state_upkeep;
+mod surface_usage;
+mod tasks_run_on_time;
+mod voice_call;

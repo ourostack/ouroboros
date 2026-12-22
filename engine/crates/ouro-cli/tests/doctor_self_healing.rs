@@ -1,4 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! `ouro-v2 doctor` and `ouro-v2 status` through the real entry point: one line per enabled
 //! sense (red, with its fix and who makes it, when nothing answers there), and the counts-only
 //! runtime self-healing scorecard read from `state/ouro.db` (stuck sense turns, sends with no

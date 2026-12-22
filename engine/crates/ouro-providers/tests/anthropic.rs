@@ -1,8 +1,4 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
-mod common;
-
-use common::*;
+use crate::common::*;
 use ouro_core::exec::{
     CancelToken, Effort, ModelError, ModelEvent, StopReason, SystemBlock, ThinkingConfig, Usage,
 };

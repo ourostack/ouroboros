@@ -1,4 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! `ouro-v2 backup`, `backup list` and `backup verify`, end to end over synthetic bundles: a
 //! backup made in this process and one made by a live daemon over HTTP, what each command prints
 //! as text and as `outcome/1` JSON, how each refuses, and that `verify` tells an intact backup

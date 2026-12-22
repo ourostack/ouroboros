@@ -1,11 +1,7 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 //! An inline reply tells the model what it answers: who wrote the quoted message and what it
 //! said, recalled from the host's own journals (or taken from the sense), else only its id.
 
-mod common;
-
-use common::*;
+use crate::common::*;
 use ouro_core::exec::Trust;
 use ouro_core::telemetry::MemorySink;
 use ouro_sense_host::config::{SenseBinding, TransportBinding};

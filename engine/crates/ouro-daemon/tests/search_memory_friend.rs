@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use ouro_arc::{KIND_CARES, KIND_COMMITMENTS, KIND_OBLIGATIONS};
 use ouro_core::{
     CancelToken, ManualClock, ModelError, ModelExecutor, ModelRequest, ModelStream, Trust,
