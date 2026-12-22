@@ -36,6 +36,7 @@ use crate::hands::tools::{
 };
 use crate::heart::schedule_tools::HabitRunnerSlot;
 use crate::heart::scheduler::LiveHabitRunner;
+use crate::proprioception::peer_board;
 use crate::proprioception::related::{Desk, Topic};
 use crate::providers::LaneExecutor;
 use base64::Engine as _;
@@ -5015,8 +5016,9 @@ impl Daemon {
         );
         let mut checkpoint = |history: &[Message]| {
             if self.checkpoint_history(&req.session, &stored(looped.saved(history)), &history_gen) {
-                self.view(req, &shared.arc, &req.session)
-                    .saved(self.clock.now_ms());
+                let view = self.view(req, &shared.arc, &req.session);
+                view.saved(self.clock.now_ms());
+                peer_board::publish(&view, self.clock.now_ms(), &self.redactor);
             }
         };
         let mut news = |history: &[Message]| {

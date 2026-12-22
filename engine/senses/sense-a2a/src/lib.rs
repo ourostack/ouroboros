@@ -35,7 +35,9 @@ pub use health::{A2AHealth, A2AHealthReport, RequestRejection};
 pub use keystore::{
     A2AKeyStore, KeyStoreError, MemoryKeyStore, OsKeychainKeyStore, reject_plaintext_key_path,
 };
-pub use peers::{bundle_state_dir, load_peers_file, peers_file_in, resolve_peers_file};
+pub use peers::{
+    board_file_in, board_for, bundle_state_dir, load_peers_file, peers_file_in, resolve_peers_file,
+};
 pub use relay::{RelayClient, RelayConfig, RelayMessage};
 pub use seen::{FileSeenLedger, MemorySeenLedger, SEEN_RETENTION_MS, SeenLedger};
 pub use sense::{A2AConfig, A2AHandler, A2ASense, PeerEndpoint, ShutdownSignal, capabilities};

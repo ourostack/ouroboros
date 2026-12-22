@@ -286,6 +286,7 @@ pub fn verify_and_build_inbound(
             "binding_id": binding_id,
             "friends_kind": opened.friends_kind.as_str(),
             "on_behalf_of": opened.envelope.get("onBehalfOf"),
+            "board": opened.envelope.get("board"),
         }),
     };
     Ok((params, seen_key))
@@ -437,6 +438,8 @@ fn serve_one(mut req: tiny_http::Request, ctx: &ServerContext) {
     // Only a peer in the peers file may be trusted above Friend.
     if ctx.handler.knows(&inbound.sender_external_id) {
         inbound.transport_meta["peer"] = json!(true);
+    } else {
+        inbound.transport_meta["board"] = Value::Null;
     }
     match ctx.client.send_inbound(&inbound) {
         Ok(_) => {

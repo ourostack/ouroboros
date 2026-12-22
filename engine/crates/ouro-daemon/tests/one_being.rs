@@ -1962,3 +1962,150 @@ fn a_running_turn_hears_that_its_plan_was_dropped_before_its_next_step() {
     let news = seen[1].messages.last().unwrap().text();
     assert!(news.contains("- home/boat is now cancelled"), "{news}");
 }
+
+const PEER: &str = "did:key:z6MkPeer";
+
+/// A message from `did`, journaled as the A2A sense's host journals it, with its board.
+fn from_peer(d: &Daemon, id: &str, did: &str, peer: bool, cards: serde_json::Value) {
+    let mut meta = json!({"board": {"cards": cards}});
+    if peer {
+        meta["peer"] = json!(true);
+    }
+    let payload = json!({"sense_id": "a2a", "params": {
+        "conversation_id": did, "transport": "a2a", "sender_external_id": did,
+        "content_blocks": [{"kind": "text", "text": "hi"}], "transport_meta": meta,
+    }});
+    let event = InboundEvent {
+        transport: "a2a",
+        idempotency_key: &format!("a2a:{id}"),
+        payload: &payload,
+    };
+    let arc = d.arc_store().unwrap();
+    arc.record_inbound(&event, d.clock().now_ms()).unwrap();
+}
+
+fn know_peer(root: &Path, trust: &str) {
+    let record = json!({"id": "friend-peer", "name": "Biscuit", "kind": "agent",
+        "trustLevel": trust, "externalIds": [{"provider": "a2a", "externalId": PEER}]});
+    write(root, "friends/friend-peer.json", &record.to_string());
+}
+
+#[test]
+fn a_family_agent_gets_the_cards_i_am_working_on_with_what_people_said_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let file = root.join("state/senses/a2a/board.json");
+    let d = Daemon::open(&root).unwrap();
+    let body = "**Next step:** Book the boat.\n\nPat: \"no boats before noon please\".\n\n\
+                | Step | State |\n|---|---|\n| pay | blocked |\n| pick | delivered |\n";
+    let card = |slug: &str, status: &str, body: &str| {
+        let text = format!("---\ntitle: 'Card {slug}'\nstatus: {status}\n---\n\n{body}");
+        write(&root, &format!("desk/home/{slug}/task.md"), &text);
+    };
+    card("boat", "processing", body);
+    card("shed", "done", "Painted.\n");
+    card("old", "processing", "**Next step:** Nothing lately.\n");
+    let long_ago = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1);
+    let old = std::fs::File::options()
+        .write(true)
+        .open(root.join("desk/home/old/task.md"))
+        .unwrap();
+    old.set_modified(long_ago).unwrap();
+
+    // Nobody to show it to, then a peer that is only a friend, then one in Family.
+    asked(&d, OWNER_CHAT, Trust::Family, "hi");
+    know_peer(&root, "friend");
+    asked(&d, OWNER_CHAT, Trust::Family, "hi");
+    assert!(!file.exists());
+    know_peer(&root, "family");
+    asked(&d, OWNER_CHAT, Trust::Family, "hi");
+    let left: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(left["to"], json!([PEER]));
+    let mut cards = left["board"]["cards"].as_array().unwrap().clone();
+    cards.sort_by_key(|c| c["id"].to_string());
+    assert_eq!(cards.len(), 2, "{left}");
+    assert_eq!(
+        cards[0],
+        json!({"id": "home/boat", "title": "Card boat", "status": "processing",
+               "next": "Book the boat.", "waiting": ["| pay | blocked |"],
+               "said": ["Pat: \"no boats before noon please\"."]})
+    );
+    assert_eq!(cards[1]["status"], "done");
+
+    // No longer Family: the next message carries nothing.
+    know_peer(&root, "friend");
+    asked(&d, OWNER_CHAT, Trust::Family, "hi");
+    assert!(!file.exists());
+}
+
+#[test]
+fn a_peers_board_shows_in_its_chat_and_its_cards_come_up_where_they_matter() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    desk(&root);
+    know_peer(&root, "family");
+    let d = Daemon::open(&root).unwrap();
+    let cards = |next: &str, status: &str| {
+        json!([
+            {"id": "sea/ferry", "title": "The ferry is chartered", "status": status, "next": next,
+             "waiting": ["| deposit | blocked | harbourmaster hasn't answered |"],
+             "said": ["Pat, 08:10Z: \"charter the ferry only if the harbourmaster agrees\"."]},
+            {"id": "sea/quiet", "title": "Quiet", "status": "done", "next": "", "waiting": [], "said": []},
+            // One that is on this desk too is read from this desk.
+            {"id": "home/garden", "title": "Stale", "status": "processing", "next": "Stale copy."},
+        ])
+    };
+    from_peer(
+        &d,
+        "1",
+        PEER,
+        true,
+        cards("Charter the ferry tonight", "processing"),
+    );
+    let context = |chat: &str, friend: &str, trust: Trust, text: &str| {
+        let model = Recording(Mutex::new(Vec::new()));
+        let mut req = TurnRequest::new(chat, text);
+        req.trust = trust;
+        req.friend_id = Some(friend.into());
+        d.run_turn(&req, &model).unwrap();
+        turn_context(&model.0.into_inner().unwrap()[0])
+    };
+    let peer_chat = |text: &str| context("a2a:peer", "friend-peer", Trust::Family, text);
+    let row = "- sea/ferry: Charter the ferry tonight | deposit | blocked |";
+
+    let seen = peer_chat("hello");
+    assert!(seen.contains("Biscuit's board when it wrote at "), "{seen}");
+    assert!(seen.contains(row), "{seen}");
+    assert!(
+        !seen.contains("sea/quiet") && !seen.contains("Stale"),
+        "{seen}"
+    );
+    assert!(!peer_chat("hello").contains(row), "shown once");
+
+    // In another chat it comes up when the talk turns to it, with the person's own words.
+    let about = "should we charter the ferry before the harbourmaster agrees?";
+    let owner = |text: &str| context(OWNER_CHAT, "friend-owner", Trust::Family, text);
+    assert!(!owner("morning").contains("sea/ferry"));
+    let seen = owner(about);
+    assert!(seen.contains("Biscuit's open card sea/ferry"), "{seen}");
+    assert!(seen.contains("only if the harbourmaster agrees"), "{seen}");
+    let sam = context("chat-sam", "friend-sam", Trust::Friend, about);
+    assert!(!sam.contains("Biscuit's"), "{sam}");
+
+    // Its newest board is the one that counts, and a card that closed says so where it was used.
+    from_peer(&d, "2", PEER, true, cards("", "cancelled"));
+    let seen = peer_chat("sea/ferry is off?");
+    assert!(seen.contains("sea/ferry is now cancelled"), "{seen}");
+
+    // Someone who is not in the peers file shows nothing, whatever it signs as.
+    from_peer(
+        &d,
+        "3",
+        "did:key:z6MkOther",
+        false,
+        cards("Buy a yacht", "processing"),
+    );
+    from_peer(&d, "4", PEER, false, cards("Buy a yacht", "processing"));
+    assert!(!peer_chat("hm").contains("yacht"));
+}
