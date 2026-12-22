@@ -1001,22 +1001,32 @@ impl ArcStore {
 
     /// A rest is a local decision. It has no outstanding delivery for recovery to retry.
     pub fn record_rest(&self, inbound: &str, choice: &Value, now_ms: u64) -> Result<()> {
-        let key = format!("rest:{inbound}");
+        self.record_local("rest", &format!("rest:{inbound}"), choice, now_ms)
+    }
+
+    /// Guidance one of the agent's sessions left for another, listed in the other's timeline
+    /// under `id`. Its words travel by the session's history, not from here.
+    pub fn record_steer(&self, id: &str, session: &str, text: &str, now_ms: u64) -> Result<()> {
+        let note = serde_json::json!({"session": session, "text": text});
+        self.record_local("steer", id, &note, now_ms)
+    }
+
+    fn record_local(&self, action: &str, key: &str, receipt: &Value, now_ms: u64) -> Result<()> {
         self.transaction(|tx| {
             let attempt = SideEffectAttempt {
-                idempotency_key: &key,
-                action: "rest",
-                digest: &crate::util::sha256_hex(&serde_json::to_vec(choice)?),
+                idempotency_key: key,
+                action,
+                digest: &crate::util::sha256_hex(&serde_json::to_vec(receipt)?),
                 supports_idempotency: true,
                 can_reconcile: false,
             };
             if let AttemptOutcome::Started { .. } = begin_side_effect_in_tx(tx, &attempt, now_ms)? {
-                set_side_effect(tx, &key, SideEffectStatus::Receipt, Some(choice), now_ms)?;
+                set_side_effect(tx, key, SideEffectStatus::Receipt, Some(receipt), now_ms)?;
                 flight(
                     tx,
                     now_ms,
                     "side_effect.receipt",
-                    &require_side_effect(tx, &key)?,
+                    &require_side_effect(tx, key)?,
                 )?;
             }
             Ok(())
