@@ -585,6 +585,24 @@ fn an_approval_is_a_clean_adaptive_card_1_5_sent_on_its_own() {
 }
 
 #[test]
+fn a_command_on_a_card_is_shown_as_written() {
+    let mut ui = approval();
+    ui.body = "Run `shell`\n\n```\n{\"command\":\"rm *_old*\"}\n```".into();
+    assert_eq!(
+        adaptive_card(&ui)["body"].as_array().unwrap()[1..3],
+        [
+            json!({"type": "TextBlock", "text": "Run `shell`", "wrap": true}),
+            json!({"type": "RichTextBlock", "inlines": [{"type": "TextRun",
+                "text": "{\"command\":\"rm *_old*\"}", "fontType": "Monospace"}]}),
+        ]
+    );
+    assert_eq!(
+        summary(&ui),
+        "Ship the release?: Run `shell` {\"command\":\"rm *_old*\"}"
+    );
+}
+
+#[test]
 fn a_long_summary_is_cut_to_one_short_line() {
     let mut ui = approval();
     ui.body = "word ".repeat(100);

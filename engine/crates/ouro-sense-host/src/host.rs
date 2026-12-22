@@ -1973,7 +1973,7 @@ impl Host {
                     .is_ok()
             }
             TurnReply::NeedsApproval(prompt) => {
-                let ui = approval_card(&prompt);
+                let ui = approval_card(&prompt, &self.asked_arguments(&prompt));
                 let out_key = answer_key(&ctx.job.key, ctx.sent + 1);
                 let identity = ApprovalIdentity {
                     checkpoint_id: prompt.checkpoint_id.clone(),
@@ -3263,6 +3263,22 @@ impl Host {
         ctx.sent += 1;
         let key = answer_key(&ctx.job.key, ctx.sent);
         self.deliver_keyed(ctx, &key, kind, stream_id, text, ui, None)
+    }
+
+    /// What the call waiting on `p` would run with, read from the stored request its digest binds,
+    /// so the card can't show anything else.
+    fn asked_arguments(&self, p: &ApprovalPrompt) -> String {
+        match self
+            .inner
+            .store
+            .get_approval_with_generation(&p.checkpoint_id)
+        {
+            Ok(Some(a)) if a.checkpoint.digest == p.digest => {
+                let json = a.checkpoint.tool_call.input.to_string();
+                arguments_block(&self.inner.config.redactor.redact(&json))
+            }
+            _ => "What it would run with couldn't be read, so it isn't shown here.".into(),
+        }
     }
 
     /// Delivers an approval card under `out:<turn>:<n>`, binding the outbound journal key and
@@ -4993,10 +5009,44 @@ fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn approval_card(p: &ApprovalPrompt) -> ComposedUi {
+/// The most characters of a call's arguments a card shows before it leaves out the middle.
+const MAX_CARD_ARGUMENTS: usize = 1500;
+
+/// Arguments as one line of JSON, secrets already out, in a code block so no channel reads a
+/// command as formatting. A character that is invisible or reorders text is written as its JSON
+/// escape, so what is read is what runs.
+fn arguments_block(json: &str) -> String {
+    let mut shown = String::new();
+    for c in json.chars() {
+        match c {
+            '\u{7f}'..='\u{9f}'
+            | '\u{ad}'
+            | '\u{61c}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{feff}' => shown.push_str(&format!("\\u{:04x}", c as u32)),
+            _ => shown.push(c),
+        }
+    }
+    let count = shown.chars().count();
+    if count <= MAX_CARD_ARGUMENTS {
+        return format!("```\n{shown}\n```");
+    }
+    let part = MAX_CARD_ARGUMENTS / 2;
+    let start: String = shown.chars().take(part).collect();
+    let end: String = shown.chars().skip(count - part).collect();
+    let left_out = count - 2 * part;
+    format!(
+        "Too long to show whole: {left_out} characters are left out of the middle. \
+         `ouro-v2 approvals` shows all of it.\n\n```\n{start} [... {left_out} left out ...] {end}\n```"
+    )
+}
+
+fn approval_card(p: &ApprovalPrompt, arguments: &str) -> ComposedUi {
     ComposedUi {
         title: "Approval needed".into(),
-        body: p.summary.clone(),
+        body: format!("{}\n\n{arguments}", p.summary),
         facts: vec![UiFact {
             label: "Needs".into(),
             value: format!("{:?} trust or higher", p.min_trust),
@@ -5074,4 +5124,32 @@ fn tenant_of(p: &InboundParams) -> Option<&str> {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
+}
+
+#[cfg(test)]
+mod card_tests {
+    use super::*;
+
+    #[test]
+    fn a_card_shows_the_arguments_as_they_are() {
+        let json = r#"{"command":"rm -rf *_old* && echo `date`"}"#;
+        assert_eq!(arguments_block(json), format!("```\n{json}\n```"));
+    }
+
+    #[test]
+    fn a_character_that_hides_or_reorders_text_is_written_out() {
+        let shown = arguments_block("{\"command\":\"a\u{202e}b\u{200b}c\"}");
+        assert_eq!(shown, "```\n{\"command\":\"a\\u202eb\\u200bc\"}\n```");
+    }
+
+    #[test]
+    fn long_arguments_keep_both_ends_and_say_what_is_left_out() {
+        let json = format!("{{\"command\":\"{}; rm -rf /\"}}", "x".repeat(5000));
+        let shown = arguments_block(&json);
+        let left_out = json.len() - MAX_CARD_ARGUMENTS;
+        assert!(shown.starts_with(&format!("Too long to show whole: {left_out} characters")));
+        assert!(shown.contains(&format!("[... {left_out} left out ...]")));
+        assert!(shown.contains("{\"command\":\"xxx") && shown.contains("; rm -rf /\"}"));
+        assert!(shown.chars().count() < MAX_CARD_ARGUMENTS + 250);
+    }
 }

@@ -698,7 +698,11 @@ fn approve_through_an_outage(how: Approve) {
     client.send_inbound(&dm("m1", "ship v7")).unwrap();
     assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
     let card = rec.outbound.lock().unwrap()[0].composed_ui.clone().unwrap();
-    assert_eq!(card.body, "Run `deploy`");
+    // Byte for byte what the approval is bound to.
+    let bound = rig.store.list_approvals(None).unwrap();
+    let bound = bound[0].tool_call.input.to_string();
+    assert_eq!(bound, r#"{"release":"v7"}"#);
+    assert_eq!(card.body, format!("Run `deploy`\n\n```\n{bound}\n```"));
     assert_eq!(runner.tool_runs(), 0);
 
     runner.model.set_down(true);
