@@ -369,7 +369,7 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
     description: "Create, replace, recover, unlock, inspect, and populate the agent credential vault",
     usage: "ouro vault <create|replace|recover|unlock|status|config|item|ops> [--agent <name>]",
     example: "ouro vault status",
-    subcommands: ["create", "replace", "recover", "unlock", "status", "config set", "config status", "vault copies-key", "vault item set", "vault item status", "vault item list", "vault ops porkbun set", "vault ops porkbun status"],
+    subcommands: ["create", "replace", "recover", "unlock", "status", "config set", "config status", "vault copies-key", "vault share", "vault item set", "vault item status", "vault item list", "vault ops porkbun set", "vault ops porkbun status"],
   },
   thoughts: {
     category: "Internal",
@@ -697,6 +697,11 @@ const SUBCOMMAND_HELP: Record<string, CommandHelp> = {
     description: "Put the key an agent's copies share in place on this machine, from the agent's vault. The first copy's key goes into the vault. The v2 daemon runs this itself when it starts. --new replaces a leaked key. Secret values are not printed.",
     usage: "ouro vault copies-key [--agent <name>] [--new]",
     example: "ouro vault copies-key --agent <agent>",
+  },
+  "vault share": {
+    description: "Copy an item from the agent's vault to the Bitwarden collection it shares with its people, so more than one place holds it. Safe to run again: the same values are left alone, and changed ones are updated in place. Checks the copy by reading it back. Secret values are not printed.",
+    usage: "ouro vault share [--agent <name>] --item <path>",
+    example: "ouro vault share --agent <agent> --item ops/porkbun/you@example.com",
   },
   "vault item set": {
     description: "Store an ordinary vault item / credential with no assumed use. Prompts for hidden secret fields, stores optional public fields and notes, and secret values are not printed.",

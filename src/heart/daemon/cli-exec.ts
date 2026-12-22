@@ -35,6 +35,7 @@ import { bundleMetaHook } from "./hooks/bundle-meta"
 import { agentConfigV2Hook } from "./hooks/agent-config-v2"
 import { getChangelogPath, getPackageVersion } from "../../mind/bundle-manifest"
 import { getCredentialStore, probeCredentialVaultAccess, resetCredentialStore } from "../../repertoire/credential-access"
+import { shareSecret } from "../../repertoire/shared-logins"
 import type { RuntimeMcpServers } from "../../repertoire/mcp-manager"
 import { createVaultAccount } from "../../repertoire/vault-setup"
 import type { HatchCredentialsInput } from "../hatch/hatch-flow"
@@ -673,6 +674,7 @@ type MissingAgentResolvableKind =
   | "vault.config.set"
   | "vault.config.status"
   | "vault.copies-key"
+  | "vault.share"
   | "vault.item.set"
   | "vault.item.status"
   | "vault.item.list"
@@ -811,6 +813,7 @@ function agentResolutionFailureMode(command: OuroCliCommand): AgentResolutionFai
     case "vault.config.set":
     case "vault.config.status":
     case "vault.copies-key":
+    case "vault.share":
     case "vault.item.set":
     case "vault.item.status":
     case "vault.item.list":
@@ -3571,6 +3574,27 @@ async function executeVaultCopiesKey(
     `item: vault:${command.agent}:${COPIES_KEY_ITEM}`,
     key === here ? "this machine already had it" : `saved for this machine: ${file}`,
     ...(command.fresh ? ["the other machines fetch it by themselves within about 20 minutes, or at once with ouro vault copies-key"] : []),
+    "secret values were not printed",
+  ].join("\n")
+  deps.writeStdout(message)
+  return message
+}
+
+async function executeVaultShare(
+  command: Extract<ResolvedOuroCliCommand, { kind: "vault.share" }>,
+  deps: OuroCliDeps,
+): Promise<string> {
+  if (command.agent === "SerpentGuide") {
+    throw new Error("SerpentGuide has no persistent credential vault, so it has nothing to share.")
+  }
+  const shared = await shareSecret(command.agent, command.item)
+  const where = `"${shared.name}" in collection "${shared.collection}" of "${shared.organization}"`
+  const message = [
+    shared.outcome === "added" ? `added ${where}`
+      : shared.outcome === "updated" ? `updated ${where}`
+        : `${where} already has the same values; nothing was written`,
+    `from: vault:${command.agent}:${command.item}`,
+    ...(shared.outcome === "unchanged" ? [] : ["read back from Bitwarden: the values match"]),
     "secret values were not printed",
   ].join("\n")
   deps.writeStdout(message)
@@ -9421,6 +9445,10 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
 
   if (command.kind === "vault.copies-key") {
     return executeVaultCopiesKey(command, deps)
+  }
+
+  if (command.kind === "vault.share") {
+    return executeVaultShare(command, deps)
   }
 
   if (command.kind === "vault.item.status") {
