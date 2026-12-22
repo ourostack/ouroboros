@@ -21,6 +21,8 @@ pub struct Steering {
     /// What each session has read of the others, whole and as the gist. Kept in memory: after a
     /// restart a session starts over with the board's first look.
     read: Mutex<HashMap<(String, bool), Read>>,
+    /// The tools each session's latest turn ran up to its last finished step.
+    ran: Mutex<HashMap<String, Vec<String>>>,
 }
 
 /// Journal keys, and when each happened.
@@ -41,7 +43,20 @@ impl Steering {
             sense_host,
             sink,
             read: Mutex::new(HashMap::new()),
+            ran: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Notes that `session`'s turn has run these tools so far.
+    pub(crate) fn note_ran(&self, session: &str, tools: Vec<String>) {
+        let mut ran = self.ran.lock().unwrap_or_else(PoisonError::into_inner);
+        ran.insert(session.into(), tools);
+    }
+
+    /// What `session`'s latest turn has run, or `None` when this daemon saw no turn there.
+    pub(crate) fn ran(&self, session: &str) -> Option<Vec<String>> {
+        let ran = self.ran.lock().unwrap_or_else(PoisonError::into_inner);
+        ran.get(session).cloned()
     }
 
     /// Shows `moments` to `session`'s turn, which `starts` or is running, and returns the keys the

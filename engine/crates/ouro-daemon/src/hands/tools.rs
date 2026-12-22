@@ -17,9 +17,10 @@ use crate::SessionLocks;
 use crate::credentials::{CredentialLookup, CredentialManager};
 use crate::hands::mcp_client::McpClientTools;
 use crate::hands::memory_tools::MemoryTools;
-use crate::hands::outbound_record::{OutboundRecorder, SessionRecord, note_read};
+use crate::hands::outbound_record::{OutboundRecorder, Sent, SessionRecord, note_read, sent_text};
 use crate::heart::schedule_tools::{HabitRunnerSlot, ScheduleTools};
 use crate::proprioception::now_board::Labels;
+use crate::proprioception::receipts;
 use crate::proprioception::steering::Steering;
 use child_registry::{ChildRegistry, ended};
 use ouro_arc::{
@@ -606,18 +607,32 @@ impl DaemonTools {
                 .to_string());
             }
         }
+        // Another agent also gets what this turn ran before it wrote; a retry, what went first.
+        let ran = (self.steering.as_ref())
+            .filter(|_| sense == receipts::PEERS)
+            .and_then(|steering| steering.ran(&ctx.session_id));
+        let earlier = host.store().get_side_effect_and_payload(&idempotency_key);
+        let earlier = earlier.ok().and_then(|(_, sent)| sent);
+        let goes = earlier
+            .and_then(|sent| sent.payload["text"].as_str().map(str::to_string))
+            .or_else(|| ran.as_ref().map(|ran| receipts::with(text, ran)));
+        let goes = goes.as_deref().unwrap_or(text);
         let sent = self
             .recorder()
-            .send_with_attachments(
-                &host,
-                sense,
-                conversation_id,
-                to.in_reply_to,
-                text,
-                &attachments,
-                &idempotency_key,
-                Some(&ctx.session_id),
-            )
+            .send_through(&host, &idempotency_key, Some(&ctx.session_id), |host| {
+                let message_id = host.send_proactive_with_attachments(
+                    sense,
+                    conversation_id,
+                    to.in_reply_to,
+                    goes,
+                    &attachments,
+                    &idempotency_key,
+                )?;
+                Ok(Sent {
+                    message_id,
+                    said: sent_text(text, &attachments),
+                })
+            })
             .map_err(|error| {
                 // Only when it certainly didn't go out: "carry on another way" after a send that
                 // may have would send it twice.
@@ -630,6 +645,9 @@ impl DaemonTools {
                 }
             })?;
         let mut receipt = sent.receipt(sense, conversation_id);
+        if let Some((_, ran)) = goes.split_once(receipts::RAN_MARK) {
+            receipt["they_see_you_ran"] = json!(ran.trim_end_matches(']'));
+        }
         if !attachments.is_empty() {
             receipt["attachments"] = attachments
                 .iter()
