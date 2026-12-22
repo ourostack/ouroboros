@@ -616,11 +616,12 @@ mod tests {
         assert!(lines[0].says.starts_with("can't open"));
         let root = dir.path().join("me.ouro");
         std::fs::create_dir_all(root.join("psyche")).unwrap();
+        // One copy on purpose, so a healthy agent here reads green.
         std::fs::write(
             root.join("agent.json"),
             json!({"name": "me", "outward": {"provider": "synthetic", "model": "m"},
                    "inner": {"provider": "synthetic", "model": "m"},
-                   "senses": {"cli": {"enabled": true}}})
+                   "senses": {"cli": {"enabled": true}}, "copies": false})
             .to_string(),
         )
         .unwrap();
