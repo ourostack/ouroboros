@@ -2033,6 +2033,12 @@ impl Daemon {
             skill_count: self.extensions().skill_names().len(),
             skill_notes: self.extensions().skill_notes.clone(),
             habit_paid_turns_per_day: self.bundle().agent.habit_paid_turns_per_day,
+            habits_owner: self
+                .bundle()
+                .agent
+                .presence
+                .habits_owner()
+                .map(str::to_string),
             habit_runner: self.habit_runner_slot.clone(),
         }
     }

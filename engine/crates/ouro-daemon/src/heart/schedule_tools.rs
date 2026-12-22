@@ -79,6 +79,7 @@ pub struct ScheduleTools {
     redactor: Arc<SecretRedactor>,
     on_arc_write: Option<Arc<dyn Fn() + Send + Sync>>,
     habit_paid_turns_per_day: Option<u32>,
+    habits_owner: Option<String>,
     runner: HabitRunnerSlot,
     bundle_root: Option<std::path::PathBuf>,
 }
@@ -115,6 +116,7 @@ impl ScheduleTools {
             redactor: Arc::new(SecretRedactor::new()),
             on_arc_write: None,
             habit_paid_turns_per_day: None,
+            habits_owner: None,
             runner: HabitRunnerSlot::new(),
             bundle_root: None,
         }
@@ -138,6 +140,11 @@ impl ScheduleTools {
 
     pub fn with_habit_paid_turns_per_day(mut self, cap: Option<u32>) -> Self {
         self.habit_paid_turns_per_day = cap;
+        self
+    }
+
+    pub fn with_habits_owner(mut self, owner: Option<String>) -> Self {
+        self.habits_owner = owner;
         self
     }
 
@@ -451,6 +458,7 @@ impl ScheduleTools {
             "now_ms": now_ms,
             "now_utc": format_iso8601_utc(now_ms),
             "paused": paused,
+            "habits_owner": self.habits_owner,
             "budget": {
                 "day_utc": day_utc,
                 "used_today": used_today,

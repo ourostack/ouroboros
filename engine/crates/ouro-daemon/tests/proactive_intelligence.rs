@@ -620,9 +620,12 @@ fn quiet_hours_are_kept_in_the_owners_local_time_and_impossible_ones_are_refused
 }
 
 #[test]
-fn quiet_hours_hold_a_recurring_task_and_an_unreadable_urgency_holds_nothing() {
+fn quiet_hours_hold_a_recurring_task_only_where_it_runs_and_an_unreadable_urgency_holds_nothing() {
     let dir = tempfile::tempdir().unwrap();
-    let root = make_bundle(dir.path(), json!({}));
+    let root = make_bundle(
+        dir.path(),
+        json!({"presence": {"schema": 1, "owners": {"habits": "machine_mini"}}}),
+    );
     let night_ms = at("2026-12-10T23:00:00Z");
     let morning_ms = at("2026-12-11T07:00:00Z");
     let (_clock, daemon) = open(&root, night_ms);
@@ -652,15 +655,40 @@ fn quiet_hours_hold_a_recurring_task_and_an_unreadable_urgency_holds_nothing() {
         .unwrap();
     let model = CountingModel::new();
 
-    // Both that can wait are held; the one whose urgency can't be read runs, saying why.
-    let tick = make_scheduler(&daemon, &model, overnight()).tick();
-    assert_eq!(tick.deferred_quiet_hours, 2, "{tick:?}");
-    assert_eq!(tick.tasks_ran, vec!["garbled"], "{tick:?}");
+    // The laptop doesn't run recurring tasks, so it holds only the one-shot task, and runs the
+    // task whose urgency it can't read at its time, saying why.
+    let laptop = make_scheduler(
+        &daemon,
+        &model,
+        SchedulerConfig {
+            local_machine_id: Some("machine_laptop".into()),
+            ..overnight()
+        },
+    );
+    let on_laptop = laptop.tick();
+    assert!(on_laptop.skipped_not_owner, "{on_laptop:?}");
+    assert_eq!(on_laptop.deferred_quiet_hours, 1, "{on_laptop:?}");
+    assert_eq!(on_laptop.tasks_ran, vec!["garbled"], "{on_laptop:?}");
     assert_eq!(
-        tick.errors,
+        on_laptop.errors,
         vec!["scheduled task `garbled`: urgency `soon` is not `now`, `today` or `batch`"]
     );
     assert_eq!(next_run(&daemon, "late-note"), Some(morning_ms));
+    assert_eq!(next_run(&daemon, "nightly-sync"), Some(night_ms));
+
+    // The mini owns recurring tasks, so it holds the nightly sync.
+    let mini = make_scheduler(
+        &daemon,
+        &model,
+        SchedulerConfig {
+            local_machine_id: Some("machine_mini".into()),
+            ..overnight()
+        },
+    );
+    let on_mini = mini.tick();
+    assert!(!on_mini.skipped_not_owner, "{on_mini:?}");
+    assert!(on_mini.tasks_ran.is_empty(), "{on_mini:?}");
+    assert_eq!(on_mini.deferred_quiet_hours, 1, "{on_mini:?}");
     assert_eq!(next_run(&daemon, "nightly-sync"), Some(morning_ms));
     assert_eq!(model.count(), 1);
 }

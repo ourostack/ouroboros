@@ -77,6 +77,7 @@ pub struct RuntimeIntrospection {
     pub skill_count: usize,
     pub skill_notes: Vec<String>,
     pub habit_paid_turns_per_day: Option<u32>,
+    pub habits_owner: Option<String>,
     pub habit_runner: HabitRunnerSlot,
 }
 
@@ -1560,6 +1561,7 @@ pub fn build_base_tools_with_credentials(
         jobs_dir,
     ));
     let habit_paid_turns_per_day = spec.runtime_info.habit_paid_turns_per_day;
+    let habits_owner = spec.runtime_info.habits_owner.clone();
     let habit_runner = spec.runtime_info.habit_runner.clone();
     let mut daemon_tools =
         DaemonTools::new(spec.bundle_root.to_path_buf(), Arc::clone(&spec.clock))
@@ -1574,6 +1576,7 @@ pub fn build_base_tools_with_credentials(
     let mut schedule_tools = ScheduleTools::new(Arc::clone(&spec.store), Arc::clone(&spec.clock))
         .with_redactor(Arc::clone(&spec.redactor))
         .with_habit_paid_turns_per_day(habit_paid_turns_per_day)
+        .with_habits_owner(habits_owner)
         .with_runner_slot(habit_runner)
         .with_bundle_root(spec.bundle_root.to_path_buf());
     if let Some(hook) = spec.on_arc_write {
