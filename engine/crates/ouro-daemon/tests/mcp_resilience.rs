@@ -7,14 +7,14 @@
 
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{ToolCall, ToolContext, ToolExecutor, ToolOutcome, Trust};
-use ouro_daemon::credentials::CredentialManager;
+use ouro_daemon::credentials::{CredentialManager, MemoryKeychain, VaultSecretBackend};
 use ouro_daemon::hands::mcp_client::{
     McpClientTools, McpEntryTransport, McpServerEntry, RestartPolicy,
 };
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 /// Starts then exits with status 3, saying why on stderr.
@@ -37,6 +37,11 @@ fn mock_mcp_server() {
     println!();
     let dir = PathBuf::from(std::env::var("MOCK_DIR").unwrap());
     let mode = std::env::var("MOCK_MODE").unwrap_or_default();
+    if mode == "leaf" {
+        append_line(&dir.join("leaf.log"), &std::process::id().to_string());
+        std::thread::sleep(Duration::from_secs(10));
+        return;
+    }
     let start = record_start(&dir);
     if mode == CRASH_AT_STARTUP || (mode == CRASH_ON_RESTART && start > 1) {
         eprintln!("mock: starting");
@@ -54,6 +59,22 @@ fn mock_mcp_server() {
             continue;
         };
         let method = message["method"].as_str().unwrap_or_default();
+        if mode == "stall" && method == "tools/list" {
+            eprintln!("private-stderr");
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", "mock_mcp_server", "--nocapture"])
+                .env("MOCK_MODE", "leaf")
+                .spawn()
+                .unwrap();
+            let _ = child.wait();
+            return;
+        }
+        if mode == "reject" {
+            eprintln!("private-stderr");
+            writeln!(out, "{}", json!({"jsonrpc":"2.0", "id":id, "error":{"code":-32000,"message":"private-payload"}})).unwrap();
+            out.flush().unwrap();
+            continue;
+        }
         let result = match method {
             "initialize" => json!({
                 "protocolVersion": message["params"]["protocolVersion"],
@@ -256,6 +277,111 @@ fn assert_reaped(pid: u32) {
 
 #[cfg(not(unix))]
 fn assert_reaped(_pid: u32) {}
+
+struct BlockedVault(Mutex<mpsc::Receiver<()>>);
+
+impl VaultSecretBackend for BlockedVault {
+    fn get_secret(&self, _: &str, _: &str) -> Result<Option<String>, String> {
+        let _ = self.0.lock().unwrap().recv_timeout(Duration::from_secs(6));
+        Ok(Some("private-value".into()))
+    }
+
+    fn set_secret(&self, _: &str, _: &str, _: &str) -> Result<(), String> {
+        unreachable!()
+    }
+
+    fn delete_secret(&self, _: &str, _: &str) -> Result<(), String> {
+        unreachable!()
+    }
+
+    fn backend_name(&self) -> &'static str {
+        "blocked"
+    }
+}
+
+#[test]
+fn startup_deadline_includes_secret_lookup_and_publishes_healthy_tools_first() {
+    let root = tempfile::tempdir().unwrap();
+    let slow = tempfile::tempdir().unwrap();
+    let mut entry = mock_entry("slow", slow.path(), "unused");
+    if let McpEntryTransport::Stdio { env, .. } = &mut entry.transport {
+        env.push(("PRIVATE_KEY".into(), "vault?:private-item/field".into()));
+    }
+    let (release, gate) = mpsc::channel();
+    let redactor = Arc::new(SecretRedactor::new());
+    let credentials = Arc::new(
+        CredentialManager::new("mock", redactor.clone())
+            .with_keychain(Arc::new(MemoryKeychain::new()))
+            .with_vault(Arc::new(BlockedVault(Mutex::new(gate)))),
+    );
+    let mcp = Arc::new(
+        McpClientTools::from_entries(
+            root.path(),
+            vec![entry, mock_entry("healthy", root.path(), "")],
+            vec![],
+            credentials.clone(),
+            redactor,
+        )
+        .with_timeout(Duration::from_secs(2)),
+    );
+    let boot = mcp.clone();
+    let (tx, rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || tx.send(boot.descriptors()).unwrap());
+    eventually("healthy tools", || {
+        server(&mcp, "healthy")["connected"] == true
+    });
+    assert_eq!(server(&mcp, "slow")["status"], "starting");
+    assert_eq!(mcp.status_snapshot()["attempted"], true);
+    assert_eq!(
+        call(&mcp, "mcp__healthy__echo", "one").content,
+        "echo #1: one"
+    );
+    assert!(rx.try_recv().is_err(), "the slow server is still starting");
+    assert_eq!(rx.recv_timeout(Duration::from_secs(4)).unwrap().len(), 3);
+    worker.join().unwrap();
+    let failure = server(&mcp, "slow");
+    assert_eq!(failure["status"], "failed");
+    assert!(text(&failure["error"]).contains("timed out"), "{failure}");
+    release.send(()).unwrap();
+    eventually("late startup to return", || {
+        Arc::strong_count(&credentials) == 2
+    });
+    assert!(started_pids(slow.path()).is_empty());
+    assert_eq!(
+        call(&mcp, "mcp__healthy__echo", "two").content,
+        "echo #1: two"
+    );
+    assert_eq!(started_pids(root.path()).len(), 1);
+}
+
+#[test]
+fn startup_deadline_reaps_a_stalled_server_and_its_child_without_showing_payloads() {
+    let root = tempfile::tempdir().unwrap();
+    let rejected = tempfile::tempdir().unwrap();
+    let mcp = mcp_tools(
+        root.path(),
+        vec![
+            mock_entry("stalled", root.path(), "stall"),
+            mock_entry("rejected", rejected.path(), "reject"),
+        ],
+        quick_policy(),
+    )
+    .with_timeout(Duration::from_secs(2));
+    mcp.ensure_connected();
+    let stalled = server(&mcp, "stalled");
+    assert_eq!(stalled["status"], "failed");
+    assert!(text(&stalled["error"]).contains("timed out"), "{stalled}");
+    assert_eq!(started_pids(root.path()).len(), 1);
+    let pid = started_pids(root.path())[0];
+    assert!(!ouro_sandbox::is_alive(pid));
+    assert_reaped(pid);
+    let leaf: u32 = read_lines(&root.path().join("leaf.log"))[0]
+        .parse()
+        .unwrap();
+    assert!(!ouro_sandbox::is_alive(leaf), "left a child running");
+    assert_eq!(server(&mcp, "rejected")["status"], "failed");
+    assert!(!mcp.status_snapshot().to_string().contains("private-"));
+}
 
 #[test]
 fn a_server_that_exits_after_a_call_is_reaped_and_restarted_for_the_next_call() {
