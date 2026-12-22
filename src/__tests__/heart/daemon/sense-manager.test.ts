@@ -1573,30 +1573,6 @@ describe("daemon sense manager", () => {
     expect(manager.listHealthProbes()).toEqual([])
   })
 
-  it("fails a health check for an enabled sense whose process has crashed, until it is back", async () => {
-    const bundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "sense-manager-bundles-"))
-    writeAgentJson(bundlesRoot, "slugger", { version: 1, enabled: true, provider: "anthropic", senses: { a2a: { enabled: true } } })
-    const crash = { name: "slugger:a2a", status: "crashed", errorReason: "agent exited unexpectedly" as string | null }
-    const snapshots = [crash]
-    const { DaemonSenseManager } = await import("../../../heart/daemon/sense-manager")
-    const manager = new DaemonSenseManager({
-      agents: ["slugger"],
-      bundlesRoot,
-      processManager: { startAutoStartAgents: async () => undefined, stopAll: async () => undefined, listAgentSnapshots: () => snapshots },
-    })
-
-    const [probe] = manager.listHealthProbes()
-    expect(probe!.name).toBe("process:slugger:a2a")
-    // The process manager is already retrying it, so the health monitor only reports it.
-    expect(probe!.managedName).toBeUndefined()
-    expect(await probe!.check()).toEqual({ ok: false, detail: "agent exited unexpectedly" })
-    crash.errorReason = null
-    expect(await manager.listHealthProbes()[0]!.check()).toEqual({ ok: false, detail: "slugger:a2a is not running" })
-
-    crash.status = "running"
-    expect(manager.listHealthProbes()).toEqual([])
-  })
-
   it("uses configured details, ignores malformed snapshot ids, and marks non-running daemon senses as error", async () => {
     const bundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "sense-manager-bundles-"))
     writeAgentJson(bundlesRoot, "slugger", {

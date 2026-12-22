@@ -146,6 +146,49 @@ describe("cooldown recovery", () => {
     }
   })
 
+  it.each([
+    ["its config check throws", { configCheck: vi.fn().mockResolvedValueOnce({ ok: true }).mockRejectedValueOnce(new Error("vault down")).mockResolvedValue({ ok: true }) }],
+    ["spawn throws", { failSpawn: () => { throw new Error("EAGAIN") } }],
+    ["spawn fails asynchronously", { failSpawn: (): MockChild => {
+      const child = new MockChild()
+      ;(child as { pid?: number }).pid = undefined
+      return child
+    } }],
+  ] as Array<[string, { configCheck?: () => Promise<{ ok: boolean }>; failSpawn?: () => MockChild }]>)("retries again when a cooldown start fails because %s", async (_why, { configCheck, failSpawn }) => {
+    now.mockImplementation(stableTime())
+    const first = new MockChild()
+    spawn.mockReturnValue(new MockChild())
+    spawn.mockReturnValueOnce(first)
+    if (failSpawn) spawn.mockImplementationOnce(failSpawn)
+    const manager = new DaemonProcessManager({
+      agents, spawn, now, setTimeoutFn, clearTimeoutFn, maxRestartsPerHour: 0, cooldownRecoveryMs: 300_000, ...(configCheck ? { configCheck } : {}),
+    })
+    await manager.startAgent("test-agent")
+    first.emit("exit", 1, null)
+
+    timers.pop()!.cb()
+    await new Promise((resolve) => setImmediate(resolve))
+    const failed = spawn.mock.results[1]?.value as MockChild | undefined
+    if (failed && failed.pid === undefined) failed.emit("error", new Error("spawn EAGAIN"))
+    expect(manager.getAgentSnapshot("test-agent")?.status).toBe("crashed")
+
+    const retry = timers.pop()!
+    expect(retry.delay).toBe(300_000)
+    expect(timers).toHaveLength(0)
+    retry.cb()
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(manager.getAgentSnapshot("test-agent")?.status).toBe("running")
+  })
+
+  it("does not schedule a retry for a worker that isn't started automatically", async () => {
+    now.mockImplementation(stableTime())
+    spawn.mockImplementation(() => { throw new Error("EAGAIN") })
+    const manager = new DaemonProcessManager({ agents: [{ ...agents[0]!, autoStart: false }], spawn, now, setTimeoutFn, clearTimeoutFn })
+    await manager.startAgent("test-agent")
+    expect(manager.getAgentSnapshot("test-agent")?.status).toBe("crashed")
+    expect(timers).toHaveLength(0)
+  })
+
   it("starting a worker by hand cancels its pending cooldown", async () => {
     spawn.mockImplementation(() => new MockChild())
     now.mockImplementation(stableTime())

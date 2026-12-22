@@ -82,7 +82,7 @@ export interface DaemonSenseManagerOptions {
     resetAgentFailureState?(agent: string): void
     stopAll(): Promise<void>
     stopAgent?(agent: string): Promise<void>
-    listAgentSnapshots(): Array<{ name: string; status: string; pid?: number | null; startedAt?: string | null; errorReason?: string | null }>
+    listAgentSnapshots(): Array<{ name: string; status: string; pid?: number | null; startedAt?: string | null }>
   }
   /**
    * Whether this machine runs a shared sense under the agent's presence
@@ -1197,10 +1197,7 @@ export class DaemonSenseManager implements DaemonSenseManagerLike {
   }
 
   listHealthProbes(): SenseProbe[] {
-    // A sense whose process has crashed. The process manager keeps retrying it, so there is no managedName to restart.
-    const probes: SenseProbe[] = this.processManager.listAgentSnapshots()
-      .filter((snapshot) => snapshot.status === "crashed")
-      .map(({ name, errorReason }) => ({ name: `process:${name}`, check: async () => ({ ok: false, detail: errorReason ?? `${name} is not running` }) }))
+    const probes: SenseProbe[] = []
     for (const [agent, context] of this.contexts.entries()) {
       const runtimeConfig = readRuntimeCredentialConfig(agent)
       const machineRuntimeConfig = readMachineRuntimeCredentialConfig(agent)

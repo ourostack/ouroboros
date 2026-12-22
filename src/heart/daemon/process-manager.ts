@@ -493,16 +493,18 @@ export class DaemonProcessManager {
         ? [`--max-old-space-size=${this.workerMaxOldSpaceMb}`]
         : []
       const args = [...nodeArgs, entryScript, "--agent", state.config.agentArg ?? agent, ...agentArgs]
-      const child = this.spawnFn("node", args, {
-        cwd: runCwd,
-        env: childEnv,
-        stdio: ["ignore", "ignore", "ignore", "ipc"],
-      })
-
-      /* v8 ignore next 7 -- defensive: spawn should always return a ChildProcess @preserve */
-      if (!child) {
+      let child: ChildProcess
+      try {
+        child = this.spawnFn("node", args, {
+          cwd: runCwd,
+          env: childEnv,
+          stdio: ["ignore", "ignore", "ignore", "ipc"],
+        })
+      } catch (error) {
         state.snapshot.status = "crashed"
-        emitNervesEvent({ level: "error", component: "daemon", event: "daemon.agent_spawn_failed", message: "spawn returned null", meta: { agent } })
+        state.snapshot.errorReason = `agent process could not be spawned: ${error instanceof Error ? error.message : String(error)}`
+        emitNervesEvent({ level: "error", component: "daemon", event: "daemon.agent_spawn_failed", message: "managed agent process could not be spawned", meta: { agent, error: state.snapshot.errorReason } })
+        this.notifySnapshotChange(state.snapshot)
         return
       }
       if (!this.isStartAttemptCurrent(state, attemptId)) {
@@ -618,7 +620,6 @@ export class DaemonProcessManager {
       })
       this.notifySnapshotChange(state.snapshot)
 
-      /* v8 ignore start — child process error handler; requires real spawn to trigger */
       child.on("error", (err) => {
         emitNervesEvent({
           level: "warn",
@@ -627,8 +628,9 @@ export class DaemonProcessManager {
           message: "managed agent process emitted error",
           meta: { agent, error: err.message },
         })
+        // A child that never got a pid never ran, and Node sends no exit for it.
+        if (child.pid === undefined) this.onExit(state, child, null, null)
       })
-      /* v8 ignore stop */
 
       child.once("exit", (code, signal) => {
         this.onExit(state, child, code, signal)
@@ -639,6 +641,8 @@ export class DaemonProcessManager {
         state.startAttemptedAtMs = null
         if (!state.process) {
           this.rejectPendingDispatchesForChild(state, null, new Error(`Managed agent '${agent}' startup ended before acknowledged dispatch completed.`))
+          // "crashed" always has a retry coming, whether the worker exited or never got to run.
+          if (state.snapshot.status === "crashed" && state.config.autoStart !== false && !this.shutdownRequested) this.scheduleCooldownRecovery(state)
         } else {
           this.armIdleTimer(state)
         }
@@ -1162,7 +1166,7 @@ export class DaemonProcessManager {
       const cooldown = `${this.cooldownRecoveryMs / 60_000}m`
       state.snapshot.status = "crashed"
       state.snapshot.errorReason = `${exhausted}; retrying every ${cooldown}`
-      state.snapshot.fixHint = "Inspect daemon logs for why it exits; it comes back by itself once that clears, or run `ouro up` to retry now."
+      state.snapshot.fixHint = "Inspect daemon logs for why it exits; it comes back by itself once that clears."
       emitNervesEvent({
         level: "error",
         component: "daemon",
