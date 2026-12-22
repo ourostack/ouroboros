@@ -634,8 +634,8 @@ const COMMANDS: &[Command] = &[
             AGENT,
             Flag::enum_opt(
                 "status",
-                &["pending", "fulfilled", "all"],
-                "pending (still open), fulfilled (closed) or all (default: pending)",
+                &["pending", "closed", "all"],
+                "pending (still open), closed or all (default: pending)",
             ),
             Flag::str_opt(
                 "friend",

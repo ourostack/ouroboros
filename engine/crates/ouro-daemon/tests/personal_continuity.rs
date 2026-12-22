@@ -282,7 +282,9 @@ fn a_promise_is_linked_to_the_work_that_keeps_it_and_closes_when_that_is_done() 
 
     // Linking to work already done closes the promise there and then, with that as its evidence.
     card("done");
-    assert_eq!(h.ok("track_promise", link(id))["as"], "done");
+    assert_eq!(stored(id)["status"], "pending");
+    h.ok("track_promise", link(id));
+    assert_eq!(stored(id)["status"], "kept");
     assert_eq!(
         stored(id)["latestNote"],
         "card site/launch done, updated 2026-12-10"
@@ -310,14 +312,11 @@ fn closed_promises_and_concerns_never_resurface_as_open() {
 
     let done = h.ok(
         "track_promise",
-        json!({"action": "done", "id": kept, "note": "sent by email"}),
+        json!({"action": "close", "outcome": "kept", "id": kept, "note": "sent by email"}),
     );
-    assert_eq!(done["as"], "done");
+    assert_eq!(done["was"], Value::Null);
     assert!(
-        done["closed"]
-            .as_str()
-            .unwrap()
-            .ends_with("status=fulfilled]"),
+        done["closed"].as_str().unwrap().ends_with("status=kept]"),
         "{done}"
     );
     let id = dropped
@@ -326,20 +325,31 @@ fn closed_promises_and_concerns_never_resurface_as_open() {
         .next()
         .unwrap()
         .to_string();
-    let cancelled = h.ok(
+    h.ok(
         "track_promise",
-        json!({"action": "cancel", "id": id, "note": "Jordan booked it already"}),
+        json!({"action": "close", "outcome": "moot", "id": id, "note": "Jordan booked it already"}),
     );
-    assert_eq!(cancelled["as"], "cancelled");
 
-    // The record keeps the v1 shape, so v1 also reads it as closed.
+    // The record holds the outcome it was closed with, never `fulfilled` for a promise not kept.
     let rec = h.store.get_record(KIND_OBLIGATIONS, &id).unwrap().unwrap();
-    assert_eq!(rec.body["status"], "fulfilled");
-    assert!(rec.body["cancelledAt"].is_string());
-    assert_eq!(
-        rec.body["latestNote"],
-        "cancelled: Jordan booked it already"
-    );
+    assert_eq!(rec.body["status"], "moot");
+    assert_eq!(rec.body["latestNote"], "Jordan booked it already");
+    for old in ["done", "cancel"] {
+        let refused = h
+            .call("track_promise", json!({"action": old, "id": id}))
+            .unwrap_err();
+        assert!(
+            refused.contains("is now `close` with an `outcome`: kept, not_kept, moot, unknown"),
+            "{refused}"
+        );
+    }
+    let refused = h
+        .call(
+            "track_promise",
+            json!({"action": "close", "outcome": "fine", "id": id}),
+        )
+        .unwrap_err();
+    assert!(refused.contains("not `fine`"), "{refused}");
     assert_eq!(rec.body["origin"]["friendId"], "friend-jordan");
 
     // An inner-lane promise closes the same way, by id or by its citation.
@@ -357,7 +367,7 @@ fn closed_promises_and_concerns_never_resurface_as_open() {
     inner("check-deploy");
     let closed = h.ok(
         "track_promise",
-        json!({"action": "done", "id": "close-lane", "note": "lane finished"}),
+        json!({"action": "close", "outcome": "not_kept", "id": "close-lane", "note": "lane died"}),
     );
     assert!(
         closed["closed"]
@@ -368,30 +378,29 @@ fn closed_promises_and_concerns_never_resurface_as_open() {
     );
     h.ok(
         "track_promise",
-        json!({"action": "cancel", "id": "[inner-obligation:check-deploy status=pending]"}),
+        json!({"action": "close", "outcome": "unknown", "id": "[inner-obligation:check-deploy status=pending]"}),
     );
-    for id in ["close-lane", "check-deploy"] {
+    for (id, outcome) in [("close-lane", "not_kept"), ("check-deploy", "unknown")] {
         let rec = h
             .store
             .get_record(KIND_OBLIGATIONS_INNER, id)
             .unwrap()
             .unwrap();
-        assert_eq!(rec.body["status"], "fulfilled", "{id}");
+        assert_eq!(rec.body["status"], outcome, "{id}");
+        assert!(rec.body["closedAt"].is_string(), "{id}");
     }
-    let rec = h
-        .store
-        .get_record(KIND_OBLIGATIONS_INNER, "check-deploy")
-        .unwrap()
-        .unwrap();
-    assert!(rec.body["cancelledAt"].is_string());
 
-    // Closing again changes nothing and says so.
-    let again = h.ok("track_promise", json!({"action": "done", "id": kept}));
+    // Closing a closed promise corrects its outcome and says what it replaced.
+    let again = h.ok(
+        "track_promise",
+        json!({"action": "close", "outcome": "unknown", "id": kept}),
+    );
+    assert_eq!(again["was"], "kept", "{again}");
     assert!(
-        again["already"]
+        again["closed"]
             .as_str()
             .unwrap()
-            .contains("status=fulfilled"),
+            .ends_with("status=unknown]"),
         "{again}"
     );
 
@@ -796,10 +805,15 @@ fn daemon_turns_route_the_tools_and_carry_open_promises_until_closed() {
     );
 
     let closed = tool_turn(&format!(
-        r#"/tool track_promise {{"action":"done","id":"{}"}}"#,
+        r#"/tool track_promise {{"action":"close","outcome":"kept","id":"{}"}}"#,
         cite.replace('"', "\\\"")
     ));
-    assert_eq!(closed["as"], "done", "{closed}");
+    assert!(
+        closed["closed"]
+            .as_str()
+            .is_some_and(|c| c.contains("status=kept")),
+        "{closed}"
+    );
     let volatile = ari_turn("thanks!");
     assert!(
         volatile.contains("friend_context: Jordan Rivera [friend:friend-jordan]"),

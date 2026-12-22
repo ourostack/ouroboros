@@ -240,7 +240,7 @@ fn help_lists_the_three_commands_with_their_words_flags_and_ranges() {
     let obligations = command("obligations");
     assert_eq!(
         obligations["usage"],
-        "ouro-v2 obligations [--bundle <bundle>] [--agent <agent>] [--status pending|fulfilled|all] [--friend <friend>] [--limit <N>]"
+        "ouro-v2 obligations [--bundle <bundle>] [--agent <agent>] [--status pending|closed|all] [--friend <friend>] [--limit <N>]"
     );
     assert_eq!(obligations["aliases"], json!(["promises"]));
     assert_eq!(obligations["readOnly"], true);
@@ -569,9 +569,9 @@ fn obligations_lists_open_promises_by_default_and_filters_by_status_and_friend()
         )
     );
 
-    let (_, v) = call_json(&["obligations", "--status", "fulfilled", "--bundle", b]);
+    let (_, v) = call_json(&["obligations", "--status", "closed", "--bundle", b]);
     assert_eq!(ids(&v["data"]["obligations"]), ["obl-book"]);
-    assert_eq!(v["summary"], "1 fulfilled promise");
+    assert_eq!(v["summary"], "1 closed promise");
 
     let (_, v) = call_json(&["obligations", "--status", "all", "--bundle", b]);
     assert_eq!(

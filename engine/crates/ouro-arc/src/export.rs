@@ -74,25 +74,6 @@ enum Content {
     Text(String),
 }
 
-const CLOSED: &[&str] = &[
-    "fulfilled",
-    "done",
-    "closed",
-    "resolved",
-    "completed",
-    "cancelled",
-    "canceled",
-    "dismissed",
-    "archived",
-    "dropped",
-];
-
-fn is_open(body: &Value) -> bool {
-    body.get("status")
-        .and_then(Value::as_str)
-        .is_none_or(|s| !CLOSED.contains(&s.to_ascii_lowercase().as_str()))
-}
-
 fn headline(body: &Value) -> String {
     let text = [
         "title",
@@ -114,9 +95,12 @@ fn headline(body: &Value) -> String {
     short
 }
 
-fn section(out: &mut String, title: &str, records: &[Record]) {
+fn section(out: &mut String, title: &str, kind: &str, records: &[Record]) {
     out.push_str(&format!("## {title}\n\n"));
-    let open: Vec<&Record> = records.iter().filter(|r| is_open(&r.body)).collect();
+    let open: Vec<&Record> = records
+        .iter()
+        .filter(|r| crate::lifecycle_open(kind, &r.body) != Some(false))
+        .collect();
     if open.is_empty() {
         out.push_str("_None._\n\n");
         return;
@@ -147,10 +131,20 @@ fn summary(
     let mut out = String::from(
         "# Arc summary\n\nGenerated from the live store by `ouro-arc`; edit records, not this file.\n\n",
     );
-    section(&mut out, "Open obligations (outward)", outward);
-    section(&mut out, "Open obligations (inner)", inner);
-    section(&mut out, "Open cares", cares);
-    section(&mut out, "Open intentions", intentions);
+    section(
+        &mut out,
+        "Open obligations (outward)",
+        KIND_OBLIGATIONS,
+        outward,
+    );
+    section(
+        &mut out,
+        "Open obligations (inner)",
+        KIND_OBLIGATIONS_INNER,
+        inner,
+    );
+    section(&mut out, "Open cares", KIND_CARES, cares);
+    section(&mut out, "Open intentions", KIND_INTENTIONS, intentions);
     out
 }
 

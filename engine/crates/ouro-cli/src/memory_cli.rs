@@ -438,7 +438,7 @@ fn as_count(value: &Value) -> usize {
         .unwrap_or(0)
 }
 
-/// `ouro-v2 obligations [--status pending|fulfilled|all] [--friend <friend>] [--limit N]`.
+/// `ouro-v2 obligations [--status pending|closed|all] [--friend <friend>] [--limit N]`.
 pub(crate) fn obligations(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
     let redactor = daemon.redactor();
     let status = flag(p, "status").unwrap_or("pending");
@@ -447,7 +447,7 @@ pub(crate) fn obligations(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResul
     let scope = bundle_scope(p, daemon);
     let adjective = match status {
         "pending" => "open ",
-        "fulfilled" => "fulfilled ",
+        "closed" => "closed ",
         _ => "",
     };
     if friend == Some("") {
@@ -488,7 +488,7 @@ pub(crate) fn obligations(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResul
     });
     match status {
         "pending" => input["status"] = json!("open"),
-        "fulfilled" => input["status"] = json!("closed"),
+        "closed" => input["status"] = json!("closed"),
         _ => {}
     }
     if let Some(friend) = friend {
@@ -600,7 +600,7 @@ pub(crate) fn obligations(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResul
             .unwrap_or_default();
         out.next.push(next_step(
             format!("{TOOL_NAME} obligations --status all{friend_flag}{scope} --json"),
-            "include fulfilled promises too",
+            "include closed promises too",
         ));
     }
     finish(out, &lines.join("\n"), &redactor)
