@@ -203,16 +203,7 @@ Start `sense-voice` with the daemon's socket and `voice` token, `--agent-id`, `-
 
 ### 3.7 Shell Reach & Habit Trust (`human-choice`)
 
-v2 runs every `shell` command in the OS sandbox. Family-trust turns read and write wherever the owner's account can; Friend trust gets only the workspace, with no network. If the agent needs more of the owner's machine (Homebrew tools by name, a process list, the network), the person grants it in `agent.json`:
-
-```json
-"shell": {
-  "familyNetwork": "allow",
-  "ownerExecution": { "allowProcessList": true, "inheritPath": true }
-}
-```
-
-Only Family-trust turns get these grants, and only macOS applies `ownerExecution` today; an unrecognized value keeps the strict sandbox and `ouro-v2 doctor` reports `shell_config_invalid`. Habits run with Family trust by default in v2, so give a habit `trust: friend` in its frontmatter when it should not get them. Every value is described in [the architecture doc](../architecture/rust-v2-architecture.md#owner-machine-execution-shell-in-agentjson).
+Family-trust turns run `shell` as the owner's own terminal would, as v1 did. Friend turns run it in the OS sandbox: the workspace only, with no network. Habits run with Family trust by default in v2, so give a habit `trust: friend` in its frontmatter when it should not reach the whole machine. See [the architecture doc](../architecture/rust-v2-architecture.md#where-the-shell-and-file-tools-reach).
 
 ### 3.8 Hooks (`human-choice`)
 

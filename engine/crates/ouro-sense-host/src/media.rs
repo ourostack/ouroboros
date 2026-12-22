@@ -3,8 +3,9 @@
 //! whose bytes match its claimed type. Any type arrives: the agent reads what it is and the
 //! staged path, so it can open what the model can't see.
 //!
-//! Going out, [`prepare_outbound`] checks a local file the agent names (absolute path, a
-//! regular file, readable, not empty, within `max_bytes`, a type sniffed from its bytes that the policy allows) and stages a copy named by its content
+//! Going out, [`prepare_outbound`] checks a local file the agent names (absolute or `~/` path, a
+//! regular file, readable, not empty, within `max_bytes`, a type sniffed from its bytes that the
+//! policy allows) and stages a copy named by its content
 //! hash under `<staging_root>/outbound/`, so the sense uploads a file the host vetted and a
 //! retried send finds it still there.
 
@@ -277,7 +278,12 @@ pub fn prepare_outbound(
     policy: &MediaPolicy,
     file: &OutboundFile,
 ) -> Result<OutboundMedia, MediaError> {
-    let given = Path::new(file.path.trim());
+    let path = file.path.trim();
+    let given = match (path.strip_prefix("~/"), std::env::home_dir()) {
+        (Some(rest), Some(home)) => home.join(rest),
+        _ => PathBuf::from(path),
+    };
+    let given = given.as_path();
     if !given.is_absolute() {
         return Err(MediaError::NotAbsolute);
     }

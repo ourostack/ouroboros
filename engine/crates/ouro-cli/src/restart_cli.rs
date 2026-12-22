@@ -198,7 +198,7 @@ pub(crate) fn submit(agent: &str, bundle: &Path) -> Result<(), String> {
     launchd::submit_restart(run, &agents, agent, bundle, old).map_err(|e| {
         match unreachable {
             Some(why) => format!(
-                "{e}. The daemon does this when it can be reached, and it could not be: {why}. An agent's own shell reaches it with `\"familyNetwork\": \"loopback\"` under `shell` in agent.json"
+                "{e}. The daemon does this when it can be reached, and it could not be: {why}. A shell below Family trust has no network: run this from the owner's chat or terminal"
             ),
             None => e,
         }
@@ -817,7 +817,7 @@ mod tests {
         assert_eq!(turns_running(nowhere), Some(0));
         let e = submit("nobody", nowhere).unwrap_err();
         assert!(e.starts_with("no LaunchAgent in"), "{e}");
-        assert!(!e.contains("familyNetwork"), "{e}");
+        assert!(!e.contains("Family trust"), "{e}");
     }
 
     /// A bundle whose daemon was last at `addr`.
@@ -903,7 +903,7 @@ mod tests {
         );
         assert_eq!(turns_running(dir.path()), None);
         let e = submit("nobody", dir.path()).unwrap_err();
-        assert!(e.contains("\"familyNetwork\": \"loopback\""), "{e}");
+        assert!(e.contains("Family trust"), "{e}");
     }
 
     #[test]

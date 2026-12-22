@@ -834,7 +834,6 @@ fn all_builtin_tool_descriptions_follow_prompt_audit_group_3_contract() {
             runtime_info: ouro_daemon::RuntimeIntrospection::default(),
             session_locks: Default::default(),
             steering: None,
-            shell_config: ouro_mind::ShellConfig::default(),
             extra: Vec::new(),
         });
 

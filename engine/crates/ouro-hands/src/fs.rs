@@ -1,9 +1,9 @@
-//! Filesystem tools confined to one workspace root: `read_file`, `write_file`, `edit_file`,
-//! `glob` and `grep`. A path that resolves (through `..` or a symlink) outside the root is
-//! refused before anything is touched.
+//! Filesystem tools on the workspace: `read_file`, `write_file`, `edit_file`, `glob` and `grep`.
+//! A Family turn may also name any other file on the machine, as its shell can. Below that, a path
+//! that resolves (through `..` or a symlink) outside the root is refused before anything is touched.
 
 use crate::{diagnose, grep, text};
-use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome};
+use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust};
 use regex::Regex;
 use serde_json::{Value, json};
 use std::borrow::Cow;
@@ -40,6 +40,26 @@ fn lexical(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+/// The file `requested` names for a turn at `trust`: anywhere on the machine for Family, whose
+/// turns act as the owner, and inside `root` for everyone else. A leading `~/` is the home folder.
+pub(crate) fn reach(root: &Path, requested: &str, trust: Trust) -> Result<PathBuf, String> {
+    let named = match (requested.strip_prefix('~'), std::env::home_dir()) {
+        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
+            home.join(rest.trim_start_matches(['/', '\\']))
+        }
+        _ => PathBuf::from(requested),
+    };
+    match contain(root, &named.to_string_lossy()) {
+        Err(_) if trust == Trust::Family => {
+            Ok(root.canonicalize().map_or(named.clone(), |r| r.join(named)))
+        }
+        Err(e) if e.ends_with("outside the workspace") => Err(format!(
+            "{e}, which is all a {trust:?}-trust turn can reach. Fix: use a path inside the workspace; the owner's own chats (Family trust) reach any file."
+        )),
+        found => found,
+    }
 }
 
 /// Resolves `requested` against `root` and proves the result stays inside it,
@@ -352,9 +372,9 @@ impl FsTools {
         self.root.canonicalize().map_err(|e| e.to_string())
     }
 
-    fn read_file(&self, a: &Value) -> Result<String, String> {
+    fn read_file(&self, a: &Value, trust: Trust) -> Result<String, String> {
         let requested = str_arg(a, "path")?;
-        let path = contain(&self.root, requested)?;
+        let path = reach(&self.root, requested, trust)?;
         let meta = std::fs::metadata(&path).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => not_found(&self.root, requested),
             _ => e.to_string(),
@@ -437,8 +457,8 @@ impl FsTools {
         Ok(format!("{}\n{footer}", shown.join("\n")))
     }
 
-    fn write_file(&self, a: &Value) -> Result<String, String> {
-        let path = contain(&self.root, str_arg(a, "path")?)?;
+    fn write_file(&self, a: &Value, trust: Trust) -> Result<String, String> {
+        let path = reach(&self.root, str_arg(a, "path")?, trust)?;
         let content = str_arg(a, "content")?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -452,9 +472,9 @@ impl FsTools {
         Ok(ask_if_every_agent(said, [path.as_path()]))
     }
 
-    fn edit_file(&self, a: &Value) -> Result<String, String> {
+    fn edit_file(&self, a: &Value, trust: Trust) -> Result<String, String> {
         let requested = str_arg(a, "path")?;
-        let path = contain(&self.root, requested)?;
+        let path = reach(&self.root, requested, trust)?;
         let old = str_arg(a, "old")?;
         let new = str_arg(a, "new")?;
         let all = a
@@ -566,7 +586,7 @@ impl ToolExecutor for FsTools {
                 schema(
                     &["path"],
                     json!({
-                        "path": {"type": "string", "description": "Workspace-relative path to the text file, or an absolute path inside the workspace such as a shell call's full_output."},
+                        "path": {"type": "string", "description": "Path of the text file: workspace-relative, `~/...` or absolute. Outside the workspace needs Family trust."},
                         "start_line": {"type": "integer", "description": "First line to show, 1-based; a negative number counts back from the last line (-1 is the last line). Same as offset."},
                         "end_line": {"type": "integer", "description": "Last line to show, inclusive; a negative number counts back from the last line. Used instead of limit."},
                         "offset": {"type": "integer", "minimum": 1, "description": "1-based starting line number (default 1); start_line is the same and also takes negative numbers."},
@@ -576,11 +596,11 @@ impl ToolExecutor for FsTools {
             ),
             ToolDescriptor::new(
                 "write_file",
-                "Create or overwrite a UTF-8 text file in the workspace, creating parent directories. Returns the bytes written.",
+                "Create or overwrite a UTF-8 text file, creating parent directories. Returns the bytes written.",
                 schema(
                     &["path", "content"],
                     json!({
-                        "path": {"type": "string", "description": "Workspace-relative destination file path."},
+                        "path": {"type": "string", "description": "Destination file: workspace-relative, `~/...` or absolute. Outside the workspace needs Family trust."},
                         "content": {"type": "string", "description": "Complete UTF-8 text to write to the file."}
                     }),
                 ),
@@ -588,11 +608,11 @@ impl ToolExecutor for FsTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "edit_file",
-                "Replace exact text in a workspace file. It fails when `old` is missing, or matches more than once without replace_all; a miss shows the closest lines and what differs. Returns the count and the line each replacement starts on.",
+                "Replace exact text in a file. It fails when `old` is missing, or matches more than once without replace_all; a miss shows the closest lines and what differs. Returns the count and the line each replacement starts on.",
                 schema(
                     &["path", "old", "new"],
                     json!({
-                        "path": {"type": "string", "description": "Workspace-relative path of the existing UTF-8 file to edit."},
+                        "path": {"type": "string", "description": "The existing UTF-8 file to edit: workspace-relative, `~/...` or absolute. Outside the workspace needs Family trust."},
                         "old": {"type": "string", "description": "Exact non-empty literal text to find and replace."},
                         "new": {"type": "string", "description": "Replacement text to substitute for old."},
                         "replace_all": {"type": "boolean", "description": "Set true to replace every occurrence instead of requiring a single unique match (default false)."}
@@ -612,12 +632,12 @@ impl ToolExecutor for FsTools {
             ),
             ToolDescriptor::new(
                 "grep",
-                "Search workspace text files with a Rust regex. Optional path, glob (without `/` it matches file names at any depth), case_insensitive, output_mode (`content`, `files_with_matches` or `count`) and context lines. Returns up to 500 matches or 64 KiB; binary files are skipped.",
+                "Search text files with a Rust regex. Optional path, glob (without `/` it matches file names at any depth), case_insensitive, output_mode (`content`, `files_with_matches` or `count`) and context lines. Returns up to 500 matches or 64 KiB; binary files are skipped.",
                 schema(
                     &["pattern"],
                     json!({
                         "pattern": {"type": "string", "description": "Rust regular expression matched against each line; escape ( ) [ ] { } . * + ? | ^ $ to match them literally."},
-                        "path": {"type": "string", "description": "Optional workspace-relative (or absolute in-workspace) file or directory to restrict the search."},
+                        "path": {"type": "string", "description": "Optional file or directory to search instead of the whole workspace: workspace-relative, `~/...` or absolute. Outside the workspace needs Family trust."},
                         "glob": {"type": "string", "description": "Optional glob over candidate files: without a `/` it matches file names at any depth (`*.rs`, `*.{ts,tsx}`), with one it matches workspace-relative paths (`src/**/*.rs`)."},
                         "case_insensitive": {"type": "boolean", "description": "Set true to ignore letter case (default false)."},
                         "output_mode": {"type": "string", "enum": ["content", "files_with_matches", "count"], "description": "`content` (default) prints matching lines as `file:line:text`; `files_with_matches` prints each matching file once; `count` prints `file:count` per file and a total."},
@@ -630,13 +650,13 @@ impl ToolExecutor for FsTools {
         ]
     }
 
-    fn execute(&self, call: &ToolCall, _ctx: &ToolContext) -> ToolOutcome {
+    fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
         let result = match call.name.as_str() {
-            "read_file" => self.read_file(&call.input),
-            "write_file" => self.write_file(&call.input),
-            "edit_file" => self.edit_file(&call.input),
+            "read_file" => self.read_file(&call.input, ctx.trust),
+            "write_file" => self.write_file(&call.input, ctx.trust),
+            "edit_file" => self.edit_file(&call.input, ctx.trust),
             "glob" => self.glob(&call.input),
-            "grep" => grep::grep(&self.root, &call.input),
+            "grep" => grep::grep(&self.root, &call.input, ctx.trust),
             other => Err(format!("unknown tool `{other}`")),
         };
         match result {

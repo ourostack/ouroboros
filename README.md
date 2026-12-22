@@ -6,7 +6,7 @@
 
 # Ouroboros
 
-**A home for agents that do real work.** Each agent lives in a portable `.ouro` bundle, hears people through its senses (iMessage, Teams, mail, the GitHub Copilot app and more), keeps its promises in a durable memory, and gets things done in a sandboxed shell. Picture a person and their executive assistant, where the assistant has its own desk, inbox and keys.
+**A home for agents that do real work.** Each agent lives in a portable `.ouro` bundle, hears people through its senses (iMessage, Teams, mail, the GitHub Copilot app and more), keeps its promises in a durable memory, and gets things done in a real shell. Picture a person and their executive assistant, where the assistant has its own desk, inbox and keys.
 
 [ouroboros.bot](https://ouroboros.bot/) · [v2 Architecture](docs/architecture/rust-v2-architecture.md) · [v2 Engine](engine/README.md) · [Copilot App & ACP](docs/copilot-app-integration.md) · [v1 → v2 Cutover](docs/migrations/v1-to-v2-cutover.md) · [Plugins](plugins/README.md) · [Docs Index](docs/README.md) · [`@ouro.bot/cli` on npm](https://www.npmjs.com/package/@ouro.bot/cli)
 
@@ -36,7 +36,7 @@ Add `--synthetic` to `up`, `run-turn`, `mcp-serve` or `acp-serve` to try it offl
 - **Hearing people where they are.** Seven out-of-process senses (the GitHub Copilot app over AHP 1.0, Teams, iMessage, Telegram, mail, voice and signed agent-to-agent) share one turn pipeline, and the host decides how far to trust each sender. iMessage replies arrive once and whole, Teams and mail find their threads again after a restart, and voice answers phone calls through Twilio and OpenAI Realtime, or refuses them and names the missing credential.
 - **Taking a hint mid-thought.** Read-only tools run in parallel, a running turn picks up new guidance before its next step, and a sub-agent keeps working after the turn that started it ends.
 - **Remembering who it owes what.** Every conversation turn opens with what the agent owes the person it is talking to and the most relevant moments they have shared. `recall_memory` searches the rest, and long tool loops compact without losing track of the work.
-- **Minding the house.** Every shell command runs in the OS sandbox (Seatbelt, Landlock with seccomp, AppContainer). The owner decides how much more of the machine Family-trust turns may reach (`shell.ownerExecution`), and actions that need confirmation wait for a digest-bound approval.
+- **Minding the house.** For the owner and their family, the shell is the owner's own terminal. Everyone else's commands run in the OS sandbox (Seatbelt, Landlock with seccomp, AppContainer), and actions that need confirmation wait for a digest-bound approval.
 - **Checking its own work.** `ouro-v2 doctor` reports stuck turns, unconfirmed sends and failing habits. `ouro-eval` (11 benchmarks, 102 assertions) and `ouro-sim` (9 seeded fault scenarios) run on every pull request that touches the engine, and every release must pass the [lived-in gate](engine/tools/lived-in/README.md): a synthetic week in an agent's life, lived by the real binaries.
 
 How each piece works, and how v2 compares with OpenClaw, GitHub Copilot and Pi: [`docs/architecture/rust-v2-architecture.md`](docs/architecture/rust-v2-architecture.md).

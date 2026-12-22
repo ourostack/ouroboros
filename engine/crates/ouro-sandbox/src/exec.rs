@@ -2,7 +2,7 @@
 //! process-tree termination.
 
 use crate::procinfo;
-use crate::spec::{BackendKind, ContainerRuntime, Limits, SandboxError};
+use crate::spec::{BackendKind, CommandSpec, ContainerRuntime, Limits, SandboxError};
 use crate::stop::Foreground;
 use ouro_core::CancelToken;
 use serde::Serialize;
@@ -47,6 +47,20 @@ pub struct Detached {
     pub fell_back: bool,
     pub child: Child,
     pub container: Option<ContainerHandle>,
+}
+
+/// `cmd` with no confinement, in the daemon's own environment.
+pub(crate) fn unsandboxed(cmd: &CommandSpec) -> Launch {
+    let mut command = Command::new(&cmd.program);
+    command
+        .args(&cmd.args)
+        .current_dir(&cmd.cwd)
+        .envs(cmd.env.iter().map(|(k, v)| (k, v)));
+    Launch {
+        command,
+        backend: BackendKind::Unsandboxed,
+        container: None,
+    }
 }
 
 fn capture(
