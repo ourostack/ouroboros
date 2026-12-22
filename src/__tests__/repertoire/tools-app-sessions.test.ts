@@ -158,6 +158,14 @@ describe("each tool runs its Shepherd verb", () => {
     expect(readArchiveLog(agentRoot)).toEqual([expect.objectContaining({ id: "s1", name: "Now", reason: "requested", note: "Work finished" })])
   })
 
+  it("passes on Shepherd's answer when it did not archive, sends no worktree choice unless asked, and logs nothing", async () => {
+    const answer = { ok: false, session_id: "s1", reason: "a turn is running", fix: "wait for the turn to finish, then archive again" }
+    replies({ session: { body: { id: "s1", name: "Now" } }, archive: { body: answer } })
+    expect(await call(tools.archiveSessionTool, { session_id: "s1", why: "Work finished" })).toEqual(answer)
+    expect(calls().at(-1)).toEqual({ argv: ["archive", "s1", "--json", "--why", "Ouroboros archives Now: Work finished"] })
+    expect(readArchiveLog(agentRoot)).toEqual([])
+  })
+
   it("opens, automates, and runs the app's workflows through their verbs", async () => {
     expect(await call(tools.navigateToTool, { id: "s1" })).toEqual({})
     expect(await call(tools.saveSessionAutomationTool, { session_id: "s1", interval: "minutes", every_minutes: 5, prompt: "p" })).toEqual({})
