@@ -611,6 +611,21 @@ impl ArcStore {
         })
     }
 
+    /// When the message or occurrence of turn `inbound_key` first came in.
+    pub fn received_ms(&self, inbound_key: &str) -> Result<Option<u64>> {
+        self.transaction(|tx| {
+            let at: Option<i64> = tx
+                .conn()
+                .query_row(
+                    "SELECT received_at_ms FROM inbound_journal WHERE idempotency_key = ?1",
+                    params![inbound_key],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(at.and_then(|ms| u64::try_from(ms).ok()))
+        })
+    }
+
     /// The newest turn of `session` keyed `<session>:<when>` that was cut off and waits to run
     /// again.
     pub fn cut_off_turn(&self, session: &str) -> Result<Option<String>> {

@@ -779,7 +779,17 @@ impl BackgroundScheduler {
             let run_session = format!("scheduled:{}", claimed.task.id);
             let occurrence_ms = claimed.task.next_run_ms.unwrap_or(now_ms);
             let run_key = crate::heart::copies::task_run(&claimed.task.id, occurrence_ms);
-            if copies.is_some_and(|c| c.ran(&run_key)) {
+            // One that watches a job is known on this machine alone.
+            let returns = !claimed.task.one_shot
+                && crate::heart::monitors::of(arc, &claimed.task.id).is_none();
+            let given_up = match copies.filter(|_| returns) {
+                Some(c) => c.give_up_old_runs(&run_session).unwrap_or_else(|e| {
+                    report.errors.push(e.to_string());
+                    Vec::new()
+                }),
+                None => Vec::new(),
+            };
+            if given_up.contains(&run_key) || copies.is_some_and(|c| c.ran(&run_key)) {
                 let done = arc.complete_scheduled_task(&claimed.task.id, &claim_token, "completed");
                 report.errors.extend(done.err().map(|e| e.to_string()));
                 continue;
@@ -1165,6 +1175,7 @@ impl BackgroundScheduler {
             }
 
             // Every copy of the agent has the same habits: one of them runs each.
+            let mut given_up = Vec::new();
             if let Some(copies) = copies {
                 if !copies.runs_habit(&rec.id) {
                     continue;
@@ -1175,6 +1186,10 @@ impl BackgroundScheduler {
                     copies.habit_ended(&rec.id);
                     continue;
                 }
+                given_up = copies.give_up_old_runs(&run_session).unwrap_or_else(|e| {
+                    report.errors.push(e.to_string());
+                    given_up
+                });
             }
 
             let title = rec
@@ -1191,7 +1206,12 @@ impl BackgroundScheduler {
                 .to_string();
             let prompt =
                 build_habit_prompt(&rec.id, &title, due.rhythm().as_deref(), &body, now_ms);
-            let inbound_key = occurrence_key(arc, &run_session, due_ms);
+            let mut inbound_key = occurrence_key(arc, &run_session, due_ms);
+            if given_up.contains(&inbound_key) {
+                // With no receipt of it, the habit is still due when that run was: this is the
+                // next one.
+                inbound_key = format!("{run_session}:{now_ms}");
+            }
             let ran =
                 self.run_habit_turn(arc, &rec.id, &title, &prompt, trust, inbound_key, report);
             if let Some(copies) = copies {

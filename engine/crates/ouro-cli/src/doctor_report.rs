@@ -362,8 +362,18 @@ fn copies_line(copies: &Value) -> Line {
             format!("last heard from {seen}")
         };
         let name = text(&c["name"]);
+        let gave_up: String = c["given_up"].as_array().into_iter().flatten().fold(
+            String::new(),
+            |said, g| {
+                let (what, due) = (text(&g["what"]).replacen(':', " ", 1), text(&g["due"]));
+                format!(
+                    "{said}, gave up {what} due {due} (a restart cut it off, and another copy may \
+                     have finished it)"
+                )
+            },
+        );
         says.push(format!(
-            "{name}{}: {state}",
+            "{name}{}: {state}{gave_up}",
             if here { " (here)" } else { "" }
         ));
     }
@@ -976,6 +986,14 @@ mod tests {
              attic: stopped 2 h ago; shed: last heard from 3 days ago"
         );
         assert!(lines(&d).iter().any(|l| l.area == "copies"));
+        d["copies"][0]["given_up"] =
+            json!([{"what": "habit:pulse", "due": "2026-12-20T10:00:00Z"}]);
+        let line = copies_line(&d["copies"]);
+        assert!(line.ok);
+        assert!(line.says.starts_with(
+            "mini (here): alive, last turn 2 min ago, gave up habit pulse due 2026-12-20T10:00:00Z \
+             (a restart cut it off, and another copy may have finished it); studio"
+        ));
         d["copies"][0]["alive"] = json!(false);
         let line = copies_line(&d["copies"]);
         assert!(!line.ok && line.fix.unwrap().contains("ouro-v2 up"));
