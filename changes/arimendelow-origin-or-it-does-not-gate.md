@@ -1,0 +1,1 @@
+A new limit in the code must say who chose it, when, why and how sure they were, or lint fails and asks for it to be deleted. Limits from before this are listed in `docs/unowned-limits.json`, which can only shrink.

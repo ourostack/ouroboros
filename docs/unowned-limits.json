@@ -1,0 +1,867 @@
+{
+  "deploy/eval/u/tools/runtime/page-runner.mjs": {
+    "MAX_NODES": 1
+  },
+  "deploy/unraid/ouro-events/emit-event.mjs": {
+    "MAX_BYTES": 1,
+    "MAX_SPOOL_FILES": 1
+  },
+  "deploy/unraid/sanctuary-butler-upgrade.mjs": {
+    "PSYCHE_READ_LIMIT": 1
+  },
+  "deploy/unraid/sanctuary-replay-gate.mjs": {
+    "BRIEF_LIMIT": 1
+  },
+  "deploy/unraid/sanctuary-unit16-host-broker.mjs": {
+    "MAX_REQUEST": 1
+  },
+  "deploy/unraid/sanctuary.ouro/mcp/media-mcp.mjs": {
+    "RELEASE_CACHE_MAX": 1,
+    "MAX_EPISODE_SEARCHES": 1
+  },
+  "engine/crates/ouro-arc/src/backup.rs": {
+    "MAX_BACKUP_KEEP": 1,
+    "MAX_INTEGRITY_PROBLEMS": 1
+  },
+  "engine/crates/ouro-arc/src/fts.rs": {
+    "DEFAULT_MEMORY_LIMIT": 1,
+    "MAX_MEMORY_LIMIT": 1,
+    "MAX_INDEXED_BODY_BYTES": 1,
+    "MAX_SNIPPET_CHARS": 1,
+    "MAX_TITLE_CHARS": 1,
+    "MAX_RANKED_CANDIDATES": 1,
+    "MAX_LINK_VALUES": 1,
+    "MAX_LINK_VALUE_CHARS": 1,
+    "MAX_DUE_CHARS": 1,
+    "MemorySearchOptions.limit": 1
+  },
+  "engine/crates/ouro-arc/src/query.rs": {
+    "MAX_QUERY_ROWS_CAP": 1,
+    "MAX_QUERY_BYTES_CAP": 1,
+    "MAX_SINGLE_CELL_CHARS": 1,
+    "QueryOptions.max_rows": 1,
+    "QueryOptions.max_bytes": 1
+  },
+  "engine/crates/ouro-arc/src/schedule.rs": {
+    "MAX_CRON_SEARCH_YEARS": 1
+  },
+  "engine/crates/ouro-cli/src/backup_cli.rs": {
+    "MAX_PROBLEMS": 1
+  },
+  "engine/crates/ouro-cli/src/doctor_infra.rs": {
+    "fallback 26.0": 1
+  },
+  "engine/crates/ouro-cli/src/lib.rs": {
+    "MAX_CREDENTIAL_STDIN_BYTES": 1
+  },
+  "engine/crates/ouro-cli/src/memory_cli.rs": {
+    "SESSIONS_DEFAULT_LIMIT": 1,
+    "SESSIONS_MAX_LIMIT": 1
+  },
+  "engine/crates/ouro-cli/src/sync.rs": {
+    "FILE_LIMIT": 1
+  },
+  "engine/crates/ouro-cli/src/updater.rs": {
+    "MAX_API_BYTES": 1,
+    "MAX_API_REDIRECTS": 1,
+    "MAX_CHECKSUMS_BYTES": 1,
+    "MAX_ARCHIVE_BYTES": 1
+  },
+  "engine/crates/ouro-core/src/breaker.rs": {
+    "BreakerConfig.repeat_limit": 1,
+    "BreakerConfig.poll_limit": 1
+  },
+  "engine/crates/ouro-core/src/exec.rs": {
+    "MAX_SHELL_TIMEOUT_MS": 1
+  },
+  "engine/crates/ouro-core/src/hooks.rs": {
+    "MAX_HOOK_TIMEOUT_MS": 1,
+    "MAX_HOOK_OUTPUT_BYTES": 1,
+    "MAX_HOOK_STDERR_BYTES": 1,
+    "MAX_POLL": 1,
+    "fallback DEFAULT_HOOK_TIMEOUT_MS": 1
+  },
+  "engine/crates/ouro-core/src/message.rs": {
+    "MAX_IMAGE_BASE64_BYTES": 1,
+    "MAX_IMAGE_PX": 1,
+    "MAX_IMAGE_PX_MANY": 1
+  },
+  "engine/crates/ouro-core/src/subagent.rs": {
+    "MAX_SUBAGENT_WAIT_MS": 1,
+    "fallback DEFAULT_SUBAGENT_WAIT_MS": 1
+  },
+  "engine/crates/ouro-daemon/src/control_api.rs": {
+    "MAX_BODY_BYTES": 1,
+    "MAX_HEADER_LINE": 1,
+    "MAX_HEADERS": 1,
+    "MAX_CONNECTIONS": 1
+  },
+  "engine/crates/ouro-daemon/src/friend_context.rs": {
+    "MAX_FRIEND_CONTEXT_CHARS": 1,
+    "MAX_HEADER_CHARS": 1,
+    "MAX_ITEM_CHARS": 1,
+    "MAX_OPEN_ITEMS": 1,
+    "MAX_LISTED_FRIENDS": 1
+  },
+  "engine/crates/ouro-daemon/src/hands/child_registry.rs": {
+    "MAX_STEP_MS": 1
+  },
+  "engine/crates/ouro-daemon/src/hands/mcp_client.rs": {
+    "MAX_MCP_OUTPUT_BYTES": 1,
+    "MAX_TOOL_NAME": 1,
+    "MAX_STDERR_EXCERPT": 1,
+    "RestartPolicy.max_restarts": 1,
+    "MAX_SCHEMA_DEPTH": 1,
+    "MAX_VALIDATION_STEPS": 1,
+    "MAX_VALIDATION_PROBLEMS": 1,
+    "MAX_VALUE_PREVIEW_BYTES": 1,
+    "MAX_ENUM_PREVIEW_ITEMS": 1,
+    "MAX_COMBINATOR_PREVIEW_BRANCHES": 1
+  },
+  "engine/crates/ouro-daemon/src/hands/memory_tools.rs": {
+    "MAX_MEMORY_TEXT_CHARS": 1,
+    "fallback MAX_MEMORY_LIMIT": 1
+  },
+  "engine/crates/ouro-daemon/src/hands/outbound_record.rs": {
+    "MAX_CAS_RETRIES": 1
+  },
+  "engine/crates/ouro-daemon/src/hands/tools.rs": {
+    "MAX_SEARCH_MATCHES": 1,
+    "MAX_ATTACHMENTS": 1,
+    "fallback MAX_QUERY_ROWS_CAP": 1,
+    "fallback MAX_QUERY_BYTES_CAP": 1
+  },
+  "engine/crates/ouro-daemon/src/heart/copies.rs": {
+    "GIT_LIMIT": 1,
+    "VAULT_LIMIT": 1
+  },
+  "engine/crates/ouro-daemon/src/heart/monitors.rs": {
+    "MAX_RELAUNCHES": 1,
+    "MAX_READ_BYTES": 1,
+    "MAX_LINE_BYTES": 1,
+    "MAX_WAKE_ATTEMPTS": 1,
+    "MAX_MATCHED": 1
+  },
+  "engine/crates/ouro-daemon/src/heart/schedule_tools.rs": {
+    "MAX_MINUTES_SCHEDULE": 1
+  },
+  "engine/crates/ouro-daemon/src/heart/scheduler.rs": {
+    "MAX_SUMMARY_CHARS": 1,
+    "MAX_REMINDER_ATTEMPTS": 1,
+    "SchedulerConfig.max_runs_per_tick": 1
+  },
+  "engine/crates/ouro-daemon/src/lib.rs": {
+    "MAX_TURN_ATTEMPTS": 1,
+    "MAX_SESSION_MEDIA_BYTES": 1,
+    "MAX_RECONCILE_ATTEMPTS": 1
+  },
+  "engine/crates/ouro-daemon/src/nerves/friction.rs": {
+    "MAX_EVIDENCE": 1
+  },
+  "engine/crates/ouro-daemon/src/nerves/imessage_health.rs": {
+    "MAX_HEALTH_BODY_BYTES": 1,
+    "MAX_DIAGNOSTIC_CHARS": 1,
+    "MAX_NAMED_HABITS": 1,
+    "MAX_NAMED_FAILED_TURNS": 1
+  },
+  "engine/crates/ouro-daemon/src/nerves/surface_usage.rs": {
+    "MAX_OPEN_FAILURES": 1
+  },
+  "engine/crates/ouro-daemon/src/sampling.rs": {
+    "MAX_SAMPLING_TOKENS": 1
+  },
+  "engine/crates/ouro-daemon/src/synthetic.rs": {
+    "ECHO_LIMIT": 1
+  },
+  "engine/crates/ouro-eval/src/telemetry.rs": {
+    "MAX_SLUG_LEN": 1
+  },
+  "engine/crates/ouro-hands/src/diagnose.rs": {
+    "MAX_CANDIDATES": 1,
+    "MAX_ANCHORS": 1
+  },
+  "engine/crates/ouro-hands/src/fs.rs": {
+    "MAX_READ_BYTES": 1,
+    "MAX_RESULTS": 1,
+    "MAX_WALK_FILES": 1,
+    "MAX_READ_OUTPUT_BYTES": 1,
+    "MAX_SCAN_BYTES": 1,
+    "fallback DEFAULT_READ_LINES": 1
+  },
+  "engine/crates/ouro-hands/src/grep.rs": {
+    "MAX_MATCHES": 1,
+    "MAX_OUTPUT_BYTES": 1,
+    "MAX_WALKED_FILE_BYTES": 1,
+    "MAX_CONTEXT": 1
+  },
+  "engine/crates/ouro-hands/src/monitor.rs": {
+    "MAX_EXPIRES_MINUTES": 1,
+    "MAX_WAKES": 1,
+    "MAX_DEBOUNCE_SECONDS": 1
+  },
+  "engine/crates/ouro-hands/src/patch.rs": {
+    "MAX_PATCH_FILE_BYTES": 1
+  },
+  "engine/crates/ouro-hands/src/plugins.rs": {
+    "MAX_MANIFEST_BYTES": 1,
+    "MAX_FILE_BYTES": 1,
+    "MAX_TREE_FILES": 1,
+    "MAX_NAME_LEN": 1
+  },
+  "engine/crates/ouro-hands/src/search.rs": {
+    "MAX_RESULTS_CAP": 1,
+    "MAX_SEARCH_RESPONSE_BYTES": 1,
+    "MAX_SEARCH_REDIRECTS": 1,
+    "MAX_TITLE_CHARS": 1,
+    "MAX_SNIPPET_CHARS": 1,
+    "fallback MAX_RESULTS_CAP": 1
+  },
+  "engine/crates/ouro-hands/src/skills.rs": {
+    "MAX_LEGACY_SUMMARY_CHARS": 1
+  },
+  "engine/crates/ouro-hands/src/text.rs": {
+    "MAX_LINE_BYTES": 1,
+    "MAX_LINE_CHARS": 1
+  },
+  "engine/crates/ouro-hands/src/vision.rs": {
+    "MAX_IMAGE_BYTES": 1
+  },
+  "engine/crates/ouro-hands/src/web.rs": {
+    "MAX_CHARS_CAP": 1,
+    "MAX_DOWNLOAD_BYTES": 1,
+    "MAX_REDIRECTS": 1,
+    "fallback MAX_CHARS_CAP": 1
+  },
+  "engine/crates/ouro-mcp/src/client/executor.rs": {
+    "MAX_TOOL_NAME": 1
+  },
+  "engine/crates/ouro-mcp/src/client/http.rs": {
+    "MAX_JSON_BODY": 1,
+    "MAX_LISTENER_FAILURES": 1,
+    "HttpTransportOptions.read_timeout": 1
+  },
+  "engine/crates/ouro-mcp/src/client/mod.rs": {
+    "MAX_PAGES": 1,
+    "ClientOptions.request_timeout": 1
+  },
+  "engine/crates/ouro-mcp/src/client/sse.rs": {
+    "MAX_EVENT_BYTES": 1
+  },
+  "engine/crates/ouro-mcp/src/client/stdio.rs": {
+    "MAX_STDIO_LINE_BYTES": 1
+  },
+  "engine/crates/ouro-mcp/src/oauth/flow.rs": {
+    "MAX_BODY": 1
+  },
+  "engine/crates/ouro-mcp/src/server/http.rs": {
+    "MAX_HEADER_LINE": 1,
+    "MAX_HEADERS": 1,
+    "MAX_CONNECTIONS": 1,
+    "MAX_SESSIONS": 1
+  },
+  "engine/crates/ouro-mind/src/scheduler_settings.rs": {
+    "MAX_SHELL_MINUTES": 1
+  },
+  "engine/crates/ouro-providers/src/anthropic.rs": {
+    "MAX_BREAKPOINTS": 1,
+    "ERROR_BODY_LIMIT": 1,
+    "MIN_THINKING_BUDGET": 1,
+    "fallback effective_max_tokens / 2": 1
+  },
+  "engine/crates/ouro-providers/src/catalog.rs": {
+    "MAX_MODELS": 1,
+    "BODY_LIMIT": 1
+  },
+  "engine/crates/ouro-providers/src/copilot.rs": {
+    "EXCHANGE_BODY_LIMIT": 1,
+    "SEARCH_BODY_LIMIT": 1
+  },
+  "engine/crates/ouro-providers/src/retry.rs": {
+    "RetryPolicy.max_retries": 1,
+    "RetryPolicy.max_delay_ms": 1,
+    "RetryPolicy.max_retry_after_ms": 1,
+    "RetryPolicy.max_elapsed_ms": 1
+  },
+  "engine/crates/ouro-providers/src/transport.rs": {
+    "TransportConfig.connect_timeout_ms": 1,
+    "TransportConfig.read_timeout_ms": 1,
+    "TransportConfig.write_timeout_ms": 1
+  },
+  "engine/crates/ouro-providers/src/wire.rs": {
+    "ERROR_BODY_LIMIT": 1,
+    "MESSAGE_LIMIT": 1,
+    "MAX_RETRY_AFTER_MS": 1
+  },
+  "engine/crates/ouro-sandbox/src/landlock.rs": {
+    "MAX_KNOWN_ABI": 1
+  },
+  "engine/crates/ouro-sandbox/src/spec.rs": {
+    "Limits.timeout_ms": 1,
+    "Limits.max_output_chars": 1,
+    "Limits.max_capture_bytes": 1
+  },
+  "engine/crates/ouro-sense-host/src/host.rs": {
+    "MAX_QUOTED_ID_CHARS": 1,
+    "MAX_FAILURE_DETAIL_CHARS": 1,
+    "fallback 1024 * 1024": 1,
+    "MAX_CARD_ARGUMENTS": 1
+  },
+  "engine/crates/ouro-sense-host/src/media.rs": {
+    "MAX_NAME_CHARS": 1
+  },
+  "engine/crates/ouro-sense-sdk/src/client.rs": {
+    "ReconnectPolicy.max": 1
+  },
+  "engine/crates/ouro-sense-sdk/src/protocol.rs": {
+    "Limits.max_inflight": 1,
+    "Limits.max_frame_bytes": 1,
+    "Limits.max_media_bytes": 1
+  },
+  "engine/crates/ouro-voice-sense/src/control.rs": {
+    "MAX_DTMF_LEN": 1
+  },
+  "engine/crates/ouro-voice-sense/src/reconnect.rs": {
+    "ReconnectConfig.max_backoff_ms": 1,
+    "ReconnectConfig.max_attempts": 1,
+    "ReconnectConfig.buffer_max_chunks": 1,
+    "ReconnectConfig.buffer_max_bytes": 1
+  },
+  "engine/senses/sense-a2a/src/crypto.rs": {
+    "BindingOptions.max_age_ms": 1,
+    "BindingOptions.delegated_max_age_ms": 1,
+    "BindingOptions.max_future_skew_ms": 1
+  },
+  "engine/senses/sense-a2a/src/health.rs": {
+    "MAX_PATH_CHARS": 1
+  },
+  "engine/senses/sense-a2a/src/keystore/file.rs": {
+    "MAX_KEY_FILE_BYTES": 1
+  },
+  "engine/senses/sense-a2a/src/lib.rs": {
+    "MAX_A2A_REQUEST_BYTES": 1
+  },
+  "engine/senses/sense-a2a/src/server.rs": {
+    "RateLimitConfig.max_requests": 1,
+    "MAX_CONVERSATION_ID_CHARS": 1
+  },
+  "engine/senses/sense-ahp/src/conn.rs": {
+    "MAX_FRAME": 1
+  },
+  "engine/senses/sense-ahp/src/envelope.rs": {
+    "MAX_ATTACHMENT_BYTES": 1,
+    "MAX_ATTACHMENTS": 1
+  },
+  "engine/senses/sense-ahp/src/health.rs": {
+    "MAX_HEAD": 1
+  },
+  "engine/senses/sense-ahp/src/hub.rs": {
+    "RECEIPT_CAP": 1,
+    "TURN_HISTORY_CAP": 1
+  },
+  "engine/senses/sense-ahp/src/outbox.rs": {
+    "MAX_QUEUED_FRAMES": 1,
+    "MAX_QUEUED_BYTES": 1
+  },
+  "engine/senses/sense-ahp/src/server.rs": {
+    "MAX_CONNECTIONS": 1
+  },
+  "engine/senses/sense-imessage/src/api.rs": {
+    "MAX_ERROR_BODY_BYTES": 1
+  },
+  "engine/senses/sense-imessage/src/health.rs": {
+    "MAX_LAST_ERROR_CHARS": 1
+  },
+  "engine/senses/sense-imessage/src/outbound.rs": {
+    "MAX_FLUSH_ATTEMPTS": 1,
+    "MAX_TYPING_CLEAR_ATTEMPTS": 1,
+    "OutboundConfig.max_chars": 1,
+    "OutboundConfig.typing_max_ms": 1
+  },
+  "engine/senses/sense-imessage/src/server.rs": {
+    "MAX_BODY_BYTES": 1
+  },
+  "engine/senses/sense-imessage/src/webhook.rs": {
+    "CHAT_INFO_CAP": 1
+  },
+  "engine/senses/sense-mail/src/adapters.rs": {
+    "MAX_WORK_SUBSTRATE_BODY_BYTES": 1,
+    "MAX_ERROR_DETAIL_CHARS": 1
+  },
+  "engine/senses/sense-mail/src/contract.rs": {
+    "MAX_RAW_MAIL_BYTES": 1
+  },
+  "engine/senses/sense-mail/src/health.rs": {
+    "MAX_HEAD_BYTES": 1,
+    "MAX_CONNECTIONS": 1
+  },
+  "engine/senses/sense-mail/src/threads.rs": {
+    "MAX_THREADS": 1,
+    "MAX_REFERENCES": 1,
+    "MAX_SUBJECT_CHARS": 1
+  },
+  "engine/senses/sense-teams/src/card.rs": {
+    "MAX_SUMMARY_CHARS": 1
+  },
+  "engine/senses/sense-teams/src/connector.rs": {
+    "MAX_ERROR_BODY_BYTES": 1
+  },
+  "engine/senses/sense-teams/src/health.rs": {
+    "MAX_LAST_ERROR_CHARS": 1
+  },
+  "engine/senses/sense-teams/src/hub.rs": {
+    "MAX_CONVERSATIONS": 1
+  },
+  "engine/senses/sense-teams/src/outbound.rs": {
+    "MAX_STREAM_RETRY_BACKOFF_MS": 1,
+    "MAX_LISTED_ATTACHMENTS": 1,
+    "MAX_ATTACHMENT_LABEL_CHARS": 1,
+    "OutboundConfig.max_chars": 1,
+    "OutboundConfig.max_bytes": 1,
+    "OutboundConfig.typing_max_ms": 1
+  },
+  "engine/senses/sense-teams/src/server.rs": {
+    "MAX_BODY": 1,
+    "MAX_CONNECTIONS": 1
+  },
+  "engine/senses/sense-teams/src/token.rs": {
+    "MAX_TOKEN_ERROR_BODY_BYTES": 1
+  },
+  "engine/senses/sense-teams/src/webhook.rs": {
+    "MAX_BODY_BYTES": 1,
+    "MAX_ASYNC_WORKERS": 1
+  },
+  "engine/senses/sense-telegram/src/outbound.rs": {
+    "OutboundConfig.max_chars": 1,
+    "OutboundConfig.typing_max_ms": 1
+  },
+  "engine/senses/sense-telegram/src/webhook.rs": {
+    "MAX_BODY_BYTES": 1
+  },
+  "engine/senses/sense-voice/src/bridge.rs": {
+    "MAX_MODEL_FRAME": 1
+  },
+  "engine/senses/sense-voice/src/dial.rs": {
+    "EARLY_MAX": 1
+  },
+  "engine/senses/sense-voice/src/http.rs": {
+    "MAX_HEAD_BYTES": 1,
+    "MAX_HEADERS": 1
+  },
+  "engine/senses/sense-voice/src/media_stream.rs": {
+    "MAX_FRAME": 1
+  },
+  "engine/senses/sense-voice/src/server.rs": {
+    "MAX_BODY_BYTES": 1
+  },
+  "scripts/validate-v2-plugins.mjs": {
+    "MAX_MANIFEST_BYTES": 1,
+    "MAX_FILE_BYTES": 1,
+    "MAX_TREE_FILES": 1
+  },
+  "src/a2a/approval-relay-forward.ts": {
+    "MAX_RELAY_REPLY_BYTES": 1
+  },
+  "src/a2a/approval-request-wire.ts": {
+    "MAX_ACTION_LINE_CHARS": 1
+  },
+  "src/a2a/did-resolution.ts": {
+    "MAX_PREDECESSOR_HOPS": 1
+  },
+  "src/a2a/operator-trust.ts": {
+    "MAX_BACKUP_SUFFIX": 1
+  },
+  "src/a2a/outbox-store.ts": {
+    "OUTBOX_LIST_DEFAULT_LIMIT": 1,
+    "OUTBOX_LIST_MAX_LIMIT": 1
+  },
+  "src/a2a/outbox-wire.ts": {
+    "MAX_ACK_IDS": 1
+  },
+  "src/a2a/seen-ledger.ts": {
+    "MAX_ENVELOPE_AGE_MS": 1,
+    "MAX_FUTURE_SKEW_MS": 1
+  },
+  "src/a2a/server.ts": {
+    "MAX_A2A_REQUEST_BYTES": 1,
+    "MAX_A2A_MESSAGE_TEXT_CHARS": 1
+  },
+  "src/eval/interviews/guest/ax/voice.ts": {
+    "VOICE_MAX": 1
+  },
+  "src/eval/interviews/guest/u/arms.ts": {
+    "READ_LIMIT": 1
+  },
+  "src/eval/transport/provider-proxy.ts": {
+    "MAX_LINE_LENGTH": 1
+  },
+  "src/heart/attachments/image-normalize.ts": {
+    "MAX_ATTACHMENT_DOWNLOAD_BYTES_IMAGE": 1,
+    "MAX_VLM_IMAGE_BYTES": 1
+  },
+  "src/heart/attachments/store.ts": {
+    "MAX_RECENT_ATTACHMENTS": 1
+  },
+  "src/heart/awaiting/await-scheduler.ts": {
+    "MAX_TIMER_MS": 1
+  },
+  "src/heart/context-loss-sentinel.ts": {
+    "CONTEXT_LOSS_SENTINEL_RECEIPT_FILE_LIMIT": 1
+  },
+  "src/heart/core.ts": {
+    "MAX_PROVIDER_ITERATIONS": 1,
+    "MAX_PROVIDER_ITERATIONS_CEILING": 1
+  },
+  "src/heart/daemon/cli-exec.ts": {
+    "DEFAULT_DAEMON_STARTUP_RETRY_LIMIT": 1
+  },
+  "src/heart/daemon/container-credential-bootstrap.ts": {
+    "MAX_BOOTSTRAP_BYTES": 1
+  },
+  "src/heart/daemon/daemon-entry.ts": {
+    "CIRCUIT_BREAKER_MAX": 1
+  },
+  "src/heart/daemon/daemon-tombstone.ts": {
+    "RECENT_CRASHES_MAX": 1
+  },
+  "src/heart/daemon/daemon.ts": {
+    "MAX_SOCKET_COMMAND_BYTES": 1
+  },
+  "src/heart/daemon/owner-channel-outage.ts": {
+    "DETAIL_MAX": 1
+  },
+  "src/heart/daemon/process-manager.ts": {
+    "MAX_PENDING_IPC_MESSAGES": 1,
+    "FAST_CRASH_MAX": 1
+  },
+  "src/heart/daemon/runtime-replacement-handoff.ts": {
+    "MAX_ANCESTRY_DEPTH": 1
+  },
+  "src/heart/daemon/sanctuary-acceptance-adapter.ts": {
+    "MAX_BROKER_RESPONSE": 1
+  },
+  "src/heart/daemon/sanctuary-acceptance-harness.ts": {
+    "MAX_ADAPTER_OUTPUT": 1,
+    "MAX_SCENARIO_INTERVAL_MS": 1,
+    "MAX_MATRIX_TIMEOUT_MS": 1,
+    "EPOCH_MILLISECONDS_MAX": 1
+  },
+  "src/heart/daemon/sanctuary-host-authority.ts": {
+    "MAX_TIMEOUT_MS": 1,
+    "MAX_SCRIPT_BYTES": 1,
+    "MAX_ARGUMENTS": 1,
+    "MAX_ARGUMENT_BYTES": 1
+  },
+  "src/heart/daemon/sanctuary-host-executor.ts": {
+    "OUTPUT_LIMIT": 1,
+    "EXCERPT_LIMIT": 1
+  },
+  "src/heart/daemon/sanctuary-host-linux-kernel.ts": {
+    "OUTPUT_LIMIT": 1
+  },
+  "src/heart/daemon/sanctuary-telegram-authority-entry.ts": {
+    "MAX_PRIVATE_FILE_BYTES": 1,
+    "MAX_ATTACHMENT_BYTES": 1
+  },
+  "src/heart/daemon/sanctuary-telegram-authority-gateway.ts": {
+    "MAX_AUTHORIZED_CHATS": 1
+  },
+  "src/heart/daemon/sanctuary-telegram-authority-service.ts": {
+    "MAX_TELEGRAM_ATTACHMENT_BYTES": 1
+  },
+  "src/heart/daemon/sanctuary-telegram-test-driver.ts": {
+    "MAX_LOG_TEXT": 1
+  },
+  "src/heart/daemon/session-id-resolver.ts": {
+    "MAX_PID_WALK_DEPTH": 1
+  },
+  "src/heart/external-events/router.ts": {
+    "MAX_EVENT_TEXT_BYTES": 1,
+    "MAX_EVENT_EVIDENCE": 1,
+    "MAX_EVENT_RECORD_BYTES": 1,
+    "MAX_EVENT_RECORDS_PER_SOURCE": 1,
+    "MAX_EVENT_SOURCES_PER_AGENT": 1,
+    "MAX_REPAIR_MANIFEST_BYTES": 1,
+    "MAX_REPAIR_ENTRIES": 1
+  },
+  "src/heart/frontend-journal.ts": {
+    "DEFAULT_REPLAY_LIMIT": 1
+  },
+  "src/heart/frontend-socket.ts": {
+    "MAX_SOCKET_PATH_BYTES": 1
+  },
+  "src/heart/habits/habit-scheduler.ts": {
+    "MAX_CRON_VERIFICATION_ATTEMPTS": 1
+  },
+  "src/heart/habits/habit-session-summary.ts": {
+    "MAX_SUMMARY_CHARS": 1
+  },
+  "src/heart/kept-notes.ts": {
+    "MAX_CANDIDATES": 1
+  },
+  "src/heart/letters/answer-reader.ts": {
+    "NOTE_MAX": 1
+  },
+  "src/heart/providers/error-classification.ts": {
+    "ERROR_BODY_EXCERPT_MAX": 1
+  },
+  "src/heart/shepherd/mandates.ts": {
+    "MAX_BYTES": 1,
+    "MAX_LIFETIME": 1
+  },
+  "src/heart/shepherd/supervision.ts": {
+    "SHEPHERD_SUPERVISION_LIMIT": 1
+  },
+  "src/heart/source-grounding.ts": {
+    "MAX_ACRONYM_LENGTH": 1
+  },
+  "src/heart/steward-policy.ts": {
+    "MAX_POLICY_BYTES": 1,
+    "MAX_AUDIT_ROW_BYTES": 1
+  },
+  "src/heart/streaming.ts": {
+    "RESPONSES_FUNCTION_CALL_OUTPUT_CAP": 1
+  },
+  "src/heart/structured-output.ts": {
+    "MAX_ITEMS_PER_OUTPUT": 1,
+    "MAX_ITEM_TEXT_CHARS": 1,
+    "MAX_HEADING_CHARS": 1
+  },
+  "src/heart/tool-loop.ts": {
+    "TOOL_LOOP_HISTORY_LIMIT": 1,
+    "POLL_NO_PROGRESS_LIMIT": 1,
+    "GENERIC_REPEAT_LIMIT": 1,
+    "GLOBAL_CIRCUIT_BREAKER_LIMIT": 1
+  },
+  "src/mailroom/blob-store.ts": {
+    "MAX_PLACEMENT_CAS_ATTEMPTS": 1,
+    "MAX_CONVERGENCE_PASSES": 1
+  },
+  "src/mailroom/core.ts": {
+    "SNIPPET_LIMIT": 1
+  },
+  "src/mailroom/search-cache.ts": {
+    "SEARCH_TEXT_EXCERPT_LIMIT": 1
+  },
+  "src/mind/friend-link-codes.ts": {
+    "MAX_LINK_CODE_TTL_MS": 1
+  },
+  "src/mind/pending.ts": {
+    "MAX_PENDING_FAILED_TRIES": 1
+  },
+  "src/ouro-ax/redact.ts": {
+    "MAX_LINE": 1
+  },
+  "src/ouro-ax/voice.ts": {
+    "VOICE_MAX": 1
+  },
+  "src/repertoire/bitwarden-store.ts": {
+    "MAX_ERROR_DETAIL_LENGTH": 1,
+    "MAX_RETRIES": 1
+  },
+  "src/repertoire/guardrails.ts": {
+    "MAX_SYMLINK_HOPS": 1
+  },
+  "src/repertoire/house-sweep.ts": {
+    "LIST_CAP": 1
+  },
+  "src/repertoire/mcp-client.ts": {
+    "MAX_TOOL_CALL_TIMEOUT": 1
+  },
+  "src/repertoire/mcp-manager.ts": {
+    "MAX_RESTART_RETRIES": 1
+  },
+  "src/repertoire/shell-sessions.ts": {
+    "MAX_OUTPUT_LINES": 1
+  },
+  "src/repertoire/skill-search.ts": {
+    "MAX_SKILLS": 1,
+    "MAX_NOTE_CHARS": 1,
+    "MAX_RUNS_CHARS": 1
+  },
+  "src/repertoire/skill-summaries.ts": {
+    "MAX_WHEN_LENGTH": 1
+  },
+  "src/repertoire/tool-catalog.ts": {
+    "MAX_WHEN": 1,
+    "MAX_RESULTS": 1
+  },
+  "src/repertoire/tools-awaiting.ts": {
+    "ASK_OWNER_DAILY_LIMIT": 1,
+    "ASK_OWNER_NON_OWNER_DAILY_LIMIT": 1
+  },
+  "src/repertoire/tools-credential.ts": {
+    "MAX_PASSWORD_LENGTH": 1
+  },
+  "src/repertoire/tools-files.ts": {
+    "LIST_CAP": 1
+  },
+  "src/repertoire/tools-house-care.ts": {
+    "PEER_NAME_MAX": 1
+  },
+  "src/repertoire/tools-record.ts": {
+    "DEFAULT_LIMIT": 1,
+    "MAX_LIMIT": 1,
+    "PREVIEW_CHAR_LIMIT": 1
+  },
+  "src/repertoire/tools-shell.ts": {
+    "MAX_BUFFER": 1,
+    "MAX_TIMEOUT": 1
+  },
+  "src/repertoire/tools-web.ts": {
+    "MAX_REDIRECTS": 1,
+    "MAX_DOWNLOAD_BYTES": 1
+  },
+  "src/repertoire/unraid-restart.ts": {
+    "MAX_CONTAINER_ID_BYTES": 1
+  },
+  "src/senses/app-sessions/digest-push.ts": {
+    "PUSH_LIST_MAX": 1
+  },
+  "src/senses/app-sessions/digest-sources.ts": {
+    "MAX_MERGED_LISTED": 1
+  },
+  "src/senses/app-sessions/digest.ts": {
+    "NAME_MAX": 1
+  },
+  "src/senses/app-sessions/run-command.ts": {
+    "MAX_LINE": 1,
+    "MAX_OUTPUT": 1
+  },
+  "src/senses/app-sessions/waiting-prompts.ts": {
+    "WAITING_LIST_MAX": 1
+  },
+  "src/senses/app-sessions/waiting-status.ts": {
+    "STATUS_LIST_MAX": 1
+  },
+  "src/senses/attention-queue.ts": {
+    "PACKET_RETURN_HINT_MAX": 1,
+    "PACKET_RETURN_HINT_COUNT_MAX": 1,
+    "CONTENT_PREVIEW_MAX": 1,
+    "PACKET_SOURCE_PREVIEW_MAX": 1
+  },
+  "src/senses/bluebubbles/attachment-cache.ts": {
+    "MAX_CACHED_ATTACHMENTS": 1
+  },
+  "src/senses/bluebubbles/attachment-download.ts": {
+    "MAX_NON_IMAGE_ATTACHMENT_BYTES": 1
+  },
+  "src/senses/bluebubbles/context-packet.ts": {
+    "BLUEBUBBLES_CONTEXT_PACKET_LIMIT": 1
+  },
+  "src/senses/bluebubbles/send-file.ts": {
+    "MAX_IMESSAGE_FILE_BYTES": 1
+  },
+  "src/senses/cli/kill-ring.ts": {
+    "MAX_SIZE": 1
+  },
+  "src/senses/context-packets.ts": {
+    "MESSAGE_PREVIEW_LIMIT": 1,
+    "DEFAULT_RENDER_LIMIT": 1
+  },
+  "src/senses/habit-turn-message.ts": {
+    "PRIOR_SESSION_SUMMARY_LIMIT": 1
+  },
+  "src/senses/inbound-journal.ts": {
+    "MAX_INBOUND_ATTEMPTS": 1
+  },
+  "src/senses/program-status.ts": {
+    "MAX_MSG_CHARS": 1,
+    "MAX_TITLE_CHARS": 1
+  },
+  "src/senses/sanctuary-health.ts": {
+    "MAX_HEALTH_STATE_BYTES": 1,
+    "MAX_HEALTH_TEXT_BYTES": 1,
+    "MAX_HEALTH_INCIDENT_BYTES": 1
+  },
+  "src/senses/sanctuary-interactive-control.ts": {
+    "MAX_CONTROL_REQUEST": 1
+  },
+  "src/senses/sanctuary-media-optimization.ts": {
+    "MAX_BODY_BYTES": 1,
+    "MAX_LABEL_BYTES": 1,
+    "MAX_ITEMS": 1,
+    "MAX_PAGES": 1,
+    "MAX_SOURCES": 1,
+    "MAX_UNMANIC_BODY_BYTES": 1
+  },
+  "src/senses/shared-turn.ts": {
+    "RESPONSE_CAP": 1
+  },
+  "src/senses/shepherd/attention-page.ts": {
+    "MAX_ATTENTION_BODY_BYTES": 1
+  },
+  "src/senses/shepherd/checkin-store.ts": {
+    "MAX_ROW": 1,
+    "MAX_DB": 1
+  },
+  "src/senses/shepherd/feedback-store.ts": {
+    "MAX_BYTES": 1,
+    "MAX_RESPONSE": 1,
+    "MAX_REASON": 1
+  },
+  "src/senses/shepherd/guidance.ts": {
+    "MAX_BYTES": 1
+  },
+  "src/senses/shepherd/notice-outbox.ts": {
+    "MAX_BYTES": 1
+  },
+  "src/senses/shepherd/owner-notice.ts": {
+    "NOTICE_LIST_MAX": 1,
+    "NAME_MAX": 1,
+    "REASON_MAX": 1,
+    "NOTE_MAX": 1,
+    "REPLY_MAX": 1
+  },
+  "src/senses/shepherd/sense.ts": {
+    "STREAK_MAX": 1,
+    "FIELD_MAX": 1
+  },
+  "src/senses/teams-attachments.ts": {
+    "MAX_TEAMS_ATTACHMENT_BYTES": 1,
+    "MAX_TEAMS_ATTACHMENTS_PER_MESSAGE": 1
+  },
+  "src/senses/teams-image.ts": {
+    "MAX_TEAMS_INLINE_IMAGE_BYTES": 1,
+    "MAX_TEAMS_IMAGE_CAPTION_LENGTH": 1
+  },
+  "src/senses/telegram-approval-relay.ts": {
+    "MAX_REQUEST_BYTES": 1,
+    "MAX_SOCKET_PATH_BYTES": 1,
+    "MAX_RELAY_CONNECTIONS": 1
+  },
+  "src/senses/telegram-attachments.ts": {
+    "MAX_TELEGRAM_ATTACHMENT_BYTES": 1,
+    "MAX_TELEGRAM_ATTACHMENTS_PER_MESSAGE": 1
+  },
+  "src/senses/telegram-audit-ledger.ts": {
+    "MAX_BYTES": 1,
+    "MAX_ROWS": 1,
+    "MAX_ROW_BYTES": 1
+  },
+  "src/senses/telegram-client.ts": {
+    "MAX_TELEGRAM_UPLOAD_BYTES": 1
+  },
+  "src/senses/telegram-handoff.ts": {
+    "RELEASED_KEYS_LIMIT": 1
+  },
+  "src/senses/telegram-markdown.ts": {
+    "TELEGRAM_MESSAGE_LIMIT": 1
+  },
+  "src/senses/voice/audio-playback.ts": {
+    "MAX_AUDIO_MS": 1,
+    "MAX_AUDIO_BYTES": 1
+  },
+  "src/senses/voice/floor-control.ts": {
+    "MAX_TOOL_HOLDING_WORDS": 1
+  },
+  "src/senses/voice/local-audio-control.ts": {
+    "MAX_SOCKET_PATH": 1,
+    "MAX_REQUEST_BYTES": 1
+  },
+  "src/senses/voice/local-audio-prompts.ts": {
+    "MAX_ROOM_TEXT_CHARS": 1
+  },
+  "src/senses/voice/local-audio-transport.ts": {
+    "MAX_CONSENT_CHARS": 1
+  }
+}

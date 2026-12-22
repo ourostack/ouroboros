@@ -44,6 +44,7 @@ This harness is built for the agent inhabiting it. Two principles guide everythi
 - Keep `npm test` green.
 - Keep `npx tsc --noEmit` green.
 - Maintain complete coverage for new and modified code.
+- A limit needs an origin or it doesn't gate: write beside it who chose it, when, why and how sure they were, or delete it (enforced: `scripts/limit-origins-gate.cjs`, in `npm run lint`). Limits from before the rule are in `docs/unowned-limits.json`, which only shrinks.
 
 ### Safety Rules
 
