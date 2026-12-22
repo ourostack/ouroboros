@@ -88,7 +88,18 @@ const LOCAL: [&str; 12] = [
 ];
 
 /// Runs `command` for at most `limit` and returns its stdout, or what went wrong.
-fn run(mut command: Command, stdin: Option<&str>, limit: Duration) -> Result<String, String> {
+fn run(command: Command, stdin: Option<&str>, limit: Duration) -> Result<String, String> {
+    run_until(command, stdin, limit, &AtomicBool::new(false))
+}
+
+/// [`run`], ended early once `stop` is set. The command is asked to end before it is killed, so
+/// git can take its locks away.
+pub(crate) fn run_until(
+    mut command: Command,
+    stdin: Option<&str>,
+    limit: Duration,
+    stop: &AtomicBool,
+) -> Result<String, String> {
     let name = command.get_program().to_string_lossy().into_owned();
     let io = |e: std::io::Error| format!("{name}: {e}");
     let (mut out, mut err) = (
@@ -111,10 +122,21 @@ fn run(mut command: Command, stdin: Option<&str>, limit: Duration) -> Result<Str
     let status = loop {
         match child.try_wait().map_err(io)? {
             Some(status) => break status,
-            None if started.elapsed() > limit => {
+            None if started.elapsed() > limit || stop.load(Ordering::SeqCst) => {
+                let _ = Command::new("kill").arg(child.id().to_string()).status();
+                let asked = Instant::now();
+                while asked.elapsed() < Duration::from_secs(5)
+                    && child.try_wait().map_err(io)?.is_none()
+                {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("{name}: no answer in {} s", limit.as_secs()));
+                return Err(if stop.load(Ordering::SeqCst) {
+                    format!("{name}: stopped")
+                } else {
+                    format!("{name}: no answer in {} s", limit.as_secs())
+                });
             }
             None => std::thread::sleep(Duration::from_millis(20)),
         }
@@ -140,19 +162,42 @@ fn run(mut command: Command, stdin: Option<&str>, limit: Duration) -> Result<Str
     ))
 }
 
-fn git(root: &Path, args: &[&str], stdin: Option<&str>) -> Result<String, String> {
+/// `git` in the bundle, whatever repository the process that started this one was working in.
+pub(crate) fn git_in(root: &Path) -> Command {
     let mut c = Command::new("git");
     c.arg("-C").arg(root);
-    // The bundle's own hooks guard its branches; the lease is not one.
-    c.args([
-        "-c",
-        "core.hooksPath=/dev/null",
-        "-c",
-        "user.name=ouro",
-        "-c",
-        "user.email=ouro@localhost",
-    ]);
-    c.args(args).env("GIT_TERMINAL_PROMPT", "0");
+    // The bundle's own hooks guard the agent's commits, not these. Tidying up can take minutes,
+    // so only a step that has them asks for it.
+    c.args(["-c", "core.hooksPath=/dev/null"]);
+    c.args(["-c", "gc.auto=0", "-c", "maintenance.auto=false"]);
+    // What `git rev-parse --local-env-vars` lists: they name another repository.
+    for name in [
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_CONFIG",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_DIR",
+        "GIT_GRAFT_FILE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_PREFIX",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_SHALLOW_FILE",
+        "GIT_WORK_TREE",
+    ] {
+        c.env_remove(name);
+    }
+    c.env("GIT_TERMINAL_PROMPT", "0");
+    c
+}
+
+fn git(root: &Path, args: &[&str], stdin: Option<&str>) -> Result<String, String> {
+    let mut c = git_in(root);
+    c.args(["-c", "user.name=ouro", "-c", "user.email=ouro@localhost"]);
+    c.args(args);
     run(c, stdin, SHORT).map(|s| s.trim().to_string())
 }
 
@@ -531,6 +576,15 @@ fn pull(here: &Here, from: &Machine, last: bool) -> Result<(), Pull> {
         let mut more = vec!["--delete".to_string()];
         more.extend(LOCAL.iter().map(|path| format!("--exclude={path}")));
         rsync(format!("{}:{}/", from.ssh, from.bundle), root, &more)?;
+        // A commit made during that copy can bring its ref without its objects.
+        let objects = root.join(".git/objects");
+        if objects.exists() {
+            rsync(
+                format!("{}:{}/.git/objects/", from.ssh, from.bundle),
+                &objects,
+                &[],
+            )?;
+        }
         if receipt["db_present"] == json!(true) {
             let copy = root.join("state/replica.db");
             rsync(

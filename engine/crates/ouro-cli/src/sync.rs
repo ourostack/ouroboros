@@ -1,0 +1,860 @@
+//! Bundle sync: the running daemon keeps the bundle's git remote level with the bundle, for an
+//! agent whose `agent.json` has `sync.enabled`. Every quarter of an hour it commits what changed,
+//! takes in what the remote has, and pushes. It never forces a push and never leaves a merge half
+//! done: a conflict is reported and waits for the agent. It pushes nothing under `state/`, and
+//! stops with an error when the bundle's `.gitignore` doesn't keep that folder out.
+//!
+//! What happened last is in `state/bundle-sync.json`, which `ouro-v2 doctor` reads.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
+use std::{fs, thread};
+
+use ouro_core::{Clock, SystemClock};
+use serde_json::{Value, json};
+
+const EVERY: Duration = Duration::from_secs(15 * 60);
+/// After a failed try, so a dropped network doesn't cost a quarter of an hour.
+const RETRY: Duration = Duration::from_secs(3 * 60);
+const SHORT: Duration = Duration::from_secs(120);
+/// For reading a big bundle and for the network.
+const LONG: Duration = Duration::from_secs(15 * 60);
+/// How long a merge waits for a moment without turns.
+const QUIET: Duration = Duration::from_secs(10 * 60);
+/// GitHub refuses a push with a file over 100 MB, and one such commit blocks every later push.
+const FILE_LIMIT: u64 = 50 * 1024 * 1024;
+/// A push this big is worth a look before it meets GitHub's 2 GB limit.
+const BIG_PUSH: u64 = 200 * 1024 * 1024;
+/// Without a finished try for this long, sync has stopped.
+const STALE_MS: u64 = 60 * 60 * 1000;
+/// An empty `index.lock` this old was left by a git that died: no step here takes so long.
+const DEAD_LOCK: Duration = Duration::from_secs(30 * 60);
+
+struct Settings {
+    agent: String,
+    remote: String,
+    branch: String,
+}
+
+fn settings(root: &Path) -> Option<Settings> {
+    let text = fs::read_to_string(root.join("agent.json")).ok()?;
+    let sync = serde_json::from_str::<Value>(&text).ok()?["sync"].take();
+    let name = |key: &str, default: &str| sync[key].as_str().unwrap_or(default).to_string();
+    (sync["enabled"] == json!(true)).then(|| Settings {
+        agent: root
+            .file_stem()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        remote: name("remote", "origin"),
+        branch: name("branch", "main"),
+    })
+}
+
+/// A daemon's sync, to stop it with.
+#[derive(Clone, Default)]
+pub(crate) struct Syncing {
+    stopped: Arc<AtomicBool>,
+    /// Held during a try.
+    trying: Arc<Mutex<()>>,
+}
+
+impl Syncing {
+    /// Starts no further step, and ends one that only reads the bundle or talks to the remote.
+    pub(crate) fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+    }
+
+    /// Waits for the step under way, so the process doesn't end in the middle of it.
+    pub(crate) fn wait(&self) {
+        drop(self.trying.lock().unwrap_or_else(PoisonError::into_inner));
+    }
+}
+
+struct Repo<'a> {
+    root: &'a Path,
+    to: &'a Settings,
+    stopped: &'a AtomicBool,
+    email: Option<String>,
+}
+
+impl Repo<'_> {
+    fn run(
+        &self,
+        args: &[&str],
+        stdin: Option<&str>,
+        limit: Duration,
+        stop: &AtomicBool,
+    ) -> Result<String, String> {
+        if self.stopped.load(Ordering::SeqCst) {
+            return Err("the daemon stopped before this was done".into());
+        }
+        let mut c: Command = crate::lease::git_in(self.root);
+        // The owner's own settings must not sign, stash or watch here.
+        for set in [
+            "commit.gpgsign=false",
+            "core.fsmonitor=false",
+            "merge.autoStash=false",
+        ] {
+            c.args(["-c", set]);
+        }
+        c.arg("-c").arg(format!("user.name={}", self.to.agent));
+        if let Some(email) = &self.email {
+            c.arg("-c").arg(format!("user.email={email}"));
+        }
+        c.args(args);
+        crate::lease::run_until(c, stdin, limit, stop)
+    }
+
+    /// A short step, always let finish.
+    fn git(&self, args: &[&str]) -> Result<String, String> {
+        self.run(args, None, SHORT, &AtomicBool::new(false))
+            .map(|s| s.trim().to_string())
+    }
+
+    /// A step that may take minutes, and that a stopping daemon ends.
+    fn long(&self, args: &[&str]) -> Result<String, String> {
+        self.run(args, None, LONG, self.stopped)
+            .map(|s| s.trim().to_string())
+    }
+
+    /// The paths of a `-z` listing, as they are: a name can start with a space.
+    fn list(&self, args: &[&str]) -> Result<Vec<String>, String> {
+        let text = self.run(args, None, LONG, self.stopped)?;
+        Ok(text
+            .split('\0')
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+            .collect())
+    }
+
+    fn count(&self, range: &str) -> Result<u64, String> {
+        let n = self.git(&["rev-list", "--count", range])?;
+        n.parse().map_err(|_| format!("git rev-list said `{n}`"))
+    }
+
+    /// Whether the bundle is as sync needs it. Asked again before each change, since the agent
+    /// or a person may use git here meanwhile.
+    fn ready(&self) -> Result<(), String> {
+        let on = self.git(&["symbolic-ref", "--short", "HEAD"])?;
+        if on != self.to.branch {
+            return Err(format!(
+                "the bundle is on branch `{on}`, and sync pushes `{}`",
+                self.to.branch
+            ));
+        }
+        for unfinished in [
+            "MERGE_HEAD",
+            "CHERRY_PICK_HEAD",
+            "REVERT_HEAD",
+            "rebase-merge",
+            "rebase-apply",
+        ] {
+            if self.root.join(".git").join(unfinished).exists() {
+                return Err(format!(
+                    "a merge, revert or rebase in the bundle is unfinished (.git/{unfinished})"
+                ));
+            }
+        }
+        if !self.git(&["ls-files", "-u"])?.is_empty() {
+            return Err(
+                "files in the bundle have conflicts to settle (`git status` lists them)".into(),
+            );
+        }
+        ouro_arc::assert_state_ignored(self.root).map_err(|e| e.to_string())?;
+        if !self.git(&["ls-files", "--", "state"])?.is_empty() {
+            return Err("git tracks files under state/, which must stay on this machine. In the bundle, run `git rm -r --cached state` and commit".into());
+        }
+        Ok(())
+    }
+
+    /// Commits what changed. Returns what it left out, each with why.
+    fn commit(&self) -> Result<Vec<String>, String> {
+        let big = |bytes: u64| bytes > FILE_LIMIT;
+        let mut left_out = Vec::new();
+        let mut add = vec!["add".to_string(), "-A".into(), "--".into(), ".".into()];
+        for path in self.list(&["ls-files", "-z", "-m", "-o", "--exclude-standard"])? {
+            // Listed as a folder: a git repository of its own, of which git would keep a link.
+            let nested = path.ends_with('/');
+            if nested || fs::metadata(self.root.join(&path)).is_ok_and(|m| big(m.len())) {
+                add.push(format!(":(exclude,literal){}", path.trim_end_matches('/')));
+                left_out.push(why_out(&path, nested));
+            }
+        }
+        self.ready()?;
+        self.long(&add.iter().map(String::as_str).collect::<Vec<_>>())?;
+
+        // What is staged now is what counts: a file can grow, or have been staged before.
+        let raw = self.list(&[
+            "diff",
+            "--cached",
+            "--raw",
+            "-z",
+            "--no-renames",
+            "--no-abbrev",
+            "--no-ext-diff",
+        ])?;
+        // `:<old mode> <new mode> <old id> <new id> <status>`, then the path.
+        let staged: Vec<(&str, &str, &str)> = raw
+            .as_chunks()
+            .0
+            .iter()
+            .filter_map(|[meta, path]| {
+                let mut f = meta.split(' ').skip(1);
+                let mode = f.next()?;
+                Some((mode, f.nth(1)?, path.as_str()))
+            })
+            .collect();
+        let ids: String = staged.iter().map(|(_, id, _)| format!("{id}\n")).collect();
+        let sizes = self.run(
+            &["cat-file", "--batch-check=%(objectsize)"],
+            Some(&ids),
+            LONG,
+            self.stopped,
+        )?;
+        let mut unstage = vec!["--literal-pathspecs", "reset", "--quiet", "--"];
+        for ((mode, _, path), size) in staged.iter().zip(sizes.lines()) {
+            let nested = *mode == "160000";
+            if nested || size.parse().is_ok_and(big) {
+                unstage.push(path);
+                let said = why_out(path, nested);
+                if !left_out.contains(&said) {
+                    left_out.push(said);
+                }
+            }
+        }
+        let unstaged = unstage.len() - 4;
+        if unstaged > 0 {
+            self.git(&unstage)?;
+        }
+        if staged.len() > unstaged {
+            self.ready()?;
+            let message = format!("{} sync: update", self.to.agent);
+            self.git(&["commit", "--quiet", "-m", &message])?;
+        }
+        Ok(left_out)
+    }
+
+    /// Takes in what the remote has and this bundle hasn't. The merge is made beside the files
+    /// and only then moved to, so it is there whole or not at all.
+    fn merge(&self, ours: &str, theirs: &str) -> Result<(), String> {
+        if !self.git(&["ls-tree", theirs, "--", "state"])?.is_empty() {
+            return Err("the remote has files under state/, which would replace this machine's own. Remove them there first".into());
+        }
+        self.ready()?;
+        let to = if self.count(&format!("{theirs}..{ours}"))? == 0 {
+            theirs.to_string()
+        } else {
+            let tree = self
+                .git(&["merge-tree", "--write-tree", "--name-only", ours, theirs])
+                .map_err(|why| {
+                    // git's own word for a conflict; anything else is said as it is.
+                    if !why.ends_with("exit status: 1") {
+                        return why;
+                    }
+                    let (remote, branch) = (&self.to.remote, &self.to.branch);
+                    format!(
+                        "the bundle and its remote changed the same lines. In the bundle, run `git merge {remote}/{branch}`, settle the conflicts and commit"
+                    )
+                })?;
+            let message = format!("{} sync: merge", self.to.agent);
+            self.git(&[
+                "commit-tree",
+                &tree,
+                "-p",
+                ours,
+                "-p",
+                theirs,
+                "-m",
+                &message,
+            ])?
+        };
+        self.git(&[
+            "merge",
+            "--quiet",
+            "--ff-only",
+            "--no-overwrite-ignore",
+            &to,
+        ])
+        .map(drop)
+    }
+}
+
+fn why_out(path: &str, nested: bool) -> String {
+    let path = path.trim_end_matches('/');
+    if nested {
+        format!("{path} (a git repository of its own)")
+    } else {
+        format!("{path} (over 50 MB)")
+    }
+}
+
+fn clear_dead_lock(root: &Path) {
+    let lock = root.join(".git/index.lock");
+    // Only an empty one: a commit that waits in an editor holds a full lock for as long.
+    let dead = fs::metadata(&lock).is_ok_and(|m| {
+        m.len() == 0
+            && m.modified()
+                .ok()
+                .and_then(|at| SystemTime::now().duration_since(at).ok())
+                .is_some_and(|age| age > DEAD_LOCK)
+    });
+    if dead && fs::remove_file(&lock).is_ok() {
+        eprintln!("bundle sync: removed an index.lock that a git process left behind");
+    }
+}
+
+/// One try. Returns what it pushed, `null` when the remote was level already. `quiet` says
+/// whether no turn is running.
+fn cycle(
+    root: &Path,
+    to: &Settings,
+    stopped: &AtomicBool,
+    quiet: &dyn Fn() -> bool,
+) -> Result<Value, String> {
+    let (remote, branch) = (to.remote.as_str(), to.branch.as_str());
+    if !root.join(".git").is_dir() {
+        return Err("the bundle is not a git repository of its own".into());
+    }
+    if remote.starts_with('-') || remote.contains([':', '/']) {
+        return Err("`sync.remote` in agent.json must be the name of a git remote, such as `origin`, not an address".into());
+    }
+    let mut repo = Repo {
+        root,
+        to,
+        stopped,
+        email: None,
+    };
+    // A work remote may refuse commits under another address than the repository's own.
+    repo.email = Some(
+        repo.git(&["config", "--local", "--get", "user.email"])
+            .unwrap_or_else(|_| format!("{}@ouro.local", to.agent)),
+    );
+    clear_dead_lock(root);
+    repo.ready()?;
+    let left_out = repo.commit()?;
+
+    let head = format!("refs/heads/{branch}");
+    let theirs = format!("refs/remotes/{remote}/{branch}");
+    if repo.long(&["ls-remote", remote, &head])?.is_empty() {
+        return Err(format!(
+            "the remote has no `{branch}` yet, and a first push puts the whole bundle there. Once its owner agrees, run `git push {remote} {branch}` in the bundle"
+        ));
+    }
+    // The one step that also tidies the repository, and not behind this process's back.
+    repo.long(&[
+        "-c",
+        "gc.auto=6700",
+        "-c",
+        "maintenance.auto=true",
+        "-c",
+        "gc.autoDetach=false",
+        "-c",
+        "maintenance.autoDetach=false",
+        "fetch",
+        "--quiet",
+        remote,
+        &format!("+{head}:{theirs}"),
+    ])?;
+    let behind = format!("{head}..{theirs}");
+    if repo.count(&behind)? > 0 {
+        // A turn may have read a file that the merge changes, and write its old text back.
+        let since = Instant::now();
+        while !quiet() {
+            if since.elapsed() > QUIET || stopped.load(Ordering::SeqCst) {
+                return Err(
+                    "the remote has new commits, which wait to be merged until no turn is running"
+                        .into(),
+                );
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+        let ours = repo.git(&["rev-parse", &head])?;
+        repo.merge(&ours, &repo.git(&["rev-parse", &theirs])?)?;
+    }
+
+    let mut pushed = Value::Null;
+    let commit = repo.git(&["rev-parse", &head])?;
+    let ahead = format!("{theirs}..{commit}");
+    let commits = repo.count(&ahead)?;
+    if commits > 0 {
+        // Every commit, on merged branches too, but not one that only takes such a file away.
+        if !repo
+            .git(&[
+                "log",
+                "--format=%H",
+                "--full-history",
+                "-m",
+                "--diff-filter=d",
+                &ahead,
+                "--",
+                "state",
+            ])?
+            .is_empty()
+        {
+            return Err("a commit that isn't on the remote yet has files under state/, which must stay on this machine. Take them out of that commit".into());
+        }
+        let bytes = repo
+            .long(&["rev-list", "--objects", "--disk-usage", &ahead])?
+            .parse::<u64>()
+            .unwrap_or(0);
+        repo.long(&["push", "--quiet", remote, &format!("{commit}:{head}")])?;
+        pushed = json!({"commit": commit, "commits": commits, "bytes": bytes, "at_ms": SystemClock.now_ms()});
+    }
+    let sizes = repo.git(&["count-objects", "-v"])?;
+    let kib: u64 = sizes
+        .lines()
+        .filter_map(|l| l.split_once(": "))
+        .filter(|(k, _)| matches!(*k, "size" | "size-pack"))
+        .filter_map(|(_, v)| v.parse::<u64>().ok())
+        .sum();
+    Ok(json!({"pushed": pushed, "repo_bytes": kib * 1024, "left_out": left_out}))
+}
+
+fn record_path(root: &Path) -> PathBuf {
+    root.join("state/bundle-sync.json")
+}
+
+fn last(root: &Path) -> Value {
+    fs::read_to_string(record_path(root))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or(Value::Null)
+}
+
+/// Runs one try and records it. Returns whether it worked.
+fn sync(root: &Path, to: &Settings, stopped: &AtomicBool, quiet: &dyn Fn() -> bool) -> bool {
+    let before = last(root);
+    let done = cycle(root, to, stopped, quiet);
+    if stopped.load(Ordering::SeqCst) {
+        // Cut short, not failed: the next daemon says how it stands.
+        return false;
+    }
+    let ok = done.is_ok();
+    let mut now = match done {
+        Ok(now) => now,
+        Err(why) => {
+            if before["problem"] != json!(why) {
+                eprintln!("bundle sync: {why}");
+            }
+            json!({"pushed": null, "repo_bytes": before["repo_bytes"], "left_out": before["left_out"], "problem": why})
+        }
+    };
+    if now["pushed"].is_null() {
+        now["pushed"] = before["pushed"].clone();
+    }
+    now["at_ms"] = json!(SystemClock.now_ms());
+    let pending = record_path(root).with_extension("json.new");
+    if let Err(e) = fs::write(&pending, format!("{now:#}\n"))
+        .and_then(|()| fs::rename(&pending, record_path(root)))
+    {
+        eprintln!("bundle sync: could not record what happened: {e}");
+    }
+    ok
+}
+
+/// Keeps the bundle synced until it is told to stop. `quiet` says whether no turn is running.
+pub(crate) fn start(root: &Path, quiet: impl Fn() -> bool + Send + 'static) -> Syncing {
+    let syncing = Syncing::default();
+    let (root, mine) = (root.to_path_buf(), syncing.clone());
+    thread::spawn(move || {
+        while !mine.stopped.load(Ordering::SeqCst) {
+            let trying = mine.trying.lock().unwrap_or_else(PoisonError::into_inner);
+            // Read each time: sync can be turned on or off while the daemon runs.
+            let ok = settings(&root).is_none_or(|to| sync(&root, &to, &mine.stopped, &quiet));
+            drop(trying);
+            thread::sleep(if ok { EVERY } else { RETRY });
+        }
+    });
+    syncing
+}
+
+/// What `doctor` says about sync; `None` for an agent that has it off.
+pub(crate) fn report(root: &Path, now_ms: u64) -> Option<Value> {
+    settings(root)?;
+    let mut last = last(root);
+    let age = last["at_ms"].as_u64().map(|at| now_ms.saturating_sub(at));
+    if age.is_none_or(|age| age > STALE_MS) {
+        last = json!({"pushed": last["pushed"], "problem": match age {
+            None => "it has not run yet: the daemon syncs when it starts and every 15 minutes".to_string(),
+            Some(age) => format!("it last ran {} h ago", age / 3_600_000),
+        }, "stopped": true});
+    }
+    Some(last)
+}
+
+fn size(bytes: &Value) -> String {
+    let mb = bytes.as_f64().unwrap_or(0.0) / (1024.0 * 1024.0);
+    if mb < 1.0 {
+        format!("{:.0} KB", (mb * 1024.0).ceil())
+    } else {
+        format!("{mb:.0} MB")
+    }
+}
+
+/// The `sync` line: whether it works, what it says, and what to do about it. A big push or a file
+/// left out is said, with a fix, but is not a failure.
+pub(crate) fn says(report: &Value) -> (bool, String, Option<String>) {
+    if let Some(why) = report["problem"].as_str() {
+        let fix = if report["stopped"] == json!(true) {
+            "check the daemon is up and on this build (`ouro-v2 status`)"
+        } else {
+            "fix what it says in the bundle's git repository; the daemon tries again within 3 minutes"
+        };
+        return (
+            false,
+            format!("the bundle is not reaching its git remote: {why}"),
+            Some(fix.into()),
+        );
+    }
+    let pushed = &report["pushed"];
+    let mut said = match pushed["commit"].as_str() {
+        Some(commit) => format!(
+            "the bundle is level with its git remote; last push {} ({}), repository {}",
+            size(&pushed["bytes"]),
+            commit.get(..9).unwrap_or(commit),
+            size(&report["repo_bytes"])
+        ),
+        None => format!(
+            "the bundle is level with its git remote; repository {}",
+            size(&report["repo_bytes"])
+        ),
+    };
+    let mut fix = None;
+    if pushed["bytes"].as_u64().is_some_and(|b| b > BIG_PUSH) {
+        said.push_str(". Warning: that push was over 200 MB, and GitHub refuses one over 2 GB");
+        fix = Some("find what grew and add it to the bundle's `.gitignore` if it needn't be kept off this machine".to_string());
+    }
+    let left_out: Vec<&str> = report["left_out"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if !left_out.is_empty() {
+        said.push_str(&format!(". Warning: left out: {}", left_out.join(", ")));
+        fix.get_or_insert_with(|| {
+            "add them to the bundle's `.gitignore`, or make them small enough and part of the bundle".to_string()
+        });
+    }
+    (true, said, fix)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct World {
+        dir: tempfile::TempDir,
+    }
+
+    impl World {
+        /// A bundle with a remote that has its first commit, and another clone of that remote.
+        fn new() -> Self {
+            let w = Self {
+                dir: tempfile::tempdir().unwrap(),
+            };
+            fs::create_dir_all(w.bundle().join("state")).unwrap();
+            fs::write(
+                w.bundle().join("agent.json"),
+                r#"{"sync": {"enabled": true}}"#,
+            )
+            .unwrap();
+            fs::write(w.bundle().join(".gitignore"), "state/\n").unwrap();
+            w.sh("git init -q --bare -b main remote.git
+                  git init -q -b main twin.ouro && cd twin.ouro
+                  git remote add origin ../remote.git
+                  git add -A && git -c user.name=o -c user.email=o@x commit -qm first
+                  git push -q origin main && cd .. && git clone -q remote.git other
+                  cd other && git config user.name o && git config user.email o@x");
+            w
+        }
+
+        fn bundle(&self) -> PathBuf {
+            self.dir.path().join("twin.ouro")
+        }
+
+        fn sh(&self, script: &str) -> String {
+            let out = Command::new("sh")
+                .args(["-ec", script])
+                .current_dir(self.dir.path())
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{script}: {err}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        }
+
+        fn sync(&self) -> bool {
+            let to = settings(&self.bundle()).unwrap();
+            sync(&self.bundle(), &to, &AtomicBool::new(false), &|| true)
+        }
+
+        fn line(&self) -> (bool, String, Option<String>) {
+            says(&report(&self.bundle(), SystemClock.now_ms()).unwrap())
+        }
+    }
+
+    #[test]
+    fn changes_reach_the_remote_and_state_stays_here() {
+        let w = World::new();
+        assert!(!w.line().0, "sync that never ran is red");
+        w.sh("cd twin.ouro && echo hi > diary.md && echo secret > state/x && rm .gitignore && printf 'state/\\ntmp/\\n' > .gitignore");
+        assert!(w.sync());
+        assert_eq!(
+            w.sh("git -C remote.git show --name-only --format=%an:%s main"),
+            "twin:twin sync: update\n\n.gitignore\ndiary.md"
+        );
+        let head = w.sh("git -C remote.git rev-parse main");
+        let (ok, said, _) = w.line();
+        assert!(ok && said.contains(&head[..9]), "{said}");
+        // Nothing new: no commit, and the last push is still shown.
+        assert!(w.sync());
+        assert_eq!(w.sh("git -C remote.git rev-parse main"), head);
+        assert!(w.line().1.contains(&head[..9]));
+    }
+
+    #[test]
+    fn work_from_another_machine_is_merged_and_never_overwritten() {
+        let w = World::new();
+        w.sh("cd other && echo theirs > theirs.md && git add -A && git commit -qm theirs && git push -q
+              cd ../twin.ouro && echo ours > ours.md");
+        assert!(w.sync());
+        assert_eq!(w.sh("cat twin.ouro/theirs.md"), "theirs");
+        let there = w.sh("git -C remote.git ls-tree --name-only main");
+        assert!(there.contains("ours.md") && there.contains("theirs.md"));
+    }
+
+    #[test]
+    fn a_conflict_is_red_and_changes_neither_side() {
+        let w = World::new();
+        w.sh("cd other && echo theirs > note.md && git add -A && git commit -qm theirs && git push -q
+              cd ../twin.ouro && echo ours > note.md");
+        let theirs = w.sh("git -C remote.git rev-parse main");
+        assert!(!w.sync());
+        let (ok, said, fix) = w.line();
+        assert!(
+            !ok && said.contains("same lines") && fix.is_some(),
+            "{said}"
+        );
+        assert_eq!(w.sh("cat twin.ouro/note.md"), "ours");
+        assert_eq!(w.sh("git -C remote.git rev-parse main"), theirs);
+        assert!(!w.bundle().join(".git/MERGE_HEAD").exists());
+        // Once the agent has settled it, sync goes on by itself.
+        w.sh("cd twin.ouro && git fetch -q && { git -c user.name=o -c user.email=o@x merge -q origin/main || true; }
+              echo both > note.md && git add -A && git -c user.name=o -c user.email=o@x commit -qm settled");
+        assert!(w.sync() && w.line().0);
+        assert_eq!(w.sh("git -C remote.git show main:note.md"), "both");
+    }
+
+    #[test]
+    fn a_huge_file_is_left_out_and_said() {
+        let w = World::new();
+        let big = fs::File::create(w.bundle().join("big [1].bin")).unwrap();
+        big.set_len(FILE_LIMIT + 1).unwrap();
+        w.sh("cd twin.ouro && echo hi > small.md");
+        assert!(w.sync());
+        assert!(
+            !w.sh("git -C remote.git ls-tree --name-only main")
+                .contains("big")
+        );
+        let (ok, said, fix) = w.line();
+        assert!(
+            ok && said.contains("big [1].bin") && fix.is_some(),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn a_big_file_staged_before_or_oddly_named_is_left_out_too() {
+        let w = World::new();
+        for name in [" spaced.bin", "staged.bin"] {
+            let big = fs::File::create(w.bundle().join(name)).unwrap();
+            big.set_len(FILE_LIMIT + 1).unwrap();
+        }
+        w.sh("cd twin.ouro && git add staged.bin && echo hi > small.md");
+        assert!(w.sync());
+        assert_eq!(
+            w.sh("git -C remote.git ls-tree --name-only main"),
+            ".gitignore\nagent.json\nsmall.md"
+        );
+        let said = w.line().1;
+        assert!(
+            said.contains(" spaced.bin") && said.contains("staged.bin"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn a_repository_inside_the_bundle_is_left_out_and_said() {
+        let w = World::new();
+        w.sh("cd twin.ouro && echo hi > small.md && git init -q empty && touch empty/x && git init -q full
+              cd full && touch y && git add y && git -c user.name=o -c user.email=o@x commit -qm y");
+        assert!(w.sync(), "{}", w.line().1);
+        assert_eq!(
+            w.sh("git -C remote.git ls-tree --name-only main"),
+            ".gitignore\nagent.json\nsmall.md"
+        );
+        let said = w.line().1;
+        assert!(
+            said.contains("empty (a git") && said.contains("full (a git"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn nothing_under_state_is_ever_pushed() {
+        for (setup, why) in [
+            ("printf 'tmp/\\n' > .gitignore && echo secret > state/ouro.db", ".gitignore"),
+            ("echo secret > state/ouro.db && git add -f state", "tracks"),
+            (
+                "echo secret > state/ouro.db && git add -f state && git -c user.name=o -c user.email=o@x commit -qm oops
+                 git rm -rq --cached state && git -c user.name=o -c user.email=o@x commit -qm gone",
+                "isn't on the remote",
+            ),
+        ] {
+            let w = World::new();
+            let there = w.sh("git -C remote.git rev-parse main");
+            w.sh(&format!("cd twin.ouro && {setup}"));
+            assert!(!w.sync());
+            assert!(w.line().1.contains(why), "{}", w.line().1);
+            assert_eq!(w.sh("git -C remote.git rev-parse main"), there);
+        }
+        // Nor by way of a branch that was merged, whose own commits are pushed with it.
+        let w = World::new();
+        let id = "export GIT_AUTHOR_NAME=o GIT_AUTHOR_EMAIL=o@x GIT_COMMITTER_NAME=o GIT_COMMITTER_EMAIL=o@x";
+        w.sh(&format!(
+            "cd twin.ouro && {id} && git checkout -qb side && echo secret > state/ouro.db && git add -f state && git commit -qm oops
+             git rm -rq --cached state && git commit -qm gone && git checkout -q main && git merge -q --no-ff -m m side"
+        ));
+        assert!(!w.sync());
+        assert!(w.line().1.contains("isn't on the remote"), "{}", w.line().1);
+        // A remote that has such a file already is cleaned as doctor says, and sync goes on.
+        let w = World::new();
+        w.sh(&format!(
+            "cd twin.ouro && {id} && echo old > state/x && git add -f state && git commit -qm old && git push -q origin main"
+        ));
+        assert!(!w.sync());
+        w.sh(&format!(
+            "cd twin.ouro && {id} && git rm -rq --cached state && git commit -qm clean"
+        ));
+        assert!(w.sync(), "{}", w.line().1);
+        // Nor does the remote's own state/ replace the live one.
+        let w = World::new();
+        w.sh("echo live > twin.ouro/state/ouro.db
+              cd other && mkdir state && echo old > state/ouro.db && git add -f state && git commit -qm state && git push -q");
+        assert!(!w.sync());
+        assert_eq!(w.sh("cat twin.ouro/state/ouro.db"), "live");
+    }
+
+    #[test]
+    fn unsettled_conflicts_are_never_committed() {
+        let w = World::new();
+        w.sh("cd twin.ouro && export GIT_AUTHOR_NAME=o GIT_AUTHOR_EMAIL=o@x GIT_COMMITTER_NAME=o GIT_COMMITTER_EMAIL=o@x
+              echo a > note.md && git add -A && git commit -qm a && echo b > note.md && git stash -q
+              echo c > note.md && git commit -qam c && { git stash pop -q 2>/dev/null || true; }");
+        let there = w.sh("git -C remote.git rev-parse main");
+        assert!(!w.sync());
+        assert!(w.line().1.contains("conflicts"), "{}", w.line().1);
+        assert_eq!(w.sh("git -C remote.git rev-parse main"), there);
+    }
+
+    #[test]
+    fn someone_who_switches_branches_or_merges_meanwhile_keeps_their_work() {
+        // `quiet` is asked between the fetch and the merge, so it stands in for that person.
+        let meanwhile = |script: &'static str| {
+            let w = World::new();
+            w.sh(r#"cd other && echo theirs > theirs.md && echo '{"sync": {"enabled": true}, "theirs": 1}' > agent.json
+                    git add -A && git commit -qm theirs && git push -q"#);
+            let to = settings(&w.bundle()).unwrap();
+            let id = "export GIT_AUTHOR_NAME=o GIT_AUTHOR_EMAIL=o@x GIT_COMMITTER_NAME=o GIT_COMMITTER_EMAIL=o@x";
+            let ok = sync(&w.bundle(), &to, &AtomicBool::new(false), &|| {
+                w.sh(&format!("cd twin.ouro && {id} && {script}"));
+                true
+            });
+            assert!(!ok);
+            w
+        };
+        let w = meanwhile(
+            "git checkout -qb wip && echo wip > wip.md && git add -A && git commit -qm wip",
+        );
+        assert!(
+            !w.sh("git -C remote.git ls-tree --name-only main")
+                .contains("wip")
+        );
+
+        let w = meanwhile(
+            "echo 1 > n.md && git add -A && git commit -qm 1 && git checkout -qb side HEAD~1 && echo 2 > n.md && git add -A && git commit -qm 2
+             git checkout -q main && { git merge -q side >/dev/null 2>&1 || true; } && echo settled > n.md",
+        );
+        assert!(w.bundle().join(".git/MERGE_HEAD").exists());
+        assert_eq!(w.sh("cat twin.ouro/n.md"), "settled");
+
+        // An edit made just then stays as it is, even where git is set to stash it.
+        let w = meanwhile("git config merge.autoStash true && echo mine > theirs.md");
+        assert_eq!(w.sh("cat twin.ouro/theirs.md"), "mine");
+        let w = meanwhile(
+            "git config merge.autoStash true && echo '{\"sync\": {\"enabled\": true}, \"mine\": 1}' > agent.json",
+        );
+        assert!(w.sh("cat twin.ouro/agent.json").contains("mine"));
+    }
+
+    #[test]
+    fn a_stopped_sync_starts_nothing_and_a_dead_lock_is_cleared() {
+        let w = World::new();
+        w.sh("cd twin.ouro && echo hi > small.md && touch -t 202001010000 .git/index.lock");
+        let there = w.sh("git -C remote.git rev-parse main");
+        let to = settings(&w.bundle()).unwrap();
+        assert!(!sync(&w.bundle(), &to, &AtomicBool::new(true), &|| true));
+        assert_eq!(w.sh("git -C remote.git rev-parse main"), there);
+        assert!(w.sync(), "{}", w.line().1);
+        assert_ne!(w.sh("git -C remote.git rev-parse main"), there);
+    }
+
+    #[test]
+    fn a_step_that_is_told_to_stop_ends_at_once() {
+        let stop = AtomicBool::new(false);
+        let started = Instant::now();
+        thread::scope(|s| {
+            s.spawn(|| {
+                thread::sleep(Duration::from_millis(200));
+                stop.store(true, Ordering::SeqCst);
+            });
+            let mut c = Command::new("sleep");
+            c.arg("600");
+            let said = crate::lease::run_until(c, None, LONG, &stop);
+            assert_eq!(said, Err("sleep: stopped".into()));
+        });
+        assert!(started.elapsed() < Duration::from_secs(60));
+    }
+
+    #[test]
+    fn an_empty_remote_waits_for_its_owner() {
+        let w = World::new();
+        w.sh("rm -rf remote.git && git init -q --bare -b main remote.git");
+        assert!(!w.sync());
+        assert!(w.line().1.contains("owner"), "{}", w.line().1);
+        assert_eq!(w.sh("git -C remote.git for-each-ref"), "");
+    }
+
+    #[test]
+    fn a_big_push_is_said_before_it_is_too_big() {
+        let (ok, said, fix) = says(&json!({
+            "pushed": {"commit": "0123456789abcdef", "bytes": BIG_PUSH + 1},
+            "repo_bytes": 562 * 1024 * 1024, "left_out": []
+        }));
+        assert!(ok && said.contains("Warning") && said.contains("562 MB") && fix.is_some());
+    }
+
+    #[test]
+    fn sync_that_stopped_is_red_and_sync_turned_off_says_nothing() {
+        let w = World::new();
+        assert!(w.sync());
+        let later = SystemClock.now_ms() + STALE_MS + 1;
+        assert!(!says(&report(&w.bundle(), later).unwrap()).0);
+        fs::write(w.bundle().join("agent.json"), "{}").unwrap();
+        assert!(report(&w.bundle(), later).is_none());
+    }
+}

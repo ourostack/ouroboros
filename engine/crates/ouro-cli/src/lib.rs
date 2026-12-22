@@ -24,6 +24,7 @@ mod lease;
 mod memory_cli;
 mod serve;
 mod serve_v1;
+mod sync;
 pub mod updater;
 
 use ax::{
@@ -1896,10 +1897,26 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
             }
         };
         let lost = lease::watch(&root);
+        let syncing = {
+            // Weak: the daemon closes its tools when the last owner drops it.
+            let (daemon, host) = (
+                Arc::downgrade(&daemon),
+                sense_host.as_ref().map(Arc::downgrade),
+            );
+            sync::start(&root, move || {
+                let host = host.as_ref().and_then(std::sync::Weak::upgrade);
+                daemon
+                    .upgrade()
+                    .is_none_or(|d| d.active_turns(host.as_deref()).is_empty())
+            })
+        };
         let mut moving = None;
         while !server.is_stopped() {
             // Another machine holds the lease now: finish the turns under way, then stop.
             let finish = lost.load(Ordering::SeqCst);
+            if finish > 0 {
+                syncing.stop();
+            }
             if finish > 0
                 && (moving.get_or_insert_with(Instant::now).elapsed().as_secs() > finish
                     || daemon.active_turns(sense_host.as_deref()).is_empty())
@@ -1913,6 +1930,8 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
             srv.stop();
         }
         let _ = daemon.flush_snapshots_now();
+        syncing.stop();
+        syncing.wait();
         let mut out = OutcomeBuilder::done("up", format!("Daemon for `{agent}` stopped cleanly."));
         out.data = Some(json!({"agent": agent, "stopped": true}));
         return ExecResult::Outcome {

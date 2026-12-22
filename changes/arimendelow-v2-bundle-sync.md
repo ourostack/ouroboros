@@ -1,0 +1,1 @@
+An agent on the v2 engine syncs its bundle to its git remote again. v2 ignored `sync.enabled` in `agent.json`, so an agent's bundle stopped being pushed the day it moved from v1. The daemon now commits, merges and pushes when it starts and every 15 minutes, never by force, and `ouro-v2 doctor` has a `sync` line that turns red when the bundle isn't reaching its remote.

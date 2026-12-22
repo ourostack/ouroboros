@@ -466,6 +466,7 @@ const READ_KEYS: &[&str] = &[
     "habit_paid_turns_per_day",
     "habits",
     "presence",
+    "sync",
     "scheduler",
     "mcpServers",
     "integrations",

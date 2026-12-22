@@ -115,6 +115,10 @@ ouro-v2 down --bundle ~/AgentBundles/<agent>.ouro --json
 
 `ouro-v2 up` detaches by default (spawning `ouro-v2 up --foreground` — on Windows via PowerShell `Start-Process`) and starts the loopback Control API plus the in-process habit scheduler. `ouro-v2` does not yet ship a built-in OS service installer; pass `--foreground` to supervise it under `launchd`, `systemd`, a container runtime, or Windows Task Scheduler / a service wrapper. On native Windows today, `SenseSocketServer` for out-of-process sense plugins is Unix sockets only, CLI keychain writes require a vault backend or `--credential-file`/`--credential-stdin`, and confined sandbox profiles require the container backend.
 
+### Keep the bundle on its git remote
+
+With `"sync": {"enabled": true}` in `agent.json`, the running daemon commits the bundle, merges what its remote has and pushes, when it starts and every 15 minutes. `remote` and `branch` default to `origin` and `main`. It never force-pushes, never makes a first push to an empty remote, and leaves out files over 50 MB and git repositories inside the bundle. It pushes nothing until the bundle's `.gitignore` lists `state/`, and it merges only while no turn is running. `ouro-v2 doctor` has a `sync` line with the last push and the repository's size: red when a conflict, a refused push or anything else keeps the bundle from its remote, and with a warning after a push over 200 MB.
+
 ### Run one agent on several machines
 
 An agent can have standbys. One machine runs it at a time and is the only one that writes its state; if that machine goes down, a standby takes over within minutes with a copy at most a few minutes old, and hands back once the home machine is up and in sync. On the machine that should become a standby:
