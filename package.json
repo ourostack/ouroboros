@@ -55,7 +55,7 @@
     "test:coverage": "node scripts/run-coverage-gate.cjs",
     "build": "node scripts/build.cjs",
     "desk:update": "node scripts/desk-vendor.cjs --update",
-    "lint": "eslint src/",
+    "lint": "eslint src/ && node scripts/limit-origins-gate.cjs",
     "package:verify-assets": "node scripts/package-assets.cjs",
     "prepack": "npm run build && npm run package:verify-assets",
     "butler:ship": "node scripts/butler-ship.mjs",
