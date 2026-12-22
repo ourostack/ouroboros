@@ -252,6 +252,10 @@ function recordFromPayload(payload: ProviderCredentialVaultPayload): ProviderCre
   }
 }
 
+export function parseProviderCredentialRecord(raw: string, provider: AgentProvider): ProviderCredentialRecord {
+  return recordFromPayload(validateProviderCredentialPayload(JSON.parse(raw) as unknown, provider))
+}
+
 function missingPool(agentName: string, error = PROVIDER_CREDENTIAL_POOL_NOT_LOADED_ERROR): ProviderCredentialPoolReadResult {
   return {
     ok: false,
@@ -321,8 +325,7 @@ export async function refreshProviderCredentialPool(
         if (isMissingProviderCredentialError(message, itemName)) continue
         throw error
       }
-      const payload = validateProviderCredentialPayload(JSON.parse(raw) as unknown, provider)
-      const record = recordFromPayload(payload)
+      const record = parseProviderCredentialRecord(raw, provider)
       providers[provider] = record
       if (record.updatedAt > updatedAt) updatedAt = record.updatedAt
     }

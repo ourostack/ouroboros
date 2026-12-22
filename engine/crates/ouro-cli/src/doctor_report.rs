@@ -41,11 +41,14 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: 
     let lane = |l: &ouro_mind::Lane| json!({"provider": l.provider, "model": l.model, "complete": l.is_complete()});
     let agent_cfg = &daemon.bundle().agent;
     data["lanes"] = json!({"outward": lane(&agent_cfg.outward), "inner": lane(&agent_cfg.inner)});
-    let mut custody = if probe {
-        crate::doctor_custody::findings(daemon)
+    let (mut custody, readable) = if probe {
+        crate::doctor_custody::probe(daemon)
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
+    if !readable.is_empty() {
+        data["vault_provider_copies"] = json!(readable);
+    }
     if probe && login_password_unverified() {
         custody.push(Diagnostic::new(
             Severity::Error,
@@ -707,6 +710,19 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
             .filter(|d| custody(d))
             .map(|d| Line::red("custody", d)),
     );
+    if let Some(providers) = data["vault_provider_copies"].as_array() {
+        out.push(Line::green(
+            "custody",
+            format!(
+                "read from the agent's vault: {}",
+                providers
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        ));
+    }
     if data["peers"].is_object() {
         out.push(peers_line(&data["peers"]));
     }
@@ -909,6 +925,18 @@ mod tests {
             missing(json!([])),
             (false, "not here yet".into(), "ouro-v2 restart".into())
         );
+    }
+
+    #[test]
+    fn custody_reports_a_readable_copy_independently_of_other_diagnostics() {
+        let mut data = data();
+        data["vault_provider_copies"] = json!(["github-copilot"]);
+        let custody = lines(&data)
+            .into_iter()
+            .find(|line| line.area == "custody")
+            .unwrap();
+        assert!(custody.ok);
+        assert_eq!(custody.says, "read from the agent's vault: github-copilot");
     }
 
     #[test]
