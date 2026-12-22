@@ -28,7 +28,6 @@ type AgentRuntimeStateForTest = {
   respawnLoopTripped: boolean
   restartTimer: unknown | null
   cooldownTimer: unknown | null
-  fastCrashCount: number
 }
 
 function createDeferred<T>(): { promise: Promise<T>; resolve: (value: T | PromiseLike<T>) => void } {
@@ -1059,7 +1058,7 @@ describe("daemon process manager", () => {
     }))
   })
 
-  it("bounds repeated fast clean exits with truthful unexpected-exit diagnostics", async () => {
+  it("waits out the cooldown after repeated clean exits, with truthful unexpected-exit diagnostics", async () => {
     const children = [new MockChild(), new MockChild(), new MockChild()]
     spawn.mockImplementation(() => children.shift()!)
     now.mockReturnValue(1_000)
@@ -1071,6 +1070,7 @@ describe("daemon process manager", () => {
       setTimeoutFn,
       clearTimeoutFn,
       initialBackoffMs: 10,
+      maxRestartsPerHour: 2,
     })
 
     await manager.startAgent("slugger")
@@ -1085,7 +1085,7 @@ describe("daemon process manager", () => {
       status: "crashed",
       lastCrashAt: null,
     }))
-    expect(snapshot?.errorReason).toContain("exited unexpectedly 3 times")
+    expect(snapshot?.errorReason).toContain("unexpected-exit restart limit (2/hr)")
     expect(snapshot?.errorReason).not.toMatch(/missing credentials|bad provider|agent crashed/)
     expect(snapshot?.fixHint).toContain("Inspect daemon logs")
     expect(spawn).toHaveBeenCalledTimes(3)
@@ -1802,7 +1802,6 @@ describe("daemon process manager", () => {
     const state = states.get("slugger:bluebubbles")
     if (!state) throw new Error("missing bluebubbles state")
     state.crashTimestamps = [1_000, 2_000]
-    state.fastCrashCount = 2
     state.respawnLoopTripped = true
     state.restartTimer = restartTimer
     state.cooldownTimer = cooldownTimer
@@ -1815,7 +1814,6 @@ describe("daemon process manager", () => {
     expect(clearTimeoutFn).toHaveBeenCalledWith(cooldownTimer)
     expect(clearTimeoutFn).toHaveBeenCalledWith(restartTimer)
     expect(state.crashTimestamps).toEqual([])
-    expect(state.fastCrashCount).toBe(0)
     expect(state.respawnLoopTripped).toBe(false)
     expect(state.restartTimer).toBeNull()
     expect(state.cooldownTimer).toBeNull()
