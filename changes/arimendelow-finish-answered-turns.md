@@ -1,0 +1,3 @@
+A chat turn now counts as finished once its answer is in the send journal, which resends it until it lands or gives it up. Before, an answer sent as its sense restarted left the turn `running` and the messages that joined it `pending`. Doctor called them stuck, and the next daemon restart answered them again.
+
+An answer that may never have arrived now wakes the agent. Its message is owed again, so when the sense connects the agent gets one turn in that chat to decide whether to repeat it, however often the daemon restarts. Before, that was a note held in memory, lost at a restart and read only if the person wrote again.

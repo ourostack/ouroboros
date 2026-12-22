@@ -33,7 +33,7 @@ use crate::runner::{
 use crate::steer::{self, ActiveTurn, SteerError, SteerReceipt};
 use crate::transcribe;
 use ouro_arc::{
-    ArcStore, DEFAULT_QUERY_MAX_BYTES, InboundEvent, InboundOutcome, QueryOptions,
+    ArcStore, DEFAULT_QUERY_MAX_BYTES, InboundEvent, InboundOutcome, OwedMessage, QueryOptions,
     RecoveryDecision, ReplayTurn, SideEffectAttempt, SideEffectPayloadKind, SideEffectRecord,
     SideEffectStatus, SideEffectWithPayloadOutcome, StoredSideEffectPayload, TurnRecovery,
     TurnStart, TurnStatus,
@@ -388,7 +388,7 @@ struct Inner {
     replays: Replays,
     /// Answers that never reached their conversation, by `{transport}:{conversation_id}`: the
     /// agent reads them at the top of its next turn there.
-    undelivered: Mutex<HashMap<String, Vec<String>>>,
+    undelivered: Mutex<HashMap<String, Vec<(String, String)>>>,
 }
 
 #[derive(Clone)]
@@ -1595,7 +1595,7 @@ impl Host {
                 // Answered since it was queued.
                 return true;
             }
-            let brief = self.owed_replay_brief(&owed);
+            let brief = self.take_notes(&ck, &owed) + &self.owed_replay_brief(&owed);
             let session_id = ctx.session_id.clone();
             return self.run_model(ctx, &ck, &session_id, brief, Vec::new());
         }
@@ -1803,10 +1803,8 @@ impl Host {
             text.push('\n');
             text.push_str(note);
         }
-        if let Some(notes) = lock(&self.inner.undelivered).remove(&ck) {
-            text = format!("{}\n{text}", notes.join("\n"));
-        }
         let owed = self.owed_here(p, &ctx.job.key);
+        text.insert_str(0, &self.take_notes(&ck, &owed));
         if !owed.is_empty() {
             ctx.preface = Some(self.owed_preface(&owed));
         }
@@ -1961,6 +1959,9 @@ impl Host {
                         Some(id),
                         &started.buffer,
                     );
+                }
+                if owed::is_owed_replay(&ctx.job.key) {
+                    self.settle_judged(&ctx.job.params, &ctx.job.key);
                 }
                 self.inner
                     .store
@@ -3669,8 +3670,10 @@ impl Host {
     }
 
     /// Leaves the agent a note, read at the top of its next turn in the conversation, that an
-    /// answer of its there never arrived. Only answers: the agent already hears of a send of its
-    /// own that failed, and a notice is the host's.
+    /// answer of its there may not have arrived. When nothing else reached that chat either, the
+    /// store owes its message again (`ouro_arc::REPLY_UNCONFIRMED`), which wakes the agent and
+    /// replaces the note ([`Self::take_notes`]). Only answers: the agent already hears of a send
+    /// of its own that failed, and a notice is the host's.
     fn tell_agent(&self, params: &OutboundParams, reason: &str) {
         let key = params.idempotency_key.as_str();
         self.alert("outbound_failed", key, reason);
@@ -3697,7 +3700,19 @@ impl Host {
         lock(&self.inner.undelivered)
             .entry(conv_key(&params.transport, &params.conversation_id))
             .or_default()
-            .push(note);
+            .push((key.to_string(), note));
+    }
+
+    /// The notes [`Self::tell_agent`] left in a conversation, one per line, without those about
+    /// a message in `owed`, which the turn is shown as owed instead.
+    fn take_notes(&self, ck: &str, owed: &[OwedMessage]) -> String {
+        let notes = lock(&self.inner.undelivered).remove(ck).unwrap_or_default();
+        let told = |key: &str| {
+            let of = |m: &OwedMessage| key.starts_with(&format!("out:{}:", m.inbound_key));
+            owed.iter().any(of)
+        };
+        let left = notes.into_iter().filter(|(key, _)| !told(key));
+        left.map(|(_, note)| note + "\n").collect()
     }
 
     /// Broadcasts a pause/resume notification to all connected senses.
@@ -4200,6 +4215,11 @@ impl Host {
             }
         }
         self.inner.replays.end_sweep(requests, waiting);
+        if handled > 0 {
+            for link in &links {
+                self.replay_owed(&link.sense_id);
+            }
+        }
         handled
     }
 

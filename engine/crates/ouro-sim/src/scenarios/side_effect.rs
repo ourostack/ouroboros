@@ -6,7 +6,7 @@
 //!   to exactly 1 external delivery and the host persists the receipt; the turn that answer
 //!   belongs to is then complete and never runs the model again.
 //! - Non-idempotent targets STOP and surface `outbound_unknown` instead of blindly resending
-//!   (strictly 0 duplicate sends!), and their turn never runs the model again either.
+//!   (strictly 0 duplicate sends!). The agent is woken once to decide whether to say it again.
 //! - Reconcilable targets resolve cleanly via `Found` / `NotFound` / `Inconclusive` and
 //!   operator resolution, digest mutations fail with `DigestMismatch`, and duplicate inbound
 //!   bursts execute strictly once.
@@ -41,6 +41,9 @@ const SCENARIO: Scenario = Scenario::SideEffectCrashReconcile;
 /// non-idempotent target. The turn runner sees these texts, so model runs are counted per turn.
 const IDEMP_TEXT: &str = "ship it";
 const UNSAFE_TEXT: &str = "notify";
+
+/// What the turn that wakes the agent for a lost answer starts with. The agent here stays quiet.
+const OWED_BRIEF: &str = "[harness: owed]";
 
 /// Part A's accounting once recovery settles: how often the model ran for each crashed turn
 /// against how often each target was called and actually delivered.
@@ -248,6 +251,9 @@ fn build_host(
     ]);
     let runner = ClosureRunner::new(move |req, _| {
         turn_runs.bump(&req.text);
+        if req.text.contains(OWED_BRIEF) {
+            return TurnReply::Silent;
+        }
         TurnReply::Text(format!("ack: {}", req.text))
     });
     Host::new(HostParts {
@@ -450,8 +456,8 @@ pub fn run_with_ledger(seed: u64) -> Result<(ScenarioReport, RecoveryLedger), Si
             && completed(&format!("unsafe-sense:legacy-sms:{k_unsafe}"))
             && ledger.model_runs() == 2
             && ledger.inference_replays() == 0
-            && turn_runs.count() == 2,
-        "each crashed turn is completed from its journaled answer and never runs the model again",
+            && turn_runs.count() == 3,
+        "neither crashed turn runs again, and the agent is woken once for the answer that may be lost",
         || format!("{} model runs in all ({ledger})", turn_runs.count()),
         &mut checks,
     )?;

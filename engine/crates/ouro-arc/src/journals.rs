@@ -323,6 +323,21 @@ fn set_side_effect(
     Ok(())
 }
 
+/// Parks a send that may or may not have landed. When it was a turn's answer, the same
+/// transaction notes that on the turn, so its message is owed again and no restart can lose that.
+fn park_unknown(tx: &Tx<'_>, key: &str, now_ms: u64) -> Result<()> {
+    set_side_effect(tx, key, SideEffectStatus::Unknown, None, now_ms)?;
+    if let Some((turn, _)) = key.strip_prefix("out:").and_then(|k| k.rsplit_once(':')) {
+        tx.conn().execute(
+            "UPDATE turn_attempts SET last_error = ?1, generation = generation + 1 \
+             WHERE inbound_key = ?2 AND status IN ('running', 'completed')",
+            params![crate::owed::REPLY_UNCONFIRMED, turn],
+        )?;
+    }
+    let rec = require_side_effect(tx, key)?;
+    flight(tx, now_ms, "side_effect.unknown", &rec)
+}
+
 fn require_side_effect(tx: &Tx<'_>, key: &str) -> Result<SideEffectRecord> {
     load_side_effect(tx, key)?.ok_or_else(|| ArcError::NotFound {
         kind: "side_effect_journal".into(),
@@ -821,15 +836,7 @@ impl ArcStore {
             let rec = require_side_effect(tx, key)?;
             match rec.status {
                 SideEffectStatus::Unknown => Ok(()),
-                SideEffectStatus::Attempted => {
-                    set_side_effect(tx, key, SideEffectStatus::Unknown, None, now_ms)?;
-                    flight(
-                        tx,
-                        now_ms,
-                        "side_effect.unknown",
-                        &require_side_effect(tx, key)?,
-                    )
-                }
+                SideEffectStatus::Attempted => park_unknown(tx, key, now_ms),
                 _ => Err(not_allowed(
                     key,
                     &rec,
@@ -915,13 +922,7 @@ impl ArcStore {
                 } else if rec.can_reconcile {
                     RecoveryDecision::NeedsReconcile
                 } else {
-                    set_side_effect(tx, &key, SideEffectStatus::Unknown, None, now_ms)?;
-                    flight(
-                        tx,
-                        now_ms,
-                        "side_effect.unknown",
-                        &require_side_effect(tx, &key)?,
-                    )?;
+                    park_unknown(tx, &key, now_ms)?;
                     RecoveryDecision::Unknown
                 };
                 out.push(SideEffectRecovery {
