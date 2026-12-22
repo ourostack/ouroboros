@@ -1,0 +1,1 @@
+- Building the Rust engine's tests takes less disk and time: each crate's integration tests are now one binary (`tests/<crate>/main.rs`, one `mod` line per file), not one binary per file. `check-dag.py` fails when a test file would build a second binary or would never run.

@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest"
 import { MIND_COMMANDS } from "../../heart/daemon/cli-commands/mind"
 
 // The flags of every `ouro-v2 run-turn` command in the README are checked against the v2 CLI by
-// engine/crates/ouro-cli/tests/cli.rs (readme_run_turn_commands_use_only_flags_run_turn_takes).
+// engine/crates/ouro-cli/tests/ouro-cli/cli.rs (readme_run_turn_commands_use_only_flags_run_turn_takes).
 describe("reaching an agent from Orca", () => {
   it("names why Orca mail fails, the doors that reach the agent, and the code ouro msg answers with", () => {
     const readme = fs.readFileSync(path.resolve(process.cwd(), "README.md"), "utf-8")

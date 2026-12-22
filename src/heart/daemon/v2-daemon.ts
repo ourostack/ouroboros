@@ -1,6 +1,6 @@
 // The Rust v2 daemon (ouro-v2), as the v1 CLI sees it. While ouro-v2 serves a bundle it keeps
 // `<bundle>/state/daemon.json` naming its process, and removes the file when it stops (DaemonDescriptor in
-// engine/crates/ouro-daemon/src/control_api.rs; engine/crates/ouro-cli/tests/cli.rs pins its place and `pid`).
+// engine/crates/ouro-daemon/src/control_api.rs; engine/crates/ouro-cli/tests/ouro-cli/cli.rs pins its place and `pid`).
 // Nothing in ouro-v2 reads the v1 daemon's message queue, so v1 checks here before queuing for an agent.
 import * as fs from "fs"
 import * as path from "path"

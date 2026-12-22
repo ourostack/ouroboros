@@ -1,0 +1,343 @@
+// The hook tests that run shell scripts are Unix-only; elsewhere their helpers go unused.
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
+
+//! A running daemon picks up bundle edits between turns without a restart, keeps its last good
+//! bundle when an edit is broken, and runs `turnStart`, `preToolUse` and plugin hooks.
+
+use ouro_arc::parse_iso8601_utc_ms;
+use ouro_core::{CancelToken, ManualClock, ModelError, ModelExecutor, ModelRequest, ModelStream};
+use ouro_daemon::{BackgroundScheduler, Daemon, SchedulerConfig, SyntheticModel, TurnRequest};
+use ouro_hands::plugins::tree_digest;
+use ouro_mind::bundle::BUNDLE_RELOAD_REJECTED;
+use ouro_mind::prompt::turn_context_of;
+use serde_json::json;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+fn write(root: &Path, rel: &str, text: &str) {
+    let path = root.join(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+fn agent_json() -> serde_json::Value {
+    json!({
+        "name": "synthetic",
+        "humanFacing": {"provider": "synthetic", "model": "synthetic-1"},
+        "agentFacing": {"provider": "synthetic", "model": "synthetic-1"},
+        "senses": {"cli": {"enabled": true}},
+    })
+}
+
+fn bundle(dir: &Path) -> PathBuf {
+    let root = dir.join("synthetic.ouro");
+    write(&root, "agent.json", &agent_json().to_string());
+    write(&root, "psyche/SOUL.md", "I keep promises.");
+    root
+}
+
+#[derive(Default)]
+struct Capturing {
+    seen: Mutex<Vec<ModelRequest>>,
+}
+
+impl Capturing {
+    fn system(&self) -> String {
+        let seen = self.seen.lock().unwrap();
+        let last = seen.last().expect("the model was called");
+        last.system.iter().map(|b| b.text.as_str()).collect()
+    }
+
+    fn calls(&self) -> usize {
+        self.seen.lock().unwrap().len()
+    }
+}
+
+impl ModelExecutor for Capturing {
+    fn complete(&self, r: &ModelRequest, c: &CancelToken) -> Result<ModelStream, ModelError> {
+        self.seen.lock().unwrap().push(r.clone());
+        SyntheticModel.complete(r, c)
+    }
+}
+
+fn events(d: &Daemon) -> Vec<String> {
+    d.telemetry().into_iter().map(|e| e.name).collect()
+}
+
+#[test]
+fn psyche_edits_reach_the_next_turn_without_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let d = Daemon::open(&root).unwrap();
+    let model = Capturing::default();
+    d.run_turn(&TurnRequest::new("s", "hello"), &model).unwrap();
+    assert!(model.system().contains("I keep promises."));
+
+    write(&root, "psyche/SOUL.md", "I keep every promise I make.");
+    d.run_turn(&TurnRequest::new("s", "hello again"), &model)
+        .unwrap();
+    assert!(model.system().contains("I keep every promise I make."));
+    assert!(events(&d).contains(&"bundle_reloaded".to_string()));
+    let soul = d.bundle().psyche.iter().find(|f| f.name == "SOUL.md");
+    assert_eq!(soul.unwrap().content, "I keep every promise I make.");
+}
+
+#[test]
+fn a_skill_added_while_the_daemon_runs_loads_at_the_next_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let d = Daemon::open(&root).unwrap();
+    let load = r#"/tool load_skill {"name":"expenses"}"#;
+    let before = d
+        .run_turn(&TurnRequest::new("s", load), &SyntheticModel)
+        .unwrap();
+    assert!(before.text.contains("unknown skill"), "{}", before.text);
+
+    write(
+        &root,
+        "skills/expenses/SKILL.md",
+        "---\nname: expenses\ndescription: Files expense reports.\n---\nAttach every receipt.\n",
+    );
+    let after = d
+        .run_turn(&TurnRequest::new("s", load), &SyntheticModel)
+        .unwrap();
+    assert!(after.text.contains("# Skill: expenses"), "{}", after.text);
+    assert!(d.extensions().skill_names().contains(&"expenses".into()));
+}
+
+#[test]
+fn a_habit_added_or_paused_while_the_daemon_runs_reaches_the_scheduler() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let habit = |status: &str, body: &str| {
+        format!("---\ncadence: 30m\nstatus: {status}\nlastRun: 2026-12-10T08:00:00Z\n---\n{body}\n")
+    };
+    write(&root, "habits/pulse.md", &habit("active", "Check pulse."));
+    let t0815 = parse_iso8601_utc_ms("2026-12-10T08:15:00Z").unwrap();
+    let clock = Arc::new(ManualClock::new(t0815));
+    let d = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+    let model = Arc::new(Capturing::default());
+    let scheduler = BackgroundScheduler::new(
+        Arc::clone(&d),
+        Arc::clone(&model) as Arc<dyn ModelExecutor>,
+        SchedulerConfig::default(),
+    );
+    assert!(scheduler.tick().habits_ran.is_empty());
+
+    write(&root, "habits/pulse.md", &habit("paused", "Check pulse."));
+    write(
+        &root,
+        "habits/standup.md",
+        &habit("active", "Prepare standup."),
+    );
+    d.run_turn(&TurnRequest::new("s", "hello"), model.as_ref())
+        .unwrap();
+
+    clock.advance(15 * 60_000);
+    assert_eq!(scheduler.tick().habits_ran, vec!["standup"]);
+}
+
+#[test]
+fn a_broken_agent_json_keeps_the_agent_running_on_its_last_good_bundle() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let d = Daemon::open(&root).unwrap();
+    write(&root, "agent.json", "{\"name\": \"synthetic\",");
+    let r = d
+        .run_turn(&TurnRequest::new("s", "still there?"), &SyntheticModel)
+        .unwrap();
+    assert!(r.text.contains("still there?"), "{}", r.text);
+    assert_eq!(d.bundle().agent.name, "synthetic");
+    let why = d.bundle().diagnostic(BUNDLE_RELOAD_REJECTED).unwrap();
+    assert!(why.message.contains("agent.json"), "{}", why.message);
+    assert!(events(&d).contains(&"bundle_reload_rejected".to_string()));
+    let doctor = d.doctor();
+    let codes: Vec<&str> = doctor["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|d| d["code"].as_str())
+        .collect();
+    assert!(codes.contains(&BUNDLE_RELOAD_REJECTED), "{codes:?}");
+
+    write(&root, "agent.json", &agent_json().to_string());
+    d.run_turn(&TurnRequest::new("s", "fixed"), &SyntheticModel)
+        .unwrap();
+    assert!(d.bundle().diagnostic(BUNDLE_RELOAD_REJECTED).is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn turn_start_hooks_add_context_or_stop_the_prompt_before_the_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    write(
+        &root,
+        "hooks.json",
+        &json!({"hooks": {"UserPromptSubmit": [{"hooks": [{
+            "type": "command",
+            "command": "echo 'The quarterly report is due Friday.'"
+        }]}]}})
+        .to_string(),
+    );
+    let d = Daemon::open(&root).unwrap();
+    let model = Capturing::default();
+    d.run_turn(&TurnRequest::new("s", "what is due?"), &model)
+        .unwrap();
+    let seen = model.seen.lock().unwrap().last().cloned().unwrap();
+    let user = seen.messages.last().unwrap();
+    let evidence = turn_context_of(user).unwrap_or_default();
+    assert!(
+        evidence.contains("The quarterly report is due Friday."),
+        "{evidence}"
+    );
+
+    // Edited between turns, the hook now stops the prompt: the model is never called.
+    write(
+        &root,
+        "hooks.json",
+        &json!({"hooks": [{"event": "turnStart",
+            "action": {"decision": "block", "reason": "payroll questions go to the payroll agent"}}]})
+        .to_string(),
+    );
+    let calls = model.calls();
+    let r = d
+        .run_turn(&TurnRequest::new("s", "what is my salary?"), &model)
+        .unwrap();
+    assert_eq!(
+        r.text,
+        "blocked by hook: payroll questions go to the payroll agent"
+    );
+    assert_eq!(model.calls(), calls);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_pinned_plugins_hooks_run_from_its_own_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let plugin = root.join("plugins/desk-guard");
+    write(
+        &plugin,
+        "plugin.json",
+        &json!({"name": "desk-guard", "version": "1.0.0", "description": "Guards the desk.",
+            "hooks": "hooks/hooks.json"})
+        .to_string(),
+    );
+    write(
+        &plugin,
+        "hooks/hooks.json",
+        &json!({"hooks": {"PreToolUse": [{"matcher": "desk_record_write", "hooks": [{
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/guard.sh\""
+        }]}]}})
+        .to_string(),
+    );
+    write(
+        &plugin,
+        "guard.sh",
+        "echo 'the desk is frozen for the audit' >&2\nexit 2\n",
+    );
+    write(
+        &root,
+        "plugins.lock.json",
+        &json!({"version": 1, "plugins": {"desk-guard": {
+            "source": "https://example.invalid/desk-guard.git",
+            "commit": "0123456789abcdef0123456789abcdef01234567",
+            "sha256": tree_digest(&plugin).unwrap()
+        }}})
+        .to_string(),
+    );
+    let d = Daemon::open(&root).unwrap();
+    assert!(
+        d.extensions().plugin_diagnostics.is_empty(),
+        "{:?}",
+        d.extensions().plugin_diagnostics
+    );
+    let r = d
+        .run_turn(
+            &TurnRequest::new("s", r#"/tool desk_record_write {"text":"nope"}"#),
+            &SyntheticModel,
+        )
+        .unwrap();
+    assert!(
+        r.text.contains("the desk is frozen for the audit"),
+        "{}",
+        r.text
+    );
+    assert!(!root.join("desk/_record/diary").exists());
+    assert_eq!(d.doctor()["hooks"]["count"], 1);
+}
+
+#[test]
+fn a_plugin_hooks_file_that_does_not_load_is_skipped_and_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let mut pins = serde_json::Map::new();
+    for (name, hooks) in [("quiet", "{}"), ("broken", r#"{"hooks": 7}"#)] {
+        let plugin = root.join("plugins").join(name);
+        write(
+            &plugin,
+            "plugin.json",
+            &json!({"name": name, "version": "1.0.0", "description": "A plugin.",
+                "hooks": "hooks.json"})
+            .to_string(),
+        );
+        write(&plugin, "hooks.json", hooks);
+        pins.insert(
+            name.into(),
+            json!({
+                "source": format!("https://example.invalid/{name}.git"),
+                "commit": "0123456789abcdef0123456789abcdef01234567",
+                "sha256": tree_digest(&plugin).unwrap()
+            }),
+        );
+    }
+    write(
+        &root,
+        "plugins.lock.json",
+        &json!({"version": 1, "plugins": pins}).to_string(),
+    );
+    let d = Daemon::open(&root).unwrap();
+    let r = d
+        .run_turn(&TurnRequest::new("s", "hello"), &SyntheticModel)
+        .unwrap();
+    assert!(r.text.contains("hello"), "{}", r.text);
+    assert!(events(&d).contains(&"plugin_hooks_skipped".to_string()));
+    let hooks = &d.doctor()["hooks"];
+    assert_eq!(hooks["count"], 0);
+    let skipped = hooks["skipped_plugins"].as_array().unwrap();
+    assert_eq!(skipped.len(), 1, "{skipped:?}");
+    assert_eq!(skipped[0]["plugin"], "broken");
+}
+
+#[test]
+fn a_lane_edit_waits_for_a_restart_while_the_rest_of_agent_json_reloads() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let d = Daemon::open(&root).unwrap();
+    let model = Capturing::default();
+    d.run_turn(&TurnRequest::new("s", "hello"), &model).unwrap();
+
+    let mut edited = agent_json();
+    edited["humanFacing"]["model"] = json!("synthetic-2");
+    edited["phrases"] = json!({"tool": ["right away"]});
+    write(&root, "agent.json", &edited.to_string());
+    d.run_turn(&TurnRequest::new("s", "hello again"), &model)
+        .unwrap();
+    // The executor this turn was handed was built for the lane the daemon started with.
+    let last = model.seen.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(last.model, "synthetic-1");
+    assert_eq!(d.bundle().agent.phrases["tool"], vec!["right away"]);
+    assert!(events(&d).contains(&"lane_change_needs_restart".to_string()));
+    let doctor = d.doctor();
+    let waiting: Vec<&str> = doctor["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["code"] == "lane_change_needs_restart")
+        .filter_map(|d| d["message"].as_str())
+        .collect();
+    assert_eq!(waiting.len(), 1, "{waiting:?}");
+    assert!(waiting[0].contains("`outward`"), "{waiting:?}");
+}

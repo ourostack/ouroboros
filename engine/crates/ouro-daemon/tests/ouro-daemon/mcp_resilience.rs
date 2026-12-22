@@ -1,0 +1,823 @@
+//! An MCP server that stops is reaped, restarted under the restart policy and reported
+//! truthfully. Each test runs a small stdio MCP server (this test binary, re-entered as
+//! `mock_mcp_server`) that fails in the way its `MOCK_MODE` says, and logs every start and
+//! every tool call to its `MOCK_DIR`, so the tests can count processes and side effects.
+
+use ouro_core::redact::SecretRedactor;
+use ouro_core::telemetry::MemorySink;
+use ouro_core::{ToolCall, ToolContext, ToolExecutor, ToolOutcome, Trust};
+use ouro_daemon::credentials::{CredentialManager, MemoryKeychain, VaultSecretBackend};
+use ouro_daemon::hands::mcp_client::{
+    McpClientTools, McpEntryTransport, McpServerEntry, RestartPolicy,
+};
+use ouro_daemon::{Daemon, SyntheticModel, TurnRequest};
+use serde_json::{Value, json};
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+/// Starts then exits with status 3, saying why on stderr.
+const CRASH_AT_STARTUP: &str = "crash_at_startup";
+/// The first process exits by itself after answering its first tool call.
+const EXIT_AFTER_FIRST_CALL: &str = "exit_after_first_call";
+/// Like `EXIT_AFTER_FIRST_CALL`, and every later process crashes at startup.
+const CRASH_ON_RESTART: &str = "crash_on_restart";
+/// The first process takes its first tool call (logging it, as if it acted) and exits with
+/// status 1 before answering.
+const DIE_MID_CALL: &str = "die_mid_call";
+
+/// Re-entered by these tests: a stdio MCP server that answers `initialize`, `tools/list` and
+/// `tools/call`, and fails as `MOCK_MODE` says.
+#[test]
+#[ignore = "child-process helper; run by the MCP resilience tests"]
+fn mock_mcp_server() {
+    // libtest has written this test's name without ending the line; end it so the first
+    // message starts on a line of its own.
+    println!();
+    let dir = PathBuf::from(std::env::var("MOCK_DIR").unwrap());
+    let mode = std::env::var("MOCK_MODE").unwrap_or_default();
+    if mode == "leaf" {
+        append_line(&dir.join("leaf.log"), &std::process::id().to_string());
+        std::thread::sleep(Duration::from_secs(10));
+        return;
+    }
+    let start = record_start(&dir);
+    if mode == CRASH_AT_STARTUP || (mode == CRASH_ON_RESTART && start > 1) {
+        eprintln!("mock: starting");
+        eprintln!("mock: fatal: cannot open its database");
+        std::process::exit(3);
+    }
+    let mut out = std::io::stdout();
+    for line in std::io::stdin().lock().lines() {
+        let Ok(line) = line else { break };
+        let Ok(message) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        // Notifications (`notifications/initialized`, `notifications/cancelled`) need no answer.
+        let Some(id) = message.get("id").cloned() else {
+            continue;
+        };
+        let method = message["method"].as_str().unwrap_or_default();
+        if (mode == "stall" || mode == "launcher") && method == "tools/list" {
+            eprintln!("private-stderr");
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "mcp_resilience::mock_mcp_server",
+                    "--nocapture",
+                ])
+                .env("MOCK_MODE", "leaf")
+                .spawn()
+                .unwrap();
+            if mode == "launcher" {
+                std::process::exit(0);
+            }
+            let _ = child.wait();
+            return;
+        }
+        if mode == "reject" {
+            eprintln!("private-stderr");
+            writeln!(out, "{}", json!({"jsonrpc":"2.0", "id":id, "error":{"code":-32000,"message":"private-payload"}})).unwrap();
+            out.flush().unwrap();
+            continue;
+        }
+        let result = match method {
+            "initialize" => json!({
+                "protocolVersion": message["params"]["protocolVersion"],
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "mock", "version": "1.0.0"},
+            }),
+            "tools/list" => json!({"tools": [
+                {
+                    "name": "echo",
+                    "description": "Echo text back",
+                    "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}},
+                },
+                {
+                    "name": "peek",
+                    "description": "Read something without changing it",
+                    "inputSchema": {"type": "object"},
+                    "annotations": {"readOnlyHint": true},
+                },
+                {
+                    "name": "poke",
+                    "description": "Change something",
+                    "inputSchema": {"type": "object"},
+                },
+            ]}),
+            "tools/call" => {
+                let tool = message["params"]["name"].as_str().unwrap_or_default();
+                append_line(&dir.join("calls.log"), &format!("{start} {tool}"));
+                if mode == DIE_MID_CALL && start == 1 {
+                    std::process::exit(1);
+                }
+                let text = message["params"]["arguments"]["text"]
+                    .as_str()
+                    .unwrap_or_default();
+                json!({
+                    "content": [{"type": "text", "text": format!("{tool} #{start}: {text}")}],
+                    "isError": false,
+                })
+            }
+            "ping" => json!({}),
+            other => {
+                let error = json!({"code": -32601, "message": format!("no method `{other}`")});
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"jsonrpc": "2.0", "id": id, "error": error})
+                )
+                .unwrap();
+                out.flush().unwrap();
+                continue;
+            }
+        };
+        writeln!(
+            out,
+            "{}",
+            json!({"jsonrpc": "2.0", "id": id, "result": result})
+        )
+        .unwrap();
+        out.flush().unwrap();
+        let exits_now = mode == EXIT_AFTER_FIRST_CALL || mode == CRASH_ON_RESTART;
+        if method == "tools/call" && start == 1 && exits_now {
+            std::process::exit(0);
+        }
+    }
+}
+
+fn append_line(path: &Path, line: &str) {
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    writeln!(file, "{line}").unwrap();
+}
+
+fn read_lines(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(String::from)
+        .collect()
+}
+
+/// Logs this process's start and returns which start it is, from 1. Ouro runs one process
+/// per server at a time, so the count is exact.
+fn record_start(dir: &Path) -> usize {
+    let log = dir.join("starts.log");
+    append_line(&log, &std::process::id().to_string());
+    read_lines(&log).len()
+}
+
+/// The process ids of every start of the server logging to `dir`, in order.
+fn started_pids(dir: &Path) -> Vec<u32> {
+    read_lines(&dir.join("starts.log"))
+        .iter()
+        .map(|l| l.parse().unwrap())
+        .collect()
+}
+
+fn calls(dir: &Path) -> Vec<String> {
+    read_lines(&dir.join("calls.log"))
+}
+
+fn mock_entry(name: &str, dir: &Path, mode: &str) -> McpServerEntry {
+    let exe = std::env::current_exe().unwrap();
+    McpServerEntry {
+        name: name.into(),
+        transport: McpEntryTransport::Stdio {
+            command: exe.to_string_lossy().into_owned(),
+            args: [
+                "--ignored",
+                "--exact",
+                "mcp_resilience::mock_mcp_server",
+                "--nocapture",
+                "--test-threads=1",
+            ]
+            .map(String::from)
+            .to_vec(),
+            env: vec![
+                ("MOCK_DIR".into(), dir.to_string_lossy().into_owned()),
+                ("MOCK_MODE".into(), mode.into()),
+            ],
+            cwd: None,
+        },
+        require_approval: false,
+        sampling: false,
+    }
+}
+
+/// Restarts 10ms apart, at most 3 a minute: the default cap, without slow tests.
+fn quick_policy() -> RestartPolicy {
+    RestartPolicy {
+        backoff: Duration::from_millis(10),
+        max_restarts: 3,
+        window: Duration::from_secs(60),
+    }
+}
+
+fn mcp_tools(root: &Path, entries: Vec<McpServerEntry>, policy: RestartPolicy) -> McpClientTools {
+    let redactor = Arc::new(SecretRedactor::new());
+    let credentials = Arc::new(CredentialManager::new("mock", Arc::clone(&redactor)));
+    McpClientTools::from_entries(root, entries, Vec::new(), credentials, redactor)
+        .with_timeout(Duration::from_secs(20))
+        .with_restart_policy(policy)
+}
+
+fn call(mcp: &McpClientTools, tool: &str, text: &str) -> ToolOutcome {
+    mcp.execute(
+        &ToolCall {
+            id: "call".into(),
+            name: tool.into(),
+            input: json!({"text": text}),
+        },
+        &ToolContext {
+            bundle_id: "mock".into(),
+            session_id: "cli:resilience".into(),
+            trust: Trust::Friend,
+            approved: false,
+            subagent_depth: 0,
+        },
+    )
+}
+
+/// The server's entry in `status_snapshot()`.
+fn server(mcp: &McpClientTools, name: &str) -> Value {
+    let snapshot = mcp.status_snapshot();
+    snapshot["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == name)
+        .cloned()
+        .unwrap_or_else(|| panic!("no server `{name}` in {snapshot}"))
+}
+
+fn text(value: &Value) -> &str {
+    value.as_str().unwrap_or_default()
+}
+
+fn eventually(what: &str, mut check: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !check() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The process was reaped: it is gone, not a zombie waiting for its parent.
+#[cfg(unix)]
+fn assert_reaped(pid: u32) {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    let stat = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !stat.trim_start().starts_with('Z'),
+        "process {pid} is a zombie: {stat}"
+    );
+}
+
+#[cfg(not(unix))]
+fn assert_reaped(_pid: u32) {}
+
+struct BlockedVault(Mutex<mpsc::Receiver<()>>);
+
+impl VaultSecretBackend for BlockedVault {
+    fn get_secret(&self, _: &str, _: &str) -> Result<Option<String>, String> {
+        let _ = self.0.lock().unwrap().recv_timeout(Duration::from_secs(6));
+        Ok(Some("private-value".into()))
+    }
+
+    fn set_secret(&self, _: &str, _: &str, _: &str) -> Result<(), String> {
+        unreachable!()
+    }
+
+    fn delete_secret(&self, _: &str, _: &str) -> Result<(), String> {
+        unreachable!()
+    }
+
+    fn backend_name(&self) -> &'static str {
+        "blocked"
+    }
+}
+
+#[test]
+fn startup_deadline_includes_secret_lookup_and_publishes_healthy_tools_first() {
+    let root = tempfile::tempdir().unwrap();
+    let slow = tempfile::tempdir().unwrap();
+    let mut entry = mock_entry("slow", slow.path(), "unused");
+    if let McpEntryTransport::Stdio { env, .. } = &mut entry.transport {
+        env.push(("PRIVATE_KEY".into(), "vault?:private-item/field".into()));
+    }
+    let (release, gate) = mpsc::channel();
+    let log = Arc::new(MemorySink::default());
+    let redactor = Arc::new(SecretRedactor::new());
+    let credentials = Arc::new(
+        CredentialManager::new("mock", redactor.clone())
+            .with_keychain(Arc::new(MemoryKeychain::new()))
+            .with_vault(Arc::new(BlockedVault(Mutex::new(gate)))),
+    );
+    let mcp = Arc::new(
+        McpClientTools::from_entries(
+            root.path(),
+            vec![entry, mock_entry("healthy", root.path(), "")],
+            vec![],
+            credentials.clone(),
+            redactor,
+        )
+        .with_startup_log(log.clone())
+        .with_timeout(Duration::from_secs(2)),
+    );
+    let boot = mcp.clone();
+    let (tx, rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || tx.send(boot.descriptors()).unwrap());
+    eventually("healthy tools", || {
+        server(&mcp, "healthy")["connected"] == true
+    });
+    assert_eq!(server(&mcp, "slow")["status"], "starting");
+    assert_eq!(mcp.status_snapshot()["attempted"], true);
+    assert!(
+        log.events()
+            .iter()
+            .any(|e| e.name == "mcp_server_start" && e.attrs["server"] == "slow" && e.ts_ms > 0)
+    );
+    assert_eq!(
+        call(&mcp, "mcp__healthy__echo", "one").content,
+        "echo #1: one"
+    );
+    assert!(rx.try_recv().is_err(), "the slow server is still starting");
+    assert_eq!(rx.recv_timeout(Duration::from_secs(4)).unwrap().len(), 3);
+    worker.join().unwrap();
+    let failure = server(&mcp, "slow");
+    assert_eq!(failure["status"], "failed");
+    assert!(text(&failure["error"]).contains("timed out"), "{failure}");
+    let report = format!("{} {:?}", mcp.status_snapshot(), log.events());
+    assert!(!report.contains("PRIVATE_KEY") && !report.contains("private-"));
+    release.send(()).unwrap();
+    eventually("late startup to return", || {
+        Arc::strong_count(&credentials) == 2
+    });
+    assert!(started_pids(slow.path()).is_empty());
+    assert_eq!(
+        call(&mcp, "mcp__healthy__echo", "two").content,
+        "echo #1: two"
+    );
+    assert_eq!(started_pids(root.path()).len(), 1);
+}
+
+#[test]
+fn a_turn_and_status_can_run_while_all_mcp_servers_wait_for_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("mock.ouro");
+    std::fs::create_dir_all(root.join("psyche")).unwrap();
+    std::fs::write(root.join("psyche/SOUL.md"), "Helpful.").unwrap();
+    std::fs::write(root.join(".gitignore"), "state/\n").unwrap();
+    std::fs::write(root.join("agent.json"), json!({
+        "name":"mock",
+        "outward":{"provider":"synthetic","model":"synthetic-1"},
+        "inner":{"provider":"synthetic","model":"synthetic-1"},
+        "senses":{"cli":{"enabled":true}},
+        "mcpServers":{"slow":{"command":"missing-test-process","args":["private-arg"],"env":{"KEY":"vault:private-item/field"}}}
+    }).to_string()).unwrap();
+    let (release, gate) = mpsc::channel();
+    let daemon = Daemon::open(&root).unwrap();
+    let credentials = CredentialManager::new("mock", daemon.redactor())
+        .with_keychain(Arc::new(MemoryKeychain::new()))
+        .with_vault(Arc::new(BlockedVault(Mutex::new(gate))));
+    let daemon = daemon.with_credentials(Arc::new(credentials));
+    let tools = daemon.mcp_tools().clone();
+    let worker = std::thread::spawn(move || tools.ensure_connected());
+    eventually("startup log", || {
+        daemon
+            .telemetry()
+            .iter()
+            .any(|e| e.name == "mcp_server_start")
+    });
+    let turn = daemon
+        .run_turn(&TurnRequest::new("cli", "Hello"), &SyntheticModel)
+        .unwrap();
+    assert_eq!(turn.status, "completed");
+    assert_eq!(
+        daemon.status().unwrap()["mcp_servers"]["servers"][0]["status"],
+        "starting"
+    );
+    release.send(()).unwrap();
+    worker.join().unwrap();
+    let status = daemon.status().unwrap();
+    let error = &status["mcp_servers"]["servers"][0]["error"];
+    assert!(text(error).contains("cannot start"));
+    let events = daemon.telemetry();
+    assert!(events.iter().any(|e| e.name == "mcp_server_error"
+        && e.attrs["server"] == "slow"
+        && &e.attrs["error"] == error));
+    assert!(!format!("{} {events:?}", status["mcp_servers"]).contains("private-"));
+}
+
+#[test]
+#[cfg(unix)]
+fn closing_after_the_launcher_exits_stops_the_child_holding_its_pipes() {
+    use ouro_mcp::{StdioTransport, Transport};
+    let dir = tempfile::tempdir().unwrap();
+    let transport = StdioTransport::spawn(
+        "sh",
+        &["-c".into(), "sleep 10 & echo $! > helper.pid".into()],
+        &[],
+        Some(dir.path()),
+    )
+    .unwrap();
+    eventually("launcher to exit", || transport.exit_status().is_some());
+    let leaf = read_lines(&dir.path().join("helper.pid"))[0]
+        .parse()
+        .unwrap();
+    assert!(ouro_sandbox::is_alive(leaf));
+    transport.close();
+    assert_stopped(leaf);
+}
+
+fn assert_stopped(pid: u32) {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while ouro_sandbox::is_alive(pid) {
+        assert!(Instant::now() < deadline, "left child {pid} running");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn startup_deadline_reaps_a_stalled_server_and_its_child_without_showing_payloads() {
+    let root = tempfile::tempdir().unwrap();
+    let rejected = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    let launcher = tempfile::tempdir().unwrap();
+    let log = Arc::new(MemorySink::default());
+    let mcp = mcp_tools(
+        root.path(),
+        vec![
+            mock_entry("stalled", root.path(), "stall"),
+            mock_entry("rejected", rejected.path(), "reject"),
+            #[cfg(unix)]
+            mock_entry("launcher", launcher.path(), "launcher"),
+        ],
+        quick_policy(),
+    )
+    .with_timeout(Duration::from_secs(2))
+    .with_startup_log(log.clone());
+    mcp.ensure_connected();
+    let stalled = server(&mcp, "stalled");
+    assert_eq!(stalled["status"], "failed");
+    assert!(text(&stalled["error"]).contains("timed out"), "{stalled}");
+    assert_eq!(started_pids(root.path()).len(), 1);
+    let pid = started_pids(root.path())[0];
+    assert!(!ouro_sandbox::is_alive(pid));
+    assert_reaped(pid);
+    let leaf = |dir: &Path| read_lines(&dir.join("leaf.log"))[0].parse().unwrap();
+    assert_stopped(leaf(root.path()));
+    #[cfg(unix)]
+    assert_stopped(leaf(launcher.path()));
+    assert_eq!(server(&mcp, "rejected")["status"], "failed");
+    let events = log.events();
+    assert!(events.iter().any(|e| e.name == "mcp_server_error"
+        && e.attrs["server"] == "stalled"
+        && e.attrs["error"] == stalled["error"]));
+    assert!(!format!("{} {events:?}", mcp.status_snapshot()).contains("private-"));
+}
+
+#[test]
+fn a_crash_does_not_reset_the_startup_deadline_for_backoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let mcp = mcp_tools(
+        dir.path(),
+        vec![mock_entry("crashy", dir.path(), CRASH_AT_STARTUP)],
+        RestartPolicy {
+            backoff: Duration::from_secs(10),
+            ..quick_policy()
+        },
+    )
+    .with_timeout(Duration::from_secs(2));
+    mcp.ensure_connected();
+    // The first restart is immediate. The next one is outside the startup budget.
+    assert_eq!(server(&mcp, "crashy")["restarts"], 1);
+    assert_eq!(started_pids(dir.path()).len(), 2);
+}
+
+#[test]
+fn a_server_that_exits_after_a_call_is_reaped_and_restarted_for_the_next_call() {
+    let dir = tempfile::tempdir().unwrap();
+    // The default policy: the first restart needs no wait.
+    let mcp = mcp_tools(
+        dir.path(),
+        vec![mock_entry("mock", dir.path(), EXIT_AFTER_FIRST_CALL)],
+        RestartPolicy::default(),
+    );
+
+    let first = call(&mcp, "mcp__mock__echo", "one");
+    assert!(!first.is_error, "{}", first.content);
+    assert_eq!(first.content, "echo #1: one");
+    let first_pid = started_pids(dir.path())[0];
+
+    // The process exits after answering. Status stops calling it connected.
+    // Status calls it disconnected as soon as its output ends, and names the exit once the
+    // process has finished exiting, a moment later.
+    eventually("status to see the server exit", || {
+        text(&server(&mcp, "mock")["error"]).starts_with("the server process exited (")
+    });
+    let down = server(&mcp, "mock");
+    assert_eq!(down["status"], "down", "{down}");
+    assert!(
+        text(&down["error"]).starts_with("the server process exited ("),
+        "{down}"
+    );
+    assert_eq!(down["last_error"], down["error"], "{down}");
+    assert!(down.get("pid").is_none(), "{down}");
+    assert_eq!(down["restarts"], 0, "{down}");
+    let snapshot = mcp.status_snapshot();
+    assert_eq!(snapshot["connected"], 0, "{snapshot}");
+    assert_eq!(snapshot["down"], 1, "{snapshot}");
+    let diagnostics = mcp.diagnostics();
+    assert!(
+        diagnostics.iter().any(|d| d
+            .starts_with("mcpServers.mock: down: the server process exited (")
+            && d.ends_with("The next call to one of its tools will restart it.")),
+        "{diagnostics:?}"
+    );
+    // Reading its status reaped it.
+    assert_reaped(first_pid);
+
+    // The next call restarts it, handshakes again and runs, all without a new daemon.
+    let second = call(&mcp, "mcp__mock__echo", "two");
+    assert!(!second.is_error, "{}", second.content);
+    assert!(
+        second.content.starts_with("echo #2: two\n\n[Ouro restarted the `mock` MCP server for this call because it was down: the server process exited ("),
+        "{}",
+        second.content
+    );
+    assert!(
+        second
+            .content
+            .ends_with("Anything it held in memory, such as open pages or sessions, is gone.]"),
+        "{}",
+        second.content
+    );
+
+    let pids = started_pids(dir.path());
+    assert_eq!(pids.len(), 2, "{pids:?}");
+    assert_ne!(pids[0], pids[1]);
+    assert_reaped(pids[0]);
+    let up = server(&mcp, "mock");
+    assert_eq!(up["status"], "connected", "{up}");
+    assert_eq!(up["connected"], true, "{up}");
+    assert_eq!(up["restarts"], 1, "{up}");
+    assert_eq!(up["pid"], json!(pids[1]), "{up}");
+    assert!(
+        text(&up["last_error"]).starts_with("the server process exited ("),
+        "{up}"
+    );
+    assert!(up.get("error").is_none(), "{up}");
+    let diagnostics = mcp.diagnostics();
+    assert!(
+        diagnostics.iter().any(|d| d.starts_with(
+            "mcpServers.mock: Ouro has restarted it once since the daemon started; the last failure: the server process exited ("
+        )),
+        "{diagnostics:?}"
+    );
+
+    // The new process keeps serving, with nothing more to say.
+    let third = call(&mcp, "mcp__mock__echo", "three");
+    assert_eq!(third.content, "echo #2: three");
+    assert_eq!(started_pids(dir.path()).len(), 2);
+
+    mcp.close();
+    assert_reaped(pids[1]);
+}
+
+#[test]
+fn a_server_that_crashes_on_every_start_stops_at_the_restart_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let mcp = mcp_tools(
+        dir.path(),
+        vec![mock_entry("crashy", dir.path(), CRASH_AT_STARTUP)],
+        quick_policy(),
+    );
+
+    let descriptors = mcp.descriptors();
+    assert!(descriptors.is_empty(), "{descriptors:?}");
+    let pids = started_pids(dir.path());
+    assert_eq!(
+        pids.len(),
+        4,
+        "the first start and 3 restarts, then no more: {pids:?}"
+    );
+    for pid in &pids {
+        assert_reaped(*pid);
+    }
+
+    let crashy = server(&mcp, "crashy");
+    assert_eq!(crashy["status"], "failed", "{crashy}");
+    assert_eq!(crashy["connected"], false, "{crashy}");
+    assert_eq!(crashy["restarts"], 3, "{crashy}");
+    assert_eq!(crashy["tools_count"], 0, "{crashy}");
+    let error = text(&crashy["error"]);
+    assert!(
+        error.starts_with("the server process exited during startup (") && error.contains('3'),
+        "{crashy}"
+    );
+    assert_eq!(crashy["last_error"], crashy["error"], "{crashy}");
+    assert!(crashy.get("stderr").is_none(), "{crashy}");
+    let snapshot = mcp.status_snapshot();
+    assert_eq!(snapshot["connected"], 0, "{snapshot}");
+    assert_eq!(snapshot["failed"], 1, "{snapshot}");
+
+    let diagnostics = mcp.diagnostics();
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    let line = &diagnostics[0];
+    assert!(
+        line.starts_with("mcpServers.crashy: the server process exited during startup ("),
+        "{line}"
+    );
+    assert!(
+        line.ends_with(". Ouro restarted it 3 times and every start failed, so it stays down until the daemon restarts"),
+        "{line}"
+    );
+
+    // Nothing starts it again behind the scenes, and a call can't reach it.
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(mcp.descriptors().is_empty());
+    let refused = call(&mcp, "mcp__crashy__echo", "hello");
+    assert!(refused.is_error, "{}", refused.content);
+    assert_eq!(server(&mcp, "crashy")["restarts"], 3);
+    assert_eq!(started_pids(dir.path()).len(), 4);
+}
+
+#[test]
+fn a_server_that_crashes_on_restart_is_capped_and_says_when_it_will_try_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let mcp = mcp_tools(
+        dir.path(),
+        vec![mock_entry("flaky", dir.path(), CRASH_ON_RESTART)],
+        quick_policy(),
+    );
+    assert_eq!(
+        call(&mcp, "mcp__flaky__echo", "one").content,
+        "echo #1: one"
+    );
+    // Status calls it disconnected as soon as its output ends, and names the exit once the
+    // process has finished exiting, a moment later.
+    eventually("status to see the server exit", || {
+        text(&server(&mcp, "flaky")["error"]).starts_with("the server process exited (")
+    });
+
+    for attempt in 1..=3 {
+        let out = call(&mcp, "mcp__flaky__echo", "again");
+        assert!(out.is_error, "{}", out.content);
+        // Down first because the process exited after its call, then because restarting it failed.
+        let why = if attempt == 1 {
+            "the server process exited ("
+        } else {
+            "the server process exited during startup ("
+        };
+        assert!(
+            out.content.starts_with(&format!(
+                "`mcp__flaky__echo` did not run because the `flaky` MCP server is down: {why}"
+            )),
+            "attempt {attempt}: {}",
+            out.content
+        );
+        assert!(
+            out.content.contains(
+                ". Ouro tried to restart it, and that failed: the server process exited during startup ("
+            ),
+            "{}",
+            out.content
+        );
+        assert!(!out.content.contains("mock: fatal"), "{}", out.content);
+        let next = if attempt < 3 {
+            "The next call to one of its tools will try again."
+        } else {
+            "Ouro has restarted it 3 times in the last 60s, the most it allows; a call after "
+        };
+        assert!(
+            out.content.contains(next),
+            "attempt {attempt}: {}",
+            out.content
+        );
+    }
+
+    // Capped: the call says why and when, and starts nothing.
+    let capped = call(&mcp, "mcp__flaky__echo", "again");
+    assert!(capped.is_error, "{}", capped.content);
+    assert!(
+        capped.content.starts_with(
+            "`mcp__flaky__echo` did not run because the `flaky` MCP server is down: the server process exited during startup ("
+        ),
+        "{}",
+        capped.content
+    );
+    assert!(
+        capped.content.contains(
+            ". Ouro has restarted it 3 times in the last 60s, the most it allows; a call after "
+        ) && capped.content.ends_with(" will restart it."),
+        "{}",
+        capped.content
+    );
+    let pids = started_pids(dir.path());
+    assert_eq!(pids.len(), 4, "{pids:?}");
+    for pid in &pids {
+        assert_reaped(*pid);
+    }
+
+    let flaky = server(&mcp, "flaky");
+    assert_eq!(flaky["status"], "failed", "{flaky}");
+    assert_eq!(flaky["connected"], false, "{flaky}");
+    assert_eq!(flaky["restarts"], 3, "{flaky}");
+    let after = flaky["restart_after_secs"].as_u64().unwrap();
+    assert!((1..=60).contains(&after), "{flaky}");
+    assert!(
+        text(&flaky["error"]).starts_with("the server process exited during startup ("),
+        "{flaky}"
+    );
+    assert!(flaky.get("stderr").is_none(), "{flaky}");
+    // Its tools stay listed: once the window allows, calling one restarts it.
+    assert_eq!(flaky["tools_count"], 3, "{flaky}");
+    assert!(
+        mcp.descriptors()
+            .iter()
+            .any(|d| d.name == "mcp__flaky__echo")
+    );
+    let diagnostics = mcp.diagnostics();
+    assert!(
+        diagnostics.iter().any(|d| d
+            .starts_with("mcpServers.flaky: down: the server process exited during startup (")
+            && d.contains(
+                ". Ouro has restarted it 3 times in the last 60s, the most it allows; a call after "
+            )
+            && !d.contains("mock: fatal")),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn a_call_the_server_died_during_runs_again_only_when_it_is_safe_to_repeat() {
+    let root = tempfile::tempdir().unwrap();
+    let reader = tempfile::tempdir().unwrap();
+    let writer = tempfile::tempdir().unwrap();
+    let mcp = mcp_tools(
+        root.path(),
+        vec![
+            mock_entry("reader", reader.path(), DIE_MID_CALL),
+            mock_entry("writer", writer.path(), DIE_MID_CALL),
+        ],
+        quick_policy(),
+    );
+
+    // `peek` is read-only, so running it again on the restarted server is safe.
+    let peek = call(&mcp, "mcp__reader__peek", "look");
+    assert!(!peek.is_error, "{}", peek.content);
+    assert!(
+        peek.content.starts_with(
+            "peek #2: look\n\n[The `reader` MCP server stopped during this call: the server process exited ("
+        ),
+        "{}",
+        peek.content
+    );
+    assert!(
+        peek.content.ends_with(". Ouro restarted it and ran the call again, which is safe because `mcp__reader__peek` is marked read-only or idempotent. Anything it held in memory, such as open pages or sessions, is gone.]"),
+        "{}",
+        peek.content
+    );
+    assert_eq!(calls(reader.path()), ["1 peek", "2 peek"]);
+    assert_eq!(server(&mcp, "reader")["restarts"], 1);
+
+    // `poke` may have acted before the server died, so Ouro restarts the server but leaves
+    // repeating the call to the caller.
+    let poke = call(&mcp, "mcp__writer__poke", "change");
+    assert!(poke.is_error, "{}", poke.content);
+    assert!(
+        poke.content.starts_with(
+            "`mcp__writer__poke` may not have finished, because the `writer` MCP server stopped during the call: the server process exited ("
+        ),
+        "{}",
+        poke.content
+    );
+    assert!(
+        poke.content.ends_with(". Ouro restarted it and it is running again, but did not run the call again, because `mcp__writer__poke` is not marked read-only or idempotent. Check whether it took effect before you call it again."),
+        "{}",
+        poke.content
+    );
+    assert_eq!(calls(writer.path()), ["1 poke"]);
+    let pids = started_pids(writer.path());
+    assert_eq!(pids.len(), 2, "{pids:?}");
+    assert_reaped(pids[0]);
+    let restarted = server(&mcp, "writer");
+    assert_eq!(restarted["connected"], true, "{restarted}");
+    assert_eq!(restarted["restarts"], 1, "{restarted}");
+    assert_eq!(restarted["pid"], json!(pids[1]), "{restarted}");
+
+    let again = call(&mcp, "mcp__writer__poke", "change");
+    assert_eq!(again.content, "poke #2: change");
+    assert_eq!(calls(writer.path()), ["1 poke", "2 poke"]);
+}

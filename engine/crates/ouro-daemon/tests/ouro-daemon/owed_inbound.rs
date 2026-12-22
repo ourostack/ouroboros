@@ -1,0 +1,361 @@
+//! The Consciousness TBD incident (2026-12-20), replayed end to end through the daemon.
+//!
+//! From 15:00 every turn in the group failed on its stored history, so Ephy's messages went
+//! unanswered. The fix was installed at 17:00, but nothing raised the failed messages again,
+//! and they waited for hours until someone wrote by hand. Now: the owner's own turns are told
+//! the group owes an answer, and when the daemon starts on the fixed build the group gets its
+//! answer with no new message from anyone.
+
+use ouro_arc::OWED_REPLAY_PREFIX;
+use ouro_core::{
+    CancelToken, Clock, ManualClock, Message, ModelError, ModelEvent, ModelExecutor, ModelRequest,
+    ModelStream, StopReason,
+};
+use ouro_daemon::{Daemon, DaemonTurnRunner, ensure_sense_token, host_config_from_daemon};
+use ouro_mind::LaneName;
+use ouro_sense_host::friends::BundleFriends;
+use ouro_sense_host::host::{Host, HostParts};
+use ouro_sense_sdk::transport::{Connection, duplex};
+use ouro_sense_sdk::{
+    Capabilities, ClientConfig, ContentBlock, DeliveryReceipt, InboundParams, NullSink,
+    OutboundParams, RpcError, SenseClient, SenseHandler,
+};
+use serde_json::{Value, json};
+use sha2::Digest;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const WAIT: Duration = Duration::from_secs(30);
+/// 2026-12-20T15:00:00Z.
+const T15: u64 = 1_797_778_800_000;
+const HOUR: u64 = 60 * 60 * 1000;
+const ARI: &str = "+15550100100";
+const EPHY: &str = "+15550100200";
+const GROUP: &str = "chat-consciousness-tbd";
+const ARI_CHAT: &str = "chat-ari";
+const POISON: &str = "POISONED-STORED-ITEM";
+const ANSWER: &str = "Sorry Ephy, I'm here now: yes, Thursday works for the deck.";
+
+fn write(root: &Path, rel: &str, text: &str) {
+    let path = root.join(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+/// A bundle owned by Ari, with Ephy as a friend, both on iMessage, and the group's stored
+/// history carrying the item every turn there is refused on.
+fn bundle(dir: &Path) -> PathBuf {
+    let root = dir.join("slugger.ouro");
+    write(
+        &root,
+        "agent.json",
+        &json!({
+            "name": "slugger",
+            "outward": {"provider": "synthetic", "model": "synthetic-1"},
+            "inner": {"provider": "synthetic", "model": "synthetic-1"},
+            "senses": {"cli": {"enabled": true}, "imessage": {"enabled": true}},
+        })
+        .to_string(),
+    );
+    write(&root, "psyche/SOUL.md", "Answer people.");
+    write(
+        &root,
+        "friends/friend-ari.json",
+        &json!({
+            "id": "friend-ari", "name": "Ari", "kind": "human", "trustLevel": "family",
+            "externalIds": [
+                {"provider": "imessage", "externalId": ARI},
+                {"provider": "local", "externalId": "ari"},
+            ],
+        })
+        .to_string(),
+    );
+    write(
+        &root,
+        "friends/friend-ephy.json",
+        &json!({
+            "id": "friend-ephy", "name": "Ephy", "kind": "human", "trustLevel": "friend",
+            "externalIds": [{"provider": "imessage", "externalId": EPHY}],
+        })
+        .to_string(),
+    );
+    let history = vec![
+        Message::user_text("Welcome to Consciousness TBD"),
+        Message::assistant_text(POISON),
+    ];
+    // The daemon's file name for the session: unsafe characters to `_`, then a hash suffix.
+    let session = format!("imessage:{GROUP}");
+    let hash: String = sha2::Sha256::digest(session.as_bytes())[..4]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    write(
+        &root,
+        &format!(
+            "state/sessions/{}-{hash}.history.json",
+            session.replace(':', "_")
+        ),
+        &serde_json::to_string(&history).unwrap(),
+    );
+    root
+}
+
+/// What a model saw, as one string to search.
+fn seen(req: &ModelRequest) -> String {
+    serde_json::to_string(&req.messages).unwrap()
+}
+
+/// The provider, as each build meets it.
+struct Provider {
+    fixed: bool,
+    requests: Mutex<Vec<String>>,
+}
+
+impl ModelExecutor for Provider {
+    fn complete(&self, r: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        let text = seen(r);
+        self.requests.lock().unwrap().push(text.clone());
+        // The broken build gets nothing through in the group: the poisoned history is refused,
+        // and (as before #2763) so is anything it tries instead.
+        if !self.fixed
+            && (text.contains(POISON) || text.contains("chat: group (Consciousness TBD)"))
+        {
+            return Err(ModelError::InvalidRequest(
+                "HTTP 400: messages.1.content.0: text content blocks must be non-empty".into(),
+            ));
+        }
+        let answer = if text.contains("[harness: owed]") {
+            ANSWER
+        } else {
+            "ok"
+        };
+        Ok(Box::new(
+            vec![
+                Ok(ModelEvent::TextDelta(answer.into())),
+                Ok(ModelEvent::Stop(StopReason::EndTurn)),
+            ]
+            .into_iter(),
+        ))
+    }
+}
+
+#[derive(Default)]
+struct Outbox {
+    sent: Mutex<Vec<(String, String)>>,
+}
+
+impl SenseHandler for Outbox {
+    fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        let mut sent = self.sent.lock().unwrap();
+        sent.push((p.conversation_id, p.text));
+        Ok(DeliveryReceipt {
+            external_message_id: format!("imsg-{}", sent.len()),
+            delivered_at: 1_000,
+        })
+    }
+}
+
+impl Outbox {
+    fn to(&self, conversation: &str) -> Vec<String> {
+        self.sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(c, _)| c == conversation)
+            .map(|(_, t)| t.clone())
+            .collect()
+    }
+}
+
+/// The daemon on `build`, at `now_ms`, with its iMessage sense connected.
+struct Running {
+    host: Host,
+    plugin: SenseClient,
+    outbox: Arc<Outbox>,
+    provider: Arc<Provider>,
+    clock: Arc<ManualClock>,
+}
+
+fn start(root: &Path, build: &str, fixed: bool, now_ms: u64) -> Running {
+    let clock = Arc::new(ManualClock::new(now_ms));
+    let daemon = Arc::new(
+        Daemon::open(root)
+            .unwrap()
+            .with_clock(Arc::clone(&clock) as Arc<dyn Clock>),
+    );
+    let provider = Arc::new(Provider {
+        fixed,
+        requests: Mutex::default(),
+    });
+    // As `build_sense_host` builds it, on the build named.
+    let mut config = host_config_from_daemon(&daemon, vec![]);
+    config.build = build.into();
+    let host = Host::new(HostParts {
+        config,
+        store: daemon.arc_store().unwrap(),
+        friends: Arc::new(BundleFriends::new(root)),
+        runner: Arc::new(DaemonTurnRunner::new(
+            Arc::clone(&daemon),
+            Arc::clone(&provider) as Arc<dyn ModelExecutor>,
+            LaneName::Outward,
+        )),
+        clock: daemon.clock(),
+        telemetry: Arc::new(ouro_core::telemetry::MemorySink::default()),
+    });
+    let (_, token) = ensure_sense_token(root, "imessage").unwrap();
+    let outbox = Arc::new(Outbox::default());
+    let h = host.clone();
+    let connector = move || -> std::io::Result<Connection> {
+        let (plugin_end, host_end) = duplex();
+        let h = h.clone();
+        std::thread::spawn(move || h.serve_connection(host_end));
+        Ok(plugin_end)
+    };
+    let plugin = SenseClient::start(
+        ClientConfig::new("imessage", &token, Capabilities::default()),
+        Arc::new(connector),
+        Arc::clone(&outbox) as Arc<dyn SenseHandler>,
+        Arc::new(NullSink),
+    );
+    assert!(plugin.wait_connected(WAIT));
+    Running {
+        host,
+        plugin,
+        outbox,
+        provider,
+        clock,
+    }
+}
+
+impl Running {
+    fn writes(&self, conversation: &str, from: &str, key: &str, text: &str) {
+        let group = conversation == GROUP;
+        let ack = self
+            .plugin
+            .send_inbound(&InboundParams {
+                idempotency_key: key.into(),
+                transport: "imessage".into(),
+                conversation_id: conversation.into(),
+                thread_id: None,
+                sender_external_id: from.into(),
+                sent_at: 1_000,
+                content_blocks: vec![ContentBlock::Text { text: text.into() }],
+                attachments: Vec::new(),
+                transport_meta: if group {
+                    json!({
+                        "is_group": true,
+                        "chat_name": "Consciousness TBD",
+                        "participants": [ARI, EPHY],
+                    })
+                } else {
+                    Value::Null
+                },
+            })
+            .unwrap();
+        assert!(ack.accepted && !ack.duplicate, "{ack:?}");
+        assert!(self.host.wait_idle(WAIT));
+    }
+
+    fn stop(self) {
+        self.plugin.shutdown();
+        self.host.shutdown();
+    }
+
+    fn requests(&self) -> Vec<String> {
+        self.provider.requests.lock().unwrap().clone()
+    }
+}
+
+fn wait_for(what: &str, cond: impl Fn() -> bool) {
+    let end = Instant::now() + WAIT;
+    while Instant::now() < end {
+        if cond() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("timed out waiting for {what}");
+}
+
+#[test]
+fn the_group_is_answered_once_the_fixed_build_starts_with_no_new_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+
+    // 15:00 on the broken build: Ephy writes twice in the group and nothing gets through.
+    let d = start(&root, "broken", false, T15);
+    d.writes(ARI_CHAT, ARI, "a1", "hi");
+    d.writes(
+        GROUP,
+        EPHY,
+        "e1",
+        "Can you look at the deck before Thursday?",
+    );
+    d.clock.advance(5 * 60 * 1000);
+    d.writes(GROUP, EPHY, "e2", "Slugger?");
+    assert!(d.outbox.to(GROUP).is_empty(), "nothing reached the group");
+    assert!(
+        d.requests().iter().any(|r| r.contains(POISON)),
+        "the group's turns ran on its poisoned history"
+    );
+
+    // 16:00: Ari writes. Their turn is told the group still owes an answer.
+    d.clock.advance(HOUR - 5 * 60 * 1000);
+    d.writes(ARI_CHAT, ARI, "a2", "anything I should know?");
+    let ari_turn = d.requests().last().unwrap().clone();
+    for part in [
+        "owed answers",
+        "\\\"Consciousness TBD\\\" (imessage): 2 unanswered message(s), the oldest 60 min ago",
+    ] {
+        assert!(ari_turn.contains(part), "{part:?} missing from {ari_turn}");
+    }
+    d.stop();
+
+    // 17:00: the fixed build is installed and the daemon restarts. No one writes.
+    let d = start(&root, "fixed", true, T15 + 2 * HOUR);
+    wait_for("the group answered", || d.outbox.to(GROUP).len() == 1);
+    assert!(d.host.wait_idle(WAIT));
+    assert_eq!(d.outbox.to(GROUP), [ANSWER]);
+    let owed_turn = d
+        .requests()
+        .into_iter()
+        .find(|r| r.contains("[harness: owed]"))
+        .unwrap();
+    for part in [
+        "Can you look at the deck before Thursday?",
+        "Slugger?",
+        "Answering is the default.",
+        POISON,
+    ] {
+        assert!(
+            owed_turn.contains(part),
+            "{part:?} missing from {owed_turn}"
+        );
+    }
+    let store = ouro_arc::ArcStore::open_bundle(&root).unwrap();
+    assert!(
+        store.owed_inbound(0).unwrap().is_empty(),
+        "nothing owed now"
+    );
+    let replays = store
+        .query_readonly(
+            &format!(
+                "SELECT count(*) AS n FROM inbound_journal WHERE substr(idempotency_key, 1, 5) = '{OWED_REPLAY_PREFIX}'"
+            ),
+            ouro_arc::QueryOptions {
+                max_rows: 1,
+                max_bytes: ouro_arc::DEFAULT_QUERY_MAX_BYTES,
+            },
+        )
+        .unwrap();
+    assert_eq!(replays.rows[0]["n"], 1, "one turn answered the chat");
+
+    // Ari's next turn has nothing owed to hear about.
+    d.clock.advance(HOUR);
+    d.writes(ARI_CHAT, ARI, "a3", "and now?");
+    let last = d.requests().last().unwrap().clone();
+    let this_turn = last.rsplit("time_utc:").next().unwrap();
+    assert!(!this_turn.contains("owed answers"), "{this_turn}");
+    d.stop();
+}

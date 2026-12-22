@@ -1,6 +1,6 @@
 name: provider-contract
 
-# Sends every stored-history shape in engine/crates/ouro-providers/tests/contract/shapes.rs
+# Sends every stored-history shape in engine/crates/ouro-providers/tests/ouro-providers/contract/shapes.rs
 # to each live provider the secret has credentials for, through the v2 engine's real wire
 # builders, and fails when a provider refuses one (HTTP 400/422). Catches provider-contract
 # drift (like Anthropic starting to refuse blank text blocks) before a conversation breaks.
