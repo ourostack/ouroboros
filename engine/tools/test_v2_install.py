@@ -1,6 +1,5 @@
 """Drive the real binary against a private origin, installation and foreground daemon."""
 
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -166,10 +165,6 @@ class LocalInstall(unittest.TestCase):
         caller = self.run_in_repo(self.built, "--version", "--json")
         self.assertIn("stale input", caller.stderr)
         self.assertIs(json.loads(caller.stdout)["data"]["dirty"], False)
-        with (self.installed.parent / ".ouro-v2-install.lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            self.assertIn("cannot lock", self.install().stderr)
-            self.assertEqual(self.installed.read_bytes(), b"current")
         # Main moves on after this build; what was built still installs.
         moved = self.git("commit-tree", f"{tip}^{{tree}}", "-p", tip, "-m", "moved on")
         self.git("update-ref", "refs/heads/main", moved)
@@ -203,6 +198,9 @@ class LocalInstall(unittest.TestCase):
             version = self.run_in_repo(self.installed.parent / name, "--version").stdout.strip()
             self.assertEqual(version, f"{name} {data['version']} ({tip})")
             print(version)
+        again = json.loads(self.install("--json").stdout)
+        self.assertEqual(again["data"]["installed_binaries"], [], "it already holds this commit")
+        self.assertIn(f"already has {tip}, 1 commit behind origin/main", again["summary"])
         self.check_failed_installs(previous)
         self.start_daemon()
         for binary, stale in ((sense, False), (previous, True), (sense.with_suffix(".saved"), False)):
@@ -280,7 +278,7 @@ esac
             self.assertEqual((dest / "sense-a2a").read_bytes(), b"previous")
             self.assertEqual((dest / "sense-a2a.bak").read_bytes(), b"saved")
             self.assertEqual(sorted(p.name for p in dest.iterdir()),
-                             [".ouro-v2-install.lock", "ouro-v2", "sense-a2a", "sense-a2a.bak", "sense-voice"])
+                             ["ouro-v2", "sense-a2a", "sense-a2a.bak", "sense-voice"])
         self.env = env
         shutil.rmtree(dest)
         (self.root / "good").rename(dest)
