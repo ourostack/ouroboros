@@ -715,3 +715,21 @@ fn a_paused_daemon_scans_nothing_and_a_job_it_cannot_read_is_left_alone() {
     set(pid);
     assert_eq!(scan(&w.daemon, now).fired, vec![id]);
 }
+
+/// A turn is for a decision: what spends one on each tick or event says so and points to the
+/// script that doesn't, and `shell` says what keeps such a script cheap.
+#[test]
+fn tools_that_spend_a_turn_per_wake_point_to_a_shell_script() {
+    let tools = world().daemon.tool_descriptors().unwrap();
+    for (tool, param, says) in [
+        ("schedule_task", "every_minutes", "`shell` wake_on: line"),
+        ("schedule_task", "on_event", "`shell` wake_on: line"),
+        ("schedule_task", "cron", "a model turn"),
+        ("tune_habit", "cadence", "a model turn"),
+        ("shell", "wake_on", "only when something changed"),
+    ] {
+        let tool = tools.iter().find(|t| t.name == tool).unwrap();
+        let text = tool.input_schema["properties"][param]["description"].as_str();
+        assert!(text.unwrap().contains(says), "{param}: {text:?}");
+    }
+}
