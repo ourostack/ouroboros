@@ -1,8 +1,10 @@
 //! The one turn runner every sense shares. The pipeline hands it a normalized request; it
 //! never learns which transport the words came from beyond the bound sender.
 
+use crate::host::Host;
 use crate::identity::{BoundSender, GroupChat};
 use crate::media::StagedMedia;
+use crate::relay::Handed;
 use ouro_core::exec::{
     CancelToken, Clock, ModelExecutor, OsRng, Rng, SystemClock, ToolExecutor, Trust,
 };
@@ -226,6 +228,26 @@ pub trait TurnRunner: Send + Sync {
             checkpoint_unknown,
             checkpoint_already_claimed,
         }
+    }
+
+    /// Sends a message another session handed to a chat whose turn ended without saying it. A
+    /// runner that keeps histories records it there too.
+    fn send_handed(
+        &self,
+        host: &Host,
+        sense: &str,
+        conversation_id: &str,
+        handed: &Handed<'_>,
+    ) -> Result<(), String> {
+        host.send_proactive_with_attachments(
+            sense,
+            conversation_id,
+            handed.in_reply_to,
+            handed.text,
+            &[],
+            handed.key,
+        )
+        .map(|_| ())
     }
 
     /// Records `note` where the agent's `report_friction` tool writes. A runner with no friction

@@ -99,6 +99,8 @@ chat AS (
           OR coalesce(json_array_length(i.payload, '$.params.attachments'), 0) > 0) AS words
   FROM inbound_journal i JOIN turns t ON t.inbound_key = i.idempotency_key
   WHERE i.received_at_ms >= ?1
+  -- What another of the agent's sessions handed the chat is neither owed nor an answer.
+  AND json_type(i.payload, '$.params.transport_meta.relay') IS NULL
 ),
 answered AS (
   SELECT tr, conv, max(seq) AS s FROM chat
