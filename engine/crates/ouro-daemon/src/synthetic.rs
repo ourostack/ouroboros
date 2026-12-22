@@ -37,7 +37,8 @@ fn script(request: &ModelRequest) -> Vec<ModelEvent> {
     }) {
         format!("synthetic: tool result: {}", clip(result))
     } else {
-        // What the sender wrote: the harness's `<turn_context>` evidence block is not theirs.
+        // What the sender wrote: the harness's `<turn_context>` evidence block is not theirs, nor
+        // is the news of other sessions that can join a turn before its first step.
         let user = last
             .map(|m| {
                 let skip = usize::from(ouro_mind::prompt::turn_context_of(m).is_some());
@@ -48,6 +49,7 @@ fn script(request: &ModelRequest) -> Vec<ModelEvent> {
                         ContentBlock::Text { text, .. } => Some(text.as_str()),
                         _ => None,
                     })
+                    .filter(|text| !text.starts_with(ouro_mind::now::NEWS_PREFIX))
                     .collect::<String>()
             })
             .unwrap_or_default();
@@ -81,5 +83,27 @@ impl ModelExecutor for SyntheticModel {
             return Err(ModelError::Cancelled);
         }
         Ok(Box::new(script(request).into_iter().map(Ok)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ouro_core::Message;
+    use serde_json::json;
+
+    #[test]
+    fn news_that_joins_the_message_is_not_part_of_the_tool_call() {
+        let message = Message::user(vec![
+            ContentBlock::text(r#"/tool send_message {"sense":"imessage"}"#),
+            ContentBlock::text(format!("{} news", ouro_mind::now::NEWS_PREFIX)),
+        ]);
+        let request = ModelRequest::new("outward", "synthetic-1", vec![message]);
+        let events = script(&request);
+        let input = events.iter().find_map(|e| match e {
+            ModelEvent::Block(ContentBlock::ToolUse { input, .. }) => Some(input),
+            _ => None,
+        });
+        assert_eq!(input, Some(&json!({"sense": "imessage"})));
     }
 }
