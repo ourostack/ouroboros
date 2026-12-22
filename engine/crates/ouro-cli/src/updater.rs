@@ -617,9 +617,12 @@ impl HttpsReleaseTransport {
             return None;
         }
         let path = url.strip_prefix(extract_url_origin(url)?)?;
-        let suffix = path.strip_prefix(&format!("/repos/{DEFAULT_REPO}/releases"))?;
-        if suffix != "?per_page=50" {
-            validate_tag(suffix.strip_prefix("/tags/")?).ok()?;
+        let suffix = path.strip_prefix(&format!("/repos/{DEFAULT_REPO}"))?;
+        if !matches!(
+            suffix,
+            "/releases?per_page=50" | "/git/matching-refs/tags/v2-"
+        ) {
+            validate_tag(suffix.strip_prefix("/releases/tags/")?).ok()?;
         }
         let mut gh = Command::new("gh");
         gh.args(["api", "--hostname", "github.com", path])
@@ -1335,6 +1338,36 @@ pub(crate) fn install_main(dir: &Path) -> Result<(Vec<String>, Value), String> {
 
 const UNVERIFIED: &str = "installed release unverified; automatic update refused. Check the release and choose an explicit --version";
 
+/// The newest published `v2-*` release. GitHub lists releases newest first, so the first page
+/// holds the newest v2 release whenever it holds any; when v1's more frequent releases fill
+/// that page, the newest `v2-*` tag is found by name and its release read, stepping down past
+/// a tag whose release isn't published yet.
+fn latest_release(transport: &dyn ReleaseTransport, repo: &str) -> Result<ReleaseMeta, String> {
+    let api = format!("https://api.github.com/repos/{repo}");
+    let listed = transport.get_json(&format!("{api}/releases?per_page=50"))?;
+    if let Ok(release) = select_release(&listed, None) {
+        return Ok(release);
+    }
+    let refs = transport.get_json(&format!("{api}/git/matching-refs/tags/v2-"))?;
+    let mut tags: Vec<(ParsedVersion, &str)> = refs
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r["ref"].as_str()?.strip_prefix("refs/tags/"))
+        .filter(|tag| validate_tag(tag).is_ok())
+        .filter_map(|tag| Some((parse_version(tag)?, tag)))
+        .collect();
+    tags.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal));
+    for (_, tag) in tags {
+        if let Ok(json) = transport.get_json(&format!("{api}/releases/tags/{tag}"))
+            && let Ok(release) = select_release(&json, Some(tag))
+        {
+            return Ok(release);
+        }
+    }
+    Err("no published `v2-*` GitHub Releases found".into())
+}
+
 /// Checks for (and optionally downloads, SHA-256-verifies, and atomically installs) an `ouro-v2`
 /// release from GitHub Releases using `transport`.
 pub fn run_update(
@@ -1376,18 +1409,16 @@ pub fn run_update(
     }
     let current_version = current.as_deref().unwrap_or("unverified");
 
-    let api_url = match &opts.requested_version {
-        Some(tag) => format!(
-            "https://api.github.com/repos/{}/releases/tags/{tag}",
-            opts.repo
-        ),
-        None => format!(
-            "https://api.github.com/repos/{}/releases?per_page=50",
-            opts.repo
-        ),
+    let release = match &opts.requested_version {
+        Some(tag) => select_release(
+            &transport.get_json(&format!(
+                "https://api.github.com/repos/{}/releases/tags/{tag}",
+                opts.repo
+            ))?,
+            Some(tag),
+        )?,
+        None => latest_release(transport, &opts.repo)?,
     };
-    let release_json = transport.get_json(&api_url)?;
-    let release = select_release(&release_json, opts.requested_version.as_deref())?;
     let (archive_asset, checksums_asset) = select_assets(&release, opts.target)?;
 
     let sums_bytes = transport.get_bytes(&checksums_asset.download_url, MAX_CHECKSUMS_BYTES)?;
@@ -1710,6 +1741,63 @@ mod tests {
             select_release(&mixed_releases, None).unwrap().tag_name,
             "v2-0.1.0"
         );
+    }
+
+    /// v1 publishes far more often than v2, so the newest releases page can hold no v2 release;
+    /// update still finds the newest published one, by its tag.
+    #[test]
+    fn run_update_finds_v2_when_v1_releases_fill_the_first_page() {
+        let target = current_target().unwrap();
+        let api = format!("https://api.github.com/repos/{DEFAULT_REPO}");
+        let tag = "v2-alpha.7";
+        let asset_name = target.archive_name(tag);
+        let sums_url = format!("https://example.invalid/releases/{tag}/{CHECKSUMS_ASSET_NAME}");
+        let mut json_map = BTreeMap::new();
+        json_map.insert(
+            format!("{api}/releases?per_page=50"),
+            json!([{"tag_name": "v0.1.0-alpha.2437", "assets": []}]),
+        );
+        // alpha.8 is tagged but its release isn't published yet: no release for it.
+        json_map.insert(
+            format!("{api}/git/matching-refs/tags/v2-"),
+            json!([
+                {"ref": "refs/tags/v2-alpha.6"},
+                {"ref": "refs/tags/v2-alpha.8"},
+                {"ref": "refs/tags/v2-alpha.7"}
+            ]),
+        );
+        json_map.insert(
+            format!("{api}/releases/tags/{tag}"),
+            json!({"tag_name": tag, "prerelease": true, "assets": [
+                {"name": asset_name, "browser_download_url": "https://example.invalid/a"},
+                {"name": CHECKSUMS_ASSET_NAME, "browser_download_url": sums_url}
+            ]}),
+        );
+        let mut bytes_map = BTreeMap::new();
+        bytes_map.insert(
+            sums_url,
+            format!("{}  {asset_name}\n", "0".repeat(64)).into_bytes(),
+        );
+        let transport = MockTransport {
+            json_map,
+            bytes_map,
+        };
+        let UpdateResult::Check(rep) = run_update(
+            &UpdateOptions {
+                current_version: "v2-alpha.6".into(),
+                repo: DEFAULT_REPO.into(),
+                requested_version: None,
+                check_only: true,
+                install_dir: None,
+                target,
+            },
+            &transport,
+        )
+        .unwrap() else {
+            panic!("expected Check result");
+        };
+        assert_eq!(rep.latest_version, tag);
+        assert!(rep.update_available);
     }
 
     #[test]
@@ -2171,6 +2259,7 @@ fi
 case "$*" in
   'api --hostname github.com /repos/ourostack/ouroboros/releases/tags/v2-alpha.29') echo '{"tag_name":"v2-alpha.29"}' ;;
   'api --hostname github.com /repos/ourostack/ouroboros/releases?per_page=50') echo '[{"tag_name":"v2-alpha.29"}]' ;;
+  'api --hostname github.com /repos/ourostack/ouroboros/git/matching-refs/tags/v2-') echo '[{"ref":"refs/tags/v2-alpha.29"}]' ;;
   *) echo '{"tag_name":"v2-unexpected"}' ;;
 esac
 "#,
@@ -2257,6 +2346,12 @@ esac
                 "v2-alpha.29"
             );
         }
+        let refs = transport
+            .get_json(&format!(
+                "{origin}/repos/{DEFAULT_REPO}/git/matching-refs/tags/v2-"
+            ))
+            .unwrap();
+        assert_eq!(refs[0]["ref"], "refs/tags/v2-alpha.29");
     }
 
     #[test]
