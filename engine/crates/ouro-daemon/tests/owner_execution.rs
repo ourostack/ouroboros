@@ -133,3 +133,62 @@ fn temp_files_land_in_the_bundle_at_every_trust() {
         }
     }
 }
+
+/// With no `shell` config, the owner's turns write wherever the owner's account can, by command
+/// and by background job, and a Friend's turn writes nowhere outside the workspace.
+#[test]
+fn an_owner_turn_writes_anywhere_without_config_and_a_friend_turn_cannot() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), Value::Null);
+    let daemon = Daemon::open(&root).unwrap();
+    if daemon
+        .sandbox()
+        .select(&SandboxSpec::locked_down("probe"))
+        .is_err()
+    {
+        return;
+    }
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let name = format!("ouro-owner-write-{}", std::process::id());
+    for (n, parent) in ["Library/Application Support", "orca/workspaces"]
+        .into_iter()
+        .enumerate()
+    {
+        // The folder's nearest existing ancestor, so the test leaves nothing behind.
+        let mut parent = home.join(parent);
+        while !parent.is_dir() {
+            parent.pop();
+        }
+        let made = parent.join(&name);
+        let command = format!("mkdir '{0}' && echo ok > '{0}/x'", made.display());
+        let run = |session: String, trust, background: bool| {
+            let call = json!({"command": command, "background": background});
+            let mut turn = TurnRequest::new(&session, &format!("/tool shell {call}"));
+            turn.trust = trust;
+            daemon.run_turn(&turn, &SyntheticModel).unwrap();
+            last_tool_result(&root, &session)
+        };
+
+        let (body, is_error) = run(format!("friend-{n}"), Trust::Friend, false);
+        assert!(is_error && !made.exists(), "{body}");
+
+        let (body, is_error) = run(format!("owner-{n}"), Trust::Family, false);
+        let wrote = std::fs::read_to_string(made.join("x"));
+        let _ = std::fs::remove_dir_all(&made);
+        assert!(!is_error, "{body}");
+        assert_eq!(wrote.unwrap(), "ok\n");
+
+        run(format!("owner-job-{n}"), Trust::Family, true);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !made.join("x").exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let wrote = made.join("x").exists();
+        let _ = std::fs::remove_dir_all(&made);
+        assert!(
+            wrote,
+            "the background job wrote nothing to {}",
+            made.display()
+        );
+    }
+}

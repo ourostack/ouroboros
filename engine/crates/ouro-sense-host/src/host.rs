@@ -22,7 +22,7 @@ use crate::control::{self, CONTROL_MIN_TRUST, ControlIntent};
 use crate::friends::{FriendDirectory, FriendRecord};
 use crate::identity::{self, BoundSender};
 use crate::link::{LinkError, SenseLink, lock};
-use crate::media::{self, AttachmentError, OutboundFile, OutboundMedia, ReadScope, StagedMedia};
+use crate::media::{self, AttachmentError, OutboundFile, OutboundMedia, StagedMedia};
 use crate::notice::{Notice, NoticeOutcome, NoticeRouter};
 use crate::outage_replay::{Booking, Replays};
 use crate::relay::{self, Relayed};
@@ -3936,18 +3936,16 @@ impl Host {
         )
     }
 
-    /// Checks the local files a proactive message attaches, reading only inside `scope`, and
-    /// stages a copy of each (see [`media::prepare_outbound`]). The error names the file and
-    /// says what is wrong with it.
+    /// Checks the local files a proactive message attaches, and stages a copy of each (see
+    /// [`media::prepare_outbound`]). The error names the file and says what is wrong with it.
     pub fn prepare_attachments(
         &self,
         files: &[OutboundFile],
-        scope: &ReadScope,
     ) -> Result<Vec<OutboundMedia>, AttachmentError> {
         files
             .iter()
             .map(|f| {
-                media::prepare_outbound(&self.inner.config.media, scope, f).map_err(|error| {
+                media::prepare_outbound(&self.inner.config.media, f).map_err(|error| {
                     self.emit(
                         "outbound_attachment_refused",
                         Level::Warn,

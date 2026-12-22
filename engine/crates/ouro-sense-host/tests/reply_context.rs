@@ -7,7 +7,7 @@ use ouro_core::telemetry::MemorySink;
 use ouro_sense_host::config::{SenseBinding, TransportBinding};
 use ouro_sense_host::host::{QUOTE_SNIPPET_CHARS, snippet};
 use ouro_sense_host::identity::{GroupChat, Participant};
-use ouro_sense_host::media::{OutboundFile, ReadScope};
+use ouro_sense_host::media::OutboundFile;
 use ouro_sense_host::runner::TurnReply;
 use ouro_sense_sdk::transport::{Connection, duplex};
 use ouro_sense_sdk::*;
@@ -261,9 +261,7 @@ fn a_reply_to_a_photo_the_agent_sent_names_the_file() {
         ..OutboundFile::default()
     };
     let host = &chat.rig.host;
-    let media = host
-        .prepare_attachments(&[file], &ReadScope::Within(vec![dir]))
-        .unwrap();
+    let media = host.prepare_attachments(&[file]).unwrap();
     let id = host
         .send_proactive_with_attachments("imessage", DM, None, "", &media, "k-photo")
         .unwrap();
