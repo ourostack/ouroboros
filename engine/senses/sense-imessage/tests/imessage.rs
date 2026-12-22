@@ -869,6 +869,12 @@ fn imessage_typing_keepalive_cleans_up_on_reply_stream_expiry_pause_and_disconne
 }
 
 #[test]
+fn a_paragraph_right_after_a_list_keeps_its_line_break() {
+    let text = "- a stale fact\n- a relay that lost the lead's answers\nYou've been the one catching our mistakes.";
+    assert_eq!(sense_imessage::format_for_imessage(text), text);
+}
+
+#[test]
 fn imessage_mobile_formatting_cleans_markdown_and_never_splits_urls() {
     use sense_imessage::{chunk_imessage, format_for_imessage};
 

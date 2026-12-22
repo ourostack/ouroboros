@@ -886,6 +886,48 @@ fn bot_api_refreshes_oauth_token_once_on_401_and_tracks_health() {
     assert!(token_err.contains("[REDACTED]"));
 }
 
+/// Teams joins the two sides of a lone newline inside a paragraph with nothing between them.
+#[test]
+fn a_line_break_inside_a_paragraph_reaches_teams_as_a_paragraph_break() {
+    use sense_teams::chunk_teams_markdown;
+    let render = |text: &str| chunk_teams_markdown(text, 4000, 24_000).concat();
+
+    // Ouroboros's Teams message of 2026-12-22T01:07Z, which showed "answersYou've".
+    let sent = "Yes, I understand now. Every time you've checked in tonight, you've caught something wrong:\n- a duplicate issue\n- a lock\n- a mechanism where a point was needed\n- a stale fact\n- a relay that lost the lead's answers\nYou've been the one catching our mistakes, so of course you can't sleep.\n\nYou can sleep once Slugger and I catch each other's mistakes instead.";
+    assert_eq!(
+        render(sent),
+        sent.replace("answers\nYou've", "answers\n\nYou've")
+    );
+
+    for (text, shown) in [
+        ("one\ntwo", "one\n\ntwo"),
+        ("one\n    two", "one\n\ntwo"),
+        ("# Title\nbody", "**Title**\n\nbody"),
+        (
+            "| a | b |\n|---|---|\n| 1 | 2 |\nafter",
+            "- a: 1, b: 2\n\nafter",
+        ),
+        ("- a\n  more\n- b", "- a\n\n  more\n- b"),
+        ("in\n2026. That year", "in\n\n2026. That year"),
+        ("**bold**\n-5 degrees", "**bold**\n\n-5 degrees"),
+        ("> one\n> two", "> one\n>\n> two"),
+        ("> one\ntwo", "> one\n\ntwo"),
+    ] {
+        assert_eq!(render(text), shown);
+    }
+    for unchanged in [
+        "one\n\ntwo",
+        "1. a\n2. b\n   - c",
+        "> - a\n> - b",
+        "text\n> quote",
+        "```\na\nb\n```\nafter",
+        "> ```\n> a\n> b\n> ```",
+        "code:\n\n    a\n    b",
+    ] {
+        assert_eq!(render(unchanged), unchanged);
+    }
+}
+
 #[test]
 fn markdown_chunking_preserves_code_fences_links_and_byte_budget() {
     use sense_teams::chunk_teams_markdown;

@@ -53,6 +53,13 @@ fn mobile_format_flattens_tables_and_headings() {
     assert!(!out.contains("\n\n\n"));
 }
 
+/// Telegram shows this text as it is, so its line breaks must come through one for one.
+#[test]
+fn mobile_format_keeps_line_breaks() {
+    let text = "- a stale fact\n- a relay that lost the lead's answers\nYou've been the one catching our mistakes.";
+    assert_eq!(mobile_format(text), text);
+}
+
 #[test]
 fn reactions_map_both_ways() {
     assert_eq!(to_emoji(":+1:"), Some("👍"));
