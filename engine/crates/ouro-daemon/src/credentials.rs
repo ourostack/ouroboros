@@ -9,6 +9,7 @@ use ouro_core::redact::SecretRedactor;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
@@ -193,54 +194,61 @@ pub fn output_by(
     cmd: &mut Command,
     deadline: Option<Instant>,
 ) -> std::io::Result<std::process::Output> {
-    use std::io::{ErrorKind, Read};
-    use std::process::{Output, Stdio};
+    output_until(cmd, &|| deadline.is_some_and(|end| Instant::now() >= end))
+}
+
+/// Runs `cmd`, stopping it and all it started once `stop` says so (`TimedOut`).
+pub(crate) fn output_until(
+    cmd: &mut Command,
+    stop: &dyn Fn() -> bool,
+) -> std::io::Result<std::process::Output> {
+    use std::io::ErrorKind;
+    use std::process::Stdio;
+    use std::sync::mpsc::{RecvTimeoutError, channel};
     use std::time::Duration;
 
-    let Some(deadline) = deadline else {
-        return cmd.output();
-    };
-    if Instant::now() >= deadline {
+    if stop() {
         return Err(ErrorKind::TimedOut.into());
     }
     ouro_core::hooks::own_process_group(cmd);
-    let mut child = cmd
+    let child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()?;
-    let stdout = child.stdout.take();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        if let Some(mut pipe) = stdout
-            && pipe.read_to_end(&mut bytes).is_ok()
-        {
-            let _ = tx.send(bytes);
-        }
-    });
+    let pid = child.id();
+    let (tx, rx) = channel();
+    std::thread::spawn(move || tx.send(child.wait_with_output()));
     loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let Ok(stdout) =
-                    rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                else {
-                    ouro_core::hooks::kill_group(child.id());
-                    return Err(ErrorKind::TimedOut.into());
-                };
-                return Ok(Output {
-                    status,
-                    stdout,
-                    stderr: Vec::new(),
-                });
-            }
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
-            result => {
-                ouro_core::hooks::stop_process_group(&mut child);
-                return Err(result.err().unwrap_or_else(|| ErrorKind::TimedOut.into()));
+        match rx.recv_timeout(Duration::from_millis(5)) {
+            Ok(out) => return out,
+            Err(RecvTimeoutError::Timeout) if !stop() => {}
+            Err(_) => {
+                ouro_core::hooks::kill_group(pid);
+                // The thread reaps it, at once unless something it started left the group.
+                let _ = rx.recv_timeout(Duration::from_secs(1));
+                return Err(ErrorKind::TimedOut.into());
             }
         }
     }
+}
+
+/// The `ouro` that reads the vault of the agent in `bundle`, and the name it knows the agent by.
+/// `None` for an agent without a vault.
+pub(crate) fn vault_cli(bundle: &Path) -> Option<(PathBuf, String)> {
+    let agent = std::fs::read_to_string(bundle.join("agent.json")).ok()?;
+    let agent: serde_json::Value = serde_json::from_str(&agent).ok()?;
+    agent["vault"]["email"].as_str()?;
+    // `ouro` knows an agent by its folder there, so for any other bundle it would open the wrong
+    // agent's vault.
+    let home = ouro_mind::user_home_dir()?;
+    let name = bundle.file_name()?.to_str()?.strip_suffix(".ouro")?;
+    let theirs = home.join("AgentBundles").join(format!("{name}.ouro"));
+    if theirs.canonicalize().ok()? != bundle.canonicalize().ok()? {
+        return None;
+    }
+    let ouro = Some(home.join(".ouro-cli/bin/ouro")).filter(|p| p.exists());
+    Some((ouro.unwrap_or_else(|| "ouro".into()), name.into()))
 }
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]

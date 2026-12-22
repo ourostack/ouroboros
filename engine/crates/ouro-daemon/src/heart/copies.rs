@@ -310,18 +310,9 @@ impl Place {
             return Err(NO_REMOTE);
         }
         let machine = ouro_core::turn::local_machine_id().map_err(|_| NO_MACHINE_ID)?;
-        let vault = agent["vault"]["email"].as_str().and_then(|_| {
-            // `ouro` knows an agent by its folder there, so for any other bundle it would put
-            // the key in the wrong one.
-            let home = ouro_mind::user_home_dir()?;
-            let name = bundle.file_name()?.to_str()?.strip_suffix(".ouro")?;
-            let theirs = home.join("AgentBundles").join(format!("{name}.ouro"));
-            if theirs.canonicalize().ok()? != bundle.canonicalize().ok()? {
-                return None;
-            }
-            let ouro = Some(home.join(".ouro-cli/bin/ouro")).filter(|p| p.exists());
-            let args = ["vault", "copies-key", "--agent", name].map(String::from);
-            Some((ouro.unwrap_or_else(|| "ouro".into()), args.to_vec()))
+        let vault = crate::credentials::vault_cli(bundle).map(|(ouro, name)| {
+            let args = ["vault", "copies-key", "--agent", &name].map(String::from);
+            (ouro, args.to_vec())
         });
         Ok(Self {
             bundle: bundle.to_path_buf(),

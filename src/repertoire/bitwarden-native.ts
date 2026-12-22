@@ -264,6 +264,17 @@ function decryptCollections(sync: unknown, orgKeys: Map<string, Buffer>): Native
   })
 }
 
+/** A member of one of the account's organizations. */
+export interface NativeMember {
+  email: string
+  name?: string
+  /** Only a confirmed member can open what the organization shares. */
+  membership: string
+}
+
+/** Bitwarden's OrganizationUserStatusType. */
+const MEMBERSHIP: Record<string, string> = { "-1": "revoked", "0": "invited", "1": "accepted, waiting to be confirmed", "2": "confirmed" }
+
 interface NativeSession {
   accessToken: string
   expiresAt: number
@@ -308,7 +319,7 @@ export class NativeVaultReader {
   private readonly serverUrl: string
   private keys: { hash: string; stretched: Buffer } | null = null
   private session: NativeSession | null = null
-  private cache: { items: NativeVaultItem[]; raw: Map<string, Json>; orgKeys: Map<string, Buffer>; collections: NativeCollection[]; at: number } | null = null
+  private cache: { items: NativeVaultItem[]; raw: Map<string, Json>; orgKeys: Map<string, Buffer>; collections: NativeCollection[]; organizations: Array<{ id: string; name: string }>; at: number } | null = null
   private loginFailure: { error: Error; at: number } | null = null
 
   constructor(
@@ -345,7 +356,9 @@ export class NativeVaultReader {
     }
     const { items, skipped, unreadable, raw } = decryptSyncItems(sync, session.userKey, { organizations: this.options.organizations })
     const orgKeys = this.options.organizations ? decryptOrganizationKeys(sync, session.userKey) : new Map<string, Buffer>()
-    this.cache = { items, raw, orgKeys, collections: decryptCollections(sync, orgKeys), at: this.deps.now() }
+    const listed = field(field(sync, "profile"), "organizations")
+    const organizations = (Array.isArray(listed) ? listed : []).map((entry) => ({ id: String(field(entry, "id")), name: stringField(entry, "name") ?? "" }))
+    this.cache = { items, raw, orgKeys, collections: decryptCollections(sync, orgKeys), organizations, at: this.deps.now() }
     emitNervesEvent({
       component: "repertoire",
       event: "repertoire.native_vault_sync_end",
@@ -359,6 +372,27 @@ export class NativeVaultReader {
   async collections(): Promise<NativeCollection[]> {
     await this.items()
     return this.cache!.collections
+  }
+
+  /** The organizations the account belongs to, whether or not it can see a collection in them. */
+  async organizations(): Promise<Array<{ id: string; name: string }>> {
+    await this.items()
+    return this.cache!.organizations
+  }
+
+  /** Who belongs to an organization. Not every role may see its members. */
+  async members(organizationId: string): Promise<NativeMember[]> {
+    const answer = await this.withSession((session) => this.request(`/api/organizations/${encodeURIComponent(organizationId)}/users/mini-details`, {
+      method: "GET",
+      headers: { authorization: `Bearer ${session.accessToken}` },
+    }))
+    const data = field(readJson(answer), "data")
+    if (!ok(answer) || !Array.isArray(data)) throw new Error(`HTTP ${answer.status}`)
+    return data.map((entry) => ({
+      email: stringField(entry, "email") ?? "",
+      ...(stringField(entry, "name") ? { name: stringField(entry, "name") } : {}),
+      membership: MEMBERSHIP[String(field(entry, "status"))] ?? "unknown",
+    }))
   }
 
   /**
