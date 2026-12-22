@@ -1156,7 +1156,10 @@ impl Host {
         // succeed is already addressable by `request_action`.
         let mut replaced = None;
         let answered = link.accept(&Frame::ok(id, &result), || {
-            replaced = lock(&self.inner.links).insert(hello.sense_id.clone(), Arc::clone(&link));
+            let mut links = lock(&self.inner.links);
+            // The prior process's heartbeat says nothing about its replacement's build.
+            lock(&self.inner.health).remove(&hello.sense_id);
+            replaced = links.insert(hello.sense_id.clone(), Arc::clone(&link));
         });
         if let Some(old) = replaced {
             old.close();
@@ -1264,7 +1267,12 @@ impl Host {
             }
             Frame::Notification { method: m, params } => match m.as_str() {
                 method::HEALTH => {
-                    if let Ok(report) = serde_json::from_value::<HealthReport>(params) {
+                    let links = lock(&self.inner.links);
+                    if links
+                        .get(&link.sense_id)
+                        .is_some_and(|active| Arc::ptr_eq(active, link))
+                        && let Ok(report) = serde_json::from_value::<HealthReport>(params)
+                    {
                         lock(&self.inner.health).insert(link.sense_id.clone(), report);
                     }
                 }

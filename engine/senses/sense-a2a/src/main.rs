@@ -435,7 +435,7 @@ fn run() -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    if ouro_sense_sdk::version_asked("sense-a2a", env!("OURO_BUILD_COMMIT")) {
+    if ouro_sense_sdk::sense_version_asked!() {
         return ExitCode::SUCCESS;
     }
     match run() {

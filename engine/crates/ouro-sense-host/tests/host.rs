@@ -946,8 +946,25 @@ fn a_reconnect_replaces_the_old_link_and_the_old_disconnect_does_not_remove_it()
         ));
         (out, frames, served)
     };
-    let (first_out, first_frames, first_served) = raw(&rig);
-    let (_second_out, _second_frames, _second_served) = raw(&rig);
+    let (mut first_out, first_frames, first_served) = raw(&rig);
+    let heartbeat = |commit: &str| {
+        Frame::notification(
+            method::HEALTH,
+            &json!({"status": "ready", "commit": commit}),
+        )
+    };
+    first_out.send(&heartbeat("previous")).unwrap();
+    wait_for("the first sense's build", || {
+        rig.host.health("voice").is_some()
+    });
+    let (mut second_out, _second_frames, _second_served) = raw(&rig);
+    assert!(rig.host.health("voice").is_none());
+    second_out.send(&heartbeat("replacement")).unwrap();
+    wait_for("the replacement sense's build", || {
+        rig.host
+            .health("voice")
+            .is_some_and(|h| h.commit == "replacement")
+    });
     // The replacement closed the first link; its teardown has fully run once its thread ends.
     drop(first_out);
     drop(first_frames);

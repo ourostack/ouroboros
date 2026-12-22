@@ -24,6 +24,23 @@ pub fn random_token_hex(bytes: usize) -> String {
     ouro_core::random_hex(&ouro_core::OsRng, bytes)
 }
 
+/// Keep the named build record in stripped binaries so the installer and daemon can verify a sense without running it.
+#[macro_export]
+macro_rules! sense_version_asked {
+    () => {{
+        std::hint::black_box(concat!(
+            "\x1eouro-v2-build:",
+            env!("CARGO_BIN_NAME"),
+            ":",
+            env!("OURO_BUILD_COMMIT"),
+            "|",
+            env!("OURO_BUILD_LINEAGE"),
+            "\x1e"
+        ));
+        $crate::version_asked(env!("CARGO_BIN_NAME"), env!("OURO_BUILD_COMMIT"))
+    }};
+}
+
 /// The first thing a sense binary's `main` does: records the commit it was built from (each
 /// heartbeat carries it to the daemon) and answers `--version` / `-V` with
 /// `<name> <version> (<commit>)`. `true` means it printed that and `main` should exit.

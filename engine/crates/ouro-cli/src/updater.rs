@@ -1045,8 +1045,7 @@ fn rollback_swapped(swapped: &[SwappedBinary]) -> Vec<String> {
     issues
 }
 
-/// Atomically installs staged binaries into `install_dir` via same-filesystem renames, moving
-/// any existing binaries to `<name>.bak` first and rolling back all prior swaps on any error.
+/// Use transaction-specific backups so a rollback never destroys a previous installation's backups.
 pub fn install_binaries_atomically(
     install_dir: &Path,
     staged_binaries: &[(String, PathBuf)],
@@ -1055,10 +1054,11 @@ pub fn install_binaries_atomically(
         return Err("no binaries staged for installation".into());
     }
     let mut swapped: Vec<SwappedBinary> = Vec::with_capacity(staged_binaries.len());
+    let transaction = random_hex(&OsRng, 16);
 
     for (name, staged_path) in staged_binaries {
         let target = install_dir.join(name);
-        let backup = install_dir.join(format!("{name}.bak"));
+        let backup = install_dir.join(format!(".{name}.{transaction}.bak"));
 
         if let Ok(meta) = std::fs::symlink_metadata(&target)
             && meta.is_dir()
@@ -1067,21 +1067,6 @@ pub fn install_binaries_atomically(
             return Err(format!(
                 "cannot replace `{}`: destination is a directory{}",
                 target.display(),
-                if rb.is_empty() {
-                    String::new()
-                } else {
-                    format!(" (rollback issues: {})", rb.join("; "))
-                }
-            ));
-        }
-
-        if backup.exists()
-            && let Err(e) = std::fs::remove_file(&backup)
-        {
-            let rb = rollback_swapped(&swapped);
-            return Err(format!(
-                "cannot clear previous backup `{}`: {e}{}",
-                backup.display(),
                 if rb.is_empty() {
                     String::new()
                 } else {
@@ -1106,10 +1091,10 @@ pub fn install_binaries_atomically(
         }
 
         if let Err(e) = std::fs::rename(staged_path, &target) {
-            if had_existing {
-                let _ = std::fs::rename(&backup, &target);
+            let mut rb = rollback_swapped(&swapped);
+            if had_existing && let Err(err) = std::fs::rename(&backup, &target) {
+                rb.push(format!("failed to restore `{}`: {err}", backup.display()));
             }
-            let rb = rollback_swapped(&swapped);
             return Err(format!(
                 "cannot atomically rename staged binary into `{}`: {e}{}",
                 target.display(),
@@ -1128,8 +1113,7 @@ pub fn install_binaries_atomically(
         });
     }
 
-    // Best-effort cleanup of `.bak` backups after all swaps succeed (on Windows, a running
-    // `.exe.bak` may stay locked until process exit, which is safe).
+    // On Windows a running executable may stay locked until process exit.
     for entry in &swapped {
         if entry.had_existing {
             let _ = std::fs::remove_file(&entry.backup);
@@ -1228,8 +1212,43 @@ fn snapshot_inputs(engine: &Path, commit: &str) -> Result<Vec<u8>, String> {
     Ok(digest.finalize().to_vec())
 }
 
+fn stage_main_binary(
+    release: &Path,
+    stage: &Path,
+    name: &str,
+    commit: &str,
+) -> Result<ouro_daemon::installation::Record, String> {
+    let meta = release.symlink_metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Err("expected a nonempty regular file".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return Err("the build output is not executable".into());
+        }
+    }
+    let expected = sha256_hex(&std::fs::read(release).map_err(|e| e.to_string())?);
+    std::fs::copy(release, stage).map_err(|e| e.to_string())?;
+    verify_sha256(&std::fs::read(stage).map_err(|e| e.to_string())?, &expected)?;
+    let candidate = ouro_daemon::installation::Record::read_binary(stage, name)
+        .ok_or("missing or incorrect build record")?;
+    if candidate.commit != commit
+        || candidate.main.as_deref() != Some(commit)
+        || candidate.on_main != Some(true)
+        || candidate.dirty != Some(false)
+        || candidate.tag.is_some()
+    {
+        return Err(format!(
+            "expected a clean build of origin/main {commit:.12}"
+        ));
+    }
+    Ok(candidate)
+}
+
 /// Only the snapshot's output can be installed. The caller's build cache may predate its stamp.
-pub(crate) fn install_main(dir: &Path) -> Result<(PathBuf, Value), String> {
+pub(crate) fn install_main(dir: &Path) -> Result<(Vec<String>, Value), String> {
     let build = ouro_daemon::installation::current();
     let commit = ouro_core::build::commit();
     if build["main"] != commit || build["on_main"] != true || build["dirty"] != false {
@@ -1262,17 +1281,25 @@ pub(crate) fn install_main(dir: &Path) -> Result<(PathBuf, Value), String> {
     .ok_or("could not check out origin/main for an isolated build")?;
     let engine = snapshot.path().join("engine");
     let inputs = snapshot_inputs(&engine, commit)?;
+    // Even the caller's embedded inventory may have come from a stale build cache.
+    let inventory = std::fs::read_to_string(engine.join("crates/ouro-core/release-binaries.txt"))
+        .map_err(|e| format!("cannot read the release list: {e}"))?;
+    let names: Vec<_> = inventory.split_ascii_whitespace().collect();
+    for (index, name) in names.iter().enumerate() {
+        if !is_installable_binary_name(name, "") || names[..index].contains(name) {
+            return Err(format!("invalid or duplicate release binary `{name}`"));
+        }
+    }
     let output = snapshot.path().join("target");
-    let result = Command::new("cargo")
+    let mut cargo = Command::new("cargo");
+    cargo
         .current_dir(&engine)
-        .args([
-            "build",
-            "--release",
-            "--locked",
-            "--bin",
-            "ouro-v2",
-            "--target-dir",
-        ])
+        .args(["build", "--release", "--locked"]);
+    for &name in &names {
+        cargo.args(["--bin", name]);
+    }
+    let result = cargo
+        .arg("--target-dir")
         .arg(&output)
         .env("CARGO_TARGET_DIR", &output)
         .env("CARGO_BUILD_BUILD_DIR", &output)
@@ -1281,27 +1308,30 @@ pub(crate) fn install_main(dir: &Path) -> Result<(PathBuf, Value), String> {
         .map_err(|e| format!("could not start Cargo: {e}"))?;
     if !result.status.success() {
         return Err(format!(
-            "isolated `cargo build --release --locked --bin ouro-v2` failed ({})",
+            "isolated `cargo build --release --locked` failed ({})",
             result.status
         ));
     }
-    let binary = format!("ouro-v2{}", std::env::consts::EXE_SUFFIX);
-    let staged = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
-    std::fs::copy(output.join("release").join(&binary), staged.path())
-        .map_err(|e| e.to_string())?;
-    let candidate = ouro_daemon::installation::Record::read(staged.path())
-        .ok_or("could not verify the isolated build")?;
-    if candidate.commit != commit
-        || candidate.main.as_deref() != Some(commit)
-        || candidate.dirty != Some(false)
-        || snapshot_inputs(&engine, commit)? != inputs
-    {
+    let staging = tempfile::tempdir_in(dir).map_err(|e| e.to_string())?;
+    let mut binaries = Vec::new();
+    let mut info = None;
+    for name in names {
+        let binary = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+        let stage = staging.path().join(&binary);
+        let candidate =
+            stage_main_binary(&output.join("release").join(&binary), &stage, name, commit)
+                .map_err(|e| format!("cannot verify `{binary}`: {e}"))?;
+        if name == "ouro-v2" {
+            info = Some(candidate.info());
+        }
+        binaries.push((binary, stage));
+    }
+    let info = info.ok_or("the release list does not include ouro-v2")?;
+    if snapshot_inputs(&engine, commit)? != inputs {
         return Err("the isolated build does not match its pre-compile snapshot".into());
     }
     verify_main(commit)?;
-    let target = dir.join(binary);
-    staged.persist(&target).map_err(|e| e.error.to_string())?;
-    Ok((target, candidate.info()))
+    Ok((install_binaries_atomically(dir, &binaries)?, info))
 }
 
 /// Checks for (and optionally downloads, SHA-256-verifies, and atomically installs) an `ouro-v2`
@@ -2022,7 +2052,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("destination is a directory"), "{err}");
-        // Binary 1 was rolled back cleanly from `.bak`!
+        // Binary 1 was rolled back cleanly.
         assert_eq!(
             std::fs::read(dir.path().join("ouro-v2")).unwrap(),
             b"original-v1"

@@ -23,9 +23,11 @@ pub struct Record {
 
 impl Record {
     fn parse(record: &[u8]) -> Option<Self> {
-        let body = record
-            .strip_prefix(b"\x1eouro-v2-build:")?
-            .strip_suffix(b"\x1e")?;
+        Self::parse_named(record, b"\x1eouro-v2-build:")
+    }
+
+    fn parse_named(record: &[u8], prefix: &[u8]) -> Option<Self> {
+        let body = record.strip_prefix(prefix)?.strip_suffix(b"\x1e")?;
         let [commit, main, on_main, dirty, tag, base, history, missing]: [&str; 8] =
             std::str::from_utf8(body)
                 .ok()?
@@ -53,6 +55,15 @@ impl Record {
     }
 
     pub fn read(path: &Path) -> Option<Self> {
+        Self::read_binary(path, "ouro-v2")
+    }
+
+    pub fn read_binary(path: &Path, name: &str) -> Option<Self> {
+        let prefix = if name == "ouro-v2" {
+            "\x1eouro-v2-build:".to_owned()
+        } else {
+            format!("\x1eouro-v2-build:{name}:")
+        };
         let file = File::open(path).ok()?;
         if !file.metadata().ok()?.is_file() {
             return None;
@@ -60,7 +71,7 @@ impl Record {
         let mut reader = BufReader::new(file.take(128 * 1024 * 1024));
         let mut record = vec![0x1e];
         while reader.read_until(0x1e, &mut record).ok()? > 0 {
-            if let Some(build) = Self::parse(&record) {
+            if let Some(build) = Self::parse_named(&record, prefix.as_bytes()) {
                 return Some(build);
             }
             record.truncate(1);
@@ -90,6 +101,20 @@ pub(crate) struct Installation {
     path: PathBuf,
     #[cfg(unix)]
     started: std::fs::Metadata,
+    #[cfg(unix)]
+    senses: std::sync::Mutex<std::collections::BTreeMap<&'static str, (std::fs::Metadata, Value)>>,
+}
+
+// Archives preserve fixed timestamps. Matching length and mtime alone proves nothing.
+#[cfg(unix)]
+fn unchanged(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    a.ino() == b.ino()
+        && a.dev() == b.dev()
+        && a.len() == b.len()
+        && a.ctime() == b.ctime()
+        && a.ctime_nsec() == b.ctime_nsec()
+        && a.modified().ok() == b.modified().ok()
 }
 
 impl Installation {
@@ -98,6 +123,8 @@ impl Installation {
         Some(Self {
             #[cfg(unix)]
             started: path.metadata().ok()?,
+            #[cfg(unix)]
+            senses: Default::default(),
             path,
         })
     }
@@ -107,7 +134,58 @@ impl Installation {
         self.observe(running, data);
     }
 
+    fn observe_senses(&self, running: &Record, data: &mut Value) {
+        let mut installed = json!({});
+        for name in build::release_binaries().filter(|b| b.starts_with("sense-")) {
+            let path = self
+                .path
+                .with_file_name(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+            let meta = match path.symlink_metadata() {
+                Ok(meta) if meta.is_file() => meta,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if data["senses"]["senses"].as_array().is_some_and(|senses| {
+                        senses.iter().any(|s| {
+                            s["enabled"] == true && s["id"].as_str() == name.strip_prefix("sense-")
+                        })
+                    }) {
+                        installed[name] = json!({"problem": "missing"});
+                    }
+                    continue;
+                }
+                _ => {
+                    installed[name] = json!({"problem": "unverified"});
+                    continue;
+                }
+            };
+            // Status is polled frequently. Don't rescan unchanged executables on every request.
+            #[cfg(unix)]
+            let mut cache = self.senses.lock().unwrap_or_else(|e| e.into_inner());
+            #[cfg(unix)]
+            if let Some((prior, info)) = cache.get(name)
+                && unchanged(prior, &meta)
+            {
+                installed[name] = info.clone();
+                continue;
+            }
+            #[cfg(not(unix))]
+            let _ = meta;
+            let info = match Record::read_binary(&path, name) {
+                Some(record) if !record.commit.is_empty() => json!({
+                    "commit": record.commit,
+                    "version": record.tag,
+                    "older": record.commit != running.commit && running.history.contains(&record.commit),
+                }),
+                _ => json!({"problem": "unverified"}),
+            };
+            #[cfg(unix)]
+            cache.insert(name, (meta, info.clone()));
+            installed[name] = info;
+        }
+        data["installed_senses"] = installed;
+    }
+
     fn observe(&self, running: &Record, data: &mut Value) {
+        self.observe_senses(running, data);
         data["missing_commits"] = json!(running.missing);
         let Ok(now) = self.path.symlink_metadata() else {
             data["installed_build_unknown"] = json!(true);
@@ -117,19 +195,10 @@ impl Installation {
             data["installed_build_unknown"] = json!(true);
             return;
         }
-        // ZIPs preserve fixed timestamps. Only skip reading the record when we can
-        // compare file identity too; matching length and mtime alone proves nothing.
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if self.started.ino() == now.ino()
-                && self.started.dev() == now.dev()
-                && self.started.len() == now.len()
-                && self.started.modified().ok() == now.modified().ok()
-            {
-                data["installed_engine"] = data["engine"].clone();
-                return;
-            }
+        if unchanged(&self.started, &now) {
+            data["installed_engine"] = data["engine"].clone();
+            return;
         }
         if let Some(installed) = Record::read(&self.path) {
             data["installed_engine"] = installed.info();
@@ -184,6 +253,8 @@ mod tests {
             path: path.clone(),
             #[cfg(unix)]
             started: path.metadata().unwrap(),
+            #[cfg(unix)]
+            senses: Default::default(),
         };
         fs::write(&stage, &new).unwrap();
         File::options()
