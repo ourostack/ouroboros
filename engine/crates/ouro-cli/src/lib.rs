@@ -821,7 +821,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "update",
         aliases: &[],
-        summary: "Check for or install a SHA-256-verified GitHub release, or install a local build from the current origin/main tip",
+        summary: "Check for or install a SHA-256-verified GitHub release, or build and install a commit on origin/main from source",
         effect: AxEffect::Private,
         read_only: false,
         protocol: false,
@@ -837,7 +837,7 @@ const COMMANDS: &[Command] = &[
             ),
             Flag::bool_opt(
                 "from-main",
-                "Build and install ouro-v2 and all shipped senses from a clean checkout of the verified origin/main tip. Requires --install-dir; excludes --check, --version and --repo",
+                "Build and install ouro-v2 and all shipped senses from a clean checkout of any commit on origin/main. Requires --install-dir; excludes --check, --version and --repo",
             ),
             Flag::str_opt(
                 "install-dir",
@@ -2528,8 +2528,13 @@ fn install_main(p: &Parsed) -> Result<ExecResult, Usage> {
     };
     let (outcome, text) = match updater::install_main(Path::new(dir)) {
         Ok((binaries, info)) => {
+            let behind = match info["commits_behind_main"].as_u64() {
+                Some(0) => "the tip of origin/main".to_string(),
+                Some(1) => "1 commit behind origin/main".to_string(),
+                n => format!("{} commits behind origin/main", n.unwrap_or_default()),
+            };
             let text = format!(
-                "installed {} from origin/main {} in {dir}. Restart the daemon and senses to use them",
+                "installed {} from {}, {behind}, in {dir}. Restart the daemon and senses to use them",
                 binaries.join(", "),
                 info["commit"].as_str().unwrap_or("unknown"),
             );
@@ -2540,7 +2545,7 @@ fn install_main(p: &Parsed) -> Result<ExecResult, Usage> {
             }));
             out.postcondition = Postcondition {
                 checked: true, holds: Some(true),
-                how: "verified each staged binary's SHA-256 and build record, rechecked the inputs and origin/main, then installed the set".into(),
+                how: "verified each staged binary's SHA-256 and build record, rechecked the inputs, confirmed origin/main contains the commit, then installed the set".into(),
             };
             (out, text)
         }
@@ -2548,7 +2553,7 @@ fn install_main(p: &Parsed) -> Result<ExecResult, Usage> {
             let error = AxErrorShape {
                 code: "update_failed".into(), exit: EXIT_ERROR, thing: "--from-main".into(),
                 problem: format!("installation failed: {problem}"),
-                fix: Some("rebuild from a clean, freshly fetched origin/main, or run `ouro-v2 update --check --json` and install data.latest_version with `ouro-v2 update --version <tag> --install-dir <directory>`".into()),
+                fix: Some("run it from a clean checkout of a commit on origin/main, or run `ouro-v2 update --check --json` and install data.latest_version with `ouro-v2 update --version <tag> --install-dir <directory>`".into()),
                 actor: Some("agent-runnable".into()), valid: None, detail: None,
             };
             (OutcomeBuilder::failed("update", error), String::new())

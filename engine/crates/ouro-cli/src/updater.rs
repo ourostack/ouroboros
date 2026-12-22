@@ -1156,7 +1156,8 @@ fn install_lock(dir: &Path) -> Result<InstallLock, String> {
     Ok(InstallLock(lock))
 }
 
-fn verify_main(commit: &str) -> Result<String, String> {
+/// The origin to build from, once this clean checkout is at `commit`.
+fn verify_checkout(commit: &str) -> Result<String, String> {
     let root = source::git(Path::new("."), &["rev-parse", "--show-toplevel"])
         .ok_or("run this from the source checkout")?;
     let engine = Path::new(root.trim_end()).join("engine");
@@ -1169,14 +1170,6 @@ fn verify_main(commit: &str) -> Result<String, String> {
             "this checkout does not match clean build {commit:.12}"
         ));
     }
-    let remote = source::git(
-        &engine,
-        &["ls-remote", "--exit-code", &url, "refs/heads/main"],
-    )
-    .ok_or("could not verify the current origin/main tip")?;
-    if remote.split_whitespace().next() != Some(commit) {
-        return Err(format!("origin/main has moved since build {commit:.12}"));
-    }
     Ok(url)
 }
 
@@ -1185,7 +1178,7 @@ fn snapshot_inputs(engine: &Path, commit: &str) -> Result<Vec<u8>, String> {
     if source::git(engine, &["rev-parse", "--verify", "HEAD"]).is_none_or(|s| s.trim() != commit)
         || source::dirty(engine) != Some(false)
     {
-        return Err("the isolated checkout does not match the verified origin/main tip".into());
+        return Err("the isolated checkout does not match the commit being installed".into());
     }
     let mut args = vec!["ls-files", "-z", "--"];
     args.extend_from_slice(source::INPUTS);
@@ -1235,29 +1228,28 @@ fn stage_main_binary(
     let candidate = ouro_daemon::installation::Record::read_binary(stage, name)
         .ok_or("missing or incorrect build record")?;
     if candidate.commit != commit
-        || candidate.main.as_deref() != Some(commit)
         || candidate.on_main != Some(true)
         || candidate.dirty != Some(false)
         || candidate.tag.is_some()
     {
         return Err(format!(
-            "expected a clean build of origin/main {commit:.12}"
+            "expected a clean build of {commit:.12} on origin/main"
         ));
     }
     Ok(candidate)
 }
 
+/// Builds and installs the commit this binary was built from when origin/main contains it, however
+/// far main has moved on; the info's `commits_behind_main` says how far.
 /// Only the snapshot's output can be installed. The caller's build cache may predate its stamp.
 pub(crate) fn install_main(dir: &Path) -> Result<(Vec<String>, Value), String> {
     let build = ouro_daemon::installation::current();
     let commit = ouro_core::build::commit();
-    if build["main"] != commit || build["on_main"] != true || build["dirty"] != false {
-        return Err(format!(
-            "{commit:.12} was not built from a clean origin/main tip"
-        ));
+    if build["dirty"] != false {
+        return Err(format!("{commit:.12} was not built from a clean checkout"));
     }
     let _lock = install_lock(dir)?;
-    let url = verify_main(commit)?;
+    let url = verify_checkout(commit)?;
     let snapshot = tempfile::tempdir().map_err(|e| e.to_string())?;
     #[cfg(unix)]
     {
@@ -1270,7 +1262,8 @@ pub(crate) fn install_main(dir: &Path) -> Result<(Vec<String>, Value), String> {
         &[
             "clone",
             "--quiet",
-            "--depth=64",
+            "--filter=blob:none",
+            "--no-checkout",
             "--no-tags",
             "--branch=main",
             "--",
@@ -1278,7 +1271,18 @@ pub(crate) fn install_main(dir: &Path) -> Result<(Vec<String>, Value), String> {
             ".",
         ],
     )
-    .ok_or("could not check out origin/main for an isolated build")?;
+    .ok_or("could not clone origin/main for an isolated build")?;
+    let main = "refs/remotes/origin/main";
+    source::git(
+        snapshot.path(),
+        &["merge-base", "--is-ancestor", commit, main],
+    )
+    .ok_or_else(|| format!("{commit:.12} is not on origin/main"))?;
+    source::git(
+        snapshot.path(),
+        &["checkout", "--quiet", "--detach", commit],
+    )
+    .ok_or_else(|| format!("could not check out {commit:.12} for an isolated build"))?;
     let engine = snapshot.path().join("engine");
     let inputs = snapshot_inputs(&engine, commit)?;
     // Even the caller's embedded inventory may have come from a stale build cache.
@@ -1326,11 +1330,17 @@ pub(crate) fn install_main(dir: &Path) -> Result<(Vec<String>, Value), String> {
         }
         binaries.push((binary, stage));
     }
-    let info = info.ok_or("the release list does not include ouro-v2")?;
+    let mut info = info.ok_or("the release list does not include ouro-v2")?;
     if snapshot_inputs(&engine, commit)? != inputs {
         return Err("the isolated build does not match its pre-compile snapshot".into());
     }
-    verify_main(commit)?;
+    // Main may have moved during the build. Offline, the count from the clone still holds.
+    let _ = source::git(&engine, &["fetch", "--quiet", "--no-tags", "origin"]);
+    let range = format!("{commit}..{main}");
+    let behind = source::git(&engine, &["rev-list", "--count", &range])
+        .and_then(|n| n.trim().parse::<u64>().ok())
+        .ok_or("could not count the commits since this build")?;
+    info["commits_behind_main"] = behind.into();
     Ok((install_binaries_atomically(dir, &binaries)?, info))
 }
 

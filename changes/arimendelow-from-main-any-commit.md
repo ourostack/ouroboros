@@ -1,0 +1,1 @@
+`ouro-v2 update --from-main` installs the commit you built whenever `origin/main` contains it, and says which commit that was and how many commits behind main it is. It used to refuse as soon as main moved, so on a busy day it could never finish.
