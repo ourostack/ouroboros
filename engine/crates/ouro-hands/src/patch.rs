@@ -6,7 +6,7 @@
 //! all-or-nothing atomicity on validation or context-match failure.
 
 use crate::diagnose;
-use crate::fs::{ask_if_every_agent, contain, same_name_hint};
+use crate::fs::{ask_if_every_agent, reach, same_name_hint};
 use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -118,8 +118,8 @@ impl PatchTools {
     }
 
     /// Parses, validates, and atomically applies a multi-file patch to the workspace.
-    /// If any path escapes the workspace or any hunk fails to match, zero files are modified.
-    pub fn apply(&self, patch_text: &str) -> Result<PatchSummary, String> {
+    /// If a path is out of `trust`'s reach or any hunk fails to match, zero files are modified.
+    pub fn apply(&self, patch_text: &str, trust: Trust) -> Result<PatchSummary, String> {
         let ops = parse_patch(patch_text)?;
         if ops.is_empty() {
             return Err("patch contains no file operations".into());
@@ -144,7 +144,7 @@ impl PatchTools {
                     trailing_newline,
                     hunk_count,
                 } => {
-                    let target = self.contain_file(&canonical_root, path)?;
+                    let target = self.contain_file(&canonical_root, path, trust)?;
                     if current_state(&staged, &target)?.is_some() {
                         return Err(format!(
                             "patch failed at `{path}`: cannot add file that already exists; change it with hunks against its current text, or replace it whole with write_file"
@@ -162,7 +162,7 @@ impl PatchTools {
                     });
                 }
                 FileOp::Delete { path, hunks } => {
-                    let target = self.contain_file(&canonical_root, path)?;
+                    let target = self.contain_file(&canonical_root, path, trust)?;
                     let Some(existing) = current_state(&staged, &target)? else {
                         return Err(format!(
                             "patch failed at `{path}`: cannot delete file that does not exist{}",
@@ -192,9 +192,9 @@ impl PatchTools {
                     move_to,
                     hunks,
                 } => {
-                    let src = self.contain_file(&canonical_root, path)?;
+                    let src = self.contain_file(&canonical_root, path, trust)?;
                     let dst = match move_to {
-                        Some(new_path) => self.contain_file(&canonical_root, new_path)?,
+                        Some(new_path) => self.contain_file(&canonical_root, new_path, trust)?,
                         None => src.clone(),
                     };
                     let Some(existing) = current_state(&staged, &src)? else {
@@ -334,12 +334,17 @@ impl PatchTools {
         }
     }
 
-    fn contain_file(&self, canonical_root: &Path, requested: &str) -> Result<PathBuf, String> {
+    fn contain_file(
+        &self,
+        canonical_root: &Path,
+        requested: &str,
+        trust: Trust,
+    ) -> Result<PathBuf, String> {
         let trimmed = requested.trim();
         if trimmed.is_empty() {
             return Err("patch contains an empty file path".into());
         }
-        let contained = contain(&self.root, trimmed)?;
+        let contained = reach(&self.root, trimmed, trust)?;
         if contained == canonical_root {
             return Err(format!("`{trimmed}` resolves to the workspace root itself"));
         }
@@ -1176,7 +1181,7 @@ impl ToolExecutor for PatchTools {
         let Some(patch) = call.input.get("patch").and_then(Value::as_str) else {
             return ToolOutcome::error("`patch` (string) is required");
         };
-        match self.apply(patch) {
+        match self.apply(patch, ctx.trust) {
             Ok(summary) => {
                 let kept = summary.files.iter();
                 let written: Vec<PathBuf> = kept
@@ -1386,7 +1391,7 @@ diff --git a/src/old.rs b/src/old.rs
 *** End Patch
 ";
         let tools = PatchTools::new(dir.path());
-        let out = exec_patch(&tools, escape_patch, Trust::Family);
+        let out = exec_patch(&tools, escape_patch, Trust::Friend);
         assert!(out.is_error);
         assert!(out.content.contains("outside"), "{}", out.content);
         assert_eq!(
@@ -1406,7 +1411,7 @@ diff --git a/src/old.rs b/src/old.rs
 +hacked
 *** End Patch
 ";
-            let sym_out = exec_patch(&tools, sym_patch, Trust::Family);
+            let sym_out = exec_patch(&tools, sym_patch, Trust::Friend);
             assert!(sym_out.is_error);
             assert!(sym_out.content.contains("outside"), "{}", sym_out.content);
             assert_eq!(

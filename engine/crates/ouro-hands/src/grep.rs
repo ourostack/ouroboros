@@ -4,9 +4,10 @@
 //! loading it whole.
 
 use crate::fs::{
-    MAX_SCAN_BYTES, bool_arg, contain, files_under, glob_regex, not_found, rel, str_arg, uint_arg,
+    MAX_SCAN_BYTES, bool_arg, files_under, glob_regex, not_found, reach, rel, str_arg, uint_arg,
 };
 use crate::text;
+use ouro_core::Trust;
 use regex::{Regex, RegexBuilder};
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -263,7 +264,7 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 }
 
 /// The `grep` tool: `root` is the workspace root as configured.
-pub(crate) fn grep(root: &Path, input: &Value) -> Result<String, String> {
+pub(crate) fn grep(root: &Path, input: &Value, trust: Trust) -> Result<String, String> {
     let pattern = str_arg(input, "pattern")?;
     let case_insensitive = bool_arg(input, "case_insensitive")?;
     let re = build_regex(pattern, case_insensitive)?;
@@ -278,7 +279,7 @@ pub(crate) fn grep(root: &Path, input: &Value) -> Result<String, String> {
     let canonical = root.canonicalize().map_err(|e| e.to_string())?;
     let requested = input.get("path").and_then(Value::as_str);
     let base = match requested {
-        Some(p) => contain(root, p)?,
+        Some(p) => reach(root, p, trust)?,
         None => canonical.clone(),
     };
     if !base.exists() {

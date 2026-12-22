@@ -1,4 +1,4 @@
-//! `ouro-hands`: everything the agent does to the world. Built-in tools (sandboxed shell with
+//! `ouro-hands`: everything the agent does to the world. Built-in tools (shell with
 //! restart-surviving background jobs, filesystem, web, search, vision, sub-agent tools) and the
 //! Agent Plugins 1.0 loader with its embedded `skill-management` skill.
 
@@ -28,7 +28,7 @@ pub use search::{
     SearchHttpClient, SearchHttpResponse, SearchKeyProvider, WebSearchResponse, WebSearchTools,
     parse_wikipedia_json,
 };
-pub use shell::{FamilyShellProfile, ShellTools};
+pub use shell::ShellTools;
 pub use skills::{LenientSkillsLoad, SkillTools, load_bundle_skills_lenient, parse_legacy_skill};
 pub use toolset::{CompositeTools, base_tools, with_subagents};
 pub use vision::VisionTools;

@@ -5,5 +5,4 @@ mod caching;
 mod common;
 mod context;
 mod hot_reload_and_hooks;
-mod owner_execution;
 mod prompt;

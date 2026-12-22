@@ -1098,56 +1098,6 @@ impl PolicyEngine {
     }
 }
 
-/// What a command may do on the owner's own machine beyond the strict sandbox. Relationship
-/// trust says who is asking; this capability says what the machine allows, and a bundle grants
-/// it explicitly (`shell.ownerExecution` in `agent.json`). Only the enrolled owner's turns, Family
-/// trust (which owner-authored habits run at), ever receive it: see [`OwnerExecution::for_trust`].
-/// The default grants nothing.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(default)]
-pub struct OwnerExecution {
-    /// Other processes are visible: `ps`, `pgrep` and `top` work. Seeing is not stopping:
-    /// signals to other processes stay denied.
-    pub process_list: bool,
-    /// The owner's tool directories (Homebrew, `~/.local/bin`, `/usr/local/bin`) stay on the
-    /// child `PATH`, and the tools installed there can run.
-    pub inherit_path: bool,
-    /// The owner's login session answers: `HOME` is set, the login Keychain hands out the
-    /// secrets the owner's tools keep there (`gh`, `hey`), and the per-user temp folder resolves.
-    /// The network keeps its own setting.
-    pub keychain: bool,
-}
-
-impl OwnerExecution {
-    /// The strict sandbox, unchanged: the default.
-    pub const SANDBOXED: Self = Self {
-        process_list: false,
-        inherit_path: false,
-        keychain: false,
-    };
-
-    /// Everything this capability can grant.
-    pub const FULL: Self = Self {
-        process_list: true,
-        inherit_path: true,
-        keychain: true,
-    };
-
-    pub fn is_sandboxed(self) -> bool {
-        self == Self::SANDBOXED
-    }
-
-    /// What a turn at `trust` receives: the bundle's grant for the owner (Family), and the strict
-    /// sandbox for everyone else, whatever the bundle grants.
-    pub fn for_trust(self, trust: Trust) -> Self {
-        if trust == Trust::Family {
-            self
-        } else {
-            Self::SANDBOXED
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Provenance {
     VerifiedByTool,
