@@ -1003,10 +1003,9 @@ mod tests {
                 git -C twin.ouro config filter.late.smudge "sh '$(pwd)/late.sh' %f""#);
         assert!(w.sync());
         assert_eq!(w.sh("cat twin.ouro/b.md"), "2");
-        assert_eq!(
-            w.sh("cat twin.ouro/state/bundle-sync-kept/*/b.md"),
-            "1\nlate"
-        );
+        // Git may write Windows line endings, so the lines are compared.
+        let kept = w.sh("cat twin.ouro/state/bundle-sync-kept/*/b.md");
+        assert_eq!(kept.lines().collect::<Vec<_>>(), ["1", "late"]);
         assert_eq!(w.sh("ls twin.ouro/state/bundle-sync-kept/*"), "b.md");
         assert!(!w.bundle().join(HOLD).exists());
         let (ok, said, fix) = w.line();
