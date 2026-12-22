@@ -1269,7 +1269,10 @@ fn background_up_forwards_credential_stdin_and_rejects_oversized_stdin() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|f| f["code"] == "custody_provider_not_backed_up"),
+            .any(|f| f["code"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("custody_provider_")),
         "a plain doctor leaves recovery custody to --probe"
     );
     let probed = call(&["doctor", "--bundle", degraded_bundle, "--probe", "--json"]);
@@ -1279,9 +1282,11 @@ fn background_up_forwards_credential_stdin_and_rejects_oversized_stdin() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|f| f["code"] == "custody_provider_not_backed_up")
-        .expect("doctor separately identifies credentials without an available vault copy");
-    assert_eq!(custody["actor"], "agent-runnable");
+        .find(|f| f["code"] == "custody_provider_vault_not_configured")
+        .expect(
+            "doctor says the credential has no vault to be backed up in, not that no copy exists",
+        );
+    assert_eq!(custody["actor"], "human-choice");
     assert!(
         custody["message"]
             .as_str()

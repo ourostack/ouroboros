@@ -187,8 +187,9 @@ impl KeychainBackend for MemoryKeychain {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct OsKeychain;
 
-/// Runs `cmd`, stopping it and all it started at `deadline` (`TimedOut`).
-pub(crate) fn output_by(
+/// Runs `cmd`, stopping it and all it started at `deadline` (`TimedOut`). With a deadline its
+/// stdin and stderr are null, so only what it prints to stdout comes back.
+pub fn output_by(
     cmd: &mut Command,
     deadline: Option<Instant>,
 ) -> std::io::Result<std::process::Output> {
@@ -750,6 +751,12 @@ impl CredentialManager {
             .unwrap_or_default();
         held.sort();
         held
+    }
+
+    /// Whether this process has an agent vault to read at all. Without one, `false` from
+    /// [`Self::provider_has_vault_copy`] proves nothing about the vault.
+    pub fn vault_connected(&self) -> bool {
+        self.vault.is_some()
     }
 
     /// Proof of a vault copy, not merely a working credential in memory or the OS keychain.
