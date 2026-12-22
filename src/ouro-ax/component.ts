@@ -278,7 +278,7 @@ const SPEECH_FIELDS = /^(?:text|captions?|transcripts?|utterances?|said)$/i;
 const oneLine = (v: unknown): v is string => typeof v === "string" && v.trim() !== "" && !/[\r\n]/.test(v);
 
 /**
- * Declares a component's agent side and checks it: unique read and action ids, a field list on each read, a known
+ * Declares a component's agent side and checks it: unique read and action ids, a one-line summary, a field list on each read, a known
  * consent and effect, each action either `agent: true` or `personOnly` with a one-line reason, never both or neither,
  * a reserved id (`isReservedPersonOnly`) never `agent: true`, and a scope only `"self"`, only on an agent action. A
  * problem throws one line with its fix.
@@ -317,6 +317,7 @@ function defineComponentAx(def: { component: string; reads: readonly AxRead[]; a
     const thing = `read "${r.id}"`;
     if (reads.has(r.id)) throw fail(thing, "the id is used twice", "give each read its own id");
     reads.add(r.id);
+    if (r.summary !== undefined && !oneLine(r.summary)) throw fail(thing, "its summary is empty or not one line", 'summary: "<what the agent reads, in a sentence>"');
     if (!Array.isArray(r.fields) || r.fields.length === 0 || !r.fields.every(oneLine)) throw fail(thing, "it lists no fields", 'fields: ["<a field its twin\'s --json carries>"]');
     if (!(READ_CONSENTS as readonly unknown[]).includes(r.consent)) throw fail(thing, `consent is ${JSON.stringify(r.consent)}`, 'consent: "none", or "listening" for what people say');
     const spoken = r.fields.find((f) => SPEECH_FIELDS.test(f));
@@ -330,6 +331,7 @@ function defineComponentAx(def: { component: string; reads: readonly AxRead[]; a
     const thing = `action "${a.id}"`;
     if (ids.has(a.id)) throw fail(thing, "the id is used twice", "give each action its own id");
     ids.add(a.id);
+    if (!oneLine(a.summary)) throw fail(thing, "its summary is empty or not one line", 'summary: "<what the action does, in a sentence>"');
     if (a.effect !== "private" && a.effect !== "others") throw fail(thing, `effect is ${JSON.stringify(a.effect)}`, 'effect: "private" or "others"');
     const raw = a as { agent?: unknown; personOnly?: unknown };
     if (raw.agent !== undefined && raw.personOnly !== undefined) throw fail(thing, "it says both agent and personOnly", "keep one: agent: true, or personOnly with its reason");
