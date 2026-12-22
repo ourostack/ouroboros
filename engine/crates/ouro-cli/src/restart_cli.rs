@@ -163,6 +163,7 @@ pub(crate) fn run(p: &Parsed, daemon: &Daemon) -> ExecResult {
         started: &|| answering_since(bundle),
         turns: &|| turns_running(bundle),
         submit: &|| submit(agent, bundle),
+        prepare: &|| crate::prepare_desk(daemon, COMES_BACK),
         stop_leftover: &|| stop_leftover(&launchd::system, bundle, STOPS, Duration::from_secs(1)),
         agents_dir: &launchd::agents_dir(),
         agent,
@@ -214,6 +215,8 @@ struct Restart<'a> {
     started: &'a dyn Fn() -> u64,
     /// How many turns it is running, or `None` when it is up and won't say.
     turns: &'a dyn Fn() -> Option<usize>,
+    /// Fetches what the new daemon needs, within a limit.
+    prepare: &'a dyn Fn(),
     /// Stops a daemon launchd does not run.
     stop_leftover: &'a dyn Fn(),
     agents_dir: &'a Path,
@@ -280,6 +283,11 @@ impl Restart<'_> {
         }
         let found = launchd::find(self.run, self.agents_dir, self.agent, self.bundle);
         let (service, _) = found.map_err(|e| (format!("nothing was stopped: {e}"), refused()))?;
+        // This is the new build, so the Desk it pins may not be here yet. The old daemon serves
+        // while it downloads; with none answering, nobody should wait for that.
+        if (self.started)() > 0 {
+            (self.prepare)();
+        }
         let gone = service.unload(self.run, self.pause);
         // With the job still loaded, launchd may run a daemon of its own, and starts it again.
         if gone {
@@ -461,6 +469,7 @@ mod tests {
                     self.started.set(if self.works { 200 } else { 100 });
                     Ok(())
                 },
+                prepare: &|| self.calls.borrow_mut().push("launchctl (desk)".into()),
                 stop_leftover: &|| self.calls.borrow_mut().push("launchctl (leftover)".into()),
                 agents_dir: Path::new("/agents"),
                 agent: "slugger",
@@ -559,6 +568,7 @@ mod tests {
                 format!("print {target}"),
                 "print gui/501".to_string(),
                 "print-disabled gui/501".to_string(),
+                "(desk)".to_string(),
                 format!("bootout {target}"),
                 format!("print {target}"),
                 "(leftover)".to_string(),
@@ -568,6 +578,19 @@ mod tests {
                 format!("remove {JOB}"),
             ]
         );
+    }
+
+    #[test]
+    fn with_no_daemon_answering_the_new_one_starts_before_any_download() {
+        let mac = Mac::new(false);
+        mac.started.set(0);
+        mac.with(|here| here.reload(100));
+        let calls = mac.launchctl();
+        assert!(
+            calls.iter().any(|c| c.starts_with("bootstrap")),
+            "{calls:?}"
+        );
+        assert!(!calls.contains(&"(desk)".to_string()), "{calls:?}");
     }
 
     #[test]

@@ -2720,9 +2720,14 @@ fn read_bundle_manifest_meta(bundle_dir: &Path) -> Option<(Option<String>, bool)
     Some((name, is_library))
 }
 
+/// How long a starting daemon waits for its Desk: within the 15 seconds that `up` waits for the
+/// daemon it started.
+const DESK_AT_START: Duration = Duration::from_secs(10);
+
 /// Makes the agent's own desk and fetches the Desk this build pins, before a daemon starts. The
-/// daemon starts without Desk when the fetch is slow or fails; the fetch goes on, for next time.
-fn prepare_desk(daemon: &Daemon) {
+/// daemon starts without Desk when that takes longer than `limit` or fails; the fetch goes on, for
+/// next time.
+fn prepare_desk(daemon: &Daemon, limit: Duration) {
     let Some(home) = user_home_dir().filter(|_| daemon.bundle().agent.desk) else {
         return;
     };
@@ -2732,8 +2737,7 @@ fn prepare_desk(daemon: &Daemon) {
         let made = std::fs::create_dir_all(&own).map_err(|e| format!("{}: {e}", own.display()));
         let _ = done.send(made.and_then(|()| ouro_daemon::hands::desk::fetch(&home)));
     });
-    // Within the 15 seconds that `up` waits for the daemon it started.
-    let why = match fetched.recv_timeout(Duration::from_secs(10)) {
+    let why = match fetched.recv_timeout(limit) {
         Ok(Ok(())) => return,
         Ok(Err(why)) => why,
         Err(_) => "the download is slow and goes on in the background".into(),
@@ -3329,7 +3333,7 @@ fn execute(
         daemon
     } else {
         if p.command == "up" && has(p, "foreground") && !has(p, "check") {
-            prepare_desk(&daemon);
+            prepare_desk(&daemon, DESK_AT_START);
         }
         daemon.with_desk(user_home_dir())
     };

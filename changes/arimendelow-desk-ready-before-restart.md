@@ -1,0 +1,1 @@
+- `ouro-v2 restart` fetches the Desk a new build carries before it stops the old daemon. Before, a slow download meant the agent ran without Desk's skills and tools until its next restart.
