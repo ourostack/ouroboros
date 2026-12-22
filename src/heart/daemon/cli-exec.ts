@@ -35,6 +35,7 @@ import { bundleMetaHook } from "./hooks/bundle-meta"
 import { agentConfigV2Hook } from "./hooks/agent-config-v2"
 import { getChangelogPath, getPackageVersion } from "../../mind/bundle-manifest"
 import { getCredentialStore, probeCredentialVaultAccess, resetCredentialStore } from "../../repertoire/credential-access"
+import { executeVaultEscrow, readUnlockSecretFromEscrow, resealEscrowAfterUnlockChange } from "./vault-escrow-command"
 import { shareSecret } from "../../repertoire/shared-logins"
 import type { RuntimeMcpServers } from "../../repertoire/mcp-manager"
 import { createVaultAccount } from "../../repertoire/vault-setup"
@@ -670,6 +671,7 @@ type MissingAgentResolvableKind =
   | "vault.replace"
   | "vault.recover"
   | "vault.unlock"
+  | "vault.escrow"
   | "vault.status"
   | "vault.config.set"
   | "vault.config.status"
@@ -809,6 +811,7 @@ function agentResolutionFailureMode(command: OuroCliCommand): AgentResolutionFai
     case "vault.replace":
     case "vault.recover":
     case "vault.unlock":
+    case "vault.escrow":
     case "vault.status":
     case "vault.config.set":
     case "vault.config.status":
@@ -2292,6 +2295,7 @@ function writeAgentVaultConfig(
   const nextConfig = {
     ...config,
     vault: {
+      ...config.vault,
       email: vault.email,
       serverUrl: vault.serverUrl,
     },
@@ -2521,10 +2525,12 @@ async function executeVaultUnlock(
   if (command.agent === "SerpentGuide") {
     throw new Error("SerpentGuide does not have a persistent credential vault. Hatch bootstrap uses selected provider credentials in memory only.")
   }
-  const promptSecret = ensureVaultSecretPrompt(deps.promptSecret, "unlock", command.secretFile)
+  const promptSecret = command.fromEscrow ? undefined : ensureVaultSecretPrompt(deps.promptSecret, "unlock", command.secretFile)
   const { config } = readAgentConfigForAgent(command.agent, deps.bundlesRoot)
   const vault = resolveVaultConfig(command.agent, config.vault)
-  const unlockSecret = await promptSecret(`Ouro vault unlock secret for ${vault.email}: `)
+  const unlockSecret = promptSecret
+    ? await promptSecret(`Ouro vault unlock secret for ${vault.email}: `)
+    : await readUnlockSecretFromEscrow(command.agent, command.fromEscrow!, deps)
   const progress = createHumanCommandProgress(deps, "vault unlock")
   let store: ReturnType<typeof storeVaultUnlockSecret> | undefined
   try {
@@ -2548,10 +2554,14 @@ async function executeVaultUnlock(
   } finally {
     progress.end()
   }
+  const escrowLine = await resealEscrowAfterUnlockChange(command.agent, deps)
+  const fromLine = command.fromEscrow ? [`unlock secret taken back from the copy ${command.fromEscrow} holds`] : []
   const fallbackLines = [
     `vault unlocked for ${command.agent} on this machine`,
     `vault: ${vault.email} at ${vault.serverUrl}`,
     formatLocalUnlockStoreLine(store),
+    ...fromLine,
+    ...(escrowLine ? [escrowLine] : []),
   ]
   return writeCommandOutcome(deps, {
     title: "Credential vault",
@@ -2563,6 +2573,8 @@ async function executeVaultUnlock(
         lines: [
           `Vault: ${vault.email} at ${vault.serverUrl}`,
           formatLocalUnlockStoreLine(store),
+          ...fromLine,
+          ...(escrowLine ? [escrowLine] : []),
           "secret was not printed",
         ],
       },
@@ -2646,6 +2658,7 @@ async function executeVaultCreate(
   }
   /* v8 ignore next -- defensive: success path assigns store before continuing @preserve */
   if (!store) throw new Error(`vault create failed for ${command.agent}: local unlock material was not saved`)
+  const escrowLine = await resealEscrowAfterUnlockChange(command.agent, deps)
   const syncSummary = await pushAgentBundleAfterCliMutation(command.agent, deps)
   const fallbackLines = [
     `vault created for ${command.agent}`,
@@ -2653,6 +2666,7 @@ async function executeVaultCreate(
     formatLocalUnlockStoreLine(store),
     "All raw credentials for this agent will be stored in this Ouro credential vault.",
     "Keep the vault unlock secret saved outside Ouro. Another machine will need it once.",
+    ...(escrowLine ? [escrowLine] : []),
     ...(syncSummary ? [syncSummary] : []),
   ]
   return writeCommandOutcome(deps, {
@@ -2666,6 +2680,7 @@ async function executeVaultCreate(
           `Vault: ${email} at ${serverUrl}`,
           formatLocalUnlockStoreLine(store),
           "This vault will hold provider and runtime credentials for the agent.",
+          ...(escrowLine ? [escrowLine] : []),
           "secret was not printed",
           ...(syncSummary ? [syncSummary] : []),
         ],
@@ -2723,6 +2738,7 @@ async function executeVaultReplace(
   /* v8 ignore next -- defensive: createRepairVaultForAgent either returns or throws @preserve */
   if (!repair) throw new Error(`vault replace failed for ${command.agent}: no vault repair result`)
   if (!repair.ok) return repair.message
+  const escrowLine = await resealEscrowAfterUnlockChange(command.agent, deps)
   const syncSummary = await pushAgentBundleAfterCliMutation(command.agent, deps)
   const fallbackLines = [
     `vault replaced for ${command.agent}`,
@@ -2731,6 +2747,7 @@ async function executeVaultReplace(
     "imported: none",
     `next: ouro repair --agent ${command.agent}`,
     "Keep the vault unlock secret saved outside Ouro. Another machine will need it once.",
+    ...(escrowLine ? [escrowLine] : []),
     ...(syncSummary ? [syncSummary] : []),
   ]
   return writeCommandOutcome(deps, {
@@ -2744,6 +2761,7 @@ async function executeVaultReplace(
           `Vault: ${email} at ${serverUrl}`,
           formatLocalUnlockStoreLine(repair.store),
           "Imported: none",
+          ...(escrowLine ? [escrowLine] : []),
           "secret was not printed",
           ...(syncSummary ? [syncSummary] : []),
         ],
@@ -2844,6 +2862,7 @@ async function executeVaultRecover(
     progress.end()
   }
   const providerList = [...importedProviders].sort()
+  const escrowLine = await resealEscrowAfterUnlockChange(command.agent, deps)
   const syncSummary = await pushAgentBundleAfterCliMutation(command.agent, deps)
   const fallbackLines = [
     `vault recovered for ${command.agent}`,
@@ -2855,6 +2874,7 @@ async function executeVaultRecover(
     `machine runtime credentials imported: ${machineRuntimeFields.length === 0 ? "none" : machineRuntimeFields.join(", ")}`,
     "credential values were not printed",
     "Keep the vault unlock secret saved outside Ouro. Another machine will need it once.",
+    ...(escrowLine ? [escrowLine] : []),
     ...(syncSummary ? [syncSummary] : []),
   ]
   return writeCommandOutcome(deps, {
@@ -2871,6 +2891,7 @@ async function executeVaultRecover(
           `Provider credentials: ${providerList.length === 0 ? "none" : providerList.join(", ")}`,
           `Runtime credentials: ${runtimeFields.length === 0 ? "none" : runtimeFields.join(", ")}`,
           `Machine runtime credentials: ${machineRuntimeFields.length === 0 ? "none" : machineRuntimeFields.join(", ")}`,
+          ...(escrowLine ? [escrowLine] : []),
           "secret was not printed",
           ...(syncSummary ? [syncSummary] : []),
         ],
@@ -9453,6 +9474,10 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
 
   if (command.kind === "vault.copies-key") {
     return executeVaultCopiesKey(command, deps)
+  }
+
+  if (command.kind === "vault.escrow") {
+    return executeVaultEscrow(command, deps)
   }
 
   if (command.kind === "vault.share") {
