@@ -69,6 +69,16 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: 
         .and_then(|(_, c)| crate::live_status(&c).ok().or_else(|| c.health().ok()));
     let github: crate::doctor_build::Github = &crate::doctor_build::gh_api;
     data["build"] = crate::doctor_build::report(status.as_ref(), live, probe.then_some(github));
+    if let Some(turns) = status.as_ref().and_then(|s| s["detached_turns"].as_array()) {
+        let mut turns = turns.clone();
+        for turn in &mut turns {
+            turn["agent"] = json!(agent);
+        }
+        if turns.iter().any(|t| !detached_line(t).ok) {
+            data["ok"] = json!(false);
+        }
+        data["detached_turns"] = json!(turns);
+    }
     if data["build"]["ok"] == json!(false) {
         data["ok"] = json!(false);
     }
@@ -148,6 +158,58 @@ impl Line {
 
     pub fn to_json(&self) -> Value {
         json!({"area": self.area, "ok": self.ok, "says": self.says, "fix": self.fix, "actor": self.actor})
+    }
+}
+
+/// How long a stopped turn may take to end before its line is red.
+const SLOW_STOP_MS: u64 = 60_000;
+
+/// One line per turn whose client has gone: how long it has run and when it last made progress.
+/// Red only when it was stopped and won't end, since one that stands still is stopped by itself.
+fn detached_line(turn: &Value) -> Line {
+    let ms = |key: &str| turn[key].as_u64().unwrap_or(0);
+    let age = |key: &str| imessage_health::age_text(ms(key));
+    let (agent, session) = (text(&turn["agent"]), text(&turn["session"]));
+    let tool = turn["last_tool"]
+        .as_str()
+        .map_or_else(String::new, |t| format!(", last calling `{t}`"));
+    let waits = ms("model_steps") == 0;
+    let runs = if waits {
+        format!(
+            "a turn has waited {} for `{session}`, with nobody waiting for its reply",
+            age("running_ms")
+        )
+    } else {
+        format!(
+            "`{session}` has run {} with nobody waiting for its reply; last progress {} ago{tool}",
+            age("running_ms"),
+            age("since_progress_ms")
+        )
+    };
+    let stuck = !waits && ms("stopping_ms") >= SLOW_STOP_MS;
+    let (says, fix) = if stuck {
+        (
+            format!(
+                "{runs}; it was told to stop {} ago and has not",
+                age("stopping_ms")
+            ),
+            Some(format!(
+                "run `ouro-v2 restart --agent {agent}`: its current step does not answer a stop"
+            )),
+        )
+    } else {
+        (
+            format!("{runs}. Stop it with `ouro-v2 cancel --agent {agent} --session {session}`"),
+            None,
+        )
+    };
+    Line {
+        area: "turns".into(),
+        ok: !stuck,
+        says,
+        actor: fix.is_some().then(|| "agent-runnable".into()),
+        fix,
+        ..Line::default()
     }
 }
 
@@ -358,6 +420,8 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     if data["sync"].is_object() {
         out.push(sync_line(&data["sync"]));
     }
+    let detached = data["detached_turns"].as_array().unwrap_or(&empty);
+    out.extend(detached.iter().map(detached_line));
 
     // A send with no receipt is already red on its sense's line; one problem, one red line.
     let sends_on_a_sense = sense_codes.contains(&"sense_sends_unconfirmed");
@@ -524,6 +588,35 @@ mod tests {
             ]
         );
         assert_eq!(lines[1].to_json()["ok"], false);
+    }
+
+    #[test]
+    fn a_turn_nobody_waits_on_is_listed_and_red_only_when_it_will_not_stop() {
+        let mut d = json!({"detached_turns": [{
+            "agent": "slugger", "session": "cli", "transport": "cli", "running_ms": 2_520_000,
+            "since_progress_ms": 10_000, "model_steps": 12, "last_tool": "shell",
+            "stopping_ms": null,
+        }]});
+        let line = |d: &Value| lines(d).into_iter().find(|l| l.area == "turns").unwrap();
+        assert_eq!(
+            row(&line(&d), 5),
+            "turns  green  `cli` has run 42 min with nobody waiting for its reply; last progress 10 s ago, last calling `shell`. Stop it with `ouro-v2 cancel --agent slugger --session cli`"
+        );
+        d["detached_turns"][0]["last_tool"] = Value::Null;
+        d["detached_turns"][0]["stopping_ms"] = json!(240_000);
+        let stuck = row(&line(&d), 5);
+        assert!(
+            stuck.starts_with("turns  red    `cli` has run 42 min with nobody waiting for its reply; last progress 10 s ago; it was told to stop 4 min ago and has not. Fix (agent-runnable): run `ouro-v2 restart --agent slugger`"),
+            "{stuck}"
+        );
+        d["detached_turns"][0]["model_steps"] = json!(0);
+        let waiting = line(&d);
+        assert!(waiting.ok, "it ends when its place comes");
+        assert!(
+            waiting
+                .says
+                .starts_with("a turn has waited 42 min for `cli`")
+        );
     }
 
     #[test]

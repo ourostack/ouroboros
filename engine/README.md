@@ -107,6 +107,7 @@ ouro-v2 up --bundle ~/AgentBundles/<agent>.ouro --json
 ouro-v2 status --bundle ~/AgentBundles/<agent>.ouro --json
 ouro-v2 run-turn --bundle ~/AgentBundles/<agent>.ouro --synthetic --message "status check" --json
 ouro-v2 restart --agent <agent> --json   # restart the daemon and its senses
+ouro-v2 cancel --agent <agent> --session <session> --json   # stop one running turn
 ouro-v2 senses --bundle ~/AgentBundles/<agent>.ouro --pause --json
 ouro-v2 approvals --bundle ~/AgentBundles/<agent>.ouro --json
 ouro-v2 mcp-serve --agent <agent> --synthetic

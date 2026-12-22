@@ -5252,7 +5252,7 @@ impl Daemon {
         self.resume_inner(&req, answer, m_ref.as_ref(), Some(model), mailbox)
     }
 
-    fn resolve_approval_session(
+    pub(crate) fn resolve_approval_session(
         &self,
         answer: &ApprovalAnswer,
         session_override: Option<&str>,

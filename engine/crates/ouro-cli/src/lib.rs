@@ -12,6 +12,7 @@
 mod acp;
 pub mod ax;
 mod backup_cli;
+mod cancel_cli;
 pub mod chat;
 mod doctor_build;
 mod doctor_fix;
@@ -317,6 +318,25 @@ const COMMANDS: &[Command] = &[
         ],
         refusals: &["bundle_unreadable", "restart_failed"],
         example: "ouro-v2 restart --agent me --json",
+    },
+    Command {
+        name: "cancel",
+        aliases: &[],
+        summary: "Stop the turn running in one session at its current step; the daemon and every other turn keep going",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        args: &[],
+        flags: &[
+            BUNDLE,
+            AGENT,
+            Flag::str_req(
+                "session",
+                "The session whose turn to stop; `ouro-v2 status` lists the turns running now",
+            ),
+        ],
+        refusals: &["bundle_unreadable", "turn_not_stopped", "control_api_error"],
+        example: "ouro-v2 cancel --agent me --session cli --json",
     },
     Command {
         name: "doctor",
@@ -1421,6 +1441,23 @@ fn read_bounded_stdin(stdin: &mut dyn Read) -> std::result::Result<Zeroizing<Str
             Err("credential on stdin is not valid UTF-8".into())
         }
     }
+}
+
+/// A failure the agent can repair by doing what `fix` says.
+pub(crate) fn failure(action: &str, code: &str, problem: String, fix: String) -> OutcomeBuilder {
+    OutcomeBuilder::failed(
+        action,
+        AxErrorShape {
+            code: code.into(),
+            exit: EXIT_ERROR,
+            thing: action.into(),
+            problem,
+            fix: Some(fix),
+            actor: Some("agent-runnable".into()),
+            valid: None,
+            detail: None,
+        },
+    )
 }
 
 fn credential_input_error(action: &str, problem: String) -> OutcomeBuilder {
@@ -3307,6 +3344,7 @@ fn execute(
         "up" => run_up(p, daemon, lane, stdin),
         "down" => run_down(&daemon),
         "restart" => restart_cli::run(p, &daemon),
+        "cancel" => cancel_cli::run(p, &daemon),
         "doctor" if has(p, "fix") => {
             doctor_fix::run(&daemon, agent, has(p, "dry-run"), has(p, "probe"))
         }
@@ -4043,7 +4081,10 @@ fn execute(
                                 exit: EXIT_ERROR,
                                 thing: "run-turn".into(),
                                 problem: msg,
-                                fix: Some(format!("run `{TOOL_NAME} doctor --json` and retry")),
+                                fix: Some(format!(
+                                    "run `{TOOL_NAME} doctor --json`: if it lists the turn as still running, let it finish or stop it with `{TOOL_NAME} cancel --bundle {} --session {session}`; otherwise retry",
+                                    daemon.bundle().root().display()
+                                )),
                                 actor: Some("agent-runnable".into()),
                                 valid: None,
                                 detail: None,

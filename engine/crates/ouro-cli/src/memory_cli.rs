@@ -21,7 +21,7 @@ use crate::ax::{
     AxErrorShape, AxRef, EXIT_ERROR, OutcomeBuilder, Postcondition, TOOL_NAME, did_you_mean,
     error_line, next_step, one_line,
 };
-use crate::{ExecResult, Parsed, arg, daemon_error_outcome, flag};
+use crate::{ExecResult, Parsed, arg, daemon_error_outcome, failure, flag};
 use ouro_arc::{
     ArcStore, DEFAULT_MEMORY_LIMIT, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, MAX_MEMORY_LIMIT,
     bundle_db_path, format_iso8601_utc,
@@ -165,23 +165,6 @@ fn finish(mut out: OutcomeBuilder, text: &str, redactor: &SecretRedactor) -> Exe
         outcome: Box::new(out),
         text,
     }
-}
-
-/// A failure the agent can repair by running `fix`.
-fn failure(action: &str, code: &str, problem: String, fix: String) -> OutcomeBuilder {
-    OutcomeBuilder::failed(
-        action,
-        AxErrorShape {
-            code: code.into(),
-            exit: EXIT_ERROR,
-            thing: action.into(),
-            problem,
-            fix: Some(fix),
-            actor: Some("agent-runnable".into()),
-            valid: None,
-            detail: None,
-        },
-    )
 }
 
 /// `state/ouro.db` could not be opened or searched.

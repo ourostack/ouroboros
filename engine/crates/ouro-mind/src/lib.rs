@@ -13,6 +13,7 @@ mod fsutil;
 mod migration;
 pub mod now;
 pub mod prompt;
+mod scheduler_settings;
 pub mod testing;
 
 pub use budget::{BudgetReport, ContextBudget, DEFAULT_CONTEXT_MARGIN, DEFAULT_CONTEXT_WINDOW};
@@ -25,3 +26,4 @@ pub use context::{TrimReport, message_turns, trim_messages};
 pub use desk::{DeskEntry, DeskError, DeskKind, DeskRecord};
 pub use diagnostics::{Diagnostic, RepairActor, Severity};
 pub use prompt::{AssembledPrompt, CacheBreakpoints, PromptInput, ToolCatalogBreakpoint, assemble};
+pub use scheduler_settings::SchedulerSettings;

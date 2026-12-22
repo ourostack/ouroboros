@@ -3,6 +3,7 @@
 use crate::diagnostics::{Diagnostic, RepairActor, Severity, codes};
 use crate::fsutil::{join_rel, list_files_recursive, read_dir_names, read_text};
 use crate::migration::{EXTRACTED_VERTICALS, agent_json_diagnostics};
+use crate::scheduler_settings::{SchedulerSettings, parse_scheduler};
 use ouro_core::policy::OwnerExecution;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -177,6 +178,8 @@ pub struct AgentConfig {
     pub habit_paid_turns_per_day: Option<u32>,
     /// Multi-machine sense/habit ownership roster (`presence.owners` in `agent.json`).
     pub presence: PresenceConfig,
+    /// How long a turn nobody waits on may stand still (`scheduler` in `agent.json`).
+    pub scheduler: SchedulerSettings,
 }
 
 impl AgentConfig {
@@ -477,6 +480,7 @@ const READ_KEYS: &[&str] = &[
     "habit_paid_turns_per_day",
     "habits",
     "presence",
+    "scheduler",
     "sync",
     "mcpServers",
     "integrations",
@@ -1104,6 +1108,7 @@ impl Bundle {
                 .unwrap_or_default(),
             habit_paid_turns_per_day: parse_habit_paid_turns_per_day(&obj),
             presence: parse_presence(&obj),
+            scheduler: parse_scheduler(&obj, &mut diagnostics),
         };
         diagnostics.extend(agent_json_diagnostics(&obj, &name, &root));
         diagnostics.extend(unread_key_diagnostics(&obj));

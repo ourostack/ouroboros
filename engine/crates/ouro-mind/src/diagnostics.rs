@@ -63,5 +63,6 @@ pub mod codes {
     pub const SHELL_CONFIG_INVALID: &str = "shell_config_invalid";
     pub const IMESSAGE_WEBHOOK_REJECTED: &str = "imessage_webhook_rejected";
     pub const IMESSAGE_SEND_FAILING: &str = "imessage_send_failing";
+    pub const SCHEDULER_SETTINGS_INVALID: &str = "scheduler_settings_invalid";
     pub const AGENT_JSON_KEY_UNREAD: &str = "agent_json_key_unread";
 }
