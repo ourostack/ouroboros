@@ -1007,9 +1007,8 @@ mod tests {
             other => panic!("{other:?}"),
         }
         // A daemon.json left behind by a daemon that is gone.
-        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = closed.local_addr().unwrap().to_string();
-        drop(closed);
+        // Nothing listens on port 1; a port just freed can be taken by another test.
+        let addr = "127.0.0.1:1".to_string();
         ouro_daemon::write_descriptor(
             &root,
             &DaemonDescriptor {
