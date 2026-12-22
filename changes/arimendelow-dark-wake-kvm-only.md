@@ -1,0 +1,1 @@
+When an A2A peer goes dark, the wake-up and `ouro-v2 doctor` now suggest `housesitter status <machine>` only for a machine Housesitter has a KVM for, which they ask Housesitter itself. For any other machine they suggest `tailscale ping` and ssh, and say when it needs someone at the machine.

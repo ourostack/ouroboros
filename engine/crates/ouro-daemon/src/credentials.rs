@@ -187,8 +187,8 @@ impl KeychainBackend for MemoryKeychain {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct OsKeychain;
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn keychain_output(
+/// Runs `cmd`, stopping it and all it started at `deadline` (`TimedOut`).
+pub(crate) fn output_by(
     cmd: &mut Command,
     deadline: Option<Instant>,
 ) -> std::io::Result<std::process::Output> {
@@ -251,8 +251,7 @@ fn stalled_lookup_stops_and_reaps_the_helper() {
     let mut cmd = Command::new("sh");
     cmd.current_dir(dir.path())
         .args(["-c", "echo $$ > pid; exec sleep 10"]);
-    let error =
-        keychain_output(&mut cmd, Some(Instant::now() + Duration::from_secs(1))).unwrap_err();
+    let error = output_by(&mut cmd, Some(Instant::now() + Duration::from_secs(1))).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
     let pid = std::fs::read_to_string(dir.path().join("pid"))
         .unwrap()
@@ -270,7 +269,7 @@ impl OsKeychain {
         deadline: Option<Instant>,
     ) -> Result<Option<String>, String> {
         #[cfg(target_os = "macos")]
-        let out = keychain_output(
+        let out = output_by(
             Command::new("security").args([
                 "find-generic-password",
                 "-s",
@@ -283,7 +282,7 @@ impl OsKeychain {
         )
         .map_err(|e| format!("macOS keychain unavailable: {e}"))?;
         #[cfg(target_os = "linux")]
-        let out = match keychain_output(
+        let out = match output_by(
             Command::new("secret-tool").args(["lookup", "service", service, "account", account]),
             deadline,
         ) {

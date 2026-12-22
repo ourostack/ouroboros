@@ -47,7 +47,12 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: 
     }
     let here = ouro_core::turn::read_local_machine_id();
     use ouro_daemon::senses::peers;
-    if let Some(peers) = peers::report(daemon, here.as_deref(), &peers::probe_card) {
+    if let Some(peers) = peers::report(
+        daemon,
+        here.as_deref(),
+        &peers::probe_card,
+        &peers::kvm_here,
+    ) {
         if !peers_line(&peers).ok {
             data["ok"] = json!(false);
         }
@@ -176,19 +181,12 @@ fn peers_line(peers: &Value) -> Line {
     };
     let dark: Vec<&Value> = list.iter().filter(|p| p["dark"] == json!(true)).collect();
     if let Some(first) = dark.first() {
-        let host = text(&first["host"]);
         return red(
             format!(
                 "dark: {}; its agent card hasn't answered for 3 minutes or more",
                 join(dark.iter().map(|p| named(p)).collect())
             ),
-            if local_url(first) {
-                "check the agent, or the proxy to it, behind its `url` in `state/senses/a2a/peers.json`".into()
-            } else {
-                format!(
-                    "check `{host}` is up (`tailscale ping {host}`) and its `url` in `state/senses/a2a/peers.json` reaches it; if Housesitter keeps it, `housesitter status {host}` shows its screen and the recovery step"
-                )
-            },
+            text(&first["fix"]),
         );
     }
     if list.is_empty() {
@@ -678,16 +676,12 @@ mod tests {
         );
 
         let dark = with(json!([
-            {"name": "Ouroboros", "host": "aris-mac-mini", "dark": true},
+            {"name": "Ouroboros", "host": "aris-mac-mini", "dark": true, "fix": "ssh in"},
             {"name": "Butler", "host": "sanctuary", "dark": false},
         ]));
         assert!(!dark.ok);
         assert!(dark.says.starts_with("dark: Ouroboros on aris-mac-mini;"));
-        assert!(
-            dark.fix
-                .unwrap()
-                .contains("`housesitter status aris-mac-mini`")
-        );
+        assert_eq!(dark.fix.as_deref(), Some("ssh in"));
         assert_eq!(dark.actor.as_deref(), Some("agent-runnable"));
 
         let one = |elsewhere: Value, error: Value| {
@@ -729,7 +723,6 @@ mod tests {
         assert!(!own_name.ok, "a tailnet name can be this machine's own");
         let proxy_dark = with(json!([{"name": "Slugger", "host": "127.0.0.1", "dark": true}]));
         assert!(proxy_dark.says.starts_with("dark: Slugger;"));
-        assert!(proxy_dark.fix.unwrap().contains("the proxy to it"));
         assert!(
             with(json!([])).ok,
             "an agent with no peers yet is not a fleet on one machine"
