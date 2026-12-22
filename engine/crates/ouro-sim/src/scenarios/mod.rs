@@ -24,6 +24,14 @@ use std::time::{Duration, Instant};
 
 pub const WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
+fn wait_for_replies(
+    expected: usize,
+    mut wait_outbound: impl FnMut(usize, Duration) -> bool,
+) -> bool {
+    // FIFO turns each journal their own reply. Bound a stall, not the sum of those writes.
+    (1..=expected).all(|n| wait_outbound(n, WAIT_TIMEOUT))
+}
+
 pub fn execute(seed: u64, scenario: Scenario) -> Result<ScenarioReport, SimFailure> {
     match scenario {
         Scenario::SqliteWalCrashRecovery => sqlite_wal::run(seed),
