@@ -7,4 +7,5 @@ pub mod desk;
 pub mod mcp_client;
 pub mod memory_tools;
 pub mod outbound_record;
+mod shared_login;
 pub mod tools;

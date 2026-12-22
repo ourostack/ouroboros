@@ -1370,6 +1370,10 @@ function checkTrustLevelGuardrails(toolName: string, args: Record<string, string
   if (toolName === "surface" && args.imagePath && context.trustLevel !== "family") {
     return deny("sending files from this machine requires family trust.")
   }
+  // `ouro vault shared-login` prints what the shared_login tool returns, so no friend may run it, however it is spelled.
+  if (toolName === "shell" && (args.command ?? "").includes("shared-login") && context.trustLevel !== "family") {
+    return deny("logins people share with the agent require family trust.")
+  }
   const cacheSyncResult = mailCacheSyncShellGuardrail(toolName, args, context)
   if (!cacheSyncResult.allowed) return cacheSyncResult
 

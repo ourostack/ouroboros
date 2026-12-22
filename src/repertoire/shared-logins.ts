@@ -13,7 +13,7 @@
 
 import * as crypto from "node:crypto"
 import { emitNervesEvent } from "../nerves/runtime"
-import { NativeVaultReader, type NativeCollection, type NativeVaultItem, type NativeVaultReaderDeps } from "./bitwarden-native"
+import { NativeVaultReader, type NativeCollection, type NativeMember, type NativeVaultItem, type NativeVaultReaderDeps } from "./bitwarden-native"
 import { getCredentialStore } from "./credential-access"
 
 /** Bitwarden's US cloud, where agents' accounts live; its /identity and /api paths serve the reader. */
@@ -24,7 +24,7 @@ export class SharedLoginsNotSetUpError extends Error {
   constructor(agentName: string, missing: string[]) {
     super([
       `Shared logins aren't set up for ${agentName}: its vault has no ${missing.join(" or ")}.`,
-      `Save ops/bitwarden/${agentName} with credential_store (username = the agent's own Bitwarden account email, password = its master password)`,
+      `Save ops/bitwarden/${agentName} (username = the agent's own Bitwarden account email, password = its master password)`,
       `and ops/bitwarden/${agentName}/api-key (username = the account's API key client_id, user.<uuid>; password = its client_secret, from Bitwarden's Settings > Security > Keys).`,
     ].join(" "))
     this.name = "SharedLoginsNotSetUpError"
@@ -79,16 +79,31 @@ function summary(item: NativeVaultItem): SharedLoginSummary {
   return { name: item.name, hosts, ...(login.username ? { username: login.username } : {}) }
 }
 
-/** Every login shared with the agent: names, hosts and usernames, never passwords. */
-export async function listSharedLogins(agentName: string, deps?: NativeVaultReaderDeps): Promise<{ account: string; logins: SharedLoginSummary[] }> {
+/** An organization the agent's account belongs to, and its members, or why they can't be read. */
+export interface SharingOrganization {
+  name: string
+  people: NativeMember[] | string
+}
+
+/** The name that tells two logins called the same apart: "GitHub (octo-person)". */
+export function loginLabel(login: SharedLoginSummary): string {
+  return login.username ? `${login.name} (${login.username})` : login.name
+}
+
+/** Every login shared with the agent (names, hosts and usernames, never passwords) and who shares them. */
+export async function listSharedLogins(agentName: string, deps?: NativeVaultReaderDeps): Promise<{ account: string; organizations: SharingOrganization[]; logins: SharedLoginSummary[] }> {
   const { reader, email } = await sharedLoginsReader(agentName, deps)
   const items = await reader.items()
+  const organizations = await Promise.all((await reader.organizations()).map(async ({ id, name }) => ({
+    name,
+    people: await reader.members(id).catch((error: Error) => `couldn't be read: ${error.message}`),
+  })))
   emitNervesEvent({ component: "repertoire", event: "repertoire.shared_logins_listed", message: "listed shared logins", meta: { agentName, count: items.length } })
-  return { account: email, logins: items.filter((item) => item.login).map(summary) }
+  return { account: email, organizations, logins: items.filter((item) => item.login).map(summary) }
 }
 
 /**
- * The shared login whose name is `query` (any case), or else whose URI host is `query`'s host or
+ * The shared login whose name or label is `query` (any case), or else whose URI host is `query`'s host or
  * a subdomain of it ("github.com" finds https://github.com/login). `candidates` holds every match
  * when there is not exactly one.
  */
@@ -96,7 +111,7 @@ export async function findSharedLogin(agentName: string, query: string, deps?: N
   const { reader, email } = await sharedLoginsReader(agentName, deps)
   const logins = (await reader.items()).filter((item) => item.login)
   const wanted = query.trim().toLowerCase()
-  const byName = logins.filter((item) => item.name.trim().toLowerCase() === wanted)
+  const byName = logins.filter((item) => [item.name.trim(), loginLabel(summary(item))].some((name) => name.toLowerCase() === wanted))
   const host = hostOf(wanted)
   const matches = byName.length > 0
     ? byName
