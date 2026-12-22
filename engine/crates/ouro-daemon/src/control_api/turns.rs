@@ -4,8 +4,9 @@
 //! A turn outlives the client that asked for it, so a client that times out leaves its turn
 //! running **detached**. A detached turn runs as long as it needs while it keeps making tool
 //! calls or model steps; there is no deadline. One that has made neither for
-//! `scheduler.detachedTurnIdleMinutes` is stopped: once it ends, its journal says why, and the
-//! agent gets one scheduled task saying where the turn had got to.
+//! `scheduler.detachedTurnIdleMinutes`, or for the longer limit its tool call named, is stopped:
+//! once it ends, its journal says why, and the agent gets one scheduled task saying where the turn
+//! had got to.
 
 use super::{ServerState, lock};
 use crate::Daemon;
@@ -147,18 +148,20 @@ pub(super) fn sweep(state: &ServerState) {
         }
     }
     for run in state.turns.running() {
-        let idle_ms = run.observe(now_ms);
+        let (idle_ms, call_limit_ms) = run.observe(now_ms);
+        let limit_ms = limit.saturating_mul(MINUTE_MS).max(call_limit_ms);
         // One with no model step yet waits for its session, behind a turn that may be working.
-        if idle_ms < limit.saturating_mul(MINUTE_MS) || !run.at_work() || !run.detached() {
+        if idle_ms < limit_ms || !run.at_work() || !run.detached() {
             continue;
         }
+        let minutes = idle_ms / MINUTE_MS;
         let tool = lock(&run.state).tool.clone();
         let stuck_on = tool.map_or_else(|| "its model".into(), |tool| format!("`{tool}`"));
         let why = format!(
-            "{STOOD_STILL}session `{}` made no tool call or model step for {limit} minutes, stuck on {stuck_on} with nobody waiting for its reply, so it was stopped",
+            "{STOOD_STILL}session `{}` made no tool call or model step for {minutes} minutes, stuck on {stuck_on} with nobody waiting for its reply, so it was stopped",
             run.session
         );
-        run.stop(why.clone(), Some(run.note(limit, now_ms)), now_ms);
+        run.stop(why.clone(), Some(run.note(minutes, now_ms)), now_ms);
         state.events.publish(
             "turn_cancelled",
             json!({"session": run.session, "reason": why}),
@@ -204,11 +207,17 @@ struct Stopped {
 }
 
 impl Running {
-    /// Looks at the turn's progress and answers how long it has stood still.
-    fn observe(&self, now_ms: u64) -> u64 {
+    /// Looks at the turn's progress and answers how long it has stood still, and how long the
+    /// tool calls under way said they may be silent.
+    fn observe(&self, now_ms: u64) -> (u64, u64) {
         let mut state = lock(&self.state);
-        let beats = state.steps + state.tokens.iter().map(CancelToken::beats).sum::<u64>();
-        state.idle.observe(beats, now_ms)
+        let (mut beats, mut limit) = (state.steps, Duration::ZERO);
+        for at in state.tokens.iter().map(CancelToken::progress) {
+            beats += at.beats;
+            limit = limit.max(at.limit);
+        }
+        let limit_ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX);
+        (state.idle.observe(beats, now_ms), limit_ms)
     }
 
     /// Whether it has begun its first model step and nothing has stopped it.
@@ -257,7 +266,7 @@ impl Running {
     }
 
     /// What the agent is told when the backstop stops the turn.
-    fn note(&self, limit: u64, now_ms: u64) -> String {
+    fn note(&self, minutes: u64, now_ms: u64) -> String {
         let state = lock(&self.state);
         let last = state
             .tool
@@ -265,7 +274,7 @@ impl Running {
             .map_or_else(String::new, |tool| format!(" and last called `{tool}`"));
         format!(
             "Your turn in session `{session}` (from {transport}) was stopped. The client that asked \
-             for it had gone, and it made no tool call or model step for {limit} minutes. It ran \
+             for it had gone, and it made no tool call or model step for {minutes} minutes. It ran \
              for {ran} minutes, took {steps} model step{s}{last}. The steps it finished are saved in \
              that session's history, so check what they changed before you repeat any. Finish what \
              still matters, or tell whoever asked that it stopped.",
