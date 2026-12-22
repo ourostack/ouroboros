@@ -72,7 +72,9 @@ impl ToolExecutor for NoteTool {
             .append(true)
             .open(&self.0)
             .unwrap();
-        writeln!(file, "{}", ctx.session_id).unwrap();
+        // One write, so the lines of turns that run at once stay whole.
+        let line = format!("{}\n", ctx.session_id);
+        file.write_all(line.as_bytes()).unwrap();
         if ctx.session_id == "kitchen" {
             self.1.stay();
         }
