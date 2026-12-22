@@ -9,7 +9,7 @@ import {
 import {
   createSanctuaryTelegramAuthorityTransport,
   type SanctuaryTelegramAuthorityProtocolClient,
-} from "../../senses/telegram-authority-transport"
+} from "../../products/telegram-authority-transport"
 
 const update = {
   update_id: 10,

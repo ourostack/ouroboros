@@ -214,12 +214,8 @@ export interface ToolContext {
   daemonSocketPath?: string;
   agentName?: string;
   agentRoot?: string;
-  rootHost?: {
-    port: import("../senses/root-host-approval-port").RootHostApprovalPort;
-    observation?: import("../senses/telegram-client").TelegramAuthorityTransportMetadata;
-    /** Opaque to core: the Butler's root-host tool makes, reads and compares it by identity, and owns its shape. */
-    binding?: object;
-  };
+  /** The product's own way to its host for this turn. Opaque to core: the product sets it, reads it and owns its shape. */
+  rootHost?: object;
   readonly toolSelection?: ToolSelection;
   readonly selectCurrentTools?: () => ToolSelection;
   currentUserMessage?: string;

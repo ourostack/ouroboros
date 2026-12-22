@@ -6,7 +6,7 @@ import { authorityArtifactDigest, signAuthorityPayload, verifyAuthorityPayload }
 import { FileSanctuaryHostAuthority, type HostProposalRequestV1 } from "../../heart/daemon/sanctuary-host-authority"
 import { FileSanctuaryTelegramAuthorityGateway, sanctuaryAuthorityPublicKeyDigest } from "../../heart/daemon/sanctuary-telegram-authority-gateway"
 import { SanctuaryTelegramAuthorityService } from "../../heart/daemon/sanctuary-telegram-authority-service"
-import { createSanctuaryTelegramAuthorityTransport } from "../../senses/telegram-authority-transport"
+import { createSanctuaryTelegramAuthorityTransport } from "../../products/telegram-authority-transport"
 import type { TelegramAuthorityTransportMetadata, TelegramUpdate } from "../../senses/telegram-client"
 
 const keys = generateKeyPairSync("ed25519")

@@ -7,7 +7,6 @@ import type { ToolContext, ToolDefinition } from "../../repertoire/tools-base"
 import type { ProviderCapability, RunAgentOptions } from "../core"
 import type { CareRecord } from "../../arc/cares"
 import type { ApprovalCoordinator } from "../core"
-import type { RootHostApprovalPort } from "../../senses/root-host-approval-port"
 import type { TelegramApprovalTransport, TelegramAuthorityTransportMetadata, TelegramGatewaySenseCredentials, TelegramGatewayTransport, TelegramUpdate } from "../../senses/telegram-client"
 
 /**
@@ -117,7 +116,8 @@ export interface ProductOwnerSession {
   hostApprovals: {
     /** The tool whose calls these approvals decide; core's own approvals decide every other tool's. */
     toolName: string
-    start(options: ProductHostApprovalOptions): ProductHostApprovals
+    /** Null when the gateway isn't pinned to this owner, so the sense offers no host commands. */
+    start(options: ProductHostApprovalOptions): ProductHostApprovals | null
   }
   /** A local door that acts as the owner in an acceptance run. */
   control(options: ProductOwnerControlOptions): { start(): Promise<void>; stop(): Promise<void> }
@@ -149,7 +149,11 @@ export interface ProductHostApprovalBinding {
 
 export interface ProductHostApprovalOptions {
   agentRoot: string
-  port: RootHostApprovalPort
+  /** The gateway's own `hostApproval`, as the product's `openGateway` returned it. */
+  hostApproval: object
+  owner: { botId: string; userId: string; chatId: string }
+  /** Called before the gateway sends an approval card, because the card counts as a reply to the owner's message. */
+  noteCard(): void
   effectBarrier(): void
   approvalCoordinatorFactory(context: { sessionPath: string; baseSessionRevision: string }): ApprovalCoordinator
   /** The owner's current tool context for a bound session; rejects when the session is no longer the owner's. */

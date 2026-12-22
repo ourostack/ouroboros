@@ -5,7 +5,7 @@ import { SocketSanctuaryTelegramAuthorityClient } from "../heart/daemon/sanctuar
 import { verifyAuthorityPayload } from "../heart/daemon/sanctuary-authority-codec"
 import type { SanctuaryTelegramCursorSnapshot } from "../heart/daemon/sanctuary-telegram-authority-gateway"
 import { emitNervesEvent } from "../nerves/runtime"
-import { createSanctuaryTelegramAuthorityTransport, type SanctuaryTelegramAuthorityProtocolClient } from "./telegram-authority-transport"
+import { createSanctuaryTelegramAuthorityTransport, type SanctuaryTelegramAuthorityProtocolClient } from "../products/telegram-authority-transport"
 
 export function openSanctuaryResidentAuthority(runtime: Record<string, unknown>, machineRuntime: Record<string, unknown>, options: {
   configPath?: string

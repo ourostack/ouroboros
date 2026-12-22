@@ -2,8 +2,13 @@ import { createHash, type KeyLike } from "node:crypto"
 import { emitNervesEvent } from "../nerves/runtime"
 import { authorityArtifactDigest, verifyAuthorityPayload, type SignedAuthorityPayload } from "../heart/daemon/sanctuary-authority-codec"
 import type { TelegramTransportObservationV1 } from "../heart/daemon/sanctuary-telegram-authority-gateway"
-import { TELEGRAM_ALLOWED_UPDATES, isTelegramInputFile, telegramUpdateMessageCoordinates, type TelegramAuthorityTransportMetadata, type TelegramBotApi, type TelegramGatewayTransport, type TelegramUpdate } from "./telegram-client"
-import { createRootHostApprovalPort } from "./root-host-approval-port"
+import { TELEGRAM_ALLOWED_UPDATES, isTelegramInputFile, telegramUpdateMessageCoordinates, type TelegramAuthorityTransportMetadata, type TelegramBotApi, type TelegramGatewayTransport, type TelegramUpdate } from "../senses/telegram-client"
+import { createRootHostApprovalPort, type RootHostApprovalPort } from "./root-host-approval-port"
+
+/** Core sees `hostApproval` as an opaque object; the Butler's own code knows it as this port. */
+export interface ButlerGatewayTransport extends TelegramGatewayTransport {
+  hostApproval?: RootHostApprovalPort
+}
 
 export interface SanctuaryTelegramAuthorityProtocolClient {
   request(method: string, params: Record<string, unknown>): Promise<unknown>
@@ -138,7 +143,7 @@ function verifyObservation(
 export function createSanctuaryTelegramAuthorityTransport(
   client: SanctuaryTelegramAuthorityProtocolClient,
   verification: SanctuaryTelegramAuthorityVerification,
-): TelegramGatewayTransport {
+): ButlerGatewayTransport {
   emitNervesEvent({ component: "senses", event: "senses.sanctuary_authority_transport_created", message: "Tokenless Sanctuary Telegram authority transport created" })
   verification = Object.freeze({ ...verification })
   const observations = new Map<number, SignedAuthorityPayload<TelegramTransportObservationV1>>()
@@ -202,7 +207,7 @@ export function createSanctuaryTelegramAuthorityTransport(
     },
   }
 
-  const transport: TelegramGatewayTransport = {
+  const transport: ButlerGatewayTransport = {
     api,
     async downloadFile(filePath) {
       const result = await client.request("telegram.file", { filePath })

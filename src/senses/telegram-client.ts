@@ -5,7 +5,6 @@ import { readFileSync } from "node:fs"
 import { createHash, createHmac, timingSafeEqual } from "node:crypto"
 import { writeFileAtomicSync } from "../heart/atomic-file"
 import { renderChatInteraction, type ChatInteraction } from "../heart/chat-interaction"
-import type { RootHostApprovalPort } from "./root-host-approval-port"
 
 type TelegramFetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>
 
@@ -225,7 +224,8 @@ export interface TelegramGatewayTransport {
   admitChat(input: { admissionId: string; updateId: number; userId: string; chatId: string }): Promise<void>
   revokeChat(input: { userId: string; chatId: string }): Promise<void>
   metadataForUpdate(update: TelegramUpdate): TelegramAuthorityTransportMetadata | null
-  hostApproval?: RootHostApprovalPort
+  /** The gateway's way to ask for host commands, passed to the product that opened it. Opaque to core. */
+  hostApproval?: object
 }
 
 export interface TelegramGatewaySenseCredentials {
