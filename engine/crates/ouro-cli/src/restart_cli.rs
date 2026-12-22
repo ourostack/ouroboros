@@ -10,9 +10,8 @@ use crate::{
     ControlClient, ExecResult, Parsed, TOOL_NAME, flag, live_client_for, next_step, read_descriptor,
 };
 use ouro_core::{Clock, SystemClock};
-use ouro_daemon::Daemon;
 use ouro_daemon::heart::launchd::{self, Runner};
-use ouro_sandbox::is_alive;
+use ouro_daemon::{Daemon, DaemonDescriptor};
 use serde_json::json;
 use std::io::Write;
 use std::path::Path;
@@ -56,11 +55,11 @@ fn turns_running(bundle: &Path) -> Option<usize> {
 /// Stops the daemon `bundle` last started, if it outlived its LaunchAgent's `bootout`: someone
 /// ran it by hand, and it would hold the socket the new one needs.
 fn stop_leftover(bundle: &Path, pause: Duration) {
-    let Some(desc) = read_descriptor(bundle).filter(|desc| is_alive(desc.pid)) else {
+    let Some(desc) = read_descriptor(bundle).filter(DaemonDescriptor::is_running) else {
         return;
     };
     let _ = ControlClient::from_descriptor(&desc).shutdown();
-    wait(COMES_BACK, pause, || !is_alive(desc.pid));
+    wait(COMES_BACK, pause, || !desc.is_running());
 }
 
 /// Polls `done` until it answers true or `limit` passes; whether it did.
@@ -308,7 +307,8 @@ impl Restart<'_> {
     }
 }
 
-#[cfg(test)]
+// Unix only: the paths and programs here are a Mac's.
+#[cfg(all(test, unix))]
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
@@ -632,7 +632,7 @@ mod tests {
     /// A bundle whose daemon was last at `addr`.
     fn described(addr: &str) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
-        let desc = ouro_daemon::DaemonDescriptor {
+        let desc = DaemonDescriptor {
             pid: std::process::id(),
             addr: addr.into(),
             token: "t".into(),
@@ -665,7 +665,7 @@ mod tests {
             hand_run.wait().unwrap();
         });
         stop_leftover(dir.path(), Duration::from_millis(5));
-        assert!(!is_alive(desc.pid));
+        assert!(!desc.is_running());
         daemon.join().unwrap();
         stop_leftover(dir.path(), Duration::ZERO);
     }

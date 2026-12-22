@@ -282,7 +282,8 @@ pub fn submit_restart(
     run("launchctl", &args).map(drop)
 }
 
-#[cfg(test)]
+// Unix only: the paths and programs here are a Mac's.
+#[cfg(all(test, unix))]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;

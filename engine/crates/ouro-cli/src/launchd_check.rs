@@ -8,7 +8,7 @@
 // launchd is macOS only; elsewhere the parsing and findings run only under test.
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
-use ouro_daemon::heart::launchd::{self, V1_LABEL, label_for, plist_arguments, runs_this_agent};
+use ouro_daemon::heart::launchd::{self, V1_LABEL, label_for, runs_this_agent};
 use ouro_mind::{Diagnostic, RepairActor, Severity};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -166,7 +166,7 @@ pub(crate) fn extend_doctor(agent: &str, bundle: &Path, report: &mut Value) {
                 loaded: run("launchctl", &["print", &format!("gui/{uid}/{label}")])
                     .and_then(|p| printed_arguments(&p)),
                 on_disk: run("plutil", &["-convert", "json", "-o", "-", &plist])
-                    .and_then(|j| plist_arguments(&j)),
+                    .and_then(|j| launchd::plist_arguments(&j)),
                 label,
             }
         })
@@ -254,12 +254,18 @@ mod tests {
     #[test]
     fn reads_program_arguments_from_plist_json() {
         assert_eq!(
-            plist_arguments(r#"{"Label":"x","ProgramArguments":["/x/ouro-v2","up"]}"#),
+            launchd::plist_arguments(r#"{"Label":"x","ProgramArguments":["/x/ouro-v2","up"]}"#),
             Some(vec!["/x/ouro-v2".into(), "up".into()])
         );
-        assert_eq!(plist_arguments(r#"{"Label":"x","Program":"/x"}"#), None);
-        assert_eq!(plist_arguments(r#"{"ProgramArguments":[1]}"#), None);
-        assert_eq!(plist_arguments("not json"), None);
+        assert_eq!(
+            launchd::plist_arguments(r#"{"Label":"x","Program":"/x"}"#),
+            None
+        );
+        assert_eq!(
+            launchd::plist_arguments(r#"{"ProgramArguments":[1]}"#),
+            None
+        );
+        assert_eq!(launchd::plist_arguments("not json"), None);
     }
 
     #[test]
