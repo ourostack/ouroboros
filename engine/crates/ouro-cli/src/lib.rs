@@ -272,7 +272,7 @@ const COMMANDS: &[Command] = &[
             ),
             Flag::bool_opt(
                 "check",
-                "Check the selected lane and bundle without starting the daemon",
+                "Check whether the daemon can start without starting it; use doctor to check stored credentials",
             ),
             LANE,
             SYNTHETIC,
@@ -1743,19 +1743,17 @@ fn refused(outcome: Box<OutcomeBuilder>) -> ExecResult {
 fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> ExecResult {
     let root = daemon.bundle().root().to_path_buf();
     let agent = daemon.bundle().agent.name.clone();
+    let explicit_model =
+        has(p, "synthetic") || has(p, "credential-stdin") || has(p, "credential-file");
     if has(p, "check") {
-        return match model_for(p, &daemon, lane, stdin) {
-            Ok(_) => {
-                let text = format!(
-                    "The daemon for `{agent}` would start with its selected lane configured."
-                );
-                let out = OutcomeBuilder::done("up", &text);
-                ExecResult::Outcome {
-                    text,
-                    outcome: Box::new(out),
-                }
-            }
-            Err(o) => refused(o),
+        if explicit_model && let Err(o) = model_for(p, &daemon, lane, stdin) {
+            return refused(o);
+        }
+        let text = format!("The daemon for `{agent}` would start.");
+        let out = OutcomeBuilder::done("up", &text);
+        return ExecResult::Outcome {
+            text,
+            outcome: Box::new(out),
         };
     }
     if let Some((desc, _)) = live_client_for(&root) {
@@ -1801,21 +1799,20 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
     }
 
     if has(p, "foreground") {
-        let model =
-            if has(p, "synthetic") || has(p, "credential-stdin") || has(p, "credential-file") {
-                match model_for(p, &daemon, lane, stdin) {
-                    Ok(m) => m,
-                    Err(o) => return refused(o),
-                }
-            } else {
-                daemon.deferred_lane_executor(
-                    lane,
-                    &CredentialLookup {
-                        allow_env_fallback: has(p, "allow-env"),
-                        ..CredentialLookup::default()
-                    },
-                )
-            };
+        let model = if explicit_model {
+            match model_for(p, &daemon, lane, stdin) {
+                Ok(m) => m,
+                Err(o) => return refused(o),
+            }
+        } else {
+            daemon.deferred_lane_executor(
+                lane,
+                &CredentialLookup {
+                    allow_env_fallback: has(p, "allow-env"),
+                    ..CredentialLookup::default()
+                },
+            )
+        };
         let daemon = Arc::new(daemon);
         daemon.log_unread_agent_json_keys();
         let checking = Arc::clone(&daemon);
