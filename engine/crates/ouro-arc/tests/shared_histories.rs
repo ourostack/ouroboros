@@ -718,7 +718,18 @@ fn a_turn_that_read_a_history_no_store_had_still_saves() {
 #[test]
 fn only_a_save_here_counts_as_getting_on() {
     let (one, two) = (Machine::new(0), Machine::new(0));
-    let last = || one.store.session_history_last_save(CHAT).unwrap();
+    let event = ouro_arc::InboundEvent {
+        idempotency_key: "run",
+        transport: "habit",
+        payload: &serde_json::json!({"session": CHAT}),
+    };
+    one.store.record_inbound(&event, 5).unwrap();
+    one.store.begin_turn("run", 3, 5).unwrap();
+    let last = || {
+        let last = one.store.session_history_last_save(CHAT).unwrap();
+        assert_eq!(one.store.recent_turns(0, 9).unwrap()[0].trail, last);
+        last
+    };
     assert_eq!(last(), 0);
     let turn = [asks(1, "hangs"), call("c"), result("c", "ok")];
     let at = one.save(&turn[..1], 0);
@@ -738,24 +749,23 @@ fn shared(m: &Machine) -> serde_json::Value {
     let mut all = m.store.histories_unlike(&HashMap::new()).unwrap();
     serde_json::to_value(all.remove(0)).unwrap()
 }
-fn join_json(m: &Machine, v: serde_json::Value) {
+fn join_json(m: &Machine, v: serde_json::Value, sound: bool) {
     let s: SharedHistory = serde_json::from_value(v).unwrap();
-    let _ = m.store.join_history(&s);
+    assert_eq!(m.store.join_history(&s).is_ok(), sound);
 }
 
 #[test]
-fn what_a_broken_copy_sends_does_no_harm_a_huge_count() {
+fn a_broken_copy_that_sends_a_huge_count_is_refused() {
     let (one, two) = (Machine::new(0), Machine::new(0));
     one.save(&[asks(1, "a"), done()], 0);
     let mut v = shared(&one);
     v["messages"][0]["row"]["life"] = serde_json::json!(u64::MAX);
-    join_json(&two, v);
-    let (h, at) = two.load();
-    let _ = cas(&two, &h[1..], at);
+    join_json(&two, v, false);
+    assert!(joined(&two).is_empty());
 }
 
 #[test]
-fn what_a_broken_copy_sends_does_no_harm_a_far_off_time() {
+fn a_broken_copy_that_sends_an_absurd_time_is_refused() {
     let (one, two) = (Machine::new(0), Machine::new(0));
     let h = [asks(1, "a"), done(), asks(3, "b"), done()];
     let at = one.save(&h, 0);
@@ -764,18 +774,18 @@ fn what_a_broken_copy_sends_does_no_harm_a_far_off_time() {
     for (_, g) in v["gone"].as_object_mut().unwrap() {
         g["dropped_ms"] = serde_json::json!(u64::MAX);
     }
-    join_json(&two, v);
-    two.load();
+    join_json(&two, v, false);
+    assert!(joined(&two).is_empty());
 }
 
 #[test]
-fn what_a_broken_copy_sends_does_no_harm_a_wrong_key() {
+fn a_broken_copy_that_sends_a_wrong_key_does_no_harm() {
     let (one, two) = (Machine::new(0), Machine::new(0));
     one.save(&[asks(1, "a"), done()], 0);
     let mut v = shared(&one);
     v["messages"][1]["message"]["key"] = serde_json::json!("");
     v["messages"][1]["row"]["key"] = serde_json::json!("zz");
-    join_json(&two, v);
+    join_json(&two, v, true);
     for i in 0..3 {
         let (mut h, at) = two.load();
         h.push(asks(10 + i, "more"));

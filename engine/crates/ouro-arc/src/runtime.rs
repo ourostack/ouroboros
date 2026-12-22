@@ -738,6 +738,9 @@ impl ArcStore {
         if session.is_empty() {
             return Ok(None);
         }
+        if !theirs.is_sound() {
+            return Err("the other copy sent counts that no history reaches".into());
+        }
         let mut guard = self.lock_conn();
         let tx = guard
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -827,8 +830,8 @@ impl ArcStore {
     /// 1. ZERO unresolved approval checkpoints exist in `approvals` for `session_id` (checked
     ///    inside the SAME `IMMEDIATE` transaction under the exclusive write lock, serialized
     ///    against approval creation, stage transitions, fenced history commits, and retirement);
-    /// 2. Strict expected-generation CAS matches (`authoritative = 1` and `generation ==
-    ///    expected_generation`, or no row exists when `expected_generation == 0`).
+    /// 2. No other writer here has saved since `expected_generation`, as
+    ///    [`Self::put_session_history_blob_cas`] has it.
     ///
     /// - If ANY unresolved approval checkpoint exists for `session_id`, rolls back immediately and
     ///   returns `Ok(OutboundHistoryCommit::DeferredActiveApproval)` while writing ZERO bytes.
@@ -943,8 +946,8 @@ impl ArcStore {
     /// - If ANY fence entry is missing/retired or no longer carries `expected_claim_id`, rolls
     ///   back immediately and returns `Ok(FencedHistoryCommit::OwnershipLost)` while writing ZERO
     ///   bytes to SQLite and NEVER invoking `write_mirror`.
-    /// - If `expected_generation` does not match the live authoritative row's generation (or a row
-    ///   already exists when `expected_generation == 0`), rolls back immediately and returns
+    /// - If another writer here has saved since `expected_generation`, as
+    ///   [`Self::put_session_history_blob_cas`] has it, rolls back immediately and returns
     ///   `Ok(FencedHistoryCommit::StaleGeneration)` while writing ZERO bytes and NEVER invoking
     ///   `write_mirror`.
     /// - If SQLite has an unreconciled legacy (`authoritative = 0`) row or fails/rolls back before

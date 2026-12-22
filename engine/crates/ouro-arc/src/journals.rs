@@ -147,7 +147,11 @@ SELECT i.idempotency_key,
          WHEN t.status = 'pending' AND t.attempts = 0 THEN 'queued'
          ELSE 'open'
        END,
-       coalesce((SELECT b.generation FROM runtime_blobs b WHERE b.key =
+       coalesce((SELECT CASE WHEN p.generation = b.generation THEN p.body ->> '$.saved'
+                        ELSE b.generation END
+                 FROM runtime_blobs b LEFT JOIN runtime_blobs p ON p.key =
+                 'history_places:' || json_extract(i.payload, '$.session')
+                 WHERE b.key =
                  'session_history:' || json_extract(i.payload, '$.session')), 0)
 FROM inbound_journal i JOIN turn_attempts t ON t.inbound_key = i.idempotency_key
 WHERE i.received_at_ms >= ?1

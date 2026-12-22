@@ -87,6 +87,18 @@ pub struct SharedHistory {
 }
 
 impl SharedHistory {
+    /// Whether every count in it could be one. At the very top a drop could no longer be told
+    /// from a return, and two copies would trade them forever.
+    pub(crate) fn is_sound(&self) -> bool {
+        const MOST: u64 = 1 << 53;
+        let row = |r: &Row| r.life < MOST && r.edits < MOST && r.marks < MOST;
+        self.messages.iter().all(|e| row(&e.row))
+            && self
+                .gone
+                .values()
+                .all(|g| g.life < MOST && g.dropped_ms < MOST)
+    }
+
     /// A history that no store has yet, whole. A turn that read it before it was joined in can
     /// still save.
     pub fn unstored(session: &str, messages: &[Message]) -> Self {
@@ -352,7 +364,8 @@ impl Places {
     }
 
     /// What `new` makes of the stored history `old`, whose places these are. The writer last saw
-    /// generation `seen`: what came from another copy after that is news to it, and stays.
+    /// generation `seen`: what came from another copy after that is news to it, and stays. A
+    /// step that a turn saved and then took back may return: see [`Self::settle`].
     pub(crate) fn save(mut self, old: &[Message], new: &[Message], seen: u64) -> Kept {
         // What the writer still doesn't know after this gets the generation after the one it is
         // told, so its next save doesn't undo that either.
