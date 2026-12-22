@@ -269,7 +269,7 @@ impl OsKeychain {
         deadline: Option<Instant>,
     ) -> Result<Option<String>, String> {
         #[cfg(target_os = "macos")]
-        let out = output_by(
+        let out = match output_by(
             Command::new("security").args([
                 "find-generic-password",
                 "-s",
@@ -279,8 +279,11 @@ impl OsKeychain {
                 "-w",
             ]),
             deadline,
-        )
-        .map_err(|e| format!("macOS keychain unavailable: {e}"))?;
+        ) {
+            Ok(o) => o,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("macOS keychain unavailable: {e}")),
+        };
         #[cfg(target_os = "linux")]
         let out = match output_by(
             Command::new("secret-tool").args(["lookup", "service", service, "account", account]),
@@ -736,6 +739,17 @@ impl CredentialManager {
             }
         }
         Ok(None)
+    }
+
+    /// The providers whose credential this process holds in memory, by name only.
+    pub fn held_providers(&self) -> Vec<String> {
+        let mut held: Vec<String> = self
+            .memory
+            .read()
+            .map(|guard| guard.keys().cloned().collect())
+            .unwrap_or_default();
+        held.sort();
+        held
     }
 
     /// Proof of a vault copy, not merely a working credential in memory or the OS keychain.
