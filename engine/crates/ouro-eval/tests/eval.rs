@@ -6,7 +6,7 @@ use ouro_eval::evals::{
     eval_secret_redaction_adversarial_tool_outputs, eval_secret_redaction_all_token_classes,
     eval_subagent_budget_pacing_and_loop_breaker_resilience,
     eval_trust_tier_isolation_and_anti_spoofing_matrix, eval_unhobbling_cache_and_loop_invariants,
-    eval_v1_nested_arc_migration_fidelity, run_all_evals,
+    eval_v1_nested_arc_migration_fidelity, eval_volunteered_facts_are_looked_up, run_all_evals,
 };
 use ouro_eval::fixtures::{FixtureOptions, create_synthetic_bundle};
 use ouro_eval::telemetry::{
@@ -84,10 +84,16 @@ fn eval_k_factual_questions_are_looked_up() {
 }
 
 #[test]
+fn eval_l_volunteered_facts_are_looked_up() {
+    let r = eval_volunteered_facts_are_looked_up();
+    assert!(r.passed, "{}: {}", r.id, r.detail);
+}
+
+#[test]
 fn full_eval_suite_passes_and_serializes_cleanly() {
     let suite = run_all_evals();
     assert!(suite.passed, "failed cases: {:?}", suite.cases);
-    assert_eq!(suite.cases.len(), 10);
+    assert_eq!(suite.cases.len(), 11);
     let json = serde_json::to_string(&suite).unwrap();
     assert!(json.contains("ouro.eval.suite.v1"));
 }
