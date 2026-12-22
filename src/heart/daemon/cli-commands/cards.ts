@@ -84,5 +84,5 @@ export const SHARED_LOGIN_ERRORS = [
   { code: "shared-logins-not-set-up", means: "The agent's vault lacks the items that name its own Bitwarden account; the text names which.", fix: "Save the items the text names with credential_store if you hold their values and have that tool; otherwise ask the person to add them to your vault." },
   { code: "shared-login-not-found", means: "No shared login has that name or host; the text lists what is shared.", fix: "Retry with a name or host from the list, or ask the person to share the login you need." },
   { code: "shared-login-ambiguous", means: "Several shared logins match that host; the text names them.", fix: "Ask again with one exact name from the text." },
-  { code: "shared-logins-read-failed", means: "The agent's Bitwarden account couldn't be read; the text gives the reason, such as a rejected API key or master password.", fix: "Retry once if it was a network error; if a saved secret was rejected, ask the person for the current value of the ops/bitwarden item it names." },
+  { code: "shared-logins-read-failed", means: "Bitwarden didn't answer, or it rejected the agent's saved API key or master password; the text gives the error it stopped on.", fix: "Retry once if it was a network error; if a saved secret was rejected, ask the person for the current value of the ops/bitwarden item it names." },
 ]
