@@ -10,11 +10,79 @@ use ouro_chat_sense::format::mobile_format;
 /// activity envelope + escaping stays safely below Teams' ~28 KB limit.
 pub const DEFAULT_TEAMS_MAX_BYTES: usize = 24_000;
 
-/// Formats Markdown for Teams (flattening tables for mobile) and splits into chunks obeying both
-/// `max_chars` and `max_bytes`.
+/// Formats Markdown for Teams (flattening tables for mobile, keeping every line break) and splits
+/// into chunks obeying both `max_chars` and `max_bytes`.
 pub fn chunk_teams_markdown(text: &str, max_chars: usize, max_bytes: usize) -> Vec<String> {
-    let formatted = mobile_format(text);
+    let formatted = keep_line_breaks(&mobile_format(text));
     chunk_markdown_bounded(&formatted, max_chars, max_bytes)
+}
+
+/// Turns each line break inside a paragraph into a paragraph break. Teams renders a lone newline
+/// there as nothing at all, so `- last item\nNext` would read `last itemNext`. Lines that start
+/// their own block, and code, stay as they are.
+fn keep_line_breaks(text: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    let mut fence: Option<OpenFence> = None;
+    // The line above, while it is one that this line could be joined to.
+    let mut above: Option<&str> = None;
+    let (mut in_list, mut in_code) = (false, false);
+    for mut line in text.lines() {
+        let body = unquoted(line);
+        let was_fenced = fence.is_some();
+        track_fence(&mut fence, body);
+        if was_fenced || fence.is_some() || body.is_empty() {
+            above = None;
+            in_code = false;
+            out.push(line);
+            continue;
+        }
+        let indented = line.starts_with([' ', '\t']);
+        in_list = item_number(body).is_some() || (in_list && indented);
+        in_code = !in_list
+            && (line.starts_with("    ") || line.starts_with('\t'))
+            && (in_code || above.is_none());
+        if let Some(prev) = above
+            && !in_code
+            && !starts_item_after(body, unquoted(prev))
+        {
+            let both_quoted = is_quoted(prev) && is_quoted(line);
+            if both_quoted || !is_quoted(line) {
+                out.push(if both_quoted { ">" } else { "" });
+            }
+            if !in_list {
+                // After a blank line, a deep indent would turn the text into code.
+                line = line.trim_start();
+            }
+        }
+        above = Some(line);
+        out.push(line);
+    }
+    out.join("\n")
+}
+
+fn is_quoted(line: &str) -> bool {
+    line.trim_start().starts_with('>')
+}
+
+fn unquoted(line: &str) -> &str {
+    line.trim_start_matches(['>', ' ', '\t'])
+}
+
+/// The number a list item starts with (a bullet counts as 1), or `None` for any other line.
+fn item_number(body: &str) -> Option<&str> {
+    let digits = body.bytes().take_while(u8::is_ascii_digit).count();
+    let (number, marks) = match digits {
+        0 => ("1", ['-', '*', '+'].as_slice()),
+        _ => (&body[..digits], ['.', ')'].as_slice()),
+    };
+    let rest = body[digits..].strip_prefix(marks)?;
+    (rest.is_empty() || rest.starts_with([' ', '\t'])).then_some(number)
+}
+
+/// Whether `body` starts a list item right under `prev`: Markdown lets only an item numbered 1
+/// interrupt a paragraph.
+fn starts_item_after(body: &str, prev: &str) -> bool {
+    item_number(body).is_some_and(|n| n == "1" || item_number(prev).is_some())
 }
 
 /// Splits Markdown into pieces of at most `max_chars` characters and `max_bytes` UTF-8 bytes
@@ -115,24 +183,29 @@ fn parse_fence_line(line: &str) -> Option<(char, usize, String)> {
 }
 
 fn active_fence(piece: &str) -> Option<OpenFence> {
-    let mut open: Option<OpenFence> = None;
+    let mut open = None;
     for line in piece.lines() {
-        let trimmed = line.trim_start();
-        if let Some(cur) = &open {
-            let count = trimmed.chars().take_while(|&c| c == cur.fence_char).count();
-            if count >= cur.fence_len && trimmed[count..].trim().is_empty() {
-                open = None;
-            }
-        } else if let Some((ch, len, header)) = parse_fence_line(line) {
-            open = Some(OpenFence {
-                header,
-                marker: std::iter::repeat_n(ch, len).collect(),
-                fence_char: ch,
-                fence_len: len,
-            });
-        }
+        track_fence(&mut open, line);
     }
     open
+}
+
+/// Opens or closes `open` as `line` does.
+fn track_fence(open: &mut Option<OpenFence>, line: &str) {
+    let trimmed = line.trim_start();
+    if let Some(cur) = open {
+        let count = trimmed.chars().take_while(|&c| c == cur.fence_char).count();
+        if count >= cur.fence_len && trimmed[count..].trim().is_empty() {
+            *open = None;
+        }
+    } else if let Some((ch, len, header)) = parse_fence_line(line) {
+        *open = Some(OpenFence {
+            header,
+            marker: std::iter::repeat_n(ch, len).collect(),
+            fence_char: ch,
+            fence_len: len,
+        });
+    }
 }
 
 /// Finds non-splittable Markdown link `[label](url)` and bare URL spans intersecting `..=hard`.

@@ -1,0 +1,1 @@
+App Store Connect events now go into a v2 agent's record as well as waking it. Each one is an `appstore` row in `flight_events`, written once, so "what state is Anyhoo in" is answered from `arc_query` instead of from memory. TestFlight and build upload events now name their state (`appstore Anyhoo buildUploadStateUpdated PROCESSING -> COMPLETE`); before, the line left it out.
