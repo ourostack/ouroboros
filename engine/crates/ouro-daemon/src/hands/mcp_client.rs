@@ -34,8 +34,8 @@ use crate::credentials::CredentialManager;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, NullSink, TelemetryEvent, TelemetrySink};
 use ouro_core::{
-    Clock, Effect, SystemClock, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome,
-    Trust,
+    CancelToken, Clock, Effect, SystemClock, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
+    ToolOutcome, Trust,
 };
 use ouro_mcp::{
     Client, ClientHandler, ClientOptions, DefaultHandler, HttpTransport, HttpTransportOptions,
@@ -2641,6 +2641,15 @@ impl ToolExecutor for McpClientTools {
     }
 
     fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+        self.execute_cancellable(call, ctx, &CancelToken::new())
+    }
+
+    fn execute_cancellable(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> ToolOutcome {
         if ctx.trust < Trust::Friend {
             return ToolOutcome::error(format!(
                 "`{}` requires Friend or Family trust; effective trust is {:?}",
@@ -2705,6 +2714,7 @@ impl ToolExecutor for McpClientTools {
             &contract.name,
             args.clone(),
             ctx.action_key.as_deref(),
+            Some(cancel),
         ) {
             Ok(result) => {
                 let note = first.restarted_because.map(|why| {
@@ -2765,7 +2775,7 @@ impl ToolExecutor for McpClientTools {
                 }
             },
         };
-        match second.client.call_tool_keyed(&again.name, args, ctx.action_key.as_deref()) {
+        match second.client.call_tool_keyed(&again.name, args, ctx.action_key.as_deref(), Some(cancel)) {
             Ok(result) => self.outcome(
                 &result,
                 Some(format!(

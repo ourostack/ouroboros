@@ -4,10 +4,13 @@
 //! once.
 
 use ouro_arc::{ArcStore, ScheduledTask};
+use ouro_core::redact::SecretRedactor;
 use ouro_core::{
     CancelToken, Clock, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
     ModelStream, StopReason,
 };
+use ouro_daemon::credentials::CredentialManager;
+use ouro_daemon::hands::mcp_client::{McpClientTools, McpEntryTransport, McpServerEntry};
 use ouro_daemon::heart::copies::{Copies, Here, Place, report};
 use ouro_daemon::{
     BackgroundScheduler, Daemon, SchedulerConfig, SyntheticModel, build_sense_host,
@@ -48,7 +51,7 @@ struct Model {
     asked: Mutex<Vec<String>>,
     /// The next call on any copy hangs while this is set, and takes it.
     hang: Arc<Mutex<Option<Arc<AtomicBool>>>>,
-    shell: Arc<Mutex<Option<Value>>>,
+    tool: Arc<Mutex<Option<(&'static str, Value)>>>,
 }
 
 impl ModelExecutor for Model {
@@ -63,8 +66,8 @@ impl ModelExecutor for Model {
         while hang.as_ref().is_some_and(|h| h.load(SeqCst)) {
             std::thread::sleep(Duration::from_millis(10));
         }
-        if let Some(call) = self.shell.lock().unwrap().take() {
-            let call = ouro_core::ContentBlock::tool_use("call-1", "shell", call);
+        if let Some((tool, input)) = self.tool.lock().unwrap().take() {
+            let call = ouro_core::ContentBlock::tool_use("call-1", tool, input);
             let events = [
                 ModelEvent::Block(call),
                 ModelEvent::Stop(StopReason::ToolUse),
@@ -114,8 +117,10 @@ struct World {
     clock: Arc<ManualClock>,
     chat: Chat,
     hang: Arc<Mutex<Option<Arc<AtomicBool>>>>,
-    /// The shell call the next model call on any copy makes; it takes it.
-    shell: Arc<Mutex<Option<Value>>>,
+    /// The tool call the next model call on any copy makes; it takes it.
+    tool: Arc<Mutex<Option<(&'static str, Value)>>>,
+    /// Gives each copy [`mock_mcp_server`]'s tools, and calls to it this limit.
+    mcp_limit: Option<Duration>,
     /// What the copies' schedulers still do.
     ticks: Mutex<Vec<JoinHandle<()>>>,
     vault: Option<(PathBuf, Vec<String>)>,
@@ -140,7 +145,8 @@ impl World {
             clock: Arc::new(ManualClock::new(T0)),
             chat: Arc::default(),
             hang: Arc::default(),
-            shell: Arc::default(),
+            tool: Arc::default(),
+            mcp_limit: None,
             ticks: Mutex::default(),
             vault: None,
         };
@@ -196,11 +202,15 @@ impl World {
     fn start(&self, machine: &'static str) -> Copy {
         let root = self.root(machine);
         let clock: Arc<dyn Clock> = self.clock.clone();
-        let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+        let mut daemon = Daemon::open(&root).unwrap().with_clock(clock.clone());
+        if let Some(limit) = self.mcp_limit {
+            daemon = daemon.with_tools(Box::new(slow_mcp(&root, limit)));
+        }
+        let daemon = Arc::new(daemon);
         let model = Arc::new(Model {
             asked: Mutex::default(),
             hang: Arc::clone(&self.hang),
-            shell: Arc::clone(&self.shell),
+            tool: Arc::clone(&self.tool),
         });
         let executor: Arc<dyn ModelExecutor> = model.clone();
         let host =
@@ -483,7 +493,6 @@ fn a_run_whose_trail_stands_still_is_taken_over_though_its_copy_beats_on() {
 #[cfg(unix)]
 const UNTIL_GO: &str = "while [ ! -e go ]; do sleep 0.2; done; echo built";
 
-#[cfg(unix)]
 fn go(w: &World) {
     for machine in ["mini", "studio"] {
         std::fs::write(w.root(machine).join("go"), "").unwrap();
@@ -494,13 +503,23 @@ fn go(w: &World) {
 /// `limit`.
 #[cfg(unix)]
 fn in_a_shell_call(script: &str, limit: u64) -> (World, Copy, Copy) {
-    let w = World::new();
+    let call = json!({"command": script, "timeout_ms": limit});
+    in_a_call(World::new(), "shell", call)
+}
+
+/// The same, inside a call to an MCP server.
+fn in_an_mcp_call(tool: &'static str, limit: u64) -> (World, Copy, Copy) {
+    let mut w = World::new();
+    w.mcp_limit = Some(Duration::from_millis(limit));
+    in_a_call(w, tool, json!({}))
+}
+
+fn in_a_call(w: World, tool: &'static str, input: Value) -> (World, Copy, Copy) {
     let (a, b) = (w.start("mini"), w.start("studio"));
     w.pass(5 * MINUTE, &[&a, &b]);
     a.remind("bins", w.clock.now_ms() + 2 * MINUTE);
     w.pass(MINUTE, &[&a, &b]);
-    let call = json!({"command": script, "timeout_ms": limit});
-    *w.shell.lock().unwrap() = Some(call);
+    *w.tool.lock().unwrap() = Some((tool, input));
     (w, a, b)
 }
 
@@ -534,6 +553,87 @@ fn a_silent_tool_past_its_own_limit_is_taken_over_however_often_its_copy_speaks(
 fn a_tool_whose_output_grows_is_left_to_finish_past_its_limit() {
     let script = "while [ ! -e go ]; do echo .; sleep 0.2; done";
     let (w, a, b) = in_a_shell_call(script, MINUTE);
+    assert_eq!(w.taken_over_after(&a, &b, "remember bins", 32), None);
+    go(&w);
+    w.settled();
+}
+
+/// Re-entered by the tests below: an MCP server whose tools answer once there is a `go` file, one
+/// of them saying meanwhile that it gets on.
+#[test]
+#[ignore = "child-process helper"]
+fn mock_mcp_server() {
+    use std::io::BufRead as _;
+    println!();
+    let go = PathBuf::from(std::env::var("MOCK_GO").unwrap());
+    for line in std::io::stdin().lock().lines() {
+        let asked: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        let (id, params) = (&asked["id"], &asked["params"]);
+        let tool = |name| json!({"name": name, "inputSchema": {"type": "object"}});
+        let result = match asked["method"].as_str().unwrap() {
+            "initialize" => json!({
+                "protocolVersion": params["protocolVersion"],
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "slow", "version": "1"},
+            }),
+            "tools/list" => json!({"tools": [tool("silent"), tool("telling")]}),
+            "tools/call" => {
+                while !go.exists() {
+                    if params["name"] == "telling" {
+                        let told = json!({"progressToken": params["_meta"]["progressToken"],
+                            "progress": 1});
+                        println!(
+                            "{}",
+                            json!({"jsonrpc": "2.0", "method": "notifications/progress",
+                                "params": told})
+                        );
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                json!({"content": [{"type": "text", "text": "browsed"}]})
+            }
+            _ => continue,
+        };
+        println!("{}", json!({"jsonrpc": "2.0", "id": id, "result": result}));
+    }
+}
+
+fn slow_mcp(root: &Path, limit: Duration) -> McpClientTools {
+    let args = ["--ignored", "--exact", "mock_mcp_server", "--nocapture"];
+    let go = root.join("go").to_string_lossy().into_owned();
+    let server = McpServerEntry {
+        name: "slow".into(),
+        transport: McpEntryTransport::Stdio {
+            command: std::env::current_exe().unwrap().to_string_lossy().into(),
+            args: args.map(String::from).to_vec(),
+            env: vec![("MOCK_GO".into(), go)],
+            cwd: None,
+        },
+        require_approval: false,
+        sampling: false,
+    };
+    let redactor = Arc::new(SecretRedactor::new());
+    let credentials = Arc::new(CredentialManager::new("twin", Arc::clone(&redactor)));
+    McpClientTools::from_entries(root, vec![server], Vec::new(), credentials, redactor)
+        .with_timeout(limit)
+}
+
+#[test]
+fn an_mcp_call_that_says_nothing_for_five_minutes_is_left_to_finish() {
+    let (w, a, b) = in_an_mcp_call("mcp__slow__silent", 10 * MINUTE);
+    assert_eq!(w.taken_over_after(&a, &b, "remember bins", 20), None);
+    assert_eq!(total(&[&a, &b], "browsed"), 0, "the call still runs");
+    go(&w);
+    w.settled();
+    w.pass(5 * MINUTE, &[&a, &b]);
+    assert_eq!(total(&[&a, &b], "remember bins"), 1);
+    assert_eq!(total(&[&a, &b], "browsed"), 1);
+}
+
+#[test]
+fn an_mcp_call_that_tells_its_progress_is_left_to_finish_past_its_limit() {
+    // 1 minute passes in seconds for the copies here, so the call overstays it.
+    let (w, a, b) = in_an_mcp_call("mcp__slow__telling", MINUTE);
     assert_eq!(w.taken_over_after(&a, &b, "remember bins", 32), None);
     go(&w);
     w.settled();
