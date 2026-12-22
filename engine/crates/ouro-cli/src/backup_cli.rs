@@ -32,11 +32,10 @@ use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 /// The agent's core tables, whose records `backup verify` counts, each with one record's name.
-const CORE_TABLES: [(&str, &str); 5] = [
+const CORE_TABLES: [(&str, &str); 4] = [
     ("episodes", "episode"),
     ("obligations", "obligation"),
     ("cares", "care"),
-    ("intentions", "intention"),
     ("habits", "habit"),
 ];
 /// Most problems `backup verify` reads from `PRAGMA integrity_check`.

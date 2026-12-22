@@ -667,9 +667,8 @@ impl BackgroundScheduler {
                     .attr("logs_cut", swept.logs_cut as u64)
                     .attr("bytes_freed", swept.bytes_freed)
                     .attr("promises_kept", promises.kept.len() as u64)
-                    .attr("promises_lapsed", promises.lapsed.len() as u64)
                     .attr("promises_pruned", promises.pruned as u64)
-                    .attr("intentions_lapsed", promises.intentions_lapsed as u64),
+                    .attr("promises_folded", promises.folded as u64),
             );
         }
     }

@@ -1,5 +1,6 @@
 //! Reads the "now" board ([`ouro_mind::now`]) every turn carries: the other sessions' turns in
-//! flight, what they said and decided lately, and the promises coming due.
+//! flight, what they said and decided lately, and the promises nothing is
+//! keeping or that are coming due.
 //!
 //! Everything comes from what turns and sends already write (`turn_attempts`,
 //! `side_effect_journal`, the promise records) and the daemon's live list of running turns, so a
@@ -9,7 +10,7 @@
 //! a session already read is in its history, so it is not shown again, except the last thing each
 //! chat was sent. The current session's own chat and sends are left off: its history holds them.
 
-use crate::heart::obligations::{ASKED, DUE_SOON_MS, PROMISE_KINDS, due_ms};
+use crate::heart::obligations::{ASKED, DUE_SOON_MS, PROMISE_KINDS, due_ms, title, unkept};
 use crate::local_time;
 use crate::proprioception::steering::Steering;
 use ouro_arc::{
@@ -36,7 +37,7 @@ pub(crate) struct View<'a> {
     pub steering: &'a Steering,
     /// The session looking.
     pub session: &'a str,
-    /// Whom its turn answers; their own promises are already in its turn context.
+    /// Whom its turn answers.
     pub friend_id: Option<&'a str>,
     /// Everyone who reads this session is Family, so other chats' words may show whole. They stay
     /// in its history, where anyone who writes in the chat can get at them.
@@ -84,7 +85,7 @@ impl View<'_> {
         NowBoard {
             working,
             asked: self.asked(&labels),
-            due: due_promises(arc, friend_id, now_ms),
+            due: self.promises(now_ms),
             people: people_times(
                 arc,
                 bundle_root,
@@ -131,6 +132,37 @@ impl View<'_> {
             .collect();
         asked.sort_by_key(|(at, _)| *at);
         asked.into_iter().map(|(_, a)| a).collect()
+    }
+
+    /// Every open promise nothing is keeping, and any due within [`DUE_SOON_MS`], soonest due
+    /// first. None is left out or only counted: the board is what keeps a promise from going
+    /// quiet. It shows where only Family reads, and to the friend it was made to.
+    fn promises(&self, now_ms: u64) -> Vec<Due> {
+        let mut due: Vec<(Option<u64>, Due)> = Vec::new();
+        for kind in PROMISE_KINDS {
+            for r in self.arc.list(kind).unwrap_or_default() {
+                if lifecycle_open(kind, &r.body) != Some(true) || r.body["status"] == ASKED {
+                    continue;
+                }
+                let at = due_ms(record_due_ms(&r.body), record_time_ms(&r.body));
+                let soon = at.is_some_and(|at| at <= now_ms.saturating_add(DUE_SOON_MS));
+                let unkept = unkept(self.arc, self.bundle_root, &r.body);
+                let theirs = self.friend_id.is_some()
+                    && self.friend_id == r.body["origin"]["friendId"].as_str();
+                if (self.whole || theirs) && (soon || unkept.is_some()) {
+                    let promise = Due {
+                        title: title(&r.body).unwrap_or(&r.id).to_string(),
+                        id: r.id,
+                        day: at.map(day_from_ms),
+                        overdue: at.is_some_and(|at| at < now_ms),
+                        unkept,
+                    };
+                    due.push((at, promise));
+                }
+            }
+        }
+        due.sort_by_key(|(at, _)| *at);
+        due.into_iter().map(|(_, d)| d).collect()
     }
 
     /// What the other sessions said and decided since this one last looked, for its running turn.
@@ -509,41 +541,4 @@ impl<'a> Labels<'a> {
             .map(str::to_string)
             .ok_or_else(|| "no session fits".into())
     }
-}
-
-/// Open promises due within [`DUE_SOON_MS`], soonest first, leaving out `friend_id`'s own.
-fn due_promises(arc: &ArcStore, friend_id: Option<&str>, now_ms: u64) -> Vec<Due> {
-    let mut due: Vec<(u64, Due)> = PROMISE_KINDS
-        .iter()
-        .flat_map(|kind| {
-            arc.list(kind)
-                .unwrap_or_default()
-                .into_iter()
-                .map(move |r| (*kind, r))
-        })
-        .filter(|(kind, r)| lifecycle_open(kind, &r.body) == Some(true))
-        .filter(|(_, r)| r.body["status"] != ASKED)
-        .filter(|(_, r)| friend_id.is_none_or(|f| r.body["origin"]["friendId"].as_str() != Some(f)))
-        .filter_map(|(_, r)| {
-            let at = due_ms(record_due_ms(&r.body), record_time_ms(&r.body))?;
-            (at <= now_ms.saturating_add(DUE_SOON_MS)).then(|| {
-                let title = ["content", "title", "summary"]
-                    .iter()
-                    .find_map(|k| r.body[*k].as_str())
-                    .unwrap_or(&r.id)
-                    .to_string();
-                (
-                    at,
-                    Due {
-                        id: r.id,
-                        title,
-                        day: day_from_ms(at),
-                        overdue: at < now_ms,
-                    },
-                )
-            })
-        })
-        .collect();
-    due.sort_by_key(|(at, _)| *at);
-    due.into_iter().map(|(_, d)| d).collect()
 }

@@ -49,7 +49,8 @@ ouro-v2 migrate-arc --bundle ~/AgentBundles/<agent>.ouro --json
 | v1 path under `<bundle>` | v2 destination in `state/ouro.db` |
 |---|---|
 | `arc/obligations/<id>.json` and `arc/obligations/inner/<id>.json` | `obligations` table (`lane` = `outward` or `inner`) |
-| `arc/cares/<id>.json`, `arc/intentions/<id>.json` | `cares`, `intentions` tables |
+| `arc/cares/<id>.json` | `cares` table |
+| `arc/intentions/<id>.json`, `arc/commitments/<id>.json` | `obligations` table, lane `inner`: they are promises |
 | `arc/episodes/<id>.json` | `episodes` table |
 | `arc/packets/<id>.json` | `packets` table (`state/packets/<id>/` left untouched) |
 | `arc/evolution/cases/<id>.json`, `arc/evolution/traces/<case-id>.jsonl` | `evolution_cases`, `evolution_trace_lines` tables |

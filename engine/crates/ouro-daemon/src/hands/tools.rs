@@ -24,11 +24,11 @@ use crate::proprioception::receipts;
 use crate::proprioception::steering::Steering;
 use child_registry::{ChildRegistry, ended};
 use ouro_arc::{
-    ArcStore, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, KIND_CARES, KIND_COMMITMENTS,
-    KIND_EPISODES, KIND_INTENTIONS, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, MAX_QUERY_BYTES_CAP,
-    MAX_QUERY_ROWS_CAP, Mark, Moment, MomentKind, QUERYABLE_TABLES, QueryOptions, Span,
-    TableLookupFilter, dated_lines, day_from_ms, format_iso8601_utc, inspect_db_stats,
-    query_readonly_sql, query_readonly_table, record_file_ms, record_time_ms,
+    ArcStore, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, KIND_CARES, KIND_EPISODES,
+    KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, MAX_QUERY_BYTES_CAP, MAX_QUERY_ROWS_CAP, Mark,
+    Moment, MomentKind, QUERYABLE_TABLES, QueryOptions, Span, TableLookupFilter, dated_lines,
+    day_from_ms, format_iso8601_utc, inspect_db_stats, query_readonly_sql, query_readonly_table,
+    record_file_ms, record_time_ms,
 };
 use ouro_core::hooks::Hooks;
 use ouro_core::policy::{MemoryApprovalStore, PolicyEngine};
@@ -1174,8 +1174,6 @@ impl DaemonTools {
             KIND_OBLIGATIONS,
             KIND_OBLIGATIONS_INNER,
             KIND_CARES,
-            KIND_INTENTIONS,
-            KIND_COMMITMENTS,
             KIND_EPISODES,
         ] {
             for r in store.and_then(|s| s.list(kind).ok()).unwrap_or_default() {
@@ -1257,7 +1255,7 @@ impl ToolExecutor for DaemonTools {
                     "type": "object",
                     "properties": {
                         "sql": {"type": "string", "description": "Single read-only SQL statement (`SELECT`, `WITH ... SELECT`, `EXPLAIN QUERY PLAN SELECT`, or allowlisted `PRAGMA`). Mutually exclusive with `table`."},
-                        "table": {"type": "string", "description": "Structured table name (`obligations`, `episodes`, `intentions`, `habits`, `packets`, `cares`, `commitments`, `flight_events`, `turn_attempts`, `inbound_journal`, `jobs`, `approvals`, `arc_records`, or `records`). Mutually exclusive with `sql`."},
+                        "table": {"type": "string", "description": "Structured table name (`obligations`, `episodes`, `habits`, `packets`, `cares`, `flight_events`, `turn_attempts`, `inbound_journal`, `jobs`, `approvals`, `arc_records`, or `records`). Mutually exclusive with `sql`."},
                         "id": {"type": "string", "description": "Optional exact record id filter for structured `table` lookup."},
                         "lane": {"type": "string", "enum": ["outward", "inner"], "description": "Optional lane filter when querying `obligations`."},
                         "kind": {"type": "string", "description": "Optional kind filter when querying `arc_records`/`records`."},

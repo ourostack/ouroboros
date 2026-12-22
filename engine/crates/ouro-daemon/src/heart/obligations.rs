@@ -1,22 +1,17 @@
 //! How promises keep themselves ([docs/design/obligations.md](../../../../../docs/design/obligations.md)).
 //!
-//! A promise is an `obligations` record, outward or inner, opened on purpose with
-//! `track_promise`. Every promise is due: by its `dueAt`, else [`DEFAULT_DUE_MS`] after it last
-//! changed. A turn shows it once it is due within [`DUE_SOON_MS`]. One still open
-//! [`LAPSE_AFTER_DUE_MS`] past due closes itself, with one diary line, and a closed one is
-//! deleted [`PRUNE_CLOSED_AFTER_MS`] after it closed, so the table never grows without bound.
-//!
-//! A promise may name what keeps it ([`Keeper`], stored as `keptBy`): the desk card or one-time
-//! scheduled task doing the work. Once that is done, the sweep closes the promise with it as the
-//! evidence.
-//!
-//! No tool writes `intentions` any more, so the sweep closes any still open as `lapsed`, with
-//! one diary line for them all: nothing could ever close them otherwise.
+//! A promise is an `obligations` record, outward (to a friend) or inner (to myself), opened on
+//! purpose with `track_promise`. It may name what keeps it ([`Keeper`], stored as `keptBy`): the
+//! desk card or one-time scheduled task doing the work. Once that is done, the sweep closes the
+//! promise with it as the evidence. A promise nothing is keeping ([`unkept`]) is on every turn's
+//! now board, and so is any promise due within [`DUE_SOON_MS`], by its `dueAt`, else
+//! [`DEFAULT_DUE_MS`] after it last changed. Only the agent ends one any other way, by saying how
+//! it ended: no promise closes because time passed. A closed one is deleted
+//! [`PRUNE_CLOSED_AFTER_MS`] after it closed, so the table never grows without bound.
 
 use ouro_arc::{
-    ArcStore, KIND_INTENTIONS, KIND_JOB_MONITORS, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER,
-    day_from_ms, format_iso8601_utc, lifecycle_open, parse_iso8601_utc_ms, record_due_ms,
-    record_time_ms,
+    ArcStore, KIND_JOB_MONITORS, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, day_from_ms,
+    format_iso8601_utc, lifecycle_open, parse_iso8601_utc_ms, record_time_ms,
 };
 use ouro_mind::{DeskKind, DeskRecord};
 use serde_json::{Value, json};
@@ -25,17 +20,15 @@ use std::path::Path;
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 /// A promise made without a due date is due this long after it last changed.
 pub const DEFAULT_DUE_MS: u64 = 14 * DAY_MS;
-/// A turn shows a promise once it is due within this long, and every overdue one.
+/// A turn shows a promise something is keeping once it is due within this long.
 pub const DUE_SOON_MS: u64 = 2 * DAY_MS;
-/// A promise still open this long after it was due closes itself.
-pub const LAPSE_AFTER_DUE_MS: u64 = 7 * DAY_MS;
 /// A closed promise is deleted this long after it closed.
 pub const PRUNE_CLOSED_AFTER_MS: u64 = 30 * DAY_MS;
 /// The kinds that hold promises.
 pub const PROMISE_KINDS: [&str; 2] = [KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER];
 
 /// The status of an open promise to do what a person asked, kept in their own words. It is on
-/// every turn's now board until it is closed, so it needs no date, and it never lapses.
+/// every turn's now board until it is closed, so it needs no date.
 pub const ASKED: &str = "asked";
 
 /// When a promise is due: its own due time, else [`DEFAULT_DUE_MS`] after `changed_ms`, its own
@@ -150,17 +143,22 @@ pub(crate) fn unkept(arc: &ArcStore, bundle_root: &Path, body: &Value) -> Option
     }
 }
 
+/// What a promise says, whichever build wrote it.
+pub(crate) fn title(body: &Value) -> Option<&str> {
+    ["content", "delegatedContent", "title", "summary"]
+        .iter()
+        .find_map(|k| body[*k].as_str())
+}
+
 /// What one [`sweep`] changed.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Swept {
     /// One diary line for each promise closed because the work it named is done.
     pub kept: Vec<String>,
-    /// One diary line for each promise that closed itself.
-    pub lapsed: Vec<String>,
     /// Closed promises deleted.
     pub pruned: usize,
-    /// Open intentions closed as `lapsed`.
-    pub intentions_lapsed: usize,
+    /// Records moved here from the old `intentions` and `commitments` tables.
+    pub folded: usize,
 }
 
 /// When a closed promise last changed: the latest of its close and change times, so one closed
@@ -184,14 +182,16 @@ fn closed_ms(body: &Value) -> Option<u64> {
     .max()
 }
 
-/// Closes the promises in `arc` whose [`Keeper`] is done and those still open a week past due, and
-/// deletes the ones closed more than 30 days ago, as of `now_ms`, and appends a diary line under
-/// `bundle_root` for each one closed.
-/// An open promise with no time of its own is given a due date 14 days from now. A record that
-/// changed meanwhile, or a kind that cannot be read, is left for the next sweep.
+/// Closes the promises in `arc` whose [`Keeper`] is done, with a diary line under `bundle_root` for
+/// each, and deletes the ones closed more than 30 days ago, as of `now_ms`. Intentions and
+/// commitments from older builds become promises first. A record that changed meanwhile, or a kind
+/// that cannot be read, is left for the next sweep.
 pub fn sweep(arc: &ArcStore, bundle_root: &Path, now_ms: u64) -> Swept {
     let now = format_iso8601_utc(now_ms);
-    let mut swept = Swept::default();
+    let mut swept = Swept {
+        folded: arc.fold_old_promises().unwrap_or_default(),
+        ..Swept::default()
+    };
     for kind in PROMISE_KINDS {
         for record in arc.list(kind).unwrap_or_default() {
             if lifecycle_open(kind, &record.body) != Some(true) {
@@ -225,102 +225,37 @@ pub fn sweep(arc: &ArcStore, bundle_root: &Path, now_ms: u64) -> Swept {
                 }
                 continue;
             }
-            let label = if kind == KIND_OBLIGATIONS {
-                "obligation"
-            } else {
-                "inner-obligation"
-            };
-            let promise = record.body["content"]
-                .as_str()
-                .or_else(|| record.body["delegatedContent"].as_str())
-                .unwrap_or_default()
-                .to_string();
-            let asked = record.body["status"] == ASKED;
-            let due = due_ms(record_due_ms(&record.body), record_time_ms(&record.body));
             let mut body = record.body;
-            let by = body["keptBy"]
+            let Some(Keeper::Done(evidence)) = body["keptBy"]
                 .as_str()
-                .map(|by| keeper(arc, bundle_root, by));
+                .map(|by| keeper(arc, bundle_root, by))
+            else {
+                continue;
+            };
+            let promise = title(&body).unwrap_or_default().to_string();
             let Some(obj) = body.as_object_mut() else {
                 continue;
             };
-            if let Some(Keeper::Done(evidence)) = by {
-                close_obligation(obj, &now, "kept", Some(&evidence));
-                if arc
-                    .cas_update(kind, &record.id, record.generation, &body)
-                    .is_ok()
-                {
-                    swept.kept.push(format!(
-                        "- {now} closed kept promise [{label}:{}], {evidence}: {promise}",
-                        record.id
-                    ));
-                }
-                continue;
-            }
-            if asked {
-                continue;
-            }
-            let Some(due) = due else {
-                obj.insert(
-                    "dueAt".into(),
-                    json!(format_iso8601_utc(now_ms + DEFAULT_DUE_MS)),
-                );
-                let _ = arc.cas_update(kind, &record.id, record.generation, &body);
-                continue;
-            };
-            if now_ms < due.saturating_add(LAPSE_AFTER_DUE_MS) {
-                continue;
-            }
-            let day = day_from_ms(due);
-            let note = format!("lapsed: still open a week after it was due on {day}");
-            close_obligation(obj, &now, "not_kept", Some(&note));
+            close_obligation(obj, &now, "kept", Some(&evidence));
             if arc
                 .cas_update(kind, &record.id, record.generation, &body)
                 .is_ok()
             {
-                swept.lapsed.push(format!(
-                    "- {now} closed unkept promise [{label}:{}], due {day}: {promise}",
+                let label = crate::friend_context::kind_label(kind);
+                swept.kept.push(format!(
+                    "- {now} closed kept promise [{label}:{}], {evidence}: {promise}",
                     record.id
                 ));
             }
         }
     }
-    for record in arc.list(KIND_INTENTIONS).unwrap_or_default() {
-        if lifecycle_open(KIND_INTENTIONS, &record.body) != Some(true) {
-            continue;
-        }
-        let mut body = record.body;
-        let Some(obj) = body.as_object_mut() else {
-            continue;
-        };
-        obj.insert("status".into(), json!("lapsed"));
-        obj.insert("updatedAt".into(), json!(now));
-        obj.insert(
-            "latestNote".into(),
-            json!("lapsed: no tool updates intentions; promises are kept with track_promise"),
-        );
-        if arc
-            .cas_update(KIND_INTENTIONS, &record.id, record.generation, &body)
-            .is_ok()
-        {
-            swept.intentions_lapsed += 1;
-        }
-    }
-    let mut lines = [swept.kept.clone(), swept.lapsed.clone()].concat();
-    if swept.intentions_lapsed > 0 {
-        lines.push(format!(
-            "- {now} closed {} open intention(s) as lapsed: no tool updates intentions any more, \
-             and promises are kept with track_promise",
-            swept.intentions_lapsed
-        ));
-    }
-    if !lines.is_empty() {
+    if !swept.kept.is_empty() {
         // The closures are in the store either way; a diary that cannot be written only loses
         // the lines, which the records' `latestNote` also says.
         let _ = DeskRecord::new(bundle_root).append(
             DeskKind::Diary,
             &day_from_ms(now_ms),
-            &lines.join("\n"),
+            &swept.kept.join("\n"),
         );
     }
     swept
@@ -339,44 +274,7 @@ mod tests {
     }
 
     #[test]
-    fn open_intentions_lapse_once_with_one_diary_line_and_closed_ones_stay() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let arc = ArcStore::open_bundle(root).unwrap();
-        let put = |id: &str, status: &str| {
-            arc.put_record(KIND_INTENTIONS, id, &json!({"title": id, "status": status}))
-                .unwrap();
-        };
-        put("int-a", "active");
-        put("int-b", "open");
-        put("int-gone", "dismissed");
-        let swept = sweep(&arc, root, NOW);
-        assert_eq!(swept.intentions_lapsed, 2);
-        let status = |id: &str| arc.get_record(KIND_INTENTIONS, id).unwrap().unwrap().body;
-        assert_eq!(status("int-a")["status"], "lapsed");
-        assert!(
-            status("int-a")["latestNote"]
-                .as_str()
-                .unwrap()
-                .contains("track_promise")
-        );
-        assert_eq!(status("int-gone")["status"], "dismissed");
-        assert_eq!(
-            lifecycle_open(KIND_INTENTIONS, &status("int-b")),
-            Some(false)
-        );
-        let diary = diary(root);
-        assert!(
-            diary.contains("closed 2 open intention(s) as lapsed"),
-            "{diary}"
-        );
-        // Nothing is left to close: a second sweep writes nothing.
-        assert_eq!(sweep(&arc, root, NOW).intentions_lapsed, 0);
-        assert_eq!(diary.matches("intention(s)").count(), 1);
-    }
-
-    #[test]
-    fn a_promise_a_week_past_due_closes_itself_with_a_diary_line_and_a_long_closed_one_goes() {
+    fn time_never_closes_a_promise_and_a_long_closed_one_goes() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let arc = ArcStore::open_bundle(root).unwrap();
@@ -384,22 +282,16 @@ mod tests {
         // Due 2026-12-11: more than a week ago.
         put(
             KIND_OBLIGATIONS,
-            "lapsed",
+            "overdue",
             json!({"content": "Send Sam the deck", "status": "pending", "dueAt": "2026-12-11"}),
         );
-        // Due 2026-12-13: overdue, but not yet by a week.
-        put(
-            KIND_OBLIGATIONS,
-            "overdue",
-            json!({"content": "Call Sam", "status": "pending", "dueAt": "2026-12-13"}),
-        );
-        // No date, last changed in April: due 14 days later, long gone.
+        // No date, last changed in April.
         put(
             KIND_OBLIGATIONS_INNER,
             "april",
             json!({"delegatedContent": "think about penguins", "status": "pending", "createdAt": "2026-04-25T02:00:00Z"}),
         );
-        // No date and no time at all: given one 14 days out.
+        // No date and no time at all.
         put(
             KIND_OBLIGATIONS,
             "timeless",
@@ -450,69 +342,27 @@ mod tests {
         assert_eq!(status("old-unkept"), "not_kept");
         assert_eq!(status("old-lapse"), "not_kept");
         assert_eq!(status("closed-yesterday"), "fulfilled");
-        assert_eq!(
-            swept.lapsed,
-            [
-                "- 2026-12-19T12:00:00Z closed unkept promise [obligation:lapsed], due 2026-12-11: Send Sam the deck",
-                "- 2026-12-19T12:00:00Z closed unkept promise [inner-obligation:april], due 2026-05-09: think about penguins",
-            ]
-        );
-        assert_eq!(diary(root), format!("{}\n", swept.lapsed.join("\n")));
-        let lapsed = arc
-            .get_record(KIND_OBLIGATIONS, "lapsed")
-            .unwrap()
-            .unwrap()
-            .body;
-        assert_eq!(lifecycle_open(KIND_OBLIGATIONS, &lapsed), Some(false));
-        assert_eq!(lapsed["status"], "not_kept");
-        assert_eq!(lapsed["closedAt"], "2026-12-19T12:00:00Z");
-        assert_eq!(
-            lapsed["latestNote"],
-            "lapsed: still open a week after it was due on 2026-12-11"
-        );
-        for (kind, id) in [
-            (KIND_OBLIGATIONS, "overdue"),
-            (KIND_OBLIGATIONS, "timeless"),
-            (KIND_OBLIGATIONS_INNER, "new-closed"),
-            (KIND_OBLIGATIONS, "closed-yesterday"),
-            (KIND_OBLIGATIONS, "not-an-object"),
+        for (kind, id, open) in [
+            (KIND_OBLIGATIONS, "overdue", true),
+            (KIND_OBLIGATIONS_INNER, "april", true),
+            (KIND_OBLIGATIONS, "timeless", true),
+            (KIND_OBLIGATIONS, "not-an-object", true),
+            (KIND_OBLIGATIONS_INNER, "new-closed", false),
         ] {
-            assert!(arc.get_record(kind, id).unwrap().is_some(), "{id}");
+            let body = arc.get_record(kind, id).unwrap().unwrap().body;
+            assert_eq!(lifecycle_open(kind, &body), Some(open), "{id}");
         }
         assert!(
             arc.get_record(KIND_OBLIGATIONS, "old-closed")
                 .unwrap()
                 .is_none()
         );
-        let overdue = arc
-            .get_record(KIND_OBLIGATIONS, "overdue")
-            .unwrap()
-            .unwrap()
-            .body;
-        assert_eq!(overdue["status"], "pending");
-        let timeless = arc
-            .get_record(KIND_OBLIGATIONS, "timeless")
-            .unwrap()
-            .unwrap()
-            .body;
-        assert_eq!(timeless["dueAt"], format_iso8601_utc(NOW + DEFAULT_DUE_MS));
-
-        // A second sweep has nothing left to do, and writes no diary line.
+        // A second sweep has nothing left to do. Years on, only the closed ones are gone.
         assert_eq!(sweep(&arc, root, NOW), Swept::default());
-        assert_eq!(diary(root).lines().count(), 2);
-        // The lapsed one goes 30 days after it closed, with the rest closed by then.
-        let later = sweep(&arc, root, NOW + PRUNE_CLOSED_AFTER_MS);
-        assert!(
-            arc.get_record(KIND_OBLIGATIONS, "lapsed")
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(later.pruned, 8, "{later:?}");
-        assert_eq!(
-            later.lapsed.len(),
-            2,
-            "the overdue and the timeless one lapsed by then: {later:?}"
-        );
+        assert_eq!(sweep(&arc, root, NOW + 1000 * DAY_MS).pruned, 6);
+        assert_eq!(arc.list(KIND_OBLIGATIONS).unwrap().len(), 3);
+        assert_eq!(arc.list(KIND_OBLIGATIONS_INNER).unwrap().len(), 1);
+        assert_eq!(diary(root), "", "nothing closed by itself");
     }
 
     #[test]

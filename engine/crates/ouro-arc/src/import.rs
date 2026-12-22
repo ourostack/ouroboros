@@ -6,7 +6,7 @@
 //! Re-running changes nothing. Original files are never modified or deleted.
 //!
 //! The snapshot exporter writes the *same nested layout* this importer reads (plus the v2-only
-//! dirs `commitments/`, `habits/`, `scheduled-tasks/`), so `rebuild_from_snapshots` is just this
+//! dirs `habits/`, `scheduled-tasks/`), so `rebuild_from_snapshots` is just this
 //! importer. `arc/SUMMARY.md` (generated) and `flight-recorder/latest.json` (regenerated) are
 //! recognised and skipped; hidden files are skipped; a `.mutation` entry anywhere refuses the
 //! import with [`ArcError::V1LockHeld`].
@@ -15,9 +15,9 @@ use crate::bundle::{ARC_IMPORT_KEY, ENGINE_V2, MIGRATIONS_KEY, meta_path, read_m
 use crate::error::{ArcError, Result, io_err};
 use crate::schema::SCHEMA_VERSION;
 use crate::store::{
-    ArcStore, KIND_CARES, KIND_COMMITMENTS, KIND_CONTEXT_LOSS_SENTINEL, KIND_EPISODES,
-    KIND_EVOLUTION_CASES, KIND_HABIT_RECEIPTS, KIND_HABITS, KIND_INTENTIONS, KIND_OBLIGATIONS,
-    KIND_OBLIGATIONS_INNER, KIND_PACKETS, KIND_PRESENCE, KIND_SCHEDULED_TASKS, Target,
+    ArcStore, KIND_CARES, KIND_CONTEXT_LOSS_SENTINEL, KIND_EPISODES, KIND_EVOLUTION_CASES,
+    KIND_HABIT_RECEIPTS, KIND_HABITS, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, KIND_PACKETS,
+    KIND_PRESENCE, KIND_SCHEDULED_TASKS, Target,
 };
 use crate::util::{is_day, sha256_hex, validate_id};
 use rusqlite::params;
@@ -156,10 +156,11 @@ fn route(parts: &[String]) -> Route {
         }
         ["obligations", rest @ ..] if !rest.is_empty() => typed(KIND_OBLIGATIONS, rest),
         ["cares", rest @ ..] if !rest.is_empty() => typed(KIND_CARES, rest),
-        ["intentions", rest @ ..] if !rest.is_empty() => typed(KIND_INTENTIONS, rest),
+        ["intentions" | "commitments", rest @ ..] if !rest.is_empty() => {
+            typed(KIND_OBLIGATIONS_INNER, rest)
+        }
         ["episodes", rest @ ..] if !rest.is_empty() => typed(KIND_EPISODES, rest),
         ["packets", rest @ ..] if !rest.is_empty() => typed(KIND_PACKETS, rest),
-        ["commitments", rest @ ..] if !rest.is_empty() => typed(KIND_COMMITMENTS, rest),
         ["habits", rest @ ..] if !rest.is_empty() => typed(KIND_HABITS, rest),
         ["scheduled-tasks", rest @ ..] if !rest.is_empty() => typed(KIND_SCHEDULED_TASKS, rest),
         ["evolution", "cases", rest @ ..] if !rest.is_empty() => typed(KIND_EVOLUTION_CASES, rest),
@@ -409,6 +410,10 @@ pub fn import_v1_arc(bundle_dir: &Path, store: &ArcStore) -> Result<ImportReceip
         });
     };
 
+    // Intentions and commitments are promises now. Where a bundle holds both, the promise is the
+    // newer record, so it is read first and wins.
+    scan.files
+        .sort_by_key(|parts| ["intentions", "commitments"].contains(&parts[0].as_str()));
     for parts in &scan.files {
         let arc_path = parts.join("/");
         let source = format!("arc/{arc_path}");

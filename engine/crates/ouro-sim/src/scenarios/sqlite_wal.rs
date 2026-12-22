@@ -2,15 +2,15 @@
 //!
 //! Injects mid-write transaction aborts, abrupt database handle drops without explicit
 //! checkpointing, mid-export truncated/corrupt JSON snapshot files, and second-machine
-//! git-sync rebuilds — proving zero lost obligations/cares/commitments, strict quarantine
+//! git-sync rebuilds — proving zero lost obligations/cares/episodes, strict quarantine
 //! of corrupt files, deterministic snapshot exports, and lossless rollback to v1.
 
 use crate::prng::SimRng;
 use crate::scenarios::{check, fail_err};
 use crate::{Scenario, ScenarioReport, SimFailure};
 use ouro_arc::{
-    ArcError, ArcStore, KIND_CARES, KIND_COMMITMENTS, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER,
-    Lane, assert_state_ignored, export_snapshots, rebuild_from_snapshots, rollback_to_v1,
+    ArcError, ArcStore, KIND_CARES, KIND_EPISODES, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, Lane,
+    assert_state_ignored, export_snapshots, rebuild_from_snapshots, rollback_to_v1,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -37,12 +37,12 @@ pub fn run(seed: u64) -> Result<ScenarioReport, SimFailure> {
     let n_outward = rng.gen_range(2, 6);
     let n_inner = rng.gen_range(1, 4);
     let n_cares = rng.gen_range(2, 5);
-    let n_commitments = rng.gen_range(2, 5);
+    let n_episodes = rng.gen_range(2, 5);
 
     let mut expected_outward = BTreeMap::<String, Value>::new();
     let mut expected_inner = BTreeMap::<String, Value>::new();
     let mut expected_cares = BTreeMap::<String, Value>::new();
-    let mut expected_commitments = BTreeMap::<String, Value>::new();
+    let mut expected_episodes = BTreeMap::<String, Value>::new();
 
     // Seed initial committed records in one transaction, then apply CAS updates.
     store
@@ -78,15 +78,15 @@ pub fn run(seed: u64) -> Result<ScenarioReport, SimFailure> {
                 tx.put_record(KIND_CARES, &id, &body)?;
                 expected_cares.insert(id, body);
             }
-            for i in 0..n_commitments {
+            for i in 0..n_episodes {
                 let id = format!("commit-{seed}-{i}");
                 let body = json!({
                     "id": id,
-                    "title": format!("Commitment {i}"),
+                    "title": format!("Episode {i}"),
                     "status": "open",
                 });
-                tx.put_record(KIND_COMMITMENTS, &id, &body)?;
-                expected_commitments.insert(id, body);
+                tx.put_record(KIND_EPISODES, &id, &body)?;
+                expected_episodes.insert(id, body);
             }
             Ok(())
         })
@@ -200,12 +200,12 @@ pub fn run(seed: u64) -> Result<ScenarioReport, SimFailure> {
                 .len()
                 == expected_cares.len()
             && reopened
-                .commitments()
+                .episodes()
                 .list::<Value>()
-                .map_err(|e| fail_err(seed, SCENARIO, "list commitments", e))?
+                .map_err(|e| fail_err(seed, SCENARIO, "list episodes", e))?
                 .len()
-                == expected_commitments.len(),
-        "zero lost obligations/cares/commitments after WAL reopen",
+                == expected_episodes.len(),
+        "zero lost obligations/cares/episodes after WAL reopen",
         || "record counts diverged after WAL reopen".into(),
         &mut checks,
     )?;
@@ -235,7 +235,7 @@ pub fn run(seed: u64) -> Result<ScenarioReport, SimFailure> {
     let corrupt_dir = match rng.gen_range(0, 3) {
         0 => "obligations",
         1 => "cares",
-        _ => "commitments",
+        _ => "episodes",
     };
     let corrupt_rel = format!("arc/{corrupt_dir}/corrupt-{seed}.json");
     let corrupt_path = bundle.join(&corrupt_rel);
@@ -282,12 +282,12 @@ pub fn run(seed: u64) -> Result<ScenarioReport, SimFailure> {
         &mut checks,
     )?;
 
-    // Every single valid obligation, inner obligation, care, and commitment must survive intact!
+    // Every single valid obligation, inner obligation, care, and episode must survive intact!
     for (kind, expected) in [
         (KIND_OBLIGATIONS, &expected_outward),
         (KIND_OBLIGATIONS_INNER, &expected_inner),
         (KIND_CARES, &expected_cares),
-        (KIND_COMMITMENTS, &expected_commitments),
+        (KIND_EPISODES, &expected_episodes),
     ] {
         let got = store2
             .list(kind)

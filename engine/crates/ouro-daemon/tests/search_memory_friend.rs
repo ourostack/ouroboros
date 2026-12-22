@@ -1,4 +1,4 @@
-use ouro_arc::{KIND_CARES, KIND_COMMITMENTS, KIND_OBLIGATIONS};
+use ouro_arc::{KIND_CARES, KIND_OBLIGATIONS};
 use ouro_core::{
     CancelToken, ManualClock, ModelError, ModelExecutor, ModelRequest, ModelStream, Trust,
 };
@@ -291,17 +291,6 @@ fn friend_context_auto_surfaces_in_turn_context_without_breaking_prompt_cache() 
         .unwrap();
     store
         .put_record(
-            KIND_COMMITMENTS,
-            "com-1",
-            &json!({
-                "person": "Ari Mendelow",
-                "title": "Keep PRs under 30 minutes",
-                "status": "active"
-            }),
-        )
-        .unwrap();
-    store
-        .put_record(
             KIND_CARES,
             "care-1",
             &json!({
@@ -387,11 +376,7 @@ fn friend_context_auto_surfaces_in_turn_context_without_breaking_prompt_cache() 
         assert!(!volatile_ari.contains(injected), "{volatile_ari}");
     }
     assert!(
-        volatile_ari.contains("[obligation] Follow up with Ari on search benchmarks"),
-        "{volatile_ari}"
-    );
-    assert!(
-        volatile_ari.contains("[commitment] Keep PRs under 30 minutes"),
+        volatile_ari.contains("nothing is set to keep it: Follow up with Ari on search benchmarks"),
         "{volatile_ari}"
     );
     assert!(

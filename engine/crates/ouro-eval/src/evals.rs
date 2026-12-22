@@ -7,8 +7,8 @@
 use crate::fixtures::{FixtureOptions, create_synthetic_bundle};
 use ouro_arc::{
     ArcStore, KIND_CARES, KIND_EPISODES, KIND_EVOLUTION_CASES, KIND_HABIT_RECEIPTS,
-    KIND_INTENTIONS, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, KIND_PACKETS, KIND_PRESENCE,
-    assert_state_ignored, export_snapshots, import_v1_arc, rebuild_from_snapshots, rollback_to_v1,
+    KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, KIND_PACKETS, KIND_PRESENCE, assert_state_ignored,
+    export_snapshots, import_v1_arc, rebuild_from_snapshots, rollback_to_v1,
 };
 use ouro_core::exec::{
     CancelToken, Clock, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
@@ -876,9 +876,8 @@ pub fn eval_v1_nested_arc_migration_fidelity() -> EvalCaseReport {
             .list(KIND_OBLIGATIONS_INNER)
             .map(|v| v.len())
             .unwrap_or(0)
-            == 1
+            == 2
         && store.list(KIND_CARES).map(|v| v.len()).unwrap_or(0) == 1
-        && store.list(KIND_INTENTIONS).map(|v| v.len()).unwrap_or(0) == 1
         && store.list(KIND_EPISODES).map(|v| v.len()).unwrap_or(0) == 1
         && store.list(KIND_PACKETS).map(|v| v.len()).unwrap_or(0) == 1
         && store
@@ -947,7 +946,7 @@ pub fn eval_v1_nested_arc_migration_fidelity() -> EvalCaseReport {
             .list(KIND_OBLIGATIONS_INNER)
             .map(|v| v.len())
             .unwrap_or(0)
-            != 1
+            != 2
     {
         return fail(
             id,

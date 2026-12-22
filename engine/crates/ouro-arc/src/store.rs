@@ -26,8 +26,6 @@ const OPEN_RETRY_MAX_BACKOFF: Duration = Duration::from_millis(50);
 pub const KIND_OBLIGATIONS: &str = "obligations";
 pub const KIND_OBLIGATIONS_INNER: &str = "obligations/inner";
 pub const KIND_CARES: &str = "cares";
-pub const KIND_INTENTIONS: &str = "intentions";
-pub const KIND_COMMITMENTS: &str = "commitments";
 pub const KIND_EPISODES: &str = "episodes";
 pub const KIND_PACKETS: &str = "packets";
 pub const KIND_HABITS: &str = "habits";
@@ -42,8 +40,6 @@ pub const TYPED_KINDS: &[&str] = &[
     KIND_OBLIGATIONS,
     KIND_OBLIGATIONS_INNER,
     KIND_CARES,
-    KIND_INTENTIONS,
-    KIND_COMMITMENTS,
     KIND_EPISODES,
     KIND_PACKETS,
     KIND_HABITS,
@@ -115,8 +111,12 @@ impl Target {
             KIND_OBLIGATIONS => lane("outward"),
             KIND_OBLIGATIONS_INNER => lane("inner"),
             KIND_CARES => plain("cares"),
-            KIND_INTENTIONS => plain("intentions"),
-            KIND_COMMITMENTS => plain("commitments"),
+            "intentions" | "commitments" => {
+                return Err(ArcError::Invalid {
+                    what: "record kind",
+                    detail: format!("`{kind}` are promises; store one under `obligations/inner`"),
+                });
+            }
             KIND_EPISODES => plain("episodes"),
             KIND_PACKETS => plain("packets"),
             KIND_HABITS => plain("habits"),
@@ -735,12 +735,25 @@ impl ArcStore {
         self.records(KIND_CARES)
     }
 
-    pub fn intentions(&self) -> Records<'_> {
-        self.records(KIND_INTENTIONS)
-    }
-
-    pub fn commitments(&self) -> Records<'_> {
-        self.records(KIND_COMMITMENTS)
+    /// Moves every record in the old `intentions` and `commitments` tables to the inner promises,
+    /// as it is, and says how many moved. One that was `lapsed` never had an outcome, so it is open
+    /// again.
+    pub fn fold_old_promises(&self) -> Result<usize> {
+        self.transaction(|tx| {
+            let mut moved = 0;
+            for table in ["intentions", "commitments"] {
+                tx.conn().execute(
+                    &format!(
+                        "INSERT OR IGNORE INTO obligations \
+                         (id, lane, body, generation, source_path, source_sha256) \
+                         SELECT id, 'inner', body, generation, source_path, source_sha256 FROM {table}"
+                    ),
+                    [],
+                )?;
+                moved += tx.conn().execute(&format!("DELETE FROM {table}"), [])?;
+            }
+            Ok(moved)
+        })
     }
 
     pub fn habits(&self) -> Records<'_> {

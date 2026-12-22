@@ -4,8 +4,8 @@
 //! from a damaged or foreign file without writing anything beside it.
 
 use ouro_arc::{
-    ArcStore, KIND_CARES, KIND_EPISODES, KIND_HABITS, KIND_INTENTIONS, KIND_OBLIGATIONS,
-    KIND_OBLIGATIONS_INNER, SCHEMA_VERSION, bundle_db_path, utc_from_ms,
+    ArcStore, KIND_CARES, KIND_EPISODES, KIND_HABITS, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER,
+    SCHEMA_VERSION, bundle_db_path, utc_from_ms,
 };
 use ouro_cli::ax::validate_outcome;
 use ouro_cli::{EXIT_DONE, EXIT_ERROR, EXIT_FINDINGS, EXIT_USAGE, Output, run};
@@ -87,13 +87,6 @@ fn seed(root: &Path) -> ArcStore {
         )
         .unwrap();
     store
-        .put_record(
-            KIND_INTENTIONS,
-            "int-1",
-            &json!({"content": "Learn the coffee order"}),
-        )
-        .unwrap();
-    store
         .put_record(KIND_HABITS, "hab-1", &json!({"name": "morning check-in"}))
         .unwrap();
     store
@@ -101,10 +94,10 @@ fn seed(root: &Path) -> ArcStore {
 
 /// What [`seed`] puts in each of the agent's core tables.
 fn seeded_counts() -> Value {
-    json!({"episodes": 3, "obligations": 2, "cares": 1, "intentions": 1, "habits": 1})
+    json!({"episodes": 3, "obligations": 2, "cares": 1, "habits": 1})
 }
 
-const SEEDED_RECORDS: &str = "3 episodes, 2 obligations, 1 care, 1 intention, 1 habit";
+const SEEDED_RECORDS: &str = "3 episodes, 2 obligations, 1 care, 1 habit";
 
 /// A daemon on `root` at [`T0`], serving the Control API and writing `state/daemon.json` as
 /// `ouro-v2 up` does.
@@ -977,7 +970,7 @@ fn backup_verify_reads_a_plain_copy_of_a_live_database_file_privately() {
     assert_eq!(v["data"]["wal_mode"], true);
     assert_eq!(
         v["data"]["problems"][0],
-        "it has none of the agent's tables (episodes, obligations, cares, intentions, habits), so it is not an ouro database"
+        "it has none of the agent's tables (episodes, obligations, cares, habits), so it is not an ouro database"
     );
 
     // Neither check left a log or shared-memory file beside the copies.

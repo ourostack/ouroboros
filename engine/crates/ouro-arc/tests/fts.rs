@@ -1,7 +1,7 @@
 use ouro_arc::{
-    ArcStore, KIND_CARES, KIND_COMMITMENTS, KIND_DIARY, KIND_EPISODES, KIND_FRIENDS, KIND_HABITS,
-    KIND_INTENTIONS, KIND_NOTES, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, KIND_PACKETS,
-    MemorySearchOptions, SCHEMA_VERSION, bundle_db_path,
+    ArcStore, KIND_CARES, KIND_DIARY, KIND_EPISODES, KIND_FRIENDS, KIND_HABITS, KIND_NOTES,
+    KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, KIND_PACKETS, MemorySearchOptions, SCHEMA_VERSION,
+    bundle_db_path,
 };
 use rusqlite::Connection;
 use serde_json::json;
@@ -74,14 +74,14 @@ fn incremental_sync_indexes_all_continuity_tables_and_bundle_files() {
         .unwrap();
     store
         .put_record(
-            KIND_COMMITMENTS,
+            KIND_OBLIGATIONS,
             "com-1",
             &json!({"title": "Deliver weekly digest on Mondays"}),
         )
         .unwrap();
     store
         .put_record(
-            KIND_INTENTIONS,
+            KIND_OBLIGATIONS_INNER,
             "int-1",
             &json!({"title": "Keep responses crisp and grounded"}),
         )

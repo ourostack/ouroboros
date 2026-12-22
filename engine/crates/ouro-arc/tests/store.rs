@@ -1,5 +1,5 @@
 use crate::common::{bundle, store_in};
-use ouro_arc::{ArcError, ArcStore, Lane, TYPED_KINDS, bundle_db_path};
+use ouro_arc::{ArcError, ArcStore, KIND_OBLIGATIONS_INNER, Lane, TYPED_KINDS, bundle_db_path};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -101,19 +101,17 @@ fn cas_conflict_is_typed_and_loses_nothing() {
     let b = bundle();
     let store = store_in(b.path());
     assert_eq!(
-        store
-            .put_record("intentions", "i1", &json!({"v": 0}))
-            .unwrap(),
+        store.put_record("cares", "i1", &json!({"v": 0})).unwrap(),
         1
     );
     assert_eq!(
         store
-            .cas_update("intentions", "i1", 1, &json!({"v": 1}))
+            .cas_update("cares", "i1", 1, &json!({"v": 1}))
             .unwrap(),
         2
     );
     match store
-        .cas_update("intentions", "i1", 1, &json!({"v": "stale"}))
+        .cas_update("cares", "i1", 1, &json!({"v": "stale"}))
         .unwrap_err()
     {
         ArcError::Conflict {
@@ -124,12 +122,12 @@ fn cas_conflict_is_typed_and_loses_nothing() {
         other => panic!("{other}"),
     }
     assert_eq!(
-        store.get_record("intentions", "i1").unwrap().unwrap().body,
+        store.get_record("cares", "i1").unwrap().unwrap().body,
         json!({"v": 1})
     );
     assert!(matches!(
         store
-            .cas_update("intentions", "nope", 1, &json!({}))
+            .cas_update("cares", "nope", 1, &json!({}))
             .unwrap_err(),
         ArcError::NotFound { .. }
     ));
@@ -168,13 +166,7 @@ fn typed_layers_round_trip_each_kind() {
         .unwrap();
     assert_eq!(lane, "inner,outward");
 
-    let handles = [
-        s.cares(),
-        s.intentions(),
-        s.commitments(),
-        s.habits(),
-        s.scheduled_tasks(),
-    ];
+    let handles = [s.cares(), s.habits(), s.scheduled_tasks()];
     for h in &handles {
         assert_eq!(h.put("a", &item("one")).unwrap(), 1);
         assert_eq!(h.update("a", 1, &item("two")).unwrap(), 2);
@@ -193,7 +185,7 @@ fn typed_layers_round_trip_each_kind() {
     // Same id across kinds stays separate.
     assert_eq!(s.list("cares").unwrap().len(), 1);
     assert_eq!(s.list("habits").unwrap().len(), 1);
-    assert!(TYPED_KINDS.contains(&"commitments"));
+    assert!(TYPED_KINDS.contains(&"obligations/inner"));
 }
 
 #[test]
@@ -431,4 +423,60 @@ fn open_and_write_wait_for_active_writer_and_rollback_to_wal_transition() {
         .query_row("PRAGMA journal_mode", [], |r| r.get(0))
         .unwrap();
     assert_eq!(mode.to_ascii_lowercase(), "wal");
+}
+
+#[test]
+fn an_intention_is_stored_as_a_promise_and_one_that_lapsed_is_open_again() {
+    let b = bundle();
+    let s = store_in(b.path());
+    let refused = s.put_record("intentions", "i", &json!({})).unwrap_err();
+    assert!(
+        refused.to_string().contains("obligations/inner"),
+        "{refused}"
+    );
+    let db = Connection::open(bundle_db_path(b.path())).unwrap();
+    for (table, id, status) in [
+        ("intentions", "int-a", "lapsed"),
+        ("intentions", "int-b", "done"),
+        ("commitments", "com-c", "active"),
+    ] {
+        db.execute(
+            &format!("INSERT INTO {table} (id, body, generation) VALUES (?1, ?2, 1)"),
+            [id, &json!({"content": id, "status": status}).to_string()],
+        )
+        .unwrap();
+    }
+    assert_eq!(s.fold_old_promises().unwrap(), 3);
+    assert_eq!(s.fold_old_promises().unwrap(), 0);
+    let open = |id| {
+        let record = s.get_record(KIND_OBLIGATIONS_INNER, id).unwrap().unwrap();
+        ouro_arc::lifecycle_open(KIND_OBLIGATIONS_INNER, &record.body)
+    };
+    assert_eq!(
+        ["int-a", "int-b", "com-c"].map(open),
+        [Some(true), Some(false), Some(true)]
+    );
+}
+
+#[test]
+fn a_rebuild_reads_an_old_intention_file_as_a_promise_unless_the_promise_is_there_too() {
+    let b = bundle();
+    let write = |rel: &str, status: &str| {
+        let path = b.path().join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, json!({"status": status}).to_string()).unwrap();
+    };
+    write("arc/intentions/only.json", "lapsed");
+    write("arc/intentions/both.json", "open");
+    write("arc/obligations/inner/both.json", "moot");
+    let s = store_in(b.path());
+    ouro_arc::rebuild_from_snapshots(b.path(), &s).unwrap();
+    let status = |id| {
+        let record = s.get_record(KIND_OBLIGATIONS_INNER, id).unwrap().unwrap();
+        record.body["status"].clone()
+    };
+    assert_eq!(
+        (status("only"), status("both")),
+        (json!("lapsed"), json!("moot"))
+    );
 }

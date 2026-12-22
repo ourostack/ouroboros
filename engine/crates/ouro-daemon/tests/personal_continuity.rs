@@ -1,13 +1,13 @@
 //! Personal continuity while awake: exact friend resolution, promise tracking and episodic
 //! recall, end to end through the memory tools, the friend context and daemon turns.
 
-use ouro_arc::{ArcStore, KIND_CARES, KIND_INTENTIONS, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER};
+use ouro_arc::{ArcStore, KIND_CARES, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
     CancelToken, Clock, ManualClock, ModelError, ModelExecutor, ModelRequest, ModelStream,
     ToolCall, ToolContext, ToolExecutor, Trust,
 };
-use ouro_daemon::friend_context::{build_friend_context, build_turn_continuity_context};
+use ouro_daemon::friend_context::build_friend_context;
 use ouro_daemon::{
     Daemon, DaemonTurnRunner, MAX_FRIEND_CONTEXT_CHARS, MemoryTools, SyntheticModel, TurnRequest,
 };
@@ -141,7 +141,13 @@ impl Harness {
     }
 
     fn context(&self, friend_id: &str) -> String {
-        build_friend_context(&self.root, Some(&self.store), friend_id, None).unwrap_or_default()
+        build_friend_context(
+            &self.root,
+            Some(&self.store),
+            friend_id,
+            MAX_FRIEND_CONTEXT_CHARS,
+        )
+        .unwrap_or_default()
     }
 }
 
@@ -155,7 +161,7 @@ fn hit_cites(result: &Value) -> Vec<String> {
 }
 
 #[test]
-fn open_promises_lead_the_friend_context_and_notes_are_never_injected() {
+fn friend_context_leaves_promises_to_the_board_and_never_injects_notes() {
     let dir = tempfile::tempdir().unwrap();
     let h = Harness::new(dir.path());
     friend(
@@ -198,39 +204,13 @@ fn open_promises_lead_the_friend_context_and_notes_are_never_injected() {
     );
 
     let ctx = h.context("friend-jordan");
-    assert!(ctx.chars().count() <= MAX_FRIEND_CONTEXT_CHARS, "{ctx}");
-    let at = |needle: &str| {
-        ctx.find(needle)
-            .unwrap_or_else(|| panic!("missing `{needle}` in:\n{ctx}"))
-    };
-    assert!(at("open_items (3, soonest due first):") < at(&soon));
-    assert!(at(&soon) < at(&later), "soonest due first:\n{ctx}");
-    assert!(at(&later) < at(&undated), "undated last:\n{ctx}");
+    for cite in [&later, &soon, &undated] {
+        assert!(!ctx.contains(cite.as_str()), "{ctx}");
+    }
+    assert_eq!(ctx.lines().count(), 1, "{ctx}");
     for injected in ["preferences:", "notes:", "Jordan's week", "verbose profile"] {
         assert!(!ctx.contains(injected), "`{injected}` injected:\n{ctx}");
     }
-    assert!(ctx.contains(
-        "- [obligation] Send Jordan the flight confirmation (due: 2026-12-12) [obligation:"
-    ));
-
-    let continuity = |max_chars: usize| {
-        let out =
-            build_turn_continuity_context(&h.root, Some(&h.store), "friend-jordan", NOW, max_chars)
-                .unwrap();
-        assert!(out.chars().count() <= max_chars, "{out}");
-        out
-    };
-
-    // On the turn, with a clock: the promise due within two days, then a pointer to the two
-    // due later (the undated one is due 14 days after it was made), and nothing else.
-    let shown = continuity(MAX_FRIEND_CONTEXT_CHARS);
-    assert!(shown.contains(soon.as_str()), "{shown}");
-    for cite in [&later, &undated] {
-        assert!(!shown.contains(cite.as_str()), "{shown}");
-    }
-    let pointer = "- 2 more open, 2 not due yet: recall_memory with friend `friend-jordan` and status `open` lists them";
-    assert!(shown.ends_with(pointer), "{shown}");
-    assert_eq!(shown.lines().count(), 4, "{shown}");
 }
 
 #[test]
@@ -381,7 +361,7 @@ fn closed_promises_and_concerns_never_resurface_as_open() {
     );
     h.ok(
         "track_promise",
-        json!({"action": "close", "outcome": "unknown", "id": "[inner-obligation:check-deploy status=pending]"}),
+        json!({"action": "close", "outcome": "unknown", "note": "no log", "id": "[inner-obligation:check-deploy status=pending]"}),
     );
     for (id, outcome) in [("close-lane", "not_kept"), ("check-deploy", "unknown")] {
         let rec = h
@@ -432,14 +412,13 @@ fn closed_promises_and_concerns_never_resurface_as_open() {
         json!({"label": "Jordan's knee recovery", "status": "resolved", "relatedFriendIds": ["friend-jordan"]}),
     );
     put(
-        KIND_INTENTIONS,
+        KIND_OBLIGATIONS_INNER,
         "int-dismissed",
         json!({"content": "Ask Jordan about the old project", "status": "dismissed", "relatedFriendId": "friend-jordan"}),
     );
 
     let ctx = h.context("friend-jordan");
-    assert!(ctx.contains("open_items (1, soonest due first):"), "{ctx}");
-    assert!(ctx.contains("Share the kayak photos"), "{ctx}");
+    assert!(!ctx.contains("open_items"), "{ctx}");
     for closed in [
         "flight confirmation",
         "Friday dinner",
@@ -485,14 +464,14 @@ fn shared_first_names_never_leak_another_friends_context() {
     let h = Harness::new(dir.path());
     let put = |kind: &str, id: &str, body: Value| h.store.put_record(kind, id, &body).unwrap();
     put(
-        KIND_OBLIGATIONS,
+        KIND_CARES,
         "ambiguous",
-        json!({"person": "Sam", "content": "Return the borrowed ladder", "status": "pending"}),
+        json!({"person": "Sam", "label": "Return the borrowed ladder", "status": "pending"}),
     );
     put(
-        KIND_OBLIGATIONS,
+        KIND_CARES,
         "park-deck",
-        json!({"friendId": "sam-park", "content": "Send the pitch deck", "status": "pending"}),
+        json!({"friendId": "sam-park", "label": "Send the pitch deck", "status": "pending"}),
     );
     put(
         KIND_CARES,
@@ -528,15 +507,9 @@ fn shared_first_names_never_leak_another_friends_context() {
     }
 
     // A bare first name or a display name is never an identity.
-    assert!(build_friend_context(&h.root, Some(&h.store), "Sam", Some("Sam")).is_none());
+    assert!(build_friend_context(&h.root, Some(&h.store), "Sam", 2_000).is_none());
     assert!(
-        build_friend_context(
-            &h.root,
-            Some(&h.store),
-            "imessage:+15550000000",
-            Some("Sam Lee")
-        )
-        .is_none()
+        build_friend_context(&h.root, Some(&h.store), "imessage:+15550000000", 2_000).is_none()
     );
 
     // Tools refuse the ambiguous name and say which ids to pass.
@@ -565,7 +538,7 @@ fn shared_first_names_never_leak_another_friends_context() {
     let recalled = h.ok("recall_memory", json!({"friend": "Sam Park"}));
     let cites = hit_cites(&recalled);
     assert!(
-        cites.contains(&"[obligation:park-deck status=pending]".to_string()),
+        cites.contains(&"[care:park-deck status=pending]".to_string()),
         "{cites:?}"
     );
     assert!(
@@ -632,11 +605,10 @@ fn episodes_are_recalled_on_request_with_provenance_and_never_injected() {
     );
 
     // Episodes are recalled on request, never injected into the friend's context.
-    let ctx = build_turn_continuity_context(
+    let ctx = build_friend_context(
         &h.root,
         Some(&h.store),
         "friend-jordan",
-        NOW,
         MAX_FRIEND_CONTEXT_CHARS,
     );
     for cite in [&kayak, &thanksgiving, &cutover, &lee_kayak] {
@@ -807,9 +779,9 @@ fn daemon_turns_route_the_tools_and_carry_open_promises_until_closed() {
 
     let volatile = ari_turn("did you send the confirmation?");
     assert!(
-        volatile.contains(&format!(
-            "- [obligation] Send Jordan the flight confirmation (due: 2026-12-12) {cite}"
-        )),
+        volatile.contains(
+            "- promise due 2026-12-12, nothing is set to keep it: Send Jordan the flight confirmation ["
+        ),
         "{volatile}"
     );
 

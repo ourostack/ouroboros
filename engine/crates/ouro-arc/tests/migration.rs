@@ -377,16 +377,6 @@ fn populate(s: &ArcStore, reverse: bool) {
             s.cares().put("care-9", &json!({"title": "C"})).unwrap();
         }),
         Box::new(|s| {
-            s.intentions()
-                .put("int-9", &json!({"title": "N", "status": "open"}))
-                .unwrap();
-        }),
-        Box::new(|s| {
-            s.commitments()
-                .put("com-1", &json!({"title": "M"}))
-                .unwrap();
-        }),
-        Box::new(|s| {
             s.habits().put("hab-1", &json!({"cron": "daily"})).unwrap();
         }),
         Box::new(|s| {
