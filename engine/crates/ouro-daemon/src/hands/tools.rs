@@ -278,7 +278,7 @@ impl DaemonTools {
         let steering = self
             .steering
             .as_ref()
-            .ok_or_else(|| harness_gap("this session has no steering"))?;
+            .ok_or_else(|| harness_gap("this process can't reach other sessions"))?;
         let store = self
             .store
             .as_ref()
@@ -294,7 +294,7 @@ impl DaemonTools {
             || crate::session_history_path(&self.bundle_root, &session).is_file();
         if !known {
             return Err(format!(
-                "no session `{session}` has run; the now board and peek_session name the ones that have"
+                "no session `{session}` has run; call peek_session without a session to see the ones that have"
             ));
         }
         let (tap, record) = self.recorder().note(&session, &ctx.session_id, guidance);
@@ -306,10 +306,12 @@ impl DaemonTools {
                 .steer(self.host().as_ref(), &session, &tap, self.clock.now_ms())
                 .is_ok();
         Ok(json!({
-            "steered": true,
-            "session": session,
-            "seen": if running { "before its running turn's next step" } else { "at the start of its next turn" },
-            "note": "as guidance from you; nobody in the chat sees it",
+            "steered": session,
+            "seen": if running {
+                "before its running turn's next step; nobody in the chat sees it"
+            } else {
+                "when it next runs; nobody in the chat sees it"
+            },
         })
         .to_string())
     }
@@ -394,21 +396,6 @@ impl DaemonTools {
             .store
             .as_ref()
             .ok_or_else(|| harness_gap("the store is not open"))?;
-        let mark = |key: &str| -> Result<Option<Mark>, String> {
-            let Some(raw) = input[key].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-                return Ok(None);
-            };
-            if let Ok(at) = ouro_arc::parse_iso8601_utc_ms(raw) {
-                return Ok(Some(Mark::at(at)));
-            }
-            let found = store.mark_of(raw).map_err(|e| e.to_string())?;
-            found.map(Some).ok_or_else(|| {
-                format!(
-                    "`{key}` is `{raw}`, which is neither a time like 2026-12-22T00:13:00Z nor the \
-                     id of a message here"
-                )
-            })
-        };
         let session = input["session"]
             .as_str()
             .map(str::trim)
@@ -416,6 +403,33 @@ impl DaemonTools {
             .map(|s| {
                 crate::recorded_session_id(&self.bundle_root, s).unwrap_or_else(|| s.to_string())
             });
+        let mark = |key: &str| -> Result<Option<Mark>, String> {
+            let raw = match &input[key] {
+                Value::Null => return Ok(None),
+                Value::String(raw) => raw.trim(),
+                other => return Err(format!("`{key}` must be a string, not {other}")),
+            };
+            if let Ok(at) = ouro_arc::parse_iso8601_utc_ms(raw) {
+                return Ok(Some(Mark::at(at)));
+            }
+            let named = store
+                .moments_named(raw, session.as_deref())
+                .map_err(|e| e.to_string())?;
+            match &named[..] {
+                [m] => Ok(Some(Mark {
+                    at_ms: m.at_ms,
+                    key: m.key.clone(),
+                })),
+                [] => Err(format!(
+                    "`{key}` is `{raw}`, which is neither a time like 2026-12-22T00:13:00Z nor the \
+                     id of a message here"
+                )),
+                _ => Err(format!(
+                    "`{key}` is `{raw}`, an id {} messages share; name the `session` too",
+                    named.len()
+                )),
+            }
+        };
         let limit = input["limit"].as_u64().unwrap_or(PEEK_DEFAULT).max(1);
         let mut moments = store
             .timeline(&Span {

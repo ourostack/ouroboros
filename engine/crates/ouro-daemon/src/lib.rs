@@ -3418,7 +3418,8 @@ impl Daemon {
         req.lane = lane;
         req.trust = trust;
         req.transport = Some("subagent".into());
-        let evidence = self.turn_evidence(&req);
+        // A sub-agent works on its parent's task; the parent's turn carries the board.
+        let evidence = self.turn_evidence(&req, false);
         let cfg = self.subagent_turn_config(&req, &model_name, &evidence);
         let allowed_tools: Vec<String> = shared
             .base_tools
@@ -4040,7 +4041,7 @@ impl Daemon {
     /// its record id ([`friend_context::build_turn_continuity_context`]). Nothing is added for a turn with no
     /// bound friend or when nothing is known about them. It rides on the turn's user message,
     /// never in `system`.
-    fn turn_evidence(&self, req: &TurnRequest) -> String {
+    fn turn_evidence(&self, req: &TurnRequest, board: bool) -> String {
         let mut evidence = self.volatile_context(req);
         let opened_arc;
         let arc_ref = match self.state.get() {
@@ -4072,11 +4073,7 @@ impl Daemon {
         if let Some(text) = self.social_picture(req) {
             push_line(&mut evidence, &self.redactor.redact(&text));
         }
-        // A sub-agent works on its parent's task; the parent's turn carries the board.
-        if !req.inner_habit()
-            && req.transport.as_deref() != Some("subagent")
-            && let Some(arc) = arc_ref
-        {
+        if board && let Some(arc) = arc_ref {
             let session = self.canonical_session(&req.session);
             let view = self.view(req, arc, &session);
             for text in proprioception::inner::shared_now(&view, None, self.clock.now_ms()) {
@@ -4105,7 +4102,6 @@ impl Daemon {
                 .filter(|s| !s.is_empty()),
             trust: req.trust,
             hours: self.bundle().agent.context.now_board_hours,
-            per_chat: self.bundle().agent.context.now_board_per_chat,
         }
     }
 
@@ -4607,7 +4603,7 @@ impl Daemon {
         {
             return Ok(report(key, "completed", ouro_core::SILENT_REPLY));
         }
-        let mut evidence = self.turn_evidence(req);
+        let mut evidence = self.turn_evidence(req, !req.inner_habit());
         let inner_model = req.inner_habit().then_some(model);
         let rest = Arc::new(rest::Rest::new(
             self,
@@ -4749,9 +4745,11 @@ impl Daemon {
             &rng,
         );
         let mut checkpoint = |history: &[Message]| {
-            self.checkpoint_history(&req.session, &stored(looped.saved(history)), &history_gen)
+            self.checkpoint_history(&req.session, &stored(looped.saved(history)), &history_gen);
+            self.view(req, &shared.arc, &req.session)
+                .saved(self.clock.now_ms());
         };
-        let mut news = || self.news(req, &shared.arc);
+        let mut news = || Vec::from_iter(self.news(req, &shared.arc));
         let observer = TurnObserver {
             // Reborrowed so the observer's lifetime can be the local checkpoint's.
             on_delta: on_delta.map(|cb| -> &mut dyn FnMut(&str) { cb }),
@@ -4767,6 +4765,8 @@ impl Daemon {
         let saved = stored(looped.saved(&history));
         let new_gen = self.save_history_cas(&req.session, &saved, history_gen.get())?;
         history_gen.set(new_gen);
+        self.view(req, &shared.arc, &req.session)
+            .saved(self.clock.now_ms());
         if !req.clean_context {
             // A clean turn's prompt left the stored history out, so it measures none of it.
             self.save_measured_prompt_tokens(&req.session, looped.measured_prompt_tokens());
@@ -5104,7 +5104,8 @@ impl Daemon {
             Ok(hooks) => Arc::new(hooks),
             Err(err) => return early_err(err),
         };
-        let mut evidence = self.turn_evidence(req);
+        // The turn goes on under the board it started with; what came since is its news.
+        let mut evidence = self.turn_evidence(req, false);
         let rest = Arc::new(rest::Rest::new(
             self,
             shared.arc.clone(),
@@ -5166,6 +5167,8 @@ impl Daemon {
             match self.save_history_fenced(shared, &req.session, &saved, history_gen.get(), fence) {
                 Ok(new_gen) => {
                     history_gen.set(new_gen);
+                    self.view(req, &shared.arc, &req.session)
+                        .saved(self.clock.now_ms());
                     Ok(())
                 }
                 Err(error) => {
@@ -5185,7 +5188,13 @@ impl Daemon {
                 }
             }
         };
-        let mut news = || self.news(req, &shared.arc);
+        // Not steering, which would skip the call that was just approved.
+        let mut waiting = outbound_record::waiting_guidance(self.bundle().root(), &req.session);
+        let mut news = || {
+            let mut news = std::mem::take(&mut waiting);
+            news.extend(self.news(req, &shared.arc));
+            news
+        };
         let observer = TurnObserver {
             news: Some(&mut news),
             ..TurnObserver::default()

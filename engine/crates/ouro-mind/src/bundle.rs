@@ -105,9 +105,6 @@ pub struct ContextSettings {
     pub max_tokens: Option<usize>,
     /// `nowBoardHours`: how far back the now board reads the other sessions.
     pub now_board_hours: u64,
-    /// `nowBoardPerChat`: how many of a chat's newest messages the board shows whole. It counts
-    /// the rest and names where to read them.
-    pub now_board_per_chat: u64,
 }
 
 impl Default for ContextSettings {
@@ -116,7 +113,6 @@ impl Default for ContextSettings {
             context_margin: crate::budget::DEFAULT_CONTEXT_MARGIN,
             max_tokens: None,
             now_board_hours: 3,
-            now_board_per_chat: 3,
         }
     }
 }
@@ -501,8 +497,6 @@ const CONTEXT_KEYS: &[&str] = &[
     "context_margin",
     "nowBoardHours",
     "now_board_hours",
-    "nowBoardPerChat",
-    "now_board_per_chat",
 ];
 
 fn is_read_top_level(key: &str) -> bool {
@@ -597,35 +591,26 @@ fn parse_context(root: &Map<String, Value>, diags: &mut Vec<Diagnostic>) -> Cont
             }
         },
     };
-    let mut whole = |keys: [&str; 2], default: u64| {
-        match first_key(ctx, &keys) {
-        None => default,
+    let now_board_hours = match first_key(ctx, &["nowBoardHours", "now_board_hours"]) {
+        None => defaults.now_board_hours,
         Some(value) => value.as_u64().unwrap_or_else(|| {
-            let key = keys[0];
+            let default = defaults.now_board_hours;
             diags.push(Diagnostic::new(
                 Severity::Warning,
                 codes::CONTEXT_SETTINGS_INVALID,
-                format!("context.{key} must be a whole number (got {value}); {default} is used meanwhile"),
+                format!(
+                    "context.nowBoardHours must be a whole number of hours (got {value}); {default} is used meanwhile"
+                ),
                 RepairActor::AgentRunnable,
-                format!("Set `context.{key}` in agent.json to a whole number, or remove it."),
+                "Set `context.nowBoardHours` in agent.json to a whole number of hours, or remove it.",
             ));
             default
         }),
-    }
     };
-    let now_board_hours = whole(
-        ["nowBoardHours", "now_board_hours"],
-        defaults.now_board_hours,
-    );
-    let now_board_per_chat = whole(
-        ["nowBoardPerChat", "now_board_per_chat"],
-        defaults.now_board_per_chat,
-    );
     ContextSettings {
         context_margin,
         max_tokens,
         now_board_hours,
-        now_board_per_chat,
     }
 }
 

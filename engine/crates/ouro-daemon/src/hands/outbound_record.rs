@@ -439,18 +439,12 @@ pub(crate) fn has_pending_records(bundle_root: &Path, session: &str) -> Result<b
     Ok(false)
 }
 
-/// Appends every record waiting for `session` to its authoritative SQLite history, oldest first,
-/// and returns their delivery ids. A record whose guidance the history already holds (a running
-/// turn took it) is done without a second copy. The caller must hold the session's lock. While the history
-/// ends in a tool call still waiting for its result OR ANY unresolved approval checkpoint exists
-/// in SQLite for `session`, the records keep waiting untouched, because resuming that approval
-/// needs the turn boundary and history generation to stay intact. A record file that can't be
-/// read is set aside as `.unreadable`.
-pub(crate) fn drain_pending_with_store(
+/// The records waiting for `session`, oldest first. A file that can't be read is set aside as
+/// `.unreadable`.
+fn load_pending(
     bundle_root: &Path,
-    arc: &ArcStore,
     session: &str,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<(PathBuf, PendingRecord)>, String> {
     let dir = pending_dir(bundle_root, session);
     let entries = match std::fs::read_dir(&dir) {
         Ok(entries) => entries,
@@ -474,10 +468,35 @@ pub(crate) fn drain_pending_with_store(
             }
         }
     }
+    pending.sort_by(|a, b| (a.1.sent_at_ms, &a.0).cmp(&(b.1.sent_at_ms, &b.0)));
+    Ok(pending)
+}
+
+/// Guidance waiting for `session`, for a turn that goes on from an approval: the history takes no
+/// record until that approval is settled.
+pub(crate) fn waiting_guidance(bundle_root: &Path, session: &str) -> Vec<String> {
+    load_pending(bundle_root, session)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(_, record)| record.guidance)
+        .collect()
+}
+
+/// Appends every record waiting for `session` to its authoritative SQLite history, oldest first,
+/// and returns their delivery ids. A record whose guidance the history already holds (a running
+/// turn took it) is done without a second copy. The caller must hold the session's lock. While the history
+/// ends in a tool call still waiting for its result OR ANY unresolved approval checkpoint exists
+/// in SQLite for `session`, the records keep waiting untouched, because resuming that approval
+/// needs the turn boundary and history generation to stay intact.
+pub(crate) fn drain_pending_with_store(
+    bundle_root: &Path,
+    arc: &ArcStore,
+    session: &str,
+) -> Result<Vec<String>, String> {
+    let pending = load_pending(bundle_root, session)?;
     if pending.is_empty() {
         return Ok(Vec::new());
     }
-    pending.sort_by(|a, b| (a.1.sent_at_ms, &a.0).cmp(&(b.1.sent_at_ms, &b.0)));
     let history_path = session_history_path(bundle_root, session);
     const MAX_CAS_RETRIES: usize = 8;
     let mut committed = false;

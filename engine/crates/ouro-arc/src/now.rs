@@ -5,7 +5,7 @@
 use crate::error::Result;
 use crate::store::ArcStore;
 use crate::util::to_i64;
-use rusqlite::params;
+use rusqlite::{ToSql, params};
 use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,13 +76,20 @@ pub struct RunningInbound {
     pub started_ms: u64,
 }
 
-const TIMELINE_SQL: &str = "\
+/// Transports where a reply in a thread stays in the chat's one session. Everywhere else a thread
+/// is its own session, `<transport>:<conversation>#<thread>`.
+pub const UNIFIED_THREAD_TRANSPORTS: &[&str] = &["imessage"];
+
+/// Every moment in the span `?1` (session) `?2`-`?5` (since, until) `?6` (own); `?8` is
+/// [`UNIFIED_THREAD_TRANSPORTS`] as JSON.
+const MOMENTS_SQL: &str = "\
 WITH moments AS (
   SELECT j.action AS kind, j.idempotency_key AS key,
-         json_extract(j.receipt, '$.external_message_id') AS message_id,
-         coalesce(json_extract(p.payload, '$.transport') || ':'
-                  || json_extract(p.payload, '$.conversation_id'),
-                  json_extract(j.receipt, '$.session')) AS session,
+         CAST(json_extract(j.receipt, '$.external_message_id') AS TEXT) AS message_id,
+         json_extract(j.receipt, '$.session') AS named,
+         json_extract(p.payload, '$.transport') AS transport,
+         json_extract(p.payload, '$.conversation_id') AS conv,
+         json_extract(p.payload, '$.thread_id') AS thread,
          NULL AS sender,
          coalesce(json_extract(p.payload, '$.text'), json_extract(j.receipt, '$.reason')) AS text,
          json_array_length(p.payload, '$.attachments') AS files,
@@ -91,10 +98,12 @@ WITH moments AS (
   WHERE j.action IN ('sense.outbound', 'rest') AND j.status = 'receipt'
     AND coalesce(j.resolved_at_ms, j.attempted_at_ms) BETWEEN ?2 AND ?4
   UNION ALL
-  SELECT 'received', idempotency_key, json_extract(payload, '$.params.transport_meta.message_id'),
-         coalesce(json_extract(payload, '$.session'),
-                  coalesce(json_extract(payload, '$.params.transport'), transport) || ':'
-                  || json_extract(payload, '$.params.conversation_id')),
+  SELECT 'received', idempotency_key,
+         CAST(json_extract(payload, '$.params.transport_meta.message_id') AS TEXT),
+         json_extract(payload, '$.session'),
+         coalesce(json_extract(payload, '$.params.transport'), transport),
+         json_extract(payload, '$.params.conversation_id'),
+         json_extract(payload, '$.params.thread_id'),
          json_extract(payload, '$.params.sender_external_id'),
          coalesce((SELECT group_concat(json_extract(b.value, '$.text'), ' ')
                    FROM json_each(payload, '$.params.content_blocks') b
@@ -102,23 +111,20 @@ WITH moments AS (
                   json_extract(payload, '$.message')),
          json_array_length(payload, '$.params.attachments'), received_at_ms
   FROM inbound_journal WHERE NOT ?6 AND received_at_ms BETWEEN ?2 AND ?4
+), placed AS (
+  SELECT *, coalesce(named, transport || ':' || conv || CASE
+    WHEN thread IS NULL OR transport IN (SELECT value FROM json_each(?8)) THEN ''
+    ELSE '#' || thread END) AS session
+  FROM moments
+), spanned AS (
+  SELECT kind, key, message_id, session, sender,
+         coalesce(nullif(trim(text), ''), '[' || files || ' attached]') AS said, at
+  FROM placed
+  WHERE session IS NOT NULL AND (?1 IS NULL OR session = ?1)
+    AND (nullif(trim(text), '') IS NOT NULL OR files > 0)
+    AND (at, key) >= (?2, ?3) AND (at, key) < (?4, ?5)
 )
-SELECT kind, key, message_id, session, sender,
-       coalesce(nullif(trim(text), ''), '[' || files || ' attached]') AS said, at
-FROM moments
-WHERE session IS NOT NULL AND (?1 IS NULL OR session = ?1)
-  AND (nullif(trim(text), '') IS NOT NULL OR files > 0)
-  AND (at, key) >= (?2, ?3) AND (at, key) < (?4, ?5)
-ORDER BY at DESC, key DESC LIMIT ?7";
-
-const MARK_SQL: &str = "\
-SELECT at, key FROM (
-  SELECT coalesce(resolved_at_ms, attempted_at_ms) AS at, idempotency_key AS key FROM side_effect_journal
-  WHERE idempotency_key = ?1 OR json_extract(receipt, '$.external_message_id') = ?1
-  UNION ALL
-  SELECT received_at_ms, idempotency_key FROM inbound_journal
-  WHERE idempotency_key = ?1 OR json_extract(payload, '$.params.transport_meta.message_id') = ?1
-) ORDER BY at LIMIT 1";
+";
 
 const RUNNING_SQL: &str = "\
 SELECT i.transport, i.payload, t.last_started_ms
@@ -135,17 +141,40 @@ ORDER BY seq DESC LIMIT 1";
 impl ArcStore {
     /// What `span` covers, newest first.
     pub fn timeline(&self, span: &Span<'_>) -> Result<Vec<Moment>> {
+        // SQLite reads a negative limit as none.
+        let limit = span
+            .limit
+            .map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX));
+        self.moments(
+            span,
+            "SELECT * FROM spanned ORDER BY at DESC, key DESC LIMIT ?7",
+            &limit,
+        )
+    }
+
+    /// The moments with message id or journal key `id`, in `session` or in any. Some transports
+    /// number each chat's messages from one, so an id alone can name several.
+    pub fn moments_named(&self, id: &str, session: Option<&str>) -> Result<Vec<Moment>> {
+        let span = Span {
+            session,
+            ..Span::default()
+        };
+        self.moments(
+            &span,
+            "SELECT * FROM spanned WHERE key = ?7 OR message_id = ?7",
+            &id,
+        )
+    }
+
+    fn moments(&self, span: &Span<'_>, tail: &str, arg: &dyn ToSql) -> Result<Vec<Moment>> {
         let since = span.since.clone().unwrap_or_else(|| Mark::at(0));
         let until = span
             .until
             .clone()
             .unwrap_or_else(|| Mark::at(i64::MAX as u64));
-        // SQLite reads a negative limit as none.
-        let limit = span
-            .limit
-            .map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX));
+        let unified = serde_json::json!(UNIFIED_THREAD_TRANSPORTS).to_string();
         self.read_transaction(|tx| {
-            let mut stmt = tx.conn().prepare(TIMELINE_SQL)?;
+            let mut stmt = tx.conn().prepare(&format!("{MOMENTS_SQL}{tail}"))?;
             let rows = stmt.query_map(
                 params![
                     span.session,
@@ -154,7 +183,8 @@ impl ArcStore {
                     to_i64(until.at_ms, "until")?,
                     until.key,
                     span.own,
-                    limit
+                    arg,
+                    unified
                 ],
                 |r| {
                     Ok(Moment {
@@ -173,21 +203,6 @@ impl ArcStore {
                 },
             )?;
             Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
-        })
-    }
-
-    /// Where the message or journal key `id` sits in the timeline.
-    pub fn mark_of(&self, id: &str) -> Result<Option<Mark>> {
-        self.read_transaction(|tx| {
-            let mut stmt = tx.conn().prepare(MARK_SQL)?;
-            let mut rows = stmt.query(params![id])?;
-            Ok(match rows.next()? {
-                Some(row) => Some(Mark {
-                    at_ms: u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0),
-                    key: row.get(1)?,
-                }),
-                None => None,
-            })
         })
     }
 

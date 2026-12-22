@@ -1829,11 +1829,22 @@ impl HabitRunner for LiveHabitRunner {
         };
 
         // What other sessions told this one while it was idle.
-        crate::outbound_record::drain_pending_with_store(
+        if let Err(error) = crate::outbound_record::drain_pending_with_store(
             self.bundle.root(),
             &self.store,
             &session,
-        )?;
+        ) {
+            self.sink.emit(
+                TelemetryEvent::new(
+                    "daemon",
+                    "outbound_record_failed",
+                    Level::Warn,
+                    self.clock.now_ms(),
+                )
+                .attr("session_id", session.as_str())
+                .attr("error", error),
+            );
+        }
         let hist_path = self.history_path(&session);
         let loaded = load_session_history_authoritative(&self.store, &session, &hist_path)?;
         let mut history: Vec<Message> = loaded.messages;
@@ -1896,7 +1907,6 @@ impl HabitRunner for LiveHabitRunner {
             friend_id: None,
             trust,
             hours: self.bundle.agent.context.now_board_hours,
-            per_chat: self.bundle.agent.context.now_board_per_chat,
         };
         for text in crate::proprioception::inner::shared_now(
             &view,
@@ -1975,8 +1985,8 @@ impl HabitRunner for LiveHabitRunner {
             }
         };
         let mut news = || {
-            view.news(self.clock.now_ms())
-                .map(|text| self.redactor.redact(&text))
+            let news = view.news(self.clock.now_ms());
+            Vec::from_iter(news.map(|text| self.redactor.redact(&text)))
         };
         let observer = TurnObserver {
             on_delta: None,

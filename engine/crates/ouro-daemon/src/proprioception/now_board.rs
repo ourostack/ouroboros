@@ -37,8 +37,6 @@ pub(crate) struct View<'a> {
     pub trust: Trust,
     /// How far back to read (`context.nowBoardHours`).
     pub hours: u64,
-    /// How many of a chat's newest moments its board shows whole (`context.nowBoardPerChat`).
-    pub per_chat: u64,
 }
 
 impl View<'_> {
@@ -99,9 +97,24 @@ impl View<'_> {
         self.said(now_ms, false).0.render_news()
     }
 
+    /// The turn's history is saved, so what [`Self::board`] and [`Self::news`] showed is read.
+    pub(crate) fn saved(&self, now_ms: u64) {
+        self.steering.saved(&self.reader(), now_ms);
+    }
+
+    /// Whose reading this is. A turn that got the gist hasn't read the words whole.
+    fn reader(&self) -> String {
+        let gist = if self.gist() { " (gist)" } else { "" };
+        format!("{}{gist}", self.session)
+    }
+
+    fn gist(&self) -> bool {
+        self.trust < Trust::Family
+    }
+
     /// The sends and rests this session has not seen, newest first, and the sessions sent to.
-    /// At a turn's `start`, a chat's older moments are counted, not quoted, and its last send is
-    /// there even when it has been seen.
+    /// At a turn's `start`, each chat's last send is there even when it has been seen, and a
+    /// session with nothing read yet gets each chat's newest and a count of the older ones.
     fn said(&self, now_ms: u64, start: bool) -> (NowBoard, Vec<String>) {
         let since = now_ms.saturating_sub(self.hours.saturating_mul(60 * 60 * 1000));
         let mut moments = self
@@ -112,23 +125,29 @@ impl View<'_> {
                 ..Span::default()
             })
             .unwrap_or_default();
-        moments.retain(|m| m.session != self.session && sender_of(&m.key) != Some(self.session));
-        let unseen = self.steering.look(self.session, &moments, since);
+        moments.retain(|m| {
+            m.session != self.session
+                && sender_of(&m.key) != Some(self.session)
+                // A rest that gives no reason says nothing.
+                && !(m.kind == MomentKind::Rested && ouro_core::is_silent_reply(&m.text))
+        });
+        let (unseen, first) = self.steering.look(&self.reader(), &moments, since, start);
         let labels = Labels::new(self.arc, self.bundle_root);
         let mut board = NowBoard {
             hours: self.hours,
-            gist: self.trust < Trust::Family,
+            gist: self.gist(),
             ..NowBoard::default()
         };
-        let per_chat = if start { self.per_chat } else { u64::MAX };
-        // Per chat: how many moments came by, whether one was a send, how many were only counted.
-        let mut chats: BTreeMap<String, (u64, bool, usize)> = BTreeMap::new();
+        // Per chat: its newest moment, whether a send came by, and how many were only counted.
+        let mut chats: BTreeMap<String, (String, bool, usize)> = BTreeMap::new();
         for m in moments {
             let ago_ms = now_ms.saturating_sub(m.at_ms);
-            let (nth, sent, counted) = chats.entry(m.session.clone()).or_default();
+            let newest = !chats.contains_key(&m.session);
+            let (_, sent, counted) = chats
+                .entry(m.session.clone())
+                .or_insert_with(|| (m.key.clone(), false, 0));
             let new = unseen.contains(&m.key);
-            let whole = new && *nth < per_chat;
-            *nth += 1;
+            let whole = new && (newest || !(start && first));
             let last_send = m.kind == MomentKind::Sent && !std::mem::replace(sent, true) && start;
             if m.kind == MomentKind::Sent && (whole || last_send) {
                 board.sent.push(Sent {
@@ -150,9 +169,10 @@ impl View<'_> {
         board.earlier = chats
             .iter()
             .filter(|(_, (_, _, counted))| *counted > 0)
-            .map(|(session, (_, _, count))| Earlier {
+            .map(|(session, (newest, _, count))| Earlier {
                 chat: labels.session(session),
                 session: session.clone(),
+                until: newest.clone(),
                 count: *count,
             })
             .collect();
@@ -261,7 +281,13 @@ fn session_of(transport: &str, payload: &Value) -> Option<String> {
     }
     let conv = payload["params"]["conversation_id"].as_str()?;
     let transport = payload["params"]["transport"].as_str().unwrap_or(transport);
-    Some(format!("{transport}:{conv}"))
+    let thread = payload["params"]["thread_id"]
+        .as_str()
+        .filter(|_| !ouro_arc::UNIFIED_THREAD_TRANSPORTS.contains(&transport));
+    Some(match thread {
+        Some(thread) => format!("{transport}:{conv}#{thread}"),
+        None => format!("{transport}:{conv}"),
+    })
 }
 
 /// What a running turn was asked: the message's text, or its prompt's first line.

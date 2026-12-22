@@ -139,7 +139,7 @@ pub struct TurnDeps<'a> {
 
 type OnDelta<'a> = &'a mut dyn FnMut(&str);
 type OnStep<'a> = &'a mut dyn FnMut(&[Message]);
-type News<'a> = &'a mut dyn FnMut() -> Option<String>;
+type News<'a> = &'a mut dyn FnMut() -> Vec<String>;
 
 /// Optional callbacks into a running turn; all default to none.
 #[derive(Default)]
@@ -5553,8 +5553,12 @@ fn deliver_steering(
     observer: &mut TurnObserver<'_>,
 ) -> bool {
     let guidance = deps.cancel.take_steering();
-    let news = observer.news.as_deref_mut().and_then(|news| news());
-    if guidance.is_empty() && news.is_none() {
+    let news = observer
+        .news
+        .as_deref_mut()
+        .map(|news| news())
+        .unwrap_or_default();
+    if guidance.is_empty() && news.is_empty() {
         return false;
     }
     let count = guidance.len();

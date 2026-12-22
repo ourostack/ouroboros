@@ -267,17 +267,15 @@ fn an_invalid_context_margin_falls_back_to_the_default_with_an_error() {
 #[test]
 fn the_now_board_reads_what_the_agent_sets() {
     let mut a = agent_json();
-    a["context"] = json!({"nowBoardHours": 12, "nowBoardPerChat": 40});
+    a["context"] = json!({"nowBoardHours": 12});
     let (_d, b) = bundle_with(a);
-    let ctx = &b.agent.context;
-    assert_eq!((ctx.now_board_hours, ctx.now_board_per_chat), (12, 40));
+    assert_eq!(b.agent.context.now_board_hours, 12);
 
     let mut a = agent_json();
-    a["context"] = json!({"nowBoardHours": "all day", "nowBoardPerChat": -1});
+    a["context"] = json!({"nowBoardHours": "all day"});
     let (_d, b) = bundle_with(a);
     assert!(b.diagnostic(codes::CONTEXT_SETTINGS_INVALID).is_some());
-    let ctx = &b.agent.context;
-    assert_eq!((ctx.now_board_hours, ctx.now_board_per_chat), (3, 3));
+    assert_eq!(b.agent.context.now_board_hours, 3);
 }
 
 #[test]

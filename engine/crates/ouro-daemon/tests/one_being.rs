@@ -798,8 +798,9 @@ fn guidance_for_an_idle_session_is_there_when_its_next_turn_starts() {
         "steer_session",
         json!({"session": "a2a:peer", "guidance": "I already sent the joint text"}),
     );
-    assert_eq!(out["steered"], true, "{out}");
-    assert_eq!(out["seen"], "at the start of its next turn");
+    assert_eq!(out["steered"], "a2a:peer", "{out}");
+    let seen = out["seen"].as_str().unwrap();
+    assert!(seen.starts_with("when it next runs"), "{out}");
     for _ in 0..2 {
         let model = Recording(Mutex::new(Vec::new()));
         d.run_turn(&TurnRequest::new("a2a:peer", "so?"), &model)
@@ -894,23 +895,120 @@ fn a_first_look_quotes_each_chats_newest_and_says_where_the_rest_are() {
         turn_context(&model.0.lock().unwrap()[0])
     };
     let first = look("one");
-    for i in 6..9 {
-        assert!(first.contains(&format!("\"send {i}\"")), "{first}");
-    }
-    assert!(!first.contains("\"send 5\""), "{first}");
+    assert!(
+        first.contains("\"send 8\"") && !first.contains("\"send 7\""),
+        "{first}"
+    );
     let rest = format!(
-        "- 6 earlier in imessage:{GROUP}: peek_session {{\"session\": \"imessage:{GROUP}\"}}"
+        "- 8 earlier in imessage:{GROUP}: peek_session {{\"session\": \"imessage:{GROUP}\", \"until\": \"notice:n:8\"}}"
     );
     assert!(first.contains(&rest), "{first}");
 
+    delivered(&d, "notice:n:10", GROUP, "send 10");
+    delivered(&d, "notice:n:11", GROUP, "send 11");
     let second = look("two");
     assert!(
-        second.contains("\"send 8\""),
-        "the chat's last send stays: {second}"
+        second.contains("\"send 10\"") && second.contains("\"send 11\""),
+        "a later look quotes everything new: {second}"
     );
     assert!(
-        !second.contains("send 7") && !second.contains("earlier in"),
+        !second.contains("send 8") && !second.contains("earlier in"),
         "{second}"
+    );
+    let third = look("three");
+    assert!(
+        third.contains("\"send 11\"") && !third.contains("send 10"),
+        "the chat's last send stays: {third}"
+    );
+}
+
+/// A Telegram message, whose ids are numbers counted per chat, in a topic when `thread` names one.
+fn telegram(d: &Daemon, conv: &str, id: u64, thread: Option<&str>, text: &str) {
+    let payload = json!({"params": {
+        "conversation_id": conv, "transport": "telegram", "sender_external_id": "7",
+        "thread_id": thread, "content_blocks": [{"kind": "text", "text": text}],
+        "transport_meta": {"message_id": id},
+    }});
+    let key = format!("telegram:{conv}:{id}");
+    let event = InboundEvent {
+        transport: "telegram",
+        idempotency_key: &key,
+        payload: &payload,
+    };
+    d.arc_store()
+        .unwrap()
+        .record_inbound(&event, d.clock().now_ms())
+        .unwrap();
+}
+
+#[test]
+fn peek_reads_numbered_ids_and_keeps_a_threads_session_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let d = Daemon::open(&root)
+        .unwrap()
+        .with_clock(Arc::new(ManualClock::new(T1430)));
+    telegram(&d, "one", 41, None, "in one");
+    telegram(&d, "two", 41, None, "in two");
+    telegram(&d, "two", 42, Some("9"), "in a topic");
+    let peek = |input| call(&d, "cli", "peek_session", input);
+    let topic = peek(json!({"session": "telegram:two#9"}));
+    assert_eq!(topic["newest_first"][0]["text"], "in a topic", "{topic}");
+    assert_eq!(topic["newest_first"][0]["id"], "42");
+    let chat = peek(json!({"session": "telegram:two", "since": "41"}));
+    assert_eq!(chat["newest_first"].as_array().unwrap().len(), 1, "{chat}");
+    assert_eq!(chat["newest_first"][0]["text"], "in two");
+    let shared = peek(json!({"since": "41"})).to_string();
+    assert!(shared.contains("an id 2 messages share"), "{shared}");
+    let number = peek(json!({"since": 41})).to_string();
+    assert!(number.contains("must be a string"), "{number}");
+}
+
+/// A model that is down.
+struct Down(Mutex<Vec<ModelRequest>>);
+
+impl ModelExecutor for Down {
+    fn complete(&self, req: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        self.0.lock().unwrap().push(req.clone());
+        Err(ModelError::InvalidRequest("down".into()))
+    }
+}
+
+#[test]
+fn only_a_turn_that_was_saved_whole_has_read_the_board() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    let req = |trust| {
+        clock.advance(1);
+        let mut req = TurnRequest::new("mcp:worker", "hi");
+        req.trust = trust;
+        req
+    };
+    d.run_turn(&req(Trust::Family), &SyntheticModel).unwrap();
+    let long = |n: u32| format!("send {n} {}", "x".repeat(300));
+    delivered(&d, "notice:1", GROUP, &long(1));
+    delivered(&d, "notice:2", GROUP, &long(2));
+
+    let down = Down(Mutex::new(Vec::new()));
+    d.run_turn(&req(Trust::Family), &down).unwrap_err();
+    assert!(turn_context(&down.0.lock().unwrap()[0]).contains(&long(1)));
+    // Someone else's turn in the session gets the gist, which isn't a reading either.
+    let friend = Recording(Mutex::new(Vec::new()));
+    d.run_turn(&req(Trust::Friend), &friend).unwrap();
+    let gist = turn_context(&friend.0.lock().unwrap()[0]);
+    assert!(
+        !gist.contains(&long(2)) && !gist.contains("peek_session"),
+        "{gist}"
+    );
+
+    let model = Recording(Mutex::new(Vec::new()));
+    d.run_turn(&req(Trust::Family), &model).unwrap();
+    let board = turn_context(&model.0.lock().unwrap()[0]);
+    assert!(
+        board.contains(&long(1)) && board.contains(&long(2)),
+        "{board}"
     );
 }
 

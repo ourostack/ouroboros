@@ -66,6 +66,8 @@ pub struct Earlier {
     pub chat: String,
     /// The session `peek_session` takes.
     pub session: String,
+    /// The journal key they are all before.
+    pub until: String,
     pub count: usize,
 }
 
@@ -101,8 +103,14 @@ impl NowBoard {
         }
         let mut out = vec![format!(
             "now (your other sessions, last {}h; you are one being, so keep what they promised and \
-             don't repeat or contradict them; peek_session reads any other window):",
-            self.hours
+             don't repeat or contradict them{}):",
+            self.hours,
+            // Below Family trust the tool would refuse.
+            if self.gist {
+                ""
+            } else {
+                "; peek_session reads any other window"
+            }
         )];
         for w in &self.working {
             let mut line = format!(
@@ -121,24 +129,27 @@ impl NowBoard {
         }
         out.extend(self.said());
         for e in &self.earlier {
-            out.push(format!(
-                "- {} earlier in {}: peek_session {{\"session\": \"{}\"}}",
-                e.count,
-                clean(&e.chat),
-                clean(&e.session)
-            ));
+            let mut line = format!("- {} earlier in {}", e.count, clean(&e.chat));
+            if !self.gist {
+                line.push_str(&format!(
+                    ": peek_session {{\"session\": \"{}\", \"until\": \"{}\"}}",
+                    clean(&e.session),
+                    clean(&e.until)
+                ));
+            }
+            out.push(line);
         }
         for d in &self.due {
             let when = if d.overdue { "overdue since" } else { "due" };
             out.push(format!(
                 "- promise {when} {}: {} [{}]",
                 d.day,
-                clean(&d.title),
+                self.quote(&d.title),
                 clean(&d.id)
             ));
         }
         for h in &self.held {
-            let titles: Vec<String> = h.titles.iter().map(|t| clean(t)).collect();
+            let titles: Vec<String> = h.titles.iter().map(|t| self.quote(t)).collect();
             let who = clean(&h.person);
             let when = if h.up {
                 format!("going out now that {who} is back")

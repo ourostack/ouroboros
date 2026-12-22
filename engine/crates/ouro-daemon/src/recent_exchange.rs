@@ -140,6 +140,10 @@ fn plain_messages(
                 ContentBlock::Text { text, .. } => Some(text.as_str()),
                 _ => None,
             })
+            .filter(|text| {
+                !text.starts_with(ouro_mind::now::NEWS_PREFIX)
+                    && !text.starts_with(crate::outbound_record::NOTE_PREFIX)
+            })
             .collect();
         let words = text.join(" ");
         let text = one_line(if m.role == Role::User {
@@ -183,9 +187,7 @@ fn plain_messages(
 /// Owed messages arrive quoted before the new message. They are listed separately from
 /// the journal and must never be attributed to the person who just spoke.
 fn spoken(text: &str) -> &str {
-    if text.starts_with("[harness: recovery]")
-        || text.starts_with(crate::outbound_record::NOTE_PREFIX)
-    {
+    if text.starts_with("[harness: recovery]") {
         return "";
     }
     if text.starts_with("[harness: owed]") {

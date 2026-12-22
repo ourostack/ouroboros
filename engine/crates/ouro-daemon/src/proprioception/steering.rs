@@ -17,9 +17,19 @@ pub struct Steering {
     own: Mutex<HashMap<String, OwnTurn>>,
     sense_host: Arc<Mutex<Option<Host>>>,
     sink: Arc<LedgerSink>,
-    /// What each session has read of the others: journal keys, and when each happened. Kept in
-    /// memory: after a restart a session reads the board's window once more.
-    seen: Mutex<HashMap<String, HashMap<String, u64>>>,
+    /// What each session has read of the others. Kept in memory: after a restart a session reads
+    /// the board's window once more.
+    read: Mutex<HashMap<String, Read>>,
+}
+
+/// Journal keys, and when each happened.
+#[derive(Default)]
+struct Read {
+    /// When a turn that looked was last saved; 0 before one was.
+    saved_ms: u64,
+    saved: HashMap<String, u64>,
+    /// Shown to the running turn, which isn't saved yet: a turn that fails showed nothing.
+    shown: HashMap<String, u64>,
 }
 
 impl Steering {
@@ -28,24 +38,45 @@ impl Steering {
             own: Mutex::new(HashMap::new()),
             sense_host,
             sink,
-            seen: Mutex::new(HashMap::new()),
+            read: Mutex::new(HashMap::new()),
         }
     }
 
-    /// Marks `moments` read by `session` and returns the keys it had not read. Forgets what
-    /// happened before `since_ms`, which no board reads any more.
-    pub(crate) fn look(&self, session: &str, moments: &[Moment], since_ms: u64) -> HashSet<String> {
-        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
-        seen.retain(|_, read| {
-            read.retain(|_, at| *at >= since_ms);
-            !read.is_empty()
+    /// Shows `moments` to `session`'s turn, which `starts` or is running, and returns the keys the
+    /// session had not read, and whether it had read nothing since `since_ms`, where the board's
+    /// window begins.
+    pub(crate) fn look(
+        &self,
+        session: &str,
+        moments: &[Moment],
+        since_ms: u64,
+        starts: bool,
+    ) -> (HashSet<String>, bool) {
+        let mut sessions = self.read.lock().unwrap_or_else(PoisonError::into_inner);
+        sessions.retain(|_, read| {
+            read.saved.retain(|_, at| *at >= since_ms);
+            read.shown.retain(|_, at| *at >= since_ms);
+            read.saved_ms >= since_ms || !read.shown.is_empty()
         });
-        let read = seen.entry(session.to_string()).or_default();
-        moments
+        let read = sessions.entry(session.to_string()).or_default();
+        if starts {
+            read.shown.clear();
+        }
+        let unseen = moments
             .iter()
-            .filter(|m| read.insert(m.key.clone(), m.at_ms).is_none())
+            .filter(|m| !read.saved.contains_key(&m.key))
+            .filter(|m| read.shown.insert(m.key.clone(), m.at_ms).is_none())
             .map(|m| m.key.clone())
-            .collect()
+            .collect();
+        (unseen, read.saved_ms < since_ms || read.saved_ms == 0)
+    }
+
+    /// The history that holds what `session`'s turn was shown is saved: it has read it.
+    pub(crate) fn saved(&self, session: &str, now_ms: u64) {
+        let mut sessions = self.read.lock().unwrap_or_else(PoisonError::into_inner);
+        let read = sessions.entry(session.to_string()).or_default();
+        read.saved_ms = now_ms;
+        read.saved.extend(std::mem::take(&mut read.shown));
     }
 
     pub(crate) fn own(&self) -> MutexGuard<'_, HashMap<String, OwnTurn>> {
