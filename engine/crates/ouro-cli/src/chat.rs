@@ -3224,15 +3224,6 @@ mod tests {
         }
     }
 
-    /// A port nothing listens on, so a live client aimed at it fails fast.
-    fn dead_client() -> ControlClient {
-        let addr = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
-        ControlClient::new(format!("http://{addr}"), "unused")
-    }
-
     #[test]
     fn non_tty_piped_chat_handles_all_slash_commands_and_turns() {
         let dir = tempfile::tempdir().unwrap();
@@ -3375,10 +3366,12 @@ should-not-run
         long_history(&daemon, "live-chat");
         let before =
             std::fs::read_to_string(root.join("state/sessions/live-chat.history.json")).unwrap();
+        // No listener can take port zero while chat checks for approvals on exit.
+        let addr = "127.0.0.1:0";
         let backend = ChatBackend::Live {
             daemon: &daemon,
-            client: dead_client(),
-            addr: "127.0.0.1:9".into(),
+            client: ControlClient::new(format!("http://{addr}"), "unused"),
+            addr: addr.into(),
         };
         let summary = chat(&backend, "live-chat", "/model\n/effort\n/tools\n");
         let text = summary.text();
@@ -3386,7 +3379,7 @@ should-not-run
         assert!(text.contains("model: synthetic/synthetic-1"), "{text}");
         assert!(
             text.contains(
-                "tools: the daemon runs this agent's tools and does not list them over its Control API yet (daemon at 127.0.0.1:9)"
+                "tools: the daemon runs this agent's tools and does not list them over its Control API yet (daemon at 127.0.0.1:0)"
             ),
             "{text}"
         );
