@@ -17,6 +17,7 @@ This harness is built for the agent inhabiting it. Two principles guide everythi
 3. Build what is left well, the basics people use daily among it, for the person and for agents, with a result that says what it did.
 4. Write how fresh people or fresh agents doing a real job will prove it, and rerun them after each small change.
 5. Before you show a scope or design, follow the [`the-bar` skill](.agents/skills/the-bar/SKILL.md): a fresh agent that didn't write it checks every item against these steps, and you fix what it finds.
+6. Never write a page's own layout: start from [Ouro UI's start](https://ui.ouroboros.bot/docs/installing/#start-a-new-app), whose page brings its column, margins and type, and give it your brand through tokens. Before you open a pull request, run [Ouro check](https://ui.ouroboros.bot/docs/guardrails/#the-screen-check) on every page you touched, at a phone's sizes first, and fix what it finds instead of waiving it.
 <!-- /ouro-ui:bar -->
 
 ## The Copilot app's sessions are Shepherd's
