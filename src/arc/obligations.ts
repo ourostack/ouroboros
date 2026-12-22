@@ -66,8 +66,11 @@ export function readObligation(agentRoot: string, obligationId: string): Obligat
   return readJsonFile<Obligation>(obligationsDir(agentRoot), obligationId)
 }
 
+// The v2 daemon closes a promise with its outcome as the status.
+const CLOSED_STATUSES: readonly string[] = ["fulfilled", "kept", "not_kept", "moot", "unknown"]
+
 export function isOpenObligationStatus(status: ObligationStatus): boolean {
-  return status !== "fulfilled"
+  return !CLOSED_STATUSES.includes(status)
 }
 
 export function isOpenObligation(obligation: Obligation): boolean {

@@ -245,6 +245,14 @@ describe("obligations store", () => {
       expect(pending[0].content).toBe("pending two")
     })
 
+    it("reads a promise the v2 daemon closed with its outcome as closed", () => {
+      for (const outcome of ["kept", "not_kept", "moot", "unknown"]) {
+        const ob = createObligation(tmpDir, { origin: sampleOrigin, content: outcome })
+        advanceObligation(tmpDir, ob.id, { status: outcome as "fulfilled" })
+      }
+      expect(readPendingObligations(tmpDir)).toEqual([])
+    })
+
     it("keeps investigating obligations in the active set", () => {
       const ob = createObligation(tmpDir, { origin: sampleOrigin, content: "debug the loop" })
       advanceObligation(tmpDir, ob.id, {
