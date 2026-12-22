@@ -1,0 +1,1 @@
+- Removed `ouro-v2 lease`, `lease join` and `lease move`, and the lease that let one of several machines run an agent at a time. It worked like a lock between machines: if the machine holding it stalled, the others had to wait for it to expire. No agent had turned it on. An agent runs on one machine again, as before.

@@ -115,22 +115,6 @@ ouro-v2 down --bundle ~/AgentBundles/<agent>.ouro --json
 
 `ouro-v2 up` detaches by default (spawning `ouro-v2 up --foreground` — on Windows via PowerShell `Start-Process`) and starts the loopback Control API plus the in-process habit scheduler. `ouro-v2` does not yet ship a built-in OS service installer; pass `--foreground` to supervise it under `launchd`, `systemd`, a container runtime, or Windows Task Scheduler / a service wrapper. On native Windows today, `SenseSocketServer` for out-of-process sense plugins is Unix sockets only, CLI keychain writes require a vault backend or `--credential-file`/`--credential-stdin`, and confined sandbox profiles require the container backend.
 
-### Run one agent on several machines
-
-An agent can have standbys. One machine runs it at a time and is the only one that writes its state; if that machine goes down, a standby takes over within minutes with a copy at most a few minutes old, and hands back once the home machine is up and in sync. On the machine that should become a standby:
-
-```bash
-ouro-v2 lease join --agent me --from mac-mini   # copy the bundle, check it can run here, enroll, stand by
-ouro-v2 lease --agent me                        # who runs it, how level each copy is, what each can't serve
-ouro-v2 lease move studio --agent me            # move it by hand
-```
-
-- **What it needs:** ssh both ways without a password, git access to the bundle's `origin` from every machine, this build on both, and the agent's vault or provider sign-in on the standby. `join` checks each one and says what is missing.
-- **Which machine runs it:** `ouro-v2 up --foreground`, which launchd keeps running on every machine, asks for the lease before it opens the bundle. The lease is the ref `refs/ouro/lease` on the bundle's git remote, moved only by compare-and-swap. A standby has no daemon, so no sense, habit or write happens there.
-- **Settings** are in `agent.json` under `presence`: `machines` (home first; the order is the preference), `takeoverSeconds` (180) and `handbackSeconds` (300). A machine's `cannot` names the senses, MCP servers and other work it can't do, with the reason: they are off while it runs the agent, and the agent is told.
-- **What can go wrong:** a machine that can't reach the git remote keeps running the agent if it already was, so an outage there takes nothing down. If it can't reach any standby either, a standby may take over while it still runs, until it sees the lease again. What it had that the others lack is kept in `state/superseded/` when it comes back.
-- **Stopping it for good:** `ouro-v2 down` on the machine that runs it only moves it: a standby takes over three minutes later. Stop it on the standbys first.
-
 ### Run via distroless container
 
 ```bash

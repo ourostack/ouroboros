@@ -20,7 +20,6 @@ mod doctor_infra;
 mod doctor_report;
 mod doctor_tell;
 mod launchd_check;
-mod lease;
 mod memory_cli;
 mod serve;
 mod serve_v1;
@@ -49,7 +48,6 @@ use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -280,8 +278,6 @@ const COMMANDS: &[Command] = &[
             "credential_required",
             "provider_unsupported",
             "control_api_error",
-            "lease_unavailable",
-            "standby",
         ],
         example: "ouro-v2 up --bundle ~/AgentBundles/me.ouro --synthetic --json",
     },
@@ -796,54 +792,6 @@ const COMMANDS: &[Command] = &[
             "live_database",
         ],
         example: "ouro-v2 backup verify ouro-20261214T103000.123Z.db --json",
-    },
-    Command {
-        name: "lease",
-        aliases: &[],
-        summary: "Show which machine runs the agent, how level each standby's copy is and what each machine can't serve",
-        effect: AxEffect::Private,
-        read_only: true,
-        protocol: false,
-        args: &[],
-        flags: &[BUNDLE, AGENT],
-        refusals: &["agent_not_found", "bundle_unreadable", "lease_unavailable"],
-        example: "ouro-v2 lease --agent me --json",
-    },
-    Command {
-        name: "lease join",
-        aliases: &[],
-        summary: "Make this machine a standby for an agent that runs on another one: copies its bundle here, checks that it could run here, adds this machine to presence.machines and keeps it standing by under launchd",
-        effect: AxEffect::Private,
-        read_only: false,
-        protocol: false,
-        args: &[],
-        flags: &[
-            Flag::str_req("agent", "Agent name; its bundle is ~/AgentBundles/<name>.ouro on both machines"),
-            Flag::str_req("from", "The machine the agent runs on now, as ssh reaches it"),
-            Flag::str_opt("as", "This machine's name, as the other one reaches it over ssh (default: its short hostname)"),
-            Flag::str_opt("cannot", "Senses, MCP servers and other work this machine can't do for the agent, each with its reason: \"teams=no Teams sign-in here; github=no work account\""),
-            Flag::bool_opt("no-service", "Leave out the launchd job; run `up --foreground` under your own service manager"),
-        ],
-        refusals: &["join_failed"],
-        example: "ouro-v2 lease join --agent me --from mac-mini --json",
-    },
-    Command {
-        name: "lease move",
-        aliases: &[],
-        summary: "Move the agent to another of its machines: it finishes its turns, hands over its last state and starts there",
-        effect: AxEffect::Private,
-        read_only: false,
-        protocol: false,
-        args: &[Arg {
-            name: "machine",
-            description: "The machine's name or id, as `ouro-v2 lease` shows it",
-            required: true,
-            rest: false,
-            listed_by: Some("lease"),
-        }],
-        flags: &[BUNDLE, AGENT],
-        refusals: &["agent_not_found", "bundle_unreadable", "lease_unavailable"],
-        example: "ouro-v2 lease move studio --agent me --json",
     },
     Command {
         name: "update",
@@ -1895,17 +1843,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
                 };
             }
         };
-        let lost = lease::watch(&root);
-        let mut moving = None;
         while !server.is_stopped() {
-            // Another machine holds the lease now: finish the turns under way, then stop.
-            let finish = lost.load(Ordering::SeqCst);
-            if finish > 0
-                && (moving.get_or_insert_with(Instant::now).elapsed().as_secs() > finish
-                    || daemon.active_turns(sense_host.as_deref()).is_empty())
-            {
-                break;
-            }
             std::thread::sleep(Duration::from_millis(50));
             let _ = daemon.flush_snapshots_if_due();
         }
@@ -3158,11 +3096,6 @@ fn execute(
         return result;
     }
 
-    // Joining brings the bundle here, so there may be none yet.
-    if p.command == "lease join" {
-        return lease::join(p, stdin);
-    }
-
     // A backup is checked anywhere, before it is restored: no bundle needed.
     if p.command == "backup verify" {
         return backup_cli::verify(p);
@@ -3182,9 +3115,6 @@ fn execute(
         }
         Err(Err(usage)) => return Err(usage),
     };
-    if let Some(answer) = lease::before(p, &bundle_dir, stdin) {
-        return Ok(answer);
-    }
     let daemon = match Daemon::open(&bundle_dir) {
         Ok(d) => d,
         Err(e) => {

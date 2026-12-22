@@ -53,12 +53,6 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: 
         }
         data["peers"] = peers;
     }
-    if let Some(standbys) = crate::lease::standbys(daemon.bundle().root()) {
-        if !standbys_line(&standbys).ok {
-            data["ok"] = json!(false);
-        }
-        data["standbys"] = standbys;
-    }
     let status = crate::live_client_for(daemon.bundle().root())
         .and_then(|(_, c)| crate::live_status(&c).ok().or_else(|| c.health().ok()));
     let github: crate::doctor_build::Github = &crate::doctor_build::gh_api;
@@ -217,38 +211,6 @@ fn peers_line(peers: &Value) -> Line {
     )
 }
 
-/// The `standbys` line, for an agent that may run on several machines: red when none of the
-/// others could take over now.
-fn standbys_line(standbys: &Value) -> Line {
-    let empty = Vec::new();
-    let list = standbys.as_array().unwrap_or(&empty);
-    let ready: Vec<String> = list
-        .iter()
-        .filter(|s| s["ready"] == json!(true))
-        .map(|s| text(&s["name"]))
-        .collect();
-    if ready.is_empty() {
-        let names: Vec<String> = list.iter().map(|s| text(&s["name"])).collect();
-        return Line {
-            area: "standbys".into(),
-            ok: false,
-            says: format!(
-                "no machine could take over now: {} has no recent copy of this agent's state",
-                names.join(", ")
-            ),
-            fix: Some("`ouro-v2 lease` says what is in the way on each machine".into()),
-            actor: Some("agent-runnable".into()),
-        };
-    }
-    Line::green(
-        "standbys",
-        format!(
-            "{} would take over if this machine goes down",
-            ready.join(", ")
-        ),
-    )
-}
-
 fn text(v: &Value) -> String {
     v.as_str().unwrap_or_default().to_string()
 }
@@ -361,9 +323,6 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
 
     if data["peers"].is_object() {
         out.push(peers_line(&data["peers"]));
-    }
-    if data["standbys"].is_array() {
-        out.push(standbys_line(&data["standbys"]));
     }
 
     // A send with no receipt is already red on its sense's line; one problem, one red line.
@@ -659,21 +618,6 @@ mod tests {
         let printed = render("butler", &lines(&d));
         assert_eq!(printed[0], "butler: all green");
         assert_eq!(printed[3], "  bundle  green  loads cleanly");
-    }
-
-    #[test]
-    fn the_standbys_line_is_red_when_no_machine_could_take_over() {
-        let with = |ready: bool| {
-            let mut d = data();
-            d["standbys"] = json!([{"name": "studio", "ready": ready}]);
-            lines(&d)
-                .into_iter()
-                .find(|l| l.area == "standbys")
-                .unwrap()
-        };
-        assert!(with(true).ok);
-        let none = with(false);
-        assert!(!none.ok && none.says.contains("studio"), "{}", none.says);
     }
 
     #[test]
