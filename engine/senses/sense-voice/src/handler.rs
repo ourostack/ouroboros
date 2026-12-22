@@ -679,10 +679,13 @@ fn without_code(text: &str) -> String {
     let mut said = Vec::new();
     let mut in_code = false;
     for line in text.lines() {
-        if line.starts_with("```") {
+        let fence = line.strip_prefix("```");
+        if fence.is_some_and(|rest| !rest.contains('`')) {
             in_code = !in_code;
             if in_code {
-                said.push("There's code here that I won't read aloud.");
+                said.push(
+                    "There's code here that I won't read aloud. Read it before you act on it.",
+                );
             }
         } else if !in_code {
             said.push(line);
@@ -837,8 +840,9 @@ mod tests {
     fn code_is_not_read_aloud() {
         assert_eq!(
             without_code("Run `shell`\n\n```\n{\"command\":\"ls\"}\n```\nReply 1 to Approve"),
-            "Run `shell`\n\nThere's code here that I won't read aloud.\nReply 1 to Approve"
+            "Run `shell`\n\nThere's code here that I won't read aloud. Read it before you act on it.\nReply 1 to Approve"
         );
-        assert_eq!(without_code("Hello"), "Hello");
+        let inline = "```npm test``` passes now\nShip it";
+        assert_eq!(without_code(inline), inline);
     }
 }
