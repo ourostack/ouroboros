@@ -134,7 +134,7 @@ export function appSessionsSenseStatus(enabled: boolean, agentRoot: string, now:
  * `oversize-idle`, `memory-pressure` and `finished` are archives the size watch and retirement made before Shepherd took
  * them over, kept so the digest can still show them; `handed-off` is a session whose successor took over. `note` says where it left off.
  */
-export interface ArchiveLogEntry { id: string; name: string; at: string; reason: "handed-off" | "finished" | "owner-asked" | "oversize-idle" | "memory-pressure"; note?: string }
+export interface ArchiveLogEntry { id: string; name: string; at: string; reason: "handed-off" | "finished" | "owner-asked" | "oversize-idle" | "memory-pressure" | "requested"; note?: string }
 const archiveLogFile = (agentRoot: string): string => path.join(appSessionsStateDir(agentRoot), "archive-log.json")
 
 export function readArchiveLog(agentRoot: string): ArchiveLogEntry[] {

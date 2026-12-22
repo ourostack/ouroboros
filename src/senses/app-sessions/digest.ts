@@ -25,6 +25,7 @@ const WORKING_LISTED = 8
 const NAME_MAX = 60
 const ARCHIVE_REASONS: Record<ArchiveLogEntry["reason"], string> = {
   "owner-asked": "you asked",
+  requested: "archived by the agent",
   "handed-off": "handed off to a successor",
   finished: "finished: idle a day after its coordinator went",
   "oversize-idle": "over the size limit and idle 30 min after the hand-off ask",

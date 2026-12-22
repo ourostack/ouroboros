@@ -151,14 +151,11 @@ describe("each tool runs its Shepherd verb", () => {
     expect(calls().at(-1)).toEqual({ argv: ["plan", "s1", "--json", "--why", "Ouroboros rejects the plan of session s1", "--input", "-"], input: { approved: false } })
   })
 
-  it("archives a session, and logs an archive the owner asked for", async () => {
+  it("archives the named session, preserves its worktree when requested, and records the reason", async () => {
     replies({ session: { body: { id: "s1", name: "Now" } }, archive: { body: { ok: true, session_id: "s1" } } })
-    expect(await call(tools.archiveSessionTool, { session_id: "s1" })).toEqual({ ok: true, session_id: "s1" })
-    expect(calls().at(-1)).toEqual({ argv: ["archive", "s1", "--json", "--why", "Ouroboros archives Now, which it created or which was handed off"] })
-    expect(readArchiveLog(agentRoot)).toEqual([])
-    expect(await call(tools.archiveSessionTool, { session_id: "s1", owner_asked: true })).toEqual({ ok: true, session_id: "s1" })
-    expect(calls().at(-1)).toEqual({ argv: ["archive", "s1", "--json", "--why", "The owner asked Ouroboros to archive Now", "--input", "-"], input: { owner_asked: true } })
-    expect(readArchiveLog(agentRoot)).toEqual([expect.objectContaining({ id: "s1", name: "Now", reason: "owner-asked" })])
+    expect(await call(tools.archiveSessionTool, { session_id: "prefix-1", why: "Work finished", keep_worktree: true })).toEqual({ ok: true, session_id: "s1" })
+    expect(calls().at(-1)).toEqual({ argv: ["archive", "prefix-1", "--json", "--why", "Ouroboros archives Now: Work finished", "--input", "-"], input: { keep_worktree: true } })
+    expect(readArchiveLog(agentRoot)).toEqual([expect.objectContaining({ id: "s1", name: "Now", reason: "requested", note: "Work finished" })])
   })
 
   it("opens, automates, and runs the app's workflows through their verbs", async () => {

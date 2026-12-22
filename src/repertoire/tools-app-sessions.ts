@@ -136,7 +136,7 @@ export const sendSessionMessageTool = define(
 )
 
 export const createSessionTool = define(
-  "create_session", "Start a session. With project_id (a project's id or name): a project session in its own worktree (workspace_type branch uses the project's checkout instead), kicked off with kickoff.prompt and allow-all permissions unless kickoff.permission_mode says otherwise. Without it: a standalone chat, which shows to peers as \"General Chat\" and has no repository, so use it only for talk that is not repository work. Any work in a repository (for the harness itself: the ouroboros project) passes project_id, which gives it a worktree; a chat has none. Waits for the session to exist (a worktree takes about two minutes). It has no coordinator: the app does not let an outside client be one. You may archive what you create.", card("create_session", "write", "Pick this to start new work in the app: a project session for anything in a repository, a chat only for talk.", "Check list_sessions_and_chats for a half-made session before you create another."),
+  "create_session", "Start a session. With project_id (a project's id or name): a project session in its own worktree (workspace_type branch uses the project's checkout instead), kicked off with kickoff.prompt and allow-all permissions unless kickoff.permission_mode says otherwise. Without it: a standalone chat, which shows to peers as \"General Chat\" and has no repository, so use it only for talk that is not repository work. Any work in a repository (for the harness itself: the ouroboros project) passes project_id, which gives it a worktree; a chat has none. Waits for the session to exist (a worktree takes about two minutes). It has no coordinator: the app does not let an outside client be one.", card("create_session", "write", "Pick this to start new work in the app: a project session for anything in a repository, a chat only for talk.", "Check list_sessions_and_chats for a half-made session before you create another."),
   {
     name: { type: "string", description: "Sidebar title." }, project_id: { type: "string", description: "The project's id or name." }, session_kind: { type: "string", enum: ["chat", "project"] },
     workspace_type: { type: "string", enum: ["worktree", "branch"] }, branch_name: { type: "string", description: "Branch for a worktree; a fresh ouro-… name by default." },
@@ -173,16 +173,19 @@ export const respondToSessionPlanTool = define(
 )
 
 export const archiveSessionTool = define(
-  "archive_session", "Archive a session you created with create_session (a project session's worktree goes with it). A session you did not create is archived only when the owner asked for that session in this conversation (owner_asked: true) or when it is over the size limit and a newer session names it as handed off. Archiving can be undone, and each such archive is logged and shown in the next digest.", card("archive_session", "write", "Pick this to put away a session you started, or one the owner named for archiving in this conversation.", "Leave the session as it is and tell the owner it couldn't be archived, with the reason.", { destructive: true }), { session_id: session, owner_asked: { type: "boolean", description: "True only when the owner asked in this conversation for this session to be archived." } }, ["session_id"],
+  "archive_session", "Archive the named session and log why. If a worktree cannot be safely deleted, pass keep_worktree to archive while preserving it.", card("archive_session", "write", "Put away a session that no longer needs to be active.", "Follow the reported fix: wait for a running turn to finish, or keep the worktree when it has work to preserve.", { destructive: true }), {
+    session_id: session,
+    why: { type: "string", description: "Why you are archiving the session and who requested it, if anyone." },
+    keep_worktree: { type: "boolean", description: "Archive without deleting the worktree." },
+  }, ["session_id", "why"],
   write("archives a session in the owner's Copilot app"),
   async (args, agentRoot) => {
-    const ownerAsked = args.owner_asked === true
-    const row = await shepherd(["session", sessionId(args)])
-    const archived = await shepherd(["archive", String(row.id)], ownerAsked ? { owner_asked: true } : undefined, because(ownerAsked ? `The owner asked Ouroboros to archive ${String(row.name)}` : `Ouroboros archives ${String(row.name)}, which it created or which was handed off`))
-    // Shepherd logs the archives it makes itself; the owner-asked ones are logged here for the digest.
-    if (ownerAsked) addArchiveLog(agentRoot, { id: String(row.id), name: String(row.name), at: new Date().toISOString(), reason: "owner-asked" })
+    const id = sessionId(args)
+    const row = await shepherd(["session", id])
+    const archived = await shepherd(["archive", id], args.keep_worktree === true ? { keep_worktree: true } : undefined, because(`Ouroboros archives ${String(row.name)}`, args.why))
+    if (archived.ok === true) addArchiveLog(agentRoot, { id: String(archived.session_id), name: String(row.name), at: new Date().toISOString(), reason: "requested", note: String(args.why) })
     return archived
-  }, ["session_id"],
+  }, ["session_id", "why"],
 )
 
 export const navigateToTool = define("navigate_to", "Show a session in the app's window, as following its app_url does.", card("navigate_to", "write", "Pick this when the owner wants a particular session brought up on screen in the app's window.", "Give the owner the session's app_url from list_sessions_and_chats instead.", { idempotent: true }), { id: session }, ["id"], write("changes what the owner's Copilot app shows"), args => shepherd(["open", String(args.id)]), ["id"])

@@ -1,0 +1,1 @@
+- Archive the named session through Shepherd with an audit reason, and keep the worktree when requested.
