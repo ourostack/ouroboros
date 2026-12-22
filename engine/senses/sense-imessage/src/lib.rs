@@ -15,6 +15,7 @@
 pub mod api;
 pub mod balloon;
 pub mod event;
+pub mod find_my;
 pub mod format;
 pub mod health;
 pub mod outbound;
@@ -53,7 +54,11 @@ pub fn capabilities() -> Capabilities {
         media_upload: true,
         voice_realtime: false,
         composed_ui: false,
-        actions: vec!["channel.react".into(), "channel.edit".into()],
+        actions: vec![
+            "channel.react".into(),
+            "channel.edit".into(),
+            "person.locate".into(),
+        ],
     }
 }
 
