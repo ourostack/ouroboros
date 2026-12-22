@@ -808,7 +808,7 @@ impl BackgroundScheduler {
                 .as_ref()
                 .and_then(|m| m.wake.as_ref())
                 .map_or(0, |w| w.at_ms);
-            let attempt = if target.is_some() {
+            let attempt = if target.is_some() || claimed.task.one_shot {
                 reminder_attempt(arc, &claimed.task.id, wake_ms).unwrap_or_else(|e| {
                     report.errors.push(e);
                     MAX_REMINDER_ATTEMPTS
@@ -1061,11 +1061,20 @@ impl BackgroundScheduler {
                     diagnostic = Some(text.clone());
                 }
                 None | Some(ReminderVerdict::Delivered) => {
-                    if let Err(e) = arc.complete_scheduled_task(
-                        &claimed.task.id,
-                        &claimed.claim_token,
-                        &task_outcome,
-                    ) {
+                    // A task that runs once and tells no one gets the retries a reminder gets.
+                    let again = (task_outcome == "failed" && claimed.task.one_shot)
+                        .then(|| REMINDER_RETRY_BACKOFF_MS.get(attempt as usize - 1))
+                        .flatten()
+                        .map(|wait_ms| finished_ms.saturating_add(*wait_ms));
+                    let (id, claim) = (&claimed.task.id, &claimed.claim_token);
+                    let settled = match again {
+                        Some(at_ms) => arc.retry_scheduled_task(id, claim, at_ms).map(|_| ()),
+                        None => arc
+                            .complete_scheduled_task(id, claim, &task_outcome)
+                            .map(|_| ()),
+                    };
+                    retry_at_ms = again;
+                    if let Err(e) = settled {
                         report.errors.push(e.to_string());
                     }
                 }
