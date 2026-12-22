@@ -1851,6 +1851,7 @@ pub fn build_base_tools_with_credentials(
         jobs_dir,
     ));
     let habit_runner = spec.runtime_info.habit_runner.clone();
+    let agent_name = spec.runtime_info.agent_name.clone();
     let mut daemon_tools =
         DaemonTools::new(spec.bundle_root.to_path_buf(), Arc::clone(&spec.clock))
             .with_redactor(Arc::clone(&spec.redactor))
@@ -1889,9 +1890,10 @@ pub fn build_base_tools_with_credentials(
     if spec.shell_config != ShellConfig::default() {
         shell = shell.with_family_profile(family_shell_profile(&spec.shell_config));
     }
-    let web = WebTools::new();
-    let mut web_search =
-        WebSearchTools::new().with_key_provider(Arc::new(DaemonSearchKeyProvider {
+    let web = WebTools::new().with_agent_name(&agent_name);
+    let mut web_search = WebSearchTools::new()
+        .with_agent_name(&agent_name)
+        .with_key_provider(Arc::new(DaemonSearchKeyProvider {
             credentials: credentials.clone(),
             redactor: spec.redactor,
         }));

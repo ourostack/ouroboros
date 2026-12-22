@@ -10,11 +10,15 @@
 //!   the next one and is named in the response's `notes`.
 //! - Keys come from a [`SearchKeyProvider`]; the daemon reads them from the agent's provider
 //!   credential store (`ouro-v2 auth --provider tavily --credential-stdin`).
+//! - A search of amazon.com reads Amazon's own results page instead, under an `Agent/<name>`
+//!   User-Agent as Amazon's Conditions of Use ask. When Amazon refuses, the answer says so and
+//!   carries the plain search link; no other backend is asked for what Amazon declined to show.
 //! - DuckDuckGo is not used: it answers automated requests with bot challenges.
 
+use crate::amazon::{parse_amazon_results, search_terms as amazon_search_terms};
 use crate::web::{
-    PinnedResolver, decode_html_entities, parse_and_check_url_syntax, read_response_body,
-    remaining_timeout, strip_all_tags, validate_and_resolve,
+    PinnedResolver, agent_user_agent, decode_html_entities, parse_and_check_url_syntax,
+    read_response_body, remaining_timeout, strip_all_tags, validate_and_resolve,
 };
 use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust};
 use serde::{Deserialize, Serialize};
@@ -35,9 +39,9 @@ const MAX_SNIPPET_CHARS: usize = 400;
 
 const BRAVE_SEARCH_ENDPOINT: &str = "https://api.search.brave.com/res/v1/web/search";
 const TAVILY_SEARCH_ENDPOINT: &str = "https://api.tavily.com/search";
+const AMAZON_SEARCH_URL: &str = "https://www.amazon.com/s";
 const WIKIPEDIA_API_ENDPOINT: &str = "https://en.wikipedia.org/w/api.php";
 const WIKIPEDIA_ARTICLE_BASE: &str = "https://en.wikipedia.org/wiki/";
-const API_USER_AGENT: &str = "ouro-agent/2.0 (https://github.com/ourostack/ouroboros)";
 
 pub const ENV_BRAVE_SEARCH_API_KEY: &str = "BRAVE_SEARCH_API_KEY";
 pub const ENV_TAVILY_API_KEY: &str = "TAVILY_API_KEY";
@@ -52,6 +56,7 @@ pub enum SearchBackend {
     Brave,
     Tavily,
     Wikipedia,
+    Amazon,
 }
 
 impl SearchBackend {
@@ -61,6 +66,7 @@ impl SearchBackend {
             Self::Brave => "brave",
             Self::Tavily => "tavily",
             Self::Wikipedia => "wikipedia",
+            Self::Amazon => "amazon",
         }
     }
 }
@@ -291,6 +297,7 @@ pub struct WebSearchTools {
     keys: Arc<dyn SearchKeyProvider>,
     hosted: Option<Arc<dyn HostedSearch>>,
     timeout: Duration,
+    user_agent: String,
     brave_endpoint: String,
     tavily_endpoint: String,
     wikipedia_endpoint: String,
@@ -309,6 +316,7 @@ impl WebSearchTools {
             keys: Arc::new(EnvSearchKeyProvider),
             hosted: None,
             timeout: DEFAULT_SEARCH_TIMEOUT,
+            user_agent: agent_user_agent("ouro"),
             brave_endpoint: BRAVE_SEARCH_ENDPOINT.to_string(),
             tavily_endpoint: TAVILY_SEARCH_ENDPOINT.to_string(),
             wikipedia_endpoint: WIKIPEDIA_API_ENDPOINT.to_string(),
@@ -317,6 +325,12 @@ impl WebSearchTools {
 
     pub fn with_key_provider(mut self, keys: Arc<dyn SearchKeyProvider>) -> Self {
         self.keys = keys;
+        self
+    }
+
+    /// Names the agent in every request's User-Agent.
+    pub fn with_agent_name(mut self, name: &str) -> Self {
+        self.user_agent = agent_user_agent(name);
         self
     }
 
@@ -353,6 +367,9 @@ impl WebSearchTools {
             Some(raw) if !raw.trim().is_empty() => Some(normalize_site_filter(raw)?),
             _ => None,
         };
+        if let Some(terms) = amazon_search_terms(trimmed_query, clean_site.as_deref()) {
+            return self.search_amazon(trimmed_query, &terms, max_results);
+        }
         let effective_query = match clean_site.as_deref() {
             Some(s)
                 if !trimmed_query
@@ -374,6 +391,7 @@ impl WebSearchTools {
         ] {
             let deadline = Instant::now() + self.timeout;
             let attempt = match backend {
+                SearchBackend::Amazon => continue,
                 SearchBackend::Copilot => match &self.hosted {
                     Some(hosted) => hosted
                         .search(&effective_query, max_results)
@@ -439,6 +457,63 @@ impl WebSearchTools {
         })
     }
 
+    fn search_amazon(
+        &self,
+        query: &str,
+        terms: &str,
+        max_results: usize,
+    ) -> Result<WebSearchResponse, String> {
+        let link: String = Url::parse_with_params(AMAZON_SEARCH_URL, [("k", terms)])
+            .map_err(|e| format!("invalid Amazon search URL: {e}"))?
+            .into();
+        let headers = [
+            ("User-Agent", self.user_agent.as_str()),
+            ("Accept", "text/html"),
+            ("Accept-Language", "en-US,en;q=0.9"),
+            ("Accept-Encoding", "identity"),
+        ];
+        let read = self
+            .http
+            .get(&link, &headers, Instant::now() + self.timeout)
+            .and_then(|page| {
+                let html = String::from_utf8_lossy(&page.body);
+                parse_amazon_results(&html, page.truncated, max_results)
+            });
+        let (results, note) = match read {
+            Ok(hits) if hits.is_empty() => (
+                hits,
+                format!(
+                    "amazon: only ads came back, so nothing matches. Try other words, or open {link}"
+                ),
+            ),
+            Ok(hits) => (
+                hits,
+                format!(
+                    "amazon: prices are what a signed-out visitor sees right now, and ads are left out. fetch_url a result for its details. All results: {link}"
+                ),
+            ),
+            Err(e) => (
+                vec![SearchHit {
+                    title: format!("Amazon search: {terms}"),
+                    url: link,
+                    snippet: "Not read. Give the person this link to open themselves.".into(),
+                }],
+                format!(
+                    "amazon: could not read the results ({e}). No products, prices or ratings are known from this search."
+                ),
+            ),
+        };
+        Ok(WebSearchResponse {
+            query: query.to_string(),
+            effective_query: terms.to_string(),
+            site: Some("amazon.com".into()),
+            backend: SearchBackend::Amazon,
+            result_count: results.len(),
+            results,
+            notes: vec![note],
+        })
+    }
+
     fn search_brave(
         &self,
         effective_query: &str,
@@ -453,7 +528,7 @@ impl WebSearchTools {
             .append_pair("q", effective_query)
             .append_pair("count", &count_str);
         let headers = [
-            ("User-Agent", API_USER_AGENT),
+            ("User-Agent", self.user_agent.as_str()),
             ("Accept", "application/json"),
             ("Accept-Encoding", "identity"),
             ("X-Subscription-Token", api_key),
@@ -484,7 +559,7 @@ impl WebSearchTools {
             }
         }
         let headers = [
-            ("User-Agent", API_USER_AGENT),
+            ("User-Agent", self.user_agent.as_str()),
             ("Accept", "application/json"),
         ];
         let resp = self
@@ -510,7 +585,7 @@ impl WebSearchTools {
             .append_pair("format", "json")
             .append_pair("utf8", "1");
         let headers = [
-            ("User-Agent", API_USER_AGENT),
+            ("User-Agent", self.user_agent.as_str()),
             ("Accept", "application/json"),
             ("Accept-Encoding", "identity"),
         ];
@@ -559,7 +634,7 @@ impl ToolExecutor for WebSearchTools {
         vec![
             ToolDescriptor::new(
                 "web_search",
-                "Search the public web. Returns JSON hits (title, url, snippet), the backend that answered and notes on any that failed. It tries GitHub Copilot search, then Brave and Tavily when their keys are stored with `ouro-v2 auth`, then Wikipedia. Optional max_results (default 5, at most 10) and site.",
+                "Search the public web. Returns JSON hits (title, url, snippet), the backend that answered and notes on any that failed. It tries GitHub Copilot search, then Brave and Tavily when their keys are stored with `ouro-v2 auth`, then Wikipedia. With site amazon.com it reads Amazon's own search and gives each product's /dp/ link, price and rating. Optional max_results (default 5, at most 10) and site.",
                 json!({
                     "type": "object",
                     "required": ["query"],
@@ -659,7 +734,7 @@ pub fn normalize_site_filter(raw: &str) -> Result<String, String> {
     Ok(cleaned)
 }
 
-fn clean_text(raw: &str, max_chars: usize) -> String {
+pub(crate) fn clean_text(raw: &str, max_chars: usize) -> String {
     let stripped = strip_all_tags(raw);
     let decoded = decode_html_entities(&stripped);
     let collapsed: String = decoded.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -1339,6 +1414,148 @@ mod tests {
             json!({"query": "rust", "site": "en.wikipedia.org"}),
         ));
         assert_eq!(parsed.backend, SearchBackend::Wikipedia);
+    }
+
+    fn amazon_card(asin: &str, title: &str, inner: &str) -> String {
+        format!(
+            "<div role=\"listitem\" data-asin=\"{asin}\" data-index=\"3\" data-component-type=\"s-search-result\"><h2 aria-label=\"x\"><span>{title}</span></h2>{inner}</div>"
+        )
+    }
+
+    fn amazon_price(asin: &str, price: &str) -> String {
+        format!(
+            "<a href=\"/Some-Name/dp/{asin}/ref=sr_1_1\"><span class=\"a-price\" data-a-size=\"xl\"><span class=\"a-offscreen\">{price}</span></span></a>"
+        )
+    }
+
+    fn html_resp(body: String) -> Result<SearchHttpResponse, String> {
+        Ok(SearchHttpResponse {
+            status: 200,
+            content_type: "text/html".into(),
+            body: body.into_bytes(),
+            truncated: false,
+        })
+    }
+
+    #[test]
+    fn amazon_search_gives_products_without_ads_or_borrowed_prices() {
+        let rated = "<a aria-label=\"4.7 out of 5 stars, rating details\"></a><a aria-label=\"93,551 ratings\"></a>";
+        let page = [
+            amazon_card(
+                "B0AD000001",
+                "An ad",
+                &format!(
+                    "<a class=\"puis-sponsored-label-text\"></a>{}",
+                    amazon_price("B0AD000001", "$1.00")
+                ),
+            ),
+            amazon_card(
+                "B088NRLMPV",
+                "Anker USB C &amp; Cable",
+                &format!("{rated}{}", amazon_price("B088NRLMPV", "$9.99")),
+            ),
+            // Only the Kindle edition is priced, then a widget prices something else.
+            amazon_card(
+                "B003GRIVR8",
+                "Dune, 1965",
+                &format!(
+                    "<a aria-label=\"1 rating\"></a>{}",
+                    amazon_price("B00B7NPRY8", "$0.00")
+                ),
+            ),
+            format!(
+                "<div data-asin=\"\" data-index=\"5\">{}</div>",
+                amazon_price("B0GSFH2Q35", "$219.99")
+            ),
+        ]
+        .concat();
+        // `site`, a full URL and an inline `site:` all reach Amazon, ahead of a hosted search.
+        for input in [
+            json!({"query": "usb-c cable", "site": "amazon.com"}),
+            json!({"query": "usb-c cable", "site": "https://www.amazon.com/dp/"}),
+            json!({"query": "usb-c cable site:amazon.com"}),
+        ] {
+            let hosted = FakeHosted::new(Ok(vec![]));
+            let (tools, fake) = tools_with(vec![html_resp(page.clone())], &[]);
+            let tools = tools
+                .with_agent_name("Slug ger\r\n")
+                .with_hosted_search(Arc::clone(&hosted) as Arc<dyn HostedSearch>);
+            let parsed = parse(&call(&tools, Trust::Friend, input));
+            assert_eq!(parsed.backend, SearchBackend::Amazon);
+            assert_eq!(
+                parsed.results,
+                vec![
+                    hit(
+                        "Anker USB C & Cable",
+                        "https://www.amazon.com/dp/B088NRLMPV",
+                        "$9.99 · 4.7 out of 5 stars · 93,551 ratings"
+                    ),
+                    hit(
+                        "Dune, 1965",
+                        "https://www.amazon.com/dp/B003GRIVR8",
+                        "no price shown · 1 rating"
+                    ),
+                ]
+            );
+            let reqs = fake.recorded.lock().unwrap();
+            assert_eq!(reqs[0].url, "https://www.amazon.com/s?k=usb-c+cable");
+            assert!(
+                reqs[0]
+                    .headers
+                    .iter()
+                    .any(|(k, v)| k == "User-Agent" && v.ends_with(" Agent/Slug-ger")),
+                "{:?}",
+                reqs[0].headers
+            );
+            assert!(hosted.queries.lock().unwrap().is_empty());
+        }
+        assert_eq!(SearchBackend::Amazon.as_str(), "amazon");
+        for (query, site) in [
+            ("cable", Some("amazon.com.evil.example")),
+            ("cable", None),
+            ("site:amazon.com", None),
+        ] {
+            assert_eq!(amazon_search_terms(query, site), None);
+        }
+    }
+
+    #[test]
+    fn amazon_refusals_are_said_plainly_and_leave_a_link_to_open() {
+        for (response, reason) in [
+            (Err("HTTP 503 querying search endpoint".into()), "HTTP 503"),
+            (
+                html_resp("<form action=\"/errors/validateCaptcha\">".into()),
+                "CAPTCHA",
+            ),
+            (html_resp("<p>Something new</p>".into()), "no product list"),
+        ] {
+            // A stored key is not used to get round the refusal.
+            let (tools, fake) = tools_with(vec![response], &[(ENV_TAVILY_API_KEY, "t")]);
+            let parsed = parse(&call(
+                &tools,
+                Trust::Friend,
+                json!({"query": "a&b", "site": "amazon.com"}),
+            ));
+            assert!(parsed.notes[0].contains(reason), "{:?}", parsed.notes);
+            assert_eq!(parsed.results.len(), 1);
+            assert_eq!(parsed.results[0].url, "https://www.amazon.com/s?k=a%26b");
+            assert!(parsed.results[0].snippet.starts_with("Not read."));
+            assert_eq!(fake.recorded.lock().unwrap().len(), 1);
+        }
+
+        let ad = amazon_card("B0AD000001", "An ad", "puis-sponsored-label-text");
+        let (tools, _) = tools_with(vec![html_resp(ad.clone())], &[]);
+        let parsed = parse(&call(
+            &tools,
+            Trust::Friend,
+            json!({"query": "zxqv", "site": "amazon.com"}),
+        ));
+        assert!(parsed.results.is_empty());
+        assert!(parsed.notes[0].contains("only ads"), "{:?}", parsed.notes);
+
+        // A download that stopped early drops the card it cut through.
+        let cut = ad + &amazon_card("B088NRLMPV", "Cut", "");
+        assert!(parse_amazon_results(&cut, true, 5).unwrap().is_empty());
     }
 
     #[test]
