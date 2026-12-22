@@ -11,7 +11,8 @@ use sense_a2a::crypto::message_id;
 use sense_a2a::seen::MemorySeenLedger;
 use sense_a2a::{
     A2AConfig, A2AHandler, A2AIdentity, A2ASense, PeerEndpoint, RelayClient, RelayConfig,
-    ShutdownSignal, bundle_state_dir, load_peers_file, peers_file_in, resolve_peers_file,
+    ShutdownSignal, board_file_in, bundle_state_dir, load_peers_file, peers_file_in,
+    resolve_peers_file,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -590,6 +591,40 @@ fn two_senses_hold_a_threaded_conversation_and_each_reply_finds_its_way_back() {
 
     alice.sense.stop();
     bob.sense.stop();
+}
+
+#[test]
+fn a_message_carries_the_board_only_to_a_peer_it_is_for_and_only_a_known_peers_is_kept() {
+    let (alice, bob, stranger) = (Agent::start(), Agent::start(), Agent::start());
+    for to in [&bob, &stranger] {
+        alice.sense.handler().register_peer(to.contact());
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let file = board_file_in(&dir.path().join("peers.json"));
+    alice.sense.handler().set_board_file(file.clone());
+    let board = json!({"cards": [{"id": "home/boat", "next": "Book it"}]});
+    let leave = |to: &[String]| {
+        std::fs::write(&file, json!({"to": to, "board": board}).to_string()).unwrap();
+    };
+
+    // No file yet, then one that is for Bob alone. He doesn't have Alice in his peers file.
+    alice.say(&bob.did(), None, "a-1", "hello");
+    assert!(bob.heard()["transport_meta"]["board"].is_null());
+    leave(&[bob.did()]);
+    alice.say(&bob.did(), None, "a-2", "hello again");
+    assert!(bob.heard()["transport_meta"]["board"].is_null());
+    bob.sense.handler().register_peer(alice.contact());
+    alice.say(&bob.did(), None, "a-3", "hello once more");
+    let heard = bob.heard();
+    assert_eq!(heard["transport_meta"]["board"], board);
+    assert_eq!(heard["content_blocks"][0]["text"], "hello once more");
+
+    stranger.sense.handler().register_peer(alice.contact());
+    alice.say(&stranger.did(), None, "a-4", "hello stranger");
+    assert!(stranger.heard()["transport_meta"]["board"].is_null());
+    for agent in [alice, bob, stranger] {
+        agent.sense.stop();
+    }
 }
 
 #[test]

@@ -16,7 +16,8 @@ use sense_a2a::keystore::{
 };
 use sense_a2a::seen::FileSeenLedger;
 use sense_a2a::{
-    A2AConfig, A2ASense, DirectSendOptions, load_peers_file, resolve_peers_file, send_direct,
+    A2AConfig, A2ASense, DirectSendOptions, board_file_in, load_peers_file, resolve_peers_file,
+    send_direct,
 };
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -450,6 +451,7 @@ fn run() -> Result<(), String> {
     report_custody(telemetry.as_ref(), &id_key, &opened);
     let mut cfg = A2AConfig::new(&agent_name, &listen, &public_url);
     cfg.peers = peers;
+    cfg.board_file = peers_file.as_deref().map(board_file_in);
     let sense = A2ASense::start(
         cfg,
         &sense_token,

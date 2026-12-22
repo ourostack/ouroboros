@@ -170,6 +170,8 @@ pub struct A2AConfig {
     pub public_url: String,
     pub rate_limit: RateLimitConfig,
     pub peers: HashMap<String, PeerEndpoint>,
+    /// The daemon's board file (see [`crate::peers::board_for`]).
+    pub board_file: Option<std::path::PathBuf>,
     pub allow_loopback_http: bool,
 }
 
@@ -181,6 +183,7 @@ impl A2AConfig {
             public_url: public_url.into(),
             rate_limit: RateLimitConfig::default(),
             peers: HashMap::new(),
+            board_file: None,
             allow_loopback_http: false,
         }
     }
@@ -198,6 +201,7 @@ pub struct A2AHandler {
     health: Arc<A2AHealth>,
     /// The address peers reach this sense at, once it serves it.
     public_url: std::sync::OnceLock<String>,
+    board_file: std::sync::OnceLock<std::path::PathBuf>,
 }
 
 impl A2AHandler {
@@ -230,12 +234,18 @@ impl A2AHandler {
             receipts: Mutex::new(HashMap::new()),
             health,
             public_url: std::sync::OnceLock::new(),
+            board_file: std::sync::OnceLock::new(),
         }
     }
 
     /// The address peers reach this sense at; set once at start.
     pub fn set_public_url(&self, url: &str) {
         let _ = self.public_url.set(url.into());
+    }
+
+    /// Where the daemon leaves the board Family peers get; set once at start.
+    pub fn set_board_file(&self, file: std::path::PathBuf) {
+        let _ = self.board_file.set(file);
     }
 
     pub fn register_peer(&self, peer: PeerEndpoint) {
@@ -422,6 +432,14 @@ impl A2AHandler {
         ) {
             fields.insert("conversationId".into(), json!(thread));
         }
+        // What this agent is working on, for a Family peer: signed and sealed with the message.
+        let board = self.board_file.get();
+        if let (Some(board), Some(fields)) = (
+            board.and_then(|file| crate::peers::board_for(file, &peer.peer_did)),
+            plain.as_object_mut(),
+        ) {
+            fields.insert("board".into(), board);
+        }
         let sealed = seal_envelope_as(
             &plain,
             FriendsKind::Message,
@@ -588,6 +606,9 @@ impl A2ASense {
             Arc::clone(&telemetry),
         ));
         handler.set_public_url(&cfg.public_url);
+        if let Some(file) = cfg.board_file {
+            handler.set_board_file(file);
+        }
         let health = handler.health();
         health.register_secret(sense_token);
         let client = Arc::new(SenseClient::start(
