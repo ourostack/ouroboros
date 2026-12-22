@@ -508,65 +508,92 @@ pub(crate) enum OpenPhase {
     Commit(u32),
 }
 
-fn report_busy(
-    err: &ArcError,
+struct OpenWait {
+    started: Instant,
+    first_busy: Option<Instant>,
+    budget: Duration,
     phase: OpenPhase,
     passes: u32,
-    started: Instant,
-    report: impl FnOnce(String),
-) {
-    if is_sqlite_busy(err)
-        && let ArcError::Sqlite(rusqlite::Error::SqliteFailure(code, _)) = err
-    {
-        report(format!(
-            "open phase={phase:?}, passes={passes}, elapsed_ms={}, sqlite_code={}",
-            started.elapsed().as_millis(),
-            code.extended_code
-        ));
+}
+
+impl OpenWait {
+    fn new(budget: Duration) -> Self {
+        Self {
+            started: Instant::now(),
+            first_busy: None,
+            budget,
+            phase: OpenPhase::Connect,
+            passes: 0,
+        }
+    }
+
+    fn report_busy(&self, err: &ArcError, report: impl FnOnce(String)) {
+        if is_sqlite_busy(err)
+            && let Some(first_busy) = self.first_busy
+            && let ArcError::Sqlite(rusqlite::Error::SqliteFailure(code, _)) = err
+        {
+            let now = Instant::now();
+            report(format!(
+                "open phase={:?}, passes={}, elapsed_ms={}, since_busy_ms={}, budget_ms={}, sqlite_code={}",
+                self.phase,
+                self.passes,
+                now.duration_since(self.started).as_millis(),
+                now.duration_since(first_busy).as_millis(),
+                self.budget.as_millis(),
+                code.extended_code
+            ));
+        }
+    }
+
+    fn retry<T>(&mut self, mut op: impl FnMut(&mut OpenPhase) -> Result<T>) -> Result<T> {
+        let mut backoff = OPEN_RETRY_INITIAL_BACKOFF;
+        self.passes = 0;
+        loop {
+            self.passes += 1;
+            let err = match op(&mut self.phase) {
+                Err(err) if is_sqlite_busy(&err) => err,
+                result => return result,
+            };
+            // Slow file I/O before the first lock is not contention. Once started,
+            // the same deadline applies to connect, configuration and migration.
+            let now = Instant::now();
+            let deadline = *self.first_busy.get_or_insert(now) + self.budget;
+            let remaining = deadline.saturating_duration_since(now);
+            if remaining.is_zero() {
+                return Err(err);
+            }
+            std::thread::sleep(backoff.min(remaining));
+            if Instant::now() >= deadline {
+                return Err(err);
+            }
+            backoff = (backoff * 2).min(OPEN_RETRY_MAX_BACKOFF);
+        }
     }
 }
 
-/// Retry only lock contention during setup, including WAL upgrades that skip SQLite's busy handler.
 fn retry_on_busy(
     conn: &mut Connection,
-    started: Instant,
-    budget: Duration,
+    wait: &mut OpenWait,
     report: impl FnOnce(String),
     mut op: impl FnMut(&mut Connection, &mut OpenPhase) -> Result<()>,
 ) -> Result<()> {
-    // SQLite grants each statement its own timeout. Only the outer loop may wait so
-    // configuration and migration share one deadline, even across a batch of statements.
+    // Only the outer loop may wait: SQLite grants each statement its own timeout.
     conn.busy_timeout(Duration::ZERO)?;
-    let deadline = started + budget;
-    let mut backoff = OPEN_RETRY_INITIAL_BACKOFF;
-    let mut passes = 0;
-    loop {
-        passes += 1;
-        let mut phase = OpenPhase::Connect;
-        let err = match op(conn, &mut phase) {
-            Err(err) if is_sqlite_busy(&err) => err,
-            result => return result,
-        };
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if !remaining.is_zero() {
-            std::thread::sleep(backoff.min(remaining));
-            if Instant::now() < deadline {
-                backoff = (backoff * 2).min(OPEN_RETRY_MAX_BACKOFF);
-                continue;
-            }
+    let err = match wait.retry(|phase| op(conn, phase)) {
+        Err(err) if is_sqlite_busy(&err) => err,
+        result => return result,
+    };
+    // A migration can commit while we wait. If the probe also hits a lock, report
+    // the failed BEGIN IMMEDIATE that exhausted the budget.
+    if wait.phase == OpenPhase::BeginImmediate {
+        match schema::supported_version(conn) {
+            Ok(schema::SCHEMA_VERSION) => return Ok(()),
+            Err(probe) if !is_sqlite_busy(&probe) => return Err(probe),
+            _ => {}
         }
-        // A migration can commit while we wait. If the probe also hits a lock, report
-        // the failed BEGIN IMMEDIATE that exhausted the budget.
-        if phase == OpenPhase::BeginImmediate {
-            match schema::supported_version(conn) {
-                Ok(schema::SCHEMA_VERSION) => return Ok(()),
-                Err(probe) if !is_sqlite_busy(&probe) => return Err(probe),
-                _ => {}
-            }
-        }
-        report_busy(&err, phase, passes, started, report);
-        return Err(err);
     }
+    wait.report_busy(&err, report);
+    Err(err)
 }
 
 fn configure_connection(conn: &mut Connection, phase: &mut OpenPhase) -> Result<()> {
@@ -612,18 +639,12 @@ impl ArcStore {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| io_err(parent, e))?;
         }
-        let started = Instant::now();
-        let mut conn = Connection::open(path)
-            .map_err(ArcError::from)
-            .inspect_err(|err| report_busy(err, OpenPhase::Connect, 1, started, &mut report))?;
-        retry_on_busy(
-            &mut conn,
-            started,
-            budget,
-            &mut report,
-            configure_connection,
-        )?;
-        retry_on_busy(&mut conn, started, budget, report, schema::migrate)?;
+        let mut wait = OpenWait::new(budget);
+        let mut conn = wait
+            .retry(|_| Connection::open(path).map_err(ArcError::from))
+            .inspect_err(|err| wait.report_busy(err, &mut report))?;
+        retry_on_busy(&mut conn, &mut wait, &mut report, configure_connection)?;
+        retry_on_busy(&mut conn, &mut wait, report, schema::migrate)?;
         conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -847,6 +868,93 @@ mod tests {
     use super::*;
 
     #[test]
+    fn slow_uncontended_setup_does_not_spend_the_migration_lock_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ouro.db");
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE runtime_blobs (key TEXT PRIMARY KEY, body TEXT, generation INTEGER);
+                 INSERT INTO runtime_blobs VALUES ('session_history:legacy', '[]', 1);
+                 PRAGMA user_version = 6;
+                 BEGIN IMMEDIATE;",
+            )
+            .unwrap();
+        let mut opener = Connection::open(&path).unwrap();
+        let mut wait = OpenWait::new(SQLITE_BUSY_TIMEOUT);
+        wait.started -= SQLITE_BUSY_TIMEOUT;
+        retry_on_busy(
+            &mut opener,
+            &mut wait,
+            |_| panic!("reported a recovered lock"),
+            |conn, phase| {
+                let result = schema::migrate(conn, phase);
+                if !writer.is_autocommit() {
+                    assert!(result.as_ref().is_err_and(is_sqlite_busy));
+                    assert_eq!(*phase, OpenPhase::BeginImmediate);
+                    writer.execute_batch("ROLLBACK")?;
+                }
+                result
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            schema::read_version(&opener).unwrap(),
+            schema::SCHEMA_VERSION
+        );
+        let authoritative: bool = opener
+            .query_row("SELECT authoritative FROM runtime_blobs", [], |r| r.get(0))
+            .unwrap();
+        assert!(!authoritative);
+    }
+
+    #[test]
+    fn migration_does_not_restart_a_wait_spent_configuring_the_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ouro.db");
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let mut opener = Connection::open(&path).unwrap();
+        let mut wait = OpenWait::new(SQLITE_BUSY_TIMEOUT);
+        retry_on_busy(
+            &mut opener,
+            &mut wait,
+            |_| panic!("reported a recovered lock"),
+            |conn, phase| {
+                let result = configure_connection(conn, phase);
+                if !writer.is_autocommit() {
+                    assert!(result.as_ref().is_err_and(is_sqlite_busy));
+                    writer.execute_batch("ROLLBACK")?;
+                }
+                result
+            },
+        )
+        .unwrap();
+
+        // Advance both clocks without sleeping through the lock budget.
+        wait.started -= SQLITE_BUSY_TIMEOUT;
+        *wait.first_busy.as_mut().unwrap() -= SQLITE_BUSY_TIMEOUT;
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let mut report = String::new();
+        let err = retry_on_busy(
+            &mut opener,
+            &mut wait,
+            |detail| report = detail,
+            schema::migrate,
+        )
+        .unwrap_err();
+        assert!(is_sqlite_busy(&err));
+        assert!(
+            report.contains("phase=BeginImmediate, passes=1,"),
+            "{report}"
+        );
+        assert!(report.contains("since_busy_ms="), "{report}");
+        assert!(report.contains("budget_ms=5000,"), "{report}");
+        assert_eq!(schema::read_version(&opener).unwrap(), 0);
+    }
+
+    #[test]
     fn opening_rechecks_the_schema_while_the_next_writer_holds_the_lock() {
         check_migration_handoff(SQLITE_BUSY_TIMEOUT);
     }
@@ -867,8 +975,7 @@ mod tests {
         let mut published = false;
         retry_on_busy(
             &mut opener,
-            Instant::now(),
-            budget,
+            &mut OpenWait::new(budget),
             |_| panic!("reported a recovered lock"),
             |conn, phase| {
                 assert!(
@@ -913,8 +1020,7 @@ mod tests {
             let mut report = None;
             let err = retry_on_busy(
                 &mut opener,
-                Instant::now(),
-                Duration::ZERO,
+                &mut OpenWait::new(Duration::ZERO),
                 |detail| report = Some(detail),
                 |conn, phase| {
                     let result = schema::migrate(conn, phase);
@@ -957,8 +1063,7 @@ mod tests {
         let mut report = String::new();
         let err = retry_on_busy(
             &mut opener,
-            Instant::now(),
-            Duration::ZERO,
+            &mut OpenWait::new(Duration::ZERO),
             |detail| report = detail,
             schema::migrate,
         )

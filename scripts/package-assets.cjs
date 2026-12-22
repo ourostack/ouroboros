@@ -55,7 +55,6 @@ const REQUIRED_PACKAGE_ASSET_PATHS = [
   // The Ouro AX kit programs declared as entry points, built into dist/ouro-ax (scripts/build-ouro-ax.cjs).
   ...require("./build-ouro-ax.cjs").SHIPPED_OURO_AX_PROGRAM_PATHS,
   // The built-in Desk (desk.lock.json), which every agent's daemon runs (src/repertoire/desk-mcp.ts).
-  "desk.lock.json",
   "vendor/desk/.ouro-desk.json",
   "vendor/desk/mcp/bootstrap.cjs",
 ]
@@ -69,8 +68,8 @@ const REQUIRED_PACKAGE_ASSET_SOURCES = {
   // The build compiles the Ouro AX kit programs into dist/ouro-ax (scripts/build-ouro-ax.cjs).
   ...require("./build-ouro-ax.cjs").OURO_AX_PROGRAM_SOURCES,
   // The build vendors the Desk release the lock pins (scripts/desk-vendor.cjs).
-  "vendor/desk/.ouro-desk.json": "desk.lock.json",
-  "vendor/desk/mcp/bootstrap.cjs": "desk.lock.json",
+  "vendor/desk/.ouro-desk.json": "engine/crates/ouro-daemon/desk.lock.json",
+  "vendor/desk/mcp/bootstrap.cjs": "engine/crates/ouro-daemon/desk.lock.json",
 }
 
 // Output of the removed Mailbox and Outlook pages. Nothing builds either now, so any of it in a package is stale.
@@ -91,7 +90,6 @@ const PACKAGE_PAYLOAD_PATH_PREFIXES = [
 
 const PACKAGE_PAYLOAD_FILE_PATHS = [
   "changelog.json",
-  "desk.lock.json",
   "npm-shrinkwrap.json",
   "package.json",
 ]

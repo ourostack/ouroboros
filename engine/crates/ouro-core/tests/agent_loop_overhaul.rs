@@ -991,9 +991,9 @@ fn spec(task: &str) -> SubagentSpec {
         task: task.into(),
         context_slice: Vec::new(),
         allowed_tools: Vec::new(),
-        max_steps: 5,
-        max_tokens: 10_000,
-        timeout_ms: 60_000,
+        max_steps: Some(5),
+        max_tokens: Some(10_000),
+        timeout_ms: Some(60_000),
         sandbox_profile: "inherit".into(),
     }
 }

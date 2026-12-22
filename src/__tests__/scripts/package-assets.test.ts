@@ -332,7 +332,6 @@ describe("package asset validation", () => {
     ])
     expect(PACKAGE_PAYLOAD_FILE_PATHS).toEqual([
       "changelog.json",
-      "desk.lock.json",
       "npm-shrinkwrap.json",
       "package.json",
     ])

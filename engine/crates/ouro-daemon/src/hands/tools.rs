@@ -1372,7 +1372,8 @@ pub struct BundleExtensions {
 }
 
 impl BundleExtensions {
-    pub fn load(bundle_root: &Path) -> Self {
+    /// The bundle's plugins and skills, with the built-in Desk when the agent has it.
+    pub fn load(bundle_root: &Path, desk: Option<Plugin>) -> Self {
         let mut plugins = Vec::new();
         let mut plugin_diagnostics = Vec::new();
         let mut skill_notes = Vec::new();
@@ -1414,6 +1415,12 @@ impl BundleExtensions {
             skill_notes.extend(loaded.notes);
             let merge_notes = skills.merge_bundle_skills(loaded.skills);
             skill_notes.extend(merge_notes);
+        }
+        if let Some(mut desk) = desk {
+            // A skill the agent already has under the same name is the one it chose.
+            desk.skills.retain(|s| skills.get(&s.name).is_none());
+            skills.merge_bundle_skills(desk.skills.clone());
+            plugins.push(desk);
         }
         Self {
             plugins,
@@ -1964,7 +1971,7 @@ fn run_child(
         ),
         Ok(TurnOutcome::BudgetExceeded { usage }) => (
             SubagentStatus::BudgetExceeded,
-            "token budget exhausted".into(),
+            "step or token budget exhausted".into(),
             usage,
         ),
         Ok(TurnOutcome::TimedOut { usage }) => {
@@ -2039,9 +2046,9 @@ impl SubagentSpawner for DaemonSubagentSpawner {
         cfg.session_id = format!("{}/{id}", parent.session_id);
         cfg.trust = parent.trust.min(self.rt.base.trust);
         cfg.subagent_depth = parent.subagent_depth + 1;
-        cfg.breaker.max_steps = spec.max_steps;
-        cfg.token_budget = Some(spec.max_tokens);
-        cfg.deadline_ms = Some(now.saturating_add(spec.timeout_ms));
+        cfg.step_budget = spec.max_steps;
+        cfg.token_budget = spec.max_tokens;
+        cfg.deadline_ms = spec.timeout_ms.map(|ms| now.saturating_add(ms));
 
         let rt = Arc::clone(&self.rt);
         let children = Arc::clone(&self.children);

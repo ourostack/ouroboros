@@ -242,7 +242,7 @@ fn repeat_breaker_stops_identical_calls_and_keeps_history_coherent() {
 }
 
 #[test]
-fn breaker_detects_ping_pong_poll_and_step_cap() {
+fn breaker_detects_ping_pong_and_poll_but_never_counts_steps_against_a_turn() {
     let mut b = LoopBreaker::new(BreakerConfig::default());
     let (a, c) = (json!({"n": 1}), json!({"n": 2}));
     let mut hit = None;
@@ -257,7 +257,6 @@ fn breaker_detects_ping_pong_poll_and_step_cap() {
     assert!(matches!(hit, Some(BreakReason::PingPong { .. })));
 
     let default_cfg = BreakerConfig::default();
-    assert_eq!(default_cfg.max_steps, 100);
     assert_eq!(default_cfg.repeat_limit, 5);
     assert_eq!(default_cfg.poll_limit, 8);
 
@@ -280,12 +279,29 @@ fn breaker_detects_ping_pong_poll_and_step_cap() {
         );
     }
 
-    let mut b = LoopBreaker::new(BreakerConfig {
-        max_steps: 2,
-        ..Default::default()
-    });
-    assert!(b.begin_step().is_none() && b.begin_step().is_none());
-    assert_eq!(b.begin_step(), Some(BreakReason::StepCap { max_steps: 2 }));
+    // Work that keeps getting somewhere runs as long as it takes, unless whoever delegated it
+    // gave it a number of steps.
+    let work = || -> Vec<_> {
+        (0..150)
+            .map(|i| call(&format!("c{i}"), "read_note", json!({"n": i})))
+            .chain([say("done")])
+            .collect()
+    };
+    for (budget, done) in [(None, true), (Some(100), false)] {
+        let rig = Rig::new(work());
+        let mut config = cfg();
+        config.step_budget = budget;
+        let outcome = run_turn(
+            &rig.deps(),
+            &config,
+            &mut Vec::new(),
+            Message::user_text("go"),
+        );
+        match outcome.unwrap() {
+            TurnOutcome::Completed { steps, .. } => assert!(done && steps == 151),
+            other => assert!(!done && matches!(other, TurnOutcome::BudgetExceeded { .. })),
+        }
+    }
 }
 
 #[test]
@@ -788,9 +804,9 @@ fn spec(task: &str, allowed: &[&str]) -> SubagentSpec {
         task: task.into(),
         context_slice: vec![],
         allowed_tools: allowed.iter().map(|s| s.to_string()).collect(),
-        max_steps: 5,
-        max_tokens: 1_000,
-        timeout_ms: 60_000,
+        max_steps: Some(5),
+        max_tokens: Some(1_000),
+        timeout_ms: Some(60_000),
         sandbox_profile: "inherit".into(),
     }
 }
@@ -886,7 +902,7 @@ fn subagent_budgets_and_deadline_are_enforced() {
     let h = spawner
         .spawn(
             SubagentSpec {
-                max_tokens: 20,
+                max_tokens: Some(20),
                 ..spec("t", &["read_file"])
             },
             &parent_ctx(),
@@ -900,7 +916,7 @@ fn subagent_budgets_and_deadline_are_enforced() {
     let h = spawner
         .spawn(
             SubagentSpec {
-                timeout_ms: 0,
+                timeout_ms: Some(0),
                 ..spec("t", &["read_file"])
             },
             &parent_ctx(),
@@ -1227,7 +1243,7 @@ fn bounded_runs_receive_remaining_step_and_budget_orientation_in_uncached_system
         SystemBlock::cached("stable psyche"),
         SystemBlock::plain("time_utc: 2026-12-09T18:00:00Z"),
     ];
-    config.breaker.max_steps = 24;
+    config.step_budget = Some(24);
     config.token_budget = Some(160_000);
     config.deadline_ms = Some(61_000);
 
@@ -1247,11 +1263,7 @@ fn bounded_runs_receive_remaining_step_and_budget_orientation_in_uncached_system
 }
 
 #[test]
-fn subagent_tools_use_unhobbled_default_budgets() {
-    assert_eq!(DEFAULT_SUBAGENT_MAX_STEPS, 24);
-    assert_eq!(DEFAULT_SUBAGENT_MAX_TOKENS, 160_000);
-    assert_eq!(DEFAULT_SUBAGENT_TIMEOUT_MS, 300_000);
-
+fn a_sub_agent_has_only_the_limits_its_parent_sets() {
     struct CaptureSpawner(Mutex<Option<SubagentSpec>>);
     impl SubagentSpawner for CaptureSpawner {
         fn spawn(
@@ -1272,19 +1284,24 @@ fn subagent_tools_use_unhobbled_default_budgets() {
 
     let spawner = Arc::new(CaptureSpawner(Mutex::new(None)));
     let tools = SubagentTools::new(Arc::new(Tools::new()), spawner.clone());
-    let out = tools.execute(
-        &ToolCall {
+    let limits = |input: Value| {
+        let call = ToolCall {
             id: "1".into(),
             name: "subagent_spawn".into(),
-            input: json!({"task": "deep work"}),
-        },
-        &parent_ctx(),
+            input,
+        };
+        let out = tools.execute(&call, &parent_ctx());
+        assert!(!out.is_error, "{}", out.content);
+        let spec = spawner.0.lock().unwrap().take().unwrap();
+        (spec.max_steps, spec.max_tokens, spec.timeout_ms)
+    };
+    assert_eq!(limits(json!({"task": "deep work"})), (None, None, None));
+    assert_eq!(
+        limits(
+            json!({"task": "a quick look", "max_steps": 3, "max_tokens": 900, "timeout_ms": 5_000})
+        ),
+        (Some(3), Some(900), Some(5_000))
     );
-    assert!(!out.is_error, "{}", out.content);
-    let captured = spawner.0.lock().unwrap().clone().unwrap();
-    assert_eq!(captured.max_steps, 24);
-    assert_eq!(captured.max_tokens, 160_000);
-    assert_eq!(captured.timeout_ms, 300_000);
 }
 
 #[test]

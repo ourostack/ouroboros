@@ -5,9 +5,10 @@
 //! command again with `--replacing`.
 
 use crate::ax::{AxRef, OutcomeBuilder, OutcomeState, Postcondition};
-use crate::backup_cli::{failure, reply};
+use crate::backup_cli::reply;
 use crate::{
-    ControlClient, ExecResult, Parsed, TOOL_NAME, flag, live_client_for, next_step, read_descriptor,
+    ControlClient, ExecResult, Parsed, TOOL_NAME, failure, flag, live_client_for, next_step,
+    read_descriptor,
 };
 use ouro_core::{Clock, SystemClock};
 use ouro_daemon::Daemon;

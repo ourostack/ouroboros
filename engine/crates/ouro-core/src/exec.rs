@@ -8,6 +8,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+/// The longest one foreground shell command may run. A turn may make no progress for that long and
+/// still be working, so `scheduler.detachedTurnIdleMinutes` starts above it.
+pub const MAX_SHELL_TIMEOUT_MS: u64 = 600_000;
+
 #[derive(Debug, Default)]
 struct TurnSignals {
     cancelled: AtomicBool,
@@ -669,9 +673,10 @@ pub struct SubagentSpec {
     pub task: String,
     pub context_slice: Vec<Message>,
     pub allowed_tools: Vec<String>,
-    pub max_steps: u32,
-    pub max_tokens: u64,
-    pub timeout_ms: u64,
+    /// The limits its parent chose. `None` is no limit; the harness never fills one in.
+    pub max_steps: Option<u32>,
+    pub max_tokens: Option<u64>,
+    pub timeout_ms: Option<u64>,
     pub sandbox_profile: String,
 }
 

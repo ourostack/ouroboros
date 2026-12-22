@@ -3213,6 +3213,12 @@ fn concurrent_v6_to_v7_migration_never_clobbers_reconciled_or_fresh_v7_authorita
     use std::sync::{Arc, Barrier};
     use std::time::Duration;
 
+    fn open(path: &std::path::Path, opener: &str) -> ArcStore {
+        let mut context = String::new();
+        ArcStore::open_with_busy_report(path, |report| context = format!(" ({report})"))
+            .unwrap_or_else(|err| panic!("{opener} failed to open v6 database: {err:?}{context}"))
+    }
+
     // Part A: Deterministic two-connection lock-held v6 -> v7 race!
     // Connection 1 holds BEGIN IMMEDIATE on a v6 DB while Connection 2 enters `ArcStore::open`.
     // Connection 2 reads `user_version == 6` before acquiring its IMMEDIATE lock; Connection 1
@@ -3247,7 +3253,7 @@ fn concurrent_v6_to_v7_migration_never_clobbers_reconciled_or_fresh_v7_authorita
 
     // Thread 2 runs full `ArcStore::open` while `tx1` still holds the v6 write lock.
     let db_for_t2 = v6_db.clone();
-    let t2 = std::thread::spawn(move || ArcStore::open(&db_for_t2).unwrap());
+    let t2 = std::thread::spawn(move || open(&db_for_t2, "delayed opener"));
 
     // Give Thread 2 enough time to open SQLite, read `user_version == 6` under WAL, and block on
     // `BEGIN IMMEDIATE` waiting for `tx1`.
@@ -3319,7 +3325,7 @@ fn concurrent_v6_to_v7_migration_never_clobbers_reconciled_or_fresh_v7_authorita
     let bar_a = Arc::clone(&barrier);
     let ta = std::thread::spawn(move || {
         bar_a.wait();
-        let store = ArcStore::open(&db_a).unwrap();
+        let store = open(&db_a, "reconciling opener");
         let promoted = store
             .reconcile_legacy_session_history_cas("v6-race", "[\"promoted\"]", 1)
             .unwrap();
@@ -3334,7 +3340,7 @@ fn concurrent_v6_to_v7_migration_never_clobbers_reconciled_or_fresh_v7_authorita
     let bar_b = Arc::clone(&barrier);
     let tb = std::thread::spawn(move || {
         bar_b.wait();
-        ArcStore::open(&db_b).unwrap()
+        open(&db_b, "second concurrent opener")
     });
     let store_a = ta.join().unwrap();
     let store_b = tb.join().unwrap();

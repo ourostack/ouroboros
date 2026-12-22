@@ -1,0 +1,1 @@
+A sense now notices when its daemon freezes. The daemon answers each heartbeat, and a sense that hears nothing for four of them (a minute by default) drops the connection. Before, a frozen daemon's open connection read as a working one, so the agent card told A2A peers the daemon answers. Senses and daemons on older versions keep working together as before.

@@ -155,6 +155,25 @@ fn reconnects_after_host_drop_with_backoff() {
     assert!(client.counters().get("reconnects").copied().unwrap_or(0) >= 2);
 }
 
+/// A frozen daemon keeps its socket open and sends nothing. One built before daemons answered
+/// heartbeats sends nothing either, and stays connected.
+#[test]
+fn a_host_that_stops_answering_heartbeats_is_dropped_unless_it_never_did() {
+    let (host, _c, _r, client, sink) = start("secret", Limits::default(), true);
+    assert!(client.wait_connected(T));
+    std::thread::sleep(Duration::from_millis(400));
+    let dropped = || sink.names().iter().any(|n| n.ends_with("host_silent"));
+    assert!(client.wait_connected(Duration::ZERO) && !dropped());
+
+    assert!(host.push(method::HEALTH, &json!({}), None));
+    let deadline = std::time::Instant::now() + T;
+    while !dropped() {
+        assert!(std::time::Instant::now() < deadline, "still connected");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    client.shutdown();
+}
+
 #[test]
 fn health_the_plugin_set_survives_a_reconnect() {
     let (host, _c, _h, client, _s) = start("secret", Limits::default(), true);
