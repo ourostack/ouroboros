@@ -6,7 +6,7 @@
 //! all-or-nothing atomicity on validation or context-match failure.
 
 use crate::diagnose;
-use crate::fs::{contain, same_name_hint};
+use crate::fs::{ask_if_every_agent, contain, same_name_hint};
 use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -1177,7 +1177,15 @@ impl ToolExecutor for PatchTools {
             return ToolOutcome::error("`patch` (string) is required");
         };
         match self.apply(patch) {
-            Ok(summary) => ToolOutcome::ok(summary.render()),
+            Ok(summary) => {
+                let kept = summary.files.iter();
+                let written: Vec<PathBuf> = kept
+                    .filter(|f| f.kind != FileChangeKind::Deleted)
+                    .map(|f| self.root.join(&f.path))
+                    .collect();
+                let written = written.iter().map(PathBuf::as_path);
+                ToolOutcome::ok(ask_if_every_agent(summary.render(), written))
+            }
             Err(e) => ToolOutcome::error(e),
         }
     }
