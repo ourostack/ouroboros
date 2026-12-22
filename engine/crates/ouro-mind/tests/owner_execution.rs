@@ -53,21 +53,6 @@ fn presets_name_exactly_what_they_grant() {
         owner(json!({"ownerExecution": "full"})),
         OwnerExecution::FULL
     );
-    let read_only = OwnerExecution {
-        unrestricted_read: true,
-        ..OwnerExecution::SANDBOXED
-    };
-    for spelling in [
-        "unrestricted_read",
-        "unrestrictedRead",
-        " Unrestricted-Read ",
-    ] {
-        assert_eq!(
-            owner(json!({"ownerExecution": spelling})),
-            read_only,
-            "{spelling}"
-        );
-    }
     // The snake_case key works like the camelCase one.
     assert_eq!(
         owner(json!({"owner_execution": "full"})),
@@ -82,19 +67,18 @@ fn explicit_flags_grant_each_capability_on_its_own() {
         OwnerExecution {
             process_list: true,
             inherit_path: true,
-            unrestricted_read: false,
             keychain: false,
         }
     );
     assert_eq!(
-        owner(json!({"ownerExecution": {"unrestricted_read": true, "inherit_path": false}})),
+        owner(json!({"ownerExecution": {"allow_process_list": false, "inherit_path": true}})),
         OwnerExecution {
-            unrestricted_read: true,
+            inherit_path: true,
             ..OwnerExecution::SANDBOXED
         }
     );
     assert_eq!(
-        owner(json!({"ownerExecution": {"allow_process_list": true, "unrestrictedRead": null}})),
+        owner(json!({"ownerExecution": {"allow_process_list": true, "inheritPath": null}})),
         OwnerExecution {
             process_list: true,
             ..OwnerExecution::SANDBOXED
@@ -192,15 +176,13 @@ fn unknown_flags_are_named_and_ignored() {
 
 #[test]
 fn owner_execution_sits_beside_the_other_family_settings() {
-    let extra = tempdir().unwrap();
     let (_d, b) = load(Some(json!({
         "familyNetwork": "loopback",
-        "extraReadRoots": [extra.path().to_string_lossy()],
         "ownerExecution": {"allowProcessList": true}
     })));
     assert_eq!(
-        b.agent.shell.extra_read_roots,
-        vec![extra.path().to_string_lossy().into_owned()]
+        b.agent.shell.family_network,
+        ouro_mind::ShellNetworkMode::Loopback
     );
     assert!(b.agent.shell.owner_execution.process_list);
     assert!(shell_warnings(&b).is_empty(), "{:?}", shell_warnings(&b));

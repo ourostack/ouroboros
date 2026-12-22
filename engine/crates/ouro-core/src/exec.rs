@@ -425,7 +425,7 @@ pub enum ModelEvent {
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum ModelError {
-    #[error("rate limited (retry after {retry_after_ms:?} ms)")]
+    #[error("rate limited by the model provider{}", asked_wait(*.retry_after_ms))]
     RateLimited { retry_after_ms: Option<u64> },
     #[error("credits or quota exhausted: {0}")]
     QuotaExhausted(String),
@@ -446,6 +446,12 @@ pub enum ModelError {
     Invalid(String),
     #[error("cancelled")]
     Cancelled,
+}
+
+fn asked_wait(ms: Option<u64>) -> String {
+    ms.filter(|ms| *ms > 0)
+        .map(|ms| format!(", which asked for a {} s wait", ms.div_ceil(1000)))
+        .unwrap_or_default()
 }
 
 impl ModelError {

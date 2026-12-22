@@ -339,25 +339,11 @@ fn shell_config_defaults_fail_closed_and_parses_opt_in_family_profile() {
         ShellNetworkMode::Deny
     );
 
-    let extra_read = tempdir().unwrap();
-    let extra_write = tempdir().unwrap();
     let mut a = agent_json();
-    a["shell"] = json!({
-        "familyNetwork": "allow",
-        "extraReadRoots": [extra_read.path().to_string_lossy()],
-        "extraWriteRoots": [extra_write.path().to_string_lossy(), "relative/ignored", "/tmp/../bad"],
-    });
+    a["shell"] = json!({"familyNetwork": "allow"});
     let (_d2, opted) = bundle_with(a);
     assert_eq!(opted.agent.shell.family_network, ShellNetworkMode::Allow);
-    assert_eq!(
-        opted.agent.shell.extra_read_roots,
-        vec![extra_read.path().to_string_lossy().into_owned()]
-    );
-    assert_eq!(
-        opted.agent.shell.extra_write_roots,
-        vec![extra_write.path().to_string_lossy().into_owned()]
-    );
-    assert!(opted.diagnostic(codes::SHELL_CONFIG_INVALID).is_some());
+    assert!(opted.diagnostic(codes::SHELL_CONFIG_INVALID).is_none());
 
     // Invalid familyNetwork fails closed to Deny with a warning.
     let mut bad = agent_json();

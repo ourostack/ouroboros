@@ -42,7 +42,15 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: 
     let agent_cfg = &daemon.bundle().agent;
     data["lanes"] = json!({"outward": lane(&agent_cfg.outward), "inner": lane(&agent_cfg.inner)});
     let mut custody = if probe {
-        crate::doctor_custody::findings(daemon)
+        let mut found = crate::doctor_custody::findings(daemon);
+        found.extend(vault_unlock_custody(
+            &agent_cfg.name,
+            &agent_cfg.vault,
+            crate::user_home_dir().as_deref(),
+            daemon.bundle().root(),
+            &keychain_has_vault_unlock,
+        ));
+        found
     } else {
         Vec::new()
     };
@@ -111,6 +119,9 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: 
     if !copies_line(&copies).ok {
         data["ok"] = json!(false);
     }
+    if teams_bot_line(&copies).is_some_and(|line| !line.ok) {
+        data["ok"] = json!(false);
+    }
     data["copies"] = copies;
     if !agent_cfg.desk {
         data["desk"] = json!({"off": true});
@@ -152,6 +163,117 @@ fn unheld(held: Option<&Value>, finding: &Diagnostic) -> bool {
         .iter()
         .filter_map(Value::as_str)
         .any(|p| finding.message.contains(&format!("`{p}`")))
+}
+
+/// Where the agent's Ouro vault unlock secret is kept, and whether that survives losing one
+/// keychain or this whole machine. The local stores are the ones `ouro vault unlock` writes
+/// (macOS Keychain service `ouro.vault`, or a file named for the vault under `~/.ouro-cli`); a
+/// copy off this machine is a buddy escrow in the bundle's `vault/escrow/`. None at all means the
+/// vault is locked, which the credential lines already say.
+fn vault_unlock_custody(
+    agent: &str,
+    vault: &ouro_mind::VaultCoordinates,
+    home: Option<&std::path::Path>,
+    bundle: &std::path::Path,
+    keychain_has: &dyn Fn(&str) -> bool,
+) -> Option<Diagnostic> {
+    use sha2::{Digest, Sha256};
+    let email = vault.email.as_deref()?.trim();
+    let server = vault
+        .server_url
+        .as_deref()
+        .unwrap_or("https://vault.ouro.bot")
+        .trim()
+        .trim_end_matches('/');
+    let account = format!("{server}:{email}");
+    let digest: String = Sha256::digest(account.as_bytes())
+        .iter()
+        .take(12)
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let modified = |path: std::path::PathBuf| {
+        std::fs::metadata(path)
+            .ok()
+            .filter(|m| m.is_file())
+            .and_then(|m| m.modified().ok())
+    };
+    let file = |dir: &str, ext: &str| {
+        home.and_then(|h| {
+            modified(
+                h.join(".ouro-cli")
+                    .join(dir)
+                    .join(format!("{digest}.{ext}")),
+            )
+        })
+    };
+    let in_keychain = keychain_has(&account);
+    let local_file = file("vault-unlock-sealed", "sealed").max(file("vault-unlock", "secret"));
+    let in_file = local_file.is_some();
+    let newest_escrow = std::fs::read_dir(bundle.join("vault").join("escrow"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .filter_map(modified)
+        .max();
+    if !(in_keychain || in_file) {
+        return None;
+    }
+    let escrow = format!(
+        "`ouro vault escrow --agent {agent}` seals it to a buddy agent's key, off this machine"
+    );
+    if let Some(sealed) = newest_escrow {
+        // A copy sealed before the local unlock last changed may be a secret the vault no longer takes.
+        if local_file.is_none_or(|local| sealed >= local) {
+            return None;
+        }
+        return Some(Diagnostic::new(
+            Severity::Error,
+            "custody_vault_unlock_escrow_stale",
+            format!(
+                "{}'s buddy copy of the Ouro vault unlock was sealed before the unlock on this machine last changed, so it may not open the vault",
+                agent[..1].to_uppercase() + &agent[1..]
+            ),
+            RepairActor::AgentRunnable,
+            escrow,
+        ));
+    }
+    let whose = format!(
+        "{}'s Ouro vault unlock ({email} at {server})",
+        agent[..1].to_uppercase() + &agent[1..]
+    );
+    Some(if in_file {
+        Diagnostic::new(
+            Severity::Error,
+            "custody_vault_unlock_not_escrowed",
+            format!(
+                "{whose} has no copy off this machine: if this machine is lost, so is the vault"
+            ),
+            RepairActor::AgentRunnable,
+            escrow,
+        )
+    } else {
+        Diagnostic::new(
+            Severity::Error,
+            "custody_vault_unlock_single_keychain",
+            format!(
+                "{whose} has one copy, in this machine's login keychain: if macOS sets that keychain aside, the agent is cut off from its vault"
+            ),
+            RepairActor::AgentRunnable,
+            format!(
+                "`ouro vault unlock --agent {agent} --store sealed-file` keeps a copy that survives a keychain swap; then {escrow}"
+            ),
+        )
+    })
+}
+
+fn keychain_has_vault_unlock(account: &str) -> bool {
+    cfg!(target_os = "macos")
+        && std::process::Command::new("/usr/bin/security")
+            .args(["find-generic-password", "-s", "ouro.vault", "-a", account])
+            .output()
+            .is_ok_and(|out| out.status.success())
 }
 
 fn login_password_unverified() -> bool {
@@ -529,6 +651,254 @@ fn and_list(names: &[String]) -> String {
     }
 }
 
+/// The `teams bot` line, for an agent with Teams whose copies know of each other: which copy the
+/// bot's one address points at, whether it works, and which others are ready for a handoff by
+/// hand, since the copies don't move the bot themselves. Green only when a live copy proving its
+/// own address holds it, the copies agree on that, and another live one is ready for the same
+/// bot. It names no address and no Azure detail. `None` when no copy says anything about Teams.
+fn teams_bot_line(copies: &Value) -> Option<Line> {
+    fn teams(c: &Value) -> &Value {
+        &c["teams"]
+    }
+    fn name(c: &Value) -> String {
+        let here = if c["here"] == true { " (here)" } else { "" };
+        format!("{}{here}", text(&c["name"]))
+    }
+    fn ready(c: &Value) -> bool {
+        teams(c)["offers"].is_string() && teams(c)["why"].is_null()
+    }
+    /// Why `c` isn't ready to take Teams for `bot`, or `None` when it is.
+    fn cannot(c: &Value, bot: &Value) -> Option<&'static str> {
+        let w = teams(c);
+        let why = match w["why"].as_str() {
+            _ if c["alive"] != true => "not heard from",
+            Some("not_set_up") => "not set up for Teams",
+            Some("setup_refused") => "its Teams setup is refused",
+            Some("other_controller") => "another job there moves the bot",
+            Some("controller_unknown") => "launchd there can't be asked about other jobs",
+            Some("address_unproved") => "its address doesn't reach its sense-teams",
+            Some("other_bot") => "its sense-teams serves another bot",
+            Some("sense_unhealthy") => "its sense-teams isn't linked or can't send",
+            Some(_) => "its sense-teams' health can't be read",
+            None if w["unread"] == true || !w["points_at"].is_string() => "can't read the bot",
+            None if w["bot"] != *bot => "set up for another bot",
+            None => return None,
+        };
+        Some(why)
+    }
+    let red = |says: String, fix: String, actor: &str| Line {
+        area: "teams bot".into(),
+        ok: false,
+        says,
+        problem: Some(fix.clone()),
+        fix: Some(fix),
+        actor: Some(actor.into()),
+    };
+    let (agent, human) = ("agent-runnable", "human-choice");
+    let words: Vec<&Value> = copies
+        .as_array()?
+        .iter()
+        .filter(|c| teams(c).is_object())
+        .collect();
+    if words.is_empty() {
+        return None;
+    }
+    let setup = "its operator writes `~/.ouro-cli/teams-endpoint/<agent>.json` (engine README, \"Teams on several copies\")";
+    if !words.iter().any(|c| teams(c)["offers"].is_string()) {
+        return Some(red(
+            "no copy is set up to take Teams, so nobody can tell whether the bot's address works"
+                .into(),
+            format!("to watch Teams from a machine that runs sense-teams, {setup}"),
+            human,
+        ));
+    }
+    // What a live copy made of the bot: the copy here, else the one heard from last.
+    let judged = |c: &&Value| {
+        c["alive"] == true
+            && teams(c)["verdict"]["kind"]
+                .as_str()
+                .is_some_and(|k| k != "off")
+    };
+    let here = words
+        .iter()
+        .copied()
+        .filter(judged)
+        .find(|c| c["here"] == true);
+    let latest = words
+        .iter()
+        .copied()
+        .filter(judged)
+        .min_by_key(|c| c["seen_s_ago"].as_u64().unwrap_or(u64::MAX));
+    let Some(view) = here.or(latest) else {
+        return Some(red(
+            "no live copy set up for Teams has looked at the bot lately".into(),
+            "start a copy set up for Teams (`ouro-v2 up`) and check again in a minute".into(),
+            agent,
+        ));
+    };
+    let verdict = &teams(view)["verdict"];
+    let (looker, holder) = (name(view), text(&verdict["holder"]));
+    let looks = verdict["looks"].as_u64().unwrap_or(0);
+    let disagree = || {
+        red(
+            "the copies don't agree on which copy the bot points at; a registration or a setup changed".into(),
+            "check again in a minute, once every copy has looked again".into(),
+            agent,
+        )
+    };
+    let holder_copy = match verdict["kind"].as_str() {
+        Some("here")
+            if teams(view)["offers"].is_string()
+                && teams(view)["offers"] == teams(view)["points_at"] =>
+        {
+            view
+        }
+        Some("held") => {
+            // The copy itself, by its machine id, and only while its setup is what was read.
+            let id = &verdict["holder_machine"];
+            let found = words.iter().copied().find(|c| c["machine"] == *id);
+            let agrees = |c: &&Value| {
+                teams(view)["points_at"].is_string()
+                    && teams(c)["bot"] == teams(view)["bot"]
+                    && teams(c)["offers"] == teams(view)["points_at"]
+            };
+            match found.filter(agrees) {
+                Some(copy) if id.is_string() => copy,
+                _ => return Some(disagree()),
+            }
+        }
+        Some("here") => return Some(disagree()),
+        Some("unreadable") => {
+            return Some(red(
+                format!("{looker} can't read where the bot points"),
+                format!(
+                    "check that `az bot show` works on {looker} for the bot its Teams setup names; signing it in is its operator's"
+                ),
+                human,
+            ));
+        }
+        Some("invalid") => {
+            return Some(red(
+                "the bot points at something that isn't a Teams address (https, a host name, no credentials, query or fragment, ending in /api/messages)".into(),
+                "decide where the bot should point; the copies only judge a Teams address".into(),
+                human,
+            ));
+        }
+        Some("unclaimed") => {
+            return Some(red(
+                "the bot points at an address no copy of this bot offers".into(),
+                "decide whether the copies should watch Teams; if so, point the bot at one copy's address".into(),
+                human,
+            ));
+        }
+        Some("ambiguous") => {
+            return Some(red(
+                "the bot points at an address more than one copy offers".into(),
+                format!("give each machine its own `url`: {setup}"),
+                human,
+            ));
+        }
+        Some("doubted") => {
+            let (says, fix) = match verdict["because"].as_str() {
+                Some("few") => (
+                    format!("{looks} look(s) in a row; it counts as stopped after 3"),
+                    "nothing yet: if it lasts, the next looks say whether it stopped".to_string(),
+                ),
+                Some("holder_proves") => (
+                    format!("but {holder} proves it answers from its side"),
+                    format!("check {looker}'s route to the bot's address (its name and network)"),
+                ),
+                Some("reached") => (
+                    format!("but {} reaches it", text(&verdict["by"])),
+                    format!("check {looker}'s route to the bot's address (its name and network)"),
+                ),
+                _ => (
+                    format!(
+                        "but {looker} can't judge: it isn't hearing the other copies or isn't ready for Teams itself"
+                    ),
+                    format!("check the copies line and {looker}'s own Teams setup"),
+                ),
+            };
+            return Some(red(
+                format!("{holder}'s address fails from {looker}, {says}"),
+                fix,
+                agent,
+            ));
+        }
+        Some("lost") => {
+            let (says, fix) = match verdict["first"].as_str() {
+                Some(first) => (
+                    format!("{first} is first in line for a handoff"),
+                    format!(
+                        "the copies can't move the bot themselves yet (ourostack/ouroboros#2996); decide whether to point it at {first}'s address"
+                    ),
+                ),
+                None => (
+                    "no other copy is ready for a handoff".to_string(),
+                    format!("to have another machine ready, {setup}"),
+                ),
+            };
+            return Some(red(
+                format!(
+                    "Teams is down: {holder}'s address stopped answering ({looks} looks from {looker}); {says}"
+                ),
+                fix,
+                human,
+            ));
+        }
+        _ => {
+            return Some(red(
+                format!("{looker} says something about the bot this doctor doesn't know"),
+                "update `ouro-v2` here (`ouro-v2 update`)".into(),
+                agent,
+            ));
+        }
+    };
+    let bot = &teams(holder_copy)["bot"];
+    let held_by = name(holder_copy);
+    if holder_copy["alive"] != true || !ready(holder_copy) {
+        let why = cannot(holder_copy, bot).unwrap_or("isn't ready for Teams");
+        let answers = if verdict["answers"] == true {
+            "; its address still answers"
+        } else {
+            ""
+        };
+        return Some(red(
+            format!("{held_by} holds it, but {why}{answers}"),
+            format!("start or fix the copy on {held_by} (`ouro-v2 doctor` there)"),
+            agent,
+        ));
+    }
+    let rest = words
+        .iter()
+        .copied()
+        .filter(|c| !std::ptr::eq(*c, holder_copy));
+    let (able, unable): (Vec<&Value>, Vec<&Value>) = rest.partition(|c| cannot(c, bot).is_none());
+    let standby: Vec<String> = able.into_iter().map(name).collect();
+    let others: Vec<String> = unable
+        .into_iter()
+        .filter_map(|c| cannot(c, bot).map(|why| format!("{}: {why}", name(c))))
+        .collect();
+    if standby.is_empty() {
+        return Some(red(
+            format!(
+                "{held_by} holds it; no other copy is ready for a handoff ({}), so Teams goes dark with it",
+                others.join("; ")
+            ),
+            format!("to have another machine ready, {setup}"),
+            human,
+        ));
+    }
+    let mut says = format!(
+        "{held_by} holds it; if it goes down, {} could take Teams by hand (the copies don't move the bot themselves yet)",
+        standby.join(", ")
+    );
+    if !others.is_empty() {
+        says.push_str(&format!("; {}", others.join("; ")));
+    }
+    Some(Line::green("teams bot", says))
+}
+
 /// The `desk` line: whether the agent has Desk's skills, and whether its running daemon serves its
 /// desks. Red only when a daemon runs without them; one that isn't up fetches Desk as it starts.
 fn desk_line(desk: &Value) -> Option<Line> {
@@ -712,6 +1082,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     }
     if data["copies"].is_array() || data["copies"].is_object() {
         out.push(copies_line(&data["copies"]));
+        out.extend(teams_bot_line(&data["copies"]));
     }
 
     if data["sync"].is_object() {
@@ -849,6 +1220,127 @@ pub(crate) fn row(l: &Line, width: usize) -> String {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    fn slugger_vault() -> ouro_mind::VaultCoordinates {
+        ouro_mind::VaultCoordinates {
+            server_url: Some("https://vault.ouro.bot/".into()),
+            email: Some("slugger@ouro.bot".into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_vault_unlock_kept_only_in_the_login_keychain_is_red_and_names_the_secret() {
+        let home = tempfile::tempdir().unwrap();
+        let bundle = tempfile::tempdir().unwrap();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let keychain = |account: &str| {
+            asked.borrow_mut().push(account.to_string());
+            true
+        };
+        let found = vault_unlock_custody(
+            "slugger",
+            &slugger_vault(),
+            Some(home.path()),
+            bundle.path(),
+            &keychain,
+        )
+        .unwrap();
+        assert_eq!(found.code, "custody_vault_unlock_single_keychain");
+        assert!(
+            found.message.starts_with(
+                "Slugger's Ouro vault unlock (slugger@ouro.bot at https://vault.ouro.bot)"
+            ),
+            "{}",
+            found.message
+        );
+        assert!(!found.message.contains("Mac password") && !found.repair.contains("Mac password"));
+        assert!(
+            found
+                .repair
+                .contains("ouro vault unlock --agent slugger --store sealed-file")
+        );
+        assert_eq!(
+            *asked.borrow(),
+            vec!["https://vault.ouro.bot:slugger@ouro.bot".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_vault_unlock_with_a_sealed_copy_is_still_red_until_a_copy_is_off_the_machine() {
+        let home = tempfile::tempdir().unwrap();
+        let bundle = tempfile::tempdir().unwrap();
+        // The name `ouro vault unlock` gives the sealed file: sha256("https://vault.ouro.bot:slugger@ouro.bot")[..24].
+        let sealed = home.path().join(".ouro-cli/vault-unlock-sealed");
+        std::fs::create_dir_all(&sealed).unwrap();
+        std::fs::write(sealed.join("926cba6a5e57866ac1a0e25f.sealed"), "{}").unwrap();
+        let found = vault_unlock_custody(
+            "slugger",
+            &slugger_vault(),
+            Some(home.path()),
+            bundle.path(),
+            &|_| true,
+        )
+        .unwrap();
+        assert_eq!(found.code, "custody_vault_unlock_not_escrowed");
+        assert!(found.repair.contains("ouro vault escrow --agent slugger"));
+
+        let escrow = bundle.path().join("vault/escrow");
+        std::fs::create_dir_all(&escrow).unwrap();
+        std::fs::write(escrow.join("ouroboros.json"), "{}").unwrap();
+        let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(escrow.join("ouroboros.json"))
+            .unwrap()
+            .set_modified(earlier)
+            .unwrap();
+        let stale = vault_unlock_custody(
+            "slugger",
+            &slugger_vault(),
+            Some(home.path()),
+            bundle.path(),
+            &|_| true,
+        )
+        .unwrap();
+        assert_eq!(stale.code, "custody_vault_unlock_escrow_stale");
+        assert!(stale.repair.contains("ouro vault escrow --agent slugger"));
+
+        std::fs::write(escrow.join("ouroboros.json"), "{}").unwrap();
+        assert!(
+            vault_unlock_custody(
+                "slugger",
+                &slugger_vault(),
+                Some(home.path()),
+                bundle.path(),
+                &|_| true
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn no_vault_or_no_local_unlock_says_nothing_here() {
+        let home = tempfile::tempdir().unwrap();
+        let bundle = tempfile::tempdir().unwrap();
+        let none = ouro_mind::VaultCoordinates::default();
+        assert!(
+            vault_unlock_custody("slugger", &none, Some(home.path()), bundle.path(), &|_| {
+                true
+            })
+            .is_none()
+        );
+        assert!(
+            vault_unlock_custody(
+                "slugger",
+                &slugger_vault(),
+                Some(home.path()),
+                bundle.path(),
+                &|_| false
+            )
+            .is_none()
+        );
+    }
 
     fn data() -> Value {
         json!({
@@ -1216,6 +1708,177 @@ mod tests {
         let mut d = data();
         d["copies"] = json!({"off": "sync_off"});
         assert!(lines(&d).iter().any(|l| l.area == "copies" && !l.ok));
+    }
+
+    #[test]
+    fn the_teams_bot_line_is_green_only_for_a_live_proving_holder_with_a_ready_standby() {
+        let copy = |machine: &str, name: &str, here: bool, alive: bool, teams: Value| {
+            json!({"machine": machine, "name": name, "here": here, "alive": alive,
+                "seen_s_ago": 5, "teams": teams})
+        };
+        let word = |offers: &str, verdict: Value| json!({"bot": "b1", "offers": offers, "points_at": "a-mini", "verdict": verdict});
+        let held = json!({"kind": "held", "holder": "mini", "holder_machine": "m-mini",
+            "answers": true, "proves": true});
+        let line = |copies: Value| teams_bot_line(&copies);
+        assert_eq!(line(json!([{"name": "mini", "here": true}])), None);
+
+        let all = json!([
+            copy(
+                "m-mini",
+                "mini",
+                false,
+                true,
+                word("a-mini", json!({"kind": "here"}))
+            ),
+            copy(
+                "m-studio",
+                "studio",
+                true,
+                true,
+                word("a-studio", held.clone())
+            ),
+            copy(
+                "m-attic",
+                "attic",
+                false,
+                false,
+                word("a-attic", held.clone())
+            ),
+        ]);
+        let green = line(all.clone()).unwrap();
+        assert!(green.ok, "{}", green.says);
+        assert_eq!(
+            green.says,
+            "mini holds it; if it goes down, studio (here) could take Teams by hand (the copies \
+             don't move the bot themselves yet); attic: not heard from"
+        );
+        let mut d = data();
+        d["copies"] = all.clone();
+        assert!(lines(&d).iter().any(|l| l.area == "teams bot" && l.ok));
+
+        // The holder is found by its machine, not by a name another copy may share.
+        let mut twins = all.clone();
+        twins[2]["name"] = json!("mini");
+        twins.as_array_mut().unwrap().swap(0, 2);
+        assert!(line(twins).unwrap().ok);
+
+        // A dead holder is never green, even when its address answers.
+        let mut dead = all.clone();
+        dead[0]["alive"] = json!(false);
+        let red = line(dead).unwrap();
+        assert!(!red.ok);
+        assert_eq!(
+            red.says,
+            "mini holds it, but not heard from; its address still answers"
+        );
+
+        // A holder whose setup or registration no longer matches what was read isn't trusted.
+        for (key, value) in [("offers", json!("a-new")), ("bot", json!("b2"))] {
+            let mut moved = all.clone();
+            moved[0]["teams"][key] = value;
+            let red = line(moved).unwrap();
+            assert!(!red.ok, "{key}");
+            assert!(
+                red.says.starts_with("the copies don't agree"),
+                "{}",
+                red.says
+            );
+        }
+        let mut unknown = all.clone();
+        unknown[1]["teams"]["verdict"]["holder_machine"] = json!("m-gone");
+        assert!(
+            line(unknown)
+                .unwrap()
+                .says
+                .starts_with("the copies don't agree")
+        );
+
+        // A standby that can't read the bot, or reads another bot, isn't ready.
+        for (key, value, why) in [
+            ("unread", json!(true), "can't read the bot"),
+            ("bot", json!("b2"), "set up for another bot"),
+            (
+                "why",
+                json!("other_controller"),
+                "another job there moves the bot",
+            ),
+        ] {
+            let mut standby = all.clone();
+            standby[1]["teams"][key] = value;
+            if key == "bot" {
+                standby[1]["teams"]["verdict"] = json!({"kind": "here"});
+                standby[1]["here"] = json!(false);
+                standby[0]["here"] = json!(true);
+            }
+            let red = line(standby).unwrap();
+            assert!(!red.ok, "{key}");
+            assert!(
+                red.says.contains(&format!(
+                    "{why}; attic: not heard from), so Teams goes dark"
+                )),
+                "{key}: {}",
+                red.says
+            );
+            assert_eq!(red.actor.as_deref(), Some("human-choice"));
+        }
+
+        let lost = json!({"kind": "lost", "holder": "mini", "holder_machine": "m-mini",
+            "looks": 4, "first": "studio", "first_machine": "m-studio"});
+        let mut down = all.clone();
+        down[1]["teams"]["verdict"] = lost;
+        let red = line(down).unwrap();
+        assert_eq!(
+            red.says,
+            "Teams is down: mini's address stopped answering (4 looks from studio (here)); \
+             studio is first in line for a handoff"
+        );
+        assert_eq!(red.actor.as_deref(), Some("human-choice"));
+        let fix = red.fix.unwrap();
+        assert!(
+            fix.contains("decide whether to point it at studio's address"),
+            "{fix}"
+        );
+        assert!(!fix.contains("az bot update"), "{fix}");
+
+        let doubted = json!({"kind": "doubted", "holder": "mini", "holder_machine": "m-mini",
+            "looks": 4, "because": "reached", "by": "attic"});
+        let mut partial = all.clone();
+        partial[1]["teams"]["verdict"] = doubted;
+        assert_eq!(
+            line(partial).unwrap().says,
+            "mini's address fails from studio (here), but attic reaches it"
+        );
+
+        for (kind, says) in [
+            (
+                "unreadable",
+                "studio (here) can't read where the bot points",
+            ),
+            (
+                "unclaimed",
+                "the bot points at an address no copy of this bot offers",
+            ),
+            (
+                "ambiguous",
+                "the bot points at an address more than one copy offers",
+            ),
+        ] {
+            let mut odd = all.clone();
+            odd[1]["teams"]["verdict"] = json!({"kind": kind});
+            let red = line(odd).unwrap();
+            assert_eq!((red.ok, red.says.as_str()), (false, says));
+        }
+
+        let unset = json!([copy(
+            "m-mini",
+            "mini",
+            true,
+            true,
+            json!({"why": "not_set_up", "verdict": {"kind": "off"}})
+        )]);
+        let red = line(unset).unwrap();
+        assert!(red.says.starts_with("no copy is set up to take Teams"));
+        assert_eq!(red.actor.as_deref(), Some("human-choice"));
     }
 
     #[test]

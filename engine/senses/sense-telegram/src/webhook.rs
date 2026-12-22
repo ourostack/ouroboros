@@ -1,11 +1,10 @@
 //! Authenticated Telegram webhook server + long-polling `getUpdates` loop.
 
 use crate::api::TelegramApi;
-use crate::offset::OffsetStore;
 use crate::outbound::{TelegramHandler, lock};
 use crate::update::{ParsedUpdate, parse_update};
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
-use ouro_sense_sdk::{ClientError, InboundAck, InboundParams, SenseClient, now_ms};
+use ouro_sense_sdk::{ClientError, InboundAck, InboundParams, OffsetFile, SenseClient, now_ms};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{HashSet, VecDeque};
@@ -248,10 +247,17 @@ fn serve_one(mut req: tiny_http::Request, webhook: &Webhook) {
     let _ = req.respond(resp);
 }
 
+/// The first update Telegram has not been told the host has.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Offset {
+    pub next_update_id: u64,
+}
+
 /// Long-polling worker: advances offset atomically only after host acknowledges each update.
 pub fn run_poll_loop(
     stop: &AtomicBool,
-    store: &dyn OffsetStore,
+    store: &OffsetFile<Offset>,
     api: &TelegramApi,
     handler: &TelegramHandler,
     sink: &Arc<dyn InboundSink>,
@@ -259,7 +265,7 @@ pub fn run_poll_loop(
     timeout_secs: u64,
 ) {
     let mut offset = match store.load() {
-        Ok(o) => o,
+        Ok(o) => o.map_or(0, |o| o.next_update_id),
         Err(e) => {
             telemetry.emit(
                 TelemetryEvent::new(
@@ -286,7 +292,9 @@ pub fn run_poll_loop(
                     match parsed {
                         ParsedUpdate::Ignored { update_id, .. } => {
                             offset = offset.max(update_id.saturating_add(1));
-                            let _ = store.save(offset);
+                            let _ = store.save(&Offset {
+                                next_update_id: offset,
+                            });
                         }
                         ParsedUpdate::Inbound {
                             update_id,
@@ -299,7 +307,9 @@ pub fn run_poll_loop(
                                     api.answer_callback_query(cq, Some("Received"));
                                 }
                                 offset = offset.max(update_id.saturating_add(1));
-                                let _ = store.save(offset);
+                                let _ = store.save(&Offset {
+                                    next_update_id: offset,
+                                });
                             } else {
                                 std::thread::sleep(Duration::from_millis(250));
                                 break;

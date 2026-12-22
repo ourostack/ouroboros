@@ -51,27 +51,12 @@ fn user_home_dir() -> Option<PathBuf> {
     })
 }
 
-fn expand_tilde_cwd(raw: &str, home: Option<&std::path::Path>) -> Result<PathBuf, String> {
-    if raw == "~" {
-        let base = home.ok_or_else(|| "cannot expand `~`: HOME is not set".to_string())?;
-        return Ok(base.to_path_buf());
-    }
-    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
-        let base = home.ok_or_else(|| format!("cannot expand `{raw}`: HOME is not set"))?;
-        return Ok(base.join(rest));
-    }
-    Err(format!(
-        "`{raw}` uses unsupported `~user` syntax; use `~/` or an absolute path"
-    ))
-}
-
 /// Opt-in shell elevation applied ONLY when `ctx.trust == Trust::Family`.
-/// Defaults to fail-closed (`NetworkScope::Deny`, no extra filesystem roots, the strict sandbox).
+/// Defaults to no network and no owner grants. Files need no opt-in: see
+/// [`ShellTools::effective_spec`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FamilyShellProfile {
     pub network: NetworkScope,
-    pub extra_read_roots: Vec<PathBuf>,
-    pub extra_write_roots: Vec<PathBuf>,
     /// The bundle's owner-machine execution grant, gated by [`OwnerExecution::for_trust`].
     pub owner_execution: OwnerExecution,
 }
@@ -80,8 +65,6 @@ impl Default for FamilyShellProfile {
     fn default() -> Self {
         Self {
             network: NetworkScope::Deny,
-            extra_read_roots: Vec::new(),
-            extra_write_roots: Vec::new(),
             owner_execution: OwnerExecution::SANDBOXED,
         }
     }
@@ -154,29 +137,17 @@ impl ShellTools {
     }
 
     /// Returns the effective [`SandboxSpec`] for a turn at `trust`.
-    /// Only `Trust::Family` receives the opted-in [`FamilyShellProfile`]; every lower trust
-    /// level receives the base locked-down workspace spec.
+    /// The owner's turns (`Trust::Family`) read and write wherever the owner's account can, and
+    /// receive the opted-in [`FamilyShellProfile`]; every lower trust level receives the base
+    /// locked-down workspace spec.
     pub fn effective_spec(&self, trust: Trust) -> SandboxSpec {
         let mut spec = self.spec.clone();
-        if trust == Trust::Family
-            && let Some(profile) = &self.family_profile
-        {
-            spec.network = profile.network;
-            for p in &profile.extra_read_roots {
-                if !spec.read_paths.contains(p) {
-                    spec.read_paths.push(p.clone());
-                }
+        if trust == Trust::Family {
+            spec = spec.writes("/");
+            if let Some(profile) = &self.family_profile {
+                spec.network = profile.network;
+                spec.owner = profile.owner_execution;
             }
-            for p in &profile.extra_write_roots {
-                if !spec.write_paths.contains(p) {
-                    spec.write_paths.push(p.clone());
-                }
-            }
-        }
-        if let Some(profile) = &self.family_profile {
-            // A capability the bundle grants, separate from the trust ladder: only the owner's
-            // turns receive it.
-            spec.owner = profile.owner_execution.for_trust(trust);
         }
         spec
     }
@@ -195,9 +166,6 @@ impl ShellTools {
         if owner.inherit_path {
             grants.push("run tools from Homebrew and ~/.local/bin by name");
         }
-        if owner.unrestricted_read {
-            grants.push("read any file");
-        }
         if owner.keychain {
             grants.push("use the owner's login Keychain (gh, hey)");
         }
@@ -208,56 +176,35 @@ impl ShellTools {
             [rest @ .., last] => format!("{}, and {last}", rest.join(", ")),
         };
         Some(format!(
-            " On this machine the owner's commands (Family trust) can also {list}; writes and network keep their scope."
+            " On this machine the owner's commands (Family trust) can also {list}."
         ))
     }
 
-    fn resolve_cwd(&self, requested: &str, trust: Trust) -> Result<PathBuf, String> {
-        self.resolve_cwd_with_home(requested, trust, user_home_dir().as_deref())
-    }
-
-    fn resolve_cwd_with_home(
+    /// The working directory `requested` names: relative to the workspace, absolute or `~/...`.
+    /// The owner's turns (Family) work anywhere; everyone else's stay in the workspace.
+    fn resolve_cwd(
         &self,
         requested: &str,
         trust: Trust,
-        home: Option<&std::path::Path>,
+        home: Option<&Path>,
     ) -> Result<PathBuf, String> {
-        if requested.contains('\0') {
-            return Err("path contains NUL byte".into());
-        }
-        let expanded = if requested.starts_with('~') {
-            expand_tilde_cwd(requested, home)?
-        } else {
-            if let Ok(path) = contain(&self.workspace, requested) {
-                return Ok(path);
-            }
-            PathBuf::from(requested)
+        let path = match requested.strip_prefix('~') {
+            None => self.workspace.join(requested),
+            Some(rest) => home
+                .filter(|_| rest.is_empty() || rest.starts_with(['/', '\\']))
+                .map(|home| home.join(rest.trim_start_matches(['/', '\\'])))
+                .ok_or_else(|| {
+                    format!("cannot expand `{requested}`; use `~/` or an absolute path")
+                })?,
         };
-        if expanded.is_absolute()
-            && let Ok(canon_req) = ouro_sandbox::canonical(&expanded)
-        {
-            if let Ok(canon_ws) = ouro_sandbox::canonical(&self.workspace)
-                && canon_req.starts_with(&canon_ws)
-            {
-                return Ok(canon_req);
-            }
-            if trust == Trust::Family
-                && let Some(profile) = &self.family_profile
-            {
-                for root in profile
-                    .extra_write_roots
-                    .iter()
-                    .chain(profile.extra_read_roots.iter())
-                {
-                    if let Ok(canon_root) = ouro_sandbox::canonical(root)
-                        && canon_req.starts_with(&canon_root)
-                    {
-                        return Ok(canon_req);
-                    }
-                }
-            }
+        let real = ouro_sandbox::canonical(&path)
+            .map_err(|_| format!("`{requested}` is not a folder that exists"))?;
+        let workspace = ouro_sandbox::canonical(&self.workspace).map_err(|e| e.to_string())?;
+        if trust == Trust::Family || real.starts_with(workspace) {
+            Ok(real)
+        } else {
+            Err(format!("`{requested}` is outside the workspace"))
         }
-        Err(format!("`{requested}` is outside the workspace"))
     }
 
     /// Runs a `shell` call. A foreground command that fails, times out or is cancelled through
@@ -276,16 +223,10 @@ impl ShellTools {
             .filter(|s| !s.trim().is_empty())
             .ok_or("`command` (non-empty string) is required")?;
         let cwd = match a.get("cwd").and_then(Value::as_str) {
-            Some(c) => self.resolve_cwd(c, trust)?,
+            Some(c) => self.resolve_cwd(c, trust, user_home_dir().as_deref())?,
             None => self.workspace.canonicalize().map_err(|e| e.to_string())?,
         };
         let mut spec = self.effective_spec(trust);
-        // Keep configured workspace paths unconditionally so missing workspace errors fail loud,
-        // while dropping optional extra roots that are absent on this host.
-        spec.read_paths
-            .retain(|p| self.spec.read_paths.contains(p) || p.exists());
-        spec.write_paths
-            .retain(|p| self.spec.write_paths.contains(p) || p.exists());
         if let Some(ms) = a.get("timeout_ms").and_then(Value::as_u64) {
             let cap = self.spec.limits.timeout_ms.max(MAX_SHELL_TIMEOUT_MS);
             spec = spec.timeout_ms(ms.clamp(1, cap));
@@ -453,7 +394,7 @@ impl ToolExecutor for ShellTools {
             }
         });
         let mut shell_description = format!(
-            "Run a shell command in the sandboxed workspace. In the foreground it returns exit code, stdout and stderr; output over {} per stream is cut and saved in the file `full_output` names. With background true it returns a job_id that survives restarts. With wake_on it runs in the background and wakes you when it exits or prints a matching line, spending no turn while it waits: use it instead of polling. Optional cwd and timeout_ms (at most 600000). Temp files go in $TMPDIR; /tmp is closed. Network access and writes outside the workspace are denied unless agent.json allows them.",
+            "Run a shell command. In the foreground it returns exit code, stdout and stderr; output over {} per stream is cut and saved in the file `full_output` names. With background true it returns a job_id that survives restarts. With wake_on it runs in the background and wakes you when it exits or prints a matching line: use it instead of polling. Temp files go in $TMPDIR. The owner's turns (Family trust) read and write anywhere the owner's account can; other turns only in the workspace, not /tmp. Only the owner's turns get network, set by `shell.familyNetwork` in agent.json.",
             size(self.spec.limits.max_capture_bytes)
         );
         if let Some(note) = self.owner_execution_note() {
@@ -467,8 +408,8 @@ impl ToolExecutor for ShellTools {
                     "type": "object",
                     "required": ["command"],
                     "properties": {
-                        "command": {"type": "string", "description": "Shell command line to run inside the sandboxed workspace."},
-                        "cwd": {"type": "string", "description": "Optional working directory relative to the workspace root."},
+                        "command": {"type": "string", "description": "Shell command line to run."},
+                        "cwd": {"type": "string", "description": "Optional working directory: relative to the workspace, absolute or `~/...`."},
                         "timeout_ms": {"type": "integer", "minimum": 1, "maximum": MAX_SHELL_TIMEOUT_MS, "description": "Optional execution timeout in milliseconds (clamped up to 600000)."},
                         "background": {"type": "boolean", "description": "Set true to launch a persistent background job tracked by `ouro-arc` (default false)."},
                         "repeatable": {"type": "boolean", "description": "Set true when running it twice does no harm: it only reads, or a key or name makes a repeat a no-op. If a message arrives before it starts, it still runs and you read the message after. Leave it out for anything a \"wait, don't\" should stop."},
@@ -577,117 +518,58 @@ mod tests {
     }
 
     #[test]
-    fn default_shell_remains_locked_down_for_friend_and_family() {
+    fn only_the_owners_turns_write_anywhere_and_get_the_family_profile() {
         let work = tempfile::tempdir().unwrap();
         let state = tempfile::tempdir().unwrap();
-        let shell = make_shell(
-            work.path(),
-            state.path(),
+        for profile in [
             None,
-            Arc::new(SecretRedactor::new()),
-        );
+            Some(FamilyShellProfile {
+                network: NetworkScope::Unrestricted,
+                ..FamilyShellProfile::default()
+            }),
+        ] {
+            let network = profile
+                .as_ref()
+                .map_or(NetworkScope::Deny, |profile| profile.network);
+            let redactor = Arc::new(SecretRedactor::new());
+            let shell = make_shell(work.path(), state.path(), profile, redactor);
 
-        for trust in [Trust::Friend, Trust::Family] {
-            let spec = shell.effective_spec(trust);
-            assert_eq!(spec.network, NetworkScope::Deny, "trust={trust:?}");
-            assert_eq!(spec.read_paths, vec![work.path().to_path_buf()]);
-            assert_eq!(spec.write_paths, vec![work.path().to_path_buf()]);
-        }
-    }
+            let friend = shell.effective_spec(Trust::Friend);
+            assert_eq!(friend.network, NetworkScope::Deny);
+            assert_eq!(friend.read_paths, vec![work.path().to_path_buf()]);
+            assert_eq!(friend.write_paths, vec![work.path().to_path_buf()]);
 
-    #[test]
-    fn family_profile_elevates_only_family_and_keeps_friend_locked_down_and_stranger_denied() {
-        let work = tempfile::tempdir().unwrap();
-        let extra_read = tempfile::tempdir().unwrap();
-        let extra_write = tempfile::tempdir().unwrap();
-        let state = tempfile::tempdir().unwrap();
-        let profile = FamilyShellProfile {
-            network: NetworkScope::Unrestricted,
-            extra_read_roots: vec![extra_read.path().to_path_buf()],
-            extra_write_roots: vec![extra_write.path().to_path_buf()],
-            owner_execution: OwnerExecution::SANDBOXED,
-        };
-        let shell = make_shell(
-            work.path(),
-            state.path(),
-            Some(profile),
-            Arc::new(SecretRedactor::new()),
-        );
+            let family = shell.effective_spec(Trust::Family);
+            assert_eq!(family.network, network);
+            assert!(family.write_paths.contains(&PathBuf::from("/")));
 
-        // Friend never receives familyNetwork or extra roots.
-        let friend_spec = shell.effective_spec(Trust::Friend);
-        assert_eq!(friend_spec.network, NetworkScope::Deny);
-        assert_eq!(friend_spec.read_paths, vec![work.path().to_path_buf()]);
-        assert_eq!(friend_spec.write_paths, vec![work.path().to_path_buf()]);
-
-        // Family receives the opted-in NetworkScope and extra read/write roots.
-        let family_spec = shell.effective_spec(Trust::Family);
-        assert_eq!(family_spec.network, NetworkScope::Unrestricted);
-        assert!(
-            family_spec
-                .read_paths
-                .contains(&extra_read.path().to_path_buf())
-        );
-        assert!(
-            family_spec
-                .write_paths
-                .contains(&extra_write.path().to_path_buf())
-        );
-
-        // Seatbelt profile for Family still denies /dev/tty ioctl (TIOCSTI protection).
-        let resolved = ouro_sandbox::resolve_paths(&family_spec).unwrap();
-        let sbpl = ouro_sandbox::seatbelt_profile(
-            &resolved,
-            &ouro_sandbox::system_read_paths(),
-            family_spec.network,
-        );
-        assert!(sbpl.contains("(deny file-ioctl (literal \"/dev/tty\"))"));
-        assert!(sbpl.contains("(allow network*)"));
-
-        // Stranger and Acquaintance are refused outright.
-        for low in [Trust::Stranger, Trust::Acquaintance] {
-            let out = shell.execute(
-                &ToolCall {
-                    id: "c1".into(),
-                    name: "shell".into(),
-                    input: json!({"command": "echo hi"}),
-                },
-                &ToolContext {
-                    bundle_id: "b".into(),
-                    session_id: "s".into(),
-                    trust: low,
-                    approved: false,
-                    subagent_depth: 0,
-                    action_key: None,
-                },
+            // The owner's commands still can't type into a terminal (TIOCSTI).
+            let sbpl = ouro_sandbox::seatbelt_profile(
+                &ouro_sandbox::resolve_paths(&family).unwrap(),
+                &ouro_sandbox::system_read_paths(),
+                family.network,
             );
-            assert!(out.is_error, "{low:?}");
-            assert!(out.content.contains("Friend or Family"), "{}", out.content);
-        }
+            assert!(sbpl.contains("(deny file-ioctl (literal \"/dev/tty\"))"));
 
-        // cwd inside extra_write is permitted ONLY for Trust::Family, never Trust::Friend.
-        let extra_cwd = extra_write.path().to_string_lossy().into_owned();
-        assert!(shell.resolve_cwd(&extra_cwd, Trust::Family).is_ok());
-        assert!(shell.resolve_cwd(&extra_cwd, Trust::Friend).is_err());
-
-        // Symlinked root alias (like macOS `/var` -> `/private/var`) resolves cleanly for Family
-        // while symlinks escaping outside the allowed root are still refused.
-        #[cfg(unix)]
-        {
-            let alias_dir = tempfile::tempdir().unwrap();
-            let symlinked_root = alias_dir.path().join("var-alias");
-            std::os::unix::fs::symlink(extra_write.path(), &symlinked_root).unwrap();
-            let sub = extra_write.path().join("repo");
-            std::fs::create_dir(&sub).unwrap();
-            let aliased_sub = symlinked_root.join("repo").to_string_lossy().into_owned();
-            assert!(shell.resolve_cwd(&aliased_sub, Trust::Family).is_ok());
-            assert!(shell.resolve_cwd(&aliased_sub, Trust::Friend).is_err());
-
-            let outside = tempfile::tempdir().unwrap();
-            let escape_link = extra_write.path().join("escape");
-            std::os::unix::fs::symlink(outside.path(), &escape_link).unwrap();
-            let escaped = escape_link.to_string_lossy().into_owned();
-            assert!(shell.resolve_cwd(&escaped, Trust::Family).is_err());
+            for low in [Trust::Stranger, Trust::Acquaintance] {
+                let out = shell.execute(
+                    &ToolCall {
+                        id: "c1".into(),
+                        name: "shell".into(),
+                        input: json!({"command": "echo hi"}),
+                    },
+                    &ToolContext {
+                        bundle_id: "b".into(),
+                        session_id: "s".into(),
+                        trust: low,
+                        approved: false,
+                        subagent_depth: 0,
+                        action_key: None,
+                    },
+                );
+                assert!(out.is_error, "{low:?}");
+                assert!(out.content.contains("Friend or Family"), "{}", out.content);
+            }
         }
     }
 
@@ -697,9 +579,7 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         let profile = FamilyShellProfile {
             network: NetworkScope::Loopback,
-            extra_read_roots: Vec::new(),
-            extra_write_roots: Vec::new(),
-            owner_execution: OwnerExecution::SANDBOXED,
+            ..FamilyShellProfile::default()
         };
         let shell = make_shell(
             work.path(),
@@ -734,117 +614,39 @@ mod tests {
     }
 
     #[test]
-    fn resolve_cwd_expands_tilde_and_stays_fail_closed() {
-        let fake_home = tempfile::tempdir().unwrap();
-        let work = fake_home.path().join("AgentBundles/ouro.ouro");
-        let work_sub = work.join("sub");
-        let extra_read = fake_home.path().join("docs");
-        let extra_write = fake_home.path().join("code");
-        let extra_repo = extra_write.join("ouroboros");
-        let outside = fake_home.path().join("private");
-        for d in [&work_sub, &extra_read, &extra_repo, &outside] {
+    fn the_owner_works_in_any_folder_and_a_friend_only_in_the_workspace() {
+        let home = tempfile::tempdir().unwrap();
+        let work = home.path().join("AgentBundles/ouro.ouro");
+        let sub = work.join("sub");
+        let code = home.path().join("code");
+        for d in [&sub, &code] {
             std::fs::create_dir_all(d).unwrap();
         }
         let state = tempfile::tempdir().unwrap();
-        let profile = FamilyShellProfile {
-            network: NetworkScope::Deny,
-            extra_read_roots: vec![extra_read.clone()],
-            extra_write_roots: vec![extra_write.clone()],
-            owner_execution: OwnerExecution::SANDBOXED,
-        };
-        let shell = make_shell(
-            &work,
-            state.path(),
-            Some(profile),
-            Arc::new(SecretRedactor::new()),
-        );
-        let home = Some(fake_home.path());
+        let redactor = Arc::new(SecretRedactor::new());
+        let shell = make_shell(&work, state.path(), None, redactor);
+        let resolve = |path: &str, trust| shell.resolve_cwd(path, trust, Some(home.path()));
 
-        // `~/...` inside workspace succeeds for both Friend and Family.
-        let resolved_ws = shell
-            .resolve_cwd_with_home("~/AgentBundles/ouro.ouro/sub", Trust::Friend, home)
-            .unwrap();
-        assert_eq!(resolved_ws, ouro_sandbox::canonical(&work_sub).unwrap());
-
-        // `~/...` inside extra_write_roots and extra_read_roots succeeds ONLY for Family.
-        let resolved_write = shell
-            .resolve_cwd_with_home("~/code/ouroboros", Trust::Family, home)
-            .unwrap();
-        assert_eq!(
-            resolved_write,
-            ouro_sandbox::canonical(&extra_repo).unwrap()
-        );
-        assert!(
-            shell
-                .resolve_cwd_with_home("~/code/ouroboros", Trust::Friend, home)
-                .is_err()
-        );
-
-        let resolved_read = shell
-            .resolve_cwd_with_home("~/docs", Trust::Family, home)
-            .unwrap();
-        assert_eq!(resolved_read, ouro_sandbox::canonical(&extra_read).unwrap());
-        assert!(
-            shell
-                .resolve_cwd_with_home("~/docs", Trust::Friend, home)
-                .is_err()
-        );
-
-        // Bare `~` outside allowed roots is rejected; allowed when home itself is an allowed root.
-        assert!(
-            shell
-                .resolve_cwd_with_home("~", Trust::Family, home)
-                .is_err()
-        );
-        let home_allowed_shell = make_shell(
-            &work,
-            state.path(),
-            Some(FamilyShellProfile {
-                network: NetworkScope::Deny,
-                extra_read_roots: vec![fake_home.path().to_path_buf()],
-                extra_write_roots: Vec::new(),
-                owner_execution: OwnerExecution::SANDBOXED,
-            }),
-            Arc::new(SecretRedactor::new()),
-        );
-        assert_eq!(
-            home_allowed_shell
-                .resolve_cwd_with_home("~", Trust::Family, home)
-                .unwrap(),
-            ouro_sandbox::canonical(fake_home.path()).unwrap()
-        );
-
-        // Outside paths, parent traversal, `~otheruser`, and missing HOME all fail closed.
-        assert!(
-            shell
-                .resolve_cwd_with_home("~/private", Trust::Family, home)
-                .is_err()
-        );
-        assert!(
-            shell
-                .resolve_cwd_with_home("~/code/../private", Trust::Family, home)
-                .is_err()
-        );
-        let other_err = shell
-            .resolve_cwd_with_home("~otheruser/code", Trust::Family, home)
-            .unwrap_err();
-        assert!(other_err.contains("unsupported `~user`"), "{other_err}");
-        assert!(
-            shell
-                .resolve_cwd_with_home("~/code", Trust::Family, None)
-                .is_err()
-        );
-
-        // Symlink inside an allowed root escaping outside fails closed even via `~/...`.
+        let absolute = code.to_string_lossy().into_owned();
+        for trust in [Trust::Friend, Trust::Family] {
+            for path in ["sub", "~/AgentBundles/ouro.ouro/sub"] {
+                let want = ouro_sandbox::canonical(&sub).unwrap();
+                assert_eq!(resolve(path, trust), Ok(want), "{trust:?} {path}");
+            }
+            assert!(resolve("~other/code", trust).is_err());
+            assert!(resolve("~/missing", trust).is_err());
+            assert!(shell.resolve_cwd("~/code", trust, None).is_err());
+        }
+        for path in ["~/code", "../../code", &absolute] {
+            let want = ouro_sandbox::canonical(&code).unwrap();
+            assert_eq!(resolve(path, Trust::Family), Ok(want), "{path}");
+            assert!(resolve(path, Trust::Friend).is_err(), "{path}");
+        }
         #[cfg(unix)]
         {
-            let escape_link = extra_write.join("escape");
-            std::os::unix::fs::symlink(&outside, &escape_link).unwrap();
-            assert!(
-                shell
-                    .resolve_cwd_with_home("~/code/escape", Trust::Family, home)
-                    .is_err()
-            );
+            std::os::unix::fs::symlink(&code, work.join("escape")).unwrap();
+            assert!(resolve("escape", Trust::Family).is_ok());
+            assert!(resolve("escape", Trust::Friend).is_err());
         }
     }
 }

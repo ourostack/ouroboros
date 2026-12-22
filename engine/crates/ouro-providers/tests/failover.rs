@@ -194,7 +194,7 @@ fn lane_guard_blocks_cross_lane_requests_and_entries() {
 }
 
 #[test]
-fn exhausted_chain_returns_last_error_and_logs() {
+fn exhausted_chain_returns_the_error_that_can_be_retried_soonest_and_logs() {
     let a = Scripted::new(vec![Err(ModelError::Unavailable("a down".into()))]);
     let b = Scripted::new(vec![Err(ModelError::RateLimited {
         retry_after_ms: Some(5),
@@ -202,9 +202,7 @@ fn exhausted_chain_returns_last_error_and_logs() {
     let (c, sink) = chain(vec![entry("a", "m1", &a), entry("b", "m2", &b)]);
     assert_eq!(
         fail(&c, &req("x")),
-        ModelError::RateLimited {
-            retry_after_ms: Some(5)
-        }
+        ModelError::Unavailable("a down".into())
     );
     assert_eq!(
         sink.names(),

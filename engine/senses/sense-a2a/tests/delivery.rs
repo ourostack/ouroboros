@@ -12,7 +12,7 @@ use sense_a2a::seen::MemorySeenLedger;
 use sense_a2a::{
     A2AConfig, A2AHandler, A2AIdentity, A2ASense, PeerEndpoint, RelayClient, RelayConfig,
     ShutdownSignal, board_file_in, bundle_state_dir, load_peers_file, peers_file_in,
-    resolve_peers_file,
+    publish_own_did, resolve_peers_file,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -976,4 +976,27 @@ fn the_binary_refuses_a_bad_peers_file_before_it_opens_the_keychain() {
     let (status, err) = run(&[]);
     assert_eq!(status, Some(2));
     assert!(err.contains("cannot open seen ledger"), "{err}");
+}
+
+#[test]
+fn the_sense_publishes_its_own_did_in_its_bundle_for_buddies_to_read_over_ssh() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("slugger.ouro").join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let file = dir.path().join("slugger.ouro/a2a/public-identity.json");
+    let read =
+        || -> Value { serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap() };
+
+    // A re-minted key replaces a stale published DID, and an unchanged one is left alone.
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "{\"did\": \"did:key:z6MkOld\"}").unwrap();
+    assert!(publish_own_did(&state, "did:key:z6MkNew").unwrap());
+    assert_eq!(read()["did"], "did:key:z6MkNew");
+    assert!(!publish_own_did(&state, "did:key:z6MkNew").unwrap());
+
+    // A state directory that isn't a bundle's `state` publishes nothing.
+    let loose = dir.path().join("elsewhere");
+    std::fs::create_dir_all(&loose).unwrap();
+    assert!(!publish_own_did(&loose, "did:key:z6MkNew").unwrap());
+    assert!(!dir.path().join("a2a").exists());
 }

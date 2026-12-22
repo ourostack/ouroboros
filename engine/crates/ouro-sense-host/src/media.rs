@@ -3,9 +3,8 @@
 //! whose bytes match its claimed type. Any type arrives: the agent reads what it is and the
 //! staged path, so it can open what the model can't see.
 //!
-//! Going out, [`prepare_outbound`] checks a local file the agent names (absolute path, inside
-//! the [`ReadScope`] the caller allows, a regular file, readable, not empty, within `max_bytes`,
-//! a type sniffed from its bytes that the policy allows) and stages a copy named by its content
+//! Going out, [`prepare_outbound`] checks a local file the agent names (absolute path, a
+//! regular file, readable, not empty, within `max_bytes`, a type sniffed from its bytes that the policy allows) and stages a copy named by its content
 //! hash under `<staging_root>/outbound/`, so the sense uploads a file the host vetted and a
 //! retried send finds it still there.
 
@@ -92,8 +91,6 @@ pub enum MediaError {
     TypeNotSendable { mime: String, allowed: String },
     #[error("the path is not absolute; give the file's full path")]
     NotAbsolute,
-    #[error("it is outside the folders this send may read from: {0}")]
-    OutsideScope(String),
     #[error("no file is there")]
     NotFound,
     #[error("it is not a regular file")]
@@ -221,35 +218,6 @@ pub fn magic_matches(mime: &str, head: &[u8]) -> bool {
     }
 }
 
-/// Where [`prepare_outbound`] may read a file from.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ReadScope {
-    /// Any file the process can read.
-    Anywhere,
-    /// Files under these folders, and media the host staged (its staging roots).
-    Within(Vec<PathBuf>),
-}
-
-impl ReadScope {
-    /// The folder `real` (already canonical) is under, or the refusal naming the folders.
-    fn admits(&self, policy: &MediaPolicy, real: &Path) -> Result<(), MediaError> {
-        let ReadScope::Within(roots) = self else {
-            return Ok(());
-        };
-        let staged = std::iter::once(&policy.staging_root).chain(&policy.extra_staging_roots);
-        let roots: Vec<&PathBuf> = roots.iter().chain(staged).collect();
-        if roots
-            .iter()
-            .filter_map(|r| r.canonicalize().ok())
-            .any(|r| real.starts_with(r))
-        {
-            return Ok(());
-        }
-        let names: Vec<String> = roots.iter().map(|r| r.display().to_string()).collect();
-        Err(MediaError::OutsideScope(names.join(", ")))
-    }
-}
-
 /// Why one of a send's files can't go out: the path as the agent gave it, and what is wrong.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("can't attach `{path}`: {error}")]
@@ -307,7 +275,6 @@ static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Checks `file` and stages a copy of it for sending (see the module docs).
 pub fn prepare_outbound(
     policy: &MediaPolicy,
-    scope: &ReadScope,
     file: &OutboundFile,
 ) -> Result<OutboundMedia, MediaError> {
     let given = Path::new(file.path.trim());
@@ -318,7 +285,6 @@ pub fn prepare_outbound(
         std::io::ErrorKind::NotFound => MediaError::NotFound,
         _ => MediaError::CannotRead(e.kind().to_string()),
     })?;
-    scope.admits(policy, &real)?;
     let meta =
         std::fs::metadata(&real).map_err(|e| MediaError::CannotRead(e.kind().to_string()))?;
     if !meta.is_file() {

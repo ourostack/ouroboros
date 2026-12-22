@@ -2,14 +2,13 @@
 //! built strictly on `ouro-sense-sdk` and `ouro-chat-sense` with zero internal core imports.
 
 pub mod api;
-pub mod offset;
 pub mod outbound;
 pub mod update;
 pub mod webhook;
 
 use ouro_sense_sdk::telemetry::TelemetrySink;
 use ouro_sense_sdk::transport::Connector;
-use ouro_sense_sdk::{Capabilities, ClientConfig, SenseClient};
+use ouro_sense_sdk::{Capabilities, ClientConfig, OffsetFile, SenseClient};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -17,7 +16,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 pub use api::{TelegramApi, TelegramApiConfig};
-pub use offset::{FileOffsetStore, OffsetStore};
 pub use outbound::{OutboundConfig, ShutdownSignal, TelegramHandler};
 pub use webhook::{InboundSink, Webhook, WebhookServer};
 
@@ -150,7 +148,7 @@ impl TelegramSense {
                 offset_file,
                 poll_timeout_secs,
             } => {
-                let store = FileOffsetStore::new(offset_file);
+                let store = OffsetFile::new(offset_file);
                 let stop_flag = Arc::clone(&poll_stop);
                 let sink = Arc::clone(&client) as Arc<dyn InboundSink>;
                 let api_p = Arc::clone(&api);

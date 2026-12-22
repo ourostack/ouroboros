@@ -686,14 +686,14 @@ fn group_chat_resolves_participants_through_bundle_friends() {
     std::fs::create_dir_all(dir.path().join("friends")).unwrap();
     std::fs::write(
         dir.path().join("friends/ari.json"),
-        r#"{"id":"ari","name":"Ari","trustLevel":"family","externalIds":[{"provider":"imessage","externalId":"(973) 508-0289"}]}"#,
+        r#"{"id":"ari","name":"Ari","trustLevel":"family","externalIds":[{"provider":"imessage","externalId":"(555) 010-0289"}]}"#,
     )
     .unwrap();
     let friends = BundleFriends::new(dir.path());
     let meta = json!({
         "is_group": true,
         "chat_name": "  Trip  ",
-        "participants": ["+19735080289", "+18452742204", " ", "+18452742204", 7],
+        "participants": ["+15550100289", "+15550102204", " ", "+15550102204", 7],
     });
     let group = group_chat(&friends, "imessage", None, &meta).unwrap();
     assert_eq!(
@@ -702,18 +702,18 @@ fn group_chat_resolves_participants_through_bundle_friends() {
             name: Some("Trip".into()),
             participants: vec![
                 Participant {
-                    handle: "+19735080289".into(),
+                    handle: "+15550100289".into(),
                     friend: Some(("Ari".into(), "ari".into())),
                 },
                 Participant {
-                    handle: "+18452742204".into(),
+                    handle: "+15550102204".into(),
                     friend: None,
                 },
             ],
         }
     );
     let labels: Vec<_> = group.participants.iter().map(Participant::label).collect();
-    assert_eq!(labels, ["Ari (friend_id: ari)", "+18452742204"]);
+    assert_eq!(labels, ["Ari (friend_id: ari)", "+15550102204"]);
     // Handles only match within their own transport.
     let other = group_chat(&friends, "teams", None, &meta).unwrap();
     assert!(other.participants.iter().all(|p| p.friend.is_none()));

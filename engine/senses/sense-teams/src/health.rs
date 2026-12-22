@@ -8,6 +8,7 @@
 use crate::hub::lock;
 use ouro_sense_sdk::{HealthPublisher, SenseClient};
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 /// Consecutive outbound send/token failures required before `GET /health` reports `503 Service
@@ -63,6 +64,12 @@ pub struct HealthReport {
     pub last_inbound_ms: Option<u64>,
     pub rejected_webhooks: u64,
     pub last_webhook_rejection: Option<WebhookRejection>,
+    /// The Microsoft app id of the bot this sense serves.
+    #[serde(default)]
+    pub app_id: String,
+    /// The latest probe nonces that reached the webhook ([`Probes`]), oldest first.
+    #[serde(default)]
+    pub probes: Vec<String>,
 }
 
 impl HealthReport {
@@ -78,7 +85,37 @@ impl HealthReport {
             last_inbound_ms: send.last_inbound_ms,
             rejected_webhooks: send.rejected_webhooks,
             last_webhook_rejection: send.last_webhook_rejection,
+            app_id: String::new(),
+            probes: Vec::new(),
         }
+    }
+}
+
+/// How many probe nonces are kept.
+const PROBES_KEPT: usize = 32;
+
+/// Nonces the daemon sent through this machine's public address (`X-Ouro-Probe` on a `GET` of
+/// the webhook). Seeing its own nonce in the loopback report tells the daemon that the address
+/// reaches this sense, before it points the bot there.
+#[derive(Debug, Default)]
+pub struct Probes(Mutex<VecDeque<String>>);
+
+impl Probes {
+    /// Keeps `nonce` when it looks like one: 16 to 64 hex digits.
+    pub fn record(&self, nonce: &str) {
+        let nonce = nonce.trim();
+        if !(16..=64).contains(&nonce.len()) || !nonce.chars().all(|c| c.is_ascii_hexdigit()) {
+            return;
+        }
+        let mut kept = lock(&self.0);
+        kept.push_back(nonce.to_string());
+        while kept.len() > PROBES_KEPT {
+            kept.pop_front();
+        }
+    }
+
+    pub fn recent(&self) -> Vec<String> {
+        lock(&self.0).iter().cloned().collect()
     }
 }
 
@@ -89,15 +126,20 @@ pub struct HealthSources {
     pub send: Arc<SendHealth>,
     pub connected: Box<dyn Fn() -> bool + Send + Sync>,
     pub persisted_routes: Box<dyn Fn() -> usize + Send + Sync>,
+    pub app_id: String,
+    pub probes: Probes,
 }
 
 impl HealthSources {
     pub fn report(&self) -> HealthReport {
-        HealthReport::new(
+        let mut report = HealthReport::new(
             self.send.snapshot(),
             (self.connected)(),
             (self.persisted_routes)(),
-        )
+        );
+        report.app_id.clone_from(&self.app_id);
+        report.probes = self.probes.recent();
+        report
     }
 }
 

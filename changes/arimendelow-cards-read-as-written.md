@@ -1,0 +1,1 @@
+Card titles on an agent's board and in the open cards put in front of a turn now read as they were written. A title folded over several lines showed as `>-`, and one with an apostrophe showed it doubled (`Tonight''s`).

@@ -18,6 +18,7 @@ They are operator utilities, not the main day-to-day runtime path. The primary r
   Local rebuild/restart helper for Teams-sense iteration.
 - `local-tunnel.sh`
   Controller for an existing launchd-supervised local Cloudflare quick tunnel.
+  It is v1's path. For a v2 agent the copies tell which copy the bot points at and whether it works (`engine/README.md`, "Teams on several copies"); a copy on a machine where this controller's job is loaded can't be named to take Teams.
   Requires `OURO_TEAMS_SUBSCRIPTION`, `OURO_TEAMS_BOT_RG`, and
   `OURO_TEAMS_BOT_NAME`; Azure operations always use that explicit subscription.
   The default receiver is port 3978. The controller requires Cloudflare's local

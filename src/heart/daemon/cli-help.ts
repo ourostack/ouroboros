@@ -252,12 +252,6 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
     example: "ouro work sentinel --agent my-agent --format json",
     subcommands: ["card", "gauntlet", "sentinel"],
   },
-  sanctuary: {
-    category: "Internal",
-    description: "Print the git exclude list for the Butler's bundle, one entry per line. Starts nothing and reads nothing.",
-    usage: "ouro sanctuary git-exclude --print",
-    example: "ouro sanctuary git-exclude --print",
-  },
   "nerves-review": {
     category: "Internal",
     description: `Read-only review of recent nerves events from one agent log stream (default: ${DEFAULT_NERVES_PROCESS})`,
@@ -367,9 +361,9 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
   vault: {
     category: "Auth",
     description: "Create, replace, recover, unlock, inspect, and populate the agent credential vault",
-    usage: "ouro vault <create|replace|recover|unlock|status|config|item|ops> [--agent <name>]",
+    usage: "ouro vault <create|replace|recover|unlock|escrow|status|config|item|ops> [--agent <name>]",
     example: "ouro vault status",
-    subcommands: ["create", "replace", "recover", "unlock", "status", "config set", "config status", "vault copies-key", "vault share", "vault shared-login", "vault item set", "vault item status", "vault item list", "vault ops porkbun set", "vault ops porkbun status"],
+    subcommands: ["create", "replace", "recover", "unlock", "escrow", "status", "config set", "config status", "vault copies-key", "vault share", "vault shared-login", "vault item set", "vault item status", "vault item list", "vault ops porkbun set", "vault ops porkbun status"],
   },
   thoughts: {
     category: "Internal",
@@ -674,9 +668,14 @@ const SUBCOMMAND_HELP: Record<string, CommandHelp> = {
     example: "ouro vault recover --from ./credentials.json",
   },
   "vault unlock": {
-    description: "Unlock an existing agent credential vault on this machine",
-    usage: "ouro vault unlock [--agent <name>] [--store <store>] [--secret-file <path>]",
-    example: "ouro vault unlock --secret-file /dev/stdin < secret.txt",
+    description: "Unlock an existing agent credential vault on this machine. --from-escrow <buddy> takes the unlock secret back from the copy that buddy holds, with no one typing it: it works after a keychain loss even when the agent's A2A key is new, once the buddy has run ouro vault escrow. The secret is checked against the vault before it is kept.",
+    usage: "ouro vault unlock [--agent <name>] [--store <store>] [--secret-file <path> | --from-escrow <buddy>]",
+    example: "ouro vault unlock --agent slugger --from-escrow ouroboros",
+  },
+  "vault escrow": {
+    description: "Keep a copy of the agent's vault unlock secret off this machine, with the buddy agents in agent.json vault.escrow.holders. Seals this agent's secret to each buddy's key, keeps each buddy's copy sealed to that buddy's current key, and says whether each buddy holds this agent's current copy. Safe to run again: copies already current are left alone. Secret values are not printed.",
+    usage: "ouro vault escrow [--agent <name>] [--json]",
+    example: "ouro vault escrow --agent slugger",
   },
   "vault status": {
     description: "Show whether this machine can unlock an agent credential vault",

@@ -155,6 +155,8 @@ export interface AgentConfig {
   vault?: {
     email: string
     serverUrl?: string  // Vaultwarden URL, omit for Bitwarden Cloud
+    /** Buddy agents that hold a copy of this vault's unlock secret (and whose copies this agent holds). No `ssh` = same machine. */
+    escrow?: { holders?: Array<{ agent: string; ssh?: string }> }
   }
   sync?: {
     enabled?: boolean

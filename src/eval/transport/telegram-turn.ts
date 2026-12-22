@@ -38,14 +38,13 @@ import type { ProviderRuntime, ProviderTurnRequest, RunAgentOptions } from "../.
 import type { ToolContext } from "../../repertoire/tools-base"
 import { getAgentRoot, setAgentName } from "../../heart/identity"
 import { saveSession } from "../../mind/context"
-import { productTelegramOwnerSession } from "../../heart/product/active"
+import { productEvalHouse, productTelegramOwnerSession } from "../../heart/product/active"
 import { emitNervesEvent } from "../../nerves/runtime"
 import { runSenseTurn, getSenseSessionPath, type RunSenseTurnResult } from "../../senses/shared-turn"
 import { createProductionTelegramRelationshipComposition, createTelegramSenseApp, opaqueTelegramSubject } from "../../senses/telegram"
 import type { TelegramInboundMessage } from "../../senses/telegram-client"
 import { readOrCreateTelegramIdentityKey } from "../../senses/telegram-identity-key"
 import type { Case, Observation, TraceCall, TraceReply } from "../domain/case"
-import { syntheticSanctuaryHouse } from "./synthetic-sanctuary"
 
 /**
  * The fake house a turn runs in: the agent whose bundle it is, the relationship profile its owner Friend gets, and the
@@ -70,7 +69,7 @@ export type TelegramTurnInput = {
   systemLine?: string
   /** Later owner messages in the same chat (the interviews' debrief), each its own turn after the job's. */
   followUps?: string[]
-  /** The fake house; the synthetic Sanctuary when absent. */
+  /** The fake house; the one the product of `agentRoot`'s agent keeps for evals when absent. */
   house?: TelegramTurnHouse
 }
 
@@ -166,9 +165,9 @@ function visibleText(html: string): string {
 export async function runTelegramTurn(input: TelegramTurnInput): Promise<TelegramTurnResult> {
   emitNervesEvent({ component: "eval", event: "eval.telegram_turn_start", message: "running one eval Telegram turn", meta: { steps: input.prefix.length } })
   try {
-    const house = input.house ?? syntheticSanctuaryHouse()
-    const agent = house.agentName
     const agentRoot = path.resolve(input.agentRoot)
+    const house = input.house ?? await productEvalHouse(path.basename(agentRoot, ".ouro"))
+    const agent = house.agentName
     if (agentRoot !== getAgentRoot(agent)) throw new Error(`agentRoot must be the ${agent} bundle at ${getAgentRoot(agent)}, where the turn reads it`)
     setAgentName(agent)
     await writeOwner(agentRoot, house.ownerProfileId)
