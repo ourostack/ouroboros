@@ -180,6 +180,8 @@ export const product: OuroProduct = {
         && !Object.hasOwn(runtime.config, "telegramBotToken") && !Object.hasOwn(machine.config, "telegramBotToken")
         ? { configured: true, detail: "root authority transport; gateway validated at process startup" }
         : { configured: false, detail: "root authority migration requires available tokenless credential inventories" },
+      // Loaded at the open, not with the product: it imports the Butler's runtime.
+      openGateway: async (input) => (await import("./butler-telegram")).openButlerTelegramGateway(input),
       repairHint: () => "Agent-runnable: complete or recover the root authority migration; do not restore a resident Telegram token.",
       // The owner's name is the household's own (house/house.json); a household that hasn't named one gets "Owner".
       ownerName: (agentName) => {

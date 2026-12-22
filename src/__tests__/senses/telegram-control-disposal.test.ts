@@ -39,6 +39,7 @@ vi.mock("../../senses/telegram-client", async (importActual) => ({
 
 import { createSanctuaryInteractiveControl, sanctuaryInteractiveControlReady } from "../../senses/sanctuary-interactive-control"
 import { sendTelegramExternalEventDecision } from "../../senses/telegram"
+import { useButlerProduct } from "../test-helpers/butler-product"
 
 afterEach(() => {
   vi.useRealTimers()
@@ -49,6 +50,7 @@ afterEach(() => {
 })
 
 describe("D-007 real one-shot disposal caller", () => {
+  useButlerProduct()
   it.each(["accepted", "failed"] as const)("preserves the resident through %s delivery and native transient-app cleanup", async (outcome) => {
     // Owner messages are held 23:00-08:00 Los Angeles time (proactive pacing); pin midday there so this test passes at any hour and on any machine.
     vi.stubEnv("TZ", "America/Los_Angeles")

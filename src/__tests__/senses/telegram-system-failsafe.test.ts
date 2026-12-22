@@ -11,7 +11,7 @@ vi.mock("fs", async (importOriginal) => {
 })
 
 import { bindPrivilegedFailsafeArtifact, ExternalEventScanCache, readExternalEventRecord, type ExternalEventRecord } from "../../heart/external-events/router"
-import { createSabQueueProtectiveStateVerifier } from "../../senses/telegram"
+import { createSabQueueProtectiveStateVerifier } from "../../products/butler-telegram"
 import {
   FIXED_USENET_SYSTEM_FAILSAFE,
   FileTelegramEffectJournal,

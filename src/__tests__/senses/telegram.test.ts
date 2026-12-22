@@ -450,7 +450,7 @@ describe("Telegram sense", () => {
       credentials: { botId: "777", authorizedUserId: "42", authorizedChatId: "42" },
       authorityTransport: { api, settleTransport, downloadFile: vi.fn(), admitChat: vi.fn(), revokeChat: vi.fn(), metadataForUpdate: vi.fn(() => null) },
       identityKey: "k".repeat(43),
-    })).toThrow(/Sanctuary/u)
+    })).toThrow(/product opens no gateway/u)
   })
 
   it("rejects unsupported receipt MAC values and invalid acceptance scenario handles", () => {

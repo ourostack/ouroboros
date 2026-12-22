@@ -4,7 +4,7 @@ import * as path from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import {
   loadImageProduct, loadProduct, productAcceptanceEventMeta, productAcceptanceMarker, productRunAcceptanceApproved, PRODUCT_SEAM_VERSION, productActiveWorkSections, productAgentAmong, productEventSource, productFor, productHabit,
-  productSense, productSenseOwnerName, productSenseOwnerReply, productSenseReadiness, productSenseRepairHint, productToolDefinitions, productTools, productToolSelection, productTurnContext,
+  productOpensTelegramGateway, productSense, productSenseOwnerName, productSenseOwnerReply, productSenseReadiness, productSenseRepairHint, productToolDefinitions, productTelegramGateway, productTools, productToolSelection, productTurnContext,
 } from "../../../heart/product/active"
 import type { ProductToolSelectionInput } from "../../../heart/product/types"
 import type { ToolDefinition } from "../../../repertoire/tools-base"
@@ -261,6 +261,30 @@ describe("the product seam", () => {
     expect(productSenseOwnerName("slugger", "telegram")).toBe("Owner")
     loadProduct(PATH, () => ({ product: { ...product, senses: { telegram: { ...base, ownerName: () => { throw new Error("house unreadable") } } } } }))
     expect(() => productSenseOwnerName("helper", "telegram")).toThrow("house unreadable")
+  })
+
+  it("opens the product's Telegram gateway for its own agent only, and fails the sense's start when it can't", async () => {
+    const input = { agentName: "helper", waitForAuthority: true }
+    const gateway = { credentials: { botId: "7", authorizedUserId: "1", authorizedChatId: "1" }, authorityTransport: {} as never }
+    const openGateway = vi.fn(async () => gateway)
+    const load = (telegram: object) => loadProduct("/p.js", () => ({
+      product: { seamVersion: 1, id: "p", agents: ["helper"], senses: { telegram: { needsMachineConfig: false, readiness: () => ({ configured: true, detail: "" }), repairHint: () => "", ...telegram } } },
+    }))
+    expect(await productTelegramGateway(input)).toBeNull()
+    load({})
+    expect(productOpensTelegramGateway("helper")).toBe(false)
+    expect(await productTelegramGateway(input)).toBeNull()
+
+    load({ openGateway })
+    expect(productOpensTelegramGateway("helper")).toBe(true)
+    expect(await productTelegramGateway(input)).toBe(gateway)
+    expect(openGateway).toHaveBeenCalledWith(input)
+    expect(productOpensTelegramGateway("slugger")).toBe(false)
+    expect(await productTelegramGateway({ ...input, agentName: "slugger" })).toBeNull()
+    expect(openGateway).toHaveBeenCalledOnce()
+
+    openGateway.mockRejectedValueOnce(new Error("pins unsafe"))
+    await expect(productTelegramGateway(input)).rejects.toThrow("pins unsafe")
   })
 
   it("lets the product present its own agent's replies to the owner, sends others unchanged, and fails the send when it fails", () => {

@@ -7,6 +7,7 @@ import { startTelegramSenseApp } from "../../../senses/telegram"
 import { openSanctuaryResidentAuthority } from "../../../senses/sanctuary-authority-resident"
 import { FileSanctuaryTelegramAuthorityGateway, sanctuaryAuthorityPublicKeyDigest } from "../../../heart/daemon/sanctuary-telegram-authority-gateway"
 import { createSanctuaryTelegramAuthorityServer, SanctuaryTelegramAuthorityService } from "../../../heart/daemon/sanctuary-telegram-authority-service"
+import { useButlerProduct } from "../../test-helpers/butler-product"
 
 vi.mock("node:fs", async (original) => ({ ...await original<typeof fs>() }))
 vi.mock("../../../heart/runtime-credentials", async (original) => ({
@@ -14,6 +15,8 @@ vi.mock("../../../heart/runtime-credentials", async (original) => ({
   readRuntimeCredentialConfig: () => ({ ok: true, config: {} }),
   readMachineRuntimeCredentialConfig: () => ({ ok: true, config: {} }),
 }))
+
+useButlerProduct()
 
 it("proves two cold boots with absent pins, absent gateway, then root-only Telegram recovery over the real socket", async () => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "scb-")))
