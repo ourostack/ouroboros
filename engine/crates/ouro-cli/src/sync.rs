@@ -759,6 +759,8 @@ mod tests {
             self.dir.path().join("twin.ouro")
         }
 
+        /// What the script prints, with plain line endings: git on Windows writes files with its
+        /// own, and these tests leave that as it is.
         fn sh(&self, script: &str) -> String {
             let out = Command::new("sh")
                 .args(["-ec", script])
@@ -767,7 +769,8 @@ mod tests {
                 .unwrap();
             let err = String::from_utf8_lossy(&out.stderr);
             assert!(out.status.success(), "{script}: {err}");
-            String::from_utf8_lossy(&out.stdout).trim().to_string()
+            let said = String::from_utf8_lossy(&out.stdout);
+            said.replace("\r\n", "\n").trim().to_string()
         }
 
         fn sync(&self) -> bool {
@@ -1003,9 +1006,10 @@ mod tests {
                 git -C twin.ouro config filter.late.smudge "sh '$(pwd)/late.sh' %f""#);
         assert!(w.sync());
         assert_eq!(w.sh("cat twin.ouro/b.md"), "2");
-        // Git may write Windows line endings, so the lines are compared.
-        let kept = w.sh("cat twin.ouro/state/bundle-sync-kept/*/b.md");
-        assert_eq!(kept.lines().collect::<Vec<_>>(), ["1", "late"]);
+        assert_eq!(
+            w.sh("cat twin.ouro/state/bundle-sync-kept/*/b.md"),
+            "1\nlate"
+        );
         assert_eq!(w.sh("ls twin.ouro/state/bundle-sync-kept/*"), "b.md");
         assert!(!w.bundle().join(HOLD).exists());
         let (ok, said, fix) = w.line();
