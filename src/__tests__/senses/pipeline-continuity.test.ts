@@ -599,10 +599,10 @@ describe("pipeline continuity integration", () => {
 
       const preTurnIds = new Set(["ob-1:pending"])
       const postTurnObligations = [
-        { id: "ob-1", content: "review PR", status: "fulfilled", createdAt: "2026-04-01T10:00:00Z", updatedAt: "2026-04-02T10:00:00Z" },
+        { id: "ob-1", origin: { friendId: "ari", channel: "telegram", key: "k" }, content: "review PR", status: "fulfilled", createdAt: "2026-04-01T10:00:00Z", updatedAt: "2026-04-02T10:00:00Z" },
       ] as any[]
       const preTurnObligations = [
-        { id: "ob-1", content: "review PR", status: "pending", createdAt: "2026-04-01T10:00:00Z", updatedAt: "2026-04-01T10:00:00Z" },
+        { id: "ob-1", origin: { friendId: "ari", channel: "telegram", key: "k" }, content: "review PR", status: "pending", createdAt: "2026-04-01T10:00:00Z", updatedAt: "2026-04-01T10:00:00Z" },
       ] as any[]
 
       emitObligationTransitionEpisodes("/tmp/test-agent-root", preTurnIds, postTurnObligations, preTurnObligations)
@@ -612,6 +612,7 @@ describe("pipeline continuity integration", () => {
         expect.objectContaining({
           kind: "obligation_shift",
           summary: expect.stringContaining("review PR"),
+          relatedEntities: ["obligation:ob-1", "friend:ari"],
           salience: "medium",
         }),
       )
@@ -622,7 +623,7 @@ describe("pipeline continuity integration", () => {
 
       const preTurnIds = new Set(["ob-1:pending"])
       const postTurnObligations = [
-        { id: "ob-1", content: "review PR", status: "pending", createdAt: "2026-04-01T10:00:00Z", updatedAt: "2026-04-01T10:00:00Z" },
+        { id: "ob-1", origin: { friendId: "ari", channel: "telegram", key: "k" }, content: "review PR", status: "pending", createdAt: "2026-04-01T10:00:00Z", updatedAt: "2026-04-01T10:00:00Z" },
       ] as any[]
 
       emitObligationTransitionEpisodes("/tmp/test-agent-root", preTurnIds, postTurnObligations, postTurnObligations)
@@ -635,7 +636,7 @@ describe("pipeline continuity integration", () => {
 
       const preTurnIds = new Set(["ob-1:pending"])
       const preTurnObligations = [
-        { id: "ob-1", content: "deploy fix", status: "pending", createdAt: "2026-04-01T10:00:00Z", updatedAt: "2026-04-01T10:00:00Z" },
+        { id: "ob-1", origin: { friendId: "ari", channel: "telegram", key: "k" }, content: "deploy fix", status: "pending", createdAt: "2026-04-01T10:00:00Z", updatedAt: "2026-04-01T10:00:00Z" },
       ] as any[]
       // Obligation fully removed from post-turn (e.g., deleted) — preTurnObligations.find() is the fallback
       emitObligationTransitionEpisodes("/tmp/test-agent-root", preTurnIds, [], preTurnObligations)
@@ -659,6 +660,7 @@ describe("pipeline continuity integration", () => {
         "/tmp/test-agent-root",
         expect.objectContaining({
           summary: expect.stringContaining("ob-gone"),
+          relatedEntities: ["obligation:ob-gone"],
         }),
       )
     })
