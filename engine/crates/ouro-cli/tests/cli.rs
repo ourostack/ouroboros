@@ -1076,12 +1076,15 @@ fn up_binds_sense_socket_and_mcp_serve_proxies_to_live_daemon() {
     );
     let up_v: Value = serde_json::from_slice(&up_out.stdout).unwrap();
     assert_eq!(up_v["data"]["already_running"], false);
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         let sock = up_v["data"]["sense_socket"]
             .as_str()
-            .expect("sense_socket reported on Unix");
-        assert!(Path::new(sock).exists(), "sense socket exists at {sock}");
+            .expect("sense_socket reported");
+        assert!(
+            std::fs::symlink_metadata(sock).is_ok(),
+            "sense socket exists at {sock}"
+        );
     }
 
     let st_out = Command::new(exe)
@@ -1092,7 +1095,7 @@ fn up_binds_sense_socket_and_mcp_serve_proxies_to_live_daemon() {
     assert!(st_out.status.success());
     let st_v: Value = serde_json::from_slice(&st_out.stdout).unwrap();
     assert_eq!(st_v["data"]["daemon_running"], true);
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     assert!(st_v["data"]["sense_socket"].is_string());
 
     // Launch mcp-serve WITHOUT --synthetic against the live daemon.
@@ -1115,7 +1118,7 @@ fn up_binds_sense_socket_and_mcp_serve_proxies_to_live_daemon() {
     );
     let by_id = |id: u64| replies.iter().find(|r| r["id"] == json!(id)).unwrap();
     assert_eq!(by_id(2)["result"]["structuredContent"]["ready"], true);
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     assert!(by_id(2)["result"]["structuredContent"]["sense_socket"].is_string());
     assert_eq!(by_id(3)["result"]["structuredContent"]["total"], 1);
     assert_eq!(

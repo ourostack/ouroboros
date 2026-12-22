@@ -1544,8 +1544,8 @@ fn sense_socket_left_by_a_crash() {
     std::process::exit(0);
 }
 
-/// A daemon that dies without stopping leaves its socket file. Unix takes it over; Windows can't
-/// show it is a socket, so the next daemon refuses it and keeps it until the owner deletes it.
+/// A daemon that dies without stopping leaves its socket file. Unix takes it over; on Windows the
+/// next daemon can't tell it from anyone else's file, so it refuses it and keeps it.
 #[cfg(any(unix, windows))]
 #[test]
 fn a_crashed_daemons_sense_socket() {
@@ -1592,9 +1592,9 @@ fn a_crashed_daemons_sense_socket() {
     #[cfg(windows)]
     {
         let refused = ouro_daemon::SenseSocketServer::bind(&sock_path, Arc::clone(&host));
-        assert!(refused.err().unwrap().to_string().contains("delete it"));
+        assert!(refused.err().unwrap().to_string().contains("it is kept"));
         assert!(std::fs::symlink_metadata(&sock_path).is_ok());
-        // What the owner does, as the refusal says.
+        // The owner checked: it is this test's crashed daemon's socket.
         std::fs::remove_file(&sock_path).unwrap();
     }
     let mut server = ouro_daemon::SenseSocketServer::bind(&sock_path, host).unwrap();

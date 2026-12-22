@@ -1847,7 +1847,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
                                 sock_path.display()
                             ),
                             fix: Some(
-                                "remove any conflicting file or pass a writable `--sense-socket <path>`"
+                                "leave what is at that path and pass `--sense-socket <path>` naming a writable path where nothing exists"
                                     .into(),
                             ),
                             actor: Some("agent-runnable".into()),

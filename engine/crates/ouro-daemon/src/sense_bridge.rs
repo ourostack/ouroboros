@@ -515,8 +515,8 @@ fn may_take_over(_meta: &std::fs::Metadata) -> bool {
 #[cfg(unix)]
 const NOT_TAKEN_OVER: &str = "it is not a socket";
 #[cfg(windows)]
-const NOT_TAKEN_OVER: &str = "Windows can't show it is a stale sense socket; if no daemon runs \
-     for this bundle (one may have been killed, or the machine lost power), delete it";
+const NOT_TAKEN_OVER: &str = "on Windows a stale sense socket can't be told from anyone else's \
+     file, so it is kept; check what it is, and pass `--sense-socket` a path where nothing exists";
 
 /// Lets only the owner connect (`0600`). Windows has no mode bits: there the socket file keeps
 /// the ACL it inherits from the bundle's `state` folder.
