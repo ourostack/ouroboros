@@ -1006,15 +1006,13 @@ mod tests {
             Err(LinkError::DaemonDown(d)) => assert!(d.contains("no state/daemon.json"), "{d}"),
             other => panic!("{other:?}"),
         }
-        // A daemon.json left behind by a daemon that is gone.
-        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = closed.local_addr().unwrap().to_string();
-        drop(closed);
+        // Binding port zero assigns a different port, so no listener can take this address.
+        let addr = "127.0.0.1:0";
         ouro_daemon::write_descriptor(
             &root,
             &DaemonDescriptor {
                 pid: 1,
-                addr: addr.clone(),
+                addr: addr.into(),
                 token: "t".into(),
                 agent: "keeper".into(),
                 started_at_ms: 1,
@@ -1023,7 +1021,7 @@ mod tests {
         )
         .unwrap();
         match link.converse("hi") {
-            Err(LinkError::DaemonDown(d)) => assert!(d.contains(&addr), "{d}"),
+            Err(LinkError::DaemonDown(d)) => assert!(d.contains(addr), "{d}"),
             other => panic!("{other:?}"),
         }
         let status = link.status();
@@ -1036,6 +1034,13 @@ mod tests {
         );
         assert!(status.text.contains("ouro-v2 up --agent keeper"));
         assert_eq!(status.data["daemon"]["running"], false);
+
+        // A peer that reset the connection while we read the reply may have acted on the turn.
+        let reset = "Error encountered in the status line: Connection reset by peer (os error 54)";
+        assert_eq!(
+            link.request::<()>(&[], true, |_| Err(reset.into())),
+            Err(LinkError::Unknown(reset.into()))
+        );
     }
 
     #[test]
