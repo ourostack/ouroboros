@@ -3266,18 +3266,22 @@ impl Host {
     }
 
     /// What the call waiting on `p` would run with, read from the stored request its digest binds,
-    /// so the card can't show anything else.
+    /// so the card can't show another call's.
     fn asked_arguments(&self, p: &ApprovalPrompt) -> String {
         match self
             .inner
             .store
             .get_approval_with_generation(&p.checkpoint_id)
         {
-            Ok(Some(a)) if a.checkpoint.digest == p.digest => {
-                let json = a.checkpoint.tool_call.input.to_string();
-                arguments_block(&self.inner.config.redactor.redact(&json))
+            Ok(Some(a)) if a.checkpoint.recompute_digest() == p.digest => {
+                let redactor = &self.inner.config.redactor;
+                let json = redactor.redact_json(&a.checkpoint.tool_call.input);
+                arguments_block(&json, &p.checkpoint_id)
             }
-            _ => "What it would run with couldn't be read, so it isn't shown here.".into(),
+            _ => format!(
+                "Its arguments couldn't be read here. {}",
+                where_to_read(&p.checkpoint_id)
+            ),
         }
     }
 
@@ -5012,34 +5016,53 @@ fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
 /// The most characters of a call's arguments a card shows before it leaves out the middle.
 const MAX_CARD_ARGUMENTS: usize = 1500;
 
+/// Whether `c` is invisible, blank or reorders the text around it.
+fn hides(c: char) -> bool {
+    matches!(c,
+        '\u{7f}'..='\u{9f}' | '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}'..='\u{1160}'
+        | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff9}'..='\u{fffb}'
+        | '\u{e0000}'..='\u{e0fff}')
+}
+
 /// Arguments as one line of JSON, secrets already out, in a code block so no channel reads a
-/// command as formatting. A character that is invisible or reorders text is written as its JSON
-/// escape, so what is read is what runs.
-fn arguments_block(json: &str) -> String {
+/// command as formatting. A character that hides or reorders text is written as its JSON escape.
+fn arguments_block(json: &str, checkpoint_id: &str) -> String {
     let mut shown = String::new();
     for c in json.chars() {
-        match c {
-            '\u{7f}'..='\u{9f}'
-            | '\u{ad}'
-            | '\u{61c}'
-            | '\u{200b}'..='\u{200f}'
-            | '\u{2028}'..='\u{202e}'
-            | '\u{2060}'..='\u{206f}'
-            | '\u{feff}' => shown.push_str(&format!("\\u{:04x}", c as u32)),
-            _ => shown.push(c),
+        if hides(c) {
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                shown.push_str(&format!("\\u{unit:04x}"));
+            }
+        } else {
+            shown.push(c);
         }
     }
-    let count = shown.chars().count();
-    if count <= MAX_CARD_ARGUMENTS {
-        return format!("```\n{shown}\n```");
+    let mut notes = String::new();
+    if shown.contains("[REDACTED:") {
+        notes.push_str("Parts that look like secrets are hidden.\n\n");
     }
-    let part = MAX_CARD_ARGUMENTS / 2;
-    let start: String = shown.chars().take(part).collect();
-    let end: String = shown.chars().skip(count - part).collect();
-    let left_out = count - 2 * part;
+    let count = shown.chars().count();
+    if count > MAX_CARD_ARGUMENTS {
+        let part = MAX_CARD_ARGUMENTS / 2;
+        let start: String = shown.chars().take(part).collect();
+        let end: String = shown.chars().skip(count - part).collect();
+        let left_out = count - 2 * part;
+        notes.push_str(&format!(
+            "Too long to show whole: {left_out} characters are left out of the middle. {}\n\n",
+            where_to_read(checkpoint_id)
+        ));
+        shown = format!("{start} [... {left_out} left out ...] {end}");
+    }
+    format!("{notes}```\n{shown}\n```")
+}
+
+/// Where a person reads a call's arguments when its card can't show them.
+fn where_to_read(checkpoint_id: &str) -> String {
     format!(
-        "Too long to show whole: {left_out} characters are left out of the middle. \
-         `ouro-v2 approvals` shows all of it.\n\n```\n{start} [... {left_out} left out ...] {end}\n```"
+        "Before you approve, read it with `ouro-v2 approvals --bundle <this agent's bundle>`, \
+         under {checkpoint_id}."
     )
 }
 
@@ -5133,23 +5156,43 @@ mod card_tests {
     #[test]
     fn a_card_shows_the_arguments_as_they_are() {
         let json = r#"{"command":"rm -rf *_old* && echo `date`"}"#;
-        assert_eq!(arguments_block(json), format!("```\n{json}\n```"));
+        assert_eq!(arguments_block(json, "c1"), format!("```\n{json}\n```"));
     }
 
     #[test]
     fn a_character_that_hides_or_reorders_text_is_written_out() {
-        let shown = arguments_block("{\"command\":\"a\u{202e}b\u{200b}c\"}");
-        assert_eq!(shown, "```\n{\"command\":\"a\\u202eb\\u200bc\"}\n```");
+        let shown = arguments_block("{\"command\":\"a\u{202e}b\u{e0061}c\"}", "c1");
+        assert_eq!(
+            shown,
+            "```\n{\"command\":\"a\\u202eb\\udb40\\udc61c\"}\n```"
+        );
+    }
+
+    #[test]
+    fn a_hidden_secret_is_said_and_hides_nothing_else() {
+        let redactor = SecretRedactor::new();
+        redactor.add_vault_value("pass\"word\nline two");
+        let call = serde_json::json!({"command":
+            "curl https://x.test/?token=abcdef\nrm -rf ~/a; echo 'pass\"word\nline two' | wc"});
+        assert_eq!(
+            arguments_block(&redactor.redact_json(&call), "c1"),
+            "Parts that look like secrets are hidden.\n\n```\n{\"command\":\"curl \
+             https://x.test/?token=[REDACTED:url-token]\\nrm -rf ~/a; echo \
+             '[REDACTED:vault]' | wc\"}\n```"
+        );
+        let chained = serde_json::json!("https://x.test/?key=a;rm${IFS}-rf");
+        assert!(redactor.redact_json(&chained).contains(";rm${IFS}-rf"));
     }
 
     #[test]
     fn long_arguments_keep_both_ends_and_say_what_is_left_out() {
         let json = format!("{{\"command\":\"{}; rm -rf /\"}}", "x".repeat(5000));
-        let shown = arguments_block(&json);
+        let shown = arguments_block(&json, "c1");
         let left_out = json.len() - MAX_CARD_ARGUMENTS;
         assert!(shown.starts_with(&format!("Too long to show whole: {left_out} characters")));
         assert!(shown.contains(&format!("[... {left_out} left out ...]")));
         assert!(shown.contains("{\"command\":\"xxx") && shown.contains("; rm -rf /\"}"));
-        assert!(shown.chars().count() < MAX_CARD_ARGUMENTS + 250);
+        assert!(shown.contains("ouro-v2 approvals") && shown.contains("under c1."));
+        assert!(shown.chars().count() < MAX_CARD_ARGUMENTS + 300);
     }
 }

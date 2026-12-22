@@ -2742,7 +2742,9 @@ impl Daemon {
                 let title = format!("Approve `{}`", c.tool_call.name);
                 let summary = format!(
                     "Session `{}` requested `{}` ({})",
-                    c.session_id, c.tool_call.name, c.tool_call.input
+                    c.session_id,
+                    c.tool_call.name,
+                    self.redactor.redact_json(&c.tool_call.input)
                 );
                 json!({
                     "id": c.id,

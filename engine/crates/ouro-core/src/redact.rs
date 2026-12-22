@@ -59,7 +59,8 @@ impl SecretRedactor {
             ("bearer", r"(?i)(bearer\s+)[A-Za-z0-9._~+/=\-]{8,}", true),
             (
                 "url-token",
-                r#"(?i)([?&](?:api[_\-]?key|access[_\-]?token|token|secret|sig|key)=)[^&\s"']+"#,
+                // Stops where a shell would, so a command after a URL is never hidden with it.
+                r#"(?i)([?&](?:api[_\-]?key|access[_\-]?token|token|secret|sig|key)=)[^&\s"'\\;|$`<>()]+"#,
                 true,
             ),
         ];
@@ -118,6 +119,13 @@ impl SecretRedactor {
             };
         }
         out
+    }
+
+    /// `value` as one line of JSON without its secrets. Each string is redacted before it is
+    /// escaped, so a secret holding a quote or a newline is found; the line is redacted again for
+    /// what only shows beside its key.
+    pub fn redact_json(&self, value: &Value) -> String {
+        self.redact(&self.redact_value(value).to_string())
     }
 
     /// Redacts every string, including object keys' values, inside a JSON value.
