@@ -11,6 +11,7 @@
 //! - Manually follows up to 5 HTTP 3xx redirects, re-validating every `Location` hop.
 //! - Enforces a 2 MiB download cap and 20s deadline.
 
+use crate::amazon;
 use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust};
 use serde_json::{Value, json};
 use std::io::Read;
@@ -26,6 +27,23 @@ pub const MAX_REDIRECTS: usize = 5;
 
 pub(crate) const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) \
     AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+/// The User-Agent that says which agent is asking. `Agent/<name>` is the form Amazon's
+/// Conditions of Use require of every agent.
+pub(crate) fn agent_user_agent(name: &str) -> String {
+    let name: String = name
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "-_.".contains(c) {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    format!("ouro-agent/2.0 (https://github.com/ourostack/ouroboros) Agent/{name}")
+}
+
 const YOUTUBE_ANDROID_USER_AGENT: &str =
     "com.google.android.youtube/20.10.38 (Linux; U; Android 14)";
 const YOUTUBE_ANDROID_VERSION: &str = "20.10.38";
@@ -35,6 +53,7 @@ pub struct WebTools {
     max_bytes: usize,
     timeout: Duration,
     max_redirects: usize,
+    user_agent: String,
     #[cfg(test)]
     allow_loopback: bool,
     #[cfg(test)]
@@ -53,11 +72,18 @@ impl WebTools {
             max_bytes: MAX_DOWNLOAD_BYTES,
             timeout: DEFAULT_TIMEOUT,
             max_redirects: MAX_REDIRECTS,
+            user_agent: agent_user_agent("ouro"),
             #[cfg(test)]
             allow_loopback: false,
             #[cfg(test)]
             youtube_origin_override: None,
         }
+    }
+
+    /// Names the agent in the User-Agent of every page it fetches.
+    pub fn with_agent_name(mut self, name: &str) -> Self {
+        self.user_agent = agent_user_agent(name);
+        self
     }
 
     fn allow_loopback(&self) -> bool {
@@ -118,7 +144,7 @@ impl WebTools {
         }
 
         let headers = [
-            ("User-Agent", "ouro-agent/2.0"),
+            ("User-Agent", self.user_agent.as_str()),
             (
                 "Accept",
                 "text/html,text/plain,application/json;q=0.9,*/*;q=0.5",
@@ -148,7 +174,13 @@ impl WebTools {
             return Ok(format!("[content type `{mime}`; binary content not shown]"));
         }
         let decoded = String::from_utf8_lossy(&body.bytes);
-        let text = if is_html {
+        if is_html && amazon::is_captcha(&decoded) {
+            return Err(format!("{}: {parsed}", amazon::CAPTCHA_REFUSAL));
+        }
+        let text = if let Some(product) = is_html.then(|| amazon::product_text(&decoded)).flatten()
+        {
+            product
+        } else if is_html {
             html_to_text(&decoded)
         } else {
             decoded.into_owned()
@@ -419,7 +451,7 @@ impl ToolExecutor for WebTools {
         vec![
             ToolDescriptor::new(
                 "fetch_url",
-                "Fetch a public web page as readable text, or a YouTube video's metadata and timestamped transcript. offset and max_chars (default 24000, at most 60000) page through it. Private and loopback addresses are refused; downloads stop at 2 MiB and 20 s.",
+                "Fetch a public web page as readable text, an Amazon product's prices, stock, delivery and details, or a YouTube video's metadata and timestamped transcript. offset and max_chars (default 24000, at most 60000) page through it. Private and loopback addresses are refused; downloads stop at 2 MiB and 20 s.",
                 json!({
                     "type": "object",
                     "required": ["url"],
@@ -1620,15 +1652,18 @@ mod tests {
                 "/data" => MockResponse::ok("application/json", r#"{"ok":true,"n":42}"#),
                 "/long" => MockResponse::ok("text/plain", "abcdefghij0123456789"),
                 "/img" => MockResponse::ok("image/png", vec![0x89, b'P', b'N', b'G']),
+                "/captcha" => {
+                    MockResponse::ok("text/html", "<form action=\"/errors/validateCaptcha\">")
+                }
                 _ => MockResponse {
                     status: 404,
                     headers: vec![],
                     body: Vec::new(),
                 },
             },
-            5,
+            6,
         );
-        let mut tools = WebTools::new();
+        let mut tools = WebTools::new().with_agent_name("slugger");
         tools.allow_loopback = true;
 
         let html_out = call(
@@ -1667,6 +1702,18 @@ mod tests {
         );
         assert!(!page2.is_error);
         assert_eq!(page2.content, "0123456789");
+
+        let refused = call(
+            &tools,
+            Trust::Friend,
+            json!({"url": format!("{base}/captcha")}),
+        );
+        assert!(refused.is_error);
+        assert!(
+            refused.content.contains("Amazon refused this agent"),
+            "{}",
+            refused.content
+        );
 
         let bin = call(&tools, Trust::Friend, json!({"url": format!("{base}/img")}));
         assert!(!bin.is_error);
