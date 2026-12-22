@@ -24,7 +24,7 @@ export const PARSER_FLAGS: readonly string[] = [
   "--input-file", "--into", "--item", "--json", "--keep-versions", "--key", "--keys-dir", "--lane", "--last",
   "--latest", "--legacy", "--legacy-root", "--level", "--limit", "--live", "--manifest", "--max-duration-ms",
   "--max-old-space-size", "--message-guid", "--migration-path", "--min-mem-available-mb", "--mode", "--model", "--name",
-  "--native", "--no-chat", "--no-repair", "--no-send", "--no-wake", "--note",
+  "--native", "--new", "--no-chat", "--no-repair", "--no-send", "--no-wake", "--note",
   "--notify-session", "--oauth-token", "--observe-only", "--occasion", "--oom-score-adj", "--operation-id", "--out",
   "--output", "--output-file", "--owner-alone", "--owner-name", "--participants", "--path",
   "--payload", "--persist", "--port", "--pr", "--prefix", "--print", "--priority", "--process", "--profile", "--provider",
