@@ -121,7 +121,6 @@ fn remote_path(path: &str) -> String {
     }
 }
 
-/// The command a remote member's doctor runs as, on its own machine.
 /// What each member's doctor is asked to do beyond reading: `--probe`'s live round trips and
 /// `--fix`'s repairs.
 #[derive(Debug, Clone, Copy, Default)]
@@ -139,22 +138,30 @@ impl Mode {
     }
 }
 
-pub(crate) fn remote_command(m: &Member, mode: Mode) -> String {
+/// `ouro-v2 <command> --json <flags>` as it runs for a member on its own machine.
+pub(crate) fn remote_command(m: &Member, command: &str, flags: &[&str]) -> String {
     let bundle = m
         .bundle
         .clone()
         .unwrap_or_else(|| format!("~/AgentBundles/{}.ouro", m.agent));
     let binary = m.binary.as_deref().unwrap_or(DEFAULT_REMOTE_BINARY);
     let mut command = format!(
-        "{} doctor --bundle {} --json",
+        "{} {command} --bundle {} --json",
         remote_path(binary),
         remote_path(&bundle)
     );
-    for f in mode.flags() {
+    for f in flags {
         command += " ";
         command += f;
     }
     command
+}
+
+/// `ssh`'s arguments for running `command` on `host` without ever asking a person.
+pub(crate) fn ssh_args(host: &str, command: String) -> Vec<String> {
+    let args = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host];
+    let args = args.into_iter().map(String::from);
+    args.chain([command]).collect()
 }
 
 fn red(area: &str, says: String, fix: String) -> Line {
@@ -304,14 +311,7 @@ fn check_member(m: &Member, home: Option<&Path>, mode: Mode) -> Vec<Line> {
             )],
         };
     };
-    let args = vec![
-        "-o".into(),
-        "BatchMode=yes".into(),
-        "-o".into(),
-        "ConnectTimeout=10".into(),
-        host.clone(),
-        remote_command(m, mode),
-    ];
+    let args = ssh_args(host, remote_command(m, "doctor", &mode.flags()));
     match run_with_limit("ssh", &args, Duration::from_secs(REMOTE_SECONDS)) {
         Ok(out) => match serde_json::from_str::<Value>(out.trim()) {
             Ok(outcome) => lines_of_outcome(m, &outcome),
@@ -320,7 +320,7 @@ fn check_member(m: &Member, home: Option<&Path>, mode: Mode) -> Vec<Line> {
                 format!("{host} answered with something that isn't doctor's JSON: {e}"),
                 format!(
                     "run `ssh {host} {}` and read what it prints",
-                    remote_command(m, mode)
+                    remote_command(m, "doctor", &mode.flags())
                 ),
             )],
         },
@@ -536,10 +536,12 @@ mod tests {
         assert_eq!(
             remote_command(
                 &fleet[1],
-                Mode {
+                "doctor",
+                &Mode {
                     probe: true,
                     fix: true
                 }
+                .flags()
             ),
             "'/opt/o v2' doctor --bundle ~/'AgentBundles/ouroboros.ouro' --json --probe --fix"
         );

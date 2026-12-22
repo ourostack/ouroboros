@@ -73,7 +73,7 @@ impl Syncing {
 
 /// Runs `command` for at most `limit`, ended early once `stop` is set, and returns its stdout or
 /// what went wrong. The command is asked to end before it is killed, so git can tidy up.
-fn run_until(
+pub(crate) fn run_until(
     mut command: Command,
     stdin: Option<&str>,
     limit: Duration,

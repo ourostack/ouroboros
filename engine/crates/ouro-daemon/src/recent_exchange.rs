@@ -301,7 +301,7 @@ pub(crate) fn turn_taking(
 }
 
 /// The `time_utc:` and `sender:` lines of a `<turn_context>` block.
-fn evidence_of(block: &str) -> (Option<u64>, Option<String>) {
+pub(crate) fn evidence_of(block: &str) -> (Option<u64>, Option<String>) {
     let line = |key: &str| {
         block
             .lines()

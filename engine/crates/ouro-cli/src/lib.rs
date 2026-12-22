@@ -13,6 +13,7 @@ mod acp;
 pub mod ax;
 mod backup_cli;
 pub mod chat;
+mod copies;
 mod doctor_build;
 mod doctor_fix;
 mod doctor_fleet;
@@ -712,6 +713,18 @@ const COMMANDS: &[Command] = &[
             "history_unreadable",
         ],
         example: "ouro-v2 sessions --limit 5 --json",
+    },
+    Command {
+        name: "sessions give",
+        aliases: &[],
+        summary: "Give another copy of this agent the conversations it lacks, whole and unredacted; its daemon runs this over ssh, with the digests it has on stdin",
+        effect: AxEffect::Private,
+        read_only: true,
+        protocol: false,
+        args: &[],
+        flags: &[BUNDLE, AGENT],
+        refusals: &["agent_not_found", "bundle_unreadable", "history_unreadable"],
+        example: "ouro-v2 sessions give --json",
     },
     Command {
         name: "friction add",
@@ -1852,6 +1865,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
             }
         };
         let syncing = sync::start(daemon.bundle().root());
+        let asking = copies::start(&daemon, user_home_dir());
         while !server.is_stopped() {
             std::thread::sleep(Duration::from_millis(50));
             let _ = daemon.flush_snapshots_if_due();
@@ -1863,6 +1877,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         // First, so its descriptor is gone before a next daemon writes its own: sync may take a
         // while to finish its step.
         drop(server);
+        asking.stop();
         syncing.stop();
         let mut out = OutcomeBuilder::done("up", format!("Daemon for `{agent}` stopped cleanly."));
         out.data = Some(json!({"agent": agent, "stopped": true}));
@@ -4193,6 +4208,7 @@ fn execute(
         "memory search" => memory_cli::search(p, &daemon, &agent),
         "obligations" => memory_cli::obligations(p, &daemon, &agent),
         "sessions" => memory_cli::sessions(p, &daemon, &agent),
+        "sessions give" => copies::give(&daemon, stdin),
         "friction add" => memory_cli::friction_add(p, &daemon, &agent),
         "backup" => backup_cli::backup(p, &daemon, &agent)?,
         "backup list" => backup_cli::list(p, &daemon, &agent),

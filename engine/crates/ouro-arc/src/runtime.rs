@@ -20,6 +20,10 @@ fn approval_disposition_key(checkpoint_id: &str) -> String {
     format!("{APPROVAL_DISPOSITION_PREFIX}{checkpoint_id}")
 }
 
+fn history_taken_prefix(from: &str) -> String {
+    format!("history_taken:{from}:")
+}
+
 fn session_history_blob_key(session_id: &str) -> String {
     format!("{SESSION_HISTORY_BLOB_PREFIX}{session_id}")
 }
@@ -564,6 +568,50 @@ impl ArcStore {
                 })
             })
             .transpose()
+        })
+    }
+
+    /// Every authoritative session history, as `(session_id, json)`.
+    pub fn session_histories(&self) -> Result<Vec<(String, String)>> {
+        self.blobs_under(SESSION_HISTORY_BLOB_PREFIX)
+    }
+
+    /// What was last taken from the agent's copy `from`, as `(session_id, json)`.
+    pub fn histories_taken(&self, from: &str) -> Result<Vec<(String, String)>> {
+        self.blobs_under(&history_taken_prefix(from))
+    }
+
+    /// What was last taken from the copy `from` for one session.
+    pub fn history_taken(&self, from: &str, session_id: &str) -> Result<Option<String>> {
+        let key = history_taken_prefix(from) + session_id;
+        self.read_transaction(|tx| {
+            let mut found = tx
+                .conn()
+                .prepare("SELECT body FROM runtime_blobs WHERE key = ?1")?;
+            Ok(found.query_row(params![key], |r| r.get(0)).optional()?)
+        })
+    }
+
+    pub fn put_history_taken(&self, from: &str, session_id: &str, body: &str) -> Result<()> {
+        let key = history_taken_prefix(from) + session_id;
+        self.transaction(|tx| {
+            tx.conn().execute(
+                "INSERT INTO runtime_blobs (key, body, authoritative) VALUES (?1, ?2, 1) \
+                 ON CONFLICT(key) DO UPDATE SET body = excluded.body, generation = generation + 1",
+                params![key, body],
+            )?;
+            Ok(())
+        })
+    }
+
+    fn blobs_under(&self, prefix: &str) -> Result<Vec<(String, String)>> {
+        self.read_transaction(|tx| {
+            let mut found = tx.conn().prepare(
+                "SELECT substr(key, length(?1) + 1), body FROM runtime_blobs \
+                 WHERE substr(key, 1, length(?1)) = ?1 AND authoritative = 1 ORDER BY key",
+            )?;
+            let rows = found.query_map(params![prefix], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(rows.collect::<std::result::Result<_, _>>()?)
         })
     }
 
