@@ -156,7 +156,7 @@ const STILL_ACTIVE: u32 = 0x103;
 /// Whether the process `pid` is running, gone, or can't be told.
 pub fn windows_process(pid: u32) -> WindowsProcess {
     // Windows process ids are non-zero multiples of four; any other number names no process.
-    if pid == 0 || pid % 4 != 0 {
+    if pid == 0 || !pid.is_multiple_of(4) {
         return WindowsProcess::Unknown;
     }
     // SAFETY: OpenProcess takes plain values and returns either null or a handle this function
