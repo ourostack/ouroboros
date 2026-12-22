@@ -24,7 +24,7 @@ pub(crate) const MAX_SCAN_BYTES: u64 = 256 << 20;
 const SAME_NAME_SUGGESTIONS: usize = 5;
 
 pub struct FsTools {
-    root: PathBuf,
+    place: Place,
 }
 
 /// `path` with `.` and `..` resolved by name alone, before any symlink is followed.
@@ -42,9 +42,97 @@ fn lexical(path: &Path) -> PathBuf {
     out
 }
 
+/// What in a bundle decides trust, runs as code, or is loaded as instructions into a Family turn.
+/// Below Family it can be read but not written, or a guest could act as the owner.
+const OWNERS: [&str; 14] = [
+    ".git",
+    "a2a",
+    "agent.json",
+    "arc",
+    "friends",
+    "habits",
+    "hooks.json",
+    "plugins",
+    "psyche",
+    "senses",
+    "skills",
+    "state",
+    "tools",
+    "vault",
+];
+
+/// The part of `state` that is everyone's.
+const TEMP: &str = "state/tmp";
+
+/// Where a tool set works: `root`, the workspace, and the agent's `bundle`. They are one folder,
+/// except in an editor's session, whose workspace is the repository it has open.
+#[derive(Clone)]
+pub struct Place {
+    pub root: PathBuf,
+    pub bundle: PathBuf,
+}
+
+impl<P: Into<PathBuf>> From<P> for Place {
+    fn from(root: P) -> Self {
+        let root = root.into();
+        Self {
+            bundle: root.clone(),
+            root,
+        }
+    }
+}
+
+impl Place {
+    /// Whether `path`, an absolute one, is in one of the bundle's [`OWNERS`].
+    fn is_owners(&self, path: &Path) -> bool {
+        let bundle = self.bundle.canonicalize().unwrap_or(self.bundle.clone());
+        // The file's real name when it exists. A new one is compared without case, since `Hooks.json`
+        // is `hooks.json` on most Macs.
+        let real = path.canonicalize().unwrap_or_else(|_| path.into());
+        let Ok(rel) = real.strip_prefix(&bundle) else {
+            return false;
+        };
+        let name = rel.iter().next().unwrap_or_default().to_string_lossy();
+        let name = name.to_uppercase().to_lowercase();
+        OWNERS.contains(&name.as_str()) && !rel.starts_with(TEMP)
+    }
+
+    /// What a sandboxed command may write: the workspace, less the bundle's [`OWNERS`]. A sandbox
+    /// only ever allows, so a folder that holds any of them is granted entry by entry.
+    pub(crate) fn guest_writes(&self) -> Vec<PathBuf> {
+        let bundle = self.bundle.canonicalize().unwrap_or(self.bundle.clone());
+        let mut found = Vec::new();
+        let mut open = vec![self.root.canonicalize().unwrap_or(self.root.clone())];
+        while let Some(path) = open.pop() {
+            if bundle.starts_with(&path) {
+                let entries = std::fs::read_dir(&path).into_iter().flatten().flatten();
+                // A link could lead back to what is held out.
+                let real = entries.filter(|e| e.file_type().is_ok_and(|t| !t.is_symlink()));
+                open.extend(real.map(|e| e.path()));
+            } else if !self.is_owners(&path) {
+                found.push(path);
+            }
+        }
+        found
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Access {
+    Read,
+    Write,
+}
+
 /// The file `requested` names for a turn at `trust`: anywhere on the machine for Family, whose
-/// turns act as the owner, and inside `root` for everyone else. A leading `~/` is the home folder.
-pub(crate) fn reach(root: &Path, requested: &str, trust: Trust) -> Result<PathBuf, String> {
+/// turns act as the owner. Everyone else stays inside the workspace, and writes nothing in the
+/// bundle's [`OWNERS`]. A leading `~/` is the home folder.
+pub(crate) fn reach(
+    place: &Place,
+    requested: &str,
+    trust: Trust,
+    access: Access,
+) -> Result<PathBuf, String> {
+    let root = &place.root;
     let named = match (requested.strip_prefix('~'), std::env::home_dir()) {
         (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
             home.join(rest.trim_start_matches(['/', '\\']))
@@ -58,6 +146,11 @@ pub(crate) fn reach(root: &Path, requested: &str, trust: Trust) -> Result<PathBu
         Err(e) if e.ends_with("outside the workspace") => Err(format!(
             "{e}, which is all a {trust:?}-trust turn can reach. Fix: use a path inside the workspace; the owner's own chats (Family trust) reach any file."
         )),
+        Ok(path) if trust < Trust::Family && access == Access::Write && place.is_owners(&path) => {
+            Err(format!(
+                "`{requested}` can't be changed in a {trust:?}-trust turn: it decides trust, runs as code or instructs the agent in the owner's turns. Fix: write elsewhere in the workspace, use `schedule_task` for work that repeats, or have the owner ask in their own chat."
+            ))
+        }
         found => found,
     }
 }
@@ -364,19 +457,21 @@ fn read_range(a: &Value, total: usize) -> Result<(usize, usize), String> {
 }
 
 impl FsTools {
-    pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+    pub fn new(place: impl Into<Place>) -> Self {
+        Self {
+            place: place.into(),
+        }
     }
 
     fn root(&self) -> Result<PathBuf, String> {
-        self.root.canonicalize().map_err(|e| e.to_string())
+        self.place.root.canonicalize().map_err(|e| e.to_string())
     }
 
     fn read_file(&self, a: &Value, trust: Trust) -> Result<String, String> {
         let requested = str_arg(a, "path")?;
-        let path = reach(&self.root, requested, trust)?;
+        let path = reach(&self.place, requested, trust, Access::Read)?;
         let meta = std::fs::metadata(&path).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => not_found(&self.root, requested),
+            std::io::ErrorKind::NotFound => not_found(&self.place.root, requested),
             _ => e.to_string(),
         })?;
         if meta.is_dir() {
@@ -458,7 +553,7 @@ impl FsTools {
     }
 
     fn write_file(&self, a: &Value, trust: Trust) -> Result<String, String> {
-        let path = reach(&self.root, str_arg(a, "path")?, trust)?;
+        let path = reach(&self.place, str_arg(a, "path")?, trust, Access::Write)?;
         let content = str_arg(a, "content")?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -474,7 +569,7 @@ impl FsTools {
 
     fn edit_file(&self, a: &Value, trust: Trust) -> Result<String, String> {
         let requested = str_arg(a, "path")?;
-        let path = reach(&self.root, requested, trust)?;
+        let path = reach(&self.place, requested, trust, Access::Write)?;
         let old = str_arg(a, "old")?;
         let new = str_arg(a, "new")?;
         let all = a
@@ -484,7 +579,7 @@ impl FsTools {
         if old.is_empty() {
             return Err("`old` must not be empty".into());
         }
-        let text = text_of(&self.root, requested, &path)?;
+        let text = text_of(&self.place.root, requested, &path)?;
         let display = rel(&self.root()?, &path);
 
         // `read_file` shows lines without their `\r`, so a multi-line `old` copied from it
@@ -656,7 +751,7 @@ impl ToolExecutor for FsTools {
             "write_file" => self.write_file(&call.input, ctx.trust),
             "edit_file" => self.edit_file(&call.input, ctx.trust),
             "glob" => self.glob(&call.input),
-            "grep" => grep::grep(&self.root, &call.input, ctx.trust),
+            "grep" => grep::grep(&self.place, &call.input, ctx.trust),
             other => Err(format!("unknown tool `{other}`")),
         };
         match result {

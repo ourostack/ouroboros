@@ -7,25 +7,30 @@ use ouro_core::{ToolCall, ToolContext, ToolExecutor, ToolOutcome, Trust};
 use ouro_hands::{FsTools, PatchTools};
 use serde_json::{Value, json};
 
-fn ctx() -> ToolContext {
+fn ctx(trust: Trust) -> ToolContext {
     ToolContext {
         bundle_id: "b".into(),
         session_id: "s".into(),
-        trust: Trust::Friend,
+        trust,
         approved: false,
         subagent_depth: 0,
         action_key: None,
     }
 }
 
+/// A call in one of the owner's turns.
 fn call(tools: &dyn ToolExecutor, name: &str, input: Value) -> ToolOutcome {
+    call_at(Trust::Family, tools, name, input)
+}
+
+fn call_at(trust: Trust, tools: &dyn ToolExecutor, name: &str, input: Value) -> ToolOutcome {
     tools.execute(
         &ToolCall {
             id: "c".into(),
             name: name.into(),
             input,
         },
-        &ctx(),
+        &ctx(trust),
     )
 }
 
@@ -36,9 +41,9 @@ fn ok(tools: &dyn ToolExecutor, name: &str, input: Value) -> String {
     out.content
 }
 
-/// The message of a call that has to fail.
+/// The message of a call that has to fail, in a turn that stays inside the workspace.
 fn err(tools: &dyn ToolExecutor, name: &str, input: Value) -> String {
-    let out = call(tools, name, input.clone());
+    let out = call_at(Trust::Friend, tools, name, input.clone());
     assert!(out.is_error, "{name} {input} succeeded: {}", out.content);
     out.content
 }

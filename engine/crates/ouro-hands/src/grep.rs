@@ -4,7 +4,8 @@
 //! loading it whole.
 
 use crate::fs::{
-    MAX_SCAN_BYTES, bool_arg, files_under, glob_regex, not_found, reach, rel, str_arg, uint_arg,
+    Access, MAX_SCAN_BYTES, Place, bool_arg, files_under, glob_regex, not_found, reach, rel,
+    str_arg, uint_arg,
 };
 use crate::text;
 use ouro_core::Trust;
@@ -263,8 +264,8 @@ fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
-/// The `grep` tool: `root` is the workspace root as configured.
-pub(crate) fn grep(root: &Path, input: &Value, trust: Trust) -> Result<String, String> {
+/// The `grep` tool: `place` names the workspace as configured.
+pub(crate) fn grep(place: &Place, input: &Value, trust: Trust) -> Result<String, String> {
     let pattern = str_arg(input, "pattern")?;
     let case_insensitive = bool_arg(input, "case_insensitive")?;
     let re = build_regex(pattern, case_insensitive)?;
@@ -276,10 +277,11 @@ pub(crate) fn grep(root: &Path, input: &Value, trust: Trust) -> Result<String, S
     let after = uint_arg(input, "after_lines")?
         .unwrap_or(context)
         .min(MAX_CONTEXT);
+    let root = &place.root;
     let canonical = root.canonicalize().map_err(|e| e.to_string())?;
     let requested = input.get("path").and_then(Value::as_str);
     let base = match requested {
-        Some(p) => reach(root, p, trust)?,
+        Some(p) => reach(place, p, trust, Access::Read)?,
         None => canonical.clone(),
     };
     if !base.exists() {

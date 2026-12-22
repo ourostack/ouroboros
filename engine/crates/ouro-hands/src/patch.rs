@@ -6,7 +6,7 @@
 //! all-or-nothing atomicity on validation or context-match failure.
 
 use crate::diagnose;
-use crate::fs::{ask_if_every_agent, reach, same_name_hint};
+use crate::fs::{Access, Place, ask_if_every_agent, reach, same_name_hint};
 use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -109,12 +109,14 @@ enum StagedContent {
 }
 
 pub struct PatchTools {
-    root: PathBuf,
+    place: Place,
 }
 
 impl PatchTools {
-    pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+    pub fn new(place: impl Into<Place>) -> Self {
+        Self {
+            place: place.into(),
+        }
     }
 
     /// Parses, validates, and atomically applies a multi-file patch to the workspace.
@@ -126,6 +128,7 @@ impl PatchTools {
         }
 
         let canonical_root = self
+            .place
             .root
             .canonicalize()
             .map_err(|e| format!("workspace root is unavailable: {e}"))?;
@@ -330,7 +333,7 @@ impl PatchTools {
         if matches!(staged.get(target), Some(StagedContent::Deleted)) {
             " (an earlier operation in this patch deletes or moves it)".into()
         } else {
-            same_name_hint(&self.root, requested)
+            same_name_hint(&self.place.root, requested)
         }
     }
 
@@ -344,7 +347,7 @@ impl PatchTools {
         if trimmed.is_empty() {
             return Err("patch contains an empty file path".into());
         }
-        let contained = reach(&self.root, trimmed, trust)?;
+        let contained = reach(&self.place, trimmed, trust, Access::Write)?;
         if contained == canonical_root {
             return Err(format!("`{trimmed}` resolves to the workspace root itself"));
         }
@@ -1186,7 +1189,7 @@ impl ToolExecutor for PatchTools {
                 let kept = summary.files.iter();
                 let written: Vec<PathBuf> = kept
                     .filter(|f| f.kind != FileChangeKind::Deleted)
-                    .map(|f| self.root.join(&f.path))
+                    .map(|f| self.place.root.join(&f.path))
                     .collect();
                 let written = written.iter().map(PathBuf::as_path);
                 ToolOutcome::ok(ask_if_every_agent(summary.render(), written))
