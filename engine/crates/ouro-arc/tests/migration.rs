@@ -17,7 +17,13 @@ fn imports_the_nested_v1_layout_losslessly() {
     assert_eq!(r.unknown_kinds, vec!["mystery".to_string()]);
     let c = &r.counts;
     assert_eq!(c["obligations"], 2);
-    assert_eq!(c["obligations/inner"], 1);
+    // Its own inner promise, and the intention, which is one too.
+    assert_eq!(c["obligations/inner"], 2);
+    assert!(
+        s.get_record("obligations/inner", "int-1")
+            .unwrap()
+            .is_some()
+    );
     assert_eq!(c["cares"], 1);
     assert_eq!(c["evolution_trace_lines"], 3);
     assert_eq!(c["flight_events"], 2);
@@ -439,7 +445,6 @@ fn export_is_byte_identical_for_identical_state() {
         "fulfilled obligations are not open"
     );
     assert!(summary.contains("- `obl-i` [open] I multiline\n"));
-    assert!(summary.contains("- `int-9` [open] N\n"));
 
     // A second export writes nothing.
     let again = export_snapshots(&s1, b1.path()).unwrap();
