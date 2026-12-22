@@ -1,0 +1,1 @@
+When an A2A peer goes dark, the wake-up, the events log and `ouro-v2 doctor` now name the machine it is on, even when it is reached through a local proxy. An agent's card carries its machine's name beside its id, and the watch keeps the name from the last card that answered. Until a card has named a machine, they use the host in the peer's URL.

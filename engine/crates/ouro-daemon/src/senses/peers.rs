@@ -3,9 +3,9 @@
 //! by checks that run on the dark machine itself.
 //!
 //! Each minute it asks every peer with a `url` for its agent card. A peer that misses
-//! [`DARK_AFTER`] checks in a row is dark: the events log gets `a2a <peer> dark <host>`, and the
+//! [`DARK_AFTER`] checks in a row is dark: the events log gets `a2a <peer> dark <machine>`, and the
 //! agent is woken at once by a one-shot scheduled task that names the machine and how to bring
-//! it back. When the peer answers again the log gets `a2a <peer> back <host>`. What it last saw
+//! it back. When the peer answers again the log gets `a2a <peer> back <machine>`. What it last saw
 //! is kept in `state/events/a2a-peers.json`, so a restart neither repeats a wake nor misses one.
 //! It is on whenever the bundle has an A2A peers file; there is nothing to set.
 
@@ -29,7 +29,8 @@ pub const DARK_AFTER: u32 = 3;
 const A2A: &str = "a2a-peers";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// A peer the watch can ask: its name for people, its DID, its card URL and that URL's host.
+/// A peer the watch can ask: its name for people, its DID, its card URL and the machine it is on,
+/// as its last good card named it or, failing that, as its URL does (which can be a local proxy).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Peer {
     pub name: String,
@@ -43,6 +44,19 @@ pub struct Peer {
 pub struct Seen {
     pub misses: u32,
     pub dark: bool,
+    /// The machine its last good card named.
+    pub machine: Option<String>,
+}
+
+/// A machine's own name from a hostname or URL host: a tailnet or LAN name is shortened, an
+/// address is kept. Agents are told to run commands with it, so nothing else passes.
+fn machine_name(host: &str) -> Option<String> {
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return Some(host.into());
+    }
+    let name = host.split('.').next()?.to_ascii_lowercase();
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_[:]".contains(c);
+    (!name.is_empty() && name.chars().all(plain)).then_some(name)
 }
 
 /// The peers in `<state>/senses/a2a/peers.json` that have a direct `url`. A peer reached only
@@ -56,6 +70,7 @@ pub fn peers(bundle_root: &Path) -> Vec<Peer> {
         return Vec::new();
     };
     let list = value.get("peers").unwrap_or(&value);
+    let mut known: BTreeMap<String, Seen> = remembered(bundle_root, A2A);
     list.as_array()
         .into_iter()
         .flatten()
@@ -66,12 +81,7 @@ pub fn peers(bundle_root: &Path) -> Vec<Peer> {
             let (scheme, rest) = raw.trim().split_once("://")?;
             let authority = rest.split(['/', '?', '#']).next()?;
             let host = authority.rsplit_once(':').map_or(authority, |(h, _)| h);
-            // A tailnet or LAN name is shortened to the machine's own name; an address is kept.
-            let host = match host.parse::<std::net::IpAddr>() {
-                Ok(_) => host,
-                Err(_) => host.split('.').next().filter(|h| !h.is_empty())?,
-            }
-            .to_string();
+            let host = machine_name(host)?;
             let did = ["did", "peerDid", "peer_did"]
                 .iter()
                 .find_map(|k| p.get(*k).and_then(Value::as_str))?
@@ -81,11 +91,13 @@ pub fn peers(bundle_root: &Path) -> Vec<Peer> {
                 .and_then(Value::as_str)
                 .filter(|n| !n.trim().is_empty())
                 .unwrap_or(did);
+            let name = name.split_whitespace().collect::<Vec<_>>().join("-");
+            let machine = known.remove(&name).and_then(|s| s.machine);
             Some(Peer {
-                name: name.split_whitespace().collect::<Vec<_>>().join("-"),
+                name,
                 did: did.to_string(),
                 card_url: format!("{scheme}://{authority}/.well-known/agent-card.json"),
-                host,
+                host: machine.unwrap_or(host),
             })
         })
         .collect()
@@ -94,9 +106,9 @@ pub fn peers(bundle_root: &Path) -> Vec<Peer> {
 /// The event line for one check of `peer`, if its state flipped, updating `seen`.
 pub fn observe(seen: &mut Seen, peer: &Peer, answered: bool) -> Option<String> {
     if answered {
-        let was_dark = seen.dark;
-        *seen = Seen::default();
-        return was_dark.then(|| format!("a2a {} back {}", peer.name, peer.host));
+        seen.misses = 0;
+        return std::mem::take(&mut seen.dark)
+            .then(|| format!("a2a {} back {}", peer.name, peer.host));
     }
     seen.misses = seen.misses.saturating_add(1);
     if seen.misses >= DARK_AFTER && !seen.dark {
@@ -126,8 +138,8 @@ pub fn dark_prompt(peer: &Peer, why: &str, tailnet: Option<bool>) -> String {
     };
     format!(
         "{name}, your A2A peer on {host}, has not answered for {mins} minutes ({url}: {why}). \
-         You are on another machine, so bringing it back may be yours. {triage} Its lanes' work \
-         lives on their pushed branches and desk cards, not on {host}: if it stays dark, take \
+         You are on another machine, so bringing it back may be yours. {triage} If \
+         {host} and its agent are both up, check that the URL still reaches them. Its lanes' work lives on their pushed branches and desk cards, not on {host}: if it stays dark, take \
          the unfinished ones over here (`gh pr list --author @me --state open` and the open desk \
          cards), each in a new worktree on its branch with a lane given its card. If you can't \
          bring {host} back, tell your owner what you tried. `a2a {name} back {host}` lands in the \
@@ -153,6 +165,10 @@ pub fn check(
     for peer in peers(root) {
         let result = probe(&peer);
         let seen = known.entry(peer.name.clone()).or_default();
+        if let Ok(card) = &result {
+            let machine = card["metadata"]["ouro"]["machine"].as_str();
+            seen.machine = machine.and_then(machine_name);
+        }
         let Some(line) = observe(seen, &peer, result.is_ok()) else {
             continue;
         };
