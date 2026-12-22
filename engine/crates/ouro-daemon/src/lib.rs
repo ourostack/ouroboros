@@ -1790,15 +1790,16 @@ impl Daemon {
             Arc::clone(&redactor),
         ));
         let lanes = Arc::new(Mutex::new(None));
+        let sink = Arc::new(surface_usage::LedgerSink::default());
         let mcp_tools = Arc::new(
             McpClientTools::from_bundle(
                 bundle.root(),
                 Arc::clone(&credentials),
                 Arc::clone(&redactor),
             )
-            .with_sampler(lane_sampler(&bundle, &lanes)),
+            .with_sampler(lane_sampler(&bundle, &lanes))
+            .with_startup_log(Arc::new(EchoSink::stderr(sink.clone(), Level::Info))),
         );
-        let sink = Arc::new(surface_usage::LedgerSink::default());
         let sense_host = Arc::new(Mutex::new(None));
         Ok(Self {
             watcher: Mutex::new(BundleWatcher::new(bundle.clone())),
@@ -1939,7 +1940,11 @@ impl Daemon {
                 credentials,
                 Arc::clone(&self.redactor),
             )
-            .with_sampler(lane_sampler(self.bundle(), &self.lanes)),
+            .with_sampler(lane_sampler(self.bundle(), &self.lanes))
+            .with_startup_log(Arc::new(EchoSink::stderr(
+                self.telemetry_sink(),
+                Level::Info,
+            ))),
         );
         self
     }

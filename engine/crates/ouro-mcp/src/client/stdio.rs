@@ -46,6 +46,7 @@ impl StdioTransport {
         if let Some(cwd) = cwd {
             cmd.current_dir(cwd);
         }
+        ouro_core::hooks::own_process_group(&mut cmd);
         let mut child = cmd
             .spawn()
             .map_err(|e| McpError::Transport(format!("cannot start `{command}`: {e}")))?;
@@ -114,6 +115,15 @@ impl StdioTransport {
     /// The server process's id. It stays the same after the process exits.
     pub fn pid(&self) -> u32 {
         lock(&self.child).id()
+    }
+
+    /// Stops a stalled server and its helpers without waiting for a blocked stdin writer.
+    pub fn abort(&self) {
+        let mut child = lock(&self.child);
+        if matches!(child.try_wait(), Ok(None)) {
+            self.killed.store(true, Ordering::SeqCst);
+            ouro_core::hooks::stop_process_group(&mut child);
+        }
     }
 
     /// How the server process ended by itself (`exit status: 3`, `signal: 9 (SIGKILL)`), or
@@ -214,12 +224,7 @@ impl Transport for StdioTransport {
         if wait_for_exit(&self.child, EXIT_GRACE) {
             return;
         }
-        let mut child = lock(&self.child);
-        if matches!(child.try_wait(), Ok(None)) {
-            self.killed.store(true, Ordering::SeqCst);
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        self.abort();
     }
 }
 

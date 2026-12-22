@@ -6,11 +6,13 @@
 //! every tool call to its `MOCK_DIR`, so the tests can count processes and side effects.
 
 use ouro_core::redact::SecretRedactor;
+use ouro_core::telemetry::MemorySink;
 use ouro_core::{ToolCall, ToolContext, ToolExecutor, ToolOutcome, Trust};
 use ouro_daemon::credentials::{CredentialManager, MemoryKeychain, VaultSecretBackend};
 use ouro_daemon::hands::mcp_client::{
     McpClientTools, McpEntryTransport, McpServerEntry, RestartPolicy,
 };
+use ouro_daemon::{Daemon, SyntheticModel, TurnRequest};
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -308,6 +310,7 @@ fn startup_deadline_includes_secret_lookup_and_publishes_healthy_tools_first() {
         env.push(("PRIVATE_KEY".into(), "vault?:private-item/field".into()));
     }
     let (release, gate) = mpsc::channel();
+    let log = Arc::new(MemorySink::default());
     let redactor = Arc::new(SecretRedactor::new());
     let credentials = Arc::new(
         CredentialManager::new("mock", redactor.clone())
@@ -322,6 +325,7 @@ fn startup_deadline_includes_secret_lookup_and_publishes_healthy_tools_first() {
             credentials.clone(),
             redactor,
         )
+        .with_startup_log(log.clone())
         .with_timeout(Duration::from_secs(2)),
     );
     let boot = mcp.clone();
@@ -332,6 +336,11 @@ fn startup_deadline_includes_secret_lookup_and_publishes_healthy_tools_first() {
     });
     assert_eq!(server(&mcp, "slow")["status"], "starting");
     assert_eq!(mcp.status_snapshot()["attempted"], true);
+    assert!(
+        log.events()
+            .iter()
+            .any(|e| e.name == "mcp_server_start" && e.attrs["server"] == "slow" && e.ts_ms > 0)
+    );
     assert_eq!(
         call(&mcp, "mcp__healthy__echo", "one").content,
         "echo #1: one"
@@ -342,6 +351,8 @@ fn startup_deadline_includes_secret_lookup_and_publishes_healthy_tools_first() {
     let failure = server(&mcp, "slow");
     assert_eq!(failure["status"], "failed");
     assert!(text(&failure["error"]).contains("timed out"), "{failure}");
+    let report = format!("{} {:?}", mcp.status_snapshot(), log.events());
+    assert!(!report.contains("PRIVATE_KEY") && !report.contains("private-"));
     release.send(()).unwrap();
     eventually("late startup to return", || {
         Arc::strong_count(&credentials) == 2
@@ -355,9 +366,58 @@ fn startup_deadline_includes_secret_lookup_and_publishes_healthy_tools_first() {
 }
 
 #[test]
+fn a_turn_and_status_can_run_while_all_mcp_servers_wait_for_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("mock.ouro");
+    std::fs::create_dir_all(root.join("psyche")).unwrap();
+    std::fs::write(root.join("psyche/SOUL.md"), "Helpful.").unwrap();
+    std::fs::write(root.join(".gitignore"), "state/\n").unwrap();
+    std::fs::write(root.join("agent.json"), json!({
+        "name":"mock",
+        "outward":{"provider":"synthetic","model":"synthetic-1"},
+        "inner":{"provider":"synthetic","model":"synthetic-1"},
+        "senses":{"cli":{"enabled":true}},
+        "mcpServers":{"slow":{"command":"missing-test-process","args":["private-arg"],"env":{"KEY":"vault:private-item/field"}}}
+    }).to_string()).unwrap();
+    let (release, gate) = mpsc::channel();
+    let daemon = Daemon::open(&root).unwrap();
+    let credentials = CredentialManager::new("mock", daemon.redactor())
+        .with_keychain(Arc::new(MemoryKeychain::new()))
+        .with_vault(Arc::new(BlockedVault(Mutex::new(gate))));
+    let daemon = daemon.with_credentials(Arc::new(credentials));
+    let tools = daemon.mcp_tools().clone();
+    let worker = std::thread::spawn(move || tools.ensure_connected());
+    eventually("startup log", || {
+        daemon
+            .telemetry()
+            .iter()
+            .any(|e| e.name == "mcp_server_start")
+    });
+    let turn = daemon
+        .run_turn(&TurnRequest::new("cli", "Hello"), &SyntheticModel)
+        .unwrap();
+    assert_eq!(turn.status, "completed");
+    assert_eq!(
+        daemon.status().unwrap()["mcp_servers"]["servers"][0]["status"],
+        "starting"
+    );
+    release.send(()).unwrap();
+    worker.join().unwrap();
+    let status = daemon.status().unwrap();
+    let error = &status["mcp_servers"]["servers"][0]["error"];
+    assert!(text(error).contains("cannot start"));
+    let events = daemon.telemetry();
+    assert!(events.iter().any(|e| e.name == "mcp_server_error"
+        && e.attrs["server"] == "slow"
+        && &e.attrs["error"] == error));
+    assert!(!format!("{} {events:?}", status["mcp_servers"]).contains("private-"));
+}
+
+#[test]
 fn startup_deadline_reaps_a_stalled_server_and_its_child_without_showing_payloads() {
     let root = tempfile::tempdir().unwrap();
     let rejected = tempfile::tempdir().unwrap();
+    let log = Arc::new(MemorySink::default());
     let mcp = mcp_tools(
         root.path(),
         vec![
@@ -366,7 +426,8 @@ fn startup_deadline_reaps_a_stalled_server_and_its_child_without_showing_payload
         ],
         quick_policy(),
     )
-    .with_timeout(Duration::from_secs(2));
+    .with_timeout(Duration::from_secs(2))
+    .with_startup_log(log.clone());
     mcp.ensure_connected();
     let stalled = server(&mcp, "stalled");
     assert_eq!(stalled["status"], "failed");
@@ -378,9 +439,35 @@ fn startup_deadline_reaps_a_stalled_server_and_its_child_without_showing_payload
     let leaf: u32 = read_lines(&root.path().join("leaf.log"))[0]
         .parse()
         .unwrap();
-    assert!(!ouro_sandbox::is_alive(leaf), "left a child running");
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while ouro_sandbox::is_alive(leaf) {
+        assert!(Instant::now() < deadline, "left a child running");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     assert_eq!(server(&mcp, "rejected")["status"], "failed");
-    assert!(!mcp.status_snapshot().to_string().contains("private-"));
+    let events = log.events();
+    assert!(events.iter().any(|e| e.name == "mcp_server_error"
+        && e.attrs["server"] == "stalled"
+        && e.attrs["error"] == stalled["error"]));
+    assert!(!format!("{} {events:?}", mcp.status_snapshot()).contains("private-"));
+}
+
+#[test]
+fn a_crash_does_not_reset_the_startup_deadline_for_backoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let mcp = mcp_tools(
+        dir.path(),
+        vec![mock_entry("crashy", dir.path(), CRASH_AT_STARTUP)],
+        RestartPolicy {
+            backoff: Duration::from_secs(10),
+            ..quick_policy()
+        },
+    )
+    .with_timeout(Duration::from_secs(2));
+    mcp.ensure_connected();
+    // The first restart is immediate. The next one is outside the startup budget.
+    assert_eq!(server(&mcp, "crashy")["restarts"], 1);
+    assert_eq!(started_pids(dir.path()).len(), 2);
 }
 
 #[test]
@@ -505,10 +592,7 @@ fn a_server_that_crashes_on_every_start_stops_at_the_restart_cap() {
         "{crashy}"
     );
     assert_eq!(crashy["last_error"], crashy["error"], "{crashy}");
-    assert_eq!(
-        crashy["stderr"], "mock: starting\nmock: fatal: cannot open its database",
-        "{crashy}"
-    );
+    assert!(crashy.get("stderr").is_none(), "{crashy}");
     let snapshot = mcp.status_snapshot();
     assert_eq!(snapshot["connected"], 0, "{snapshot}");
     assert_eq!(snapshot["failed"], 1, "{snapshot}");
@@ -521,7 +605,7 @@ fn a_server_that_crashes_on_every_start_stops_at_the_restart_cap() {
         "{line}"
     );
     assert!(
-        line.ends_with(". Ouro restarted it 3 times and every start failed, so it stays down until the daemon restarts. Its stderr ended with: mock: fatal: cannot open its database"),
+        line.ends_with(". Ouro restarted it 3 times and every start failed, so it stays down until the daemon restarts"),
         "{line}"
     );
 
@@ -575,13 +659,7 @@ fn a_server_that_crashes_on_restart_is_capped_and_says_when_it_will_try_again() 
             "{}",
             out.content
         );
-        assert!(
-            out.content.ends_with(
-                "Its stderr ended with:\nmock: starting\nmock: fatal: cannot open its database"
-            ),
-            "{}",
-            out.content
-        );
+        assert!(!out.content.contains("mock: fatal"), "{}", out.content);
         let next = if attempt < 3 {
             "The next call to one of its tools will try again."
         } else {
@@ -627,10 +705,7 @@ fn a_server_that_crashes_on_restart_is_capped_and_says_when_it_will_try_again() 
         text(&flaky["error"]).starts_with("the server process exited during startup ("),
         "{flaky}"
     );
-    assert_eq!(
-        flaky["stderr"], "mock: starting\nmock: fatal: cannot open its database",
-        "{flaky}"
-    );
+    assert!(flaky.get("stderr").is_none(), "{flaky}");
     // Its tools stay listed: once the window allows, calling one restarts it.
     assert_eq!(flaky["tools_count"], 3, "{flaky}");
     assert!(
@@ -645,7 +720,7 @@ fn a_server_that_crashes_on_restart_is_capped_and_says_when_it_will_try_again() 
             && d.contains(
                 ". Ouro has restarted it 3 times in the last 60s, the most it allows; a call after "
             )
-            && d.ends_with(" Its stderr ended with: mock: fatal: cannot open its database")),
+            && !d.contains("mock: fatal")),
         "{diagnostics:?}"
     );
 }
