@@ -1151,14 +1151,14 @@ export class DaemonProcessManager {
     // Repeated early exits, clean ones included, or too many exits in an hour mean something the worker needs is broken.
     // That may be a config error or an outage that ends by itself, so the worker waits out the cooldown and gets one start,
     // for as long as it takes.
-    const FAST_EXIT_THRESHOLD_MS = 5000
-    const FAST_EXIT_MAX = 3
-    state.fastCrashCount = runDuration < FAST_EXIT_THRESHOLD_MS ? state.fastCrashCount + 1 : 0
+    const FAST_CRASH_THRESHOLD_MS = 5000
+    const FAST_CRASH_MAX = 3
+    state.fastCrashCount = runDuration < FAST_CRASH_THRESHOLD_MS ? state.fastCrashCount + 1 : 0
     state.crashTimestamps = state.crashTimestamps.filter((crashTs) => crashTs >= startOfHour(now))
     state.crashTimestamps.push(now)
 
-    const exhausted = state.fastCrashCount >= FAST_EXIT_MAX
-      ? `agent exited unexpectedly ${FAST_EXIT_MAX} times within ${FAST_EXIT_THRESHOLD_MS}ms of startup`
+    const exhausted = state.fastCrashCount >= FAST_CRASH_MAX
+      ? `agent exited unexpectedly ${FAST_CRASH_MAX} times within ${FAST_CRASH_THRESHOLD_MS}ms of startup`
       : state.crashTimestamps.length > this.maxRestartsPerHour
         ? `agent exceeded unexpected-exit restart limit (${this.maxRestartsPerHour}/hr)`
         : null
