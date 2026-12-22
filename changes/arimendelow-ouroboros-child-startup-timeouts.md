@@ -1,0 +1,1 @@
+The session transaction tests now compile the lease code once before starting child processes, so slow TypeScript compilation no longer uses up the time allowed for checking a lease. If a child dies while holding a lease, the test reports where it stopped.
