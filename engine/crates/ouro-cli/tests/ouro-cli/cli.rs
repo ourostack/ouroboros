@@ -1,0 +1,1325 @@
+use ouro_cli::{
+    AgentResolveError, EXIT_DONE, EXIT_FINDINGS, EXIT_REFUSED, EXIT_USAGE, Output, cli_version,
+    resolve_agent_bundle, run,
+};
+use serde_json::{Value, json};
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+fn write(root: &Path, rel: &str, text: &str) {
+    let path = root.join(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+fn bundle(dir: &Path, provider: &str) -> PathBuf {
+    let root = dir.join("synthetic.ouro");
+    write(
+        &root,
+        "agent.json",
+        &json!({
+            "name": "synthetic",
+            "humanFacing": {"provider": provider, "model": "m1"},
+            "agentFacing": {"provider": provider, "model": "m1"},
+            "senses": {"cli": {"enabled": true}},
+        })
+        .to_string(),
+    );
+    write(&root, "psyche/SOUL.md", "I keep promises.");
+    write(
+        &root,
+        "arc/obligations/obl-1.json",
+        &json!({"id": "obl-1", "status": "pending", "title": "Reply"}).to_string(),
+    );
+    root
+}
+
+fn call(args: &[&str]) -> Output {
+    call_with(args, "")
+}
+
+fn call_with(args: &[&str], stdin: &str) -> Output {
+    let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    run(&args, &mut Cursor::new(stdin.as_bytes().to_vec()))
+}
+
+fn json_of(out: &Output) -> Value {
+    let text = if out.stdout.is_empty() {
+        &out.stderr
+    } else {
+        &out.stdout
+    };
+    serde_json::from_str(text.trim()).unwrap()
+}
+
+#[test]
+fn help_json_describes_every_command_with_flags_effects_and_refusals() {
+    let out = call(&["help", "--json"]);
+    assert_eq!(out.exit, EXIT_DONE);
+    let v = json_of(&out);
+    assert_eq!(v["tool"], "ouro-v2");
+    let commands = v["commands"].as_array().unwrap();
+    let names: Vec<&str> = commands
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    for expected in [
+        "status",
+        "up",
+        "down",
+        "doctor",
+        "auth",
+        "bundle inspect",
+        "migrate-arc",
+        "senses",
+        "approvals",
+        "mcp-serve",
+        "acp-serve",
+        "run-turn",
+        "help",
+    ] {
+        assert!(names.contains(&expected), "{expected}");
+    }
+    let run_turn = commands.iter().find(|c| c["name"] == "run-turn").unwrap();
+    assert_eq!(run_turn["effect"], "private");
+    assert!(
+        run_turn["refusals"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("bundle_not_ready"))
+    );
+    assert_eq!(call(&[]).exit, EXIT_DONE, "no arguments shows help");
+    assert_eq!(json_of(&call(&["--help", "--json"]))["tool"], "ouro-v2");
+}
+
+#[test]
+fn usage_errors_name_the_valid_choices_and_exit_2() {
+    let out = call(&["frobnicate", "--json"]);
+    assert_eq!(out.exit, EXIT_USAGE);
+    let v = json_of(&out);
+    assert_eq!(v["error"]["code"], "usage");
+    assert!(
+        v["error"]["valid"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("status"))
+    );
+
+    let out = call(&["status", "--bogus", "--json"]);
+    assert_eq!(out.exit, EXIT_USAGE);
+    assert!(
+        json_of(&out)["error"]["valid"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("--bundle"))
+    );
+
+    assert_eq!(call(&["run-turn", "--json"]).exit, EXIT_USAGE);
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), "synthetic");
+    let sideways = call(&[
+        "run-turn",
+        "--bundle",
+        root.to_str().unwrap(),
+        "--lane",
+        "sideways",
+        "--message",
+        "x",
+        "--json",
+    ]);
+    assert_eq!(sideways.exit, EXIT_USAGE);
+}
+
+#[test]
+fn a_missing_bundle_is_refused_with_a_repair_the_agent_can_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("nope.ouro");
+    let out = call(&["status", "--bundle", missing.to_str().unwrap(), "--json"]);
+    assert_eq!(out.exit, EXIT_REFUSED);
+    let v = json_of(&out);
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["error"]["code"], "bundle_unreadable");
+    assert_eq!(v["error"]["repair"]["actor"], "agent-runnable");
+}
+
+#[test]
+fn status_doctor_inspect_and_migrate_work_against_a_synthetic_bundle() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), "synthetic");
+    let b = root.to_str().unwrap();
+
+    let status = json_of(&call(&["status", "--bundle", b, "--json"]));
+    assert_eq!(status["data"]["ready"], true);
+    assert_eq!(status["data"]["state"]["db_present"], false);
+
+    let doctor = call(&["doctor", "--bundle", b, "--json"]);
+    assert_eq!(doctor.exit, EXIT_DONE);
+
+    let inspect = json_of(&call(&["bundle", "inspect", "--bundle", b, "--json"]));
+    assert_eq!(inspect["data"]["agent"], "synthetic");
+
+    let migrate = json_of(&call(&["migrate-arc", "--bundle", b, "--json"]));
+    assert_eq!(migrate["data"]["counts"]["obligations"], 1);
+    let after = json_of(&call(&["status", "--bundle", b, "--json"]));
+    assert_eq!(after["data"]["state"]["records"]["obligations"], 1);
+
+    let text = call(&["status", "--bundle", b]);
+    assert!(text.stdout.starts_with("agent synthetic: ready"));
+}
+
+#[test]
+fn doctor_exits_with_findings_when_the_bundle_has_a_blocking_problem() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("broken.ouro");
+    write(&root, "agent.json", &json!({"name": "broken"}).to_string());
+    let b = root.to_str().unwrap();
+    let out = call(&["doctor", "--bundle", b, "--json"]);
+    assert_eq!(out.exit, EXIT_FINDINGS);
+    let v = json_of(&out);
+    assert_eq!(v["data"]["ok"], false);
+    assert!(!v["data"]["diagnostics"].as_array().unwrap().is_empty());
+
+    let turn = call(&[
+        "run-turn",
+        "--bundle",
+        b,
+        "--synthetic",
+        "--message",
+        "hi",
+        "--json",
+    ]);
+    assert_eq!(turn.exit, EXIT_REFUSED);
+    assert_eq!(json_of(&turn)["error"]["code"], "bundle_not_ready");
+}
+
+#[test]
+fn doctor_checks_live_imessage_health_for_healthy_rejected_webhooks_and_send_failures() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    fn spawn_health_server(
+        status: u16,
+        reason: &'static str,
+        body: Value,
+    ) -> (u16, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body_str = body.to_string();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0
+                        || line == "\r\n"
+                        || line == "\n"
+                    {
+                        break;
+                    }
+                }
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_str}",
+                    body_str.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (port, handle)
+    }
+
+    fn imessage_bundle(dir: &Path, name: &str, port: u16) -> PathBuf {
+        let root = dir.join(format!("{name}.ouro"));
+        write(
+            &root,
+            "agent.json",
+            &json!({
+                "name": name,
+                "outward": {"provider": "synthetic", "model": "m1"},
+                "inner": {"provider": "synthetic", "model": "m1"},
+                "senses": {
+                    "cli": {"enabled": true},
+                    "imessage": {
+                        "enabled": true,
+                        "health_url": format!("http://127.0.0.1:{port}/health")
+                    }
+                }
+            })
+            .to_string(),
+        );
+        write(&root, "psyche/SOUL.md", "I keep promises.");
+        root
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Healthy /health -> imessage_sense_health ok. No daemon runs in these tests, so the
+    // sense's own line is red for that (one warning) and nothing else is.
+    let (healthy_port, h1) = spawn_health_server(
+        200,
+        "OK",
+        json!({
+            "ok": true,
+            "consecutive_send_failures": 0,
+            "last_success_ms": 1000,
+            "last_inbound_ms": 2000,
+            "rejected_webhooks": 0
+        }),
+    );
+    let healthy_root = imessage_bundle(dir.path(), "healthy-im", healthy_port);
+    let out1 = call(&[
+        "doctor",
+        "--bundle",
+        healthy_root.to_str().unwrap(),
+        "--json",
+    ]);
+    h1.join().unwrap();
+    assert_eq!(out1.exit, EXIT_FINDINGS);
+    let v1 = json_of(&out1);
+    assert_eq!(v1["data"]["ok"], false);
+    assert_eq!(v1["data"]["summary"]["warning"], 1);
+    assert_eq!(v1["data"]["senses"][0]["code"], "daemon_not_running");
+    assert!(
+        v1["data"]["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["check"] == "imessage_sense_health" && c["ok"] == true)
+    );
+
+    // 2. rejected_webhooks > 0 -> exit 3 (findings), Warning diagnostic with redacted rejection + fix.
+    let (rej_port, h2) = spawn_health_server(
+        200,
+        "OK",
+        json!({
+            "ok": true,
+            "consecutive_send_failures": 0,
+            "last_success_ms": 1000,
+            "last_inbound_ms": null,
+            "rejected_webhooks": 2,
+            "last_webhook_rejection": {
+                "status": 401,
+                "path": "/bluebubbles-webhook?ouroWebhook=leak-me-not",
+                "reason": "invalid webhook secret (?ouroWebhook=leak-me-not)",
+                "at_ms": 99000
+            }
+        }),
+    );
+    let rej_root = imessage_bundle(dir.path(), "rej-im", rej_port);
+    let out2 = call(&["doctor", "--bundle", rej_root.to_str().unwrap(), "--json"]);
+    h2.join().unwrap();
+    assert_eq!(out2.exit, EXIT_FINDINGS);
+    let v2 = json_of(&out2);
+    assert_eq!(v2["data"]["ok"], false);
+    assert_eq!(v2["data"]["summary"]["warning"], 2);
+    let diag2 = v2["data"]["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["code"] == "imessage_webhook_rejected")
+        .expect("imessage_webhook_rejected warning");
+    assert_eq!(diag2["severity"], "warning");
+    assert!(diag2["message"].as_str().unwrap().contains("HTTP 401"));
+    assert!(
+        diag2["message"]
+            .as_str()
+            .unwrap()
+            .contains("/bluebubbles-webhook")
+    );
+    assert!(!out2.stdout.contains("leak-me-not"));
+    assert!(
+        diag2["repair"]
+            .as_str()
+            .unwrap()
+            .contains("check BlueBubbles webhook URL/secret")
+    );
+
+    // 3. HTTP 503 with consecutive_send_failures > 0 -> exit 3 (findings), Warning diagnostic.
+    let (fail_port, h3) = spawn_health_server(
+        503,
+        "Service Unavailable",
+        json!({
+            "ok": false,
+            "consecutive_send_failures": 3,
+            "last_error": "BlueBubbles HTTP 500 ?password=secret-pw-123: AppleEvent -1743",
+            "last_failure_ms": 120000,
+            "last_success_ms": 1000,
+            "last_inbound_ms": 2000,
+            "rejected_webhooks": 0
+        }),
+    );
+    let fail_root = imessage_bundle(dir.path(), "fail-im", fail_port);
+    let out3 = call(&["doctor", "--bundle", fail_root.to_str().unwrap(), "--json"]);
+    h3.join().unwrap();
+    assert_eq!(out3.exit, EXIT_FINDINGS);
+    let v3 = json_of(&out3);
+    assert_eq!(v3["data"]["ok"], false);
+    assert_eq!(v3["data"]["summary"]["warning"], 2);
+    let diag3 = v3["data"]["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["code"] == "imessage_send_failing")
+        .expect("imessage_send_failing warning");
+    assert_eq!(diag3["severity"], "warning");
+    assert!(
+        diag3["message"]
+            .as_str()
+            .unwrap()
+            .contains("3 consecutive outbound send failure(s)")
+    );
+    assert!(
+        diag3["message"]
+            .as_str()
+            .unwrap()
+            .contains("AppleEvent -1743")
+    );
+    assert!(!out3.stdout.contains("secret-pw-123"));
+}
+
+#[test]
+fn run_turn_synthetic_keeps_a_session_and_replays_are_idempotent() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), "anthropic");
+    let b = root.to_str().unwrap();
+    let args = [
+        "run-turn",
+        "--bundle",
+        b,
+        "--synthetic",
+        "--session",
+        "a",
+        "--message",
+        "hello",
+        "--inbound-key",
+        "k1",
+        "--json",
+    ];
+
+    let first = json_of(&call(&args));
+    assert_eq!(first["data"]["status"], "completed");
+    assert_eq!(first["data"]["text"], "synthetic reply: hello");
+    assert!(
+        first["next"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains("run-turn")
+    );
+
+    let replay = json_of(&call(&args));
+    assert_eq!(replay["data"]["status"], "duplicate");
+}
+
+#[test]
+fn a_real_provider_without_a_credential_is_refused_and_never_called() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), "anthropic");
+    let out = call(&[
+        "run-turn",
+        "--bundle",
+        root.to_str().unwrap(),
+        "--message",
+        "hi",
+        "--json",
+    ]);
+    assert_eq!(out.exit, EXIT_REFUSED);
+    let v = json_of(&out);
+    assert_eq!(v["error"]["code"], "credential_required");
+    assert_eq!(v["error"]["repair"]["actor"], "agent-runnable");
+
+    let unknown = bundle(&dir.path().join("x"), "mystery");
+    let out = call_with(
+        &[
+            "run-turn",
+            "--bundle",
+            unknown.to_str().unwrap(),
+            "--message",
+            "hi",
+            "--credential-stdin",
+            "--json",
+        ],
+        "test-credential\n",
+    );
+    assert_eq!(json_of(&out)["error"]["code"], "provider_unsupported");
+}
+
+#[test]
+fn the_ouro_v2_binary_boots_a_synthetic_bundle_end_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), "synthetic");
+    let b = root.to_str().unwrap();
+    let exe = env!("CARGO_BIN_EXE_ouro-v2");
+    let run_bin = |args: &[&str]| {
+        Command::new(exe)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+
+    assert!(
+        run_bin(&["migrate-arc", "--bundle", b, "--json"])
+            .status
+            .success()
+    );
+
+    let turn = run_bin(&[
+        "run-turn",
+        "--bundle",
+        b,
+        "--message",
+        "end to end",
+        "--json",
+    ]);
+    assert!(
+        turn.status.success(),
+        "{}",
+        String::from_utf8_lossy(&turn.stderr)
+    );
+    let v: Value = serde_json::from_slice(&turn.stdout).unwrap();
+    assert_eq!(v["data"]["text"], "synthetic reply: end to end");
+
+    let tool = run_bin(&[
+        "run-turn",
+        "--bundle",
+        b,
+        "--session",
+        "t",
+        "--message",
+        r#"/tool track_promise {"action":"open","promise":"written by a turn"}"#,
+        "--json",
+    ]);
+    let v: Value = serde_json::from_slice(&tool.stdout).unwrap();
+    assert_eq!(v["data"]["status"], "completed", "{v}");
+    let s: Value =
+        serde_json::from_slice(&run_bin(&["status", "--bundle", b, "--json"]).stdout).unwrap();
+    assert_eq!(s["data"]["state"]["records"]["obligations"], 1, "{v}");
+}
+
+fn serve(command: &str, bundle: &str, requests: &[Value]) -> Vec<Value> {
+    use std::io::{BufRead, BufReader, Write};
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+        .args([command, "--bundle", bundle, "--synthetic"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for r in requests {
+        writeln!(stdin, "{r}").unwrap();
+    }
+    // Tool calls may complete on worker threads: wait for every answer before closing stdin.
+    let mut pending = requests.iter().filter(|r| r.get("id").is_some()).count();
+    let mut replies = Vec::new();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    while pending > 0 {
+        let v: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        if v.get("id").is_some() && v.get("method").is_none() {
+            pending -= 1;
+        }
+        replies.push(v);
+    }
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+    replies
+}
+
+#[test]
+fn mcp_serve_speaks_mcp_over_stdio_and_drives_a_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), "synthetic");
+    let b = root.to_str().unwrap();
+    assert_eq!(
+        call(&["migrate-arc", "--bundle", b, "--json"]).exit,
+        EXIT_DONE
+    );
+    let replies = serve(
+        "mcp-serve",
+        b,
+        &[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+                "name": "ouro_delegate", "arguments": {"task": "hello over mcp"}}}),
+        ],
+    );
+    let by_id = |id: u64| replies.iter().find(|r| r["id"] == json!(id)).unwrap();
+    assert_eq!(by_id(1)["result"]["protocolVersion"], "2025-11-25");
+    let tools = by_id(2)["result"]["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|t| t["name"] == "send_message"));
+    assert_ne!(by_id(3)["result"]["isError"], json!(true), "{}", by_id(3));
+    assert!(by_id(3)["result"].to_string().contains("completed"));
+}
+
+#[test]
+fn acp_serve_runs_a_prompt_and_streams_the_reply() {
+    use std::io::{BufRead, BufReader, Write};
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), "synthetic");
+    let b = root.to_str().unwrap();
+    assert_eq!(
+        call(&["migrate-arc", "--bundle", b, "--json"]).exit,
+        EXIT_DONE
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+        .args(["acp-serve", "--bundle", b, "--synthetic"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut send = |v: Value| writeln!(stdin, "{v}").unwrap();
+    let mut until = |id: u64, seen: &mut Vec<Value>| loop {
+        let v: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        let done = v["id"] == json!(id);
+        seen.push(v.clone());
+        if done {
+            return v;
+        }
+    };
+    let mut seen = Vec::new();
+    send(
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}}),
+    );
+    assert_eq!(
+        until(1, &mut seen)["result"]["agentInfo"]["name"],
+        "ouroboros"
+    );
+    send(json!({"jsonrpc": "2.0", "id": 2, "method": "session/new",
+        "params": {"cwd": dir.path().to_str().unwrap(), "mcpServers": []}}));
+    let session = until(2, &mut seen)["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    send(
+        json!({"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": {
+        "sessionId": session, "prompt": [{"type": "text", "text": "hello over acp"}]}}),
+    );
+    let done = until(3, &mut seen);
+    assert_eq!(done["result"]["stopReason"], "end_turn", "{done}");
+    assert!(
+        seen.iter().any(|v| v["method"] == "session/update"),
+        "the reply streams as session/update: {seen:?}"
+    );
+    drop(send);
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn serve_commands_are_listed_and_need_the_process_stdio() {
+    let help = json_of(&call(&["help", "--json"]));
+    let names: Vec<&str> = help["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"mcp-serve") && names.contains(&"acp-serve"));
+    let mcp = help["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "mcp-serve")
+        .unwrap();
+    assert!(
+        mcp["flags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["name"] == "--agent")
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), "synthetic");
+    let refused = call(&[
+        "mcp-serve",
+        "--bundle",
+        root.to_str().unwrap(),
+        "--synthetic",
+        "--json",
+    ]);
+    assert_eq!(refused.exit, EXIT_REFUSED);
+}
+
+fn named_bundle(dir: &Path, name: &str, provider: &str) -> PathBuf {
+    let root = dir.join(format!("{name}.ouro"));
+    write(
+        &root,
+        "agent.json",
+        &json!({
+            "name": name,
+            "outward": {"provider": provider, "model": "m1"},
+            "inner": {"provider": provider, "model": "m1"},
+            "senses": {"cli": {"enabled": true}},
+        })
+        .to_string(),
+    );
+    write(&root, "psyche/SOUL.md", "I keep promises.");
+    root
+}
+
+#[test]
+fn resolve_agent_bundle_supports_agent_home_standard_bundles_and_default() {
+    let tmp = tempfile::tempdir().unwrap();
+    let agent_home = tmp.path().join("agent-home");
+    let user_home = tmp.path().join("user-home");
+
+    let alpha = named_bundle(&agent_home, "alpha", "synthetic");
+    let lib = tmp.path().join("agent-home/SerpentGuide.ouro");
+    write(
+        &lib,
+        "agent.json",
+        &json!({"name": "SerpentGuide", "kind": "library"}).to_string(),
+    );
+    let beta = named_bundle(&user_home.join("AgentBundles"), "beta", "synthetic");
+
+    // OURO_AGENT_HOME finds named bundle directly
+    assert_eq!(
+        resolve_agent_bundle("alpha", Some(&agent_home), Some(&user_home)).unwrap(),
+        alpha
+    );
+    // Trailing .ouro suffix is accepted
+    assert_eq!(
+        resolve_agent_bundle("alpha.ouro", Some(&agent_home), Some(&user_home)).unwrap(),
+        alpha
+    );
+    // "default" resolves to the single non-library bundle (ignoring library bundles)
+    assert_eq!(
+        resolve_agent_bundle("default", Some(&agent_home), Some(&user_home)).unwrap(),
+        alpha
+    );
+    // OURO_AGENT_HOME pointing directly at a bundle directory works
+    assert_eq!(
+        resolve_agent_bundle("alpha", Some(&alpha), None).unwrap(),
+        alpha
+    );
+    assert_eq!(
+        resolve_agent_bundle("default", Some(&alpha), None).unwrap(),
+        alpha
+    );
+    // Without OURO_AGENT_HOME, resolves against <home>/AgentBundles/<name>.ouro
+    assert_eq!(
+        resolve_agent_bundle("beta", None, Some(&user_home)).unwrap(),
+        beta
+    );
+    assert_eq!(
+        resolve_agent_bundle("default", None, Some(&user_home)).unwrap(),
+        beta
+    );
+
+    // Multiple non-library bundles without default.ouro refuses ambiguously and lists them
+    let _gamma = named_bundle(&agent_home, "gamma", "synthetic");
+    match resolve_agent_bundle("default", Some(&agent_home), None) {
+        Err(AgentResolveError::NotFound {
+            name, available, ..
+        }) => {
+            assert_eq!(name, "default");
+            assert_eq!(available, vec!["alpha", "gamma"]);
+        }
+        other => panic!("expected NotFound, got {other:?}"),
+    }
+
+    // Rejects path traversal and empty names
+    for bad in ["", "   ", "../escape", "a/b", "a\\b", "C:foo"] {
+        assert!(
+            matches!(
+                resolve_agent_bundle(bad, Some(&agent_home), None),
+                Err(AgentResolveError::InvalidName { .. })
+            ),
+            "{bad}"
+        );
+    }
+}
+
+fn serve_with_env(args: &[&str], envs: &[(&str, &str)], requests: &[Value]) -> Vec<Value> {
+    use std::io::{BufRead, BufReader, Write};
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ouro-v2"));
+    cmd.args(args)
+        .env_remove("OURO_AGENT_HOME")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for r in requests {
+        writeln!(stdin, "{r}").unwrap();
+    }
+    let mut pending = requests.iter().filter(|r| r.get("id").is_some()).count();
+    let mut replies = Vec::new();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    while pending > 0 {
+        let line = lines
+            .next()
+            .unwrap_or_else(|| panic!("mcp-serve closed stdout early"))
+            .unwrap();
+        let v: Value = serde_json::from_str(&line).unwrap();
+        if v.get("id").is_some() && v.get("method").is_none() {
+            pending -= 1;
+        }
+        replies.push(v);
+    }
+    drop(stdin);
+    let status = child.wait().unwrap();
+    assert!(status.success(), "mcp-serve exited with {status}");
+    replies
+}
+
+#[test]
+fn mcp_serve_resolves_agent_flag_respects_bundle_precedence_and_errors_with_ax() {
+    let tmp = tempfile::tempdir().unwrap();
+    let agent_home = tmp.path().join("ouro-home");
+    let user_home = tmp.path().join("fake-home");
+
+    let named = named_bundle(&agent_home, "aria", "synthetic");
+    assert_eq!(
+        call(&["migrate-arc", "--bundle", named.to_str().unwrap(), "--json"]).exit,
+        EXIT_DONE
+    );
+    let default_home = named_bundle(&user_home.join("AgentBundles"), "default", "synthetic");
+    assert_eq!(
+        call(&[
+            "migrate-arc",
+            "--bundle",
+            default_home.to_str().unwrap(),
+            "--json"
+        ])
+        .exit,
+        EXIT_DONE
+    );
+
+    let init_reqs = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+    ];
+
+    // 1. --agent resolves via OURO_AGENT_HOME
+    let replies = serve_with_env(
+        &["mcp-serve", "--agent", "aria", "--synthetic"],
+        &[("OURO_AGENT_HOME", agent_home.to_str().unwrap())],
+        &init_reqs,
+    );
+    assert_eq!(replies[0]["result"]["protocolVersion"], "2025-11-25");
+
+    // 2. --agent default resolves via ~/AgentBundles/default.ouro (matching plugins/ouroboros-agent/mcp.json)
+    let home_key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    let replies = serve_with_env(
+        &["mcp-serve", "--agent", "default", "--synthetic"],
+        &[(home_key, user_home.to_str().unwrap())],
+        &init_reqs,
+    );
+    assert_eq!(replies[0]["result"]["protocolVersion"], "2025-11-25");
+
+    // 3. Explicit --bundle takes precedence over --agent (even if --agent does not exist)
+    let replies = serve_with_env(
+        &[
+            "mcp-serve",
+            "--bundle",
+            named.to_str().unwrap(),
+            "--agent",
+            "does-not-exist",
+            "--synthetic",
+        ],
+        &[("OURO_AGENT_HOME", agent_home.to_str().unwrap())],
+        &init_reqs,
+    );
+    assert_eq!(replies[0]["result"]["protocolVersion"], "2025-11-25");
+
+    // 4. Missing agent returns Ouro AX error (both JSON outcome/1 and single-line text Fix:)
+    let missing_json = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+        .args(["mcp-serve", "--agent", "ghost", "--synthetic", "--json"])
+        .env("OURO_AGENT_HOME", &agent_home)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(missing_json.status.code(), Some(EXIT_REFUSED));
+    assert!(missing_json.stderr.is_empty());
+    let v: Value = serde_json::from_slice(&missing_json.stdout).unwrap();
+    assert_eq!(v["ax"], "outcome/1");
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["error"]["code"], "agent_not_found");
+    assert_eq!(v["error"]["repair"]["actor"], "agent-runnable");
+    assert_eq!(v["error"]["detail"]["available"], json!(["aria"]));
+    assert!(v["error"]["fix"].as_str().unwrap().contains("--agent aria"));
+
+    let missing_text = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+        .args(["mcp-serve", "--agent", "ghost", "--synthetic"])
+        .env("OURO_AGENT_HOME", &agent_home)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(missing_text.status.code(), Some(EXIT_REFUSED));
+    assert!(missing_text.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&missing_text.stderr);
+    let trimmed = stderr.trim_end_matches('\n');
+    assert!(
+        !trimmed.contains('\n'),
+        "expected one-line error: {trimmed}"
+    );
+    assert!(trimmed.starts_with("ouro-v2: --agent ghost:"), "{trimmed}");
+    assert!(trimmed.contains("Fix:"), "{trimmed}");
+
+    // 5. Traversal in --agent exits with usage error (exit 2)
+    let bad = call(&["mcp-serve", "--agent", "../escape", "--json"]);
+    assert_eq!(bad.exit, EXIT_USAGE);
+    assert_eq!(json_of(&bad)["error"]["code"], "usage");
+}
+
+/// Another agent reaches this one by name, the way it would try `--to <name>` in Orca: `run-turn --agent <name>`.
+#[test]
+fn run_turn_reaches_an_agent_by_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    let agent_home = tmp.path().join("ouro-home");
+    named_bundle(&agent_home, "aria", "synthetic");
+    let run_turn = |agent: &str, more: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+            .args([
+                "run-turn",
+                "--agent",
+                agent,
+                "--synthetic",
+                "--message",
+                "hello from another agent",
+                "--json",
+            ])
+            .args(more)
+            .env("OURO_AGENT_HOME", &agent_home)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+
+    let reached = run_turn("aria", &[]);
+    assert_eq!(
+        reached.status.code(),
+        Some(EXIT_DONE),
+        "{}",
+        String::from_utf8_lossy(&reached.stderr)
+    );
+    let v: Value = serde_json::from_slice(&reached.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["target"]["id"], "cli");
+    assert!(
+        agent_home.join("aria.ouro/state/ouro.db").exists(),
+        "the turn ran in aria's bundle"
+    );
+
+    // A caller keeps its own conversation by naming it.
+    let own = run_turn("aria", &["--session", "orca-worker"]);
+    assert_eq!(own.status.code(), Some(EXIT_DONE));
+    let v: Value = serde_json::from_slice(&own.stdout).unwrap();
+    assert_eq!(v["target"]["id"], "orca-worker");
+    // Its suggested next turn goes to the same agent and conversation.
+    assert_eq!(
+        v["next"][0]["command"],
+        format!(
+            "ouro-v2 run-turn --bundle {} --session orca-worker --message <next> --json",
+            agent_home.join("aria.ouro").display()
+        )
+    );
+
+    let missing = run_turn("ghost", &[]);
+    assert_eq!(missing.status.code(), Some(EXIT_REFUSED));
+    let v: Value = serde_json::from_slice(&missing.stdout).unwrap();
+    assert_eq!(v["error"]["code"], "agent_not_found");
+    assert_eq!(v["error"]["detail"]["available"], json!(["aria"]));
+
+    let help = json_of(&call(&["help", "--json"]));
+    let declared = help["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "run-turn")
+        .unwrap();
+    assert!(
+        declared["flags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["name"] == "--agent")
+    );
+    assert!(
+        declared["refusals"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("agent_not_found"))
+    );
+}
+
+/// Every `ouro-v2 run-turn` command in the README must use only flags run-turn takes, including the one it gives Orca
+/// agents and scripts for reaching an agent ("Reaching an agent from Orca or a script", which
+/// src/__tests__/docs/reaching-agents.contract.test.ts pins).
+#[test]
+fn readme_run_turn_commands_use_only_flags_run_turn_takes() {
+    let readme =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../README.md"))
+            .expect("the repo README must be readable");
+    // A command line starts with the binary, bare or as a path; prose that names the command has words before it.
+    let commands: Vec<&str> = readme
+        .lines()
+        .filter_map(|line| line.split_once("ouro-v2 run-turn "))
+        .filter(|(binary, _)| !binary.contains(' '))
+        .map(|(_, flags)| flags)
+        .collect();
+    assert!(
+        commands.iter().any(|flags| flags.contains("--session ")),
+        "the README gives a run-turn door with its own --session: {commands:?}"
+    );
+    let help = json_of(&call(&["help", "--json"]));
+    let run_turn = help["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "run-turn")
+        .unwrap();
+    let declared: Vec<&str> = run_turn["flags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(help["global_flags"].as_array().unwrap())
+        .map(|f| f["name"].as_str().unwrap())
+        .collect();
+    for flags in commands {
+        let used: Vec<&str> = flags
+            .split_whitespace()
+            .filter(|word| word.starts_with("--"))
+            .collect();
+        assert!(used.contains(&"--message"), "{flags}");
+        for flag in used {
+            assert!(
+                declared.contains(&flag),
+                "the README's `ouro-v2 run-turn {flags}` uses {flag}, which run-turn doesn't take"
+            );
+        }
+    }
+}
+
+/// v1's `ouro msg` reads this file to learn that ouro-v2 serves a bundle (src/heart/daemon/v2-daemon.ts), so a message
+/// isn't queued where ouro-v2 never looks. Its place and its `pid` are that contract.
+#[test]
+fn daemon_descriptor_names_its_process_where_v1_looks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let descriptor: ouro_daemon::DaemonDescriptor = serde_json::from_value(json!({
+        "pid": 4242,
+        "addr": "127.0.0.1:1",
+        "token": "t",
+        "agent": "aria",
+        "started_at_ms": 1,
+    }))
+    .unwrap();
+    let path = ouro_daemon::write_descriptor(tmp.path(), &descriptor).unwrap();
+    assert_eq!(path, tmp.path().join("state").join("daemon.json"));
+    let written: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(written["pid"], 4242);
+}
+
+#[test]
+fn version_flag_reports_version_in_text_and_json_without_bundle() {
+    let text = call(&["--version"]);
+    assert_eq!(text.exit, EXIT_DONE);
+    let commit = match env!("OURO_BUILD_COMMIT") {
+        "" => "unknown",
+        sha => sha,
+    };
+    assert_eq!(
+        text.stdout.trim(),
+        format!("ouro-v2 {} ({commit})", cli_version())
+    );
+    assert!(text.stderr.is_empty());
+
+    let short = call(&["-V"]);
+    assert_eq!(short.exit, EXIT_DONE);
+    assert_eq!(short.stdout, text.stdout);
+
+    let js = call(&["--version", "--json"]);
+    assert_eq!(js.exit, EXIT_DONE);
+    let v = json_of(&js);
+    assert_eq!(v["ax"], "outcome/1");
+    assert_eq!(v["action"], "version");
+    assert_eq!(v["data"]["tool"], "ouro-v2");
+    assert_eq!(v["data"]["version"], cli_version());
+    assert_eq!(v["data"]["commit"], commit);
+    assert!(v["data"].get("on_main").is_some());
+}
+
+#[test]
+fn up_binds_sense_socket_and_mcp_serve_proxies_to_live_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    // Use a real provider in agent.json so standalone mcp-serve without --synthetic would fail
+    // for missing credentials; succeeding proves mcp-serve proxied to the live daemon!
+    let root = bundle(dir.path(), "anthropic");
+    let b = root.to_str().unwrap();
+    let exe = env!("CARGO_BIN_EXE_ouro-v2");
+
+    assert_eq!(
+        call(&["migrate-arc", "--bundle", b, "--json"]).exit,
+        EXIT_DONE
+    );
+
+    let up_out = Command::new(exe)
+        .args(["up", "--bundle", b, "--synthetic", "--json"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        up_out.status.success(),
+        "up failed: {}",
+        String::from_utf8_lossy(&up_out.stderr)
+    );
+    let up_v: Value = serde_json::from_slice(&up_out.stdout).unwrap();
+    assert_eq!(up_v["data"]["already_running"], false);
+    #[cfg(unix)]
+    {
+        let sock = up_v["data"]["sense_socket"]
+            .as_str()
+            .expect("sense_socket reported on Unix");
+        assert!(Path::new(sock).exists(), "sense socket exists at {sock}");
+    }
+
+    let st_out = Command::new(exe)
+        .args(["status", "--bundle", b, "--json"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(st_out.status.success());
+    let st_v: Value = serde_json::from_slice(&st_out.stdout).unwrap();
+    assert_eq!(st_v["data"]["daemon_running"], true);
+    #[cfg(unix)]
+    assert!(st_v["data"]["sense_socket"].is_string());
+
+    // Launch mcp-serve WITHOUT --synthetic against the live daemon.
+    let replies = serve_with_env(
+        &["mcp-serve", "--bundle", b],
+        &[],
+        &[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                "name": "ouro_status", "arguments": {}}}),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+                "name": "ouro_obligations", "arguments": {}}}),
+            json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+                "name": "send_message", "arguments": {"message": "hello live daemon"}}}),
+            json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {
+                "name": "ouro_delegate", "arguments": {"task": "live subtask"}}}),
+        ],
+    );
+    let by_id = |id: u64| replies.iter().find(|r| r["id"] == json!(id)).unwrap();
+    assert_eq!(by_id(2)["result"]["structuredContent"]["ready"], true);
+    #[cfg(unix)]
+    assert!(by_id(2)["result"]["structuredContent"]["sense_socket"].is_string());
+    assert_eq!(by_id(3)["result"]["structuredContent"]["total"], 1);
+    assert_eq!(
+        by_id(4)["result"]["structuredContent"]["status"],
+        "completed"
+    );
+    assert_eq!(
+        by_id(4)["result"]["structuredContent"]["text"],
+        "synthetic reply: hello live daemon"
+    );
+    assert_eq!(
+        by_id(5)["result"]["structuredContent"]["result"]["status"],
+        "completed"
+    );
+
+    // The live daemon counted each MCP tool the client called.
+    let usage_out = Command::new(exe)
+        .args(["ax", "usage", "--bundle", b, "--json"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let usage: Value = serde_json::from_slice(&usage_out.stdout).unwrap();
+    for tool in [
+        "ouro_status",
+        "ouro_obligations",
+        "send_message",
+        "ouro_delegate",
+    ] {
+        let calls = usage["data"]["surfaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["kind"] == "mcp" && s["name"] == tool)
+            .map(|s| s["calls"].clone());
+        assert_eq!(calls, Some(json!(1)), "{tool}: {usage}");
+    }
+
+    let down_out = Command::new(exe)
+        .args(["down", "--bundle", b, "--json"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(down_out.status.success());
+}
+
+#[test]
+fn background_up_forwards_credential_stdin_and_rejects_oversized_stdin() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let agent = format!("bg-cred-{}", std::process::id());
+    let root = dir.path().join(format!("{agent}.ouro"));
+    write(&root, ".gitignore", "state/\n");
+    write(
+        &root,
+        "agent.json",
+        &json!({
+            "name": agent,
+            "outward": {"provider": "github-copilot", "model": "gemini-4-neon"},
+            "inner": {"provider": "github-copilot", "model": "gemini-4-neon"},
+            "senses": {"cli": {"enabled": true}},
+        })
+        .to_string(),
+    );
+    write(
+        &root,
+        "psyche/SOUL.md",
+        "Keep credentials off argv and env.",
+    );
+    let b = root.to_str().unwrap();
+    let exe = env!("CARGO_BIN_EXE_ouro-v2");
+
+    struct DownGuard {
+        exe: &'static str,
+        bundle: String,
+    }
+    impl Drop for DownGuard {
+        fn drop(&mut self) {
+            let _ = Command::new(self.exe)
+                .args(["down", "--bundle", &self.bundle, "--json"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+    let _guard = DownGuard {
+        exe,
+        bundle: b.to_string(),
+    };
+
+    // 1. Without --credential-stdin (and without --allow-env), startup is refused cleanly.
+    let no_cred = Command::new(exe)
+        .args(["up", "--bundle", b, "--json"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!no_cred.status.success());
+    let no_cred_json: Value = serde_json::from_slice(&no_cred.stdout).unwrap();
+    assert_eq!(no_cred_json["error"]["code"], "credential_required");
+
+    // 2. Oversized --credential-stdin (> 64 KiB) is refused cleanly before spawning.
+    let oversized = call_with(
+        &["up", "--bundle", b, "--credential-stdin", "--json"],
+        &"x".repeat(64 * 1024 + 1),
+    );
+    assert_eq!(oversized.exit, EXIT_REFUSED);
+    assert_eq!(json_of(&oversized)["error"]["code"], "credential_error");
+
+    // 3. Background `up --credential-stdin` pipes the credential over child stdin so the detached
+    //    `--foreground` daemon boots and passes `/v1/health`.
+    let mut child = Command::new(exe)
+        .args(["up", "--bundle", b, "--credential-stdin", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"gho_test_background_stdin_token\n")
+        .unwrap();
+    let up = child.wait_with_output().unwrap();
+    assert!(
+        up.status.success(),
+        "background up --credential-stdin failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&up.stdout),
+        String::from_utf8_lossy(&up.stderr)
+    );
+    let up_json: Value = serde_json::from_slice(&up.stdout).unwrap();
+    assert_eq!(up_json["ok"], true);
+    assert_eq!(up_json["data"]["already_running"], false);
+
+    // 4. Confirm the background daemon is live and responds to status, then shut it down.
+    let status = Command::new(exe)
+        .args(["status", "--bundle", b, "--json"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    let st_json: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(st_json["data"]["daemon_running"], true);
+
+    let down = Command::new(exe)
+        .args(["down", "--bundle", b, "--json"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(down.status.success());
+    let down_json: Value = serde_json::from_slice(&down.stdout).unwrap();
+    assert_eq!(down_json["data"]["was_running"], true);
+}
+
+#[test]
+fn up_check_says_whether_the_daemon_would_start_and_starts_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let check = |provider: &str| {
+        let root = bundle(dir.path(), provider);
+        let root = root.to_str().unwrap();
+        let out = call(&["up", "--foreground", "--check", "--bundle", root, "--json"]);
+        assert!(!Path::new(root).join("state/daemon.json").exists());
+        (out.exit, json_of(&out))
+    };
+    let (exit, v) = check("synthetic");
+    assert_eq!(exit, EXIT_DONE, "{v}");
+    assert_eq!(v["summary"], "The daemon for `synthetic` would start.");
+    let (exit, v) = check("no-such-provider");
+    assert_ne!(exit, EXIT_DONE);
+    assert_eq!(v["error"]["code"], "credential_required");
+    let root = bundle(dir.path(), "no-such-provider");
+    let up = call(&[
+        "up",
+        "--foreground",
+        "--bundle",
+        root.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(json_of(&up)["error"], v["error"], "`up` refuses it alike");
+}
+
+#[test]
+fn restart_stops_nothing_without_a_launch_agent_and_doctor_shows_the_last_one_that_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), "synthetic");
+    let b = root.to_str().unwrap();
+    let v = json_of(&call(&["restart", "--bundle", b, "--json"]));
+    assert_eq!(v["error"]["code"], "restart_failed", "{v}");
+    let problem = v["error"]["problem"].as_str().unwrap();
+    assert!(
+        problem.starts_with("nothing was stopped: no LaunchAgent in"),
+        "{v}"
+    );
+
+    std::fs::create_dir_all(root.join("state")).unwrap();
+    let line = "2026-12-22T03:54:43Z Failed: it does not answer. Fix: read its log\n";
+    std::fs::write(root.join("state/restart.log"), line).unwrap();
+    let doctor = call(&["doctor", "--bundle", b]);
+    assert_ne!(doctor.exit, EXIT_DONE);
+    assert!(
+        doctor
+            .stdout
+            .contains("The last restart failed at 2026-12-22T03:54:43Z: it does not answer"),
+        "{}",
+        doctor.stdout
+    );
+}

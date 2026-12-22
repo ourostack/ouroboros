@@ -1,4 +1,4 @@
-//! Sends every stored-history shape in `tests/contract/shapes.rs` to each live provider the
+//! Sends every stored-history shape in `tests/ouro-providers/contract/shapes.rs` to each live provider the
 //! secrets file has credentials for, and reports which shapes a provider refuses.
 //!
 //! ```text
@@ -6,11 +6,11 @@
 //! ```
 //!
 //! The secrets file is the JSON in the repo secret `OURO_REAL_SMOKE_SECRETS_JSON` (see
-//! `tests/contract/live.rs`). Prints a Markdown report; exits 1 when a shape is refused or a
+//! `tests/ouro-providers/contract/live.rs`). Prints a Markdown report; exits 1 when a shape is refused or a
 //! provider could not be checked at all, 2 on a usage or file error, 0 otherwise (including
 //! when the file names no provider the engine supports, which is reported as a skip).
 
-#[path = "../tests/contract/mod.rs"]
+#[path = "../tests/ouro-providers/contract/mod.rs"]
 #[allow(dead_code)]
 mod contract;
 

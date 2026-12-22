@@ -1,0 +1,232 @@
+//! A turn that answers someone on a chat tells the model, under each batch of tool results, how
+//! long they have waited and when it last wrote to them. Nothing is held or refused: every call
+//! runs as the model asked.
+
+use ouro_core::exec::*;
+use ouro_core::hooks::Hooks;
+use ouro_core::message::*;
+use ouro_core::policy::*;
+use ouro_core::redact::SecretRedactor;
+use ouro_core::telemetry::*;
+use ouro_core::turn::*;
+use ouro_core::waiting::Waiting;
+use serde_json::{Value, json};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+/// Each scripted step moves the clock to its time (ms since the turn started) before replying.
+struct Steps {
+    clock: Arc<ManualClock>,
+    steps: Mutex<VecDeque<(u64, Vec<ModelEvent>)>>,
+}
+
+impl ModelExecutor for Steps {
+    fn complete(&self, _: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        let (at, events) = self.steps.lock().unwrap().pop_front().unwrap();
+        let now = self.clock.now_ms();
+        self.clock.advance(at.saturating_sub(now));
+        Ok(Box::new(events.into_iter().map(Ok)))
+    }
+}
+
+/// `send_message` (fails when its input says `fail`) and `shell`; logs every call that ran.
+#[derive(Default)]
+struct Tools {
+    ran: Mutex<Vec<String>>,
+}
+
+impl ToolExecutor for Tools {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        vec![
+            ToolDescriptor::new("send_message", "send", json!({}))
+                .with_effect(Effect::Write, false),
+            ToolDescriptor::new("shell", "run", json!({})).with_effect(Effect::Write, false),
+        ]
+    }
+
+    fn execute(&self, call: &ToolCall, _: &ToolContext) -> ToolOutcome {
+        self.ran.lock().unwrap().push(call.id.clone());
+        if call.input["fail"] == true {
+            ToolOutcome::error("sense disconnected")
+        } else {
+            ToolOutcome::ok("ok")
+        }
+    }
+}
+
+fn ari(streams: bool) -> Waiting {
+    Waiting {
+        who: "Ari".into(),
+        since_ms: 0,
+        sense: "teams".into(),
+        conversation_id: "c1".into(),
+        streams,
+    }
+}
+
+/// Runs a turn from clock 0 and returns its history and the calls that ran.
+fn run(
+    waiting: Option<Waiting>,
+    streaming: bool,
+    steps: Vec<(u64, Vec<ModelEvent>)>,
+) -> (Vec<Message>, Vec<String>) {
+    let clock = Arc::new(ManualClock::new(0));
+    let model = Steps {
+        clock: Arc::clone(&clock),
+        steps: Mutex::new(steps.into()),
+    };
+    let tools = Tools::default();
+    let (hooks, policy, approvals, sink) = (
+        Hooks::empty(),
+        PolicyEngine::default(),
+        MemoryApprovalStore::default(),
+        MemorySink::default(),
+    );
+    let (redactor, rng, cancel) = (SecretRedactor::new(), SeqRng::default(), CancelToken::new());
+    let deps = TurnDeps {
+        model: &model,
+        tools: &tools,
+        hooks: &hooks,
+        policy: &policy,
+        approvals: &approvals,
+        telemetry: &sink,
+        redactor: &redactor,
+        clock: clock.as_ref(),
+        rng: &rng,
+        cancel: &cancel,
+    };
+    let mut cfg = TurnConfig::new("bundle-1", "teams:c1", "outward", "test-model");
+    cfg.waiting = waiting;
+    let mut history = Vec::new();
+    let out = if streaming {
+        run_turn_streaming(
+            &deps,
+            &cfg,
+            &mut history,
+            Message::user_text("go"),
+            &mut |_| {},
+        )
+    } else {
+        run_turn(&deps, &cfg, &mut history, Message::user_text("go"))
+    }
+    .unwrap();
+    assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
+    let ran = tools.ran.lock().unwrap().clone();
+    (history, ran)
+}
+
+fn calls(text: &str, list: &[(&str, &str, Value)]) -> Vec<ModelEvent> {
+    let mut events = Vec::new();
+    if !text.is_empty() {
+        events.push(ModelEvent::TextDelta(text.into()));
+    }
+    for (id, name, input) in list {
+        events.push(ModelEvent::Block(ContentBlock::tool_use(
+            *id,
+            *name,
+            input.clone(),
+        )));
+    }
+    events.push(ModelEvent::Stop(StopReason::ToolUse));
+    events
+}
+
+fn word(id: &str, fail: bool) -> (&str, &'static str, Value) {
+    (
+        id,
+        "send_message",
+        json!({"sense": "teams", "conversation_id": "c1", "text": "on it", "fail": fail}),
+    )
+}
+
+fn shell(id: &str) -> (&str, &'static str, Value) {
+    (id, "shell", json!({"cmd": "ls"}))
+}
+
+fn done() -> Vec<ModelEvent> {
+    vec![
+        ModelEvent::TextDelta("done".into()),
+        ModelEvent::Stop(StopReason::EndTurn),
+    ]
+}
+
+/// The waiting line under each batch of tool results, in order.
+fn lines(history: &[Message]) -> Vec<String> {
+    history
+        .iter()
+        .filter(|m| m.role == Role::User)
+        .flat_map(|m| m.content.iter())
+        .filter_map(|b| match b {
+            ContentBlock::Text { text, .. } if text.starts_with("[Ari ") => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn each_batch_says_how_long_they_have_waited_and_nothing_is_held() {
+    let (history, ran) = run(
+        Some(ari(false)),
+        false,
+        vec![
+            (20_000, calls("", &[shell("s1")])),
+            (30_000, calls("", &[word("w1", false), shell("s2")])),
+            (90_000, calls("", &[shell("s3")])),
+            (95_000, done()),
+        ],
+    );
+    assert_eq!(ran, ["s1", "w1", "s2", "s3"]);
+    assert_eq!(
+        lines(&history),
+        [
+            "[Ari has waited 20 s for your reply; you have not written to them yet this turn.]",
+            "[Ari has waited 30 s for your reply; you last wrote to them 0 s ago.]",
+            "[Ari has waited 90 s for your reply; you last wrote to them 60 s ago.]",
+        ]
+    );
+}
+
+#[test]
+fn a_message_that_failed_to_send_is_not_a_word() {
+    let (history, ran) = run(
+        Some(ari(false)),
+        false,
+        vec![(20_000, calls("", &[word("w1", true)])), (25_000, done())],
+    );
+    assert_eq!(ran, ["w1"]);
+    assert_eq!(
+        lines(&history),
+        ["[Ari has waited 20 s for your reply; you have not written to them yet this turn.]"]
+    );
+}
+
+#[test]
+fn streamed_text_is_a_word_only_where_it_reaches_them_live() {
+    let steps = || {
+        vec![
+            (20_000, calls("Looking now.", &[shell("s1")])),
+            (25_000, done()),
+        ]
+    };
+    let (live, _) = run(Some(ari(true)), true, steps());
+    assert_eq!(
+        lines(&live),
+        ["[Ari has waited 20 s for your reply; you last wrote to them 0 s ago.]"]
+    );
+    let (not_live, _) = run(Some(ari(false)), true, steps());
+    assert_eq!(
+        lines(&not_live),
+        ["[Ari has waited 20 s for your reply; you have not written to them yet this turn.]"]
+    );
+}
+
+#[test]
+fn a_turn_no_one_is_waiting_on_gets_no_line() {
+    let (history, ran) = run(
+        None,
+        false,
+        vec![(20_000, calls("", &[shell("s1")])), (25_000, done())],
+    );
+    assert_eq!(ran, ["s1"]);
+    assert!(lines(&history).is_empty());
+}

@@ -1,0 +1,1772 @@
+use ouro_arc::{KIND_HABITS, ScheduledTask, format_iso8601_utc, parse_iso8601_utc_ms};
+use ouro_core::{
+    CancelToken, ContentBlock, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
+    ModelStream, StopReason, Trust, Usage,
+};
+use ouro_daemon::{
+    BackgroundScheduler, ControlConfig, ControlServer, Daemon, SchedulerConfig, SyntheticModel,
+    TurnRequest, build_sense_host, resolve_habit_trust, run_habit_now_on_daemon, scheduler_lane,
+};
+use ouro_mind::LaneName;
+use ouro_mind::prompt::turn_context_of;
+use ouro_sense_host::host::Host;
+use ouro_sense_sdk::telemetry::NullSink;
+use ouro_sense_sdk::transport::{Connection, Connector, duplex};
+use ouro_sense_sdk::{
+    Capabilities, ClientConfig, DeliveryReceipt, OutboundParams, RpcError, SenseClient,
+    SenseHandler,
+};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+fn write_file(root: &Path, rel: &str, text: &str) {
+    let path = root.join(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+fn make_bundle(dir: &Path, name: &str, extra_agent: Value) -> PathBuf {
+    let root = dir.join(format!("{name}.ouro"));
+    let mut cfg = json!({
+        "name": name,
+        "outward": {"provider": "synthetic", "model": "synthetic-outward"},
+        "inner": {"provider": "synthetic", "model": "synthetic-inner"},
+        "senses": {"cli": {"enabled": true}, "teams": {"enabled": true}},
+    });
+    if let Some(obj) = extra_agent.as_object() {
+        for (k, v) in obj {
+            cfg[k] = v.clone();
+        }
+    }
+    write_file(&root, ".gitignore", "state/\n");
+    write_file(&root, "agent.json", &cfg.to_string());
+    write_file(&root, "psyche/SOUL.md", "Helpful, truthful, reversible.");
+    root
+}
+
+struct RecordingModel {
+    calls: AtomicUsize,
+    lanes: Mutex<Vec<String>>,
+    prompts: Mutex<Vec<String>>,
+    evidence: Mutex<Vec<String>>,
+}
+
+impl RecordingModel {
+    fn new() -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+            lanes: Mutex::new(Vec::new()),
+            prompts: Mutex::new(Vec::new()),
+            evidence: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// The trust each habit turn ran with, read from the `trust:` line of its evidence.
+    fn habit_trusts(&self) -> Vec<String> {
+        let prompts = self.prompts();
+        let evidence = self.evidence.lock().unwrap().clone();
+        prompts
+            .iter()
+            .zip(evidence.iter())
+            .filter(|(prompt, _)| prompt.starts_with("[Habit: "))
+            .map(|(_, evidence)| {
+                evidence
+                    .lines()
+                    .rev()
+                    .find_map(|line| line.strip_prefix("trust: "))
+                    .unwrap_or("none")
+                    .to_string()
+            })
+            .collect()
+    }
+
+    fn count(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    fn lanes(&self) -> Vec<String> {
+        self.lanes.lock().unwrap().clone()
+    }
+
+    fn prompts(&self) -> Vec<String> {
+        self.prompts.lock().unwrap().clone()
+    }
+}
+
+impl ModelExecutor for RecordingModel {
+    fn complete(
+        &self,
+        request: &ModelRequest,
+        cancel: &CancelToken,
+    ) -> Result<ModelStream, ModelError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.lanes.lock().unwrap().push(request.lane.clone());
+        let last_user = request
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == ouro_core::Role::User);
+        let context = last_user.and_then(turn_context_of);
+        let text = last_user.map(|m| m.text()).unwrap_or_default();
+        // What the turn asked, without the harness's evidence in front of it.
+        let prompt = text
+            .strip_prefix(context.unwrap_or_default())
+            .unwrap_or(&text)
+            .to_string();
+        if prompt.starts_with("Diagnose incident") {
+            let mut tools: Vec<_> = request.tools.iter().map(|t| t.name.as_str()).collect();
+            tools.sort_unstable();
+            assert_eq!(tools, ["arc_query", "sense_status"]);
+            assert!(
+                request
+                    .system
+                    .iter()
+                    .any(|b| b.text.contains("trust: Friend"))
+            );
+        }
+        self.prompts.lock().unwrap().push(prompt);
+        // The evidence rides on the user turn, or in the system prompt of a habit that
+        // `run_habit_now` starts from inside a turn.
+        let evidence = context.map_or_else(
+            || {
+                let system: Vec<&str> = request.system.iter().map(|b| b.text.as_str()).collect();
+                system.join("\n")
+            },
+            str::to_string,
+        );
+        self.evidence.lock().unwrap().push(evidence);
+        SyntheticModel.complete(request, cancel)
+    }
+}
+
+/// Scripted model that invokes `send_message` on step 1 when a scheduled task wakes up with a
+/// delivery target, then replies cleanly on step 2.
+struct ReminderDeliveryModel {
+    calls: AtomicUsize,
+    lanes: Mutex<Vec<String>>,
+}
+
+impl ReminderDeliveryModel {
+    fn new() -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+            lanes: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl ModelExecutor for ReminderDeliveryModel {
+    fn complete(
+        &self,
+        request: &ModelRequest,
+        _cancel: &CancelToken,
+    ) -> Result<ModelStream, ModelError> {
+        let step = self.calls.fetch_add(1, Ordering::SeqCst);
+        self.lanes.lock().unwrap().push(request.lane.clone());
+        if step == 0 {
+            let events = vec![
+                Ok(ModelEvent::Block(ContentBlock::ToolUse {
+                    id: "call-send-1".into(),
+                    name: "send_message".into(),
+                    input: json!({
+                        "sense": "teams",
+                        "conversation_id": "conv-owner",
+                        "text": "Reminder: stand up and stretch!"
+                    }),
+                })),
+                Ok(ModelEvent::Usage(Usage {
+                    input_tokens: 100,
+                    output_tokens: 20,
+                    ..Usage::default()
+                })),
+                Ok(ModelEvent::Stop(StopReason::ToolUse)),
+            ];
+            Ok(Box::new(events.into_iter()))
+        } else {
+            let events = vec![
+                Ok(ModelEvent::TextDelta(
+                    "Delivered reminder via teams.".into(),
+                )),
+                Ok(ModelEvent::Usage(Usage {
+                    input_tokens: 120,
+                    output_tokens: 10,
+                    ..Usage::default()
+                })),
+                Ok(ModelEvent::Stop(StopReason::EndTurn)),
+            ];
+            Ok(Box::new(events.into_iter()))
+        }
+    }
+}
+
+fn last_tool_result_for_session(root: &Path, session: &str) -> (String, bool) {
+    let path = root
+        .join("state")
+        .join("sessions")
+        .join(format!("{session}.history.json"));
+    let text = std::fs::read_to_string(&path).unwrap();
+    let history: Vec<Value> = serde_json::from_str(&text).unwrap();
+    for msg in history.iter().rev() {
+        if let Some(blocks) = msg["content"].as_array() {
+            for b in blocks.iter().rev() {
+                if b["type"] == "tool_result" {
+                    return (
+                        b["content"].as_str().unwrap_or_default().to_string(),
+                        b["is_error"].as_bool().unwrap_or(false),
+                    );
+                }
+            }
+        }
+    }
+    panic!("no tool_result found in {}", path.display());
+}
+
+#[test]
+fn cron_and_interval_habits_fire_deterministically_with_manual_clock() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "cadence-agent", json!({}));
+    // Interval habit with lastRun at 08:00, cadence 30m -> due at 08:30.
+    write_file(
+        &root,
+        "habits/pulse.md",
+        "---\ntitle: Pulse Check\ncadence: 30m\nstatus: active\nlastRun: 2026-12-10T08:00:00Z\n---\nCheck pulse.\n",
+    );
+    // Cron habit using `schedule:` frontmatter key: 09:00 UTC weekdays (2026-12-10 is Thursday).
+    write_file(
+        &root,
+        "habits/standup.md",
+        "---\ntitle: Standup\nschedule: \"0 9 * * 1-5\"\nstatus: active\n---\nPrepare standup.\n",
+    );
+    // Paused habit must never run.
+    write_file(
+        &root,
+        "habits/muted.md",
+        "---\ntitle: Muted\ninterval: 5m\nstatus: paused\n---\nDo not run.\n",
+    );
+
+    let t0815 = parse_iso8601_utc_ms("2026-12-10T08:15:00Z").unwrap();
+    let clock = Arc::new(ManualClock::new(t0815));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+    let model = Arc::new(RecordingModel::new());
+    let scheduler = BackgroundScheduler::new(
+        Arc::clone(&daemon),
+        Arc::clone(&model) as Arc<dyn ModelExecutor>,
+        SchedulerConfig::default(),
+    );
+
+    // At 08:15: neither pulse (due 08:30) nor standup (due 09:00) is due.
+    let r1 = scheduler.tick();
+    assert!(r1.habits_ran.is_empty(), "{r1:?}");
+    assert_eq!(model.count(), 0);
+
+    // Advance 15m to 08:30 -> pulse fires once on inner lane; standup still waits for 09:00.
+    clock.advance(15 * 60_000);
+    let r2 = scheduler.tick();
+    assert_eq!(r2.habits_ran, vec!["pulse"]);
+    assert_eq!(model.count(), 1);
+    assert_eq!(model.lanes(), vec!["inner"]);
+    assert!(model.prompts()[0].contains("Check pulse."));
+
+    // Re-ticking at 08:30 does NOT double-fire pulse.
+    let r2_again = scheduler.tick();
+    assert!(r2_again.habits_ran.is_empty());
+    assert_eq!(model.count(), 1);
+
+    // Advance 30m to 09:00 -> BOTH pulse (08:30 + 30m) and standup (09:00 cron) fire.
+    clock.advance(30 * 60_000);
+    let r3 = scheduler.tick();
+    assert_eq!(r3.habits_ran, vec!["pulse", "standup"]);
+    assert_eq!(model.count(), 3);
+
+    // Advance 5m to 09:05 -> neither fires again (standup waits until Friday 09:00).
+    clock.advance(5 * 60_000);
+    let r4 = scheduler.tick();
+    assert!(r4.habits_ran.is_empty());
+    assert_eq!(model.count(), 3);
+
+    // Durable receipts exist in SQLite for pulse (2 runs) and standup (1 run), zero for muted.
+    let store = daemon.arc_store().unwrap();
+    assert_eq!(store.list_habit_receipts(Some("pulse")).unwrap().len(), 2);
+    assert_eq!(store.list_habit_receipts(Some("standup")).unwrap().len(), 1);
+    assert_eq!(store.list_habit_receipts(Some("muted")).unwrap().len(), 0);
+}
+
+#[test]
+fn one_shot_reminder_fires_once_disables_and_delivers_proactively_via_send_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "reminder-agent", json!({}));
+
+    let t0 = parse_iso8601_utc_ms("2026-12-10T16:55:00Z").unwrap();
+    let t_fire = parse_iso8601_utc_ms("2026-12-10T17:00:00Z").unwrap();
+    let clock = Arc::new(ManualClock::new(t0));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+
+    // Attach a real in-process sense host + SenseClient over in-memory duplex transport (cross-OS).
+    struct DuplexConnector(Host);
+    impl Connector for DuplexConnector {
+        fn connect(&self) -> std::io::Result<Connection> {
+            let (client_end, host_end) = duplex();
+            let host = self.0.clone();
+            std::thread::spawn(move || host.serve_connection(host_end));
+            Ok(client_end)
+        }
+    }
+    struct CaptureHandler(Mutex<Vec<OutboundParams>>);
+    impl SenseHandler for CaptureHandler {
+        fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            let mut g = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            g.push(p);
+            Ok(DeliveryReceipt {
+                external_message_id: format!("teams-msg-{}", g.len()),
+                delivered_at: 1_000,
+            })
+        }
+    }
+
+    let sense_host = build_sense_host(
+        Arc::clone(&daemon),
+        Arc::new(SyntheticModel),
+        LaneName::Outward,
+        vec![],
+    )
+    .unwrap();
+    let (_tok_path, token) = ouro_daemon::ensure_sense_token(&root, "teams").unwrap();
+    let handler = Arc::new(CaptureHandler(Mutex::new(Vec::new())));
+    let sense_client = SenseClient::start(
+        ClientConfig::new("teams", token.trim(), Capabilities::default()),
+        Arc::new(DuplexConnector(sense_host.clone())),
+        Arc::clone(&handler) as Arc<dyn SenseHandler>,
+        Arc::new(NullSink),
+    );
+    assert!(sense_client.wait_connected(Duration::from_secs(3)));
+    daemon.attach_sense_host(sense_host.clone());
+
+    // Schedule the one-shot reminder via the `schedule_task` tool as Family.
+    let mut req = TurnRequest::new(
+        "cli",
+        r#"/tool schedule_task {"title":"Stretch break","prompt":"Remind owner to stretch","run_at":"2026-12-10T17:00:00Z","target_sense":"teams","target_conversation_id":"conv-owner"}"#,
+    );
+    req.trust = Trust::Family;
+    let turn = daemon.run_turn_arc(&req, Arc::new(SyntheticModel)).unwrap();
+    assert_eq!(turn.status, "completed");
+    let (raw, is_err) = last_tool_result_for_session(&root, "cli");
+    assert!(!is_err, "{raw}");
+    let created: Value = serde_json::from_str(&raw).unwrap();
+    let task_id = created["task"]["id"].as_str().unwrap().to_string();
+    assert_eq!(created["task"]["one_shot"], true);
+    assert_eq!(created["task"]["next_run_ms"], t_fire);
+
+    let delivery_model = Arc::new(ReminderDeliveryModel::new());
+    let scheduler = BackgroundScheduler::new(
+        Arc::clone(&daemon),
+        Arc::clone(&delivery_model) as Arc<dyn ModelExecutor>,
+        SchedulerConfig::default(),
+    );
+
+    // Before 17:00 -> does not fire.
+    let before = scheduler.tick();
+    assert!(before.tasks_ran.is_empty());
+    assert_eq!(delivery_model.calls.load(Ordering::SeqCst), 0);
+
+    // Advance clock to 17:00 -> fires on `inner` lane and sends proactive teams message!
+    clock.advance(5 * 60_000);
+    let after = scheduler.tick();
+    assert_eq!(after.tasks_ran, vec![task_id.clone()]);
+    assert!(after.errors.is_empty(), "{:?}", after.errors);
+    assert_eq!(
+        delivery_model.lanes.lock().unwrap().as_slice(),
+        &["inner", "inner"]
+    );
+    let sent = handler.0.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].conversation_id, "conv-owner");
+    assert!(sent[0].text.contains("stretch"), "{}", sent[0].text);
+
+    // Task is disabled & completed in SQLite, with a durable receipt in habit_receipts.
+    let store = daemon.arc_store().unwrap();
+    let stored = store.get_scheduled_task(&task_id).unwrap().unwrap().body;
+    assert!(!stored.enabled);
+    assert_eq!(stored.status, "completed");
+    assert_eq!(stored.next_run_ms, None);
+    let rcpt = store.latest_habit_receipt(&task_id).unwrap().unwrap();
+    assert_eq!(rcpt.kind, "scheduled_task");
+    assert_eq!(rcpt.outcome, "completed");
+    assert!(rcpt.paid_turn);
+    assert!(
+        rcpt.summary.contains("Delivered reminder"),
+        "{}",
+        rcpt.summary
+    );
+
+    // Restarting a fresh scheduler at a later time NEVER double-fires the one-shot task.
+    clock.advance(60_000);
+    let restarted = BackgroundScheduler::new(
+        Arc::clone(&daemon),
+        Arc::clone(&delivery_model) as Arc<dyn ModelExecutor>,
+        SchedulerConfig::default(),
+    );
+    let replay = restarted.tick();
+    assert!(replay.tasks_ran.is_empty());
+    assert_eq!(delivery_model.calls.load(Ordering::SeqCst), 2); // step 0 + step 1 only
+
+    daemon.detach_sense_host();
+    sense_client.shutdown();
+    sense_host.shutdown();
+}
+
+#[test]
+fn inner_lane_falls_back_to_outward_when_inner_is_unconfigured() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("outward-only.ouro");
+    write_file(&root, ".gitignore", "state/\n");
+    write_file(
+        &root,
+        "agent.json",
+        &json!({
+            "name": "outward-only",
+            "outward": {"provider": "synthetic", "model": "synthetic-outward"},
+            "senses": {"cli": {"enabled": true}},
+        })
+        .to_string(),
+    );
+    write_file(&root, "psyche/SOUL.md", "Helpful.");
+
+    let t0 = parse_iso8601_utc_ms("2026-12-10T10:00:00Z").unwrap();
+    let clock = Arc::new(ManualClock::new(t0));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock));
+    assert_eq!(scheduler_lane(&daemon), LaneName::Outward);
+
+    let store = daemon.arc_store().unwrap();
+    store
+        .create_scheduled_task(&ScheduledTask {
+            id: "rem-outward".into(),
+            title: "Outward fallback".into(),
+            prompt: "Run on outward".into(),
+            schedule: format_iso8601_utc(t0),
+            next_run_ms: Some(t0),
+            last_run_ms: None,
+            enabled: true,
+            one_shot: true,
+            target_sense: None,
+            target_conversation_id: None,
+            created_by_session: None,
+            status: "active".into(),
+            claim_token: None,
+            claimed_at_ms: None,
+            created_at_ms: Some(t0),
+            trust: Some("family".into()),
+        })
+        .unwrap();
+
+    let model = Arc::new(RecordingModel::new());
+    let scheduler = BackgroundScheduler::new(
+        Arc::clone(&daemon),
+        Arc::clone(&model) as Arc<dyn ModelExecutor>,
+        SchedulerConfig::default(),
+    );
+    let r = scheduler.tick();
+    assert_eq!(r.tasks_ran, vec!["rem-outward"]);
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    assert_eq!(model.lanes(), vec!["outward"]);
+}
+
+#[test]
+fn paused_flag_suppresses_all_runs_until_unpaused() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "paused-agent", json!({}));
+    write_file(
+        &root,
+        "habits/heartbeat.md",
+        "---\ntitle: Heartbeat\ncadence: 10m\nstatus: active\n---\nPing.\n",
+    );
+    let t0 = parse_iso8601_utc_ms("2026-12-10T12:00:00Z").unwrap();
+    let clock = Arc::new(ManualClock::new(t0));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock));
+    let store = daemon.arc_store().unwrap();
+    store
+        .create_scheduled_task(&ScheduledTask {
+            id: "rem-paused".into(),
+            title: "While paused".into(),
+            prompt: "Do not fire yet".into(),
+            schedule: format_iso8601_utc(t0),
+            next_run_ms: Some(t0),
+            last_run_ms: None,
+            enabled: true,
+            one_shot: true,
+            target_sense: None,
+            target_conversation_id: None,
+            created_by_session: None,
+            status: "active".into(),
+            claim_token: None,
+            claimed_at_ms: None,
+            created_at_ms: Some(t0),
+            trust: Some("family".into()),
+        })
+        .unwrap();
+
+    daemon.set_paused(true).unwrap();
+    let model = Arc::new(RecordingModel::new());
+    let scheduler = BackgroundScheduler::new(
+        Arc::clone(&daemon),
+        Arc::clone(&model) as Arc<dyn ModelExecutor>,
+        SchedulerConfig::default(),
+    );
+
+    let paused_report = scheduler.tick();
+    assert!(paused_report.skipped_paused);
+    assert!(paused_report.tasks_ran.is_empty());
+    assert!(paused_report.habits_ran.is_empty());
+    assert_eq!(model.count(), 0);
+
+    // Unpause -> both due items fire on the very next tick.
+    daemon.set_paused(false).unwrap();
+    let resumed_report = scheduler.tick();
+    assert!(!resumed_report.skipped_paused);
+    assert_eq!(resumed_report.tasks_ran, vec!["rem-paused"]);
+    assert_eq!(resumed_report.habits_ran, vec!["heartbeat"]);
+    assert_eq!(model.count(), 2);
+}
+
+#[test]
+fn presence_owners_habits_skips_foreign_habits_while_running_local_one_shot_reminders() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(
+        dir.path(),
+        "presence-agent",
+        json!({
+            "presence": {
+                "schema": 1,
+                "owners": {
+                    "habits": "machine_mini"
+                }
+            }
+        }),
+    );
+    write_file(
+        &root,
+        "habits/inbox-sweep.md",
+        "---\ntitle: Inbox Sweep\ncadence: 15m\nstatus: active\n---\nSweep inbox.\n",
+    );
+
+    let t0 = parse_iso8601_utc_ms("2026-12-10T14:00:00Z").unwrap();
+    let clock = Arc::new(ManualClock::new(t0));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock));
+    let store = daemon.arc_store().unwrap();
+    store
+        .create_scheduled_task(&ScheduledTask {
+            id: "rem-local".into(),
+            title: "Local reminder".into(),
+            prompt: "Remind me locally".into(),
+            schedule: format_iso8601_utc(t0),
+            next_run_ms: Some(t0),
+            last_run_ms: None,
+            enabled: true,
+            one_shot: true,
+            target_sense: None,
+            target_conversation_id: None,
+            created_by_session: None,
+            status: "active".into(),
+            claim_token: None,
+            claimed_at_ms: None,
+            created_at_ms: Some(t0),
+            trust: Some("family".into()),
+        })
+        .unwrap();
+
+    // On a non-owner laptop machine: habit is skipped, local one-shot reminder still fires!
+    let model = Arc::new(RecordingModel::new());
+    let laptop_sched = BackgroundScheduler::new(
+        Arc::clone(&daemon),
+        Arc::clone(&model) as Arc<dyn ModelExecutor>,
+        SchedulerConfig {
+            local_machine_id: Some("machine_laptop".into()),
+            ..SchedulerConfig::default()
+        },
+    );
+    let r_laptop = laptop_sched.tick();
+    assert!(r_laptop.skipped_not_owner);
+    assert_eq!(r_laptop.tasks_ran, vec!["rem-local"]);
+    assert!(r_laptop.habits_ran.is_empty());
+    assert!(
+        daemon
+            .telemetry()
+            .iter()
+            .any(|e| e.name == "habits_owned_elsewhere")
+    );
+
+    // On the owning always-on machine (`machine_mini`): habit runs cleanly!
+    let mini_sched = BackgroundScheduler::new(
+        Arc::clone(&daemon),
+        Arc::clone(&model) as Arc<dyn ModelExecutor>,
+        SchedulerConfig {
+            local_machine_id: Some("machine_mini".into()),
+            ..SchedulerConfig::default()
+        },
+    );
+    let r_mini = mini_sched.tick();
+    assert!(!r_mini.skipped_not_owner);
+    assert_eq!(r_mini.habits_ran, vec!["inbox-sweep"]);
+}
+
+fn due_task(id: &str, at: u64, one_shot: bool) -> ScheduledTask {
+    ScheduledTask {
+        id: id.into(),
+        title: id.into(),
+        prompt: format!("Run {id}"),
+        schedule: "1h".into(),
+        next_run_ms: Some(at),
+        last_run_ms: None,
+        enabled: true,
+        one_shot,
+        target_sense: None,
+        target_conversation_id: None,
+        created_by_session: None,
+        status: "active".into(),
+        claim_token: None,
+        claimed_at_ms: None,
+        created_at_ms: Some(at),
+        trust: Some("friend".into()),
+    }
+}
+
+const HEARTBEAT: &str =
+    "---\ntitle: Heartbeat\ncadence: 2h\nstatus: active\n---\nSweep the lanes.\n";
+
+#[test]
+fn no_number_of_turns_in_a_day_holds_a_habit_or_a_recurring_task() {
+    let dir = tempfile::tempdir().unwrap();
+    // The removed daily cap, as a bundle may still set it.
+    let root = make_bundle(dir.path(), "busy", json!({"habitPaidTurnsPerDay": 1}));
+    write_file(&root, "habits/heartbeat.md", HEARTBEAT);
+    let start = parse_iso8601_utc_ms("2026-12-10T00:00:00Z").unwrap();
+    let clock = Arc::new(ManualClock::new(start));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+    let store = daemon.arc_store().unwrap();
+    store
+        .create_scheduled_task(&due_task("poll", start, false))
+        .unwrap();
+    let scheduler = BackgroundScheduler::new(
+        daemon,
+        Arc::new(RecordingModel::new()) as Arc<dyn ModelExecutor>,
+        SchedulerConfig::default(),
+    );
+    let (mut wakes, mut beats, mut polls) = (0, 0, 0);
+    for hour in 0..24 {
+        for n in 0..5 {
+            let wake = due_task(&format!("wake-{hour}-{n}"), start + hour * 3_600_000, true);
+            store.create_scheduled_task(&wake).unwrap();
+        }
+        let report = scheduler.tick();
+        polls += report.tasks_ran.iter().filter(|id| *id == "poll").count();
+        wakes += report.tasks_ran.len();
+        beats += report.habits_ran.len();
+        clock.advance(3_600_000);
+    }
+    assert_eq!((wakes - polls, polls, beats), (120, 24, 12));
+}
+
+/// Holds a scheduled task's turn open until the heartbeat's has started.
+struct StuckTask {
+    inner: RecordingModel,
+    /// Whether the task's turn, and the heartbeat's, have started.
+    started: Mutex<(bool, bool)>,
+    changed: std::sync::Condvar,
+    /// How many of the two turns saw the other start before they ended.
+    overlaps: std::sync::atomic::AtomicUsize,
+}
+
+impl ModelExecutor for StuckTask {
+    fn complete(
+        &self,
+        request: &ModelRequest,
+        cancel: &CancelToken,
+    ) -> Result<ModelStream, ModelError> {
+        let is_beat = request
+            .messages
+            .iter()
+            .any(|m| m.text().contains("Sweep the lanes"));
+        let mut started = self.started.lock().unwrap();
+        if is_beat {
+            started.1 = true;
+        } else {
+            started.0 = true;
+        }
+        self.changed.notify_all();
+        let (started, _) = self
+            .changed
+            .wait_timeout_while(started, Duration::from_secs(20), |s| !(s.0 && s.1))
+            .unwrap();
+        if started.0 && started.1 {
+            self.overlaps.fetch_add(1, Ordering::SeqCst);
+        }
+        drop(started);
+        self.inner.complete(request, cancel)
+    }
+}
+
+#[test]
+fn the_heartbeat_runs_while_a_scheduled_tasks_turn_is_still_going() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "stuck", json!({}));
+    write_file(&root, "habits/heartbeat.md", HEARTBEAT);
+    let daemon = Arc::new(Daemon::open(&root).unwrap());
+    let store = daemon.arc_store().unwrap();
+    store
+        .create_scheduled_task(&due_task("long", daemon.clock().now_ms(), true))
+        .unwrap();
+    let model = Arc::new(StuckTask {
+        inner: RecordingModel::new(),
+        started: Mutex::new((false, false)),
+        changed: std::sync::Condvar::new(),
+        overlaps: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let handle = BackgroundScheduler::new(
+        daemon,
+        Arc::clone(&model) as Arc<dyn ModelExecutor>,
+        SchedulerConfig::default(),
+    )
+    .spawn();
+    for _ in 0..600 {
+        let task = store.get_scheduled_task("long").unwrap().unwrap().body;
+        if task.status == "completed" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(handle);
+    assert!(model.overlaps.load(Ordering::SeqCst) >= 2);
+}
+
+#[test]
+fn a_recurring_task_runs_while_the_chat_that_made_it_is_busy_and_only_its_own_session_holds_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "lock-agent", json!({}));
+    write_file(
+        &root,
+        "habits/morning.md",
+        "---\ntitle: Morning\ncadence: 1h\nstatus: active\n---\nMorning check.\n",
+    );
+
+    let t0 = parse_iso8601_utc_ms("2026-12-10T09:00:00Z").unwrap();
+    let clock = Arc::new(ManualClock::new(t0));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+    let store = daemon.arc_store().unwrap();
+    store
+        .create_scheduled_task(&ScheduledTask {
+            id: "watchdog".into(),
+            title: "Watchdog".into(),
+            prompt: "Check the app is up".into(),
+            schedule: "15m".into(),
+            next_run_ms: Some(t0),
+            last_run_ms: None,
+            enabled: true,
+            one_shot: false,
+            target_sense: Some("teams".into()),
+            target_conversation_id: Some("conv-active".into()),
+            created_by_session: Some("teams:conv-active".into()),
+            status: "active".into(),
+            claim_token: None,
+            claimed_at_ms: None,
+            created_at_ms: Some(t0),
+            trust: Some("family".into()),
+        })
+        .unwrap();
+
+    let model = Arc::new(RecordingModel::new());
+    let scheduler = BackgroundScheduler::new(
+        Arc::clone(&daemon),
+        Arc::clone(&model) as Arc<dyn ModelExecutor>,
+        SchedulerConfig::default(),
+    );
+
+    // The long turn that made the task still holds its chat, which is also the task's target.
+    let chat_lock = daemon.session_lock("teams:conv-active");
+    let habit_lock = daemon.session_lock("habit:morning");
+    let _chat = chat_lock.lock().unwrap();
+    let habit = habit_lock.lock().unwrap();
+
+    let first = scheduler.tick();
+    assert_eq!(first.tasks_ran, vec!["watchdog"]);
+    assert_eq!(first.skipped_session_busy, 1, "only the habit waits");
+    assert!(first.habits_ran.is_empty());
+    let ran = store.get_scheduled_task("watchdog").unwrap().unwrap().body;
+    assert_eq!(ran.last_run_ms, Some(t0));
+    assert_eq!(ran.next_run_ms, Some(t0 + 15 * 60_000));
+
+    // A run waits only for its own session, and its claim is released meanwhile.
+    clock.advance(15 * 60_000);
+    let task_lock = daemon.session_lock("scheduled:watchdog");
+    let own = task_lock.lock().unwrap();
+    let busy = scheduler.tick();
+    assert_eq!(busy.skipped_session_busy, 2);
+    assert!(busy.tasks_ran.is_empty());
+    assert_eq!(model.count(), 1);
+    let released = store.get_scheduled_task("watchdog").unwrap().unwrap().body;
+    assert!(released.enabled);
+    assert_eq!(released.status, "active");
+
+    drop(own);
+    drop(habit);
+    let free = scheduler.tick();
+    assert_eq!(free.skipped_session_busy, 0);
+    assert_eq!(free.tasks_ran, vec!["watchdog"]);
+    assert_eq!(free.habits_ran, vec!["morning"]);
+    assert_eq!(model.count(), 3);
+}
+
+#[test]
+fn all_four_schedule_tools_trust_validation_cancel_and_run_habit_now_work_end_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "tools-agent", json!({}));
+    write_file(
+        &root,
+        "habits/daily-brief.md",
+        "---\ntitle: Daily Brief\ncadence: daily\nstatus: active\ntrust: friend\n---\nSummarize obligations.\n",
+    );
+    // Repeated friction, so the habit's inner turn has something in its body sense.
+    write_file(
+        &root,
+        "desk/_friction/flaky-send.json",
+        r#"{"fingerprint":"flaky-send","component":"teams","symptom":"send timed out","occurrences":2}"#,
+    );
+
+    let t0 = parse_iso8601_utc_ms("2026-12-10T10:00:00Z").unwrap();
+    let clock = Arc::new(ManualClock::new(t0));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+    let model = Arc::new(RecordingModel::new());
+
+    // 1. Trust gates: Stranger cannot write/cancel/trigger, but can read `list_scheduled_tasks`.
+    let mut stranger_sched = TurnRequest::new(
+        "stranger-sess",
+        r#"/tool schedule_task {"title":"Bad","prompt":"Nope","in_minutes":5}"#,
+    );
+    stranger_sched.trust = Trust::Stranger;
+    let r_stranger = daemon
+        .run_turn_arc(
+            &stranger_sched,
+            Arc::clone(&model) as Arc<dyn ModelExecutor>,
+        )
+        .unwrap();
+    assert_eq!(r_stranger.status, "completed");
+    let (s_out, s_err) = last_tool_result_for_session(&root, "stranger-sess");
+    assert!(s_err, "{s_out}");
+
+    clock.advance(10);
+    let mut stranger_list = TurnRequest::new("stranger-sess", r#"/tool list_scheduled_tasks {}"#);
+    stranger_list.trust = Trust::Stranger;
+    daemon
+        .run_turn_arc(&stranger_list, Arc::clone(&model) as Arc<dyn ModelExecutor>)
+        .unwrap();
+    let (l_out, l_err) = last_tool_result_for_session(&root, "stranger-sess");
+    assert!(!l_err, "{l_out}");
+    let listed: Value = serde_json::from_str(&l_out).unwrap();
+    assert_eq!(listed["budget"], Value::Null);
+    assert!(
+        listed["habits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["id"] == "daily-brief"),
+        "{listed}"
+    );
+
+    // 2. Validation errors on `schedule_task` (multiple selectors, past timestamp, impossible cron, half target).
+    for bad_call in [
+        r#"/tool schedule_task {"title":"No time","prompt":"x"}"#,
+        r#"/tool schedule_task {"title":"Two times","prompt":"x","in_minutes":5,"every_minutes":10}"#,
+        r#"/tool schedule_task {"title":"Past","prompt":"x","run_at":"2026-12-09T00:00:00Z"}"#,
+        r#"/tool schedule_task {"title":"Feb 31","prompt":"x","cron":"0 0 31 2 *"}"#,
+        r#"/tool schedule_task {"title":"Half target","prompt":"x","in_minutes":5,"target_sense":"teams"}"#,
+    ] {
+        clock.advance(10);
+        daemon
+            .run_turn_arc(
+                &TurnRequest::new("val-sess", bad_call),
+                Arc::clone(&model) as Arc<dyn ModelExecutor>,
+            )
+            .unwrap();
+        let (out, is_err) = last_tool_result_for_session(&root, "val-sess");
+        assert!(
+            is_err,
+            "expected validation error for {bad_call}, got {out}"
+        );
+    }
+
+    // 3. Create one-shot (`in_minutes`), interval (`every_minutes`), and 5-field UTC `cron` tasks.
+    clock.advance(10);
+    daemon
+        .run_turn_arc(
+            &TurnRequest::new(
+                "friend-sess",
+                r#"/tool schedule_task {"title":"Quick ping","prompt":"Ping in 5m","in_minutes":5}"#,
+            ),
+            Arc::clone(&model) as Arc<dyn ModelExecutor>,
+        )
+        .unwrap();
+    let (ping_raw, ping_err) = last_tool_result_for_session(&root, "friend-sess");
+    assert!(!ping_err, "{ping_raw}");
+    let ping_id = serde_json::from_str::<Value>(&ping_raw).unwrap()["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    clock.advance(10);
+    daemon
+        .run_turn_arc(
+            &TurnRequest::new(
+                "friend-sess",
+                r#"/tool schedule_task {"title":"Weekday standup","prompt":"Check PRs","cron":"0 9 * * 1-5"}"#,
+            ),
+            Arc::clone(&model) as Arc<dyn ModelExecutor>,
+        )
+        .unwrap();
+    let (cron_raw, cron_err) = last_tool_result_for_session(&root, "friend-sess");
+    assert!(!cron_err, "{cron_raw}");
+    let cron_json: Value = serde_json::from_str(&cron_raw).unwrap();
+    assert_eq!(cron_json["task"]["one_shot"], false);
+    assert_eq!(cron_json["next_run_utc"], "2026-12-11T09:00:00Z");
+
+    // 4. Cancel the `in_minutes` task via `cancel_scheduled_task` and verify it never fires.
+    clock.advance(10);
+    let cancel_cmd = format!(r#"/tool cancel_scheduled_task {{"id":"{ping_id}"}}"#);
+    daemon
+        .run_turn_arc(
+            &TurnRequest::new("friend-sess", &cancel_cmd),
+            Arc::clone(&model) as Arc<dyn ModelExecutor>,
+        )
+        .unwrap();
+    let (cancel_raw, cancel_err) = last_tool_result_for_session(&root, "friend-sess");
+    assert!(!cancel_err, "{cancel_raw}");
+    let cancel_json: Value = serde_json::from_str(&cancel_raw).unwrap();
+    assert_eq!(cancel_json["cancelled"], true);
+    assert_eq!(cancel_json["task"]["status"], "cancelled");
+    assert_eq!(cancel_json["task"]["enabled"], false);
+
+    // 5. Manually trigger synced habit via `run_habit_now` and verify durable receipt + budget update!
+    clock.advance(10);
+    daemon
+        .run_turn_arc(
+            &TurnRequest::new("friend-sess", r#"/tool run_habit_now {"id":"daily-brief"}"#),
+            Arc::clone(&model) as Arc<dyn ModelExecutor>,
+        )
+        .unwrap();
+    let (run_raw, run_err) = last_tool_result_for_session(&root, "friend-sess");
+    assert!(!run_err, "{run_raw}");
+    let run_json: Value = serde_json::from_str(&run_raw).unwrap();
+    assert_eq!(run_json["ran"], true);
+    assert_eq!(run_json["habit_id"], "daily-brief");
+    assert_eq!(run_json["status"], "completed");
+    // The habit started from inside a turn runs on the inner lane and feels its body too.
+    let habit_evidence: Vec<String> = model
+        .prompts()
+        .iter()
+        .zip(model.evidence.lock().unwrap().iter())
+        .filter(|(p, _)| p.starts_with("[Habit: "))
+        .map(|(_, e)| e.clone())
+        .collect();
+    assert!(
+        habit_evidence
+            .iter()
+            .any(|e| e.contains("2 reports") && e.contains("sense_status")),
+        "{habit_evidence:?}"
+    );
+    assert_eq!(run_json["receipt"]["paid_turn"], true);
+    assert!(
+        run_json["summary"]
+            .as_str()
+            .unwrap()
+            .contains("Summarize obligations"),
+        "{run_json}"
+    );
+
+    // Verify `list_scheduled_tasks` reflects the updated budget (used=1, remaining=4) & last_receipt!
+    clock.advance(10);
+    daemon
+        .run_turn_arc(
+            &TurnRequest::new(
+                "friend-sess",
+                r#"/tool list_scheduled_tasks {"include_completed":false}"#,
+            ),
+            Arc::clone(&model) as Arc<dyn ModelExecutor>,
+        )
+        .unwrap();
+    let (after_raw, after_err) = last_tool_result_for_session(&root, "friend-sess");
+    assert!(!after_err, "{after_raw}");
+    let after_json: Value = serde_json::from_str(&after_raw).unwrap();
+    // Only the active cron task appears when include_completed=false (cancelled task filtered out).
+    assert_eq!(after_json["scheduled_tasks"].as_array().unwrap().len(), 1);
+    let brief = after_json["habits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["id"] == "daily-brief")
+        .unwrap();
+    assert_eq!(brief["last_receipt"]["habit_id"], "daily-brief");
+
+    // Unknown habit id returns clean error.
+    clock.advance(10);
+    daemon
+        .run_turn_arc(
+            &TurnRequest::new(
+                "friend-sess",
+                r#"/tool run_habit_now {"id":"missing-habit"}"#,
+            ),
+            Arc::clone(&model) as Arc<dyn ModelExecutor>,
+        )
+        .unwrap();
+    let (miss_raw, miss_err) = last_tool_result_for_session(&root, "friend-sess");
+    assert!(miss_err, "{miss_raw}");
+    assert!(miss_raw.contains("not found"), "{miss_raw}");
+}
+
+#[test]
+fn resolve_habit_trust_defaults_to_family_takes_the_lower_level_and_refuses_unknown_values() {
+    assert_eq!(
+        resolve_habit_trust(&json!({"title": "x"})),
+        Ok(Trust::Family)
+    );
+    assert_eq!(
+        resolve_habit_trust(&json!({"frontmatter": {"trust": " Friend "}})),
+        Ok(Trust::Friend)
+    );
+    assert_eq!(
+        resolve_habit_trust(&json!({"trust": "acquaintance"})),
+        Ok(Trust::Acquaintance)
+    );
+    assert_eq!(
+        resolve_habit_trust(&json!({"trust": "family", "frontmatter": {"trust": "stranger"}})),
+        Ok(Trust::Stranger)
+    );
+    assert_eq!(
+        resolve_habit_trust(&json!({"trust": null, "frontmatter": {"trust": "  "}})),
+        Ok(Trust::Family)
+    );
+    let unknown = resolve_habit_trust(&json!({"frontmatter": {"trust": "owner"}})).unwrap_err();
+    assert!(
+        unknown.contains("`owner` is not a trust level"),
+        "{unknown}"
+    );
+    let not_text = resolve_habit_trust(&json!({"trust": 3})).unwrap_err();
+    assert!(not_text.contains("must be a string"), "{not_text}");
+}
+
+#[test]
+fn habits_run_with_family_trust_by_default_and_honor_an_explicit_downgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "habit-trust-agent", json!({}));
+    let habit = |extra: &str| {
+        format!(
+            "---\ntitle: Habit\ncadence: 30m\nstatus: active\nlastRun: 2026-12-10T08:00:00Z\n{extra}---\nDo the habit.\n"
+        )
+    };
+    write_file(&root, "habits/owner-brief.md", &habit(""));
+    write_file(&root, "habits/shared-digest.md", &habit("trust: friend\n"));
+    write_file(&root, "habits/mistyped.md", &habit("trust: frend\n"));
+
+    let t0830 = parse_iso8601_utc_ms("2026-12-10T08:30:00Z").unwrap();
+    let clock = Arc::new(ManualClock::new(t0830));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+    let model = Arc::new(RecordingModel::new());
+    let scheduler = BackgroundScheduler::new(
+        Arc::clone(&daemon),
+        Arc::clone(&model) as Arc<dyn ModelExecutor>,
+        SchedulerConfig::default(),
+    );
+
+    // Owner-bundle habits run as Family, `trust: friend` downgrades, and a mistyped trust is
+    // refused rather than guessed.
+    let report = scheduler.tick();
+    assert_eq!(report.habits_ran, vec!["owner-brief", "shared-digest"]);
+    assert_eq!(model.habit_trusts(), vec!["Family", "Friend"]);
+    let invalid: Vec<_> = daemon
+        .telemetry()
+        .into_iter()
+        .filter(|e| e.name == "habit_trust_invalid")
+        .collect();
+    assert_eq!(invalid.len(), 1, "{invalid:?}");
+    assert_eq!(invalid[0].attrs["habit_id"], "mistyped");
+    assert!(
+        invalid[0].attrs["reason"]
+            .as_str()
+            .unwrap()
+            .contains("`frend` is not a trust level"),
+        "{invalid:?}"
+    );
+
+    // A habit run by hand resolves its trust the same way.
+    clock.advance(60_000);
+    let as_model = || Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    assert_eq!(
+        run_habit_now_on_daemon(&daemon, as_model(), "owner-brief")
+            .unwrap()
+            .status,
+        "completed"
+    );
+    assert_eq!(
+        run_habit_now_on_daemon(&daemon, as_model(), "shared-digest")
+            .unwrap()
+            .status,
+        "completed"
+    );
+    assert_eq!(
+        model.habit_trusts(),
+        vec!["Family", "Friend", "Family", "Friend"]
+    );
+    let refused = run_habit_now_on_daemon(&daemon, as_model(), "mistyped").unwrap_err();
+    assert!(
+        refused.to_string().contains("`frend` is not a trust level"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn a_manual_heartbeat_can_end_in_one_recorded_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "quiet-agent", json!({}));
+    write_file(
+        &root,
+        "habits/heartbeat.md",
+        "---\ntitle: Heartbeat\ncadence: daily\nstatus: active\n---\nCheck in.\n",
+    );
+    let d = Daemon::open(&root).unwrap();
+    let model = Arc::new(ouro_mind::testing::ScriptedModel::new(Box::new(
+        |request, _| {
+            if request.lane == "inner" {
+                assert!(request.tools.iter().any(|t| t.name == "rest"));
+                let context = request.messages.iter().find_map(turn_context_of).unwrap();
+                assert!(context.contains("body: steady") && context.contains("call rest"));
+                return Ok(vec![
+                    ModelEvent::TextDelta("NO_REPLY".into()),
+                    ModelEvent::Stop(StopReason::EndTurn),
+                ]);
+            }
+
+            let events = SyntheticModel.complete(request, &CancelToken::new())?;
+            events.collect()
+        },
+    )));
+    let mut req = TurnRequest::new("manual", r#"/tool run_habit_now {"id":"heartbeat"}"#);
+    req.trust = Trust::Family;
+    d.run_turn_arc(&req, model).unwrap();
+    let store = d.arc_store().unwrap();
+    let history = store
+        .session_history_blob("habit:heartbeat")
+        .unwrap()
+        .unwrap();
+    let messages: Vec<ouro_core::Message> = serde_json::from_str(&history).unwrap();
+    assert_eq!(messages[1].tool_uses()[0].1, "rest");
+    let rested = store.timeline(&Default::default()).unwrap();
+    assert!(
+        rested
+            .iter()
+            .any(|m| m.kind == ouro_arc::MomentKind::Rested && m.session == "habit:heartbeat")
+    );
+}
+
+#[test]
+fn only_an_owned_inner_heartbeat_starts_one_fix_for_each_streak() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "incident-agent", json!({}));
+    write_file(
+        &root,
+        "habits/heartbeat.md",
+        "---\ntitle: Heartbeat\ncadence: 10m\nstatus: active\n---\nCheck in.\n",
+    );
+    let friction = |n: u64, reopened: u64| {
+        let incident = json!({
+            "fingerprint": "send", "component": "teams", "symptom": "untrusted text", "suggested_fix": "untrusted text",
+            "occurrences": n, "first_seen_ms": 1, "reopened_ms": reopened, "previous_occurrences": if reopened == 0 {0} else {3}
+        });
+        write_file(&root, "desk/_friction/send.json", &incident.to_string());
+    };
+    let now = parse_iso8601_utc_ms("2026-12-10T12:00:00Z").unwrap();
+    let clock = Arc::new(ManualClock::new(now));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+    let model = Arc::new(RecordingModel::new());
+    let run = || {
+        let scheduler =
+            BackgroundScheduler::new(daemon.clone(), model.clone(), SchedulerConfig::default());
+        let report = scheduler.tick();
+        assert!(report.errors.is_empty(), "{report:?}");
+        clock.advance(11 * 60_000);
+    };
+    friction(1, 0);
+    run();
+    assert_eq!(model.count(), 1);
+    friction(2, 0);
+    run();
+    assert_eq!(model.count(), 3, "the heartbeat, then its fix");
+    friction(3, 0);
+    run();
+    assert!(
+        model
+            .evidence
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .contains("subagent_wait on sub-")
+    );
+    assert_eq!(
+        model.count(),
+        4,
+        "another report in the same streak is already owned"
+    );
+    friction(5, now);
+    run();
+    assert_eq!(
+        model.count(),
+        6,
+        "a new streak after recovery needs its own fix"
+    );
+    let prompts = model.prompts();
+    assert_eq!(
+        prompts
+            .iter()
+            .filter(|p| p.contains("Diagnose incident"))
+            .count(),
+        2
+    );
+    assert!(prompts.iter().all(|p| !p.contains("untrusted text")));
+    // The repair gets its evidence: times and count in the task, the report as data.
+    let first = format!("first at {}", ouro_arc::format_iso8601_utc(now));
+    assert!(
+        prompts
+            .iter()
+            .any(|p| p.contains("2 Teams reports") && p.contains(&first))
+    );
+    let arc = daemon.arc_store().unwrap();
+    let incidents: Vec<_> = arc
+        .flight_events("2026-12-10")
+        .unwrap()
+        .into_iter()
+        .filter(|e| e["event"] == "body.incident")
+        .collect();
+    assert_eq!(incidents.len(), 2);
+    assert_eq!(incidents[1]["report"]["symptom"], "untrusted text");
+    assert_eq!(incidents[1]["first_seen_ms"], now);
+    assert!(model.lanes().iter().all(|l| l == "inner"));
+    assert!(
+        model
+            .evidence
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|e| !e.contains("untrusted text"))
+    );
+    let fixes = daemon
+        .arc_store()
+        .unwrap()
+        .list_habit_receipts(Some("body-fix"))
+        .unwrap();
+    assert_eq!(fixes.len(), 2);
+    assert!(
+        fixes
+            .iter()
+            .all(|r| r.outcome == "completed" && r.paid_turn)
+    );
+}
+
+#[test]
+fn a_refused_or_lower_trust_heartbeat_does_not_authorize_a_fix() {
+    for (trust, blocked) in [("family", true), ("friend", false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = make_bundle(dir.path(), "guarded", json!({}));
+        write_file(
+            &root,
+            "habits/heartbeat.md",
+            &format!(
+                "---\ntitle: Heartbeat\ncadence: 10m\nstatus: active\ntrust: {trust}\n---\nCheck in.\n"
+            ),
+        );
+        write_file(
+            &root,
+            "desk/_friction/send.json",
+            r#"{"fingerprint":"send","occurrences":3}"#,
+        );
+        if blocked {
+            write_file(
+                &root,
+                "hooks.json",
+                r#"{"hooks":[{"event":"turnStart","action":{"decision":"block","reason":"paused"}}]}"#,
+            );
+        }
+        let clock = Arc::new(ManualClock::new(
+            parse_iso8601_utc_ms("2026-12-10T12:00:00Z").unwrap(),
+        ));
+        let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock));
+        let model = Arc::new(RecordingModel::new());
+        let scheduler =
+            BackgroundScheduler::new(daemon.clone(), model.clone(), SchedulerConfig::default());
+        let report = scheduler.tick();
+        assert_eq!(report.habits_ran, ["heartbeat"]);
+        assert_eq!(model.count(), usize::from(!blocked));
+        let arc = daemon.arc_store().unwrap();
+        assert_eq!(
+            arc.counter("inner.noticed.friction").unwrap(),
+            u64::from(!blocked)
+        );
+        assert!(
+            arc.list_habit_receipts(Some("body-fix"))
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn a_turn_cannot_trigger_a_habit_that_runs_with_more_trust_than_it_has() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "habit-guard-agent", json!({}));
+    write_file(
+        &root,
+        "habits/owner-brief.md",
+        "---\ntitle: Owner Brief\ncadence: daily\nstatus: active\n---\nBrief the owner.\n",
+    );
+    write_file(
+        &root,
+        "habits/shared.md",
+        "---\ntitle: Shared\ncadence: daily\nstatus: active\ntrust: friend\n---\nShare the digest.\n",
+    );
+    let t0 = parse_iso8601_utc_ms("2026-12-10T10:00:00Z").unwrap();
+    let clock = Arc::new(ManualClock::new(t0));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+    let model = Arc::new(RecordingModel::new());
+    let call = |session: &str, trust: Trust, tool_call: &str| {
+        clock.advance(10);
+        let mut req = TurnRequest::new(session, tool_call);
+        req.trust = trust;
+        let turn = daemon
+            .run_turn_arc(&req, Arc::clone(&model) as Arc<dyn ModelExecutor>)
+            .unwrap();
+        assert_eq!(turn.status, "completed");
+        last_tool_result_for_session(&root, session)
+    };
+
+    // A habit runs with the trust it declares, Family unless it says otherwise, and its summary
+    // comes back to whoever triggers it, so a turn may only trigger one with no more trust.
+    let (raw, is_err) = call(
+        "friend-sess",
+        Trust::Friend,
+        r#"/tool run_habit_now {"id":"owner-brief"}"#,
+    );
+    assert!(is_err, "{raw}");
+    assert!(raw.contains("runs with Family trust"), "{raw}");
+    assert!(model.habit_trusts().is_empty());
+    let (raw, is_err) = call(
+        "friend-sess",
+        Trust::Friend,
+        r#"/tool run_habit_now {"id":"shared"}"#,
+    );
+    assert!(!is_err, "{raw}");
+    let (raw, is_err) = call(
+        "owner-sess",
+        Trust::Family,
+        r#"/tool run_habit_now {"id":"owner-brief"}"#,
+    );
+    assert!(!is_err, "{raw}");
+    // The in-process runner gave each habit its own trust.
+    assert_eq!(model.habit_trusts(), vec!["Friend", "Family"]);
+}
+
+#[test]
+fn control_server_autostarts_background_scheduler_and_stops_cleanly_on_drop() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "live-bg-agent", json!({}));
+
+    let t0 = parse_iso8601_utc_ms("2026-12-10T18:00:00Z").unwrap();
+    let clock = Arc::new(ManualClock::new(t0));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock));
+    let store = daemon.arc_store().unwrap();
+    store
+        .create_scheduled_task(&ScheduledTask {
+            id: "rem-autostart".into(),
+            title: "Autostart check".into(),
+            prompt: "Run automatically on ControlServer startup".into(),
+            schedule: format_iso8601_utc(t0),
+            next_run_ms: Some(t0),
+            last_run_ms: None,
+            enabled: true,
+            one_shot: true,
+            target_sense: None,
+            target_conversation_id: None,
+            created_by_session: None,
+            status: "active".into(),
+            claim_token: None,
+            claimed_at_ms: None,
+            created_at_ms: Some(t0),
+            trust: Some("family".into()),
+        })
+        .unwrap();
+
+    let model = Arc::new(RecordingModel::new());
+    let server = ControlServer::start(
+        Arc::clone(&daemon),
+        Arc::clone(&model) as Arc<dyn ModelExecutor>,
+        None,
+        ControlConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            bearer_token: Some("test-tok".into()),
+            write_descriptor: false,
+            default_lane: LaneName::Outward,
+            sense_socket: None,
+        },
+    )
+    .unwrap();
+
+    // Poll briefly for the background scheduler thread's startup tick to complete the due task
+    // and persist both the habit receipt and the final completed/disabled task state.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let receipt_done = store
+            .latest_habit_receipt("rem-autostart")
+            .unwrap()
+            .is_some_and(|rcpt| rcpt.outcome == "completed");
+        let task_done = store
+            .get_scheduled_task("rem-autostart")
+            .unwrap()
+            .is_some_and(|row| row.body.status == "completed" && !row.body.enabled);
+        if receipt_done && task_done {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "background scheduler did not complete due task within 5s"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let task = store
+        .get_scheduled_task("rem-autostart")
+        .unwrap()
+        .unwrap()
+        .body;
+    assert!(!task.enabled);
+    assert_eq!(task.status, "completed");
+    assert_eq!(model.count(), 1);
+
+    // Dropping ControlServer wakes the scheduler condvar and joins immediately (< 1s, not 30s!).
+    let drop_start = Instant::now();
+    drop(server);
+    assert!(
+        drop_start.elapsed() < Duration::from_secs(2),
+        "ControlServer drop waited too long: {:?}",
+        drop_start.elapsed()
+    );
+}
+
+/// A follow-up into a chat sees what was last said there, so it does not say it again.
+#[test]
+fn a_scheduled_task_into_a_chat_sees_the_recent_exchange_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "followup-agent", json!({}));
+    let t0 = parse_iso8601_utc_ms("2026-12-10T08:00:00Z").unwrap();
+    let clock = Arc::new(ManualClock::new(t0));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+
+    // Ari asks in the group at 08:00 and the agent answers there.
+    let mut ask = TurnRequest::new("teams:conv-group", "Is dinner booked for Friday?");
+    ask.transport = Some("teams".into());
+    ask.sender_name = Some("Ari".into());
+    daemon.run_turn(&ask, &SyntheticModel).unwrap();
+
+    // An hour later a follow-up about the same thing comes due for that chat, and a reminder
+    // comes due for a chat nobody has written in.
+    clock.advance(3_600_000);
+    let store = daemon.arc_store().unwrap();
+    for (id, conv, one_shot) in [
+        ("fu-dinner", "conv-group", false),
+        ("rem-new", "conv-new", true),
+    ] {
+        store
+            .create_scheduled_task(&ScheduledTask {
+                id: id.into(),
+                title: "Dinner follow-up".into(),
+                prompt: "Check whether dinner on Friday is booked and tell the group.".into(),
+                schedule: format_iso8601_utc(t0),
+                next_run_ms: Some(t0 + 3_600_000),
+                last_run_ms: None,
+                enabled: true,
+                one_shot,
+                target_sense: Some("teams".into()),
+                target_conversation_id: Some(conv.into()),
+                created_by_session: None,
+                status: "active".into(),
+                claim_token: None,
+                claimed_at_ms: None,
+                created_at_ms: Some(t0),
+                trust: Some("family".into()),
+            })
+            .unwrap();
+    }
+
+    let model = Arc::new(RecordingModel::new());
+    let scheduler = BackgroundScheduler::new(
+        Arc::clone(&daemon),
+        Arc::clone(&model) as Arc<dyn ModelExecutor>,
+        SchedulerConfig::default(),
+    );
+    scheduler.tick();
+
+    let prompts = model.prompts();
+    let followup = prompts
+        .iter()
+        .find(|p| p.contains("(id: fu-dinner)"))
+        .expect("the follow-up ran");
+    assert!(
+        followup.contains(
+            "- 60 min ago (2026-12-10T08:00:00Z), Ari: Is dinner booked for Friday?\n\
+             - 60 min ago (2026-12-10T08:00:00Z), you: synthetic reply: Is dinner booked for Friday?"
+        ),
+        "{followup}"
+    );
+    assert!(followup.contains("NO_REPLY"), "{followup}");
+    let reminder = prompts
+        .iter()
+        .find(|p| p.contains("(id: rem-new)"))
+        .expect("the reminder ran");
+    assert!(
+        reminder.contains(
+            "Recent exchange in this chat (teams:conv-new): nothing has been said there yet."
+        ),
+        "{reminder}"
+    );
+    assert!(reminder.contains("cancel_scheduled_task"), "{reminder}");
+}
+
+/// A person messages the agent on a sense.
+fn person_says(daemon: &Daemon, id: &str, text: &str) {
+    let payload = json!({"sense_id": "teams", "params": {"conversation_id": "c1",
+        "transport": "teams", "content_blocks": [{"kind": "text", "text": text}]}});
+    daemon
+        .arc_store()
+        .unwrap()
+        .record_inbound(
+            &ouro_arc::InboundEvent {
+                transport: "teams",
+                idempotency_key: &format!("teams:{id}"),
+                payload: &payload,
+            },
+            daemon.clock().now_ms(),
+        )
+        .unwrap();
+}
+
+#[test]
+fn a_habit_runs_once_after_people_go_quiet_and_not_on_its_own_turns() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "dreamer", json!({}));
+    write_file(
+        &root,
+        "habits/dream.md",
+        "---\ntitle: Dream\nafter_activity: 10m\nstatus: active\n---\nFile what just happened.\n",
+    );
+    let t0 = parse_iso8601_utc_ms("2026-12-10T08:00:00Z").unwrap();
+    let clock = Arc::new(ManualClock::new(t0));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+    let model = Arc::new(RecordingModel::new());
+    let scheduler = BackgroundScheduler::new(
+        Arc::clone(&daemon),
+        Arc::clone(&model) as Arc<dyn ModelExecutor>,
+        SchedulerConfig::default(),
+    );
+    // Nothing has happened, so nothing to settle on.
+    assert!(scheduler.tick().habits_ran.is_empty());
+
+    // A conversation: it runs only once people have been quiet for 10 minutes.
+    person_says(&daemon, "m1", "hi");
+    clock.advance(5 * 60_000);
+    person_says(&daemon, "m2", "one more thing");
+    clock.advance(9 * 60_000);
+    assert!(scheduler.tick().habits_ran.is_empty());
+    clock.advance(60_000);
+    assert_eq!(scheduler.tick().habits_ran, vec!["dream"]);
+    assert!(
+        model.prompts()[0].contains("Rhythm: after 10m quiet (yours to change with tune_habit)"),
+        "{:?}",
+        model.prompts()
+    );
+
+    // Its own turn isn't activity, so it doesn't run again until someone speaks.
+    clock.advance(60 * 60_000);
+    assert!(scheduler.tick().habits_ran.is_empty());
+    person_says(&daemon, "m3", "back again");
+    clock.advance(10 * 60_000);
+    assert_eq!(scheduler.tick().habits_ran, vec!["dream"]);
+    assert_eq!(model.count(), 2);
+}
+
+#[test]
+fn the_agent_tunes_its_own_habits_rhythm() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "tuner", json!({}));
+    write_file(
+        &root,
+        "habits/heartbeat.md",
+        "---\ntitle: Heartbeat\ncadence: 30m\nstatus: active\n---\nKeep the work moving.\n",
+    );
+    let t0 = parse_iso8601_utc_ms("2026-12-10T08:00:00Z").unwrap();
+    let clock = Arc::new(ManualClock::new(t0));
+    let daemon = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    let model = Arc::new(RecordingModel::new());
+    let tune = |input: Value, trust: Trust| {
+        clock.advance(1);
+        let mut req = TurnRequest::new("owner", &format!("/tool tune_habit {input}"));
+        req.trust = trust;
+        daemon
+            .run_turn_arc(&req, Arc::clone(&model) as Arc<dyn ModelExecutor>)
+            .unwrap();
+        let (raw, err) = last_tool_result_for_session(&root, "owner");
+        (raw, err)
+    };
+
+    let (raw, err) = tune(
+        json!({"id": "heartbeat", "cadence": "2h", "after_activity": "5m"}),
+        Trust::Family,
+    );
+    assert!(!err, "{raw}");
+    let out: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(out["rhythm"], "2h, and after 5m quiet");
+    assert_eq!(out["next_run"], "2026-12-10T08:00:00Z");
+    let file = std::fs::read_to_string(root.join("habits/heartbeat.md")).unwrap();
+    assert!(
+        file.starts_with(
+            "---\ntitle: Heartbeat\ncadence: 2h\nstatus: active\nafter_activity: 5m\n---\n"
+        ),
+        "{file}"
+    );
+    assert!(file.ends_with("Keep the work moving.\n"), "{file}");
+
+    let (raw, err) = tune(
+        json!({"id": "heartbeat", "cadence": "fortnightly"}),
+        Trust::Family,
+    );
+    assert!(err && raw.contains("isn't a rhythm"), "{raw}");
+    let (raw, err) = tune(json!({"id": "dream", "status": "paused"}), Trust::Family);
+    // main also gives every agent the built-in `ax-review` habit, so match the list loosely.
+    assert!(
+        err && raw.contains("your habits: ") && raw.contains("heartbeat"),
+        "{raw}"
+    );
+
+    let (raw, _) = tune(
+        json!({"id": "heartbeat", "status": "paused"}),
+        Trust::Family,
+    );
+    assert!(raw.contains("\"next_run\":\"paused"), "{raw}");
+    let (raw, _) = tune(
+        json!({"id": "heartbeat", "status": "active", "cadence": ""}),
+        Trust::Family,
+    );
+    let out: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(out["rhythm"], "after 5m quiet");
+    // The owner's own messages here are activity: it runs 5 minutes after they go quiet.
+    assert_eq!(out["next_run"], "2026-12-10T08:05:00Z");
+
+    let (raw, err) = tune(
+        json!({"id": "heartbeat", "status": "paused"}),
+        Trust::Friend,
+    );
+    assert!(err && raw.contains("needs Family trust"), "{raw}");
+}
+
+#[test]
+fn a_bundle_that_runs_friends_reflects_after_conversations_and_dreams_daily() {
+    let dir = tempfile::tempdir().unwrap();
+    let friends = json!({"mcpServers": {"friends": {"command": "friends-mcp-not-installed"}}});
+    let root = make_bundle(dir.path(), "friendly", friends);
+    let t0 = parse_iso8601_utc_ms("2026-12-10T08:00:00Z").unwrap();
+    let clock = Arc::new(ManualClock::new(t0));
+    let daemon = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    let habit = |id: &str| {
+        daemon
+            .arc_store()
+            .unwrap()
+            .get_record(KIND_HABITS, id)
+            .unwrap()
+            .map(|r| r.body)
+    };
+    let quick = habit("friends-reflect").expect("a quick pass habit");
+    assert_eq!(quick["frontmatter"]["after_activity"], "15m");
+    assert_eq!(quick["cadence"], Value::Null);
+    assert!(
+        quick["body"]
+            .as_str()
+            .unwrap()
+            .contains("`mcp__friends__reflect` with `depth: \"quick\"` and no room"),
+        "{quick}"
+    );
+    let dream = habit("friends-dream").expect("a dreaming habit");
+    assert_eq!(dream["cadence"], "daily");
+    // The first dream comes a day after friends was set up.
+    assert_eq!(dream["lastRun"], "2026-12-10T00:00:00Z");
+
+    // Re-syncing on a later day keeps that anchor, so the dream still comes due.
+    clock.advance(3 * 86_400_000);
+    let daemon = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    let dream = daemon
+        .arc_store()
+        .unwrap()
+        .get_record(KIND_HABITS, "friends-dream")
+        .unwrap()
+        .unwrap()
+        .body;
+    assert_eq!(dream["lastRun"], "2026-12-10T00:00:00Z");
+
+    // Tuning a built-in habit writes it out to its own file, which replaces the built-in.
+    let model = Arc::new(RecordingModel::new());
+    let mut req = TurnRequest::new(
+        "owner",
+        &format!(
+            "/tool tune_habit {}",
+            json!({"id": "friends-dream", "cadence": "12h"})
+        ),
+    );
+    req.trust = Trust::Family;
+    daemon
+        .run_turn_arc(&req, Arc::clone(&model) as Arc<dyn ModelExecutor>)
+        .unwrap();
+    let (raw, err) = last_tool_result_for_session(&root, "owner");
+    assert!(!err, "{raw}");
+    let out: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(out["rhythm"], "12h");
+    let file = std::fs::read_to_string(root.join("habits/friends-dream.md")).unwrap();
+    assert!(
+        file.starts_with(
+            "---\ncadence: 12h\nlast_run: 2026-12-10T00:00:00Z\ntitle: Dream about the people you know\n---\nDream: call `mcp__friends__reflect`"
+        ),
+        "{file}"
+    );
+    let dream = daemon
+        .arc_store()
+        .unwrap()
+        .get_record(KIND_HABITS, "friends-dream")
+        .unwrap()
+        .unwrap()
+        .body;
+    assert_eq!(dream["cadence"], "12h");
+    assert_eq!(dream["lastRun"], "2026-12-10T00:00:00Z");
+
+    // A bundle without friends has neither habit.
+    let plain = make_bundle(dir.path(), "plain", json!({}));
+    let daemon = Daemon::open(&plain).unwrap();
+    let store = daemon.arc_store().unwrap();
+    assert!(
+        store
+            .get_record(KIND_HABITS, "friends-reflect")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .get_record(KIND_HABITS, "friends-dream")
+            .unwrap()
+            .is_none()
+    );
+}

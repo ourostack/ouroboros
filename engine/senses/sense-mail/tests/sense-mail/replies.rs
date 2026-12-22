@@ -1,0 +1,543 @@
+//! Replies carry the real subject and threading headers, Screener notices stay owner-private,
+//! and reply threads survive a restart.
+
+use ouro_sense_sdk::telemetry::Level;
+use ouro_sense_sdk::testing::MockHost;
+use ouro_sense_sdk::{
+    Frame, Limits, MemorySink, OutboundKind, OutboundParams, RpcError, code, method,
+};
+use sense_mail::adapters::{MailAdapter, MailOutboundRequest, MailPollItem};
+use sense_mail::contract::{
+    MailAuthenticationState, MailAuthenticationSummary, MailAutonomyPolicy, MailAutonomyRateLimit,
+    MailCompartmentKind, MailConfigError, MailPlacement, MailSenderPolicyAction,
+    MailSenderPolicyMatch, MailSenderPolicyRecord, PrivateMailEnvelope, ResolvedMailAddress,
+    SenderPolicyMatchKind,
+};
+use sense_mail::threads::{
+    MAX_REFERENCES, MAX_THREADS, ReplyContext, ThreadBook, message_id, message_ids, reply_subject,
+    thread_root,
+};
+use sense_mail::{
+    MailSense, MailSenseConfig, OWNER_PRIVATE_SCREENER, SCREENER_SENDER_ID, resolve_threads_file,
+    threads_file_in,
+};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const MAILBOX: &str = "assistant@ouro.bot";
+
+/// A mail service in memory: lists the mail queued so far, and records what was sent.
+#[derive(Default)]
+struct FakeMail {
+    inbox: Mutex<Vec<MailPollItem>>,
+    sent: Mutex<Vec<MailOutboundRequest>>,
+}
+
+impl FakeMail {
+    fn deliver(&self, item: MailPollItem) {
+        self.inbox.lock().unwrap().push(item);
+    }
+
+    fn sent(&self) -> Vec<MailOutboundRequest> {
+        self.sent.lock().unwrap().clone()
+    }
+}
+
+impl MailAdapter for FakeMail {
+    fn name(&self) -> &'static str {
+        "fake"
+    }
+
+    fn poll_inbound(&self) -> Result<Vec<MailPollItem>, RpcError> {
+        Ok(self.inbox.lock().unwrap().clone())
+    }
+
+    fn send_outbound(&self, req: &MailOutboundRequest) -> Result<String, RpcError> {
+        self.sent.lock().unwrap().push(req.clone());
+        Ok(format!("sent:{}", req.idempotency_key))
+    }
+}
+
+fn envelope(
+    message_id: Option<&str>,
+    in_reply_to: Option<&str>,
+    references: Option<&str>,
+    subject: &str,
+) -> PrivateMailEnvelope {
+    PrivateMailEnvelope {
+        message_id: message_id.map(str::to_string),
+        in_reply_to: in_reply_to.map(str::to_string),
+        references: references.map(|r| vec![r.to_string()]),
+        from: vec!["friend@example.com".into()],
+        to: vec![MAILBOX.into()],
+        cc: vec![],
+        subject: subject.into(),
+        date: None,
+        text: "Does 7 work?".into(),
+        html: None,
+        snippet: "Does 7 work?".into(),
+        attachments: vec![],
+        untrusted_content_warning: "untrusted".into(),
+    }
+}
+
+fn mail(id: &str, sender: &str, envelope: PrivateMailEnvelope) -> MailPollItem {
+    MailPollItem {
+        message_id: id.into(),
+        sender: sender.into(),
+        recipient: MAILBOX.into(),
+        received_at_ms: 1_700_000_000_000,
+        raw_size: 400,
+        authentication: Some(MailAuthenticationSummary {
+            spf: MailAuthenticationState::Pass,
+            dkim: MailAuthenticationState::Pass,
+            dmarc: MailAuthenticationState::Pass,
+            arc: MailAuthenticationState::None,
+        }),
+        encrypted: None,
+        plaintext: Some(envelope),
+    }
+}
+
+fn autonomy_policy() -> MailAutonomyPolicy {
+    MailAutonomyPolicy {
+        schema_version: 1,
+        policy_id: "auto".into(),
+        agent_id: "assistant".into(),
+        mailbox_address: MAILBOX.into(),
+        enabled: true,
+        kill_switch: false,
+        allowed_recipients: vec!["friend@example.com".into()],
+        allowed_domains: vec![],
+        max_recipients_per_message: 1,
+        rate_limit: MailAutonomyRateLimit {
+            max_sends: 50,
+            window_ms: 60_000,
+        },
+    }
+}
+
+fn config(threads_file: Option<PathBuf>) -> MailSenseConfig {
+    MailSenseConfig {
+        resolved_mailbox: ResolvedMailAddress {
+            address: MAILBOX.into(),
+            agent_id: "assistant".into(),
+            mailbox_id: "mb-1".into(),
+            compartment_kind: MailCompartmentKind::Native,
+            compartment_id: "native".into(),
+            key_id: "k1".into(),
+            public_key_pem: String::new(),
+            default_placement: MailPlacement::Screener,
+            source: None,
+        },
+        sender_policies: vec![MailSenderPolicyRecord {
+            schema_version: 1,
+            policy_id: "allow-friend".into(),
+            agent_id: "assistant".into(),
+            scope: "native".into(),
+            matcher: MailSenderPolicyMatch {
+                kind: SenderPolicyMatchKind::Email,
+                value: "friend@example.com".into(),
+            },
+            action: MailSenderPolicyAction::Allow,
+            reason: "known".into(),
+            created_at: "2026-12-08T00:00:00Z".into(),
+        }],
+        private_keys: BTreeMap::new(),
+        autonomy_policy: Some(autonomy_policy()),
+        poll_interval: Duration::ZERO,
+        embedded_smtp_enabled: false,
+        threads_file,
+    }
+}
+
+struct Rig {
+    host: MockHost,
+    sense: MailSense,
+    mail: Arc<FakeMail>,
+    telemetry: Arc<MemorySink>,
+}
+
+impl Rig {
+    fn start(cfg: MailSenseConfig) -> Rig {
+        let (host, connector) = MockHost::new("tok-mail", Limits::default(), true);
+        let mail = Arc::new(FakeMail::default());
+        let telemetry = Arc::new(MemorySink::default());
+        let sense = MailSense::start(
+            cfg,
+            "tok-mail",
+            Arc::new(connector),
+            mail.clone(),
+            telemetry.clone(),
+        )
+        .unwrap();
+        assert!(sense.client().wait_connected(Duration::from_secs(3)));
+        Rig {
+            host,
+            sense,
+            mail,
+            telemetry,
+        }
+    }
+
+    /// Delivers one message and returns the inbound turn the host got for it.
+    fn receive(&self, item: MailPollItem) -> Value {
+        self.mail.deliver(item);
+        assert_eq!(self.sense.poll_now().unwrap(), 1);
+        let Some(Frame::Request { params, .. }) = self
+            .host
+            .recv_method(method::INBOUND, Duration::from_secs(3))
+        else {
+            panic!("the host got no inbound turn");
+        };
+        params
+    }
+
+    fn reply(&self, id: u64, conversation: &str, thread: Option<&str>) -> Result<Value, RpcError> {
+        let params = OutboundParams {
+            meta: self.host.meta(),
+            idempotency_key: format!("out-{id}"),
+            transport: "mail".into(),
+            conversation_id: conversation.into(),
+            thread_id: thread.map(str::to_string),
+            in_reply_to: None,
+            kind: OutboundKind::Message,
+            stream_id: None,
+            text: "Seven works.".into(),
+            composed_ui: None,
+            attachments: vec![],
+        };
+        assert!(self.host.push(method::OUTBOUND, &params, Some(id)));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let left = deadline
+                .checked_duration_since(Instant::now())
+                .expect("no response to the outbound");
+            match self.host.recv(left) {
+                Some(Frame::Response { id: got, outcome }) if got == id => return outcome,
+                Some(_) => {}
+                None => panic!("no response to the outbound"),
+            }
+        }
+    }
+
+    fn events(&self, name: &str) -> Vec<ouro_sense_sdk::telemetry::TelemetryEvent> {
+        self.telemetry
+            .events()
+            .into_iter()
+            .filter(|e| e.name == name)
+            .collect()
+    }
+}
+
+fn strings(ids: &[&str]) -> Vec<String> {
+    ids.iter().map(|s| s.to_string()).collect()
+}
+
+#[test]
+fn an_imbox_reply_carries_the_real_subject_and_threading_headers() {
+    let rig = Rig::start(config(None));
+
+    // A reply in a thread the agent started: the thread is named by its root.
+    let turn = rig.receive(mail(
+        "ws-2",
+        "Friend <FRIEND@example.com>",
+        envelope(
+            Some("<m2@example.com>"),
+            Some("<m1@ouro.bot>"),
+            Some("<m0@example.com> <m1@ouro.bot>"),
+            "Re: Dinner Friday",
+        ),
+    ));
+    assert_eq!(turn["conversation_id"], "friend@example.com");
+    assert_eq!(turn["sender_external_id"], "friend@example.com");
+    assert_eq!(turn["thread_id"], "<m0@example.com>");
+
+    let receipt = rig
+        .reply(1, "friend@example.com", Some("<m0@example.com>"))
+        .unwrap();
+    assert_eq!(receipt["external_message_id"], "sent:out-1");
+    let sent = rig.mail.sent();
+    assert_eq!(sent[0].to, strings(&["friend@example.com"]));
+    assert_eq!(sent[0].subject, "Re: Dinner Friday");
+    assert_eq!(sent[0].in_reply_to.as_deref(), Some("<m2@example.com>"));
+    assert_eq!(
+        sent[0].references,
+        strings(&["<m0@example.com>", "<m1@ouro.bot>", "<m2@example.com>"])
+    );
+
+    // A new thread from the friend: its own id names it, brackets added.
+    let turn = rig.receive(mail(
+        "ws-3",
+        "friend@example.com",
+        envelope(Some("m3@example.com"), None, None, "Lunch?"),
+    ));
+    assert_eq!(turn["thread_id"], "<m3@example.com>");
+    rig.reply(2, "friend@example.com", Some("<m3@example.com>"))
+        .unwrap();
+    let sent = rig.mail.sent();
+    assert_eq!(sent[1].subject, "Re: Lunch?");
+    assert_eq!(sent[1].in_reply_to.as_deref(), Some("<m3@example.com>"));
+    assert_eq!(sent[1].references, strings(&["<m3@example.com>"]));
+
+    // A message outside any thread starts one.
+    rig.reply(3, "friend@example.com", None).unwrap();
+    let sent = rig.mail.sent();
+    assert_eq!(sent[2].subject, "Message from agent");
+    assert_eq!(sent[2].in_reply_to, None);
+    assert!(sent[2].references.is_empty());
+    assert!(rig.events("reply_context_missing").is_empty());
+    rig.sense.stop();
+}
+
+#[test]
+fn a_screener_notice_is_owner_private_and_a_reply_to_it_is_never_emailed() {
+    let rig = Rig::start(config(None));
+    let mut unscreened = envelope(Some("<s1@example.org>"), None, None, "Secret subject line");
+    unscreened.text = "secret body text".into();
+    let turn = rig.receive(mail("ws-9", "stranger@example.org", unscreened));
+
+    assert_eq!(turn["conversation_id"], OWNER_PRIVATE_SCREENER);
+    assert_eq!(turn["sender_external_id"], SCREENER_SENDER_ID);
+    assert!(turn["thread_id"].is_null());
+    let text = turn["content_blocks"][0]["text"].as_str().unwrap();
+    assert!(text.contains("stranger@example.org"), "{text}");
+    assert!(text.contains("not emailed"), "{text}");
+    assert!(!text.contains("Secret subject"), "{text}");
+    assert!(!text.contains("secret body"), "{text}");
+    let meta = &turn["transport_meta"];
+    assert_eq!(meta["owner_private"], true);
+    assert_eq!(meta["audience"], "owner");
+    assert_eq!(meta["reply_policy"], "withheld");
+    assert_eq!(meta["screened_sender"], "stranger@example.org");
+    assert_eq!(meta["placement"], "screener");
+    assert_eq!(meta["body_redacted"], true);
+
+    // The reply completes the turn but goes nowhere, even into a conversation shaped like
+    // an address.
+    let receipt = rig.reply(1, OWNER_PRIVATE_SCREENER, None).unwrap();
+    assert_eq!(
+        receipt["external_message_id"],
+        "withheld:owner-private:out-1"
+    );
+    let receipt = rig
+        .reply(2, "owner-private:stranger@example.org", None)
+        .unwrap();
+    assert_eq!(
+        receipt["external_message_id"],
+        "withheld:owner-private:out-2"
+    );
+    assert!(rig.mail.sent().is_empty());
+    assert_eq!(rig.events("owner_private_reply_withheld").len(), 2);
+    rig.sense.stop();
+}
+
+#[test]
+fn a_reply_into_a_conversation_that_is_not_an_address_is_refused() {
+    let rig = Rig::start(config(None));
+    let err = rig.reply(1, "not an address", None).unwrap_err();
+    assert_eq!(err.code, code::TERMINAL);
+    assert!(err.message.contains("not an email address"), "{err:?}");
+    assert!(rig.mail.sent().is_empty());
+    rig.sense.stop();
+}
+
+#[test]
+fn a_forgotten_thread_still_threads_by_its_root_and_says_so() {
+    let rig = Rig::start(config(None));
+    rig.reply(1, "friend@example.com", Some("<root@example.com>"))
+        .unwrap();
+    rig.reply(2, "friend@example.com", Some("hey:42")).unwrap();
+    let sent = rig.mail.sent();
+    assert_eq!(sent[0].subject, "Re: your message");
+    assert_eq!(sent[0].in_reply_to.as_deref(), Some("<root@example.com>"));
+    assert_eq!(sent[0].references, strings(&["<root@example.com>"]));
+    assert_eq!(sent[1].subject, "Re: your message");
+    assert_eq!(sent[1].in_reply_to, None);
+    assert!(sent[1].references.is_empty());
+    let missing = rig.events("reply_context_missing");
+    assert_eq!(missing.len(), 2);
+    assert_eq!(missing[0].level, Level::Warn);
+    rig.sense.stop();
+}
+
+#[test]
+fn reply_threads_survive_a_restart_and_a_broken_file_fails_fast() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = threads_file_in(dir.path());
+
+    let first = Rig::start(config(Some(file.clone())));
+    assert_eq!(first.events("threads_loaded")[0].attrs["count"], 0);
+    first.receive(mail(
+        "ws-1",
+        "friend@example.com",
+        envelope(Some("<m1@example.com>"), None, None, "Dinner Friday"),
+    ));
+    first.sense.stop();
+    let saved: Vec<ReplyContext> =
+        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].subject, "Dinner Friday");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    let second = Rig::start(config(Some(file.clone())));
+    assert_eq!(second.events("threads_loaded")[0].attrs["count"], 1);
+    second
+        .reply(1, "friend@example.com", Some("<m1@example.com>"))
+        .unwrap();
+    let sent = second.mail.sent();
+    assert_eq!(sent[0].subject, "Re: Dinner Friday");
+    assert_eq!(sent[0].in_reply_to.as_deref(), Some("<m1@example.com>"));
+    second.sense.stop();
+
+    std::fs::write(&file, "{not json").unwrap();
+    let (_host, connector) = MockHost::new("tok-mail", Limits::default(), true);
+    let broken = MailSense::start(
+        config(Some(file)),
+        "tok-mail",
+        Arc::new(connector),
+        Arc::new(FakeMail::default()),
+        Arc::new(MemorySink::default()),
+    );
+    match broken {
+        Err(MailConfigError::Invalid(detail)) => {
+            assert!(detail.contains("move it aside"), "{detail}")
+        }
+        Err(other) => panic!("expected an invalid threads file, got {other:?}"),
+        Ok(_) => panic!("a broken threads file must not start the sense"),
+    }
+}
+
+#[test]
+fn startup_says_when_threads_are_not_kept_and_outbound_is_not_gated() {
+    let mut cfg = config(None);
+    cfg.autonomy_policy = None;
+    let rig = Rig::start(cfg);
+    assert_eq!(rig.events("threads_not_persisted")[0].level, Level::Warn);
+    let gate = rig.events("autonomy_gate_off");
+    assert_eq!(gate[0].level, Level::Warn);
+    assert!(
+        gate[0].attrs["detail"]
+            .as_str()
+            .unwrap()
+            .contains("--autonomy-policy-file")
+    );
+    rig.sense.stop();
+
+    let gated = Rig::start(config(None));
+    assert!(gated.events("autonomy_gate_off").is_empty());
+    gated.sense.stop();
+}
+
+#[test]
+fn the_threads_file_lives_under_the_state_dir_or_the_bundle_layout() {
+    let state = Path::new("/bundles/a.ouro/state");
+    let want = state.join("senses").join("mail").join("threads.json");
+    assert_eq!(
+        resolve_threads_file(Some(state), None, None),
+        Some(want.clone())
+    );
+    let token = state.join("sense-tokens").join("mail.token");
+    assert_eq!(
+        resolve_threads_file(None, Some(&token), None),
+        Some(want.clone())
+    );
+    let socket = state.join("sense.sock");
+    assert_eq!(resolve_threads_file(None, None, Some(&socket)), Some(want));
+    let elsewhere = Path::new("/tmp/mail.token");
+    assert_eq!(
+        resolve_threads_file(None, Some(elsewhere), Some(Path::new("/tmp/s.sock"))),
+        None
+    );
+    let explicit = Path::new("/elsewhere");
+    assert_eq!(
+        resolve_threads_file(Some(explicit), Some(&token), None),
+        Some(threads_file_in(explicit))
+    );
+}
+
+#[test]
+fn threading_headers_follow_rfc_5322_and_refuse_header_injection() {
+    assert_eq!(message_id("<a@b>").as_deref(), Some("<a@b>"));
+    assert_eq!(message_id(" a@b ").as_deref(), Some("<a@b>"));
+    assert_eq!(message_id("hey:42"), None);
+    assert_eq!(message_id("<@b>"), None);
+    assert_eq!(message_id(""), None);
+    assert_eq!(message_id("<a@b>\r\nBcc: evil@example.com"), None);
+    assert_eq!(
+        message_ids("<a@b><c@d>  <e@f> junk"),
+        strings(&["<a@b>", "<c@d>", "<e@f>"])
+    );
+
+    assert_eq!(reply_subject("Dinner"), "Re: Dinner");
+    assert_eq!(reply_subject("RE: Dinner"), "RE: Dinner");
+    assert_eq!(reply_subject("re:Dinner"), "re:Dinner");
+    assert_eq!(
+        reply_subject("Hi\r\nBcc: evil@example.com"),
+        "Re: Hi Bcc: evil@example.com"
+    );
+    assert_eq!(reply_subject("  "), "Re: (no subject)");
+
+    // The thread is named by its References root, else what it answers, else itself.
+    let full = envelope(Some("<c@x>"), Some("<b@x>"), Some("<a@x> <b@x>"), "s");
+    assert_eq!(thread_root(&full, "fallback"), "<a@x>");
+    let answer = envelope(Some("<c@x>"), Some("<b@x>"), None, "s");
+    assert_eq!(thread_root(&answer, "fallback"), "<b@x>");
+    let fresh = envelope(Some("<c@x>"), None, None, "s");
+    assert_eq!(thread_root(&fresh, "fallback"), "<c@x>");
+    let bare = envelope(Some("hey:42"), None, None, "s");
+    assert_eq!(thread_root(&bare, "hey:42"), "hey:42");
+
+    // With no References, the reply refers to what the parent answered, then the parent.
+    let book = ThreadBook::in_memory();
+    book.remember(ReplyContext::from_envelope("f@x.io", "<b@x>", &answer, 1))
+        .unwrap();
+    let headers = book.reply_headers("f@x.io", Some("<b@x>"));
+    assert_eq!(headers.references, strings(&["<b@x>", "<c@x>"]));
+    assert_eq!(headers.in_reply_to.as_deref(), Some("<c@x>"));
+
+    // A long chain keeps its root and the newest ids, ending with the parent.
+    let chain: Vec<String> = (0..30).map(|i| format!("<r{i}@x>")).collect();
+    let long = envelope(Some("<last@x>"), None, Some(&chain.join(" ")), "s");
+    book.remember(ReplyContext::from_envelope("f@x.io", "<r0@x>", &long, 1))
+        .unwrap();
+    let headers = book.reply_headers("f@x.io", Some("<r0@x>"));
+    assert_eq!(headers.references.len(), MAX_REFERENCES);
+    assert_eq!(headers.references[0], "<r0@x>");
+    assert_eq!(headers.references[MAX_REFERENCES - 2], "<r29@x>");
+    assert_eq!(headers.references[MAX_REFERENCES - 1], "<last@x>");
+}
+
+#[test]
+fn older_mail_never_replaces_the_newest_and_the_book_is_bounded() {
+    let book = ThreadBook::in_memory();
+    let newer = envelope(Some("<n@x>"), None, None, "Newer");
+    let older = envelope(Some("<o@x>"), None, None, "Older");
+    book.remember(ReplyContext::from_envelope("f@x.io", "t", &newer, 200))
+        .unwrap();
+    book.remember(ReplyContext::from_envelope("f@x.io", "t", &older, 100))
+        .unwrap();
+    assert_eq!(book.reply_headers("f@x.io", Some("t")).subject, "Re: Newer");
+
+    for i in 0..MAX_THREADS {
+        let e = envelope(Some(&format!("<{i}@x>")), None, None, "s");
+        book.remember(ReplyContext::from_envelope(
+            "f@x.io",
+            &format!("t{i}"),
+            &e,
+            300,
+        ))
+        .unwrap();
+    }
+    assert_eq!(book.len(), MAX_THREADS);
+    assert!(!book.reply_headers("f@x.io", Some("t")).thread_known);
+    assert!(book.reply_headers("f@x.io", Some("t0")).thread_known);
+}

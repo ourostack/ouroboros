@@ -1,0 +1,642 @@
+//! A turn that fails without an answer gets a recovery turn on a clean context, which answers
+//! in the agent's own words or stays quiet. Only the owner ever hears of a failure, privately in
+//! their own 1:1: when a replay waits out an outage, or when the recovery turn fails too. No
+//! harness text goes into a group or to anyone else.
+
+use crate::common::*;
+use ouro_sense_host::runner::TurnReply;
+use ouro_sense_sdk::*;
+use serde_json::json;
+use std::sync::{Arc, Mutex};
+
+const OWNER_CHAT: &str = "dm;-;owner";
+const GROUP: &str = "group;+;abc123";
+
+/// Answers every message, except one that says "fail", which fails with an HTTP 400.
+fn failing_on_fail() -> Arc<FnRunner> {
+    FnRunner::new(|req, _| {
+        if req.text.contains("fail") {
+            TurnReply::Failed {
+                retryable: false,
+                outage: false,
+                detail: "HTTP 400: The requested model is not supported".into(),
+            }
+        } else {
+            TurnReply::Text(format!("echo: {}", req.text))
+        }
+    })
+}
+
+fn group_message(key: &str, text: &str, name: Option<&str>) -> InboundParams {
+    let mut p = inbound("chat-dm", GROUP, "alice-ext", key, text);
+    p.transport_meta = json!({
+        "is_group": true,
+        "participants": ["alice-ext", "bob-ext"],
+    });
+    if let Some(name) = name {
+        p.transport_meta["chat_name"] = json!(name);
+    }
+    p
+}
+
+fn sent_to(rec: &Recorder, conversation: &str) -> Vec<String> {
+    rec.outbound
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|o| o.conversation_id == conversation)
+        .map(|o| o.text.clone())
+        .collect()
+}
+
+fn connected(rig: &Rig) -> (SenseClient, Arc<Recorder>) {
+    let (client, rec) = connect(&rig.host, "chat", "tok-chat", text_caps());
+    assert!(client.wait_connected(T));
+    (client, rec)
+}
+
+/// The owner (alice, Family) has written in her 1:1, so it is known.
+fn owner_writes_first(rig: &Rig, client: &SenseClient, rec: &Recorder) {
+    client
+        .send_inbound(&inbound("chat-dm", OWNER_CHAT, "alice-ext", "o1", "hi"))
+        .unwrap();
+    wait_for("owner answered", || rec.texts().len() == 1);
+    assert!(rig.host.wait_idle(T));
+}
+
+#[test]
+fn a_failed_group_turn_tells_the_owner_in_their_chat_and_says_nothing_in_the_group() {
+    let rig = rig_with(failing_on_fail(), |_| {});
+    let (client, rec) = connected(&rig);
+    owner_writes_first(&rig, &client, &rec);
+
+    client
+        .send_inbound(&group_message("g1", "please fail", Some("Test Group")))
+        .unwrap();
+    wait_for("owner told", || sent_to(&rec, OWNER_CHAT).len() == 2);
+    assert!(rig.host.wait_idle(T));
+    assert!(sent_to(&rec, GROUP).is_empty(), "nothing goes to the group");
+    assert_eq!(
+        sent_to(&rec, OWNER_CHAT)[1],
+        "A turn in Test Group failed (HTTP 400 from the model) and I couldn't recover, so I \
+         didn't answer there."
+    );
+    let notice = rec.outbound.lock().unwrap()[1].clone();
+    assert_eq!(notice.idempotency_key, "notice:chat:chat-dm:g1:1:1");
+    assert_eq!(notice.transport, "chat-dm");
+    // Journaled under its key, so a replay never sends it twice.
+    let journaled = rig.store.get_side_effect(&notice.idempotency_key).unwrap();
+    assert!(journaled.is_some_and(|r| r.receipt.is_some()));
+    client.shutdown();
+}
+
+#[test]
+fn repeated_failures_in_the_same_group_tell_the_owner_once_and_flag_the_streak() {
+    let rig = rig_with(failing_on_fail(), |_| {});
+    let (client, rec) = connected(&rig);
+    owner_writes_first(&rig, &client, &rec);
+
+    for key in ["g1", "g2", "g3"] {
+        client
+            .send_inbound(&group_message(key, "fail again", None))
+            .unwrap();
+        assert!(rig.host.wait_idle(T));
+    }
+    assert!(sent_to(&rec, GROUP).is_empty());
+    assert_eq!(
+        sent_to(&rec, OWNER_CHAT)[1..],
+        [
+            "A turn in a group chat failed (HTTP 400 from the model) and I couldn't recover, so I \
+          didn't answer there.",
+            // The third failure in a row is a streak, told once on its own.
+            "Turns in a group chat have failed 3 times in a row (last: HTTP 400 from the model); \
+          something in its history may keep breaking them."
+        ]
+    );
+    client.shutdown();
+}
+
+#[test]
+fn a_failure_in_the_owners_own_chat_is_told_there_when_recovery_fails_too() {
+    let rig = rig_with(failing_on_fail(), |_| {});
+    let (client, rec) = connected(&rig);
+    owner_writes_first(&rig, &client, &rec);
+
+    client
+        .send_inbound(&inbound("chat-dm", OWNER_CHAT, "alice-ext", "o2", "fail"))
+        .unwrap();
+    wait_for("owner told", || rec.texts().len() == 2);
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(
+        sent_to(&rec, OWNER_CHAT)[1],
+        "My answer failed (HTTP 400 from the model) and I couldn't recover, so I didn't answer."
+    );
+    client.shutdown();
+}
+
+#[test]
+fn a_failure_in_someone_elses_chat_is_told_to_the_owner_not_them() {
+    let rig = rig_with(failing_on_fail(), |_| {});
+    let (client, rec) = connected(&rig);
+    owner_writes_first(&rig, &client, &rec);
+
+    client
+        .send_inbound(&inbound("chat-dm", "dm;-;bob", "bob-ext", "b1", "fail"))
+        .unwrap();
+    wait_for("owner told", || sent_to(&rec, OWNER_CHAT).len() == 2);
+    assert!(rig.host.wait_idle(T));
+    assert!(sent_to(&rec, "dm;-;bob").is_empty(), "bob hears nothing");
+    assert_eq!(
+        sent_to(&rec, OWNER_CHAT)[1],
+        "A turn in my chat with bob failed (HTTP 400 from the model) and I couldn't recover, so \
+         I didn't answer there."
+    );
+    client.shutdown();
+}
+
+#[test]
+fn with_no_owner_chat_known_nothing_is_sent_and_an_alert_is_raised() {
+    let rig = rig_with(failing_on_fail(), |_| {});
+    let (client, rec) = connected(&rig);
+
+    client
+        .send_inbound(&group_message("g1", "fail", Some("Test Group")))
+        .unwrap();
+    wait_for("withheld", || {
+        rig.sink
+            .events()
+            .iter()
+            .any(|e| e.name == "failure_notice_withheld")
+    });
+    assert!(rig.host.wait_idle(T));
+    assert!(rec.outbound.lock().unwrap().is_empty(), "nothing is sent");
+    let alerts = rig.host.take_alerts();
+    assert!(
+        alerts
+            .iter()
+            .any(|a| a.kind == "turn_failed_unreported" && a.detail.contains("Test Group")),
+        "{alerts:?}"
+    );
+    client.shutdown();
+}
+
+#[test]
+fn a_pause_holds_the_owners_failure_notice() {
+    let rig = rig_with(failing_on_fail(), |_| {});
+    let (client, rec) = connected(&rig);
+    owner_writes_first(&rig, &client, &rec);
+    rig.host.notices().set_paused(true, 1).unwrap();
+
+    client
+        .send_inbound(&group_message("g1", "fail", None))
+        .unwrap();
+    wait_for("withheld", || {
+        rig.sink
+            .events()
+            .iter()
+            .any(|e| e.name == "failure_notice_withheld")
+    });
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rec.texts().len(), 1, "only the owner's earlier answer");
+    client.shutdown();
+}
+
+/// Fails as the message asks: `outage`, `snag` (retryable, with a long detail) or `empty`.
+fn failing_by_kind() -> Arc<FnRunner> {
+    FnRunner::new(|req, _| match req.text.as_str() {
+        "outage" => TurnReply::Failed {
+            retryable: true,
+            outage: true,
+            detail: "provider unreachable".into(),
+        },
+        "snag" => TurnReply::Failed {
+            retryable: true,
+            outage: false,
+            detail: format!("stream reset by peer {}", "x".repeat(200)),
+        },
+        "empty" => TurnReply::Failed {
+            retryable: true,
+            outage: false,
+            detail: String::new(),
+        },
+        other => TurnReply::Text(format!("echo: {other}")),
+    })
+}
+
+fn in_group(conversation: &str, key: &str, text: &str) -> InboundParams {
+    let mut p = inbound("chat-dm", conversation, "bob-ext", key, text);
+    p.transport_meta = json!({"is_group": true, "chat_name": conversation});
+    p
+}
+
+#[test]
+fn an_outage_is_told_to_the_owner_and_a_snag_waits_quietly_for_its_replay() {
+    let rig = rig_with(failing_by_kind(), |_| {});
+    let (client, rec) = connected(&rig);
+    owner_writes_first(&rig, &client, &rec);
+
+    client
+        .send_inbound(&in_group("Outage Group", "g1", "outage"))
+        .unwrap();
+    assert!(rig.host.wait_idle(T));
+    client
+        .send_inbound(&in_group("Snag Group", "g2", "snag"))
+        .unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(
+        sent_to(&rec, OWNER_CHAT)[1..],
+        [
+            "A turn in Outage Group couldn't reach my model (model unreachable), so I haven't \
+          answered there yet; I'll retry when it's back."
+        ]
+    );
+    assert_eq!(rec.texts().len(), 2, "nothing went to either group");
+    assert!(
+        !rig.sink.events().iter().any(|e| e.name == "recovery_turn"),
+        "a turn waiting for its replay is not recovered"
+    );
+    client.shutdown();
+}
+
+#[test]
+fn an_abandoned_turn_whose_recovery_fails_tells_the_owner() {
+    let rig = rig_with(
+        recovering(|_| TurnReply::Failed {
+            retryable: false,
+            outage: false,
+            detail: "HTTP 500: overloaded".into(),
+        }),
+        |c| c.max_turn_attempts = 1,
+    );
+    let (client, rec) = connected(&rig);
+    owner_writes_first(&rig, &client, &rec);
+
+    client
+        .send_inbound(&in_group("Quiet Group", "g1", "snag"))
+        .unwrap();
+    wait_for("owner told", || rec.texts().len() == 2);
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(
+        sent_to(&rec, OWNER_CHAT)[1],
+        "A turn in Quiet Group failed (HTTP 500 from the model) and I couldn't recover, so I \
+         didn't answer there."
+    );
+    client.shutdown();
+}
+
+/// Fails a turn that says "fail" or "snag" with an HTTP 400 naming a stored block (or a
+/// retryable reset), answers others, and hands a recovery turn to `recover`. Every request is
+/// kept as (clean context, text).
+type Seen = Arc<Mutex<Vec<(bool, String)>>>;
+
+fn recovering(recover: impl Fn(&str) -> TurnReply + Send + Sync + 'static) -> Arc<FnRunner> {
+    recovering_seen(recover).0
+}
+
+fn recovering_seen(
+    recover: impl Fn(&str) -> TurnReply + Send + Sync + 'static,
+) -> (Arc<FnRunner>, Seen) {
+    let seen: Seen = Arc::default();
+    let kept = seen.clone();
+    let runner = FnRunner::new(move |req, _| {
+        kept.lock()
+            .unwrap()
+            .push((req.clean_context, req.text.clone()));
+        // A silent recovery leaves quoted failures above the next real message.
+        let latest = req.text.rsplit("\n\n").next().unwrap_or_default();
+        if req.clean_context {
+            recover(&req.text)
+        } else if latest.contains("fail") {
+            TurnReply::Failed {
+                retryable: false,
+                outage: false,
+                detail: "turn failed: provider refused the request: [stored history item 7] HTTP \
+                         400: messages.3.content.0: text content blocks must be non-empty"
+                    .into(),
+            }
+        } else if latest.contains("snag") {
+            TurnReply::Failed {
+                retryable: true,
+                outage: false,
+                detail: "stream reset by peer".into(),
+            }
+        } else {
+            TurnReply::Text(format!("echo: {}", req.text))
+        }
+    });
+    (runner, seen)
+}
+
+#[test]
+fn a_refused_turn_is_answered_by_a_recovery_turn_on_a_clean_context() {
+    let (runner, seen) = recovering_seen(|_| TurnReply::Text("Sorry Bob, say that again?".into()));
+    let rig = rig_with(runner, |_| {});
+    let (client, rec) = connected(&rig);
+    owner_writes_first(&rig, &client, &rec);
+    client
+        .send_inbound(&inbound("chat-dm", "dm;-;bob", "bob-ext", "b1", "hi"))
+        .unwrap();
+    wait_for("bob answered", || sent_to(&rec, "dm;-;bob").len() == 1);
+    assert!(rig.host.wait_idle(T));
+
+    client
+        .send_inbound(&inbound(
+            "chat-dm",
+            "dm;-;bob",
+            "bob-ext",
+            "b2",
+            "please fail",
+        ))
+        .unwrap();
+    wait_for("bob answered", || sent_to(&rec, "dm;-;bob").len() == 2);
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(
+        sent_to(&rec, "dm;-;bob"),
+        ["echo: hi", "Sorry Bob, say that again?"],
+        "the recovery's own words, never a canned notice"
+    );
+    assert_eq!(
+        sent_to(&rec, OWNER_CHAT).len(),
+        1,
+        "the owner isn't bothered"
+    );
+
+    let seen = seen.lock().unwrap();
+    let (clean, brief) = seen.last().unwrap();
+    assert!(clean, "the recovery turn leaves the stored history out");
+    for part in [
+        "What failed: turn failed: provider refused the request: [stored history item 7] HTTP 400",
+        "pointed at `messages.3.content.0` in the request it was sent, which is item 7 of this \
+         chat's stored history.",
+        "`chat_history` shows it and removes it; once it is out, this chat's next message goes \
+         through normally.",
+        "> please fail",
+        "just now: echo: hi",
+        "NO_REPLY",
+    ] {
+        assert!(brief.contains(part), "{part:?} missing from {brief}");
+    }
+    assert_eq!(
+        seen.iter().filter(|(clean, _)| *clean).count(),
+        1,
+        "one recovery turn"
+    );
+    client.shutdown();
+}
+
+#[test]
+fn a_group_recovery_that_stays_quiet_sends_nothing() {
+    let rig = rig_with(recovering(|_| TurnReply::Silent), |_| {});
+    let (client, rec) = connected(&rig);
+    owner_writes_first(&rig, &client, &rec);
+
+    client
+        .send_inbound(&group_message("g1", "please fail", Some("Test Group")))
+        .unwrap();
+    wait_for("recovered", || {
+        rig.sink.events().iter().any(|e| e.name == "recovery_turn")
+    });
+    assert!(rig.host.wait_idle(T));
+    assert!(sent_to(&rec, GROUP).is_empty(), "nothing in the group");
+    let owed = rig.store.owed_in_chat("chat-dm", GROUP, 0).unwrap();
+    assert_eq!(owed.len(), 1, "a silent recovery keeps the original debt");
+    assert_eq!(
+        sent_to(&rec, OWNER_CHAT).len(),
+        1,
+        "and nothing to the owner"
+    );
+    client.shutdown();
+}
+
+#[test]
+fn another_family_members_failure_is_told_to_the_owner_not_them() {
+    let rig = rig_with(failing_on_fail(), |_| {});
+    let (client, rec) = connected(&rig);
+    owner_writes_first(&rig, &client, &rec);
+
+    client
+        .send_inbound(&inbound("chat-dm", "dm;-;erin", "erin-ext", "e1", "fail"))
+        .unwrap();
+    wait_for("owner told", || sent_to(&rec, OWNER_CHAT).len() == 2);
+    assert!(rig.host.wait_idle(T));
+    assert!(sent_to(&rec, "dm;-;erin").is_empty(), "erin hears nothing");
+    assert_eq!(
+        sent_to(&rec, OWNER_CHAT)[1],
+        "A turn in my chat with erin failed (HTTP 400 from the model) and I couldn't recover, so \
+         I didn't answer there."
+    );
+    client.shutdown();
+}
+
+#[test]
+fn a_group_failure_reaches_the_owner_even_when_another_family_chat_is_more_recent() {
+    let rig = rig_with(failing_on_fail(), |_| {});
+    let (client, rec) = connected(&rig);
+    owner_writes_first(&rig, &client, &rec);
+    client
+        .send_inbound(&inbound("chat-dm", "dm;-;erin", "erin-ext", "e1", "hello"))
+        .unwrap();
+    wait_for("erin answered", || rec.texts().len() == 2);
+    assert!(rig.host.wait_idle(T));
+
+    client
+        .send_inbound(&group_message("g1", "fail", Some("Test Group")))
+        .unwrap();
+    wait_for("owner told", || sent_to(&rec, OWNER_CHAT).len() == 2);
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(
+        sent_to(&rec, "dm;-;erin").len(),
+        1,
+        "only erin's own answer"
+    );
+    assert!(sent_to(&rec, GROUP).is_empty());
+    client.shutdown();
+}
+
+#[test]
+fn with_two_possible_owners_there_is_no_owner_and_nothing_is_sent() {
+    let mut friends = friends();
+    friends[6]
+        .external_ids
+        .push(ouro_sense_host::friends::ExternalId {
+            provider: "local".into(),
+            external_id: "erin".into(),
+            tenant_id: None,
+        });
+    let rig = rig_with_friends(failing_on_fail(), |_| {}, friends);
+    let (client, rec) = connected(&rig);
+    owner_writes_first(&rig, &client, &rec);
+
+    // Not even alice's own chat gets a notice: no one is the owner.
+    client
+        .send_inbound(&inbound("chat-dm", OWNER_CHAT, "alice-ext", "o2", "fail"))
+        .unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rec.texts().len(), 1, "only alice's earlier answer");
+    assert!(
+        rig.host
+            .take_alerts()
+            .iter()
+            .any(|a| a.kind == "turn_failed_unreported")
+    );
+    client.shutdown();
+}
+
+#[test]
+fn a_recovery_turn_never_carries_an_oversized_message_whole() {
+    let (runner, seen) = recovering_seen(|_| TurnReply::Silent);
+    let rig = rig_with(runner, |_| {});
+    let (client, rec) = connected(&rig);
+    owner_writes_first(&rig, &client, &rec);
+
+    let huge = format!("please fail {}", "ledger row ".repeat(20_000));
+    client
+        .send_inbound(&inbound("chat-dm", "dm;-;bob", "bob-ext", "b1", &huge))
+        .unwrap();
+    wait_for("recovered", || {
+        rig.sink.events().iter().any(|e| e.name == "recovery_turn")
+    });
+    assert!(rig.host.wait_idle(T));
+    let seen = seen.lock().unwrap();
+    let (clean, brief) = seen.last().unwrap();
+    assert!(clean);
+    assert!(
+        brief.chars().count() < 3_500,
+        "{} chars",
+        brief.chars().count()
+    );
+    assert!(brief.contains("> please fail ledger row"));
+    client.shutdown();
+}
+
+#[test]
+fn a_recovery_that_cannot_reach_the_model_says_it_could_not_recover() {
+    let rig = rig_with(
+        recovering(|_| TurnReply::Failed {
+            retryable: true,
+            outage: true,
+            detail: "provider unreachable".into(),
+        }),
+        |_| {},
+    );
+    let (client, rec) = connected(&rig);
+    owner_writes_first(&rig, &client, &rec);
+
+    client
+        .send_inbound(&group_message("g1", "please fail", Some("Test Group")))
+        .unwrap();
+    wait_for("owner told", || sent_to(&rec, OWNER_CHAT).len() == 2);
+    assert!(rig.host.wait_idle(T));
+    assert!(sent_to(&rec, GROUP).is_empty());
+    assert_eq!(
+        sent_to(&rec, OWNER_CHAT)[1],
+        "A turn in Test Group failed (model unreachable) and I couldn't recover, so I didn't \
+         answer there."
+    );
+    client.shutdown();
+}
+
+/// A recovery turn that stays quiet, so only what the harness itself says reaches anyone.
+fn quiet_failures() -> (Arc<FnRunner>, Seen) {
+    recovering_seen(|_| TurnReply::Silent)
+}
+
+fn fail_in_group(rig: &Rig, client: &SenseClient, key: &str) {
+    client
+        .send_inbound(&group_message(key, "please fail", Some("Test Group")))
+        .unwrap();
+    assert!(rig.host.wait_idle(T));
+}
+
+const STREAK_NOTE: &str = "Turns in Test Group have failed 3 times in a row (last: HTTP 400 \
+                           from the model); something in its history may keep breaking them.";
+
+#[test]
+fn a_chat_failing_three_turns_in_a_row_records_friction_and_tells_the_owner_once() {
+    let (runner, seen) = quiet_failures();
+    let rig = rig_with(runner.clone(), |_| {});
+    let (client, rec) = connected(&rig);
+    owner_writes_first(&rig, &client, &rec);
+
+    for key in ["g1", "g2", "g3", "g4"] {
+        fail_in_group(&rig, &client, key);
+    }
+    assert!(sent_to(&rec, GROUP).is_empty(), "nothing in the group");
+    assert_eq!(
+        sent_to(&rec, OWNER_CHAT)[1..],
+        [STREAK_NOTE],
+        "one heads-up"
+    );
+    let friction = runner.friction.lock().unwrap().clone();
+    assert_eq!(friction.len(), 1, "{friction:?}");
+    assert_eq!(friction[0].component, "sense-host");
+    assert!(
+        friction[0].symptom.contains("3 turns in a row"),
+        "{friction:?}"
+    );
+    assert!(friction[0].evidence.contains("chat-dm:group;+;abc123"));
+    assert!(
+        friction[0]
+            .evidence
+            .contains("HTTP 400: messages.3.content.0")
+    );
+
+    let briefs: Vec<String> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(clean, _)| *clean)
+        .map(|(_, b)| b.clone())
+        .collect();
+    assert!(!briefs[0].contains("in a row"), "{}", briefs[0]);
+    assert!(briefs[1].contains("This chat has failed 2 turns in a row"));
+    assert!(briefs[3].contains("This chat has failed 4 turns in a row"));
+    client.shutdown();
+}
+
+#[test]
+fn a_turn_that_answers_ends_the_streak() {
+    let (runner, seen) = quiet_failures();
+    let rig = rig_with(runner.clone(), |_| {});
+    let (client, rec) = connected(&rig);
+    owner_writes_first(&rig, &client, &rec);
+
+    fail_in_group(&rig, &client, "g1");
+    fail_in_group(&rig, &client, "g2");
+    client
+        .send_inbound(&group_message("g3", "hello", Some("Test Group")))
+        .unwrap();
+    wait_for("answered", || sent_to(&rec, GROUP).len() == 1);
+    assert!(rig.host.wait_idle(T));
+    fail_in_group(&rig, &client, "g4");
+    fail_in_group(&rig, &client, "g5");
+
+    assert!(runner.friction.lock().unwrap().is_empty());
+    assert_eq!(sent_to(&rec, OWNER_CHAT).len(), 1, "no heads-up");
+    let seen = seen.lock().unwrap();
+    let (_, brief) = seen.last().unwrap();
+    assert!(
+        brief.contains("This chat has failed 2 turns in a row"),
+        "{brief}"
+    );
+    client.shutdown();
+}
+
+#[test]
+fn the_streak_survives_a_restart() {
+    let (runner, _) = quiet_failures();
+    let rig = rig_with(runner.clone(), |_| {});
+    let (client, rec) = connected(&rig);
+    owner_writes_first(&rig, &client, &rec);
+    fail_in_group(&rig, &client, "g1");
+    fail_in_group(&rig, &client, "g2");
+    client.shutdown();
+
+    let (runner, _) = quiet_failures();
+    let rig = reopen(rig, runner.clone());
+    let (client, rec) = connected(&rig);
+    fail_in_group(&rig, &client, "g3");
+    assert_eq!(runner.friction.lock().unwrap().len(), 1);
+    assert_eq!(sent_to(&rec, OWNER_CHAT), [STREAK_NOTE]);
+    client.shutdown();
+}

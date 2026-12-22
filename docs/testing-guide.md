@@ -340,7 +340,7 @@ The workflow writes that secret into a temp file with restrictive permissions, r
 
 ### Provider contract (v2 engine)
 
-The scheduled `provider-contract` workflow reads the same secret and sends every stored-history shape in `engine/crates/ouro-providers/tests/contract/shapes.rs` (blank and `NO_REPLY` assistant text, unanswered or orphaned tool calls, duplicate and dotted tool ids, non-object tool input, foreign thinking, consecutive user messages, history that starts with the assistant, images, blank tool results) to each live provider through the engine's real wire builders, with synthetic text and a 16-token budget. It fails when a provider refuses a shape with HTTP 400 or 422, or when a provider cannot be checked at all, and its job summary lists every shape per provider and each provider it skipped. To cover more than the one `providerCheck` provider, add a list with the same entries; it replaces `providerCheck` here (the TypeScript smoke ignores it):
+The scheduled `provider-contract` workflow reads the same secret and sends every stored-history shape in `engine/crates/ouro-providers/tests/ouro-providers/contract/shapes.rs` (blank and `NO_REPLY` assistant text, unanswered or orphaned tool calls, duplicate and dotted tool ids, non-object tool input, foreign thinking, consecutive user messages, history that starts with the assistant, images, blank tool results) to each live provider through the engine's real wire builders, with synthetic text and a 16-token budget. It fails when a provider refuses a shape with HTTP 400 or 422, or when a provider cannot be checked at all, and its job summary lists every shape per provider and each provider it skipped. To cover more than the one `providerCheck` provider, add a list with the same entries; it replaces `providerCheck` here (the TypeScript smoke ignores it):
 
 ```json
 "providerContract": [
@@ -349,7 +349,7 @@ The scheduled `provider-contract` workflow reads the same secret and sends every
 ]
 ```
 
-Run it locally with `cd engine && cargo run -p ouro-providers --example provider_contract -- --secrets-file /absolute/path/to/ouro-real-smoke.json`. A shape found in production later is one more line in `shapes.rs`; `cargo test` then checks it offline against the rules in `tests/contract/invariants.rs` after `ModelRequest::sendable()`.
+Run it locally with `cd engine && cargo run -p ouro-providers --example provider_contract -- --secrets-file /absolute/path/to/ouro-real-smoke.json`. A shape found in production later is one more line in `shapes.rs`; `cargo test` then checks it offline against the rules in `tests/ouro-providers/contract/invariants.rs` after `ModelRequest::sendable()`.
 
 ## Troubleshooting
 

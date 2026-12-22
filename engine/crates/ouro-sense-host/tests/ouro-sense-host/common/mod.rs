@@ -1,0 +1,299 @@
+use ouro_arc::ArcStore;
+use ouro_core::exec::{CancelToken, SystemClock, Trust};
+use ouro_core::telemetry::MemorySink;
+use ouro_sense_host::config::{HostConfig, SenseBinding, TransportBinding};
+use ouro_sense_host::friends::{ExternalId, FriendRecord, StaticFriends};
+use ouro_sense_host::host::{Host, HostParts};
+use ouro_sense_host::media::MediaPolicy;
+use ouro_sense_host::runner::{ApprovalDecision, FrictionNote, TurnReply, TurnRequest, TurnRunner};
+use ouro_sense_sdk::transport::{Connection, duplex};
+use ouro_sense_sdk::*;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// How long a test waits for the host before failing. It returns as soon as the condition
+/// holds, so it only bounds a broken run. It must outlast the host's own longest wait inside a
+/// turn, a send waiting up to 15 s for the sense's receipt (`SEND_TIMEOUT`): on a slow runner
+/// (Windows CI runs this suite ~20x slower than a laptop) a turn legitimately stays queued that
+/// long, and a shorter bound fails a correct host (#2757).
+pub const T: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+pub struct Recorder {
+    pub outbound: Mutex<Vec<OutboundParams>>,
+    pub refusal: Mutex<Option<RpcError>>,
+    pub typing: Mutex<Vec<TypingState>>,
+    pub paused: Mutex<Vec<bool>>,
+    pub executed: Mutex<Vec<String>>,
+    pub cancelled: Mutex<Vec<String>>,
+    /// What `sense.probe` answers; `None` keeps the SDK's "no round trip" default, and an
+    /// error starting "unknown method" answers as a sense built before `sense.probe` would.
+    pub probe: Mutex<Option<Result<String, String>>>,
+}
+
+impl SenseHandler for Recorder {
+    fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        self.outbound.lock().unwrap().push(p);
+        if let Some(error) = self.refusal.lock().unwrap().clone() {
+            return Err(error);
+        }
+        Ok(DeliveryReceipt {
+            external_message_id: "ext-1".into(),
+            delivered_at: 1,
+        })
+    }
+    fn typing(&self, p: TypingParams) {
+        self.typing.lock().unwrap().push(p.state);
+    }
+    fn pause(&self, paused: bool) {
+        self.paused.lock().unwrap().push(paused);
+    }
+    fn execute_action(&self, r: &ActionRequest) -> ActionResult {
+        self.executed.lock().unwrap().push(r.request_id.clone());
+        ActionResult::ok(&r.request_id, serde_json::json!({"done": true}))
+    }
+    fn probe(&self) -> Result<String, RpcError> {
+        match self.probe.lock().unwrap().clone() {
+            Some(Ok(says)) => Ok(says),
+            Some(Err(why)) if why.starts_with("unknown method") => {
+                Err(RpcError::new(code::METHOD_NOT_FOUND, why))
+            }
+            Some(Err(why)) => Err(RpcError::new(code::RETRYABLE, why)),
+            None => Err(RpcError::new(code::UNSUPPORTED, "no round trip to try")),
+        }
+    }
+    fn cancel_action(&self, id: &str) {
+        self.cancelled.lock().unwrap().push(id.into());
+    }
+}
+
+impl Recorder {
+    pub fn texts(&self) -> Vec<String> {
+        self.outbound
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|o| o.text.clone())
+            .collect()
+    }
+}
+
+pub fn wait_for(what: &str, cond: impl Fn() -> bool) {
+    let end = Instant::now() + T;
+    while Instant::now() < end {
+        if cond() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("timed out waiting for {what}");
+}
+
+pub fn friend(id: &str, trust: Trust, transport: &str, ext: &str) -> FriendRecord {
+    FriendRecord {
+        kind: Some("human".into()),
+        id: id.into(),
+        name: id.into(),
+        trust_level: trust,
+        external_ids: vec![ExternalId {
+            provider: transport.into(),
+            external_id: ext.into(),
+            tenant_id: None,
+        }],
+    }
+}
+
+pub struct Rig {
+    pub dir: tempfile::TempDir,
+    pub host: Host,
+    pub store: ArcStore,
+    pub sink: Arc<MemorySink>,
+}
+
+pub fn config(dir: &std::path::Path) -> HostConfig {
+    let mut c = HostConfig::new("testagent", MediaPolicy::new(&dir.join("staging")));
+    c.senses = vec![
+        SenseBinding::new(
+            "chat",
+            "tok-chat",
+            vec![
+                TransportBinding {
+                    transport: "chat-dm".into(),
+                    trust_ceiling: Trust::Family,
+                },
+                TransportBinding {
+                    transport: "chat-public".into(),
+                    trust_ceiling: Trust::Acquaintance,
+                },
+            ],
+            true,
+        ),
+        SenseBinding::new(
+            "voice",
+            "tok-voice",
+            vec![TransportBinding {
+                transport: "phone".into(),
+                trust_ceiling: Trust::Friend,
+            }],
+            false,
+        ),
+    ];
+    c
+}
+
+/// [`friend`] with an id on this machine's own account (`local`): at Family trust, the owner.
+pub fn owner_friend(id: &str, trust: Trust, transport: &str, ext: &str) -> FriendRecord {
+    let mut f = friend(id, trust, transport, ext);
+    f.external_ids.push(ExternalId {
+        provider: "local".into(),
+        external_id: id.into(),
+        tenant_id: None,
+    });
+    f
+}
+
+/// The rig's friends. alice is the owner: the one Family human with an id on this machine's
+/// own account (`local`). erin is Family too, but not the owner.
+pub fn friends() -> Vec<FriendRecord> {
+    vec![
+        owner_friend("alice", Trust::Family, "chat-dm", "alice-ext"),
+        friend("alice", Trust::Family, "chat-public", "alice-ext"),
+        friend("bob", Trust::Friend, "chat-dm", "bob-ext"),
+        friend("carol", Trust::Family, "phone", "+15550100"),
+        friend("dana", Trust::Family, "imessage", "dana-ext"),
+        friend("butler", Trust::Family, "a2a", "did:key:butler"),
+        friend("erin", Trust::Family, "chat-dm", "erin-ext"),
+    ]
+}
+
+pub fn rig_with(runner: Arc<dyn TurnRunner>, tweak: impl FnOnce(&mut HostConfig)) -> Rig {
+    rig_with_friends(runner, tweak, friends())
+}
+
+pub fn rig_with_friends(
+    runner: Arc<dyn TurnRunner>,
+    tweak: impl FnOnce(&mut HostConfig),
+    friends: Vec<FriendRecord>,
+) -> Rig {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("staging")).unwrap();
+    rig_in(dir, runner, tweak, friends)
+}
+
+/// A new host on `rig`'s bundle, as after a restart: the store is opened again from disk.
+pub fn reopen(rig: Rig, runner: Arc<dyn TurnRunner>) -> Rig {
+    let Rig { dir, host, .. } = rig;
+    drop(host);
+    rig_in(dir, runner, |_| {}, friends())
+}
+
+fn rig_in(
+    dir: tempfile::TempDir,
+    runner: Arc<dyn TurnRunner>,
+    tweak: impl FnOnce(&mut HostConfig),
+    friends: Vec<FriendRecord>,
+) -> Rig {
+    let store = ArcStore::open_bundle(dir.path()).unwrap();
+    let mut cfg = config(dir.path());
+    tweak(&mut cfg);
+    let friends = StaticFriends(friends);
+    let sink = Arc::new(MemorySink::default());
+    let host = Host::new(HostParts {
+        config: cfg,
+        store: store.clone(),
+        friends: Arc::new(friends),
+        runner,
+        clock: Arc::new(SystemClock),
+        telemetry: sink.clone(),
+    });
+    Rig {
+        dir,
+        host,
+        store,
+        sink,
+    }
+}
+
+pub fn connect(
+    host: &Host,
+    sense: &str,
+    token: &str,
+    caps: Capabilities,
+) -> (SenseClient, Arc<Recorder>) {
+    let handler = Arc::new(Recorder::default());
+    let h = host.clone();
+    let connector = move || -> std::io::Result<Connection> {
+        let (plugin_end, host_end) = duplex();
+        let h = h.clone();
+        std::thread::spawn(move || h.serve_connection(host_end));
+        Ok(plugin_end)
+    };
+    let mut cfg = ClientConfig::new(sense, token, caps);
+    cfg.reconnect = ReconnectPolicy {
+        base: Duration::from_millis(10),
+        max: Duration::from_millis(40),
+    };
+    let client = SenseClient::start(
+        cfg,
+        Arc::new(connector),
+        handler.clone(),
+        Arc::new(MemorySink::default()),
+    );
+    (client, handler)
+}
+
+pub fn inbound(transport: &str, conv: &str, sender: &str, key: &str, text: &str) -> InboundParams {
+    InboundParams {
+        idempotency_key: key.into(),
+        transport: transport.into(),
+        conversation_id: conv.into(),
+        thread_id: None,
+        sender_external_id: sender.into(),
+        sent_at: 1,
+        content_blocks: vec![ContentBlock::Text { text: text.into() }],
+        attachments: vec![],
+        transport_meta: serde_json::Value::Null,
+    }
+}
+
+type RunFn = dyn Fn(&TurnRequest, &mut dyn FnMut(&str)) -> TurnReply + Send + Sync;
+type ResumeFn = dyn Fn(&ApprovalDecision) -> TurnReply + Send + Sync;
+
+pub struct FnRunner {
+    pub run: Box<RunFn>,
+    pub resume: Box<ResumeFn>,
+    /// What the host recorded as friction.
+    pub friction: Mutex<Vec<FrictionNote>>,
+}
+
+impl FnRunner {
+    pub fn new(
+        run: impl Fn(&TurnRequest, &mut dyn FnMut(&str)) -> TurnReply + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            run: Box::new(run),
+            resume: Box::new(|_| TurnReply::Silent),
+            friction: Mutex::default(),
+        })
+    }
+}
+
+impl TurnRunner for FnRunner {
+    fn run(&self, req: &TurnRequest, on_delta: &mut dyn FnMut(&str)) -> TurnReply {
+        (self.run)(req, on_delta)
+    }
+    fn resume(&self, _s: &str, d: &ApprovalDecision, _c: &CancelToken) -> TurnReply {
+        (self.resume)(d)
+    }
+    fn report_friction(&self, note: &FrictionNote) {
+        self.friction.lock().unwrap().push(note.clone());
+    }
+}
+
+pub fn echo_runner() -> Arc<FnRunner> {
+    FnRunner::new(|req, _| TurnReply::Text(format!("echo: {}", req.text)))
+}
+
+pub fn text_caps() -> Capabilities {
+    Capabilities::default()
+}

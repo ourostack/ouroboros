@@ -1,0 +1,779 @@
+use ouro_arc::{ArcStore, BackoffPolicy};
+use ouro_core::exec::Trust;
+use ouro_sense_host::auth::Authenticator;
+use ouro_sense_host::compose::{Rendered, match_reply, render, text_fallback};
+use ouro_sense_host::config::{HostConfig, SenseBinding, TransportBinding};
+use ouro_sense_host::control::{ControlIntent, classify};
+use ouro_sense_host::friends::{
+    BundleFriends, ExternalId, FriendDirectory, FriendRecord, StaticFriends,
+};
+use ouro_sense_host::identity::{
+    BindError, GroupChat, Participant, bind, bind_in_tenant, group_chat,
+};
+use ouro_sense_host::media::{MediaError, MediaPolicy, validate};
+use ouro_sense_host::notice::{Notice, NoticeOutcome, NoticeRouter};
+use ouro_sense_sdk::{AttachmentRef, Capabilities, ComposedUi, UiAction, UiFact, UiStyle};
+use serde_json::json;
+
+#[test]
+fn control_phrases_are_exact_not_substrings() {
+    assert_eq!(classify("/pause"), Some(ControlIntent::Pause));
+    assert_eq!(classify("  Stop checking in! "), Some(ControlIntent::Pause));
+    assert_eq!(classify("RESUME."), Some(ControlIntent::Resume));
+    assert_eq!(classify("please don't pause the deploy"), None);
+    assert_eq!(classify("resume my cv"), None);
+}
+
+fn router(dir: &std::path::Path) -> NoticeRouter {
+    let cfg = HostConfig::new("a", MediaPolicy::new(dir));
+    NoticeRouter::new(ArcStore::open_bundle(dir).unwrap(), &cfg)
+}
+
+fn notice(key: &str) -> Notice {
+    Notice {
+        channel: "dm".into(),
+        dedupe_key: key.into(),
+        text: "provider is down".into(),
+    }
+}
+
+#[test]
+fn notices_follow_the_backoff_ladder_and_pause_gates_proactive_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = router(dir.path());
+    let min = 60_000u64;
+    assert!(matches!(
+        r.admit(&notice("k"), 0).unwrap(),
+        NoticeOutcome::Sent { summarized: 0, .. }
+    ));
+    assert!(matches!(
+        r.admit(&notice("k"), min).unwrap(),
+        NoticeOutcome::Suppressed { .. }
+    ));
+    assert!(matches!(
+        r.admit(&notice("k"), 2 * min).unwrap(),
+        NoticeOutcome::Suppressed { .. }
+    ));
+    match r.admit(&notice("k"), 5 * min).unwrap() {
+        NoticeOutcome::Sent { text, summarized } => {
+            assert_eq!(summarized, 2);
+            assert!(text.contains("2 similar notices held back"));
+        }
+        other => panic!("{other:?}"),
+    }
+    // Next step of the ladder is 15 minutes.
+    assert!(matches!(
+        r.admit(&notice("k"), 15 * min).unwrap(),
+        NoticeOutcome::Suppressed { .. }
+    ));
+    assert!(matches!(
+        r.admit(&notice("k"), 20 * min).unwrap(),
+        NoticeOutcome::Sent { .. }
+    ));
+    r.resolve("dm", "k").unwrap();
+    assert!(matches!(
+        r.admit(&notice("k"), 21 * min).unwrap(),
+        NoticeOutcome::Sent { summarized: 0, .. }
+    ));
+
+    r.set_paused(true, 22 * min).unwrap();
+    assert_eq!(
+        r.admit(&notice("other"), 23 * min).unwrap(),
+        NoticeOutcome::Paused
+    );
+    assert!(matches!(
+        r.admit_reply(&notice("other"), 23 * min).unwrap(),
+        NoticeOutcome::Sent { .. }
+    ));
+    assert_eq!(BackoffPolicy::default().ladder_ms.len(), 4);
+}
+
+#[test]
+fn backoff_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(matches!(
+        router(dir.path()).admit(&notice("k"), 0).unwrap(),
+        NoticeOutcome::Sent { .. }
+    ));
+    assert!(matches!(
+        router(dir.path()).admit(&notice("k"), 1000).unwrap(),
+        NoticeOutcome::Suppressed { .. }
+    ));
+}
+
+fn card() -> ComposedUi {
+    ComposedUi {
+        title: "Approval needed".into(),
+        body: "Run deploy".into(),
+        facts: vec![UiFact {
+            label: "Needs".into(),
+            value: "Friend".into(),
+        }],
+        actions: vec![
+            UiAction {
+                id: "approve".into(),
+                label: "Approve".into(),
+                style: UiStyle::Primary,
+                approval_digest: None,
+            },
+            UiAction {
+                id: "deny".into(),
+                label: "Deny".into(),
+                style: UiStyle::Secondary,
+                approval_digest: None,
+            },
+        ],
+    }
+}
+
+#[test]
+fn composed_ui_renders_natively_or_as_mobile_safe_text() {
+    let native = Capabilities {
+        composed_ui: true,
+        ..Capabilities::default()
+    };
+    assert!(matches!(render(&card(), &native), Rendered::Native(_)));
+    let Rendered::Text(t) = render(&card(), &Capabilities::default()) else {
+        panic!("expected text");
+    };
+    assert_eq!(t, text_fallback(&card()));
+    assert!(t.contains("- Needs: Friend") && t.contains("Reply 2 to Deny"));
+    assert!(!t.contains('|') && !t.contains('\t'), "no tables on phones");
+    assert_eq!(match_reply(&card(), "2.").unwrap().id, "deny");
+    assert_eq!(match_reply(&card(), "Approve").unwrap().id, "approve");
+    assert!(match_reply(&card(), "3").is_none() && match_reply(&card(), "0").is_none());
+}
+
+fn binding() -> SenseBinding {
+    SenseBinding::new(
+        "chat",
+        "tok",
+        vec![TransportBinding {
+            transport: "dm".into(),
+            trust_ceiling: Trust::Acquaintance,
+        }],
+        true,
+    )
+}
+
+fn teams_binding() -> SenseBinding {
+    SenseBinding::new(
+        "chat",
+        "tok",
+        vec![TransportBinding {
+            transport: "teams".into(),
+            trust_ceiling: Trust::Family,
+        }],
+        true,
+    )
+}
+
+#[test]
+fn teams_senders_match_migrated_aad_records_within_their_tenant() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("friends")).unwrap();
+    std::fs::write(
+        dir.path().join("friends/ari.json"),
+        r#"{"id":"f1","name":"Ari","trustLevel":"family","externalIds":[{"provider":"aad","externalId":"oid-1","tenantId":"tenant-a"}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("friends/lee.json"),
+        r#"{"id":"f2","name":"Lee","trustLevel":"friend","externalIds":[{"provider":"aad","externalId":"oid-2"}]}"#,
+    )
+    .unwrap();
+    let bundle = BundleFriends::new(dir.path());
+    let fixed = StaticFriends(vec![FriendRecord {
+        kind: None,
+        id: "f3".into(),
+        name: "Kim".into(),
+        trust_level: Trust::Friend,
+        external_ids: vec![ExternalId {
+            provider: "aad".into(),
+            external_id: "oid-3".into(),
+            tenant_id: Some("tenant-a".into()),
+        }],
+    }]);
+    let tenant_scoped = |dir: &dyn FriendDirectory, id: &str| {
+        assert!(
+            dir.lookup_in_tenant("teams", id, Some("tenant-a"))
+                .is_some()
+        );
+        assert!(
+            dir.lookup_in_tenant("teams", id, Some("tenant-b"))
+                .is_none()
+        );
+        assert!(dir.lookup_in_tenant("teams", id, None).is_none());
+        assert!(dir.lookup_in_tenant("dm", id, Some("tenant-a")).is_none());
+    };
+    tenant_scoped(&bundle, "oid-1");
+    tenant_scoped(&fixed, "oid-3");
+    // A record with no stored tenant matches regardless of the reported one.
+    assert!(
+        bundle
+            .lookup_in_tenant("teams", "oid-2", Some("tenant-z"))
+            .is_some()
+    );
+    assert!(bundle.lookup("teams", "oid-2").is_some());
+    let ari = bind_in_tenant(
+        &teams_binding(),
+        &bundle,
+        "teams",
+        "oid-1",
+        Some("tenant-a"),
+    )
+    .unwrap();
+    assert_eq!(
+        (ari.friend_trust, ari.friend_id.as_deref()),
+        (Trust::Family, Some("f1"))
+    );
+    let spoof = bind_in_tenant(
+        &teams_binding(),
+        &bundle,
+        "teams",
+        "oid-1",
+        Some("tenant-b"),
+    )
+    .unwrap();
+    assert_eq!((spoof.effective, spoof.friend_id), (Trust::Stranger, None));
+}
+
+#[test]
+fn identity_comes_from_the_directory_and_the_ceiling_from_the_host() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("friends")).unwrap();
+    std::fs::write(
+        dir.path().join("friends/alice.json"),
+        r#"{"id":"f1","name":"Alice","trustLevel":"family","externalIds":[{"provider":"dm","externalId":"a1"}]}"#,
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("friends/broken.json"), "{nope").unwrap();
+    let friends = BundleFriends::new(dir.path());
+    assert_eq!(friends.lookup("dm", "a1").unwrap().name, "Alice");
+    assert!(friends.lookup("dm", "zz").is_none());
+
+    let alice = bind(&binding(), &friends, "dm", "a1").unwrap();
+    assert_eq!(
+        (alice.friend_trust, alice.effective),
+        (Trust::Family, Trust::Acquaintance)
+    );
+    assert_eq!(alice.friend_id.as_deref(), Some("f1"));
+    let nobody = bind(&binding(), &friends, "dm", "zz").unwrap();
+    assert_eq!(
+        (nobody.effective, nobody.friend_id),
+        (Trust::Stranger, None)
+    );
+    assert!(matches!(
+        bind(&binding(), &friends, "sms", "a1"),
+        Err(BindError::TransportNotBound { .. })
+    ));
+}
+
+#[test]
+fn migrated_v1_provider_aliases_and_tenant_scoping_fail_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("friends")).unwrap();
+    std::fs::write(
+        dir.path().join("friends/owner.json"),
+        serde_json::to_string(&json!({
+            "id": "friend-owner",
+            "name": "Owner",
+            "trustLevel": "family",
+            "externalIds": [
+                {"provider": "aad", "externalId": "AAD-OID-OWNER-1", "tenantId": "Tenant-Alpha-1"},
+                {"provider": "imessage-handle", "externalId": "+1 (555) 010-0123"},
+                {"provider": "bluebubbles", "externalId": "owner@example.test"},
+                {"provider": "phone", "externalId": "+15550100999"}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("friends/peer.json"),
+        serde_json::to_string(&json!({
+            "id": "friend-peer",
+            "name": "Peer",
+            "trustLevel": "friend",
+            "externalIds": [
+                {"provider": "aad", "externalId": "aad-oid-no-tenant"},
+                {"provider": "email-address", "externalId": "Peer@Example.Test"},
+                {"provider": "a2a-agent", "externalId": "did:web:peer.example.test"}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let bundle = BundleFriends::new(dir.path());
+    let static_dir = StaticFriends(vec![
+        FriendRecord {
+            kind: None,
+            id: "friend-owner".into(),
+            name: "Owner".into(),
+            trust_level: Trust::Family,
+            external_ids: vec![
+                ExternalId {
+                    provider: "aad".into(),
+                    external_id: "AAD-OID-OWNER-1".into(),
+                    tenant_id: Some("Tenant-Alpha-1".into()),
+                },
+                ExternalId {
+                    provider: "imessage-handle".into(),
+                    external_id: "+1 (555) 010-0123".into(),
+                    tenant_id: None,
+                },
+                ExternalId {
+                    provider: "bluebubbles".into(),
+                    external_id: "owner@example.test".into(),
+                    tenant_id: None,
+                },
+                ExternalId {
+                    provider: "phone".into(),
+                    external_id: "+15550100999".into(),
+                    tenant_id: None,
+                },
+            ],
+        },
+        FriendRecord {
+            kind: None,
+            id: "friend-peer".into(),
+            name: "Peer".into(),
+            trust_level: Trust::Friend,
+            external_ids: vec![
+                ExternalId {
+                    provider: "aad".into(),
+                    external_id: "aad-oid-no-tenant".into(),
+                    tenant_id: None,
+                },
+                ExternalId {
+                    provider: "email-address".into(),
+                    external_id: "Peer@Example.Test".into(),
+                    tenant_id: None,
+                },
+                ExternalId {
+                    provider: "a2a-agent".into(),
+                    external_id: "did:web:peer.example.test".into(),
+                    tenant_id: None,
+                },
+            ],
+        },
+    ]);
+
+    let multi_binding = SenseBinding::new(
+        "multi",
+        "tok",
+        vec![
+            TransportBinding {
+                transport: "teams".into(),
+                trust_ceiling: Trust::Family,
+            },
+            TransportBinding {
+                transport: "imessage".into(),
+                trust_ceiling: Trust::Family,
+            },
+            TransportBinding {
+                transport: "mail".into(),
+                trust_ceiling: Trust::Friend,
+            },
+            TransportBinding {
+                transport: "a2a".into(),
+                trust_ceiling: Trust::Friend,
+            },
+            TransportBinding {
+                transport: "voice".into(),
+                trust_ceiling: Trust::Friend,
+            },
+            TransportBinding {
+                transport: "pstn".into(),
+                trust_ceiling: Trust::Acquaintance,
+            },
+        ],
+        true,
+    );
+    let capped_teams_binding = SenseBinding::new(
+        "teams-public",
+        "tok",
+        vec![TransportBinding {
+            transport: "teams".into(),
+            trust_ceiling: Trust::Friend,
+        }],
+        true,
+    );
+
+    for dir in [&bundle as &dyn FriendDirectory, &static_dir] {
+        // Teams + aad with matching tenant_id (case-insensitive) -> Family
+        for tenant in [Some("tenant-alpha-1"), Some("TENANT-ALPHA-1")] {
+            let ok =
+                bind_in_tenant(&multi_binding, dir, "teams", "aad-oid-owner-1", tenant).unwrap();
+            assert_eq!(
+                (ok.friend_trust, ok.effective, ok.friend_id.as_deref()),
+                (Trust::Family, Trust::Family, Some("friend-owner"))
+            );
+            // Still strictly capped by host ceiling.
+            let capped = bind_in_tenant(
+                &capped_teams_binding,
+                dir,
+                "teams",
+                "aad-oid-owner-1",
+                tenant,
+            )
+            .unwrap();
+            assert_eq!(
+                (capped.friend_trust, capped.effective),
+                (Trust::Family, Trust::Friend)
+            );
+        }
+
+        // Teams + aad with wrong or missing tenant_id -> fails closed to Stranger.
+        for bad_tenant in [Some("tenant-other"), Some(""), Some("   "), None] {
+            let denied =
+                bind_in_tenant(&multi_binding, dir, "teams", "aad-oid-owner-1", bad_tenant)
+                    .unwrap();
+            assert_eq!(
+                (denied.friend_trust, denied.effective, denied.friend_id),
+                (Trust::Stranger, Trust::Stranger, None)
+            );
+        }
+        assert!(dir.lookup("teams", "aad-oid-owner-1").is_none());
+
+        // Teams + aad with no tenant_id on record matches even without tenant meta.
+        let no_tenant =
+            bind_in_tenant(&multi_binding, dir, "teams", "aad-oid-no-tenant", None).unwrap();
+        assert_eq!(no_tenant.effective, Trust::Friend);
+
+        // iMessage + imessage-handle (E.164 & 10-digit US normalization) & bluebubbles email -> Family
+        for handle in [
+            "+15550100123",
+            "555-010-0123",
+            " 15550100123 ",
+            "OWNER@example.test",
+        ] {
+            let ok = bind_in_tenant(&multi_binding, dir, "imessage", handle, None).unwrap();
+            assert_eq!(
+                (ok.friend_trust, ok.effective, ok.friend_id.as_deref()),
+                (Trust::Family, Trust::Family, Some("friend-owner")),
+                "imessage handle {handle:?}"
+            );
+        }
+
+        // Mail + email-address (case-insensitive trim) -> Friend
+        let mail_ok =
+            bind_in_tenant(&multi_binding, dir, "mail", "  peer@example.test ", None).unwrap();
+        assert_eq!(
+            (mail_ok.friend_trust, mail_ok.effective),
+            (Trust::Friend, Trust::Friend)
+        );
+
+        // A2A + a2a-agent (exact DID match; wrong case fails closed) -> Friend
+        let a2a_ok = bind_in_tenant(
+            &multi_binding,
+            dir,
+            "a2a",
+            "did:web:peer.example.test",
+            None,
+        )
+        .unwrap();
+        assert_eq!(a2a_ok.effective, Trust::Friend);
+        let a2a_bad_case = bind_in_tenant(
+            &multi_binding,
+            dir,
+            "a2a",
+            "DID:WEB:peer.example.test",
+            None,
+        )
+        .unwrap();
+        assert_eq!(a2a_bad_case.effective, Trust::Stranger);
+
+        // Voice / PSTN + phone -> resolves Family, capped by host ceiling
+        let voice_ok = bind_in_tenant(&multi_binding, dir, "voice", "555-010-0999", None).unwrap();
+        assert_eq!(
+            (voice_ok.friend_trust, voice_ok.effective),
+            (Trust::Family, Trust::Friend)
+        );
+        let pstn_ok = bind_in_tenant(&multi_binding, dir, "pstn", "+15550100999", None).unwrap();
+        assert_eq!(
+            (pstn_ok.friend_trust, pstn_ok.effective),
+            (Trust::Family, Trust::Acquaintance)
+        );
+
+        // Cross-transport confusion MUST fail closed to Stranger!
+        let cross_imsg_on_teams = bind_in_tenant(
+            &multi_binding,
+            dir,
+            "teams",
+            "+15550100123",
+            Some("tenant-alpha-1"),
+        )
+        .unwrap();
+        assert_eq!(cross_imsg_on_teams.effective, Trust::Stranger);
+
+        let cross_aad_on_imsg = bind_in_tenant(
+            &multi_binding,
+            dir,
+            "imessage",
+            "aad-oid-owner-1",
+            Some("tenant-alpha-1"),
+        )
+        .unwrap();
+        assert_eq!(cross_aad_on_imsg.effective, Trust::Stranger);
+
+        let cross_email_on_teams =
+            bind_in_tenant(&multi_binding, dir, "teams", "peer@example.test", None).unwrap();
+        assert_eq!(cross_email_on_teams.effective, Trust::Stranger);
+
+        let cross_a2a_on_mail = bind_in_tenant(
+            &multi_binding,
+            dir,
+            "mail",
+            "did:web:peer.example.test",
+            None,
+        )
+        .unwrap();
+        assert_eq!(cross_a2a_on_mail.effective, Trust::Stranger);
+    }
+}
+
+#[test]
+fn only_the_right_token_for_the_right_sense_authenticates() {
+    let mut cfg = HostConfig::new("a", MediaPolicy::new(std::path::Path::new("/nonexistent")));
+    cfg.senses = vec![binding()];
+    let auth = Authenticator::from_config(&cfg);
+    assert!(auth.verify("chat", "tok"));
+    assert!(!auth.verify("chat", "tok2"));
+    assert!(!auth.verify("ghost", "tok"));
+    assert!(
+        !cfg.senses[0].token_sha256.contains("tok"),
+        "only a digest is held"
+    );
+}
+
+fn staged(dir: &std::path::Path, name: &str, bytes: &[u8]) -> String {
+    let p = dir.join(name);
+    std::fs::write(&p, bytes).unwrap();
+    p.to_string_lossy().into()
+}
+
+fn att(handle: &str, mime: &str, path: String) -> AttachmentRef {
+    AttachmentRef {
+        handle: handle.into(),
+        mime: mime.into(),
+        bytes: 10,
+        name: Some("f".into()),
+        path: Some(path),
+    }
+}
+
+#[test]
+fn media_validation_checks_handle_content_and_location() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut policy = MediaPolicy::new(dir.path());
+    policy.max_bytes = 100;
+    policy.max_vlm_bytes = 50;
+    let jpeg = staged(dir.path(), "a.jpg", &[0xFF, 0xD8, 0xFF, 0xE0, 0, 0]);
+    let ok = validate(
+        &policy,
+        "dm",
+        &att("attachment:dm:1", "IMAGE/JPEG", jpeg.clone()),
+    )
+    .unwrap();
+    assert!(ok.vlm_safe && ok.describe().contains("attachment:dm:1"));
+    assert!(
+        ok.describe().contains(" at "),
+        "the agent is told where the file is"
+    );
+
+    let big = staged(
+        dir.path(),
+        "b.jpg",
+        &[&[0xFF, 0xD8, 0xFF][..], &[0u8; 77][..]].concat(),
+    );
+    let mut a = att("attachment:dm:2", "image/jpeg", big);
+    a.bytes = 80;
+    let m = validate(&policy, "dm", &a).unwrap();
+    assert!(!m.vlm_safe);
+    // A received file is never refused for its size or type: a long phone video still arrives.
+    a.bytes = 500;
+    a.mime = "video/quicktime".into();
+    assert!(validate(&policy, "dm", &a).is_ok());
+
+    assert!(matches!(
+        validate(
+            &policy,
+            "dm",
+            &att("file:///etc/passwd", "image/jpeg", jpeg.clone())
+        ),
+        Err(MediaError::BadHandle(_))
+    ));
+    assert!(matches!(
+        validate(
+            &policy,
+            "dm",
+            &att("attachment:sms:1", "image/jpeg", jpeg.clone())
+        ),
+        Err(MediaError::WrongSource { .. })
+    ));
+    let fake = staged(dir.path(), "c.png", b"MZ not a png at all");
+    assert!(matches!(
+        validate(&policy, "dm", &att("attachment:dm:3", "image/png", fake)),
+        Err(MediaError::ContentMismatch(_))
+    ));
+    let traversal = format!("{}/../{}", dir.path().display(), "escape.jpg");
+    assert!(
+        validate(
+            &policy,
+            "dm",
+            &att("attachment:dm:4", "image/jpeg", traversal)
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn a_file_staged_under_any_configured_root_is_accepted() {
+    let bundle = tempfile::tempdir().unwrap();
+    let state = bundle.path().join("state");
+    // The primary root was never created; the sense stages under its own state folder.
+    let mut policy = MediaPolicy::new(&state.join("media"));
+    policy.extra_staging_roots.push(state.join("senses"));
+    let staging = state.join("senses").join("imessage-staging");
+    std::fs::create_dir_all(&staging).unwrap();
+    let jpeg = [0xFF, 0xD8, 0xFF, 0xE0, 0, 0];
+    let shot = staged(&staging, "shot.jpg", &jpeg);
+    let ok = validate(
+        &policy,
+        "imessage",
+        &att("attachment:imessage:1", "image/jpeg", shot),
+    )
+    .unwrap();
+    assert!(ok.vlm_safe);
+
+    let missing = staging.join("gone.jpg").to_string_lossy().into_owned();
+    assert!(matches!(
+        validate(
+            &policy,
+            "imessage",
+            &att("attachment:imessage:2", "image/jpeg", missing)
+        ),
+        Err(MediaError::Unreadable(_))
+    ));
+    let elsewhere = tempfile::tempdir().unwrap();
+    let stray = staged(elsewhere.path(), "x.jpg", &jpeg);
+    assert_eq!(
+        validate(
+            &policy,
+            "imessage",
+            &att("attachment:imessage:3", "image/jpeg", stray.clone())
+        ),
+        Err(MediaError::OutsideStaging)
+    );
+    // With no configured root on disk there is nothing a file could be staged under.
+    let nowhere = MediaPolicy::new(&bundle.path().join("missing"));
+    let refused = validate(
+        &nowhere,
+        "imessage",
+        &att("attachment:imessage:4", "image/jpeg", stray),
+    );
+    assert_eq!(
+        refused,
+        Err(MediaError::Unreadable("no staging root exists".into()))
+    );
+}
+
+#[test]
+fn group_chat_resolves_participants_through_bundle_friends() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("friends")).unwrap();
+    std::fs::write(
+        dir.path().join("friends/ari.json"),
+        r#"{"id":"ari","name":"Ari","trustLevel":"family","externalIds":[{"provider":"imessage","externalId":"(973) 508-0289"}]}"#,
+    )
+    .unwrap();
+    let friends = BundleFriends::new(dir.path());
+    let meta = json!({
+        "is_group": true,
+        "chat_name": "  Trip  ",
+        "participants": ["+19735080289", "+18452742204", " ", "+18452742204", 7],
+    });
+    let group = group_chat(&friends, "imessage", None, &meta).unwrap();
+    assert_eq!(
+        group,
+        GroupChat {
+            name: Some("Trip".into()),
+            participants: vec![
+                Participant {
+                    handle: "+19735080289".into(),
+                    friend: Some(("Ari".into(), "ari".into())),
+                },
+                Participant {
+                    handle: "+18452742204".into(),
+                    friend: None,
+                },
+            ],
+        }
+    );
+    let labels: Vec<_> = group.participants.iter().map(Participant::label).collect();
+    assert_eq!(labels, ["Ari (friend_id: ari)", "+18452742204"]);
+    // Handles only match within their own transport.
+    let other = group_chat(&friends, "teams", None, &meta).unwrap();
+    assert!(other.participants.iter().all(|p| p.friend.is_none()));
+    // A one-to-one chat, or a sense that says nothing, has no group.
+    assert_eq!(
+        group_chat(&friends, "imessage", None, &json!({"is_group": false})),
+        None
+    );
+    assert_eq!(group_chat(&friends, "imessage", None, &json!({})), None);
+    for (transport, meta) in [
+        ("telegram", json!({"chat_type":"supergroup"})),
+        ("teams", json!({"conversation_type":"groupChat"})),
+    ] {
+        assert!(group_chat(&friends, transport, None, &meta).is_some());
+        assert!(group_chat(&friends, "imessage", None, &meta).is_none());
+    }
+    assert_eq!(
+        group_chat(&friends, "imessage", None, &json!({"is_group": true})),
+        Some(GroupChat::default())
+    );
+}
+
+#[test]
+fn the_owner_is_the_one_family_human_with_a_local_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let friends_dir = dir.path().join("friends");
+    std::fs::create_dir_all(&friends_dir).unwrap();
+    let write = |file: &str, v: serde_json::Value| {
+        std::fs::write(friends_dir.join(file), serde_json::to_vec(&v).unwrap()).unwrap();
+    };
+    let record = |id: &str, kind: &str, trust: &str, providers: &[&str]| {
+        serde_json::json!({
+            "id": id,
+            "name": id,
+            "kind": kind,
+            "trustLevel": trust,
+            "externalIds": providers
+                .iter()
+                .map(|p| serde_json::json!({"provider": p, "externalId": format!("{id}-{p}")}))
+                .collect::<Vec<_>>(),
+        })
+    };
+    let bundle = BundleFriends::new(dir.path());
+    assert_eq!(bundle.owner(), None, "no records, no owner");
+
+    write(
+        "a.json",
+        record("owner", "human", "family", &["local", "imessage-handle"]),
+    );
+    write(
+        "b.json",
+        record("sibling", "human", "family", &["imessage-handle"]),
+    );
+    write("c.json", record("peer", "agent", "family", &["local"]));
+    write("d.json", record("pal", "human", "friend", &["local"]));
+    write("e.json", serde_json::json!("not a record"));
+    std::fs::write(friends_dir.join("notes.txt"), "ignored").unwrap();
+    assert_eq!(bundle.owner().map(|f| f.id), Some("owner".into()));
+    assert_eq!(bundle.records().len(), 4);
+
+    write("f.json", record("other", "human", "family", &["local"]));
+    assert_eq!(bundle.owner(), None, "two possible owners means no owner");
+}

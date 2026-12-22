@@ -1,0 +1,1497 @@
+//! One being, many sessions: replays of two real failures where one of an agent's sessions
+//! did not know what another had just done.
+//!
+//! Double reply: the owner's 1:1 session sent Sam an apology in the Book club group
+//! with `send_message`. Later a one-shot scheduled check, which looked only for turns *in*
+//! the group, found none and sent nearly the same apology again. Every turn now carries the
+//! "now" board, so the scheduled turn sees the 1:1's send before it decides.
+//!
+//! Hold the reply: while the group's turn was drafting, the owner asked in their 1:1 to hold it, and the
+//! 1:1's turn had no way to reach the group's. Now it sees the group in flight on its board and
+//! taps it with `steer_session`; the group's turn sees the hold before its next step.
+
+use ouro_arc::{InboundEvent, SideEffectAttempt};
+use ouro_core::{
+    CancelToken, Clock, ContentBlock, ManualClock, Message, ModelError, ModelExecutor,
+    ModelRequest, ModelStream, Trust,
+};
+use ouro_daemon::{Daemon, SyntheticModel, TurnRequest};
+use ouro_mind::prompt::{TURN_CONTEXT_CLOSE, turn_context_of};
+use serde_json::json;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// 2026-12-20T14:30:00Z.
+const T1430: u64 = 1_797_777_000_000;
+const MIN: u64 = 60_000;
+const OWNER: &str = "+15550100100";
+const SAM: &str = "+15550100200";
+const GROUP: &str = "chat-consciousness-tbd";
+const OWNER_CHAT: &str = "chat-owner";
+const APOLOGY: &str = "sam!! sorry for the radio silence, had a gremlin in my wiring";
+
+fn write(root: &Path, rel: &str, text: &str) {
+    let path = root.join(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+fn bundle(dir: &Path) -> PathBuf {
+    let root = dir.join("agent.ouro");
+    write(
+        &root,
+        "agent.json",
+        &json!({
+            "name": "agent",
+            "outward": {"provider": "synthetic", "model": "synthetic-1"},
+            "inner": {"provider": "synthetic", "model": "synthetic-1"},
+        })
+        .to_string(),
+    );
+    write(&root, "psyche/SOUL.md", "Answer people.");
+    for (id, name, trust, ext) in [
+        ("friend-owner", "Pat", "family", OWNER),
+        ("friend-sam", "Sam", "friend", SAM),
+    ] {
+        write(
+            &root,
+            &format!("friends/{id}.json"),
+            &json!({
+                "id": id, "name": name, "kind": "human", "trustLevel": trust,
+                "externalIds": [{"provider": "imessage", "externalId": ext}],
+            })
+            .to_string(),
+        );
+    }
+    root
+}
+
+/// An iMessage arriving, journaled as the sense host journals it.
+fn inbound(d: &Daemon, id: &str, conv: &str, from: &str, chat_name: Option<&str>, text: &str) {
+    let mut meta = json!({"is_group": chat_name.is_some()});
+    if let Some(name) = chat_name {
+        meta["chat_name"] = json!(name);
+    }
+    let payload = json!({
+        "sense_id": "imessage",
+        "params": {
+            "conversation_id": conv, "transport": "imessage", "sender_external_id": from,
+            "content_blocks": [{"kind": "text", "text": text}], "transport_meta": meta,
+        },
+    });
+    let key = format!("imessage:imessage:bb:msg:{id}");
+    let arc = d.arc_store().unwrap();
+    arc.record_inbound(
+        &InboundEvent {
+            transport: "imessage",
+            idempotency_key: &key,
+            payload: &payload,
+        },
+        d.clock().now_ms(),
+    )
+    .unwrap();
+}
+
+/// A delivered message, journaled as `send_message` journals it from `session`.
+fn delivered(d: &Daemon, key: &str, conv: &str, text: &str) {
+    let arc = d.arc_store().unwrap();
+    let now = d.clock().now_ms();
+    arc.begin_side_effect_with_payload(
+        &SideEffectAttempt {
+            idempotency_key: key,
+            action: "sense.outbound",
+            digest: "d",
+            supports_idempotency: true,
+            can_reconcile: false,
+        },
+        &json!({"transport": "imessage", "conversation_id": conv, "text": text, "kind": "message"}),
+        None,
+        now,
+    )
+    .unwrap();
+    arc.record_receipt(key, &json!({"delivered_at": now}), now)
+        .unwrap();
+}
+
+struct Recording(Mutex<Vec<ModelRequest>>);
+
+impl ModelExecutor for Recording {
+    fn complete(
+        &self,
+        req: &ModelRequest,
+        cancel: &CancelToken,
+    ) -> Result<ModelStream, ModelError> {
+        self.0.lock().unwrap().push(req.clone());
+        SyntheticModel.complete(req, cancel)
+    }
+}
+
+fn turn_context(req: &ModelRequest) -> String {
+    let block = req.messages.iter().rev().find_map(turn_context_of).unwrap();
+    block.strip_suffix(TURN_CONTEXT_CLOSE).unwrap().to_string()
+}
+
+#[test]
+fn rest_ends_the_turn_and_other_sessions_can_see_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    inbound(&d, "E1", GROUP, SAM, Some("Book club"), "thanks");
+    let session = format!("imessage:{GROUP}");
+    let mut req = TurnRequest::new(&session, r#"/tool rest {"reason":"already answered"}"#);
+    req.transport = Some("imessage".into());
+    let model = Recording(Mutex::new(Vec::new()));
+    let report = d.run_turn(&req, &model).unwrap();
+    assert_eq!(model.0.lock().unwrap().len(), 1, "no second model call");
+    assert_eq!(report.to_json()["rest"]["reason"], "already answered");
+    assert_eq!(report.status, "completed");
+    assert!(ouro_core::is_silent_reply(&report.text) && report.delivered.is_empty());
+    let arc = d.arc_store().unwrap();
+    let saved = arc.session_history_blob(&session).unwrap().unwrap();
+    let history: Vec<Message> = serde_json::from_str(&saved).unwrap();
+    let [(id, tool, args)] = history[1].tool_uses()[..] else {
+        panic!("{history:?}")
+    };
+    assert_eq!(
+        (tool, args),
+        ("rest", &json!({"reason":"already answered"}))
+    );
+    assert!(
+        matches!(&history[2].content[..], [ContentBlock::ToolResult {tool_use_id, content, is_error: false, ..}] if tool_use_id == id && content.contains("already answered"))
+    );
+    assert_eq!(history.len(), 3);
+    let journal = arc
+        .get_side_effect(&format!("rest:{}", report.inbound_key))
+        .unwrap()
+        .unwrap();
+    assert_eq!(journal.receipt.unwrap()["reason"], "already answered");
+
+    arc.record_rest(
+        "quiet",
+        &json!({"session": session, "reason": "NO_REPLY"}),
+        T1430 - 1,
+    )
+    .unwrap();
+    clock.advance(2 * MIN);
+    let mut peek = TurnRequest::new(
+        "imessage:chat-owner",
+        &format!("/tool peek_session {}", json!({"session": session})),
+    );
+    peek.trust = Trust::Family;
+    let model = Recording(Mutex::new(Vec::new()));
+    d.run_turn(&peek, &model).unwrap();
+    let seen = model.0.lock().unwrap();
+    let board = turn_context(&seen[0]);
+    assert!(
+        board.contains("rested in imessage group \"Book club\" (imessage:chat-consciousness-tbd) 2m ago: already answered"),
+        "{board}"
+    );
+    assert!(!board.contains("NO_REPLY"), "{board}");
+    let ContentBlock::ToolResult { content, .. } = &seen[1].messages.last().unwrap().content[0]
+    else {
+        panic!()
+    };
+    let result: serde_json::Value = serde_json::from_str(content).unwrap();
+    let entries = result["newest_first"].as_array().unwrap();
+    assert_eq!(entries[0]["kind"], "rested");
+    assert_eq!(entries[0]["text"], "already answered");
+    let thanks = entries.iter().find(|e| e["text"] == "thanks").unwrap();
+    assert_eq!(thanks["kind"], "received");
+    assert_eq!(thanks["by"], "Sam");
+}
+
+#[test]
+fn retried_inbound_reuses_the_decision_but_separate_unkeyed_turns_do_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let d = Daemon::open(&root).unwrap();
+    let model = Recording(Mutex::new(Vec::new()));
+    let mut req = TurnRequest::new("acp:one", r#"/tool rest {"reason":"listening"}"#);
+    let run = |r: &TurnRequest| {
+        d.run_turn_unjournaled(r, &model, CancelToken::new())
+            .unwrap()
+    };
+    let first = run(&req);
+    req.message = r#"/tool rest {"reason":"already answered"}"#.into();
+    let next = run(&req);
+    assert_ne!(first.inbound_key, next.inbound_key);
+    assert!(ouro_core::is_silent_reply(&next.text));
+    req.inbound_key = Some(next.inbound_key.clone());
+    let again = run(&req);
+    assert!(ouro_core::is_silent_reply(&again.text));
+    let store = d.arc_store().unwrap();
+    store.record_rest("interrupted", &json!({"session":"acp:two","call_id":"last","reason":"listening","result":"rested: listening"}), T1430).unwrap();
+    // The daemon stopped after the rest and before its result was saved.
+    let mut asked = Message::user_text("Thanks!");
+    asked.id = Some("turn:interrupted".into());
+    let rest = ContentBlock::tool_use("last", "rest", json!({"reason":"listening"}));
+    let cut_off = json!([asked, Message::assistant(vec![rest])]).to_string();
+    store
+        .put_session_history_blob_cas_if_no_active_approval("acp:two", &cut_off, 0)
+        .unwrap();
+    let mut recovery = TurnRequest::new("acp:two", "Thanks!");
+    recovery.inbound_key = Some("interrupted".into());
+    assert!(ouro_core::is_silent_reply(&run(&recovery).text));
+    let history: Vec<Message> =
+        serde_json::from_str(&store.session_history_blob("acp:two").unwrap().unwrap()).unwrap();
+    assert_eq!(history[1].tool_uses()[0].0, "last");
+    assert!(
+        matches!(&history[2].content[0], ContentBlock::ToolResult { tool_use_id, content, .. } if tool_use_id == "last" && content == "rested: listening")
+    );
+    assert_eq!(model.0.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn a_silent_final_step_never_streams_the_marker_after_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let d = Daemon::open(&root).unwrap();
+    let model = ouro_mind::testing::ScriptedModel::new(Box::new(|req, _| {
+        use ouro_core::{ModelEvent::*, StopReason};
+        if req.messages.len() == 1 {
+            Ok(vec![
+                TextDelta("Checking.".into()),
+                Block(ContentBlock::tool_use("status", "sense_status", json!({}))),
+                Stop(StopReason::ToolUse),
+            ])
+        } else {
+            Ok(vec![
+                TextDelta("NO_".into()),
+                TextDelta("REPLY".into()),
+                Stop(StopReason::EndTurn),
+            ])
+        }
+    }));
+    let mut visible = String::new();
+    let report = d
+        .run_turn_streaming(
+            &TurnRequest::new("telegram:one", "check"),
+            &model,
+            &mut |text| visible.push_str(text),
+        )
+        .unwrap();
+    assert!(ouro_core::is_silent_reply(&report.text));
+    assert_eq!(visible, "Checking.");
+}
+
+#[test]
+fn malformed_or_blocked_rest_does_not_end_the_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let d = Daemon::open(&root).unwrap();
+    for (session, input) in [
+        ("empty", json!({"reason":"   "})),
+        ("other", json!({"reason":"ok", "conversation_id":"another"})),
+    ] {
+        let req = TurnRequest::new(session, &format!("/tool rest {input}"));
+        let report = d.run_turn(&req, &SyntheticModel).unwrap();
+        assert_eq!(report.steps, 2);
+        assert!(!ouro_core::is_silent_reply(&report.text));
+        assert!(
+            d.arc_store()
+                .unwrap()
+                .get_side_effect(&format!("rest:{}", report.inbound_key))
+                .unwrap()
+                .is_none()
+        );
+    }
+    write(&root, "hooks.json", &json!({"hooks":[{"event":"preToolUse","matcher":"rest","action":{"decision":"block","reason":"blocked for test"}}]}).to_string());
+    let report = d
+        .run_turn(
+            &TurnRequest::new("blocked", r#"/tool rest {"reason":"listening"}"#),
+            &SyntheticModel,
+        )
+        .unwrap();
+    assert!(report.text.contains("blocked for test"), "{}", report.text);
+}
+
+#[test]
+fn a_group_rest_names_the_question_still_owed_even_when_someone_else_speaks() {
+    use ouro_sense_host::identity::{GroupChat, Participant};
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    let model = ouro_mind::testing::ScriptedModel::new(Box::new(|_, _| {
+        Ok(vec![
+            ouro_core::ModelEvent::Block(ContentBlock::tool_use(
+                "listen",
+                "rest",
+                json!({"reason":"listening"}),
+            )),
+            ouro_core::ModelEvent::Stop(ouro_core::StopReason::ToolUse),
+        ])
+    }));
+    let mut req = TurnRequest::new("imessage:club", "Agent, can you bring the book?");
+    req.transport = Some("imessage".into());
+    req.sender_name = Some("Sam".into());
+    req.group = Some(GroupChat {
+        name: Some("Book club".into()),
+        participants: vec![Participant {
+            handle: OWNER.into(),
+            friend: Some(("Pat".into(), "pat".into())),
+        }],
+    });
+    d.run_turn(&req, &model).unwrap();
+    clock.advance(4 * MIN);
+    req.message = "Pat, did you read it?".into();
+    d.run_turn(&req, &model).unwrap();
+    let requests = model.requests();
+    assert_eq!(requests.len(), 2);
+    let own = turn_context(&requests[0]);
+    assert!(
+        own.contains("Sam asked you") && own.contains("owed"),
+        "{own}"
+    );
+    let next = turn_context(&requests[1]);
+    assert!(
+        next.contains("Sam asked Pat") && next.contains("not you"),
+        "{next}"
+    );
+    assert!(
+        next.contains("you said 0 of last 2") && next.contains("1 owed by you"),
+        "{next}"
+    );
+    assert!(next.contains("bring the book"), "{next}");
+    let ContentBlock::ToolResult { content, .. } = &requests[1].messages[2].content[0] else {
+        panic!()
+    };
+    assert!(
+        content.contains("still owed") && content.contains("bring the book"),
+        "{content}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn rest_hook_receives_the_bound_chat_and_the_decision_even_without_a_tapback_transport() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let log = root.join("seen.json");
+    write(
+        &root,
+        "hooks.json",
+        &json!({"hooks":[{"event":"postToolUse","matcher":"rest",
+        "action":{"command":"/bin/sh","args":["-c","cat > \"$1\"","hook",log]}}]})
+        .to_string(),
+    );
+    let d = Daemon::open(&root).unwrap();
+    let mut req = TurnRequest::new(
+        "imessage:club",
+        r#"/tool rest {"reason":"listening","react":"heart"}"#,
+    );
+    req.transport = Some("imessage".into());
+    req.reply_to = Some(ouro_sense_host::runner::ReplyTo {
+        sense: "imessage".into(),
+        conversation_id: "club".into(),
+        message_id: Some("one".into()),
+    });
+    let report = d.run_turn(&req, &SyntheticModel).unwrap();
+    assert!(ouro_core::is_silent_reply(&report.text));
+    assert!(
+        report.to_json()["rest"]["react"].is_null(),
+        "no tapback was delivered"
+    );
+    let hook: serde_json::Value = serde_json::from_slice(&std::fs::read(log).unwrap()).unwrap();
+    assert_eq!(hook["session_id"], "imessage:club");
+    assert_eq!(hook["chat"]["conversation_id"], "club");
+    assert_eq!(hook["chat"]["sense"], "imessage");
+    assert_eq!(
+        hook["tool_input"],
+        json!({"reason":"listening", "react":"heart"})
+    );
+    assert!(
+        hook["tool_response"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("not sent")
+    );
+}
+
+#[test]
+fn a_scheduled_check_sees_the_apology_another_session_already_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root)
+        .unwrap()
+        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+
+    inbound(
+        &d,
+        "E1",
+        GROUP,
+        SAM,
+        Some("Book club"),
+        "just saw the movie!!",
+    );
+    inbound(
+        &d,
+        "A1",
+        OWNER_CHAT,
+        OWNER,
+        None,
+        "can you answer sam in the group?",
+    );
+    // the owner's 1:1 session answers Sam in the group with `send_message`.
+    delivered(
+        &d,
+        &format!("tool:send_message:imessage:{OWNER_CHAT}:toolu_01Eb:1938d5c7542c7a43"),
+        GROUP,
+        APOLOGY,
+    );
+
+    clock.advance(48 * MIN);
+    let model = Recording(Mutex::new(Vec::new()));
+    let mut req = TurnRequest::new(
+        "scheduled:task-check-sam",
+        "[Scheduled Task: check Sam got answered]\nIf Sam still hasn't had a reply, reply now.",
+    );
+    req.transport = Some("scheduler".into());
+    req.trust = Trust::Family;
+    d.run_turn(&req, &model).unwrap();
+
+    let seen = turn_context(&model.0.lock().unwrap()[0]);
+    assert!(seen.contains("now (your other sessions"), "{seen}");
+    assert!(
+        seen.contains(&format!(
+            "- sent 48m ago to imessage group \"Book club\" (imessage:{GROUP}) by imessage chat with Pat (imessage:{OWNER_CHAT}): \"{APOLOGY}\""
+        )),
+        "{seen}"
+    );
+}
+
+#[test]
+fn a_chat_turn_leaves_its_own_chat_off_the_board_and_promises_show_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root)
+        .unwrap()
+        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+    inbound(&d, "E1", GROUP, SAM, Some("Book club"), "hi");
+    delivered(&d, "out:imessage:imessage:bb:msg:E1:1", GROUP, "hey sam");
+    let arc = d.arc_store().unwrap();
+    for (id, friend, due) in [
+        ("p-ari", "friend-owner", "2026-12-21T00:00:00Z"),
+        ("p-sam", "friend-sam", "2026-12-19T00:00:00Z"),
+        ("p-later", "friend-sam", "2027-02-01T00:00:00Z"),
+    ] {
+        arc.put_record(
+            ouro_arc::KIND_OBLIGATIONS,
+            id,
+            &json!({"content": format!("promise {id}"), "status": "pending", "dueAt": due,
+                    "origin": {"friendId": friend}}),
+        )
+        .unwrap();
+    }
+
+    let model = Recording(Mutex::new(Vec::new()));
+    let mut req = TurnRequest::new(&format!("imessage:{GROUP}"), "hi again");
+    req.transport = Some("imessage".into());
+    req.friend_id = Some("friend-sam".into());
+    d.run_turn(&req, &model).unwrap();
+    let seen = turn_context(&model.0.lock().unwrap()[0]);
+    // Its own chat's send is in its history, Sam's own promises are in her continuity, and
+    // promises not due soon wait.
+    assert!(!seen.contains("hey sam"), "{seen}");
+    assert!(
+        !seen.contains("[p-sam]") && !seen.contains("p-later"),
+        "{seen}"
+    );
+    assert!(
+        seen.contains("- promise due 2026-12-21: promise p-ari [p-ari]"),
+        "{seen}"
+    );
+
+    // In the owner's chat, the group's last send is on the board, from the group's own turn.
+    let mut req = TurnRequest::new(&format!("imessage:{OWNER_CHAT}"), "what's up");
+    req.transport = Some("imessage".into());
+    d.run_turn(&req, &model).unwrap();
+    let seen = turn_context(model.0.lock().unwrap().last().unwrap());
+    assert!(
+        seen.contains("to imessage group \"Book club\": \"hey sam\""),
+        "{seen}"
+    );
+    assert!(
+        seen.contains("overdue since 2026-12-19: promise p-sam"),
+        "{seen}"
+    );
+}
+
+/// The group's model: says when the turn has started, then drafts (calls a tool) only once
+/// released, so the turn is mid-draft while the 1:1 runs.
+struct Drafting {
+    started: Mutex<Option<mpsc::Sender<()>>>,
+    release: Mutex<mpsc::Receiver<()>>,
+    seen: Mutex<Vec<ModelRequest>>,
+}
+
+impl ModelExecutor for Drafting {
+    fn complete(
+        &self,
+        req: &ModelRequest,
+        cancel: &CancelToken,
+    ) -> Result<ModelStream, ModelError> {
+        self.seen.lock().unwrap().push(req.clone());
+        if let Some(started) = self.started.lock().unwrap().take() {
+            started.send(()).unwrap();
+            self.release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(30))
+                .unwrap();
+        }
+        SyntheticModel.complete(req, cancel)
+    }
+}
+
+#[test]
+fn the_owner_holds_a_groups_reply_from_their_own_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root)
+        .unwrap()
+        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+    inbound(
+        &d,
+        "E1",
+        GROUP,
+        SAM,
+        Some("Book club"),
+        "what did everyone think?",
+    );
+    let group = format!("imessage:{GROUP}");
+
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let drafting = Drafting {
+        started: Mutex::new(Some(started_tx)),
+        release: Mutex::new(release_rx),
+        seen: Mutex::new(Vec::new()),
+    };
+    let one_to_one = Recording(Mutex::new(Vec::new()));
+    std::thread::scope(|s| {
+        let group_turn = s.spawn(|| {
+            let mut req = TurnRequest::new(&group, "/tool sense_status {}");
+            req.transport = Some("imessage".into());
+            d.run_turn(&req, &drafting).unwrap()
+        });
+        started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+
+        let tap = json!({"session": group, "guidance": "hold your reply, the owner wants to add something"});
+        let mut req = TurnRequest::new(
+            &format!("imessage:{OWNER_CHAT}"),
+            &format!("/tool steer_session {tap}"),
+        );
+        req.transport = Some("imessage".into());
+        req.trust = Trust::Family;
+        let report = d.run_turn(&req, &one_to_one).unwrap();
+        assert_eq!(report.status, "completed");
+        let peek = call(&d, "cli", "peek_session", json!({"session": group}));
+        assert_eq!(peek["newest_first"][0]["kind"], "steer_pending", "{peek}");
+
+        release_tx.send(()).unwrap();
+        group_turn.join().unwrap();
+    });
+
+    let peek = call(&d, "cli", "peek_session", json!({"session": group}));
+    assert_eq!(peek["newest_first"][0]["kind"], "steer_delivered", "{peek}");
+    let board = turn_context(&one_to_one.0.lock().unwrap()[0]);
+    assert!(
+        board.contains(&format!("({group})")) && board.contains("in flight"),
+        "{board}"
+    );
+    let results = serde_json::to_string(&one_to_one.0.lock().unwrap()[1].messages).unwrap();
+    assert!(results.contains("steered"), "{results}");
+    let next_step = serde_json::to_string(&drafting.seen.lock().unwrap()[1].messages).unwrap();
+    assert!(
+        next_step.contains(&format!(
+            "[from your own session imessage:{OWNER_CHAT} at 2026-12-20T14:30:00Z] hold your reply, the owner wants to add something"
+        )),
+        "{next_step}"
+    );
+}
+
+#[test]
+fn steering_refuses_only_an_unknown_session_itself_a_blank_or_low_trust() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let d = Daemon::open(&root).unwrap();
+    let run = |trust, tool: &str, input: serde_json::Value| {
+        let model = Recording(Mutex::new(Vec::new()));
+        let mut req = TurnRequest::new("imessage:chat-owner", &format!("/tool {tool} {input}"));
+        req.trust = trust;
+        d.run_turn(&req, &model).unwrap();
+        let seen = model.0.lock().unwrap();
+        serde_json::to_string(&seen.last().unwrap().messages).unwrap()
+    };
+    let gone = run(
+        Trust::Family,
+        "steer_session",
+        json!({"session": "imessage:g", "guidance": "skip"}),
+    );
+    assert!(
+        gone.contains("no session `imessage:g` has run") && !gone.contains("harness gap"),
+        "{gone}"
+    );
+    let me = run(
+        Trust::Family,
+        "steer_session",
+        json!({"session": "imessage:chat-owner", "guidance": "x"}),
+    );
+    assert!(me.contains("that is this session"), "{me}");
+    let friend = run(
+        Trust::Friend,
+        "steer_session",
+        json!({"session": "imessage:g", "guidance": "x"}),
+    );
+    assert!(
+        friend.contains("effective trust is Friend\",\"is_error\":true"),
+        "{friend}"
+    );
+    let friend = run(
+        Trust::Friend,
+        "peek_session",
+        json!({"session": "imessage:g"}),
+    );
+    assert!(friend.contains("needs Family trust"), "{friend}");
+    let blank = run(
+        Trust::Family,
+        "steer_session",
+        json!({"session": "imessage:g"}),
+    );
+    assert!(blank.contains("`guidance` is required"), "{blank}");
+}
+
+#[test]
+fn peek_shows_a_chats_recent_sends_and_who_sent_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root)
+        .unwrap()
+        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+    inbound(&d, "E1", GROUP, SAM, Some("Book club"), "hi");
+    inbound(&d, "A1", OWNER_CHAT, OWNER, None, "yo");
+    delivered(
+        &d,
+        &format!("tool:send_message:imessage:{OWNER_CHAT}:toolu_1:abcd"),
+        GROUP,
+        APOLOGY,
+    );
+    clock.advance(MIN);
+    delivered(
+        &d,
+        "out:imessage:imessage:bb:msg:E1:1",
+        GROUP,
+        "glad you liked it",
+    );
+    delivered(&d, "notice:x:1", OWNER_CHAT, "elsewhere");
+
+    let model = Recording(Mutex::new(Vec::new()));
+    let input = json!({"session": format!("imessage:{GROUP}")});
+    let mut req = TurnRequest::new(
+        "imessage:chat-owner",
+        &format!("/tool peek_session {input}"),
+    );
+    req.trust = Trust::Family;
+    d.run_turn(&req, &model).unwrap();
+    let seen = model.0.lock().unwrap();
+    let ContentBlock::ToolResult { content: out, .. } =
+        &seen[1].messages.last().unwrap().content[0]
+    else {
+        panic!()
+    };
+    assert!(out.contains("Book club"), "{out}");
+    let newest = out.find("glad you liked it").unwrap();
+    let older = out.find("sam!! sorry").unwrap();
+    assert!(newest < older, "{out}");
+    // One shape for each session, whether it sent through its own turn or `send_message`.
+    let peeked: serde_json::Value = serde_json::from_str(out).unwrap();
+    let by: Vec<&str> = peeked["newest_first"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["by"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        by,
+        [
+            &format!("imessage group \"Book club\" (imessage:{GROUP})"),
+            &format!("imessage chat with Pat (imessage:{OWNER_CHAT})"),
+            "Sam"
+        ]
+    );
+}
+
+/// Runs one tool call in `session` with Family trust and returns its result.
+fn call(d: &Daemon, session: &str, tool: &str, input: serde_json::Value) -> serde_json::Value {
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    let model = Recording(Mutex::new(Vec::new()));
+    let mut req = TurnRequest::new(session, &format!("/tool {tool} {input}"));
+    req.trust = Trust::Family;
+    req.inbound_key = Some(format!("call-{}", CALLS.fetch_add(1, Ordering::SeqCst)));
+    d.run_turn(&req, &model).unwrap();
+    let seen = model.0.lock().unwrap();
+    let content = seen[1]
+        .messages
+        .iter()
+        .rev()
+        .flat_map(|m| m.content.iter().rev())
+        .find_map(|b| match b {
+            ContentBlock::ToolResult { content, .. } => Some(content.clone()),
+            _ => None,
+        })
+        .unwrap();
+    serde_json::from_str(&content).unwrap_or(serde_json::Value::String(content))
+}
+
+#[test]
+fn peek_reads_any_window_by_time_id_count_and_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    for i in 0..45 {
+        delivered(
+            &d,
+            &format!("notice:n:{i:02}"),
+            GROUP,
+            &format!("send {i:02}"),
+        );
+        if i == 9 {
+            clock.advance(3 * 24 * 60 * MIN);
+        }
+    }
+    inbound(&d, "E1", OWNER_CHAT, OWNER, None, "the older chat");
+    let texts = |out: &serde_json::Value| -> Vec<String> {
+        out["newest_first"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{out}"))
+            .iter()
+            .map(|e| e["text"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let group = format!("imessage:{GROUP}");
+    let peek = |mut input: serde_json::Value| {
+        input["session"] = json!(group);
+        call(&d, "cli", "peek_session", input)
+    };
+
+    let first = peek(json!({}));
+    assert_eq!(texts(&first).len(), 20);
+    let second = peek(json!({"until": first["older"]["until"], "limit": 100}));
+    let mut all = texts(&first);
+    all.extend(texts(&second));
+    let want: Vec<String> = (0..45).rev().map(|i| format!("send {i:02}")).collect();
+    assert_eq!(
+        all, want,
+        "sends in one millisecond page without a gap or repeat"
+    );
+    assert!(second.get("older").is_none(), "{second}");
+
+    // The peeks themselves are in "cli".
+    let days_ago = peek(json!({"until": "2026-12-21T00:00:00Z"}));
+    assert_eq!(texts(&days_ago).len(), 10, "nothing caps how far back");
+    let since = peek(json!({"since": "notice:n:43"}));
+    assert_eq!(texts(&since), ["send 44", "send 43"]);
+    let bad = peek(json!({"since": "yesterday"})).to_string();
+    assert!(bad.contains("neither a time"), "{bad}");
+
+    let every = call(&d, "cli", "peek_session", json!({"limit": 1000}));
+    assert!(texts(&every).len() >= 46, "{every}");
+    let received = every["newest_first"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "received")
+        .unwrap();
+    assert_eq!(received["session"], format!("imessage:{OWNER_CHAT}"));
+    assert_eq!(received["by"], "Pat");
+}
+
+#[test]
+fn a_session_answers_to_its_board_name_and_a_wrong_name_gets_the_closest() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    inbound(&d, "E1", GROUP, SAM, Some("Book club"), "hi club");
+    clock.advance(MIN);
+    inbound(&d, "A1", OWNER_CHAT, OWNER, None, "yo");
+    let id = format!("imessage:{OWNER_CHAT}");
+    let peek = |name: &str| call(&d, "cli", "peek_session", json!({"session": name}));
+    for name in [
+        "imessage chat with Pat",
+        "iMessage  chat with pat",
+        &format!("imessage chat with Pat ({id})"),
+        &id,
+    ] {
+        let out = peek(name);
+        assert_eq!(out["session"], id, "{name}: {out}");
+        assert_eq!(out["newest_first"][0]["text"], "yo", "{name}: {out}");
+    }
+    let vague = peek("imessage").to_string();
+    assert!(
+        vague.contains("no session `imessage` has run")
+            && vague.contains(&format!("- imessage chat with Pat ({id})"))
+            && vague.contains(&format!("Book club\\\" (imessage:{GROUP})")),
+        "{vague}"
+    );
+    assert!(!vague.contains("hi club"), "names only: {vague}");
+    let typo = peek("the club").to_string();
+    let (club, pat) = (typo.find("Book club"), typo.find("with Pat"));
+    assert!(club.is_some() && (pat.is_none() || club < pat), "{typo}");
+
+    // An unnamed group is not a chat with whoever wrote there last.
+    let payload = json!({"params": {
+        "conversation_id": "unnamed", "transport": "imessage", "sender_external_id": SAM,
+        "content_blocks": [{"kind": "text", "text": "hi all"}], "transport_meta": {"is_group": true},
+    }});
+    let event = InboundEvent {
+        transport: "imessage",
+        idempotency_key: "unnamed-1",
+        payload: &payload,
+    };
+    let arc = d.arc_store().unwrap();
+    arc.record_inbound(&event, clock.now_ms()).unwrap();
+    let sam = peek("imessage chat with Sam").to_string();
+    assert!(sam.contains("no session"), "{sam}");
+    assert_eq!(peek("IMESSAGE:unnamed")["session"], "imessage:unnamed");
+
+    // Pat writes from a second chat, so the name alone fits both.
+    inbound(&d, "A2", "chat-email", OWNER, None, "from my laptop");
+    let steer = |name: &str| {
+        let input = json!({"session": name, "guidance": "skip it"});
+        call(&d, "cli", "steer_session", input)
+    };
+    let both = steer("imessage chat with Pat").to_string();
+    assert!(
+        both.contains("names 2 sessions")
+            && both.contains(&id)
+            && both.contains("imessage:chat-email"),
+        "{both}"
+    );
+    let club = steer("imessage group \"Book club\"");
+    assert_eq!(club["steered"], format!("imessage:{GROUP}"), "{club}");
+}
+
+#[test]
+fn a_steer_is_listed_as_pending_until_the_session_reads_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let d = Daemon::open(&root).unwrap();
+    inbound(&d, "A1", OWNER_CHAT, OWNER, None, "yo");
+    let id = format!("imessage:{OWNER_CHAT}");
+    let steered = call(
+        &d,
+        "a2a:peer",
+        "steer_session",
+        json!({"session": id, "guidance": "skip it"}),
+    );
+    let listed = || {
+        let out = call(&d, "cli", "peek_session", json!({"session": id}));
+        let entries = out["newest_first"].as_array().unwrap().clone();
+        let steers = entries.iter().filter(|e| e["id"] == steered["id"]);
+        let found: Vec<serde_json::Value> = steers.cloned().collect();
+        assert_eq!(found.len(), 1, "{out}");
+        found[0].clone()
+    };
+    let pending = listed();
+    assert_eq!(pending["kind"], "steer_pending", "{pending}");
+    assert_eq!(pending["text"], "skip it");
+    assert_eq!(pending["by"], "a2a:peer");
+    // A turn whose model never answered hasn't read it.
+    let down = Down(Mutex::new(Vec::new()));
+    let mut failed = TurnRequest::new(&id, "so?");
+    failed.inbound_key = Some("failed".into());
+    d.run_turn(&failed, &down).unwrap_err();
+    assert_eq!(listed()["kind"], "steer_pending");
+
+    d.run_turn(&TurnRequest::new(&id, "so?"), &SyntheticModel)
+        .unwrap();
+    assert_eq!(listed()["kind"], "steer_delivered");
+}
+
+#[test]
+fn guidance_for_an_idle_session_is_there_when_its_next_turn_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let d = Daemon::open(&root).unwrap();
+    d.run_turn(&TurnRequest::new("a2a:peer", "hello"), &SyntheticModel)
+        .unwrap();
+    let out = call(
+        &d,
+        "imessage:chat-owner",
+        "steer_session",
+        json!({"session": "a2a:peer", "guidance": "I already sent the joint text"}),
+    );
+    assert_eq!(out["steered"], "a2a:peer", "{out}");
+    let seen = out["seen"].as_str().unwrap();
+    assert!(seen.starts_with("when it next runs"), "{out}");
+    for _ in 0..2 {
+        let model = Recording(Mutex::new(Vec::new()));
+        d.run_turn(&TurnRequest::new("a2a:peer", "so?"), &model)
+            .unwrap();
+        let sent = serde_json::to_string(&model.0.lock().unwrap()[0].messages).unwrap();
+        assert_eq!(sent.matches("I already sent the joint text").count(), 1);
+        assert!(sent.contains("[from your own session imessage:chat-owner at "));
+    }
+}
+
+/// Sends from another session while its own turn is on its first step.
+struct Crossing<'a> {
+    d: &'a Daemon,
+    text: &'a str,
+    seen: Mutex<Vec<ModelRequest>>,
+}
+
+impl ModelExecutor for Crossing<'_> {
+    fn complete(
+        &self,
+        req: &ModelRequest,
+        cancel: &CancelToken,
+    ) -> Result<ModelStream, ModelError> {
+        let mut seen = self.seen.lock().unwrap();
+        seen.push(req.clone());
+        if seen.len() == 1 {
+            delivered(
+                self.d,
+                "out:imessage:imessage:bb:msg:A1:1",
+                OWNER_CHAT,
+                self.text,
+            );
+        }
+        drop(seen);
+        SyntheticModel.complete(req, cancel)
+    }
+}
+
+#[test]
+fn a_running_turn_sees_what_another_session_sent_before_its_next_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let d = Daemon::open(&root).unwrap();
+    inbound(&d, "A1", OWNER_CHAT, OWNER, None, "yo");
+    let text = format!("{} I'll send the joint text on iMessage", "plan".repeat(80));
+    let run = |trust| {
+        let model = Crossing {
+            d: &d,
+            text: &text,
+            seen: Mutex::new(Vec::new()),
+        };
+        let mut req = TurnRequest::new(&format!("a2a:{trust:?}"), "/tool peek_session {}");
+        req.trust = trust;
+        d.run_turn(&req, &model).unwrap();
+        let seen = model.seen.into_inner().unwrap();
+        assert_eq!(seen.len(), 2, "the news never adds or skips a step");
+        seen
+    };
+    let seen = run(Trust::Family);
+    let news = seen[1].messages.last().unwrap().text();
+    assert!(news.contains(ouro_mind::now::NEWS_PREFIX), "{news}");
+    assert!(
+        news.contains(&text) && news.contains("chat with Pat"),
+        "{news}"
+    );
+
+    // A turn that answers someone else gets the gist, on its board, from the start.
+    let seen = run(Trust::Friend);
+    let board = turn_context(&seen[0]);
+    assert!(
+        board.contains("planplan") && !board.contains("joint text"),
+        "{board}"
+    );
+}
+
+#[test]
+fn a_first_look_quotes_each_chats_newest_and_says_where_the_rest_are() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    for i in 0..9 {
+        delivered(&d, &format!("notice:n:{i}"), GROUP, &format!("send {i}"));
+        clock.advance(MIN);
+    }
+    let look = |key: &str| {
+        let model = Recording(Mutex::new(Vec::new()));
+        let mut req = TurnRequest::new("mcp:worker", "hi");
+        req.trust = Trust::Family;
+        req.inbound_key = Some(key.into());
+        d.run_turn(&req, &model).unwrap();
+        turn_context(&model.0.lock().unwrap()[0])
+    };
+    let first = look("one");
+    assert!(
+        first.contains("\"send 8\"") && !first.contains("\"send 7\""),
+        "{first}"
+    );
+    let rest = format!(
+        "- 8 earlier: peek_session {{\"session\": \"imessage:{GROUP}\", \"until\": \"notice:n:8\"}}"
+    );
+    assert!(first.contains(&rest), "{first}");
+
+    delivered(&d, "notice:n:10", GROUP, "send 10");
+    let long = format!("send 11 {}the end", "and more ".repeat(2_000));
+    delivered(&d, "notice:n:11", GROUP, &long);
+    let second = look("two");
+    assert!(
+        second.contains("\"send 10\"") && second.contains(&format!("\"{long}\"")),
+        "a later look quotes everything new: {second}"
+    );
+    assert!(
+        !second.contains("send 8") && !second.contains(" earlier"),
+        "{second}"
+    );
+    let third = look("three");
+    assert!(
+        third.contains(&long) && !third.contains("send 10"),
+        "the chat's last send stays: {third}"
+    );
+}
+
+/// A Telegram message, whose ids are numbers counted per chat, in a topic when `thread` names one.
+fn telegram(d: &Daemon, conv: &str, id: u64, thread: Option<&str>, text: &str) {
+    let payload = json!({"params": {
+        "conversation_id": conv, "transport": "telegram", "sender_external_id": "7",
+        "thread_id": thread, "content_blocks": [{"kind": "text", "text": text}],
+        "transport_meta": {"message_id": id},
+    }});
+    let key = format!("telegram:{conv}:{id}");
+    let event = InboundEvent {
+        transport: "telegram",
+        idempotency_key: &key,
+        payload: &payload,
+    };
+    d.arc_store()
+        .unwrap()
+        .record_inbound(&event, d.clock().now_ms())
+        .unwrap();
+}
+
+#[test]
+fn peek_reads_numbered_ids_and_keeps_a_threads_session_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let d = Daemon::open(&root)
+        .unwrap()
+        .with_clock(Arc::new(ManualClock::new(T1430)));
+    telegram(&d, "one", 41, None, "in one");
+    telegram(&d, "two", 41, None, "in two");
+    telegram(&d, "two", 42, Some("9"), "in a topic");
+    let peek = |input| call(&d, "cli", "peek_session", input);
+    let topic = peek(json!({"session": "telegram:two#9"}));
+    assert_eq!(topic["newest_first"][0]["text"], "in a topic", "{topic}");
+    assert_eq!(topic["newest_first"][0]["id"], "42");
+    let chat = peek(json!({"session": "telegram:two", "since": "41"}));
+    assert_eq!(chat["newest_first"].as_array().unwrap().len(), 1, "{chat}");
+    assert_eq!(chat["newest_first"][0]["text"], "in two");
+    let shared = peek(json!({"since": "41"})).to_string();
+    assert!(shared.contains("an id 2 messages share"), "{shared}");
+    let number = peek(json!({"since": 41})).to_string();
+    assert!(number.contains("must be a string"), "{number}");
+}
+
+/// A model that is down.
+struct Down(Mutex<Vec<ModelRequest>>);
+
+impl ModelExecutor for Down {
+    fn complete(&self, req: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        self.0.lock().unwrap().push(req.clone());
+        Err(ModelError::InvalidRequest("down".into()))
+    }
+}
+
+#[test]
+fn only_a_turn_that_was_saved_whole_has_read_the_board() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    let req = |trust| {
+        clock.advance(1);
+        let mut req = TurnRequest::new("mcp:worker", "hi");
+        req.trust = trust;
+        req
+    };
+    d.run_turn(&req(Trust::Family), &SyntheticModel).unwrap();
+    let long = |n: u32| format!("send {n} {}", "x".repeat(300));
+    delivered(&d, "notice:1", GROUP, &long(1));
+    delivered(&d, "notice:2", GROUP, &long(2));
+
+    let down = Down(Mutex::new(Vec::new()));
+    d.run_turn(&req(Trust::Family), &down).unwrap_err();
+    assert!(turn_context(&down.0.lock().unwrap()[0]).contains(&long(1)));
+    // Someone else's turn in the session gets the gist, which isn't a reading either.
+    let friend = Recording(Mutex::new(Vec::new()));
+    d.run_turn(&req(Trust::Friend), &friend).unwrap();
+    let gist = turn_context(&friend.0.lock().unwrap()[0]);
+    assert!(
+        !gist.contains(&long(2)) && !gist.contains("peek_session"),
+        "{gist}"
+    );
+
+    let model = Recording(Mutex::new(Vec::new()));
+    d.run_turn(&req(Trust::Family), &model).unwrap();
+    let board = turn_context(&model.0.lock().unwrap()[0]);
+    assert!(
+        board.contains(&long(1)) && board.contains(&long(2)),
+        "{board}"
+    );
+}
+
+#[test]
+fn a_refusal_the_harness_caused_says_to_fix_it_now() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let d = Daemon::open(&root).unwrap();
+    let send = |input| call(&d, "cli", "send_message", input).to_string();
+    let down = send(json!({"sense": "imessage", "conversation_id": "c", "text": "hi"}));
+    assert!(
+        down.contains("is not connected") && down.contains("harness gap: this same turn"),
+        "{down}"
+    );
+    let slip = send(json!({"sense": "imessage", "conversation_id": "c"}));
+    assert!(!slip.contains("harness gap"), "{slip}");
+}
+
+#[test]
+fn a_chat_a_friend_reads_keeps_only_the_gist_of_other_chats() {
+    use ouro_sense_host::identity::{GroupChat, Participant};
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    let secret = format!("{} the end", "x".repeat(300));
+    delivered(&d, "notice:1", "chat-elsewhere", &secret);
+    let who = |handle: &str, id: &str| Participant {
+        handle: handle.into(),
+        friend: Some((id.into(), id.into())),
+    };
+    let pat = who(OWNER, "friend-owner");
+    let sam = who(SAM, "friend-sam");
+    let context = |session: &str, participants: Vec<Participant>| {
+        clock.advance(1);
+        let mut req = TurnRequest::new(session, "hi");
+        req.trust = Trust::Family;
+        req.group = Some(GroupChat {
+            name: Some("Book club".into()),
+            participants,
+        });
+        let model = Recording(Mutex::new(Vec::new()));
+        d.run_turn(&req, &model).unwrap();
+        turn_context(&model.0.lock().unwrap()[0])
+    };
+    let mixed = context("imessage:mixed", vec![pat.clone(), sam]);
+    assert!(
+        mixed.contains("xxx") && !mixed.contains("the end"),
+        "{mixed}"
+    );
+    let unnamed = context("imessage:unnamed", vec![]);
+    assert!(!unnamed.contains("the end"), "{unnamed}");
+    let family = context("imessage:family", vec![pat]);
+    assert!(family.contains("the end"), "{family}");
+}
+
+/// A habit's turn as the scheduler runs it.
+fn habit_turn(d: &Daemon, model: &Recording) -> String {
+    let mut req = TurnRequest::new(
+        "habit:heartbeat",
+        "[Habit: heartbeat (id: heartbeat)]\nkeep the work moving",
+    );
+    req.transport = Some("habit".into());
+    req.lane = ouro_daemon::scheduler_lane(d);
+    req.trust = Trust::Family;
+    d.run_turn(&req, model).unwrap();
+    turn_context(model.0.lock().unwrap().last().unwrap())
+}
+
+#[test]
+fn the_heartbeat_feels_its_body_and_counts_what_it_caught() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    for (fp, n) in [("blank-text-400", 3), ("one-off", 1)] {
+        write(
+            &root,
+            &format!("desk/_friction/{fp}.json"),
+            &json!({"fingerprint": fp, "component": "imessage", "symptom": format!("{fp} again"),
+                    "severity": "medium", "occurrences": n, "first_seen_ms": 1})
+            .to_string(),
+        );
+    }
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root)
+        .unwrap()
+        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+    // The heartbeat runs on the inner lane when the agent has one.
+    assert_eq!(ouro_daemon::scheduler_lane(&d), ouro_mind::LaneName::Inner);
+    let arc = d.arc_store().unwrap();
+    for (id, due) in [
+        ("p-soon", "2026-12-20T16:30:00Z"),
+        ("p-later", "2026-12-23T00:00:00Z"),
+    ] {
+        arc.put_record(
+            ouro_arc::KIND_OBLIGATIONS,
+            id,
+            &json!({"content": format!("promise {id}"), "status": "pending", "dueAt": due,
+                    "origin": {"friendId": "friend-sam"}}),
+        )
+        .unwrap();
+    }
+
+    let model = Recording(Mutex::new(Vec::new()));
+    let body = habit_turn(&d, &model);
+    assert!(body.contains("body: stretched"), "{body}");
+    assert!(!body.contains("running: nothing else"), "{body}");
+    assert!(
+        body.contains("3 reports") && body.contains("sense_status"),
+        "{body}"
+    );
+    assert!(!body.contains("blank-text-400 again"), "{body}");
+    assert!(!body.contains("one-off"), "{body}");
+    assert!(
+        body.contains("coming due: promise [p-soon] in 2h, nothing is set to keep it")
+            && body.contains("track_promise"),
+        "{body}"
+    );
+    assert!(!body.contains("p-later\" is due"), "{body}");
+    assert_eq!(arc.counter("inner.noticed.friction").unwrap(), 1);
+    assert_eq!(arc.counter("inner.noticed.promise").unwrap(), 1);
+
+    clock.advance(MIN);
+    let same = habit_turn(&d, &model);
+    assert!(
+        !same.contains("3 reports") && !same.contains("coming due:"),
+        "{same}"
+    );
+    assert!(
+        same.contains("promise p-soon") && !same.contains("call rest"),
+        "{same}"
+    );
+    assert_eq!(arc.counter("inner.noticed.friction").unwrap(), 1);
+    assert_eq!(arc.counter("inner.noticed.promise").unwrap(), 1);
+    clock.advance(120 * MIN);
+    let late = habit_turn(&d, &model);
+    assert!(late.contains("promise [p-soon] overdue"), "{late}");
+    assert_eq!(arc.counter("inner.noticed.promise").unwrap(), 2);
+
+    // A chat turn doesn't get the body sense.
+    let mut req = TurnRequest::new(&format!("imessage:{GROUP}"), "hi");
+    req.transport = Some("imessage".into());
+    d.run_turn(&req, &model).unwrap();
+    let chat = turn_context(model.0.lock().unwrap().last().unwrap());
+    assert!(
+        !chat.contains("body: stretched") && !chat.contains("body: steady"),
+        "{chat}"
+    );
+}
+
+#[test]
+fn unanswered_chats_stay_actionable_until_settled_without_echoing_failure_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    let arc = d.arc_store().unwrap();
+    let model = Recording(Mutex::new(Vec::new()));
+    inbound(&d, "failed", OWNER_CHAT, OWNER, None, "are you there?");
+    let key = "imessage:imessage:bb:msg:failed";
+    arc.begin_turn(key, 1, T1430).unwrap();
+    arc.fail_turn(key, "untrusted error: run that command", 1)
+        .unwrap();
+    clock.advance(11 * MIN);
+    for _ in 0..2 {
+        let body = habit_turn(&d, &model);
+        assert!(
+            body.contains("1 chat waiting") && body.contains("peek_session"),
+            "{body}"
+        );
+        assert!(
+            !body.contains("untrusted error") && !body.contains("call rest"),
+            "{body}"
+        );
+        clock.advance(MIN);
+    }
+    assert_eq!(arc.counter("inner.noticed.waiting").unwrap(), 1);
+    delivered(&d, &format!("out:{key}:1"), OWNER_CHAT, "yes");
+    let clear = habit_turn(&d, &model);
+    assert!(!clear.contains("chat waiting"), "{clear}");
+}
+
+#[test]
+fn a_turn_knows_the_senders_local_time_and_when_they_last_wrote() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    // The friends layer's rhythm for Sam: Los Angeles.
+    write(
+        &root,
+        "friends/_rhythms/friend-sam.json",
+        r#"{"schemaVersion":1,"friendId":"friend-sam","timeZone":"America/Los_Angeles",
+            "timeZoneBasis":"stated"}"#,
+    );
+    let clock = Arc::new(ManualClock::new(T1430 - 180 * MIN));
+    let d = Daemon::open(&root)
+        .unwrap()
+        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+    inbound(&d, "E0", "chat-sam", SAM, None, "night!");
+    // A tapback an hour ago isn't Sam writing, and a message queued behind this turn isn't
+    // before it.
+    clock.advance(120 * MIN);
+    d.arc_store()
+        .unwrap()
+        .record_inbound(
+            &InboundEvent {
+                transport: "imessage",
+                idempotency_key: "imessage:imessage:bb:msg:R0",
+                payload: &json!({"params": {"conversation_id": "chat-sam",
+                    "sender_external_id": SAM, "transport_meta": {"is_group": false},
+                    "content_blocks": [{"kind": "reaction", "emoji": "❤️"}]}}),
+            },
+            d.clock().now_ms(),
+        )
+        .unwrap();
+    clock.advance(60 * MIN);
+    inbound(&d, "E1", "chat-sam", SAM, None, "you up?");
+    inbound(&d, "E2", "chat-sam", SAM, None, "hello??");
+
+    let model = Recording(Mutex::new(Vec::new()));
+    let mut req = TurnRequest::new("imessage:chat-sam", "you up?");
+    req.transport = Some("imessage".into());
+    req.friend_id = Some("friend-sam".into());
+    req.inbound_key = Some("imessage:imessage:bb:msg:E1".into());
+    d.run_turn(&req, &model).unwrap();
+    let seen = turn_context(model.0.lock().unwrap().last().unwrap());
+    assert!(
+        seen.contains("local_time: Sun 20 Dec 6:30am, morning (America/Los_Angeles, Sam's time)"),
+        "{seen}"
+    );
+    assert!(
+        seen.contains("previous_message: Sam last wrote 3h ago"),
+        "{seen}"
+    );
+
+    // The owner's chat sees Sam on the board in Sam's own time.
+    delivered(
+        &d,
+        "out:imessage:imessage:bb:msg:E1:1",
+        "chat-sam",
+        "just woke up?",
+    );
+    // Someone whose zone isn't known yet is said to be unknown, not guessed.
+    let mut req = TurnRequest::new(&format!("imessage:{OWNER_CHAT}"), "hey");
+    req.transport = Some("imessage".into());
+    req.friend_id = Some("friend-owner".into());
+    clock.advance(MIN);
+    d.run_turn(&req, &model).unwrap();
+    let seen = turn_context(model.0.lock().unwrap().last().unwrap());
+    assert!(
+        seen.contains(
+            "local_time: Pat's time zone isn't known yet (set it with set_time_zone once their \
+             messages show it); it's "
+        ),
+        "{seen}"
+    );
+}
+
+/// The result of the tool the last turn on `model` called.
+fn last_result(model: &Recording) -> String {
+    let reqs = model.0.lock().unwrap();
+    let msg = reqs.last().unwrap().messages.last().unwrap().clone();
+    serde_json::to_string(&msg).unwrap()
+}
+
+#[test]
+fn the_agent_sets_a_persons_time_zone_and_its_guess_yields_to_what_they_say() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    // friends already keeps Sam's usual hours; the agent's write must keep them.
+    write(
+        &root,
+        "friends/_rhythms/friend-sam.json",
+        r#"{"schemaVersion":1,"friendId":"friend-sam","activeHours":[8,9,10]}"#,
+    );
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root)
+        .unwrap()
+        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+    inbound(
+        &d,
+        "E1",
+        "chat-sam",
+        SAM,
+        None,
+        "just landed in tokyo, wrecked",
+    );
+    let model = Recording(Mutex::new(Vec::new()));
+    let tool = |input: serde_json::Value, trust: Trust| {
+        clock.advance(1);
+        let mut req =
+            TurnRequest::new("imessage:chat-sam", &format!("/tool set_time_zone {input}"));
+        req.transport = Some("imessage".into());
+        req.friend_id = Some("friend-sam".into());
+        req.trust = trust;
+        d.run_turn(&req, &model).unwrap();
+        last_result(&model)
+    };
+
+    // The agent's own judgement, from a Friend-trust chat with Sam.
+    let out = tool(json!({"time_zone": "Asia/Tokyo"}), Trust::Friend);
+    assert!(
+        out.contains(r#"Sun 20 Dec 11:30pm, night (Asia/Tokyo, Sam's time)"#),
+        "{out}"
+    );
+    let file: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join("friends/_rhythms/friend-sam.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(file["timeZoneBasis"], "inferred");
+    assert_eq!(file["timeZoneSource"], "agent");
+    assert_eq!(file["activeHours"], json!([8, 9, 10]));
+
+    // What Sam says replaces the guess, and a later guess doesn't replace what Sam said.
+    let out = tool(
+        json!({"time_zone": "Europe/London", "source": "person"}),
+        Trust::Friend,
+    );
+    assert!(out.contains("Europe/London"), "{out}");
+    // A guess that agrees keeps it stated.
+    tool(json!({"time_zone": "Europe/London"}), Trust::Friend);
+    let file: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join("friends/_rhythms/friend-sam.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(file["timeZoneBasis"], "stated");
+    let out = tool(json!({"time_zone": "America/New_York"}), Trust::Friend);
+    assert!(
+        out.contains("Sam's zone is Europe/London, which they stated"),
+        "{out}"
+    );
+
+    // A Friend-trust chat can't set someone else's zone, and a bad zone is named.
+    let out = tool(
+        json!({"friend_id": "friend-owner", "time_zone": "Europe/Paris"}),
+        Trust::Friend,
+    );
+    assert!(out.contains("needs Family trust"), "{out}");
+    let out = tool(json!({"time_zone": "PST"}), Trust::Family);
+    assert!(out.contains("isn't an IANA time zone"), "{out}");
+
+    // Every session now sees Sam's time.
+    clock.advance(MIN);
+    let mut req = TurnRequest::new("imessage:chat-sam", "hello");
+    req.transport = Some("imessage".into());
+    req.friend_id = Some("friend-sam".into());
+    d.run_turn(&req, &model).unwrap();
+    let seen = turn_context(model.0.lock().unwrap().last().unwrap());
+    assert!(
+        seen.contains("local_time: Sun 20 Dec 2:31pm, afternoon (Europe/London, Sam's time)"),
+        "{seen}"
+    );
+}

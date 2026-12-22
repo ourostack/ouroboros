@@ -1,0 +1,7 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod corpus;
+mod imessage;
+mod imessage_delight;
+mod media_and_quotes;
+mod rich_text;

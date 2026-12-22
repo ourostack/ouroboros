@@ -1,0 +1,705 @@
+//! The voice sense is honest about its media actuator. Without one it refuses calls, advertises
+//! no realtime voice, reports `needs_config`, and answers every voice effect with an explicit
+//! `unavailable` error. With a loopback leg, synthetic caller audio reaches the model, replies
+//! play exactly as sent, and a barge-in stops playback on the frame that detects it.
+
+use crate::support::{
+    RecordingCallControl, media_frame, recv_response, twiml_token, voiced_frames, wait_until,
+};
+use ouro_sense_sdk::testing::MockHost;
+use ouro_sense_sdk::{
+    ActionAuthorize, ActionName, ActionRequest, ActionStatus, Decision, Frame, HealthStatus,
+    Limits, MemorySink, NullSink, OutboundKind, OutboundParams, RpcError, SenseHandler,
+    TelemetrySink, code, method, now_ms,
+};
+use ouro_voice_sense::auth::{CallDirection, CallTokenClaims, CallTokenPurpose, mint_call_token};
+use ouro_voice_sense::control::voice_action_capabilities;
+use ouro_voice_sense::floor::BargeInConfig;
+use ouro_voice_sense::reconnect::{LinkState, ReconnectConfig};
+use sense_voice::realtime::{RealtimeEventOutcome, handle_realtime_event};
+use sense_voice::twilio::{
+    MediaFrameOutcome, compute_twilio_signature, handle_media_stream_frame, stream_failure_twiml,
+};
+use sense_voice::{
+    CallControlSink, NO_MEDIA_ACTUATOR, PromptDelivery, ShutdownSignal, TRANSPORT_PSTN,
+    UnconfiguredCallControl, VoiceConfig, VoiceHandler, VoiceSense,
+};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+const TWILIO_SECRET: &str = "twilio-secret-key";
+const BASE_URL: &str = "https://voice.example.test";
+const WAIT: Duration = Duration::from_secs(3);
+
+fn config(audio_root: &Path) -> VoiceConfig {
+    VoiceConfig::new(
+        "assistant",
+        "127.0.0.1:0",
+        BASE_URL,
+        TWILIO_SECRET,
+        audio_root.to_path_buf(),
+    )
+}
+
+fn outbound(host: &MockHost, call_id: &str, key: &str, text: &str) -> OutboundParams {
+    OutboundParams {
+        meta: host.meta(),
+        idempotency_key: key.into(),
+        transport: TRANSPORT_PSTN.into(),
+        conversation_id: call_id.into(),
+        thread_id: None,
+        in_reply_to: None,
+        kind: OutboundKind::Message,
+        stream_id: None,
+        text: text.into(),
+        composed_ui: None,
+        attachments: vec![],
+    }
+}
+
+/// The receipt for sending `reply` again.
+fn recv_repeat(host: &MockHost, reply: &OutboundParams, id: u64) -> Value {
+    let again = OutboundParams {
+        meta: host.meta(),
+        ..reply.clone()
+    };
+    assert!(host.push(method::OUTBOUND, &again, Some(id)));
+    recv_response(host, id, WAIT).unwrap()
+}
+
+fn action(host: &MockHost, request_id: &str, name: ActionName, args: Value) -> ActionRequest {
+    ActionRequest {
+        meta: host.meta(),
+        request_id: request_id.into(),
+        action: name,
+        args,
+        deadline: now_ms() + 60_000,
+    }
+}
+
+fn call_control_actions(call_id: &str) -> Vec<(ActionName, Value)> {
+    vec![
+        (
+            ActionName::VoiceEndCall,
+            json!({"call_id": call_id, "reason": "done"}),
+        ),
+        (
+            ActionName::VoicePass,
+            json!({"call_id": call_id, "target": "+15550155", "warm_transfer": true}),
+        ),
+        (
+            ActionName::VoiceSendDtmf,
+            json!({"call_id": call_id, "digits": "1#"}),
+        ),
+        (ActionName::ResponseCancel, json!({"call_id": call_id})),
+    ]
+}
+
+/// The next `sense.action_result` the plugin sends.
+fn action_result(host: &MockHost) -> Value {
+    let Some(Frame::Notification { params, .. }) = host.recv_method(method::ACTION_RESULT, WAIT)
+    else {
+        panic!("no action result");
+    };
+    params
+}
+
+/// `GET /health` as (HTTP status, JSON body).
+fn get_health(listen: SocketAddr) -> (u16, Value) {
+    let resp = match ureq::get(&format!("http://{listen}/health")).call() {
+        Ok(resp) | Err(ureq::Error::Status(_, resp)) => resp,
+        Err(e) => panic!("GET /health failed: {e}"),
+    };
+    let status = resp.status();
+    (
+        status,
+        serde_json::from_str(&resp.into_string().unwrap()).unwrap(),
+    )
+}
+
+/// Posts a Twilio-signed `/incoming` call webhook and returns the TwiML answer.
+fn signed_incoming(listen: SocketAddr, call_sid: &str, from: &str) -> String {
+    let form = [("CallSid", call_sid), ("From", from), ("To", "+15550199")];
+    let params: BTreeMap<String, String> = form
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+        .collect();
+    let sig = compute_twilio_signature(TWILIO_SECRET, &format!("{BASE_URL}/incoming"), &params);
+    ureq::post(&format!("http://{listen}/incoming"))
+        .set("X-Twilio-Signature", &sig)
+        .send_form(&form)
+        .unwrap()
+        .into_string()
+        .unwrap()
+}
+
+#[test]
+fn a_caller_turn_the_host_refuses_is_logged_not_dropped() {
+    let audio_dir = tempfile::tempdir().unwrap();
+    let (host, connector) = MockHost::new("tok-voice", Limits::default(), true);
+    let doors = connector.share();
+    let telemetry = Arc::new(MemorySink::default());
+    let sense = VoiceSense::start(
+        config(audio_dir.path()),
+        "tok-voice",
+        Arc::new(connector),
+        Arc::new(UnconfiguredCallControl::default()),
+        Arc::clone(&telemetry) as Arc<dyn TelemetrySink>,
+    )
+    .unwrap();
+    assert!(sense.client().wait_connected(WAIT));
+    // The host goes away and won't take the sense back: the caller's turn has nowhere to go.
+    MockHost::refuse_next(&doors, 1000);
+    host.drop_connection();
+    let lost = ouro_sense_sdk::InboundParams {
+        idempotency_key: "voice:connected:CA-LOST".into(),
+        transport: TRANSPORT_PSTN.into(),
+        conversation_id: "CA-LOST".into(),
+        thread_id: None,
+        sender_external_id: "+15550142".into(),
+        sent_at: now_ms(),
+        content_blocks: vec![],
+        attachments: vec![],
+        transport_meta: json!({}),
+    };
+    let deadline = std::time::Instant::now() + WAIT;
+    let refused = loop {
+        sense.handler().deliver(sense.client(), &lost);
+        if let Some(e) = telemetry
+            .events()
+            .into_iter()
+            .find(|e| e.name == "inbound_refused")
+        {
+            break e;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "a refused caller turn is logged"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(refused.attrs["call_id"], json!("CA-LOST"));
+    assert_eq!(refused.attrs["transport"], json!("voice_pstn"));
+    sense.stop();
+}
+
+#[test]
+fn without_a_media_actuator_calls_are_refused_and_every_voice_effect_is_unavailable() {
+    let audio_dir = tempfile::tempdir().unwrap();
+    let cfg = config(audio_dir.path());
+    let limits = Limits {
+        heartbeat_interval_ms: 200,
+        ..Limits::default()
+    };
+    let (host, connector) = MockHost::new("tok-voice", limits, true);
+    let telemetry = Arc::new(MemorySink::default());
+    let sense = VoiceSense::start(
+        cfg.clone(),
+        "tok-voice",
+        Arc::new(connector),
+        Arc::new(UnconfiguredCallControl::default()),
+        Arc::clone(&telemetry) as Arc<dyn TelemetrySink>,
+    )
+    .unwrap();
+    assert!(sense.client().wait_connected(WAIT));
+    let listen = sense.local_addr().unwrap();
+    let handler = sense.handler();
+    assert!(!handler.is_media_live());
+    assert!(telemetry.names().iter().any(|n| n == "media_unconfigured"));
+
+    // The handshake promises no realtime voice and no call-control actions.
+    let hello = host.handshakes.lock().unwrap().recv_timeout(WAIT).unwrap();
+    assert!(!hello.capabilities.voice_realtime);
+    assert!(hello.capabilities.actions.is_empty());
+
+    // The host's heartbeats say `needs_config` and name what is missing.
+    let mut heard = None;
+    assert!(wait_until(WAIT, || {
+        if let Some(Frame::Notification { params, .. }) =
+            host.recv_method(method::HEALTH, Duration::from_millis(500))
+            && params["status"] == "needs_config"
+        {
+            heard = params["detail"].as_str().map(str::to_string);
+        }
+        heard.is_some()
+    }));
+    assert!(heard.unwrap().starts_with(NO_MEDIA_ACTUATOR));
+    let (status, detail) = sense.client().health();
+    assert_eq!(status, HealthStatus::NeedsConfig);
+    assert!(detail.unwrap().starts_with(NO_MEDIA_ACTUATOR));
+
+    // `/health` says the same over HTTP: 503, no actuator, nothing advertised.
+    let (code_http, health) = get_health(listen);
+    assert_eq!(code_http, 503);
+    assert_eq!(health["ok"], false);
+    assert_eq!(health["status"], "needs_config");
+    assert_eq!(health["media_actuator"], Value::Null);
+    assert_eq!(health["voice_realtime"], false);
+    assert_eq!(health["actions"], json!([]));
+    assert_eq!(health["active_calls"], 0);
+    assert!(
+        health["detail"]
+            .as_str()
+            .unwrap()
+            .starts_with(NO_MEDIA_ACTUATOR)
+    );
+
+    // A signed Twilio call hears the failure line and is hung up; nothing is admitted.
+    let twiml = signed_incoming(listen, "CA100", "+15550101");
+    assert_eq!(twiml, stream_failure_twiml());
+    assert_eq!(sense.pending().len(), 0);
+    assert!(telemetry.events().iter().any(|e| e.name == "call_refused"
+        && e.attrs["transport"] == TRANSPORT_PSTN
+        && e.attrs["reason"] == "no_live_media_actuator"));
+
+    // A Media Streams `start` cannot admit a call either, even with a valid single-use token.
+    let token = mint_call_token(
+        TWILIO_SECRET.as_bytes(),
+        &CallTokenClaims {
+            purpose: CallTokenPurpose::Stream,
+            agent_id: "assistant".into(),
+            call_id: "CA101".into(),
+            direction: CallDirection::Inbound,
+            expires_at_ms: now_ms() + 60_000,
+            nonce: "nonce-ca101".into(),
+        },
+    )
+    .unwrap();
+    let start = json!({"event": "start", "start": {
+        "callSid": "CA101", "streamSid": "MZ101", "customParameters": {"OuroToken": token}
+    }});
+    let mut active = None;
+    assert_eq!(
+        handle_media_stream_frame(
+            &start,
+            &cfg,
+            sense.pending(),
+            handler,
+            Some(sense.client()),
+            &mut active,
+            now_ms()
+        ),
+        MediaFrameOutcome::Rejected("no_live_media_actuator")
+    );
+    assert_eq!(active, None);
+
+    assert_eq!(handler.active_calls(), 0);
+
+    // Put a call in place directly, as a bridge would after admission, to prove every effect on
+    // it is refused instead of faked.
+    handler.register_call(
+        "CA-DIRECT",
+        TRANSPORT_PSTN,
+        "+15550101",
+        Some("MZ-DIRECT"),
+        now_ms(),
+    );
+
+    // Outbound speech over the protocol: an explicit `unavailable` error, never a receipt.
+    let speak = outbound(&host, "CA-DIRECT", "speak-1", "Hello, are you there?");
+    assert!(host.push(method::OUTBOUND, &speak, Some(71)));
+    let err = recv_response(&host, 71, WAIT).unwrap_err();
+    assert_eq!(err.code, code::UNSUPPORTED);
+    assert_eq!(
+        err.message,
+        format!("voice speech unavailable: {NO_MEDIA_ACTUATOR}")
+    );
+    assert_eq!(err.data.as_ref().unwrap()["unavailable"], true);
+
+    // Call control over the protocol is refused at once: the actions are not declared, so
+    // nobody is asked to authorize a hangup or transfer that could not happen.
+    for (i, (name, args)) in call_control_actions("CA-DIRECT").into_iter().enumerate() {
+        let request_id = format!("act-{i}");
+        assert!(host.push(
+            method::ACTION_REQUEST,
+            &action(&host, &request_id, name, args),
+            None
+        ));
+        let result = action_result(&host);
+        assert_eq!(result["request_id"], request_id.as_str());
+        assert_eq!(result["status"], "error");
+        assert_eq!(result["error"]["code"], code::UNSUPPORTED);
+    }
+
+    // The handler refuses the same effects as unavailable and leaves the call where it was.
+    for (name, args) in call_control_actions("CA-DIRECT") {
+        let result = handler.execute_action(&action(&host, "direct", name, args));
+        assert_eq!(result.status, ActionStatus::Error);
+        assert_eq!(result.result, None);
+        let err = result.error.unwrap();
+        assert_eq!(err.code, code::UNSUPPORTED);
+        assert_eq!(
+            err.message,
+            format!("{} unavailable: {NO_MEDIA_ACTUATOR}", name.as_str())
+        );
+    }
+    assert_eq!(
+        handler.caller_external_id("CA-DIRECT").as_deref(),
+        Some("+15550101")
+    );
+
+    // A failed transcription is not "recovered" when nothing can play the prompt.
+    let failed = json!({"type": "conversation.item.input_audio_transcription.failed"});
+    let RealtimeEventOutcome::TranscriptionRecovery(recovery) = handle_realtime_event(
+        "CA-DIRECT",
+        &failed,
+        handler,
+        Some(sense.client()),
+        now_ms(),
+    ) else {
+        panic!("a failed transcription must attempt recovery");
+    };
+    assert_eq!(recovery.consecutive_failures, 1);
+    let PromptDelivery::Failed(err) = &recovery.delivery else {
+        panic!(
+            "the prompt must not count as spoken: {:?}",
+            recovery.delivery
+        );
+    };
+    assert_eq!(err.code, code::UNSUPPORTED);
+
+    // Caller audio has nowhere to go. That is reported once, not once per 20 ms frame.
+    for frame in voiced_frames(3, 2_000.0) {
+        assert_eq!(
+            handler.on_inbound_mulaw("CA-DIRECT", &frame, 20, now_ms()),
+            None
+        );
+    }
+    let not_forwarded = telemetry
+        .events()
+        .into_iter()
+        .filter(|e| e.name == "caller_audio_not_forwarded")
+        .collect::<Vec<_>>();
+    assert_eq!(not_forwarded.len(), 1);
+    assert_eq!(not_forwarded[0].attrs["call_id"], "CA-DIRECT");
+
+    // Nothing the assistant "said" is on the record.
+    let summary = handler
+        .end_call("CA-DIRECT", "test_done", now_ms())
+        .unwrap();
+    assert_eq!(summary.assistant_utterances, 0);
+
+    sense.stop();
+}
+
+#[test]
+fn with_a_loopback_leg_caller_audio_reaches_the_model_and_barge_in_stops_playback_at_once() {
+    let audio_dir = tempfile::tempdir().unwrap();
+    let cfg = config(audio_dir.path());
+    let (host, connector) = MockHost::new("tok-voice", Limits::default(), true);
+    let leg = Arc::new(RecordingCallControl::default());
+    let sense = VoiceSense::start(
+        cfg.clone(),
+        "tok-voice",
+        Arc::new(connector),
+        Arc::clone(&leg) as Arc<dyn CallControlSink>,
+        Arc::new(NullSink),
+    )
+    .unwrap();
+    assert!(sense.client().wait_connected(WAIT));
+    let listen = sense.local_addr().unwrap();
+    let handler = sense.handler();
+    let client = Some(sense.client());
+
+    // With a live leg the sense advertises realtime voice and its actions, and is healthy.
+    let hello = host.handshakes.lock().unwrap().recv_timeout(WAIT).unwrap();
+    assert!(hello.capabilities.voice_realtime);
+    assert_eq!(hello.capabilities.actions, voice_action_capabilities());
+    let (code_http, health) = get_health(listen);
+    assert_eq!(code_http, 200);
+    assert_eq!(health["ok"], true);
+    assert_eq!(health["status"], "ready");
+    assert_eq!(health["media_actuator"], "loopback");
+    assert_eq!(health["voice_realtime"], true);
+    assert_eq!(health["actions"], json!(voice_action_capabilities()));
+    assert_eq!(health["detail"], Value::Null);
+    assert_eq!(sense.client().health().0, HealthStatus::Ready);
+
+    // A signed Twilio call is admitted through its single-use stream token.
+    let twiml = signed_incoming(listen, "CA900", "+15550101");
+    let start = json!({"event": "start", "start": {
+        "callSid": "CA900", "streamSid": "MZ900",
+        "customParameters": {"OuroToken": twiml_token(&twiml)}
+    }});
+    let mut active = None;
+    let mut media = |frame: &Value| {
+        handle_media_stream_frame(
+            frame,
+            &cfg,
+            sense.pending(),
+            handler,
+            client,
+            &mut active,
+            now_ms(),
+        )
+    };
+    assert!(matches!(media(&start), MediaFrameOutcome::Admitted { .. }));
+    // The host hears that the call connected, so the agent can greet the caller.
+    let Some(Frame::Request { params, .. }) = host.recv_method(method::INBOUND, WAIT) else {
+        panic!("the host must hear the call connect");
+    };
+    assert_eq!(params["content_blocks"][0]["text"], "[call connected]");
+    assert_eq!(params["sender_external_id"], "+15550101");
+    assert_eq!(params["transport_meta"]["dialed_line"], "+15550199");
+    assert_eq!(get_health(listen).1["active_calls"], 1);
+
+    // Synthetic caller speech reaches the model leg byte for byte, in order.
+    let question = voiced_frames(10, 9_000.0);
+    for frame in &question {
+        assert_eq!(media(&media_frame(frame)), MediaFrameOutcome::Noop);
+    }
+    let heard = leg.caller_audio("CA900");
+    assert_eq!(
+        heard.iter().map(|c| c.seq).collect::<Vec<_>>(),
+        (1..=10).collect::<Vec<u64>>()
+    );
+    assert_eq!(
+        heard
+            .iter()
+            .flat_map(|c| c.bytes.clone())
+            .collect::<Vec<u8>>(),
+        question.concat()
+    );
+
+    // The model's transcript of it reaches the host as `sense.inbound` from the caller.
+    let said = json!({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "item-1",
+        "transcript": "What time do you open?"
+    });
+    assert_eq!(
+        handle_realtime_event("CA900", &said, handler, client, now_ms()),
+        RealtimeEventOutcome::TranscriptForwarded("What time do you open?".into())
+    );
+    let Some(Frame::Request { params, .. }) = host.recv_method(method::INBOUND, WAIT) else {
+        panic!("the transcript must reach the host");
+    };
+    assert_eq!(params["conversation_id"], "CA900");
+    assert_eq!(params["sender_external_id"], "+15550101");
+    assert_eq!(
+        params["content_blocks"][0]["text"],
+        "What time do you open?"
+    );
+
+    // The reply plays on the leg exactly as the host sent it.
+    let reply = outbound(&host, "CA900", "speak-1", "We open at nine.");
+    assert!(host.push(method::OUTBOUND, &reply, Some(80)));
+    let receipt = recv_response(&host, 80, WAIT).unwrap();
+    assert_eq!(receipt["external_message_id"], "resp:speak-1");
+    let playing = leg.playing("CA900");
+    assert_eq!(playing.len(), 1);
+    assert_eq!(playing[0].response_id, "resp:speak-1");
+    assert_eq!(playing[0].text, "We open at nine.");
+
+    // The caller talks over it. On the frame that completes 160 ms of speech the reply stops at
+    // once (Realtime `response.cancel` and Twilio `clear`) and the host hears `sense.barge_in`.
+    let interruption = voiced_frames(12, 12_000.0);
+    let mut barged_at = None;
+    for (i, frame) in interruption.iter().enumerate() {
+        match media(&media_frame(frame)) {
+            MediaFrameOutcome::Noop => assert_eq!(leg.playing("CA900").len(), 1),
+            MediaFrameOutcome::BargeIn(cancel) => {
+                assert_eq!(cancel.response_id.as_deref(), Some("resp:speak-1"));
+                assert!(
+                    leg.playing("CA900").is_empty(),
+                    "playback must stop at once"
+                );
+                barged_at = Some(i + 1);
+                break;
+            }
+            other => panic!("unexpected media outcome {other:?}"),
+        }
+    }
+    assert_eq!(barged_at, Some(8));
+    let events = leg.events();
+    assert!(
+        events.iter().any(|e| e == "cancel:CA900:resp:speak-1"),
+        "{events:?}"
+    );
+    assert!(
+        events.iter().any(|e| e == "clear:CA900:MZ900"),
+        "{events:?}"
+    );
+    let Some(Frame::Notification { params, .. }) = host.recv_method(method::BARGE_IN, WAIT) else {
+        panic!("the host must hear the barge-in");
+    };
+    assert_eq!(params["call_id"], "CA900");
+    assert_eq!(params["transport"], TRANSPORT_PSTN);
+    // The interrupting words went on to the model as well.
+    assert_eq!(leg.caller_audio("CA900").len(), 18);
+
+    // The host answers the barge-in by cancelling the turn. That `response.cancel` leaves the
+    // floor with the caller, so a reply sent now is held until their words are transcribed.
+    let cancel = action(
+        &host,
+        "cancel-1",
+        ActionName::ResponseCancel,
+        json!({"call_id": "CA900"}),
+    );
+    assert!(host.push(method::ACTION_REQUEST, &cancel, None));
+    assert_eq!(action_result(&host)["status"], "ok");
+    let early = outbound(&host, "CA900", "speak-2", "Yes, on Sundays too.");
+    assert!(host.push(method::OUTBOUND, &early, Some(81)));
+    let held = recv_response(&host, 81, WAIT).unwrap_err();
+    assert_eq!(held.code, code::RETRYABLE);
+    assert!(
+        held.message.contains("caller_has_floor"),
+        "{}",
+        held.message
+    );
+    assert!(leg.playing("CA900").is_empty());
+
+    let follow_up = json!({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "item-2",
+        "transcript": "Are you open on Sunday?"
+    });
+    assert!(matches!(
+        handle_realtime_event("CA900", &follow_up, handler, client, now_ms()),
+        RealtimeEventOutcome::TranscriptForwarded(_)
+    ));
+    assert!(host.recv_method(method::INBOUND, WAIT).is_some());
+    assert!(host.push(method::OUTBOUND, &early, Some(82)));
+    assert_eq!(
+        recv_response(&host, 82, WAIT).unwrap()["external_message_id"],
+        "resp:speak-2"
+    );
+    let playing = leg.playing("CA900");
+    assert_eq!(playing.len(), 1);
+    assert_eq!(playing[0].text, "Yes, on Sundays too.");
+    let first = recv_repeat(&host, &early, 90);
+
+    // When the reply is done, a leg that fails to play the next one returns that failure, not
+    // a receipt, and frees the floor so the retry plays.
+    let played = json!({"event": "mark", "mark": {"name": "resp:speak-2"}});
+    assert_eq!(
+        media(&played),
+        MediaFrameOutcome::Played {
+            call_id: "CA900".into(),
+            response_id: "resp:speak-2".into()
+        }
+    );
+    leg.fail_next_speech(RpcError::new(
+        code::RETRYABLE,
+        "loopback leg dropped the reply",
+    ));
+    let last = outbound(&host, "CA900", "speak-3", "Anything else?");
+    assert!(host.push(method::OUTBOUND, &last, Some(83)));
+    let failed = recv_response(&host, 83, WAIT).unwrap_err();
+    assert_eq!(failed.code, code::RETRYABLE);
+    assert_eq!(failed.message, "loopback leg dropped the reply");
+    assert!(
+        leg.playback()
+            .iter()
+            .all(|p| p.response_id != "resp:speak-3")
+    );
+    assert!(host.push(method::OUTBOUND, &last, Some(84)));
+    assert_eq!(
+        recv_response(&host, 84, WAIT).unwrap()["external_message_id"],
+        "resp:speak-3"
+    );
+
+    // Ending the call hangs up the leg first, then stops the reply and files the summary.
+    let end = action(
+        &host,
+        "end-1",
+        ActionName::VoiceEndCall,
+        json!({"call_id": "CA900", "reason": "caller_done"}),
+    );
+    let digest = end.digest();
+    assert!(host.push(method::ACTION_REQUEST, &end, None));
+    let grant = ActionAuthorize {
+        meta: host.meta(),
+        request_id: "end-1".into(),
+        decision: Decision::Granted,
+        approval_digest: Some(digest),
+        expires_at: now_ms() + 60_000,
+    };
+    assert!(host.push(method::ACTION_AUTHORIZE, &grant, None));
+    let result = action_result(&host);
+    assert_eq!(result["status"], "ok");
+    assert_eq!(result["result"]["ended"], true);
+    let events = leg.events();
+    let hung_up = events
+        .iter()
+        .position(|e| e == "hangup:CA900:caller_done")
+        .unwrap();
+    let stopped = events
+        .iter()
+        .rposition(|e| e == "cancel:CA900:resp:speak-3")
+        .unwrap();
+    assert!(hung_up < stopped, "{events:?}");
+    assert!(
+        leg.playing("CA900")
+            .iter()
+            .all(|p| p.response_id != "resp:speak-3")
+    );
+    assert_eq!(handler.active_calls(), 0);
+    let summary = handler.take_summaries().pop().unwrap();
+    assert_eq!(summary.caller_utterances, 2);
+    assert_eq!(summary.assistant_utterances, 3);
+
+    // The last turn finishes after hangup, even after the summary was collected.
+    let late = outbound(&host, "CA900", "speak-4", "Goodbye.");
+    assert!(host.push(method::OUTBOUND, &late, Some(85)));
+    let ended = recv_response(&host, 85, WAIT).unwrap_err();
+    assert_eq!(ended.code, code::TERMINAL);
+    assert_eq!(ended.data.unwrap()["reason"], "call_ended");
+    assert!(ended.message.contains("call ended"));
+    // One that did play keeps its receipt, so `call_ended` always means never spoken.
+    assert_eq!(recv_repeat(&host, &early, 91), first);
+    assert_eq!(leg.events(), events);
+
+    let unknown = outbound(&host, "never-registered", "other", "Hello?");
+    assert!(host.push(method::OUTBOUND, &unknown, Some(86)));
+    assert_eq!(recv_response(&host, 86, WAIT).unwrap_err().data, None);
+
+    sense.stop();
+}
+
+#[test]
+fn caller_audio_during_a_realtime_socket_drop_reaches_the_model_in_order_after_reconnect() {
+    let leg = Arc::new(RecordingCallControl::default());
+    let handler = VoiceHandler::new(
+        "https://voice.example.test",
+        BargeInConfig::default(),
+        ReconnectConfig::default(),
+        Arc::clone(&leg) as Arc<dyn CallControlSink>,
+        Arc::new(NullSink),
+        Arc::new(ShutdownSignal::default()),
+    );
+    handler.register_call("CA-DROP", TRANSPORT_PSTN, "+15550101", Some("MZ-DROP"), 0);
+
+    let audio = voiced_frames(30, 2_000.0);
+    for (i, frame) in audio.iter().enumerate() {
+        let now = i as u64 * 20;
+        if i == 10 {
+            assert!(matches!(
+                handler.on_realtime_socket_drop("CA-DROP", now),
+                Some(LinkState::Reconnecting { attempt: 1, .. })
+            ));
+        }
+        if i == 20 {
+            assert_eq!(leg.caller_audio("CA-DROP").len(), 10);
+            assert_eq!(handler.on_realtime_reconnected("CA-DROP"), 10);
+        }
+        assert_eq!(handler.on_inbound_mulaw("CA-DROP", frame, 20, now), None);
+    }
+
+    let heard = leg.caller_audio("CA-DROP");
+    assert_eq!(
+        heard.iter().map(|c| c.seq).collect::<Vec<_>>(),
+        (1..=30).collect::<Vec<u64>>()
+    );
+    assert_eq!(
+        heard
+            .iter()
+            .flat_map(|c| c.bytes.clone())
+            .collect::<Vec<u8>>(),
+        audio.concat()
+    );
+}
