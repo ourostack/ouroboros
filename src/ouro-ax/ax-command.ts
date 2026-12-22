@@ -1008,7 +1008,8 @@ const typeName = (value: unknown) => (Array.isArray(value) ? "array" : typeof va
 
 /**
  * Checks an MCP call's arguments against the command, as the parser checks argv: an unknown property names the nearest,
- * a wrong type or a missing value names it. The fix is the arguments to send instead, as JSON.
+ * a wrong type or a missing value names it. The fix is the arguments to send instead, as JSON, and it keeps the value
+ * sent under an unknown name when one required argument is left out to take it.
  */
 function checkInput(cli: Cli, cmd: CommandDef, raw: unknown, thing: string = cmd.name.replace(/ /g, "_")): Input {
   const schema = inputSchema(cli, cmd);
@@ -1020,7 +1021,9 @@ function checkInput(cli: Cli, cmd: CommandDef, raw: unknown, thing: string = cmd
   };
   for (const key of Object.keys(given)) {
     if (props[key]) continue;
-    const near = didYouMean(key, Object.keys(props));
+    // With no name near it, the value goes to the one required argument left out, so the fix keeps what was sent.
+    const missing = schema.required.filter((name) => name !== WHY_FLAG && !Object.hasOwn(given, name));
+    const near = didYouMean(key, Object.keys(props)) ?? (missing.length === 1 ? missing[0] : null);
     const value = fixed[key];
     delete fixed[key];
     if (near) fixed[near] = value;

@@ -1,10 +1,10 @@
 export { createMcpHandler, mcpTools, PROTOCOL_VERSIONS, serveMcp, toolName };
-export type { McpCall, McpCallResult, McpOptions, McpTool };
+export type { McpCall, McpCallResult, McpOptions, McpTool, McpToolCall };
 
 // The export list comes first because the shadcn CLI drops comments before a file's
 // first statement, which would take the JSDoc below with it.
 
-import { checkInput, checkOwner, checkSwitch, invocation, type Cli, type CommandDef, type Input } from "./ax-command.ts";
+import { checkInput, checkOwner, checkSwitch, exampleArgv, inputSchema, invocation, parse, type Cli, type CommandDef, type Input } from "./ax-command.ts";
 import { DRY_RUN_FLAG, WHY_FLAG, WHY_PLACEHOLDER, effectAnnotations } from "./effects.ts";
 import { didYouMean, errorJson, errorLine, isAxError, type AxError, type AxErrorShape } from "./problem.ts";
 import { commandManifest } from "./help.ts";
@@ -16,9 +16,12 @@ import { isWait, waitText } from "./wait.ts";
  * The same definitions as an MCP server over stdio (newline-delimited JSON-RPC 2.0), with no dependencies: one tool per
  * command, its inputSchema from the definition, calls checked before they run with the fix in the one error shape,
  * effects as tool annotations, and results cut to a size an agent's context can hold.
+ * A fix or a next step a command wrote as a command line reaches the agent as the tool to call and its arguments, since
+ * an agent that has only the server has no command line to run it on.
  * It speaks [MCP 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28), the current revision, where every request carries its version in `_meta` and `server/discover` says what the server supports, and it answers the `initialize` handshake of 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05 for older clients, which one process serves side by side.
  *
  * @claim "the current revision, where every request carries its version" registry/ouro/ax/mcp.test.mts verify:testExists(registry/ouro/ax/mcp.test.mts::2026-07-28: server/discover names the versions, the capabilities and the server, and the results carry resultType, a cache hint and the server's identity)
+ * @claim "reaches the agent as the tool to call and its arguments" registry/ouro/ax/mcp.test.mts verify:testExists(registry/ouro/ax/mcp.test.mts::over MCP a fix and a next step name the tool to call and its arguments, in the text and in the data, and the agent's next call can be that call)
  * @claim "with no dependencies" registry/ouro/ax/mcp.test.mts verify:testExists(registry/ouro/ax/mcp.test.mts::initialize, ping and tools/list: one tool per command, schema and effect annotations from the definition)
  */
 const PROTOCOL_VERSIONS = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"] as const;
@@ -58,6 +61,15 @@ interface McpTool {
   inputSchema: ReturnType<typeof commandManifest>["inputSchema"];
   annotations: { title: string; readOnlyHint: boolean; destructiveHint: boolean; openWorldHint: boolean };
 }
+
+/** A call an agent can make next: the tool's name and the arguments to send. */
+interface McpToolCall {
+  tool: string;
+  arguments: Record<string, unknown>;
+}
+
+const isRecord = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
+const callText = (c: McpToolCall) => `call ${c.tool} with ${JSON.stringify(c.arguments)}`;
 
 /** "draft set" is the tool draft_set; the default command is word-less, so it is the tool itself, named after the tool. */
 const toolName = (cli: Pick<Cli, "name" | "defaultCommand">, cmd: CommandDef) => (cmd === cli.defaultCommand ? cli.name : cmd.name.replace(/ /g, "_"));
@@ -122,9 +134,53 @@ function createMcpHandler(options: McpOptions): (message: unknown) => Promise<Re
     queue = next.catch(() => undefined);
     return next;
   };
-  const toolError = (shape: AxErrorShape) => ({ content: [{ type: "text", text: errorLine(cli.name, shape) }], structuredContent: errorJson(shape), isError: true });
+  /** A command line of this tool as the call that does the same; null for anything else, which is left as it was written. */
+  const callOf = (command: string): McpToolCall | null => {
+    if (command.trim().split(/\s+/)[0] !== cli.name) return null;
+    try {
+      const parsed = parse(cli, exampleArgv(cli.name, command)!);
+      if (parsed.kind !== "run") return null;
+      const tool = toolName(cli, parsed.command);
+      if (byName.get(tool) !== parsed.command) return null;
+      // In the order the tool's schema lists them.
+      const props = inputSchema(cli, parsed.command).properties;
+      return { tool, arguments: Object.fromEntries(Object.keys(props).filter((key) => Object.hasOwn(parsed.input, key)).map((key) => [key, parsed.input[key]])) };
+    } catch {
+      return null;
+    }
+  };
+  /** Rewrites a command line in the data's next steps or its fix as a call, and collects the text swaps that make its text say the same. */
+  const asCalls = (data: unknown, swaps: [string, string][]): unknown => {
+    if (!isRecord(data)) return data;
+    const step = (s: unknown): unknown => {
+      const call = isRecord(s) && typeof s["command"] === "string" ? callOf(s["command"]) : null;
+      if (!call) return s;
+      swaps.push([(s as { command: string }).command, callText(call)]);
+      return { ...(s as object), command: callText(call), call };
+    };
+    const out = { ...data };
+    if (Array.isArray(out["next"])) out["next"] = out["next"].map(step);
+    if (isRecord(out["resume"])) out["resume"] = step(out["resume"]);
+    if (isRecord(out["human"])) out["human"] = { ...out["human"], resume: step(out["human"]["resume"]) };
+    if (isRecord(out["error"])) out["error"] = errorAsCall(out["error"] as unknown as AxErrorShape, swaps);
+    return out;
+  };
+  const errorAsCall = <T extends Pick<AxErrorShape, "fix">>(shape: T, swaps: [string, string][] = []): T & { call?: McpToolCall } => {
+    const call = shape.fix === null ? null : callOf(shape.fix);
+    if (!call) return shape;
+    const fix = shape.fix!;
+    swaps.push([fix, callText(call)]);
+    const message = (shape as { message?: unknown }).message;
+    return { ...shape, fix: callText(call), call, ...(typeof message === "string" ? { message: message.replaceAll(fix, callText(call)) } : {}) };
+  };
+  // The longest command first, so one that begins another is not swapped inside it.
+  const swapped = (text: string, swaps: [string, string][]) => [...swaps].sort((a, b) => b[0].length - a[0].length).reduce((t, [from, to]) => t.replaceAll(from, to), text);
+  const toolError = (written: AxErrorShape) => {
+    const { call, ...shape } = errorAsCall(written);
+    return { content: [{ type: "text", text: errorLine(cli.name, shape) }], structuredContent: { error: { ...errorJson(shape).error, ...(call ? { call } : {}) } }, isError: true };
+  };
   const serverInfo = { name: cli.name, version: options.version ?? "0.0.0" };
-  const instructions = [...cli.about, `Tools under "${cli.headings.private}" touch only the person's own space; tools under "${cli.headings.others}" reach other people and need "${WHY_FLAG}". Every error has a fix: the arguments to send instead.`].join(" ");
+  const instructions = [...cli.about, `Tools under "${cli.headings.private}" touch only the person's own space; tools under "${cli.headings.others}" reach other people and need "${WHY_FLAG}". Every error has a fix: the arguments to send instead, or the tool to call with its arguments. A next step is a call too.`].join(" ");
   // A client that opened with initialize is an older one: its later requests carry no _meta.
   let initialized = false;
   const inFlight = new Map<unknown, { cancelled: boolean }>();
@@ -157,10 +213,11 @@ function createMcpHandler(options: McpOptions): (message: unknown) => Promise<Re
     }
     if (!result) return null;
     if (!result.ok) return toolError(result.error);
-    const data = result.data;
+    const swaps: [string, string][] = [];
+    const data = asCalls(result.data, swaps);
     // An outcome that refused or failed is a tool error an agent repairs from, with the outcome as its data.
     const outcomeError = isOutcome(data) && (data.state === "refused" || data.state === "failed");
-    const whole = result.text ?? (isOutcome(data) ? outcomeText(data, cli.name) : isWait(data) ? waitText(data) : JSON.stringify(data));
+    const whole = swapped(result.text ?? (isOutcome(data) ? outcomeText(data, cli.name) : isWait(data) ? waitText(data) : JSON.stringify(data)), swaps);
     const cut = truncate(whole, maxChars, "call again asking for less, such as a smaller limit");
     const structured = !cut.truncated && data !== null && typeof data === "object" && !Array.isArray(data);
     return { content: [{ type: "text", text: cut.text }], ...(structured ? { structuredContent: data } : {}), isError: outcomeError };
