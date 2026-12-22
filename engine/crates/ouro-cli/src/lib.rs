@@ -592,7 +592,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "memory search",
         aliases: &[],
-        summary: "Search what the agent remembers as its recall_memory tool does: FTS5 BM25 plus recency, cited, secrets redacted",
+        summary: "Search what the agent remembers as its recall_memory tool does: newest first, older entries marked, cited, secrets redacted",
         effect: AxEffect::Private,
         read_only: true,
         protocol: false,

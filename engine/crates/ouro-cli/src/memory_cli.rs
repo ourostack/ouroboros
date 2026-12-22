@@ -288,7 +288,11 @@ fn hit_lines(hit: &Value, with_snippet: bool) -> Vec<String> {
             format!(", to {}", ids.join(", "))
         })
         .unwrap_or_default();
-    let mut lines = vec![format!("  {cite} {title}{due}{to}")];
+    let newer = hit["newer_entry"]
+        .as_str()
+        .map(|day| format!(" (newer entry: {day})"))
+        .unwrap_or_default();
+    let mut lines = vec![format!("  {cite} {title}{due}{to}{newer}")];
     let snippet = clip(hit["snippet"].as_str().unwrap_or_default(), LINE_CHARS);
     if with_snippet && !snippet.is_empty() && snippet != title {
         lines.push(format!("      {snippet}"));
@@ -359,7 +363,10 @@ pub(crate) fn search(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
         };
         lines.push(format!("{summary}; {widen}"));
     } else {
-        lines.push(format!("{summary}, most relevant first:"));
+        lines.push(format!(
+            "{summary}, {}:",
+            reply["order"].as_str().unwrap_or_default()
+        ));
         for hit in &hits {
             lines.extend(hit_lines(hit, true));
         }

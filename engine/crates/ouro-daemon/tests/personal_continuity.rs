@@ -631,7 +631,7 @@ fn episodes_are_recalled_on_request_with_provenance_and_never_injected() {
         json!({"query": "kayak", "friend": "Jordan"}),
     );
     assert_eq!(hit_cites(&by_words), vec![kayak.clone()]);
-    assert_eq!(by_words["order"], "relevance");
+    assert_eq!(by_words["order"], "newest first");
     assert_eq!(by_words["hits"][0]["when"], "2026-11-02");
     assert!(
         by_words["hits"][0]["snippet"]

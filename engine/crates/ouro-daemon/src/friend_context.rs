@@ -990,6 +990,7 @@ mod tests {
             due_at_ms: None,
             friend_ids: Vec::new(),
             people: Vec::new(),
+            newer_entry: None,
         };
         assert_eq!(cite(&hit), "[obligation:o-1 status=waiting_for_merge]");
         let note = MemoryHit {

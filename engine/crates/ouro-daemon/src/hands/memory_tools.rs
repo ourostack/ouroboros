@@ -257,6 +257,9 @@ impl MemoryTools {
         if hit.updated_at_ms > 0 {
             obj.insert("when".into(), json!(day_from_ms(hit.updated_at_ms)));
         }
+        if let Some(day) = &hit.newer_entry {
+            obj.insert("newer_entry".into(), json!(day));
+        }
         obj.insert("updated_at_ms".into(), json!(hit.updated_at_ms));
         obj.insert("score".into(), json!(hit.score));
         if let Some(status) = &hit.status {
@@ -346,10 +349,10 @@ impl MemoryTools {
         if !filters.is_empty() {
             payload.insert("filters".into(), Value::Object(filters));
         }
-        let order = if query.is_some() {
-            "relevance"
-        } else {
+        let order = if hits.is_sorted_by(|a, b| a.updated_at_ms >= b.updated_at_ms) {
             "newest first"
+        } else {
+            "most relevant first"
         };
         payload.insert("order".into(), json!(order));
         payload.insert("hit_count".into(), json!(hits.len()));
@@ -574,13 +577,13 @@ impl ToolExecutor for MemoryTools {
         vec![
             ToolDescriptor::new(
                 "recall_memory",
-                "Search what I remember: continuity records, diary entries, friend notes and friend profiles. Each hit is cited like `[obligation:<id> status=pending]`, with its status and due date. With `query` it ranks by relevance plus recency; without one it lists newest first. Filters: `kinds`, `status` (`open`, `closed` or an exact status), `friend` (an id, a handle or a unique name), and `since`/`until` dates. Read-only, redacts secrets, and needs Friend or Family trust.",
+                "Search what I remember: continuity records, diary, friend notes and friend profiles. For how something stands now (an app, a pull request, a release), check its live source, such as App Store Connect, `gh` or CI; this is history. Hits come newest first, cited like `[obligation:<id> status=pending]`; one marked `newer_entry: <date>` may be out of date. If nothing has every word of `query`, close matches come most relevant first. Filter by `kinds`, `status`, `friend`, `since` and `until`. Read-only, redacts secrets, and needs Friend or Family trust.",
                 json!({
                     "type": "object",
                     "properties": {
                         "query": {
                             "type": "string",
-                            "description": "Words to search for, ranked by relevance; leave it out to list newest first."
+                            "description": "Words to search for; leave it out to list everything newest first."
                         },
                         "kinds": {
                             "type": "array",
@@ -682,6 +685,7 @@ mod tests {
             due_at_ms: None,
             friend_ids: Vec::new(),
             people: Vec::new(),
+            newer_entry: None,
         };
         assert!(StatusFilter::parse("open").accepts(&hit(Some("pending"), Some(true))));
         assert!(!StatusFilter::parse("Open").accepts(&hit(Some("fulfilled"), Some(false))));

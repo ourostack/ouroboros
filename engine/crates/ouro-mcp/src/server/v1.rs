@@ -270,7 +270,7 @@ fn v1_tools() -> Vec<ToolSpec> {
         spec(
             "search_facts",
             "Pick this to look up what the agent wrote down about a term; an empty result means nothing written, not that it doesn't know.",
-            "Read-only fact search. Returns matching Desk record diary lines without running an agent turn or treating missing matches as absence of agent belief.",
+            "Read-only fact search. Returns matching Desk record diary lines, newest first and dated, without running an agent turn or treating missing matches as absence of agent belief.",
             json!({"query": text("Search term to look for in agent facts")}),
             &["query"],
         )

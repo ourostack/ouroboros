@@ -740,7 +740,8 @@ impl V1Driver for V1Link {
                 .map(|l| format!(":{l}"))
                 .unwrap_or_default();
             lines.push(format!(
-                "[{source}{at}] {}",
+                "[{source}{at} {}] {}",
+                m["date"].as_str().unwrap_or_default(),
                 one_line(m["snippet"].as_str().unwrap_or_default(), 240)
             ));
         }
@@ -1086,7 +1087,7 @@ mod tests {
         let found = link.search_facts("line 1").unwrap();
         assert!(found.text.starts_with("Found 4 matches"), "{}", found.text);
         assert!(
-            found.text.contains("[desk/diary/days.md:1] line 1"),
+            found.text.contains("[desk/diary/days.md:1 20"),
             "{}",
             found.text
         );
