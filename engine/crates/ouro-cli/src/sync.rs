@@ -513,9 +513,12 @@ fn cycle(root: &Path, to: &Settings, stopped: &AtomicBool) -> Result<Value, Stri
         stopped,
         email: None,
     };
-    // A work remote may refuse commits under another address than the repository's own.
+    // A work remote may refuse a commit under an address it doesn't know. With none set for this
+    // repository, the last one the remote took is right.
+    let last = format!("refs/remotes/{remote}/{branch}");
     repo.email = Some(
         repo.git(&["config", "--local", "--get", "user.email"])
+            .or_else(|_| repo.git(&["log", "-1", "--format=%ae", &last, "--"]))
             .unwrap_or_else(|_| format!("{}@ouro.local", to.agent)),
     );
     clear_dead_lock(root);
@@ -781,6 +784,18 @@ mod tests {
         fn line(&self) -> (bool, String, Option<String>) {
             says(&report(&self.bundle(), SystemClock.now_ms()).unwrap())
         }
+    }
+
+    #[test]
+    fn commits_carry_the_repositorys_address_or_the_last_one_the_remote_took() {
+        let w = World::new();
+        let last = "git -C remote.git log -1 --format='%an %ae' main";
+        w.sh("echo hi > twin.ouro/diary.md");
+        assert!(w.sync());
+        assert_eq!(w.sh(last), "twin o@x");
+        w.sh("cd twin.ouro && git config user.email set@here && echo more > diary.md");
+        assert!(w.sync());
+        assert_eq!(w.sh(last), "twin set@here");
     }
 
     #[test]
