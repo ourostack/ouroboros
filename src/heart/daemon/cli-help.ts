@@ -369,7 +369,7 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
     description: "Create, replace, recover, unlock, inspect, and populate the agent credential vault",
     usage: "ouro vault <create|replace|recover|unlock|status|config|item|ops> [--agent <name>]",
     example: "ouro vault status",
-    subcommands: ["create", "replace", "recover", "unlock", "status", "config set", "config status", "vault item set", "vault item status", "vault item list", "vault ops porkbun set", "vault ops porkbun status"],
+    subcommands: ["create", "replace", "recover", "unlock", "status", "config set", "config status", "vault copies-key", "vault item set", "vault item status", "vault item list", "vault ops porkbun set", "vault ops porkbun status"],
   },
   thoughts: {
     category: "Internal",
@@ -692,6 +692,11 @@ const SUBCOMMAND_HELP: Record<string, CommandHelp> = {
     description: "List runtime configuration keys stored in the agent credential vault",
     usage: "ouro vault config status [--agent <name>] [--scope agent|machine|all]",
     example: "ouro vault config status --scope all",
+  },
+  "vault copies-key": {
+    description: "Put the key an agent's copies share in place on this machine, from the agent's vault. The first copy's key goes into the vault. The v2 daemon runs this itself when it starts. --new replaces a leaked key. Secret values are not printed.",
+    usage: "ouro vault copies-key [--agent <name>] [--new]",
+    example: "ouro vault copies-key --agent <agent>",
   },
   "vault item set": {
     description: "Store an ordinary vault item / credential with no assumed use. Prompts for hidden secret fields, stores optional public fields and notes, and secret values are not printed.",

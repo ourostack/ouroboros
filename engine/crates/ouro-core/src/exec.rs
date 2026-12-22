@@ -12,6 +12,9 @@ use std::time::{Duration, Instant};
 struct TurnSignals {
     cancelled: AtomicBool,
     steering: Mutex<Vec<String>>,
+    beats: AtomicU64,
+    /// The limit of each tool call under way that can say nothing for long, by its number.
+    limits: Mutex<Vec<(u64, Duration)>>,
     parent: Option<Arc<TurnSignals>>,
 }
 
@@ -55,9 +58,8 @@ impl CancelToken {
     /// without cancelling `self`.
     pub fn child(&self) -> Self {
         Self(Arc::new(TurnSignals {
-            cancelled: AtomicBool::new(false),
-            steering: Mutex::new(Vec::new()),
             parent: Some(Arc::clone(&self.0)),
+            ..TurnSignals::default()
         }))
     }
 
@@ -67,6 +69,37 @@ impl CancelToken {
 
     pub fn is_cancelled(&self) -> bool {
         self.0.is_cancelled()
+    }
+
+    /// Marks progress: the turn loop beats as each tool call starts and ends, and whatever sees
+    /// a long call get on (a shell's output, a sub-agent's steps, the model's stream) beats too.
+    pub fn beat(&self) {
+        self.0.root().beats.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// How many times the turn has beaten. A count that stands still is a turn that does too.
+    pub fn beats(&self) -> u64 {
+        self.0.root().beats.load(Ordering::SeqCst)
+    }
+
+    /// Says that the tool call now starting may be silent for up to `limit`, after which it ends
+    /// by itself. In force until the returned value is dropped.
+    pub fn within(&self, limit: Duration) -> Within {
+        let root = self.0.root();
+        let call = root.beats.fetch_add(1, Ordering::SeqCst) + 1;
+        lock_limits(root).push((call, limit));
+        Within(self.clone(), call)
+    }
+
+    /// How far the turn is.
+    pub fn progress(&self) -> Progress {
+        let limits = lock_limits(self.0.root());
+        let longest = limits.iter().max_by_key(|(_, limit)| *limit);
+        Progress {
+            beats: self.beats(),
+            call: longest.map_or(0, |(call, _)| *call),
+            limit: longest.map_or(Duration::ZERO, |(_, limit)| *limit),
+        }
     }
 
     /// Queues guidance for the running turn. Blank text is ignored.
@@ -94,6 +127,31 @@ impl CancelToken {
             .steering
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+fn lock_limits(root: &TurnSignals) -> MutexGuard<'_, Vec<(u64, Duration)>> {
+    root.limits.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// How far a running turn is ([`CancelToken::progress`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Progress {
+    pub beats: u64,
+    /// The number of the tool call under way with the longest limit, 0 with none. No two calls
+    /// of a turn share one.
+    pub call: u64,
+    /// That call's own limit, counted from its start.
+    pub limit: Duration,
+}
+
+/// A tool call that keeps to a limit ([`CancelToken::within`]).
+#[must_use]
+pub struct Within(CancelToken, u64);
+
+impl Drop for Within {
+    fn drop(&mut self) {
+        lock_limits(self.0.0.root()).retain(|(call, _)| *call != self.1);
     }
 }
 
@@ -669,6 +727,11 @@ pub trait SubagentSpawner: Send + Sync {
     -> Result<SubagentHandle, SpawnError>;
     fn status(&self, handle: &SubagentHandle) -> Option<SubagentResult>;
     fn cancel(&self, handle: &SubagentHandle) -> bool;
+
+    /// How often the sub-agent has shown progress ([`CancelToken::beats`]).
+    fn beats(&self, _handle: &SubagentHandle) -> u64 {
+        0
+    }
 
     /// Where the sub-agent stands. Spawners that track issued ids override this to report
     /// `Unknown`; the default can only tell finished from not finished.

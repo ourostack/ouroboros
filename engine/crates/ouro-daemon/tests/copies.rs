@@ -5,7 +5,8 @@
 
 use ouro_arc::{ArcStore, ScheduledTask};
 use ouro_core::{
-    CancelToken, Clock, ManualClock, ModelError, ModelExecutor, ModelRequest, ModelStream,
+    CancelToken, Clock, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
+    ModelStream, StopReason,
 };
 use ouro_daemon::heart::copies::{Copies, Here, Place, report};
 use ouro_daemon::{
@@ -20,11 +21,12 @@ use ouro_sense_sdk::{
     Capabilities, ClientConfig, ContentBlock, DeliveryReceipt, InboundParams, OutboundParams,
     RpcError, SenseClient, SenseHandler,
 };
-use serde_json::json;
-use std::path::Path;
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 const SECOND: u64 = 1_000;
@@ -46,6 +48,7 @@ struct Model {
     asked: Mutex<Vec<String>>,
     /// The next call on any copy hangs while this is set, and takes it.
     hang: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    shell: Arc<Mutex<Option<Value>>>,
 }
 
 impl ModelExecutor for Model {
@@ -54,11 +57,19 @@ impl ModelExecutor for Model {
         request: &ModelRequest,
         cancel: &CancelToken,
     ) -> Result<ModelStream, ModelError> {
-        let asked = request.messages.last().map(|m| m.text());
+        let asked = request.messages.last().map(|m| format!("{:?}", m.content));
         self.asked.lock().unwrap().push(asked.unwrap_or_default());
         let hang = self.hang.lock().unwrap().take();
         while hang.as_ref().is_some_and(|h| h.load(SeqCst)) {
             std::thread::sleep(Duration::from_millis(10));
+        }
+        if let Some(call) = self.shell.lock().unwrap().take() {
+            let call = ouro_core::ContentBlock::tool_use("call-1", "shell", call);
+            let events = [
+                ModelEvent::Block(call),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ];
+            return Ok(Box::new(events.into_iter().map(Ok)));
         }
         SyntheticModel.complete(request, cancel)
     }
@@ -103,12 +114,17 @@ struct World {
     clock: Arc<ManualClock>,
     chat: Chat,
     hang: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    /// The shell call the next model call on any copy makes; it takes it.
+    shell: Arc<Mutex<Option<Value>>>,
+    /// What the copies' schedulers still do.
+    ticks: Mutex<Vec<JoinHandle<()>>>,
+    vault: Option<(PathBuf, Vec<String>)>,
 }
 
 struct Copy {
     machine: &'static str,
     copies: Arc<Copies>,
-    scheduler: BackgroundScheduler,
+    scheduler: Arc<BackgroundScheduler>,
     model: Arc<Model>,
     store: ArcStore,
     host: Host,
@@ -124,6 +140,9 @@ impl World {
             clock: Arc::new(ManualClock::new(T0)),
             chat: Arc::default(),
             hang: Arc::default(),
+            shell: Arc::default(),
+            ticks: Mutex::default(),
+            vault: None,
         };
         std::fs::create_dir(world.dir.path().join("remote.git")).unwrap();
         git(
@@ -181,16 +200,18 @@ impl World {
         let model = Arc::new(Model {
             asked: Mutex::default(),
             hang: Arc::clone(&self.hang),
+            shell: Arc::clone(&self.shell),
         });
         let executor: Arc<dyn ModelExecutor> = model.clone();
         let host =
             build_sense_host(daemon.clone(), executor.clone(), LaneName::Outward, vec![]).unwrap();
-        let seen = host.clone();
+        let (seen, asked) = (host.clone(), Arc::downgrade(&daemon));
         let place = Place {
             bundle: root.clone(),
             remote: "origin".into(),
             machine: machine.into(),
             name: machine.into(),
+            vault: self.vault.clone(),
         };
         let store = daemon.arc_store().unwrap();
         let copies = Arc::new(Copies::new(
@@ -199,7 +220,7 @@ impl World {
             clock,
             Box::new(move || {
                 let on = seen.is_connected("imessage");
-                let mut here = Here::of(&seen);
+                let mut here = Here::of(&asked.upgrade().unwrap(), Some(&seen));
                 here.senses = on.then(|| "imessage".to_string()).into_iter().collect();
                 here
             }),
@@ -222,7 +243,11 @@ impl World {
         Copy {
             machine,
             copies,
-            scheduler: BackgroundScheduler::new(daemon, executor, SchedulerConfig::default()),
+            scheduler: Arc::new(BackgroundScheduler::new(
+                daemon,
+                executor,
+                SchedulerConfig::default(),
+            )),
             model,
             store,
             host,
@@ -259,6 +284,45 @@ impl World {
         let hangs = Arc::new(AtomicBool::new(true));
         *self.hang.lock().unwrap() = Some(Arc::clone(&hangs));
         hangs
+    }
+
+    /// Lets both copies' notes go on while their schedulers work, for up to `steps` of 15 s, half
+    /// a second each here. How long after the first run of `what` a second began, if one did.
+    fn taken_over_after(&self, a: &Copy, b: &Copy, what: &str, steps: usize) -> Option<u64> {
+        let mut began = None;
+        let ticking = [a, b].map(|c| (c, Arc::new(AtomicBool::new(false))));
+        // Counted from the first run.
+        let mut left = steps;
+        while left > 0 {
+            self.clock.advance(15 * SECOND);
+            for (copy, busy) in &ticking {
+                copy.copies.beat();
+                if !busy.swap(true, SeqCst) {
+                    let (scheduler, busy) = (Arc::clone(&copy.scheduler), Arc::clone(busy));
+                    self.ticks.lock().unwrap().push(std::thread::spawn(move || {
+                        scheduler.tick();
+                        busy.store(false, SeqCst);
+                    }));
+                }
+            }
+            std::thread::sleep(Duration::from_millis(500));
+            match total(&[a, b], what) {
+                0 => {}
+                1 => {
+                    began.get_or_insert(self.clock.now_ms());
+                    left -= 1;
+                }
+                _ => return began.map(|at| self.clock.now_ms() - at),
+            }
+        }
+        None
+    }
+
+    /// Waits for the schedulers to end what they do.
+    fn settled(&self) {
+        for tick in std::mem::take(&mut *self.ticks.lock().unwrap()) {
+            tick.join().unwrap();
+        }
     }
 
     /// Like [`Self::pass`], slowly enough for the hosts' own threads to keep up.
@@ -407,33 +471,72 @@ fn a_run_whose_trail_stands_still_is_taken_over_though_its_copy_beats_on() {
     a.remind("bins", w.clock.now_ms() + 2 * MINUTE);
     w.pass(MINUTE, &[&a, &b]);
     let hangs = w.hang_next();
-    let ticking = [AtomicBool::new(false), AtomicBool::new(false)];
-    std::thread::scope(|s| {
-        let mut began = None;
-        for _ in 0..60 {
-            w.clock.advance(15 * SECOND);
-            for (copy, busy) in [&a, &b].into_iter().zip(&ticking) {
-                copy.copies.beat();
-                if !busy.swap(true, SeqCst) {
-                    s.spawn(move || {
-                        copy.scheduler.tick();
-                        busy.store(false, SeqCst);
-                    });
-                }
-            }
-            std::thread::sleep(Duration::from_millis(500));
-            let runs = total(&[&a, &b], "remember bins");
-            if runs == 1 {
-                began.get_or_insert(w.clock.now_ms());
-            } else if runs == 2 {
-                break;
-            }
-        }
-        hangs.store(false, SeqCst);
-        let took = w.clock.now_ms() - began.expect("the first run");
-        assert!((3 * MINUTE..=4 * MINUTE).contains(&took), "{took}");
-    });
+    let took = w.taken_over_after(&a, &b, "remember bins", 60);
+    hangs.store(false, SeqCst);
+    let took = took.expect("the other copy ran it");
+    assert!((3 * MINUTE..=4 * MINUTE).contains(&took), "{took}");
+    w.settled();
     assert_eq!((a.asked("remember bins"), b.asked("remember bins")), (1, 1));
+}
+
+/// Says nothing until [`go`].
+#[cfg(unix)]
+const UNTIL_GO: &str = "while [ ! -e go ]; do sleep 0.2; done; echo built";
+
+#[cfg(unix)]
+fn go(w: &World) {
+    for machine in ["mini", "studio"] {
+        std::fs::write(w.root(machine).join("go"), "").unwrap();
+    }
+}
+
+/// Two copies, one of them inside a task whose shell command runs `script` with a limit of
+/// `limit`.
+#[cfg(unix)]
+fn in_a_shell_call(script: &str, limit: u64) -> (World, Copy, Copy) {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    w.pass(5 * MINUTE, &[&a, &b]);
+    a.remind("bins", w.clock.now_ms() + 2 * MINUTE);
+    w.pass(MINUTE, &[&a, &b]);
+    let call = json!({"command": script, "timeout_ms": limit});
+    *w.shell.lock().unwrap() = Some(call);
+    (w, a, b)
+}
+
+#[test]
+#[cfg(unix)]
+fn a_tool_that_says_nothing_for_five_minutes_is_left_to_finish() {
+    let (w, a, b) = in_a_shell_call(UNTIL_GO, 10 * MINUTE);
+    assert_eq!(w.taken_over_after(&a, &b, "remember bins", 20), None);
+    assert_eq!(total(&[&a, &b], "built"), 0, "the command still runs");
+    go(&w);
+    w.settled();
+    w.pass(5 * MINUTE, &[&a, &b]);
+    assert_eq!(total(&[&a, &b], "remember bins"), 1);
+    assert_eq!(total(&[&a, &b], "built"), 1);
+}
+
+#[test]
+#[cfg(unix)]
+fn a_silent_tool_past_its_own_limit_is_taken_over_however_often_its_copy_speaks() {
+    // 4 minutes pass in seconds for the copies here, so the command overstays them.
+    let (w, a, b) = in_a_shell_call(UNTIL_GO, 4 * MINUTE);
+    let took = w.taken_over_after(&a, &b, "remember bins", 60);
+    let took = took.expect("the other copy ran it");
+    go(&w);
+    w.settled();
+    assert!((7 * MINUTE..=8 * MINUTE).contains(&took), "{took}");
+}
+
+#[test]
+#[cfg(unix)]
+fn a_tool_whose_output_grows_is_left_to_finish_past_its_limit() {
+    let script = "while [ ! -e go ]; do echo .; sleep 0.2; done";
+    let (w, a, b) = in_a_shell_call(script, MINUTE);
+    assert_eq!(w.taken_over_after(&a, &b, "remember bins", 32), None);
+    go(&w);
+    w.settled();
 }
 
 #[test]
@@ -608,4 +711,67 @@ fn a_run_cut_off_here_and_finished_by_another_copy_is_not_gone_on_with() {
 
     w.pass(MINUTE, &[&a, &b]);
     assert_eq!(cut_off(), None);
+}
+
+/// A made-up agent's vault, and an `ouro` that treats it as `ouro vault copies-key` does.
+#[cfg(unix)]
+fn vault(w: &World) -> (PathBuf, Vec<String>) {
+    let script = r#"
+cd "$0" && [ ! -e locked ] || exit 1
+echo asked >> asked
+[ -e vault ] || cat "$1/state/copies.key" > vault 2>/dev/null || head -c 32 /dev/urandom | base64 > vault
+cat vault > "$1/state/copies.key""#;
+    let dir = w.dir.path().join("vault");
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir = dir.to_str().unwrap().to_string();
+    ("sh".into(), vec!["-c".into(), script.into(), dir])
+}
+
+/// Starts `machine` with its bundle as the vault command's last word.
+#[cfg(unix)]
+fn start_with_vault(w: &mut World, machine: &'static str) -> Copy {
+    let (sh, mut args) = vault(w);
+    args.push(w.root(machine).to_str().unwrap().into());
+    w.vault = Some((sh, args));
+    w.start(machine)
+}
+
+#[test]
+#[cfg(unix)]
+fn a_new_copy_gets_the_key_from_the_vault_before_it_does_anything() {
+    let mut w = World::new();
+    for machine in ["mini", "studio"] {
+        std::fs::remove_file(w.root(machine).join("state/copies.key")).unwrap();
+    }
+    let a = start_with_vault(&mut w, "mini");
+    w.pass(4 * MINUTE, &[&a]);
+    assert_eq!(total(&[&a], "Take the pulse"), 1);
+    let b = start_with_vault(&mut w, "studio");
+    w.pass(10 * MINUTE, &[&a, &b]);
+    assert_eq!(total(&[&a, &b], "Take the pulse"), 1);
+    assert!(!a.copies.alone() && !b.copies.alone());
+    let asked = std::fs::read_to_string(w.dir.path().join("vault/asked")).unwrap();
+    assert_eq!(asked.lines().count(), 2, "once for each start");
+}
+
+#[test]
+#[cfg(unix)]
+fn a_vault_out_of_reach_at_first_is_asked_again_and_its_key_wins() {
+    let mut w = World::new();
+    // Notes are dated by git, so this test runs at the real time.
+    w.clock = Arc::new(ManualClock::new(
+        std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64,
+    ));
+    let own = format!("{}=", "B".repeat(43));
+    std::fs::write(w.root("studio").join("state/copies.key"), own).unwrap();
+    let a = start_with_vault(&mut w, "mini");
+    w.pass(2 * MINUTE, &[&a]);
+    let locked = w.dir.path().join("vault/locked");
+    std::fs::write(&locked, "").unwrap();
+    let b = start_with_vault(&mut w, "studio");
+    w.pass(2 * MINUTE, &[&a, &b]);
+    assert!(b.copies.alone(), "it can't read the other's note");
+    std::fs::remove_file(&locked).unwrap();
+    w.pass(17 * MINUTE, &[&a, &b]);
+    assert!(!a.copies.alone() && !b.copies.alone());
 }

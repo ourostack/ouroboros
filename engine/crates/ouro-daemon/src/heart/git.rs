@@ -6,6 +6,26 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+/// The address to commit under in the bundle's repository, which `git` runs in. A work remote may
+/// refuse one it doesn't know. With none set for the repository, one the remote already took is
+/// right, from the commits `taken` names: this agent's, or else the last.
+pub fn address(
+    git: impl Fn(&[&str]) -> Result<String, String>,
+    agent: &str,
+    taken: &str,
+) -> String {
+    let mine = format!("--author=^{agent} <");
+    let known: [&[&str]; 3] = [
+        &["config", "--local", "--get", "user.email"],
+        &["log", "-1", "--format=%ae", &mine, taken, "--"],
+        &["log", "-1", "--format=%ae", taken, "--"],
+    ];
+    known
+        .iter()
+        .find_map(|args| git(args).ok().filter(|email| !email.trim().is_empty()))
+        .map_or_else(|| format!("{agent}@ouro.local"), |e| e.trim().to_string())
+}
+
 /// Runs `command` for at most `limit` and returns its stdout, or what went wrong. It ends early
 /// once `stop` is set, and is asked to end before it is killed, so git can take its locks away.
 pub fn run_until(

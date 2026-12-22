@@ -48,7 +48,11 @@ pub struct Detached {
     pub container: Option<ContainerHandle>,
 }
 
-fn capture(mut stream: impl Read + Send + 'static, cap: usize) -> JoinHandle<Vec<u8>> {
+fn capture(
+    mut stream: impl Read + Send + 'static,
+    cap: usize,
+    turn: CancelToken,
+) -> JoinHandle<Vec<u8>> {
     std::thread::spawn(move || {
         let mut kept = Vec::new();
         let mut buf = [0u8; 8192];
@@ -56,6 +60,7 @@ fn capture(mut stream: impl Read + Send + 'static, cap: usize) -> JoinHandle<Vec
             match stream.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
+                    turn.beat();
                     // Keep draining past the cap so the child never blocks on a full pipe.
                     let room = cap.saturating_sub(kept.len());
                     kept.extend_from_slice(&buf[..n.min(room)]);
@@ -118,12 +123,14 @@ pub fn run(
     let out = child
         .stdout
         .take()
-        .map(|s| capture(s, limits.max_capture_bytes));
+        .map(|s| capture(s, limits.max_capture_bytes, cancel.clone()));
     let err = child
         .stderr
         .take()
-        .map(|s| capture(s, limits.max_capture_bytes));
-    let deadline = Instant::now() + Duration::from_millis(limits.timeout_ms);
+        .map(|s| capture(s, limits.max_capture_bytes, cancel.clone()));
+    let limit = Duration::from_millis(limits.timeout_ms);
+    let _within = cancel.within(limit);
+    let deadline = Instant::now() + limit;
     let (mut timed_out, mut cancelled) = (false, false);
     let status = loop {
         match child.try_wait() {

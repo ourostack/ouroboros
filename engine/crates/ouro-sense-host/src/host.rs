@@ -38,7 +38,7 @@ use ouro_arc::{
     SideEffectStatus, SideEffectWithPayloadOutcome, StoredSideEffectPayload, TurnRecovery,
     TurnStart, TurnStatus,
 };
-use ouro_core::exec::{CancelToken, Clock, Trust};
+use ouro_core::exec::{CancelToken, Clock, Progress, Trust};
 use ouro_core::message::{request_pointer, stored_item};
 use ouro_core::policy::ApprovalStage;
 use ouro_core::redact::SecretRedactor;
@@ -687,12 +687,17 @@ impl Host {
             .is_some_and(|l| l.is_open())
     }
 
-    /// The session of each turn under way, by the key of the message it answers.
-    pub fn running_sessions(&self) -> HashMap<String, String> {
+    /// The session of each turn under way and how far it is, by the key of the message it
+    /// answers.
+    pub fn running_sessions(&self) -> HashMap<String, (String, Progress)> {
         let convs = lock(&self.inner.convs);
         let turns = convs.values().map(|c| &c.turn);
         turns
-            .map(|t| (t.key.clone(), t.session_id.clone()))
+            .map(|t| {
+                let progress = t.mailbox.as_ref().map(|m| m.token.progress());
+                let at = (t.session_id.clone(), progress.unwrap_or_default());
+                (t.key.clone(), at)
+            })
             .collect()
     }
 

@@ -6157,7 +6157,10 @@ fn execute_group(
                         .map(|c| c.action_key(&member.call.name, &member.call.input)),
                     ..base.clone()
                 };
-                Ok(Some(tools.execute_cancellable(&member.call, &ctx, cancel)))
+                cancel.beat();
+                let out = tools.execute_cancellable(&member.call, &ctx, cancel);
+                cancel.beat();
+                Ok(Some(out))
             }
         }
     };

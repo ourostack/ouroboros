@@ -2074,6 +2074,10 @@ impl SubagentSpawner for DaemonSubagentSpawner {
         self.children.cancel(&handle.id, self.conversation())
     }
 
+    fn beats(&self, handle: &SubagentHandle) -> u64 {
+        self.children.beats(&handle.id, self.conversation())
+    }
+
     fn state(&self, handle: &SubagentHandle) -> SubagentState {
         self.children.state(&handle.id, self.conversation())
     }

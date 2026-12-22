@@ -1233,6 +1233,46 @@ fn subagent_wait_blocks_until_the_child_reports() {
 }
 
 #[test]
+fn a_wait_names_its_limit_once_and_grows_with_the_childs_steps() {
+    let held = Arc::new(Held::default());
+    let lab = Arc::new(Lab::new(CancelToken::new()));
+    let spawner = Arc::new(LoopSubagentSpawner::new(runtime(held.clone(), lab.clone())));
+    let tools = SubagentTools::new(lab, spawner.clone());
+    let id = json_of(&tool(&tools, "subagent_spawn", json!({"task": "hold"})))["id"].clone();
+    let turn = CancelToken::new();
+    std::thread::scope(|s| {
+        let wait = ToolCall {
+            id: "w".into(),
+            name: "subagent_wait".into(),
+            input: json!({"id": id, "timeout_ms": 400_000}),
+        };
+        let (tools, inner) = (&tools, turn.child());
+        s.spawn(move || tools.execute_cancellable(&wait, &parent(), &inner));
+        let until = Instant::now() + Duration::from_secs(10);
+        while turn.progress().call == 0 {
+            assert!(Instant::now() < until);
+            std::thread::yield_now();
+        }
+        let waiting = turn.progress();
+        assert_eq!(waiting.limit, Duration::from_secs(400));
+        // A longer call beside it counts while it lasts.
+        let longer = turn.within(Duration::from_secs(500));
+        assert_ne!(turn.progress().call, waiting.call);
+        drop(longer);
+        assert_eq!(turn.progress().call, waiting.call);
+        let before = turn.beats();
+        let handle = SubagentHandle {
+            id: id.as_str().unwrap().into(),
+        };
+        let steps = spawner.beats(&handle);
+        held.release();
+        spawner.wait(&handle).unwrap();
+        assert!(spawner.beats(&handle) >= steps && turn.beats() >= before);
+    });
+    assert_eq!(turn.progress().call, 0, "the wait is over");
+}
+
+#[test]
 fn subagent_wait_returns_early_when_the_parent_turn_is_steered_or_cancelled() {
     let held = Arc::new(Held::default());
     let lab = Arc::new(Lab::new(CancelToken::new()));
