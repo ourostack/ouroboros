@@ -58,11 +58,6 @@ describe("butler-ship pure logic", () => {
     expect(imageFromConfig("sha256:abc")).toBeUndefined()
   })
 
-  it("reads a rollback the host lock kept from running as failed, not refused", async () => {
-    const { classifyLog } = await lib()
-    expect(classifyLog("  gate failed: case x\n\nROLLBACK FAILED: the host lock is held by eval opus (on sanctuary) until 2026-11-23T13:00:00.000Z, so the rollback did not run.\n")).toEqual({ terminal: "failed" })
-  })
-
   it("classifies terminal lines from real logs", async () => {
     const { classifyLog } = await lib()
     expect(classifyLog(fixture("butler-upgrade-868-gate-fail.log"))).toEqual({ terminal: "rolled_back" })
@@ -115,7 +110,8 @@ describe("butler-ship pure logic", () => {
 
 const V = "0.1.0-alpha.870"
 const SHA = "abc123"
-const TOKEN = "f".repeat(32)
+const LIVE = "ghcr.io/ourostack/ouroboros-butler:0.1.0-alpha.868"
+const state = (...lines: string[]) => ok(`${[...lines, "@@END"].join("\n")}\n`)
 
 type Script = { gh?: (a: string[]) => Res; ssh?: (cmd: string, n: number) => Res; npm?: (a: string[]) => Res }
 
@@ -141,12 +137,10 @@ async function harness(script: Script = {}, opts: Record<string, unknown> = {}, 
       calls.push(`ssh ${cmd}`)
       sshN += 1
       if (script.ssh) { const r = script.ssh(cmd, sshN); if (r) return r }
-      if (cmd.includes("ouro-host-lock.mjs acquire")) return ok(`@@LOCK acquired ${TOKEN}\n`)
-      if (cmd.includes("ouro-host-lock.mjs release")) return ok("@@LOCK released\n")
+      if (cmd.includes("@@LIVE")) return state(`@@LIVE:${LIVE} running/healthy`)
       if (cmd.includes("@@CUTOVER")) return ok("@@CUTOVER:0\n")
       if (cmd.includes("name=^ouro-eval-")) return ok()
       if (cmd.includes("manifest inspect")) return ok()
-      if (cmd.includes("docker inspect")) return ok("ghcr.io/ourostack/ouroboros-butler:0.1.0-alpha.868\n")
       if (cmd.includes(" preflight ")) return ok("PREFLIGHT GREEN — run `upgrade` (detached).\n")
       if (cmd.includes("cat /var/log")) return ok(`${fixture("butler-upgrade-870-gate-pass.log")}\n@@RUNNING:0\n`)
       if (cmd.endsWith(" verify")) return ok(fixture("butler-verify-868.log"))
@@ -159,7 +153,6 @@ async function harness(script: Script = {}, opts: Record<string, unknown> = {}, 
     },
     scp: async (l: string, h: string, r: string) => { scp.push(`${path.basename(l)}->${h}:${r}`); return ok() },
     writeTemp: (name: string, content: string) => `/tmp/${name}:${content}`.split(":")[0],
-    hostLockScript: () => "LOCK SCRIPT",
     sleep: async (ms: number) => { clock += ms },
     now: () => clock,
     log: (l: string) => out.push(l),
@@ -173,14 +166,13 @@ describe("butler-ship orchestrator", () => {
     const h = await harness()
     const r = await h.run()
     expect(r.exitCode).toBe(0)
-    expect(r.result).toMatchObject({ version: V, result: "kept", log: `/var/log/ouro-upgrade-${V}.log` })
-    expect(h.scp).toEqual(["ouro-host-lock.mjs->sanctuary:/tmp/ouro-host-lock.mjs", "sanctuary-butler-upgrade.mjs->sanctuary:/tmp/butler-upgrade.mjs", "sanctuary-replay-gate.mjs->sanctuary:/tmp/sanctuary-replay-gate.mjs"])
-    expect(h.calls.some((c) => c.includes(".bak-0.1.0-alpha.868"))).toBe(true)
+    expect(r.result).toMatchObject({ version: V, result: "kept", log: expect.stringMatching(new RegExp(`^/var/log/ouro-upgrade-${V}\\.\\d+\\.log$`)) })
+    expect(h.calls).toContain(`ssh mkdir -p /tmp/ouro-ship-${V}/`)
+    expect(h.scp).toEqual(["sanctuary-butler-upgrade.mjs", "sanctuary-replay-gate.mjs"].map((name) => `${name}->sanctuary:/tmp/ouro-ship-${V}/${name}`))
     expect(h.calls.some((c) => c.includes("contents/deploy/unraid/sanctuary-butler-upgrade.mjs?ref=abc123"))).toBe(true)
     const start = h.calls.find((c) => c.includes("butler-upgrade.mjs upgrade"))!
-    expect(start).toContain(`upgrade ${V} > /var/log/ouro-upgrade-${V}.log`)
+    expect(start).toContain(`/tmp/ouro-ship-${V}/sanctuary-butler-upgrade.mjs upgrade ${V} > /var/log/ouro-upgrade-${V}.`)
     expect(start).not.toContain("--no-gate")
-    expect(h.calls.some((c) => c.includes("pgrep -f '[b]utler-upgrade.mjs upgrade'"))).toBe(true)
     expect(h.out.some((l) => l.startsWith('{"id":"books-up"'))).toBe(true)
     expect(h.out.at(-1)).toContain('"result":"kept"')
   })
@@ -191,7 +183,7 @@ describe("butler-ship orchestrator", () => {
     expect(a.calls.find((c) => c.includes("setsid nohup"))).toContain("upgrade 0.1.0-alpha.870 --no-gate >")
     const b = await harness({}, { plant: "books-up" })
     await b.run()
-    expect(b.calls.find((c) => c.includes("butler-upgrade.mjs upgrade"))).toContain("--plant books-up")
+    expect(b.calls.find((c) => c.includes("butler-upgrade.mjs upgrade "))).toContain("--plant books-up")
   })
 
   it("reports a rollback with exit 1", async () => {
@@ -202,66 +194,88 @@ describe("butler-ship orchestrator", () => {
     expect(r.result.summary.failed).toEqual(["books-up"])
   })
 
-  // The host lock keeps a ship and an eval run apart on the Butler's host (#1760): ship takes it before it changes
-  // anything, hands its token to the upgrade (which checks it again before any rollback), and frees it once nothing of
-  // its own can still be running.
-  it("takes the host lock before it changes anything, gives the upgrade its token, and frees it at the end", async () => {
-    const h = await harness()
-    await h.run()
-    const at = (match: string) => h.calls.findIndex((c) => c.includes(match))
-    const acquire = h.calls[at("ouro-host-lock.mjs acquire")]!
-    expect(acquire).toBe(`ssh /usr/local/bin/node /tmp/ouro-host-lock.mjs acquire --holder 'butler:ship ${V}' --ttl 14400 --wait 0`)
-    expect(at("ouro-host-lock.mjs acquire")).toBeLessThan(at("cp -p"))
-    expect(h.calls[at("butler-upgrade.mjs upgrade")]).toContain(`OURO_HOST_LOCK_TOKEN=${TOKEN} `)
-    expect(h.calls.at(-1)).toBe(`ssh /usr/local/bin/node /tmp/ouro-host-lock.mjs release --token ${TOKEN}`)
-    expect(at("ouro-host-lock.mjs release")).toBeGreaterThan(at(" verify"))
-    expect(h.calls.filter((c) => c.includes("ouro-host-lock.mjs release"))).toHaveLength(1)
-    expect(h.out.at(-1)).toContain('"result":"kept"')
+  // Nothing is reserved on the host: each ship reads what runs there, keyed by the release its log is named after.
+  const UPGRADE_LOG = `/var/log/ouro-upgrade-${V}.17.log`
+  const BASELINE_LOG = `/var/log/ouro-baseline-${V}.17.log`
+  const IMAGE = `ghcr.io/ourostack/ouroboros-butler:${V}`
+  const before = `@@LIVE:${LIVE} running/healthy`
+  const journal = (version: string) => `@@JOURNAL:${JSON.stringify({ from: { imageReference: LIVE }, to: { imageReference: `ghcr.io/ourostack/ouroboros-butler:${version}` } })}`
+  const started = (calls: string[]) => calls.filter((c) => c.includes("setsid"))
+  /** Answers each look at the host in turn, repeating the last. */
+  const hostSays = (...answers: Res[]) => {
+    let n = 0
+    return { ssh: (cmd: string) => (cmd.includes("@@LIVE") ? answers[Math.min(n++, answers.length - 1)]! : (undefined as unknown as Res)) }
+  }
+
+  it("ships a release that is already live by verifying it only, so a second ship changes nothing", async () => {
+    for (const lines of [[], [`@@PINNED:${IMAGE}`, "@@JOURNAL:"]]) {
+      const h = await harness(hostSays(state(`@@LIVE:${IMAGE} running/healthy`, ...lines)))
+      expect(await h.run()).toMatchObject({ exitCode: 0, result: { result: "kept", log: null, cases: [], baseline: { skipped: "already live" } } })
+      expect(started(h.calls)).toEqual([])
+      expect(h.scp).toEqual([])
+      expect(h.calls.at(-1)).toBe("ssh /usr/local/bin/node /mnt/user/appdata/ouro-authority/package/deploy/unraid/sanctuary-butler-upgrade.mjs verify")
+    }
+    const planted = await harness(hostSays(state(`@@LIVE:${IMAGE} running/healthy`)), { plant: "books-up" })
+    await expect(planted.run()).rejects.toThrow(/already live, so a planted failure has nothing to roll back/)
   })
 
-  it("waits while an eval run holds the host lock, then ships", async () => {
-    let tries = 0
-    const h = await harness({ ssh: (cmd) => {
-      if (!cmd.includes("ouro-host-lock.mjs acquire")) return undefined as unknown as Res
-      tries += 1
-      return tries < 3 ? { code: 3, stdout: "@@LOCK held eval c17 replay (pid 9 on sanctuary) until 2026-11-23T18:00:00.000Z\n", stderr: "" } : ok(`@@LOCK acquired ${TOKEN}\n`)
-    } }, {}, { poll: 10 })
-    expect((await h.run()).result.result).toBe("kept")
-    expect(tries).toBe(3)
-    expect(h.out.filter((l) => l.includes("waiting: the host lock is held by eval c17 replay (pid 9 on sanctuary) until 2026-11-23T18:00:00.000Z"))).toHaveLength(1)
+  it("finishes an upgrade of this release that died partway, without a preflight or a baseline", async () => {
+    const dead = [
+      state(`@@LIVE:${IMAGE} running/healthy`, journal(V)), // held for its gate
+      state("@@LIVE:", journal(V)), // between the two containers
+      state(`@@LIVE:${IMAGE} running/healthy`, `@@PINNED:${LIVE}`, "@@JOURNAL:"), // committed, its template not pinned
+    ]
+    for (const answer of dead) {
+      const h = await harness(hostSays(answer))
+      expect((await h.run()).result).toMatchObject({ result: "kept", baseline: { skipped: "finishing an earlier upgrade" } })
+      expect(started(h.calls)).toHaveLength(1)
+      expect(started(h.calls)[0]).toContain(`sanctuary-butler-upgrade.mjs upgrade ${V} >`)
+      expect(started(h.calls)[0]).not.toContain("OURO_REPLAY_BASELINE")
+      expect(h.calls.some((c) => c.includes(" preflight "))).toBe(false)
+    }
   })
 
-  it("keeps waiting through a busy guard on the host lock", async () => {
-    let tries = 0
-    const h = await harness({ ssh: (cmd) => {
-      if (!cmd.includes("ouro-host-lock.mjs acquire")) return undefined as unknown as Res
-      tries += 1
-      return tries < 2 ? nok("Error: the host lock's guard /var/lock/ouro-host.d.guard is busy", 1) : ok(`@@LOCK acquired ${TOKEN}\n`)
-    } }, {}, { poll: 10 })
-    expect((await h.run()).result.result).toBe("kept")
-    expect(tries).toBe(2)
+  it("follows an earlier ship of the same release that is still upgrading, by the log it writes", async () => {
+    // Its upgrade and that upgrade's gate; a process that ended between the two looks has no log.
+    const h = await harness(hostSays(state(before, "@@RUNNING:6:", `@@RUNNING:7:${UPGRADE_LOG}`, `@@RUNNING:8:${UPGRADE_LOG}`)))
+    expect((await h.run()).result).toMatchObject({ result: "kept", log: UPGRADE_LOG, baseline: { skipped: "an earlier ship ran it" } })
+    expect(started(h.calls)).toEqual([])
+    expect(h.scp).toEqual([])
+    expect(h.calls.some((c) => c.includes(`cat ${UPGRADE_LOG} `) && c.includes(`[ "$(readlink /proc/$p/fd/1)" = ${UPGRADE_LOG} ]`))).toBe(true)
   })
 
-  it("changes nothing when the host lock stays held past its wait, or cannot be taken", async () => {
-    const held = await harness({ ssh: (cmd) => (cmd.includes("ouro-host-lock.mjs acquire") ? { code: 3, stdout: "@@LOCK held eval gpt (pid 9 on sanctuary) until T\n", stderr: "" } : (undefined as unknown as Res)) }, {}, { poll: 10, lock: 25 })
-    await expect(held.run()).rejects.toThrow(/the host lock is held by eval gpt \(pid 9 on sanctuary\) until T, so nothing was changed\. Ship .+ again once it is released or expires\./)
-    expect(held.calls.some((c) => c.includes("cp -p") || c.includes("setsid") || c.includes("release"))).toBe(false)
-    expect(held.scp).toEqual(["ouro-host-lock.mjs->sanctuary:/tmp/ouro-host-lock.mjs"])
-    const broken = await harness({ ssh: (cmd) => (cmd.includes("ouro-host-lock.mjs acquire") ? nok("node: not found", 127) : (undefined as unknown as Res)) })
-    await expect(broken.run()).rejects.toThrow(/taking the host lock failed \(exit 127\): node: not found/)
+  it("follows an earlier ship's baseline, then upgrades with its results", async () => {
+    const h = await harness(hostSays(state(before, `@@RUNNING:9:${BASELINE_LOG}`), state(before)))
+    expect((await h.run()).result).toMatchObject({ result: "kept", baseline: { log: BASELINE_LOG } })
+    expect(started(h.calls)).toHaveLength(1)
+    expect(started(h.calls)[0]).toContain(`OURO_REPLAY_BASELINE=${BASELINE_LOG} setsid`)
   })
 
-  it("frees the host lock when it stops before anything was started", async () => {
-    const red = await harness({ ssh: (cmd) => (cmd.includes(" preflight ") ? ok("PREFLIGHT RED\n") : (undefined as unknown as Res)) })
-    await expect(red.run()).rejects.toThrow(/preflight is not green/)
-    expect(red.calls.at(-1)).toBe(`ssh /usr/local/bin/node /tmp/ouro-host-lock.mjs release --token ${TOKEN}`)
+  it("looks again before the baseline and before the upgrade, and joins what another ship did meanwhile", async () => {
+    const theirBaseline = await harness(hostSays(state(before), state(before, `@@RUNNING:9:${BASELINE_LOG}`), state(before)))
+    await theirBaseline.run()
+    expect(started(theirBaseline.calls).filter((c) => c.includes("replay-gate.mjs run"))).toEqual([])
+    const theirUpgrade = await harness(hostSays(state(before), state(before), state(before, `@@RUNNING:7:${UPGRADE_LOG}`)))
+    expect((await theirUpgrade.run()).result).toMatchObject({ result: "kept", log: UPGRADE_LOG })
+    expect(started(theirUpgrade.calls).some((c) => c.includes(`upgrade ${V}`))).toBe(false)
+    const liveNow = await harness(hostSays(state(before), state(before), state(`@@LIVE:${IMAGE} running/healthy`)))
+    expect((await liveNow.run()).result).toMatchObject({ result: "kept", log: null })
   })
 
-  it("keeps the host lock when the upgrade or the baseline may still be running, and says until when", async () => {
-    const slow = await harness({ ssh: (cmd) => (cmd.includes("cat /var/log") ? ok("== upgrade\n@@RUNNING:1\n") : (undefined as unknown as Res)) }, {}, { poll: 10, upgrade: 25 })
-    await expect(slow.run()).rejects.toThrow(/timed out following/)
-    expect(slow.calls.some((c) => c.includes("ouro-host-lock.mjs release"))).toBe(false)
-    expect(slow.out.some((l) => l.includes("the host lock stays with what this ship started: a running upgrade holds it until it exits, and otherwise it expires 4 hours after it was taken"))).toBe(true)
+  it("changes nothing while another release or a hand-run gate is at work or unfinished, or when the host can't be read", async () => {
+    // alpha.87 is a prefix of this release's number, not this release.
+    for (const log of ["/var/log/ouro-upgrade-0.1.0-alpha.87.17.log", "/dev/pts/0"]) {
+      const h = await harness(hostSays(state(before, `@@RUNNING:7:${log}`)))
+      await expect(h.run()).rejects.toThrow(`sanctuary is busy with another upgrade or gate (pid 7, writing ${log}); nothing was changed`)
+      expect(started(h.calls)).toEqual([])
+    }
+    const pending = await harness(hostSays(state(before, journal("0.1.0-alpha.869"))))
+    await expect(pending.run()).rejects.toThrow(/an upgrade to 0\.1\.0-alpha\.869 stopped partway on sanctuary; nothing was changed\. Ship 0\.1\.0-alpha\.869 again/)
+    for (const bad of [nok("ssh down", 255), ok("@@LIVE:")]) {
+      const h = await harness(hostSays(bad))
+      await expect(h.run()).rejects.toThrow(/couldn't read what sanctuary is running/)
+      expect(h.scp).toEqual([])
+    }
   })
 
   it("streams new case lines across polls and waits while running", async () => {
@@ -283,7 +297,7 @@ describe("butler-ship orchestrator", () => {
       if (!cmd.includes("cat /var/log")) return undefined as unknown as Res
       polls += 1
       return polls < 3 ? ok(`${mid}\n@@RUNNING:1\n`) : ok(`${fixture("butler-upgrade-failed-rolled-back.log")}\n@@RUNNING:0\n`)
-    } })
+    } }, { noBaseline: true })
     const r = await h.run()
     expect(polls).toBe(3)
     expect(r.result.result).toBe("rolled_back")
@@ -324,17 +338,21 @@ describe("butler-ship orchestrator", () => {
 
   it("fails closed when the log cannot be read or never finishes", async () => {
     const bad = await harness({ ssh: (cmd) => (cmd.includes("cat /var/log") ? nok("ssh down", 255) : (undefined as unknown as Res)) })
-    await expect(bad.run()).rejects.toThrow(/could not read the upgrade log/)
+    await expect(bad.run()).rejects.toThrow(/could not read \/var\/log\/ouro-baseline-.+ on the host \(exit 255\)/)
     const slow = await harness({ ssh: (cmd) => (cmd.includes("cat /var/log") ? ok("== upgrade\n@@RUNNING:1\n") : (undefined as unknown as Res)) }, {}, { poll: 10, upgrade: 25 })
     await expect(slow.run()).rejects.toThrow(/timed out following/)
   })
 
   it("dry run runs only the read-only steps", async () => {
+    const live = await harness(hostSays(state(`@@LIVE:${IMAGE} running/healthy`)), { dryRun: true })
+    await live.run()
+    expect(live.calls.some((c) => c.includes(" preflight "))).toBe(false)
     const h = await harness({}, { dryRun: true })
     const r = await h.run()
+    expect(h.calls).toContain(`ssh /usr/local/bin/node /mnt/user/appdata/ouro-authority/package/deploy/unraid/sanctuary-butler-upgrade.mjs preflight ${V}`)
     expect(r).toEqual({ dryRun: true, exitCode: 0 })
     expect(h.scp).toEqual([])
-    expect(h.calls.some((c) => c.includes("setsid") || c.includes("cp -p") || c.includes("ouro-host-lock"))).toBe(false)
+    expect(h.calls.some((c) => c.includes("setsid") || c.includes("mkdir"))).toBe(false)
   })
 
   it("falls back to package.json: the oldest commit of the newest run carrying the version", async () => {
@@ -503,15 +521,9 @@ describe("butler-ship orchestrator", () => {
     await expect(t.run()).rejects.toThrow(/timed out waiting for ghcr.io/)
   })
 
-  it("falls back to a generic backup suffix when the running image is unknown", async () => {
-    const h = await harness({ ssh: (cmd) => (cmd.includes("docker inspect") ? nok("none") : (undefined as unknown as Res)) })
-    await h.run()
-    expect(h.calls.some((c) => c.includes(".bak-previous"))).toBe(true)
-  })
-
-  it("fails closed on backup, fetch and copy errors", async () => {
-    const a = await harness({ ssh: (cmd) => (cmd.includes("cp -p") ? nok("ro fs") : (undefined as unknown as Res)) })
-    await expect(a.run()).rejects.toThrow(/backing up host scripts failed/)
+  it("fails closed on folder, fetch and copy errors", async () => {
+    const a = await harness({ ssh: (cmd) => (cmd.includes("mkdir") ? nok("ro fs") : (undefined as unknown as Res)) })
+    await expect(a.run()).rejects.toThrow(/making the release's script folder failed/)
     const b = await harness({ gh: (a2) => (a2.includes("Accept: application/vnd.github.raw") ? nok("404") : (undefined as unknown as Res)) })
     await expect(b.run()).rejects.toThrow(/fetching deploy\/unraid\/sanctuary-butler-upgrade.mjs at abc123 failed/)
   })
@@ -565,7 +577,7 @@ describe("butler-ship live baseline (2026-10-25: live 911 failed its own gate)",
   const kept = upgradeLog([line("chef-question", "pass"), line("failure-report", "failing-on-live-too"), line("stall-kept", "pass"), line("request-status", "pass"), "FAILING ON LIVE TOO (does not block; the live version fails these as well): failure-report"], "GATE PASS")
   const rolled = upgradeLog([line("chef-question", "fail"), line("failure-report", "failing-on-live-too")], "GATE FAIL — ROLLED BACK to ghcr.io/ourostack/ouroboros-butler:0.1.0-alpha.911")
   const withBaseline = (upgrade: string, live = liveLog, polls = { n: 0 }) => ({ ssh: (cmd: string) => {
-    if (cmd.includes("sanctuary-replay-gate.mjs run")) return ok("@@PID:4242\n")
+    if (cmd.includes("sanctuary-replay-gate.mjs run")) return ok("started\n")
     if (cmd.includes("cat /var/log/ouro-baseline-")) { polls.n += 1; return ok(`${live}\n@@RUNNING:${polls.n < 2 ? 1 : 0}\n`) }
     if (cmd.includes("cat /var/log/ouro-upgrade-")) return ok(`${upgrade}\n@@RUNNING:0\n`)
     return undefined as unknown as Res
@@ -593,16 +605,15 @@ describe("butler-ship live baseline (2026-10-25: live 911 failed its own gate)",
     const r = await h.run()
     expect(r.exitCode).toBe(0)
     const live = h.calls.find((c) => c.includes("sanctuary-replay-gate.mjs run"))!
-    expect(live).toBe(`ssh : > /var/log/ouro-baseline-${V}.log; setsid nohup timeout -s KILL 5700 /usr/local/bin/node /tmp/sanctuary-replay-gate.mjs run > /var/log/ouro-baseline-${V}.log 2>&1 < /dev/null & echo "@@PID:$!"`)
-    expect(h.calls.some((c) => c.includes("kill -0 4242"))).toBe(true)
+    expect(live).toBe(`ssh setsid nohup timeout -s KILL 5700 /usr/local/bin/node /tmp/ouro-ship-${V}/sanctuary-replay-gate.mjs run > ${r.result.baseline.log} 2>&1 < /dev/null & echo started`)
     const upgrade = h.calls.findIndex((c) => c.includes("butler-upgrade.mjs upgrade"))
-    expect(h.calls[upgrade]).toContain(`OURO_REPLAY_BASELINE=/var/log/ouro-baseline-${V}.log setsid nohup /usr/local/bin/node /tmp/butler-upgrade.mjs upgrade ${V} >`)
+    expect(h.calls[upgrade]).toContain(`OURO_REPLAY_BASELINE=${r.result.baseline.log} setsid nohup /usr/local/bin/node /tmp/ouro-ship-${V}/sanctuary-butler-upgrade.mjs upgrade ${V} >`)
     expect(upgrade).toBeGreaterThan(h.calls.map((c, i) => (c.includes("cat /var/log/ouro-baseline-") ? i : -1)).pop()!)
     expect(h.out.filter((l) => l.startsWith('  live {"id":"failure-report"'))).toHaveLength(1)
     expect(h.out.some((l) => l.includes("1 of 3 cases fail on the live version too"))).toBe(true)
     expect(h.out.some((l) => l.startsWith("FAILING ON LIVE TOO"))).toBe(true)
     expect(h.out.some((l) => /^ {2}failure-report\s+fail\s+failing-on-live-too\s+FAILING ON LIVE TOO \(does not block\)$/.test(l))).toBe(true)
-    expect(r.result.baseline).toEqual({ log: `/var/log/ouro-baseline-${V}.log`, summary: { ok: false, passed: 1, skipped: 1, failed: ["failure-report"] }, cases: [{ id: "chef-question", status: "pass" }, { id: "failure-report", status: "fail" }, { id: "stall-kept", status: "skipped" }] })
+    expect(r.result.baseline).toEqual({ log: expect.stringContaining(`/var/log/ouro-baseline-${V}.`), summary: { ok: false, passed: 1, skipped: 1, failed: ["failure-report"] }, cases: [{ id: "chef-question", status: "pass" }, { id: "failure-report", status: "fail" }, { id: "stall-kept", status: "skipped" }] })
     expect(r.result.comparison).toEqual([
       { id: "chef-question", live: "pass", candidate: "pass", verdict: "pass" },
       { id: "failure-report", live: "fail", candidate: "failing-on-live-too", verdict: "failing on live too" },
@@ -626,18 +637,18 @@ describe("butler-ship live baseline (2026-10-25: live 911 failed its own gate)",
     const r = await empty.run()
     expect(empty.calls.find((c) => c.includes("butler-upgrade.mjs upgrade"))).not.toContain("OURO_REPLAY_BASELINE")
     expect(empty.out.some((l) => l.includes("WARN no live baseline (the live run wrote no case results") && l.includes("every gate failure will block"))).toBe(true)
-    expect(r.result.baseline).toEqual({ skipped: `the live run wrote no case results to /var/log/ouro-baseline-${V}.log` })
+    expect(r.result.baseline).toEqual({ skipped: expect.stringContaining(`the live run wrote no case results to /var/log/ouro-baseline-${V}.`) })
     expect(r.result).not.toHaveProperty("comparison")
     const unstarted = await harness({ ssh: (cmd) => (cmd.includes("sanctuary-replay-gate.mjs run") ? nok("no timeout binary", 127) : (undefined as unknown as Res)) })
     expect((await unstarted.run()).result.baseline).toEqual({ skipped: "the live run did not start (exit 127)" })
   })
 
   it("never starts the upgrade beside a live run it cannot see the end of", async () => {
-    const blind = await harness({ ssh: (cmd) => (cmd.includes("sanctuary-replay-gate.mjs run") ? ok("@@PID:7\n") : cmd.includes("cat /var/log/ouro-baseline-") ? nok("ssh down", 255) : (undefined as unknown as Res)) })
-    await expect(blind.run()).rejects.toThrow(/could not read the live baseline log .* nothing was upgraded/)
+    const blind = await harness({ ssh: (cmd) => (cmd.includes("sanctuary-replay-gate.mjs run") ? ok("started\n") : cmd.includes("cat /var/log/ouro-baseline-") ? nok("ssh down", 255) : (undefined as unknown as Res)) })
+    await expect(blind.run()).rejects.toThrow(/could not read \/var\/log\/ouro-baseline-.* may still be running/)
     expect(blind.calls.some((c) => c.includes("butler-upgrade.mjs upgrade"))).toBe(false)
-    const slow = await harness({ ssh: (cmd) => (cmd.includes("sanctuary-replay-gate.mjs run") ? ok("@@PID:7\n") : cmd.includes("cat /var/log/ouro-baseline-") ? ok("@@RUNNING:1\n") : (undefined as unknown as Res)) }, {}, { poll: 10, baseline: 25 })
-    await expect(slow.run()).rejects.toThrow(/timed out following the live baseline .*\(pid 7\)/)
+    const slow = await harness({ ssh: (cmd) => (cmd.includes("sanctuary-replay-gate.mjs run") ? ok("started\n") : cmd.includes("cat /var/log/ouro-baseline-") ? ok("@@RUNNING:1\n") : (undefined as unknown as Res)) }, {}, { poll: 10, baseline: 25 })
+    await expect(slow.run()).rejects.toThrow(/timed out following \/var\/log\/ouro-baseline-/)
     expect(slow.calls.some((c) => c.includes("butler-upgrade.mjs upgrade"))).toBe(false)
   })
 
@@ -699,7 +710,7 @@ describe("butler-ship CLI", () => {
     const { main } = await cli()
     const dry = await main(["0.1.0-alpha.870", "--dry-run"], {}, baseDeps({
       gh: async (a: string[]) => (a[0] === "api" ? ok(JSON.stringify([{ sha: "s", commit: { message: "x (0.1.0-alpha.870)" } }])) : ok(JSON.stringify([{ status: "completed", conclusion: "success" }]))),
-      ssh: async (_h: string, cmd: string) => (cmd.includes("preflight") ? ok("PREFLIGHT GREEN\n") : cmd.includes("@@CUTOVER") ? ok("@@CUTOVER:0\n") : ok()),
+      ssh: async (_h: string, cmd: string) => (cmd.includes("preflight") ? ok("PREFLIGHT GREEN\n") : cmd.includes("@@CUTOVER") ? ok("@@CUTOVER:0\n") : cmd.includes("@@LIVE") ? state(`@@LIVE:${LIVE} running/healthy`) : ok()),
     }))
     expect(dry).toBe(0)
   })
