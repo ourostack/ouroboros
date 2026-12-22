@@ -13,7 +13,8 @@ use sense_a2a::crypto::A2AIdentity;
 use sense_a2a::keystore::{
     A2AKeyStore, DelegatedCommandScope, FileKeyStore, KeyCustody, KeyStoreError, KeychainKind,
     KeychainTool, MemoryKeyStore, NEVER_DELEGABLE_VERBS, OsKeychainKeyStore, ToolOutput,
-    VaultBackend, VaultKeyStore, choose_store, load_or_mint_seed, open_identity,
+    VaultBackend, VaultKeyStore, canonical_store, choose_store, keep_off_keychain,
+    load_or_mint_seed, open_identity,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -31,6 +32,61 @@ const SECURITY: &str = "/usr/bin/security";
 
 fn did(seed: &[u8; 32]) -> String {
     A2AIdentity::from_seed(Zeroizing::new(*seed)).did
+}
+
+#[cfg(unix)]
+#[test]
+fn adopted_identity_ignores_a_restored_old_keychain_and_never_remints() {
+    let home = tempfile::tempdir().unwrap();
+    let login = MemoryKeyStore::new();
+    let id = "slugger";
+    login.store_seed(id, &SEED).unwrap();
+    let expected = did(&SEED);
+
+    assert!(keep_off_keychain(home.path(), &login, id, &did(&OTHER)).is_err());
+    assert!(canonical_store(home.path(), id).unwrap().is_none());
+    assert_eq!(
+        open_identity(&login, id, None).unwrap().identity.did,
+        expected
+    );
+
+    let files = keep_off_keychain(home.path(), &login, id, &expected).unwrap();
+    let path = files.key_file(id).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        open_identity(&login, id, None).unwrap().identity.did,
+        expected
+    );
+    assert!(
+        canonical_store(home.path(), "other-agent")
+            .unwrap()
+            .is_none()
+    );
+
+    login.delete_seed(id).unwrap();
+    login.store_seed(id, &OTHER).unwrap();
+    assert!(keep_off_keychain(home.path(), &login, id, &did(&OTHER)).is_err());
+    keep_off_keychain(home.path(), &login, id, &expected).unwrap();
+    let reopened = canonical_store(home.path(), id).unwrap().unwrap();
+    let opened = open_identity(&reopened, id, None).unwrap();
+    assert!(!opened.created);
+    assert_eq!(opened.identity.did, expected);
+    assert_eq!(
+        open_identity(&login, id, None).unwrap().identity.did,
+        did(&OTHER)
+    );
+
+    std::fs::write(&path, "corrupt").unwrap();
+    assert!(open_identity(&reopened, id, None).is_err());
+    std::fs::remove_file(&path).unwrap();
+    let reopened = canonical_store(home.path(), id).unwrap().unwrap();
+    let err = open_identity(&reopened, id, None).unwrap_err().to_string();
+    assert!(err.contains("restore the canonical A2A key"), "{err}");
+    assert!(!path.exists());
 }
 
 fn b64url(seed: &[u8; 32]) -> String {

@@ -2,8 +2,7 @@
 //!
 //! A 32-byte Ed25519 seed is only ever kept by an [`A2AKeyStore`]: the OS keychain
 //! ([`OsKeychainKeyStore`]), an unlocked agent vault ([`VaultKeyStore`]), process memory
-//! ([`MemoryKeyStore`]), or, only when the operator passes `--plaintext-key-dir` on a machine
-//! with no OS keychain, a file only this OS user can read ([`FileKeyStore`]).
+//! ([`MemoryKeyStore`]), or a private file ([`FileKeyStore`]) explicitly selected by the operator.
 //!
 //! - [`choose_store`] applies that rule. It never falls back from a keychain that exists but
 //!   fails, because a fresh store would make a new key and change the identity's DID.
@@ -273,6 +272,90 @@ pub fn choose_store(
     }
 }
 
+/// A separate directory records the custody decision even if the key file is lost.
+fn canonical_dir(home: &Path, id: &str) -> Result<PathBuf, KeyStoreError> {
+    let root = home.join(".ouro-cli/a2a/identities");
+    let mut path = file::key_path(&root, id)?;
+    path.set_extension("identity");
+    Ok(path)
+}
+
+/// An adopted v2 identity never consults the login keychain again.
+pub fn canonical_store(home: &Path, id: &str) -> Result<Option<FileKeyStore>, KeyStoreError> {
+    let dir = canonical_dir(home, id)?;
+    match std::fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.is_dir() => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if meta.permissions().mode() & 0o077 != 0 {
+                    return Err(KeyStoreError::key_file(
+                        &dir,
+                        "is accessible to other OS users; run chmod 700 on this directory",
+                    ));
+                }
+            }
+            Ok(Some(canonical_files(dir).require_existing()))
+        }
+        Ok(_) => Err(KeyStoreError::key_file(
+            &dir,
+            "is not a private key directory",
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(KeyStoreError::key_file(
+            &dir,
+            format!("cannot be inspected ({})", e.kind()),
+        )),
+    }
+}
+
+fn canonical_files(dir: PathBuf) -> FileKeyStore {
+    FileKeyStore::new(
+        dir,
+        "the operator kept this identity independent of the login keychain",
+    )
+}
+
+/// Adopts only the explicitly expected identity. Never mints a key, replaces a file or
+/// modifies the source store. Repeating the operation does not need the keychain.
+pub fn keep_off_keychain(
+    home: &Path,
+    source: &dyn A2AKeyStore,
+    id: &str,
+    expected_did: &str,
+) -> Result<FileKeyStore, KeyStoreError> {
+    let files = canonical_files(canonical_dir(home, id)?);
+    let verify = |seed: &[u8; 32]| {
+        let actual = did_of(seed);
+        if actual == expected_did {
+            Ok(())
+        } else {
+            Err(KeyStoreError::Backend(format!(
+                "expected A2A DID {expected_did}, found {actual}; no key was changed"
+            )))
+        }
+    };
+    if let Some(store) = canonical_store(home, id)? {
+        let seed = store.load_seed(id)?.ok_or_else(|| lost_write(&store, id))?;
+        verify(&seed)?;
+        return Ok(store);
+    }
+    let seed = source.load_seed(id)?.ok_or_else(|| {
+        KeyStoreError::Backend(format!(
+            "{} has no key for `{id}`; nothing was changed",
+            source.backend_name()
+        ))
+    })?;
+    verify(&seed)?;
+    match files.store_seed(id, &seed) {
+        Ok(()) | Err(KeyStoreError::AlreadyStored { .. }) => {}
+        Err(error) => return Err(error),
+    }
+    let files = files.require_existing();
+    let kept = files.load_seed(id)?.ok_or_else(|| lost_write(&files, id))?;
+    verify(&kept)?;
+    Ok(files)
+}
 /// An identity loaded from (or newly kept in) its store, with where its key is.
 #[derive(Debug)]
 pub struct OpenedIdentity {
