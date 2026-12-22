@@ -366,6 +366,7 @@ impl World {
                 write_descriptor: false,
                 default_lane: LaneName::Outward,
                 sense_socket: None,
+                sense_socket_id: None,
             },
         )
         .unwrap();

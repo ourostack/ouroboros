@@ -1,4 +1,4 @@
-import type { FriendRecord, FriendStore } from "@ouro.bot/friends"
+import type { FriendRecord } from "@ouro.bot/friends"
 import { emitNervesEvent } from "../nerves/runtime"
 import {
   checkDelegatedCommandGrant, delegatedCommandGrantsPath, readDelegatedCommandGrants, setDelegatedCommandGrant, viewDelegatedCommandGrants,
@@ -7,6 +7,7 @@ import {
 import { escalationGrantsPath, readEscalationGrants, setEscalationGrant, viewEscalationGrants } from "./escalation-grants"
 import { isReplayGrantHolder } from "./replay-grant-holders"
 import { operatorTrustDir } from "./operator-trust"
+import type { FriendRecordReader } from "./friend-record-reader"
 import { friendDid } from "./resolution-proof"
 
 /**
@@ -17,7 +18,7 @@ import { friendDid } from "./resolution-proof"
 export interface TrustCommandContext {
   agentName: string
   agentRoot: string
-  store: FriendStore
+  store: FriendRecordReader
   now: Date
   /** True when the process runs as root. Grants and revokes write root-owned files, so they refuse otherwise. */
   isRoot: boolean

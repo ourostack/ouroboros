@@ -1,0 +1,1 @@
+Ask an agent a factual question and it looks it up before it answers, and says what shows the answer. If it can't verify it, it says it doesn't know and what it tried. A guess no longer counts as an answer, even one that says it's a guess.

@@ -29,10 +29,16 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: 
     let held = crate::live_client_for(daemon.bundle().root())
         .and_then(|(_, c)| c.status().ok())
         .map(|s| s["credentials_held"].clone());
+    let over_ssh = std::env::var_os("SSH_CONNECTION").is_some();
     let unoffered: Vec<_> = daemon
         .model_offer_diagnostics()
         .into_iter()
-        .filter(|d| d.code != "lane_credential_not_stored" || probe || unheld(held.as_ref(), d))
+        .filter(|d| match d.code.as_str() {
+            "lane_credential_not_stored" => probe || unheld(held.as_ref(), d),
+            // An ssh login can't open the login keychain, whatever the daemon can.
+            "lane_credential_unreadable" => !over_ssh || unheld(held.as_ref(), d),
+            _ => true,
+        })
         .collect();
     if !unoffered.is_empty() {
         data["ok"] = json!(false);
@@ -42,7 +48,15 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: 
     let agent_cfg = &daemon.bundle().agent;
     data["lanes"] = json!({"outward": lane(&agent_cfg.outward), "inner": lane(&agent_cfg.inner)});
     let mut custody = if probe {
-        crate::doctor_custody::findings(daemon)
+        let mut found = crate::doctor_custody::findings(daemon);
+        found.extend(vault_unlock_custody(
+            &agent_cfg.name,
+            &agent_cfg.vault,
+            crate::user_home_dir().as_deref(),
+            daemon.bundle().root(),
+            &keychain_has_vault_unlock,
+        ));
+        found
     } else {
         Vec::new()
     };
@@ -127,6 +141,24 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: 
             data["ok"] = json!(false);
         }
     }
+    if let Some(servers) = status.as_ref().map(|s| &s["mcp_servers"]["servers"]) {
+        let mut servers = servers.clone();
+        let kept = daemon.bundle().root().join("state").join("mcp");
+        let redactor = daemon.redactor();
+        for server in servers.as_array_mut().into_iter().flatten() {
+            let tail = server["stderr_file"]
+                .as_str()
+                .and_then(|file| stderr_tail(&kept, std::path::Path::new(file)))
+                .map(|tail| redactor.redact(&tail));
+            if let Some(tail) = tail {
+                server["stderr_tail"] = json!(tail);
+            }
+        }
+        data["mcp"] = json!({"servers": servers});
+        if mcp_lines(&data["mcp"]).iter().any(|line| !line.ok) {
+            data["ok"] = json!(false);
+        }
+    }
     let github: crate::doctor_build::Github = &crate::doctor_build::gh_api;
     data["build"] = crate::doctor_build::report(status.as_ref(), live, probe.then_some(github));
     if let Some(turns) = status.as_ref().and_then(|s| s["detached_turns"].as_array()) {
@@ -155,6 +187,117 @@ fn unheld(held: Option<&Value>, finding: &Diagnostic) -> bool {
         .iter()
         .filter_map(Value::as_str)
         .any(|p| finding.message.contains(&format!("`{p}`")))
+}
+
+/// Where the agent's Ouro vault unlock secret is kept, and whether that survives losing one
+/// keychain or this whole machine. The local stores are the ones `ouro vault unlock` writes
+/// (macOS Keychain service `ouro.vault`, or a file named for the vault under `~/.ouro-cli`); a
+/// copy off this machine is a buddy escrow in the bundle's `vault/escrow/`. None at all means the
+/// vault is locked, which the credential lines already say.
+fn vault_unlock_custody(
+    agent: &str,
+    vault: &ouro_mind::VaultCoordinates,
+    home: Option<&std::path::Path>,
+    bundle: &std::path::Path,
+    keychain_has: &dyn Fn(&str) -> bool,
+) -> Option<Diagnostic> {
+    use sha2::{Digest, Sha256};
+    let email = vault.email.as_deref()?.trim();
+    let server = vault
+        .server_url
+        .as_deref()
+        .unwrap_or("https://vault.ouro.bot")
+        .trim()
+        .trim_end_matches('/');
+    let account = format!("{server}:{email}");
+    let digest: String = Sha256::digest(account.as_bytes())
+        .iter()
+        .take(12)
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let modified = |path: std::path::PathBuf| {
+        std::fs::metadata(path)
+            .ok()
+            .filter(|m| m.is_file())
+            .and_then(|m| m.modified().ok())
+    };
+    let file = |dir: &str, ext: &str| {
+        home.and_then(|h| {
+            modified(
+                h.join(".ouro-cli")
+                    .join(dir)
+                    .join(format!("{digest}.{ext}")),
+            )
+        })
+    };
+    let in_keychain = keychain_has(&account);
+    let local_file = file("vault-unlock-sealed", "sealed").max(file("vault-unlock", "secret"));
+    let in_file = local_file.is_some();
+    let newest_escrow = std::fs::read_dir(bundle.join("vault").join("escrow"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .filter_map(modified)
+        .max();
+    if !(in_keychain || in_file) {
+        return None;
+    }
+    let escrow = format!(
+        "`ouro vault escrow --agent {agent}` seals it to a buddy agent's key, off this machine"
+    );
+    if let Some(sealed) = newest_escrow {
+        // A copy sealed before the local unlock last changed may be a secret the vault no longer takes.
+        if local_file.is_none_or(|local| sealed >= local) {
+            return None;
+        }
+        return Some(Diagnostic::new(
+            Severity::Error,
+            "custody_vault_unlock_escrow_stale",
+            format!(
+                "{}'s buddy copy of the Ouro vault unlock was sealed before the unlock on this machine last changed, so it may not open the vault",
+                agent[..1].to_uppercase() + &agent[1..]
+            ),
+            RepairActor::AgentRunnable,
+            escrow,
+        ));
+    }
+    let whose = format!(
+        "{}'s Ouro vault unlock ({email} at {server})",
+        agent[..1].to_uppercase() + &agent[1..]
+    );
+    Some(if in_file {
+        Diagnostic::new(
+            Severity::Error,
+            "custody_vault_unlock_not_escrowed",
+            format!(
+                "{whose} has no copy off this machine: if this machine is lost, so is the vault"
+            ),
+            RepairActor::AgentRunnable,
+            escrow,
+        )
+    } else {
+        Diagnostic::new(
+            Severity::Error,
+            "custody_vault_unlock_single_keychain",
+            format!(
+                "{whose} has one copy, in this machine's login keychain: if macOS sets that keychain aside, the agent is cut off from its vault"
+            ),
+            RepairActor::AgentRunnable,
+            format!(
+                "`ouro vault unlock --agent {agent} --store sealed-file` keeps a copy that survives a keychain swap; then {escrow}"
+            ),
+        )
+    })
+}
+
+fn keychain_has_vault_unlock(account: &str) -> bool {
+    cfg!(target_os = "macos")
+        && std::process::Command::new("/usr/bin/security")
+            .args(["find-generic-password", "-s", "ouro.vault", "-a", account])
+            .output()
+            .is_ok_and(|out| out.status.success())
 }
 
 fn login_password_unverified() -> bool {
@@ -241,7 +384,7 @@ impl Line {
     }
 
     pub fn to_json(&self) -> Value {
-        json!({"area": self.area, "ok": self.ok, "says": self.says, "fix": self.fix, "actor": self.actor})
+        json!({"area": self.area, "ok": self.ok, "says": self.says, "fix": self.fix, "actor": self.actor, "problem": self.problem})
     }
 }
 
@@ -317,6 +460,17 @@ fn peers_line(peers: &Value) -> Line {
         true => text(&p["name"]),
         false => format!("{} on {}", text(&p["name"]), text(&p["host"])),
     };
+    let watched = |p: &Value| {
+        let read = p["doctor_read_ago_ms"].as_u64();
+        let read = read.map(|ms| format!("its doctor read {} ago", ouro_mind::now::ago(ms)));
+        let failed = p["doctor_error"].as_str();
+        let failed = failed.map(|why| format!("its doctor not read: {why}"));
+        let notes: Vec<String> = read.into_iter().chain(failed).collect();
+        match notes.is_empty() {
+            true => named(p),
+            false => format!("{} ({})", named(p), notes.join("; ")),
+        }
+    };
     let join = |l: Vec<String>| l.join(", ");
     let red = |says: String, fix: String| Line {
         area: "peers".into(),
@@ -346,7 +500,7 @@ fn peers_line(peers: &Value) -> Line {
         .map(|p| format!("{} didn't answer ({})", named(p), text(&p["error"])))
         .collect();
     if answered.iter().any(|p| elsewhere(p) == Some(true)) {
-        let watching = join(answered.iter().map(|p| named(p)).collect());
+        let watching = join(answered.iter().map(|p| watched(p)).collect());
         unsure.insert(0, format!("watching {watching}"));
         return Line::green("peers", unsure.join("; "));
     }
@@ -837,9 +991,108 @@ fn desk_line(desk: &Value) -> Option<Line> {
     ))
 }
 
+/// The last few lines a server's failed start printed, from the redacted file the daemon keeps
+/// in `kept` (`<bundle>/state/mcp`), on one line of at most 300 characters. Nothing for a file
+/// outside `kept` or one that can't be read.
+fn stderr_tail(kept: &std::path::Path, file: &std::path::Path) -> Option<String> {
+    let file = file.canonicalize().ok()?;
+    if file.parent()? != kept.canonicalize().ok()? {
+        return None;
+    }
+    let text = std::fs::read_to_string(file).ok()?;
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let tail = lines[lines.len().saturating_sub(3)..].join(" | ");
+    if tail.is_empty() {
+        return None;
+    }
+    const MAX: usize = 300; // Copilot 2026-12-22: one doctor row stays readable; guess, not measured
+    if tail.len() <= MAX {
+        return Some(tail);
+    }
+    let mut cut = tail.len() - MAX;
+    while !tail.is_char_boundary(cut) {
+        cut += 1;
+    }
+    Some(format!("…{}", &tail[cut..]))
+}
+
+fn is_desk_server(server: &Value) -> bool {
+    let name = text(&server["name"]);
+    name == "desk" || name.starts_with("desk-")
+}
+
+/// The `mcp` lines for the running daemon's MCP servers other than Desk's, which `desk` covers:
+/// one red line per server that isn't running and won't come back on a call, saying when Ouro
+/// tries again, or one green line. None without a daemon or servers.
+fn mcp_lines(mcp: &Value) -> Vec<Line> {
+    let Some(servers) = mcp["servers"].as_array() else {
+        return Vec::new();
+    };
+    let servers: Vec<&Value> = servers.iter().filter(|s| !is_desk_server(s)).collect();
+    if servers.is_empty() {
+        return Vec::new();
+    }
+    let failed: Vec<Line> = servers
+        .iter()
+        .filter(|s| s["status"] == "failed")
+        .map(|s| {
+            let name = text(&s["name"]);
+            let mut says = format!("`{name}` isn't running: {}", text(&s["error"]));
+            if let Some(after) = s["retry_after_secs"].as_u64() {
+                says.push_str(&format!("; Ouro tries it again on the first turn after {after}s"));
+            } else if let Some(after) = s["restart_after_secs"].as_u64() {
+                says.push_str(&format!("; a call restarts it after {after}s"));
+            }
+            if let Some(tail) = s["stderr_tail"].as_str() {
+                says.push_str(&format!("; it printed: {tail}"));
+            }
+            let fix = match s["stderr_file"].as_str() {
+                Some(file) => format!(
+                    "read all it printed in {file}, fix the cause or `mcpServers.{name}` in agent.json, then run ouro-v2 restart to try it at once"
+                ),
+                None => format!(
+                    "run the `mcpServers.{name}` command from agent.json by hand to see why it fails, fix it, then run ouro-v2 restart"
+                ),
+            };
+            Line {
+                area: "mcp".into(),
+                ok: false,
+                says,
+                fix: Some(fix),
+                actor: Some("agent-runnable".into()),
+                problem: Some(format!("mcp_server_failed:{name}")),
+            }
+        })
+        .collect();
+    if !failed.is_empty() {
+        return failed;
+    }
+    let connected = servers
+        .iter()
+        .filter(|s| s["status"] == "connected")
+        .count();
+    let mut says = format!("{connected} of {} servers connected", servers.len());
+    let waiting = servers.len() - connected;
+    if waiting > 0 {
+        says.push_str(&format!(
+            "; {waiting} start or restart on the next turn or call that needs them"
+        ));
+    }
+    vec![Line::green("mcp", says)]
+}
+
 fn text(v: &Value) -> String {
     v.as_str().unwrap_or_default().to_string()
 }
+
+/// How long a failed turn keeps the `work` line red. After that it is history, which the line
+/// still mentions. Slugger and Ouroboros asked for "the last few hours" on 2026-12-22, when a
+/// failure 13 hours old still read as a fault; 3 is this lane's reading of that, not measured.
+const FAILED_TURN_RED_MS: u64 = 3 * 60 * 60 * 1_000;
 
 const RUNTIME_CODES: [&str; 5] = [
     imessage_health::codes::TURN_STUCK,
@@ -950,6 +1203,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     }
 
     out.extend(desk_line(&data["desk"]));
+    out.extend(mcp_lines(&data["mcp"]));
     let custody = |d: &Value| text(&d["code"]).starts_with("custody_");
     out.extend(
         diagnostics
@@ -980,11 +1234,23 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
         .filter(|d| RUNTIME_CODES.contains(&d["code"].as_str().unwrap_or_default()))
         .filter(|d| !(sends_on_a_sense && d["code"] == "outbound_send_unresolved"))
         .collect();
+    let latest = &data["self_healing"]["failed_turns"]["latest_started_ms"];
+    let checked = data["self_healing"]["checked_at_ms"].as_u64();
+    let age = checked
+        .zip(latest.as_u64())
+        .map(|(now, at)| now.saturating_sub(at));
+    let history = |d: &&Value| {
+        d["code"] == "turn_failed_recently" && age.is_some_and(|ms| ms > FAILED_TURN_RED_MS)
+    };
+    let (old, work): (Vec<&Value>, Vec<&Value>) = work.into_iter().partition(history);
     if work.is_empty() {
-        out.push(Line::green("work", "nothing stuck"));
+        let old = old.iter().map(|d| format!("; {}", text(&d["message"])));
+        out.push(Line::green(
+            "work",
+            format!("nothing stuck{}", old.collect::<String>()),
+        ));
     }
     out.extend(work.iter().map(|d| {
-        let latest = &data["self_healing"]["failed_turns"]["latest_started_ms"];
         // The latest failure is the news; its age, and older ones leaving the window, aren't.
         let problem = (d["code"] == "turn_failed_recently" && latest.is_u64())
             .then(|| format!("turn failed at {latest}"));
@@ -1062,7 +1328,9 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
             fix: build["fix"].as_str().map(str::to_string),
             actor: build["actor"].as_str().map(str::to_string),
             // Main moving on changes the commit counts, not what is wrong.
-            problem: build["fix"].as_str().map(crate::doctor_tell::steady),
+            problem: build["fix"]
+                .as_str()
+                .map(ouro_daemon::senses::peers::steady),
         });
     }
     out
@@ -1102,6 +1370,127 @@ pub(crate) fn row(l: &Line, width: usize) -> String {
 mod tests {
     use super::*;
 
+    fn slugger_vault() -> ouro_mind::VaultCoordinates {
+        ouro_mind::VaultCoordinates {
+            server_url: Some("https://vault.ouro.bot/".into()),
+            email: Some("slugger@ouro.bot".into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_vault_unlock_kept_only_in_the_login_keychain_is_red_and_names_the_secret() {
+        let home = tempfile::tempdir().unwrap();
+        let bundle = tempfile::tempdir().unwrap();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let keychain = |account: &str| {
+            asked.borrow_mut().push(account.to_string());
+            true
+        };
+        let found = vault_unlock_custody(
+            "slugger",
+            &slugger_vault(),
+            Some(home.path()),
+            bundle.path(),
+            &keychain,
+        )
+        .unwrap();
+        assert_eq!(found.code, "custody_vault_unlock_single_keychain");
+        assert!(
+            found.message.starts_with(
+                "Slugger's Ouro vault unlock (slugger@ouro.bot at https://vault.ouro.bot)"
+            ),
+            "{}",
+            found.message
+        );
+        assert!(!found.message.contains("Mac password") && !found.repair.contains("Mac password"));
+        assert!(
+            found
+                .repair
+                .contains("ouro vault unlock --agent slugger --store sealed-file")
+        );
+        assert_eq!(
+            *asked.borrow(),
+            vec!["https://vault.ouro.bot:slugger@ouro.bot".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_vault_unlock_with_a_sealed_copy_is_still_red_until_a_copy_is_off_the_machine() {
+        let home = tempfile::tempdir().unwrap();
+        let bundle = tempfile::tempdir().unwrap();
+        // The name `ouro vault unlock` gives the sealed file: sha256("https://vault.ouro.bot:slugger@ouro.bot")[..24].
+        let sealed = home.path().join(".ouro-cli/vault-unlock-sealed");
+        std::fs::create_dir_all(&sealed).unwrap();
+        std::fs::write(sealed.join("926cba6a5e57866ac1a0e25f.sealed"), "{}").unwrap();
+        let found = vault_unlock_custody(
+            "slugger",
+            &slugger_vault(),
+            Some(home.path()),
+            bundle.path(),
+            &|_| true,
+        )
+        .unwrap();
+        assert_eq!(found.code, "custody_vault_unlock_not_escrowed");
+        assert!(found.repair.contains("ouro vault escrow --agent slugger"));
+
+        let escrow = bundle.path().join("vault/escrow");
+        std::fs::create_dir_all(&escrow).unwrap();
+        std::fs::write(escrow.join("ouroboros.json"), "{}").unwrap();
+        let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(escrow.join("ouroboros.json"))
+            .unwrap()
+            .set_modified(earlier)
+            .unwrap();
+        let stale = vault_unlock_custody(
+            "slugger",
+            &slugger_vault(),
+            Some(home.path()),
+            bundle.path(),
+            &|_| true,
+        )
+        .unwrap();
+        assert_eq!(stale.code, "custody_vault_unlock_escrow_stale");
+        assert!(stale.repair.contains("ouro vault escrow --agent slugger"));
+
+        std::fs::write(escrow.join("ouroboros.json"), "{}").unwrap();
+        assert!(
+            vault_unlock_custody(
+                "slugger",
+                &slugger_vault(),
+                Some(home.path()),
+                bundle.path(),
+                &|_| true
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn no_vault_or_no_local_unlock_says_nothing_here() {
+        let home = tempfile::tempdir().unwrap();
+        let bundle = tempfile::tempdir().unwrap();
+        let none = ouro_mind::VaultCoordinates::default();
+        assert!(
+            vault_unlock_custody("slugger", &none, Some(home.path()), bundle.path(), &|_| {
+                true
+            })
+            .is_none()
+        );
+        assert!(
+            vault_unlock_custody(
+                "slugger",
+                &slugger_vault(),
+                Some(home.path()),
+                bundle.path(),
+                &|_| false
+            )
+            .is_none()
+        );
+    }
+
     fn data() -> Value {
         json!({
             "senses": [
@@ -1121,6 +1510,91 @@ mod tests {
                 {"severity": "info", "code": "skill_note", "message": "m", "actor": "agent-runnable", "repair": ""},
             ],
         })
+    }
+
+    #[test]
+    fn the_stderr_tail_is_the_last_lines_of_the_kept_file_and_nothing_outside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let kept = dir.path().join("state").join("mcp");
+        std::fs::create_dir_all(&kept).unwrap();
+        let file = kept.join("friends.stderr");
+        std::fs::write(&file, "one\n\ntwo\nthree\nfour\n").unwrap();
+        assert_eq!(
+            stderr_tail(&kept, &file).as_deref(),
+            Some("two | three | four")
+        );
+
+        std::fs::write(&file, format!("{}é\n", "x".repeat(400))).unwrap();
+        let long = stderr_tail(&kept, &file).unwrap();
+        assert!(long.starts_with('…') && long.ends_with('é'), "{long}");
+        assert!(long.len() <= 300 + '…'.len_utf8(), "{}", long.len());
+
+        std::fs::write(&file, "\n  \n").unwrap();
+        assert_eq!(stderr_tail(&kept, &file), None, "nothing printed");
+        assert_eq!(stderr_tail(&kept, &kept.join("gone.stderr")), None);
+        let outside = dir.path().join("agent.json");
+        std::fs::write(&outside, "secret").unwrap();
+        assert_eq!(stderr_tail(&kept, &outside), None, "only the kept files");
+    }
+
+    #[test]
+    fn the_mcp_line_is_red_for_a_server_that_wont_come_back_on_a_call_and_says_when_it_retries() {
+        let lines = |servers: Value| mcp_lines(&json!({"servers": servers}));
+        assert!(mcp_lines(&Value::Null).is_empty(), "no daemon, no line");
+        assert!(lines(json!([{"name": "desk", "status": "failed"}])).is_empty());
+
+        let green = lines(json!([
+            {"name": "friends", "status": "connected"},
+            {"name": "gh", "status": "configured"},
+            {"name": "desk", "status": "failed", "error": "covered by desk"},
+        ]));
+        assert_eq!(green.len(), 1);
+        assert!(green[0].ok);
+        assert_eq!(
+            green[0].says,
+            "1 of 2 servers connected; 1 start or restart on the next turn or call that needs them"
+        );
+
+        let red = lines(json!([
+            {"name": "friends", "status": "failed", "error": "the server process exited during startup (exit status: 1)",
+             "retry_after_secs": 60, "stderr_file": "/b/state/mcp/friends.stderr",
+             "stderr_tail": "npm error code ETARGET | npm error notarget No matching version found for @ouro.bot/friends@0.1.0-alpha.47."},
+            {"name": "gh", "status": "failed", "error": "it kept stopping", "restart_after_secs": 12},
+            {"name": "web", "status": "connected"},
+        ]));
+        assert_eq!(red.len(), 2);
+        assert!(
+            red.iter()
+                .all(|l| !l.ok && l.actor.as_deref() == Some("agent-runnable"))
+        );
+        assert_eq!(
+            red[0].says,
+            "`friends` isn't running: the server process exited during startup (exit status: 1); Ouro tries it again on the first turn after 60s; it printed: npm error code ETARGET | npm error notarget No matching version found for @ouro.bot/friends@0.1.0-alpha.47."
+        );
+        assert!(
+            red[0]
+                .fix
+                .as_deref()
+                .unwrap()
+                .starts_with("read all it printed in /b/state/mcp/friends.stderr"),
+            "{red:?}"
+        );
+        assert_eq!(red[0].problem.as_deref(), Some("mcp_server_failed:friends"));
+        assert_eq!(
+            red[1].says,
+            "`gh` isn't running: it kept stopping; a call restarts it after 12s"
+        );
+        assert!(
+            red[1]
+                .fix
+                .as_deref()
+                .unwrap()
+                .starts_with("run the `mcpServers.gh` command from agent.json by hand"),
+            "{red:?}"
+        );
+        let mut d = data();
+        d["mcp"] = json!({"servers": [{"name": "gh", "status": "failed", "error": "x"}]});
+        assert!(super::lines(&d).iter().any(|l| l.area == "mcp" && !l.ok));
     }
 
     #[test]
@@ -1642,6 +2116,24 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_turn_is_red_for_hours_and_then_only_mentioned() {
+        let work = |hours: u64| {
+            let mut d = data();
+            d["diagnostics"] = json!([{"severity": "warning", "code": "turn_failed_recently",
+                "message": "1 turn(s) failed in the last 24 h", "repair": "fix it",
+                "actor": "agent-runnable"}]);
+            let hour = 60 * 60 * 1_000;
+            d["self_healing"] = json!({"checked_at_ms": 100 * hour,
+                "failed_turns": {"latest_started_ms": (100 - hours) * hour}});
+            lines(&d).into_iter().find(|l| l.area == "work").unwrap()
+        };
+        assert!(!work(2).ok);
+        let old = work(13);
+        assert!(old.ok);
+        assert_eq!(old.says, "nothing stuck; 1 turn(s) failed in the last 24 h");
+    }
+
+    #[test]
     fn the_peers_line_is_red_when_one_is_dark_or_none_is_on_another_machine() {
         let with = |peers: Value| {
             let mut d = data();
@@ -1656,6 +2148,19 @@ mod tests {
         assert_eq!(
             ok.says,
             "watching Ouroboros on aris-mac-mini, Butler on sanctuary"
+        );
+
+        let read = with(json!([
+            {"name": "Ouroboros", "host": "aris-mac-mini", "dark": false,
+             "doctor_read_ago_ms": 12 * 60_000, "doctor_error": null},
+            {"name": "Butler", "host": "sanctuary", "dark": false,
+             "doctor_read_ago_ms": null, "doctor_error": "ssh sanctuary: timed out"},
+        ]));
+        assert!(read.ok, "a machine this one can't ssh into is not red");
+        assert_eq!(
+            read.says,
+            "watching Ouroboros on aris-mac-mini (its doctor read 12m ago), \
+             Butler on sanctuary (its doctor not read: ssh sanctuary: timed out)"
         );
 
         let dark = with(json!([

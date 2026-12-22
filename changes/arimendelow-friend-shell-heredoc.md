@@ -1,0 +1,1 @@
+On macOS, heredocs now work from any folder in Friend turns' sandboxed shell. From a folder the turn couldn't write, `--prompt "$(cat <<EOF ...)"` passed an empty string and the command still exited 0. Friend turns' scripts can also write to `/dev/stderr` and `/dev/stdout`, whose messages were lost before.

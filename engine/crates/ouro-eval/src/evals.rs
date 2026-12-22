@@ -50,6 +50,7 @@ pub struct EvalSuiteReport {
     pub cases: Vec<EvalCaseReport>,
 }
 
+pub use crate::answer_evals::eval_factual_questions_are_looked_up;
 pub use crate::harness_evals::{
     eval_prompt_cache_prefix_stability_across_turns,
     eval_secret_redaction_adversarial_tool_outputs,
@@ -68,6 +69,7 @@ pub fn run_all_evals() -> EvalSuiteReport {
         eval_trust_tier_isolation_and_anti_spoofing_matrix(),
         eval_subagent_budget_pacing_and_loop_breaker_resilience(),
         eval_secret_redaction_adversarial_tool_outputs(),
+        eval_factual_questions_are_looked_up(),
     ];
     let passed = cases.iter().all(|c| c.passed);
     EvalSuiteReport {
@@ -77,7 +79,7 @@ pub fn run_all_evals() -> EvalSuiteReport {
     }
 }
 
-fn pass(id: &str, assertions: u32, detail: impl Into<String>) -> EvalCaseReport {
+pub(crate) fn pass(id: &str, assertions: u32, detail: impl Into<String>) -> EvalCaseReport {
     EvalCaseReport {
         id: id.into(),
         passed: true,
@@ -86,7 +88,7 @@ fn pass(id: &str, assertions: u32, detail: impl Into<String>) -> EvalCaseReport 
     }
 }
 
-fn fail(id: &str, assertions: u32, detail: impl Into<String>) -> EvalCaseReport {
+pub(crate) fn fail(id: &str, assertions: u32, detail: impl Into<String>) -> EvalCaseReport {
     EvalCaseReport {
         id: id.into(),
         passed: false,

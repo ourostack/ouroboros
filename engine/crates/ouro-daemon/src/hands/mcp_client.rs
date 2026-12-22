@@ -5,7 +5,10 @@
 //!   `tools/call`) via `ouro_mcp::StdioTransport` + `ouro_mcp::Client` (plus HTTP support when an
 //!   entry declares `url`).
 //! - The first turn starts servers in parallel. Each has one deadline from credential lookup
-//!   through discovery and startup retries. Other turns use the tools already connected.
+//!   through discovery and startup retries. Other turns use the tools already connected. A
+//!   server that never started is tried again by the first turn after a wait that doubles with
+//!   each failure (1 minute up to 30 by default), and the end of a crashed start's stderr is kept
+//!   in the bundle's `state/mcp/<server>.stderr`, never quoted in status or logs.
 //! - Restarts a server that stopped: a call to one of its tools that finds its stdio process
 //!   exited, its connection closed or its HTTP endpoint unreachable reaps what is left, starts
 //!   the server again and handshakes, under a [`RestartPolicy`] (by default at most 3 restarts a
@@ -156,22 +159,46 @@ pub fn classify_tool_effect(tool: &Tool, require_approval: bool) -> (Effect, boo
 /// When Ouro restarts an MCP server that stopped: at most `max_restarts` times in any `window`,
 /// each at least `backoff` after the one before. A server that keeps failing stays down until
 /// its oldest restart leaves the window, so a broken server can't become a loop of process
-/// spawns. `max_restarts: 0` turns automatic restarts off.
+/// spawns. A server that never started is tried again by the first turn after `boot_retry`,
+/// the wait doubling after each failed try up to `boot_retry_max`, so one fixed while the
+/// daemon runs (a package published, a network back) comes up without a restart.
+/// `max_restarts: 0` turns automatic restarts off, those tries included.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RestartPolicy {
     pub backoff: Duration,
     pub max_restarts: u32,
     pub window: Duration,
+    pub boot_retry: Duration,
+    pub boot_retry_max: Duration,
 }
 
 impl Default for RestartPolicy {
-    /// Up to 3 restarts a minute, at least 2 seconds apart.
+    /// Up to 3 restarts a minute, at least 2 seconds apart. A server that never started is
+    /// tried again after a minute, then 2, 4 and so on, at most every 30 minutes.
     fn default() -> Self {
         Self {
             backoff: Duration::from_secs(2),
             max_restarts: 3,
             window: Duration::from_secs(60),
+            boot_retry: Duration::from_secs(60),
+            boot_retry_max: Duration::from_secs(30 * 60), // 30 min: Copilot 2026-12-22, two tries an hour for a server that stays broken (friends outage on the mini); guess, not measured
         }
+    }
+}
+
+impl RestartPolicy {
+    /// How long to wait before trying again a server whose start has now failed `failures`
+    /// times in a row, or `None` when automatic restarts are off.
+    fn boot_retry_after(&self, failures: u32) -> Option<Duration> {
+        if self.max_restarts == 0 {
+            return None;
+        }
+        let doublings = failures.saturating_sub(1).min(16);
+        Some(
+            self.boot_retry
+                .saturating_mul(1 << doublings)
+                .min(self.boot_retry_max),
+        )
     }
 }
 
@@ -295,6 +322,8 @@ struct ServerView {
     pid: Option<u32>,
     /// Whether a call could restart it now; only for a server that has run.
     gate: Option<Gate>,
+    /// For a server that never started: how long until a turn tries it again, zero once due.
+    retry_after: Option<Duration>,
 }
 
 struct ServerSlot {
@@ -315,6 +344,13 @@ struct ServerSlot {
     /// An uninterruptible credential backend can outlive its deadline. Never queue another
     /// worker behind one that is still stuck.
     previous_start: Weak<Startup>,
+    /// Failed starts in a row of a server that has never started.
+    boot_failures: u32,
+    /// When a turn may try that server again; `None` with restarts off.
+    boot_retry_at: Option<Instant>,
+    /// Where the end of a failed start's stderr was kept. It stays out of status and logs, which
+    /// reach the model: startup stderr can hold secrets the redactor doesn't know.
+    stderr_file: Option<PathBuf>,
 }
 
 impl ServerSlot {
@@ -328,7 +364,18 @@ impl ServerSlot {
             last_error: None,
             last_stderr: None,
             previous_start: Weak::new(),
+            boot_failures: 0,
+            boot_retry_at: None,
+            stderr_file: None,
         }
+    }
+
+    /// A server that has never started, is down and is due another try.
+    fn boot_retry_due(&self, now: Instant) -> bool {
+        self.tools.is_empty()
+            && matches!(self.state, ServerState::Down)
+            && self.boot_retry_at.is_some_and(|at| now >= at)
+            && self.previous_start.upgrade().is_none()
     }
 
     fn transport_kind(&self) -> &'static str {
@@ -374,6 +421,10 @@ impl ServerSlot {
                 Some(Gate::Go | Gate::Wait(_)) => Status::Down,
                 _ => Status::Failed,
             };
+            let retry_after = self
+                .boot_retry_at
+                .filter(|_| self.tools.is_empty())
+                .map(|at| at.saturating_duration_since(now));
             ServerView {
                 status,
                 error: Some(error.clone()),
@@ -381,6 +432,7 @@ impl ServerSlot {
                 stderr,
                 pid: None,
                 gate,
+                retry_after,
             }
         };
         match &self.state {
@@ -395,6 +447,7 @@ impl ServerSlot {
                 stderr: None,
                 pid: None,
                 gate: None,
+                retry_after: None,
             },
             ServerState::Connected { client, stdio } => match client.gone() {
                 None => ServerView {
@@ -404,6 +457,7 @@ impl ServerSlot {
                     stderr: None,
                     pid: stdio.as_ref().map(|s| s.pid()),
                     gate: None,
+                    retry_after: None,
                 },
                 Some(reason) => down(
                     reason,
@@ -1547,11 +1601,14 @@ struct Connection {
     tools: Vec<Tool>,
 }
 
-/// Startup diagnostics never quote the command, server response, or child stderr.
+/// Startup diagnostics never quote the command, server response, or child stderr: a crashed
+/// start's stderr goes only to the server's private file in the bundle's `state/mcp/`.
 struct StartFailure {
     error: String,
     /// Its process exited during startup, so starting it again may work.
     crashed: bool,
+    /// The end of what a crashed start wrote to stderr, not yet redacted.
+    stderr: Option<String>,
 }
 
 impl StartFailure {
@@ -1559,6 +1616,7 @@ impl StartFailure {
         Self {
             error,
             crashed: false,
+            stderr: None,
         }
     }
 }
@@ -1738,6 +1796,7 @@ fn start_failure(phase: &str, error: &McpError, stdio: Option<&StdioTransport>) 
             return StartFailure {
                 error: format!("the server process exited during startup ({status})"),
                 crashed: true,
+                stderr: stderr_excerpt(&stdio.final_stderr_tail(STDERR_GRACE)),
             };
         }
     }
@@ -1751,6 +1810,32 @@ fn start_failure(phase: &str, error: &McpError, stdio: Option<&StdioTransport>) 
         _ => "transport error".into(),
     };
     StartFailure::plain(format!("{phase} failed: {reason}"))
+}
+
+/// Keeps the end of a failed start's stderr, already redacted, in the bundle's
+/// `state/mcp/<server>.stderr`, readable only by its owner, and returns where. With nothing to
+/// keep it removes an older one, so the file always belongs to the latest failure.
+fn keep_stderr(bundle_root: &Path, server: &str, stderr: Option<&str>) -> Option<PathBuf> {
+    let path = bundle_root
+        .join("state")
+        .join("mcp")
+        .join(format!("{}.stderr", sanitize_ident(server)));
+    let Some(stderr) = stderr else {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    };
+    std::fs::create_dir_all(path.parent()?).ok()?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(&path).ok()?;
+    // A file left by an older build keeps its mode when opened, so set it again.
+    #[cfg(unix)]
+    file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))
+        .ok()?;
+    std::io::Write::write_all(&mut file, format!("{stderr}\n").as_bytes()).ok()?;
+    Some(path)
 }
 
 /// Closes a dead connection, which stops what is left of its process and reaps it. Returns why
@@ -2038,29 +2123,43 @@ impl McpClientTools {
 
     /// Connects all configured MCP servers in parallel on first call. Failures are captured in
     /// `diagnostics()` and never crash the caller. A stdio server whose process exits during
-    /// startup is started again under the restart policy, then left down at its cap.
+    /// startup is started again under the restart policy, then left down at its cap. A server
+    /// that never started is tried again by a later call once its wait is over (see
+    /// [`RestartPolicy`]), so the turn that makes that call waits for one start.
     pub fn ensure_connected(&self) {
-        let entries: Vec<_> = {
+        let starts: Vec<_> = {
             let mut guard = self.lock_inner();
-            if guard.attempted || guard.closed || guard.slots.is_empty() {
+            if guard.closed || guard.slots.is_empty() {
                 return;
             }
+            let first = !guard.attempted;
             guard.attempted = true;
+            let now = Instant::now();
             guard
                 .slots
                 .iter_mut()
-                .map(|slot| {
+                .enumerate()
+                .filter(|(_, slot)| first || slot.boot_retry_due(now))
+                .map(|(idx, slot)| {
                     let startup = Arc::new(Startup::new(self.timeout));
+                    slot.previous_start = Arc::downgrade(&startup);
                     slot.state = ServerState::Starting(Arc::clone(&startup));
-                    (slot.entry.clone(), startup)
+                    (idx, slot.entry.clone(), startup, first)
                 })
                 .collect()
         };
+        if starts.is_empty() {
+            return;
+        }
 
         std::thread::scope(|scope| {
-            for (idx, (entry, startup)) in entries.into_iter().enumerate() {
+            for (idx, entry, startup, first) in starts {
                 scope.spawn(move || {
-                    let outcome = self.start_at_boot(&entry, &startup);
+                    let outcome = if first {
+                        self.start_at_boot(&entry, &startup)
+                    } else {
+                        self.retry_boot(&entry, &startup)
+                    };
                     self.publish_start(idx, outcome);
                 });
             }
@@ -2076,13 +2175,16 @@ impl McpClientTools {
         let Some(slot) = guard.slots.get_mut(idx) else {
             return;
         };
-        slot.restarts = outcome.restarts;
+        slot.restarts = slot.restarts.saturating_add(outcome.restarts);
         slot.recent_restarts = outcome.recent_restarts;
         match outcome.result {
             Ok(conn) => {
                 if let Some(failure) = outcome.recovered_from {
                     slot.last_error = Some(failure.error);
                 }
+                slot.boot_failures = 0;
+                slot.boot_retry_at = None;
+                slot.stderr_file = keep_stderr(&self.bundle_root, &slot.entry.name, None);
                 slot.tools = conn.tools;
                 slot.state = ServerState::Connected {
                     client: conn.client,
@@ -2091,16 +2193,28 @@ impl McpClientTools {
                 guard.rebuild_routes();
             }
             Err(failure) => {
-                let mut line = format!("mcpServers.{}: {}", slot.entry.name, failure.error);
-                if outcome.restarts > 0 {
-                    line.push_str(&format!(
-                        ". Ouro restarted it {} and every start failed, so it stays down until the daemon restarts",
-                        times(outcome.restarts)
-                    ));
-                }
+                slot.boot_failures = slot.boot_failures.saturating_add(1);
+                slot.boot_retry_at = self
+                    .restart_policy
+                    .boot_retry_after(slot.boot_failures)
+                    .and_then(|wait| Instant::now().checked_add(wait));
+                let stderr = failure.stderr.map(|s| self.redactor.redact(&s));
+                slot.stderr_file =
+                    keep_stderr(&self.bundle_root, &slot.entry.name, stderr.as_deref());
                 slot.fail(failure.error, None);
-                guard.runtime_diagnostics.push(self.redactor.redact(&line));
             }
+        }
+    }
+
+    /// Starts once more a server that has never started.
+    fn retry_boot(&self, entry: &McpServerEntry, startup: &Arc<Startup>) -> BootOutcome {
+        BootOutcome {
+            result: self.connect_before(entry, startup).result,
+            // Vault notes were reported by the first start.
+            notes: Vec::new(),
+            restarts: 1,
+            recent_restarts: VecDeque::new(),
+            recovered_from: None,
         }
     }
 
@@ -2424,16 +2538,48 @@ impl McpClientTools {
         }
     }
 
-    /// Configuration and startup diagnostics, then a line for each server that has run and is
-    /// down or has been restarted (all redacted).
+    /// The line for a server that never started: why, and when a turn tries it again. What it
+    /// printed is only pointed at, never quoted.
+    fn boot_line(&self, slot: &ServerSlot, view: &ServerView) -> Option<String> {
+        if view.status != Status::Failed || slot.boot_failures == 0 {
+            return None;
+        }
+        let error = view.error.as_deref()?;
+        let mut line = format!("mcpServers.{}: {error}", slot.entry.name);
+        if slot.restarts > 0 {
+            line.push_str(&format!(
+                ". Ouro restarted it {} and every start failed",
+                times(slot.restarts)
+            ));
+        }
+        line.push_str(&match view.retry_after {
+            Some(wait) if wait.is_zero() => ". The next turn tries it again".to_string(),
+            Some(wait) => format!(
+                ". The first turn after {} tries it again, waiting longer after each failure, up to {}",
+                human_duration(wait),
+                human_duration(self.restart_policy.boot_retry_max)
+            ),
+            None => {
+                ". Automatic restarts are off for it, so it stays down until the daemon restarts"
+                    .to_string()
+            }
+        });
+        if let Some(file) = &slot.stderr_file {
+            line.push_str(&format!("; what it printed is in {}", file.display()));
+        }
+        Some(line)
+    }
+
+    /// Configuration and startup diagnostics, then a line for each server that is down or has
+    /// been restarted (all redacted).
     fn diagnostics_from(&self, inner: &InnerState, views: &[ServerView]) -> Vec<String> {
-        // A server that never started is covered by its startup diagnostic.
-        let health = inner
-            .slots
-            .iter()
-            .zip(views)
-            .filter(|(slot, _)| !slot.tools.is_empty())
-            .filter_map(|(slot, view)| self.health_line(slot, view));
+        let health = inner.slots.iter().zip(views).filter_map(|(slot, view)| {
+            if slot.tools.is_empty() {
+                self.boot_line(slot, view)
+            } else {
+                self.health_line(slot, view)
+            }
+        });
         inner
             .config_diagnostics
             .iter()
@@ -2502,6 +2648,17 @@ impl McpClientTools {
                 if let Some(Gate::Capped(after)) = view.gate {
                     server["restart_after_secs"] =
                         json!(after.as_secs() + u64::from(after.subsec_nanos() > 0));
+                }
+                if let Some(after) = view.retry_after {
+                    server["retry_after_secs"] =
+                        json!(after.as_secs() + u64::from(after.subsec_nanos() > 0));
+                }
+                if let Some(file) = slot
+                    .stderr_file
+                    .as_ref()
+                    .filter(|_| view.status == Status::Failed)
+                {
+                    server["stderr_file"] = json!(file.display().to_string());
                 }
                 server
             })
@@ -2857,6 +3014,7 @@ mod tests {
             backoff: Duration::from_secs(2),
             max_restarts: 3,
             window: Duration::from_secs(60),
+            ..RestartPolicy::default()
         };
         let t0 = Instant::now();
         let at = |secs: u64| t0 + Duration::from_secs(secs);
@@ -2884,6 +3042,22 @@ mod tests {
             ..policy
         };
         assert_eq!(restart_gate(&VecDeque::new(), t0, &off), Gate::Off);
+    }
+
+    #[test]
+    fn a_server_that_never_started_waits_longer_after_each_failure_up_to_the_cap() {
+        let policy = RestartPolicy::default();
+        let wait = |failures| policy.boot_retry_after(failures).map(|d| d.as_secs());
+        assert_eq!(wait(1), Some(60));
+        assert_eq!(wait(2), Some(120));
+        assert_eq!(wait(5), Some(16 * 60));
+        assert_eq!(wait(6), Some(30 * 60));
+        assert_eq!(wait(u32::MAX), Some(30 * 60));
+        let off = RestartPolicy {
+            max_restarts: 0,
+            ..policy
+        };
+        assert_eq!(off.boot_retry_after(1), None);
     }
 
     #[test]

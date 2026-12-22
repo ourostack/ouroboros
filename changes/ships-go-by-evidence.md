@@ -1,0 +1,3 @@
+`npm run butler:ship` no longer takes a lock on the Butler's host. It reads what is there before every step, so shipping a release twice is safe: one that is already live is only verified, one an earlier ship is still working on is followed, and an upgrade that died partway is rolled back before the ship starts again. While another release is on its way, the ship stops without changing anything. If two upgrades or two replay gates start together, the one that started first goes on. A rollback never waits.
+
+The replay eval's `--host-lock` flag is gone, and its sandbox always refuses the Butler's host. Run it on another Docker host.

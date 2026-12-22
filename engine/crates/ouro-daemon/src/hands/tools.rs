@@ -55,7 +55,7 @@ use ouro_providers::{
 use ouro_sandbox::{NetworkScope, Sandbox, SandboxSpec};
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use ouro_sense_host::host::Host;
-use ouro_sense_host::media::{AttachmentError, MediaError, OutboundFile, OutboundMedia, ReadScope};
+use ouro_sense_host::media::{OutboundFile, OutboundMedia};
 use ouro_sense_host::relay::Relayed;
 use ouro_sense_host::steer::ActiveTurn;
 use ouro_sense_sdk::{ActionName, ActionStatus};
@@ -94,26 +94,7 @@ pub struct DaemonTools {
     session_locks: SessionLocks,
     mcp_tools: Option<Arc<McpClientTools>>,
     runtime_info: RuntimeIntrospection,
-    attachment_reads: AttachmentReads,
     steering: Option<Arc<Steering>>,
-}
-
-/// Where `send_message` may read the files it attaches: where the owner's shell may read, so an
-/// attachment never reaches a file the sandboxed shell could not.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct AttachmentReads {
-    roots: Vec<PathBuf>,
-    anywhere: bool,
-}
-
-impl AttachmentReads {
-    fn scope(&self) -> ReadScope {
-        if self.anywhere {
-            ReadScope::Anywhere
-        } else {
-            ReadScope::Within(self.roots.clone())
-        }
-    }
 }
 
 /// The sense that knows where people who share their location are.
@@ -184,10 +165,6 @@ fn infer_session_sense(session_id: &str) -> String {
 
 impl DaemonTools {
     pub fn new(bundle_root: PathBuf, clock: Arc<dyn Clock>) -> Self {
-        let attachment_reads = AttachmentReads {
-            roots: vec![bundle_root.clone()],
-            anywhere: false,
-        };
         Self {
             desk: DeskRecord::new(&bundle_root),
             bundle_root,
@@ -199,27 +176,8 @@ impl DaemonTools {
             session_locks: Arc::new(Mutex::new(HashMap::new())),
             mcp_tools: None,
             runtime_info: RuntimeIntrospection::default(),
-            attachment_reads,
             steering: None,
         }
-    }
-
-    /// Lets `send_message` attach files from where a Family shell on `workspace_root` may read
-    /// under `shell`: the workspace, the configured extra roots, or anywhere when the owner
-    /// grants reads anywhere (`shell.ownerExecution.unrestrictedRead`).
-    pub fn with_attachment_reads(mut self, workspace_root: &Path, shell: &ShellConfig) -> Self {
-        let roots = std::iter::once(workspace_root.to_path_buf())
-            .chain(shell.extra_read_roots.iter().map(PathBuf::from))
-            .chain(shell.extra_write_roots.iter().map(PathBuf::from))
-            .collect();
-        self.attachment_reads = AttachmentReads {
-            roots,
-            anywhere: shell
-                .owner_execution
-                .for_trust(Trust::Family)
-                .unrestricted_read,
-        };
-        self
     }
 
     pub fn with_redactor(mut self, redactor: Arc<SecretRedactor>) -> Self {
@@ -688,8 +646,8 @@ impl DaemonTools {
         }
         let host = self.connected_host(sense)?;
         let attachments = host
-            .prepare_attachments(&files, &self.attachment_reads.scope())
-            .map_err(|e| attachment_refusal(&e))?;
+            .prepare_attachments(&files)
+            .map_err(|e| e.to_string())?;
         let idempotency_key = self.send_message_key(
             &ctx.session_id,
             action_id(ctx, call_id),
@@ -1742,18 +1700,6 @@ fn outbound_files(value: &Value) -> Result<Vec<OutboundFile>, String> {
         .collect()
 }
 
-/// The tool error for a file `send_message` can't attach, with the way forward when the file
-/// is outside what the shell may read.
-fn attachment_refusal(e: &AttachmentError) -> String {
-    match e.error {
-        MediaError::OutsideScope(_) => format!(
-            "{e}. Save the file inside the workspace and send that path, or ask the owner to add \
-             its folder to `shell.extraReadRoots` in agent.json."
-        ),
-        _ => e.to_string(),
-    }
-}
-
 pub struct BaseToolsSpec<'a> {
     pub bundle_root: &'a Path,
     pub workspace_root: &'a Path,
@@ -1878,8 +1824,6 @@ pub fn family_shell_profile(cfg: &ShellConfig) -> FamilyShellProfile {
     };
     FamilyShellProfile {
         network,
-        extra_read_roots: cfg.extra_read_roots.iter().map(PathBuf::from).collect(),
-        extra_write_roots: cfg.extra_write_roots.iter().map(PathBuf::from).collect(),
         owner_execution: cfg.owner_execution,
     }
 }
@@ -1915,8 +1859,7 @@ pub fn build_base_tools_with_credentials(
             .with_session_locks(spec.session_locks)
             .with_steering(spec.steering)
             .with_mcp_tools(Arc::clone(&spec.mcp_tools))
-            .with_runtime_info(spec.runtime_info)
-            .with_attachment_reads(spec.workspace_root, &spec.shell_config);
+            .with_runtime_info(spec.runtime_info);
     let mut schedule_tools = ScheduleTools::new(Arc::clone(&spec.store), Arc::clone(&spec.clock))
         .with_redactor(Arc::clone(&spec.redactor))
         .with_runner_slot(habit_runner)

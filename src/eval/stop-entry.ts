@@ -1,6 +1,6 @@
 /**
  * `npm run eval:stop -- --sandbox-ssh <host>:<folder>` (see `stop-command.ts`): removes the eval's containers,
- * networks and images on that Docker host, frees an eval's host lock and reads back that none remain. Exits 0 when
+ * networks and images on that Docker host and reads back that none remain. Exits 0 when
  * the read-back is clean, 1 when something remains or a step failed, 2 for bad arguments.
  */
 import { spawn } from "node:child_process"

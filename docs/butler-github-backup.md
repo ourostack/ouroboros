@@ -11,7 +11,7 @@ You can also ask your Butler to edit its psyche in your own private chat when yo
 
 ## What goes to GitHub
 
-Sync commits the bundle except for what its exclude list leaves out. The Butler writes that list to the bundle's `.git/info/exclude` on every start, and `ouro sanctuary git-exclude --print` shows it. It leaves out:
+Sync commits the bundle except for what its exclude list leaves out. The Butler writes that list to the bundle's `.git/info/exclude` on every start, so you can read it there. It leaves out:
 
 - credentials and keys (`**/credentials.json`, `*.key`, `*.pem`, `.env`, ssh keys);
 - runtime state (`state/`, `inbox/`) and caches;

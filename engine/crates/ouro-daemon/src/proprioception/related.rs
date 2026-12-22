@@ -232,15 +232,26 @@ impl Page {
         })
     }
 
-    pub(super) fn field(&self, name: &str) -> Option<&str> {
-        self.front.lines().find_map(|l| {
-            let value = l.strip_prefix(name)?.strip_prefix(':')?;
-            Some(value.trim().trim_matches(['"', '\'']))
+    /// The field `name` as its author wrote it: YAML may fold it over indented lines and quote it.
+    pub(super) fn field(&self, name: &str) -> Option<String> {
+        let mut lines = self.front.lines();
+        let first = lines.find_map(|l| l.strip_prefix(name)?.strip_prefix(':'))?;
+        let folded = first.trim_start().starts_with(['>', '|']);
+        let first = if folded { "" } else { first };
+        let rest = lines.take_while(|l| l.starts_with([' ', '\t']));
+        let words = [first].into_iter().chain(rest);
+        let words = words.flat_map(str::split_whitespace).collect::<Vec<_>>();
+        let value = words.join(" ");
+        let inside = |q: char| value.strip_prefix(q)?.strip_suffix(q);
+        Some(match (folded, inside('\''), inside('"')) {
+            (false, Some(said), _) => said.replace("''", "'"),
+            (false, _, Some(said)) => said.replace("\\\"", "\""),
+            _ => value,
         })
     }
 
     /// `done` or `cancelled`, once it is.
-    fn closed(&self) -> Option<&str> {
+    fn closed(&self) -> Option<String> {
         self.field("status").filter(|s| closed(s))
     }
 
@@ -275,7 +286,7 @@ impl Card {
         if page.closed().is_some() {
             return None;
         }
-        let title = page.field("title").unwrap_or_default();
+        let title = &page.field("title").unwrap_or_default();
         let log = std::fs::read_to_string(dir.join("log.md")).unwrap_or_default();
         let lines = page.body.lines().chain(log.lines().rev());
         Some(Self::of("your", id, title, lines, people))
@@ -568,5 +579,41 @@ impl Desk {
         let again = lessons::again(self, history, redactor);
         let news = changed.into_iter().chain(related).chain(again);
         news.map(|text| format!("{NEWS_PREFIX} {text}")).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Page;
+
+    #[test]
+    fn a_field_reads_as_its_author_wrote_it() {
+        let front = [
+            "bare: Move the shed",
+            "single: 'Tonight''s list'",
+            "double: \"Say \\\"done\\\" once\"",
+            "folded: >-",
+            "  Move the shed",
+            "  before spring",
+            "wrapped: 'Tonight''s",
+            "  list'",
+            "status: done",
+        ];
+        let page = Page {
+            front: front.join("\n"),
+            body: String::new(),
+        };
+        for (name, reads) in [
+            ("bare", "Move the shed"),
+            ("single", "Tonight's list"),
+            ("double", "Say \"done\" once"),
+            ("folded", "Move the shed before spring"),
+            ("wrapped", "Tonight's list"),
+            ("status", "done"),
+        ] {
+            assert_eq!(page.field(name).as_deref(), Some(reads));
+        }
+        assert_eq!(page.field("title"), None);
+        assert_eq!(page.closed().as_deref(), Some("done"));
     }
 }

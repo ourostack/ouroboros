@@ -15,11 +15,8 @@ import type { FollowUp, InterviewGuestEntry, SandboxImages } from "./docker"
 
 /** `grade` is a guest's own grading, for a product scored in the container; the sandbox passes it on unread. */
 export type SandboxRun = Observation & { gaps: string[]; followUps?: FollowUp[]; grade?: unknown }
-/**
- * Where the job's files are on the remote host, which images there to run (the eval's own tags by default), and the
- * token of the host lock this command holds there, if any.
- */
-export type RemotePaths = { bundleDir: string; seedBundleDir: string; workRoot?: string; oracleBooks?: string; images?: SandboxImages; hostLockToken?: string }
+/** Where the job's files are on the remote host, and which images there to run (the eval's own tags by default). */
+export type RemotePaths = { bundleDir: string; seedBundleDir: string; workRoot?: string; oracleBooks?: string; images?: SandboxImages }
 /** Another guest than the Telegram turn, as `runSandboxed` takes it: the name of its own agent image and its memory, if any. */
 export type GuestChoice = { entry: InterviewGuestEntry; turn: unknown; image?: string; memory?: string }
 export type RemoteJob = RemotePaths & { case: Case; guest?: GuestChoice }
@@ -94,7 +91,7 @@ export function sshStart(host: string, entry: string): () => RemoteProcess {
 }
 
 /** `ssh -T <host> node <args...>`, with its stdin and stdout as the channel. */
-export function sshNode(host: string, args: string[]): () => RemoteProcess {
+function sshNode(host: string, args: string[]): () => RemoteProcess {
   return () => {
     const child = spawn("ssh", ["-T", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=30", host, "node", ...args], { stdio: ["pipe", "pipe", "pipe"] })
     let err = ""

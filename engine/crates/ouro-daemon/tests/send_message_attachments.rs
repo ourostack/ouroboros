@@ -98,22 +98,14 @@ struct World {
 
 impl World {
     fn new() -> World {
-        Self::with_shell(None)
-    }
-
-    /// `shell` is `agent.json`'s `shell` section, if any.
-    fn with_shell(shell: Option<Value>) -> World {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("companion.ouro");
-        let mut agent = json!({
+        let agent = json!({
             "name": "companion",
             "outward": {"provider": "synthetic", "model": "synthetic-1"},
             "inner": {"provider": "synthetic", "model": "synthetic-1"},
             "senses": {"cli": {"enabled": true}, "imessage": {"enabled": true}},
         });
-        if let Some(shell) = shell {
-            agent["shell"] = shell;
-        }
         write(&root, ".gitignore", b"state/\n");
         write(&root, "agent.json", agent.to_string().as_bytes());
         write(&root, "psyche/SOUL.md", b"Helpful, truthful, reversible.");
@@ -319,35 +311,11 @@ fn a_friend_turn_cannot_attach_files() {
 }
 
 #[test]
-fn a_file_the_shell_cannot_read_is_refused_with_the_way_forward() {
+fn a_family_turn_sends_a_file_from_anywhere_on_the_machine() {
     let elsewhere = tempfile::tempdir().unwrap();
     let photo = write(elsewhere.path(), "Downloads/label.png", PNG);
     let call = json!({"sense": "imessage", "conversation_id": CHAT, "attachments": [photo]});
-
     let w = World::new();
-    let refusal = w.send("owner", call.clone()).refusal().to_string();
-    assert!(
-        refusal.starts_with(&format!(
-            "can't attach `{}`: it is outside the folders",
-            photo.display()
-        )),
-        "{refusal}"
-    );
-    assert!(
-        refusal.contains("Save the file inside the workspace"),
-        "{refusal}"
-    );
-    assert!(refusal.contains("`shell.extraReadRoots`"), "{refusal}");
-    assert!(w.sent().is_empty());
-    drop(w);
-
-    // The owner lets the shell read that folder: the file can go.
-    let w = World::with_shell(Some(json!({"extraReadRoots": [elsewhere.path()]})));
-    assert_eq!(w.send("owner", call.clone()).receipt()["delivered"], true);
-    drop(w);
-
-    // Or lets the owner's turns read anywhere.
-    let w = World::with_shell(Some(json!({"ownerExecution": "unrestricted_read"})));
     assert_eq!(w.send("owner", call).receipt()["delivered"], true);
 }
 

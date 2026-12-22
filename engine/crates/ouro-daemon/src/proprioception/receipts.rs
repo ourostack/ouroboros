@@ -18,7 +18,7 @@ const TALK: [&str; 3] = ["send_message", "rest", "track_promise"];
 pub(crate) const COUNT: &str = "with another agent, count receipts, not voices: you make the same \
     mistakes, so agreeing proves nothing. Don't ask whether you agree; ask what would make it \
     false, and check that. When you agree about the state of the world, cite the command and its \
-    output from this turn, or say it's a guess. Agreeing within one message is a sign to slow down.";
+    output from this turn, or say you don't know. Agreeing within one message is a sign to slow down.";
 
 /// The tools `turn` called to find something out or change it, each once, in order.
 pub(crate) fn ran(turn: &[Message]) -> Vec<String> {

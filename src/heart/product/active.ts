@@ -1,5 +1,6 @@
 import { emitNervesEvent } from "../../nerves/runtime"
 import { readContainerRuntimePolicy } from "../daemon/container-runtime"
+import type { TelegramTurnHouse } from "../../eval/transport/telegram-turn"
 import type { ToolDefinition } from "../../repertoire/tools-base"
 import type {
   OuroProduct, ProductAcceptanceMarker, ProductEventSource, ProductNotice, ProductOwnerReply, ProductOwnerSession, ProductHabit, ProductSense, ProductSenseReadiness, ProductSenseReadinessInput, ProductSenses, ProductStatusInput, ProductTelegramGateway, ProductTelegramGatewayInput,
@@ -331,4 +332,11 @@ export async function productTelegramOwnerSession(agentName: string): Promise<Pr
     hookFailed(product!, "senses.ownerSession", agentName, error, "the product's owner session can't be built, so the sense doesn't start")
     throw error
   }
+}
+
+/** The fake house an eval turn of this agent runs in. Throws when its product has none, because a turn without one could reach a live host. */
+export async function productEvalHouse(agentName: string): Promise<TelegramTurnHouse> {
+  const product = productFor(agentName)
+  if (!product?.evalHouse) throw new Error(`no product here has an eval house for ${agentName}, so its eval turn can't run`)
+  return product.evalHouse()
 }

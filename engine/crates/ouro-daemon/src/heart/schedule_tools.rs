@@ -199,16 +199,9 @@ impl ScheduleTools {
             + usize::from(has_in_minutes)
             + usize::from(has_every_minutes)
             + usize::from(cron_str.is_some());
-        if selectors == 0 {
+        if selectors != 1 {
             return Err(
-                "specify exactly one schedule timing parameter: `run_at` (ISO-8601 UTC), \
-                 `in_minutes`, `every_minutes`, or `cron` (5-field UTC)"
-                    .into(),
-            );
-        }
-        if selectors > 1 {
-            return Err(
-                "pass only one of `run_at`, `in_minutes`, `every_minutes`, or `cron`".into(),
+                "pass exactly one of `run_at`, `in_minutes`, `every_minutes`, or `cron`".into(),
             );
         }
 
@@ -595,21 +588,21 @@ impl ToolExecutor for ScheduleTools {
         vec![
             ToolDescriptor::new(
                 "schedule_task",
-                "Schedule a reminder or recurring task that wakes you later, or when an event happens. Needs title, prompt and one of run_at, in_minutes, every_minutes, cron (UTC unless time_zone says) or on_event. With time_zone, run_at and cron are that zone's local time (`9am`, daylight saving and all). target_sense and target_conversation_id say where to report. It runs at its time, day or night. Hold a message only when the person asks: a one-shot at the time they gave.",
+                "Wake yourself with a model turn later, on a repeat, or when an event happens. Use it when every wake needs your judgement; to check, filter or route, run a script with `shell` wake_on: line, which costs a turn only when it prints. Needs title, prompt and one of run_at, in_minutes, every_minutes, cron (UTC unless time_zone says) or on_event. target_sense and target_conversation_id say where to report. It runs at its time, day or night. Hold a message only when the person asks: a one-shot at the time they gave.",
                 json!({
                     "type": "object",
                     "required": ["title", "prompt"],
                     "properties": {
                         "title": {"type": "string", "description": "Short human-readable title for the reminder or scheduled task."},
                         "prompt": {"type": "string", "description": "Instructions or reminder context executed when the task wakes up."},
-                        "run_at": {"type": "string", "description": "One-shot ISO-8601 UTC timestamp (for example `2026-12-10T17:00:00Z`). Mutually exclusive with `in_minutes`, `every_minutes`, and `cron`."},
-                        "in_minutes": {"type": "integer", "minimum": 1, "description": "One-shot delay in minutes from the current time. Mutually exclusive with `run_at`, `every_minutes`, and `cron`."},
-                        "every_minutes": {"type": "integer", "minimum": 1, "description": "Recurring interval in minutes. Mutually exclusive with `run_at`, `in_minutes`, and `cron`."},
-                        "cron": {"type": "string", "description": "Recurring 5-field UTC cron expression (`min hour dom month dow`, for example `0 9 * * 1-5`). Mutually exclusive with `run_at`, `in_minutes`, and `every_minutes`."},
+                        "run_at": {"type": "string", "description": "One-shot ISO-8601 UTC timestamp (for example `2026-12-10T17:00:00Z`)."},
+                        "in_minutes": {"type": "integer", "minimum": 1, "description": "One-shot delay in minutes from the current time."},
+                        "every_minutes": {"type": "integer", "minimum": 1, "description": "Recurring interval in minutes. Every tick is a model turn, even when nothing changed: to look for a change, loop in a `shell` wake_on: line script instead."},
+                        "cron": {"type": "string", "description": "Recurring 5-field UTC cron expression (`min hour dom month dow`, for example `0 9 * * 1-5`). Every tick is a model turn, as with every_minutes."},
                         "time_zone": {"type": "string", "description": "Optional: read `run_at` and `cron` as local time here: an IANA zone (`Europe/London`) or a friend's id or name for their time (\"9am Sam's time\" is `run_at: \"9am\", time_zone: \"Sam\"`). `run_at` is then `HH:MM` or `9am` (next occurrence) or `2026-12-21T09:00`."},
                         "target_sense": {"type": "string", "description": "Optional connected sense id (for example `teams`, `imessage`, `mail`) paired with `target_conversation_id` for proactive delivery."},
                         "target_conversation_id": {"type": "string", "description": "Optional destination conversation, chat, or peer id paired with `target_sense`."},
-                        "on_event": {"type": "string", "description": "Wake when an event matches this regex, spending no turn while you wait. Each event is one line, `<source> <subject> <what happened>`: `github ourostack/ouroboros#2857 check_suite completed success`, `github ourostack/ouroboros#2857 pull_request closed merged`, `appstore Anyhoo appStoreVersionAppVersionStateUpdated IN_REVIEW -> READY_FOR_DISTRIBUTION`, `tailscale aris-mac-mini online`, `a2a Ouroboros dark aris-mac-mini` (an A2A peer stopped answering; you are woken for that anyway). Wakes once unless max_wakes says more; expires_in_minutes defaults to a day, and you hear if nothing matched by then."},
+                        "on_event": {"type": "string", "description": "Wake with a model turn on each event that matches this regex, for events that each need a decision. To filter further or pass events on, have a `shell` wake_on: line script follow the same lines (`tail -n0 -F state/events/events.log`) and print only what needs you. Each event is one line, `<source> <subject> <what happened>`: `github ourostack/ouroboros#2857 check_suite completed success`, `github ourostack/ouroboros#2857 pull_request closed merged`, `appstore Anyhoo appStoreVersionAppVersionStateUpdated IN_REVIEW -> READY_FOR_DISTRIBUTION`, `tailscale aris-mac-mini online`, `a2a Ouroboros dark aris-mac-mini` (an A2A peer stopped answering; you are woken for that anyway). Wakes once unless max_wakes says more; expires_in_minutes defaults to a day, and you hear if nothing matched by then."},
                         "max_wakes": {"type": "integer", "minimum": 1, "maximum": 100, "description": "With on_event: how many matching events wake you before it stops (default 1)."},
                         "expires_in_minutes": {"type": "integer", "minimum": 1, "maximum": 43200, "description": "With on_event: when to stop watching (default 1440)."},
                         "debounce_seconds": {"type": "integer", "minimum": 0, "maximum": 3600, "description": "With on_event: gather events this close together into one wake."}
@@ -648,7 +641,7 @@ impl ToolExecutor for ScheduleTools {
                     "required": ["id"],
                     "properties": {
                         "id": {"type": "string", "description": "Habit identifier (stem of `habits/<id>.md`)."},
-                        "cadence": {"type": "string", "description": "How often it runs: an interval (`30m`, `6h`, `1d`) or a 5-field UTC cron (`0 4 * * *`). \"\" drops it."},
+                        "cadence": {"type": "string", "description": "How often it runs, each run a model turn: an interval (`30m`, `6h`, `1d`) or a 5-field UTC cron (`0 4 * * *`). \"\" drops it."},
                         "after_activity": {"type": "string", "description": "Run once people have been quiet this long after messaging you (`10m`), at most once per conversation. \"\" drops it."},
                         "status": {"type": "string", "enum": ["active", "paused"], "description": "`paused` stops it until you set `active` again."}
                     }

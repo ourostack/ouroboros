@@ -2754,6 +2754,37 @@ function discoverCardUrl() {
 
 // ---- entry -------------------------------------------------------------------------------------------------------
 
+/** The host work that must not overlap: what an argv says it is doing, or null. A wrapper (`setsid`, `nohup`, `timeout`) counts as what it runs. */
+function hostWork(argv) {
+  const at = argv.findIndex((arg) => /(butler-upgrade|replay-gate)\.mjs$|authority-root-lifecycle\.js$/.test(arg))
+  const [file, phase, version] = at < 0 ? [] : argv.slice(at)
+  if (/replay-gate/.test(file)) return phase === "run" ? "a replay gate" : null
+  return phase === "upgrade" ? `an upgrade to ${version}` : ["recover", "upgrade-rollback"].includes(phase) ? "a rollback" : null
+}
+
+/**
+ * The oldest other upgrade, rollback or gate that started before this one, or null. Two gates at once would close each
+ * other's window and judge each other's traffic, so of two that start together the older goes on and the younger stops
+ * before it changes anything. A process belongs to the work that started it (an upgrade's gate is as old as its upgrade).
+ * Read from /proc, so a dead process holds nobody up.
+ */
+export function olderWork({ proc = "/proc", pid = process.pid } = {}) {
+  const read = (id) => {
+    try {
+      const what = hostWork(readFileSync(`${proc}/${id}/cmdline`, "utf8").split("\0"))
+      if (!what) return null
+      // The parent and the start time are fields 4 and 22 of stat. The command name before them may hold spaces, so count from its closing bracket.
+      const stat = readFileSync(`${proc}/${id}/stat`, "utf8")
+      const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ")
+      return read(fields[1]) ?? { pid: Number(id), what, started: Number(fields[19]) }
+    } catch { return null }
+  }
+  const mine = read(pid)
+  if (!mine) return null
+  const before = (a, b) => a.started - b.started || a.pid - b.pid
+  return readdirSync(proc).filter((id) => /^[0-9]+$/.test(id)).map(read).filter((other) => other && before(other, mine) < 0).sort(before)[0] ?? null
+}
+
 export function parseArgs(argv) {
   const [command, ...rest] = argv
   const options = { command }
@@ -2796,6 +2827,8 @@ export async function main(argv, io = { out: (text) => console.log(text), err: (
     try { deps.provision({ agentName, ...(options.bundle ? { bundle: options.bundle } : {}), ...(options.trustDir ? { trustDir: options.trustDir } : {}), ...(options.cardUrl ? { cardUrl: options.cardUrl } : {}), ...(options.clientDir ? { clientDir: options.clientDir } : {}), ...(options.retire ? { retire: options.retire } : {}), ...(options.rotate ? { rotate: true } : {}), log: io.out }); return 0 } catch (error) { io.err(`provision failed: ${error.message}`); return 1 }
   }
   if (options.command === "run") {
+    const older = (deps.olderWork ?? olderWork)()
+    if (older) { io.err(`${older.what} is already running (pid ${older.pid}), and two gates would spoil each other's results; nothing was run`); return 1 }
     let host
     try { host = deps.makeHost({ agentName, ...(options.bundle ? { bundle: options.bundle } : {}), ...(options.backupDir ? { backupDir: options.backupDir } : {}), ...(options.trustDir ? { trustDir: options.trustDir } : {}), ...(options.clientDir ? { clientDir: options.clientDir } : {}), ...(options.cardUrl ? { cardUrl: options.cardUrl } : {}), log: io.err }) } catch (error) { io.err(error.message); return 1 }
     // butler-ship runs this gate against the live version first and hands the upgrade that log through the environment.

@@ -16,11 +16,14 @@ import { emitNervesEvent } from "../nerves/runtime"
 import { endpointForCard, fetchA2AAgentCard, getA2ATask, sendA2AMessage } from "../a2a/client"
 import { onboardA2APeer } from "../a2a/onboarding"
 import { loadSelfA2AIdentity } from "../a2a/identity"
-import { makeA2ATransport, type DeliveredRung } from "../a2a/transport"
+import { A2AUnreachableError, makeA2ATransport, type DeliveredRung } from "../a2a/transport"
+import { pushTarget } from "../a2a/outbox-push"
+import { FileOutboxStore, OUTBOX_MAX_BODY_CHARS, OUTBOX_PUSH_INTERVAL_MS } from "../a2a/outbox-store"
 import { markRelayContactStale, readRelayContact, refreshRelayContact, relayContactNeedsRefresh } from "../a2a/relay-contacts"
 import { delegationStoresFor } from "../a2a/delegation-stores"
 import { wrapMissionResultDataPart } from "../a2a/mission-result-wire"
 import type { A2ATask } from "../a2a/types"
+import type { CrossChatDirectDeliveryResult } from "../heart/cross-chat-delivery"
 import { withCode, type ToolContext, type ToolDefinition } from "./tools-base"
 
 const outboundTaskTokens = new Map<string, string>()
@@ -251,6 +254,38 @@ async function sealAndSendToPeer(input: {
   })
 }
 
+/** A failed send, in words the agent can pass on: which peer, at which address, and the exact error. */
+function sendFailure(peer: FriendRecord, error: unknown): string {
+  const route = peer.agentMeta?.a2a?.endpointUrl
+  return `A2A to ${peer.name}${route ? ` at ${route}` : ""} failed: ${error instanceof Error ? error.message : /* v8 ignore next -- defensive non-Error transport failures @preserve */ String(error)}. If your owner needs to know, tell them this route and error`
+}
+
+/**
+ * `send_message` to an agent friend: send it to the peer now over A2A. A message that certainly did not arrive goes to the
+ * peer's outbox, which the A2A server pushes until the peer takes it. A friend without a DID and an address is `unavailable`,
+ * so its message waits in the chat's queue as before.
+ */
+export async function deliverToAgentPeer(input: { agentName: string; agentRoot: string; friendId: string; content: string }): Promise<CrossChatDirectDeliveryResult> {
+  const peer = await new FileFriendStore(path.join(input.agentRoot, "friends")).get(input.friendId)
+  const did = peer && isA2APeer(peer) ? peerDid(peer) : undefined
+  emitNervesEvent({ component: "repertoire", event: "repertoire.send_message_agent_peer", message: "routing send_message to an agent friend", meta: { friendId: input.friendId, a2a: did !== undefined } })
+  // A client such as a CLI has a DID but no address: only it can start the exchange, so its message waits here.
+  if (!peer || !did || resolveReachability(peer.agentMeta?.a2a, peer.agentMeta?.mailbox).rung === "unreachable") return { status: "unavailable", detail: "" }
+  if (!isTrustedLevel(peer.trustLevel)) return { status: "blocked", detail: `${peer.name} is below friend trust, so nothing was sent` }
+  try {
+    const delivery = await sealAndSendToPeer({ ...input, peer, did, message: input.content })
+    return { status: delivery.rung === "direct" ? "delivered_now" : "forwarded", detail: deliveryText(peer.name, did, delivery, "message") }
+  } catch (error) {
+    const failure = sendFailure(peer, error)
+    // The outbox shortens a longer body, so a message over its limit fails here instead of arriving cut off.
+    if (error instanceof A2AUnreachableError && error.certainlyNotDelivered && pushTarget(peer) && input.content.length <= OUTBOX_MAX_BODY_CHARS) {
+      new FileOutboxStore(input.agentRoot).append(peer.id, { kind: "message", body: input.content })
+      return { status: "forwarded", detail: `${failure}. The message is saved and is sent again every ${OUTBOX_PUSH_INTERVAL_MS / 1000} seconds until ${peer.name} takes it; don't send it again` }
+    }
+    return { status: "failed", detail: failure }
+  }
+}
+
 export const a2aToolDefinitions: ToolDefinition[] = [
   {
     tool: {
@@ -439,7 +474,7 @@ export const a2aToolDefinitions: ToolDefinition[] = [
           })
           return deliveryText(peer.name, did, delivery)
         } catch (error) {
-          return withCode(`A2A sealed send error: ${error instanceof Error ? error.message : /* v8 ignore next -- defensive non-Error transport failures @preserve */ String(error)}`, "send-failed")
+          return withCode(sendFailure(peer, error), "send-failed")
         }
       }
 

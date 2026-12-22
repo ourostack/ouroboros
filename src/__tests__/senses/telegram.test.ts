@@ -2278,7 +2278,7 @@ describe("Telegram sense", () => {
       expect(bodies()).toEqual([])
       await f.app.checkOwnerRoute()
       await f.app.checkOwnerRoute()
-      expect(bodies().map((body) => body.text)).toEqual(["Slugger (your phone bot) has been unreachable for 15 min; agents can't reach you through him."])
+      expect(bodies().map((body) => body.text)).toEqual(["Slugger (your phone bot) has been unreachable for 15 min; agents can't reach you through him. What failed: connect ETIMEDOUT"])
       expect(bodies()[0]).not.toHaveProperty("disable_notification")
       up = true
       await f.app.checkOwnerRoute()
@@ -2342,6 +2342,21 @@ describe("Telegram sense", () => {
       } finally {
         vi.useRealTimers()
       }
+    })
+
+    // 2026-11-25: a "back" notice stuck half-sent, and the Butler tried it again every five minutes for a month instead of watching.
+    it("tells the owner about the next outage even when the last \"back\" notice failed", async () => {
+      let up = true
+      const f = fixture({ ownerRoute: Object.assign(vi.fn(), { probe: async () => up ? { status: "delivered" as const } : { status: "unreachable" as const, detail: "A2A to https://peer: refused" } }) })
+      const record = path.join(f.agentRoot, "state", "telegram", "owner-route-watch.json")
+      fs.mkdirSync(path.dirname(record), { recursive: true })
+      fs.writeFileSync(record, JSON.stringify({ failures: 3, alertedAt: "2026-11-25T08:10:38.640Z" }))
+      f.api.request.mockRejectedValueOnce(new Error("socket closed"))
+      await expect(f.app.checkOwnerRoute()).rejects.toThrow()
+      await f.app.checkOwnerRoute()
+      up = false
+      for (let check = 0; check < 3; check++) await f.app.checkOwnerRoute()
+      expect(f.api.request).toHaveBeenLastCalledWith("sendMessage", expect.objectContaining({ text: expect.stringContaining("What failed: A2A to https://peer: refused") }), undefined)
     })
 
     it("reads a damaged watch record as no failures yet", async () => {
@@ -2551,14 +2566,21 @@ describe("Telegram sense", () => {
     expect(unauthorized.api.request).not.toHaveBeenCalled()
   })
 
-  it("fails closed for await returns aimed at an unbound owner session or unrelated relationship", async () => {
+  it.each(["session", "telegram:outdated"])("sends to the owner's one Telegram chat when the caller names it as %s, and settles the request it answers", async (key) => {
     const subject = opaqueTelegramSubject("k".repeat(43), "test-token", "42", "42")
-    const ownerDrift = fixture({ authorizeRelationshipEffect: vi.fn(async () => ({ allowed: true, receiptId: "should-not-run", expiresAt: "2099-01-01T00:00:00.000Z", transport: { chatId: "42" } })) })
-    await expect(ownerDrift.app.sendAwaitFollowUp({ friendId: `telegram-user:${subject}`, channel: "telegram", key: "telegram:wrong", requestId: "request-owner", content: "Ready", intent: "generic_outreach" })).resolves.toMatchObject({ status: "blocked" })
+    const friendId = `telegram-user:${subject}`
+    const authorize = vi.fn(async () => ({ allowed: true, receiptId: "owner", expiresAt: "2099-01-01T00:00:00.000Z", transport: { chatId: "42" } }))
+    const f = fixture({ authorizeRelationshipEffect: authorize })
+    const obligation = createObligation(f.agentRoot, { origin: { friendId, channel: "telegram", key }, requestId: "request-owner", content: "Return it" })
+    await expect(f.app.sendAwaitFollowUp({ friendId, channel: "telegram", key, requestId: "request-owner", content: "Ready", intent: "generic_outreach" })).resolves.toMatchObject({ status: "delivered_now" })
+    expect(authorize).toHaveBeenCalledWith(expect.objectContaining({ target: expect.objectContaining({ friendId, sessionKey: `telegram:${subject}` }) }))
+    expect(f.api.request).toHaveBeenCalledWith("sendMessage", expect.objectContaining({ chat_id: "42", text: "Ready" }), undefined)
+    expect(readObligation(f.agentRoot, obligation.id)?.status).toBe("fulfilled")
+  })
 
+  it("fails closed for await returns aimed at an unrelated relationship", async () => {
     const unrelated = fixture()
     await expect(unrelated.app.sendAwaitFollowUp({ friendId: "sibling", channel: "telegram", key: "telegram:777:888", requestId: "request-unrelated", content: "Ready", intent: "generic_outreach" })).resolves.toMatchObject({ status: "blocked", detail: expect.stringContaining("configured owner") })
-    expect(ownerDrift.api.request).not.toHaveBeenCalled()
     expect(unrelated.api.request).not.toHaveBeenCalled()
   })
 

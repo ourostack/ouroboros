@@ -633,13 +633,13 @@ const identifierOnlyPayload = {
     guid: "E5F304D7-12E2-42FD-8E15-8130BDA37C80",
     text: "identifier only",
     handle: {
-      id: "+1 (973) 508-0289",
+      id: "+1 (555) 010-0289",
     },
     attachments: [],
     isFromMe: false,
     chats: [
       {
-        identifier: "+1 (973) 508-0289",
+        identifier: "+1 (555) 010-0289",
       },
     ],
   },
@@ -653,7 +653,7 @@ const identifierBindingPayload = {
     text: "bind identifier to guid",
     chats: [{
       guid: "any;-;identifier-bound-chat",
-      identifier: "+1 (973) 508-0289",
+      identifier: "+1 (555) 010-0289",
     }],
   },
 }
@@ -3700,7 +3700,7 @@ describe("BlueBubbles sense runtime", () => {
       expect.objectContaining({
         chat: expect.objectContaining({
           chatGuid: "any;-;identifier-bound-chat",
-          chatIdentifier: "+1 (973) 508-0289",
+          chatIdentifier: "+1 (555) 010-0289",
         }),
       }),
     )
@@ -12831,13 +12831,13 @@ describe("BlueBubbles sense runtime", () => {
         sender: {
           provider: "imessage-handle" as const,
           externalId: "+15555550123",
-          rawId: "+1 (973) 508-0289",
+          rawId: "+1 (555) 010-0289",
           displayName: "+15555550123",
           observed: true,
         },
         chat: {
           chatGuid: "any;-;identifier-bound-chat",
-          chatIdentifier: "+1 (973) 508-0289",
+          chatIdentifier: "+1 (555) 010-0289",
           isGroup: false,
           sessionKey: "chat:any;-;identifier-bound-chat",
           sendTarget: { kind: "chat_guid" as const, value: "any;-;identifier-bound-chat" },
@@ -12858,12 +12858,12 @@ describe("BlueBubbles sense runtime", () => {
         sender: {
           provider: "imessage-handle" as const,
           externalId: "",
-          rawId: "+1 (973) 508-0289",
+          rawId: "+1 (555) 010-0289",
           displayName: "",
         },
         chat: {
           chatGuid: "any;-;identifier-bound-chat",
-          chatIdentifier: "+1 (973) 508-0289",
+          chatIdentifier: "+1 (555) 010-0289",
           isGroup: false,
           sessionKey: "chat:any;-;identifier-bound-chat",
           sendTarget: { kind: "chat_guid" as const, value: "any;-;identifier-bound-chat" },
@@ -12889,7 +12889,7 @@ describe("BlueBubbles sense runtime", () => {
         },
         chat: {
           chatGuid: "any;-;identifier-bound-chat",
-          chatIdentifier: "+1 (973) 508-0289",
+          chatIdentifier: "+1 (555) 010-0289",
           isGroup: false,
           sessionKey: "chat:any;-;identifier-bound-chat",
           sendTarget: { kind: "chat_guid" as const, value: "any;-;identifier-bound-chat" },

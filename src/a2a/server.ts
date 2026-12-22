@@ -28,7 +28,7 @@ import { receiveRefusalError } from "./refusals"
 import { startRelayInbox, type RelayConfigStore, type RelayInboxHandle, type RelayOwnerNotifier, type RelayTimers } from "./relay-inbox"
 import { fileRelayRetirements } from "./relay-retirements"
 import { handleOutboxCommand, isOutboxMethod, parseOutboxCommand, OUTBOX_ERROR_INVALID, OUTBOX_ERROR_REFUSED } from "./outbox-wire"
-import { FileOutboxStore } from "./outbox-store"
+import { FileOutboxStore, OUTBOX_PUSH_INTERVAL_MS } from "./outbox-store"
 import { pushOutboxes, pushTarget } from "./outbox-push"
 import { confirmResolvedReports, dispatchPendingFailureReports, type ConfirmDeps } from "../heart/failure-reports"
 import type { A2AJsonRpcRequest, A2AJsonRpcResponse, A2AMessage, A2ATask } from "./types"
@@ -99,7 +99,6 @@ export interface StartA2AServerOptions {
 }
 
 export const ESCALATION_CONFIRM_INTERVAL_MS = 5 * 60 * 1000
-export const OUTBOX_PUSH_INTERVAL_MS = 30_000
 
 export interface A2AServerHandle {
   server: http.Server

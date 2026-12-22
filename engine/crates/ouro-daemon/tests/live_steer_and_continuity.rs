@@ -88,6 +88,7 @@ fn control_config() -> ControlConfig {
         write_descriptor: false,
         default_lane: LaneName::Outward,
         sense_socket: None,
+        sense_socket_id: None,
     }
 }
 
@@ -389,14 +390,20 @@ fn a_steer_reaches_a_sense_turn_before_its_next_step() {
     w.gate.release();
     // The model saw the guidance in its next step, under the line saying how long Sam has
     // waited, and the booking it had planned never ran.
+    let sent = w.outbox.wait_for(1);
+    let [(chat, text)] = sent.as_slice() else {
+        panic!("one delivery expected, got {sent:?}");
+    };
+    assert_eq!(chat, SAM_CHAT);
+    // The wait is real time, so a slow machine may count a second or more.
+    let (seconds, rest) = text
+        .strip_prefix("re-planned with: [Sam Rivera has waited ")
+        .and_then(|after| after.split_once(" s for your reply; "))
+        .unwrap_or_else(|| panic!("no waiting line in {text:?}"));
+    assert!(seconds.parse::<u64>().is_ok(), "{text:?}");
     assert_eq!(
-        w.outbox.wait_for(1),
-        vec![(
-            SAM_CHAT.to_string(),
-            "re-planned with: [Sam Rivera has waited 0 s for your reply; you have not written \
-             to them yet this turn.]\njust compare prices, don't book"
-                .to_string()
-        )]
+        rest,
+        "you have not written to them yet this turn.]\njust compare prices, don't book"
     );
     assert_eq!(w.model.call_count(), 2);
     assert_eq!(w.tools.ran(), vec!["lookup".to_string()]);

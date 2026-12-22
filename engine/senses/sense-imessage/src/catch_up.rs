@@ -1,7 +1,8 @@
 //! Picks up the messages BlueBubbles' webhook never delivered.
 //!
-//! BlueBubbles posts each message once and never again, whatever the answer, and it never posts
-//! a message that lands in the Messages database more than 30 seconds after its own timestamp.
+//! BlueBubbles posts each message once and never again, whatever the answer. Each time the
+//! Messages database changes, it posts only what is dated within 30 seconds of its last look, so
+//! a message that lands late may never be posted.
 //! So the webhook is only the fast way in: every pass also reads BlueBubbles' message list and
 //! puts each row through the webhook's own path, which drops what already arrived. Rows are
 //! followed by row number, not date, because a late message gets the next row number whatever
@@ -93,10 +94,13 @@ impl CatchUp {
             self.handled.insert(*id);
         }
         self.noted = rows.iter().map(|(id, _)| *id).collect();
-        let waiting = rows.iter().find(|(id, _)| !self.handled.contains(id));
+        // The rows looked at again are behind the place, and never move it back.
+        let waiting = rows
+            .iter()
+            .find(|(id, _)| *id >= place.next_row && !self.handled.contains(id));
         let next_row = match (waiting, rows.last()) {
             (Some((id, _)), _) => *id,
-            (None, Some((id, _))) => id + 1,
+            (None, Some((id, _))) => place.next_row.max(id + 1),
             (None, None) => place.next_row,
         };
         let place = Place { next_row, ..place };

@@ -133,8 +133,8 @@ pub struct SandboxSpec {
     pub network: NetworkScope,
     pub limits: Limits,
     pub container: ContainerPolicy,
-    /// What the owner's own commands may also reach (process list, their `PATH`, reads
-    /// anywhere). Granted only through [`OwnerExecution::for_trust`]; the strict sandbox by
+    /// What the owner's own commands may also reach (process list, their `PATH`, their
+    /// Keychain). Granted only through [`OwnerExecution::for_trust`]; the strict sandbox by
     /// default. The macOS Seatbelt backend applies it; the other backends keep the strict profile.
     #[serde(default)]
     pub owner: OwnerExecution,

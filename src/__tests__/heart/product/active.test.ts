@@ -4,7 +4,7 @@ import * as path from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import {
   loadImageProduct, loadProduct, productAcceptanceEventMeta, productAcceptanceMarker, productRunAcceptanceApproved, PRODUCT_SEAM_VERSION, productActiveWorkSections, productAgentAmong, productEventSource, productFor, productHabit,
-  productOpensTelegramGateway, productSense, productSenseOwnerName, productSenseOwnerReply, productSenseReadiness, productSenseRepairHint, productToolDefinitions, productTelegramGateway, productTelegramOwnerSession, productTools, productToolSelection, productTurnContext,
+  productOpensTelegramGateway, productSense, productSenseOwnerName, productSenseOwnerReply, productSenseReadiness, productSenseRepairHint, productToolDefinitions, productTelegramGateway, productTelegramOwnerSession, productEvalHouse, productTools, productToolSelection, productTurnContext,
 } from "../../../heart/product/active"
 import type { ProductToolSelectionInput } from "../../../heart/product/types"
 import type { ToolDefinition } from "../../../repertoire/tools-base"
@@ -285,6 +285,13 @@ describe("the product seam", () => {
 
     openGateway.mockRejectedValueOnce(new Error("pins unsafe"))
     await expect(productTelegramGateway(input)).rejects.toThrow("pins unsafe")
+  })
+
+  it("runs an eval turn only in the house the agent's own product keeps for it", async () => {
+    await expect(productEvalHouse("sanctuary")).rejects.toThrow("no product here has an eval house for sanctuary")
+    loadProduct("/p.js", () => ({ product: butlerProduct }))
+    expect((await productEvalHouse("sanctuary")).ownerProfileId).toBe("sanctuary-owner")
+    await expect(productEvalHouse("slugger")).rejects.toThrow("eval house for slugger")
   })
 
   it("asks the product how its own agent serves its owner on Telegram, and fails the sense's start when it can't say", async () => {

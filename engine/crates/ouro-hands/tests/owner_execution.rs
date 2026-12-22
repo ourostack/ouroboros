@@ -127,29 +127,27 @@ fn the_description_says_what_the_grant_adds() {
         .tools,
     );
     assert!(
-        one.ends_with(&format!(
-            "{NOTE} see other processes (ps, pgrep, top); writes and network keep their scope."
-        )),
+        one.ends_with(&format!("{NOTE} see other processes (ps, pgrep, top).")),
         "{one}"
     );
     let two = shell_description(
         &shell(Some(OwnerExecution {
             inherit_path: true,
-            unrestricted_read: true,
+            keychain: true,
             ..OwnerExecution::SANDBOXED
         }))
         .tools,
     );
     assert!(
         two.contains(&format!(
-            "{NOTE} run tools from Homebrew and ~/.local/bin by name and read any file;"
+            "{NOTE} run tools from Homebrew and ~/.local/bin by name and use the owner's login Keychain (gh, hey)."
         )),
         "{two}"
     );
     let all = shell_description(&shell(Some(OwnerExecution::FULL)).tools);
     assert!(
         all.contains(&format!(
-            "{NOTE} see other processes (ps, pgrep, top), run tools from Homebrew and ~/.local/bin by name, read any file, and use the owner's login Keychain (gh, hey);"
+            "{NOTE} see other processes (ps, pgrep, top), run tools from Homebrew and ~/.local/bin by name, and use the owner's login Keychain (gh, hey)."
         )),
         "{all}"
     );

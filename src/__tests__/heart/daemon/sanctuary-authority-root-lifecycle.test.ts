@@ -1622,12 +1622,18 @@ describe("in-place authority upgrade", () => {
     const resident = { image: digest("new-image"), reference: currentReference, running: true, exists: true, healthy: "healthy" }
     const bundleOps: string[] = []
     let pendingMigration = false
+    const failing = { chowns: 0, bundle: 0 }
     const original = host.exec.getMockImplementation()!
     host.exec.mockImplementation((file: string, args: string[], options?: { input?: string }) => {
-      if (file === "/bin/chown") return ""
+      if (file === "/bin/chown") {
+        if (failing.chowns > 0 && failing.chowns-- > 0) throw new Error("chown: cannot access 'state/tmp': No such file or directory")
+        return ""
+      }
       if (file.endsWith("/usr/local/bin/node") && String(args[0]).endsWith("migrate-sanctuary-bundle.mjs")) {
         const operation = args[args.indexOf("--operation") + 1]!
-        bundleOps.push(operation)
+        if (operation === "status" && pendingMigration) return JSON.stringify({ state: "rollback" })
+        if (operation !== "status") bundleOps.push(operation)
+        if (failing.bundle > 0 && failing.bundle-- > 0) throw new Error("spawn EAGAIN")
         if (operation === "migrate") pendingMigration = true
         else if (!pendingMigration) throw new Error(`${operation} found no pending Sanctuary bundle transaction`)
         else pendingMigration = false
@@ -1665,7 +1671,7 @@ describe("in-place authority upgrade", () => {
     const lifecycleFor = () => new SanctuaryAuthorityRootLifecycle(JSON.parse(fs.readFileSync(f.p(`${rootPath}/activation.json`), "utf8")), f.rootOptions)
     // The installed package can take a rollback across a change of the Butler's name (it has #1983 and M2 step 4b).
     const renameReady = (markers = BUTLER_RENAME_PREDECESSOR_MARKERS) => { for (const [file, marker] of markers) f.write(`${rootPath}/package/${file}`, `/* ${marker} */`) }
-    return { ...f, resident, bundleOps, nextRequest, manifest: upgradeManifest, snapshot, lifecycleFor, renameReady, setPending: (value: boolean) => { pendingMigration = value } }
+    return { ...f, resident, bundleOps, failing, nextRequest, manifest: upgradeManifest, snapshot, lifecycleFor, renameReady, setPending: (value: boolean) => { pendingMigration = value } }
   }
   function readEpoch(f: { p: (name: string) => string }) {
     const epoch = JSON.parse(fs.readFileSync(f.p(`${rootPath}/epochs/fixture-epoch/epoch.json`), "utf8"))
@@ -1924,6 +1930,28 @@ describe("in-place authority upgrade", () => {
 
   it("finishes a rollback that was killed after the bundle was back", async () => {
     const { f, before } = await killedWhileClosing("finalize-rollback", true)
+    await expect(f.lifecycleFor().rollbackUpgrade()).resolves.toBe(true)
+    expect(f.snapshot()).toEqual(before)
+  })
+
+  it("finishes a commit whose last step failed after the bundle's record was gone, and never rolls it back", async () => {
+    const f = await upgradeFixture()
+    const next = { targetImageId: digest("next-image"), imageReference: nextReference }
+    await f.lifecycle.upgrade({ ...next, holdCommit: true })
+    f.failing.chowns = 1
+    await expect(f.lifecycleFor().upgrade(next)).rejects.toThrow(/chown/u)
+    await expect(f.lifecycleFor().rollbackUpgrade()).resolves.toBe(false)
+    expect(f.resident).toMatchObject({ image: digest("next-image"), running: true })
+    expect(fs.existsSync(f.p(`${rootPath}/upgrade.json`))).toBe(false)
+  })
+
+  it("can still roll back a commit that failed before it touched the bundle's record", async () => {
+    const f = await upgradeFixture()
+    const before = f.snapshot()
+    const next = { targetImageId: digest("next-image"), imageReference: nextReference }
+    await f.lifecycle.upgrade({ ...next, holdCommit: true })
+    f.failing.bundle = 1
+    await expect(f.lifecycleFor().upgrade(next)).rejects.toThrow(/EAGAIN/u)
     await expect(f.lifecycleFor().rollbackUpgrade()).resolves.toBe(true)
     expect(f.snapshot()).toEqual(before)
   })

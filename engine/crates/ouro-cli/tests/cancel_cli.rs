@@ -120,6 +120,7 @@ fn stand_in(root: &Path, answer: (u16, Value), status: (u16, Value)) {
             agent: "stop".into(),
             started_at_ms: 0,
             sense_socket: None,
+            sense_socket_id: None,
         },
     )
     .unwrap();

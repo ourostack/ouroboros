@@ -371,10 +371,10 @@ pub fn model_offer_diagnostics(
                 Err(why) if i == 0 => {
                     out.push(Diagnostic::new(
                         Severity::Error,
-                        if *why == "is missing" {
-                            "lane_credential_not_stored"
-                        } else {
-                            "lane_credential_unavailable"
+                        match *why {
+                            "is missing" => "lane_credential_not_stored",
+                            "could not be read" => "lane_credential_unreadable",
+                            _ => "lane_credential_unavailable",
                         },
                         format!("the `{}` lane's stored `{provider}` credential {why}", lane.as_str()),
                         RepairActor::AgentRunnable,

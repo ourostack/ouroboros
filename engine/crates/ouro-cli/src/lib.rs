@@ -1831,6 +1831,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         let mut sense_socket_server: Option<SenseSocketServer> = None;
         let mut sense_socket_str: Option<String> = None;
         if let Some(ref host) = sense_host {
+            ouro_daemon::clear_dead_sense_socket(&daemon, &sock_path);
             match SenseSocketServer::bind(&sock_path, Arc::clone(host)) {
                 Ok(srv) => {
                     sense_socket_str = Some(srv.path().to_string_lossy().into_owned());
@@ -1882,6 +1883,9 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
                 write_descriptor: true,
                 default_lane: lane,
                 sense_socket: sense_socket_str,
+                sense_socket_id: sense_socket_server
+                    .as_ref()
+                    .and_then(SenseSocketServer::socket_id),
             },
         ) {
             Ok(s) => s,

@@ -3,22 +3,19 @@
  * from the pre-registration's Appendix B on one model target, writes the private report and the private request log
  * (both opened `wx`, mode 0600, under a 0700 folder) and prints a counts-only summary. With `--sandbox-ssh
  * <host>:<folder>` the sandbox runs on that Docker host, whose harness checkout is synced to `<folder>/harness`;
- * `--bundle` and `--seed-bundle` are then paths on that host. `--host-lock <holder>` holds that host's lock
- * (deploy/unraid/ouro-host-lock.mjs) for the whole command, as `run-entry` does, so the Butler's upgrade and rollback
- * wait for it and the sandbox runs on the Butler's host only while it does. Model calls and credentials stay on this
+ * `--bundle` and `--seed-bundle` are then paths on that host. The sandbox never runs on the
+ * Butler's host. Model calls and credentials stay on this
  * machine.
  */
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { emitNervesEvent } from "../nerves/runtime"
-import { messageOf } from "./interviews/guest/loop"
 import { loadCases } from "./self-test"
 import { writePrivateReport } from "./report"
 import { dockerCli, runSandboxed } from "./sandbox/docker"
 import { parseSandboxImages, type SandboxImages } from "./sandbox/images"
-import { holdHostLock, HOST_LOCK_TTL_S, HOST_LOCK_WAIT_S, type HeldHostLock } from "./sandbox/host-lock"
-import { remoteRunCase, sshNode, sshStart, type RunCase } from "./sandbox/remote"
+import { remoteRunCase, sshStart, type RunCase } from "./sandbox/remote"
 import { resolveTarget } from "./targets"
 import { parseInterviewArgs, runInterviews, X_KIT } from "./interviews/runner"
 import { U_KIT } from "./interviews/u/kit"
@@ -39,7 +36,7 @@ function sshTarget(spec: string): { host: string; root: string } {
   return { host: spec.slice(0, split), root: spec.slice(split + 1) }
 }
 
-function runCaseFor(sandboxSsh: string | undefined, bundle: string, seedBundle: string | undefined, images: SandboxImages | undefined, hostLockToken: string | undefined): RunCase {
+function runCaseFor(sandboxSsh: string | undefined, bundle: string, seedBundle: string | undefined, images: SandboxImages | undefined): RunCase {
   if (sandboxSsh) {
     const { host, root } = sshTarget(sandboxSsh)
     return remoteRunCase({
@@ -47,7 +44,6 @@ function runCaseFor(sandboxSsh: string | undefined, bundle: string, seedBundle: 
       paths: {
         bundleDir: bundle, seedBundleDir: seedBundle ?? `${root}/harness/deploy/unraid/sanctuary.ouro`, workRoot: `${root}/work`,
         ...(images ? { images } : {}),
-        ...(hostLockToken ? { hostLockToken } : {}),
       },
     })
   }
@@ -89,55 +85,10 @@ async function main(): Promise<number> {
   const seed = take(bundle.rest, "--seed-bundle")
   // `--images <agent>,<household>[,<name>=<agent image>...]`: image tags of this run's own (`parseSandboxImages`).
   const tags = take(seed.rest, "--images")
-  const hostLock = take(tags.rest, "--host-lock")
   if (!bundle.value) throw new Error("--bundle is required")
-  if (hostLock.rest.length !== tags.rest.length) {
-    if (!hostLock.value || hostLock.value.startsWith("--")) throw new Error("--host-lock needs a holder, such as eval:<your run>")
-    // The holder goes to the host through ssh's remote shell, as in `run-command`.
-    if (!/^eval[\w.:@+-]*$/.test(hostLock.value)) throw new Error("--host-lock takes one word starting with eval, of letters, digits and . : @ + - _ (it is sent over ssh, and eval:stop frees only eval holders)")
-    if (!ssh.value) throw new Error("--host-lock needs --sandbox-ssh")
-  }
   const images = tags.value === undefined ? undefined : parseSandboxImages(tags.value)
-  const args = parseInterviewArgs(hostLock.rest)
-  let lock: HeldHostLock | undefined
-  if (hostLock.value && ssh.value) {
-    const { host, root } = sshTarget(ssh.value)
-    lock = await holdHostLock(sshNode(host, [`${root}/harness/deploy/unraid/ouro-host-lock.mjs`, "hold", "--holder", hostLock.value, "--ttl", String(HOST_LOCK_TTL_S), "--wait", String(HOST_LOCK_WAIT_S)]))
-  }
-  try {
-    const agentImages = Object.keys(images?.named ?? {})
-    return await interviews(args, lock ? stopWhenLockLost(runCaseFor(ssh.value, bundle.value, seed.value, images, lock.token)) : { runCase: runCaseFor(ssh.value, bundle.value, seed.value, images, undefined), started: startedSessions() }, agentImages)
-  } finally {
-    await lock?.release()
-  }
-}
-
-/**
- * A study under a host lock stops once a job finds the lock gone (its ssh session dropped, or its 6 hours ran out):
- * the next session is refused before it is marked started, so it can still run under a new lock. Only the session
- * whose job found the lock gone is lost, as a crash.
- */
-function stopWhenLockLost(runCase: RunCase): { runCase: RunCase; started: Started } {
-  let lost = false
-  const started = startedSessions()
-  return {
-    runCase: async (input) => {
-      try {
-        return await runCase(input)
-      } catch (error) {
-        if (/no host lock/.test(messageOf(error))) lost = true
-        throw error
-      }
-    },
-    started: {
-      has: (id) => started.has(id),
-      add: (id) => {
-        // `id` is the started key: a later version's is prefixed (`v2/X-1`), and --session takes the bare id.
-        if (lost) throw new Error(`the host lock was lost, so session ${id.replace(/^v\d+\//, "")} was not started; name it and the later sessions with --session to run them under a new lock`)
-        started.add(id)
-      },
-    },
-  }
+  const args = parseInterviewArgs(tags.rest)
+  return interviews(args, { runCase: runCaseFor(ssh.value, bundle.value, seed.value, images), started: startedSessions() }, Object.keys(images?.named ?? {}))
 }
 
 async function interviews(args: ReturnType<typeof parseInterviewArgs>, deps: { runCase: RunCase; started: Started }, agentImages: string[]): Promise<number> {

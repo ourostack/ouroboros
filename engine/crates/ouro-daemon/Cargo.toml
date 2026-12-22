@@ -33,10 +33,13 @@ zeroize.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 uds_windows.workspace = true
-winapi-util.workspace = true
 
 [dev-dependencies]
 rusqlite.workspace = true
+# The copies' tests build each Teams and A2A message, and seal each A2A reply, with the senses'
+# own code, so what they count is what a person or a peer would see.
+sense-a2a = { path = "../../senses/sense-a2a" }
+sense-teams = { path = "../../senses/sense-teams" }
 
 [lints]
 workspace = true

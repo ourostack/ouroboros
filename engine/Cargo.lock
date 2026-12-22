@@ -821,6 +821,8 @@ dependencies = [
  "ouro-sense-sdk",
  "regex",
  "rusqlite",
+ "sense-a2a",
+ "sense-teams",
  "serde",
  "serde_json",
  "sha1",
@@ -830,7 +832,6 @@ dependencies = [
  "uds_windows",
  "ureq",
  "url",
- "winapi-util",
  "zeroize",
 ]
 
@@ -914,6 +915,8 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
+ "uds_windows",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1792,15 +1795,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
 dependencies = [
  "rustls-pki-types",
-]
-
-[[package]]
-name = "winapi-util"
-version = "0.1.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
-dependencies = [
- "windows-sys 0.61.2",
 ]
 
 [[package]]

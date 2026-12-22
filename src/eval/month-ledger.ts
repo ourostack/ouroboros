@@ -9,7 +9,7 @@
  *
  * A file it can't read or understand refuses every run rather than starting the month again from nothing. Two eval
  * commands running at once can each pass the check before the other adds, so the cap holds to within one run per
- * command; batches run one at a time under the host lock.
+ * command.
  */
 import fs from "node:fs"
 import path from "node:path"

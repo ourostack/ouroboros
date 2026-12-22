@@ -1,0 +1,2 @@
+- A Telegram message to your owner no longer fails with "owner relationship session binding changed" when you leave out the session key or have an old one. Your owner has one Telegram chat, and naming them is enough to reach it.
+- The Butler tells its owner again when it can't reach the primary agent. One "reachable again" notice that got stuck half-sent used to silence that alarm for good. The alarm now names the address it tried and the exact error.
