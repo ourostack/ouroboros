@@ -2,7 +2,8 @@
 //! `identity` (which key an identity signs with, and where that key is kept).
 //!
 //! Signing keys default to the OS keychain. An operator can make an existing DID independent
-//! of the login keychain with `identity --keep-off-keychain <did>`. An old key file, such as v1's
+//! of the login keychain, in a file encrypted to this machine, with
+//! `identity --keep-off-keychain <did>`. An old key file, such as v1's
 //! `~/.ouro-cli/a2a/client-identity.json`, is moved into the keychain with
 //! `sense-a2a identity --move-key-file <path>` (`#1692`).
 
@@ -11,8 +12,8 @@ use ouro_sense_sdk::transport::{Connector, stdio_connector};
 use sense_a2a::crypto::A2AIdentity;
 use sense_a2a::keystore::{
     A2AKeyStore, DEFAULT_IDENTITY_ID, DEFAULT_KEYCHAIN_SERVICE, KeyMove, OpenedIdentity,
-    OsKeychainKeyStore, canonical_store, choose_store, keep_off_keychain, move_key_file,
-    open_identity, reject_plaintext_key_path, v1_client_identity_file,
+    OsKeychainKeyStore, canonical_store, choose_store, copy_key_file, keep_off_keychain,
+    move_key_file, open_identity, reject_plaintext_key_path, v1_client_identity_file,
 };
 use sense_a2a::seen::FileSeenLedger;
 use sense_a2a::{
@@ -33,7 +34,8 @@ const USAGE: &str = "usage:
     [--keychain-service <svc>] [--identity-id <id>] [--plaintext-key-dir <dir>] \\
     [--to-did <did>] [--conversation-id <id>] [--ephemeral]
   sense-a2a identity [--agent-name <name>] [--identity-id <id>] [--keychain-service <svc>] \\
-    [--plaintext-key-dir <dir>] [--move-key-file <path> | --keep-off-keychain <expected-did>] [--json]
+    [--plaintext-key-dir <dir>] [--move-key-file <path> | --keep-off-keychain <expected-did>] \\
+    [--copy-key-to <path>] [--json]
 
   --peers-file  the agents this one can message: {\"peers\": [{\"did\": \"did:key:...\",
                 \"url\": \"https://...\"}]}, with optional relayHandle and relaySendCredential;
@@ -48,8 +50,11 @@ const USAGE: &str = "usage:
                 ~/.ouro-cli/a2a/client-identity.json, into the key store; the file is left
                 holding only where the key went
   --keep-off-keychain <expected-did>
-                keep this exact identity in a private local file instead of the login keychain;
-                readable by this OS user and root, never by the peer";
+                keep this exact identity in a local file encrypted to this machine and OS user
+                instead of the login keychain, so it opens at boot and survives losing the keychain
+  --copy-key-to <path>
+                write the key to a new plaintext file only this OS user can read, to put in a
+                vault or bring to another machine; delete the file once it is there";
 
 struct StderrSink;
 
@@ -266,6 +271,7 @@ struct IdentityArgs {
     plaintext_key_dir: Option<PathBuf>,
     move_key_file: Option<PathBuf>,
     keep_off_keychain: Option<String>,
+    copy_key_to: Option<PathBuf>,
     json: bool,
     plaintext_key_file: Option<PathBuf>,
 }
@@ -280,6 +286,7 @@ fn parse_identity(mut it: impl Iterator<Item = String>) -> Result<IdentityArgs, 
             "--keychain-service" => a.keychain_service = Some(val("--keychain-service")?),
             "--plaintext-key-dir" => a.plaintext_key_dir = Some(val("--plaintext-key-dir")?.into()),
             "--move-key-file" => a.move_key_file = Some(val("--move-key-file")?.into()),
+            "--copy-key-to" => a.copy_key_to = Some(val("--copy-key-to")?.into()),
             "--keep-off-keychain" => a.keep_off_keychain = Some(val("--keep-off-keychain")?),
             "--json" => a.json = true,
             "--key-file" | "--plaintext-key-file" | "--client-identity-file" => {
@@ -320,6 +327,14 @@ fn run_identity(args: Vec<String>) -> Result<(), String> {
         v1_key_file(&id).as_deref(),
         a.json,
     )?;
+    // Copied after the report, which opens the store and would name any problem with the key.
+    if let Some(path) = &a.copy_key_to {
+        let did = copy_key_file(store.as_ref(), &id, path).map_err(|e| e.to_string())?;
+        eprintln!(
+            "sense-a2a: copied the key for {did} to {}. It is plaintext: put it in a vault or on the other machine, then delete it",
+            path.display()
+        );
+    }
     print!("{report}");
     Ok(())
 }

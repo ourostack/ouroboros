@@ -85,6 +85,228 @@ fn adopted_identity_ignores_a_restored_old_keychain_and_never_remints() {
     assert!(!path.exists());
 }
 
+/// The encrypted file that keeps an identity off the login keychain, on synthetic machines.
+#[cfg(unix)]
+mod sealed {
+    use super::*;
+    use sense_a2a::keystore::{SealedKeyStore, copy_key_file};
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+
+    const ID: &str = "slugger";
+
+    /// A store on the machine called `machine`; an empty name is a machine with no identifier.
+    fn on(dir: &Path, machine: &'static str) -> SealedKeyStore {
+        SealedKeyStore::with_machine_id(dir.into(), Box::new(move |_| Some(machine.to_string())))
+    }
+
+    fn plain(dir: &Path) -> PathBuf {
+        dir.join("slugger.json")
+    }
+
+    fn put_plain(dir: &Path, seed: &[u8; 32]) {
+        FileKeyStore::new(dir, "test").store_seed(ID, seed).unwrap();
+    }
+
+    fn opened_did(store: &SealedKeyStore) -> String {
+        open_identity(store, ID, None).unwrap().identity.did
+    }
+
+    #[test]
+    fn a_plaintext_key_is_encrypted_once_with_the_same_did_and_then_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        put_plain(dir.path(), &SEED);
+        let store = on(dir.path(), "mac-one");
+        assert!(store.custody(ID).plaintext);
+
+        let first = open_identity(&store, ID, None).unwrap();
+        assert_eq!(first.identity.did, did(&SEED));
+        assert!(!first.created && !first.custody.plaintext);
+        assert_eq!(first.custody.store, "sealed-file");
+        assert!(!plain(dir.path()).exists());
+
+        let path = store.key_file(ID).unwrap();
+        assert_eq!(path, dir.path().join("slugger.sealed"));
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let bytes = std::fs::read(&path).unwrap();
+        assert_no_key(&String::from_utf8_lossy(&bytes), &SEED);
+        // Only the encrypted file is left: no temporary copy.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        assert_eq!(opened_did(&on(dir.path(), "mac-one")), did(&SEED));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert!(matches!(
+            store.store_seed(ID, &OTHER),
+            Err(KeyStoreError::AlreadyStored { .. })
+        ));
+    }
+
+    #[test]
+    fn another_machine_refuses_to_open_it_makes_no_key_and_takes_a_copy_of_the_same_key() {
+        let dir = tempfile::tempdir().unwrap();
+        on(dir.path(), "mac-one").store_seed(ID, &SEED).unwrap();
+        let sealed = dir.path().join("slugger.sealed");
+        let before = std::fs::read(&sealed).unwrap();
+
+        let moved = on(dir.path(), "mac-two");
+        let err = open_identity(&moved, ID, None).unwrap_err().to_string();
+        assert!(err.contains("No new key was made"), "{err}");
+        assert!(err.contains(&did(&SEED)), "{err}");
+        assert!(
+            err.contains(&plain(dir.path()).display().to_string()),
+            "{err}"
+        );
+        assert_eq!(std::fs::read(&sealed).unwrap(), before);
+
+        // A different key is not taken for it, and neither file changes.
+        put_plain(dir.path(), &OTHER);
+        let err = open_identity(&moved, ID, None).unwrap_err();
+        assert!(matches!(err, KeyStoreError::KeyConflict { .. }), "{err}");
+        assert_eq!(std::fs::read(&sealed).unwrap(), before);
+        assert!(plain(dir.path()).exists());
+        std::fs::remove_file(plain(dir.path())).unwrap();
+
+        // The same key, copied out on the first machine, is encrypted to this one.
+        let copies = tempfile::tempdir().unwrap();
+        let copy = copies.path().join("copy.json");
+        let first = on(dir.path(), "mac-one");
+        assert_eq!(copy_key_file(&first, ID, &copy).unwrap(), did(&SEED));
+        assert!(copy_key_file(&first, ID, &copy).is_err());
+        std::fs::rename(&copy, plain(dir.path())).unwrap();
+        assert_eq!(opened_did(&moved), did(&SEED));
+        assert!(!plain(dir.path()).exists());
+        assert_eq!(opened_did(&on(dir.path(), "mac-two")), did(&SEED));
+        assert!(open_identity(&on(dir.path(), "mac-one"), ID, None).is_err());
+    }
+
+    #[test]
+    fn a_key_that_cannot_be_encrypted_keeps_working_and_says_it_is_plaintext() {
+        let dir = tempfile::tempdir().unwrap();
+        put_plain(dir.path(), &SEED);
+        let opened = open_identity(&on(dir.path(), ""), ID, None).unwrap();
+        assert_eq!(opened.identity.did, did(&SEED));
+        assert!(opened.custody.plaintext);
+        assert_eq!(opened.custody.store, "plaintext-file");
+        let why = opened.custody.why.unwrap();
+        assert!(why.contains("no readable identifier"), "{why}");
+        assert!(plain(dir.path()).exists());
+
+        // Nothing is written, not even the folder, when a new one cannot be encrypted.
+        let fresh = dir.path().join("fresh");
+        assert!(on(&fresh, "").store_seed(ID, &SEED).is_err());
+        assert!(!fresh.exists());
+    }
+
+    #[test]
+    fn a_damaged_or_relabelled_file_does_not_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = on(dir.path(), "mac-one");
+        store.store_seed(ID, &SEED).unwrap();
+        let path = dir.path().join("slugger.sealed");
+        let good = std::fs::read_to_string(&path).unwrap();
+        let mut body: serde_json::Value = serde_json::from_str(&good).unwrap();
+        body["did"] = did(&OTHER).into();
+        let short = good.replacen("\"nonce\": \"", "\"nonce\": \"AAAA", 1);
+        let version = good.replacen("\"version\": 1", "\"version\": 2", 1);
+        for (bad, says) in [
+            (body.to_string(), "does not open here"),
+            (short, "does not open here"),
+            (version, "Update sense-a2a to use it, and keep this file"),
+            (good[..40].to_string(), "is damaged"),
+        ] {
+            std::fs::write(&path, &bad).unwrap();
+            let err = open_identity(&store, ID, None).unwrap_err().to_string();
+            assert!(err.contains(says), "{err}");
+            // This may be the only copy of the key.
+            assert!(!err.to_lowercase().contains("delete"), "{err}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
+        }
+        // A damaged file cannot vouch for a key put beside it, so that key is not adopted.
+        put_plain(dir.path(), &OTHER);
+        assert!(open_identity(&store, ID, None).is_err());
+        assert!(plain(dir.path()).exists());
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = open_identity(&store, ID, None).unwrap_err().to_string();
+        assert!(
+            err.contains("chmod 600") && !err.contains("delete"),
+            "{err}"
+        );
+        store.delete_seed(ID).unwrap();
+        store.delete_seed(ID).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn processes_starting_together_all_get_the_key_while_it_is_encrypted() {
+        for _ in 0..20 {
+            let dir = tempfile::tempdir().unwrap();
+            put_plain(dir.path(), &SEED);
+            let start = std::sync::Barrier::new(8);
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(|| {
+                        let store = on(dir.path(), "mac-one");
+                        start.wait();
+                        assert_eq!(opened_did(&store), did(&SEED));
+                    });
+                }
+            });
+            assert!(!plain(dir.path()).exists());
+        }
+    }
+
+    #[test]
+    fn a_machine_identifier_that_cannot_be_read_asks_for_a_retry_not_a_new_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        on(dir.path(), "mac-one").store_seed(ID, &SEED).unwrap();
+        let err = open_identity(&on(dir.path(), ""), ID, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("try again") && !err.contains("another machine"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_move_into_a_store_still_in_plaintext_records_where_the_key_ends_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = dir.path().join("keys");
+        put_plain(&keys, &SEED);
+        let old = dir.path().join("old");
+        put_plain(&old, &SEED);
+        let store = on(&keys, "mac-one");
+        sense_a2a::keystore::move_key_file(&plain(&old), &store, ID).unwrap();
+        let left = std::fs::read_to_string(plain(&old)).unwrap();
+        assert!(left.contains("slugger.sealed"), "{left}");
+    }
+
+    #[test]
+    fn a_copy_can_go_through_a_linked_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = on(&dir.path().join("keys"), "mac-one");
+        store.store_seed(ID, &SEED).unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        copy_key_file(&store, ID, &link.join("copy.json")).unwrap();
+        let meta = std::fs::metadata(real.join("copy.json")).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn copying_an_identity_that_has_no_key_makes_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = MemoryKeyStore::new();
+        let copy = dir.path().join("copy.json");
+        assert!(copy_key_file(&empty, ID, &copy).is_err());
+        assert!(!copy.exists() && empty.load_seed(ID).unwrap().is_none());
+    }
+}
+
 fn b64url(seed: &[u8; 32]) -> String {
     URL_SAFE_NO_PAD.encode(seed)
 }

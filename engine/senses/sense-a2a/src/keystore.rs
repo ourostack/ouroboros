@@ -1,8 +1,9 @@
 //! Where A2A signing keys are kept.
 //!
 //! A 32-byte Ed25519 seed is only ever kept by an [`A2AKeyStore`]: the OS keychain
-//! ([`OsKeychainKeyStore`]), process memory ([`MemoryKeyStore`]), or a private file
-//! ([`FileKeyStore`]) explicitly selected by the operator.
+//! ([`OsKeychainKeyStore`]), process memory ([`MemoryKeyStore`]), a file encrypted to this machine
+//! ([`SealedKeyStore`]) or a private plaintext file ([`FileKeyStore`]), the last two only when the
+//! operator selects them.
 //!
 //! - [`choose_store`] applies that rule. It never falls back from a keychain that exists but
 //!   fails, because a fresh store would make a new key and change the identity's DID.
@@ -19,9 +20,11 @@
 
 mod file;
 mod os;
+mod sealed;
 
-pub use file::{FileKeyStore, KeyMove, move_key_file, v1_client_identity_file};
+pub use file::{FileKeyStore, KeyMove, copy_key_file, move_key_file, v1_client_identity_file};
 pub use os::{KeychainKind, KeychainTool, OsKeychainKeyStore, SystemKeychainTool, ToolOutput};
+pub use sealed::{MachineIdReader, SealedKeyStore};
 
 use crate::crypto::A2AIdentity;
 use base64::Engine;
@@ -118,11 +121,12 @@ pub fn reject_plaintext_key_path(path: &Path) -> Result<(), KeyStoreError> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KeyCustody {
-    /// `macos-keychain`, `secret-service`, `plaintext-file` or `memory`.
+    /// `macos-keychain`, `secret-service`, `sealed-file`, `plaintext-file` or `memory`.
     pub store: &'static str,
     /// Where in that store: a keychain service and account, or a file path.
     pub location: String,
-    /// True only for the `--plaintext-key-dir` fallback.
+    /// True for the `--plaintext-key-dir` fallback, and for a key kept off the keychain that
+    /// could not be encrypted.
     pub plaintext: bool,
     /// Who can read the key back, plainly.
     pub readable_by: &'static str,
@@ -279,7 +283,7 @@ fn canonical_dir(home: &Path, id: &str) -> Result<PathBuf, KeyStoreError> {
 }
 
 /// An adopted v2 identity never consults the login keychain again.
-pub fn canonical_store(home: &Path, id: &str) -> Result<Option<FileKeyStore>, KeyStoreError> {
+pub fn canonical_store(home: &Path, id: &str) -> Result<Option<SealedKeyStore>, KeyStoreError> {
     let dir = canonical_dir(home, id)?;
     match std::fs::symlink_metadata(&dir) {
         Ok(meta) if meta.is_dir() => {
@@ -293,7 +297,7 @@ pub fn canonical_store(home: &Path, id: &str) -> Result<Option<FileKeyStore>, Ke
                     ));
                 }
             }
-            Ok(Some(canonical_files(dir).require_existing()))
+            Ok(Some(SealedKeyStore::new(dir)))
         }
         Ok(_) => Err(KeyStoreError::key_file(
             &dir,
@@ -307,13 +311,6 @@ pub fn canonical_store(home: &Path, id: &str) -> Result<Option<FileKeyStore>, Ke
     }
 }
 
-fn canonical_files(dir: PathBuf) -> FileKeyStore {
-    FileKeyStore::new(
-        dir,
-        "the operator kept this identity independent of the login keychain",
-    )
-}
-
 /// Adopts only the explicitly expected identity. Never mints a key, replaces a file or
 /// modifies the source store. Repeating the operation does not need the keychain.
 pub fn keep_off_keychain(
@@ -321,8 +318,8 @@ pub fn keep_off_keychain(
     source: &dyn A2AKeyStore,
     id: &str,
     expected_did: &str,
-) -> Result<FileKeyStore, KeyStoreError> {
-    let files = canonical_files(canonical_dir(home, id)?);
+) -> Result<SealedKeyStore, KeyStoreError> {
+    let files = SealedKeyStore::new(canonical_dir(home, id)?);
     let verify = |seed: &[u8; 32]| {
         let actual = did_of(seed);
         if actual == expected_did {
@@ -349,7 +346,6 @@ pub fn keep_off_keychain(
         Ok(()) | Err(KeyStoreError::AlreadyStored { .. }) => {}
         Err(error) => return Err(error),
     }
-    let files = files.require_existing();
     let kept = files.load_seed(id)?.ok_or_else(|| lost_write(&files, id))?;
     verify(&kept)?;
     Ok(files)
@@ -418,7 +414,8 @@ pub fn open_identity(
     };
     Ok(OpenedIdentity {
         identity: A2AIdentity::from_seed(seed),
-        custody,
+        // Asked again: opening a sealed store can turn a plaintext file into an encrypted one.
+        custody: store.custody(identity_id),
         created,
         notices,
     })

@@ -138,11 +138,10 @@ pub fn move_key_file(
         }
         Some(KeyFileContent::Key { seed, did }) => (seed, did),
     };
-    let custody = store.custody(identity_id);
     let conflict = |stored: &[u8; 32]| KeyStoreError::KeyConflict {
         path: path.display().to_string(),
         identity_id: identity_id.into(),
-        store: custody.describe(),
+        store: store.custody(identity_id).describe(),
         file_did: did.clone(),
         stored_did: did_of(stored),
     };
@@ -167,6 +166,8 @@ pub fn move_key_file(
             }
         }
     };
+    // Asked after the store was opened: opening a sealed store can change where the key is.
+    let custody = store.custody(identity_id);
     let moved = MovedFileOut {
         version: 1,
         did: &did,
@@ -186,6 +187,41 @@ pub fn move_key_file(
         )
     })?;
     Ok(outcome)
+}
+
+/// A key file's text for `seed`, in a buffer sized so it never reallocates and leaves a copy.
+fn key_file_body(seed: &[u8; 32]) -> Result<Zeroizing<Vec<u8>>, KeyStoreError> {
+    let mut body = Zeroizing::new(Vec::with_capacity(512));
+    serde_json::to_writer_pretty(
+        &mut *body,
+        &KeyFileOut {
+            version: 1,
+            did: &did_of(seed),
+            seed: &encode_seed_b64(seed),
+        },
+    )
+    .map_err(|e| KeyStoreError::Backend(format!("cannot write a key file: {e}")))?;
+    body.push(b'\n');
+    Ok(body)
+}
+
+/// Writes `identity_id`'s key to a new private file at `path`, for a vault or for moving the
+/// identity to another machine. Never makes a key and never replaces a file. Returns the DID.
+pub fn copy_key_file(
+    store: &dyn A2AKeyStore,
+    identity_id: &str,
+    path: &Path,
+) -> Result<String, KeyStoreError> {
+    let seed = store.load_seed(identity_id)?.ok_or_else(|| {
+        KeyStoreError::Backend(format!(
+            "{} has no key for `{identity_id}`, so there is nothing to copy",
+            store.backend_name()
+        ))
+    })?;
+    let body = key_file_body(&seed)?;
+    private::write_here(path, &body)
+        .map_err(|e| KeyStoreError::key_file(path, format!("could not be written ({e})")))?;
+    Ok(did_of(&seed))
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -217,7 +253,6 @@ pub(crate) fn key_path(dir: &Path, identity_id: &str) -> Result<PathBuf, KeyStor
 pub struct FileKeyStore {
     dir: PathBuf,
     why: String,
-    required: bool,
 }
 
 impl FileKeyStore {
@@ -226,13 +261,7 @@ impl FileKeyStore {
         Self {
             dir: dir.into(),
             why: why.into(),
-            required: false,
         }
-    }
-
-    pub(super) fn require_existing(mut self) -> Self {
-        self.required = true;
-        self
     }
 }
 
@@ -240,10 +269,6 @@ impl A2AKeyStore for FileKeyStore {
     fn load_seed(&self, identity_id: &str) -> Result<Option<Zeroizing<[u8; 32]>>, KeyStoreError> {
         let path = key_path(&self.dir, identity_id)?;
         match read_key_file(&path)? {
-            None if self.required => Err(KeyStoreError::key_file(
-                &path,
-                "is missing: restore the canonical A2A key from a backup; no replacement was made",
-            )),
             None => Ok(None),
             Some(KeyFileContent::Key { seed, .. }) => Ok(Some(seed)),
             Some(KeyFileContent::Moved { moved_to }) => Err(KeyStoreError::key_file(
@@ -255,19 +280,7 @@ impl A2AKeyStore for FileKeyStore {
 
     fn store_seed(&self, identity_id: &str, seed: &[u8; 32]) -> Result<(), KeyStoreError> {
         let path = key_path(&self.dir, identity_id)?;
-        let did = did_of(seed);
-        let encoded = encode_seed_b64(seed);
-        let mut body = Zeroizing::new(Vec::with_capacity(512));
-        serde_json::to_writer_pretty(
-            &mut *body,
-            &KeyFileOut {
-                version: 1,
-                did: &did,
-                seed: &encoded,
-            },
-        )
-        .map_err(|e| KeyStoreError::Backend(format!("cannot write a key file: {e}")))?;
-        body.push(b'\n');
+        let body = key_file_body(seed)?;
         private::create_new(&self.dir, &path, &body).map_err(|e| match e.kind() {
             std::io::ErrorKind::AlreadyExists => KeyStoreError::AlreadyStored {
                 identity_id: identity_id.into(),
@@ -313,11 +326,11 @@ impl A2AKeyStore for FileKeyStore {
 
 /// File operations that keep a key file private to its owner.
 #[cfg(unix)]
-mod private {
+pub(super) mod private {
     use super::KeyStoreError;
     use std::fs::{DirBuilder, File, OpenOptions};
     use std::io::{Read, Seek, SeekFrom, Write};
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
     use std::path::Path;
     use zeroize::Zeroizing;
 
@@ -336,7 +349,9 @@ mod private {
     }
 
     /// The bytes of the private key file at `path`, or `None` when there is none.
-    pub(super) fn read(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, KeyStoreError> {
+    pub(in crate::keystore) fn read(
+        path: &Path,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, KeyStoreError> {
         let mut file = match open_existing(path, false) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -364,7 +379,7 @@ mod private {
             return Err(KeyStoreError::key_file(
                 path,
                 format!(
-                    "can be read by other OS users (mode {mode:o}), so its key may already be exposed. Run chmod 600 on it to use it, or delete it to start a new identity"
+                    "can be read by other OS users (mode {mode:o}), so its key may already be exposed. Run chmod 600 on it to use it"
                 ),
             ));
         }
@@ -390,7 +405,7 @@ mod private {
     }
 
     /// Overwrites the file's bytes with zeros in place, then makes it hold only `body`.
-    pub(super) fn empty_and_write(path: &Path, body: &[u8]) -> std::io::Result<()> {
+    pub(in crate::keystore) fn empty_and_write(path: &Path, body: &[u8]) -> std::io::Result<()> {
         let mut file = open_existing(path, true)?;
         if !file.metadata()?.is_file() {
             return Err(std::io::Error::other("not a regular file"));
@@ -405,7 +420,7 @@ mod private {
         file.sync_all()
     }
 
-    fn write_and_link(tmp: &Path, path: &Path, body: &[u8]) -> std::io::Result<()> {
+    fn write_new(tmp: &Path, body: &[u8]) -> std::io::Result<()> {
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -413,15 +428,91 @@ mod private {
             .custom_flags(libc::O_NOFOLLOW)
             .open(tmp)?;
         file.write_all(body)?;
-        file.sync_all()?;
-        // Linking fails if `path` exists, so a key file is never replaced.
-        std::fs::hard_link(tmp, path)
+        file.sync_all()
     }
 
     /// Writes `body` as a new mode-0600 file at `path` in `dir` (made mode 0700 if missing).
     /// The file appears whole or not at all, and an existing one is never replaced
     /// (`AlreadyExists`).
-    pub(super) fn create_new(dir: &Path, path: &Path, body: &[u8]) -> std::io::Result<()> {
+    pub(in crate::keystore) fn create_new(
+        dir: &Path,
+        path: &Path,
+        body: &[u8],
+    ) -> std::io::Result<()> {
+        // Linking fails if `path` exists, so a key file is never replaced.
+        write_then(dir, path, body, |tmp| std::fs::hard_link(tmp, path))
+    }
+
+    /// Like [`create_new`], but takes the place of a file already at `path`, all at once.
+    pub(in crate::keystore) fn replace(
+        dir: &Path,
+        path: &Path,
+        body: &[u8],
+    ) -> std::io::Result<()> {
+        write_then(dir, path, body, |tmp| {
+            // A file made by another user, such as root under sudo, would lock the owner out.
+            if std::fs::metadata(tmp)?.uid() != std::fs::metadata(dir)?.uid() {
+                return Err(std::io::Error::other(
+                    "this process runs as a different OS user from the one who owns the folder",
+                ));
+            }
+            std::fs::rename(tmp, path)?;
+            // Reported, unlike elsewhere: the caller destroys the old copy once this returns.
+            File::open(dir)?.sync_all()
+        })
+    }
+
+    /// Writes `body` as a new mode-0600 file wherever `path` is, such as a linked folder or a
+    /// drive without hard links. Never replaces a file, and leaves none half written.
+    pub(in crate::keystore) fn write_here(path: &Path, body: &[u8]) -> std::io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?;
+        file.write_all(body)
+            .and_then(|()| file.sync_all())
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(path);
+            })
+    }
+
+    /// Makes `dir` private to this user. `Ok(true)` when it was not there before.
+    pub(in crate::keystore) fn make_dir(dir: &Path) -> std::io::Result<bool> {
+        if std::fs::symlink_metadata(dir).is_ok() {
+            return Ok(false);
+        }
+        DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        Ok(true)
+    }
+
+    /// Removes the file's name first, so nobody opens it half wiped, then zeroes its bytes. A
+    /// file another process has already removed is not an error.
+    pub(in crate::keystore) fn wipe_and_remove(path: &Path) -> std::io::Result<()> {
+        let mut file = match open_existing(path, true) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let len = usize::try_from(file.metadata()?.len()).unwrap_or(0);
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        // The key is safe in its new home and this file is gone, so a failed wipe is no failure.
+        let _ = file
+            .write_all(&vec![0u8; len])
+            .and_then(|()| file.sync_all());
+        Ok(())
+    }
+
+    fn write_then(
+        dir: &Path,
+        path: &Path,
+        body: &[u8],
+        place: impl FnOnce(&Path) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
         match std::fs::symlink_metadata(dir) {
             Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
                 return Err(std::io::Error::other(
@@ -441,8 +532,8 @@ mod private {
                 .unwrap_or_default(),
             ouro_sense_sdk::random_token_hex(8)
         ));
-        let written = write_and_link(&tmp, path, body);
-        // The temporary name is a second link to the same file: unlink it, never empty it.
+        let written = write_new(&tmp, body).and_then(|()| place(&tmp));
+        // Any temporary name left is a second link to the same file: unlink it, never empty it.
         let _ = std::fs::remove_file(&tmp);
         written?;
         if let Ok(d) = File::open(dir) {
@@ -453,7 +544,7 @@ mod private {
 }
 
 #[cfg(not(unix))]
-mod private {
+pub(super) mod private {
     use super::KeyStoreError;
     use std::path::Path;
     use zeroize::Zeroizing;
@@ -461,18 +552,44 @@ mod private {
     const NO_MODES: &str =
         "plaintext key files need Unix file permissions, which this platform does not have";
 
-    pub(super) fn read(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, KeyStoreError> {
+    pub(in crate::keystore) fn read(
+        path: &Path,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, KeyStoreError> {
         match std::fs::symlink_metadata(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             _ => Err(KeyStoreError::key_file(path, NO_MODES)),
         }
     }
 
-    pub(super) fn empty_and_write(_path: &Path, _body: &[u8]) -> std::io::Result<()> {
+    pub(in crate::keystore) fn empty_and_write(_path: &Path, _body: &[u8]) -> std::io::Result<()> {
         Err(std::io::Error::other(NO_MODES))
     }
 
-    pub(super) fn create_new(_dir: &Path, _path: &Path, _body: &[u8]) -> std::io::Result<()> {
+    pub(in crate::keystore) fn create_new(
+        _dir: &Path,
+        _path: &Path,
+        _body: &[u8],
+    ) -> std::io::Result<()> {
+        Err(std::io::Error::other(NO_MODES))
+    }
+
+    pub(in crate::keystore) fn replace(
+        _dir: &Path,
+        _path: &Path,
+        _body: &[u8],
+    ) -> std::io::Result<()> {
+        Err(std::io::Error::other(NO_MODES))
+    }
+
+    pub(in crate::keystore) fn write_here(_path: &Path, _body: &[u8]) -> std::io::Result<()> {
+        Err(std::io::Error::other(NO_MODES))
+    }
+
+    pub(in crate::keystore) fn make_dir(_dir: &Path) -> std::io::Result<bool> {
+        Err(std::io::Error::other(NO_MODES))
+    }
+
+    pub(in crate::keystore) fn wipe_and_remove(_path: &Path) -> std::io::Result<()> {
         Err(std::io::Error::other(NO_MODES))
     }
 }
