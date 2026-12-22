@@ -20,6 +20,7 @@ mod doctor_infra;
 mod doctor_report;
 mod doctor_tell;
 mod launchd_check;
+mod memory;
 mod memory_cli;
 mod restart_cli;
 mod serve;
