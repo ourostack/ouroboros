@@ -10,6 +10,8 @@ use crate::{
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
+mod turns;
+
 use ouro_arc::{DEFAULT_BACKUP_KEEP, MAX_BACKUP_KEEP, OnlineBackupReceipt};
 use ouro_core::policy::ApprovalAnswer;
 use ouro_core::telemetry::{Level, TelemetryEvent};
@@ -33,6 +35,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
+use turns::{ApiTurn, ApiTurns, TurnHandle};
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_BODY_BYTES: usize = 1024 * 1024;
@@ -345,6 +348,16 @@ impl ControlServer {
             .unwrap_or_else(PoisonError::into_inner) = Some(sched_handle);
 
         resume_turns(&state, interrupted);
+        let swept = Arc::downgrade(&state);
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(turns::SWEEP_EVERY);
+                match swept.upgrade() {
+                    Some(state) if !state.stop.load(Ordering::SeqCst) => turns::sweep(&state),
+                    _ => return,
+                }
+            }
+        });
 
         let accept_state = Arc::clone(&state);
         let thread = std::thread::spawn(move || {
@@ -751,7 +764,7 @@ fn handle_connection(state: &Arc<ServerState>, mut stream: TcpStream) {
         stream_turn(state, &req, stream);
         return;
     }
-    let resp = dispatch_http(state, &req);
+    let resp = dispatch_http(state, &req, &stream);
     let _ = write_http(&mut stream, &resp);
 }
 
@@ -881,7 +894,7 @@ fn backup_reply(
     Ok(reply)
 }
 
-fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq) -> HttpResp {
+fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &TcpStream) -> HttpResp {
     let segs: Vec<&str> = req
         .path
         .trim_matches('/')
@@ -911,8 +924,12 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq) -> HttpResp {
                 if let Some(installation) = &state.installation {
                     installation.add_status(&mut data);
                 }
-                if let (Some(obj), Some(sock)) = (data.as_object_mut(), &state.sense_socket) {
-                    obj.insert("sense_socket".into(), json!(sock));
+                if let Some(obj) = data.as_object_mut() {
+                    if let Some(sock) = &state.sense_socket {
+                        obj.insert("sense_socket".into(), json!(sock));
+                    }
+                    let now_ms = state.daemon.clock().now_ms();
+                    obj.insert("detached_turns".into(), json!(state.turns.detached(now_ms)));
                 }
                 HttpResp::json(200, "OK", &data)
             }
@@ -943,12 +960,10 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq) -> HttpResp {
                 json!({"session": session, "lane": lane.as_str()}),
                 state.daemon.clock().now_ms(),
             );
-            let turn = state
-                .turns
-                .register(&state.daemon.canonical_session(&session));
-            let model = turn.model(state.lanes.executor(lane), None);
+            let turn = listed(state, &turn_req, client);
+            let model = turn_model(&turn, state.lanes.executor(lane), None);
             let ran = state.daemon.run_turn_arc(&turn_req, model);
-            drop(turn);
+            turn.ended(&state.daemon, completed(&ran));
             match ran {
                 Ok(report) => {
                     let payload = finished_turn(state, &report, &session);
@@ -1298,12 +1313,21 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq) -> HttpResp {
                 approved,
                 actor_trust: trust,
             };
-            match state.daemon.decide_approval_arc(
-                &answer,
-                session_override.as_deref(),
-                lane,
-                state.lanes.executor(lane),
-            ) {
+            // The rest of the turn is a turn: it can be stopped, and outlives its client.
+            let ran = state
+                .daemon
+                .resolve_approval_session(&answer, session_override.as_deref())
+                .and_then(|session| {
+                    let turn = listed(state, &TurnRequest::new(&session, ""), client);
+                    let model = turn_model(&turn, state.lanes.executor(lane), None);
+                    let ran =
+                        state
+                            .daemon
+                            .decide_approval_arc(&answer, Some(&session), lane, model);
+                    turn.ended(&state.daemon, completed(&ran));
+                    ran
+                });
+            match ran {
                 Ok(report) => {
                     let payload = report.to_json();
                     state.events.publish(
@@ -1472,11 +1496,45 @@ fn turn_request(
             .filter(|s| !s.is_empty())
             .map(str::to_string)
     };
-    turn_req.inbound_key = text("inbound_key");
+    // Named here, so a turn stopped before it starts still has a journal to say why.
+    turn_req.inbound_key = text("inbound_key").or_else(|| {
+        let id = ouro_core::random_hex(&ouro_core::OsRng, 6);
+        Some(format!("cli:{}:{id}", crate::sanitize(&turn_req.session)))
+    });
     turn_req.transport = text("transport");
     turn_req.friend_id = text("friend_id");
     turn_req.sender_name = text("sender_name");
     Ok(turn_req)
+}
+
+/// Lists the turn `req` asks for, whose reply `client` waits for, so it can be stopped.
+fn listed<'s>(state: &'s ServerState, req: &TurnRequest, client: &TcpStream) -> ApiTurn<'s> {
+    state.turns.register(
+        &state.daemon.canonical_session(&req.session),
+        req.inbound_key.clone(),
+        req.transport.as_deref(),
+        client.try_clone().ok(),
+        state.daemon.clock().now_ms(),
+    )
+}
+
+/// `inner`, made stoppable through `turn`'s listing; `narration` tells a streamed turn's tool
+/// calls.
+fn turn_model(
+    turn: &ApiTurn<'_>,
+    inner: Arc<dyn ModelExecutor>,
+    narration: Option<Arc<Narration>>,
+) -> Arc<dyn ModelExecutor> {
+    Arc::new(TurnModel {
+        inner,
+        turn: turn.handle(),
+        narration,
+    })
+}
+
+fn completed(ran: &crate::Result<TurnReport>) -> bool {
+    ran.as_ref()
+        .is_ok_and(|report| report.status == "completed")
 }
 
 /// A finished turn's reply: its report, with the `id` it ran under, `role` and `session`,
@@ -1569,9 +1627,7 @@ fn stream_turn(state: &Arc<ServerState>, req: &HttpReq, mut stream: TcpStream) {
     let session = turn_req.session.clone();
     let lane = turn_req.lane;
     // Listed before the stream opens, so a client that sees it open can always stop the turn.
-    let turn = state
-        .turns
-        .register(&state.daemon.canonical_session(&session));
+    let turn = listed(state, &turn_req, &stream);
     let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n\
                 Connection: close\r\n\r\n";
     // Each event goes out as it is written, not held back to share a packet with the next.
@@ -1594,7 +1650,7 @@ fn stream_turn(state: &Arc<ServerState>, req: &HttpReq, mut stream: TcpStream) {
         frames: frames.clone(),
         asked: Mutex::new(Asked::default()),
     };
-    let model = turn.model(state.lanes.executor(lane), Some(Arc::new(narration)));
+    let model = turn_model(&turn, state.lanes.executor(lane), Some(Arc::new(narration)));
     let delivered = std::thread::scope(|scope| {
         let writer = scope.spawn(move || write_frames(stream, &unsent));
         let last = LastFrame(Some(frames.clone()));
@@ -1606,7 +1662,7 @@ fn stream_turn(state: &Arc<ServerState>, req: &HttpReq, mut stream: TcpStream) {
             .run_turn_arc_streaming(&turn_req, model, &mut on_delta);
         // Off the list before the last event goes out, so a client that has it finds nothing
         // left to stop.
-        drop(turn);
+        turn.ended(&state.daemon, completed(&ran));
         last.send(match ran {
             Ok(report) => sse("done", &finished_turn(state, &report, &session)),
             Err(e) => sse("error", &turn_error(&e)),
@@ -1698,18 +1754,17 @@ fn write_frames(mut stream: TcpStream, frames: &Receiver<Frame>) -> bool {
 /// current step. A sense's turn cannot be stopped this way yet. Always answers `ok`, with
 /// `cancelled` saying whether a turn was stopped and `summary` what happened.
 fn cancel_turn(state: &ServerState, session: &str) -> Value {
-    let listed = state.turns.cancel(session);
+    let now = state.daemon.clock().now_ms();
     // The daemon lists the turns it runs on tokens of its own by session; this module, inside
     // the crate, reaches the token directly.
-    let own = match state.daemon.steering.own().get(session) {
-        Some(turn) => {
-            turn.token.cancel();
-            true
-        }
-        None => false,
-    };
-    let cancelled = listed || own;
-    let now = state.daemon.clock().now_ms();
+    let own = state.daemon.steering.own().get(session).map(|turn| {
+        turn.token.cancel();
+        turn.transport.clone()
+    });
+    let (started, waiting) = state.turns.cancel(session, own.as_deref(), now);
+    let running = started || own.is_some();
+    let cancelled = running || waiting > 0;
+    let active = state.daemon.active_turns(state.sense_host.as_ref());
     let summary = if cancelled {
         state.daemon.telemetry_sink().emit(
             TelemetryEvent::new("control_api", "turn_cancelled", Level::Info, now)
@@ -1718,111 +1773,34 @@ fn cancel_turn(state: &ServerState, session: &str) -> Value {
         state
             .events
             .publish("turn_cancelled", json!({"session": session}), now);
-        format!("Stopping the turn in session `{session}`: it ends at its current step.")
-    } else if let Some(turn) = state
-        .daemon
-        .active_turns(state.sense_host.as_ref())
-        .into_iter()
-        .find(|t| t.session_id == session)
-    {
+        let turns = if waiting == 1 { "turn" } else { "turns" };
+        match (running, waiting) {
+            (true, 0) => {
+                format!("Stopping the turn in session `{session}`: it ends at its current step.")
+            }
+            (true, n) => format!(
+                "Stopping the turn in session `{session}` at its current step, and the {n} {turns} waiting behind it."
+            ),
+            (false, n) => format!("Stopping the {n} {turns} waiting for session `{session}`."),
+        }
+    } else if let Some(turn) = active.iter().find(|t| t.session_id == session) {
         format!(
             "The turn in session `{session}` runs in the `{}` sense, which the Control API \
              cannot stop yet; POST /v1/turns/{{session}}/steer can still guide it.",
             turn.transport
         )
     } else {
-        format!("No turn is running in session `{session}`, so there was nothing to stop.")
+        let others: Vec<String> = active
+            .iter()
+            .map(|t| format!("`{}`", t.session_id))
+            .collect();
+        let running = match others.is_empty() {
+            true => String::new(),
+            false => format!(" Turns are running in {}.", others.join(", ")),
+        };
+        format!("No turn is running in session `{session}`, so there was nothing to stop.{running}")
     };
     json!({"ok": true, "session": session, "cancelled": cancelled, "summary": summary})
-}
-
-/// The turns the Control API is running, by canonical session, so
-/// `POST /v1/turns/{session}/cancel` reaches one even while it waits for its session.
-#[derive(Default)]
-struct ApiTurns {
-    next: AtomicU64,
-    running: Mutex<Vec<(u64, String, Arc<TurnStop>)>>,
-}
-
-impl ApiTurns {
-    /// Lists a turn in `session` until the returned listing drops.
-    fn register(&self, session: &str) -> ApiTurn<'_> {
-        let id = self.next.fetch_add(1, Ordering::SeqCst);
-        let stop = Arc::new(TurnStop::default());
-        lock(&self.running).push((id, session.to_string(), Arc::clone(&stop)));
-        ApiTurn {
-            turns: self,
-            id,
-            stop,
-        }
-    }
-
-    /// Stops the turns listed in `session`; whether there were any.
-    fn cancel(&self, session: &str) -> bool {
-        let running = lock(&self.running);
-        let mut found = false;
-        for (_, _, stop) in running.iter().filter(|(_, s, _)| s == session) {
-            stop.cancel();
-            found = true;
-        }
-        found
-    }
-}
-
-/// A turn listed in [`ApiTurns`], taken off the list when dropped.
-struct ApiTurn<'t> {
-    turns: &'t ApiTurns,
-    id: u64,
-    stop: Arc<TurnStop>,
-}
-
-impl ApiTurn<'_> {
-    /// `inner`, made stoppable through this listing; `narration` tells a streamed turn's tool
-    /// calls.
-    fn model(
-        &self,
-        inner: Arc<dyn ModelExecutor>,
-        narration: Option<Arc<Narration>>,
-    ) -> Arc<dyn ModelExecutor> {
-        Arc::new(TurnModel {
-            inner,
-            stop: Arc::clone(&self.stop),
-            narration,
-        })
-    }
-}
-
-impl Drop for ApiTurn<'_> {
-    fn drop(&mut self) {
-        lock(&self.turns.running).retain(|(id, _, _)| *id != self.id);
-    }
-}
-
-/// Stops one turn: it cancels every model call the turn and its sub-agents made and refuses the
-/// next, so a turn still waiting for its session ends at its first step.
-#[derive(Default)]
-struct TurnStop(Mutex<(bool, Vec<CancelToken>)>);
-
-impl TurnStop {
-    fn cancel(&self) {
-        let mut stop = lock(&self.0);
-        stop.0 = true;
-        for token in stop.1.drain(..) {
-            token.cancel();
-        }
-    }
-
-    /// Keeps `token` to cancel with the turn: `false`, with `token` cancelled, once the turn has
-    /// been stopped.
-    fn track(&self, token: &CancelToken) -> bool {
-        let mut stop = lock(&self.0);
-        if stop.0 {
-            token.cancel();
-            return false;
-        }
-        stop.1.push(token.clone());
-        true
-    }
 }
 
 /// Where a streamed turn's tool calls are told: only calls from the thread the turn runs on,
@@ -1898,11 +1876,11 @@ impl Narration {
     }
 }
 
-/// The model a Control API turn runs on: its [`TurnStop`] can stop it, and a streamed turn's
+/// The model a Control API turn runs on: its [`TurnHandle`] counts its progress and can stop it, and a streamed turn's
 /// [`Narration`] tells its tool calls as the model asks for them and as their results go back.
 struct TurnModel {
     inner: Arc<dyn ModelExecutor>,
-    stop: Arc<TurnStop>,
+    turn: TurnHandle,
     narration: Option<Arc<Narration>>,
 }
 
@@ -1912,7 +1890,7 @@ impl ModelExecutor for TurnModel {
         request: &ModelRequest,
         cancel: &CancelToken,
     ) -> std::result::Result<ModelStream, ModelError> {
-        if !self.stop.track(cancel) {
+        if !self.turn.step(cancel) {
             return Err(ModelError::Cancelled);
         }
         let told = self
@@ -1927,6 +1905,7 @@ impl ModelExecutor for TurnModel {
         Ok(Box::new(TurnModelStream {
             stream,
             cancel: cancel.clone(),
+            turn: self.turn.clone(),
             told,
             ended: false,
         }))
@@ -1938,6 +1917,7 @@ impl ModelExecutor for TurnModel {
 struct TurnModelStream {
     stream: ModelStream,
     cancel: CancelToken,
+    turn: TurnHandle,
     told: Option<Arc<Narration>>,
     ended: bool,
 }
@@ -1954,10 +1934,12 @@ impl Iterator for TurnModelStream {
             return Some(Err(ModelError::Cancelled));
         }
         let item = self.stream.next();
-        if let (Some(Ok(ModelEvent::Block(ContentBlock::ToolUse { id, name, input }))), Some(n)) =
-            (&item, &self.told)
-        {
-            n.asked(id, name, input);
+        self.cancel.beat();
+        if let Some(Ok(ModelEvent::Block(ContentBlock::ToolUse { id, name, input }))) = &item {
+            self.turn.asked_for(name);
+            if let Some(n) = &self.told {
+                n.asked(id, name, input);
+            }
         }
         item
     }
@@ -3094,14 +3076,14 @@ mod tests {
     #[test]
     fn a_stopped_turn_refuses_its_next_model_call_and_cancels_the_ones_it_made() {
         let turns = ApiTurns::default();
-        let turn = turns.register("desk");
-        let model = turn.model(Arc::new(SyntheticModel), None);
+        let turn = turns.register("desk", None, None, None, T0);
+        let model = turn_model(&turn, Arc::new(SyntheticModel), None);
         let request = ModelRequest::new("outward", "synthetic-1", Vec::new());
         let made = CancelToken::new();
         assert!(model.complete(&request, &made).is_ok());
-        assert!(!turns.cancel("elsewhere"), "only its own session stops it");
+        assert_eq!(turns.cancel("elsewhere", None, T0), (false, 0));
         assert!(!made.is_cancelled());
-        assert!(turns.cancel("desk"));
+        assert_eq!(turns.cancel("desk", None, T0), (true, 0));
         assert!(made.is_cancelled(), "the call it made is cancelled");
         let next = CancelToken::new();
         assert!(matches!(
@@ -3109,8 +3091,25 @@ mod tests {
             Err(ModelError::Cancelled)
         ));
         assert!(next.is_cancelled(), "and the next is refused");
-        drop(turn);
-        assert!(!turns.cancel("desk"), "a finished turn is off the list");
+        let queued = turns.register("desk", None, None, None, T0);
+        assert_eq!(
+            turns.cancel("desk", None, T0),
+            (true, 1),
+            "and the one waiting"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let (_root, _clock, daemon, _server) = serve(dir.path());
+        turn.ended(&daemon, false);
+        queued.ended(&daemon, false);
+        assert!(
+            model.complete(&request, &CancelToken::new()).is_err(),
+            "a sub-agent that outlives the turn is refused too"
+        );
+        assert_eq!(
+            turns.cancel("desk", None, T0),
+            (false, 0),
+            "finished turns are off the list"
+        );
         assert_eq!(
             turn_error(&DaemonError::Turn(TurnError::Model(ModelError::Cancelled))),
             json!({"ok": false, "error": {
@@ -3118,6 +3117,267 @@ mod tests {
                 "message": "the turn was stopped before it finished",
             }})
         );
+    }
+
+    /// Asks for one tool, then stands still until the turn is stopped, or finishes once `go` is
+    /// set.
+    #[derive(Default)]
+    struct Stalls {
+        go: AtomicBool,
+    }
+
+    impl ModelExecutor for Stalls {
+        fn complete(
+            &self,
+            request: &ModelRequest,
+            cancel: &CancelToken,
+        ) -> std::result::Result<ModelStream, ModelError> {
+            if request.messages.len() < 3 {
+                let call = ContentBlock::ToolUse {
+                    id: "t1".into(),
+                    name: "arc_query".into(),
+                    input: json!({"kind": "cares"}),
+                };
+                return Ok(Box::new(
+                    [
+                        Ok(ModelEvent::Block(call)),
+                        Ok(ModelEvent::Stop(ouro_core::StopReason::ToolUse)),
+                    ]
+                    .into_iter(),
+                ));
+            }
+            while !self.go.load(Ordering::SeqCst) {
+                if cancel.is_cancelled() {
+                    return Err(ModelError::Cancelled);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            SyntheticModel.complete(request, cancel)
+        }
+    }
+
+    fn until(what: &str, mut done: impl FnMut() -> bool) {
+        let give_up = Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(Instant::now() < give_up, "never saw: {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A server on a [`Stalls`] model, a turn in session `desk` two model steps in, and the
+    /// connection waiting for its reply.
+    fn stalled(
+        dir: &Path,
+    ) -> (
+        Arc<Stalls>,
+        Arc<ManualClock>,
+        Arc<Daemon>,
+        ControlServer,
+        TcpStream,
+    ) {
+        let root = dir.join("keeper.ouro");
+        write_bundle(&root);
+        let clock = Arc::new(ManualClock::new(T0));
+        let daemon = Arc::new(
+            Daemon::open(&root)
+                .unwrap()
+                .with_clock(Arc::clone(&clock) as Arc<dyn ouro_core::Clock>),
+        );
+        let model = Arc::new(Stalls::default());
+        let server = ControlServer::start(
+            Arc::clone(&daemon),
+            Arc::clone(&model) as Arc<dyn ModelExecutor>,
+            None,
+            ControlConfig {
+                write_descriptor: false,
+                ..ControlConfig::default()
+            },
+        )
+        .unwrap();
+        let body = json!({"message": "tidy up", "inbound_key": "k-1"}).to_string();
+        let mut client = TcpStream::connect(server.local_addr()).unwrap();
+        write!(
+            client,
+            "POST /v1/conversations/desk/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n{body}",
+            server.bearer_token(),
+            body.len()
+        )
+        .unwrap();
+        until("two model steps", || {
+            server.state.turns.steps("desk") == Some(2)
+        });
+        (model, clock, daemon, server, client)
+    }
+
+    fn pass_minutes(clock: &ManualClock, server: &ControlServer, minutes: u64) {
+        for _ in 0..minutes {
+            clock.advance(60_000);
+            turns::sweep(&server.state);
+        }
+    }
+
+    fn why_it_ended(root: &Path) -> Option<String> {
+        rusqlite::Connection::open(ouro_arc::bundle_db_path(root))
+            .unwrap()
+            .query_row(
+                "SELECT last_error FROM turn_attempts WHERE inbound_key = 'k-1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    /// What `doctor` says about the turns that failed.
+    fn failed_turn(daemon: &Daemon) -> Option<String> {
+        let mut doctor = daemon.doctor();
+        crate::imessage_health::extend_doctor(daemon, None, &mut doctor);
+        let found = doctor["diagnostics"].as_array().unwrap();
+        let failed = found.iter().find(|d| d["code"] == "turn_failed_recently")?;
+        Some(format!("{} Fix: {}", failed["message"], failed["repair"]))
+    }
+
+    #[test]
+    fn a_detached_turn_that_stands_still_is_stopped_and_its_agent_told_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_model, clock, daemon, server, client) = stalled(dir.path());
+
+        // With its client waiting it is left alone. The first look finds its two steps, so the
+        // count starts there.
+        pass_minutes(&clock, &server, 15);
+        let status = server.client().status().unwrap();
+        assert_eq!(status["detached_turns"], json!([]));
+
+        drop(client);
+        until("the client gone", || {
+            server.client().status().unwrap()["detached_turns"][0]["session"] == "desk"
+        });
+        let seen = server.client().status().unwrap()["detached_turns"][0].clone();
+        assert_eq!(seen["model_steps"], 2);
+        assert_eq!(seen["last_tool"], "arc_query");
+        assert_eq!(seen["running_ms"], 15 * 60_000);
+        assert_eq!(seen["since_progress_ms"], 14 * 60_000);
+        assert_eq!(seen["transport"], "cli");
+        assert!(seen["stopping_ms"].is_null());
+
+        pass_minutes(&clock, &server, 1);
+        until("the turn stopped", || {
+            server.state.turns.steps("desk").is_none()
+        });
+        pass_minutes(&clock, &server, 30);
+        assert_eq!(
+            why_it_ended(daemon.bundle().root()).unwrap(),
+            "stood still: session `desk` made no tool call or model step for 15 minutes, stuck on `arc_query` with nobody waiting for its reply, so it was stopped"
+        );
+        let failed = failed_turn(&daemon).unwrap();
+        assert!(
+            failed.contains("session `desk`") && failed.contains("stuck on `arc_query`"),
+            "{failed}"
+        );
+        assert!(
+            !failed.contains("restart") && !failed.contains(" cap"),
+            "{failed}"
+        );
+        let told: Vec<_> = daemon
+            .arc_store()
+            .unwrap()
+            .list_scheduled_tasks()
+            .unwrap()
+            .into_iter()
+            .filter(|t| t.title == "The turn in desk was stopped")
+            .collect();
+        assert_eq!(told.len(), 1);
+        assert!(
+            told[0]
+                .prompt
+                .contains("It ran for 16 minutes, took 2 model steps and last called `arc_query`."),
+            "{}",
+            told[0].prompt
+        );
+    }
+
+    #[test]
+    fn a_detached_turn_that_makes_progress_or_a_mac_that_slept_is_left_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let (model, clock, _daemon, server, client) = stalled(dir.path());
+        drop(client);
+        let token = server.state.turns.token("desk").unwrap();
+        for _ in 0..10 {
+            pass_minutes(&clock, &server, 14);
+            token.beat();
+        }
+        // Eight hours asleep is one look, not eight hours of standing still.
+        pass_minutes(&clock, &server, 1);
+        clock.advance(8 * 3_600_000);
+        turns::sweep(&server.state);
+        assert!(!token.is_cancelled());
+        assert_eq!(server.state.turns.steps("desk"), Some(2));
+        model.go.store(true, Ordering::SeqCst);
+        until("the turn done", || {
+            server.state.turns.steps("desk").is_none()
+        });
+    }
+
+    #[test]
+    fn cancel_stops_one_turn_keeps_why_and_names_the_others_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_model, _clock, daemon, server, mut client) = stalled(dir.path());
+        let api = server.client();
+        assert_eq!(
+            api.cancel_turn("elsewhere").unwrap()["summary"],
+            "No turn is running in session `elsewhere`, so there was nothing to stop. Turns are running in `desk`."
+        );
+        assert_eq!(api.cancel_turn("desk").unwrap()["cancelled"], true);
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 "), "{reply}");
+        assert_eq!(
+            why_it_ended(daemon.bundle().root()).unwrap(),
+            "stopped on request before it finished"
+        );
+        assert!(failed_turn(&daemon).is_none(), "someone chose that");
+        assert!(api.health().is_ok(), "the daemon stays up");
+    }
+
+    #[test]
+    fn a_turn_still_waiting_for_its_session_is_stopped_on_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_model, _clock, daemon, server, _client) = stalled(dir.path());
+        let lock = daemon.session_lock("queue");
+        let held = super::lock(&lock);
+        let api = server.client();
+        let waiting =
+            std::thread::spawn(move || api.post_message("queue", &json!({"message": "later"})));
+        until("the waiting turn", || {
+            server.state.turns.steps("queue") == Some(0)
+        });
+        assert_eq!(
+            server.client().cancel_turn("queue").unwrap()["summary"],
+            "Stopping the 1 turn waiting for session `queue`."
+        );
+        drop(held);
+        assert!(waiting.join().unwrap().is_err(), "it never ran");
+        let tasks = daemon.arc_store().unwrap().list_scheduled_tasks().unwrap();
+        assert_eq!(tasks.len(), 1, "the agent hears once: {tasks:?}");
+        let told = &tasks[0].prompt;
+        assert!(told.starts_with("A message from cli waiting for session `queue` was dropped"));
+        assert!(
+            told.contains("`cli:queue:"),
+            "it names the journal entry: {told}"
+        );
+    }
+
+    #[test]
+    fn a_running_turn_with_no_step_yet_is_not_told_as_a_dropped_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_model, _clock, _daemon, server, _client) = stalled(dir.path());
+        let turns = &server.state.turns;
+        let _running = turns.register("s", Some("a".into()), Some("mcp"), None, 0);
+        let _approval = turns.register("s", None, None, None, 0);
+        let _waiting = turns.register("s", Some("b".into()), Some("mcp"), None, 0);
+        assert_eq!(turns.cancel("s", Some("mcp"), 1), (true, 2));
+        let told = turns.notes();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("under `b`"), "{told:?}");
     }
 
     /// Records the latest user message each model call sees, then answers as `SyntheticModel`.
