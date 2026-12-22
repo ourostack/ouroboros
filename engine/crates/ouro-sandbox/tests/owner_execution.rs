@@ -486,3 +486,27 @@ fn real_host_keychain_answers_only_the_owner() {
     assert!(!granted.stderr.contains(BLOCKED), "{granted:?}");
     assert!(granted.stdout.trim_end().ends_with("/T/"), "{granted:?}");
 }
+
+#[test]
+fn real_host_network_access_does_not_reach_the_messages_reader() {
+    use std::os::unix::net::UnixListener;
+    // `/tmp`: a socket's path must fit in about 100 bytes.
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let spec = workspace_spec(&root).network(NetworkScope::Unrestricted);
+    let Some(sandbox) = seatbelt_host(&spec) else {
+        return;
+    };
+    let reader = root.join(".ouro-cli/imsg");
+    std::fs::create_dir_all(&reader).unwrap();
+    for (folder, reached) in [(&root, true), (&reader, false)] {
+        // Listening is enough for a connection to succeed.
+        let _listener = UnixListener::bind(folder.join("s.sock")).unwrap();
+        let script = format!(
+            "/usr/bin/perl -MIO::Socket::UNIX -e 'exit !IO::Socket::UNIX->new(Peer => \"{}/s.sock\")'",
+            folder.display()
+        );
+        let out = sh(&sandbox, &spec, &script, &root);
+        assert_eq!(out.exit_code == Some(0), reached, "{out:?}");
+    }
+}

@@ -76,7 +76,12 @@ pub fn profile(
              (allow network-bind (local ip \"localhost:*\"))\n\
              (allow network-inbound (local ip \"localhost:*\"))\n",
         ),
-        NetworkScope::Unrestricted => p.push_str("(allow network*)\n"),
+        // `imsg` there reads its person's Messages for `read_chat`; a shell that reached its socket
+        // could also ask it to send or delete.
+        NetworkScope::Unrestricted => p.push_str(
+            "(allow network*)\n\
+             (deny network-outbound (regex #\"/\\.ouro-cli/imsg/\"))\n",
+        ),
     }
     p
 }
