@@ -24,9 +24,9 @@ use crate::control_api::EventBus;
 use crate::heart::schedule_tools::{HabitRunOutcome, HabitRunner};
 use crate::recent_exchange::recent_exchange;
 use crate::{
-    Daemon, DaemonError, Result, STATIC_INSTRUCTIONS, SYNTHETIC_PROVIDER, SessionMediaExecutor,
-    SyntheticModel, TurnReport, TurnRequest, append_volatile_block, format_trust,
-    format_utc_iso8601, load_session_history_authoritative, persist_session_history_cas, sanitize,
+    Daemon, DaemonError, Result, SYNTHETIC_PROVIDER, SessionMediaExecutor, SyntheticModel,
+    TurnReport, TurnRequest, append_volatile_block, format_trust, format_utc_iso8601,
+    load_session_history_authoritative, persist_session_history_cas, sanitize,
 };
 use ouro_arc::{
     ArcStore, DebouncedSnapshotExporter, HabitInput, HabitReceipt, KIND_HABITS,
@@ -1407,6 +1407,7 @@ impl Drop for SchedulerHandle {
 /// cycles with `SharedState`.
 pub(crate) struct LiveHabitRunner {
     pub(crate) bundle: Bundle,
+    pub(crate) instructions: Arc<str>,
     pub(crate) store: Arc<ArcStore>,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) redactor: Arc<SecretRedactor>,
@@ -1581,7 +1582,7 @@ impl HabitRunner for LiveHabitRunner {
         }
         let prompt_input = ouro_mind::PromptInput::new(
             &self.bundle,
-            STATIC_INSTRUCTIONS,
+            &self.instructions,
             tools.descriptors(),
             &history,
             budget,
@@ -1591,7 +1592,7 @@ impl HabitRunner for LiveHabitRunner {
             cfg.system
                 .push(SystemBlock::cached(ouro_mind::prompt::stable_system_text(
                     &self.bundle,
-                    STATIC_INSTRUCTIONS,
+                    &self.instructions,
                 )));
         }
 

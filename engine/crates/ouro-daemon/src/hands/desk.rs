@@ -7,6 +7,7 @@
 //! [`fetch`] puts the release at `~/.cache/ouroboros/desk/<tree>`, which v1 shares, when a daemon
 //! starts. Everything else only reads that copy, so no other command touches the network.
 
+use crate::STATIC_INSTRUCTIONS;
 use crate::hands::mcp_client::{McpEntryTransport, McpServerEntry};
 use ouro_hands::plugins::{Plugin, fetch_pinned_git, git};
 use ouro_hands::skills::{Source, load_skills_dir};
@@ -14,8 +15,13 @@ use ouro_mind::bundle::desk_roots;
 use serde::Deserialize;
 use serde_json::json;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const SERVER: &str = "desk";
+/// The record, friend notes and friction have tools of their own that write to the same folder,
+/// so this says what Desk's are for and rules nothing out.
+const CARDS: &str =
+    "Track work that outlives a turn as cards on your desk through its `mcp__desk` tools.";
 /// Names the tree a copy holds; v1 writes the same file.
 const STAMP: &str = ".ouro-desk.json";
 
@@ -30,8 +36,7 @@ struct Lock {
 
 fn lock() -> Lock {
     #[allow(clippy::expect_used)] // Compiled in; the tests read it.
-    serde_json::from_str(include_str!("../../../../../desk.lock.json"))
-        .expect("desk.lock.json is valid")
+    serde_json::from_str(include_str!("../../desk.lock.json")).expect("desk.lock.json is valid")
 }
 
 fn holds(dir: &Path, tree: &str) -> bool {
@@ -133,6 +138,16 @@ pub(crate) fn servers(desk: &Plugin, bundle: &Path) -> Vec<McpServerEntry> {
         .collect()
 }
 
+/// An agent's instructions: with how to use Desk only when Desk serves its own desk, since an
+/// agent told to use tools it doesn't have goes looking for them.
+pub(crate) fn instructions(servers: &[McpServerEntry]) -> Arc<str> {
+    if servers.iter().any(|s| s.name == SERVER) {
+        format!("{STATIC_INSTRUCTIONS} {CARDS}").into()
+    } else {
+        STATIC_INSTRUCTIONS.into()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -163,6 +178,15 @@ mod tests {
         dir
     }
 
+    /// Whether a conversation turn is told to use Desk's tools, checked in the prompt it sends.
+    fn told_of_desk(daemon: &Daemon) -> bool {
+        let turn = crate::TurnRequest::new("s", "hi");
+        let system = daemon.conversation_turn_config(&turn, "m").system;
+        let told = system.iter().any(|block| block.text.contains("mcp__desk"));
+        assert_eq!(told, daemon.instructions.contains("mcp__desk"));
+        told
+    }
+
     fn server_names(daemon: &Daemon) -> Vec<String> {
         let (entries, _) = daemon.mcp_entries();
         entries.into_iter().map(|e| e.name).collect()
@@ -179,8 +203,10 @@ mod tests {
             server_names(&daemon).is_empty(),
             "opening alone adds nothing"
         );
+        assert!(!told_of_desk(&daemon));
         let daemon = daemon.with_desk(Some(home.path().into()));
         assert_eq!(server_names(&daemon), ["desk", "desk-ari"]);
+        assert!(told_of_desk(&daemon));
         let skills = &daemon.extensions().skills;
         assert_eq!(skills.get("start-task").unwrap().description, "from Desk");
         assert_eq!(skills.get("mine").unwrap().description, "my own");
@@ -201,6 +227,7 @@ mod tests {
         let daemon = daemon.with_desk(Some(home.path().into()));
         assert!(server_names(&daemon).is_empty());
         assert!(daemon.desk().is_none());
+        assert!(!told_of_desk(&daemon));
         assert!(daemon.extensions().skills.get("start-task").is_none());
     }
 
@@ -209,7 +236,9 @@ mod tests {
         let home = home_with_desk();
         let bundle = agent(json!({"name": "a", "mcpServers": {"desk": {"command": "my-desk"}}}));
         let daemon = Daemon::open(bundle.path()).unwrap();
-        let (entries, _) = daemon.with_desk(Some(home.path().into())).mcp_entries();
+        let daemon = daemon.with_desk(Some(home.path().into()));
+        assert!(!told_of_desk(&daemon), "those are not Desk's tools");
+        let (entries, _) = daemon.mcp_entries();
         assert_eq!(entries.len(), 1);
         assert!(matches!(&entries[0].transport,
             McpEntryTransport::Stdio { command, .. } if command == "my-desk"));
@@ -286,6 +315,7 @@ mod tests {
         let daemon = Daemon::open(bundle.path()).unwrap();
         let daemon = daemon.with_desk(Some(home.path().into()));
         assert_eq!(daemon.desk().unwrap().unwrap_err(), why);
+        assert!(!told_of_desk(&daemon));
         assert!(server_names(&daemon).is_empty());
     }
 }

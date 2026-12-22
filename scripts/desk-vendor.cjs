@@ -13,11 +13,13 @@ const fs = require("fs")
 const os = require("os")
 const path = require("path")
 
+// In the v2 daemon's crate, which compiles it in and must build from a copy of engine/ alone.
+const LOCK = "engine/crates/ouro-daemon/desk.lock.json"
 const STAMP = ".ouro-desk.json"
 const SHA = /^[0-9a-f]{40}$/
 
 function readLock(repoRoot, deps = defaultDeps()) {
-  const lock = JSON.parse(deps.readFileSync(path.join(repoRoot, "desk.lock.json"), "utf8"))
+  const lock = JSON.parse(deps.readFileSync(path.join(repoRoot, LOCK), "utf8"))
   for (const key of ["repository", "branch", "path", "version"]) {
     if (typeof lock[key] !== "string" || lock[key] === "") throw new Error(`desk.lock.json: ${key} must be a non-empty string`)
   }
@@ -122,7 +124,7 @@ function updateLock(repoRoot, deps = defaultDeps()) {
   } finally {
     deps.rmSync(scratch, { recursive: true, force: true })
   }
-  deps.writeFileSync(path.join(repoRoot, "desk.lock.json"), `${JSON.stringify(next, null, 2)}\n`)
+  deps.writeFileSync(path.join(repoRoot, LOCK), `${JSON.stringify(next, null, 2)}\n`)
   return { previous: lock.version, version: next.version, vendored: ensureVendored(repoRoot, deps) }
 }
 
