@@ -1,0 +1,3 @@
+- `send_message` now sends to another agent over A2A straight away, signed with your key, when you name the agent on channel `a2a` or `mcp`. It used to leave the text in a local queue the other agent could never see. If the agent is down, the message is saved and sent again every 30 seconds until it is taken.
+- When a message to another agent fails, the result names the agent, its address and the exact error, so you can tell your owner that instead of "I can't reach them".
+- `ouro a2a escalation` and `ouro a2a delegated-commands` work again when run as root over an agent whose files belong to another user, as in the Butler's container. They stopped with "external identity claims directory has unsafe ownership".

@@ -654,7 +654,7 @@ export const sessionToolDefinitions: ToolDefinition[] = [
           type: "object",
           properties: {
             friendId: { type: "string", description: "the friend UUID (or 'self')" },
-            channel: { type: "string", description: "cli, teams, bluebubbles, voice (starts a live phone call to a trusted friend), mcp, or legacy inner" },
+            channel: { type: "string", description: "cli, teams, bluebubbles, voice (starts a live phone call to a trusted friend), a2a (another agent), mcp, or legacy inner" },
             key: { type: "string", description: "session key (defaults to 'session')" },
             content: { type: "string", description: "the message content to send" },
             voiceAudioSource: { type: "string", enum: ["tone", "url", "file"], description: "voice only: non-speech audio after the greeting" },
@@ -824,6 +824,10 @@ export const sessionToolDefinitions: ToolDefinition[] = [
       }
       /* v8 ignore stop */
 
+      const sendToAgentPeer = async (request: { friendId: string; content: string }) => {
+        const { deliverToAgentPeer } = await import("./tools-a2a")
+        return deliverToAgentPeer({ agentName, agentRoot: getAgentRoot(), friendId: request.friendId, content: request.content })
+      }
       const deliveryResult = await deliverCrossChatMessage({
         friendId,
         channel,
@@ -973,6 +977,9 @@ export const sessionToolDefinitions: ToolDefinition[] = [
             })
           },
           voice: async (request) => deliverVoiceChannelMessage(request, agentName, voiceInitialAudio),
+          // An agent friend has no local chat to wait in, whichever of its two channels was named.
+          a2a: sendToAgentPeer,
+          mcp: sendToAgentPeer,
         },
       })
 

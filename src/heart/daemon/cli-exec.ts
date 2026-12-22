@@ -7372,12 +7372,13 @@ async function executeA2ACommand(command: A2ACliCommand & { agent: string }, dep
 
   if (command.kind === "a2a.escalation" || command.kind === "a2a.delegatedCommands") {
     const { executeDelegatedCommandsCommand, executeEscalationCommand } = await import("../../a2a/trust-commands")
+    const { friendRecordReader } = await import("../../a2a/friend-record-reader")
     /* v8 ignore next -- production default bundles root; tests inject bundlesRoot @preserve */
     const agentRoot = path.join(deps.bundlesRoot ?? getAgentBundlesRoot(), `${command.agent}.ouro`)
     const context = {
       agentName: command.agent,
       agentRoot,
-      store: new FileFriendStore(path.join(agentRoot, "friends")),
+      store: friendRecordReader(agentRoot),
       now: new Date(deps.now?.() ?? Date.now()),
       /* v8 ignore next -- production reads the real euid; tests inject isRoot @preserve */
       isRoot: deps.isRoot ? deps.isRoot() : process.geteuid?.() === 0,

@@ -65,6 +65,12 @@ vi.mock("../../senses/voice/twilio-phone-runtime", () => ({
     mockPlaceConfiguredTwilioPhoneCall(...args),
 }))
 
+const mockDeliverToAgentPeer = vi.fn()
+vi.mock("../../repertoire/tools-a2a", async (importOriginal) => ({
+  ...await importOriginal() as any,
+  deliverToAgentPeer: (...args: any[]) => mockDeliverToAgentPeer(...args),
+}))
+
 const mockEmitNervesEvent = vi.fn()
 vi.mock("../../nerves/runtime", () => ({
   emitNervesEvent: (...args: any[]) => mockEmitNervesEvent(...args),
@@ -238,6 +244,17 @@ describe("send_message tool", () => {
       type: "object",
       required: expect.arrayContaining(["friendId", "channel", "content"]),
     })
+  })
+
+  it.each(["a2a", "mcp"])("sends to an agent friend over A2A on channel %s, and reports what the peer did with it", async (channel) => {
+    mockDeliverToAgentPeer.mockReset().mockResolvedValue({ status: "delivered_now", detail: "message delivered to Slugger" })
+    vi.mocked(fs.existsSync).mockReturnValue(true)
+    const { baseToolDefinitions } = await import("../../repertoire/tools-base")
+    const tool = baseToolDefinitions.find(d => d.tool.function.name === "send_message")!
+    const result = await tool.handler({ friendId: "agent-1", channel, content: "hello peer" }, makeTrustedBlueBubblesTurnContext())
+    expect(mockDeliverToAgentPeer).toHaveBeenCalledWith({ agentName: "testagent", agentRoot: "/mock/agent-root", friendId: "agent-1", content: "hello peer" })
+    expect(result).toContain("message delivered to Slugger")
+    expect(fs.writeFileSync).not.toHaveBeenCalled()
   })
 
   it("writes a pending message file", async () => {
