@@ -1,7 +1,7 @@
 /**
  * A synthetic Bitwarden account in one organization, for the shared-logins tests: a user key, an
  * RSA key pair whose private key is wrapped by the user key, an organization key wrapped with
- * RSA-OAEP-SHA1, and a fake server that answers prelogin, API-key login and sync.
+ * RSA-OAEP-SHA1, and a fake server that answers prelogin, API-key login, sync and item writes.
  * Every key and secret here is generated; no real account is ever used.
  */
 import * as crypto from "node:crypto"
@@ -14,6 +14,8 @@ export const CLIENT_ID = "user.00000000-0000-4000-8000-000000000001"
 export const CLIENT_SECRET = "synthetic-client-secret"
 export const ORG_ID = "org-1"
 const ITERATIONS = 1000
+/** Writes name the account from the token's `sub`. */
+const ACCESS_TOKEN = `h.${Buffer.from(JSON.stringify({ sub: "synthetic-user" })).toString("base64url")}.s`
 
 export function encrypt(data: Buffer | string, key: Buffer): string {
   const iv = crypto.randomBytes(16)
@@ -34,7 +36,7 @@ export interface SyntheticAccount {
   userKey: Buffer
   orgKey: Buffer
   stretched: Buffer
-  sync: { profile: unknown; ciphers: unknown[] }
+  sync: { profile: unknown; ciphers: unknown[]; collections?: unknown[] }
 }
 
 /** The account: one personal login, two organization logins (one with its own item key), one trashed. */
@@ -71,7 +73,7 @@ export interface FakeBitwarden {
 }
 
 /** A fake Bitwarden that accepts only the synthetic API key and answers sync with `sync` (or the account's). */
-export function fakeBitwarden(account: SyntheticAccount, options: { sync?: unknown; tokenKey?: string } = {}): FakeBitwarden {
+export function fakeBitwarden(account: SyntheticAccount, options: { sync?: unknown; tokenKey?: string; dropWrites?: boolean } = {}): FakeBitwarden {
   const calls: FakeBitwarden["calls"] = []
   const json = (status: number, body: unknown) => ({ status, body: JSON.stringify(body) })
   return {
@@ -89,9 +91,24 @@ export function fakeBitwarden(account: SyntheticAccount, options: { sync?: unkno
           if (form.get("grant_type") !== "client_credentials" || form.get("client_id") !== CLIENT_ID || form.get("client_secret") !== CLIENT_SECRET) {
             return json(400, { error: "invalid_client" })
           }
-          return json(200, { access_token: "token", expires_in: 3600, Key: options.tokenKey ?? encrypt(account.userKey, account.stretched) })
+          return json(200, { access_token: ACCESS_TOKEN, expires_in: 3600, Key: options.tokenKey ?? encrypt(account.userKey, account.stretched) })
         }
         if (pathname === "/api/sync") return json(200, options.sync ?? account.sync)
+        const save = (id: string, cipher: object) => {
+          if (options.dropWrites) return
+          const ciphers = account.sync.ciphers as Array<{ id: string }>
+          account.sync.ciphers = [...ciphers.filter((entry) => entry.id !== id), { ...ciphers.find((entry) => entry.id === id), ...cipher, id }]
+        }
+        const body = init.body ? JSON.parse(init.body) as Record<string, unknown> : {}
+        if (init.method === "POST" && pathname === "/api/ciphers/create") {
+          save("created-1", body.cipher as object)
+          return json(200, { id: "created-1" })
+        }
+        if (init.method === "PUT" && pathname.startsWith("/api/ciphers/")) {
+          const id = pathname.slice("/api/ciphers/".length)
+          save(id, body)
+          return json(200, { id })
+        }
         return json(404, {})
       },
     },

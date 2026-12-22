@@ -90,6 +90,12 @@ vi.mock("../../../repertoire/vault-unlock", async () => {
   }
 })
 
+const shareSecret = vi.hoisted(() => vi.fn())
+vi.mock("../../../repertoire/shared-logins", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../../repertoire/shared-logins")>()),
+  shareSecret,
+}))
+
 vi.mock("../../../repertoire/credential-access", () => ({
   resetCredentialStore: () => mockVaultDeps.resetCredentialStore(),
   probeCredentialVaultAccess: (...args: unknown[]) => mockVaultDeps.probeCredentialVaultAccess(...args),
@@ -5722,6 +5728,28 @@ describe("provider CLI command execution", () => {
       ["vault", "item", "set", "--agent", "Slugger", "--item", "runtime/copies-key", "--secret-field", "password"],
       makeCliDeps(homeDir, first.bundlesRoot),
     )).rejects.toThrow("Use ouro vault copies-key")
+  })
+
+  it("shares a vault item with the agent's people and says what it did", async () => {
+    const run = (agent: string) => runOuroCli(["vault", "share", "--agent", agent, "--item", "ops/box"], makeCliDeps(homeDir, bundlesRoot))
+    const { homeDir, bundlesRoot } = { homeDir: makeTempDir("share-home"), bundlesRoot: makeTempDir("share-bundles") }
+    writeAgentConfig(bundlesRoot, "Slugger")
+    const shared = { name: "Slugger/ops/box", organization: "Home", collection: "agents" }
+    const where = '"Slugger/ops/box" in collection "agents" of "Home"'
+    shareSecret.mockResolvedValueOnce({ ...shared, outcome: "added" })
+    expect(await run("Slugger")).toBe(`added ${where}\nfrom: vault:Slugger:ops/box\nread back from Bitwarden: the values match\nsecret values were not printed`)
+    expect(shareSecret).toHaveBeenCalledWith("Slugger", "ops/box")
+    shareSecret.mockResolvedValueOnce({ ...shared, outcome: "updated" })
+    expect(await run("Slugger")).toContain(`updated ${where}`)
+    shareSecret.mockResolvedValueOnce({ ...shared, outcome: "unchanged" })
+    const same = await run("Slugger")
+    expect(same).toContain(`${where} already has the same values; nothing was written`)
+    expect(same).not.toContain("read back")
+    await expect(run("SerpentGuide")).rejects.toThrow("nothing to share")
+    expect(parseOuroCommand(["vault", "share", "--item", "ops/box"])).toEqual({ kind: "vault.share", item: "ops/box" })
+    for (const args of [[], ["--item"], ["ops/box"], ["--item", "ops/box", "extra"]]) {
+      expect(() => parseOuroCommand(["vault", "share", ...args])).toThrow("Usage: ouro vault share")
+    }
   })
 
   it("vault item set guards hidden entry, blank secrets, SerpentGuide, and harness-managed item names", async () => {

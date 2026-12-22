@@ -32,6 +32,15 @@ export interface NativeVaultItem {
   organizationId?: string
 }
 
+/** A collection of one of the account's organizations. */
+export interface NativeCollection {
+  id: string
+  name: string
+  organizationId: string
+  organization: string
+  readOnly: boolean
+}
+
 /** The vault uses something this reader does not implement; `bw` may still read it. */
 export class NativeVaultUnsupportedError extends Error {
   constructor(reason: string) {
@@ -234,6 +243,27 @@ export function decryptSyncItems(sync: unknown, userKey: Buffer, options: { orga
   return { items, skipped, unreadable, raw }
 }
 
+/** The collections in a sync whose organization key is known. */
+function decryptCollections(sync: unknown, orgKeys: Map<string, Buffer>): NativeCollection[] {
+  const collections = field(sync, "collections")
+  const organizations = field(field(sync, "profile"), "organizations")
+  if (!Array.isArray(collections) || !Array.isArray(organizations)) return []
+  return collections.flatMap((collection): NativeCollection[] => {
+    const organizationId = stringField(collection, "organizationId") ?? ""
+    const key = orgKeys.get(organizationId)
+    const id = stringField(collection, "id")
+    if (!key || !id) return []
+    const organization = organizations.find((entry) => stringField(entry, "id") === organizationId) as unknown
+    return [{
+      id,
+      name: decryptText(field(collection, "name"), key) ?? "",
+      organizationId,
+      organization: stringField(organization, "name") ?? "",
+      readOnly: field(collection, "readOnly") === true,
+    }]
+  })
+}
+
 interface NativeSession {
   accessToken: string
   expiresAt: number
@@ -248,7 +278,8 @@ export interface NativeLoginWrite {
   username: string
   password: string
   notes: string | null
-  uri: string
+  /** Left out, an update keeps the item's own addresses. */
+  uri?: string
 }
 
 /** The user id (`sub`) in a JWT access token, or null when the token is not a JWT. */
@@ -277,7 +308,7 @@ export class NativeVaultReader {
   private readonly serverUrl: string
   private keys: { hash: string; stretched: Buffer } | null = null
   private session: NativeSession | null = null
-  private cache: { items: NativeVaultItem[]; raw: Map<string, Json>; at: number } | null = null
+  private cache: { items: NativeVaultItem[]; raw: Map<string, Json>; orgKeys: Map<string, Buffer>; collections: NativeCollection[]; at: number } | null = null
   private loginFailure: { error: Error; at: number } | null = null
 
   constructor(
@@ -313,7 +344,8 @@ export class NativeVaultReader {
       if (sync === null) throw new Error("vault sync rejected a fresh access token (HTTP 401)")
     }
     const { items, skipped, unreadable, raw } = decryptSyncItems(sync, session.userKey, { organizations: this.options.organizations })
-    this.cache = { items, raw, at: this.deps.now() }
+    const orgKeys = this.options.organizations ? decryptOrganizationKeys(sync, session.userKey) : new Map<string, Buffer>()
+    this.cache = { items, raw, orgKeys, collections: decryptCollections(sync, orgKeys), at: this.deps.now() }
     emitNervesEvent({
       component: "repertoire",
       event: "repertoire.native_vault_sync_end",
@@ -323,15 +355,24 @@ export class NativeVaultReader {
     return items
   }
 
+  /** The collections of the account's organizations; none unless the reader reads organizations. */
+  async collections(): Promise<NativeCollection[]> {
+    await this.items()
+    return this.cache!.collections
+  }
+
   /**
-   * Create a login item, or update the item `existingId` names. An update needs that item in the
-   * latest sync (read items() first): it keeps the item's own key, folder, favorite, custom fields,
+   * Create a login item, or update the item `existingId` names. A new item goes in `collection`
+   * when one is given, otherwise among the account's own. An update needs that item in the latest sync (read items() first): it keeps the item's own key, folder, favorite, custom fields,
    * password history and other login data exactly as stored, and the server refuses it if the item
    * changed since that sync. Returns the item id. Does not retry, so a lost answer never writes twice.
    */
-  async saveLogin(write: NativeLoginWrite, existingId?: string): Promise<string> {
+  async saveLogin(write: NativeLoginWrite, existingId?: string, collection?: NativeCollection): Promise<string> {
     const existing = existingId === undefined ? undefined : this.cache?.raw.get(existingId)
     if (existingId !== undefined && !existing) throw new Error(`vault item ${existingId} is not in the latest sync; read the vault before updating it`)
+    const organizationId = existing ? stringField(existing, "organizationId") : collection?.organizationId
+    const orgKey = organizationId ? this.cache?.orgKeys.get(organizationId) : undefined
+    if (organizationId && !orgKey) throw new Error(`the key of organization ${organizationId} is not in the latest sync; read the vault before writing to it`)
     emitNervesEvent({
       component: "repertoire",
       event: "repertoire.native_vault_write_start",
@@ -341,12 +382,13 @@ export class NativeVaultReader {
     const answer = await this.withSession(async (session) => {
       if (!session.userId) throw new NativeVaultUnsupportedError("writes with an access token that names no user")
       const itemKeyString = existing ? stringField(existing, "key") : undefined
-      const key = itemKeyString ? decryptKey(itemKeyString, session.userKey, "item key") : session.userKey
+      const baseKey = orgKey ?? session.userKey
+      const key = itemKeyString ? decryptKey(itemKeyString, baseKey, "item key") : baseKey
       const login = field(existing, "login")
       const body: Json = {
         ...(existing ? Object.fromEntries(PRESERVED_CIPHER_FIELDS.map((name) => [name, field(existing, name) ?? null])) : { folderId: null, favorite: false, reprompt: 0, fields: null, passwordHistory: null }),
         type: 1,
-        organizationId: null,
+        organizationId: organizationId ?? null,
         key: itemKeyString ?? null,
         name: encryptCipherString(write.name, key),
         notes: write.notes === null ? null : encryptCipherString(write.notes, key),
@@ -354,15 +396,16 @@ export class NativeVaultReader {
           ...(login && typeof login === "object" ? (login as Json) : {}),
           username: encryptCipherString(write.username, key),
           password: encryptCipherString(write.password, key),
-          uris: [{ uri: encryptCipherString(write.uri, key), match: null }],
+          ...(write.uri === undefined ? {} : { uris: [{ uri: encryptCipherString(write.uri, key), match: null }] }),
         },
         encryptedFor: session.userId,
         lastKnownRevisionDate: existing ? stringField(existing, "revisionDate") ?? null : null,
       }
-      return this.request(existingId ? `/api/ciphers/${encodeURIComponent(existingId)}` : "/api/ciphers", {
+      const create = collection ? "/api/ciphers/create" : "/api/ciphers"
+      return this.request(existingId ? `/api/ciphers/${encodeURIComponent(existingId)}` : create, {
         method: existingId ? "PUT" : "POST",
         headers: { authorization: `Bearer ${session.accessToken}`, "content-type": "application/json" },
-        body: JSON.stringify(body),
+        body: JSON.stringify(collection && !existingId ? { cipher: body, collectionIds: [collection.id] } : body),
       })
     })
     this.cache = null

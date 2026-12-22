@@ -1,0 +1,1 @@
+- `ouro vault share --item <path>` copies a secret from an agent's vault to the Bitwarden collection it shares with its people, so no single place holds the only copy. Running it again leaves a matching copy alone and updates a changed one in place, keeping any web addresses a person added. It checks the copy by reading it back, and never prints the value.

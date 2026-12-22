@@ -1,7 +1,9 @@
 /**
  * Logins a person shares with an agent from their own Bitwarden: they move a login into a
  * collection of an organization the agent's own Bitwarden account belongs to, and the agent reads
- * it here. Read-only: there is no way to write, edit, rotate or delete a shared login.
+ * it here. The other way, {@link shareSecret} copies an item of the agent's own vault there, so a
+ * secret the agent holds has a second copy its people can reach. Nothing here edits or deletes a
+ * login a person shared.
  *
  * The agent's Bitwarden account is configured by two items in its own Ouro vault:
  * `ops/bitwarden/<agent>` (username = account email, password = master password) and
@@ -11,7 +13,7 @@
 
 import * as crypto from "node:crypto"
 import { emitNervesEvent } from "../nerves/runtime"
-import { NativeVaultReader, type NativeVaultItem, type NativeVaultReaderDeps } from "./bitwarden-native"
+import { NativeVaultReader, type NativeCollection, type NativeVaultItem, type NativeVaultReaderDeps } from "./bitwarden-native"
 import { getCredentialStore } from "./credential-access"
 
 /** Bitwarden's US cloud, where agents' accounts live; its /identity and /api paths serve the reader. */
@@ -107,4 +109,52 @@ export async function findSharedLogin(agentName: string, query: string, deps?: N
     login: { ...summary(item), ...(item.login!.password ? { password: item.login!.password } : {}), ...(item.notes ? { notes: item.notes } : {}) },
     candidates: [],
   }
+}
+
+export interface SharedSecret {
+  /** What the copy is called in the shared vault: `<agent>/<item>`, so no two agents share a name. */
+  name: string
+  organization: string
+  collection: string
+  outcome: "added" | "updated" | "unchanged"
+}
+
+/** The one collection the agent can write to, or else the one called "agents". */
+function shareTarget(account: string, collections: NativeCollection[]): NativeCollection {
+  const writable = collections.filter((collection) => !collection.readOnly)
+  const found = writable.length === 1 ? writable : writable.filter((collection) => collection.name.toLowerCase() === "agents")
+  if (found.length === 1) return found[0]!
+  const have = writable.map((collection) => `"${collection.name}" in "${collection.organization}"`).join(", ")
+  throw new Error(have
+    ? `${account} can write to several shared collections and not exactly one is called "agents": ${have}. Rename the one to use to "agents".`
+    : `${account} can't write to any shared collection. An owner of the Bitwarden organization needs to give it "Can edit" on one.`)
+}
+
+/**
+ * Copies an item of the agent's own vault to the collection it shares with its people. An item
+ * already there with the same values is left alone; one that changed is updated in place. The copy
+ * is read back from the server before this returns, and no value is ever returned or logged.
+ */
+export async function shareSecret(agentName: string, item: string, deps?: NativeVaultReaderDeps): Promise<SharedSecret> {
+  const store = getCredentialStore(agentName)
+  const meta = await store.get(item)
+  if (!meta) throw new Error(`${agentName}'s vault has no item "${item}". Nothing was shared.`)
+  const name = `${agentName}/${item}`
+  const write = { name, username: meta.username ?? "", password: await store.getRawSecret(item, "password"), notes: meta.notes ?? null }
+  const { reader, email } = await sharedLoginsReader(agentName, deps)
+  reader.invalidate()
+  const target = shareTarget(email, await reader.collections())
+  const copies = async () => (await reader.items()).filter((entry) => entry.login && entry.name === name && entry.organizationId === target.organizationId)
+  const same = (entry: NativeVaultItem) =>
+    (entry.login!.username ?? "") === write.username && entry.login!.password === write.password && (entry.notes ?? "") === (write.notes ?? "")
+  const before = await copies()
+  if (before.length > 1) throw new Error(`"${target.organization}" has ${before.length} items called "${name}". Delete all but one, then share it again.`)
+  const outcome = before.length === 0 ? "added" : same(before[0]!) ? "unchanged" : "updated"
+  if (outcome !== "unchanged") {
+    await reader.saveLogin(write, before[0]?.id, target)
+    const after = await copies()
+    if (after.length !== 1 || !same(after[0]!)) throw new Error(`"${name}" was sent to "${target.organization}", but reading it back did not give the same values. Share it again.`)
+  }
+  emitNervesEvent({ component: "repertoire", event: "repertoire.secret_shared", message: "copied a secret to the shared vault", meta: { agentName, item, outcome } })
+  return { name, organization: target.organization, collection: target.name, outcome }
 }
