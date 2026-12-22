@@ -983,6 +983,7 @@ fn parent() -> ToolContext {
         trust: Trust::Friend,
         approved: false,
         subagent_depth: 0,
+        action_key: None,
     }
 }
 
@@ -1354,4 +1355,51 @@ fn a_failing_tool_returns_its_own_error_and_nothing_else() {
         tool_results(&history[4]),
         [result("f2", "search backend down", true)]
     );
+}
+
+// ---- Keys that tell a repeated call ----
+
+/// Notes the key each call came with.
+#[derive(Default)]
+struct Keys(Mutex<Vec<Option<String>>>);
+
+impl ToolExecutor for Keys {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        vec![ToolDescriptor::new("write_note", "note", json!({})).with_effect(Effect::Write, false)]
+    }
+
+    fn execute(&self, _: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+        self.0.lock().unwrap().push(ctx.action_key.clone());
+        ToolOutcome::ok("noted")
+    }
+}
+
+#[test]
+fn a_call_has_the_same_key_whenever_the_same_message_is_worked_on() {
+    let keys = |cause: Option<&str>, ids: [&str; 3]| {
+        let note = |id, text| calls(&[(id, "write_note", json!({"text": text}))]);
+        let rig = Rig::new(Scripted::new(vec![
+            note(ids[0], "book a table"),
+            note(ids[1], "book a table"),
+            note(ids[2], "tell Ana"),
+            say("done"),
+        ]));
+        let tools = Keys::default();
+        let deps = TurnDeps {
+            tools: &tools,
+            ..rig.deps()
+        };
+        let mut cfg = cfg();
+        cfg.cause = cause.map(Cause::new);
+        run_turn(&deps, &cfg, &mut Vec::new(), Message::user_text("go")).unwrap();
+        tools.0.into_inner().unwrap()
+    };
+    let first = keys(Some("imessage:m1"), ["a1", "a2", "a3"]);
+    // Another copy's model names its calls as it likes.
+    assert_eq!(first, keys(Some("imessage:m1"), ["b1", "b2", "b3"]));
+    // Asked for twice in one turn, it is meant twice.
+    assert_ne!(first[0], first[1]);
+    assert_ne!(first[0], first[2]);
+    assert_ne!(first, keys(Some("imessage:m2"), ["a1", "a2", "a3"]));
+    assert_eq!(keys(None, ["a1", "a2", "a3"]), [None, None, None]);
 }

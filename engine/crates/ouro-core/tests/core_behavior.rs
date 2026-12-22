@@ -781,6 +781,7 @@ fn parent_ctx() -> ToolContext {
         trust: Trust::Friend,
         approved: false,
         subagent_depth: 0,
+        action_key: None,
     }
 }
 

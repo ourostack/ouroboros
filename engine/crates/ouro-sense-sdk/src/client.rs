@@ -128,6 +128,12 @@ pub trait SenseHandler: Send + Sync + 'static {
         Err(RpcError::new(code::UNSUPPORTED, "nothing to repair"))
     }
 
+    /// Whether the chat shows a message from the agent after `after_ms`, whichever machine sent
+    /// it. Senses whose service can't tell keep this default.
+    fn answered(&self, _conversation_id: &str, _after_ms: u64) -> Result<bool, RpcError> {
+        Err(RpcError::new(code::UNSUPPORTED, "can't read the chat back"))
+    }
+
     fn shutdown(&self, _reason: &str) {}
 }
 
@@ -706,6 +712,12 @@ fn handle_request(shared: &Shared, name: &str, params: &Value) -> Result<Value, 
             to_value(shared.handler.reaction(p))
         }
         method::PROBE => shared.handler.probe().map(|says| json!({ "says": says })),
+        method::ANSWERED => {
+            let chat = params["conversation_id"].as_str().unwrap_or_default();
+            let after = params["after_ms"].as_u64().unwrap_or_default();
+            let answered = shared.handler.answered(chat, after);
+            answered.map(|answered| json!({ "answered": answered }))
+        }
         method::REPAIR => shared.handler.repair().map(|says| json!({ "says": says })),
         other => Err(RpcError::new(
             code::METHOD_NOT_FOUND,

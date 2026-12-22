@@ -28,6 +28,7 @@ fn ctx() -> ToolContext {
         trust: Trust::Family,
         approved: false,
         subagent_depth: 0,
+        action_key: None,
     }
 }
 
@@ -319,4 +320,23 @@ fn resources_and_prompts_round_trip_with_app_views() {
     let missing = client.call_tool("ouro_search", json!({})).unwrap();
     assert!(missing.is_error);
     let _ = AppView::new("ui://x", "x", "<html></html>");
+}
+
+#[test]
+fn a_keyed_call_tells_the_server_its_key() {
+    let (client, seen, tx, _init) = manual_server(vec![], Arc::new(DefaultHandler));
+    let calling = std::thread::spawn(move || {
+        client
+            .call_tool_keyed("book", json!({"for": 2}), Some("k1"))
+            .unwrap();
+    });
+    let asked = next_non_notification(&seen);
+    assert_eq!(
+        asked["params"],
+        json!({"name": "book", "arguments": {"for": 2},
+            "_meta": {"bot.ouroboros/idempotency-key": "k1"}})
+    );
+    tx.send(json!({"jsonrpc": "2.0", "id": asked["id"], "result": {"content": []}}))
+        .unwrap();
+    calling.join().unwrap();
 }

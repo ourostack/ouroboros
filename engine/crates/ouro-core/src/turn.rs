@@ -26,9 +26,10 @@ use crate::policy::{
 use crate::redact::SecretRedactor;
 use crate::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use crate::waiting::Waiting;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 /// Step cap threshold at or below which a run is treated as tightly bounded and receives
@@ -95,6 +96,36 @@ pub struct TurnConfig {
     pub chat: Option<serde_json::Value>,
     /// Only a host providing the built-in terminal action opts in to silent completion.
     pub rest_enabled: bool,
+    /// What the turn answers, which its calls' [`ToolContext::action_key`]s come from.
+    pub cause: Option<Arc<Cause>>,
+}
+
+/// The message or occurrence a turn answers, and how often it has made each call.
+#[derive(Debug)]
+pub struct Cause {
+    key: String,
+    made: Mutex<HashMap<String, u32>>,
+}
+
+impl Cause {
+    pub fn new(key: &str) -> Arc<Self> {
+        Arc::new(Self {
+            key: key.into(),
+            made: Mutex::default(),
+        })
+    }
+
+    /// The key of the next call of `tool` with `input`. A turn that makes the same call twice
+    /// means it twice, so each gets its own.
+    fn action_key(&self, tool: &str, input: &serde_json::Value) -> String {
+        let call = format!("{}\0{tool}\0{}", self.key, input);
+        let digest = Sha256::digest(call.as_bytes());
+        let digest: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+        let mut made = self.made.lock().unwrap_or_else(PoisonError::into_inner);
+        let n = made.entry(digest.clone()).or_default();
+        *n += 1;
+        format!("{digest}-{n}")
+    }
 }
 
 impl TurnConfig {
@@ -120,6 +151,7 @@ impl TurnConfig {
             waiting: None,
             chat: None,
             rest_enabled: false,
+            cause: None,
         }
     }
 }
@@ -248,10 +280,30 @@ pub fn read_local_machine_name() -> Option<String> {
     Some(read_machine_file()?["hostnameAliases"][0].as_str()?.into())
 }
 
-fn read_machine_file() -> Option<serde_json::Value> {
+/// This machine's stable id, made on first use.
+pub fn local_machine_id() -> std::io::Result<String> {
+    if let Some(id) = read_local_machine_id() {
+        return Ok(id);
+    }
+    let path = machine_file().ok_or(std::io::ErrorKind::NotFound)?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let id = format!("machine_{}", crate::random_hex(&crate::OsRng, 16));
+    let file = serde_json::json!({
+        "schemaVersion": 1, "machineId": id, "hostnameAliases": [local_host_id()],
+    });
+    std::fs::write(path, format!("{file:#}\n"))?;
+    Ok(id)
+}
+
+fn machine_file() -> Option<std::path::PathBuf> {
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
-    let path = std::path::Path::new(&home).join(".ouro-cli/machine.json");
-    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+    Some(std::path::Path::new(&home).join(".ouro-cli/machine.json"))
+}
+
+fn read_machine_file() -> Option<serde_json::Value> {
+    serde_json::from_str(&std::fs::read_to_string(machine_file()?).ok()?).ok()
 }
 
 /// Returns a stable host identifier for the current machine, cached for the life of the process.
@@ -6085,6 +6137,7 @@ fn execute_group(
         trust: cfg.trust,
         approved: false,
         subagent_depth: cfg.subagent_depth,
+        action_key: None,
     };
     let run = |member: &Prepared| -> Result<Option<ToolOutcome>, TurnError> {
         match &member.action {
@@ -6098,6 +6151,10 @@ fn execute_group(
                 }
                 let ctx = ToolContext {
                     approved: *approved,
+                    action_key: cfg
+                        .cause
+                        .as_ref()
+                        .map(|c| c.action_key(&member.call.name, &member.call.input)),
                     ..base.clone()
                 };
                 Ok(Some(tools.execute_cancellable(&member.call, &ctx, cancel)))

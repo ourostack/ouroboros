@@ -75,6 +75,7 @@ fn run(tools: &ShellTools, trust: Trust, command: &str) -> (bool, Value) {
             trust,
             approved: false,
             subagent_depth: 0,
+            action_key: None,
         },
     );
     let body = serde_json::from_str(&out.content).unwrap_or(Value::String(out.content));

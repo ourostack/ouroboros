@@ -1,0 +1,6 @@
+- An agent on `ouro-v2` whose bundle has `sync.enabled` can run on several machines at once, with no machine in charge. Every copy runs its habits, scheduled tasks and senses. The copies work out an order for each habit, task or chat: the first acts at once, and a later one acts only if the work still isn't done after a short wait. If a copy stops or hangs, another does its work.
+- When two Macs hear the same iMessage, one answers it. The other waits, and answers only if the first stops making progress.
+- A tool call now carries a key made from the message or task that caused it, so a service that recognises the key can tell a repeat. Messages the agent sends and calls it makes to MCP servers carry it.
+- `ouro-v2 doctor` lists the agent's copies and when each was last seen.
+- The copies' notes to each other go to the bundle's git remote encrypted with `state/copies.key`, which stays out of git. A new machine needs that file before its first start; the engine README says how to add a copy and what to do if the key leaks.
+- `presence.owners.habits` in `agent.json` no longer does anything on `ouro-v2`.

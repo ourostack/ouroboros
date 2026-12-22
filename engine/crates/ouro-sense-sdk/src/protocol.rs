@@ -31,6 +31,9 @@ pub mod method {
     /// Host asks the plugin to put right its own wiring to its service, such as a webhook the
     /// service no longer calls (`doctor --fix`).
     pub const REPAIR: &str = "sense.repair";
+    /// Host asks whether a chat shows a message from the agent itself after a time, whichever
+    /// machine sent it.
+    pub const ANSWERED: &str = "sense.answered";
 }
 
 /// JSON-RPC error codes used by the protocol.

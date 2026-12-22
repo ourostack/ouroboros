@@ -147,5 +147,6 @@ pub fn tool_context() -> ToolContext {
         trust: Trust::Family,
         approved: false,
         subagent_depth: 0,
+        action_key: None,
     }
 }

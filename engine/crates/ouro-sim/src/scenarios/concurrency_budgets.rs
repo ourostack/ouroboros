@@ -401,6 +401,7 @@ pub fn run(seed: u64) -> Result<ScenarioReport, SimFailure> {
         trust: Trust::Family,
         approved: false,
         subagent_depth: 0,
+        action_key: None,
     };
 
     let max_steps = rng.gen_range(2, 5) as u32;

@@ -1771,6 +1771,8 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         let sense_host = build_sense_host(Arc::clone(&daemon), Arc::clone(&model), lane, vec![])
             .ok()
             .map(Arc::new);
+        // Before anything can arrive or fall due.
+        let beating = ouro_daemon::heart::copies::meet(&daemon, sense_host.as_ref());
         let custom_sock = flag(p, "sense-socket");
         let sock_path = custom_sock
             .map(PathBuf::from)
@@ -1864,6 +1866,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         // while to finish its step.
         drop(server);
         syncing.stop();
+        drop(beating);
         let mut out = OutcomeBuilder::done("up", format!("Daemon for `{agent}` stopped cleanly."));
         out.data = Some(json!({"agent": agent, "stopped": true}));
         return ExecResult::Outcome {
