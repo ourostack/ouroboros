@@ -1278,7 +1278,7 @@ impl Reach {
     }
 
     /// The peer's message `text`, sealed to the agent as its sense-a2a seals one.
-    fn from_peer(&self, text: &str, now: u64) -> SealedEnvelope {
+    fn peer_message(&self, text: &str, now: u64) -> SealedEnvelope {
         let (peer, to) = (&self.peer.key, &self.agent);
         let id = message_id(&peer.did, &to.did, text, text);
         let plain = message_envelope(&peer.did, text, now);
@@ -1332,7 +1332,7 @@ fn each_teams_or_a2a_message_is_answered_once_where_it_arrived_and_both_copies_a
     let reach = w.reach(&[&a, &b]);
     w.pass(3 * MINUTE, &[&a, &b]);
     let now = w.clock.now_ms();
-    let sealed = reach.from_peer("question two", now);
+    let sealed = reach.peer_message("question two", now);
     let teams = reach.teams_to(&a, &teams_message("one"), now);
     let a2a = reach.a2a_to(&b, &sealed, now);
     for copy in [&a, &b] {
@@ -1381,7 +1381,10 @@ fn a_teams_or_a2a_message_that_reaches_both_copies_is_answered_by_both() {
     let reach = w.reach(&[&a, &b]);
     w.pass(3 * MINUTE, &[&a, &b]);
     let now = w.clock.now_ms();
-    let (message, sealed) = (teams_message("one"), reach.from_peer("question two", now));
+    let (message, sealed) = (
+        teams_message("one"),
+        reach.peer_message("question two", now),
+    );
     let teams = reach.teams_to(&a, &message, now);
     let a2a = reach.a2a_to(&a, &sealed, now);
     assert!(a.host.wait_idle(Duration::from_secs(30)));
