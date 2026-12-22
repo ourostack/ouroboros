@@ -25,12 +25,12 @@ const applies = (args: Record<string, unknown>): boolean => args.dry_run !== tru
 
 /**
  * The family-only column of the rung table: for each tool, the argument a friend may not use, and when a call uses it.
- * media_manual_import's family-only case (an import that replaces a file) is known only to the tool, so it gets the rung stamped.
+ * media_manual_import's family-only case (an import that replaces a file) is known only to the tool, so it gets the rung stamped, as does media_blocklist.
  */
 export const FAMILY_ONLY_ARGUMENTS: Readonly<Record<string, { argument: string | ((args: Record<string, unknown>) => string); used: (args: Record<string, unknown>) => boolean }>> = {
   media_quality_profile: { argument: "dry_run", used: applies },
   media_release_profile: { argument: "dry_run", used: applies },
-  // Taking a release off the blocklist, or deleting a file on the shelf (reject_file with the owner's words), is family-only; a friend may still preview a reject_file.
+  // Taking a release off the blocklist, or deleting a file on the shelf (reject_file with the owner's words), is family-only; a friend may still preview a reject_file (the tool reads the stamped rung, since it acts unasked on measured evidence).
   media_blocklist: {
     argument: (args) => (nonEmpty(args.remove_ids) ? "remove_ids" : "owner_words"),
     used: (args) => nonEmpty(args.remove_ids) || (args.action === "reject_file" && nonEmpty(args.owner_words)),
@@ -43,7 +43,7 @@ export const FAMILY_ONLY_ARGUMENTS: Readonly<Record<string, { argument: string |
 const RELAYABLE_FAMILY_TOOLS: ReadonlySet<string> = new Set(["media_blocklist_stalled"])
 
 /** Tools that decide a family-only case themselves, from the rung the guard stamps as `caller_rung`. */
-export const RUNG_STAMPED_TOOLS: ReadonlySet<string> = new Set(["media_manual_import"])
+export const RUNG_STAMPED_TOOLS: ReadonlySet<string> = new Set(["media_manual_import", "media_blocklist"])
 
 /**
  * The caller's rung: family for a family friend record, the owner profile, or the agent's own turn (no friend and no relationship);

@@ -75,6 +75,7 @@ describe("media MCP: media_blocklist reject_file", () => {
       if (u.host === "radarr") {
         const r = radarr
         if (path === "/movie/313" && method === "GET") return json(r.movie)
+        if (path === "/tag") return json([{ id: 11, label: "runtime-ok" }])
         if (path === "/movie/404" && method === "GET") return fail(404)
         if (path === "/movie/313" && method === "PUT") { r.movie = body; return json(body) }
         if (path === "/history/movie") return json(r.history)
@@ -127,6 +128,54 @@ describe("media MCP: media_blocklist reject_file", () => {
       grab: { history_id: 2892, release: "Avengers Doomsday 2026 1080p WEB h264 GRACE", indexer: "TorrentDownload (Prowlarr)", download_id: "HASH1" },
     }] })
     expect(writes()).toEqual([])
+  })
+
+  const reject = (args = {}) => mod.mediaBlocklist({ kind: "movie", service_id: 313, action: "reject_file", ...args })
+  const grabbedBy = (releaseSource: string) => { radarr.history[1].data.releaseSource = releaseSource }
+
+  it("removes a file far shorter than the film without the owner's words, on the measurement alone", async () => {
+    Object.assign(radarr.movie, { runtime: 160 })
+    const out = await reject({ caller_rung: "family" })
+    expect(out).toMatchObject({ result: "rejected", files: [{ evidence: "plays 26 of 160 minutes" }], checks: { file_gone: true, release_blocklisted: true, still_monitored: true } })
+    expect(out).not.toHaveProperty("owner_words_note")
+    const audit = JSON.parse(readFileSync(auditPath, "utf8").trim())
+    expect(audit).toMatchObject({ action: "reject_file", files: [{ evidence: "plays 26 of 160 minutes" }] })
+    expect(audit).not.toHaveProperty("owner_words")
+  })
+
+  it("removes a full-length file downloaded before the digital release, and starts no search", async () => {
+    Object.assign(radarr.movie, { runtime: 26, isAvailable: false })
+    grabbedBy("UserInvokedSearch")
+    const out = await reject({ research: true })
+    expect(out).toMatchObject({ result: "rejected", files: [{ evidence: "downloaded before its digital release" }], checks: { file_gone: true } })
+    expect(calls.some((c) => c.url.endsWith("/command"))).toBe(false)
+  })
+
+  it.each([
+    ["a file at 70% of the runtime", { runtime: 37 }, "Rss", {}],
+    ["an early release someone picked by hand", { runtime: 26, isAvailable: false }, "InteractiveSearch", {}],
+    ["a film tagged runtime-ok", { runtime: 160, isAvailable: false, tags: [11] }, "Rss", {}],
+    ["a guest asking", { runtime: 160 }, "Rss", { caller_rung: "friend" }],
+  ])("still needs the owner's words for %s", async (_what, movie, source, args) => {
+    Object.assign(radarr.movie, movie)
+    grabbedBy(source)
+    expect(await reject(args)).toMatchObject({ result: "owner_words_required" })
+    expect(writes()).toEqual([])
+  })
+
+  it("never counts a file no download brought in as measured", async () => {
+    Object.assign(radarr.movie, { runtime: 160, isAvailable: false })
+    radarr.history = []
+    expect(await reject()).toMatchObject({ result: "owner_words_required" })
+  })
+
+  it("measures an episode file against every episode in it", async () => {
+    const ask = () => mod.mediaBlocklist({ kind: "series", service_id: 191, action: "reject_file", episode_ids: [14472] })
+    // 12 minutes is over 30% of one 30-minute episode, but the file holds two; the second takes the series' own runtime.
+    sonarr.episodes[0].runtime = 30
+    expect(await ask()).toMatchObject({ result: "owner_words_required" })
+    Object.assign(sonarr.series, { runtime: 30 })
+    expect(await ask()).toMatchObject({ result: "rejected", files: [{ evidence: "plays 12 of 60 minutes" }] })
   })
 
   it("blocklists the release, deletes the file, keeps the movie wanted and lets nothing be grabbed again", async () => {
