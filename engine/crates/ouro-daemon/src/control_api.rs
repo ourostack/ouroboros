@@ -3305,6 +3305,12 @@ mod tests {
             pass_minutes(&clock, &server, 14);
             token.beat();
         }
+        // A call that may say nothing for an hour is not stopped at 15 minutes.
+        let hour = token.within(Duration::from_secs(3600));
+        pass_minutes(&clock, &server, 50);
+        assert!(!token.is_cancelled());
+        token.beat();
+        drop(hour);
         // Eight hours asleep is one look, not eight hours of standing still.
         pass_minutes(&clock, &server, 1);
         clock.advance(8 * 3_600_000);

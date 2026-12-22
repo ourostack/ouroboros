@@ -322,24 +322,28 @@ impl ChildRegistry {
     }
 
     /// Stops each child that made no tool call or model step for `limit` minutes and reports it
-    /// at once, since what it hangs on may not notice the stop. Returns their ids.
+    /// at once, since what it hangs on may not notice the stop. A call that named a longer limit
+    /// of its own has until then. Returns their ids.
     pub(crate) fn stop_idle(&self, limit: u64, now_ms: u64) -> Vec<String> {
         let mut idle = Vec::new();
         for (id, child) in self.lock().iter_mut() {
             let meter = child.idle.get_or_insert_with(|| IdleMeter::new(now_ms));
-            let still = meter.observe(child.cancel.beats(), now_ms);
-            if child.result.is_none() && still >= limit.saturating_mul(60_000) {
+            let at = child.cancel.progress();
+            let still = Duration::from_millis(meter.observe(at.beats, now_ms));
+            let limit = Duration::from_secs(limit.saturating_mul(60)).max(at.limit);
+            if child.result.is_none() && still >= limit {
                 child.cancel.cancel();
-                idle.push(id.clone());
+                idle.push((id.clone(), still.as_secs() / 60));
             }
         }
-        for id in &idle {
+        let stopped = idle.into_iter().map(|(id, minutes)| {
             let why = format!(
-                "stood still: it made no tool call or model step for {limit} minutes, so it was stopped"
+                "stood still: it made no tool call or model step for {minutes} minutes, so it was stopped"
             );
-            self.finish(id, ended(SubagentStatus::Cancelled, why), now_ms);
-        }
-        idle
+            self.finish(&id, ended(SubagentStatus::Cancelled, why), now_ms);
+            id
+        });
+        stopped.collect()
     }
 
     /// Cancels child `id` of `session` if it is still running here. True when the id names a
@@ -520,9 +524,20 @@ mod tests {
         };
         assert_eq!(result.status, SubagentStatus::Cancelled);
         assert!(result.summary.starts_with("stood still"), "{result:?}");
+
+        // A call that may say nothing for an hour has its hour.
+        let slow = CancelToken::new();
+        registry.start("sub-slow", "s", slow.clone(), json!({"id": "sub-slow"}));
+        let _hour = slow.within(Duration::from_secs(3600));
+        let stopped = |minute| {
+            registry
+                .stop_idle(15, minute * MINUTE)
+                .contains(&"sub-slow".into())
+        };
+        assert_eq!((615..700).find(|minute| stopped(*minute)), Some(675));
         assert!(
             registry
-                .stop_idle(15, 640 * MINUTE)
+                .stop_idle(15, 700 * MINUTE)
                 .iter()
                 .all(|id| id != "sub-stuck")
         );
