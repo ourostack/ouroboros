@@ -1707,14 +1707,14 @@ fn a_windows_daemon_removes_only_its_own_dead_sense_socket() {
         .unwrap();
     let dead = finished.id();
     finished.wait().unwrap();
-    let record = |pid: u32, path: &str, id: &str| {
+    let record_as = |agent: &str, pid: u32, path: &str, id: &str| {
         write_descriptor(
             &root,
             &DaemonDescriptor {
                 pid,
                 addr: "127.0.0.1:1".into(),
                 token: "t".into(),
-                agent: "companion".into(),
+                agent: agent.into(),
                 started_at_ms: 1,
                 sense_socket: Some(path.into()),
                 sense_socket_id: Some(id.into()),
@@ -1722,6 +1722,7 @@ fn a_windows_daemon_removes_only_its_own_dead_sense_socket() {
         )
         .unwrap();
     };
+    let record = |pid: u32, path: &str, id: &str| record_as("companion", pid, path, id);
     let kept = |why: &str| {
         assert!(
             !ouro_daemon::clear_dead_sense_socket(&daemon, &sock_path),
@@ -1741,8 +1742,13 @@ fn a_windows_daemon_removes_only_its_own_dead_sense_socket() {
     leave_stale_socket(&sock_path);
     let stale = ouro_sandbox::windows_file(&sock_path).unwrap();
     assert!(stale.af_unix_socket);
-    let _ = std::fs::remove_file(ouro_daemon::DaemonDescriptor::path_for(&root));
+    let descriptor = ouro_daemon::DaemonDescriptor::path_for(&root);
+    let _ = std::fs::remove_file(&descriptor);
     kept("no record");
+    std::fs::write(&descriptor, "{not json").unwrap();
+    kept("an unreadable record");
+    record_as("someone-else", dead, &path, &stale.id_text());
+    kept("another agent's record");
     record(std::process::id(), &path, &stale.id_text());
     kept("a live process");
     record(

@@ -507,9 +507,10 @@ pub(crate) fn sense_socket_id(path: Option<&str>) -> Option<String> {
 /// Removes a sense socket file at `path` that a dead daemon of this bundle left, so `up` can
 /// bind again after a crash or a power loss. Only on Windows, where `bind` refuses anything at
 /// the path (Unix's `bind` takes a stale socket over itself), and only when all of these hold:
-/// the file is an AF_UNIX socket; this bundle's `state/daemon.json` records exactly this path
-/// and this file's id; that daemon's process is gone; nothing answers on the socket. The delete
-/// goes through the handle that showed the id. Anything else is left where it is.
+/// the file is an AF_UNIX socket; this bundle's `state/daemon.json` reads cleanly, names this
+/// agent, and records exactly this path and this file's id; the process check sees this process
+/// and not that daemon's; nothing answers on the socket. The delete goes through a handle that
+/// still shows that id. Anything else, an error included, leaves the file where it is.
 pub fn clear_dead_sense_socket(daemon: &Daemon, path: &Path) -> bool {
     #[cfg(windows)]
     {
@@ -519,7 +520,8 @@ pub fn clear_dead_sense_socket(daemon: &Daemon, path: &Path) -> bool {
         let Some(desc) = crate::read_descriptor(daemon.bundle().root()) else {
             return false;
         };
-        let recorded = desc.sense_socket.as_deref() == Some(&*path.to_string_lossy())
+        let recorded = desc.agent == daemon.bundle().agent.name
+            && desc.sense_socket.as_deref() == Some(&*path.to_string_lossy())
             && desc.sense_socket_id.as_deref() == Some(found.id_text().as_str());
         // A process check that can't see this process can't see that one is gone either.
         let gone = ouro_sandbox::is_alive(std::process::id()) && !ouro_sandbox::is_alive(desc.pid);
