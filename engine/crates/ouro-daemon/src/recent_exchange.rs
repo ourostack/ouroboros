@@ -140,6 +140,10 @@ fn plain_messages(
                 ContentBlock::Text { text, .. } => Some(text.as_str()),
                 _ => None,
             })
+            .filter(|text| {
+                !text.starts_with(ouro_mind::now::NEWS_PREFIX)
+                    && !text.starts_with(crate::outbound_record::NOTE_PREFIX)
+            })
             .collect();
         let words = text.join(" ");
         let text = one_line(if m.role == Role::User {

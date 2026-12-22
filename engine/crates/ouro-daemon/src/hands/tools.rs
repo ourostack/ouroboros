@@ -17,16 +17,16 @@ use crate::SessionLocks;
 use crate::credentials::{CredentialLookup, CredentialManager};
 use crate::hands::mcp_client::McpClientTools;
 use crate::hands::memory_tools::MemoryTools;
-use crate::hands::outbound_record::OutboundRecorder;
+use crate::hands::outbound_record::{OutboundRecorder, SessionRecord};
 use crate::heart::schedule_tools::{HabitRunnerSlot, ScheduleTools};
 use crate::proprioception::steering::Steering;
 use child_registry::{ChildRegistry, ended};
 use ouro_arc::{
     ArcStore, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, KIND_CARES, KIND_COMMITMENTS,
     KIND_EPISODES, KIND_INTENTIONS, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, MAX_QUERY_BYTES_CAP,
-    MAX_QUERY_ROWS_CAP, QUERYABLE_TABLES, QueryOptions, TableLookupFilter, dated_lines,
-    day_from_ms, inspect_db_stats, query_readonly_sql, query_readonly_table, record_file_ms,
-    record_time_ms,
+    MAX_QUERY_ROWS_CAP, Mark, MomentKind, QUERYABLE_TABLES, QueryOptions, Span, TableLookupFilter,
+    dated_lines, day_from_ms, inspect_db_stats, query_readonly_sql, query_readonly_table,
+    record_file_ms, record_time_ms,
 };
 use ouro_core::hooks::Hooks;
 use ouro_core::policy::{MemoryApprovalStore, PolicyEngine};
@@ -54,7 +54,6 @@ use ouro_sandbox::{NetworkScope, Sandbox, SandboxSpec};
 use ouro_sense_host::host::Host;
 use ouro_sense_host::media::{AttachmentError, MediaError, OutboundFile, OutboundMedia, ReadScope};
 use ouro_sense_host::relay::Relayed;
-use ouro_sense_host::steer::SteerError;
 use ouro_sense_sdk::{ActionName, ActionStatus};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -120,6 +119,18 @@ const VOICE_SENSE: &str = "voice";
 /// How long `voice_call` waits to hear whether the call was answered: the sense's own wait
 /// (the ring and a margin) and the trip to it.
 const VOICE_CALL_WAIT: Duration = Duration::from_secs(55);
+
+/// A refusal that is the harness falling short, not a slip in the call, so noticing a gap and
+/// starting its fix are the same moment.
+fn harness_gap(text: impl std::fmt::Display) -> String {
+    format!(
+        "{text}\nIf this should have worked, it's a harness gap: this same turn, unasked, start a \
+         lane to fix it (or give this to whoever already has it), then carry on another way."
+    )
+}
+
+/// How many entries `peek_session` returns when the call doesn't say.
+const PEEK_DEFAULT: u64 = 20;
 
 /// A required, non-blank string argument.
 fn required_str<'v>(input: &'v Value, key: &str) -> Result<&'v str, String> {
@@ -235,8 +246,22 @@ impl DaemonTools {
         self
     }
 
-    /// `steer_session`: taps another session's running turn on the shoulder. Family only: it
-    /// speaks into any chat's turn.
+    /// Records sends, and notes to other sessions, in the conversations they went to.
+    fn recorder(&self) -> OutboundRecorder {
+        let recorder = OutboundRecorder::new(
+            &self.bundle_root,
+            Arc::clone(&self.session_locks),
+            Arc::clone(&self.clock),
+            "send_message",
+        );
+        match &self.store {
+            Some(store) => recorder.with_store(Arc::clone(store)),
+            None => recorder,
+        }
+    }
+
+    /// `steer_session`: taps another session on the shoulder, whether or not a turn is running
+    /// there. Family only: it speaks into any chat's turn.
     fn steer_session(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
         if ctx.trust < Trust::Family {
             return Err(format!(
@@ -254,42 +279,51 @@ impl DaemonTools {
         let steering = self
             .steering
             .as_ref()
-            .ok_or("no running turns can be reached from this session")?;
-        let host = self.host();
-        let tap = format!("[from your own session {}] {guidance}", ctx.session_id);
-        match steering.steer(host.as_ref(), &session, &tap, self.clock.now_ms()) {
-            Ok(receipt) => Ok(json!({
-                "steered": true,
-                "session": receipt.session_id,
-                "note": "its turn sees this before its next step, as guidance from you; nobody in the chat sees it",
-            })
-            .to_string()),
-            Err(SteerError::Blank) => Err("`guidance` must not be blank".into()),
-            Err(_) => {
-                let running: Vec<String> = steering
-                    .active(host.as_ref())
-                    .into_iter()
-                    .filter(|t| t.steerable && t.session_id != ctx.session_id)
-                    .map(|t| t.session_id)
-                    .collect();
-                let running = if running.is_empty() {
-                    "none".to_string()
-                } else {
-                    running.join(", ")
-                };
-                Err(format!(
-                    "no turn is running in `{session}` now, so nothing was steered (running now: \
-                     {running}). If it already answered, peek_session shows what it sent; to \
-                     correct or add to that chat, use send_message."
-                ))
-            }
+            .ok_or_else(|| harness_gap("this process can't reach other sessions"))?;
+        let store = self
+            .store
+            .as_ref()
+            .ok_or_else(|| harness_gap("the store is not open"))?;
+        let known = steering
+            .active(self.host().as_ref())
+            .iter()
+            .any(|t| t.session_id == session)
+            || store
+                .session_history_blob(&session)
+                .map_err(|e| e.to_string())?
+                .is_some()
+            || crate::session_history_path(&self.bundle_root, &session).is_file();
+        if !known {
+            return Err(format!(
+                "no session `{session}` has run; call peek_session without a session to see the ones that have"
+            ));
         }
+        let (tap, record) = self.recorder().note(&session, &ctx.session_id, guidance);
+        if let SessionRecord::Failed(error) = record {
+            return Err(harness_gap(error));
+        }
+        let running = record == SessionRecord::Deferred
+            && steering
+                .steer(self.host().as_ref(), &session, &tap, self.clock.now_ms())
+                .is_ok();
+        Ok(json!({
+            "steered": session,
+            "seen": if running {
+                "before its running turn's next step; nobody in the chat sees it"
+            } else {
+                "when it next runs; nobody in the chat sees it"
+            },
+        })
+        .to_string())
     }
 
     /// Records where a person is in time. Family may set anyone's; a Friend-trust turn only the
     /// zone of the person on the other side of its own 1:1 chat.
     fn set_time_zone(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
-        let store = self.store.as_ref().ok_or("the store is not open")?;
+        let store = self
+            .store
+            .as_ref()
+            .ok_or_else(|| harness_gap("the store is not open"))?;
         use ouro_sense_host::friends::FriendDirectory;
         let friends = ouro_sense_host::friends::BundleFriends::new(&self.bundle_root);
         let partner = ctx
@@ -336,8 +370,8 @@ impl DaemonTools {
         Ok(out.to_string())
     }
 
-    /// `peek_session`: what was delivered to a session's chat, by which session, and whether a
-    /// turn is running there now.
+    /// `peek_session`: what a session, or every session, was sent, received and rested on, over
+    /// whatever window the call names, and whether a turn is running there now.
     fn peek_session(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
         if ctx.trust < Trust::Family {
             return Err(format!(
@@ -345,46 +379,116 @@ impl DaemonTools {
                 ctx.trust
             ));
         }
-        let session = required_str(input, "session")?;
-        let session = crate::recorded_session_id(&self.bundle_root, session)
-            .unwrap_or_else(|| session.to_string());
-        let store = self.store.as_ref().ok_or("the store is not open")?;
-        let limit = input["limit"].as_u64().unwrap_or(5).max(1);
-        let offset = input["offset"].as_u64().unwrap_or(0);
-        let now = self.clock.now_ms();
-        let conv = session.split_once(':').map_or(session.as_str(), |(_, c)| c);
-        let labels = crate::proprioception::now_board::Labels::new(store, &self.bundle_root);
-        let sends: Vec<Value> = store
-            .sends_to(conv, limit, offset)
-            .map_err(|e| e.to_string())?
-            .into_iter()
+        let store = self
+            .store
+            .as_ref()
+            .ok_or_else(|| harness_gap("the store is not open"))?;
+        let session = input["session"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(|s| {
-                json!({
-                    "at": crate::format_utc_iso8601(s.at_ms),
-                    "by": labels.sender(&s.key),
-                    "text": self.redactor.redact(&s.text),
-                })
+                crate::recorded_session_id(&self.bundle_root, s).unwrap_or_else(|| s.to_string())
+            });
+        let mark = |key: &str| -> Result<Option<Mark>, String> {
+            let raw = match &input[key] {
+                Value::Null => return Ok(None),
+                Value::String(raw) if raw.trim().is_empty() => return Ok(None),
+                Value::String(raw) => raw.trim(),
+                other => return Err(format!("`{key}` must be a string, not {other}")),
+            };
+            if let Ok(at) = ouro_arc::parse_iso8601_utc_ms(raw) {
+                return Ok(Some(Mark::at(at)));
+            }
+            let named = store
+                .moments_named(raw, session.as_deref())
+                .map_err(|e| e.to_string())?;
+            match &named[..] {
+                [m] => Ok(Some(Mark {
+                    at_ms: m.at_ms,
+                    key: m.key.clone(),
+                })),
+                [] => Err(format!(
+                    "`{key}` is `{raw}`, which is neither a time like 2026-12-22T00:13:00Z nor the \
+                     id of a message here"
+                )),
+                _ => Err(format!(
+                    "`{key}` is `{raw}`, an id {} messages share; name the `session` too",
+                    named.len()
+                )),
+            }
+        };
+        let limit = match &input["limit"] {
+            Value::Null => PEEK_DEFAULT,
+            n => n
+                .as_u64()
+                .filter(|n| *n > 0)
+                .ok_or_else(|| format!("`limit` must be a whole number above 0, not {n}"))?,
+        };
+        let mut moments = store
+            .timeline(&Span {
+                session: session.as_deref(),
+                since: mark("since")?,
+                until: mark("until")?,
+                own: false,
+                limit: Some(limit.saturating_add(1)),
+            })
+            .map_err(|e| e.to_string())?;
+        let more = moments.len() as u64 > limit;
+        if more {
+            moments.pop();
+        }
+        let now = self.clock.now_ms();
+        let labels = crate::proprioception::now_board::Labels::new(store, &self.bundle_root);
+        let older = more.then(|| moments.last().map(|m| m.key.clone()));
+        let entries: Vec<Value> = moments
+            .into_iter()
+            .map(|m| {
+                let (kind, by) = match m.kind {
+                    MomentKind::Sent => ("sent", Some(labels.sender(&m.key))),
+                    MomentKind::Rested => ("rested", None),
+                    MomentKind::Received => (
+                        "received",
+                        m.sender.map(|ext| {
+                            let transport = m.session.split(':').next().unwrap_or_default();
+                            labels.person(transport, &ext).unwrap_or(ext)
+                        }),
+                    ),
+                };
+                let mut entry = json!({
+                    "at": crate::format_utc_iso8601(m.at_ms),
+                    "kind": kind,
+                    "id": m.message_id.unwrap_or(m.key),
+                    "text": self.redactor.redact(&m.text),
+                });
+                if let Some(by) = by {
+                    entry["by"] = json!(by);
+                }
+                if session.is_none() {
+                    entry["session"] = json!(m.session);
+                    entry["chat"] = json!(labels.session(&m.session));
+                }
+                entry
             })
             .collect();
-        let running = self.steering.as_ref().and_then(|st| {
-            st.active(self.host().as_ref())
-                .into_iter()
-                .find(|t| t.session_id == session)
-                .map(|t| json!({"for_s": now.saturating_sub(t.started_ms) / 1000, "steerable": t.steerable}))
-        });
-        let last_rest = store.last_rests(0)
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .find(|r| r.session == session)
-            .map(|r| json!({"at": crate::format_utc_iso8601(r.at_ms), "reason": self.redactor.redact(&r.reason)}));
-        Ok(json!({
-            "session": session,
-            "chat": labels.session(&session),
-            "running": running,
-            "last_rest": last_rest,
-            "sent_newest_first": sends,
-        })
-        .to_string())
+        let mut out = json!({"newest_first": entries});
+        if let Some(older) = older {
+            // The whole next call, so its session and since aren't lost.
+            out["older"] = input.clone();
+            out["older"]["until"] = json!(older);
+        }
+        if let Some(session) = &session {
+            out["session"] = json!(session);
+            out["chat"] = json!(labels.session(session));
+            out["running"] = self
+                .steering
+                .as_ref()
+                .and_then(|st| st.active(self.host().as_ref()).into_iter().find(|t| &t.session_id == session))
+                .map_or(Value::Null, |t| {
+                    json!({"for_s": now.saturating_sub(t.started_ms) / 1000, "steerable": t.steerable})
+                });
+        }
+        Ok(out.to_string())
     }
 
     fn host(&self) -> Option<Host> {
@@ -466,25 +570,29 @@ impl DaemonTools {
                 .to_string());
             }
         }
-        let mut recorder = OutboundRecorder::new(
-            &self.bundle_root,
-            Arc::clone(&self.session_locks),
-            Arc::clone(&self.clock),
-            "send_message",
-        );
-        if let Some(store) = &self.store {
-            recorder = recorder.with_store(Arc::clone(store));
-        }
-        let sent = recorder.send_with_attachments(
-            &host,
-            sense,
-            conversation_id,
-            to.in_reply_to,
-            text,
-            &attachments,
-            &idempotency_key,
-            Some(&ctx.session_id),
-        )?;
+        let sent = self
+            .recorder()
+            .send_with_attachments(
+                &host,
+                sense,
+                conversation_id,
+                to.in_reply_to,
+                text,
+                &attachments,
+                &idempotency_key,
+                Some(&ctx.session_id),
+            )
+            .map_err(|error| {
+                // Only when it certainly didn't go out: "carry on another way" after a send that
+                // may have would send it twice.
+                let never_tried = !host.is_connected(sense)
+                    && matches!(host.store().get_side_effect(&idempotency_key), Ok(None));
+                if never_tried {
+                    harness_gap(error)
+                } else {
+                    error
+                }
+            })?;
         let mut receipt = sent.receipt(sense, conversation_id);
         if !attachments.is_empty() {
             receipt["attachments"] = attachments
@@ -521,14 +629,11 @@ impl DaemonTools {
     /// from turn to turn. Without a call id there is nothing to retry against, so the key is
     /// unique.
     fn call_key(&self, tool: &str, session_id: &str, call_id: &str, content: &str) -> String {
-        let call_id = call_id.trim();
-        if call_id.is_empty() {
-            return format!(
-                "tool:{tool}:{session_id}:{}-{}",
-                self.clock.now_ms(),
-                random_hex(&OsRng, 8)
-            );
-        }
+        // The now board splits the key at its colons to find the session.
+        let call_id = match call_id.trim() {
+            "" => format!("{}-{}", self.clock.now_ms(), random_hex(&OsRng, 8)),
+            id => id.replace(':', "_"),
+        };
         let digest = Sha256::digest(content.as_bytes());
         let short: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
         format!("tool:{tool}:{session_id}:{call_id}:{short}")
@@ -552,10 +657,9 @@ impl DaemonTools {
         let purpose = input["purpose"].as_str().map(str::trim).unwrap_or("");
         let host = self.connected_host(VOICE_SENSE)?;
         if !host.offers(VOICE_SENSE, ActionName::VoicePlaceCall) {
-            return Err(
-                "the voice sense can't place calls right now: it isn't connected, its Twilio or OpenAI credentials are missing (`sense_status` shows its health), or it predates outbound calls"
-                    .into(),
-            );
+            return Err(harness_gap(
+                "the voice sense can't place calls right now: it isn't connected, its Twilio or OpenAI credentials are missing (`sense_status` shows its health), or it predates outbound calls",
+            ));
         }
         let key = self.call_key(
             "voice_call",
@@ -594,11 +698,8 @@ impl DaemonTools {
 
     /// The sense host, for a send through `sense`.
     fn connected_host(&self, sense: &str) -> Result<Host, String> {
-        self.sense_host
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-            .ok_or_else(|| format!("sense `{sense}` is not connected (no active sense host)"))
+        self.host()
+            .ok_or_else(|| harness_gap(format!("sense `{sense}` is not connected")))
     }
 
     fn arc_query(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
@@ -1125,13 +1226,13 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "steer_session",
-                "Tap another of your sessions on the shoulder: hand guidance to the turn running there now (\"hold your reply, the owner wants to add something\", \"already answered Sam, skip it\"). It sees it before its next step; nobody in its chat does. Sessions in flight are on your now board. Family trust.",
+                "Tap another of your sessions on the shoulder with guidance (\"already answered Sam, skip it\", \"I told Pat you'd send the deck\"). A turn running there sees it before its next step; an idle session, at the start of its next turn. Nobody in its chat sees it. Use it when you commit another session to something or change what it said. Family trust.",
                 json!({
                     "type": "object",
                     "required": ["session", "guidance"],
                     "properties": {
                         "session": {"type": "string", "description": "The session to steer, as the now board names it (for example `imessage:any;+;421f…`)."},
-                        "guidance": {"type": "string", "description": "What that turn should know or do, in your own words."}
+                        "guidance": {"type": "string", "description": "What it should know or do, in your own words."}
                     }
                 }),
             )
@@ -1152,14 +1253,14 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "peek_session",
-                "See what another chat was sent, newest first, which session sent each, why it last rested and whether a turn is running there now. For older sends, raise `limit` or page with `offset`. Family trust.",
+                "Read what a session was sent, received and rested on, in full, newest first, with who said each and whether a turn is running there now. You choose the window: `since`, `until` and `limit` have no maximum, and `older` in the result is the call for the next page. Family trust.",
                 json!({
                     "type": "object",
-                    "required": ["session"],
                     "properties": {
-                        "session": {"type": "string", "description": "The session, as the now board names it."},
-                        "limit": {"type": "integer", "minimum": 1, "description": "How many sends; 5 by default."},
-                        "offset": {"type": "integer", "minimum": 0, "description": "How many of the newest sends to skip; 0 by default."}
+                        "session": {"type": "string", "description": "The session, as the now board names it. Leave it out to read every session together."},
+                        "since": {"type": "string", "description": "From here on: a time (`2026-12-22T00:13:00Z`) or a message id. From the beginning by default."},
+                        "until": {"type": "string", "description": "Before here: a time or a message id. Now by default."},
+                        "limit": {"type": "integer", "minimum": 1, "description": "How many; 20 by default."}
                     }
                 }),
             )

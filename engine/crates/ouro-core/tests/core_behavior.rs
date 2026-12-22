@@ -1586,6 +1586,7 @@ fn resume_turn_recovers_executed_checkpoint_without_rerunning_tool() {
         let observer = TurnObserver {
             on_delta: None,
             on_step_complete: Some(&mut save),
+            news: None,
         };
         let _ = resume_turn_observed(&deps, &cfg(), &mut h, &answer, observer);
     }));

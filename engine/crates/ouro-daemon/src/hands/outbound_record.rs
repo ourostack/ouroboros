@@ -26,13 +26,16 @@
 //! - `skipped_current_session`: the send went to the conversation the current turn is in, whose
 //!   history already holds the tool call.
 //! - `failed`: the record could not be written; the delivery itself stands.
+//!
+//! `steer_session`'s guidance to another session takes the same path as a [`OutboundRecorder::note`]:
+//! a running turn is handed it, and what no turn took is in the session's history for its next one.
 
 use crate::{
     SessionLocks, load_session_history_authoritative, lock_for_session, sanitize,
     session_history_path, write_session_history_raw,
 };
 use ouro_arc::{ArcStore, OutboundHistoryCommit};
-use ouro_core::{Clock, ContentBlock, Message, Role};
+use ouro_core::{Clock, ContentBlock, Message, OsRng, Role, random_hex};
 use ouro_mind::prompt::neutralize_turn_context_tags;
 use ouro_sense_host::host::Host;
 use ouro_sense_host::media::OutboundMedia;
@@ -110,7 +113,13 @@ struct PendingRecord {
     /// holds it, the turn took it and the record is not appended again.
     #[serde(default)]
     guidance: Option<String>,
+    /// `text` is a note from another of the agent's sessions, not something the chat was sent.
+    #[serde(default)]
+    note: bool,
 }
+
+/// How a note from another of the agent's sessions starts.
+pub(crate) const NOTE_PREFIX: &str = "[from your own session ";
 
 /// The agent's message a recorded send leaves in its conversation.
 pub fn recorded_text(via: &str, text: &str) -> String {
@@ -300,14 +309,41 @@ impl OutboundRecorder {
         text: &str,
         guidance: Option<&str>,
     ) -> SessionRecord {
-        let pending = PendingRecord {
+        self.keep(PendingRecord {
             session: session.to_string(),
             delivery_id: delivery_id.to_string(),
             via: self.via.clone(),
             text: text.to_string(),
             sent_at_ms: self.clock.now_ms(),
             guidance: guidance.map(str::to_string),
-        };
+            note: false,
+        })
+    }
+
+    /// Leaves `guidance` from the agent's session `from` for `session`, and returns the words its
+    /// turn reads with how they were kept: `Recorded` in its history for its next turn, or
+    /// `Deferred` while a turn holds the session, which the caller then hands them to. Words that
+    /// turn never takes are appended when it ends.
+    pub fn note(&self, session: &str, from: &str, guidance: &str) -> (String, SessionRecord) {
+        let sent_at_ms = self.clock.now_ms();
+        let at = crate::format_utc_iso8601(sent_at_ms);
+        let text =
+            neutralize_turn_context_tags(&format!("{NOTE_PREFIX}{from} at {at}] {guidance}"))
+                .into_owned();
+        let record = self.keep(PendingRecord {
+            session: session.to_string(),
+            delivery_id: format!("note:{from}:{}", random_hex(&OsRng, 8)),
+            via: self.via.clone(),
+            text: text.clone(),
+            sent_at_ms,
+            guidance: Some(text.clone()),
+            note: true,
+        });
+        (text, record)
+    }
+
+    fn keep(&self, pending: PendingRecord) -> SessionRecord {
+        let (session, delivery_id) = (pending.session.as_str(), pending.delivery_id.as_str());
         if let Err(error) = write_pending(&self.bundle_root, &pending) {
             return SessionRecord::Failed(error);
         }
@@ -403,18 +439,12 @@ pub(crate) fn has_pending_records(bundle_root: &Path, session: &str) -> Result<b
     Ok(false)
 }
 
-/// Appends every record waiting for `session` to its authoritative SQLite history, oldest first,
-/// and returns their delivery ids. A record whose guidance the history already holds (a running
-/// turn took it) is done without a second copy. The caller must hold the session's lock. While the history
-/// ends in a tool call still waiting for its result OR ANY unresolved approval checkpoint exists
-/// in SQLite for `session`, the records keep waiting untouched, because resuming that approval
-/// needs the turn boundary and history generation to stay intact. A record file that can't be
-/// read is set aside as `.unreadable`.
-pub(crate) fn drain_pending_with_store(
+/// The records waiting for `session`, oldest first. A file that can't be read is set aside as
+/// `.unreadable`.
+fn load_pending(
     bundle_root: &Path,
-    arc: &ArcStore,
     session: &str,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<(PathBuf, PendingRecord)>, String> {
     let dir = pending_dir(bundle_root, session);
     let entries = match std::fs::read_dir(&dir) {
         Ok(entries) => entries,
@@ -438,10 +468,40 @@ pub(crate) fn drain_pending_with_store(
             }
         }
     }
+    pending.sort_by(|a, b| (a.1.sent_at_ms, &a.0).cmp(&(b.1.sent_at_ms, &b.0)));
+    Ok(pending)
+}
+
+/// Guidance waiting for `session` that `history` doesn't hold, for a turn that goes on from an
+/// approval: the history takes no record until that approval is settled.
+pub(crate) fn waiting_guidance(
+    bundle_root: &Path,
+    session: &str,
+    history: &[Message],
+) -> Vec<String> {
+    load_pending(bundle_root, session)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(_, record)| record.guidance)
+        .filter(|guidance| !holds_guidance(history, guidance))
+        .collect()
+}
+
+/// Appends every record waiting for `session` to its authoritative SQLite history, oldest first,
+/// and returns their delivery ids. A record whose guidance the history already holds (a running
+/// turn took it) is done without a second copy. The caller must hold the session's lock. While the history
+/// ends in a tool call still waiting for its result OR ANY unresolved approval checkpoint exists
+/// in SQLite for `session`, the records keep waiting untouched, because resuming that approval
+/// needs the turn boundary and history generation to stay intact.
+pub(crate) fn drain_pending_with_store(
+    bundle_root: &Path,
+    arc: &ArcStore,
+    session: &str,
+) -> Result<Vec<String>, String> {
+    let pending = load_pending(bundle_root, session)?;
     if pending.is_empty() {
         return Ok(Vec::new());
     }
-    pending.sort_by(|a, b| (a.1.sent_at_ms, &a.0).cmp(&(b.1.sent_at_ms, &b.0)));
     let history_path = session_history_path(bundle_root, session);
     const MAX_CAS_RETRIES: usize = 8;
     let mut committed = false;
@@ -469,10 +529,12 @@ pub(crate) fn drain_pending_with_store(
             {
                 continue;
             }
-            history.push(
+            history.push(if record.note {
+                Message::user_text(&record.text)
+            } else {
                 Message::assistant_text(recorded_text(&record.via, &record.text))
-                    .with_proactive_outbound(),
-            );
+                    .with_proactive_outbound()
+            });
         }
         if history.len() == before {
             committed = true;
@@ -527,7 +589,21 @@ mod tests {
             text: text.into(),
             sent_at_ms,
             guidance: None,
+            note: false,
         }
+    }
+
+    #[test]
+    fn guidance_a_turn_already_took_does_not_wait_for_it_again() {
+        let dir = tempfile::tempdir().unwrap();
+        for (id, text) in [("a", "taken"), ("b", "still waiting")] {
+            let mut pending = record("s", id, text, 1);
+            pending.guidance = Some(text.into());
+            write_pending(dir.path(), &pending).unwrap();
+        }
+        let history = [Message::user_text("taken")];
+        let waiting = waiting_guidance(dir.path(), "s", &history);
+        assert_eq!(waiting, ["still waiting"]);
     }
 
     fn history_texts(root: &Path, session: &str) -> Vec<String> {

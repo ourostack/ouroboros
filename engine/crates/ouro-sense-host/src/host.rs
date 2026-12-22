@@ -88,11 +88,6 @@ const SILENT_BEATS: u32 = 4;
 pub const REPEAT_WINDOW_MS: u64 = 10 * 60 * 1000;
 const ACTION_ACTION_TTL_MS: u64 = 60_000;
 
-/// Transports where an inline reply stays part of one ongoing conversation: the turn joins
-/// the conversation's session and the model is told which message it replies to, rather than
-/// starting a fresh session per thread.
-const UNIFIED_THREAD_TRANSPORTS: &[&str] = &["imessage"];
-
 /// Most characters of a replied-to message the turn text quotes.
 pub const QUOTE_SNIPPET_CHARS: usize = 240;
 
@@ -4889,8 +4884,10 @@ fn is_typed_approval_reply(text: &str) -> bool {
     compose::match_reply(&template, text).is_some()
 }
 
+/// Whether an inline reply stays part of one ongoing conversation: the turn joins the
+/// conversation's session and the model is told which message it replies to.
 fn unified_threads(transport: &str) -> bool {
-    UNIFIED_THREAD_TRANSPORTS.contains(&transport)
+    ouro_arc::UNIFIED_THREAD_TRANSPORTS.contains(&transport)
 }
 
 /// The message an inline reply answers, as the sense reported it or the host recalled it.

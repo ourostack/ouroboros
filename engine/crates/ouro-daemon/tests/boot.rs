@@ -231,6 +231,97 @@ fn a_consequential_tool_waits_for_a_digest_bound_approval_then_resumes() {
     );
 }
 
+/// Keeps the messages of the last request.
+struct Heard(Mutex<String>);
+
+impl ModelExecutor for Heard {
+    fn complete(
+        &self,
+        req: &ModelRequest,
+        cancel: &CancelToken,
+    ) -> Result<ModelStream, ModelError> {
+        *self.0.lock().unwrap() = serde_json::to_string(&req.messages).unwrap();
+        SyntheticModel.complete(req, cancel)
+    }
+}
+
+#[test]
+fn guidance_left_during_an_approval_reaches_the_turn_it_resumes_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(dir.path(), &agent(json!({})));
+    let ran = Arc::new(AtomicUsize::new(0));
+    let d = Daemon::open(&root)
+        .unwrap()
+        .with_tools(Box::new(Danger(ran.clone())));
+    let req = TurnRequest::new("s3", r#"/tool wire_money {"amount":5}"#);
+    let waiting = d.run_turn(&req, &SyntheticModel).unwrap();
+    let approval = waiting.approval.unwrap();
+
+    let mut other = TurnRequest::new(
+        "cli",
+        r#"/tool steer_session {"session":"s3","guidance":"the invoice was already paid"}"#,
+    );
+    other.trust = Trust::Family;
+    // `Danger` is all the first daemon offers; this one has the session tools.
+    let steered = Daemon::open(&root)
+        .unwrap()
+        .run_turn(&other, &SyntheticModel)
+        .unwrap();
+    assert!(
+        steered.text.contains("when it next runs"),
+        "{}",
+        steered.text
+    );
+
+    let answer = ApprovalAnswer {
+        checkpoint_id: approval["checkpoint_id"].as_str().unwrap().into(),
+        digest: approval["digest"].as_str().unwrap().into(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    // What another chat was sent meanwhile. A Family member approves, but whoever asked reads on.
+    let arc = d.arc_store().unwrap();
+    let now = d.clock().now_ms();
+    let attempt = ouro_arc::SideEffectAttempt {
+        idempotency_key: "notice:1",
+        action: "sense.outbound",
+        digest: "d",
+        supports_idempotency: true,
+        can_reconcile: false,
+    };
+    let text = format!("private {} the end", "x".repeat(300));
+    let sent = json!({"transport": "imessage", "conversation_id": "c", "text": text});
+    arc.begin_side_effect_with_payload(&attempt, &sent, None, now)
+        .unwrap();
+    arc.record_receipt("notice:1", &json!({}), now).unwrap();
+
+    let model = Heard(Mutex::new(String::new()));
+    let mut resumed = req.clone();
+    resumed.trust = Trust::Family;
+    d.resume(&resumed, &answer, &model).unwrap();
+    let heard = model.0.lock().unwrap().clone();
+    assert!(
+        heard.contains("private xxx") && !heard.contains("the end"),
+        "{heard}"
+    );
+    assert_eq!(
+        ran.load(Ordering::SeqCst),
+        1,
+        "the approved call still runs"
+    );
+    d.run_turn(&TurnRequest::new("s3", "and now?"), &model)
+        .unwrap();
+    let heard = model.0.lock().unwrap();
+    let tail = heard.find("tool_result").unwrap();
+    assert_eq!(
+        heard[tail..]
+            .matches("the invoice was already paid")
+            .count(),
+        1,
+        "{heard}"
+    );
+}
+
 #[test]
 fn long_sessions_drop_their_oldest_turns_and_keep_the_newest_word_for_word() {
     let dir = tempfile::tempdir().unwrap();

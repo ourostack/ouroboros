@@ -102,6 +102,8 @@ pub struct ContextSettings {
     pub context_margin: u8,
     /// `maxTokens`: a window tighter than the model's.
     pub max_tokens: Option<usize>,
+    /// `nowBoardHours`: how far back the now board reads the other sessions.
+    pub now_board_hours: u64,
 }
 
 impl Default for ContextSettings {
@@ -109,6 +111,7 @@ impl Default for ContextSettings {
         Self {
             context_margin: crate::budget::DEFAULT_CONTEXT_MARGIN,
             max_tokens: None,
+            now_board_hours: 3,
         }
     }
 }
@@ -483,7 +486,14 @@ const READ_KEYS: &[&str] = &[
     "smtp",
 ];
 /// Keys read inside `context`.
-const CONTEXT_KEYS: &[&str] = &["maxTokens", "max_tokens", "contextMargin", "context_margin"];
+const CONTEXT_KEYS: &[&str] = &[
+    "maxTokens",
+    "max_tokens",
+    "contextMargin",
+    "context_margin",
+    "nowBoardHours",
+    "now_board_hours",
+];
 
 fn is_read_top_level(key: &str) -> bool {
     READ_KEYS.contains(&key)
@@ -577,9 +587,26 @@ fn parse_context(root: &Map<String, Value>, diags: &mut Vec<Diagnostic>) -> Cont
             }
         },
     };
+    let now_board_hours = match first_key(ctx, &["nowBoardHours", "now_board_hours"]) {
+        None => defaults.now_board_hours,
+        Some(value) => value.as_u64().unwrap_or_else(|| {
+            let default = defaults.now_board_hours;
+            diags.push(Diagnostic::new(
+                Severity::Warning,
+                codes::CONTEXT_SETTINGS_INVALID,
+                format!(
+                    "context.nowBoardHours must be a whole number of hours (got {value}); {default} is used meanwhile"
+                ),
+                RepairActor::AgentRunnable,
+                "Set `context.nowBoardHours` in agent.json to a whole number of hours, or remove it.",
+            ));
+            default
+        }),
+    };
     ContextSettings {
         context_margin,
         max_tokens,
+        now_board_hours,
     }
 }
 
