@@ -42,7 +42,15 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: 
     let agent_cfg = &daemon.bundle().agent;
     data["lanes"] = json!({"outward": lane(&agent_cfg.outward), "inner": lane(&agent_cfg.inner)});
     let mut custody = if probe {
-        crate::doctor_custody::findings(daemon)
+        let mut found = crate::doctor_custody::findings(daemon);
+        found.extend(vault_unlock_custody(
+            &agent_cfg.name,
+            &agent_cfg.vault,
+            crate::user_home_dir().as_deref(),
+            daemon.bundle().root(),
+            &keychain_has_vault_unlock,
+        ));
+        found
     } else {
         Vec::new()
     };
@@ -154,6 +162,90 @@ fn unheld(held: Option<&Value>, finding: &Diagnostic) -> bool {
         .iter()
         .filter_map(Value::as_str)
         .any(|p| finding.message.contains(&format!("`{p}`")))
+}
+
+/// Where the agent's Ouro vault unlock secret is kept, and whether that survives losing one
+/// keychain or this whole machine. The local stores are the ones `ouro vault unlock` writes
+/// (macOS Keychain service `ouro.vault`, or a file named for the vault under `~/.ouro-cli`); a
+/// copy off this machine is a buddy escrow in the bundle's `vault/escrow/`. None at all means the
+/// vault is locked, which the credential lines already say.
+fn vault_unlock_custody(
+    agent: &str,
+    vault: &ouro_mind::VaultCoordinates,
+    home: Option<&std::path::Path>,
+    bundle: &std::path::Path,
+    keychain_has: &dyn Fn(&str) -> bool,
+) -> Option<Diagnostic> {
+    use sha2::{Digest, Sha256};
+    let email = vault.email.as_deref()?.trim();
+    let server = vault
+        .server_url
+        .as_deref()
+        .unwrap_or("https://vault.ouro.bot")
+        .trim()
+        .trim_end_matches('/');
+    let account = format!("{server}:{email}");
+    let digest: String = Sha256::digest(account.as_bytes())
+        .iter()
+        .take(12)
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let file = |dir: &str, ext: &str| {
+        home.is_some_and(|h| {
+            h.join(".ouro-cli")
+                .join(dir)
+                .join(format!("{digest}.{ext}"))
+                .is_file()
+        })
+    };
+    let in_keychain = keychain_has(&account);
+    let in_file = file("vault-unlock-sealed", "sealed") || file("vault-unlock", "secret");
+    let escrowed = std::fs::read_dir(bundle.join("vault").join("escrow")).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|e| e.path().extension().is_some_and(|x| x == "json"))
+    });
+    if escrowed || !(in_keychain || in_file) {
+        return None;
+    }
+    let whose = format!(
+        "{}'s Ouro vault unlock ({email} at {server})",
+        agent[..1].to_uppercase() + &agent[1..]
+    );
+    let escrow = format!(
+        "`ouro vault escrow --agent {agent}` seals it to a buddy agent's key, off this machine"
+    );
+    Some(if in_file {
+        Diagnostic::new(
+            Severity::Error,
+            "custody_vault_unlock_not_escrowed",
+            format!(
+                "{whose} has no copy off this machine: if this machine is lost, so is the vault"
+            ),
+            RepairActor::AgentRunnable,
+            escrow,
+        )
+    } else {
+        Diagnostic::new(
+            Severity::Error,
+            "custody_vault_unlock_single_keychain",
+            format!(
+                "{whose} has one copy, in this machine's login keychain: if macOS sets that keychain aside, the agent is cut off from its vault"
+            ),
+            RepairActor::AgentRunnable,
+            format!(
+                "`ouro vault unlock --agent {agent} --store sealed-file` keeps a copy that survives a keychain swap; then {escrow}"
+            ),
+        )
+    })
+}
+
+fn keychain_has_vault_unlock(account: &str) -> bool {
+    cfg!(target_os = "macos")
+        && std::process::Command::new("/usr/bin/security")
+            .args(["find-generic-password", "-s", "ouro.vault", "-a", account])
+            .output()
+            .is_ok_and(|out| out.status.success())
 }
 
 fn login_password_unverified() -> bool {
@@ -775,6 +867,108 @@ pub(crate) fn row(l: &Line, width: usize) -> String {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    fn slugger_vault() -> ouro_mind::VaultCoordinates {
+        ouro_mind::VaultCoordinates {
+            server_url: Some("https://vault.ouro.bot/".into()),
+            email: Some("slugger@ouro.bot".into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_vault_unlock_kept_only_in_the_login_keychain_is_red_and_names_the_secret() {
+        let home = tempfile::tempdir().unwrap();
+        let bundle = tempfile::tempdir().unwrap();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let keychain = |account: &str| {
+            asked.borrow_mut().push(account.to_string());
+            true
+        };
+        let found = vault_unlock_custody(
+            "slugger",
+            &slugger_vault(),
+            Some(home.path()),
+            bundle.path(),
+            &keychain,
+        )
+        .unwrap();
+        assert_eq!(found.code, "custody_vault_unlock_single_keychain");
+        assert!(
+            found.message.starts_with(
+                "Slugger's Ouro vault unlock (slugger@ouro.bot at https://vault.ouro.bot)"
+            ),
+            "{}",
+            found.message
+        );
+        assert!(!found.message.contains("Mac password") && !found.repair.contains("Mac password"));
+        assert!(
+            found
+                .repair
+                .contains("ouro vault unlock --agent slugger --store sealed-file")
+        );
+        assert_eq!(
+            *asked.borrow(),
+            vec!["https://vault.ouro.bot:slugger@ouro.bot".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_vault_unlock_with_a_sealed_copy_is_still_red_until_a_copy_is_off_the_machine() {
+        let home = tempfile::tempdir().unwrap();
+        let bundle = tempfile::tempdir().unwrap();
+        // The name `ouro vault unlock` gives the sealed file: sha256("https://vault.ouro.bot:slugger@ouro.bot")[..24].
+        let sealed = home.path().join(".ouro-cli/vault-unlock-sealed");
+        std::fs::create_dir_all(&sealed).unwrap();
+        std::fs::write(sealed.join("926cba6a5e57866ac1a0e25f.sealed"), "{}").unwrap();
+        let found = vault_unlock_custody(
+            "slugger",
+            &slugger_vault(),
+            Some(home.path()),
+            bundle.path(),
+            &|_| true,
+        )
+        .unwrap();
+        assert_eq!(found.code, "custody_vault_unlock_not_escrowed");
+        assert!(found.repair.contains("ouro vault escrow --agent slugger"));
+
+        let escrow = bundle.path().join("vault/escrow");
+        std::fs::create_dir_all(&escrow).unwrap();
+        std::fs::write(escrow.join("ouroboros.json"), "{}").unwrap();
+        assert!(
+            vault_unlock_custody(
+                "slugger",
+                &slugger_vault(),
+                Some(home.path()),
+                bundle.path(),
+                &|_| true
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn no_vault_or_no_local_unlock_says_nothing_here() {
+        let home = tempfile::tempdir().unwrap();
+        let bundle = tempfile::tempdir().unwrap();
+        let none = ouro_mind::VaultCoordinates::default();
+        assert!(
+            vault_unlock_custody("slugger", &none, Some(home.path()), bundle.path(), &|_| {
+                true
+            })
+            .is_none()
+        );
+        assert!(
+            vault_unlock_custody(
+                "slugger",
+                &slugger_vault(),
+                Some(home.path()),
+                bundle.path(),
+                &|_| false
+            )
+            .is_none()
+        );
+    }
 
     fn data() -> Value {
         json!({
