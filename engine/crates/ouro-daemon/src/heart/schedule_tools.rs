@@ -642,7 +642,7 @@ impl ToolExecutor for ScheduleTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "list_scheduled_tasks",
-                "List scheduled tasks and habits with each one's next run and latest receipt, the pause flag and today's remaining habit turns. Monitors (`shell` with wake_on) are tasks with status `watching` and a `monitor` saying what they wait for. include_completed defaults to true.",
+                "List scheduled tasks and habits with each one's next run and latest receipt, and the pause flag. Monitors (`shell` with wake_on) are tasks with status `watching` and a `monitor` saying what they wait for. include_completed defaults to true.",
                 json!({
                     "type": "object",
                     "properties": {
