@@ -1675,7 +1675,7 @@ impl HabitRunner for LiveHabitRunner {
                 );
             }
         };
-        let mut news = || {
+        let mut news = |_: &[Message]| {
             let news = view.news(self.clock.now_ms());
             Vec::from_iter(news.map(|text| self.redactor.redact(&text)))
         };

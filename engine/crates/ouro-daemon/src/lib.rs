@@ -36,6 +36,7 @@ use crate::hands::tools::{
 };
 use crate::heart::schedule_tools::HabitRunnerSlot;
 use crate::heart::scheduler::LiveHabitRunner;
+use crate::proprioception::related::{Desk, Topic};
 use crate::providers::LaneExecutor;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -4869,6 +4870,15 @@ impl Daemon {
             Some((_, ask)) => Message::user_text(ask),
             None => self.build_user_message(req),
         };
+        // What the agent's desk already says about this, read once for the whole turn.
+        let desk = (req.transport.as_deref() != Some("subagent"))
+            .then(|| Desk::seen_by(&self.view(req, &shared.arc, &req.session)))
+            .flatten();
+        let topic = Topic::opening(&user_message, &history);
+        let related = desk
+            .as_ref()
+            .and_then(|desk| desk.related(&topic, &history, &self.redactor));
+        push_line(&mut evidence, &related.unwrap_or_default());
         let user_message = resume::mark(user_message, key);
         let started = ouro_core::turn::turn_start(&opening, &cfg, sense, &user_message);
         if let Some(reason) = started.blocked {
@@ -4953,7 +4963,12 @@ impl Daemon {
                     .saved(self.clock.now_ms());
             }
         };
-        let mut news = || Vec::from_iter(self.news(req, &shared.arc));
+        let mut news = |history: &[Message]| {
+            let related = desk
+                .as_ref()
+                .and_then(|desk| desk.news(history, &self.redactor));
+            Vec::from_iter(self.news(req, &shared.arc).into_iter().chain(related))
+        };
         let observer = TurnObserver {
             // Reborrowed so the observer's lifetime can be the local checkpoint's.
             on_delta: on_delta.map(|cb| -> &mut dyn FnMut(&str) { cb }),
@@ -5399,10 +5414,15 @@ impl Daemon {
         // Not steering, which would skip the call that was just approved.
         let mut waiting =
             outbound_record::waiting_guidance(self.bundle().root(), &req.session, &history);
-        let mut news = || {
+        let desk = Desk::seen_by(&view);
+        let mut news = |history: &[Message]| {
             let mut news = std::mem::take(&mut waiting);
             let said = view.news(self.clock.now_ms());
             news.extend(said.map(|text| self.redactor.redact(&text)));
+            news.extend(
+                desk.as_ref()
+                    .and_then(|desk| desk.news(history, &self.redactor)),
+            );
             news
         };
         let observer = TurnObserver {
