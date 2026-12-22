@@ -1104,6 +1104,22 @@ describe("sealed-file vault unlock store", () => {
     source in overrides ? overrides[source]! : ({ "device-tree-serial": "7f3a19c2e0d4b6a1", "dbus-machine-id": "0123456789abcdef0123456789abcdef" } as Record<string, string>)[source] ?? null
   )
 
+  it("uses an explicitly stored sealed unlock when the Mac keychain cannot be read", () => {
+    emitTestEvent("vault unlock sealed fallback after keychain loss")
+    const deps: VaultUnlockDeps = {
+      homeDir: tempHome(),
+      platform: "darwin",
+      env: {},
+      spawnSync: vi.fn(() => fail("User interaction is not allowed")) as VaultUnlockDeps["spawnSync"],
+      readMachineIdentity: comet({ "io-platform-uuid": "test-mac-identity" }),
+    }
+    expect(() => readVaultUnlockSecret(config, deps)).toThrow("failed to read vault unlock secret from macOS Keychain")
+    const store = storeVaultUnlockSecret(config, "synthetic-unlock-material", { ...deps, store: "sealed-file" })
+    expect(readVaultUnlockSecret(config, deps)).toMatchObject({ store, secret: "synthetic-unlock-material" })
+    expect(getVaultUnlockStatus(config, deps)).toMatchObject({ store, stored: true })
+    expect(() => readVaultUnlockSecret(config, { ...deps, store: "macos-keychain" })).toThrow("failed to read vault unlock secret")
+  })
+
   it("seals the secret to this machine's hardware serial and reads it back", () => {
     emitTestEvent("vault unlock sealed roundtrip")
     const homeDir = tempHome()
