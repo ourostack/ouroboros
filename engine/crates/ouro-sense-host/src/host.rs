@@ -2132,6 +2132,7 @@ impl Host {
         if finished
             && !ctx.recovery_failed
             && ctx.sent > 0
+            && !self.in_doubt(&answer_key(&ctx.job.key, ctx.sent))
             && let Err(e) = self.inner.store.settle_owed(&ctx.job.key, self.now())
         {
             self.emit(
@@ -3048,8 +3049,18 @@ impl Host {
 
     /// Closes the conversation's mailbox once the turn's model loop has returned.
     fn close_mailbox(&self, ck: &str) {
-        let unseen = lock(&self.inner.convs).get_mut(ck).map(Conv::close);
-        if let Some(unseen) = unseen {
+        let closed = lock(&self.inner.convs).get_mut(ck).map(|conv| {
+            let unseen = conv.close();
+            let joined = conv.turn.absorbed.iter().map(|job| job.key.clone());
+            (unseen, joined.collect::<Vec<_>>())
+        });
+        if let Some((unseen, joined)) = closed {
+            for key in joined {
+                let _ = self
+                    .inner
+                    .store
+                    .join_turn(&unseen.turn_key, &key, self.now());
+            }
             self.report_unseen(&unseen);
         }
     }
@@ -3607,6 +3618,13 @@ impl Host {
         }
         self.emit("outbound_call_ended", Level::Info, &[("key", json!(key))]);
         true
+    }
+
+    /// Whether a send is still being tried or was given up as unconfirmed.
+    fn in_doubt(&self, key: &str) -> bool {
+        use SideEffectStatus::{Attempted, Unknown};
+        let sent = self.inner.store.get_side_effect(key);
+        matches!(sent, Ok(Some(rec)) if matches!(rec.status, Attempted | Unknown))
     }
 
     /// Whether `key`'s stored payload is known to carry no approval.
@@ -4412,7 +4430,9 @@ impl Host {
             );
             return false;
         }
-        if self.answered(&job.key) {
+        // A message that joined a turn was answered by that turn's answer.
+        let joined = self.inner.store.joined_turn(&job.key).ok().flatten();
+        if self.answered(&job.key) || joined.is_some_and(|turn| self.answered(&turn)) {
             let completed = self.inner.store.complete_turn(&job.key).is_ok();
             self.emit(
                 "turn_already_answered",
@@ -4606,17 +4626,19 @@ impl Host {
             && !self.has_unresolved_approval_outbound(&t.inbound_key)
     }
 
-    /// Whether some `out:<turn>:<n>` holds a receipt: the turn's answer reached the person.
+    /// Whether some `out:<turn>:<n>` holds an answer the turn is over with ([`Self::deliver`]):
+    /// it reached the person, or the journal is still resending it or gave it up as unconfirmed.
     fn answered(&self, turn_key: &str) -> bool {
         (1u32..)
-            .map_while(|n| {
-                self.inner
-                    .store
-                    .get_side_effect(&answer_key(turn_key, n))
-                    .ok()
-                    .flatten()
+            .map(|n| answer_key(turn_key, n))
+            .map_while(|key| {
+                let rec = self.inner.store.get_side_effect(&key).ok().flatten()?;
+                Some((key, rec))
             })
-            .any(|rec| rec.receipt.is_some())
+            .any(|(key, rec)| {
+                rec.receipt.is_some()
+                    || (rec.status != SideEffectStatus::Cleared && self.plain_answer(&key))
+            })
     }
 
     /// Asks a connected sense for its live round trip ([`method::PROBE`]) or its own repair
