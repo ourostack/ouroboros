@@ -495,6 +495,8 @@ fn a_follow_up_the_failed_turn_took_in_is_replayed_after_it() {
     assert_eq!(turn(&rig, KEY), (TurnStatus::Pending, 1));
     assert_eq!(turn(&rig, KEY2), (TurnStatus::Pending, 0));
     assert_eq!(rec.texts().len(), 1);
+    // It shares no answer with the failed turn, which may answer before the replay reaches it.
+    assert_eq!(rig.host.store().joined_turn(KEY2).unwrap(), None);
 
     provider.set_down(false);
     clock.advance(15_000);
