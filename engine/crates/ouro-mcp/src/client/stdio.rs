@@ -29,6 +29,7 @@ pub struct StdioTransport {
     stderr_done: Arc<AtomicBool>,
     /// `close` killed the process because it did not exit by itself.
     killed: AtomicBool,
+    group_stopped: AtomicBool,
 }
 
 impl StdioTransport {
@@ -99,6 +100,7 @@ impl StdioTransport {
             stderr_tail: tail,
             stderr_done,
             killed: AtomicBool::new(false),
+            group_stopped: AtomicBool::new(false),
         })
     }
 
@@ -130,6 +132,9 @@ impl StdioTransport {
     /// Stops a stalled server and its helpers without waiting for a blocked stdin writer.
     pub fn abort(&self) {
         let mut child = lock(&self.child);
+        if self.group_stopped.swap(true, Ordering::SeqCst) {
+            return;
+        }
         let running = matches!(child.try_wait(), Ok(None));
         if running {
             self.killed.store(true, Ordering::SeqCst);
@@ -238,9 +243,9 @@ impl Transport for StdioTransport {
     /// within a short grace period. Either way the process is reaped.
     fn close(&self) {
         lock(&self.stdin).take();
-        if wait_for_exit(&self.child, EXIT_GRACE) {
-            return;
-        }
+        // The RPC timeout can close the transport before the startup supervisor fires.
+        // Even a reaped launcher can leave descendants holding its pipes in that race.
+        wait_for_exit(&self.child, EXIT_GRACE);
         self.abort();
     }
 }

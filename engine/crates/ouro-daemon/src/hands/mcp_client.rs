@@ -1594,8 +1594,14 @@ struct BootOutcome {
 struct Startup {
     deadline: Instant,
     timeout: Duration,
-    // None after cancellation. Never hold this lock across a lookup, spawn or handshake.
-    child: Mutex<Option<Weak<StdioTransport>>>,
+    // The supervisor owns the transport until handoff, even if the RPC worker exits first.
+    child: Mutex<StartupChild>,
+}
+
+enum StartupChild {
+    Pending,
+    Spawned(Arc<StdioTransport>),
+    Cancelled,
 }
 
 impl Startup {
@@ -1603,7 +1609,7 @@ impl Startup {
         Self {
             deadline: Instant::now() + timeout,
             timeout,
-            child: Mutex::new(Some(Weak::new())),
+            child: Mutex::new(StartupChild::Pending),
         }
     }
 
@@ -1620,11 +1626,10 @@ impl Startup {
 
     fn check(&self) -> Result<(), StartFailure> {
         if self.remaining().is_zero()
-            || self
-                .child
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .is_none()
+            || matches!(
+                *self.child.lock().unwrap_or_else(PoisonError::into_inner),
+                StartupChild::Cancelled
+            )
         {
             return Err(self.timeout_error());
         }
@@ -1633,22 +1638,21 @@ impl Startup {
 
     fn watch(&self, stdio: &Arc<StdioTransport>) -> Result<(), StartFailure> {
         let mut child = self.child.lock().unwrap_or_else(PoisonError::into_inner);
-        if child.is_none() || self.remaining().is_zero() {
+        if matches!(*child, StartupChild::Cancelled) || self.remaining().is_zero() {
             drop(child);
             stdio.abort();
             return Err(self.timeout_error());
         }
-        *child = Some(Arc::downgrade(stdio));
+        *child = StartupChild::Spawned(Arc::clone(stdio));
         Ok(())
     }
 
     fn abort(&self) {
-        let child = self
-            .child
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(stdio) = child.and_then(|child| child.upgrade()) {
+        let child = std::mem::replace(
+            &mut *self.child.lock().unwrap_or_else(PoisonError::into_inner),
+            StartupChild::Cancelled,
+        );
+        if let StartupChild::Spawned(stdio) = child {
             stdio.abort();
         }
     }

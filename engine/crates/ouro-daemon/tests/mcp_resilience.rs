@@ -417,6 +417,35 @@ fn a_turn_and_status_can_run_while_all_mcp_servers_wait_for_credentials() {
 }
 
 #[test]
+#[cfg(unix)]
+fn closing_after_the_launcher_exits_stops_the_child_holding_its_pipes() {
+    use ouro_mcp::{StdioTransport, Transport};
+    let dir = tempfile::tempdir().unwrap();
+    let transport = StdioTransport::spawn(
+        "sh",
+        &["-c".into(), "sleep 10 & echo $! > helper.pid".into()],
+        &[],
+        Some(dir.path()),
+    )
+    .unwrap();
+    eventually("launcher to exit", || transport.exit_status().is_some());
+    let leaf = read_lines(&dir.path().join("helper.pid"))[0]
+        .parse()
+        .unwrap();
+    assert!(ouro_sandbox::is_alive(leaf));
+    transport.close();
+    assert_stopped(leaf);
+}
+
+fn assert_stopped(pid: u32) {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while ouro_sandbox::is_alive(pid) {
+        assert!(Instant::now() < deadline, "left child {pid} running");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
 fn startup_deadline_reaps_a_stalled_server_and_its_child_without_showing_payloads() {
     let root = tempfile::tempdir().unwrap();
     let rejected = tempfile::tempdir().unwrap();
@@ -448,12 +477,7 @@ fn startup_deadline_reaps_a_stalled_server_and_its_child_without_showing_payload
         #[cfg(unix)]
         launcher.path(),
     ] {
-        let leaf: u32 = read_lines(&dir.join("leaf.log"))[0].parse().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while ouro_sandbox::is_alive(leaf) {
-            assert!(Instant::now() < deadline, "left a child running");
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        assert_stopped(read_lines(&dir.join("leaf.log"))[0].parse().unwrap());
     }
     assert_eq!(server(&mcp, "rejected")["status"], "failed");
     let events = log.events();
