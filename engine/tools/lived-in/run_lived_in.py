@@ -3352,6 +3352,15 @@ def scenario_m(ctx: Context) -> ScenarioResult:
                 "Markdown" if clean
                 else f"the friend sees {texts!r}; Markdown sent to BlueBubbles: {left or 'none'}"
                      + ("" if settled else f"; the turn is {w.turn_status(key)!r}"))
+        # The heading and the bold word, in the UTF-16 units Apple's strings count (all ASCII here).
+        ranges = [{"start": 0, "length": len("Saturday plan"), "styles": ["bold"]},
+                  {"start": len("Saturday plan\n"), "length": len("Dinner"), "styles": ["bold"]}]
+        got = [c["body"].get("textFormatting") for c in w.bb.calls_where("POST", r"/api/v1/message/text")
+               if isinstance(c["body"], dict)]
+        r.check("bold_reaches_bluebubbles", got == [ranges],
+                "BlueBubbles was told to show the heading and `Dinner` in bold" if got == [ranges]
+                else f"BlueBubbles was sent textFormatting {json.dumps(got)[:240]}, "
+                     f"expected {json.dumps([ranges])}")
         want_blocks = [{"kind": "reaction", "name": "heart", "target_external_id": target.guid}]
         want_reaction = {"name": "heart",
                          "target": {"message_id": target.guid, "text": norm(target.text)}}
