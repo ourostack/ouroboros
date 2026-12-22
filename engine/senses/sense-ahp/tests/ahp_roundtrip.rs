@@ -1,4 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! A full live loopback round trip: a real WebSocket client against the real server on
 //! 127.0.0.1:0, with `MockHost` standing in for the Ouroboros host. Synthetic data only.
 

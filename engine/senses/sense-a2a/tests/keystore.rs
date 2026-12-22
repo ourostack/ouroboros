@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 //! Signing-key custody (`#1692`): the OS keychain through a scripted `security` and
 //! `secret-tool`, the `--plaintext-key-dir` fallback, moving v1's plaintext key file in, keeping
 //! key material out of every message, and narrowed delegation grants.

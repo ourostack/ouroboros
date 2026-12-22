@@ -2,10 +2,7 @@
 //! without leaking a secret, approval cards drawn as Adaptive Cards 1.5 whose presses come back
 //! as the button's own answer, and chats that stay one conversation while channel posts thread
 //! by their root message.
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod common;
-
-use common::*;
+use crate::common::*;
 use ouro_sense_sdk::telemetry::NullSink;
 use ouro_sense_sdk::testing::{MockConnector, MockHost};
 use ouro_sense_sdk::{

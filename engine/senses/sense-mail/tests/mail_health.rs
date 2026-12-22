@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 //! sense-mail's `GET /health` (`--health-listen`), over loopback HTTP: it binds and answers
 //! this machine only, reports the link to the daemon, sends and mailbox reads failing in a
 //! row and when mail last arrived, and never a token, an address or an error's text.

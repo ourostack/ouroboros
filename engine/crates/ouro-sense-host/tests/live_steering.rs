@@ -1,13 +1,9 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 //! Live steering: a follow-up from the person a turn answers reaches that turn while it runs,
 //! before its next model step; a barge-in cancels the turn and its mailbox at once and the next
 //! message starts fresh; and the active-turn snapshot shows each conversation's turn until it
 //! is done.
 
-mod common;
-
-use common::*;
+use crate::common::*;
 use ouro_arc::TurnStatus;
 use ouro_core::exec::{CancelToken, Trust};
 use ouro_core::policy::MemoryApprovalStore;

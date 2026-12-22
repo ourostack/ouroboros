@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use ouro_core::telemetry::MemorySink;
 use ouro_sense_sdk::gate::{ActionGate, Admission, ReplayGuard};
 use ouro_sense_sdk::testing::{MockConnector, MockHost, frame_method};

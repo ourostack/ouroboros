@@ -1,5 +1,3 @@
-#![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use ouro_arc::ArcStore;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;

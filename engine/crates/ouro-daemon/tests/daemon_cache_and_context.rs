@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 //! A conversation turn's prompt layout, cache usage and context management, end to end through
 //! [`Daemon::run_turn`]:
 //!

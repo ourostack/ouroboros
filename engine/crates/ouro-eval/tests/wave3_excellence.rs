@@ -1,4 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! Wave-3 excellence and parity regression suite. The shipped crates run together through
 //! [`Daemon`], driven by scripted models and probe tools: no network, no sleeps, and every wait
 //! bounded, so a broken contract fails fast instead of hanging.

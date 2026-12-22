@@ -7,8 +7,6 @@
 //! - an MCP server one session declares is that session's alone;
 //! - `session/new` names the field it refuses.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};

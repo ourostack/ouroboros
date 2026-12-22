@@ -1,4 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! A steering message is never dropped on its way to the host. A scripted stand-in for the
 //! Ouroboros host answers each `sense.inbound` the way a test says (take it, refuse it with a
 //! Sense Protocol code, or hold the answer), and an app on a real loopback WebSocket sees what

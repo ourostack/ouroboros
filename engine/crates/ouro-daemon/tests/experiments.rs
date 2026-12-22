@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use ouro_arc::ArcStore;
 use ouro_daemon::nerves::experiments::{CONTROL, Experiment, MIN_USES, load};
 use ouro_daemon::nerves::surface_usage::{Surface, UsageLedger, usage_report};

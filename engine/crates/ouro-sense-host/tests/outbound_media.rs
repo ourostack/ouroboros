@@ -1,12 +1,8 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 //! A proactive send can carry files: the host checks each one (where it is, what it is, how big
 //! it is), stages a copy named by its content, and hands the sense that copy, before the text or
 //! with none. The journal keeps paths, never bytes.
 
-mod common;
-
-use common::*;
+use crate::common::*;
 use ouro_sense_host::media::{
     MediaError, OutboundFile, OutboundMedia, ReadScope, check_staged, outbound_dir,
     prepare_outbound, sniff_mime,

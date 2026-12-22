@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 //! An inline iMessage reply names the message it answers, and files go out through BlueBubbles'
 //! attachment upload before any caption.
 

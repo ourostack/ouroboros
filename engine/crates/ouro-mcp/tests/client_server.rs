@@ -1,8 +1,4 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
-mod common;
-
-use common::{TestBackend, server};
+use crate::common::{TestBackend, server};
 use ouro_core::{CancelToken, Effect, ToolCall, ToolContext, ToolExecutor, Trust};
 use ouro_mcp::{
     ChangeKind, ChannelTransport, Client, ClientEvent, ClientHandler, ClientOptions,
@@ -173,7 +169,7 @@ fn manual_server(
         while let Ok(msg) = from_client.recv() {
             if msg["method"] == "initialize" {
                 let _ = init_tx.send(msg.clone());
-                let _ = to_client.send(common::init_result(&msg["id"]));
+                let _ = to_client.send(crate::common::init_result(&msg["id"]));
             } else {
                 let _ = seen_tx.send(msg);
             }

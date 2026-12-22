@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 //! The background scheduler picks up bundle edits on its own, with no chat turn between: each
 //! tick reloads the bundle before it chooses what to run. A habit paused in `habits/<id>.md`
 //! doesn't run at the next tick, a habit whose file is removed is retired from `ouro.db` and never

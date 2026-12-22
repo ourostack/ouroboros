@@ -1,4 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 // The hook tests that run shell scripts are Unix-only; elsewhere their helpers go unused.
 #![cfg_attr(not(unix), allow(dead_code, unused_imports))]
 
@@ -6,9 +5,7 @@
 //! (`turnStart`, `preToolUse`, `postToolUse`, `turnEnd`) as a running agent meets
 //! them: edits picked up without a restart, and hooks that steer a turn without ever stalling it.
 
-mod common;
-
-use common::{agent_json, v1_bundle, write};
+use crate::common::{agent_json, v1_bundle, write};
 use ouro_core::hooks::{HookEvent, HookResult, Hooks};
 use ouro_core::policy::{MemoryApprovalStore, PolicyEngine};
 use ouro_core::redact::SecretRedactor;

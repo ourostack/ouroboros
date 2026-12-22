@@ -1,4 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! Sender and autonomy policy files load in both shapes, refuse policies that could never
 //! apply, and reach the binary through its flags.
 

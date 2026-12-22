@@ -1,7 +1,4 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod common;
-
-use common::*;
+use crate::common::*;
 use sense_teams::jwt::{AuthError, HttpKeySource, JwtValidator, StaticKeySet};
 use serde_json::{Value, json};
 use std::sync::Arc;

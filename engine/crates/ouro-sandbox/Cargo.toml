@@ -5,6 +5,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+autotests = false
 
 [dependencies]
 ouro-core.workspace = true
@@ -27,3 +28,7 @@ unsafe_code = "deny"
 unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"
+
+[[test]]
+name = "ouro-sandbox"
+path = "tests/main.rs"

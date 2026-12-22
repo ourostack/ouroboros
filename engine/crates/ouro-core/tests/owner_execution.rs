@@ -1,4 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! Owner-machine execution is a capability the bundle grants, separate from relationship trust:
 //! only the enrolled owner's turns (Family) ever receive it.
 

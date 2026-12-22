@@ -1,11 +1,7 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 //! Proves the real transport streams: a std TcpListener serves a chunked SSE body in two parts
 //! and will not send the second until the client has consumed the first event.
 
-mod common;
-
-use common::*;
+use crate::common::*;
 use ouro_core::exec::{CancelToken, ModelError, ModelEvent, ModelExecutor, StopReason};
 use ouro_providers::{
     AnthropicConfig, AnthropicProvider, HttpRequest, HttpTransport, TransportConfig,

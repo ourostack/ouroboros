@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
     Effect, ModelExecutor, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,

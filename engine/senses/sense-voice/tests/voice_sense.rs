@@ -1,5 +1,4 @@
-mod support;
-
+use crate::support::RecordingCallControl;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use ouro_sense_sdk::testing::MockHost;
@@ -18,7 +17,6 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
-use support::RecordingCallControl;
 
 #[test]
 fn voice_sense_wires_host_actions_barge_in_and_authenticated_audio_serving() {

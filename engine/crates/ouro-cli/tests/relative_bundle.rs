@@ -1,4 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! An agent whose `agent.json` has no name is named by its bundle's folder, also when `--bundle`
 //! is a path without that name in it.
 

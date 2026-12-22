@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 //! A message whose turn failed stays owed until something answers it, and the host makes sure
 //! something does, with no new message and no one asking:
 //!
@@ -13,9 +11,7 @@
 //! history made every turn fail from 15:00, a fix installed at 17:00, and the owed messages
 //! answered by the new build without any new message from the group.
 
-mod common;
-
-use common::*;
+use crate::common::*;
 use ouro_arc::ArcStore;
 use ouro_core::exec::{Clock, ManualClock, Trust};
 use ouro_core::telemetry::MemorySink;

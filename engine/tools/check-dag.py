@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Rejects cycles and forbidden workspace edges (RFC 0001 section 2).
+"""Rejects cycles and forbidden workspace edges (RFC 0001 section 2), and test files that
+would build a second integration test binary for their crate or never run.
 
 Usage:
   check-dag.py <cargo-metadata-no-deps.json>
@@ -7,6 +8,7 @@ Usage:
 """
 import json
 import pathlib
+import re
 import subprocess
 import sys
 
@@ -111,10 +113,21 @@ def main(argv):
     for node in sorted(graph):
         visit(node, [])
 
+    # Each integration test binary links the whole crate again, tens of MB in every checkout.
+    for name, pkg in sorted(members.items()):
+        tests = pathlib.Path(pkg["manifest_path"]).parent / "tests"
+        files = {path.stem for path in tests.glob("*.rs")}
+        if sum("test" in target["kind"] for target in pkg["targets"]) > 1:
+            errors.append(f"{name}: builds {len(files)} test binaries; list them in tests/main.rs, as ouro-daemon does")
+        elif "main" in files:
+            listed = re.findall(r"^mod (\w+);", (tests / "main.rs").read_text(), re.M)
+            for stem in sorted(files - {"main", *listed}):
+                errors.append(f"{name}: tests/{stem}.rs never runs; add `mod {stem};` to {tests}/main.rs")
+
     if errors:
         print("\n".join(errors))
         sys.exit(1)
-    print(f"dependency graph ok: {len(graph)} crates, acyclic, no forbidden edges")
+    print(f"dependency graph ok: {len(graph)} crates, acyclic, no forbidden edges, one test binary each")
 
 
 main(sys.argv)

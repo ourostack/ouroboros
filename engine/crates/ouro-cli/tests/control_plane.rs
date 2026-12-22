@@ -1,4 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! The interactive control plane through the real `ouro-v2` entry points: `status` for people,
 //! the `chat` REPL's model and context reports, and `mcp-serve` talking to a live daemon.
 

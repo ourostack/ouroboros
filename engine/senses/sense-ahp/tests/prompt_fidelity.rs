@@ -1,4 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! What the Copilot app sends reaches the model as the person meant it, through the real
 //! Ouroboros host (`ouro_sense_host::Host`, its journals and a scripted model) and a loopback
 //! WebSocket client standing in for the app:

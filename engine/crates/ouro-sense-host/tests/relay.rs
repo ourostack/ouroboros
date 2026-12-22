@@ -1,12 +1,8 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 //! One voice per chat: a message another session hands to a chat joins the turn running there,
 //! or is declined so the caller sends it itself, and the same text never goes to a chat twice
 //! in a short window.
 
-mod common;
-
-use common::*;
+use crate::common::*;
 use ouro_arc::{ArcStore, TurnStatus};
 use ouro_core::exec::{Clock, ManualClock, Trust};
 use ouro_core::telemetry::MemorySink;

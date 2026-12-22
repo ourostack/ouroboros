@@ -1,4 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! The same agent on two machines at once, each with its own bundle folder and store, sharing
 //! only the bundle's git remote. Whatever starts, stops or sleeps, each piece of work is done
 //! once.
