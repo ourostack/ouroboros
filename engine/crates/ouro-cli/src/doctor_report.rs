@@ -19,6 +19,12 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: 
     let mut data = daemon.doctor();
     imessage_health::extend_doctor(daemon, live, &mut data);
     crate::launchd_check::extend_doctor(agent, daemon.bundle().root(), &mut data);
+    if let Some(failed) = crate::restart_cli::last_failure(daemon.bundle().root()) {
+        if failed.severity == ouro_mind::Severity::Error {
+            data["ok"] = json!(false);
+        }
+        crate::doctor_fix::add_findings(&mut data, &[failed]);
+    }
     let unoffered = daemon.model_offer_diagnostics();
     if !unoffered.is_empty() {
         data["ok"] = json!(false);

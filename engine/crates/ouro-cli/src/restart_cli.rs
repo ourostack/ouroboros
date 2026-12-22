@@ -10,8 +10,9 @@ use crate::{
     ControlClient, ExecResult, Parsed, TOOL_NAME, flag, live_client_for, next_step, read_descriptor,
 };
 use ouro_core::{Clock, SystemClock};
+use ouro_daemon::Daemon;
 use ouro_daemon::heart::launchd::{self, Runner};
-use ouro_daemon::{Daemon, DaemonDescriptor};
+use ouro_mind::{Diagnostic, RepairActor, Severity};
 use serde_json::json;
 use std::io::Write;
 use std::path::Path;
@@ -52,14 +53,92 @@ fn turns_running(bundle: &Path) -> Option<usize> {
     }
 }
 
-/// Stops the daemon `bundle` last started, if it outlived its LaunchAgent's `bootout`: someone
-/// ran it by hand, and it would hold the socket the new one needs.
-fn stop_leftover(bundle: &Path, pause: Duration) {
-    let Some(desc) = read_descriptor(bundle).filter(DaemonDescriptor::is_running) else {
-        return;
+/// How long a daemon asked to stop has before it is stopped harder.
+const STOPS: Duration = Duration::from_secs(20);
+
+/// Stops every daemon of `bundle` that outlived its LaunchAgent's `bootout`: someone ran them by
+/// hand, and one would hold the socket the new daemon needs. The one `daemon.json` names is asked
+/// first, so it ends well.
+fn stop_leftover(run: Runner<'_>, bundle: &Path, limit: Duration, pause: Duration) {
+    let desc = read_descriptor(bundle);
+    let left = || launchd::daemons(run, bundle, desc.as_ref().map(|desc| desc.pid));
+    let found = left();
+    let named = |pid: &str| desc.as_ref().filter(|desc| desc.pid.to_string() == pid);
+    for (pid, _) in &found {
+        let _ = match named(pid) {
+            Some(desc) => ControlClient::from_descriptor(desc)
+                .with_read_timeout(limit)
+                .shutdown()
+                .map(drop),
+            None => run("kill", &["-TERM", pid]).map(drop),
+        };
+    }
+    for signal in ["-TERM", "-KILL"] {
+        if wait(limit, pause, || left().is_empty()) {
+            break;
+        }
+        for (pid, _) in left() {
+            let _ = run("kill", &[signal, &pid]);
+        }
+    }
+    wait(limit, pause, || left().is_empty());
+    let left = left();
+    for daemon in found {
+        let did = if left.contains(&daemon) {
+            "Could not stop"
+        } else {
+            "Stopped"
+        };
+        let (pid, command) = daemon;
+        log(
+            bundle,
+            &format!("{did} daemon {pid}, which launchd did not run: {command}"),
+        );
+    }
+}
+
+/// Adds a line to the bundle's restart log.
+fn log(bundle: &Path, text: &str) {
+    let now = ouro_arc::format_iso8601_utc(SystemClock.now_ms());
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(launchd::restart_log(bundle));
+    let _ = log.and_then(|mut log| writeln!(log, "{now} {}", text.replace('\n', " ")));
+}
+
+/// Starts the line of a restart that failed.
+const FAILED: &str = "Failed: ";
+
+/// What went wrong with the last restart, unless a daemon that started since answers. It is an
+/// error while none answers. With the daemon from before the restart still up it is a warning,
+/// since the agent works, on what it was started with.
+pub(crate) fn last_failure(bundle: &Path) -> Option<Diagnostic> {
+    let log = std::fs::read_to_string(launchd::restart_log(bundle)).ok()?;
+    // Its job's own output is in there too, with no time, and the daemons it stopped.
+    let (at, when, said) = log.lines().rev().find_map(|line| {
+        let (when, said) = line.split_once(' ')?;
+        if said.starts_with("Stopped ") || said.starts_with("Could not stop ") {
+            return None;
+        }
+        Some((ouro_arc::parse_iso8601_utc_ms(when).ok()?, when, said))
+    })?;
+    let said = said.strip_prefix(FAILED)?;
+    let severity = match answering_since(bundle) {
+        0 => Severity::Error,
+        started if started > at => return None,
+        _ => Severity::Warning,
     };
-    let _ = ControlClient::from_descriptor(&desc).shutdown();
-    wait(COMES_BACK, pause, || !desc.is_running());
+    let (problem, fix) = said
+        .rsplit_once(" Fix: ")
+        .unwrap_or((said, "restart again"));
+    Some(Diagnostic::new(
+        severity,
+        "restart_failed",
+        format!("The last restart failed at {when}: {problem}"),
+        RepairActor::AgentRunnable,
+        fix,
+    ))
 }
 
 /// Polls `done` until it answers true or `limit` passes; whether it did.
@@ -85,7 +164,7 @@ pub(crate) fn run(p: &Parsed, daemon: &Daemon) -> ExecResult {
         started: &|| answering_since(bundle),
         turns: &|| turns_running(bundle),
         submit: &|| submit(agent, bundle),
-        stop_leftover: &|| stop_leftover(bundle, Duration::from_secs(1)),
+        stop_leftover: &|| stop_leftover(&launchd::system, bundle, STOPS, Duration::from_secs(1)),
         agents_dir: &launchd::agents_dir(),
         agent,
         bundle,
@@ -160,39 +239,69 @@ fn load_by_hand() -> String {
 
 impl Restart<'_> {
     /// What the launchd job does to the daemon that started at `old`: lets its turns finish,
-    /// reloads its LaunchAgent and its senses', and removes itself. launchd runs the job again
-    /// until then, so it stays only while the daemon is off and will not load.
+    /// reloads its LaunchAgent and its senses', and removes itself once a daemon answers. launchd
+    /// runs the job again until then.
     fn reload(&self, old: u64) -> ExecResult {
-        let (loaded, out) = match self.reload_daemon(old) {
-            Ok(()) => (true, self.reload_senses(old)),
-            Err((problem, fix)) => (false, self.failed(problem, fix)),
+        let answers = || (self.started)() > old;
+        let out = match self.reload_daemon(old) {
+            Ok(target) => {
+                let dark = || {
+                    let problem = "launchd has loaded the daemon, and it does not answer";
+                    let fix = format!(
+                        "read its last exit code and the log it writes in `launchctl print {target}`; the restart goes on until it answers"
+                    );
+                    self.failed(problem.into(), fix)
+                };
+                if !wait(self.comes_back, self.pause, answers) {
+                    self.log(&dark());
+                    // It may only be slow, and another reload would cut it off.
+                    wait(self.comes_back * 10, self.pause, answers);
+                }
+                if answers() {
+                    self.reload_senses()
+                } else {
+                    dark()
+                }
+            }
+            Err((problem, fix)) => self.failed(problem, fix),
         };
-        if loaded || (self.started)() > 0 {
-            // The removal ends this process, so what it prints afterwards is lost.
-            self.log(&out);
+        // The removal ends this process, so what it prints afterwards is lost.
+        self.log(&out);
+        if (self.started)() > 0 {
             let job = launchd::restart_job(self.agent, old);
             let _ = (self.run)("launchctl", &["remove", &job]);
         }
         out
     }
 
-    fn reload_daemon(&self, old: u64) -> Result<(), (String, String)> {
+    /// Reloads the daemon, unless a new one answers already. Answers with its launchd target.
+    fn reload_daemon(&self, old: u64) -> Result<String, (String, String)> {
         if (self.started)() > old {
-            return Ok(());
+            return Ok(String::new());
         }
         wait(TURNS_FINISH, self.pause, || (self.turns)() == Some(0));
         // Settings may have changed while it waited, so the last look is now.
         let found = launchd::find(self.run, self.agents_dir, self.agent, self.bundle);
         let (service, _) = found.map_err(|e| (format!("nothing was stopped: {e}"), refused()))?;
         let gone = service.unload(self.run, self.pause);
-        (self.stop_leftover)();
-        let loaded = service.load(self.run, self.pause, gone);
-        loaded.map_err(|e| (e, load_by_hand()))
+        // With the job still loaded, launchd may run a daemon of its own, and starts it again.
+        if gone {
+            (self.stop_leftover)();
+        }
+        match service.load(self.run, self.pause, gone) {
+            Ok(()) => Ok(service.target()),
+            Err(e) if gone => Err((e, load_by_hand())),
+            Err(e) => Err((
+                format!(
+                    "launchd did not let go of the daemon's LaunchAgent, so it still runs the old plist: {e}"
+                ),
+                refused(),
+            )),
+        }
     }
 
-    /// Reloads each sense, going back to those that will not load, then sees that the new
-    /// daemon answers.
-    fn reload_senses(&self, old: u64) -> ExecResult {
+    /// Reloads each sense, going back to those that will not load.
+    fn reload_senses(&self) -> ExecResult {
         let mut left = launchd::senses(self.run, self.agents_dir, self.bundle);
         let mut off = Vec::new();
         for _ in 0..SENSE_ROUNDS {
@@ -211,13 +320,6 @@ impl Restart<'_> {
                 break;
             }
         }
-        if !wait(self.comes_back, self.pause, || (self.started)() > old) {
-            let within = self.comes_back.as_secs();
-            off.push(format!(
-                "launchd has loaded the daemon, and it has not answered in {within} seconds"
-            ));
-            return self.failed(off.join("; "), format!("read why with `{}`", self.doctor()));
-        }
         if !off.is_empty() {
             return self.failed(off.join("; "), load_by_hand());
         }
@@ -226,15 +328,11 @@ impl Restart<'_> {
     }
 
     fn log(&self, out: &ExecResult) {
-        let ExecResult::Outcome { text, .. } = out else {
+        let ExecResult::Outcome { text, outcome } = out else {
             return;
         };
-        let now = ouro_arc::format_iso8601_utc(SystemClock.now_ms());
-        let log = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(launchd::restart_log(self.bundle));
-        let _ = log.and_then(|mut log| writeln!(log, "{now} {text}"));
+        let failed = outcome.error.as_ref().map_or("", |_| FAILED);
+        log(self.bundle, &format!("{failed}{text}"));
     }
 
     /// Hands the restart to launchd. A running turn may be the caller's own, so with one the
@@ -520,12 +618,109 @@ mod tests {
     }
 
     #[test]
-    fn a_daemon_that_loads_and_never_answers_is_not_a_restart() {
+    fn a_daemon_that_loads_and_never_answers_keeps_the_job_and_turns_doctor_red() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("state")).unwrap();
+        let bundle = dir.path();
+        assert!(last_failure(bundle).is_none(), "nothing was restarted yet");
         let mac = Mac::new(false);
+        mac.started.set(0);
+        let gone = Cell::new(false);
+        let run = |program: &str, args: &[&str]| {
+            let answer = mac.run(program, args)?;
+            match args[0] {
+                "-convert" => {
+                    let args = ["/x/ouro-v2", "up", "--bundle", &bundle.to_string_lossy()];
+                    return Ok(json!({"ProgramArguments": args}).to_string());
+                }
+                "bootout" => gone.set(true),
+                "print" if gone.get() => return Err("gone".into()),
+                _ => {}
+            }
+            Ok(answer)
+        };
+        let reload = || {
+            mac.with(|here| {
+                Restart {
+                    run: &run,
+                    bundle,
+                    ..*here
+                }
+                .reload(100)
+            })
+        };
+        let why = problem(&reload());
+        assert!(why.contains("does not answer"), "{why}");
+        assert!(
+            why.contains("`launchctl print gui/501/bot.ouro.v2.slugger`"),
+            "{why}"
+        );
+        assert!(!mac.launchctl().contains(&format!("remove {JOB}")));
+
+        let found = json!(last_failure(bundle).unwrap());
+        assert_eq!(found["code"], "restart_failed");
+        assert!(
+            found["message"]
+                .as_str()
+                .unwrap()
+                .contains("does not answer")
+        );
+        assert!(
+            found["repair"]
+                .as_str()
+                .unwrap()
+                .starts_with("read its last exit code")
+        );
+
+        gone.set(false);
+        mac.started.set(200);
+        assert_eq!(said(&reload()).0, "done");
+        assert!(mac.launchctl().contains(&format!("remove {JOB}")));
+        assert!(last_failure(bundle).is_none(), "it came back");
+    }
+
+    #[test]
+    fn a_failed_restart_is_over_once_a_later_daemon_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("state")).unwrap();
+        log(dir.path(), &format!("{FAILED}it broke"));
+        // What the job itself printed has no time in front.
+        let path = launchd::restart_log(dir.path());
+        let logged = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("{logged}ouro-v2: restart: it broke\n")).unwrap();
+        log(
+            dir.path(),
+            "Stopped daemon 9, which launchd did not run: ouro-v2 up",
+        );
+        let found = json!(last_failure(dir.path()).unwrap());
+        assert_eq!(found["severity"], "error", "no daemon answers");
+        assert_eq!(found["repair"], "restart again");
+
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let mut desc = read_descriptor(described("127.0.0.1:1").path()).unwrap();
+        desc.addr = server.server_addr().to_string();
+        ouro_daemon::write_descriptor(dir.path(), &desc).unwrap();
+        let daemon = std::thread::spawn(move || {
+            for request in server.incoming_requests().take(2) {
+                request
+                    .respond(tiny_http::Response::from_string("{\"ok\":true}"))
+                    .unwrap();
+            }
+        });
+        let found = json!(last_failure(dir.path()).unwrap());
+        assert_eq!(found["severity"], "warning", "the old daemon still works");
+        desc.started_at_ms = u64::MAX;
+        ouro_daemon::write_descriptor(dir.path(), &desc).unwrap();
+        assert!(last_failure(dir.path()).is_none());
+        daemon.join().unwrap();
+    }
+
+    #[test]
+    fn a_job_launchd_will_not_let_go_of_is_left_running_and_said_to_be_on_the_old_plist() {
+        let mac = Mac::new(false).failing("launchctl bootstrap", u32::MAX);
         let why = problem(&mac.with(|here| here.reload(100)));
-        assert!(why.contains("has not answered"), "{why}");
-        assert!(why.contains("ouro-v2 doctor"), "{why}");
-        assert_eq!(mac.launchctl().last().unwrap(), &format!("remove {JOB}"));
+        assert!(why.contains("still runs the old plist"), "{why}");
+        assert!(!mac.launchctl().contains(&"(leftover)".to_string()));
     }
 
     /// Reloads two senses beside a daemon that is already new, with `fails` tries at
@@ -632,7 +827,7 @@ mod tests {
     /// A bundle whose daemon was last at `addr`.
     fn described(addr: &str) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
-        let desc = DaemonDescriptor {
+        let desc = ouro_daemon::DaemonDescriptor {
             pid: std::process::id(),
             addr: addr.into(),
             token: "t".into(),
@@ -645,29 +840,59 @@ mod tests {
     }
 
     #[test]
-    fn a_daemon_run_by_hand_is_told_to_stop_and_waited_for() {
+    fn daemons_run_by_hand_are_asked_to_stop_and_then_made_to() {
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let dir = described(&server.server_addr().to_string());
-        let mut hand_run = std::process::Command::new("sleep")
-            .arg("60")
-            .spawn()
-            .unwrap();
-        let mut desc = read_descriptor(dir.path()).unwrap();
-        desc.pid = hand_run.id();
-        ouro_daemon::write_descriptor(dir.path(), &desc).unwrap();
-        let daemon = std::thread::spawn(move || {
+        std::fs::create_dir_all(dir.path().join("state")).unwrap();
+        let asked = std::thread::spawn(move || {
             let request = server.recv().unwrap();
             assert_eq!(request.url(), "/v1/actions/shutdown");
-            request
-                .respond(tiny_http::Response::from_string("{}"))
-                .unwrap();
-            hand_run.kill().unwrap();
-            hand_run.wait().unwrap();
+            request.respond(tiny_http::Response::empty(200)).unwrap();
         });
-        stop_leftover(dir.path(), Duration::from_millis(5));
-        assert!(!desc.is_running());
-        daemon.join().unwrap();
-        stop_leftover(dir.path(), Duration::ZERO);
+        // The one `daemon.json` names hangs, 9 goes when told and nothing stops 10.
+        let me = std::process::id().to_string();
+        let (up, killed) = (
+            RefCell::new(vec![me.clone(), "9".into(), "10".into()]),
+            RefCell::new(Vec::new()),
+        );
+        let bundle = dir.path().display().to_string();
+        let run = |program: &str, args: &[&str]| {
+            if program == "kill" {
+                killed.borrow_mut().push(args.join(" "));
+                if args[1] == "9" || (args[0] == "-KILL" && args[1] != "10") {
+                    up.borrow_mut().retain(|pid| pid != args[1]);
+                }
+                return Ok(String::new());
+            }
+            Ok(match args.last() {
+                Some(&"command=") => format!("/x/ouro-v2 up --bundle {bundle}\n"),
+                _ => up
+                    .borrow()
+                    .iter()
+                    .map(|pid| format!("{pid} /x/ouro-v2\n"))
+                    .collect(),
+            })
+        };
+        let limit = Duration::from_millis(200);
+        stop_leftover(&run, dir.path(), limit, Duration::from_millis(5));
+        asked.join().unwrap();
+        let expected = [
+            "-TERM 9".to_string(),
+            "-TERM 10".into(),
+            format!("-TERM {me}"),
+            "-TERM 10".into(),
+            format!("-KILL {me}"),
+            "-KILL 10".into(),
+        ];
+        assert_eq!(*killed.borrow(), expected, "`daemon.json`'s is asked first");
+        let log = std::fs::read_to_string(launchd::restart_log(dir.path())).unwrap();
+        for line in [
+            format!("Stopped daemon {me}, "),
+            "Stopped daemon 9, ".into(),
+            "Could not stop daemon 10, ".into(),
+        ] {
+            assert!(log.contains(&line), "{log}");
+        }
     }
 
     #[test]

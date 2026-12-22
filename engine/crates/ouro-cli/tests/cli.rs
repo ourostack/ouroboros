@@ -1288,4 +1288,40 @@ fn up_check_says_whether_the_daemon_would_start_and_starts_nothing() {
     let (exit, v) = check("no-such-provider");
     assert_ne!(exit, EXIT_DONE);
     assert_eq!(v["error"]["code"], "credential_required");
+    let root = bundle(dir.path(), "no-such-provider");
+    let up = call(&[
+        "up",
+        "--foreground",
+        "--bundle",
+        root.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(json_of(&up)["error"], v["error"], "`up` refuses it alike");
+}
+
+#[test]
+fn restart_stops_nothing_without_a_launch_agent_and_doctor_shows_the_last_one_that_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), "synthetic");
+    let b = root.to_str().unwrap();
+    let v = json_of(&call(&["restart", "--bundle", b, "--json"]));
+    assert_eq!(v["error"]["code"], "restart_failed", "{v}");
+    let problem = v["error"]["problem"].as_str().unwrap();
+    assert!(
+        problem.starts_with("nothing was stopped: no LaunchAgent in"),
+        "{v}"
+    );
+
+    std::fs::create_dir_all(root.join("state")).unwrap();
+    let line = "2026-12-22T03:54:43Z Failed: it does not answer. Fix: read its log\n";
+    std::fs::write(root.join("state/restart.log"), line).unwrap();
+    let doctor = call(&["doctor", "--bundle", b]);
+    assert_ne!(doctor.exit, EXIT_DONE);
+    assert!(
+        doctor
+            .stdout
+            .contains("The last restart failed at 2026-12-22T03:54:43Z: it does not answer"),
+        "{}",
+        doctor.stdout
+    );
 }
