@@ -1299,8 +1299,6 @@ fn a_wait_names_its_limit_once_and_grows_with_the_childs_steps() {
         assert!(spawner.beats(&handle) >= steps && turn.beats() >= before);
     });
     assert_eq!(turn.progress().call, 0, "the wait is over");
-    let _wrong = turn.within(Duration::MAX);
-    assert_eq!(turn.progress().limit, Duration::from_secs(24 * 60 * 60));
 }
 
 #[test]

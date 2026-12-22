@@ -12,10 +12,6 @@ use std::time::{Duration, Instant};
 /// still be working, so `scheduler.detachedTurnIdleMinutes` starts above it.
 pub const MAX_SHELL_TIMEOUT_MS: u64 = 600_000;
 
-/// The longest silence a tool call can declare ([`CancelToken::within`]). A call whose output
-/// still arrives may run for longer.
-pub const MAX_SILENCE: Duration = Duration::from_secs(24 * 60 * 60);
-
 #[derive(Debug, Default)]
 struct TurnSignals {
     cancelled: AtomicBool,
@@ -94,9 +90,8 @@ impl CancelToken {
     /// returned value is dropped.
     ///
     /// The caller must end the call itself by `limit`: until then nothing else stops a call that
-    /// hangs. More than [`MAX_SILENCE`] counts as that, so a wrong value can't hide a hang for good.
+    /// hangs.
     pub fn within(&self, limit: Duration) -> Within {
-        let limit = limit.min(MAX_SILENCE);
         let root = self.0.root();
         let call = root.beats.fetch_add(1, Ordering::SeqCst) + 1;
         lock_limits(root).push((call, limit));

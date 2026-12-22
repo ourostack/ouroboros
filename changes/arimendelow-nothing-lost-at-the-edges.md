@@ -2,4 +2,3 @@
 - A message added to a turn that ends by asking for approval gets its own answer, so it isn't lost if the approval is denied or expires.
 - When a daemon is killed outright, the next one ends the commands it left running before any turn goes on, so a push or a merge isn't done twice. Windows can't tell those commands from later ones, so there they are left alone.
 - When a turn's history can't be saved because another writer got there first, the next turn in that conversation is told what it wrote and which tools it called.
-- A tool call can ask to be left silent for at most a day before it counts as standing still.
