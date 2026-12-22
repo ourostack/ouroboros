@@ -870,15 +870,15 @@ fn unanswered_chats_stay_actionable_until_settled_without_echoing_failure_text()
 }
 
 #[test]
-fn a_turn_knows_the_senders_local_time_quiet_hours_and_when_they_last_wrote() {
+fn a_turn_knows_the_senders_local_time_and_when_they_last_wrote() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
-    // The friends layer's rhythm for Sam: Los Angeles, quiet 22:00 to 07:00.
+    // The friends layer's rhythm for Sam: Los Angeles.
     write(
         &root,
         "friends/_rhythms/friend-sam.json",
         r#"{"schemaVersion":1,"friendId":"friend-sam","timeZone":"America/Los_Angeles",
-            "timeZoneBasis":"stated","quietHours":{"start":22,"end":7}}"#,
+            "timeZoneBasis":"stated"}"#,
     );
     let clock = Arc::new(ManualClock::new(T1430 - 180 * MIN));
     let d = Daemon::open(&root)
@@ -913,9 +913,7 @@ fn a_turn_knows_the_senders_local_time_quiet_hours_and_when_they_last_wrote() {
     d.run_turn(&req, &model).unwrap();
     let seen = turn_context(model.0.lock().unwrap().last().unwrap());
     assert!(
-        seen.contains(
-            "local_time: Sun 20 Dec 6:30am, morning, Sam's quiet hours (America/Los_Angeles, Sam's time)"
-        ),
+        seen.contains("local_time: Sun 20 Dec 6:30am, morning (America/Los_Angeles, Sam's time)"),
         "{seen}"
     );
     assert!(
@@ -1003,25 +1001,17 @@ fn the_agent_sets_a_persons_time_zone_and_its_guess_yields_to_what_they_say() {
 
     // What Sam says replaces the guess, and a later guess doesn't replace what Sam said.
     let out = tool(
-        json!({"time_zone": "Europe/London", "source": "person", "quiet_hours": {"start": 23, "end": 6}}),
+        json!({"time_zone": "Europe/London", "source": "person"}),
         Trust::Friend,
     );
     assert!(out.contains("Europe/London"), "{out}");
-    // A guess that agrees, with new quiet hours, keeps both stated.
-    let out = tool(
-        json!({"time_zone": "Europe/London", "quiet_hours": {"start": 21, "end": 8}}),
-        Trust::Friend,
-    );
-    assert!(
-        out.contains("stated their quiet hours, so those stay"),
-        "{out}"
-    );
+    // A guess that agrees keeps it stated.
+    tool(json!({"time_zone": "Europe/London"}), Trust::Friend);
     let file: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(root.join("friends/_rhythms/friend-sam.json")).unwrap(),
     )
     .unwrap();
     assert_eq!(file["timeZoneBasis"], "stated");
-    assert_eq!(file["quietHours"], json!({"start": 23, "end": 6}));
     let out = tool(json!({"time_zone": "America/New_York"}), Trust::Friend);
     assert!(
         out.contains("Sam's zone is Europe/London, which they stated"),

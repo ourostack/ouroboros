@@ -3,11 +3,11 @@
 //! triggering a synced habit (`schedule_task`, `list_scheduled_tasks`, `cancel_scheduled_task`,
 //! `run_habit_now`).
 
-use crate::heart::scheduler::{KIND_TASK_URGENCY, TaskUrgency, resolve_habit_trust};
+use crate::heart::scheduler::resolve_habit_trust;
 use ouro_arc::{
-    ArcStore, CronExpr, HabitReceipt, KIND_HABITS, KIND_SCHEDULED_TASKS, ScheduleExpr,
-    ScheduledTask, day_from_ms, extract_habit_status, format_iso8601_utc, parse_interval_ms,
-    parse_iso8601_utc_ms, sync_bundle_habits_dir,
+    ArcStore, CronExpr, HabitReceipt, KIND_HABITS, ScheduleExpr, ScheduledTask, day_from_ms,
+    extract_habit_status, format_iso8601_utc, parse_interval_ms, parse_iso8601_utc_ms,
+    sync_bundle_habits_dir,
 };
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
@@ -233,16 +233,6 @@ impl ScheduleTools {
                 "`target_sense` and `target_conversation_id` must be provided together".into(),
             );
         }
-        let urgency = match input.get("urgency") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(raw)) if raw.trim().is_empty() => None,
-            Some(Value::String(raw)) => Some(TaskUrgency::parse(raw)?),
-            Some(other) => {
-                return Err(format!(
-                    "`urgency` must be `now`, `today` or `batch`, not {other}"
-                ));
-            }
-        };
 
         let now_ms = self.clock.now_ms();
         let zone = match input
@@ -331,46 +321,21 @@ impl ScheduleTools {
             trust: Some(trust_str(ctx.trust)),
         };
 
-        // The task and the urgency it was given are kept together or not at all.
-        let task_body = serde_json::to_value(&task).map_err(|e| e.to_string())?;
-        let urgency_body = urgency.map(|u| json!({"task_id": id, "urgency": u.as_str()}));
         self.store
-            .transaction(|tx| {
-                tx.put_record(KIND_SCHEDULED_TASKS, &id, &task_body)?;
-                if let Some(body) = &urgency_body {
-                    tx.put_record(KIND_TASK_URGENCY, &id, body)?;
-                }
-                Ok(())
-            })
+            .create_scheduled_task(&task)
             .map_err(|e| e.to_string())?;
         if let Some(hook) = &self.on_arc_write {
             hook();
         }
 
-        let urgency = urgency.unwrap_or_else(|| TaskUrgency::default_for(&task));
-        let payload = json!({
+        let mut payload = json!({
             "scheduled": true,
             "task": task,
-            "urgency": urgency.as_str(),
             "next_run_utc": format_iso8601_utc(next_run_ms),
         });
-        let mut payload = payload;
         if let Some((tz, whose)) = &zone {
             payload["next_run_local"] =
                 json!(crate::local_time::local_label(tz, next_run_ms, whose));
-        }
-        let held = self.bundle_root.as_deref().and_then(|root| {
-            crate::local_time::QuietOf::new(&self.store, root, None).held_for(
-                &task,
-                urgency != TaskUrgency::Now,
-                now_ms,
-            )
-        });
-        if let Some((person, _)) = held {
-            payload["held_for"] = json!(format!(
-                "{}: goes out when they're back (writing after 3h or more of silence), or at next_run_utc",
-                person.name
-            ));
         }
         Ok(self.scrub(&payload))
     }
@@ -419,9 +384,6 @@ impl ScheduleTools {
                 continue;
             }
             let last_receipt = self.store.latest_habit_receipt(&task.id).ok().flatten();
-            let urgency = TaskUrgency::of(&self.store, &task)
-                .ok()
-                .map(TaskUrgency::as_str);
             scheduled_tasks.push(json!({
                 "id": task.id,
                 "title": task.title,
@@ -433,7 +395,6 @@ impl ScheduleTools {
                 "last_run_utc": task.last_run_ms.map(format_iso8601_utc),
                 "enabled": task.enabled,
                 "one_shot": task.one_shot,
-                "urgency": urgency,
                 "status": task.status,
                 "target_sense": task.target_sense,
                 "target_conversation_id": task.target_conversation_id,
@@ -681,7 +642,7 @@ impl ToolExecutor for ScheduleTools {
         vec![
             ToolDescriptor::new(
                 "schedule_task",
-                "Schedule a reminder or recurring task that wakes you later, or when an event happens. Needs title, prompt and one of run_at, in_minutes, every_minutes, cron (UTC unless time_zone says) or on_event. With time_zone, run_at and cron are that zone's local time (`9am`, daylight saving and all). target_sense and target_conversation_id say where to report. urgency decides quiet hours: `now` (one-shot default) runs on time, `today` waits only if they end today, `batch` (recurring default) waits until they end. To hold a message for someone asleep, make it one-shot `batch` at the latest time.",
+                "Schedule a reminder or recurring task that wakes you later, or when an event happens. Needs title, prompt and one of run_at, in_minutes, every_minutes, cron (UTC unless time_zone says) or on_event. With time_zone, run_at and cron are that zone's local time (`9am`, daylight saving and all). target_sense and target_conversation_id say where to report. It runs at its time, day or night. Hold a message only when the person asks: a one-shot at the time they gave.",
                 json!({
                     "type": "object",
                     "required": ["title", "prompt"],
@@ -698,15 +659,14 @@ impl ToolExecutor for ScheduleTools {
                         "on_event": {"type": "string", "description": "Wake when an event matches this regex, spending no turn while you wait. Each event is one line, `<source> <subject> <what happened>`: `github ourostack/ouroboros#2857 check_suite completed success`, `github ourostack/ouroboros#2857 pull_request closed merged`, `appstore Anyhoo appStoreVersionAppVersionStateUpdated IN_REVIEW -> READY_FOR_DISTRIBUTION`, `tailscale aris-mac-mini online`, `a2a Ouroboros dark aris-mac-mini` (an A2A peer stopped answering; you are woken for that anyway). Wakes once unless max_wakes says more; expires_in_minutes defaults to a day, and you hear if nothing matched by then."},
                         "max_wakes": {"type": "integer", "minimum": 1, "maximum": 100, "description": "With on_event: how many matching events wake you before it stops (default 1)."},
                         "expires_in_minutes": {"type": "integer", "minimum": 1, "maximum": 43200, "description": "With on_event: when to stop watching (default 1440)."},
-                        "debounce_seconds": {"type": "integer", "minimum": 0, "maximum": 3600, "description": "With on_event: gather events this close together into one wake."},
-                        "urgency": {"type": "string", "enum": ["now", "today", "batch"], "description": "Optional: whether this may wait out quiet hours (those of the person a 1:1 target chat reaches, else the owner's). `now` runs on time regardless (default for one-shot reminders); `today` waits only when quiet hours end the same day; `batch` waits until they end (default for recurring tasks). A one-shot `today` or `batch` task is held for that person (your owner when there is no target chat): once they write after 3h or more of silence it goes out then, if it is due within 12h. Use `now` for anything tied to its time."}
+                        "debounce_seconds": {"type": "integer", "minimum": 0, "maximum": 3600, "description": "With on_event: gather events this close together into one wake."}
                     }
                 }),
             )
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "list_scheduled_tasks",
-                "List scheduled tasks and habits with each one's next run, urgency and latest receipt, the pause flag and today's remaining habit turns. Monitors (`shell` with wake_on) are tasks with status `watching` and a `monitor` saying what they wait for. include_completed defaults to true.",
+                "List scheduled tasks and habits with each one's next run and latest receipt, the pause flag and today's remaining habit turns. Monitors (`shell` with wake_on) are tasks with status `watching` and a `monitor` saying what they wait for. include_completed defaults to true.",
                 json!({
                     "type": "object",
                     "properties": {

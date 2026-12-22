@@ -67,7 +67,7 @@ FRIEND_HANDLE = "+12025550143"
 CHAT_GUID = f"iMessage;-;{FRIEND_HANDLE}"
 # The second sense of the cross-sense scenario: a real sense that needs nothing but a loopback port.
 SECOND_SENSE = "ahp"
-SCENARIO_IDS = ("A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P",
+SCENARIO_IDS = ("A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "O", "P",
                 "R", "S", "T", "U", "W", "X", "Y")
 # The provider token in the world's credential file: the fake model ignores it, but no command,
 # report or reply may ever show it.
@@ -117,8 +117,6 @@ HOOK_NOTE = "Owner note from a hook: travelling this week."
 # Scenario M: the Markdown markers its reply holds before `sense-imessage` formats it for a phone,
 # and none after (the reply has no `#` of its own, so any `#` left is a heading marker).
 MARKDOWN_MARKERS = ("#", "**", "](")
-# Scenario N: the quiet hours the owner sets in agent.json's `scheduler` block.
-QUIET_START_HOUR, QUIET_END_HOUR = 22, 7
 # Scenario O: the wait a rate-limiting provider asks for. A failed turn's note goes only to the
 # owner, in their own chat, and starts with this (`ouro_sense_host::host`); a friend who is not
 # the owner hears nothing about it.
@@ -1162,32 +1160,6 @@ def habit_note(title: str, cadence: str, status: str) -> str:
     a body asking only for a one-line report, so its run needs no tool."""
     return (f"---\ntitle: {title}\ncadence: {cadence}\nstatus: {status}\n---\n"
             f"Reply with one line saying the {title.lower()} ran.\n")
-
-
-def scheduler_block(start_hour: int = QUIET_START_HOUR) -> Dict[str, Any]:
-    """agent.json's `scheduler` block: quiet hours in UTC, so the gate's clock and the daemon's
-    agree wherever it runs. A `start_hour` of 24 is the owner's typo."""
-    return {
-        "quietHours": {"startHour": start_hour, "endHour": QUIET_END_HOUR, "utcOffsetMinutes": 0},
-    }
-
-
-def quiet_hours_status(start_hour: int, end_hour: int, offset_minutes: int,
-                       at_ms: int) -> Dict[str, Any]:
-    """What status should say about these quiet hours at `at_ms`: whether they are on and, while
-    they are, when they end, at the next `end_hour` in the owner's time (as `end_after` in
-    `ouro_mind::scheduler_settings` works it out)."""
-    day, hour = 86_400_000, 3_600_000
-    into_day = (at_ms + offset_minutes * 60_000) % day
-    start, end = start_hour * hour, end_hour * hour
-    if start < end:
-        wait = end - into_day if start <= into_day < end else None
-    elif into_day >= start:
-        wait = day - into_day + end
-    else:
-        wait = end - into_day if into_day < end else None
-    return {"start_hour": start_hour, "end_hour": end_hour, "utc_offset_minutes": offset_minutes,
-            "active": wait is not None, "ends_at_ms": None if wait is None else at_ms + wait}
 
 
 def lived_in_hooks(record_dir: Path) -> Dict[str, Any]:
@@ -3395,91 +3367,6 @@ def scenario_m(ctx: Context) -> ScenarioResult:
     return r
 
 
-def scenario_n(ctx: Context) -> ScenarioResult:
-    r = ScenarioResult("N", TITLES["N"])
-
-    def expected(at_ms: int) -> Dict[str, Any]:
-        return {"quiet_hours": quiet_hours_status(QUIET_START_HOUR, QUIET_END_HOUR, 0, at_ms)}
-
-    def data_of(out: Any) -> Dict[str, Any]:
-        data = out.get("data") if isinstance(out, dict) else None
-        return data if isinstance(data, dict) else {}
-
-    with World("N", ctx) as w:
-        # 1. The owner's first try has a typo, a 24 o'clock start; the agent is not running yet.
-        w.set_agent_setting("scheduler", scheduler_block(24))
-        typo = _doctor(w)
-        _, typo_status, _ = w.run_cli("status", "--json")
-        # 2. The owner fixes it and starts the agent.
-        w.set_agent_setting("scheduler", scheduler_block())
-        w.start()
-        asked_ms = int(time.time() * 1000)
-        code, status, _ = w.run_cli("status", "--json")
-        _, live = w.control("GET", "/v1/status")
-        answered_ms = int(time.time() * 1000)
-        fixed = _doctor(w)
-        typo_diags = [d for d in typo["data"].get("diagnostics") or [] if isinstance(d, dict)]
-        named = [d for d in typo_diags if d.get("code") == "scheduler_settings_invalid"]
-        typo_scheduler = data_of(typo_status).get("scheduler")
-        data = data_of(status)
-        counts = data.get("diagnostics") if isinstance(data.get("diagnostics"), dict) else {}
-        shown = data.get("scheduler")
-        running = live.get("scheduler") if isinstance(live, dict) else None
-        # The daemon works out whether they are on when it answers: either moment's answer holds.
-        want = [expected(asked_ms), expected(answered_ms)]
-        fixed_diags = [d for d in fixed["data"].get("diagnostics") or [] if isinstance(d, dict)]
-        loud = [d.get("code") for d in fixed_diags if d.get("severity") in ("warning", "error")]
-        summary = fixed["data"].get("summary")
-        summary = summary if isinstance(summary, dict) else {}
-        r.metrics.update({
-            "typo_diagnostics": [d.get("code") for d in typo_diags],
-            "typo_scheduler": typo_scheduler,
-            "scheduler_shown": shown,
-            "scheduler_running": running,
-            "doctor_diagnostics": [d.get("code") for d in fixed_diags],
-            "doctor_seconds": [typo["seconds"], fixed["seconds"]],
-        })
-        # Without this the last check would pass without having tested anything.
-        warning = named[0] if len(named) == 1 else {}
-        message = str(warning.get("message", ""))
-        # The agent is not running yet, so doctor's iMessage line is red and it exits with findings.
-        caught = typo["exit"] == DOCTOR_FINDINGS_EXIT and warning.get("severity") == "warning" \
-            and warning.get("actor") == "agent-runnable" and "startHour" in message \
-            and "24" in message and typo_scheduler == {"quiet_hours": None}
-        r.check("doctor_names_the_typo", caught,
-                "with `startHour: 24`, doctor --json named an agent-runnable "
-                "`scheduler_settings_invalid` warning, and status --json showed quiet hours off"
-                if caught
-                else f"with `startHour: 24`, doctor --json exited {typo['exit']} with diagnostics "
-                     f"{json.dumps(typo_diags)[:400]}; status --json showed scheduler "
-                     f"{json.dumps(typo_scheduler)}")
-        quiet = shown.get("quiet_hours") if isinstance(shown, dict) else None
-        quiet = quiet if isinstance(quiet, dict) else {}
-        ends = quiet.get("ends_at_ms")
-        until = time.strftime("%H:%M UTC", time.gmtime(ends / 1000)) \
-            if isinstance(ends, int) else None
-        live_view = code == 0 and isinstance(status, dict) and status.get("ok") is True \
-            and data.get("daemon_running") is True and shown in want and running in want \
-            and is_count(counts.get("warning"), 0)
-        r.check("status_shows_quiet_hours_live", live_view,
-                f"status --json shows the running daemon's settings, as its control API does: "
-                f"quiet hours {QUIET_START_HOUR:02}:00 to {QUIET_END_HOUR:02}:00 UTC "
-                f"({'on now, until ' + str(until) if quiet.get('active') else 'off now'}), "
-                "with no warnings"
-                if live_view
-                else f"status --json exited {code}, daemon_running "
-                     f"{data.get('daemon_running')!r}, {counts.get('warning')!r} warning(s), "
-                     f"scheduler {json.dumps(shown)}; the daemon's control API says "
-                     f"{json.dumps(running)}; expected {json.dumps(want[0])}")
-        clean = fixed["exit"] == 0 and fixed["data"].get("ok") is True and not loud \
-            and is_count(summary.get("warning"), 0) and is_count(summary.get("error"), 0)
-        r.check("doctor_clean_once_fixed", clean,
-                "doctor --json exited 0, ok, with no warnings or errors" if clean
-                else f"doctor --json exited {fixed['exit']}, ok {fixed['data'].get('ok')!r}, "
-                     f"with warnings and errors {loud} (summary {json.dumps(summary)})")
-    return r
-
-
 def scenario_o(ctx: Context) -> ScenarioResult:
     r = ScenarioResult("O", TITLES["O"])
     ask = "Please add oat milk to the shopping list."
@@ -4699,7 +4586,6 @@ SCENARIOS: Dict[str, Callable[[Context], ScenarioResult]] = {
     "K": scenario_k,
     "L": scenario_l,
     "M": scenario_m,
-    "N": scenario_n,
     "O": scenario_o,
     "P": scenario_p,
     "R": scenario_r,
@@ -4724,7 +4610,6 @@ TITLES = {
     "K": "The doctor counts work in flight, then finds nothing left to repair",
     "L": "Edits to the psyche and hooks reach the next turn without a restart",
     "M": "A Markdown reply reads cleanly on a phone, and a tapback wakes no reply",
-    "N": "Quiet hours set in agent.json show live in status, and a typo in them is named",
     "O": "A rate limit, then a stream cut mid-tool-call, never run a partial call or lose the answer",
     "P": "An MCP server that crashes after a call is restarted by the next one, in the same ouro-v2",
     "R": "doctor --fix previews, then makes, exactly the repairs a restored bundle needs",

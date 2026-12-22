@@ -86,7 +86,7 @@ describe("approval cards go to the primary agent over A2A first", () => {
 
     await effects.sendCard({ idempotencyKey: "approval:restart-1:prompt", chatId: "42", text: "Restart calibre-web?", buttons })
     expect(slugger.heard).toHaveLength(1)
-    expect(slugger.heard[0]).toContain("urgency: now")
+    expect(slugger.heard[0]).toContain("critical: yes")
     expect(slugger.heard[0]).toContain("Restart calibre-web?\n\nOptions: Approve, Deny. The buttons are on the card in the Butler's Telegram chat.")
     expect(slugger.heard[0]).toMatch(/dedupe key: butler-approval-c4d7bee81059802e-prompt$/u)
     expect(slugger.heard[0]).not.toContain("restart-1")
@@ -120,7 +120,7 @@ describe("approval cards go to the primary agent over A2A first", () => {
 
     await pollOptions.onUnknownMessage!({ updateId: 11, messageId: 22, botId: "777", userId: "888", chatId: "888", text: "hi", displayLabel: "Sam", hasAttachments: false, attachments: [] })
     expect(slugger.heard).toHaveLength(1)
-    expect(slugger.heard[0]).toContain("urgency: now")
+    expect(slugger.heard[0]).toContain("critical: yes")
     expect(slugger.heard[0]).toContain("Options: Allow, Deny, Block. The buttons are on the card in the Butler's Telegram chat.")
     expect(slugger.heard[0]).toMatch(/dedupe key: butler-owner-card-/u)
     const [card] = telegram.cards().filter((body) => body.chat_id === "42")

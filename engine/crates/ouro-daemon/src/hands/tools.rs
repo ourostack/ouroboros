@@ -325,26 +325,12 @@ impl DaemonTools {
                 person.name
             ));
         }
-        let quiet = match &input["quiet_hours"] {
-            Value::Null => None,
-            q => Some((
-                q["start"]
-                    .as_u64()
-                    .and_then(|h| u8::try_from(h).ok())
-                    .unwrap_or(99),
-                q["end"]
-                    .as_u64()
-                    .and_then(|h| u8::try_from(h).ok())
-                    .unwrap_or(99),
-            )),
-        };
         let out = crate::local_time::set_zone(
             &self.bundle_root,
             &person.id,
             &person.name,
             required_str(input, "time_zone")?,
             input["source"].as_str().unwrap_or("agent"),
-            quiet,
             self.clock.now_ms(),
         )?;
         Ok(out.to_string())
@@ -1152,15 +1138,14 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "set_time_zone",
-                "Set where someone is in time, so every session shows their local time and quiet hours and schedules in their time. Set it as soon as you can tell, from when they write, their locale or what they say (\"off to bed\", \"just landed in Tokyo\"); don't wait to be told. Your own judgement holds until they or their device say otherwise. Returns their local time now.",
+                "Set where someone is in time, so every session shows their local time and schedules in their time. Set it as soon as you can tell, from when they write, their locale or what they say (\"off to bed\", \"just landed in Tokyo\"); don't wait to be told. Your own judgement holds until they or their device say otherwise. Returns their local time now.",
                 json!({
                     "type": "object",
                     "required": ["time_zone"],
                     "properties": {
                         "friend_id": {"type": "string", "description": "Whose zone; by default the person in this 1:1 chat."},
                         "time_zone": {"type": "string", "description": "IANA zone, like `America/Los_Angeles` or `Europe/London`."},
-                        "source": {"type": "string", "enum": ["agent", "person", "sense"], "description": "`agent` (default): your judgement. `person`: they told you. `sense`: their device reported it."},
-                        "quiet_hours": {"type": "object", "properties": {"start": {"type": "integer"}, "end": {"type": "integer"}}, "description": "Their quiet hours in their local time, like {\"start\": 22, \"end\": 7}; reminders that can wait hold until they end."}
+                        "source": {"type": "string", "enum": ["agent", "person", "sense"], "description": "`agent` (default): your judgement. `person`: they told you. `sense`: their device reported it."}
                     }
                 }),
             )

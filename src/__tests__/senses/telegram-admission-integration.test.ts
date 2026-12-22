@@ -176,8 +176,8 @@ describe("Telegram admission integration", () => {
     await pollOptions.onUnknownMessage!({ updateId: 11, messageId: 22, botId: "777", userId: "888", chatId: "888", text: "hi", displayLabel: "Sam", hasAttachments: false, attachments: [] })
     // The acknowledgement to the newcomer is not the owner's, so it never goes to the primary agent.
     expect(ownerRoute).toHaveBeenCalledTimes(1)
-    const [item] = ownerRoute.mock.calls[0] as unknown as [{ key: string; urgency: string; text: string; dedupeKey: string }]
-    expect(item).toMatchObject({ key: expect.stringMatching(/^owner-card:/u), urgency: "now", dedupeKey: expect.stringMatching(/^butler-owner-card-/u) })
+    const [item] = ownerRoute.mock.calls[0] as unknown as [{ key: string; critical: boolean; text: string; dedupeKey: string }]
+    expect(item).toMatchObject({ key: expect.stringMatching(/^owner-card:/u), critical: true, dedupeKey: expect.stringMatching(/^butler-owner-card-/u) })
     expect(item.text).toContain("Options: Allow, Deny, Block. The buttons are on the card in the Butler's Telegram chat.")
     const card = requests[1]!.body
     expect(card.chat_id).toBe("42")

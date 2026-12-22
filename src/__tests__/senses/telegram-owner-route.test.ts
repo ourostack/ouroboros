@@ -19,7 +19,6 @@ import {
   ownerRouteForAgent,
   ownerRouteItem,
   ownerRouteRetry,
-  ownerRouteUrgency,
 } from "../../senses/telegram-owner-route"
 
 const SLUGGER_DID = "did:key:z6MkppLXDVabJRdmx5bFg1W8SKxMLwbccrxW8Y5PhYmKkGKt"
@@ -42,13 +41,6 @@ describe("senses.telegram.ownerNoticesTo in agent.json", () => {
 })
 
 describe("what Slugger is told", () => {
-  it("rates a critical notice now, a house-sweep digest batch, and the rest today", () => {
-    expect(ownerRouteUrgency("owner-notice:failure-fixed:1", true)).toBe("now")
-    expect(ownerRouteUrgency("owner-notice:house-sweep:scheduled:2026-11-22:ab", false)).toBe("batch")
-    expect(ownerRouteUrgency("external-event:[\"sanctuary-health\",\"container:plex\",1]", false)).toBe("today")
-    expect(ownerRouteUrgency("proactive:1", false)).toBe("today")
-  })
-
   it("keeps one dedupe key per condition, so a re-fire updates Slugger's item", () => {
     expect(ownerRouteDedupeKey("external-event:[\"sanctuary-health\",\"container:plex\",3]", "x")).toBe("butler-sanctuary-health-container-plex")
     expect(ownerRouteDedupeKey("external-event:[\"sanctuary-health\",\"container:plex\",4]", "y")).toBe("butler-sanctuary-health-container-plex")
@@ -66,17 +58,17 @@ describe("what Slugger is told", () => {
 
   it("writes the message in Slugger's intake format", () => {
     const item = ownerRouteItem("owner-notice:failure-fixed:7", "Plex is back up.\nIt restarted twice.", false)
-    expect(item).toEqual({ key: "owner-notice:failure-fixed:7", text: "Plex is back up.\nIt restarted twice.", urgency: "today", dedupeKey: "butler-failure-fixed-7" })
+    expect(item).toEqual({ key: "owner-notice:failure-fixed:7", text: "Plex is back up.\nIt restarted twice.", critical: false, dedupeKey: "butler-failure-fixed-7" })
     expect(formatOwnerRouteMessage(item)).toBe([
       "from: the Butler (sanctuary, Ari's house server)",
-      "urgency: today",
       "ask: Plex is back up.",
       "why only Ari: it is about his house, and the Butler reports to him",
       "steps: Plex is back up.\nIt restarted twice.",
       "deadline: none",
       "dedupe key: butler-failure-fixed-7",
     ].join("\n"))
-    expect(formatOwnerRouteMessage({ ...item, text: `${"a".repeat(300)}` }).split("\n")[2]).toBe(`ask: ${"a".repeat(199)}…`)
+    expect(formatOwnerRouteMessage({ ...item, critical: true }).split("\n")[1]).toBe("critical: yes")
+    expect(formatOwnerRouteMessage({ ...item, text: `${"a".repeat(300)}` }).split("\n")[1]).toBe(`ask: ${"a".repeat(199)}…`)
   })
 
   it("says plainly when it falls back to Telegram", () => {

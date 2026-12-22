@@ -161,52 +161,18 @@ impl ArcStore {
         before_key: Option<&str>,
         matches: impl Fn(&str, &str, Option<&str>) -> bool,
     ) -> Result<Option<u64>> {
-        Ok(self
-            .messages_from(friend_id, before_key, 0, Some(1), matches)?
-            .first()
-            .copied())
-    }
-
-    /// When this person wrote since `since_ms`, newest first, as [`Self::previous_message_ms`]
-    /// counts messages. Reads the journal back only to `since_ms`.
-    pub fn messages_since(
-        &self,
-        friend_id: &str,
-        since_ms: u64,
-        matches: impl Fn(&str, &str, Option<&str>) -> bool,
-    ) -> Result<Vec<u64>> {
-        self.messages_from(friend_id, None, since_ms, None, matches)
-    }
-
-    /// Up to `most` of this person's messages before `before_key` and since `since_ms`, newest
-    /// first.
-    fn messages_from(
-        &self,
-        friend_id: &str,
-        before_key: Option<&str>,
-        since_ms: u64,
-        most: Option<usize>,
-        matches: impl Fn(&str, &str, Option<&str>) -> bool,
-    ) -> Result<Vec<u64>> {
         self.transaction(|tx| {
             let mut stmt = tx.conn().prepare(PREVIOUS_MESSAGE_SQL)?;
             let mut rows = stmt.query(params![before_key, friend_id])?;
-            let mut times = Vec::new();
-            while let Some(row) = rows.next()?
-                && most.is_none_or(|most| times.len() < most)
-            {
-                let at = u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0);
-                if at < since_ms {
-                    break;
-                }
+            while let Some(row) = rows.next()? {
                 let tagged = row.get::<_, Option<String>>(2)?.is_some();
                 let sender = row.get::<_, Option<String>>(3)?.unwrap_or_default();
                 let tenant = row.get::<_, Option<String>>(4)?;
                 if tagged || matches(&row.get::<_, String>(1)?, &sender, tenant.as_deref()) {
-                    times.push(at);
+                    return Ok(u64::try_from(row.get::<_, i64>(0)?).ok());
                 }
             }
-            Ok(times)
+            Ok(None)
         })
     }
 

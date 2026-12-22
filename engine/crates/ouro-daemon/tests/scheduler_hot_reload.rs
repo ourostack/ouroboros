@@ -3,11 +3,9 @@
 //! The background scheduler picks up bundle edits on its own, with no chat turn between: each
 //! tick reloads the bundle before it chooses what to run. A habit paused in `habits/<id>.md`
 //! doesn't run at the next tick, a habit whose file is removed is retired from `ouro.db` and never
-//! runs again, and a habit the agent saved itself, with no file behind it, is left alone. A
-//! scheduler started from `agent.json`'s `scheduler` block follows edits to it, and `GET
-//! /v1/status` shows what the running scheduler uses.
+//! runs again, and a habit the agent saved itself, with no file behind it, is left alone.
 
-use ouro_arc::{KIND_HABITS, ScheduledTask, extract_habit_status, parse_iso8601_utc_ms};
+use ouro_arc::{KIND_HABITS, extract_habit_status, parse_iso8601_utc_ms};
 use ouro_core::telemetry::TelemetryEvent;
 use ouro_core::{
     CancelToken, Clock, ManualClock, ModelError, ModelExecutor, ModelRequest, ModelStream, Role,
@@ -34,26 +32,23 @@ fn write_file(root: &Path, rel: &str, text: &str) {
     std::fs::write(path, text).unwrap();
 }
 
-/// `agent.json` for a synthetic-model agent, with `scheduler` set to `block` when there is one.
-fn agent_json(block: Option<Value>) -> String {
-    let mut cfg = json!({
+/// `agent.json` for a synthetic-model agent.
+fn agent_json() -> String {
+    json!({
         "name": "steady",
         "outward": {"provider": "synthetic", "model": "synthetic-outward"},
         "inner": {"provider": "synthetic", "model": "synthetic-inner"},
         "senses": {"cli": {"enabled": true}},
-    });
-    if let Some(block) = block {
-        cfg["scheduler"] = block;
-    }
-    cfg.to_string()
+    })
+    .to_string()
 }
 
-/// A bundle whose `agent.json` sets `scheduler` to `block`. Sam Rivera, family, writes from an
-/// iMessage handle.
-fn make_bundle(dir: &Path, block: Option<Value>) -> PathBuf {
+/// A bundle in which Sam Rivera, family, writes from an iMessage
+/// handle.
+fn make_bundle(dir: &Path) -> PathBuf {
     let root = dir.join("steady.ouro");
     write_file(&root, ".gitignore", "state/\n");
-    write_file(&root, "agent.json", &agent_json(block));
+    write_file(&root, "agent.json", &agent_json());
     write_file(&root, "psyche/SOUL.md", "Keep the owner's promises.");
     write_file(
         &root,
@@ -74,11 +69,6 @@ fn habit(status: &str, cadence: &str, body: &str) -> String {
     format!(
         "---\ncadence: {cadence}\nstatus: {status}\nlastRun: 2026-12-10T08:00:00Z\n---\n{body}\n"
     )
-}
-
-/// Quiet from 22:00 to 07:00 at UTC-8.
-fn quiet_block() -> Value {
-    json!({"quietHours": {"startHour": 22, "endHour": 7, "utcOffsetMinutes": -480}})
 }
 
 fn open(root: &Path, now_ms: u64) -> (Arc<ManualClock>, Arc<Daemon>) {
@@ -149,20 +139,12 @@ impl ModelExecutor for Recorder {
     }
 }
 
-/// The scheduler `ControlServer` starts for `daemon`: the one its `agent.json` sets.
+/// The scheduler `ControlServer` starts for `daemon`.
 fn scheduler_for(daemon: &Arc<Daemon>, model: &Arc<Recorder>) -> BackgroundScheduler {
-    scheduler_with(daemon, model, SchedulerConfig::from_bundle(daemon.bundle()))
-}
-
-fn scheduler_with(
-    daemon: &Arc<Daemon>,
-    model: &Arc<Recorder>,
-    config: SchedulerConfig,
-) -> BackgroundScheduler {
     BackgroundScheduler::new(
         Arc::clone(daemon),
         Arc::clone(model) as Arc<dyn ModelExecutor>,
-        config,
+        SchedulerConfig::default(),
     )
 }
 
@@ -189,44 +171,10 @@ fn stored_habit(daemon: &Daemon, id: &str) -> Option<Value> {
         .map(|r| r.body)
 }
 
-/// A recurring task due at `next_run_ms`, as the scheduler stores it: it runs daily at 07:00 UTC
-/// and can wait out quiet hours.
-fn recurring_task(id: &str, next_run_ms: u64) -> ScheduledTask {
-    ScheduledTask {
-        id: id.into(),
-        title: id.into(),
-        prompt: format!("Run {id}."),
-        schedule: "0 7 * * *".into(),
-        next_run_ms: Some(next_run_ms),
-        last_run_ms: None,
-        enabled: true,
-        one_shot: false,
-        target_sense: None,
-        target_conversation_id: None,
-        created_by_session: None,
-        status: "active".into(),
-        claim_token: None,
-        claimed_at_ms: None,
-        created_at_ms: Some(next_run_ms),
-        trust: Some("family".into()),
-    }
-}
-
-fn next_run(daemon: &Daemon, id: &str) -> Option<u64> {
-    daemon
-        .arc_store()
-        .unwrap()
-        .get_scheduled_task(id)
-        .unwrap()
-        .unwrap()
-        .body
-        .next_run_ms
-}
-
 #[test]
 fn a_habit_paused_on_disk_does_not_run_at_the_next_tick_with_no_turn_between() {
     let dir = tempfile::tempdir().unwrap();
-    let root = make_bundle(dir.path(), None);
+    let root = make_bundle(dir.path());
     write_file(
         &root,
         "habits/heartbeat.md",
@@ -272,7 +220,7 @@ fn a_habit_paused_on_disk_does_not_run_at_the_next_tick_with_no_turn_between() {
 #[test]
 fn a_habit_deleted_on_disk_is_retired_at_the_next_tick_and_never_runs_again() {
     let dir = tempfile::tempdir().unwrap();
-    let root = make_bundle(dir.path(), None);
+    let root = make_bundle(dir.path());
     write_file(
         &root,
         "habits/heartbeat.md",
@@ -357,7 +305,7 @@ fn a_habit_deleted_on_disk_is_retired_at_the_next_tick_and_never_runs_again() {
 #[test]
 fn a_habit_file_that_stops_defining_a_habit_is_retired_until_it_does_again() {
     let dir = tempfile::tempdir().unwrap();
-    let root = make_bundle(dir.path(), None);
+    let root = make_bundle(dir.path());
     write_file(&root, "habits/standup.md", &habit("active", "30m", STANDUP));
     let (clock, daemon) = open(&root, at("2026-12-10T08:30:00Z"));
     let model = Recorder::new();
@@ -382,7 +330,7 @@ fn a_habit_file_that_stops_defining_a_habit_is_retired_until_it_does_again() {
 #[test]
 fn a_habit_edited_on_disk_runs_as_edited_at_the_next_tick() {
     let dir = tempfile::tempdir().unwrap();
-    let root = make_bundle(dir.path(), None);
+    let root = make_bundle(dir.path());
     write_file(
         &root,
         "habits/heartbeat.md",
@@ -408,7 +356,7 @@ fn a_habit_edited_on_disk_runs_as_edited_at_the_next_tick() {
 #[test]
 fn a_habit_paused_while_an_earlier_run_in_the_same_tick_takes_its_time_does_not_run() {
     let dir = tempfile::tempdir().unwrap();
-    let root = make_bundle(dir.path(), None);
+    let root = make_bundle(dir.path());
     write_file(
         &root,
         "habits/heartbeat.md",
@@ -443,7 +391,7 @@ fn a_habit_paused_while_an_earlier_run_in_the_same_tick_takes_its_time_does_not_
 #[test]
 fn a_habit_file_deleted_while_the_daemon_was_stopped_is_retired_as_it_starts() {
     let dir = tempfile::tempdir().unwrap();
-    let root = make_bundle(dir.path(), None);
+    let root = make_bundle(dir.path());
     write_file(
         &root,
         "habits/heartbeat.md",
@@ -466,96 +414,9 @@ fn a_habit_file_deleted_while_the_daemon_was_stopped_is_retired_as_it_starts() {
 }
 
 #[test]
-fn quiet_hours_added_to_agent_json_hold_a_due_task_at_the_next_tick_and_status_shows_them() {
-    // 23:00 on the 10th at UTC-8, quiet until 07:00 there: 15:00 UTC.
-    let night = at("2026-12-11T07:00:00Z");
-    let morning = at("2026-12-11T15:00:00Z");
-    let dir = tempfile::tempdir().unwrap();
-    let root = make_bundle(dir.path(), None);
-    let (_, daemon) = open(&root, night);
-    let store = daemon.arc_store().unwrap();
-    store
-        .create_scheduled_task(&recurring_task("digest", night))
-        .unwrap();
-    let model = Recorder::new();
-    let config = SchedulerConfig::from_bundle(daemon.bundle());
-    // The copy `ControlServer` keeps for `GET /v1/status`.
-    let shown = config.clone();
-    assert_eq!(shown.status_json(night)["quiet_hours"], Value::Null);
-    let scheduler = scheduler_with(&daemon, &model, config);
-
-    // The owner adds quiet hours to agent.json. No restart, no chat turn.
-    write_file(&root, "agent.json", &agent_json(Some(quiet_block())));
-    let report = scheduler.tick();
-    assert!(report.tasks_ran.is_empty(), "{report:?}");
-    assert_eq!(report.deferred_quiet_hours, 1, "{report:?}");
-    assert_eq!(next_run(&daemon, "digest"), Some(morning));
-    assert_eq!(model.count(), 0);
-    assert_eq!(
-        shown.status_json(night)["quiet_hours"],
-        json!({
-            "start_hour": 22,
-            "end_hour": 7,
-            "utc_offset_minutes": -480,
-            "active": true,
-            "ends_at_ms": morning,
-        })
-    );
-    let reloaded = events(&daemon, "scheduler", "settings_reloaded");
-    assert_eq!(reloaded.len(), 1, "{reloaded:?}");
-
-    // Taken out again, a task due now runs at its time.
-    write_file(&root, "agent.json", &agent_json(None));
-    store
-        .create_scheduled_task(&recurring_task("inbox", night))
-        .unwrap();
-    let report = scheduler.tick();
-    assert_eq!(report.tasks_ran, ["inbox"], "{report:?}");
-    assert_eq!(report.deferred_quiet_hours, 0, "{report:?}");
-    assert_eq!(shown.status_json(night)["quiet_hours"], Value::Null);
-    assert_eq!(events(&daemon, "scheduler", "settings_reloaded").len(), 2);
-}
-
-#[test]
-fn a_scheduler_given_its_own_settings_keeps_them_whatever_agent_json_says() {
-    let night = at("2026-12-11T07:00:00Z");
-    let dir = tempfile::tempdir().unwrap();
-    let root = make_bundle(dir.path(), Some(quiet_block()));
-    let (_, daemon) = open(&root, night);
-    let store = daemon.arc_store().unwrap();
-    store
-        .create_scheduled_task(&recurring_task("digest", night))
-        .unwrap();
-    let model = Recorder::new();
-    let config = SchedulerConfig::default();
-    let shown = config.clone();
-    let scheduler = scheduler_with(&daemon, &model, config);
-
-    // The host set no quiet hours, so the digest runs at its time.
-    let report = scheduler.tick();
-    assert_eq!(report.tasks_ran, ["digest"], "{report:?}");
-    assert_eq!(report.deferred_quiet_hours, 0, "{report:?}");
-
-    // An edit to agent.json changes nothing either.
-    write_file(
-        &root,
-        "agent.json",
-        &agent_json(Some(json!({
-            "quietHours": {"startHour": 21, "endHour": 8, "utcOffsetMinutes": -480},
-        }))),
-    );
-    store
-        .create_scheduled_task(&recurring_task("inbox", night))
-        .unwrap();
-    assert_eq!(scheduler.tick().tasks_ran, ["inbox"]);
-    assert_eq!(shown.status_json(night)["quiet_hours"], Value::Null);
-    assert!(events(&daemon, "scheduler", "settings_reloaded").is_empty());
-}
-
-#[test]
 fn every_agent_reviews_its_surfaces_weekly_unless_its_bundle_says_otherwise() {
     let dir = tempfile::tempdir().unwrap();
-    let root = make_bundle(dir.path(), None);
+    let root = make_bundle(dir.path());
     let (_clock, daemon) = open(&root, at("2026-12-20T12:00:00Z"));
     let review = stored_habit(&daemon, "ax-review").expect("a built-in AX review habit");
     assert_eq!(review["cadence"], "weekly");
