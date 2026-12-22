@@ -327,7 +327,7 @@ fn a_keyed_call_tells_the_server_its_key() {
     let (client, seen, tx, _init) = manual_server(vec![], Arc::new(DefaultHandler));
     let calling = std::thread::spawn(move || {
         client
-            .call_tool_keyed("book", json!({"for": 2}), Some("k1"))
+            .call_tool_keyed("book", json!({"for": 2}), Some("k1"), None)
             .unwrap();
     });
     let asked = next_non_notification(&seen);
@@ -339,4 +339,43 @@ fn a_keyed_call_tells_the_server_its_key() {
     tx.send(json!({"jsonrpc": "2.0", "id": asked["id"], "result": {"content": []}}))
         .unwrap();
     calling.join().unwrap();
+}
+
+#[test]
+fn a_call_names_its_limit_once_and_grows_only_with_its_own_progress() {
+    let (client, seen, tx, _init) = manual_server(vec![], Arc::new(DefaultHandler));
+    let turn = CancelToken::new();
+    let caller = turn.clone();
+    let calling = std::thread::spawn(move || {
+        client
+            .call_tool_cancellable("build", json!({}), &caller)
+            .unwrap();
+        client
+    });
+    let asked = next_non_notification(&seen);
+    let token = asked["params"]["_meta"]["progressToken"].clone();
+    let started = turn.progress();
+    assert_eq!(started.limit, ClientOptions::default().request_timeout);
+    let progress = |token: Value| {
+        let params = json!({"progressToken": token, "progress": 1});
+        tx.send(json!({"jsonrpc": "2.0", "method": "notifications/progress", "params": params}))
+            .unwrap();
+    };
+    progress(json!(9_999));
+    progress(token.clone());
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while turn.beats() == started.beats && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let after = turn.progress();
+    assert_eq!(
+        after.beats,
+        started.beats + 1,
+        "another call's is not this turn's"
+    );
+    assert_eq!((after.call, after.limit), (started.call, started.limit));
+    tx.send(json!({"jsonrpc": "2.0", "id": asked["id"], "result": {"content": []}}))
+        .unwrap();
+    let _client = calling.join().unwrap();
+    assert_eq!(turn.progress().call, 0, "the call is over");
 }

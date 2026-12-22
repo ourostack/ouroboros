@@ -83,7 +83,11 @@ struct ServerState {
     protocol_version: String,
 }
 
-type Pending = Sender<std::result::Result<Value, RpcError>>;
+struct Pending {
+    answer: Sender<std::result::Result<Value, RpcError>>,
+    /// The turn that waits for it, which gets on when the server says the request does.
+    turn: Option<CancelToken>,
+}
 
 struct Inner {
     transport: Box<dyn Transport>,
@@ -210,7 +214,7 @@ impl Client {
     }
 
     pub fn call_tool(&self, name: &str, arguments: Value) -> Result<ToolResult> {
-        self.call_tool_with(name, arguments, None, None)
+        self.call_tool_keyed(name, arguments, None, None)
     }
 
     pub fn call_tool_cancellable(
@@ -219,21 +223,13 @@ impl Client {
         arguments: Value,
         cancel: &CancelToken,
     ) -> Result<ToolResult> {
-        self.call_tool_with(name, arguments, None, Some(cancel))
+        self.call_tool_keyed(name, arguments, None, Some(cancel))
     }
 
     /// [`Self::call_tool`] with a key that is the same when the same action is asked for again,
-    /// so a server that keeps track can do it once.
+    /// so a server that keeps track can do it once. `cancel` is the turn's: the call stops with
+    /// it, and what the server says of its progress counts as the turn's.
     pub fn call_tool_keyed(
-        &self,
-        name: &str,
-        arguments: Value,
-        key: Option<&str>,
-    ) -> Result<ToolResult> {
-        self.call_tool_with(name, arguments, key, None)
-    }
-
-    fn call_tool_with(
         &self,
         name: &str,
         arguments: Value,
@@ -353,8 +349,8 @@ impl Inner {
         match classify(value) {
             Ok(Incoming::Response { id, outcome }) => {
                 let waiter = id.as_u64().and_then(|n| lock(&self.pending).remove(&n));
-                if let Some(tx) = waiter {
-                    let _ = tx.send(outcome);
+                if let Some(waiter) = waiter {
+                    let _ = waiter.answer.send(outcome);
                 }
             }
             Ok(Incoming::Request { id, method, params }) => {
@@ -420,6 +416,11 @@ impl Inner {
             let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
             self.emit(ClientEvent::ResourceUpdated(uri.to_string()));
         } else if method == "notifications/progress" {
+            let id = params.get("progressToken").and_then(Value::as_u64);
+            let pending = lock(&self.pending);
+            let turn = id.and_then(|id| pending.get(&id)?.turn.as_ref());
+            turn.inspect(|turn| turn.beat());
+            drop(pending);
             self.emit(ClientEvent::Progress(params.clone()));
         } else if method == "notifications/message" {
             self.emit(ClientEvent::Log(params.clone()));
@@ -525,9 +526,16 @@ impl Inner {
             return Err(McpError::Closed);
         }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let (tx, rx) = channel();
-        lock(&self.pending).insert(id, tx);
-        if let Err(e) = self.transport.send(&request(id, method, params.clone())) {
+        let (answer, rx) = channel();
+        let turn = cancel.cloned();
+        lock(&self.pending).insert(id, Pending { answer, turn });
+        let mut params = params.clone();
+        // From here on the turn may be silent for as long as the request may take, and no longer.
+        let _within = cancel.map(|turn| {
+            params["_meta"]["progressToken"] = json!(id);
+            turn.within(self.options.request_timeout)
+        });
+        if let Err(e) = self.transport.send(&request(id, method, params)) {
             lock(&self.pending).remove(&id);
             return Err(e);
         }
