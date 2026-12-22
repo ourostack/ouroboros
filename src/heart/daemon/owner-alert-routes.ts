@@ -123,7 +123,7 @@ export function createOwnerAlertTelegramSender(agent: string, deps: OwnerAlertRo
   const d = withDefaults(deps)
   return async (message: OwnerAlertMessage) => {
     const outcome = await d.sendTelegram(agent, { noticeId: message.noticeId, text: message.text, signal: AbortSignal.timeout(SEND_TIMEOUT_MS), nowOrNever: true })
-    // Quiet hours, a handoff, or an owner route (which may relay over the channel that is down): dropped, not held, so the
+    // The daily cap, a handoff, or an owner route (which may relay over the channel that is down): dropped, not held, so the
     // owner never gets a stale copy later; the next route carries it.
     if (outcome !== "sent") throw new Error("Telegram couldn't send the notice to the owner's chat now")
   }

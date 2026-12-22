@@ -39,8 +39,8 @@ use ouro_daemon::nerves::surface_usage::{
 };
 use ouro_daemon::{
     ControlClient, ControlConfig, ControlServer, Daemon, DaemonError, SYNTHETIC_PROVIDER,
-    SchedulerConfig, SenseSocketServer, SyntheticModel, TurnRequest, build_sense_host,
-    default_sense_socket_path, nerves::imessage_health, read_descriptor, remove_descriptor,
+    SenseSocketServer, SyntheticModel, TurnRequest, build_sense_host, default_sense_socket_path,
+    nerves::imessage_health, read_descriptor, remove_descriptor,
 };
 use ouro_mind::LaneName;
 use serde_json::{Value, json};
@@ -1655,34 +1655,6 @@ fn turn_outcome(action: &str, root: &Path, session: &str, r: &Value) -> OutcomeB
 
 pub type Stdout = Option<Box<dyn Write + Send>>;
 
-/// The `status` line for the scheduler's settings (`scheduler` in the status JSON), or `None`
-/// while quiet hours are off.
-fn scheduler_line(scheduler: &Value) -> Option<String> {
-    let quiet = scheduler.get("quiet_hours").filter(|q| q.is_object())?;
-    let hour = |key: &str| quiet[key].as_u64().unwrap_or_default();
-    let now = if quiet["active"] == json!(true) {
-        ", quiet now"
-    } else {
-        ""
-    };
-    Some(format!(
-        "quiet hours {:02}:00 to {:02}:00 ({}){now}",
-        hour("start_hour"),
-        hour("end_hour"),
-        utc_offset_label(quiet["utc_offset_minutes"].as_i64().unwrap_or_default())
-    ))
-}
-
-/// `UTC`, or the offset from it as `UTC-08:00` or `UTC+05:30`.
-fn utc_offset_label(minutes: i64) -> String {
-    if minutes == 0 {
-        return "UTC".into();
-    }
-    let sign = if minutes < 0 { '-' } else { '+' };
-    let minutes = minutes.unsigned_abs();
-    format!("UTC{sign}{:02}:{:02}", minutes / 60, minutes % 60)
-}
-
 enum ExecResult {
     Help {
         text: String,
@@ -3177,14 +3149,6 @@ fn execute(
                                 obj.entry("sense_socket".to_string())
                                     .or_insert_with(|| json!(sock));
                             }
-                        } else {
-                            // A running daemon reports the settings its scheduler started with;
-                            // without one, these are what agent.json sets for the next `up`.
-                            let scheduler = SchedulerConfig::from_bundle(daemon.bundle());
-                            obj.insert(
-                                "scheduler".into(),
-                                scheduler.status_json(daemon.clock().now_ms()),
-                            );
                         }
                     }
                     let ready = data["ready"] == json!(true);
@@ -3234,10 +3198,6 @@ fn execute(
                         }
                     ));
                     lines.push(format!("  senses: {}", chat::senses_line(&data)));
-                    // Only while quiet hours are on.
-                    if let Some(line) = scheduler_line(&data["scheduler"]) {
-                        lines.push(format!("  scheduler: {line}"));
-                    }
                     // Quiet while healthy: the line appears only when there is work to repair.
                     if !healing.healthy() {
                         lines.push(format!(
@@ -4686,33 +4646,5 @@ mod tests {
         let resume = "ouro-v2 approvals --bundle /agents/aria.ouro --session orca-worker --checkpoint cp1 --digest d1 --json";
         assert_eq!(paused.next[0].command, resume);
         assert_eq!(paused.human.unwrap().resume.command, resume);
-    }
-
-    #[test]
-    fn the_scheduler_line_shows_only_what_is_on_in_the_owners_terms() {
-        let quiet = |offset: i64, active: bool| {
-            json!({"start_hour": 22, "end_hour": 7, "utc_offset_minutes": offset,
-                   "active": active, "ends_at_ms": if active { json!(1) } else { Value::Null }})
-        };
-        // Off, or a daemon too old to say: no line.
-        let off = json!({"quiet_hours": null});
-        assert_eq!(scheduler_line(&off), None);
-        assert_eq!(scheduler_line(&Value::Null), None);
-
-        assert_eq!(
-            scheduler_line(&json!({"quiet_hours": quiet(-480, false)})).as_deref(),
-            Some("quiet hours 22:00 to 07:00 (UTC-08:00)")
-        );
-        assert_eq!(
-            scheduler_line(&json!({"quiet_hours": quiet(330, true)})).as_deref(),
-            Some("quiet hours 22:00 to 07:00 (UTC+05:30), quiet now")
-        );
-        assert_eq!(
-            scheduler_line(&json!({"quiet_hours": quiet(0, true)})).as_deref(),
-            Some("quiet hours 22:00 to 07:00 (UTC), quiet now")
-        );
-        assert_eq!(utc_offset_label(-720), "UTC-12:00");
-        assert_eq!(utc_offset_label(840), "UTC+14:00");
-        assert_eq!(utc_offset_label(-30), "UTC-00:30");
     }
 }
