@@ -4,6 +4,7 @@
 
 pub mod inner;
 pub(crate) mod lessons;
+pub(crate) mod limits;
 pub mod now_board;
 pub(crate) mod peer_board;
 pub(crate) mod receipts;

@@ -37,8 +37,8 @@ const EXCHANGE: usize = 4;
 const PASSAGE: f64 = 0.45;
 
 /// What comes before the cards of the agent's own that a chat has worked with.
-const HERE: &str = "cards this chat has worked with, as they read now; if you told anyone something \
-                    else, tell them:";
+const HERE: &str = "cards named in this chat, as they read now; if you told anyone something else, \
+                    tell them:";
 
 /// What a card says of itself: its fields and its body.
 pub(super) struct Page {
@@ -500,14 +500,18 @@ impl Desk {
         })
     }
 
-    /// The cards this chat has worked with whose plan now reads differently from anything in
+    /// The cards named in this chat whose plan now reads differently from anything in
     /// `history`, each read again from its file: another session may just have changed it.
-    pub(crate) fn changed(&self, history: &[Message], redactor: &SecretRedactor) -> Option<String> {
+    pub(crate) fn changed<'a>(
+        &self,
+        history: impl IntoIterator<Item = &'a Message>,
+        redactor: &SecretRedactor,
+    ) -> Option<String> {
         // What the agent itself wrote and what the harness showed it. A card in a listing that a
         // tool returned is not one the chat has worked with.
         let mut named = String::new();
         let mut held = String::new();
-        for block in history.iter().flat_map(|m| &m.content) {
+        for block in history.into_iter().flat_map(|m| &m.content) {
             match block {
                 ContentBlock::Text { text, .. } => named.push_str(text),
                 ContentBlock::ToolUse { input, .. } => named.push_str(&input.to_string()),

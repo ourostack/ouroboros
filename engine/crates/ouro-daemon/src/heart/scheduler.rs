@@ -443,10 +443,18 @@ fn build_scheduled_task_prompt(
         ),
         None => String::new(),
     };
+    // The prompt is as old as this; what people said and what cards hold may have moved on.
+    let written = task.created_at_ms.map_or(String::new(), |at| {
+        format!(
+            "Prompt written at (UTC): {}. If a person or a card has said otherwise since, follow \
+             that; before asking someone for something it names, check what they last said on it.\n",
+            format_iso8601_utc(at)
+        )
+    });
     format!(
         "[Scheduled Task: {} (id: {})]\n\
          Triggered at (UTC): {}\n\
-         {monitor}{target_line}{recent_lines}\n\
+         {written}{monitor}{target_line}{recent_lines}\n\
          {}",
         task.title,
         task.id,
@@ -1609,6 +1617,8 @@ impl HabitRunner for LiveHabitRunner {
             whole: trust == Trust::Family,
             hours: self.bundle.agent.context.now_board_hours,
         };
+        let limits = crate::proprioception::limits::told(&view, "", now_ms, &self.redactor);
+        crate::push_line(&mut evidence, &limits.unwrap_or_default());
         for text in crate::proprioception::inner::shared_now(
             &view,
             (lane == LaneName::Inner).then_some(model.as_ref()),

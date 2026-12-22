@@ -224,6 +224,7 @@ fn an_exit_monitor_wakes_once_when_its_command_exits_and_spends_no_turn_while_wa
         "it exited with code 4",
         "the mac is up",
         "The monitor is finished",
+        "Prompt written at (UTC): 2026-12-21T17:00:01Z. If a person or a card has said otherwise since, follow that",
     ] {
         assert!(prompt.contains(part), "{part}: {prompt}");
     }
