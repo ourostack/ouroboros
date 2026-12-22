@@ -3548,7 +3548,7 @@ async function executeVaultCopiesKey(
   if (command.agent === "SerpentGuide") {
     throw new Error("SerpentGuide has no persistent credential vault, and no copies.")
   }
-  const file = path.join(deps.bundlesRoot ?? getAgentBundlesRoot(), `${command.agent}.ouro`, "state", "copies.key")
+  const file = path.join(providerCliAgentRoot(command, deps), "state", "copies.key")
   const here = fs.existsSync(file) ? fs.readFileSync(file, "utf-8").trim() : ""
   const store = getCredentialStore(command.agent)
   const known = !command.fresh && (await store.get(COPIES_KEY_ITEM)) !== null

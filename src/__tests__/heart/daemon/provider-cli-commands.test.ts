@@ -5716,6 +5716,7 @@ describe("provider CLI command execution", () => {
     await expect(runOuroCli(["vault", "copies-key", "--agent", "SerpentGuide"], makeCliDeps(homeDir, first.bundlesRoot)))
       .rejects.toThrow("no copies")
     expect(parseOuroCommand(["vault", "copies-key"])).toEqual({ kind: "vault.copies-key" })
+    expect(parseOuroCommand(["vault", "copies-key", "--new"])).toEqual({ kind: "vault.copies-key", fresh: true })
     expect(() => parseOuroCommand(["vault", "copies-key", "extra"])).toThrow("Usage: ouro vault copies-key")
     await expect(runOuroCli(
       ["vault", "item", "set", "--agent", "Slugger", "--item", "runtime/copies-key", "--secret-field", "password"],
