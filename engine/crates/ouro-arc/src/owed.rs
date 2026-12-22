@@ -1,7 +1,8 @@
 //! Messages the agent still owes an answer: inbound turns that failed and that nothing has
 //! answered since.
 //!
-//! A message is owed when its turn failed (abandoned, or settled with an error) and no answer
+//! A message is owed when its turn failed (abandoned, or settled with an error, which includes
+//! an answer that may not have arrived, [`REPLY_UNCONFIRMED`]) and no answer
 //! reached its chat: no answer of its own landed, no recovery turn settled it, and no later turn
 //! in the same chat finished with an answer. A later speaking turn counts as answering what came before,
 //! because the sense host shows a chat's owed messages to every turn it runs there. Only turns
@@ -19,6 +20,9 @@ use serde_json::Value;
 /// The key prefix of the turn the sense host runs to answer a chat's owed messages. Such a turn
 /// is never itself owed; when it finishes cleanly it answers the chat's owed messages.
 pub const OWED_REPLAY_PREFIX: &str = "owed:";
+
+/// The error of a turn that answered, when its answer may not have arrived.
+pub const REPLY_UNCONFIRMED: &str = "the reply was sent and may not have arrived";
 
 /// The flag that marks a failed turn as settled by an answer from its recovery turn.
 pub(crate) fn settled_flag(inbound_key: &str) -> String {
