@@ -705,6 +705,8 @@ impl<D: Decoder + 'static> Iterator for DecodedStream<D> {
             match self.reader.read(&mut buf) {
                 Ok(0) => self.eof(),
                 Ok(n) => {
+                    // A model can think for long without an event to show for it.
+                    self.cancel.beat();
                     let events = self.parser.feed(&buf[..n]);
                     self.decode(events);
                 }

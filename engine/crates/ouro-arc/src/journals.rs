@@ -115,10 +115,17 @@ pub struct RecentTurn {
     /// `done` (answered, or rightly left without an answer), `running`, `queued` (never started)
     /// or `open` (it failed and may be tried again).
     pub state: String,
-    /// How often the transcript of a turn no chat started was saved: it grows with each step, so
-    /// a turn that hangs is one whose trail stands still.
+    /// How far it has come: it grows with each saved step and whenever a tool or the model gets
+    /// on, so a turn that hangs is one whose trail stands still. Here, only the saved steps of a
+    /// turn no chat started; the daemon adds the rest.
     #[serde(default)]
     pub trail: u64,
+    /// The number of the tool call it is in that may be silent for long, 0 with none.
+    #[serde(default)]
+    pub call: u64,
+    /// That call's own limit, from its start.
+    #[serde(default)]
+    pub limit_ms: u64,
 }
 
 const RECENT_TURNS_SQL: &str = "\
@@ -438,6 +445,8 @@ impl ArcStore {
                         .and_then(|ms| u64::try_from(ms).ok()),
                     state: r.get(3)?,
                     trail: r.get::<_, i64>(4)?.unsigned_abs(),
+                    call: 0,
+                    limit_ms: 0,
                 })
             })?;
             Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)

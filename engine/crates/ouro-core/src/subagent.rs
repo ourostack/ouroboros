@@ -386,6 +386,11 @@ impl SubagentSpawner for LoopSubagentSpawner {
         }
     }
 
+    fn beats(&self, handle: &SubagentHandle) -> u64 {
+        let table = self.children.lock();
+        table.get(&handle.id).map_or(0, |c| c.cancel.beats())
+    }
+
     fn state(&self, handle: &SubagentHandle) -> SubagentState {
         Children::state_of(&self.children.lock(), &handle.id)
     }
@@ -483,8 +488,15 @@ impl SubagentTools {
             .and_then(Value::as_u64)
             .unwrap_or(DEFAULT_SUBAGENT_WAIT_MS)
             .clamp(1, MAX_SUBAGENT_WAIT_MS);
-        let deadline = Instant::now() + Duration::from_millis(wait_ms);
+        let limit = Duration::from_millis(wait_ms);
+        let _within = cancel.within(limit);
+        let deadline = Instant::now() + limit;
+        let mut beats = 0;
         loop {
+            let now = self.spawner.beats(handle);
+            if std::mem::replace(&mut beats, now) != now {
+                cancel.beat();
+            }
             let left = deadline.saturating_duration_since(Instant::now());
             let state = self.spawner.wait_timeout(handle, left.min(WAIT_SLICE));
             let interrupted = if cancel.is_cancelled() {

@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime};
 use std::{fs, thread};
 
 use ouro_core::{Clock, SystemClock};
-use ouro_daemon::heart::git::{git_in, run_until};
+use ouro_daemon::heart::git::{address, git_in, run_until};
 use serde_json::{Value, json};
 
 const EVERY: Duration = Duration::from_secs(15 * 60);
@@ -411,19 +411,8 @@ fn cycle(root: &Path, to: &Settings, stopped: &AtomicBool) -> Result<Value, Stri
         stopped,
         email: None,
     };
-    // A work remote may refuse a commit under an address it doesn't know. With none set for this
-    // repository, one the remote already took is right: this agent's, or else the last.
     let theirs = format!("refs/remotes/{remote}/{branch}");
-    let mine = format!("--author=^{} <", to.agent);
-    let known: [&[&str]; 3] = [
-        &["config", "--local", "--get", "user.email"],
-        &["log", "-1", "--format=%ae", &mine, &theirs, "--"],
-        &["log", "-1", "--format=%ae", &theirs, "--"],
-    ];
-    repo.email = known
-        .iter()
-        .find_map(|args| repo.git(args).ok().filter(|email| !email.trim().is_empty()))
-        .or_else(|| Some(format!("{}@ouro.local", to.agent)));
+    repo.email = Some(address(|args| repo.git(args), &to.agent, &theirs));
     clear_dead_lock(root);
     repo.settle_held()?;
     repo.ready()?;

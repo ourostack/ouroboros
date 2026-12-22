@@ -6,26 +6,28 @@
 //! first copy in an order worked out afresh from the habit, task or chat; each later one waits a
 //! little longer and then does it, unless it is done by then.
 //!
-//! A run under way holds the others off only while its transcript grows. One that stands still
-//! for [`SILENT`] is not waited for, however well the rest of its daemon does. Just before an
-//! answer goes out the chat itself is read (`ouro_sense_host`'s `copies`).
+//! A run under way holds the others off only while it gets on: its transcript, a tool's output, a
+//! sub-agent's steps or the model's stream grows. One that stands still for [`SILENT`] is not
+//! waited for, however well the rest of its daemon does. A tool that may say nothing for longer
+//! (a build, a wait) names its own limit once, as it starts, and the silence counts from there.
+//! Just before an answer goes out the chat itself is read (`ouro_sense_host`'s `copies`).
 //!
 //! Each copy tells the others what it did by publishing a small note to a ref of its own on the
 //! bundle's git remote, `refs/ouro/copies/<machine>`. Nobody else writes it, and it grants
 //! nothing: a copy whose note stops moving is simply not counted on any more. Notes name chats and
-//! hold task prompts, so they are encrypted with `state/copies.key`, which never goes to git: a
-//! new copy needs that file from the first. With `sync` off in
+//! hold task prompts, so they are encrypted with `state/copies.key`, which never goes to git: it
+//! is kept in the agent's vault, where the first copy puts it and each new one gets it. With `sync` off in
 //! `agent.json`, or no remote, there are no copies and none of this runs.
 
 use crate::Daemon;
 use crate::canonical_session;
-use crate::heart::git::{git_in, run_until};
+use crate::heart::git::{address, git_in, run_until};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use ouro_arc::{ArcStore, HabitReceipt, KIND_SCHEDULED_TASKS, RecentTurn, ScheduledTask};
-use ouro_core::exec::Clock;
+use ouro_core::exec::{Clock, Progress};
 use ouro_sense_host::host::{Copies as OtherCopies, Host, Say};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -60,6 +62,11 @@ const FORGOTTEN: u64 = 7 * 24 * 60 * MINUTE;
 const NOTE_WINDOW: u64 = 24 * 60 * MINUTE;
 const NOTE_TURNS: u32 = 300;
 const GIT_LIMIT: Duration = Duration::from_secs(20);
+/// How long the vault may take, first sign-in included. Shorter than [`SILENT`], since no note
+/// goes out meanwhile.
+const VAULT_LIMIT: Duration = Duration::from_secs(120);
+/// How often the vault is asked again while the copies don't have the same key.
+const VAULT_AGAIN: u64 = 15 * MINUTE;
 /// Notes published between tidy-ups of the notes' own repository.
 const TIDY_EVERY: u32 = 1_000;
 
@@ -93,36 +100,60 @@ struct Note {
 pub struct Here {
     /// The connected senses.
     pub senses: Vec<String>,
-    /// The session of each chat turn under way, by its key.
-    pub sessions: HashMap<String, String>,
+    /// The session of each chat turn under way and how far it is, by its key.
+    pub sessions: HashMap<String, (String, Progress)>,
+    /// How far each other turn is, by its session.
+    pub others: HashMap<String, Progress>,
     /// Chats with an approval open.
     pub asking: Vec<String>,
 }
 
 impl Here {
-    pub fn of(host: &Host) -> Self {
+    pub fn of(daemon: &Daemon, host: Option<&Host>) -> Self {
         Self {
             senses: Vec::new(),
-            sessions: host.running_sessions(),
-            asking: host.chats_asking(),
+            sessions: host.map(Host::running_sessions).unwrap_or_default(),
+            others: daemon.steering.progress(),
+            asking: host.map(Host::chats_asking).unwrap_or_default(),
         }
     }
+}
+
+/// How far a run on another copy is, as this machine sees it.
+#[derive(Clone, Copy)]
+struct Trail {
+    at: u64,
+    /// When this machine last saw it grow.
+    grew_ms: u64,
+    call: u64,
+    /// When the silent tool call it is in ends at the latest. Set once, when that call is first
+    /// seen, so nothing its copy says later can put it off.
+    until_ms: u64,
 }
 
 struct Peer {
     note: Note,
     /// When this machine last saw its note change, by this machine's own clock.
     moved_ms: u64,
-    /// The trail of each run under way there, and when this machine last saw it grow.
-    trails: HashMap<String, (u64, u64)>,
+    /// Each run under way there.
+    trails: HashMap<String, Trail>,
 }
 
 impl Peer {
-    fn new(note: Note, moved_ms: u64, before: &HashMap<String, (u64, u64)>) -> Self {
+    fn new(note: Note, moved_ms: u64, before: &HashMap<String, Trail>) -> Self {
         let running = note.turns.iter().filter(|t| t.state == "running");
         let trails = running.map(|t| {
-            let known = before.get(&t.key).filter(|(trail, _)| *trail == t.trail);
-            (t.key.clone(), *known.unwrap_or(&(t.trail, moved_ms)))
+            let known = before.get(&t.key);
+            let stands = known.filter(|k| k.at == t.trail);
+            let same_call = known.filter(|k| k.call == t.call);
+            let limit = if t.call == 0 { 0 } else { t.limit_ms };
+            let trail = Trail {
+                at: t.trail,
+                grew_ms: stands.map_or(moved_ms, |k| k.grew_ms),
+                call: t.call,
+                until_ms: same_call.map_or(moved_ms.saturating_add(limit), |k| k.until_ms),
+            };
+            (t.key.clone(), trail)
         });
         Self {
             trails: trails.collect(),
@@ -141,7 +172,7 @@ impl Peer {
         turns
             .filter(|t| same_chat(&t.chat) == same_chat(chat))
             .filter_map(|t| self.trails.get(&t.key))
-            .map(|(_, grew)| now.saturating_sub(*grew))
+            .map(|t| now.saturating_sub(t.grew_ms.max(t.until_ms)))
             .min()
     }
 }
@@ -173,6 +204,10 @@ struct State {
     noted_ms: u64,
     notes: u32,
     settle_until: u64,
+    /// When the vault was last asked for the key, and whether it gave it.
+    vault: Option<(u64, bool)>,
+    /// Another copy's recent note can't be read with the key here.
+    unread: bool,
     /// Since when the notes can't be read.
     blind_since: Option<u64>,
     /// Work this copy is on, with its chat and when it began.
@@ -187,6 +222,9 @@ pub struct Place {
     pub remote: String,
     pub machine: String,
     pub name: String,
+    /// With a vault, the command that puts its key for the notes in `state/copies.key`, making
+    /// the key first if the vault has none.
+    pub vault: Option<(PathBuf, Vec<String>)>,
 }
 
 impl Place {
@@ -203,12 +241,26 @@ impl Place {
             return None;
         }
         let machine = ouro_core::turn::local_machine_id().ok()?;
+        let vault = agent["vault"]["email"].as_str().and_then(|_| {
+            // `ouro` knows an agent by its folder there, so for any other bundle it would put
+            // the key in the wrong one.
+            let home = ouro_mind::user_home_dir()?;
+            let name = bundle.file_name()?.to_str()?.strip_suffix(".ouro")?;
+            let theirs = home.join("AgentBundles").join(format!("{name}.ouro"));
+            if theirs.canonicalize().ok()? != bundle.canonicalize().ok()? {
+                return None;
+            }
+            let ouro = Some(home.join(".ouro-cli/bin/ouro")).filter(|p| p.exists());
+            let args = ["vault", "copies-key", "--agent", name].map(String::from);
+            Some((ouro.unwrap_or_else(|| "ouro".into()), args.to_vec()))
+        });
         Some(Self {
             bundle: bundle.to_path_buf(),
             remote: remote.into(),
             name: ouro_core::turn::read_local_machine_name()
                 .unwrap_or_else(|| ouro_core::turn::local_host_id().into()),
             machine,
+            vault,
         })
     }
 
@@ -349,12 +401,22 @@ impl Copies {
 
     fn git(&self, args: &[&str], stdin: Option<&str>) -> Result<String, String> {
         let mut c = git_in(&self.place.repo());
-        c.args(["-c", "user.name=ouro", "-c", "user.email=ouro@localhost"]);
-        // The bundle's own settings say how to reach and sign in to its remote, and which address
-        // it takes commits from.
+        // The bundle's own settings say how to reach and sign in to its remote.
         let config = self.place.bundle.join(".git/config");
         c.arg("-c")
             .arg(format!("include.path={}", config.display()));
+        if args.contains(&"commit-tree") {
+            let bundle = &self.place.bundle;
+            let in_bundle = |args: &[&str]| {
+                let mut c = git_in(bundle);
+                c.args(args);
+                run_until(c, None, GIT_LIMIT, &self.stop)
+            };
+            let agent = bundle.file_stem().unwrap_or_default().to_string_lossy();
+            let taken = format!("--remotes={}", self.place.remote);
+            let email = address(in_bundle, &agent, &taken);
+            c.args(["-c", "user.name=ouro", "-c", &format!("user.email={email}")]);
+        }
         c.args(["-c", "core.bare=true", "--git-dir=."]);
         c.args(args);
         run_until(c, stdin, GIT_LIMIT, &self.stop).map(|s| s.trim().to_string())
@@ -370,7 +432,43 @@ impl Copies {
             std::fs::create_dir_all(&repo).map_err(|e| e.to_string())?;
             self.git(&["init", "-q", "--bare"], None)?;
         }
-        make_key(&self.place.bundle).map_err(|e| e.to_string())
+        Ok(())
+    }
+
+    /// Has the key the copies share in place: the vault's, or one made here for an agent without
+    /// a vault. The vault is asked at each start, and again while the key it gave is not the
+    /// one another copy writes with.
+    fn have_key(&self) -> Result<(), String> {
+        let Some((ouro, args)) = &self.place.vault else {
+            return make_key(&self.place.bundle).map_err(|e| e.to_string());
+        };
+        let now = self.clock.now_ms();
+        let ask = {
+            let mut state = lock(&self.state);
+            let ask = state.vault.is_none_or(|(asked, gave)| {
+                (!gave || state.unread) && now.saturating_sub(asked) >= VAULT_AGAIN
+            });
+            if ask && state.noted_ms == 0 {
+                // Until it knows what the others are on, it starts nothing.
+                state.settle_until = now + VAULT_LIMIT.as_millis() as u64 + SETTLE;
+            }
+            ask
+        };
+        if ask {
+            let mut c = std::process::Command::new(ouro);
+            c.args(args);
+            let gave = run_until(c, None, VAULT_LIMIT, &self.stop).is_ok();
+            let now = self.clock.now_ms();
+            let mut state = lock(&self.state);
+            state.vault = Some((now, gave));
+            if state.noted_ms == 0 {
+                state.settle_until = now + SETTLE;
+            }
+        }
+        // One it had before serves while the vault is out of reach.
+        key(&self.place.bundle)
+            .map(|_| ())
+            .ok_or_else(|| "no key for the notes".into())
     }
 
     /// This copy's note as things stand.
@@ -408,12 +506,22 @@ impl Copies {
             started_ms: Some(began),
             state: "running".into(),
             trail: 0,
+            call: 0,
+            limit_ms: 0,
         }));
         let here = (self.here)();
         for turn in turns.iter_mut().filter(|t| t.state == "running") {
-            if let Some(session) = here.sessions.get(&turn.key) {
+            let progress = if let Some((session, progress)) = here.sessions.get(&turn.key) {
                 let kept = store.session_history_blob_with_generation(session);
                 turn.trail = kept.map_err(err)?.map_or(0, |h| h.generation);
+                Some(progress)
+            } else {
+                here.others.get(&turn.chat)
+            };
+            if let Some(progress) = progress {
+                turn.trail += progress.beats;
+                turn.call = progress.call;
+                turn.limit_ms = u64::try_from(progress.limit.as_millis()).unwrap_or(u64::MAX);
             }
         }
         let mut receipts = store.list_habit_receipts(None).map_err(err)?;
@@ -498,10 +606,13 @@ impl Copies {
             None,
         );
         // Offline, what was last read still says who is around.
-        let notes = read_notes(&self.place).unwrap_or_default().0;
+        let (notes, unread) = read_notes(&self.place).unwrap_or_default();
         let now = self.clock.now_ms();
         let mut receipts = Vec::new();
         let mut state = lock(&self.state);
+        state.unread = unread
+            .iter()
+            .any(|(m, at)| *m != self.place.machine && now.saturating_sub(*at) < GONE);
         let known_here = notes.iter().any(|n| n.machine == self.place.machine);
         for note in notes {
             if note.machine == self.place.machine {
@@ -678,11 +789,15 @@ impl Copies {
     pub fn beat(&self) {
         let first = lock(&self.state).noted_ms == 0;
         if first {
-            if self.open().is_err() {
+            if self.open().and_then(|()| self.have_key()).is_err() {
+                // So that doctor can say another copy is there.
+                let _ = self.read();
                 return;
             }
             // Whether this machine was here before shows only until its first note.
             let _ = self.read();
+        } else {
+            let _ = self.have_key();
         }
         let noted = lock(&self.state).noted_ms;
         if first || !self.alone() || self.clock.now_ms().saturating_sub(noted) >= LONE_NOTE {
@@ -714,7 +829,7 @@ impl Copies {
 pub fn meet(daemon: &Arc<Daemon>, host: Option<&Arc<Host>>) -> Option<Beating> {
     let place = Place::of(daemon.bundle().root())?;
     let senses: Vec<String> = daemon.bundle().agent.senses.keys().cloned().collect();
-    let connected = host.map(Arc::downgrade);
+    let (asked, connected) = (Arc::downgrade(daemon), host.map(Arc::downgrade));
     let bundle = daemon.bundle().root().to_path_buf();
     let copies = Arc::new(Copies::new(
         place,
@@ -722,15 +837,17 @@ pub fn meet(daemon: &Arc<Daemon>, host: Option<&Arc<Host>>) -> Option<Beating> {
         daemon.clock(),
         Box::new(move || {
             let host = connected.as_ref().and_then(std::sync::Weak::upgrade);
-            host.map_or_else(Here::default, |host| {
-                let mut here = Here::of(&host);
-                here.senses.clone_from(&senses);
-                here.senses.retain(|s| host.is_connected(s));
-                for session in here.sessions.values_mut() {
-                    *session = canonical_session(&bundle, session).into_owned();
-                }
-                here
-            })
+            let Some(daemon) = asked.upgrade() else {
+                return Here::default();
+            };
+            let mut here = Here::of(&daemon, host.as_deref());
+            here.senses.clone_from(&senses);
+            here.senses
+                .retain(|s| host.as_ref().is_some_and(|h| h.is_connected(s)));
+            for (session, _) in here.sessions.values_mut() {
+                *session = canonical_session(&bundle, session).into_owned();
+            }
+            here
         }),
     ));
     daemon.set_copies(Arc::clone(&copies));

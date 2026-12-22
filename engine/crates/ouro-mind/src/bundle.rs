@@ -588,7 +588,8 @@ fn parse_context(root: &Map<String, Value>, diags: &mut Vec<Diagnostic>) -> Cont
     }
 }
 
-fn user_home_dir() -> Option<PathBuf> {
+/// The person's home folder.
+pub fn user_home_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     let vars = ["USERPROFILE", "HOME"];
     #[cfg(not(windows))]

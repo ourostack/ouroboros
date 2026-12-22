@@ -5667,6 +5667,62 @@ describe("provider CLI command execution", () => {
     expect(listedWithoutPrefix).toContain("secret values were not printed")
   })
 
+  it("vault copies-key keeps one key for all of an agent's copies in its vault and never prints it", async () => {
+    emitTestEvent("provider cli vault copies-key")
+    const homeDir = makeTempDir("provider-cli-vault-copies-key-home")
+    const machine = () => {
+      const bundlesRoot = makeTempDir("provider-cli-vault-copies-key-bundles")
+      writeAgentConfig(bundlesRoot, "Slugger")
+      return { bundlesRoot, file: path.join(bundlesRoot, "Slugger.ouro", "state", "copies.key") }
+    }
+    const item = "Slugger:runtime/copies-key"
+    mockVaultDeps.credentialProbeGet.mockImplementation(async () =>
+      mockVaultDeps.rawSecrets.has(item) ? { domain: "runtime/copies-key", createdAt: NOW } : null)
+    const run = (bundlesRoot: string) =>
+      runOuroCli(["vault", "copies-key", "--agent", "Slugger"], makeCliDeps(homeDir, bundlesRoot))
+
+    const first = machine()
+    const made = await run(first.bundlesRoot)
+    const key = mockVaultDeps.rawSecrets.get(item)!
+    expect(Buffer.from(key, "base64")).toHaveLength(32)
+    expect(fs.readFileSync(first.file, "utf-8")).toBe(`${key}\n`)
+    if (process.platform !== "win32") expect(fs.statSync(first.file).mode & 0o777).toBe(0o600)
+    expect(made).toContain("put Slugger's copies key in the vault")
+    expect(made).not.toContain(key)
+    expect(await run(first.bundlesRoot)).toContain("this machine already had it")
+
+    // A later copy that made a key of its own takes the vault's.
+    const second = machine()
+    fs.mkdirSync(path.dirname(second.file), { recursive: true })
+    fs.writeFileSync(second.file, `${Buffer.alloc(32, 7).toString("base64")}\n`)
+    expect(await run(second.bundlesRoot)).toContain("Slugger's copies key is in the vault")
+    expect(fs.readFileSync(second.file, "utf-8")).toBe(`${key}\n`)
+
+    // The first copy's own key goes into an empty vault.
+    mockVaultDeps.rawSecrets.delete(item)
+    await run(second.bundlesRoot)
+    expect(mockVaultDeps.rawSecrets.get(item)).toBe(key)
+
+    const renewed = await runOuroCli(["vault", "copies-key", "--agent", "Slugger", "--new"], makeCliDeps(homeDir, first.bundlesRoot))
+    const next = mockVaultDeps.rawSecrets.get(item)!
+    expect(next).not.toBe(key)
+    expect(renewed).toContain("put Slugger's new copies key in the vault")
+    expect(fs.readFileSync(first.file, "utf-8")).toBe(`${next}\n`)
+
+    mockVaultDeps.rawSecrets.set(item, "short")
+    await expect(run(second.bundlesRoot)).rejects.toThrow("does not hold a 32-byte key")
+    expect(fs.readFileSync(second.file, "utf-8")).toBe(`${key}\n`)
+
+    await expect(runOuroCli(["vault", "copies-key", "--agent", "SerpentGuide"], makeCliDeps(homeDir, first.bundlesRoot)))
+      .rejects.toThrow("no copies")
+    expect(parseOuroCommand(["vault", "copies-key"])).toEqual({ kind: "vault.copies-key" })
+    expect(() => parseOuroCommand(["vault", "copies-key", "extra"])).toThrow("Usage: ouro vault copies-key")
+    await expect(runOuroCli(
+      ["vault", "item", "set", "--agent", "Slugger", "--item", "runtime/copies-key", "--secret-field", "password"],
+      makeCliDeps(homeDir, first.bundlesRoot),
+    )).rejects.toThrow("Use ouro vault copies-key")
+  })
+
   it("vault item set guards hidden entry, blank secrets, SerpentGuide, and harness-managed item names", async () => {
     emitTestEvent("provider cli vault item guards")
     const bundlesRoot = makeTempDir("provider-cli-vault-item-guards-bundles")

@@ -264,6 +264,13 @@ impl ChildRegistry {
         }
     }
 
+    /// How often child `id` of `session` has shown progress here.
+    pub(crate) fn beats(&self, id: &str, session: &str) -> u64 {
+        let children = self.lock();
+        let child = children.get(id).filter(|c| c.session == session);
+        child.map_or(0, |c| c.cancel.beats())
+    }
+
     /// Cancels child `id` of `session` if it is still running here. True when the id names a
     /// child of that conversation that has finished or that this process can stop.
     pub(crate) fn cancel(&self, id: &str, session: &str) -> bool {

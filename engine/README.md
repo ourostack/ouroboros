@@ -124,19 +124,21 @@ With `"sync": {"enabled": true}` in `agent.json`, the running daemon commits the
 
 ### One agent on several machines (`ouro-v2`)
 
-An agent whose bundle has `sync.enabled` in `agent.json` can run on several machines at once. Every copy runs everything, and none is in charge. For each habit, scheduled task and iMessage or mail chat, the copies work out the same order. The first acts at once; each later one waits 45 seconds longer and acts only if the work isn't done by then. A copy that is working on something holds the others off only while its transcript grows: after 3 minutes without growth, the next one goes ahead. Just before a copy answers an iMessage, it reads the chat. If a newer message from the agent is there, it waits up to 3 minutes for the other copies to say whether that was the answer, and keeps quiet if it was. If the copies can't reach the git remote, or one stops between doing something and saying so, a reply can come late and work can be done twice.
+An agent whose bundle has `sync.enabled` in `agent.json` can run on several machines at once. Every copy runs everything, and none is in charge. For each habit, scheduled task and iMessage or mail chat, the copies work out the same order. The first acts at once; each later one waits 45 seconds longer and acts only if the work isn't done by then. A copy that is working on something holds the others off only while the work gets on: its transcript, a command's output, a sub-agent's steps or the model's answer grows. After 3 minutes without growth, the next one goes ahead. A command or a wait that says nothing for longer has its own time limit, 10 minutes at most by default, and the 3 minutes count from there. Just before a copy answers an iMessage, it reads the chat. If a newer message from the agent is there, it waits up to 3 minutes for the other copies to say whether that was the answer, and keeps quiet if it was. If the copies can't reach the git remote, or one stops between doing something and saying so, a reply can come late and work can be done twice.
 
 The copies tell each other what they did in small encrypted notes on the bundle's git remote, under `refs/ouro/copies/`. `ouro-v2 doctor` reads them and lists each copy and when it was last seen.
 
-**To add a copy**, put `state/copies.key` from a running copy into the new machine's bundle before you start it there. The first copy makes the file. Git never carries it.
+**To add a copy**, clone the bundle on the new machine, unlock the agent's vault there and start it. The copies share one key, kept in the vault: the first copy puts it there, and each later one fetches it into `state/copies.key` before it does anything. Git never carries it. For an agent without a vault, copy that file from a running copy before you start the new one.
 
-**If the key leaks**, treat every note pushed so far as read by others: they hold chat names, scheduled-task prompts and when each turn ran. Then make a new key on one machine and copy the file to the same place on the others:
+**Don't start a second copy whose iMessage or mail sense is on** until someone has checked, on two real Macs, that both give one message the same id. The copies tell a message by its id, so if the ids differ, both answer it.
+
+**If the key leaks**, treat every note pushed so far as read by others: they hold chat names, scheduled-task prompts and when each turn ran. Then run this on one machine:
 
 ```bash
-(umask 077; openssl rand -base64 32 > ~/AgentBundles/<agent>.ouro/state/copies.key)
+ouro vault copies-key --agent <agent> --new
 ```
 
-Each copy uses the new key for its next note, which replaces the old one on the remote. Until a copy has the new key, `ouro-v2 doctor` says it can't be read.
+The other copies fetch the new key within about 20 minutes. Until then `ouro-v2 doctor` says a copy can't be read. For an agent without a vault, put a new key in `state/copies.key` on every machine: `(umask 077; openssl rand -base64 32 > ~/AgentBundles/<agent>.ouro/state/copies.key)` on one, then copy the file.
 
 ### Run via distroless container
 
