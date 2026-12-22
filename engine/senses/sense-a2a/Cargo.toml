@@ -1,6 +1,6 @@
 [package]
 name = "sense-a2a"
-description = "Signed Ed25519/X25519 A2A sense plugin compatible with ouro-friends envelopes, durable replay seen-ledger, and OS keychain/vault key custody (a plaintext key file only by explicit choice on a machine with no keychain)"
+description = "Signed Ed25519/X25519 A2A sense plugin compatible with ouro-friends envelopes, durable replay seen-ledger, and OS keychain key custody, or a file encrypted to the machine (a plaintext key file only by explicit choice on a machine with no keychain)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
