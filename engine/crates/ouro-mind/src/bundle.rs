@@ -3,6 +3,7 @@
 use crate::diagnostics::{Diagnostic, RepairActor, Severity, codes};
 use crate::fsutil::{join_rel, list_files_recursive, read_dir_names, read_text};
 use crate::migration::{EXTRACTED_VERTICALS, agent_json_diagnostics};
+use crate::origins::unowned_limit_diagnostics;
 use crate::scheduler_settings::{SchedulerSettings, parse_scheduler};
 use ouro_core::policy::OwnerExecution;
 use serde_json::{Map, Value};
@@ -467,6 +468,7 @@ const READ_KEYS: &[&str] = &[
     "mcpServers",
     "integrations",
     "smtp",
+    "origins",
 ];
 /// Keys read inside `context`.
 const CONTEXT_KEYS: &[&str] = &[
@@ -1082,6 +1084,7 @@ impl Bundle {
         };
         diagnostics.extend(agent_json_diagnostics(&obj, &name, &root));
         diagnostics.extend(unread_key_diagnostics(&obj));
+        diagnostics.extend(unowned_limit_diagnostics(&obj));
 
         let meta = Self::load_meta(&root, &mut diagnostics)?;
         let psyche = Self::load_psyche(&root, &mut diagnostics)?;
