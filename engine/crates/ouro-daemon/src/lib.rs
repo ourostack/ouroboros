@@ -4931,6 +4931,10 @@ impl Daemon {
             .as_ref()
             .and_then(|desk| desk.related(&topic, &history, &self.redactor));
         push_line(&mut evidence, &related.unwrap_or_default());
+        let changed = desk
+            .as_ref()
+            .and_then(|desk| desk.changed(&history, &self.redactor));
+        push_line(&mut evidence, &changed.unwrap_or_default());
         let user_message = resume::mark(user_message, key);
         let started = ouro_core::turn::turn_start(&opening, &cfg, sense, &user_message);
         if let Some(reason) = started.blocked {
@@ -5016,9 +5020,8 @@ impl Daemon {
             }
         };
         let mut news = |history: &[Message]| {
-            let related = desk
-                .as_ref()
-                .and_then(|desk| desk.news(history, &self.redactor));
+            let related = desk.as_ref().map(|desk| desk.news(history, &self.redactor));
+            let related = related.into_iter().flatten();
             Vec::from_iter(self.news(req, &shared.arc).into_iter().chain(related))
         };
         let observer = TurnObserver {
@@ -5478,7 +5481,9 @@ impl Daemon {
             news.extend(said.map(|text| self.redactor.redact(&text)));
             news.extend(
                 desk.as_ref()
-                    .and_then(|desk| desk.news(history, &self.redactor)),
+                    .map(|desk| desk.news(history, &self.redactor))
+                    .into_iter()
+                    .flatten(),
             );
             news
         };

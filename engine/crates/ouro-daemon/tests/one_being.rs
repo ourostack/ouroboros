@@ -1885,3 +1885,80 @@ fn a_running_turn_sees_the_card_its_own_draft_touches_before_its_next_step() {
     assert!(news.contains(ouro_mind::now::NEWS_PREFIX), "{news}");
     assert!(news.contains(RULING), "{news}");
 }
+
+#[test]
+fn a_chat_hears_when_the_plan_it_worked_from_changes_or_closes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let card = |slug: &str, status: &str, next: &str| {
+        let text = format!(
+            "---\ntitle: 'A card'\nstatus: {status}\n---\n\n**Next step:** {next}\n\nMore.\n"
+        );
+        write(&root, &format!("desk/home/{slug}/task.md"), &text);
+    };
+    card("boat", "processing", "Book the \"red\" boat\nfor Friday.");
+    card("other", "processing", "Paint the shed.");
+    let d = Daemon::open(&root).unwrap();
+    let context = |chat: &str, text: &str| turn_context(&asked(&d, chat, Trust::Family, text)[0]);
+    let told = "cards this chat has worked with, as they read now";
+
+    // The chat names the card and already holds its plan, so there is nothing to tell.
+    let first = "home/boat: book the red boat for friday";
+    assert!(!context(OWNER_CHAT, first).contains(told));
+    assert!(!context(OWNER_CHAT, "thanks").contains(told));
+
+    // Another session changes the plan, then drops it; each is told once, and only in this chat.
+    card("boat", "processing", "Take the train instead.");
+    let seen = context(OWNER_CHAT, "ok");
+    assert!(seen.contains(told), "{seen}");
+    assert!(
+        seen.contains("- home/boat, next: Take the train instead."),
+        "{seen}"
+    );
+    assert!(!seen.contains("Paint the shed"), "{seen}");
+    assert!(!context(OWNER_CHAT, "ok").contains(told));
+    card("boat", "cancelled", "Take the train instead.");
+    let seen = context(OWNER_CHAT, "ok");
+    assert!(seen.contains("- home/boat is now cancelled"), "{seen}");
+    assert!(!context(OWNER_CHAT, "ok").contains(told));
+    assert!(!context("chat-other", "ok").contains(told));
+}
+
+/// Its first step drops the plan the way another session would, while its turn runs.
+struct PlanDropped<'a>(&'a Path, Mutex<Vec<ModelRequest>>);
+
+impl ModelExecutor for PlanDropped<'_> {
+    fn complete(
+        &self,
+        req: &ModelRequest,
+        cancel: &CancelToken,
+    ) -> Result<ModelStream, ModelError> {
+        let mut seen = self.1.lock().unwrap();
+        seen.push(req.clone());
+        let mut req = req.clone();
+        if seen.len() == 1 {
+            let dropped = "---\nstatus: cancelled\n---\n\nDropped.\n";
+            write(self.0, "desk/home/boat/task.md", dropped);
+            req.messages = vec![Message::user_text(
+                "/tool peek_session {\"session\": \"x\"}",
+            )];
+        }
+        SyntheticModel.complete(&req, cancel)
+    }
+}
+
+#[test]
+fn a_running_turn_hears_that_its_plan_was_dropped_before_its_next_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let open = "---\nstatus: processing\n---\n\n**Next step:** Book the boat.\n";
+    write(&root, "desk/home/boat/task.md", open);
+    let d = Daemon::open(&root).unwrap();
+    let model = PlanDropped(&root, Mutex::new(Vec::new()));
+    let mut req = TurnRequest::new(OWNER_CHAT, "do home/boat: book the boat");
+    req.trust = Trust::Family;
+    d.run_turn(&req, &model).unwrap();
+    let seen = model.1.into_inner().unwrap();
+    let news = seen[1].messages.last().unwrap().text();
+    assert!(news.contains("- home/boat is now cancelled"), "{news}");
+}
