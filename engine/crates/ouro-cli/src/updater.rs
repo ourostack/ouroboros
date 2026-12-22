@@ -1131,31 +1131,6 @@ pub fn default_install_dir() -> Result<PathBuf, String> {
         .ok_or_else(|| "cannot determine install directory from current executable path".into())
 }
 
-struct InstallLock(std::fs::File);
-
-impl Drop for InstallLock {
-    fn drop(&mut self) {
-        // Closing alone leaves the lock held while a child has an inherited descriptor.
-        let _ = self.0.unlock();
-    }
-}
-
-// Keep the lock file: unlinking it lets a later installer lock a different inode.
-fn install_lock(dir: &Path) -> Result<InstallLock, String> {
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let lock = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join(".ouro-v2-install.lock"))
-        .map_err(|e| e.to_string())?;
-    lock.try_lock().map_err(|e| {
-        format!("cannot lock the install directory; retry after other installs finish: {e}")
-    })?;
-    Ok(InstallLock(lock))
-}
-
 /// The origin to build from, once this clean checkout is at `commit`.
 fn verify_checkout(commit: &str) -> Result<String, String> {
     let root = source::git(Path::new("."), &["rev-parse", "--show-toplevel"])
@@ -1248,7 +1223,7 @@ pub(crate) fn install_main(dir: &Path) -> Result<(Vec<String>, Value), String> {
     if build["dirty"] != false {
         return Err(format!("{commit:.12} was not built from a clean checkout"));
     }
-    let _lock = install_lock(dir)?;
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let url = verify_checkout(commit)?;
     let snapshot = tempfile::tempdir().map_err(|e| e.to_string())?;
     #[cfg(unix)]
@@ -1294,6 +1269,26 @@ pub(crate) fn install_main(dir: &Path) -> Result<(Vec<String>, Value), String> {
             return Err(format!("invalid or duplicate release binary `{name}`"));
         }
     }
+    let main_moved = || {
+        // Main may have moved during the build. Offline, the count from the clone still holds.
+        let _ = source::git(&engine, &["fetch", "--quiet", "--no-tags", "origin"]);
+        source::git(
+            &engine,
+            &["rev-list", "--count", &format!("{commit}..{main}")],
+        )
+        .and_then(|n| n.trim().parse::<u64>().ok())
+        .ok_or("could not count the commits since this build")
+    };
+    let holds = |name: &&str| {
+        let path = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+        ouro_daemon::installation::Record::read_binary(&path, name)
+            .is_some_and(|b| b.commit == commit && b.dirty == Some(false) && b.tag.is_none())
+    };
+    if names.iter().all(holds) {
+        let mut info = build;
+        info["commits_behind_main"] = main_moved()?.into();
+        return Ok((Vec::new(), info));
+    }
     let output = snapshot.path().join("target");
     let mut cargo = Command::new("cargo");
     cargo
@@ -1334,15 +1329,11 @@ pub(crate) fn install_main(dir: &Path) -> Result<(Vec<String>, Value), String> {
     if snapshot_inputs(&engine, commit)? != inputs {
         return Err("the isolated build does not match its pre-compile snapshot".into());
     }
-    // Main may have moved during the build. Offline, the count from the clone still holds.
-    let _ = source::git(&engine, &["fetch", "--quiet", "--no-tags", "origin"]);
-    let range = format!("{commit}..{main}");
-    let behind = source::git(&engine, &["rev-list", "--count", &range])
-        .and_then(|n| n.trim().parse::<u64>().ok())
-        .ok_or("could not count the commits since this build")?;
-    info["commits_behind_main"] = behind.into();
+    info["commits_behind_main"] = main_moved()?.into();
     Ok((install_binaries_atomically(dir, &binaries)?, info))
 }
+
+const UNVERIFIED: &str = "installed release unverified; automatic update refused. Check the release and choose an explicit --version";
 
 /// Checks for (and optionally downloads, SHA-256-verifies, and atomically installs) an `ouro-v2`
 /// release from GitHub Releases using `transport`.
@@ -1355,46 +1346,33 @@ pub fn run_update(
         validate_tag(tag)?;
     }
 
-    // Select the release under the same lock as the swap. A slower, older response must
-    // never displace an install that finished while we were fetching it.
-    let installation = if opts.check_only {
-        None
-    } else {
-        let dir = match &opts.install_dir {
-            Some(dir) => dir.clone(),
-            None => default_install_dir()?,
-        };
-        let lock = install_lock(&dir)?;
-        Some((dir, lock))
+    let default_dir = opts.install_dir.is_none();
+    let install_dir = match &opts.install_dir {
+        Some(dir) => Some(dir.clone()),
+        None if opts.check_only => None,
+        None => Some(default_install_dir()?),
     };
-
-    // Another CLI may have installed a newer release at this path. A read-only check is
-    // advisory; an automatic install re-reads the actual target while holding its lock.
-    let destination = installation
-        .as_ref()
-        .map(|(dir, _)| dir)
-        .or(opts.install_dir.as_ref());
-    let current = match destination {
-        None => Some(opts.current_version.clone()),
-        Some(dir) => {
-            let path = dir.join(opts.target.main_binary_name());
-            match std::fs::symlink_metadata(&path) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    Some(if opts.install_dir.is_some() {
-                        NOT_INSTALLED.to_owned()
-                    } else {
-                        opts.current_version.clone()
-                    })
-                }
-                Ok(meta) if meta.is_file() => ouro_daemon::installation::Record::read(&path)
-                    .and_then(|record| record.tag)
-                    .filter(|tag| parse_version(tag).is_some()),
-                _ => None,
-            }
+    // What the destination holds now, whichever CLI put it there.
+    let installed = || {
+        let Some(dir) = &install_dir else {
+            return Some(opts.current_version.clone());
+        };
+        let path = dir.join(opts.target.main_binary_name());
+        match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(if default_dir {
+                opts.current_version.clone()
+            } else {
+                NOT_INSTALLED.to_owned()
+            }),
+            Ok(meta) if meta.is_file() => ouro_daemon::installation::Record::read(&path)
+                .and_then(|record| record.tag)
+                .filter(|tag| parse_version(tag).is_some()),
+            _ => None,
         }
     };
+    let current = installed();
     if current.is_none() && !opts.check_only && opts.requested_version.is_none() {
-        return Err("installed release unverified; automatic update refused. Check the release and choose an explicit --version".into());
+        return Err(UNVERIFIED.into());
     }
     let current_version = current.as_deref().unwrap_or("unverified");
 
@@ -1431,7 +1409,7 @@ pub fn run_update(
         );
     }
 
-    let check_report = CheckReport {
+    let mut check_report = CheckReport {
         current_version: current_version.to_owned(),
         latest_version: release.tag_name.clone(),
         update_available,
@@ -1442,8 +1420,9 @@ pub fn run_update(
         sha256: expected_sha256.clone(),
     };
 
-    let Some((install_dir, _lock)) = installation else {
-        return Ok(UpdateResult::Check(check_report));
+    let install_dir = match &install_dir {
+        Some(dir) if !opts.check_only => dir.clone(),
+        _ => return Ok(UpdateResult::Check(check_report)),
     };
 
     if !update_available && opts.requested_version.is_none() {
@@ -1497,6 +1476,17 @@ pub fn run_update(
         ));
     }
 
+    // Another install may have finished during the download; an older answer never replaces it.
+    let now = installed();
+    if opts.requested_version.is_none() && now != current {
+        let now = now.ok_or(UNVERIFIED)?;
+        if !is_newer(&now, &release.tag_name) {
+            check_report.current_version = now;
+            check_report.update_available = false;
+            return Ok(UpdateResult::UpToDate(check_report));
+        }
+    }
+
     // A first install must not overwrite a partial installation or a file that appeared
     // during the download. Only an explicit tag authorizes that replacement.
     if current_version == NOT_INSTALLED && opts.requested_version.is_none() {
@@ -1537,6 +1527,20 @@ mod tests {
     struct MockTransport {
         json_map: BTreeMap<String, Value>,
         bytes_map: BTreeMap<String, Vec<u8>>,
+    }
+
+    /// Another install writes its binary while this one downloads.
+    struct Racing<'a>(&'a MockTransport, PathBuf, Vec<u8>);
+
+    impl ReleaseTransport for Racing<'_> {
+        fn get_json(&self, url: &str) -> Result<Value, String> {
+            self.0.get_json(url)
+        }
+
+        fn get_bytes(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+            std::fs::write(&self.1, &self.2).unwrap();
+            self.0.get_bytes(url, max_bytes)
+        }
     }
 
     impl ReleaseTransport for MockTransport {
@@ -1953,26 +1957,6 @@ mod tests {
         assert_eq!(rep.sha256, good_sha);
         assert_eq!(std::fs::read(&main_bin_path).unwrap(), old);
 
-        let guard = install_lock(install_dir.path()).unwrap();
-        let blocked = run_update(
-            &UpdateOptions {
-                current_version: "v2-0.1.0-alpha.1".into(),
-                repo: DEFAULT_REPO.into(),
-                requested_version: None,
-                check_only: false,
-                install_dir: Some(install_dir.path().to_path_buf()),
-                target,
-            },
-            &transport,
-        )
-        .unwrap_err();
-        assert!(blocked.contains("cannot lock"), "{blocked}");
-        assert_eq!(std::fs::read(&main_bin_path).unwrap(), old);
-        // Model a concurrent fork retaining the descriptor until exec.
-        #[cfg(unix)]
-        let _inherited = guard.0.try_clone().unwrap();
-        drop(guard);
-
         // 2. Tampered archive is rejected fail-closed BEFORE touching install_dir!
         let mut tampered = archive_bytes.clone();
         *tampered.last_mut().unwrap() ^= 0xFF;
@@ -2002,6 +1986,28 @@ mod tests {
                 .join(format!("sense-mail{}", target.exe_suffix))
                 .exists()
         );
+
+        // A newer install that lands during the download stays.
+        let newer = release_bytes("v2-99.0.0");
+        let racing = Racing(&transport, main_bin_path.clone(), newer.clone());
+        let raced = run_update(
+            &UpdateOptions {
+                current_version: "v2-0.1.0-alpha.1".into(),
+                repo: DEFAULT_REPO.into(),
+                requested_version: None,
+                check_only: false,
+                install_dir: Some(install_dir.path().to_path_buf()),
+                target,
+            },
+            &racing,
+        )
+        .unwrap();
+        let UpdateResult::UpToDate(rep) = raced else {
+            panic!("expected UpToDate result");
+        };
+        assert_eq!(rep.current_version, "v2-99.0.0");
+        assert_eq!(std::fs::read(&main_bin_path).unwrap(), newer);
+        std::fs::write(&main_bin_path, &old).unwrap();
 
         // 3. Verified archive swaps binaries atomically into install_dir.
         let installed = run_update(

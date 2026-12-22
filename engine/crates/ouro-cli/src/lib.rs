@@ -2595,11 +2595,15 @@ fn install_main(p: &Parsed) -> Result<ExecResult, Usage> {
                 Some(1) => "1 commit behind origin/main".to_string(),
                 n => format!("{} commits behind origin/main", n.unwrap_or_default()),
             };
-            let mut text = format!(
-                "installed {} from {}, {behind}, in {dir}",
-                binaries.join(", "),
-                info["commit"].as_str().unwrap_or("unknown"),
-            );
+            let commit = info["commit"].as_str().unwrap_or("unknown");
+            let mut text = if binaries.is_empty() {
+                format!("{dir} already has {commit}, {behind}")
+            } else {
+                format!(
+                    "installed {} from {commit}, {behind}, in {dir}",
+                    binaries.join(", ")
+                )
+            };
             let mut out = OutcomeBuilder::done("update", &text);
             out.data = Some(json!({
                 "engine": info, "install_dir": dir,
