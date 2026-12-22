@@ -533,3 +533,28 @@ fn a_follow_up_is_given_up_with_the_turn_it_steered() {
     assert_eq!(provider.runs(), 1);
     client.shutdown();
 }
+
+#[test]
+fn a_burst_the_model_was_down_for_is_still_one_turn_when_it_is_back() {
+    let provider = Arc::new(Provider::default());
+    let (rig, clock) = rig(provider.runner(), |c| c.settle_ms = 300);
+    let caps = Capabilities {
+        typing: true,
+        ..text_caps()
+    };
+    let (client, rec) = connected(&rig, caps);
+    provider.set_down(true);
+    client.send_inbound(&dm("m1", "flight is 1")).unwrap();
+    client.send_inbound(&dm("m2", "**4")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(provider.runs(), 1);
+
+    provider.set_down(false);
+    clock.advance(15_000);
+    assert_eq!(rig.host.poll_outage_replays(), 2);
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rec.texts()[1..], ["answer: flight is 1\n**4"]);
+    assert_eq!(turn(&rig, KEY).0, TurnStatus::Completed);
+    assert_eq!(turn(&rig, KEY2).0, TurnStatus::Completed);
+    client.shutdown();
+}

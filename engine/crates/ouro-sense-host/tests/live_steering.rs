@@ -817,3 +817,79 @@ fn only_plain_words_a_sense_lets_steer_can_steer() {
     });
     assert_eq!(steer::guidance(&photo), None);
 }
+
+fn typing_caps() -> Capabilities {
+    Capabilities {
+        typing: true,
+        ..text_caps()
+    }
+}
+
+/// A rig that answers with what each turn was asked.
+fn burst_rig(settle_ms: u64) -> Rig {
+    let runner = Scripted::new(|req, _| TurnReply::Text(req.text.clone()));
+    rig_with(runner, |c| c.settle_ms = settle_ms)
+}
+
+#[test]
+fn a_quick_correction_is_part_of_the_message_it_corrects() {
+    let rig = burst_rig(300);
+    let (client, rec) = connected(&rig, typing_caps());
+    let mut first = dm("b1", "also everyone else's flight is 1");
+    first.transport_meta = json!({"message_id": "m1", "attachment_errors": [{"name": "a.heic"}]});
+    client.send_inbound(&first).unwrap();
+    let mut fix = dm("b2", "**4");
+    fix.transport_meta = json!({"message_id": "m2", "attachment_errors": [{"name": "b.heic"}]});
+    client.send_inbound(&fix).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let texts = rec.texts();
+    assert_eq!(texts.len(), 1, "one turn, one reply: {texts:?}");
+    let at = |what: &str| texts[0].find(what).unwrap_or_else(|| panic!("{texts:?}"));
+    assert!(at("flight is 1") < at("**4"));
+    assert!(texts[0].contains("a.heic") && texts[0].contains("b.heic"));
+    for key in ["b1", "b2"] {
+        let key = format!("chat:chat-dm:{key}");
+        assert_eq!(status(&rig, &key), Some(TurnStatus::Completed));
+    }
+    client.shutdown();
+}
+
+#[test]
+fn a_photo_and_its_question_are_one_turn() {
+    let rig = burst_rig(300);
+    let (client, rec) = connected(&rig, typing_caps());
+    let mut photo = dm("p1", "");
+    photo.content_blocks.clear();
+    photo.attachments = vec![AttachmentRef {
+        handle: "a1".into(),
+        mime: "image/jpeg".into(),
+        bytes: 1,
+        name: Some("menu.jpg".into()),
+        path: None,
+    }];
+    client.send_inbound(&photo).unwrap();
+    client.send_inbound(&dm("p2", "what's good here?")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let texts = rec.texts();
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(texts[0].contains("what's good here?"), "{texts:?}");
+    assert!(texts[0].contains("menu.jpg"), "{texts:?}");
+    client.shutdown();
+}
+
+#[test]
+fn only_plain_talk_where_people_type_waits_for_a_burst() {
+    // Far past the test's patience: anything that waited here would fail it.
+    let rig = burst_rig(3_600_000);
+    let (client, rec) = connected(&rig, text_caps());
+    client.send_inbound(&dm("w1", "no typing here")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    client.shutdown();
+    let (client, typed) = connected(&rig, typing_caps());
+    client
+        .send_inbound(&queued(dm("w2", "its own turn")))
+        .unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rec.texts().len() + typed.texts().len(), 2);
+    client.shutdown();
+}

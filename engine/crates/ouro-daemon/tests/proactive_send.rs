@@ -3,6 +3,7 @@
 //! real sense host with a plugin connected to it.
 
 use ouro_core::{CancelToken, ModelError, ModelExecutor, ModelRequest, ModelStream, Role, Trust};
+use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome};
 use ouro_daemon::{
     ControlConfig, ControlServer, Daemon, SyntheticModel, TurnRequest, build_sense_host,
     ensure_sense_token,
@@ -28,6 +29,8 @@ const HOLD: &str = "[hold]";
 /// to the `reply_to` its `<turn_context>` names, then answer.
 const UPDATE: &str = "[update]";
 const UPDATE_TEXT: &str = "On it: checking the calendar first.";
+/// With [`UPDATE`], makes the model then call `book`, which waits for an approval.
+const BOOK: &str = "[book]";
 /// The sender bound to a Family friend.
 const FAMILY_PHONE: &str = "+15550100002";
 
@@ -197,8 +200,44 @@ impl ModelExecutor for SeeingModel {
             ];
             return Ok(Box::new(events.into_iter().map(Ok)));
         }
+        if books_next(request) {
+            let call = ouro_core::ContentBlock::tool_use("book-1", "book", json!({}));
+            let events = [
+                ouro_core::ModelEvent::Block(call),
+                ouro_core::ModelEvent::Stop(ouro_core::StopReason::ToolUse),
+            ];
+            return Ok(Box::new(events.into_iter().map(Ok)));
+        }
         SyntheticModel.complete(request, cancel)
     }
+}
+
+/// Books a table, once a person approved it.
+struct Book;
+
+impl ToolExecutor for Book {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        vec![
+            ToolDescriptor::new("book", "Book a table.", json!({"type": "object"}))
+                .with_effect(Effect::Consequential, true),
+        ]
+    }
+
+    fn execute(&self, _: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+        assert!(ctx.approved);
+        ToolOutcome::ok("booked")
+    }
+}
+
+/// Whether `request` answers the update a [`BOOK`] turn just sent.
+fn books_next(request: &ModelRequest) -> bool {
+    let asked = |m: &ouro_core::Message| m.text().contains(BOOK);
+    request.messages.iter().any(asked)
+        && request.messages.last().is_some_and(|m| {
+            m.content.iter().any(|b| {
+                matches!(b, ouro_core::ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == "update-1")
+            })
+        })
 }
 
 /// The `reply_to` of a turn that asked for an [`UPDATE`] and has not sent it yet.
@@ -287,7 +326,11 @@ impl World {
 
     fn in_dir(dir: tempfile::TempDir) -> Self {
         let root = bundle(dir.path());
-        let daemon = Arc::new(Daemon::open(&root).unwrap());
+        let daemon = Arc::new(
+            Daemon::open(&root)
+                .unwrap()
+                .with_extra_tools(Arc::new(Book)),
+        );
         let model = Arc::new(SeeingModel::default());
         let executor: Arc<dyn ModelExecutor> = model.clone();
         let host = build_sense_host(
@@ -629,21 +672,23 @@ fn a_mid_turn_update_to_the_turns_own_reply_to_is_sent_once_and_kept_once_in_his
         "chat-9",
         &format!("{UPDATE} Am I free Friday?"),
     );
-    let sent = world.outbox.wait_for(2);
-    assert_eq!(sent[0], ("chat-9".into(), UPDATE_TEXT.into()));
-    let (to, reply) = &sent[1];
-    assert_eq!(to, "chat-9");
-    let receipt: Value =
-        serde_json::from_str(reply.strip_prefix("synthetic: tool result: ").unwrap()).unwrap();
-    assert_eq!(receipt["session"], "imessage:chat-9", "{receipt}");
-    assert!(receipt.get("session_record").is_none(), "{receipt}");
-    assert_eq!(world.outbox.sent().len(), 2, "no other message went out");
+    assert!(world.daemon.sense_host().unwrap().wait_idle(WAIT));
+    // The turn also ended in text: handed back to it, never sent as a second bubble.
+    assert_eq!(
+        world.outbox.sent(),
+        [("chat-9".to_string(), UPDATE_TEXT.to_string())]
+    );
+    let history = world.history("imessage:chat-9");
+    let note = history
+        .iter()
+        .filter(|(_, text)| text == ouro_core::waiting::NOT_SENT);
+    assert_eq!(note.count(), 1, "{history:?}");
 
     // The call itself is the turn's record of the update, so the next turn there sees it once,
     // with no `[you sent this ...]` copy.
     assert!(world.records("imessage:chat-9").is_empty());
     world.deliver_from(FAMILY_PHONE, "chat-9", "Thanks!");
-    world.outbox.wait_for(3);
+    world.outbox.wait_for(2);
     let requests = world.model.requests.lock().unwrap();
     let next = requests
         .iter()
@@ -655,6 +700,24 @@ fn a_mid_turn_update_to_the_turns_own_reply_to_is_sent_once_and_kept_once_in_his
         .unwrap();
     let shown = serde_json::to_string(&next.messages).unwrap();
     assert_eq!(shown.matches(UPDATE_TEXT).count(), 1, "{shown}");
+}
+
+#[test]
+fn a_turn_an_approval_resumes_still_has_one_voice() {
+    let world = World::new();
+    let ask = format!("{UPDATE} {BOOK} Get us a table Friday.");
+    world.deliver_from(FAMILY_PHONE, "chat-10", &ask);
+    let sent = world.outbox.wait_for(2);
+    assert_eq!(sent[0].1, UPDATE_TEXT);
+    let host = world.daemon.sense_host().unwrap();
+    assert!(host.wait_idle(WAIT));
+    world.deliver_from(FAMILY_PHONE, "chat-10", "1");
+    assert!(host.wait_idle(WAIT));
+    // It went on, and its text came back to it instead of following the update into the chat.
+    let history = world.history("imessage:chat-10");
+    let last = |text: &str| history.iter().rposition(|(_, t)| t.contains(text));
+    assert!(last("booked") < last("[Not sent"), "{history:?}");
+    assert_eq!(world.outbox.sent().len(), 2, "{:?}", world.outbox.sent());
 }
 
 #[test]
@@ -744,7 +807,8 @@ fn a_workers_message_joins_the_turn_running_in_the_chat() {
     );
 
     world.model.release();
-    let sent = world.outbox.wait_for(2);
+    assert!(world.daemon.sense_host().unwrap().wait_idle(WAIT));
+    let sent = world.outbox.sent();
     assert!(sent.iter().all(|(_, text)| text != link), "{sent:?}");
     let requests = world.model.requests.lock().unwrap();
     assert!(
@@ -933,9 +997,11 @@ fn running_turn_process() {
 
     eprintln!("releasing the model");
     world.model.release();
-    eprintln!("waiting for four deliveries");
-    let sent = world.outbox.wait_for(4);
-    assert_eq!(sent[3].0, "chat-10");
+    eprintln!("waiting for the turn to end");
+    assert!(world.daemon.sense_host().unwrap().wait_idle(WAIT));
+    let sent = world.outbox.sent();
+    assert_eq!(sent.len(), 3, "{sent:?}");
+    assert_eq!(sent[2], ("chat-10".into(), UPDATE_TEXT.into()));
     let guidance = "[you sent this to this chat via send_message from mcp-v1:worker at ";
     eprintln!("checking the model requests");
     let requests = world.model.requests.lock().unwrap();

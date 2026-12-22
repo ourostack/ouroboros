@@ -84,7 +84,7 @@ pub fn inbound_observation(req: &TurnRequest) -> Option<Value> {
 }
 
 /// `observe` arguments for how the agent answered in this turn's room: each `send_message` it
-/// delivered there, then its reply (the turn's own text, which the sense sends). A finished turn
+/// delivered there, or else its reply (the turn's own text, which the sense sends). A finished turn
 /// that said nothing there is `rest`, the agent choosing to stay quiet, with the reason it gave the
 /// `rest` tool; a tapback it confirmed sending is also a `reaction` on the message it answered. A turn that was stopped,
 /// failed or is waiting for approval has not answered yet, so it is not observed.
@@ -118,7 +118,7 @@ pub fn outbound_observation(
         })
         .collect();
     match TurnReply::from_text(text.to_string()) {
-        TurnReply::Text(said) => {
+        TurnReply::Text(said) if events.is_empty() => {
             events.push(answering(
                 json!({ "type": "message", "from": "agent", "text": said }),
             ));
