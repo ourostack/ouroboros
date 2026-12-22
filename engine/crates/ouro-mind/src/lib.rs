@@ -26,4 +26,4 @@ pub use context::{TrimReport, message_turns, trim_messages};
 pub use desk::{DeskEntry, DeskError, DeskKind, DeskRecord};
 pub use diagnostics::{Diagnostic, RepairActor, Severity};
 pub use prompt::{AssembledPrompt, CacheBreakpoints, PromptInput, ToolCatalogBreakpoint, assemble};
-pub use scheduler_settings::{QuietHours, SchedulerSettings};
+pub use scheduler_settings::SchedulerSettings;

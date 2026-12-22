@@ -2,7 +2,7 @@ import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
 import { describe, expect, it } from "vitest"
-import { foldHeldNotices, isCriticalNoticeKey, isQuietHour, OWNER_CHAT_HANDOFF_MS, ownerChatHandedOff, proactiveHoldReason, readHeldNotices, readReleasedHeldKeys, recordProactiveSend, recordReleasedHeldKeys, writeHeldNotices } from "../../senses/telegram-handoff"
+import { foldHeldNotices, isCriticalNoticeKey, OWNER_CHAT_HANDOFF_MS, ownerChatHandedOff, proactiveHoldReason, readHeldNotices, readReleasedHeldKeys, recordProactiveSend, recordReleasedHeldKeys, writeHeldNotices } from "../../senses/telegram-handoff"
 
 const at = Date.parse("2026-10-11T04:27:28.812Z")
 const event = (role: string, content: string, observedAt: string | null = new Date(at).toISOString(), recordedAt = new Date(at).toISOString()) => ({
@@ -54,12 +54,6 @@ describe("proactive pacing", () => {
   const la = { timeZone: "America/Los_Angeles" }
   const ledger = () => path.join(fs.mkdtempSync(path.join(os.tmpdir(), "ouro-pacing-")), "proactive-sends.json")
 
-  it("knows quiet hours in the owner's time zone", () => {
-    expect(isQuietHour(new Date("2026-10-20T06:30:00.000Z"), la)).toBe(true) // 23:30
-    expect(isQuietHour(new Date("2026-10-20T14:59:00.000Z"), la)).toBe(true) // 07:59
-    expect(isQuietHour(new Date("2026-10-20T15:00:00.000Z"), la)).toBe(false) // 08:00
-  })
-
   it("caps a local day at three and starts over the next day", () => {
     const file = ledger()
     const noon = new Date("2026-10-20T19:00:00.000Z")
@@ -73,7 +67,12 @@ describe("proactive pacing", () => {
     expect(proactiveHoldReason(file, noon, la)).toBeNull()
     fs.writeFileSync(file, JSON.stringify({ day: 3 }))
     expect(proactiveHoldReason(file, noon, la)).toBeNull()
-    expect(proactiveHoldReason(file, new Date("2026-10-20T07:00:00.000Z"), la)).toBe("quiet_hours")
+  })
+
+  it("never holds a message for the hour", () => {
+    for (let hour = 0; hour < 24; hour++) {
+      expect(proactiveHoldReason(ledger(), new Date(Date.UTC(2026, 9, 20, hour)), la)).toBeNull()
+    }
   })
 
   it("treats only failures of the array, disks and parity as critical", () => {
@@ -87,7 +86,7 @@ describe("proactive pacing", () => {
     const one = { key: "a", text: "A." }
     expect(foldHeldNotices([one])).toBe(one)
     const folded = foldHeldNotices([one, { key: "b", text: "B." }])
-    expect(folded.text).toBe("While you were away:\n- A.\n- B.")
+    expect(folded.text).toBe("Earlier:\n- A.\n- B.")
     expect(folded.key).toMatch(/^held-batch:[0-9a-f]{32}$/u)
   })
 

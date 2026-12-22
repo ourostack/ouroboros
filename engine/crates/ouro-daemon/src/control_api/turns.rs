@@ -116,7 +116,12 @@ impl ApiTurns {
 /// Stops each detached turn that has stood still for the bundle's limit, and tells the agent.
 pub(super) fn sweep(state: &ServerState) {
     let now_ms = state.daemon.clock().now_ms();
-    let limit = state.scheduler_config.settings().detached_turn_idle_minutes;
+    let limit = state
+        .daemon
+        .bundle()
+        .agent
+        .scheduler
+        .detached_turn_idle_minutes;
     for run in state.turns.running() {
         let idle_ms = run.observe(now_ms);
         // One with no model step yet waits for its session, behind a turn that may be working.

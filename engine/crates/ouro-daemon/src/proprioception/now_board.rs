@@ -9,7 +9,7 @@
 use crate::heart::obligations::{DUE_SOON_MS, PROMISE_KINDS, due_ms};
 use crate::local_time;
 use ouro_arc::{ArcStore, day_from_ms, lifecycle_open, record_due_ms, record_time_ms};
-use ouro_mind::now::{Due, Held, NowBoard, Rested, Sent, Working};
+use ouro_mind::now::{Due, NowBoard, Rested, Sent, Working};
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
 use ouro_sense_host::steer::ActiveTurn;
 use serde_json::Value;
@@ -106,40 +106,8 @@ pub fn read_now_board(
             })
             .collect(),
         due: due_promises(arc, friend_id, now_ms),
-        held: held(arc, bundle_root, now_ms),
         people,
     }
-}
-
-/// The one-shot tasks held for each person until they are up, soonest first: the turn that
-/// answers them sees what is waiting, and every other turn sees what is about to go out.
-fn held(arc: &ArcStore, bundle_root: &Path, now_ms: u64) -> Vec<Held> {
-    let quiet_of = local_time::QuietOf::new(arc, bundle_root, None);
-    let mut tasks = arc.list_scheduled_tasks().unwrap_or_default();
-    tasks.sort_by_key(|t| t.next_run_ms);
-    let mut out: Vec<(String, Held)> = Vec::new();
-    for task in tasks.into_iter().filter(local_time::QuietOf::may_hold) {
-        let waits = crate::heart::scheduler::TaskUrgency::of(arc, &task)
-            .is_ok_and(|u| u != crate::heart::scheduler::TaskUrgency::Now);
-        let Some((person, up)) = quiet_of.held_for(&task, waits, now_ms) else {
-            continue;
-        };
-        match out
-            .iter_mut()
-            .find(|(id, h)| *id == person.id && h.up == up)
-        {
-            Some((_, h)) => h.titles.push(task.title),
-            None => out.push((
-                person.id,
-                Held {
-                    person: person.name,
-                    titles: vec![task.title],
-                    up,
-                },
-            )),
-        }
-    }
-    out.into_iter().map(|(_, h)| h).collect()
 }
 
 /// Each person the board names (the sender a turn in flight answers, the other side of a 1:1

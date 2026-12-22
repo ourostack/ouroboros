@@ -178,7 +178,7 @@ pub struct AgentConfig {
     pub habit_paid_turns_per_day: Option<u32>,
     /// Multi-machine sense/habit ownership roster (`presence.owners` in `agent.json`).
     pub presence: PresenceConfig,
-    /// The owner's quiet hours (`scheduler` in `agent.json`), off unless set.
+    /// How long a turn nobody waits on may stand still (`scheduler` in `agent.json`).
     pub scheduler: SchedulerSettings,
 }
 
