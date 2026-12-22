@@ -80,6 +80,8 @@ const UPGRADE_JOURNAL = `${ROOT}/upgrade.json`
 const MAINTENANCE = "/run/ouro-authority-maintenance"
 // The stop hook's flag: every keeper watchdog version stands down while it exists.
 const SHUTDOWN_FLAG = "/run/ouro-authority-shutdown"
+// The package being installed brings the lifecycle that installs it, and that undoes it.
+const LIFECYCLE = `${ROOT}/incoming-package/dist/heart/daemon/sanctuary-authority-root-lifecycle.js`
 const GATE_SCRIPT = `${ROOT}/package/deploy/unraid/sanctuary-replay-gate.mjs`
 // The replay clients' seeds and provisioning record: a root-owned host folder outside the bundle, which the Butler's user cannot write.
 const GATE_PROVISION = "/mnt/user/appdata/ouro-butler/replay-client/provision.json"
@@ -219,7 +221,7 @@ function preflight(version, { fresh = false } = {}) {
 
   say("no upgrade already in flight")
   existsSync(JOURNAL) ? bad(`a template transaction journal is pending at ${JOURNAL}; resolve it first`) : ok("no pending template transaction")
-  if (installed) existsSync(UPGRADE_JOURNAL) ? console.log("  note: an in-place upgrade is pending; `upgrade` resumes it") : ok("no pending in-place upgrade")
+  if (installed) existsSync(UPGRADE_JOURNAL) ? console.log("  note: an in-place upgrade stopped partway; `upgrade` rolls it back first") : ok("no pending in-place upgrade")
   if (installed && existsSync(`${ROOT}/incoming-token`)) console.log("  note: a stale incoming-token copy is present; the upgrade removes it (D-044)")
 
   say("host primitives (root-owned, not group/world-writable)")
@@ -1547,17 +1549,38 @@ export async function telegramApiReachable({ fetchImpl = globalThis.fetch, sleep
   return { ok: false, detail: `${detail} (${tries} attempts)` }
 }
 
-// A resume or rollback (an upgrade journal exists) must never be blocked by a network probe.
-export async function checkTelegramBeforePause({ journalExists, probe = telegramApiReachable }) {
-  if (journalExists) return { skipped: true, ok: true, detail: "upgrade journal present" }
-  return { skipped: false, ...(await probe()) }
+/** Stops when another upgrade, rollback or gate that started earlier is still running. */
+async function refuseBesideOlderWork() {
+  const older = (await import("./sanctuary-replay-gate.mjs")).olderWork()
+  if (older) fail(`${older.what} is already running (pid ${older.pid}); nothing was changed`)
+}
+
+/** Undoes a pending upgrade with the root lifecycle. True when it rolled back; false when the lifecycle found it past its commit and finished it. */
+function rollBack() {
+  const said = JSON.parse(sh("/usr/local/bin/node", [LIFECYCLE, "upgrade-rollback"], { stdio: ["ignore", "pipe", "pipe"] }).trim())
+  ok(`rollback: ${JSON.stringify(said)}`)
+  return said.rolledBack
+}
+
+/**
+ * Rolls back an upgrade whose process died, whichever release it was, as a boot would. What it checked before it began
+ * died with it, so it is never resumed: ship the release again instead.
+ */
+function recover() {
+  if (!existsSync(UPGRADE_JOURNAL)) return
+  say("an earlier upgrade stopped partway; rolling it back")
+  pauseSupervision()
+  let rolledBack
+  try { rolledBack = rollBack() } catch (e) { fail(ROLLBACK_FAILED(e, LIFECYCLE)) }
+  resumeSupervision()
+  console.log(`\nRECOVERED — ${rolledBack ? "the unfinished upgrade was rolled back" : "the unfinished upgrade had committed, and is now finished"}; the Butler runs ${butlerState()}`)
 }
 
 async function upgrade(version, rehearse, { noGate = false, plant } = {}) {
   say(`in-place upgrade to ${version}${rehearse ? ` — REHEARSAL: stop after "${rehearse}", then roll back` : ""}`)
-  const older = (await import("./sanctuary-replay-gate.mjs")).olderWork()
-  if (older) fail(`${older.what} is already running (pid ${older.pid}); nothing was changed`)
-  if (!rehearse && !existsSync(UPGRADE_JOURNAL) && butlerState() === `${image(version)} running/healthy`) {
+  await refuseBesideOlderWork()
+  recover()
+  if (!rehearse && butlerState() === `${image(version)} running/healthy`) {
     if (plant) fail(`${version} is already live, so a planted failure has nothing to roll back; nothing was changed`)
     // An upgrade that died right after its commit left these undone; doing them again changes nothing.
     pinTemplate(version)
@@ -1576,29 +1599,23 @@ async function upgrade(version, rehearse, { noGate = false, plant } = {}) {
   if (!id) fail(`image ${image(version)} could not be pulled`)
   ok(`image ${id.slice(0, 19)}…`)
   const current = JSON.parse(readFileSync(`${ROOT}/request.json`, "utf8"))
-  if (existsSync(UPGRADE_JOURNAL)) console.log("  note: resuming the pending in-place upgrade with its staged package")
-  else {
-    // The root lifecycle refuses this too when the upgrade begins; refusing here leaves nothing staged or paused.
-    const renameIssue = renamePredecessorIssue(version, docker(["inspect", CONTAINER, "--format", "{{.Image}}"]).trim())
-    if (renameIssue) fail(`${renameIssue}; nothing was paused or changed`)
-    const manifestBytes = stageIncomingPackage(version)
-    const pkgVersion = JSON.parse(readFileSync(`${ROOT}/incoming-package/deploy/unraid/sanctuary.ouro/bundle-meta.json`, "utf8")).runtimeVersion
-    if (pkgVersion !== version) fail(`staged package is ${pkgVersion}, not ${version}`)
-    writePrivate(INCOMING_MANIFEST, manifestBytes)
-    const request = upgradeRequest(current, packagePins(manifestBytes))
-    writePrivate(INCOMING_REQUEST, Buffer.from(JSON.stringify(request)))
-    verifyPackage(`${ROOT}/incoming-package`, INCOMING_MANIFEST, INCOMING_REQUEST)
-    ok("new package staged beside the live one and verified")
-  }
-  const lifecycle = `${ROOT}/incoming-package/dist/heart/daemon/sanctuary-authority-root-lifecycle.js`
-  // A resumed upgrade may already be live, so the version a rollback returns to comes from the journal.
-  const priorImage = existsSync(UPGRADE_JOURNAL) ? JSON.parse(readFileSync(UPGRADE_JOURNAL, "utf8")).from.imageReference : butlerState().split(" ")[0]
+  // The root lifecycle refuses this too when the upgrade begins; refusing here leaves nothing staged or paused.
+  const renameIssue = renamePredecessorIssue(version, docker(["inspect", CONTAINER, "--format", "{{.Image}}"]).trim())
+  if (renameIssue) fail(`${renameIssue}; nothing was paused or changed`)
+  const manifestBytes = stageIncomingPackage(version)
+  const pkgVersion = JSON.parse(readFileSync(`${ROOT}/incoming-package/deploy/unraid/sanctuary.ouro/bundle-meta.json`, "utf8")).runtimeVersion
+  if (pkgVersion !== version) fail(`staged package is ${pkgVersion}, not ${version}`)
+  writePrivate(INCOMING_MANIFEST, manifestBytes)
+  const request = upgradeRequest(current, packagePins(manifestBytes))
+  writePrivate(INCOMING_REQUEST, Buffer.from(JSON.stringify(request)))
+  verifyPackage(`${ROOT}/incoming-package`, INCOMING_MANIFEST, INCOMING_REQUEST)
+  ok("new package staged beside the live one and verified")
+  const priorImage = butlerState().split(" ")[0]
   const jellyfinBefore = jellyfinState()
   const policyBefore = current.predecessorContract === "none" ? policyState() : policyState() ?? fail("steward policy missing")
-  const telegram = await checkTelegramBeforePause({ journalExists: existsSync(UPGRADE_JOURNAL) })
+  const telegram = await telegramApiReachable()
   if (!telegram.ok) fail(`api.telegram.org is not reachable from this host (${telegram.detail}); the new gateway could not pass its Telegram identity check. Nothing was paused or changed; fix the network and re-run.`)
-  if (telegram.skipped) console.log("  note: resuming a pending upgrade; Telegram reachability not re-checked")
-  else ok(`api.telegram.org reachable (${telegram.detail})`)
+  ok(`api.telegram.org reachable (${telegram.detail})`)
   const pinProblem = templatePinProblem(version)
   if (pinProblem) fail(`${pinProblem}, so the DockerMan template could not follow ${image(version)}; nothing was paused or changed`)
   // The host bundle is found on disk at each use; it never moves, so every check below reads the same psyche.
@@ -1612,7 +1629,7 @@ async function upgrade(version, rehearse, { noGate = false, plant } = {}) {
   let failure = null
   try {
     say(`lifecycle upgrade (stop → switch → resident → migrate → start${gated ? ", held uncommitted for the gate" : ""})`)
-    ok(sh("/usr/local/bin/node", [lifecycle, "upgrade", id, image(version), ...(rehearse ? ["--fail-after", rehearse] : gated ? ["--hold-commit"] : [])], { stdio: ["ignore", "pipe", "pipe"] }).trim())
+    ok(sh("/usr/local/bin/node", [LIFECYCLE, "upgrade", id, image(version), ...(rehearse ? ["--fail-after", rehearse] : gated ? ["--hold-commit"] : [])], { stdio: ["ignore", "pipe", "pipe"] }).trim())
   } catch (e) { failure = e }
   // Only the lifecycle's own rehearsal stop is planned; anything else is a real failure,
   // even during a rehearsal (the first 830 -> 835 rehearsal was mislabelled "as planned").
@@ -1620,8 +1637,8 @@ async function upgrade(version, rehearse, { noGate = false, plant } = {}) {
   const planned = Boolean(failure && rehearse && reason.includes(`rehearsal stopped after ${rehearse}`))
   if (failure) {
     console.log(`\n!! ${planned ? "rehearsal stopped as planned" : "upgrade FAILED"}: ${reason}\n!! rolling back to the predecessor`)
-    try { ok(`rollback: ${sh("/usr/local/bin/node", [lifecycle, "upgrade-rollback"], { stdio: ["ignore", "pipe", "pipe"] }).trim()}`) }
-    catch (e) { fail(ROLLBACK_FAILED(e, lifecycle)) }
+    try { rollBack() }
+    catch (e) { fail(ROLLBACK_FAILED(e, LIFECYCLE)) }
   } else if (!gated) { pinTemplate(version); pruneButlerImages() }
   // A held upgrade stays paused through the gate; commit or rollback resumes it.
   if (!gated || failure) resumeSupervision()
@@ -1654,13 +1671,13 @@ async function upgrade(version, rehearse, { noGate = false, plant } = {}) {
           try {
             const problem = stillHeld()
             if (problem) throw new Error(`refusing to commit: ${problem}`)
-            ok(`commit: ${sh("/usr/local/bin/node", [lifecycle, "upgrade", id, image(version)], { stdio: ["ignore", "pipe", "pipe"] }).trim()}`)
+            ok(`commit: ${sh("/usr/local/bin/node", [LIFECYCLE, "upgrade", id, image(version)], { stdio: ["ignore", "pipe", "pipe"] }).trim()}`)
           } finally { resumeSupervision() }
         },
         rollback: () => {
           pauseSupervision()
-          try { ok(`rollback: ${sh("/usr/local/bin/node", [lifecycle, "upgrade-rollback"], { stdio: ["ignore", "pipe", "pipe"] }).trim()}`) }
-          catch (e) { fail(ROLLBACK_FAILED(e, lifecycle)) }
+          try { rollBack() }
+          catch (e) { fail(ROLLBACK_FAILED(e, LIFECYCLE)) }
           resumeSupervision()
         },
         confirmRollback: () => {
@@ -1724,9 +1741,9 @@ function fail(m) { console.error(`\nREFUSING: ${m}`); process.exit(1) }
 // ---- entry ----------------------------------------------------------------
 
 export function parseUpgradeArgs(argv) {
-  const usage = "Usage: sanctuary-butler-upgrade.mjs <preflight|prepare|install|upgrade> <version> [--rehearse <step>] [--no-gate] [--plant <case>] | preflight <version> --fresh | prepare <version> --fresh --owner-id <id> | verify [--gate]"
+  const usage = "Usage: sanctuary-butler-upgrade.mjs <preflight|prepare|install|upgrade> <version> [--rehearse <step>] [--no-gate] [--plant <case>] | preflight <version> --fresh | prepare <version> --fresh --owner-id <id> | recover | verify [--gate]"
   const [phase, ...rest] = argv
-  if (!phase || !["preflight", "prepare", "install", "verify", "upgrade"].includes(phase)) throw new Error(usage)
+  if (!phase || !["preflight", "prepare", "install", "verify", "upgrade", "recover"].includes(phase)) throw new Error(usage)
   const parsed = { phase, version: undefined, rehearse: undefined, noGate: false, plant: undefined, gate: false, fresh: false, ownerId: undefined }
   for (let i = 0; i < rest.length; i += 1) {
     const arg = rest[i]
@@ -1736,14 +1753,14 @@ export function parseUpgradeArgs(argv) {
     else if (arg === "--gate" && phase === "verify") parsed.gate = true
     else if (arg === "--fresh" && (phase === "preflight" || phase === "prepare")) parsed.fresh = true
     else if (arg === "--owner-id" && phase === "prepare" && rest[i + 1]) parsed.ownerId = rest[++i]
-    else if (!arg.startsWith("--") && parsed.version === undefined && phase !== "verify") parsed.version = arg
+    else if (!arg.startsWith("--") && parsed.version === undefined && !["verify", "recover"].includes(phase)) parsed.version = arg
     else throw new Error(usage)
   }
   if (parsed.noGate && parsed.plant) throw new Error("--plant needs the gate; it cannot be combined with --no-gate")
   if (parsed.rehearse && (parsed.noGate || parsed.plant)) throw new Error("--rehearse does not use the gate; do not combine it with --no-gate or --plant")
   if (phase === "prepare" && parsed.fresh !== (parsed.ownerId !== undefined)) throw new Error("prepare --fresh needs --owner-id <the owner's Telegram user id>, and --owner-id needs --fresh")
   if (parsed.ownerId !== undefined && !/^[1-9][0-9]*$/u.test(parsed.ownerId)) throw new Error("--owner-id must be a Telegram user id (a positive number)")
-  if (phase !== "verify" && !/^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/.test(parsed.version || "")) throw new Error("a semver version is required, e.g. 0.1.0-alpha.829")
+  if (!["verify", "recover"].includes(phase) && !/^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/.test(parsed.version || "")) throw new Error("a semver version is required, e.g. 0.1.0-alpha.829")
   return parsed
 }
 
@@ -1755,6 +1772,7 @@ async function run(argv) {
   else if (args.phase === "prepare") await prepare(args.version, { fresh: args.fresh, ownerId: args.ownerId })
   else if (args.phase === "install") install(args.version)
   else if (args.phase === "verify") verify(args.gate)
+  else if (args.phase === "recover") { await refuseBesideOlderWork(); recover() }
   else if (args.phase === "upgrade") await upgrade(args.version, args.rehearse, { noGate: args.noGate, plant: args.plant })
 }
 
