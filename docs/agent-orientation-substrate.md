@@ -271,7 +271,10 @@ grow without limit.
 
 ## Habits
 
-A habit is Ouro-native cron: a schedule that starts a private session.
+A habit is Ouro-native cron: a schedule that starts a private session. Every run
+is a model turn, so a habit is for work that needs judgement each time. In v2, a
+script run with `shell` and `wake_on: line` does the checking, filtering and
+routing, and wakes the agent only when something changed.
 
 Target habit run:
 
@@ -379,8 +382,8 @@ for, answer to the originator, or a real blocker.
 Minimal habit shape:
 
 ```yaml
-title: inbox triage
-cadence: 30m
+title: morning review
+cadence: 1d
 status: active
 origin:
   friendId: ari
