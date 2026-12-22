@@ -461,20 +461,69 @@ pub fn host_config_from_daemon(daemon: &Daemon, extra_bindings: Vec<SenseBinding
 #[cfg(any(unix, windows))]
 const ACCEPT_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 
-/// Whether `meta` is a socket file a crashed daemon may have left behind.
+/// Tells the socket file a server made from anything put at its path since, so `stop()` never
+/// removes a file it didn't make.
+#[cfg(any(unix, windows))]
+type FileIdentity = [i128; 4];
+
 #[cfg(unix)]
-fn is_socket_file(meta: &std::fs::Metadata) -> bool {
+fn identity(meta: &std::fs::Metadata) -> FileIdentity {
+    use std::os::unix::fs::MetadataExt;
+    [
+        i128::from(meta.dev()),
+        i128::from(meta.ino()),
+        i128::from(meta.ctime()),
+        i128::from(meta.ctime_nsec()),
+    ]
+}
+
+/// The file's birth time and whether it is a reparse point, as an AF_UNIX socket file is.
+#[cfg(windows)]
+fn identity(meta: &std::fs::Metadata) -> FileIdentity {
+    use std::os::windows::fs::MetadataExt;
+    [
+        i128::from(meta.creation_time()),
+        i128::from(meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT),
+        i128::from(meta.len()),
+        0,
+    ]
+}
+
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+/// Where a Windows server notes the socket file it made, beside it: `sense.sock.made`.
+#[cfg(windows)]
+fn made_note(path: &Path) -> PathBuf {
+    let mut note = path.as_os_str().to_owned();
+    note.push(".made");
+    PathBuf::from(note)
+}
+
+#[cfg(windows)]
+fn note_text(made: &FileIdentity) -> String {
+    made.map(|n| n.to_string()).join(" ")
+}
+
+/// Whether the file at `path` is a socket a crashed server may have left, which a new one takes
+/// over once nothing answers on it: any socket file.
+#[cfg(unix)]
+fn left_by_a_server(_path: &Path, meta: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::FileTypeExt;
     meta.file_type().is_socket()
 }
 
-/// Whether `meta` is a socket file a crashed daemon may have left behind. Windows keeps an
-/// AF_UNIX socket file as a reparse point; an ordinary file there is someone else's.
+/// Whether the file at `path` is a socket a crashed server may have left. Windows keeps an
+/// AF_UNIX socket file as a reparse point, but symlinks and cloud placeholders are reparse points
+/// too, and std can't read the reparse tag. So only the very file a server here made, as the note
+/// beside it records, counts.
 #[cfg(windows)]
-fn is_socket_file(meta: &std::fs::Metadata) -> bool {
+fn left_by_a_server(path: &Path, meta: &std::fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
     meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        && !meta.file_type().is_symlink()
+        && std::fs::read_to_string(made_note(path))
+            .is_ok_and(|note| note.trim() == note_text(&identity(meta)))
 }
 
 /// Lets only the owner connect (`0600`). Windows has no mode bits: there the socket file keeps
@@ -510,12 +559,15 @@ pub struct SenseSocketServer {
     stop: Arc<AtomicBool>,
     #[cfg(any(unix, windows))]
     thread: Option<JoinHandle<()>>,
+    /// The socket file this server made; `None` when it could not be read.
+    #[cfg(any(unix, windows))]
+    made: Option<FileIdentity>,
 }
 
 impl SenseSocketServer {
-    /// Binds a Unix domain socket at `path` (`0600` on Unix), safely removing any stale socket
-    /// file left by a crashed process, and spawns a background accept thread that hands each
-    /// connection to `host.serve_connection`.
+    /// Binds a Unix domain socket at `path` (`0600` on Unix), safely removing a stale socket file
+    /// left by a crashed server, and spawns a background accept thread that hands each connection
+    /// to `host.serve_connection`. Anything else at `path` is left alone and refused.
     pub fn bind(path: impl AsRef<Path>, host: Arc<Host>) -> std::io::Result<Self> {
         #[cfg(any(unix, windows))]
         {
@@ -528,10 +580,13 @@ impl SenseSocketServer {
                 std::fs::create_dir_all(parent)?;
             }
             if let Ok(meta) = std::fs::symlink_metadata(&path) {
-                if !is_socket_file(&meta) {
+                if !left_by_a_server(&path, &meta) {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::AlreadyExists,
-                        format!("refusing to replace non-socket path `{}`", path.display()),
+                        format!(
+                            "refusing to replace `{}`: it is not a sense socket a daemon here left",
+                            path.display()
+                        ),
                     ));
                 }
                 match SocketStream::connect(&path) {
@@ -554,6 +609,22 @@ impl SenseSocketServer {
             }
             let listener = SocketListener::bind(&path).map_err(no_af_unix_is_unsupported)?;
             restrict_to_owner(&path)?;
+            let made = std::fs::symlink_metadata(&path).ok().map(|m| identity(&m));
+            #[cfg(windows)]
+            {
+                let noted = match &made {
+                    Some(made) => std::fs::write(made_note(&path), note_text(made)),
+                    None => Err(std::io::Error::other(
+                        "the new socket file could not be read",
+                    )),
+                };
+                if let Err(e) = noted {
+                    // Without its note the file could never be told from someone else's.
+                    drop(listener);
+                    let _ = std::fs::remove_file(&path);
+                    return Err(e);
+                }
+            }
 
             // Accept without blocking and check `stop` between tries: `stop()` must not depend on
             // the socket file still existing, since nothing else can wake a blocked `accept`.
@@ -596,6 +667,7 @@ impl SenseSocketServer {
                 host,
                 stop,
                 thread: Some(thread),
+                made,
             })
         }
         #[cfg(not(any(unix, windows)))]
@@ -616,6 +688,8 @@ impl SenseSocketServer {
         &self.host
     }
 
+    /// Stops accepting and removes the socket file, unless what is at its path now is not the
+    /// file this server made (a newer daemon's socket, or anything else put there since).
     pub fn stop(&mut self) {
         #[cfg(any(unix, windows))]
         {
@@ -624,7 +698,14 @@ impl SenseSocketServer {
                 let _ = t.join();
             }
             self.host.shutdown();
-            let _ = std::fs::remove_file(&self.path);
+            let now = std::fs::symlink_metadata(&self.path)
+                .ok()
+                .map(|m| identity(&m));
+            if now.is_some() && now == self.made {
+                let _ = std::fs::remove_file(&self.path);
+                #[cfg(windows)]
+                let _ = std::fs::remove_file(made_note(&self.path));
+            }
         }
     }
 }

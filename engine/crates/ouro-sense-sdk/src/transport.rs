@@ -183,44 +183,60 @@ pub fn unix_connector(path: std::path::PathBuf) -> impl Connector {
     }
 }
 
-/// What a Windows `--sense-socket` value names. Both a pipe path and a socket file path are
-/// absolute, so they are told apart by form: `\\.\pipe\…` is a pipe, a drive path is a file.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum WindowsSenseSocket {
-    /// A named pipe, as its full `\\.\pipe\<name>` path: given whole, or a bare name.
+/// What a Windows `--sense-socket` value names. A pipe path and a socket file path are both
+/// absolute, so they are told apart by form.
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq)]
+enum WindowsSenseSocket {
+    /// A named pipe, as its full `\\.\pipe\<name>` path: given whole, or as a bare name.
     Pipe(String),
-    /// An AF_UNIX socket file on a drive (`C:\…\sense.sock`), the form the daemon serves.
+    /// An AF_UNIX socket file on a drive, the form the daemon serves, without a `\\?\` prefix.
     File(String),
 }
 
+#[cfg(any(windows, test))]
 impl WindowsSenseSocket {
-    pub fn parse(value: &str) -> Self {
+    fn parse(value: &str) -> Result<Self, String> {
         const PIPES: &str = r"\\.\pipe\";
-        let b = value.as_bytes();
-        let pipe = value
-            .get(..PIPES.len())
-            .is_some_and(|p| p.eq_ignore_ascii_case(PIPES));
-        let drive = b.len() > 3
-            && b[0].is_ascii_alphabetic()
-            && b[1] == b':'
-            && matches!(b[2], b'\\' | b'/');
-        if pipe {
-            Self::Pipe(value.to_string())
-        } else if drive {
-            Self::File(value.to_string())
-        } else {
-            Self::Pipe(format!("{PIPES}{value}"))
+        const VERBATIM: &str = r"\\?\";
+        let starts = |prefix: &str| {
+            value
+                .get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        };
+        if starts(PIPES) {
+            return Ok(Self::Pipe(value.to_string()));
         }
+        // `canonicalize` answers `\\?\C:\…`.
+        let path = if starts(VERBATIM) {
+            &value[VERBATIM.len()..]
+        } else {
+            value
+        };
+        let b = path.as_bytes();
+        if b.len() > 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')
+        {
+            return Ok(Self::File(path.to_string()));
+        }
+        // A pipe name never holds a separator, so this is a path of a form AF_UNIX can't use.
+        if value.contains(['\\', '/']) {
+            return Err(format!(
+                r"`{value}` is not a pipe name, a `\\.\pipe\` path or a socket file on a drive"
+            ));
+        }
+        Ok(Self::Pipe(format!("{PIPES}{value}")))
     }
 }
 
-/// Client side of a Windows named pipe (`\\.\pipe\<name>`); a pipe opens like a file. A socket
-/// file on a drive ([`WindowsSenseSocket::File`]) reaches the daemon's AF_UNIX sense socket
-/// instead.
+/// Client side of a Windows named pipe (`\\.\pipe\<name>`, given whole or as the bare name); a
+/// pipe opens like a file. A socket file on a drive (`C:\…\sense.sock`) reaches the daemon's
+/// AF_UNIX sense socket instead.
 #[cfg(windows)]
 pub fn pipe_connector(name: String) -> impl Connector {
     move || -> io::Result<Connection> {
-        let path = match WindowsSenseSocket::parse(&name) {
+        let target = WindowsSenseSocket::parse(&name)
+            .map_err(|why| io::Error::new(io::ErrorKind::InvalidInput, why))?;
+        let path = match target {
             WindowsSenseSocket::File(path) => {
                 let stream = uds_windows::UnixStream::connect(path)?;
                 let reader = stream.try_clone()?;
@@ -263,5 +279,39 @@ pub fn stdio_connector() -> impl Connector {
             writer: Box::new(io::stdout()),
             closer: Arc::new(|| {}),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WindowsSenseSocket::{self, File, Pipe};
+
+    #[test]
+    fn a_windows_sense_socket_on_a_drive_is_a_file_and_a_name_is_a_pipe() {
+        let parse = WindowsSenseSocket::parse;
+        for path in [
+            r"C:\Users\agent\slugger.ouro\state\sense.sock",
+            "d:/b/state/sense.sock",
+        ] {
+            assert_eq!(parse(path), Ok(File(path.into())));
+        }
+        assert_eq!(
+            parse(r"\\?\C:\Users\agent\state\sense.sock"),
+            Ok(File(r"C:\Users\agent\state\sense.sock".into()))
+        );
+        for pipe in [r"\\.\pipe\ouro-sense", r"\\.\PIPE\ouro-sense"] {
+            assert_eq!(parse(pipe), Ok(Pipe(pipe.into())));
+        }
+        for name in ["ouro-sense", "sense.sock", "C:", ""] {
+            assert_eq!(parse(name), Ok(Pipe(format!(r"\\.\pipe\{name}"))));
+        }
+        for other in [
+            r"state\sense.sock",
+            r"\\?\UNC\host\share\sense.sock",
+            r"\\host\pipe\ouro-sense",
+            r"C:\",
+        ] {
+            assert!(parse(other).is_err(), "{other}");
+        }
     }
 }
