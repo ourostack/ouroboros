@@ -123,8 +123,10 @@ describe("a sender whose key changed", () => {
 
   it("gets the plain refusal when no trusted friend has that address, or none was given", async () => {
     const { deps, store, recipient } = makeHarness()
-    await seedAt(store, mintIdentity().did, "family")
+    await seedAt(store, mintIdentity().did, "stranger")
+    await seedAt(store, mintIdentity().did, "family", "https://other.example/.well-known/agent-card.json")
     const plain = { outcome: "rejected", reason: "untrusted_source" }
+    expect(await receiveInboundShare(claiming(sealedCoordinationFrom(mintIdentity(), recipient), cardUrl), deps)).toEqual(plain)
     expect(await receiveInboundShare(claiming(sealedCoordinationFrom(mintIdentity(), recipient), "https://unknown.example/card"), deps)).toEqual(plain)
     expect(await receiveInboundShare(claiming(sealedCoordinationFrom(mintIdentity(), recipient), 7), deps)).toEqual(plain)
   })
