@@ -1,0 +1,1 @@
+An A2A peer listed in a v2 agent's peers file now runs at the trust its friend record gives it, so a family peer gets family turns without setting `senses.a2a.maxPeerTrust`. Set `maxPeerTrust` to `"friend"` in `agent.json` to keep every peer at Friend. A signer that isn't in the peers file still runs at Friend at most.
