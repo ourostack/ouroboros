@@ -172,7 +172,7 @@ Every inbound turn and tool call is governed by a host-owned 4-tier trust lattic
 
 ### Owner-Machine Execution (`shell` in `agent.json`)
 
-The `shell` tool runs every command inside the OS sandbox. Family-trust turns read and write wherever the owner's account can, with nothing to configure. Friend trust gets the workspace only, with no network and `/tmp` closed; lower trust gets no shell. Temp files go to `<bundle>/state/tmp`: `TMPDIR`, `TMP` and `TEMP` name it, and on macOS the per-user temp folder resolves to it. Family-trust turns also get what the `shell` object grants in `agent.json`:
+The `shell` tool runs every command inside the OS sandbox. Family-trust turns read and write wherever the owner's account can, with nothing to configure. Friend trust gets the workspace only, with no network and `/tmp` closed; lower trust gets no shell. Temp files go to `<bundle>/state/tmp`: `TMPDIR`, `TMP` and `TEMP` name it, and on macOS the per-user temp folder resolves to it. Apple's bash puts heredocs in `/var/tmp` whatever `TMPDIR` says, so on macOS Friend turns can also use its `sh-thd-<number>` files there. Family-trust turns also get what the `shell` object grants in `agent.json`:
 
 | Key | Values | What Family-trust turns get |
 |---|---|---|
