@@ -61,13 +61,16 @@ fn mock_mcp_server() {
             continue;
         };
         let method = message["method"].as_str().unwrap_or_default();
-        if mode == "stall" && method == "tools/list" {
+        if (mode == "stall" || mode == "launcher") && method == "tools/list" {
             eprintln!("private-stderr");
             let mut child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--ignored", "--exact", "mock_mcp_server", "--nocapture"])
                 .env("MOCK_MODE", "leaf")
                 .spawn()
                 .unwrap();
+            if mode == "launcher" {
+                std::process::exit(0);
+            }
             let _ = child.wait();
             return;
         }
@@ -417,12 +420,16 @@ fn a_turn_and_status_can_run_while_all_mcp_servers_wait_for_credentials() {
 fn startup_deadline_reaps_a_stalled_server_and_its_child_without_showing_payloads() {
     let root = tempfile::tempdir().unwrap();
     let rejected = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    let launcher = tempfile::tempdir().unwrap();
     let log = Arc::new(MemorySink::default());
     let mcp = mcp_tools(
         root.path(),
         vec![
             mock_entry("stalled", root.path(), "stall"),
             mock_entry("rejected", rejected.path(), "reject"),
+            #[cfg(unix)]
+            mock_entry("launcher", launcher.path(), "launcher"),
         ],
         quick_policy(),
     )
@@ -436,13 +443,17 @@ fn startup_deadline_reaps_a_stalled_server_and_its_child_without_showing_payload
     let pid = started_pids(root.path())[0];
     assert!(!ouro_sandbox::is_alive(pid));
     assert_reaped(pid);
-    let leaf: u32 = read_lines(&root.path().join("leaf.log"))[0]
-        .parse()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while ouro_sandbox::is_alive(leaf) {
-        assert!(Instant::now() < deadline, "left a child running");
-        std::thread::sleep(Duration::from_millis(10));
+    for dir in [
+        root.path(),
+        #[cfg(unix)]
+        launcher.path(),
+    ] {
+        let leaf: u32 = read_lines(&dir.join("leaf.log"))[0].parse().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while ouro_sandbox::is_alive(leaf) {
+            assert!(Instant::now() < deadline, "left a child running");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
     assert_eq!(server(&mcp, "rejected")["status"], "failed");
     let events = log.events();

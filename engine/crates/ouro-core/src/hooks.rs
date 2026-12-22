@@ -1196,9 +1196,9 @@ pub fn own_process_group(cmd: &mut Command) {
 #[cfg(not(unix))]
 pub fn own_process_group(_cmd: &mut Command) {}
 
-/// Kills the process group a hook leads (unix) or its process tree (Windows).
+/// Stops the group even when the launcher exited but its children kept the pipes open.
 #[cfg(unix)]
-fn kill_group(pid: u32) {
+pub fn kill_group(pid: u32) {
     let group = format!("-{pid}");
     for kill in ["/bin/kill", "/usr/bin/kill"] {
         let sent = Command::new(kill)
@@ -1214,7 +1214,7 @@ fn kill_group(pid: u32) {
 }
 
 #[cfg(windows)]
-fn kill_group(pid: u32) {
+pub fn kill_group(pid: u32) {
     let _ = Command::new("taskkill")
         .args(["/PID", &pid.to_string(), "/T", "/F"])
         .stdin(Stdio::null())
@@ -1224,4 +1224,4 @@ fn kill_group(pid: u32) {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn kill_group(_pid: u32) {}
+pub fn kill_group(_pid: u32) {}

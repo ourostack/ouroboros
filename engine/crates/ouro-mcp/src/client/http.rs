@@ -11,7 +11,7 @@ use std::io::{BufReader, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const ACCEPT_POST: &str = "application/json, text/event-stream";
 const MAX_JSON_BODY: u64 = 16 * 1024 * 1024;
@@ -34,6 +34,7 @@ pub struct HttpTransport {
     rx: Mutex<Option<Receiver<Value>>>,
     listen: bool,
     listener_started: AtomicBool,
+    startup_deadline: Mutex<Option<Instant>>,
 }
 
 pub struct HttpTransportOptions {
@@ -78,11 +79,23 @@ impl HttpTransport {
             rx: Mutex::new(Some(rx)),
             listen: options.listen,
             listener_started: AtomicBool::new(false),
+            startup_deadline: Mutex::new(None),
         }
     }
 
     pub fn session_id(&self) -> Option<String> {
         lock(&self.shared.session_id).clone()
+    }
+
+    /// Includes every discovery page and session retry in the same startup budget.
+    pub fn start_before(self, deadline: Instant) -> Self {
+        *lock(&self.startup_deadline) = Some(deadline);
+        self
+    }
+
+    pub fn finish_startup(&self) {
+        lock(&self.startup_deadline).take();
+        self.start_listener();
     }
 }
 
@@ -165,9 +178,18 @@ impl Transport for HttpTransport {
         let mut token = shared.token()?;
         let mut refreshed = false;
         let resp = loop {
-            let req = shared
+            let mut req = shared
                 .request("POST", ACCEPT_POST, token.as_deref())
                 .set("Content-Type", "application/json");
+            if let Some(end) = *lock(&self.startup_deadline) {
+                let remaining = end.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(McpError::Timeout {
+                        method: "startup".into(),
+                    });
+                }
+                req = req.timeout(remaining);
+            }
             match req.send_string(&body) {
                 Ok(resp) => break resp,
                 Err(ureq::Error::Status(401, resp)) => {
@@ -243,7 +265,10 @@ impl Transport for HttpTransport {
     }
 
     fn start_listener(&self) {
-        if !self.listen || self.listener_started.swap(true, Ordering::SeqCst) {
+        if !self.listen
+            || lock(&self.startup_deadline).is_some()
+            || self.listener_started.swap(true, Ordering::SeqCst)
+        {
             return;
         }
         let shared = Arc::clone(&self.shared);

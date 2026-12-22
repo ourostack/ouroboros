@@ -324,6 +324,9 @@ struct ServerSlot {
     last_error: Option<String>,
     /// The end of what the server wrote to stderr before that failure.
     last_stderr: Option<String>,
+    /// An uninterruptible credential backend can outlive its deadline. Never queue another
+    /// worker behind one that is still stuck.
+    previous_start: Weak<Startup>,
 }
 
 impl ServerSlot {
@@ -336,6 +339,7 @@ impl ServerSlot {
             recent_restarts: VecDeque::new(),
             last_error: None,
             last_stderr: None,
+            previous_start: Weak::new(),
         }
     }
 
@@ -722,7 +726,7 @@ fn resolve_kv_pairs(
                 ));
                 continue;
             };
-            match credentials.resolve_vault_ref(item, field) {
+            match credentials.resolve_vault_ref_before(item, field, Some(startup.deadline)) {
                 Ok(Some(secret)) => {
                     redactor.add_vault_value(secret.as_str());
                     out.push((key.clone(), secret.as_str().to_string()));
@@ -740,7 +744,7 @@ fn resolve_kv_pairs(
             let Some((item, field)) = split_vault_ref(reference) else {
                 return Err("malformed vault reference (expected `vault:<item>/<field>`)".into());
             };
-            match credentials.resolve_vault_ref(item, field) {
+            match credentials.resolve_vault_ref_before(item, field, Some(startup.deadline)) {
                 Ok(Some(secret)) => {
                     redactor.add_vault_value(secret.as_str());
                     out.push((key.clone(), secret.as_str().to_string()));
@@ -1661,6 +1665,7 @@ fn open_connection(
 ) -> Result<Connection, StartFailure> {
     startup.check()?;
     let timeout = startup.timeout;
+    let mut starting_http = None;
     let (transport, stdio): (Box<dyn Transport>, Option<Arc<StdioTransport>>) = match &entry
         .transport
     {
@@ -1686,14 +1691,18 @@ fn open_connection(
                 resolve_kv_pairs(&entry.name, headers, credentials, redactor, startup, notes)
                     .map_err(StartFailure::plain)?;
             startup.check()?;
-            let http = HttpTransport::new(
-                url,
-                HttpTransportOptions {
-                    headers,
-                    read_timeout: timeout,
-                    ..HttpTransportOptions::default()
-                },
+            let http = Arc::new(
+                HttpTransport::new(
+                    url,
+                    HttpTransportOptions {
+                        headers,
+                        read_timeout: timeout,
+                        ..HttpTransportOptions::default()
+                    },
+                )
+                .start_before(startup.deadline),
             );
+            starting_http = Some(Arc::clone(&http));
             (Box::new(http), None)
         }
     };
@@ -1711,6 +1720,12 @@ fn open_connection(
         .tools()
         .map_err(|e| start_failure("tools/list", &e, stdio.as_deref()))?;
     startup.check()?;
+    if let Some(http) = starting_http {
+        http.finish_startup();
+    }
+    if let Some(stdio) = &stdio {
+        stdio.clear_stderr();
+    }
     Ok(Connection {
         client: Arc::new(client),
         stdio,
@@ -2266,33 +2281,45 @@ impl McpClientTools {
         }
 
         // Start it again if the policy allows, waiting out the backoff first.
-        let (entry, down) = loop {
-            let (gate, entry, down) = {
-                let mut inner = self.lock_inner();
-                if inner.closed {
-                    return Err(shut_down());
-                }
-                let Some(slot) = inner.slots.get_mut(idx) else {
-                    return Err(shut_down());
-                };
-                let now = Instant::now();
-                let gate = restart_gate(&slot.recent_restarts, now, &self.restart_policy);
-                if gate == Gate::Go {
-                    slot.spend_restart(now, self.restart_policy.window);
-                }
-                let down = slot
-                    .last_error
-                    .clone()
-                    .unwrap_or_else(|| "it stopped".into());
-                (gate, slot.entry.clone(), down)
+        let (entry, down, startup) = loop {
+            let mut inner = self.lock_inner();
+            if inner.closed {
+                return Err(shut_down());
+            }
+            let Some(slot) = inner.slots.get_mut(idx) else {
+                return Err(shut_down());
             };
-            match gate {
-                Gate::Go => break (entry, down),
-                Gate::Wait(delay) => std::thread::sleep(delay),
+            let now = Instant::now();
+            let down = slot
+                .last_error
+                .clone()
+                .unwrap_or_else(|| "it stopped".into());
+            match restart_gate(&slot.recent_restarts, now, &self.restart_policy) {
+                Gate::Go => {
+                    if slot
+                        .previous_start
+                        .upgrade()
+                        .is_some_and(|s| s.remaining().is_zero())
+                    {
+                        return Err(NotLive {
+                            down,
+                            outcome: "The previous startup is still stopping.".into(),
+                        });
+                    }
+                    slot.spend_restart(now, self.restart_policy.window);
+                    let startup = Arc::new(Startup::new(self.timeout));
+                    slot.previous_start = Arc::downgrade(&startup);
+                    slot.state = ServerState::Starting(Arc::clone(&startup));
+                    break (slot.entry.clone(), down, startup);
+                }
+                Gate::Wait(delay) => {
+                    drop(inner);
+                    std::thread::sleep(delay);
+                }
                 Gate::Capped(after) => {
                     return Err(NotLive {
                         down,
-                        outcome: self.capped_text(Revival::of(&entry), after),
+                        outcome: self.capped_text(Revival::of(&slot.entry), after),
                     });
                 }
                 Gate::Off => {
@@ -2305,16 +2332,14 @@ impl McpClientTools {
         };
 
         // Vault notes were reported when the server first started, so a restart drops them.
-        let outcome = self.connect_before(&entry, &Arc::new(Startup::new(self.timeout)));
+        let outcome = self.connect_before(&entry, &startup);
         let revival = Revival::of(&entry);
         let mut inner = self.lock_inner();
+        if inner.closed {
+            return Err(shut_down());
+        }
         match outcome.result {
             Ok(conn) => {
-                if inner.closed {
-                    drop(inner);
-                    conn.client.close();
-                    return Err(shut_down());
-                }
                 let Some(slot) = inner.slots.get_mut(idx) else {
                     return Err(shut_down());
                 };

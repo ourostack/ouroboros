@@ -402,7 +402,8 @@ impl ScheduleTools {
             // the monitor still watching for later matches; never write this back to its task.
             if task.status == "interrupted"
                 && monitor.as_ref().is_some_and(|m| {
-                    !m.done
+                    m.wake_on == ouro_arc::WakeOn::Event
+                        && !m.done
                         && m.ended.is_none()
                         && m.expires_at_ms > now_ms
                         && m.wakes < m.max_wakes

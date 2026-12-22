@@ -24,6 +24,7 @@ pub struct StdioTransport {
     child: Arc<Mutex<Child>>,
     stdin: Mutex<Option<ChildStdin>>,
     inbound: Mutex<Option<Receiver<Value>>>,
+    stdout_done: Arc<AtomicBool>,
     stderr_tail: Arc<Mutex<String>>,
     stderr_done: Arc<AtomicBool>,
     /// `close` killed the process because it did not exit by itself.
@@ -55,10 +56,13 @@ impl StdioTransport {
         let stderr = child.stderr.take();
         let child = Arc::new(Mutex::new(child));
         let (tx, rx) = channel();
+        let stdout_done = Arc::new(AtomicBool::new(stdout.is_none()));
         if let Some(stdout) = stdout {
             let child = Arc::clone(&child);
+            let done = Arc::clone(&stdout_done);
             std::thread::spawn(move || {
                 pump_stdout(stdout, tx);
+                done.store(true, Ordering::SeqCst);
                 // The server closed its output, which nearly always means it is exiting.
                 wait_for_exit(&child, EXIT_GRACE);
             });
@@ -91,6 +95,7 @@ impl StdioTransport {
             child,
             stdin: Mutex::new(stdin),
             inbound: Mutex::new(Some(rx)),
+            stdout_done,
             stderr_tail: tail,
             stderr_done,
             killed: AtomicBool::new(false),
@@ -100,6 +105,11 @@ impl StdioTransport {
     /// The last few KiB the server wrote to stderr, for diagnostics.
     pub fn stderr_tail(&self) -> String {
         lock(&self.stderr_tail).clone()
+    }
+
+    /// Do not carry startup diagnostics into a later runtime failure.
+    pub fn clear_stderr(&self) {
+        lock(&self.stderr_tail).clear();
     }
 
     /// The stderr tail once the stream has ended, waiting up to `grace` for that: a server that
@@ -120,9 +130,16 @@ impl StdioTransport {
     /// Stops a stalled server and its helpers without waiting for a blocked stdin writer.
     pub fn abort(&self) {
         let mut child = lock(&self.child);
-        if matches!(child.try_wait(), Ok(None)) {
+        let running = matches!(child.try_wait(), Ok(None));
+        if running {
             self.killed.store(true, Ordering::SeqCst);
             ouro_core::hooks::stop_process_group(&mut child);
+        }
+        if !running
+            && (!self.stdout_done.load(Ordering::SeqCst)
+                || !self.stderr_done.load(Ordering::SeqCst))
+        {
+            ouro_core::hooks::kill_group(child.id());
         }
     }
 

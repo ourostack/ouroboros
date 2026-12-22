@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::process::Command;
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
 use zeroize::Zeroizing;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -126,6 +127,14 @@ impl VaultSecretBackend for MemoryVaultBackend {
 /// OS native keychain / credential manager abstraction.
 pub trait KeychainBackend: Send + Sync {
     fn get(&self, service: &str, account: &str) -> Result<Option<String>, String>;
+    fn get_before(
+        &self,
+        service: &str,
+        account: &str,
+        _deadline: Instant,
+    ) -> Result<Option<String>, String> {
+        self.get(service, account)
+    }
     fn set(&self, service: &str, account: &str, secret: &str) -> Result<(), String>;
     fn delete(&self, service: &str, account: &str) -> Result<(), String>;
     fn backend_name(&self) -> &'static str;
@@ -178,46 +187,138 @@ impl KeychainBackend for MemoryKeychain {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct OsKeychain;
 
-impl KeychainBackend for OsKeychain {
-    fn get(&self, service: &str, account: &str) -> Result<Option<String>, String> {
-        #[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn keychain_output(
+    cmd: &mut Command,
+    deadline: Option<Instant>,
+) -> std::io::Result<std::process::Output> {
+    use std::io::{ErrorKind, Read};
+    use std::process::{Output, Stdio};
+    use std::time::Duration;
+
+    let Some(deadline) = deadline else {
+        return cmd.output();
+    };
+    if Instant::now() >= deadline {
+        return Err(ErrorKind::TimedOut.into());
+    }
+    ouro_core::hooks::own_process_group(cmd);
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let stdout = child.stdout.take();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = stdout
+            && pipe.read_to_end(&mut bytes).is_ok()
         {
-            let out = Command::new("security")
-                .args(["find-generic-password", "-s", service, "-a", account, "-w"])
-                .output()
-                .map_err(|e| format!("macOS keychain unavailable: {e}"))?;
+            let _ = tx.send(bytes);
+        }
+    });
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let Ok(stdout) =
+                    rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                else {
+                    ouro_core::hooks::kill_group(child.id());
+                    return Err(ErrorKind::TimedOut.into());
+                };
+                return Ok(Output {
+                    status,
+                    stdout,
+                    stderr: Vec::new(),
+                });
+            }
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+            result => {
+                ouro_core::hooks::stop_process_group(&mut child);
+                return Err(result.err().unwrap_or_else(|| ErrorKind::TimedOut.into()));
+            }
+        }
+    }
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn stalled_lookup_stops_and_reaps_the_helper() {
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cmd = Command::new("sh");
+    cmd.current_dir(dir.path())
+        .args(["-c", "echo $$ > pid; exec sleep 10"]);
+    let error =
+        keychain_output(&mut cmd, Some(Instant::now() + Duration::from_secs(1))).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    let pid = std::fs::read_to_string(dir.path().join("pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(ouro_sandbox::inspect_process(pid).is_none());
+}
+
+impl OsKeychain {
+    fn lookup(
+        &self,
+        service: &str,
+        account: &str,
+        deadline: Option<Instant>,
+    ) -> Result<Option<String>, String> {
+        #[cfg(target_os = "macos")]
+        let out = keychain_output(
+            Command::new("security").args([
+                "find-generic-password",
+                "-s",
+                service,
+                "-a",
+                account,
+                "-w",
+            ]),
+            deadline,
+        )
+        .map_err(|e| format!("macOS keychain unavailable: {e}"))?;
+        #[cfg(target_os = "linux")]
+        let out = match keychain_output(
+            Command::new("secret-tool").args(["lookup", "service", service, "account", account]),
+            deadline,
+        ) {
+            Ok(o) => o,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("linux secret-tool unavailable: {e}")),
+        };
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
             if !out.status.success() {
                 return Ok(None);
             }
             let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
             Ok((!text.is_empty()).then_some(text))
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
-            let out = Command::new("secret-tool")
-                .args(["lookup", "service", service, "account", account])
-                .output();
-            let out = match out {
-                Ok(o) => o,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                Err(e) => return Err(format!("linux secret-tool unavailable: {e}")),
-            };
-            if !out.status.success() || out.stdout.is_empty() {
-                return Ok(None);
-            }
-            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            Ok((!text.is_empty()).then_some(text))
-        }
-        #[cfg(target_os = "windows")]
-        {
-            let _ = (service, account, Command::new("cmd"));
+            let _ = (service, account, deadline, Command::new("cmd"));
             Ok(None)
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-        {
-            let _ = (service, account, Command::new("sh"));
-            Ok(None)
-        }
+    }
+}
+
+impl KeychainBackend for OsKeychain {
+    fn get(&self, service: &str, account: &str) -> Result<Option<String>, String> {
+        self.lookup(service, account, None)
+    }
+
+    fn get_before(
+        &self,
+        service: &str,
+        account: &str,
+        deadline: Instant,
+    ) -> Result<Option<String>, String> {
+        self.lookup(service, account, Some(deadline))
     }
 
     fn set(&self, service: &str, account: &str, secret: &str) -> Result<(), String> {
@@ -448,6 +549,15 @@ impl CredentialManager {
         item_path: &str,
         field: &str,
     ) -> Result<Option<Zeroizing<String>>, CredentialError> {
+        self.resolve_vault_ref_before(item_path, field, None)
+    }
+
+    pub(crate) fn resolve_vault_ref_before(
+        &self,
+        item_path: &str,
+        field: &str,
+        deadline: Option<Instant>,
+    ) -> Result<Option<Zeroizing<String>>, CredentialError> {
         let item = item_path.trim();
         let field = field.trim();
         if item.is_empty() || field.is_empty() {
@@ -472,15 +582,20 @@ impl CredentialManager {
                 }
             }
         }
+        let lookup = |account: &str| match deadline {
+            Some(end) if Instant::now() >= end => Ok(None),
+            Some(end) => self.keychain.get_before(&self.service_name(), account, end),
+            None => self.keychain.get(&self.service_name(), account),
+        };
         let compound = format!("{item}/{field}");
-        if let Ok(Some(val)) = self.keychain.get(&self.service_name(), &compound)
+        if let Ok(Some(val)) = lookup(&compound)
             && !val.trim().is_empty()
         {
             let trimmed = val.trim();
             self.register_redaction(trimmed);
             return Ok(Some(Zeroizing::new(trimmed.to_string())));
         }
-        if let Ok(Some(val)) = self.keychain.get(&self.service_name(), item) {
+        if let Ok(Some(val)) = lookup(item) {
             let trimmed = val.trim();
             if trimmed.starts_with('{')
                 && let Ok(serde_json::Value::Object(map)) =
