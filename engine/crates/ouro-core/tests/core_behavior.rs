@@ -244,7 +244,7 @@ fn repeat_breaker_stops_identical_calls_and_keeps_history_coherent() {
 }
 
 #[test]
-fn breaker_detects_ping_pong_poll_and_step_cap() {
+fn breaker_detects_ping_pong_and_poll_but_never_counts_steps_against_a_turn() {
     let mut b = LoopBreaker::new(BreakerConfig::default());
     let (a, c) = (json!({"n": 1}), json!({"n": 2}));
     let mut hit = None;
@@ -259,7 +259,6 @@ fn breaker_detects_ping_pong_poll_and_step_cap() {
     assert!(matches!(hit, Some(BreakReason::PingPong { .. })));
 
     let default_cfg = BreakerConfig::default();
-    assert_eq!(default_cfg.max_steps, 100);
     assert_eq!(default_cfg.repeat_limit, 5);
     assert_eq!(default_cfg.poll_limit, 8);
 
@@ -282,12 +281,29 @@ fn breaker_detects_ping_pong_poll_and_step_cap() {
         );
     }
 
-    let mut b = LoopBreaker::new(BreakerConfig {
-        max_steps: 2,
-        ..Default::default()
-    });
-    assert!(b.begin_step().is_none() && b.begin_step().is_none());
-    assert_eq!(b.begin_step(), Some(BreakReason::StepCap { max_steps: 2 }));
+    // Work that keeps getting somewhere runs as long as it takes, unless whoever delegated it
+    // gave it a number of steps.
+    let work = || -> Vec<_> {
+        (0..150)
+            .map(|i| call(&format!("c{i}"), "read_note", json!({"n": i})))
+            .chain([say("done")])
+            .collect()
+    };
+    for (budget, done) in [(None, true), (Some(100), false)] {
+        let rig = Rig::new(work());
+        let mut config = cfg();
+        config.step_budget = budget;
+        let outcome = run_turn(
+            &rig.deps(),
+            &config,
+            &mut Vec::new(),
+            Message::user_text("go"),
+        );
+        match outcome.unwrap() {
+            TurnOutcome::Completed { steps, .. } => assert!(done && steps == 151),
+            other => assert!(!done && matches!(other, TurnOutcome::BudgetExceeded { .. })),
+        }
+    }
 }
 
 #[test]
@@ -1228,7 +1244,7 @@ fn bounded_runs_receive_remaining_step_and_budget_orientation_in_uncached_system
         SystemBlock::cached("stable psyche"),
         SystemBlock::plain("time_utc: 2026-12-09T18:00:00Z"),
     ];
-    config.breaker.max_steps = 24;
+    config.step_budget = Some(24);
     config.token_budget = Some(160_000);
     config.deadline_ms = Some(61_000);
 

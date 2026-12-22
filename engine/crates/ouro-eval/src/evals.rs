@@ -1045,16 +1045,16 @@ pub fn eval_unhobbling_cache_and_loop_invariants() -> EvalCaseReport {
     }
     assertions += 1;
 
-    // 2. Default sub-agent budgets and LoopBreaker step cap are unhobbled.
+    // 2. Default sub-agent budgets are unhobbled, and an agent's own turn has no step limit.
     if ouro_core::subagent::DEFAULT_SUBAGENT_MAX_STEPS != 24
         || ouro_core::subagent::DEFAULT_SUBAGENT_MAX_TOKENS != 160_000
         || ouro_core::subagent::DEFAULT_SUBAGENT_TIMEOUT_MS != 300_000
-        || cfg.breaker.max_steps < 100
+        || cfg.step_budget.is_some()
     {
         return fail(
             id,
             assertions,
-            "subagent or breaker defaults are still hobbled",
+            "subagent or turn defaults are still hobbled",
         );
     }
     assertions += 1;

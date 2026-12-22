@@ -1538,7 +1538,7 @@ pub fn eval_subagent_budget_pacing_and_loop_breaker_resilience() -> EvalCaseRepo
         poll_count: AtomicUsize::new(0),
     });
 
-    // Bounded turn (max_steps = 6, token_budget = 20_000, deadline = +60s)
+    // Bounded turn (step_budget = 6, token_budget = 20_000, deadline = +60s)
     let pace_model = PacingModel {
         seen: Mutex::new(Vec::new()),
         clock: clock.clone(),
@@ -1561,7 +1561,7 @@ pub fn eval_subagent_budget_pacing_and_loop_breaker_resilience() -> EvalCaseRepo
         ouro_core::SystemBlock::cached("STATIC_BP1_SYSTEM"),
         ouro_core::SystemBlock::plain("sense: subagent"),
     ];
-    bounded_cfg.breaker.max_steps = 6;
+    bounded_cfg.step_budget = Some(6);
     bounded_cfg.token_budget = Some(20_000);
     bounded_cfg.deadline_ms = Some(clock.now_ms() + 60_000);
 
