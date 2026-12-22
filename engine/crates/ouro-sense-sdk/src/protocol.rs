@@ -267,6 +267,10 @@ pub struct Limits {
     pub heartbeat_interval_ms: u64,
 }
 
+/// How many heartbeat intervals either end may send nothing before the other drops the link
+/// (60 s at the default 15 s heartbeat).
+pub const SILENT_BEATS: u32 = 4;
+
 impl Default for Limits {
     fn default() -> Self {
         Self {

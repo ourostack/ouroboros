@@ -137,6 +137,9 @@ struct Conn {
     next_id: AtomicU64,
     dead: AtomicBool,
     closer: Arc<dyn Fn() + Send + Sync>,
+    /// When the host last sent a frame, once it has answered a heartbeat. `None` until then: a
+    /// daemon built before it answered them is never taken for a frozen one.
+    heard: Mutex<Option<Instant>>,
 }
 
 impl Conn {
@@ -478,6 +481,7 @@ fn run_connection(shared: &Arc<Shared>, connection: Connection) -> ConnectionEnd
         next_id: AtomicU64::new(1),
         dead: AtomicBool::new(false),
         closer,
+        heard: Mutex::new(None),
     });
 
     let hello = HandshakeParams {
@@ -587,6 +591,13 @@ fn heartbeat_loop(shared: &Shared, conn: &Conn, stop: &(Mutex<bool>, Condvar), i
         if !beat_due(stop, interval) {
             return;
         }
+        let silent = lock(&conn.heard).map(|at| at.elapsed());
+        if silent.is_some_and(|silent| silent > interval * crate::SILENT_BEATS) {
+            // The socket is open and the daemon behind it is frozen: read as disconnected.
+            shared.emit("host_silent", Level::Warn, &[]);
+            (conn.closer)();
+            return;
+        }
         let report = {
             let st = lock(&shared.state);
             HealthReport {
@@ -643,6 +654,14 @@ fn read_loop(
         };
         if shared.stop.load(Ordering::SeqCst) {
             return;
+        }
+        {
+            let mut heard = lock(&conn.heard);
+            let beat =
+                matches!(&frame, Frame::Notification { method, .. } if method == method::HEALTH);
+            if beat || heard.is_some() {
+                *heard = Some(Instant::now());
+            }
         }
         match frame {
             Frame::Response { id, outcome } => {
