@@ -66,7 +66,7 @@ use ouro_hands::{CompositeTools, JobManager, SkillTools, with_subagents};
 use ouro_mind::bundle::{BundleReload, BundleWatcher};
 use ouro_mind::prompt::{attach_turn_context, neutralize_turn_context_tags, turn_context_of};
 use ouro_mind::{
-    Bundle, BundleError, ContextBudget, Diagnostic, LaneName, RepairActor, Severity, trim_messages,
+    Bundle, BundleError, ContextBudget, Diagnostic, LaneName, Severity, trim_messages,
 };
 use ouro_providers::wire::is_context_overflow;
 use ouro_providers::{HttpTransport, TransportConfig, UreqTransport, model_context_window};
@@ -2661,7 +2661,7 @@ impl Daemon {
     }
 
     pub fn doctor(&self) -> Value {
-        let diagnostics = self.bundle().diagnostics().to_vec();
+        let mut diagnostics = self.bundle().diagnostics().to_vec();
         let plugin_ok = self.extensions().plugin_diagnostics.is_empty();
         let mut checks = vec![
             json!({"check": "bundle_loads", "ok": true}),
