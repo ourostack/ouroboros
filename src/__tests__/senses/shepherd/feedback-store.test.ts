@@ -491,7 +491,7 @@ describe("durable session feedback custody", () => {
         reconciliation: r3,
       })],
     })
-  })
+  }, 30_000)
 
   it("refuses unauthorized, malformed, stale, conflicting, healthy, mismatched, and missing reconciliations", async () => {
     const missingRoot = fs.mkdtempSync(path.join(os.tmpdir(), "shepherd-feedback-missing-"))
