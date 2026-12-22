@@ -1,3 +1,5 @@
 `ouro-v2 restart --agent <agent>` restarts an agent's daemon and its senses under launchd, on the binaries and settings now on disk. The daemon hands the restart to a separate launchd job, so an agent can run it from its own shell without the command being killed by the restart it asked for. That shell needs `"familyNetwork": "loopback"` (or `"allow"`) under `shell` in `agent.json` to reach the daemon. Running turns get up to 10 minutes to finish. Nothing is stopped if the daemon would not start again. The new `ouro-v2 up --check` makes that check, on the installed build and the agent's settings, and starts nothing. Doctor's advice now names this command.
 
 When `ouro-v2 doctor --fix` restarts a sense, it now reloads the sense's LaunchAgent. It used `launchctl kickstart`, which can leave a job refusing to start once its program has been replaced.
+
+A daemon someone started by hand is stopped first, so the one launchd runs gets its socket back. A daemon also deletes only its own `state/daemon.json`. A second daemon that failed to start used to delete the running one's, and then no command could find it.
