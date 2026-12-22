@@ -18,8 +18,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::process::Command;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How often each peer is asked.
 pub const CHECK_EVERY: Duration = Duration::from_secs(60);
@@ -56,7 +57,7 @@ fn machine_name(host: &str) -> Option<String> {
     }
     let name = host.split('.').next()?.to_ascii_lowercase();
     let plain = |c: char| c.is_ascii_alphanumeric() || "-_[:]".contains(c);
-    (!name.is_empty() && name.chars().all(plain)).then_some(name)
+    (!name.is_empty() && !name.starts_with('-') && name.chars().all(plain)).then_some(name)
 }
 
 /// The peers in `<state>/senses/a2a/peers.json` that have a direct `url`. A peer reached only
@@ -118,44 +119,87 @@ pub fn observe(seen: &mut Seen, peer: &Peer, answered: bool) -> Option<String> {
     None
 }
 
-/// What the agent is told when `peer` goes dark. `tailnet` is what the tailnet watch last saw of
-/// its machine (`None` without one), which tells a dead agent from a machine that is gone.
-pub fn dark_prompt(peer: &Peer, why: &str, tailnet: Option<bool>) -> String {
-    let host = &peer.host;
-    let housesitter = format!(
-        "If Housesitter keeps it, `housesitter status {host}` shows its screen and any recovery \
-         already running; take the next step from there and don't start a second one."
-    );
-    let triage = match tailnet {
+/// Whether Housesitter keeps a KVM for `host`, asked of `housesitter` itself: it refuses a machine
+/// that isn't in its config before it tries the network, and exits 0 for one that is, reachable or
+/// not. So one still busy after `wait` knows the machine.
+pub fn has_kvm(housesitter: &Path, host: &str, wait: Duration) -> bool {
+    let mut cmd = Command::new(housesitter);
+    cmd.args(["status", host, "--json"]);
+    match crate::credentials::output_by(&mut cmd, Some(Instant::now() + wait)) {
+        Ok(out) => out.status.success(),
+        Err(e) => e.kind() == std::io::ErrorKind::TimedOut,
+    }
+}
+
+/// [`has_kvm`] by this machine's `housesitter`: where its deploy puts it, since the scheduled
+/// doctor's `PATH` lacks `~/.local/bin`, or else on `PATH`.
+pub fn kvm_here(host: &str) -> bool {
+    let deployed = std::env::home_dir().map(|h| h.join(".local/bin/housesitter"));
+    let bin = deployed.filter(|p| p.exists());
+    has_kvm(
+        &bin.unwrap_or_else(|| "housesitter".into()),
+        host,
+        PROBE_TIMEOUT,
+    )
+}
+
+/// How to bring back an agent on `host`, for the wake and doctor alike. `tailnet` is what the
+/// tailnet watch last saw of the machine (`None` without one), which tells a dead agent from a
+/// machine that is gone; `kvm` says whether Housesitter keeps a KVM for it.
+pub fn recovery(host: &str, tailnet: Option<bool>, kvm: &dyn Fn(&str) -> bool) -> String {
+    let url = "its `url` in `state/senses/a2a/peers.json`";
+    if matches!(host, "127.0.0.1" | "localhost" | "[::1]") {
+        return format!("Check the agent, or the proxy to it, behind {url}.");
+    }
+    let state = match tailnet {
         Some(true) => format!(
             "{host} is still on the tailnet, so the machine is up and its agent is not: ssh in \
-             and restart the agent's daemon. If ssh doesn't answer either: {housesitter}"
+             and restart the agent's daemon."
         ),
         Some(false) => format!(
-            "{host} is off the tailnet too, so the machine is down or frozen. {housesitter}"
+            "{host} is off the tailnet too, so the machine is down or frozen, unless \
+             `tailscale ping {host}` or ssh reaches it now."
         ),
-        None => format!("Check whether {host} is up (`tailscale ping {host}`, ssh). {housesitter}"),
+        None => format!("Check whether {host} is up (`tailscale ping {host}`, ssh)."),
+    };
+    let next = if kvm(host) {
+        format!(
+            "`housesitter status {host}` shows its screen and any recovery already running; take \
+             the next step from there and don't start a second one."
+        )
+    } else {
+        "it needs someone at the machine: no KVM for it is set up here.".into()
     };
     format!(
+        "{state} If ssh doesn't answer, {next} If {host} and its agent are both up, check that \
+         {url} still reaches them."
+    )
+}
+
+/// What the agent is told when `peer` goes dark, with how to bring it back ([`recovery`]).
+pub fn dark_prompt(peer: &Peer, why: &str, recovery: &str) -> String {
+    format!(
         "{name}, your A2A peer on {host}, has not answered for {mins} minutes ({url}: {why}). \
-         You are on another machine, so bringing it back may be yours. {triage} If \
-         {host} and its agent are both up, check that the URL still reaches them. Its lanes' work lives on their pushed branches and desk cards, not on {host}: if it stays dark, take \
+         You are on another machine, so bringing it back may be yours. {recovery} Its lanes' work \
+         lives on their pushed branches and desk cards, not on {host}: if it stays dark, take \
          the unfinished ones over here (`gh pr list --author @me --state open` and the open desk \
          cards), each in a new worktree on its branch with a lane given its card. If you can't \
          bring {host} back, tell your owner what you tried. `a2a {name} back {host}` lands in the \
          events log when it answers again.",
         name = peer.name,
+        host = peer.host,
         mins = DARK_AFTER as u64 * CHECK_EVERY.as_secs() / 60,
         url = peer.card_url,
     )
 }
 
 /// Checks every peer once with `probe` (`Ok` when its card answered), writes the lines for
-/// those that flipped, wakes the agent for each that went dark and keeps what it saw. Returns
-/// the lines written.
+/// those that flipped, wakes the agent for each that went dark (`kvm` as in [`recovery`]) and
+/// keeps what it saw. Returns the lines written.
 pub fn check(
     daemon: &Daemon,
     probe: &dyn Fn(&Peer) -> Result<Value, String>,
+    kvm: &dyn Fn(&str) -> bool,
 ) -> std::io::Result<Vec<String>> {
     let root = daemon.bundle().root();
     let mut known: BTreeMap<String, Seen> = remembered(root, A2A);
@@ -174,7 +218,8 @@ pub fn check(
         };
         if seen.dark {
             let why = result.err().unwrap_or_default();
-            wake(daemon, &peer, &why, tailnet.get(&peer.host).copied())?;
+            let how = recovery(&peer.host, tailnet.get(&peer.host).copied(), kvm);
+            wake(daemon, &peer, &why, &how)?;
         }
         lines.push(line);
     }
@@ -185,12 +230,12 @@ pub fn check(
     Ok(lines)
 }
 
-fn wake(daemon: &Daemon, peer: &Peer, why: &str, tailnet: Option<bool>) -> std::io::Result<()> {
+fn wake(daemon: &Daemon, peer: &Peer, why: &str, how: &str) -> std::io::Result<()> {
     let now_ms = daemon.clock().now_ms();
     let task = ScheduledTask {
         id: format!("task-{now_ms}-{}", random_hex(&OsRng, 4)),
         title: format!("{} on {} is dark", peer.name, peer.host),
-        prompt: dark_prompt(peer, &daemon.redactor().redact(why), tailnet),
+        prompt: dark_prompt(peer, &daemon.redactor().redact(why), how),
         schedule: ouro_arc::format_iso8601_utc(now_ms),
         next_run_ms: Some(now_ms),
         last_run_ms: None,
@@ -239,7 +284,7 @@ pub fn spawn(daemon: Arc<Daemon>, stop: Arc<(Mutex<bool>, Condvar)>) {
         .name("ouro-peer-watch".into())
         .spawn(move || {
             while !crate::senses::events::wait_stopped(&stop, CHECK_EVERY) {
-                if let Err(error) = check(&daemon, &probe_card) {
+                if let Err(error) = check(&daemon, &probe_card, &kvm_here) {
                     let now_ms = daemon.clock().now_ms();
                     daemon.telemetry_sink().emit(
                         TelemetryEvent::new("senses", "a2a_peer_watch_failed", Level::Warn, now_ms)
@@ -252,12 +297,14 @@ pub fn spawn(daemon: Arc<Daemon>, stop: Arc<(Mutex<bool>, Condvar)>) {
 
 /// What doctor shows: each watched peer, whether the watch has it dark, and from its card,
 /// fetched now, whether its machine is another than `here` (this machine's id). `elsewhere` is
-/// null when the card can't settle that, and `error` says why a peer didn't answer. `None` when
-/// the A2A sense is off, since then there are no peers to watch.
+/// null when the card can't settle that, `error` says why a peer didn't answer and `fix` how to
+/// bring back a dark one ([`recovery`]). `None` when the A2A sense is off, since then there are no
+/// peers to watch.
 pub fn report(
     daemon: &Daemon,
     here: Option<&str>,
     probe: &dyn Fn(&Peer) -> Result<Value, String>,
+    kvm: &dyn Fn(&str) -> bool,
 ) -> Option<Value> {
     let root = daemon.bundle().root();
     daemon
@@ -267,6 +314,7 @@ pub fn report(
         .get("a2a")
         .filter(|s| s.enabled)?;
     let known: BTreeMap<String, Seen> = remembered(root, A2A);
+    let tailnet: BTreeMap<String, bool> = remembered(root, TAILNET);
     let list: Vec<Value> = peers(root)
         .into_iter()
         .map(|p| {
@@ -277,6 +325,7 @@ pub fn report(
             serde_json::json!({
                 "name": p.name, "host": p.host, "dark": dark,
                 "elsewhere": there.zip(here).map(|(there, here)| there != here),
+                "fix": dark.then(|| recovery(&p.host, tailnet.get(&p.host).copied(), kvm)),
                 "error": card.err().map(|e| daemon.redactor().redact(&e)),
             })
         })

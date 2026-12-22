@@ -7,7 +7,7 @@ use ouro_arc::{events_log_path, parse_iso8601_utc_ms};
 use ouro_core::ManualClock;
 use ouro_daemon::Daemon;
 use ouro_daemon::senses::peers::{
-    DARK_AFTER, Peer, Seen, check, dark_prompt, observe, peers, probe_card, report, spawn,
+    DARK_AFTER, Peer, Seen, check, dark_prompt, observe, peers, probe_card, recovery, report, spawn,
 };
 use serde_json::json;
 use std::cell::Cell;
@@ -36,6 +36,10 @@ fn bundle(dir: &Path, peers: Option<serde_json::Value>) -> PathBuf {
         std::fs::write(dir.join("peers.json"), peers.to_string()).unwrap();
     }
     root
+}
+
+fn no_kvm(_: &str) -> bool {
+    false
 }
 
 const MINI: &str = "https://aris-mac-mini.tail.ts.net:18921";
@@ -119,16 +123,16 @@ fn the_dark_prompt_tells_a_dead_agent_from_a_gone_machine() {
         card_url: MINI.into(),
         host: "aris-mac-mini".into(),
     };
-    let up = dark_prompt(&peer, "timed out", Some(true));
-    let gone = dark_prompt(&peer, "timed out", Some(false));
-    let unknown = dark_prompt(&peer, "timed out", None);
+    let kept = |host: &str| host == "aris-mac-mini";
+    let says = |tailnet| dark_prompt(&peer, "timed out", &recovery(&peer.host, tailnet, &kept));
+    let (up, gone, unknown) = (says(Some(true)), says(Some(false)), says(None));
     for text in [&up, &gone, &unknown] {
         for want in [
             "Ouroboros, your A2A peer on aris-mac-mini, has not answered for 3 minutes",
             "timed out",
             "`housesitter status aris-mac-mini`",
             "don't start a second one",
-            "If aris-mac-mini and its agent are both up, check that the URL still reaches them",
+            "If aris-mac-mini and its agent are both up, check that its `url`",
             "`gh pr list --author @me --state open`",
             "`a2a Ouroboros back aris-mac-mini`",
         ] {
@@ -137,7 +141,36 @@ fn the_dark_prompt_tells_a_dead_agent_from_a_gone_machine() {
     }
     assert!(up.contains("still on the tailnet, so the machine is up and its agent is not: ssh in"));
     assert!(gone.contains("off the tailnet too, so the machine is down or frozen"));
+    assert!(gone.contains("`tailscale ping aris-mac-mini`"));
     assert!(unknown.contains("`tailscale ping aris-mac-mini`"));
+    // A machine without a KVM is offered only what reaches it, and a proxy only itself.
+    for tailnet in [Some(true), Some(false), None] {
+        let text = recovery("ouroboros-host", tailnet, &kept);
+        assert!(!text.contains("housesitter"), "{text}");
+        assert!(text.contains("If ssh doesn't answer, it needs someone at the machine"));
+    }
+    let proxy = recovery("127.0.0.1", None, &kept);
+    assert!(proxy.starts_with("Check the agent, or the proxy to it"));
+}
+
+#[cfg(unix)]
+#[test]
+fn housesitter_itself_says_which_machines_have_a_kvm() {
+    use ouro_daemon::senses::peers::{has_kvm, kvm_here};
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("housesitter");
+    let script = "#!/bin/sh\n[ \"$1 $3\" = 'status --json' ] || exit 1\n\
+                  case $2 in mini) exit 0;; slow) exec sleep 30;; *) exit 2;; esac\n";
+    std::fs::write(&bin, script).unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let long = std::time::Duration::from_secs(20);
+    assert!(has_kvm(&bin, "mini", long));
+    assert!(!has_kvm(&bin, "ouroboros-host", long));
+    // Still trying the KVM when the wait ends: it got past its config, so it knows the machine.
+    assert!(has_kvm(&bin, "slow", std::time::Duration::from_millis(200)));
+    assert!(!has_kvm(&dir.path().join("absent"), "mini", long));
+    assert!(!kvm_here("no-such-mac"));
 }
 
 #[test]
@@ -163,10 +196,10 @@ fn a_dark_peer_wakes_the_agent_once_and_its_return_is_heard() {
     )
     .unwrap();
     for _ in 1..DARK_AFTER {
-        assert!(check(&daemon, &probe).unwrap().is_empty());
+        assert!(check(&daemon, &probe, &no_kvm).unwrap().is_empty());
     }
     assert_eq!(
-        check(&daemon, &probe).unwrap(),
+        check(&daemon, &probe, &no_kvm).unwrap(),
         vec!["a2a Ouroboros dark aris-mac-mini"]
     );
     let tasks = daemon.arc_store().unwrap().list_scheduled_tasks().unwrap();
@@ -186,7 +219,7 @@ fn a_dark_peer_wakes_the_agent_once_and_its_return_is_heard() {
 
     // A daemon that starts again reads what was seen: no second wake while it stays dark.
     let again = Daemon::open(&root).unwrap();
-    assert!(check(&again, &probe).unwrap().is_empty());
+    assert!(check(&again, &probe, &no_kvm).unwrap().is_empty());
     assert_eq!(
         again
             .arc_store()
@@ -199,7 +232,7 @@ fn a_dark_peer_wakes_the_agent_once_and_its_return_is_heard() {
 
     mini_up.set(true);
     assert_eq!(
-        check(&again, &probe).unwrap(),
+        check(&again, &probe, &no_kvm).unwrap(),
         vec!["a2a Ouroboros back aris-mac-mini"]
     );
     let log = std::fs::read_to_string(events_log_path(&root)).unwrap();
@@ -224,7 +257,7 @@ fn a_peer_whose_senses_outlive_its_daemon_is_dark() {
                     ..peer.clone()
                 })
             };
-            check(&daemon, &probe).unwrap()
+            check(&daemon, &probe, &no_kvm).unwrap()
         })
         .collect();
     assert_eq!(lines.len(), 2, "{lines:?}");
@@ -242,11 +275,11 @@ fn a_dark_peer_behind_a_proxy_is_named_by_its_last_card() {
     let root = daemon.bundle().root();
     let says = |machine: &str| {
         let card = json!({"metadata": {"ouro": {"machine": machine}}});
-        check(&daemon, &|_: &Peer| Ok(card.clone())).unwrap()
+        check(&daemon, &|_: &Peer| Ok(card.clone()), &no_kvm).unwrap()
     };
-    let miss = || check(&daemon, &|_: &Peer| Err("refused".into())).unwrap();
+    let miss = || check(&daemon, &|_: &Peer| Err("refused".into()), &no_kvm).unwrap();
     // The name goes into commands the agent is told to run, so only a hostname is taken.
-    for bad in ["x; rm -rf ~", "`id`", ""] {
+    for bad in ["x; rm -rf ~", "`id`", "--json", ""] {
         says(bad);
         assert_eq!(peers(root)[0].host, "127.0.0.1", "{bad:?}");
     }
@@ -258,7 +291,7 @@ fn a_dark_peer_behind_a_proxy_is_named_by_its_last_card() {
     let task = daemon.arc_store().unwrap().list_scheduled_tasks().unwrap();
     assert_eq!(task[0].title, "Slugger on ouroboros-host is dark");
     assert!(task[0].prompt.contains("`tailscale ping ouroboros-host`"));
-    let doctor = report(&daemon, None, &probe_card).unwrap();
+    let doctor = report(&daemon, None, &probe_card, &no_kvm).unwrap();
     assert_eq!(doctor["peers"][0]["host"], "ouroboros-host");
     assert_eq!(says("ouroboros-host"), ["a2a Slugger back ouroboros-host"]);
 }
@@ -269,7 +302,7 @@ fn a_bundle_without_peers_writes_nothing() {
     let root = bundle(dir.path(), None);
     let daemon = Daemon::open(&root).unwrap();
     assert!(
-        check(&daemon, &|_: &Peer| Err("unused".into()))
+        check(&daemon, &|_: &Peer| Err("unused".into()), &no_kvm)
             .unwrap()
             .is_empty()
     );
@@ -334,7 +367,7 @@ fn doctor_places_a_peer_by_its_card_not_its_url() {
             {"name": "gone", "did": "did:key:e", "url": gone},
         ]),
     );
-    let got = report(&daemon, Some("machine_here"), &probe_card).unwrap();
+    let got = report(&daemon, Some("machine_here"), &probe_card, &no_kvm).unwrap();
     let peers = got["peers"].as_array().unwrap();
     let elsewhere: Vec<_> = peers.iter().map(|p| p["elsewhere"].as_bool()).collect();
     assert_eq!(elsewhere, [Some(true), Some(false), None, None, None]);
@@ -354,16 +387,17 @@ fn doctor_sees_the_watched_peers_only_with_the_a2a_sense_on() {
         }
     };
     let off = Daemon::open(bundle(dir.path(), Some(two_peers()))).unwrap();
-    assert_eq!(report(&off, None, &probe), None);
+    assert_eq!(report(&off, None, &probe, &no_kvm), None);
     let daemon = a2a_daemon(dir.path(), two_peers());
     for _ in 0..DARK_AFTER {
-        check(&daemon, &probe).unwrap();
+        check(&daemon, &probe, &no_kvm).unwrap();
     }
+    let got = report(&daemon, None, &probe, &no_kvm).unwrap();
+    assert_eq!(got["peers"][0]["dark"], true);
+    let fix = got["peers"][0]["fix"].as_str().unwrap();
+    assert_eq!(fix, recovery("aris-mac-mini", None, &no_kvm));
     assert_eq!(
-        report(&daemon, None, &probe),
-        Some(json!({"peers": [
-            {"name": "Ouroboros", "host": "aris-mac-mini", "dark": true, "elsewhere": null, "error": null},
-            {"name": "The-Butler", "host": "sanctuary", "dark": false, "elsewhere": null, "error": null},
-        ]}))
+        got["peers"][1],
+        json!({"name": "The-Butler", "host": "sanctuary", "dark": false, "elsewhere": null, "fix": null, "error": null})
     );
 }
