@@ -83,7 +83,9 @@ function writeUnlockStoreScripts(binDir: string, unlockStatePath: string): void 
     `#!/usr/bin/env node
 const fs = require("fs")
 const statePath = ${unlockStateLiteral}
-const args = process.argv.slice(2)
+let args = process.argv.slice(2)
+// "security -i" takes its command, double-quoted, on stdin.
+if (args[0] === "-i") args = (fs.readFileSync(0, "utf8").match(/"(?:\\\\.|[^"])*"|\\S+/g) || []).map((word) => word.startsWith('"') ? word.slice(1, -1).replace(/\\\\(.)/g, "$1") : word)
 function readState() {
   return JSON.parse(fs.readFileSync(statePath, "utf8"))
 }

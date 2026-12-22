@@ -79,6 +79,7 @@ export const stewardPolicyToolDefinition: ToolDefinition = {
     } else if (args.action === "correct_provenance") {
       mutation = { kind: "correct_provenance", key: args.key ?? "", source: sourceFor(args.source), correction: args.correction ?? "" }
     } else if (args.action === "grant_routine_action") {
+      if (delegated) throw new Error(withCode("a relayed command can't grant a standing routine action; the owner grants it in their own Telegram chat", "owner-request-required"))
       if (args.provenance !== "stated" && args.provenance !== "installed_explicit_policy") throw new Error(withCode("routine action provenance is invalid", "bad-argument"))
       const targets = arrayArgument(args.targetsJson, "targetsJson")
       const exclusions = arrayArgument(args.exclusionsJson, "exclusionsJson")

@@ -7246,15 +7246,23 @@ async function executeFriendLinkCode(command: Extract<FriendCliCommand, { kind: 
 }
 
 async function executeA2AClientCommand(command: A2AClientCliCommand, deps: OuroCliDeps): Promise<string> {
-  const { loadOrMintA2AIdentityFile } = await import("../../a2a/identity")
-  /* v8 ignore next -- production CLI keeps the client key under the home dir; tests pass an explicit file @preserve */
-  const identityFile = command.identityFile ?? path.join(os.homedir(), ".ouro-cli", "a2a", "client-identity.json")
+  const { copyA2AIdentityForV2, defaultA2AIdentityFile, loadOrMintA2AIdentityFile, loadSelfA2AIdentity } = await import("../../a2a/identity")
+  if (command.kind === "a2a.identity" && command.agent) {
+    const { did, ...self } = await loadSelfA2AIdentity({ agentName: command.agent })
+    const copiedTo = command.copyForV2 ? await copyA2AIdentityForV2(command.agent, { did, ...self }) : undefined
+    const message = command.json ? JSON.stringify({ did, agent: command.agent, keptIn: "agent vault", ...(copiedTo ? { copiedTo } : {}) })
+      : [`did: ${did}`, `key: ${command.agent}'s vault`, ...(copiedTo ? [`copied for v2 to: ${copiedTo}`] : [])].join("\n")
+    deps.writeStdout(message)
+    return message
+  }
+  /* v8 ignore next -- the default file is under the real home dir; tests pass an explicit file @preserve */
+  const identityFile = command.identityFile ?? defaultA2AIdentityFile()
   const identity = await loadOrMintA2AIdentityFile({ filePath: identityFile })
   // Replies are replay-checked against a durable ledger beside the identity file, so an old reply cannot be served again.
   const { openPrivateSeenLedger } = await import("../../a2a/seen-ledger")
   const replySeen = () => openPrivateSeenLedger(path.join(path.dirname(identityFile), "reply-ledger"))
   if (command.kind === "a2a.identity") {
-    const message = command.json ? JSON.stringify({ did: identity.did, identityFile }) : `did: ${identity.did}\nidentity file: ${identityFile}`
+    const message = command.json ? JSON.stringify({ did: identity.did, identityFile, keptIn: identity.keptIn }) : `did: ${identity.did}\nidentity file: ${identityFile}\nkey: ${identity.keptIn}`
     deps.writeStdout(message)
     return message
   }

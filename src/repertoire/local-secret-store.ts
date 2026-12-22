@@ -1,0 +1,297 @@
+import { spawnSync as defaultSpawnSync } from "node:child_process"
+import * as crypto from "node:crypto"
+import * as fs from "node:fs"
+import * as os from "node:os"
+import * as path from "node:path"
+import { emitNervesEvent } from "../nerves/runtime"
+
+/**
+ * Where this machine keeps the few secrets Ouro holds outside the vault: the vault unlock secret and A2A client keys.
+ * One adapter per store, each addressed by a slot, so every secret gets the same rules: it never goes on a command line,
+ * and "there is none" is only ever the store's own answer. A failed read throws, because a caller that took a failure for
+ * "none" would replace a secret that is still there.
+ */
+export type LocalSecretStoreKind = "macos-keychain" | "windows-dpapi" | "linux-secret-service" | "plaintext-file" | "sealed-file"
+
+/** Hardware or OS identifiers a sealed-file key can come from, most stable first. */
+export type MachineIdentitySource = "device-tree-serial" | "dmi-product-uuid" | "machine-id" | "dbus-machine-id" | "io-platform-uuid"
+
+export interface LocalSecretDeps {
+  platform?: NodeJS.Platform
+  spawnSync?: typeof defaultSpawnSync
+  homeDir?: string
+  /** Reads one machine identity source for the sealed-file store; injected in tests. */
+  readMachineIdentity?: (source: MachineIdentitySource) => string | null
+}
+
+export interface LocalSecretSlot {
+  service: string
+  account: string
+  /** Names the slot in the file-backed stores; unique across services. */
+  id: string
+  /** What the secret is, for messages: "vault unlock secret". */
+  noun: string
+  /** What a keychain app shows for the item. */
+  label: string
+  /** What to do when a sealed file can't be opened here. */
+  resealFix: string
+  /** What to do when this machine has no identity to seal to. */
+  noIdentityFix: string
+}
+
+export interface LocalSecretStore {
+  read(slot: LocalSecretSlot): string | null
+  /** With `replace: false`, a macOS Keychain item that already exists is an error instead of being overwritten. */
+  write(slot: LocalSecretSlot, secret: string, options?: { replace: boolean }): void
+  /** Whether there was one to remove. */
+  remove(slot: LocalSecretSlot): boolean
+}
+
+const FILE_STORES = {
+  "windows-dpapi": { dir: path.join("vault-unlock-dpapi", "vault-unlock"), extension: "dpapi" },
+  "plaintext-file": { dir: "vault-unlock", extension: "secret" },
+  "sealed-file": { dir: "vault-unlock-sealed", extension: "sealed" },
+}
+
+export function localSecretPlatform(deps: LocalSecretDeps): NodeJS.Platform {
+  return deps.platform ?? process.platform
+}
+
+function run(deps: LocalSecretDeps, command: string, args: string[], input?: string) {
+  const result = (deps.spawnSync ?? defaultSpawnSync)(command, args, { encoding: "utf8", ...(input === undefined ? {} : { input }) })
+  const stderr = typeof result.stderr === "string" ? result.stderr.trim() : ""
+  return {
+    status: result.status,
+    stdout: typeof result.stdout === "string" ? result.stdout.trim() : "",
+    detail: stderr || (result.error instanceof Error ? result.error.message : ""),
+  }
+}
+
+export function secretToolAvailable(deps: LocalSecretDeps): boolean {
+  const result = (deps.spawnSync ?? defaultSpawnSync)("secret-tool", ["--version"], { encoding: "utf8" })
+  return (result.error as NodeJS.ErrnoException | undefined)?.code !== "ENOENT"
+}
+
+/** The file a file-backed store keeps this slot in. */
+export function localSecretFile(kind: keyof typeof FILE_STORES, slot: LocalSecretSlot, deps: LocalSecretDeps): string {
+  const { dir, extension } = FILE_STORES[kind]
+  const file = `${crypto.createHash("sha256").update(slot.id).digest("hex").slice(0, 24)}.${extension}`
+  if (kind === "windows-dpapi" && process.env.LOCALAPPDATA && localSecretPlatform(deps) === "win32") {
+    return path.join(process.env.LOCALAPPDATA, "Ouro", "vault-unlock", file)
+  }
+  return path.join(deps.homeDir ?? os.homedir(), ".ouro-cli", dir, file)
+}
+
+type Ran = ReturnType<typeof run>
+
+/** A keychain reached through its command-line tool. `missing` is that tool's way of saying there is no such item. */
+function keychainStore(name: string, missing: (ran: Ran) => boolean, commands: {
+  read(slot: LocalSecretSlot): Ran
+  write(slot: LocalSecretSlot, secret: string, replace: boolean): Ran
+  remove(slot: LocalSecretSlot): Ran
+}): LocalSecretStore {
+  const failed = (doing: string, ran: Ran) => new Error(`failed to ${doing} ${name}: ${ran.detail || (ran.status === null ? "the tool was stopped" : `exit ${ran.status}`)}`)
+  return {
+    read(slot) {
+      const ran = commands.read(slot)
+      if (ran.status === 0) return ran.stdout || null
+      if (missing(ran)) return null
+      throw failed(`read ${slot.noun} from`, ran)
+    },
+    write(slot, secret, { replace } = { replace: true }) {
+      const ran = commands.write(slot, secret, replace)
+      if (ran.status !== 0) throw failed(`store ${slot.noun} in`, ran)
+    },
+    remove(slot) {
+      const ran = commands.remove(slot)
+      if (ran.status === 0) return true
+      if (missing(ran)) return false
+      throw failed(`clear ${slot.noun} from`, ran)
+    },
+  }
+}
+
+/** One argument for `security -i`, which reads its commands a line at a time. */
+function quoteSecurityArg(value: string): string {
+  if (/[\0\r\n]/.test(value)) throw new Error("a secret or name with a line break can't be kept in macOS Keychain")
+  return `"${value.replace(/["\\]/g, "\\$&")}"`
+}
+
+const SECURITY_ITEM_NOT_FOUND = 44
+
+function macosKeychain(deps: LocalSecretDeps): LocalSecretStore {
+  const item = (slot: LocalSecretSlot) => ["-s", slot.service, "-a", slot.account]
+  return keychainStore(
+    "macOS Keychain",
+    (ran) => ran.status === SECURITY_ITEM_NOT_FOUND || /could not be found in the keychain/i.test(ran.detail),
+    {
+      read: (slot) => run(deps, "security", ["find-generic-password", ...item(slot), "-w"]),
+      // The secret goes in on standard input: any process can see another's command line.
+      write: (slot, secret, replace) => run(deps, "security", ["-i"], `${["add-generic-password", ...(replace ? ["-U"] : []), ...[...item(slot), "-w", secret].map(quoteSecurityArg)].join(" ")}\n`),
+      remove: (slot) => run(deps, "security", ["delete-generic-password", ...item(slot)]),
+    },
+  )
+}
+
+function linuxSecretService(deps: LocalSecretDeps): LocalSecretStore {
+  const item = (slot: LocalSecretSlot) => ["service", slot.service, "account", slot.account]
+  return keychainStore(
+    "Linux Secret Service",
+    // secret-tool exits 1 and prints nothing when no item matches; a real failure says why.
+    (ran) => (ran.status === 1 && !ran.detail) || /not found/i.test(ran.detail),
+    {
+      read: (slot) => run(deps, "secret-tool", ["lookup", ...item(slot)]),
+      write: (slot, secret) => run(deps, "secret-tool", ["store", "--label", slot.label, ...item(slot)], secret),
+      remove: (slot) => run(deps, "secret-tool", ["clear", ...item(slot)]),
+    },
+  )
+}
+
+const DPAPI_SCRIPT = `
+$ErrorActionPreference = "Stop"
+$inputJson = [Console]::In.ReadToEnd()
+$payload = $inputJson | ConvertFrom-Json
+Add-Type -AssemblyName System.Security
+if ($payload.mode -eq "protect") {
+  $bytes = [Text.Encoding]::UTF8.GetBytes([string]$payload.secret)
+  $protected = [Security.Cryptography.ProtectedData]::Protect($bytes, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)
+  [Console]::Out.Write([Convert]::ToBase64String($protected))
+} elseif ($payload.mode -eq "unprotect") {
+  $protected = [Convert]::FromBase64String([string]$payload.ciphertext)
+  $bytes = [Security.Cryptography.ProtectedData]::Unprotect($protected, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)
+  [Console]::Out.Write([Text.Encoding]::UTF8.GetString($bytes))
+} else {
+  throw "unknown DPAPI mode"
+}
+`
+
+function dpapi(deps: LocalSecretDeps, payload: { mode: "protect"; secret: string } | { mode: "unprotect"; ciphertext: string }): string {
+  const ran = run(deps, "powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", DPAPI_SCRIPT], JSON.stringify(payload))
+  if (ran.status !== 0) throw new Error(`Windows DPAPI ${payload.mode} failed${ran.detail ? `: ${ran.detail}` : ""}`)
+  return ran.stdout
+}
+
+const MACHINE_IDENTITY_FILES: Record<Exclude<MachineIdentitySource, "io-platform-uuid">, string> = {
+  // A device-tree serial or DMI UUID is burned into the hardware; machine-id files can be regenerated at boot on a
+  // read-only root filesystem, so they come last.
+  "device-tree-serial": "/proc/device-tree/serial-number",
+  "dmi-product-uuid": "/sys/class/dmi/id/product_uuid",
+  "machine-id": "/etc/machine-id",
+  "dbus-machine-id": "/var/lib/dbus/machine-id",
+}
+
+/* v8 ignore start -- real hardware reads; tests inject readMachineIdentity @preserve */
+function readMachineIdentityFromHost(source: MachineIdentitySource, deps: LocalSecretDeps): string | null {
+  if (source === "io-platform-uuid") {
+    return /"IOPlatformUUID"\s*=\s*"([^"]+)"/.exec(run(deps, "ioreg", ["-rd1", "-c", "IOPlatformExpertDevice"]).stdout)?.[1] ?? null
+  }
+  try {
+    return fs.readFileSync(MACHINE_IDENTITY_FILES[source], "utf8").replace(/\0/g, "")
+  } catch {
+    return null
+  }
+}
+/* v8 ignore stop */
+
+function machineIdentity(source: MachineIdentitySource, deps: LocalSecretDeps): string | null {
+  /* v8 ignore next -- tests inject readMachineIdentity; the host reader is hardware wiring @preserve */
+  const value = (deps.readMachineIdentity ?? ((candidate) => readMachineIdentityFromHost(candidate, deps)))(source)
+  return value?.trim() || null
+}
+
+/** The key a sealed-file secret is encrypted under: this machine's identity, this user and this slot. */
+function sealedKey(slot: LocalSecretSlot, identity: string): Buffer {
+  /* v8 ignore next -- process.getuid exists on every platform sealed-file runs on (Linux, macOS) @preserve */
+  const uid = typeof process.getuid === "function" ? process.getuid() : 0
+  return Buffer.from(crypto.hkdfSync("sha256", identity, "ouro.vault.sealed-file.v1", `${slot.id}\0${uid}`, 32))
+}
+
+interface SealedFile {
+  schemaVersion: 1
+  source: MachineIdentitySource
+  iv: string
+  tag: string
+  ciphertext: string
+}
+
+function unseal(slot: LocalSecretSlot, file: string, contents: string, deps: LocalSecretDeps): string {
+  let sealed: SealedFile
+  try {
+    sealed = JSON.parse(contents) as SealedFile
+  } catch {
+    throw new Error(`sealed ${slot.noun} file at ${file} is not readable JSON; ${slot.resealFix}`)
+  }
+  const knownSource = sealed.source === "io-platform-uuid" || Object.hasOwn(MACHINE_IDENTITY_FILES, sealed.source)
+  const identity = sealed.schemaVersion === 1 && knownSource ? machineIdentity(sealed.source, deps) : null
+  try {
+    if (!identity) throw new Error("machine identity unavailable")
+    const decipher = crypto.createDecipheriv("aes-256-gcm", sealedKey(slot, identity), Buffer.from(sealed.iv, "base64"))
+    decipher.setAuthTag(Buffer.from(sealed.tag, "base64"))
+    return Buffer.concat([decipher.update(Buffer.from(sealed.ciphertext, "base64")), decipher.final()]).toString("utf8")
+  } catch {
+    throw new Error(`sealed ${slot.noun} file at ${file} was sealed on another machine (or this machine's ${sealed.source ?? "identity"} changed); ${slot.resealFix}`)
+  }
+}
+
+function seal(slot: LocalSecretSlot, secret: string, deps: LocalSecretDeps): string {
+  const sources: MachineIdentitySource[] = localSecretPlatform(deps) === "darwin" ? ["io-platform-uuid"] : Object.keys(MACHINE_IDENTITY_FILES) as MachineIdentitySource[]
+  const source = sources.find((candidate) => machineIdentity(candidate, deps) !== null)
+  if (!source) throw new Error(`the sealed-file store needs a machine identity (${sources.join(", ")}) and none is readable here; ${slot.noIdentityFix}`)
+  const iv = crypto.randomBytes(12)
+  const cipher = crypto.createCipheriv("aes-256-gcm", sealedKey(slot, machineIdentity(source, deps)!), iv)
+  const ciphertext = Buffer.concat([cipher.update(secret, "utf8"), cipher.final()])
+  const sealed: SealedFile = { schemaVersion: 1, source, iv: iv.toString("base64"), tag: cipher.getAuthTag().toString("base64"), ciphertext: ciphertext.toString("base64") }
+  return `${JSON.stringify(sealed)}\n`
+}
+
+/** A secret in a file only this user can read. `encode` and `decode` say what the file holds. */
+function fileStore(kind: keyof typeof FILE_STORES, deps: LocalSecretDeps, codec: {
+  encode(slot: LocalSecretSlot, secret: string): string
+  decode(slot: LocalSecretSlot, file: string, contents: string): string
+}): LocalSecretStore {
+  const posix = localSecretPlatform(deps) !== "win32"
+  return {
+    read(slot) {
+      const file = localSecretFile(kind, slot, deps)
+      if (!fs.existsSync(file)) return null
+      if (posix && (fs.statSync(file).mode & 0o077) !== 0) {
+        throw new Error(`refusing to read the ${slot.noun} file at ${file} because permissions are too broad; run chmod 600 ${file}`)
+      }
+      const contents = fs.readFileSync(file, "utf8").trim()
+      return contents ? codec.decode(slot, file, contents).trim() || null : null
+    },
+    write(slot, secret) {
+      const file = localSecretFile(kind, slot, deps)
+      const contents = codec.encode(slot, secret)
+      fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
+      fs.writeFileSync(file, contents, { encoding: "utf8", mode: 0o600 })
+      if (posix) {
+        fs.chmodSync(path.dirname(file), 0o700)
+        fs.chmodSync(file, 0o600)
+      }
+    },
+    remove(slot) {
+      const file = localSecretFile(kind, slot, deps)
+      const existed = fs.existsSync(file)
+      fs.rmSync(file, { force: true })
+      return existed
+    },
+  }
+}
+
+export function openLocalSecretStore(kind: LocalSecretStoreKind, deps: LocalSecretDeps = {}): LocalSecretStore {
+  emitNervesEvent({ level: "debug", component: "repertoire", event: "repertoire.local_secret_store_opened", message: "opened a local secret store", meta: { store: kind } })
+  switch (kind) {
+    case "macos-keychain": return macosKeychain(deps)
+    case "linux-secret-service": return linuxSecretService(deps)
+    case "windows-dpapi": return fileStore(kind, deps, {
+      encode: (_slot, secret) => `${dpapi(deps, { mode: "protect", secret })}\n`,
+      decode: (_slot, _file, ciphertext) => dpapi(deps, { mode: "unprotect", ciphertext }),
+    })
+    case "sealed-file": return fileStore(kind, deps, {
+      encode: (slot, secret) => seal(slot, secret, deps),
+      decode: (slot, file, contents) => unseal(slot, file, contents, deps),
+    })
+    case "plaintext-file": return fileStore(kind, deps, { encode: (_slot, secret) => secret, decode: (_slot, _file, contents) => contents })
+  }
+}

@@ -39,15 +39,20 @@ export const FAMILY_ONLY_ARGUMENTS: Readonly<Record<string, { argument: string |
   media_fill_missing: { argument: "retry_blocklisted", used: (args) => nonEmpty(args.retry_blocklisted) },
 }
 
+/** Family-only cases a relayed command may still use: clearing a dead download, which touches nothing on the shelf. Relays are family to begin with. */
+const RELAYABLE_FAMILY_TOOLS: ReadonlySet<string> = new Set(["media_blocklist_stalled"])
+
 /** Tools that decide a family-only case themselves, from the rung the guard stamps as `caller_rung`. */
 export const RUNG_STAMPED_TOOLS: ReadonlySet<string> = new Set(["media_manual_import"])
 
 /**
  * The caller's rung: family for a family friend record, the owner profile, or the agent's own turn (no friend and no relationship);
- * friend for anyone else, including unknown trust and a call with no turn context at all.
+ * friend for anyone else, including a command another agent relays, unknown trust and a call with no turn context at all.
  */
 export function callerRung(ctx: ToolContext | undefined): Rung {
   if (ctx === undefined) return "friend"
+  // A relayed command speaks for the owner, but the relay's key may not delete library files or loosen quality rules in the owner's name.
+  if (ctx.relationshipAuthorization?.relayed) return "friend"
   if (ctx.relationshipAuthorization?.profileId === "sanctuary-owner") return "family"
   const friendId = ctx?.context?.friend?.id ?? ctx?.relationshipAuthorization?.actor?.friendId
   // No friend and no relationship is the agent's own turn; a relationship with no friend behind it is not trusted as family.
@@ -72,7 +77,8 @@ export function guardMcpArgs(input: { toolName: string; declaresDryRun: boolean;
   const caller = callerFriend(ctx)
   const rung = callerRung(ctx)
   const familyOnly = FAMILY_ONLY_ARGUMENTS[toolName]
-  if (familyOnly && rung === "friend" && familyOnly.used(args)) {
+  const relayable = ctx?.relationshipAuthorization?.relayed === true && RELAYABLE_FAMILY_TOOLS.has(toolName)
+  if (familyOnly && rung === "friend" && !relayable && familyOnly.used(args)) {
     const argument = typeof familyOnly.argument === "function" ? familyOnly.argument(args) : familyOnly.argument
     emitNervesEvent({ level: "warn", component: "repertoire", event: "mcp.write_refused_non_owner", message: "a family-only MCP argument was refused for a friend", meta: { tool: toolName, argument } })
     return { rejected: JSON.stringify({ result: "family_only", tool: toolName, argument }) }

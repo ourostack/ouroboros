@@ -1,8 +1,8 @@
-//! Where A2A signing keys are kept, and what a key that relays the owner's commands may do.
+//! Where A2A signing keys are kept.
 //!
 //! A 32-byte Ed25519 seed is only ever kept by an [`A2AKeyStore`]: the OS keychain
-//! ([`OsKeychainKeyStore`]), an unlocked agent vault ([`VaultKeyStore`]), process memory
-//! ([`MemoryKeyStore`]), or a private file ([`FileKeyStore`]) explicitly selected by the operator.
+//! ([`OsKeychainKeyStore`]), process memory ([`MemoryKeyStore`]), or a private file
+//! ([`FileKeyStore`]) explicitly selected by the operator.
 //!
 //! - [`choose_store`] applies that rule. It never falls back from a keychain that exists but
 //!   fails, because a fresh store would make a new key and change the identity's DID.
@@ -18,11 +18,9 @@
 //! a signed helper. [`KeyCustody::readable_by`] says so rather than claim otherwise.
 
 mod file;
-mod grant;
 mod os;
 
 pub use file::{FileKeyStore, KeyMove, move_key_file, v1_client_identity_file};
-pub use grant::{DelegatedCommandScope, NEVER_DELEGABLE_VERBS};
 pub use os::{KeychainKind, KeychainTool, OsKeychainKeyStore, SystemKeychainTool, ToolOutput};
 
 use crate::crypto::A2AIdentity;
@@ -120,9 +118,9 @@ pub fn reject_plaintext_key_path(path: &Path) -> Result<(), KeyStoreError> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KeyCustody {
-    /// `macos-keychain`, `secret-service`, `plaintext-file`, `agent-vault` or `memory`.
+    /// `macos-keychain`, `secret-service`, `plaintext-file` or `memory`.
     pub store: &'static str,
-    /// Where in that store: a keychain service and account, a vault field, or a file path.
+    /// Where in that store: a keychain service and account, or a file path.
     pub location: String,
     /// True only for the `--plaintext-key-dir` fallback.
     pub plaintext: bool,
@@ -402,13 +400,12 @@ pub fn open_identity(
                         did,
                     });
                 }
-                Some((path, Ok(Some(file::KeyFileContent::Moved { moved_to }))))
-                    if moved_to == custody.describe() =>
-                {
+                Some((path, Ok(Some(file::KeyFileContent::Moved { moved_to })))) => {
                     return Err(KeyStoreError::key_file(
                         path,
                         format!(
-                            "says this identity's key was moved to {moved_to}, which has no key for it now, so no new key was made (it would change this identity's DID). If that store is locked or out of this session's sight (as over SSH), unlock it or run where it is; if the key is gone for good, delete this file to start a new identity"
+                            "says this identity's key was moved to {moved_to}, and {} has none, so no new key was made (it would change this identity's DID). Use the store that has it; if that is this one and it is locked or out of this session's sight (as over SSH), unlock it or run where it is; if a keychain was lost, `ouro a2a identity` puts the key back from its sealed copy; if the key is gone for good, delete this file to start a new identity",
+                            custody.describe()
                         ),
                     ));
                 }
@@ -494,88 +491,6 @@ impl A2AKeyStore for MemoryKeyStore {
             location: format!("this process, identity {identity_id}"),
             plaintext: false,
             readable_by: "this process only; the key is gone when it exits",
-            why: None,
-        }
-    }
-}
-
-// ---- Agent Vault key store (Bitwarden/Vaultwarden in-memory cache) ----------------------
-
-pub trait VaultBackend: Send + Sync {
-    fn get_secret(&self, item_path: &str, field: &str) -> Result<Option<String>, String>;
-    fn set_secret(&self, item_path: &str, field: &str, value: &str) -> Result<(), String>;
-    fn delete_secret(&self, item_path: &str, field: &str) -> Result<(), String>;
-}
-
-/// Stores agent A2A seeds in the owning agent's Bitwarden/Vaultwarden vault under
-/// `runtime/machines/<machine_id>/config` (`a2a.identity.<identity_id>.ed25519Seed`).
-pub struct VaultKeyStore {
-    machine_id: String,
-    vault: std::sync::Arc<dyn VaultBackend>,
-}
-
-impl VaultKeyStore {
-    pub fn new(machine_id: &str, vault: std::sync::Arc<dyn VaultBackend>) -> Self {
-        Self {
-            machine_id: machine_id.into(),
-            vault,
-        }
-    }
-
-    fn item_path(&self) -> String {
-        format!("runtime/machines/{}/config", self.machine_id)
-    }
-
-    fn field_name(identity_id: &str) -> String {
-        format!("a2a.identity.{identity_id}.ed25519Seed")
-    }
-}
-
-impl A2AKeyStore for VaultKeyStore {
-    fn load_seed(&self, identity_id: &str) -> Result<Option<Zeroizing<[u8; 32]>>, KeyStoreError> {
-        let Some(encoded) = self
-            .vault
-            .get_secret(&self.item_path(), &Self::field_name(identity_id))
-            .map_err(KeyStoreError::Backend)?
-        else {
-            return Ok(None);
-        };
-        let encoded = Zeroizing::new(encoded);
-        Ok(Some(decode_seed_b64(&encoded)?))
-    }
-
-    fn store_seed(&self, identity_id: &str, seed: &[u8; 32]) -> Result<(), KeyStoreError> {
-        if self.load_seed(identity_id)?.is_some() {
-            return Err(KeyStoreError::AlreadyStored {
-                identity_id: identity_id.into(),
-            });
-        }
-        let encoded = encode_seed_b64(seed);
-        self.vault
-            .set_secret(&self.item_path(), &Self::field_name(identity_id), &encoded)
-            .map_err(KeyStoreError::Backend)
-    }
-
-    fn delete_seed(&self, identity_id: &str) -> Result<(), KeyStoreError> {
-        self.vault
-            .delete_secret(&self.item_path(), &Self::field_name(identity_id))
-            .map_err(KeyStoreError::Backend)
-    }
-
-    fn backend_name(&self) -> &'static str {
-        "agent-vault"
-    }
-
-    fn custody(&self, identity_id: &str) -> KeyCustody {
-        KeyCustody {
-            store: self.backend_name(),
-            location: format!(
-                "vault item {}, field {}",
-                self.item_path(),
-                Self::field_name(identity_id)
-            ),
-            plaintext: false,
-            readable_by: "whoever can unlock this agent's vault",
             why: None,
         }
     }

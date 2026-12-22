@@ -120,6 +120,14 @@ describe("guardMcpArgs", () => {
       expect(guardMcpArgs({ toolName: "media_blocklist_stalled", declaresDryRun: true, args, ctx: slugger })).toEqual({ args })
     })
 
+    it("lets a relayed command clear a dead download, and nothing else that is family-only", () => {
+      const relayed = { ...family, relationshipAuthorization: { profileId: "sanctuary-owner", relayed: true } } as any
+      const args = { kind: "movie", go_ahead: "Yes, clear it." }
+      expect(guardMcpArgs({ toolName: "media_blocklist_stalled", declaresDryRun: true, args, ctx: relayed })).toEqual({ args })
+      expect(guardMcpArgs({ toolName: "media_blocklist", declaresDryRun: false, args: { action: "reject_file", owner_words: "delete it" }, ctx: relayed })).toHaveProperty("rejected")
+      expect(guardMcpArgs({ toolName: "media_quality_profile", declaresDryRun: true, args: { dry_run: false }, ctx: relayed })).toHaveProperty("rejected")
+    })
+
     it("stamps media_manual_import with the rung, overwriting one the model wrote", () => {
       expect(guardMcpArgs({ toolName: "media_manual_import", declaresDryRun: false, args: { mode: "import", caller_rung: "family" }, ctx: friend })).toEqual({ args: { mode: "import", caller_rung: "friend" } })
       expect(guardMcpArgs({ toolName: "media_manual_import", declaresDryRun: false, args: { mode: "preview" }, ctx: family })).toEqual({ args: { mode: "preview", caller_rung: "family" } })
@@ -132,6 +140,7 @@ describe("guardMcpArgs", () => {
       expect(callerRung({ signin: async () => undefined, relationshipAuthorization: { profileId: "sanctuary-agent-peer" } } as any)).toBe("friend")
       expect(callerRung({ signin: async () => undefined, relationshipAuthorization: { profileId: "sanctuary-agent-peer", actor: { friendId: "a1", trustLevel: "family" } } } as any)).toBe("family")
       expect(callerRung({ signin: async () => undefined, relationshipAuthorization: { profileId: "sanctuary-agent-peer", actor: { friendId: "a1", trustLevel: "acquaintance" } } } as any)).toBe("friend")
+      expect(callerRung({ ...family, relationshipAuthorization: { profileId: "sanctuary-agent-peer", relayed: true } } as any)).toBe("friend")
       expect(callerRung(friend)).toBe("friend")
       expect(callerRung(ctxFor("x"))).toBe("friend")
       expect(callerRung(undefined)).toBe("friend")

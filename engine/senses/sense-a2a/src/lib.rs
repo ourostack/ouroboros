@@ -5,10 +5,9 @@
 //!   XChaCha20-Poly1305 sealing, signed `binding: { to, kind, id }` freshness checks, and
 //!   dual-key rotation proofs.
 //! - Durable restart-safe replay seen-ledger (`seen::FileSeenLedger`).
-//! - Signing-key custody (`keystore`, `#1692`): keys live in the OS keychain or an agent vault;
+//! - Signing-key custody (`keystore`, `#1692`): keys live in the OS keychain;
 //!   a plaintext key file only by explicit choice on a machine with no keychain, flagged
-//!   wherever its custody is reported. Old key files are moved in once, and expiring,
-//!   action-scoped `DelegatedCommandScope` grants replace unbounded ones.
+//!   wherever its custody is reported. Old key files are moved in once.
 //! - Hardened HTTP-edge A2A server (128 KiB cap, per-IP rate limit, unsigned messages rejected
 //!   at edge) + offline `friends-relay` client.
 //! - A loopback-only `GET /health` ([`health`]): the link to the daemon, peers it can reply to,
@@ -34,8 +33,7 @@ pub use crypto::{
 };
 pub use health::{A2AHealth, A2AHealthReport, RequestRejection};
 pub use keystore::{
-    A2AKeyStore, DelegatedCommandScope, KeyStoreError, MemoryKeyStore, OsKeychainKeyStore,
-    VaultBackend, VaultKeyStore, reject_plaintext_key_path,
+    A2AKeyStore, KeyStoreError, MemoryKeyStore, OsKeychainKeyStore, reject_plaintext_key_path,
 };
 pub use peers::{bundle_state_dir, load_peers_file, peers_file_in, resolve_peers_file};
 pub use relay::{RelayClient, RelayConfig, RelayMessage};

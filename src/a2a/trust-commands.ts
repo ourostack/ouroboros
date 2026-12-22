@@ -99,8 +99,11 @@ function notActiveFamilyNote(friend: FriendRecord, what: string): string[] {
     : [`note: ${friend.name} is ${friend.trustLevel}, ${friend.admissionState}, so the grant stays suspended until it is active family${what}`]
 }
 
-function parseExpiry(expires: string | undefined, now: Date): string | undefined {
-  if (expires === undefined) return undefined
+/** How long a delegated-command grant lasts when the operator names no end. */
+const DEFAULT_GRANT_MS = 30 * 24 * 60 * 60 * 1000
+
+function parseExpiry(expires: string | undefined, now: Date): string {
+  if (expires === undefined) return new Date(now.getTime() + DEFAULT_GRANT_MS).toISOString()
   const at = Date.parse(expires)
   if (!Number.isFinite(at) || at <= now.getTime()) throw new Error(`refusing: --expires ${expires} is not a time in the future (use an ISO date such as 2027-01-01T00:00:00Z). Nothing was written.`)
   return new Date(at).toISOString()
@@ -112,15 +115,16 @@ export async function executeDelegatedCommandsCommand(command: DelegatedCommands
   if (command.action === "revoke") return revokeDelegatedCommands(command.friendId!, ctx)
   const expiresAt = parseExpiry(command.expires, ctx.now)
   const friend = await requireFriend(ctx, command.friendId)
-  if (expiresAt === undefined && isReplayGrantHolder(ctx.agentRoot, friend.id)) throw new Error(`refusing: ${friend.name} is a replay peer (it is on the replay gate's list in ${operatorTrustDir(ctx.agentRoot)}), or that list is present but not trustworthy, and a replay peer's grant must expire. Pass --expires <ISO date>. Nothing was written.`)
+  if (command.expires === undefined && isReplayGrantHolder(ctx.agentRoot, friend.id)) throw new Error(`refusing: ${friend.name} is a replay peer (it is on the replay gate's list in ${operatorTrustDir(ctx.agentRoot)}), or that list is present but not trustworthy, and a replay peer's grant must expire. Pass --expires <ISO date>. Nothing was written.`)
   const did = checkedDid(friend, command.did)
   const selfNotes = await vetPinnedDid(ctx, friend, did, readDelegatedCommandGrants(ctx.agentRoot))
-  const change = setDelegatedCommandGrant(ctx.agentRoot, friend.id, { grant: true, did, source: command.source ?? `ouro a2a delegated-commands grant, ${ctx.now.toISOString()}`, ...(expiresAt ? { expiresAt } : {}) }, ctx.now)
+  const change = setDelegatedCommandGrant(ctx.agentRoot, friend.id, { grant: true, did, source: command.source ?? `ouro a2a delegated-commands grant, ${ctx.now.toISOString()}`, expiresAt }, ctx.now)
   emitNervesEvent({ component: "senses", event: "senses.a2a_trust_grant_changed", message: "operator changed a trust grant", meta: { action: "grant", scope: "delegated_commands" } })
   return [
     `granted delegated commands: ${friend.name} (${friend.id})${change.changed ? "" : " (no change)"}`,
     `pinned DID: ${did}`,
-    `expires: ${expiresAt ?? "never"}`,
+    `expires: ${expiresAt}`,
+    "covers: media, house status, cares, follow-ups and steward-policy notes; never restarts, deleting library files, quality or release profile changes, shell, file edits or messages to other people",
     `trust directory: ${operatorTrustDir(ctx.agentRoot)}`,
     ...(change.backup ? [`backup: ${change.backup}`] : []),
     ...selfNotes,

@@ -9,9 +9,8 @@ use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use sense_a2a::crypto::A2AIdentity;
 use sense_a2a::keystore::{
-    A2AKeyStore, DelegatedCommandScope, FileKeyStore, KeyCustody, KeyStoreError, KeychainKind,
-    KeychainTool, MemoryKeyStore, NEVER_DELEGABLE_VERBS, OsKeychainKeyStore, ToolOutput,
-    VaultBackend, VaultKeyStore, choose_store, load_or_mint_seed, open_identity,
+    A2AKeyStore, FileKeyStore, KeyCustody, KeyStoreError, KeychainKind, KeychainTool,
+    MemoryKeyStore, OsKeychainKeyStore, ToolOutput, choose_store, load_or_mint_seed, open_identity,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -376,31 +375,6 @@ fn no_keychain(fake: &Arc<FakeKeychain>) -> OsKeychainKeyStore {
     )
 }
 
-#[derive(Default)]
-struct MockVault(Mutex<HashMap<(String, String), String>>);
-
-impl VaultBackend for MockVault {
-    fn get_secret(&self, item: &str, field: &str) -> Result<Option<String>, String> {
-        Ok(self
-            .0
-            .lock()
-            .unwrap()
-            .get(&(item.into(), field.into()))
-            .cloned())
-    }
-    fn set_secret(&self, item: &str, field: &str, value: &str) -> Result<(), String> {
-        self.0
-            .lock()
-            .unwrap()
-            .insert((item.into(), field.into()), value.into());
-        Ok(())
-    }
-    fn delete_secret(&self, item: &str, field: &str) -> Result<(), String> {
-        self.0.lock().unwrap().remove(&(item.into(), field.into()));
-        Ok(())
-    }
-}
-
 // ---- The OS keychain -----------------------------------------------------------------------
 
 #[test]
@@ -560,10 +534,6 @@ fn no_store_ever_replaces_a_key_it_holds() {
             fake.clone(),
         )),
         Box::new(MemoryKeyStore::new()),
-        Box::new(VaultKeyStore::new(
-            "machine-1",
-            Arc::new(MockVault::default()),
-        )),
     ];
     if cfg!(unix) {
         stores.push(Box::new(FileKeyStore::new(dir.path().join("keys"), "test")));
@@ -859,18 +829,6 @@ fn when_another_process_keeps_a_key_first_theirs_is_the_one_used() {
     assert!(!opened.created);
 }
 
-#[test]
-fn the_agent_vault_store_says_which_item_and_field_hold_the_key() {
-    let vault = VaultKeyStore::new("machine-1", Arc::new(MockVault::default()));
-    let custody = vault.custody("butler");
-    assert_eq!(custody.store, "agent-vault");
-    assert_eq!(
-        custody.location,
-        "vault item runtime/machines/machine-1/config, field a2a.identity.butler.ed25519Seed"
-    );
-    assert!(!custody.plaintext);
-}
-
 // ---- Choosing a store ----------------------------------------------------------------------
 
 #[test]
@@ -979,13 +937,10 @@ fn no_keychain_error_custody_or_debug_output_carries_key_material() {
     memory.store_seed("alice", &SEED).unwrap();
     let opened = open_identity(&memory, "alice", None).unwrap();
     said.push(format!("{opened:?}"));
-    let vault = VaultKeyStore::new("machine-1", Arc::new(MockVault::default()));
-    vault.store_seed("alice", &SEED).unwrap();
     for custody in [
         opened.custody.clone(),
         mac(&fake).custody("alice"),
         secret_service(&fake).custody("alice"),
-        vault.custody("alice"),
         FileKeyStore::new("/keys", "why").custody("alice"),
     ] {
         said.push(serde_json::to_string(&custody).unwrap());
@@ -996,177 +951,6 @@ fn no_keychain_error_custody_or_debug_output_carries_key_material() {
     for text in &said {
         assert_no_key(text, &SEED);
     }
-}
-
-// ---- Delegated command grants --------------------------------------------------------------
-
-fn scope(allowed: &[&str], denied: &[&str]) -> DelegatedCommandScope {
-    DelegatedCommandScope {
-        grantee_did: "did:key:zCli".into(),
-        allowed_actions: allowed.iter().map(|a| a.to_string()).collect(),
-        denied_actions: denied.iter().map(|a| a.to_string()).collect(),
-        expires_at_ms: 10_000,
-        session_id: None,
-    }
-}
-
-#[test]
-fn a_delegated_scope_can_never_allow_restarts_deletions_new_grants_or_shells() {
-    let risky = [
-        "daemon_restart",
-        "Delete-Bundle",
-        "grant.rotate",
-        " revoke_peer ",
-        "exec",
-        "shell_run",
-        "sudo",
-        "kill-process",
-        "factory_reset",
-        "wipe",
-        "uninstall_sense",
-        "remove_friend",
-        "purge_cache",
-        "destroy",
-        "erase_mail",
-        "reboot",
-        "shutdown_now",
-    ];
-    let listed = scope(&risky, &[]);
-    for action in risky {
-        assert_eq!(
-            listed.permits("did:key:zCli", action, None, 1),
-            Err("action_never_delegable"),
-            "{action}"
-        );
-    }
-    for verb in NEVER_DELEGABLE_VERBS.iter().copied() {
-        assert_eq!(
-            scope(&[verb], &[]).permits("did:key:zCli", verb, None, 1),
-            Err("action_never_delegable"),
-            "{verb}"
-        );
-    }
-
-    // What the grant was used for still fits, and whole words are what count: `grantee` is
-    // not `grant`.
-    let fits = [
-        "media_fix",
-        "book_request",
-        "status_check",
-        "steward_note",
-        "grantee_lookup",
-    ];
-    let narrow = scope(&fits, &[]);
-    for action in fits {
-        assert_eq!(
-            narrow.permits("did:key:zCli", action, None, 1),
-            Ok(()),
-            "{action}"
-        );
-    }
-    assert_eq!(
-        narrow.permits("did:key:zCli", "  Status_Check ", None, 1),
-        Ok(())
-    );
-    assert_eq!(
-        narrow.permits("did:key:zCli", "send_money", None, 1),
-        Err("action_not_in_delegated_scope")
-    );
-
-    // An explicit denial is reported as such, ahead of the floor.
-    assert_eq!(
-        scope(&["status_check"], &[" DAEMON_RESTART"]).permits(
-            "did:key:zCli",
-            "daemon_restart",
-            None,
-            1
-        ),
-        Err("action_explicitly_denied")
-    );
-    assert_eq!(
-        scope(&["status_check"], &["status_check"]).permits(
-            "did:key:zCli",
-            "status_check",
-            None,
-            1
-        ),
-        Err("action_explicitly_denied")
-    );
-}
-
-#[test]
-fn a_delegated_scope_refuses_wildcards_strangers_late_calls_and_other_sessions() {
-    for allowed in [&["*"][..], &["status_*"], &["status_check", "*"]] {
-        assert_eq!(
-            scope(allowed, &[]).permits("did:key:zCli", "status_check", None, 1),
-            Err("wildcard_delegation_forbidden"),
-            "{allowed:?}"
-        );
-    }
-    let narrow = scope(&["status_check"], &[]);
-    for action in ["*", "", "   ", "status*"] {
-        assert_eq!(
-            narrow.permits("did:key:zCli", action, None, 1),
-            Err("wildcard_delegation_forbidden"),
-            "{action:?}"
-        );
-    }
-    assert_eq!(
-        narrow.permits("did:key:zSomeoneElse", "status_check", None, 1),
-        Err("grantee_did_mismatch")
-    );
-    assert_eq!(
-        narrow.permits("did:key:zCli", "status_check", None, 9_999),
-        Ok(())
-    );
-    assert_eq!(
-        narrow.permits("did:key:zCli", "status_check", None, 10_000),
-        Err("delegation_grant_expired")
-    );
-
-    let mut bound = scope(&["status_check"], &[]);
-    bound.session_id = Some("session-1".into());
-    for session in [None, Some("session-2")] {
-        assert_eq!(
-            bound.permits("did:key:zCli", "status_check", session, 1),
-            Err("delegation_session_mismatch")
-        );
-    }
-    assert_eq!(
-        bound.permits("did:key:zCli", "status_check", Some("session-1"), 1),
-        Ok(())
-    );
-}
-
-#[test]
-fn a_delegated_scope_must_name_its_actions_and_expiry_and_nothing_else() {
-    let parse = |v: Value| serde_json::from_value::<DelegatedCommandScope>(v);
-    let narrow = parse(json!({
-        "granteeDid": "did:key:zCli",
-        "allowedActions": ["status_check"],
-        "expiresAtMs": 10_000,
-    }))
-    .unwrap();
-    assert!(narrow.denied_actions.is_empty());
-    assert_eq!(narrow.session_id, None);
-
-    // An unbounded grant cannot be smuggled in as an extra field.
-    assert!(
-        parse(json!({
-            "granteeDid": "did:key:zCli",
-            "allowedActions": ["status_check"],
-            "expiresAtMs": 10_000,
-            "principalCommands": true,
-        }))
-        .is_err()
-    );
-    assert!(
-        parse(json!({"granteeDid": "did:key:zCli", "allowedActions": ["status_check"]})).is_err()
-    );
-    assert!(parse(json!({"granteeDid": "did:key:zCli", "expiresAtMs": 10_000})).is_err());
-
-    let text = serde_json::to_string(&narrow).unwrap();
-    assert_eq!(parse(serde_json::from_str(&text).unwrap()).unwrap(), narrow);
 }
 
 // ---- The binary, up to the point where it would open a key store --------------------------
@@ -1440,6 +1224,21 @@ mod plaintext_files {
         let opened = open_identity(&store, DEFAULT_IDENTITY_ID, Some(&v1)).unwrap();
         assert!(opened.notices[0].contains("could not check an old key file"));
 
+        // v1 moved the key to a store this one is not: no new key, and where the old one went.
+        let sealed = "sealed-file (service bot.ouro.a2a, account default)";
+        write_key_file(
+            &v1,
+            &json!({"version": 1, "did": did(&SEED), "movedTo": sealed}),
+            0o600,
+        );
+        let empty = MemoryKeyStore::new();
+        let err = open_identity(&empty, DEFAULT_IDENTITY_ID, Some(&v1)).unwrap_err();
+        assert!(
+            err.to_string().contains(sealed) && err.to_string().contains("no new key was made"),
+            "{err}"
+        );
+        assert!(empty.load_seed(DEFAULT_IDENTITY_ID).unwrap().is_none());
+
         // No file: a new key, with nothing to report.
         let fresh = tempfile::tempdir().unwrap();
         let opened = open_identity(
@@ -1519,14 +1318,14 @@ mod plaintext_files {
         );
         assert_eq!(fake.writes(), 1, "only the move wrote a key");
 
-        // Another store is a deliberate choice, so it gets its own key.
+        // Another store doesn't get a key of its own either: the identity would silently change its DID.
         let elsewhere =
             OsKeychainKeyStore::with_tool("another.service", KeychainKind::MacOs, fake.clone());
-        assert!(
-            open_identity(&elsewhere, DEFAULT_IDENTITY_ID, Some(&v1))
-                .unwrap()
-                .created
-        );
+        let err = open_identity(&elsewhere, DEFAULT_IDENTITY_ID, Some(&v1))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no new key was made"), "{err}");
+        assert_eq!(fake.writes(), 1, "only the move wrote a key");
 
         // Deleting the note starts a new identity.
         std::fs::remove_file(&v1).unwrap();

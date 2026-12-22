@@ -78,6 +78,11 @@ function fail(stderr = "nope", message?: string): ReturnType<NonNullable<VaultUn
   } as ReturnType<NonNullable<VaultUnlockDeps["spawnSync"]>>
 }
 
+/** macOS Keychain's own answer for an item it doesn't have. */
+function noKeychainItem(): ReturnType<NonNullable<VaultUnlockDeps["spawnSync"]>> {
+  return { status: 44, stdout: "", stderr: "" } as ReturnType<NonNullable<VaultUnlockDeps["spawnSync"]>>
+}
+
 function failWithNonStringStderr(): ReturnType<NonNullable<VaultUnlockDeps["spawnSync"]>> {
   return {
     status: 1,
@@ -420,7 +425,7 @@ describe("vault unlock local stores", () => {
 
   it("explains locked vaults as missing local unlock material, not missing provider credentials", () => {
     emitTestEvent("vault unlock locked message local machine")
-    const missingMacos = vi.fn(() => fail(""))
+    const missingMacos = vi.fn(() => noKeychainItem())
     let message = ""
 
     try {
@@ -450,7 +455,7 @@ describe("vault unlock local stores", () => {
     expect(() => resolveVaultUnlockStore(namelessConfig, { platform: "linux", spawnSync: noSecretTool }))
       .toThrow("Run `ouro vault unlock --store plaintext-file`")
 
-    const missingMacos = vi.fn(() => fail(""))
+    const missingMacos = vi.fn(() => noKeychainItem())
     expect(() => readVaultUnlockSecret(namelessConfig, { platform: "darwin", spawnSync: missingMacos as VaultUnlockDeps["spawnSync"] }))
       .toThrow("Run `ouro vault unlock`")
 
@@ -472,7 +477,7 @@ describe("vault unlock local stores", () => {
     const spawn = vi.fn((command: string, args: readonly string[]) => {
       expect(command).toBe("security")
       if (args[0] === "find-generic-password") return ok("local-unlock-material\n")
-      if (args[0] === "add-generic-password") return ok()
+      if (args[0] === "-i") return ok()
       return fail("unexpected command")
     })
 
@@ -480,7 +485,8 @@ describe("vault unlock local stores", () => {
       .toBe("local-unlock-material")
     expect(storeVaultUnlockSecret(config, "new-material", { platform: "darwin", spawnSync: spawn as VaultUnlockDeps["spawnSync"] }))
       .toMatchObject({ kind: "macos-keychain" })
-    expect(spawn).toHaveBeenCalledWith("security", expect.arrayContaining(["add-generic-password", "-w", "new-material"]), expect.anything())
+    // The secret goes in on standard input; a command line is readable by every process.
+    expect(spawn).toHaveBeenLastCalledWith("security", ["-i"], { encoding: "utf8", input: expect.stringMatching(/^add-generic-password -U "-s" .* "-w" "new-material"\n$/) })
 
     const failedWrite = vi.fn(() => fail("access denied"))
     expect(() => storeVaultUnlockSecret(config, "new-material", { platform: "darwin", spawnSync: failedWrite as VaultUnlockDeps["spawnSync"] }))
@@ -618,7 +624,7 @@ describe("vault unlock local stores", () => {
     })).toThrow("failed to read vault unlock secret from macOS Keychain: keychain daemon unavailable")
   })
 
-  it("treats macOS keychain failures with non-string stderr and no error detail as missing local unlock material", () => {
+  it("never takes a macOS keychain failure that says nothing for a missing unlock secret", () => {
     emitTestEvent("vault unlock macos read non-string stderr")
     const deniedRead = vi.fn(() => ({
       status: 1,
@@ -629,7 +635,7 @@ describe("vault unlock local stores", () => {
     expect(() => readVaultUnlockSecret(config, {
       platform: "darwin",
       spawnSync: deniedRead as VaultUnlockDeps["spawnSync"],
-    })).toThrow("Ouro credential vault is locked")
+    })).toThrow("failed to read vault unlock secret from macOS Keychain: exit 1")
   })
 
   it("keeps legacy macOS keychain reads side-effect free", () => {

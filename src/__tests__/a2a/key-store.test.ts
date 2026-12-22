@@ -1,0 +1,138 @@
+import * as fs from "node:fs"
+import * as os from "node:os"
+import * as path from "node:path"
+import { afterEach, describe, expect, it, vi } from "vitest"
+import { localSecretPlatform, type LocalSecretDeps, type MachineIdentitySource } from "../../repertoire/local-secret-store"
+
+vi.unmock("../../a2a/key-store")
+import { a2aKeySlot, a2aKeySlotAt } from "../../a2a/key-store"
+
+const SEED = "c2VlZC1mb3ItdGVzdHMtb25seS0wMTIzNDU2Nzg5MDE"
+const homes: string[] = []
+const home = () => { const dir = fs.mkdtempSync(path.join(os.tmpdir(), "a2a-key-store-")); homes.push(dir); return dir }
+afterEach(() => { for (const dir of homes.splice(0)) fs.rmSync(dir, { recursive: true, force: true }) })
+
+type Ran = { status: number | null; stdout?: string; stderr?: string; error?: Error }
+/** A tool that answers from `reply` and remembers how it was called. */
+function tool(reply: (args: string[], input: string | undefined) => Ran) {
+  const calls: { command: string; args: string[]; input?: string }[] = []
+  const spawnSync = ((command: string, args: string[], options: { input?: string }) => {
+    calls.push({ command, args, input: options.input })
+    return { stdout: "", stderr: "", ...reply(args, options.input) }
+  }) as unknown as LocalSecretDeps["spawnSync"]
+  return { calls, spawnSync }
+}
+const machine = (id: string | null) => (source: MachineIdentitySource) => source === "machine-id" ? id : null
+
+describe("a2aKeySlot", () => {
+  it("goes by the platform this runs on", () => {
+    expect(localSecretPlatform({})).toBe(process.platform)
+  })
+
+  it("keeps the key in the macOS Keychain, off every command line, and never over a key that is there", () => {
+    let held: string | null = null
+    const { calls, spawnSync } = tool((args, input) => {
+      if (args[0] === "find-generic-password") return held === null ? { status: 44, stderr: "The specified item could not be found in the keychain." } : { status: 0, stdout: `${held}\n` }
+      if (held !== null) return { status: 45, stderr: "The specified item already exists in the keychain." }
+      held = /"-w" "([^"]+)"/.exec(input!)![1]!
+      return { status: 0 }
+    })
+    const slot = a2aKeySlot("default", { platform: "darwin", spawnSync })
+    expect(slot.describe).toBe("macos-keychain (service bot.ouro.a2a, account default)")
+    expect(slot.read()).toBeNull()
+    slot.add(SEED)
+    expect(slot.read()).toBe(SEED)
+    expect(() => slot.add("another")).toThrow("failed to store A2A signing key in macOS Keychain: The specified item already exists")
+    expect(held).toBe(SEED)
+    expect(calls.flatMap((call) => call.args).join(" ")).not.toContain(SEED)
+    expect(calls.find((call) => call.args[0] === "-i")!.input).toBe(`add-generic-password "-s" "bot.ouro.a2a" "-a" "default" "-w" "${SEED}"\n`)
+  })
+
+  it("quotes what security would otherwise split, and refuses a line break", () => {
+    const { calls, spawnSync } = tool(() => ({ status: 0 }))
+    a2aKeySlot('/a "b"\\c', { platform: "darwin", spawnSync }).add(SEED)
+    expect(calls[0]!.input).toContain('"-a" "/a \\"b\\"\\\\c"')
+    expect(() => a2aKeySlot("a\nb", { platform: "darwin", spawnSync }).add(SEED)).toThrow("line break")
+  })
+
+  it("says why a keychain did not answer instead of saying it has no key", () => {
+    for (const [ran, says] of [[{ status: 36, stderr: "User interaction is not allowed." }, "User interaction is not allowed."], [{ status: 51 }, "exit 51"], [{ status: null }, "the tool was stopped"], [{ status: null, error: new Error("spawn ENOENT") }, "spawn ENOENT"]] as [Ran, string][]) {
+      expect(() => a2aKeySlot("default", { platform: "darwin", spawnSync: tool(() => ran).spawnSync }).read()).toThrow(`failed to read A2A signing key from macOS Keychain: ${says}`)
+    }
+  })
+
+  it("uses a Linux Secret Service that answers, with the key on standard input", () => {
+    const { calls, spawnSync } = tool((args) => args[0] === "lookup" ? { status: 1 } : { status: 0 })
+    const slot = a2aKeySlot("default", { platform: "linux", spawnSync })
+    expect(slot.describe).toBe("secret-service (service bot.ouro.a2a, account default)")
+    slot.add(SEED)
+    expect(calls.at(-1)).toEqual({ command: "secret-tool", args: ["store", "--label", "Ouroboros A2A identity (default)", "service", "bot.ouro.a2a", "account", "default"], input: SEED })
+  })
+
+  it("seals the key to the machine when the Secret Service is missing or does not answer, and never writes it in plaintext", () => {
+    const missing = tool(() => ({ status: null, error: Object.assign(new Error("spawn secret-tool ENOENT"), { code: "ENOENT" }) }))
+    const broken = tool((args) => args[0] === "--version" ? { status: 0 } : { status: 1, stderr: "Cannot autolaunch D-Bus without X11 $DISPLAY" })
+    for (const { spawnSync } of [missing, broken]) {
+      const homeDir = home()
+      const slot = a2aKeySlot("default", { platform: "linux", spawnSync, homeDir, readMachineIdentity: machine("machine-a") })
+      expect(slot.kind).toBe("sealed-file")
+      expect(slot.read()).toBeNull()
+      slot.add(SEED)
+      expect(slot.read()).toBe(SEED)
+      const dir = path.join(homeDir, ".ouro-cli", "vault-unlock-sealed")
+      const [file] = fs.readdirSync(dir)
+      expect(fs.readFileSync(path.join(dir, file!), "utf8")).not.toContain(SEED)
+      expect(() => a2aKeySlot("default", { platform: "linux", spawnSync, homeDir, readMachineIdentity: machine("machine-b") }).read()).toThrow(/A2A signing key.*another machine.*run this on the machine that made the key/)
+    }
+  })
+
+  it("says what to install on a machine with nowhere to keep a key, and leaves nothing behind", () => {
+    const { spawnSync } = tool(() => ({ status: null, error: Object.assign(new Error("ENOENT"), { code: "ENOENT" }) }))
+    const homeDir = home()
+    expect(() => a2aKeySlot("default", { platform: "linux", spawnSync, homeDir, readMachineIdentity: machine(null) }).add(SEED)).toThrow("install a Secret Service")
+    expect(fs.readdirSync(homeDir)).toEqual([])
+  })
+
+  it("protects the key with DPAPI on Windows", () => {
+    const { spawnSync } = tool((_args, input) => {
+      const payload = JSON.parse(input!) as { mode: string; secret?: string; ciphertext?: string }
+      return { status: 0, stdout: payload.mode === "protect" ? Buffer.from(payload.secret!).toString("base64") : Buffer.from(payload.ciphertext!, "base64").toString("utf8") }
+    })
+    const slot = a2aKeySlot("default", { platform: "win32", spawnSync, homeDir: home() })
+    expect(slot.kind).toBe("windows-dpapi")
+    slot.add(SEED)
+    expect(slot.read()).toBe(SEED)
+  })
+})
+
+describe("the spare copy", () => {
+  it("is sealed to this machine beside a keychain, readable when the keychain is empty, and never plaintext", () => {
+    const { spawnSync } = tool(() => ({ status: 44 }))
+    const homeDir = home()
+    const deps = { platform: "darwin" as const, spawnSync, homeDir, readMachineIdentity: () => "mac-a" }
+    const spare = a2aKeySlot("default", deps).spare!("did:key:zOne")
+    expect(spare.describe).toBe("sealed-file (service bot.ouro.a2a, account default, did:key:zOne)")
+    expect(spare.read()).toBeNull()
+    spare.write(SEED)
+    expect(a2aKeySlot("default", deps).spare!("did:key:zOne").read()).toBe(SEED)
+    expect(a2aKeySlot("default", deps).spare!("did:key:zTwo").read()).toBeNull()
+    const dir = path.join(homeDir, ".ouro-cli", "vault-unlock-sealed")
+    const [file] = fs.readdirSync(dir)
+    expect(fs.readFileSync(path.join(dir, file!), "utf8")).not.toContain(SEED)
+    expect(fs.statSync(path.join(dir, file!)).mode & 0o777).toBe(0o600)
+  })
+})
+
+describe("a2aKeySlotAt", () => {
+  it("opens the exact slot a moved file names, whichever tool moved it", () => {
+    const { calls, spawnSync } = tool(() => ({ status: 0, stdout: SEED }))
+    expect(a2aKeySlotAt("macos-keychain (service my.service, account /a b/client.json)", { spawnSync })!.read()).toBe(SEED)
+    expect(calls[0]!.args).toEqual(["find-generic-password", "-s", "my.service", "-a", "/a b/client.json", "-w"])
+    expect(a2aKeySlotAt("secret-service (service bot.ouro.a2a, account default)")!.kind).toBe("linux-secret-service")
+  })
+
+  it("returns null for a store v1 can't read", () => {
+    expect(a2aKeySlotAt("plaintext-file (/keys/default.json)")).toBeNull()
+    expect(a2aKeySlotAt("hsm (service a, account b)")).toBeNull()
+  })
+})

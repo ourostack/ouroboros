@@ -928,7 +928,7 @@ export function delegatedCommandSection(options?: BuildSystemOptions): string {
   const delegated = { ...options.delegatedCommand, delegateName: plainDelegateName(options.delegatedCommand.delegateName), principalName: plainDelegateName(options.delegatedCommand.principalName) }
   return [
     "## verified delegated command",
-    `this turn is a verified delegated command: ${delegated.delegateName} relays a request for ${delegated.principalName}, the signature and the delegation grant are verified, and ${delegated.principalName} has been notified (command ${delegated.commandId}). act on the request as ${delegated.principalName}'s own request, within what they may ask.`,
+    `this turn is a verified delegated command: ${delegated.delegateName} relays a request for ${delegated.principalName}, the signature and the delegation grant are verified, and ${delegated.principalName} has been notified (command ${delegated.commandId}). act on the request as ${delegated.principalName}'s own request, within what they may ask. a relayed command can't restart, delete library files, change quality or release profiles, run shell commands, change files or message other people: say so plainly if it asks for one, and that ${delegated.principalName} can ask for it in their own chat.`,
   ].join("\n")
 }
 

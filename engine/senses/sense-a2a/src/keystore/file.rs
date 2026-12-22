@@ -3,8 +3,8 @@
 //!
 //! A key file is JSON, `{"version": 1, "did": "did:key:...", "seed": "<base64url>"}`, the
 //! format v1's `loadOrMintA2AIdentityFile` writes. A file whose key was moved keeps its name
-//! but holds only `did`, `movedTo` and a note. v1 then stops with "has no seed" instead of
-//! quietly making a new key, and anyone who opens the file reads where the key went.
+//! but holds only `did`, `movedTo` and a note. v1 follows `movedTo` to the
+//! key and never quietly makes a new one, and anyone who opens the file reads where the key went.
 //!
 //! A key file must be a regular file that only its owner can read (mode 0600, as v1 required).
 //! It is opened without following symbolic links, so a link can never point a read, a write or

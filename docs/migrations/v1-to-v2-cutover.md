@@ -184,13 +184,14 @@ Ouroboros v2 **completely removes** v1's embedded `0.0.0.0` cleartext SMTP liste
 
 ### 3.5 Agent-to-Agent Sense (`sense-a2a`) & Moving the v1 Key
 
-v2 keeps the A2A signing key in the OS keychain. When you cut A2A over, move v1's key file in (`agent-runnable`):
+v2 keeps the A2A signing key in the OS keychain. v1 keeps an agent's own key in its vault, so copy it over before `sense-a2a` starts for the first time, or v2 makes a new key and peers no longer know the agent (`agent-runnable`):
 
 ```bash
-sense-a2a identity --agent-name <agent> --move-key-file ~/.ouro-cli/a2a/client-identity.json --json
+ouro a2a identity --agent <agent> --copy-for-v2 --json
+sense-a2a identity --agent-name <agent> --json
 ```
 
-The file is left holding only where the key went, so v1 can no longer sign with it: run this at cutover, not before. `--plaintext-key-dir` (files only this OS user can read) is allowed only on a machine with no OS keychain. List the agents it may message in `state/senses/a2a/peers.json` (or pass `--peers-file`), then start `sense-a2a` with the daemon's socket and `a2a` token, plus `--agent-name`, `--listen`, `--public-url` and `--seen-dir`. Set `senses.a2a.listen` in `agent.json` to the `--listen` address, so `ouro-v2 doctor` checks the sense's `/health`.
+Both commands must print the same `did`. If the first one reports a different key already in the keychain, v2 has already made one: decide which DID peers should keep before you delete either. The vault keeps its copy, so v1 can still sign after a rollback. `~/.ouro-cli/a2a/client-identity.json` is a different identity, the `ouro` CLI's own. v1 moves that key into the keychain the first time it is used, where `sense-a2a` finds it as `--identity-id default`. On Linux without a Secret Service, and on Windows, v1 uses a store v2 can't read, so neither key carries over: install a Secret Service first, or have peers accept the new DID. `--plaintext-key-dir` (files only this OS user can read) is allowed only on a machine with no OS keychain. List the agents it may message in `state/senses/a2a/peers.json` (or pass `--peers-file`), then start `sense-a2a` with the daemon's socket and `a2a` token, plus `--agent-name`, `--listen`, `--public-url` and `--seen-dir`. Set `senses.a2a.listen` in `agent.json` to the `--listen` address, so `ouro-v2 doctor` checks the sense's `/health`.
 
 ### 3.6 Voice (`sense-voice`)
 
@@ -283,4 +284,4 @@ Run every item in order and record the command output before marking a bundle cu
 1. Stop `ouro-v2` daemon and v2 sense processes (`agent-runnable`).
 2. Restore the `bundle-meta.json` engine marker to v1 and remove (or archive outside the bundle) `state/ouro.db`, `state/ouro.db-wal`, and `state/ouro.db-shm` (`agent-runnable`).
 3. Note any records created exclusively on v2 from the deterministic JSON snapshots under `arc/` if manual re-import is desired (`agent-runnable`).
-4. Start the v1 daemon (`ouro up`) and verify `ouro status --json` (`agent-runnable`). Because v2 never modifies or deletes original v1 `arc/`, `rsvp/`, `trips/`, `house/`, or `state/commerce/` files, rollback is lossless while those originals stay in place. The A2A key move (Phase 3.5) is the one step rollback does not undo: v1 A2A cannot sign until its key is restored.
+4. Start the v1 daemon (`ouro up`) and verify `ouro status --json` (`agent-runnable`). Because v2 never modifies or deletes original v1 `arc/`, `rsvp/`, `trips/`, `house/`, or `state/commerce/` files, rollback is lossless while those originals stay in place.
