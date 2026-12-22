@@ -60,9 +60,6 @@ pub enum VolatilePlacement {
     CurrentTurn,
 }
 
-/// Upper bound on the evidence one `<turn_context>` block carries, in bytes of its body.
-pub const TURN_CONTEXT_MAX_BYTES: usize = 4 * 1024;
-
 /// Opening of every harness-written turn-context block. Sender text never contains it: it is
 /// neutralized when context is attached ([`neutralize_turn_context_tags`]).
 pub const TURN_CONTEXT_OPEN: &str = "<turn_context source=\"harness\" scope=\"current_turn\"";
@@ -196,34 +193,14 @@ pub fn neutralize_turn_context_tags(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// The bounded, provenance-tagged block for one turn's evidence, or `None` when there is none.
-/// A body over [`TURN_CONTEXT_MAX_BYTES`] is cut on a character (preferably line) boundary and
-/// the block says so.
+/// The provenance-tagged block for one turn's evidence, or `None` when there is none. It is never
+/// cut: what a turn was shown is marked as read, so a cut line would never be seen again.
 pub fn render_turn_context(volatile: &str) -> Option<String> {
     let body = volatile.trim();
-    if body.is_empty() {
-        return None;
-    }
-    let body = neutralize_turn_context_tags(body);
-    if body.len() <= TURN_CONTEXT_MAX_BYTES {
-        return Some(format!(
-            "{TURN_CONTEXT_OPEN}>\n{body}\n{TURN_CONTEXT_CLOSE}"
-        ));
-    }
-    let mut cut = TURN_CONTEXT_MAX_BYTES;
-    while !body.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    if let Some(nl) = body[..cut].rfind('\n')
-        && nl >= cut / 2
-    {
-        cut = nl;
-    }
-    Some(format!(
-        "{TURN_CONTEXT_OPEN} truncated=\"true\">\n{}\n[{} more bytes of turn context omitted]\n{TURN_CONTEXT_CLOSE}",
-        &body[..cut],
-        body.len() - cut
-    ))
+    (!body.is_empty()).then(|| {
+        let body = neutralize_turn_context_tags(body);
+        format!("{TURN_CONTEXT_OPEN}>\n{body}\n{TURN_CONTEXT_CLOSE}")
+    })
 }
 
 /// `message` as it should be sent and persisted in the cache-friendly layout: the
@@ -406,17 +383,19 @@ mod tests {
     }
 
     #[test]
-    fn oversized_evidence_is_cut_on_a_line_boundary_and_says_so() {
-        let line = "friend note: ".to_string() + &"é".repeat(40);
-        let body = vec![line; 200].join("\n");
+    fn evidence_of_any_size_is_whole_and_blank_evidence_is_none() {
+        let body = "friend note: é
+"
+        .repeat(10_000);
         let block = render_turn_context(&body).unwrap();
-        assert!(block.starts_with(&format!("{TURN_CONTEXT_OPEN} truncated=\"true\">\n")));
-        assert!(block.ends_with(TURN_CONTEXT_CLOSE));
-        assert!(block.contains("more bytes of turn context omitted]"));
-        assert!(block.len() < TURN_CONTEXT_MAX_BYTES + 200);
-        let kept = block.lines().nth(1).unwrap();
-        assert!(kept.starts_with("friend note: "));
-        assert!(render_turn_context("  \n ").is_none());
+        assert!(block.contains(body.trim()));
+        assert!(
+            render_turn_context(
+                "  
+ "
+            )
+            .is_none()
+        );
     }
 
     #[test]

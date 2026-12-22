@@ -1,0 +1,1 @@
+An agent's turn now gets everything Ouro prepared for it. A fixed 4 KB limit used to cut the end of each turn's context, so on a busy day the agent missed part of what its other chats had said and never saw it again.
