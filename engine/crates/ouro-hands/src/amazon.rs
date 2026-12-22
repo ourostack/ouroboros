@@ -183,8 +183,8 @@ fn options(html: &str, market: &str, asin: &str) -> Option<String> {
                 return None;
             };
             let value = theirs.get(at)?.clone();
-            // Sizes read in order: 9, 9.5, 10.
-            let number = value.split(' ').next()?.parse().unwrap_or(f64::MAX);
+            // Sizes read in order (9, 9.5, 10), and values without a number come last.
+            let number = value.split(' ').next()?.parse().unwrap_or(f64::INFINITY);
             Some((at, number, value, other))
         })
         .collect();
