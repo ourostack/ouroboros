@@ -9,6 +9,7 @@ import {
   NATIVE_VAULT_ITEMS_FRESH_MS,
   NATIVE_VAULT_LOGIN_FAILURE_RETRY_MS,
   NativeVaultReader,
+  type NativeVaultReaderOptions,
   NativeVaultUnsupportedError,
   decryptCipherString,
   decryptSyncItems,
@@ -112,7 +113,7 @@ function fakeServer(keys: Keys, options: {
   return { fetch: fetchImpl, calls, bodies }
 }
 
-function reader(server: FakeServer, overrides: { now?: () => number; platform?: NodeJS.Platform; password?: string } = {}) {
+function reader(server: FakeServer, overrides: { now?: () => number; platform?: NodeJS.Platform; password?: string; options?: NativeVaultReaderOptions } = {}) {
   return new NativeVaultReader(`${SERVER}/`, EMAIL, overrides.password ?? PASSWORD, {
     request: async (url, init) => {
       const response = (await server.fetch(url, init)) as Response
@@ -121,7 +122,7 @@ function reader(server: FakeServer, overrides: { now?: () => number; platform?: 
     now: overrides.now ?? (() => 1_000_000),
     hostname: () => "host-a",
     platform: overrides.platform ?? "linux",
-  })
+  }, overrides.options)
 }
 
 describe("NativeVaultReader", () => {
@@ -153,6 +154,15 @@ describe("NativeVaultReader", () => {
     const keys = await vaultKeys()
     const items = await reader(fakeServer(keys, { pascalCase: true })).items()
     expect(items.map((item) => item.name)).toEqual(["providers/github-copilot", "runtime/config", "a note"])
+  })
+
+  it("refuses to infer absence from an incomplete sync when a readable list is required", async () => {
+    const keys = await vaultKeys()
+    const options = { requireReadableItems: true }
+    await expect(reader(fakeServer(keys), { options }).items()).rejects.toThrow("readable item list")
+    const sync = () => Response.json({ profile: {} })
+    await expect(reader(fakeServer(keys, { sync }), { options }).items()).rejects.toThrow("no item list")
+    await expect(reader(fakeServer(keys, { sync: () => Response.json({ ciphers: [] }) }), { options }).items()).resolves.toEqual([])
   })
 
   it("serves reads from one sync until it goes stale or is invalidated, reusing the access token", async () => {

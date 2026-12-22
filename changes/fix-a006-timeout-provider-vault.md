@@ -1,0 +1,1 @@
+- Native Windows v2 can read an agent's GitHub Copilot credential from its Ouro vault using the account's DPAPI unlock, without storing a provider token on the box. Doctor distinguishes a credential v2 read from a backup it could not read.

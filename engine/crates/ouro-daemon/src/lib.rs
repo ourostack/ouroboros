@@ -1822,10 +1822,13 @@ impl Daemon {
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let redactor = Arc::new(SecretRedactor::new());
         let extensions = Arc::new(BundleExtensions::load(bundle.root(), None));
-        let credentials = Arc::new(CredentialManager::new(
-            bundle.agent.name.clone(),
-            Arc::clone(&redactor),
-        ));
+        let credentials = CredentialManager::new(bundle.agent.name.clone(), Arc::clone(&redactor));
+        #[cfg(windows)]
+        let credentials = match credentials::windows_provider_vault(&bundle) {
+            Some(reader) => credentials.with_provider_vault(reader),
+            None => credentials,
+        };
+        let credentials = Arc::new(credentials);
         let lanes = Arc::new(Mutex::new(None));
         let sink = Arc::new(surface_usage::LedgerSink::default());
         let mcp_tools = Arc::new(

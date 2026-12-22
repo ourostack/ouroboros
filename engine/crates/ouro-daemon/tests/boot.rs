@@ -519,8 +519,12 @@ fn github_copilot_json_credential_uses_direct_ghe_bearer_and_redacts_inner_token
     assert_eq!(cfg.integration_id, "copilot-developer-cli");
     assert_eq!(cfg.credential_token(), ghe_token);
 
-    // 4. End-to-end build_lane_executor against FakeTransport makes ZERO calls to api.github.com
-    //    and succeeds on /models + /chat/completions for gemini-4-neon.
+    // 4. A new copy with only the vault can run both provider calls against the saved endpoint.
+    let vault_creds = CredentialManager::new("fresh-copy", Arc::new(SecretRedactor::new()))
+        .with_keychain(Arc::new(MemoryKeychain::new()))
+        .with_provider_vault(Arc::new(move || {
+            Ok(Some(zeroize::Zeroizing::new(ghe_payload.clone())))
+        }));
     let transport = Arc::new(FakeTransport::new());
     transport.route(
         "/models",
@@ -543,7 +547,7 @@ fn github_copilot_json_credential_uses_direct_ghe_bearer_and_redacts_inner_token
     let exec = build_lane_executor(
         &bundle.agent,
         LaneName::Outward,
-        &creds,
+        &vault_creds,
         &CredentialLookup::default(),
         transport.clone(),
         Arc::new(ManualClock::new(1_000)),
