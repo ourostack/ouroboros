@@ -313,6 +313,8 @@ export interface NativeVaultReaderOptions {
   apiKey?: { clientId: string; clientSecret: string }
   /** Read only the items of the account's organizations, never its personal items. */
   organizations?: boolean
+  /** Refuse an incomplete item list rather than reporting an unreadable item as missing. */
+  requireReadableItems?: boolean
 }
 
 export class NativeVaultReader {
@@ -355,6 +357,9 @@ export class NativeVaultReader {
       if (sync === null) throw new Error("vault sync rejected a fresh access token (HTTP 401)")
     }
     const { items, skipped, unreadable, raw } = decryptSyncItems(sync, session.userKey, { organizations: this.options.organizations })
+    if (this.options.requireReadableItems && unreadable !== 0) {
+      throw new Error("vault sync did not return a readable item list")
+    }
     const orgKeys = this.options.organizations ? decryptOrganizationKeys(sync, session.userKey) : new Map<string, Buffer>()
     const listed = field(field(sync, "profile"), "organizations")
     const organizations = (Array.isArray(listed) ? listed : []).map((entry) => ({ id: String(field(entry, "id")), name: stringField(entry, "name") ?? "" }))
