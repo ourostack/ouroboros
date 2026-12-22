@@ -11,7 +11,7 @@ use crate::doctor_fleet::{Member, fleet_path, read_fleet, remote_command, ssh_ar
 use crate::sync::run_until;
 use crate::{EXIT_ERROR, ExecResult, TOOL_NAME, refused};
 use ouro_daemon::Daemon;
-use ouro_daemon::heart::histories::{self, Given};
+use ouro_daemon::heart::histories;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::Read;
@@ -29,8 +29,8 @@ const LIMIT: Duration = Duration::from_secs(300);
 const BEHIND_MS: u64 = 10 * 60 * 1000;
 const COMMAND: &str = "sessions give";
 
-/// `ouro-v2 sessions give`: what the copy on another machine lacks. It reads the digests that copy
-/// last took from stdin and answers with whole histories, unredacted: they go to the same agent.
+/// `ouro-v2 sessions give`: what the copy on another machine lacks. It reads that copy's digests
+/// from stdin and answers with whole histories, unredacted: they go to the same agent.
 pub(crate) fn give(daemon: &Daemon, stdin: &mut dyn Read) -> ExecResult {
     let mut have = String::new();
     let given = stdin
@@ -43,7 +43,7 @@ pub(crate) fn give(daemon: &Daemon, stdin: &mut dyn Read) -> ExecResult {
         .and_then(|have| histories::give(daemon, &have));
     match given {
         Ok(given) => {
-            let said = format!("{} changed since that copy last asked", given.len());
+            let said = format!("{} differ from what that copy has", given.len());
             let mut out = OutcomeBuilder::done(COMMAND, &said);
             out.postcondition = Postcondition {
                 checked: true,
@@ -92,15 +92,15 @@ fn others(home: &Path, agent: &str) -> Result<Vec<Member>, String> {
 /// Asks one machine for what it has and joins it in.
 fn ask(daemon: &Daemon, from: &Member, stop: &AtomicBool) -> Result<(), String> {
     let host = from.ssh.as_deref().unwrap_or_default();
-    let have = serde_json::to_string(&histories::had(daemon, host)?).map_err(|e| e.to_string())?;
+    let have = serde_json::to_string(&histories::have(daemon)?).map_err(|e| e.to_string())?;
     let mut ssh = Command::new("ssh");
     ssh.args(ssh_args(host, remote_command(from, COMMAND, &[])));
     let said = run_until(ssh, Some(&have), LIMIT, stop)?;
     let mut said: Value = serde_json::from_str(said.trim())
         .map_err(|e| format!("answered with something else than its histories: {e}"))?;
-    let given: Vec<Given> =
+    let given: Vec<ouro_arc::SharedHistory> =
         serde_json::from_value(said["data"]["sessions"].take()).map_err(|e| e.to_string())?;
-    histories::take(daemon, host, &given).map(|_| ())
+    histories::take(daemon, &given)
 }
 
 fn record_path(root: &Path) -> PathBuf {
@@ -118,12 +118,23 @@ fn round(daemon: &Daemon, others: &[Member], since: u64, stop: &AtomicBool) {
     let root = daemon.bundle().root();
     let before = last(root);
     let mut now = json!({});
-    for other in others {
+    // All at once, so a machine that hangs holds up only itself.
+    let problems: Vec<Option<String>> = thread::scope(|scope| {
+        let asked: Vec<_> = others
+            .iter()
+            .map(|other| scope.spawn(move || ask(daemon, other, stop).err()))
+            .collect();
+        let died = |_| Some("the try ended in a panic".to_string());
+        asked
+            .into_iter()
+            .map(|a| a.join().unwrap_or_else(died))
+            .collect()
+    });
+    if stop.load(Ordering::SeqCst) {
+        return;
+    }
+    for (other, problem) in others.iter().zip(problems) {
         let host = other.ssh.as_deref().unwrap_or_default();
-        let problem = ask(daemon, other, stop).err();
-        if stop.load(Ordering::SeqCst) {
-            return;
-        }
         now[host] = match problem {
             None => json!({"heard_ms": daemon.clock().now_ms()}),
             Some(why) => json!({

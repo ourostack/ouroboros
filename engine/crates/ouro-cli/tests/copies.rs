@@ -83,7 +83,8 @@ impl Machine {
         let chat = sessions.iter().find(|s| s["session"] == "chat");
         let messages = chat.and_then(|c| c["messages"].as_array().cloned());
         let user = messages.unwrap_or_default().into_iter();
-        user.filter(|m| m["role"] == "user")
+        user.map(|mut m| m["message"].take())
+            .filter(|m| m["role"] == "user")
             .map(|m| {
                 m["content"].as_array().unwrap().last().unwrap()["text"]
                     .as_str()

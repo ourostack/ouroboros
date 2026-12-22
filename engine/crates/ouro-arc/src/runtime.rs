@@ -1,12 +1,15 @@
 //! Digest-bound approval ledger, outbound notice dedup/rate limit state, and counts-only counters.
 
 use crate::error::{ArcError, Result};
+use crate::places::{Places, SharedHistory};
 use crate::store::ArcStore;
 use crate::util::{from_i64, to_i64};
+use ouro_core::Message;
 use ouro_core::policy::{
     ApprovalCheckpoint, ApprovalDisposition, ApprovalError, ApprovalStore, StoredApproval,
 };
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use std::collections::HashMap;
 
 /// Key prefix in `side_effect_payloads` for authoritative shared approval dispositions keyed by
 /// `checkpoint_id` (machine-local runtime state, never exported into git).
@@ -20,8 +23,68 @@ fn approval_disposition_key(checkpoint_id: &str) -> String {
     format!("{APPROVAL_DISPOSITION_PREFIX}{checkpoint_id}")
 }
 
-fn history_taken_prefix(from: &str) -> String {
-    format!("history_taken:{from}:")
+fn history_places_key(session_id: &str) -> String {
+    format!("history_places:{session_id}")
+}
+
+/// The stored places of a history at `generation`, made up to date when it was saved without.
+fn places_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    session_id: &str,
+    messages: &[Message],
+    generation: u64,
+) -> rusqlite::Result<Places> {
+    let known: Option<String> = tx
+        .query_row(
+            "SELECT body FROM runtime_blobs WHERE key = ?1",
+            params![history_places_key(session_id)],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let known = known.and_then(|k| serde_json::from_str::<Places>(&k).ok());
+    Ok(match known {
+        Some(places) if places.generation == generation => places,
+        known => Places::derive(messages, generation, known),
+    })
+}
+
+/// A session's history and places; `None` when it has none, or one that isn't messages.
+fn read_places_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    session_id: &str,
+) -> std::result::Result<Option<(Vec<Message>, Places)>, String> {
+    let row: Option<(String, i64)> = tx
+        .query_row(
+            "SELECT body, generation FROM runtime_blobs WHERE key = ?1 AND authoritative = 1",
+            params![session_history_blob_key(session_id)],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some((body, generation)) = row else {
+        return Ok(None);
+    };
+    let Ok(messages) = serde_json::from_str::<Vec<Message>>(&body) else {
+        return Ok(None);
+    };
+    let generation = u64::try_from(generation).map_err(|e| e.to_string())?;
+    let places = places_in_tx(tx, session_id, &messages, generation).map_err(|e| e.to_string())?;
+    Ok(Some((messages, places)))
+}
+
+fn put_places_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    session_id: &str,
+    places: &Places,
+) -> std::result::Result<(), String> {
+    let body = serde_json::to_string(places).map_err(|e| e.to_string())?;
+    tx.execute(
+        "INSERT INTO runtime_blobs (key, body, authoritative) VALUES (?1, ?2, 1) \
+         ON CONFLICT(key) DO UPDATE SET body = excluded.body",
+        params![history_places_key(session_id), body],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 fn session_history_blob_key(session_id: &str) -> String {
@@ -80,64 +143,75 @@ fn apply_session_history_cas_in_tx(
     history_json: &str,
     expected_generation: u64,
 ) -> std::result::Result<HistoryCasOutcome, String> {
-    let existing: Option<(i64, i64)> = tx
+    let existing: Option<(String, i64, i64)> = tx
         .query_row(
-            "SELECT generation, authoritative FROM runtime_blobs WHERE key = ?1",
+            "SELECT body, generation, authoritative FROM runtime_blobs WHERE key = ?1",
             params![blob_key],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()
         .map_err(|e| e.to_string())?;
-    if let Some((gen_raw, auth_raw)) = existing {
-        if auth_raw == 0 {
+    let (old, current) = match existing {
+        Some((_, _, 0)) => {
             return Err(format!(
                 "session history for `{session_id}` is an unreconciled legacy snapshot; \
                  reconcile before writing"
             ));
         }
-        if auth_raw != 1 {
+        Some((body, generation, 1)) => {
+            let current = u64::try_from(generation)
+                .map_err(|_| format!("invalid runtime_blobs generation {generation}"))?;
+            (body, current)
+        }
+        Some((_, _, flag)) => {
             return Err(format!(
-                "invalid runtime_blobs authoritative flag {auth_raw} for `{session_id}`"
+                "invalid runtime_blobs authoritative flag {flag} for `{session_id}`"
             ));
         }
-        let current_gen = u64::try_from(gen_raw)
-            .map_err(|_| format!("invalid runtime_blobs generation {gen_raw}"))?;
-        if expected_generation == 0 || expected_generation != current_gen {
+        None if expected_generation == 0 => ("[]".to_string(), 0),
+        None => return Ok(HistoryCasOutcome::Stale),
+    };
+    // A history that isn't messages is kept as it is and has no places.
+    let read = |json: &str| serde_json::from_str::<Vec<Message>>(json).ok();
+    let (Some(old), Some(new)) = (read(&old), read(history_json)) else {
+        if expected_generation != current {
             return Ok(HistoryCasOutcome::Stale);
         }
-        let next_gen = expected_generation
+        let next = expected_generation
             .checked_add(1)
             .ok_or_else(|| "session history generation overflow".to_string())?;
-        let expected_i64 = to_i64(expected_generation, "generation").map_err(|e| e.to_string())?;
-        let _ = to_i64(next_gen, "generation").map_err(|e| e.to_string())?;
-        let changed = tx
-            .execute(
-                "UPDATE runtime_blobs \
-                 SET body = ?1, generation = generation + 1, authoritative = 1 \
-                 WHERE key = ?2 AND generation = ?3 AND authoritative = 1",
-                params![history_json, blob_key, expected_i64],
-            )
-            .map_err(|e| e.to_string())?;
-        if changed != 1 {
-            return Ok(HistoryCasOutcome::Stale);
-        }
-        return Ok(HistoryCasOutcome::Committed(next_gen));
-    }
-    if expected_generation != 0 {
+        put_history_in_tx(tx, blob_key, history_json, next)?;
+        return Ok(HistoryCasOutcome::Committed(next));
+    };
+    let places = places_in_tx(tx, session_id, &old, current).map_err(|e| e.to_string())?;
+    // Since the writer looked, others may only have joined in what another copy said.
+    if expected_generation > current || expected_generation < places.whole {
         return Ok(HistoryCasOutcome::Stale);
     }
-    let inserted = tx
-        .execute(
-            "INSERT INTO runtime_blobs (key, body, generation, authoritative) \
-             VALUES (?1, ?2, 1, 1) \
-             ON CONFLICT(key) DO NOTHING",
-            params![blob_key, history_json],
-        )
-        .map_err(|e| e.to_string())?;
-    if inserted != 1 {
-        return Ok(HistoryCasOutcome::Stale);
+    if current > i64::MAX as u64 - 2 {
+        return Err("session history generation overflow".to_string());
     }
-    Ok(HistoryCasOutcome::Committed(1))
+    let saved = places.save(&old, &new, expected_generation);
+    let body = serde_json::to_string(&saved.messages).map_err(|e| e.to_string())?;
+    put_history_in_tx(tx, blob_key, &body, saved.places.generation)?;
+    put_places_in_tx(tx, session_id, &saved.places)?;
+    Ok(HistoryCasOutcome::Committed(current + 1))
+}
+
+fn put_history_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    blob_key: &str,
+    history_json: &str,
+    generation: u64,
+) -> std::result::Result<(), String> {
+    let generation = to_i64(generation, "generation").map_err(|e| e.to_string())?;
+    tx.execute(
+        "INSERT INTO runtime_blobs (key, body, generation, authoritative) VALUES (?1, ?2, ?3, 1) \
+         ON CONFLICT(key) DO UPDATE SET body = excluded.body, generation = excluded.generation",
+        params![blob_key, history_json, generation],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 fn store_err(e: ArcError) -> ApprovalError {
@@ -571,48 +645,87 @@ impl ArcStore {
         })
     }
 
-    /// Every authoritative session history, as `(session_id, json)`.
-    pub fn session_histories(&self) -> Result<Vec<(String, String)>> {
-        self.blobs_under(SESSION_HISTORY_BLOB_PREFIX)
+    /// Each session's history as [`Self::histories_unlike`] compares it, by session id.
+    pub fn history_digests(&self) -> std::result::Result<HashMap<String, String>, String> {
+        let mut out = HashMap::new();
+        for session in self.history_sessions()? {
+            // One at a time, so a turn's save never waits for all of them.
+            let mut guard = self.lock_conn();
+            let tx = guard
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| e.to_string())?;
+            if let Some((_, places)) = read_places_in_tx(&tx, &session)? {
+                out.insert(session.clone(), places.digest());
+                put_places_in_tx(&tx, &session, &places)?;
+                tx.commit().map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(out)
     }
 
-    /// What was last taken from the agent's copy `from`, as `(session_id, json)`.
-    pub fn histories_taken(&self, from: &str) -> Result<Vec<(String, String)>> {
-        self.blobs_under(&history_taken_prefix(from))
+    /// The histories that differ from those another copy has, by the digests it sent.
+    pub fn histories_unlike(
+        &self,
+        theirs: &HashMap<String, String>,
+    ) -> std::result::Result<Vec<SharedHistory>, String> {
+        let mut out = Vec::new();
+        for session in self.history_sessions()? {
+            let mut guard = self.lock_conn();
+            let tx = guard.transaction().map_err(|e| e.to_string())?;
+            if let Some((messages, places)) = read_places_in_tx(&tx, &session)?
+                && theirs.get(&session) != Some(&places.digest())
+            {
+                out.push(places.share(&session, messages));
+            }
+        }
+        Ok(out)
     }
 
-    /// What was last taken from the copy `from` for one session.
-    pub fn history_taken(&self, from: &str, session_id: &str) -> Result<Option<String>> {
-        let key = history_taken_prefix(from) + session_id;
-        self.read_transaction(|tx| {
-            let mut found = tx
-                .conn()
-                .prepare("SELECT body FROM runtime_blobs WHERE key = ?1")?;
-            Ok(found.query_row(params![key], |r| r.get(0)).optional()?)
-        })
+    /// Joins what another copy has of a conversation into the history here, and returns the
+    /// new history when that changed it. Unlike a save, it takes nothing from a writer at work:
+    /// that one's next save keeps both. With an approval open it does nothing, since the turn
+    /// goes on from the history's end.
+    pub fn join_history(
+        &self,
+        theirs: &SharedHistory,
+    ) -> std::result::Result<Option<String>, String> {
+        let session = theirs.session.as_str();
+        let mut guard = self.lock_conn();
+        let tx = guard
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let asking: bool = tx
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM approvals WHERE session_id = ?1)",
+                params![session],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if asking || session.is_empty() {
+            return Ok(None);
+        }
+        let (mine, places) = read_places_in_tx(&tx, session)?.unwrap_or_default();
+        let Some(joined) = places.join(&mine, theirs) else {
+            return Ok(None);
+        };
+        let body = serde_json::to_string(&joined.messages).map_err(|e| e.to_string())?;
+        let key = session_history_blob_key(session);
+        put_history_in_tx(&tx, &key, &body, joined.places.generation)?;
+        put_places_in_tx(&tx, session, &joined.places)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(Some(body))
     }
 
-    pub fn put_history_taken(&self, from: &str, session_id: &str, body: &str) -> Result<()> {
-        let key = history_taken_prefix(from) + session_id;
-        self.transaction(|tx| {
-            tx.conn().execute(
-                "INSERT INTO runtime_blobs (key, body, authoritative) VALUES (?1, ?2, 1) \
-                 ON CONFLICT(key) DO UPDATE SET body = excluded.body, generation = generation + 1",
-                params![key, body],
-            )?;
-            Ok(())
-        })
-    }
-
-    fn blobs_under(&self, prefix: &str) -> Result<Vec<(String, String)>> {
+    fn history_sessions(&self) -> std::result::Result<Vec<String>, String> {
         self.read_transaction(|tx| {
             let mut found = tx.conn().prepare(
-                "SELECT substr(key, length(?1) + 1), body FROM runtime_blobs \
+                "SELECT substr(key, length(?1) + 1) FROM runtime_blobs \
                  WHERE substr(key, 1, length(?1)) = ?1 AND authoritative = 1 ORDER BY key",
             )?;
-            let rows = found.query_map(params![prefix], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let rows = found.query_map(params![SESSION_HISTORY_BLOB_PREFIX], |r| r.get(0))?;
             Ok(rows.collect::<std::result::Result<_, _>>()?)
         })
+        .map_err(|e| e.to_string())
     }
 
     /// Persists authoritative session history JSON under `session_history:<session_id>` inside
