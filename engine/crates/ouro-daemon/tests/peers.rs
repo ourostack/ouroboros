@@ -7,8 +7,7 @@ use ouro_arc::{events_log_path, parse_iso8601_utc_ms};
 use ouro_core::ManualClock;
 use ouro_daemon::Daemon;
 use ouro_daemon::senses::peers::{
-    DARK_AFTER, Peer, Seen, check, dark_prompt, has_kvm, kvm_here, observe, peers, probe_card,
-    recovery, report, spawn,
+    DARK_AFTER, Peer, Seen, check, dark_prompt, observe, peers, probe_card, recovery, report, spawn,
 };
 use serde_json::json;
 use std::cell::Cell;
@@ -157,6 +156,7 @@ fn the_dark_prompt_tells_a_dead_agent_from_a_gone_machine() {
 #[cfg(unix)]
 #[test]
 fn housesitter_itself_says_which_machines_have_a_kvm() {
+    use ouro_daemon::senses::peers::{has_kvm, kvm_here};
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let bin = dir.path().join("housesitter");
