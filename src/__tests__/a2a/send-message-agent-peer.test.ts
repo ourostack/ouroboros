@@ -1,3 +1,5 @@
+import { createServer } from "node:http"
+import type { AddressInfo } from "node:net"
 import { afterEach, beforeAll, describe, expect, it } from "vitest"
 import { ready, didKeyIdentityFromEd25519, type DidKeyIdentity, type Sodium } from "@ouro.bot/friends/a2a-client"
 import { FileFriendStore, upsertAgentPeer, type FriendRecord, type TrustLevel } from "@ouro.bot/friends"
@@ -41,9 +43,15 @@ async function sender(name: string, peerDid: string, trustLevel: TrustLevel, end
   return { self, peer, send: (friendId = peer.id, content = "should Ari read the saga?") => deliverToAgentPeer({ agentName: name, agentRoot, friendId, content }) }
 }
 
-/** Nothing listens here, so a send is refused before it leaves. */
-const DOWN = "http://127.0.0.1:1/a2a"
-const withCard = (peer: FriendRecord): FriendRecord => ({ ...peer, agentMeta: { ...peer.agentMeta!, a2a: { ...peer.agentMeta!.a2a!, cardUrl: "http://127.0.0.1:1/.well-known/agent-card.json" } } })
+/** An address nothing listens on any more, so a connection is refused. (A low port such as 1 won't do: fetch blocks it itself.) */
+async function closedOrigin(): Promise<string> {
+  const listener = createServer()
+  await new Promise<void>((resolve) => listener.listen(0, "127.0.0.1", resolve))
+  const { port } = listener.address() as AddressInfo
+  await new Promise((resolve) => listener.close(resolve))
+  return `http://127.0.0.1:${port}`
+}
+const withCard = (peer: FriendRecord, origin: string): FriendRecord => ({ ...peer, agentMeta: { ...peer.agentMeta!, a2a: { ...peer.agentMeta!.a2a!, cardUrl: `${origin}/.well-known/agent-card.json` } } })
 
 describe("send_message to an agent friend", () => {
   it("reaches the peer now, signed with the sender's key", async () => {
@@ -82,20 +90,23 @@ describe("send_message to an agent friend", () => {
 
   it("keeps a message for a peer that is down, and delivers it once the peer is back", async () => {
     const recipient = identity()
-    const { self, peer, send } = await sender("retries", recipient.did, "family", DOWN)
+    const down = await closedOrigin()
+    const { self, peer, send } = await sender("retries", recipient.did, "family", `${down}/a2a`)
     const friends = new FileFriendStore(`${tmp!.agentRoot}/friends`)
-    await friends.put(peer.id, withCard(peer))
+    await friends.put(peer.id, withCard(peer, down))
     const result = await send()
     expect(result.status).toBe("forwarded")
-    expect(result.detail).toMatch(/^A2A to Slugger at http:\/\/127\.0\.0\.1:1\/a2a failed: .*sent again every 30 seconds until Slugger takes it/)
+    expect(result.detail).toContain(`A2A to Slugger at ${down}/a2a failed: `)
+    expect(result.detail).toContain("sent again every 30 seconds until Slugger takes it")
     const taken: string[] = []
     expect(await pushOutboxes({ agentRoot: tmp!.agentRoot, store: friends, identity: self, deliver: async ({ text }) => { taken.push(text); return { taskId: "t" } } })).toEqual({ pushed: 1, failed: 0 })
     expect(taken).toEqual(["should Ari read the saga?"])
   })
 
   it("fails a message too long to be saved whole", async () => {
-    const { peer, send } = await sender("too-long", identity().did, "family", DOWN)
-    await new FileFriendStore(`${tmp!.agentRoot}/friends`).put(peer.id, withCard(peer))
+    const down = await closedOrigin()
+    const { peer, send } = await sender("too-long", identity().did, "family", `${down}/a2a`)
+    await new FileFriendStore(`${tmp!.agentRoot}/friends`).put(peer.id, withCard(peer, down))
     expect((await send(peer.id, "x".repeat(OUTBOX_MAX_BODY_CHARS + 1))).status).toBe("failed")
   })
 
