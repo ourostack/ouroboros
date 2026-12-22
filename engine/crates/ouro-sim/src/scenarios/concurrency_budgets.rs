@@ -44,7 +44,8 @@ fn wait_for_replies(
     expected: usize,
     mut wait_outbound: impl FnMut(usize, Duration) -> bool,
 ) -> bool {
-    wait_outbound(expected, WAIT_TIMEOUT)
+    // FIFO turns each journal their own reply. Bound a stall, not the sum of those writes.
+    (1..=expected).all(|n| wait_outbound(n, WAIT_TIMEOUT))
 }
 
 struct SubagentToolsMock {
@@ -337,9 +338,11 @@ pub fn run(seed: u64) -> Result<ScenarioReport, SimFailure> {
         "concurrent conversations completed without deadlock",
         || {
             format!(
-                "received {} of {} replies",
+                "received {} of {} replies; (queued, recovering)={:?}, replies={:?}",
                 rec.outbound_count(),
-                count_a + 1
+                count_a + 1,
+                host.idle_counts(),
+                rec.texts()
             )
         },
         &mut checks,
@@ -362,6 +365,20 @@ pub fn run(seed: u64) -> Result<ScenarioReport, SimFailure> {
         actual_order == expected_order,
         "same conversation preserves exact FIFO arrival order",
         || format!("expected={expected_order:?}, actual={actual_order:?}"),
+        &mut checks,
+    )?;
+    // B may finish anywhere among A's replies, but a duplicate cannot stand in for either.
+    let mut expected_replies: Vec<_> = expected_order.iter().map(|s| format!("ok:{s}")).collect();
+    expected_replies.push("ok:B-0".into());
+    expected_replies.sort();
+    let mut replies = rec.texts();
+    replies.sort();
+    check(
+        seed,
+        SCENARIO,
+        replies == expected_replies,
+        "each message receives exactly one reply",
+        || format!("expected={expected_replies:?}, actual={replies:?}"),
         &mut checks,
     )?;
 
