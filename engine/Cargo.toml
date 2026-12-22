@@ -48,6 +48,8 @@ zeroize = "1"
 jiff = { version = "1", features = ["tzdb-bundle-always"] }
 # AF_UNIX sockets on Windows (10 1803 and later), for the sense socket; std has them only on Unix.
 uds_windows = "1.2"
+# Which file a Windows handle refers to (GetFileInformationByHandle); std has it only on nightly.
+winapi-util = "0.1"
 
 ouro-core = { path = "crates/ouro-core" }
 ouro-arc = { path = "crates/ouro-arc" }
