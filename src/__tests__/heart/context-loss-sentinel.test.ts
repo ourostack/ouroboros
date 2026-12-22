@@ -993,6 +993,25 @@ describe("context-loss Sentinel core", () => {
     expect(expandedStatus).toBe("?? arc/flight-recorder/context-loss-sentinel/receipts/sentinel-existing.json\n")
   })
 
+  it("reads the bundle's git status without writing the index, so a sync beside it can take the index lock", async () => {
+    const agentRoot = makeAgentRoot()
+    const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { cwd: agentRoot, stdio: "pipe" })
+    git("init")
+    fs.writeFileSync(path.join(agentRoot, "tracked.md"), "same\n", "utf-8")
+    git("add", "tracked.md")
+    git("commit", "-q", "-m", "first")
+    // Same content under another mtime: a plain `git status` rewrites the index to remember it.
+    fs.utimesSync(path.join(agentRoot, "tracked.md"), new Date("2026-01-01T00:00:00.000Z"), new Date("2026-01-01T00:00:00.000Z"))
+    const index = path.join(agentRoot, ".git", "index")
+    const before = fs.readFileSync(index)
+
+    await refreshContextLossSentinel("slugger", agentRoot, { trigger: "daemon_health", providerVisibility: providerVisibility(), daemonHealthResults: okHealth() })
+
+    expect(fs.readFileSync(index).equals(before)).toBe(true)
+    git("status")
+    expect(fs.readFileSync(index).equals(before)).toBe(false)
+  })
+
   it("discounts context-loss Sentinel-authored flight-recorder dirt during daemon-health bundle checks", async () => {
     const agentRoot = makeAgentRoot()
     await refreshContextLossSentinel("slugger", agentRoot, {

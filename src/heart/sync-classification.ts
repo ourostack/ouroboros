@@ -74,7 +74,7 @@ export interface SyncClassificationResult {
  */
 function collectConflictFiles(agentRoot: string): string[] {
   try {
-    const output = execFileSync("git", ["status", "--porcelain=v1"], {
+    const output = execFileSync("git", ["--no-optional-locks", "status", "--porcelain=v1"], {
       cwd: agentRoot,
       stdio: "pipe",
       timeout: 5000,

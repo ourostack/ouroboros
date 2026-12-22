@@ -137,7 +137,7 @@ function captureRepoSnapshot(
 
   const branch = runCommand("git", ["rev-parse", "--abbrev-ref", "HEAD"], workdir)
   const head = runCommand("git", ["rev-parse", "--short", "HEAD"], workdir)
-  const status = runCommand("git", ["status", "--short"], workdir)
+  const status = runCommand("git", ["--no-optional-locks", "status", "--short"], workdir)
 
   return {
     available: true,
