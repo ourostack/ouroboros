@@ -61,6 +61,18 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: 
     }
     let status = crate::live_client_for(daemon.bundle().root())
         .and_then(|(_, c)| crate::live_status(&c).ok().or_else(|| c.health().ok()));
+    if !agent_cfg.desk {
+        data["desk"] = json!({"off": true});
+    } else if let Some(desk) = daemon.desk() {
+        let running = status.as_ref().map(|s| &s["mcp_servers"]["servers"]);
+        data["desk"] = match desk {
+            Ok(d) => json!({"version": d.version, "skills": d.skills.len(), "servers": running}),
+            Err(why) => json!({"error": why, "servers": running}),
+        };
+        if desk_line(&data["desk"]).is_some_and(|line| !line.ok) {
+            data["ok"] = json!(false);
+        }
+    }
     let github: crate::doctor_build::Github = &crate::doctor_build::gh_api;
     data["build"] = crate::doctor_build::report(status.as_ref(), live, probe.then_some(github));
     if data["build"]["ok"] == json!(false) {
@@ -233,6 +245,63 @@ fn sync_line(sync: &Value) -> Line {
     }
 }
 
+/// The `desk` line: whether the agent has Desk's skills, and whether its running daemon serves its
+/// desks. Red only when a daemon runs without them; one that isn't up fetches Desk as it starts.
+fn desk_line(desk: &Value) -> Option<Line> {
+    desk.as_object()?;
+    if desk["off"] == json!(true) {
+        return Some(Line::green("desk", "off: agent.json has `\"desk\": false`"));
+    }
+    let red = |says: String, fix: &str| Line {
+        area: "desk".into(),
+        ok: false,
+        says,
+        fix: Some(fix.into()),
+        actor: Some("agent-runnable".into()),
+        ..Line::default()
+    };
+    let has = format!("Desk {}, {} skills", text(&desk["version"]), desk["skills"]);
+    let error = desk["error"].as_str();
+    let Some(servers) = desk["servers"].as_array() else {
+        let says = error.map_or(has, |why| {
+            format!("{why}; the daemon fetches it as it starts")
+        });
+        return Some(Line::green("desk", says));
+    };
+    if let Some(why) = error {
+        return Some(red(why.into(), "ouro-v2 restart"));
+    }
+    let name = |s: &Value| text(&s["name"]);
+    let desks: Vec<&Value> = servers
+        .iter()
+        .filter(|s| name(s) == "desk" || name(s).starts_with("desk-"))
+        .collect();
+    if desks.is_empty() {
+        let says = format!("{has}, but the running daemon started without it");
+        return Some(red(says, "ouro-v2 restart"));
+    }
+    // A server starts with the first turn that offers its tools, so one not started yet is fine.
+    if let Some(broken) = desks
+        .iter()
+        .find(|s| s["connected"] != json!(true) && s["last_error"].is_string())
+    {
+        let says = format!(
+            "`{}` isn't working: {}",
+            name(broken),
+            text(&broken["last_error"])
+        );
+        return Some(red(
+            says,
+            "ouro-v2 status --json shows what the server printed",
+        ));
+    }
+    let names: Vec<String> = desks.iter().map(|s| name(s)).collect();
+    Some(Line::green(
+        "desk",
+        format!("{has}, served as {}", names.join(", ")),
+    ))
+}
+
 fn text(v: &Value) -> String {
     v.as_str().unwrap_or_default().to_string()
 }
@@ -345,6 +414,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
         }
     }
 
+    out.extend(desk_line(&data["desk"]));
     if data["peers"].is_object() {
         out.push(peers_line(&data["peers"]));
     }
@@ -498,6 +568,46 @@ mod tests {
                 {"severity": "info", "code": "skill_note", "message": "m", "actor": "agent-runnable", "repair": ""},
             ],
         })
+    }
+
+    #[test]
+    fn the_desk_line_is_red_only_when_a_running_daemon_serves_no_desk() {
+        let line =
+            |desk: Value| desk_line(&desk).map(|l| (l.ok, l.says, l.fix.unwrap_or_default()));
+        assert_eq!(line(Value::Null), None, "an offline model has no Desk");
+        assert!(
+            line(json!({"off": true})).is_some_and(|(ok, says, _)| ok && says.starts_with("off"))
+        );
+        let desk = |servers: Value| json!({"version": "3.2.953", "skills": 51, "servers": servers});
+        let has = "Desk 3.2.953, 51 skills";
+        assert_eq!(
+            line(desk(Value::Null)),
+            Some((true, has.into(), String::new()))
+        );
+        let served = json!([{"name": "desk", "connected": true}, {"name": "desk-ari", "connected": false}, {"name": "gh"}]);
+        let says = format!("{has}, served as desk, desk-ari");
+        assert_eq!(line(desk(served)), Some((true, says, String::new())));
+
+        let (ok, says, fix) = line(desk(json!([{"name": "gh"}]))).unwrap();
+        assert_eq!((ok, fix.as_str()), (false, "ouro-v2 restart"));
+        assert!(
+            says.ends_with("the running daemon started without it"),
+            "{says}"
+        );
+        let broken = json!([{"name": "desk", "connected": false, "last_error": "no node"}]);
+        let (ok, says, _) = line(desk(broken)).unwrap();
+        assert_eq!(
+            (ok, says.as_str()),
+            (false, "`desk` isn't working: no node")
+        );
+
+        let missing =
+            |servers: Value| line(json!({"error": "not here yet", "servers": servers})).unwrap();
+        assert!(missing(Value::Null).0, "the daemon fetches it as it starts");
+        assert_eq!(
+            missing(json!([])),
+            (false, "not here yet".into(), "ouro-v2 restart".into())
+        );
     }
 
     #[test]

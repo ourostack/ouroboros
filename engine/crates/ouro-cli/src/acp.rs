@@ -32,9 +32,7 @@
 
 use ouro_core::policy::ApprovalAnswer;
 use ouro_core::{CancelToken, ModelExecutor, Trust};
-use ouro_daemon::hands::mcp_client::{
-    McpEntryTransport, McpServerEntry, exposed_name, load_bundle_mcp_entries,
-};
+use ouro_daemon::hands::mcp_client::{McpEntryTransport, McpServerEntry, exposed_name};
 use ouro_daemon::{Daemon, McpClientTools, TurnReport, TurnRequest};
 use ouro_mcp::jsonrpc::{INTERNAL_ERROR, INVALID_PARAMS};
 use ouro_mcp::{
@@ -165,7 +163,7 @@ impl AcpDriver {
         servers: &[AcpMcpServer],
         workspace: &Path,
     ) -> Result<Vec<McpServerEntry>, RpcError> {
-        let (own, _) = load_bundle_mcp_entries(self.daemon.bundle().root());
+        let (own, _) = self.daemon.mcp_entries();
         // Tool names are `mcp__<name>__<tool>` with the name sanitized, so compare that.
         let mut taken: Vec<String> = own.iter().map(|e| exposed_name(&e.name, "")).collect();
         servers
@@ -225,6 +223,7 @@ impl AcpDriver {
     ) -> ouro_daemon::Result<Daemon> {
         let base = &self.daemon;
         let mut daemon = (self.reopen)()?
+            .with_desk(base.desk_home())
             .with_workspace(workspace)
             .with_clock(base.clock())
             .with_sandbox(Arc::clone(base.sandbox()))

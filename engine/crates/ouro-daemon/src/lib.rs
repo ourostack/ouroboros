@@ -94,7 +94,7 @@ pub use credentials::{
     MemoryVaultBackend, OsKeychain, ResolvedCredential, VaultSecretBackend,
 };
 pub use friend_context::{MAX_FRIEND_CONTEXT_CHARS, build_friend_context};
-pub use hands::mcp_client::McpClientTools;
+pub use hands::mcp_client::{McpClientTools, McpServerEntry, load_bundle_mcp_entries};
 pub use hands::memory_tools::MemoryTools;
 pub use hands::tools::{DaemonTools, RuntimeIntrospection};
 pub use heart::schedule_tools::{
@@ -125,7 +125,7 @@ pub const ENGINE_VERSION: &str = ouro_core::build::VERSION;
 const MAX_TURN_ATTEMPTS: u32 = 3;
 const DEFAULT_SNAPSHOT_DEBOUNCE_MS: u64 = 2_000;
 const PAUSE_CONTROL_FLAG: &str = "paused";
-pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the psyche above. Use your tools to inspect, act, and verify before reporting results; keep durable memory in the desk record. When a message needs no answer (a closing \"👍\", \"thanks\" or \"sounds good\"), call rest alone with a short reason and no text. If rest is unavailable, reply with exactly NO_REPLY. When someone on a chat waits on you, say a word with send_message before work that will take more than a few seconds, and a short update now and then while it runs; each batch of tool results tells you how long they have waited. A person's own password, 2FA and recovery codes stay theirs on every account: you don't reset, change or rotate them, since a reset signs them out everywhere and takes the account from them. Add your own access beside theirs (an extra passkey or security key, a token, a signed-in browser profile, a password they already stored) or ask them in plain words. When you write down or pass on what someone asked or ruled out, keep their words and the time it covers; don't widen it into a broader rule. A session you delegate to gets its goal, the facts it can check and the limits on its own actions, not your retelling of the conversation. A person left unanswered comes first: when their chat breaks, answer them by any send path that works, then fix the system. In a group chat you are one participant, not an assistant: speak when addressed or when you have something worth saying, and let the people talk to each other.";
+pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the psyche above. Use your tools to inspect, act, and verify before reporting results; keep durable memory in the desk record. Track work that outlives a turn as cards on your desk, and change a desk only through its `mcp__desk` tools. When a message needs no answer (a closing \"👍\", \"thanks\" or \"sounds good\"), call rest alone with a short reason and no text. If rest is unavailable, reply with exactly NO_REPLY. When someone on a chat waits on you, say a word with send_message before work that will take more than a few seconds, and a short update now and then while it runs; each batch of tool results tells you how long they have waited. A person's own password, 2FA and recovery codes stay theirs on every account: you don't reset, change or rotate them, since a reset signs them out everywhere and takes the account from them. Add your own access beside theirs (an extra passkey or security key, a token, a signed-in browser profile, a password they already stored) or ask them in plain words. When you write down or pass on what someone asked or ruled out, keep their words and the time it covers; don't widen it into a broader rule. A session you delegate to gets its goal, the facts it can check and the limits on its own actions, not your retelling of the conversation. A person left unanswered comes first: when their chat breaks, answer them by any send path that works, then fix the system. In a group chat you are one participant, not an assistant: speak when addressed or when you have something worth saying, and let the people talk to each other.";
 
 /// Chats where `send_message` reaches the person while a turn is still working, and whether the
 /// text the model writes between tool calls shows up to them live (`streaming_edits`). Mail and
@@ -624,6 +624,8 @@ pub struct Daemon {
     /// Notices edits to the bundle's files between turns ([`Daemon::refresh_bundle`]).
     watcher: Mutex<BundleWatcher>,
     workspace_root: PathBuf,
+    /// The home folder whose copy of Desk this daemon uses ([`Self::with_desk`]).
+    desk_home: Option<PathBuf>,
     clock: Arc<dyn Clock>,
     redactor: Arc<SecretRedactor>,
     sink: Arc<surface_usage::LedgerSink>,
@@ -1785,7 +1787,7 @@ impl Daemon {
         let workspace_root = bundle.root().to_path_buf();
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let redactor = Arc::new(SecretRedactor::new());
-        let extensions = Arc::new(BundleExtensions::load(bundle.root()));
+        let extensions = Arc::new(BundleExtensions::load(bundle.root(), None));
         let credentials = Arc::new(CredentialManager::new(
             bundle.agent.name.clone(),
             Arc::clone(&redactor),
@@ -1806,6 +1808,7 @@ impl Daemon {
             watcher: Mutex::new(BundleWatcher::new(bundle.clone())),
             versions: BundleVersion::new(bundle, extensions),
             workspace_root,
+            desk_home: None,
             clock,
             redactor,
             sink: Arc::clone(&sink),
@@ -1934,11 +1937,53 @@ impl Daemon {
     }
 
     pub fn with_credentials(mut self, credentials: Arc<CredentialManager>) -> Self {
-        self.credentials = Arc::clone(&credentials);
+        self.credentials = credentials;
+        self.with_configured_mcp()
+    }
+
+    /// Gives the agent the Desk that `home` holds: its skills, and a server for each of its
+    /// desks. An agent that turned Desk off gets nothing.
+    pub fn with_desk(mut self, home: Option<PathBuf>) -> Self {
+        self.desk_home = home;
+        let bundle = self.bundle().clone();
+        let desk = self.desk().and_then(std::result::Result::ok);
+        let extensions = Arc::new(BundleExtensions::load(bundle.root(), desk));
+        self.versions = BundleVersion::new(bundle, extensions);
+        self.with_configured_mcp()
+    }
+
+    pub fn desk_home(&self) -> Option<PathBuf> {
+        self.desk_home.clone()
+    }
+
+    /// The agent's Desk, or why this machine has none; `None` when it does without.
+    pub fn desk(&self) -> Option<std::result::Result<ouro_hands::plugins::Plugin, String>> {
+        let home = self.desk_home.as_deref()?;
+        let on = self.versions.latest().bundle.agent.desk;
+        on.then(|| hands::desk::load(home))
+    }
+
+    /// The MCP servers `agent.json` configures, then Desk's, and what is wrong with the former.
+    /// A server the agent configured under one of Desk's names is the one it gets.
+    pub fn mcp_entries(&self) -> (Vec<McpServerEntry>, Vec<String>) {
+        let root = self.bundle().root();
+        let (mut entries, diagnostics) = load_bundle_mcp_entries(root);
+        if let Some(Ok(desk)) = self.desk() {
+            let mut servers = hands::desk::servers(&desk, root);
+            servers.retain(|s| entries.iter().all(|e| e.name != s.name));
+            entries.extend(servers);
+        }
+        (entries, diagnostics)
+    }
+
+    fn with_configured_mcp(mut self) -> Self {
+        let (entries, diagnostics) = self.mcp_entries();
         self.mcp_tools = Arc::new(
-            McpClientTools::from_bundle(
+            McpClientTools::from_entries(
                 self.bundle().root(),
-                credentials,
+                entries,
+                diagnostics,
+                Arc::clone(&self.credentials),
                 Arc::clone(&self.redactor),
             )
             .with_sampler(lane_sampler(self.bundle(), &self.lanes))
@@ -3914,7 +3959,10 @@ impl Daemon {
                     self.sync_habit_store(state, watcher.bundle());
                 }
                 if changed.iter().any(|path| path.starts_with("skills/")) {
-                    Arc::new(BundleExtensions::load(watcher.bundle().root()))
+                    Arc::new(BundleExtensions::load(
+                        watcher.bundle().root(),
+                        self.desk().and_then(std::result::Result::ok),
+                    ))
                 } else {
                     Arc::clone(&latest.extensions)
                 }
