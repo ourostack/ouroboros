@@ -866,6 +866,12 @@ async function localAudioCall(options: { disclosure?: "spoken" | "silent"; owner
   } else {
     await vi.waitFor(() => expect(openai.received.some((event) => event.type === "session.update")).toBe(true), { timeout: 10_000 })
   }
+  let nextMark = Promise.withResolvers<void>()
+  socket.onSend.push(({ event }) => {
+    if (event !== "mark") return
+    nextMark.resolve()
+    nextMark = Promise.withResolvers<void>()
+  })
   const journal = voiceUtterances(outputDir)
   return {
     openai, socket, session, outputDir, journal, bridge,
@@ -876,10 +882,21 @@ async function localAudioCall(options: { disclosure?: "spoken" | "silent"; owner
       await vi.waitFor(() => expect(openai.creates()).toHaveLength(before + 1), { timeout: 5_000 })
     },
     async replies(responseId: string) {
-      const marks = socket.marks().length
+      const before = socket.sent.length
+      // Playback waits for the speech note to reach disk. Use the test's deadline, not a separate polling timeout.
+      const marked = nextMark.promise
+      onTestFailed(() => {
+        if (nextMark.promise !== marked) return
+        const events = socket.sent.slice(before).map(({ event }) => event)
+        process.stderr.write(`Local audio still waiting for the reply mark. Playback events since the reply started: ${events.join(", ") || "none"}\n`)
+      })
       openai.send({ type: "response.created", response: { id: responseId } })
       openai.send({ type: "response.output_audio.delta", response_id: responseId, item_id: `item-${responseId}`, content_index: 0, delta: AUDIO })
-      await vi.waitFor(() => expect(socket.marks()).toHaveLength(marks + 1))
+      await marked
+      expect(socket.sent.slice(before)).toMatchObject([
+        { event: "media", media: { payload: AUDIO } },
+        { event: "mark", mark: { name: expect.stringMatching(/^rt-/) } },
+      ])
       return socket.marks().at(-1)!
     },
   }
@@ -973,8 +990,18 @@ describe("Local audio room Realtime utterance outcomes", () => {
     })
     call.openai.send({ type: "response.done", response: { id: "resp-tool", status: "completed", output: [{ type: "function_call" }] } })
     await vi.waitFor(() => expect(call.openai.creates()).toHaveLength(2), { timeout: 5_000 })
+    // A slow tool can prompt a holding phrase. Finish it so the session can ask for the actual answer.
+    if (call.openai.creates()[1]?.response?.instructions) {
+      call.openai.send({ type: "response.created", response: { id: "resp-holding" } })
+      call.openai.send({ type: "response.done", response: { id: "resp-holding", status: "completed" } })
+      await vi.waitFor(() => expect(call.openai.creates()).toHaveLength(3), { timeout: 5_000 })
+    }
+    expect(call.openai.creates().filter((request) => !request.response?.instructions)).toHaveLength(2)
+    expect(call.socket.marks()).toEqual([expect.stringMatching(/^tool-audio-/)])
+    call.session.handleRawMessage(JSON.stringify({ event: "mark", mark: { name: call.socket.marks()[0] } }))
     expect(call.journal.outcome(toneId)).toBeNull()
     const mark = await call.replies("resp-after-tone")
+    expect(call.journal.outcome(toneId)).toBeNull()
     call.session.handleRawMessage(JSON.stringify({ event: "mark", mark: { name: mark } }))
     expect(call.journal.outcome(toneId)).toMatchObject({ outcome: "answered" })
   })
