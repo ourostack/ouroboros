@@ -172,6 +172,12 @@ fn rest_ends_the_turn_and_other_sessions_can_see_why() {
         .unwrap();
     assert_eq!(journal.receipt.unwrap()["reason"], "already answered");
 
+    arc.record_rest(
+        "quiet",
+        &json!({"session": session, "reason": "NO_REPLY"}),
+        T1430 - 1,
+    )
+    .unwrap();
     clock.advance(2 * MIN);
     let mut peek = TurnRequest::new(
         "imessage:chat-owner",
@@ -186,6 +192,7 @@ fn rest_ends_the_turn_and_other_sessions_can_see_why() {
         board.contains("rested in imessage group \"Book club\" 2m ago: already answered"),
         "{board}"
     );
+    assert!(!board.contains("NO_REPLY"), "{board}");
     let ContentBlock::ToolResult { content, .. } = &seen[1].messages.last().unwrap().content[0]
     else {
         panic!()
