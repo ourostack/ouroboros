@@ -69,6 +69,22 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: 
             "verify the current login password against the login keychain using macOS before relying on unattended login; do not change either password to run this check",
         ));
     }
+    let unread = crate::user_home_dir()
+        .filter(|_| probe)
+        .and_then(|home| ouro_daemon::hands::messages::blocked(&home));
+    if let Some(why) = unread {
+        let actor = match ouro_daemon::hands::messages::needs_person(&why) {
+            true => RepairActor::HumanRequired,
+            false => RepairActor::AgentRunnable,
+        };
+        custody.push(Diagnostic::new(
+            Severity::Warning,
+            "messages_unreadable",
+            format!("`read_chat` can't read this Mac's Messages: {why}"),
+            actor,
+            "clear what it names, then run `ouro-v2 doctor --probe` again",
+        ));
+    }
     if !custody.is_empty() {
         data["ok"] = json!(false);
         crate::doctor_fix::add_findings(&mut data, &custody);
