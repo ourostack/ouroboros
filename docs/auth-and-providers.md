@@ -525,6 +525,16 @@ A headless appliance can choose that fallback once for the whole machine: set `O
 
 Hatch, `ouro vault create`, `ouro vault replace` and `ouro vault recover` resolve the local unlock store before they create a vault account. On a machine with no usable store they stop with the store guidance and create nothing, so no orphaned vault account blocks the next attempt with "user already exists".
 
+### GitHub Copilot on native Windows v2
+
+This read-only path is for an agent in `%USERPROFILE%\AgentBundles\<agent>.ouro` whose `agent.json` names `<agent>@ouro.bot` at `https://vault.ouro.bot`. It requires an existing `providers/github-copilot` item and a vault that the native reader supports (password login with PBKDF2, no additional device or two-step challenge). It does not install or run the v1 daemon.
+
+1. An administrator installs Node.js 22 or newer in `%ProgramFiles%\nodejs` and installs the published `@ouro.bot/cli` version carrying the v2 provider reader using `npm install --ignore-scripts --prefix "$env:ProgramFiles\Ouro" @ouro.bot/cli@<version>`. Keep the default administrator-owned Program Files permissions. Do not give the daemon account write access to this installation.
+2. Under the **same Windows account and loaded profile** that will run v2, run `ouro vault unlock --agent <agent> --store windows-dpapi` using the `ouro.cmd` in `%ProgramFiles%\Ouro\node_modules\.bin`. Enter the vault unlock at the hidden prompt. Provision once per Windows profile; copying a DPAPI file from another host or user does not unlock it.
+3. Run `ouro-v2 doctor --bundle <bundle> --probe`. A green custody line means v2 read a compatible token from the vault. The separate lane probe says whether the provider answered. If the read fails, check the installed reader and the DPAPI unlock under the daemon's account before replacing provider credentials.
+
+The daemon passes the unlock to the installed reader over a private pipe and keeps the returned token in memory. Restart v2 after rotating the provider token. If the vault rejects the saved unlock, v2 honors the same rejection record as v1; rerun `ouro vault unlock` to verify and save the correct unlock. The reader does not store a provider token in the Windows profile or re-seed the keychain. DPAPI protects the unlock from other accounts, not arbitrary software running as the same user; run the copy as its own non-admin account, and do not give its tools access to the profile outside the bundle. This is not a Windows sandbox or unattended service installer.
+
 ## Existing Agents
 
 There is no hidden recovery path for a lost vault unlock secret.
