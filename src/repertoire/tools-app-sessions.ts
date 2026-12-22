@@ -183,7 +183,7 @@ export const archiveSessionTool = define(
     const id = sessionId(args)
     const row = await shepherd(["session", id])
     const archived = await shepherd(["archive", id], args.keep_worktree === true ? { keep_worktree: true } : undefined, because(`Ouroboros archives ${String(row.name)}`, args.why))
-    if (archived.ok === true) addArchiveLog(agentRoot, { id: String(archived.session_id), name: String(row.name), at: new Date().toISOString(), reason: "requested", note: String(args.why) })
+    addArchiveLog(agentRoot, { id: String(archived.session_id), name: String(row.name), at: new Date().toISOString(), reason: "requested", note: String(args.why) })
     return archived
   }, ["session_id", "why"],
 )
