@@ -128,7 +128,7 @@ case "$*" in
   "image inspect --format {{json .Config.Entrypoint}} ${IMAGE}") echo "\${STUB_ENTRYPOINT-[\"node\",\"/opt/ouro/dist/heart/daemon/daemon-entry.js\",\"--package-managed-agent\",\"sanctuary\"]}" ;;
   "stop ouro-butler") echo stopped >"${T}/container"; echo ouro-butler ;;
   "start ouro-butler") echo running >"${T}/container"; echo ouro-butler ;;
-  run*"sanctuary git-exclude --print") cat "${T}/exclude.txt"; echo ;;
+  run*"sanctuaryGitExcludeText())") cat "${T}/exclude.txt"; echo ;;
   run*"--user 10001:10001"*) echo "\${STUB_TIMINGS:-12 34}" ;;
   "run --rm -i --pull=never --network none --entrypoint node ${IMAGE} /opt/ouro/deploy/unraid/sanctuary-replay-gate.mjs status-scan") exec "${process.execPath}" "${GATE}" status-scan ;;
   run*audit-container-spec.sh*) [ -z "\${STUB_AUDIT_HOOK:-}" ] || sh -c "$STUB_AUDIT_HOOK"; exit "\${STUB_AUDIT_STATUS:-0}" ;;
@@ -342,7 +342,7 @@ describe("sanctuary-sync-cutover.sh", { timeout: 60_000 }, () => {
       expect(result.stdout).toContain(`dry run ok; saved ${path.join(backup(), beforeFiles()[0]!)}`)
       // Timed inside the release image as the Butler's uid, read-only, on the live bundle; the list comes from the release's own code.
       const log = dockerLog()
-      expect(log).toContain(`run --rm --pull=never --network none --entrypoint node ${IMAGE} /opt/ouro/dist/heart/daemon/ouro-entry.js sanctuary git-exclude --print`)
+      expect(log).toContain(`run --rm --pull=never --network none --entrypoint node ${IMAGE} -e process.stdout.write(require("/opt/ouro/dist/heart/daemon/sanctuary-bundle-migration.js").sanctuaryGitExcludeText())`)
       const timing = log.find((line) => line.includes("--user 10001:10001"))!
       expect(timing).toContain(`--mount type=bind,src=${repoGit()},dst=/cutover/repo.git,readonly`)
       expect(timing).toContain(`--mount type=bind,src=${bundle()},dst=/home/ouro/AgentBundles/sanctuary.ouro,readonly`)

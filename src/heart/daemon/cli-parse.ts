@@ -439,7 +439,6 @@ export function usage(): string {
     "  ouro service uninstall",
     "  ouro git install [--force]",
     "  ouro git status",
-    "  ouro sanctuary git-exclude --print",
     "  ouro setup --tool claude-code|codex [--agent <name>]",
     "  ouro hook <event> --agent <name>",
     "  ouro plugin install <source> [--agent <name>] [--version <version>]",
@@ -3130,10 +3129,6 @@ export function parseOuroCommand(args: string[]): OuroCliCommand {
   if (head === "nerves-review") return parseNervesReviewCommand(args.slice(1))
   if (head === "service") return parseServiceCommand(args.slice(1))
   if (head === "git") return parseGitCommand(args.slice(1))
-  if (head === "sanctuary") {
-    if (args.length === 3 && args[1] === "git-exclude" && args[2] === "--print") return { kind: "sanctuary.git-exclude" }
-    throw new Error("Usage: ouro sanctuary git-exclude --print")
-  }
   if (head === "link") return parseLinkCommand(args.slice(1))
   if (head === "acp-serve") return parseAcpServeCommand(args.slice(1))
   if (head === "mcp-serve") return parseMcpServeCommand(args.slice(1))

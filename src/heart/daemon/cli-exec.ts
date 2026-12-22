@@ -8,7 +8,6 @@
 import { finalHandoffBlockers, HANDOFF_HEALTH_REFUSED_EXIT_CODE } from "./handoff-blockers"
 import { execFileSync, execSync, spawn } from "child_process"
 import { checkBlueBubblesHostTarget, currentOsAccount } from "../bluebubbles-host-account"
-import { sanctuaryGitExcludeText } from "./sanctuary-bundle-migration"
 import { randomBytes, randomUUID } from "crypto"
 import { writeFileAtomicSync } from "../atomic-file"
 import type { EventEmitter } from "events"
@@ -7654,13 +7653,6 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
     deps.writeStdout(message.text)
     if (!message.ok) deps.setExitCode?.(1)
     return message.text
-  }
-
-  // Pure: no daemon, no network, no bundle. The cutover runs it in a container with --network none.
-  if (command.kind === "sanctuary.git-exclude") {
-    const text = sanctuaryGitExcludeText()
-    deps.writeStdout(text)
-    return text
   }
 
   if (args.length === 0) {

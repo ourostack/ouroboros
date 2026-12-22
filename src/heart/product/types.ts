@@ -6,6 +6,7 @@ import type { ExternalEventInput, PrivilegedProtectiveAction } from "../external
 import type { ToolContext, ToolDefinition } from "../../repertoire/tools-base"
 import type { ProviderCapability, RunAgentOptions } from "../core"
 import type { CareRecord } from "../../arc/cares"
+import type { TelegramTurnHouse } from "../../eval/transport/telegram-turn"
 import type { ApprovalCoordinator } from "../core"
 import type { TelegramApprovalTransport, TelegramAuthorityTransportMetadata, TelegramGatewaySenseCredentials, TelegramGatewayTransport, TelegramUpdate } from "../../senses/telegram-client"
 
@@ -55,6 +56,8 @@ export interface OuroProduct {
   a2a?: ProductA2A
   /** The live acceptance run the product's own harness may have started, which core's senses record evidence for. */
   acceptance?: ProductAcceptance
+  /** The fake house an eval turn of the product's agent runs in, so nothing reaches a live host. Used only in the eval sandbox. */
+  evalHouse?(): Promise<TelegramTurnHouse>
 }
 
 export interface ProductA2A {

@@ -220,6 +220,7 @@ export const product: OuroProduct = {
       attestationScenario: (agent) => cronFingerprintScenario(agent)?.scenarioHandleDigest ?? null,
     },
   },
+  evalHouse: async () => (await import("../eval/transport/synthetic-sanctuary")).syntheticSanctuaryHouse(),
 }
 
 emitNervesEvent({ component: "daemon", event: "daemon.butler_product_registered", message: "Butler product registered", meta: { agents: [...product.agents] } })

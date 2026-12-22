@@ -29,7 +29,7 @@ const SANCTUARY_BUNDLE_COMMITTING_FILE = `${SANCTUARY_BUNDLE_ROLLBACK_FILE}.comm
 /**
  * What sync never commits from the Butler's bundle. The first block is the hourly host backup's own list, copied from
  * bundle-backup/repo.git/info/exclude on 2026-11-06. Then any MCP credential file, the files each release installs, and
- * the release's own bookkeeping, then the transient temp and lock files written inside the bundle. The cutover writes this list with `ouro sanctuary git-exclude --print`, and every boot
+ * the release's own bookkeeping, then the transient temp and lock files written inside the bundle. The cutover writes this list from this module, and every boot
  * writes it again.
  */
 export const SANCTUARY_GIT_EXCLUDES: readonly string[] = [

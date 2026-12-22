@@ -4,33 +4,20 @@ import { describe, expect, it } from "vitest"
 
 /**
  * M3's ratchet: core harness files must stop importing Butler code. Butler code is any file under src/ whose path names
- * the Butler (`sanctuary` or `butler`, which includes src/heart/butler-agent.ts) or sits under src/products/. Every other
- * file under src/ is core.
+ * the Butler (`sanctuary` or `butler`, which includes src/heart/butler-agent.ts) or sits under src/products/, plus
+ * the image's own checks in BUTLER_CONTAINER_FILES. Every other file under src/ is core.
  *
- * ALLOWED lists the imports core has today. It may only shrink: a new import fails the first test, and an import that
- * has gone but is still listed fails the second, so whoever removes one also deletes its line.
+ * ALLOWED is empty: core imports no Butler code, and it stays that way. Core reaches the Butler through the product seam.
  */
-const ALLOWED: Record<string, readonly string[]> = {
-  "eval/transport/telegram-turn": [
-    "eval/transport/synthetic-sanctuary",
-  ],
-  "heart/daemon/cli-exec": [
-    "heart/daemon/sanctuary-bundle-migration",
-  ],
-  "heart/daemon/container-healthcheck": [
-    "heart/butler-agent",
-    "heart/daemon/sanctuary-bundle-migration",
-    "heart/daemon/sanctuary-package-management",
-  ],
-  "heart/daemon/container-spec-auditor": [
-    "heart/butler-agent",
-  ],
-}
+const ALLOWED: Record<string, readonly string[]> = {}
 
 const SRC = path.resolve(process.cwd(), "src")
 
+/** The Butler image's own healthcheck and mount audit. Only that image and its host scripts run them; their paths stay until the Butler has its own repo. */
+const BUTLER_CONTAINER_FILES = new Set(["heart/daemon/container-healthcheck", "heart/daemon/container-spec-auditor", "heart/daemon/container-spec-auditor-main"])
+
 function isButlerCode(relative: string): boolean {
-  return /sanctuary|butler/i.test(relative) || relative.startsWith("products/")
+  return /sanctuary|butler/i.test(relative) || relative.startsWith("products/") || BUTLER_CONTAINER_FILES.has(relative)
 }
 
 function sourceFiles(dir: string): string[] {

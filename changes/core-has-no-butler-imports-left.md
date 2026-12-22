@@ -1,0 +1,1 @@
+The harness's core no longer imports any of the Butler's code, and a test keeps it that way. `ouro sanctuary git-exclude --print` is gone: the Butler writes that list to its bundle's `.git/info/exclude` on every start, and the backup cutover script now reads it from the release itself.
