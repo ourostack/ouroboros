@@ -768,6 +768,47 @@ fn an_approval_answer_never_steers_and_a_resumed_turn_can_be_steered_and_talked_
 }
 
 #[test]
+fn a_message_taken_in_by_a_turn_that_asks_for_approval_gets_its_own_answer() {
+    let gate = Arc::new(Gate::default());
+    let g = gate.clone();
+    let runner = FnRunner::new(move |req, _| {
+        if req.text != "deploy it" {
+            return TurnReply::Text(format!("re: {}", req.text));
+        }
+        g.pass();
+        assert_eq!(req.cancel.take_steering().len(), 2);
+        TurnReply::NeedsApproval(ApprovalPrompt {
+            checkpoint_id: "cp1".into(),
+            digest: "dig1".into(),
+            summary: "Run `deploy`".into(),
+            min_trust: Trust::Friend,
+            expires_at_ms: u64::MAX,
+        })
+    });
+    let rig = rig_with(runner, |_| {});
+    let (client, rec) = connected(&rig, text_caps());
+    client.send_inbound(&dm("p1", "deploy it")).unwrap();
+    gate.wait_reached(1);
+    for (id, text) in [("p2", "what's the time?"), ("p3", "and the weather?")] {
+        client.send_inbound(&steering(dm(id, text))).unwrap();
+    }
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+
+    // Nobody has decided the card, and both have their answer, in order.
+    assert_eq!(
+        rec.texts()[1..],
+        ["re: what's the time?", "re: and the weather?"]
+    );
+    for key in ["p2", "p3"] {
+        let key = format!("chat:chat-dm:{key}");
+        assert_eq!(status(&rig, &key), Some(TurnStatus::Completed));
+        assert_eq!(rig.host.store().joined_turn(&key).unwrap(), None);
+    }
+    client.shutdown();
+}
+
+#[test]
 fn only_plain_words_a_sense_lets_steer_can_steer() {
     let words = |text: &str| steer::guidance(&steering(dm("u", text)));
     assert_eq!(words("also check prices"), Some("also check prices".into()));
