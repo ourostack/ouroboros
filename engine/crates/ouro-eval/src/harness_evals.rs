@@ -1400,6 +1400,7 @@ pub fn eval_trust_tier_isolation_and_anti_spoofing_matrix() -> EvalCaseReport {
         trust: Trust::Stranger,
         approved: false,
         subagent_depth: 0,
+        action_key: None,
     };
     let Ok(handle) = spawner.spawn(
         SubagentSpec {
@@ -1902,6 +1903,7 @@ pub fn eval_subagent_budget_pacing_and_loop_breaker_resilience() -> EvalCaseRepo
         trust: Trust::Family,
         approved: false,
         subagent_depth: 0,
+        action_key: None,
     };
 
     let Ok(h_err) = spawner.spawn(
@@ -2214,6 +2216,7 @@ pub fn eval_secret_redaction_adversarial_tool_outputs() -> EvalCaseReport {
         trust: Trust::Family,
         approved: false,
         subagent_depth: 0,
+        action_key: None,
     };
 
     let fric = dtools.execute(

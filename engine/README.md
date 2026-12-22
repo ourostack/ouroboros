@@ -122,6 +122,22 @@ ouro-v2 down --bundle ~/AgentBundles/<agent>.ouro --json
 
 With `"sync": {"enabled": true}` in `agent.json`, the running daemon commits the bundle, merges what its remote has and pushes, when it starts and every 15 minutes. `remote` and `branch` default to `origin` and `main`. It never force-pushes, never makes a first push to an empty remote, and leaves out files over 50 MB and git repositories inside the bundle. It pushes nothing until the bundle's `.gitignore` lists `state/`. `ouro-v2 doctor` has a `sync` line with the last push and the repository's size: red when a conflict, a refused push or anything else keeps the bundle from its remote, and with a warning after a push over 200 MB. If a file is edited in place at the moment a merge replaces it, the edited copy is kept in `state/bundle-sync-kept` and `doctor` says so.
 
+### One agent on several machines (`ouro-v2`)
+
+An agent whose bundle has `sync.enabled` in `agent.json` can run on several machines at once. Every copy runs everything, and none is in charge. For each habit, scheduled task and iMessage or mail chat, the copies work out the same order. The first acts at once; each later one waits 45 seconds longer and acts only if the work isn't done by then. A copy that is working on something holds the others off only while its transcript grows: after 3 minutes without growth, the next one goes ahead. Just before a copy answers an iMessage, it reads the chat. If a newer message from the agent is there, it waits up to 3 minutes for the other copies to say whether that was the answer, and keeps quiet if it was. If the copies can't reach the git remote, or one stops between doing something and saying so, a reply can come late and work can be done twice.
+
+The copies tell each other what they did in small encrypted notes on the bundle's git remote, under `refs/ouro/copies/`. `ouro-v2 doctor` reads them and lists each copy and when it was last seen.
+
+**To add a copy**, put `state/copies.key` from a running copy into the new machine's bundle before you start it there. The first copy makes the file. Git never carries it.
+
+**If the key leaks**, treat every note pushed so far as read by others: they hold chat names, scheduled-task prompts and when each turn ran. Then make a new key on one machine and copy the file to the same place on the others:
+
+```bash
+(umask 077; openssl rand -base64 32 > ~/AgentBundles/<agent>.ouro/state/copies.key)
+```
+
+Each copy uses the new key for its next note, which replaces the old one on the remote. Until a copy has the new key, `ouro-v2 doctor` says it can't be read.
+
 ### Run via distroless container
 
 ```bash

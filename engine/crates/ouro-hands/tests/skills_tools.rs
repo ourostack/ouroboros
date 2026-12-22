@@ -22,6 +22,7 @@ fn ctx(trust: Trust) -> ToolContext {
         trust,
         approved: false,
         subagent_depth: 0,
+        action_key: None,
     }
 }
 

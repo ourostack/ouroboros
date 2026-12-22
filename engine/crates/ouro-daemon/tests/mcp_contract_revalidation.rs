@@ -407,6 +407,7 @@ fn call(mcp: &McpClientTools, tool: &str, input: Value, approved: bool) -> ToolO
             trust: Trust::Friend,
             approved,
             subagent_depth: 0,
+            action_key: None,
         },
     )
 }

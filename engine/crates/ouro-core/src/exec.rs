@@ -547,6 +547,11 @@ pub struct ToolContext {
     /// True only when the turn loop verified a digest-bound approval for exactly this call.
     pub approved: bool,
     pub subagent_depth: u32,
+    /// The same for the same call whenever the same message or occurrence is worked on again, on
+    /// this machine or another: whoever carries the call out can tell a repeat by it. `None` when
+    /// nothing with a key of its own caused the turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_key: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

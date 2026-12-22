@@ -55,12 +55,16 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 // The host's own store of approvals and the decisions turns made on them.
+#[path = "copies.rs"]
+mod copies;
+pub use copies::{Copies, Say};
+
 #[path = "decisions.rs"]
 mod decisions;
 
@@ -138,6 +142,7 @@ struct PlannedRetry {
     expected_digest: String,
 }
 
+#[derive(Clone)]
 struct Job {
     sense_id: String,
     key: String,
@@ -377,6 +382,11 @@ struct Inner {
     convs: Mutex<HashMap<String, Conv>>,
     active_keys: Mutex<HashSet<String>>,
     queued: AtomicUsize,
+    /// The agent's other copies, when it may have any.
+    copies: OnceLock<Arc<dyn Copies>>,
+    /// Messages waiting until this copy knows it is the one to answer, with when each came.
+    held: Mutex<Vec<Job>>,
+    closed: AtomicBool,
     recovering: AtomicUsize,
     idle: (Mutex<()>, Condvar),
     approvals: Mutex<HashMap<String, PendingApproval>>,
@@ -595,6 +605,9 @@ impl Host {
                 convs: Mutex::new(HashMap::new()),
                 active_keys: Mutex::new(HashSet::new()),
                 queued: AtomicUsize::new(0),
+                copies: OnceLock::new(),
+                held: Mutex::new(Vec::new()),
+                closed: AtomicBool::new(false),
                 recovering: AtomicUsize::new(0),
                 idle: (Mutex::new(()), Condvar::new()),
                 approvals: Mutex::new(HashMap::new()),
@@ -672,6 +685,23 @@ impl Host {
         lock(&self.inner.links)
             .get(sense_id)
             .is_some_and(|l| l.is_open())
+    }
+
+    /// The session of each turn under way, by the key of the message it answers.
+    pub fn running_sessions(&self) -> HashMap<String, String> {
+        let convs = lock(&self.inner.convs);
+        let turns = convs.values().map(|c| &c.turn);
+        turns
+            .map(|t| (t.key.clone(), t.session_id.clone()))
+            .collect()
+    }
+
+    /// The chats with an approval open here.
+    pub fn chats_asking(&self) -> Vec<String> {
+        let now = self.now();
+        let open = lock(&self.inner.approvals);
+        let open = open.iter().filter(|(_, p)| p.prompt.expires_at_ms > now);
+        open.map(|(chat, _)| chat.clone()).collect()
     }
 
     /// Whether the connected sense declared `action` at its handshake.
@@ -965,6 +995,7 @@ impl Host {
 
     /// Stops the host's own replay thread for good and closes every sense connection.
     pub fn shutdown(&self) {
+        self.inner.closed.store(true, Ordering::SeqCst);
         self.inner.replays.stop();
         let links: Vec<_> = lock(&self.inner.links).values().cloned().collect();
         for l in links {
@@ -1379,7 +1410,7 @@ impl Host {
     }
 
     /// Admits a job to its conversation, unless the same job is already in flight.
-    fn enqueue(&self, job: Job) {
+    fn start(&self, job: Job) {
         if !lock(&self.inner.active_keys).insert(job.key.clone()) {
             return;
         }
@@ -1969,6 +2000,9 @@ impl Host {
                     .is_ok()
             }
             TurnReply::NeedsApproval(prompt) => {
+                if ctx.sent == 0 && self.answered_elsewhere(ctx.job) {
+                    return true;
+                }
                 let ui = approval_card(&prompt, &self.asked_arguments(&prompt));
                 let out_key = answer_key(&ctx.job.key, ctx.sent + 1);
                 let identity = ApprovalIdentity {
@@ -3268,6 +3302,9 @@ impl Host {
         ui: Option<ComposedUi>,
     ) -> bool {
         ctx.sent += 1;
+        if ctx.sent == 1 && self.answered_elsewhere(ctx.job) {
+            return true;
+        }
         let key = answer_key(&ctx.job.key, ctx.sent);
         // A journaled answer is resent under its key until it lands or the agent is told it
         // didn't, so the turn is over either way. Left open, its messages would be answered twice.

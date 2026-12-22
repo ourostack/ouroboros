@@ -107,6 +107,45 @@ pub struct TurnAttempt {
     pub last_error: Option<String>,
 }
 
+/// A turn as the agent's other copies see it ([`ArcStore::recent_turns`]).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RecentTurn {
+    pub key: String,
+    /// `{transport}:{conversation_id}`, or the session of a turn no chat started.
+    pub chat: String,
+    pub started_ms: Option<u64>,
+    /// `done` (answered, or rightly left without an answer), `running`, `queued` (never started)
+    /// or `open` (it failed and may be tried again).
+    pub state: String,
+    /// How often the transcript of a turn no chat started was saved: it grows with each step, so
+    /// a turn that hangs is one whose trail stands still.
+    #[serde(default)]
+    pub trail: u64,
+}
+
+const RECENT_TURNS_SQL: &str = "\
+SELECT i.idempotency_key,
+       coalesce(i.transport || ':' || json_extract(i.payload, '$.params.conversation_id'),
+                json_extract(i.payload, '$.session'), ''),
+       t.last_started_ms,
+       CASE
+         WHEN (t.status = 'completed' AND t.last_error IS NULL)
+           OR EXISTS (SELECT 1 FROM control_flags f
+                      WHERE f.name = 'owed-settled:' || i.idempotency_key AND f.value = 1)
+           OR EXISTS (SELECT 1 FROM side_effect_journal j
+                      WHERE j.idempotency_key > 'out:' || i.idempotency_key || ':'
+                      AND j.idempotency_key < 'out:' || i.idempotency_key || ';'
+                      AND j.receipt IS NOT NULL) THEN 'done'
+         WHEN t.status = 'running' THEN 'running'
+         WHEN t.status = 'pending' AND t.attempts = 0 THEN 'queued'
+         ELSE 'open'
+       END,
+       coalesce((SELECT b.generation FROM runtime_blobs b WHERE b.key =
+                 'session_history:' || json_extract(i.payload, '$.session')), 0)
+FROM inbound_journal i JOIN turn_attempts t ON t.inbound_key = i.idempotency_key
+WHERE i.received_at_ms >= ?1
+ORDER BY i.seq DESC LIMIT ?2";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SideEffectStatus {
     Attempted,
@@ -383,6 +422,44 @@ impl ArcStore {
             Ok(InboundOutcome::Duplicate {
                 turn_status: TurnStatus::parse(&status, ev.idempotency_key)?,
             })
+        })
+    }
+
+    /// The turns received since `since_ms`, newest first and at most `limit`, as another copy of
+    /// the agent needs to know them.
+    pub fn recent_turns(&self, since_ms: u64, limit: u32) -> Result<Vec<RecentTurn>> {
+        let since = to_i64(since_ms, "since_ms")?;
+        self.transaction(|tx| {
+            let mut stmt = tx.conn().prepare(RECENT_TURNS_SQL)?;
+            let rows = stmt.query_map(params![since, limit], |r| {
+                Ok(RecentTurn {
+                    key: r.get(0)?,
+                    chat: r.get(1)?,
+                    started_ms: r
+                        .get::<_, Option<i64>>(2)?
+                        .and_then(|ms| u64::try_from(ms).ok()),
+                    state: r.get(3)?,
+                    trail: r.get::<_, i64>(4)?.unsigned_abs(),
+                })
+            })?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        })
+    }
+
+    /// When this machine last sent something to `conversation_id`, of what it sent since
+    /// `since_ms`.
+    pub fn last_sent(&self, conversation_id: &str, since_ms: u64) -> Result<Option<u64>> {
+        let since = to_i64(since_ms, "since_ms")?;
+        self.transaction(|tx| {
+            let last: Option<i64> = tx.conn().query_row(
+                "SELECT max(j.resolved_at_ms) FROM side_effect_journal j
+                 JOIN side_effect_payloads p ON p.idempotency_key = j.idempotency_key
+                 WHERE j.attempted_at_ms >= ?1 AND j.receipt IS NOT NULL
+                 AND json_extract(p.payload, '$.conversation_id') = ?2",
+                params![since, conversation_id],
+                |r| r.get(0),
+            )?;
+            Ok(last.and_then(|ms| u64::try_from(ms).ok()))
         })
     }
 

@@ -180,6 +180,15 @@ impl World {
             .unwrap()
             .delete_session_history_blob(session)
             .unwrap();
+        // The same message is worked on again.
+        rusqlite::Connection::open(ouro_arc::bundle_db_path(&self.root))
+            .unwrap()
+            .execute(
+                "UPDATE turn_attempts SET status = 'pending', attempts = 0",
+                [],
+            )
+            .unwrap();
+        self.turns.fetch_sub(1, Ordering::SeqCst);
     }
 
     /// The agent's messages in `conversation` that record a proactive send.
