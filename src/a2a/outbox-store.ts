@@ -27,6 +27,8 @@ export interface OutboxListing {
 
 export const OUTBOX_MAX_ENTRIES = 500
 export const OUTBOX_MAX_BODY_CHARS = 6_000
+/** How often the A2A server pushes outboxes to peers that serve a card. */
+export const OUTBOX_PUSH_INTERVAL_MS = 30_000
 export const OUTBOX_LIST_DEFAULT_LIMIT = 20
 export const OUTBOX_LIST_MAX_LIMIT = 50
 /** One listing reply is a single sealed message of at most 16,000 characters, so a listing stops filling well before that. */

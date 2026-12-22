@@ -179,7 +179,7 @@ describe("a2a_send_message falls back to the peer's relay", () => {
     const record = await peerRecord(store, peer, await closedPortUrl())
 
     const out = await sendMessage()({ friend_id: record.id, message: "hi" }, localCtx(tmp.agentRoot, store))
-    expect(out).toMatch(/^A2A sealed send error: .*it was not delivered, and the peer has shared no relay contact to queue it for later/)
+    expect(out).toMatch(/^A2A to Peer at http.* failed: .*it was not delivered, and the peer has shared no relay contact to queue it for later/)
   })
 
   it("marks the cached contact stale when the relay refuses it", async () => {

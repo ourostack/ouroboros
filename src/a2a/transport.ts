@@ -47,6 +47,15 @@ export interface MakeA2ATransportInput {
   onRelayContactRefused?: () => void
 }
 
+/** The peer could not be reached on any rung. `certainlyNotDelivered` is true when sending again cannot deliver it twice. */
+export class A2AUnreachableError extends Error {
+  readonly certainlyNotDelivered: boolean
+  constructor(message: string, certainlyNotDelivered: boolean) {
+    super(message)
+    this.certainlyNotDelivered = certainlyNotDelivered
+  }
+}
+
 /** The not-wired marker for rungs friends may name but the harness does not deliver on (the git mailbox). */
 const NOT_WIRED = "A2A transport is not wired for this rung; the harness delivers direct, with the peer's friends-relay inbox as the fallback"
 
@@ -99,7 +108,7 @@ export function makeA2ATransport(input: MakeA2ATransportInput = {}): A2ATranspor
       const contact = input.relayContact
       if (!contact) {
         const fate = certainlyNotArrived(directError) ? "it was not delivered" : "it may not have been delivered"
-        throw new Error(`${describe(directError)}; ${fate}, and the peer has shared no relay contact to queue it for later`)
+        throw new A2AUnreachableError(`${describe(directError)}; ${fate}, and the peer has shared no relay contact to queue it for later`, certainlyNotArrived(directError))
       }
       emitNervesEvent({
         component: "channels",
@@ -112,7 +121,7 @@ export function makeA2ATransport(input: MakeA2ATransportInput = {}): A2ATranspor
       } catch (error) {
         if (error instanceof RelayHttpError && [401, 403, 404].includes(error.status)) input.onRelayContactRefused?.()
         const fate = certainlyNotArrived(directError) ? "the message was not delivered" : "the message may not have been delivered"
-        throw new Error(`peer not reachable directly (${describe(directError)}) or through its relay (${describe(error)}); ${fate}`)
+        throw new A2AUnreachableError(`peer not reachable directly (${describe(directError)}) or through its relay (${describe(error)}); ${fate}`, certainlyNotArrived(directError) && error instanceof RelayHttpError)
       }
       input.onDelivered?.("relay", { directMayHaveArrived: !certainlyNotArrived(directError) })
     },
