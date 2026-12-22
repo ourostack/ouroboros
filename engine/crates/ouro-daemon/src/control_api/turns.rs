@@ -64,7 +64,14 @@ impl ApiTurns {
     pub(super) fn cancel(&self, session: &str, now_ms: u64) -> (usize, usize) {
         let (mut started, mut waiting) = (0, 0);
         for run in self.running().iter().filter(|r| r.session == session) {
-            if run.stop("stopped on request before it finished".into(), None, now_ms) > 0 {
+            // Whoever cancelled knows about the running turn; one waiting may be someone else's.
+            let dropped = (lock(&run.state).steps == 0).then(|| run.dropped());
+            if run.stop(
+                "stopped on request before it finished".into(),
+                dropped,
+                now_ms,
+            ) > 0
+            {
                 started += 1;
             } else {
                 waiting += 1;
@@ -226,6 +233,17 @@ impl Running {
         state.steps
     }
 
+    /// What the agent is told when a cancel drops the turn before it began.
+    fn dropped(&self) -> String {
+        let key = self.key.as_deref().unwrap_or("none");
+        format!(
+            "A message from {} waiting for session `{}` was dropped, unanswered, when the turn ahead \
+             of it was cancelled. Whoever sent it may not be the one who cancelled. It is in \
+             `inbound_journal` under `{key}`: read it with `arc_query` and do what still matters.",
+            self.transport, self.session
+        )
+    }
+
     /// What the agent is told when the backstop stops the turn.
     fn note(&self, limit: u64, now_ms: u64) -> String {
         let state = lock(&self.state);
@@ -260,7 +278,7 @@ impl ApiTurn<'_> {
     }
 
     /// Takes the turn off the list. One that was stopped keeps the reason in its journal, and
-    /// the agent is told if the backstop did it. A sub-agent may outlive the turn, so the stop
+    /// the agent is told unless whoever stopped it knows. A sub-agent may outlive the turn, so the stop
     /// stays in force and the client's connection is let go.
     pub(super) fn ended(self, daemon: &Daemon, completed: bool) {
         let mut state = lock(&self.run.state);
