@@ -93,6 +93,14 @@ pub enum KeyStoreError {
         did: String,
     },
     #[error(
+        "the key for {did} is missing: {store} has none for `{identity_id}`. No new key was made, because every peer that knows {did} would refuse it. Put the key back with: sense-a2a identity --identity-id {identity_id} --move-key-file <a copy of the key, from the agent's vault or from another machine that runs this agent>. If it is gone for good, delete a2a/public-identity.json in the agent's bundle to start a new identity, then re-link each peer"
+    )]
+    KnownKeyMissing {
+        did: String,
+        identity_id: String,
+        store: String,
+    },
+    #[error(
         "this machine has a working OS keychain ({store}), so its keys are kept there and --plaintext-key-dir is refused: drop the flag.{hint}"
     )]
     KeychainPresent { store: String, hint: String },
@@ -374,6 +382,17 @@ pub fn open_identity(
     identity_id: &str,
     legacy_key_file: Option<&Path>,
 ) -> Result<OpenedIdentity, KeyStoreError> {
+    open_known_identity(store, identity_id, legacy_key_file, None)
+}
+
+/// [`open_identity`] for an agent whose bundle may already name its DID (`published_did`). With
+/// one, a store that has no key has lost it, so none is made.
+pub fn open_known_identity(
+    store: &dyn A2AKeyStore,
+    identity_id: &str,
+    legacy_key_file: Option<&Path>,
+    published_did: Option<&str>,
+) -> Result<OpenedIdentity, KeyStoreError> {
     let custody = store.custody(identity_id);
     let legacy = legacy_key_file.map(|path| (path, file::read_key_file(path)));
     let mut notices = Vec::new();
@@ -408,6 +427,13 @@ pub fn open_identity(
                 // A key file that cannot be read may still hold this identity's key.
                 Some((_, Err(problem))) => return Err(problem),
                 _ => {}
+            }
+            if let Some(did) = published_did {
+                return Err(KeyStoreError::KnownKeyMissing {
+                    did: did.into(),
+                    identity_id: identity_id.into(),
+                    store: custody.describe(),
+                });
             }
             mint_and_keep(store, identity_id)?
         }

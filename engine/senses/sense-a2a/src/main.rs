@@ -13,12 +13,13 @@ use sense_a2a::crypto::A2AIdentity;
 use sense_a2a::keystore::{
     A2AKeyStore, DEFAULT_IDENTITY_ID, DEFAULT_KEYCHAIN_SERVICE, KeyMove, OpenedIdentity,
     OsKeychainKeyStore, canonical_store, choose_store, copy_key_file, keep_off_keychain,
-    move_key_file, open_identity, reject_plaintext_key_path, v1_client_identity_file,
+    move_key_file, open_identity, open_known_identity, reject_plaintext_key_path,
+    v1_client_identity_file,
 };
 use sense_a2a::seen::FileSeenLedger;
 use sense_a2a::{
     A2AConfig, A2ASense, DirectSendOptions, board_file_in, bundle_state_dir, load_peers_file,
-    publish_own_did, resolve_peers_file, send_direct,
+    publish_own_did, published_own_did, resolve_peers_file, send_direct,
 };
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -461,15 +462,20 @@ fn run() -> Result<(), String> {
 
     let id_key = a.identity_id.unwrap_or_else(|| agent_name.clone());
     let store = key_store(a.keychain_service, a.plaintext_key_dir.as_deref(), &id_key)?;
-    let opened = open_identity(store.as_ref(), &id_key, v1_key_file(&id_key).as_deref())
-        .map_err(|e| e.to_string())?;
-    let telemetry: Arc<dyn TelemetrySink> = Arc::new(StderrSink);
-    report_custody(telemetry.as_ref(), &id_key, &opened);
     let state_dir = a
         .state_dir
         .as_deref()
         .map(Path::to_path_buf)
         .or_else(|| bundle_state_dir(Some(&token_file), a.socket.as_deref().map(Path::new)));
+    let opened = open_known_identity(
+        store.as_ref(),
+        &id_key,
+        v1_key_file(&id_key).as_deref(),
+        state_dir.as_deref().and_then(published_own_did).as_deref(),
+    )
+    .map_err(|e| e.to_string())?;
+    let telemetry: Arc<dyn TelemetrySink> = Arc::new(StderrSink);
+    report_custody(telemetry.as_ref(), &id_key, &opened);
     if let Some(dir) = state_dir
         && let Err(e) = publish_own_did(&dir, &opened.identity.did)
     {

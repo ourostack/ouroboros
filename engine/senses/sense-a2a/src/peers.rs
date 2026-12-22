@@ -172,30 +172,38 @@ pub fn bundle_state_dir(token_file: Option<&Path>, socket: Option<&Path>) -> Opt
     })
 }
 
+/// `<bundle>/a2a/public-identity.json`, for a `state_dir` that is a bundle's `state` directory.
+fn own_did_file(state_dir: &Path) -> Option<PathBuf> {
+    let bundle = state_dir
+        .file_name()
+        .is_some_and(|n| n == "state")
+        .then(|| state_dir.parent())
+        .flatten()?;
+    Some(bundle.join("a2a").join("public-identity.json"))
+}
+
+/// The DID this agent's bundle already publishes, if any.
+pub fn published_own_did(state_dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(own_did_file(state_dir)?).ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    let did = value.get("did")?.as_str()?;
+    did.starts_with("did:key:").then(|| did.to_owned())
+}
+
 /// Publishes this agent's own DID at `<bundle>/a2a/public-identity.json`, the bundle one level
 /// above `state`. A buddy holding this agent's vault escrow reads it over ssh on this host: only
 /// the agent writes its own bundle, so the DID is never taken from a message or the card port.
 /// Returns whether the file changed. A DID is public, so the file holds no secret.
 pub fn publish_own_did(state_dir: &Path, did: &str) -> std::io::Result<bool> {
-    let Some(bundle) = state_dir
-        .file_name()
-        .is_some_and(|n| n == "state")
-        .then(|| state_dir.parent())
-        .flatten()
-    else {
+    let Some(file) = own_did_file(state_dir) else {
         return Ok(false);
     };
-    let dir = bundle.join("a2a");
-    let file = dir.join("public-identity.json");
-    let current = std::fs::read_to_string(&file).ok().and_then(|text| {
-        serde_json::from_str::<Value>(&text)
-            .ok()
-            .and_then(|v| v.get("did").and_then(Value::as_str).map(str::to_owned))
-    });
-    if current.as_deref() == Some(did) {
+    if published_own_did(state_dir).as_deref() == Some(did) {
         return Ok(false);
     }
-    std::fs::create_dir_all(&dir)?;
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
     let tmp = file.with_extension("json.tmp");
     std::fs::write(&tmp, format!("{}\n", serde_json::json!({ "did": did })))?;
     std::fs::rename(&tmp, &file)?;

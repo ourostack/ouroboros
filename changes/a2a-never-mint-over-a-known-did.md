@@ -1,0 +1,1 @@
+- An agent whose A2A key goes missing no longer starts with a new one that its peers refuse. When its bundle already names its DID, the A2A service stops and says which key to put back and how, in both v1 and v2.

@@ -39,7 +39,7 @@ Promise.all([
 ])
   .then(async ([
     { startA2AServer },
-    { loadOrMintA2AIdentity, readStoredA2ASeed, publishOwnA2ADid },
+    { loadOrMintA2AIdentity, readStoredA2ASeed, publishOwnA2ADid, readPublishedA2ADid },
     { waitForRuntimeCredentialBootstrap, readMachineRuntimeCredentialConfig, refreshMachineRuntimeCredentialConfig, mergeMachineRuntimeCredentialConfig },
     { loadOrCreateMachineIdentity },
     { ready },
@@ -72,6 +72,7 @@ Promise.all([
       agentName,
       sodium,
       config: machineConfig,
+      publishedDid: readPublishedA2ADid(getAgentRoot(agentName)),
       upsert: async (next) => {
         const seed = readStoredA2ASeed(next) as string
         await mergeMachineRuntimeCredentialConfig(agentName, machineId, { a2a: { identity: { ed25519Seed: seed } } })
