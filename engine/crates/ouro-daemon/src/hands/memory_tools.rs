@@ -467,7 +467,7 @@ impl MemoryTools {
             "promise": bounded_text(promise),
             "due": due,
             "kept_by": kept_by.as_deref().unwrap_or(
-                "nothing yet, so it closes only when I `close` it; `link` the card or task doing it"
+                "nothing yet, so it is on every turn's now board until I `link` the card or task doing it or `close` it"
             ),
         });
         Ok(self.redacted_json(&payload))
@@ -671,6 +671,11 @@ impl MemoryTools {
                 old.unwrap_or("no note")
             ))
         });
+        if note.is_none() && outcome != "kept" {
+            return Err(format!(
+                "`note` is missing: say in a sentence why it is `{outcome}`, so it doesn't end in silence"
+            ));
+        }
         close_obligation(obj, &now, outcome, note.as_deref());
         let title = current
             .first()
@@ -692,8 +697,16 @@ impl MemoryTools {
             "id": id,
             "promise": title,
         });
-        if let Some(was) = was {
+        let friend = record.body["origin"]["friendId"].as_str();
+        if let Some(was) = &was {
             payload["was"] = json!(was);
+        } else if let Some(id) = friend.filter(|_| outcome != "kept") {
+            let roster = FriendRoster::load(&self.bundle_root);
+            let friend = roster.identity_for_turn(id);
+            payload["next"] = json!(format!(
+                "tell {} it is `{outcome}` and why, unless they already know",
+                friend.display_name()
+            ));
         }
         Ok(self.redacted_json(&payload))
     }
@@ -760,7 +773,7 @@ impl ToolExecutor for MemoryTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "track_promise",
-                "Track a promise I made to a friend. `open` it with `friend`, `promise` and `due`. When a person asks for something that will outlast this turn, `open` it with their exact `words` and its `steps`: it shows every turn until each `step` is done and never lapses. `kept_by`, or `link` later, names the card or task that keeps it, and closes it as kept once that is done or delivered. `close` with the true `outcome`; closing again corrects it. To move a date, close as `moot` and open again. With a date it shows from two days before, and a week past due is `not_kept`. Needs Friend or Family trust.",
+                "Track a promise I made to a friend: `open` it with `friend`, `promise` and `due`. For a person's ask that will outlast this turn, `open` it with their exact `words` and its `steps`; it closes once each `step` is done. `kept_by`, or `link` later, names the card or task that keeps it and closes it once that is done or delivered. A promise nothing keeps stays on every turn's now board until I link or close it. `close` needs the true `outcome` and, unless `kept`, a `note` on why; closing again corrects it. To move a date, close as `moot` and open again. Needs Friend or Family trust.",
                 json!({
                     "type": "object",
                     "required": ["action"],
@@ -775,7 +788,7 @@ impl ToolExecutor for MemoryTools {
                         "kept_by": {"type": "string", "description": "For `open` and `link`: what keeps it, as a desk card's `track/slug` or the id of the one-time scheduled task that tells them."},
                         "id": {"type": "string", "description": "For `step`, `link` and `close`: the promise id or its citation, `[obligation:<id> ...]` or, for your own inner promises, `[inner-obligation:<id> ...]`."},
                         "outcome": {"type": "string", "enum": OUTCOMES, "description": "For `close`: `kept`, `not_kept`, `moot` (it stopped mattering) or `unknown` (I cannot tell whether it was kept)."},
-                        "note": {"type": "string", "description": "For `step` and `close`: what happened, in a sentence."}
+                        "note": {"type": "string", "description": "For `step` and `close`: what happened, in a sentence; needed unless the outcome is `kept`."}
                     }
                 }),
             )

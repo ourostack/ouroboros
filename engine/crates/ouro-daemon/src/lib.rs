@@ -4393,7 +4393,7 @@ impl Daemon {
 
     /// This turn's evidence: time, sense, reply address, sender and trust, then (redacted) the
     /// sender's continuity: who they are and what is still open with them, each item cited with
-    /// its record id ([`friend_context::build_turn_continuity_context`]). Nothing is added for a turn with no
+    /// its record id ([`build_friend_context`]). Nothing is added for a turn with no
     /// bound friend or when nothing is known about them. It rides on the turn's user message,
     /// never in `system`.
     fn turn_evidence(&self, req: &TurnRequest, board: bool) -> String {
@@ -4412,11 +4412,10 @@ impl Daemon {
             .map(str::trim)
             .filter(|s| !s.is_empty());
         if let Some(friend_id) = friend {
-            if let Some(continuity) = friend_context::build_turn_continuity_context(
+            if let Some(continuity) = build_friend_context(
                 self.bundle().root(),
                 arc_ref,
                 friend_id,
-                self.clock.now_ms(),
                 MAX_FRIEND_CONTEXT_CHARS,
             ) {
                 push_line(&mut evidence, &self.redactor.redact(&continuity));

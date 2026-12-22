@@ -806,11 +806,9 @@ fn the_next_turn_carries_the_tracked_promise_and_no_episode_while_system_stays_f
             .unwrap_or_else(|| panic!("missing `{needle}` in:\n{ctx}"))
     };
     // The promise, cited and dated; episodes are recalled on request, never injected.
-    let obligation = format!("[obligation:{promise} status=pending]");
-    assert!(at("friend_context: Sam Rivera [friend:friend-sam]") < at("open_items (1"));
-    assert!(at("open_items (1") < at(PROMISE.trim_end_matches('.')));
-    assert!(at(PROMISE.trim_end_matches('.')) < at(&obligation));
-    assert!(ctx.contains("(due: 2026-12-11)"), "{ctx}");
+    let line =
+        format!("- promise due 2026-12-11, nothing is set to keep it: {PROMISE} [{promise}]");
+    assert!(at("friend_context: Sam Rivera [friend:friend-sam]") < at(&line));
     for injected in ["episodes:", episode.as_str(), "harbor"] {
         assert!(!ctx.contains(injected), "`{injected}` injected:\n{ctx}");
     }
@@ -839,10 +837,10 @@ fn the_next_turn_carries_the_tracked_promise_and_no_episode_while_system_stays_f
 const TEAMS: &str = "Tell Sam when the Teams sense is live";
 
 /// The 2026-12-18 shape: the agent tracks a promise on purpose, then says it again in passing
-/// turn after turn. Only the tracked one is open; with no date it is due in 14 days, so the turn
-/// points at it without listing it, and closing it closes it.
+/// turn after turn. Only the tracked one is open. With no date it is due in 14 days, and with
+/// nothing keeping it the turn shows it once, until it is closed.
 #[test]
-fn a_tracked_promise_is_the_only_one_and_stays_out_of_the_turn_until_due() {
+fn a_tracked_promise_is_the_only_one_and_shows_until_it_is_closed() {
     let c = Conversation::new(&[
         "On it. I'll tell you when the Teams sense is live.",
         "Still wiring it up. I'll tell ya when the Teams sense is live!",
@@ -857,11 +855,9 @@ fn a_tracked_promise_is_the_only_one_and_stays_out_of_the_turn_until_due() {
     assert_eq!(c.open_for_sam(), vec![tracked.clone()]);
     c.sam_says("Anything else?");
     let ctx = c.turn_context(2);
-    assert!(!ctx.contains("open_items"), "{ctx}");
-    assert!(
-        ctx.contains("- 1 more open, 1 not due yet: recall_memory with friend `friend-sam`"),
-        "{ctx}"
-    );
+    let line = format!("- promise due 2026-12-24, nothing is set to keep it: {TEAMS} [{tracked}]");
+    assert_eq!(ctx.matches("- promise ").count(), 1, "{ctx}");
+    assert!(ctx.contains(&line), "{ctx}");
 
     let done = c.track(json!({"action": "close", "outcome": "kept", "id": tracked}));
     assert_eq!(done["was"], Value::Null, "{done}");

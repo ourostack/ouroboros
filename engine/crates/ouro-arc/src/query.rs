@@ -24,8 +24,6 @@ const MAX_SINGLE_CELL_CHARS: usize = 16_384;
 pub const QUERYABLE_TABLES: &[&str] = &[
     "obligations",
     "cares",
-    "intentions",
-    "commitments",
     "episodes",
     "packets",
     "habits",

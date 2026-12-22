@@ -15,9 +15,9 @@ use crate::bundle::assert_state_ignored;
 use crate::error::{Result, io_err};
 use crate::import::{ImportReceipt, import_v1_arc};
 use crate::store::{
-    ArcStore, KIND_CARES, KIND_COMMITMENTS, KIND_CONTEXT_LOSS_SENTINEL, KIND_EPISODES,
-    KIND_EVOLUTION_CASES, KIND_HABIT_RECEIPTS, KIND_HABITS, KIND_INTENTIONS, KIND_OBLIGATIONS,
-    KIND_OBLIGATIONS_INNER, KIND_PACKETS, KIND_SCHEDULED_TASKS, Record,
+    ArcStore, KIND_CARES, KIND_CONTEXT_LOSS_SENTINEL, KIND_EPISODES, KIND_EVOLUTION_CASES,
+    KIND_HABIT_RECEIPTS, KIND_HABITS, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, KIND_PACKETS,
+    KIND_SCHEDULED_TASKS, Record,
 };
 use crate::util::{pretty_json, sha256_hex, write_atomic};
 use ouro_core::Clock;
@@ -30,8 +30,6 @@ const EXPORTED_KINDS: &[(&str, &str)] = &[
     (KIND_OBLIGATIONS, "obligations"),
     (KIND_OBLIGATIONS_INNER, "obligations/inner"),
     (KIND_CARES, "cares"),
-    (KIND_INTENTIONS, "intentions"),
-    (KIND_COMMITMENTS, "commitments"),
     (KIND_EPISODES, "episodes"),
     (KIND_PACKETS, "packets"),
     (KIND_HABITS, "habits"),
@@ -122,12 +120,7 @@ fn section(out: &mut String, title: &str, kind: &str, records: &[Record]) {
     out.push('\n');
 }
 
-fn summary(
-    outward: &[Record],
-    inner: &[Record],
-    cares: &[Record],
-    intentions: &[Record],
-) -> String {
+fn summary(outward: &[Record], inner: &[Record], cares: &[Record]) -> String {
     let mut out = String::from(
         "# Arc summary\n\nGenerated from the live store by `ouro-arc`; edit records, not this file.\n\n",
     );
@@ -144,7 +137,6 @@ fn summary(
         inner,
     );
     section(&mut out, "Open cares", KIND_CARES, cares);
-    section(&mut out, "Open intentions", KIND_INTENTIONS, intentions);
     out
 }
 
@@ -191,7 +183,6 @@ fn collect(store: &ArcStore) -> Result<BTreeMap<String, Content>> {
                 get(KIND_OBLIGATIONS),
                 get(KIND_OBLIGATIONS_INNER),
                 get(KIND_CARES),
-                get(KIND_INTENTIONS),
             )),
         );
         Ok(files)

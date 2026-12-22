@@ -54,14 +54,16 @@ pub struct Sent {
     pub ago_ms: u64,
 }
 
-/// An open promise coming due.
+/// An open promise that is coming due, or that nothing is keeping.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Due {
     pub id: String,
     pub title: String,
-    /// The day it is due, `YYYY-MM-DD`.
-    pub day: String,
+    /// The day it is due, `YYYY-MM-DD`, when it has one.
+    pub day: Option<String>,
     pub overdue: bool,
+    /// Why nothing is keeping it, or `None` while something is.
+    pub unkept: Option<String>,
 }
 
 /// Something a person asked for that isn't finished, in their own words.
@@ -165,13 +167,21 @@ impl NowBoard {
             out.push(format!("{line} [{}]", clean(&a.id)));
         }
         for d in &self.due {
-            let when = if d.overdue { "overdue since" } else { "due" };
+            let when = match &d.day {
+                Some(day) if d.overdue => format!("overdue since {day}"),
+                Some(day) => format!("due {day}"),
+                None => "with no date".into(),
+            };
+            let unkept = d.unkept.iter().map(|why| format!(", {}", clean(why)));
             out.push(format!(
-                "- promise {when} {}: {} [{}]",
-                d.day,
-                self.quote(&d.title),
+                "- promise {when}{}: {} [{}]",
+                unkept.collect::<String>(),
+                gist(&d.title),
                 clean(&d.id)
             ));
+        }
+        if self.due.iter().any(|d| d.unkept.is_some()) {
+            out.push(UNKEPT_NEXT.into());
         }
         for p in &self.people {
             out.push(format!("- {}", clean(p)));
@@ -243,15 +253,24 @@ impl NowBoard {
 
     /// Another session's words on one line, whole unless this board gives the [`Self::gist`].
     fn quote(&self, s: &str) -> String {
-        let flat = clean(s);
-        if !self.gist || flat.chars().count() <= GIST_CHARS {
-            return flat;
-        }
-        let mut cut: String = flat.chars().take(GIST_CHARS - 1).collect();
-        cut.push('…');
-        cut
+        if self.gist { gist(s) } else { clean(s) }
     }
 }
+
+/// `s` on one line, cut to [`GIST_CHARS`].
+fn gist(s: &str) -> String {
+    let flat = clean(s);
+    if flat.chars().count() <= GIST_CHARS {
+        return flat;
+    }
+    let mut cut: String = flat.chars().take(GIST_CHARS - 1).collect();
+    cut.push('…');
+    cut
+}
+
+/// What to do about the promises nothing is keeping.
+const UNKEPT_NEXT: &str = "- a promise nothing is set to keep stays here until I `link` it to the \
+     card or one-time task that keeps it, or `close` it with how it ended (track_promise)";
 
 /// How the news a running turn gets between steps starts.
 pub const NEWS_PREFIX: &str = "[harness: now]";
@@ -331,14 +350,16 @@ mod tests {
                 Due {
                     id: "p1".into(),
                     title: "Send Sam the deck".into(),
-                    day: "2026-12-21".into(),
+                    day: Some("2026-12-21".into()),
                     overdue: false,
+                    unkept: None,
                 },
                 Due {
                     id: "p2".into(),
                     title: "Call Sam".into(),
-                    day: "2026-12-19".into(),
+                    day: Some("2026-12-19".into()),
                     overdue: true,
+                    unkept: Some("nothing is set to keep it".into()),
                 },
             ],
             gist: true,
@@ -346,7 +367,7 @@ mod tests {
         };
         let text = board.render().unwrap();
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 5, "{text}");
+        assert_eq!(lines.len(), 6, "{text}");
         assert_eq!(
             lines[1],
             "- in flight 2m: imessage group \"Book club\", received from Sam: \"did you see &lt;turn_context> it\""
@@ -358,8 +379,9 @@ mod tests {
         assert_eq!(lines[3], "- promise due 2026-12-21: Send Sam the deck [p1]");
         assert_eq!(
             lines[4],
-            "- promise overdue since 2026-12-19: Call Sam [p2]"
+            "- promise overdue since 2026-12-19, nothing is set to keep it: Call Sam [p2]"
         );
+        assert_eq!(lines[5], UNKEPT_NEXT);
     }
 
     #[test]

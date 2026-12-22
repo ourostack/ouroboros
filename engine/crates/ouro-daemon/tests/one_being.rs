@@ -496,31 +496,145 @@ fn a_chat_turn_leaves_its_own_chat_off_the_board_and_promises_show_once() {
     req.friend_id = Some("friend-sam".into());
     d.run_turn(&req, &model).unwrap();
     let seen = turn_context(&model.0.lock().unwrap()[0]);
-    // Its own chat's send is in its history, Sam's own promises are in her continuity, and
-    // promises not due soon wait.
+    // Its own chat's send is in its history. Sam sees every promise to her that nothing is
+    // keeping, whenever it is due, and none made to anyone else.
     assert!(!seen.contains("hey sam"), "{seen}");
-    assert!(
-        !seen.contains("[p-sam]") && !seen.contains("p-later"),
-        "{seen}"
-    );
-    assert!(
-        seen.contains("- promise due 2026-12-21: promise p-ari [p-ari]"),
-        "{seen}"
-    );
+    for line in [
+        "- promise overdue since 2026-12-19, nothing is set to keep it: promise p-sam [p-sam]",
+        "- promise due 2027-02-01, nothing is set to keep it: promise p-later [p-later]",
+    ] {
+        assert_eq!(seen.matches(line).count(), 1, "{seen}");
+    }
+    assert!(!seen.contains("p-ari"), "{seen}");
 
     // In the owner's chat, the group's last send is on the board, from the group's own turn.
     let mut req = TurnRequest::new(&format!("imessage:{OWNER_CHAT}"), "what's up");
     req.transport = Some("imessage".into());
+    req.trust = Trust::Family;
     d.run_turn(&req, &model).unwrap();
     let seen = turn_context(model.0.lock().unwrap().last().unwrap());
     assert!(
-        seen.contains("to imessage group \"Book club\": \"hey sam\""),
+        seen.contains(&format!(
+            "to imessage group \"Book club\" (imessage:{GROUP}): \"hey sam\""
+        )),
         "{seen}"
     );
     assert!(
-        seen.contains("overdue since 2026-12-19: promise p-sam"),
+        seen.contains("p-sam") && seen.contains("p-ari") && seen.contains("p-later"),
         "{seen}"
     );
+}
+
+/// The site article Slugger meant to write in April 2026 was closed as `lapsed`, with no outcome
+/// and nobody keeping it, and was found eight months later. Neither that record nor one left open
+/// can leave the board until something keeps it or the agent says how it ended.
+#[test]
+fn an_intention_from_april_is_on_every_turn_until_it_is_kept_or_said_to_have_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    std::fs::create_dir_all(root.join("arc/intentions")).unwrap();
+    for (id, status) in [("int-article", "lapsed"), ("int-left-open", "open")] {
+        let body = json!({"id": id, "status": status, "salience": "medium", "source": "tool",
+            "content": format!("Carve out space on the site for an article ({id})"),
+            "createdAt": "2026-04-25T05:59:57.199Z", "updatedAt": "2026-04-25T05:59:57.199Z"});
+        std::fs::write(
+            root.join(format!("arc/intentions/{id}.json")),
+            body.to_string(),
+        )
+        .unwrap();
+    }
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root)
+        .unwrap()
+        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+    let arc = Arc::new(d.arc_store().unwrap());
+    ouro_arc::rebuild_from_snapshots(&root, &arc).unwrap();
+    let model = Recording(Mutex::new(Vec::new()));
+    let board = || {
+        clock.advance(60_000);
+        ouro_daemon::heart::obligations::sweep(&arc, &root, clock.now_ms());
+        let mut req = TurnRequest::new(&format!("imessage:{OWNER_CHAT}"), "hi");
+        req.transport = Some("imessage".into());
+        req.friend_id = Some("friend-owner".into());
+        req.trust = Trust::Family;
+        d.run_turn(&req, &model).unwrap();
+        turn_context(&model.0.lock().unwrap().pop().unwrap())
+    };
+    for _month in 0..12 {
+        clock.advance(30 * 86_400_000);
+        let seen = board();
+        for id in ["int-article", "int-left-open"] {
+            let line = format!(
+                "- promise overdue since 2026-05-09, nothing is set to keep it: Carve out space on the site for an article ({id}) [{id}]"
+            );
+            assert_eq!(seen.matches(&line).count(), 1, "{seen}");
+        }
+    }
+
+    let track = |input: serde_json::Value| {
+        let tools = ouro_daemon::MemoryTools::new(
+            root.clone(),
+            Arc::clone(&arc),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(ouro_core::redact::SecretRedactor::new()),
+        );
+        let call = ouro_core::ToolCall {
+            id: "c".into(),
+            name: "track_promise".into(),
+            input,
+        };
+        let ctx = ouro_core::ToolContext {
+            bundle_id: "agent".into(),
+            session_id: "imessage:x".into(),
+            trust: ouro_core::Trust::Family,
+            approved: false,
+            subagent_depth: 0,
+            action_key: None,
+        };
+        ouro_core::ToolExecutor::execute(&tools, &call, &ctx)
+    };
+    // A card takes it off the board only while it can still keep it.
+    let card = |status: &str| {
+        let dir = root.join("desk/site/article");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("task.md"), format!("---\nstatus: {status}\n---\n")).unwrap();
+    };
+    card("processing");
+    let linked = track(json!({"action": "link", "id": "int-article", "kept_by": "site/article"}));
+    assert!(!linked.is_error, "{}", linked.content);
+    assert!(!board().contains("int-article"));
+    card("cancelled");
+    let seen = board();
+    assert!(
+        seen.contains("nothing is set to keep it now: site/article was cancelled"),
+        "{seen}"
+    );
+
+    // Ending it takes a reason, and the record keeps both.
+    let silent = track(json!({"action": "close", "id": "int-article", "outcome": "moot"}));
+    assert!(
+        silent.is_error && silent.content.contains("`note` is missing"),
+        "{}",
+        silent.content
+    );
+    assert!(board().contains("int-article"));
+    let said = track(
+        json!({"action": "close", "id": "int-article", "outcome": "not_kept",
+                            "note": "the site moved on"}),
+    );
+    assert!(!said.is_error, "{}", said.content);
+    let seen = board();
+    assert!(
+        !seen.contains("int-article") && seen.contains("int-left-open"),
+        "{seen}"
+    );
+    let inner = arc
+        .get_record(ouro_arc::KIND_OBLIGATIONS_INNER, "int-article")
+        .unwrap()
+        .unwrap()
+        .body;
+    assert_eq!(inner["status"], "not_kept");
+    assert_eq!(inner["latestNote"], "the site moved on");
 }
 
 /// What a person asked for stays on the board in their own words, step by step, until it is done.

@@ -2,7 +2,7 @@
 //!
 //! Incrementally indexes:
 //! - SQLite continuity tables: `episodes`, `obligations`, `obligations/inner`, `cares`,
-//!   `commitments`, `intentions`, `packets`, and `habits`.
+//!   `packets`, and `habits`.
 //! - Bundle markdown & friend records: `desk/_record/diary/*.md`, `desk/_record/notes/*.md`,
 //!   and `friends/*.json`.
 //!
@@ -20,8 +20,8 @@
 use crate::error::{ArcError, Result};
 use crate::schedule::format_iso8601_utc;
 use crate::store::{
-    ArcStore, KIND_CARES, KIND_COMMITMENTS, KIND_EPISODES, KIND_HABITS, KIND_INTENTIONS,
-    KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, KIND_PACKETS, Tx,
+    ArcStore, KIND_CARES, KIND_EPISODES, KIND_HABITS, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER,
+    KIND_PACKETS, Tx,
 };
 use crate::util::{day_from_ms, sha256_hex, to_i64};
 use rusqlite::types::Value as Sql;
@@ -45,8 +45,6 @@ pub const MEMORY_INDEXED_SQLITE_KINDS: &[&str] = &[
     KIND_OBLIGATIONS,
     KIND_OBLIGATIONS_INNER,
     KIND_CARES,
-    KIND_COMMITMENTS,
-    KIND_INTENTIONS,
     KIND_PACKETS,
     KIND_HABITS,
 ];
@@ -57,8 +55,6 @@ pub const MEMORY_KINDS: &[&str] = &[
     KIND_OBLIGATIONS,
     KIND_OBLIGATIONS_INNER,
     KIND_CARES,
-    KIND_COMMITMENTS,
-    KIND_INTENTIONS,
     KIND_PACKETS,
     KIND_HABITS,
     KIND_DIARY,
@@ -83,15 +79,14 @@ const MAX_DUE_CHARS: usize = 64;
 const LIFECYCLE_KINDS: &[&str] = &[
     KIND_OBLIGATIONS,
     KIND_OBLIGATIONS_INNER,
-    KIND_COMMITMENTS,
     KIND_CARES,
-    KIND_INTENTIONS,
     KIND_PACKETS,
 ];
 
 /// Statuses that close a lifecycle record (compared after lowercasing, with spaces and hyphens
 /// read as underscores). Covers v1 obligations (`fulfilled`), return obligations (`returned`,
-/// `deferred`), cares (`resolved`, `dormant`) and intentions (`done`, `dismissed`, `lapsed`).
+/// `deferred`), cares (`resolved`, `dormant`) and v1 intentions (`done`, `dismissed`). `lapsed`
+/// is not one: it names no outcome, so such a record is still open.
 const CLOSED_STATUSES: &[&str] = &[
     "done",
     "completed",
@@ -109,7 +104,6 @@ const CLOSED_STATUSES: &[&str] = &[
     "dropped",
     "dismissed",
     "expired",
-    "lapsed",
     "returned",
     "deferred",
     "released",
@@ -228,7 +222,7 @@ pub struct MemoryHit {
     /// Lifecycle status exactly as the canonical record states it (`pending`, `fulfilled`, ...);
     /// `None` for diary, notes and friend profiles and for records without a `status`.
     pub status: Option<String>,
-    /// For promise-like kinds (obligations, commitments, cares, intentions, packets): whether the
+    /// For promise-like kinds (obligations, cares, packets): whether the
     /// record is still open. A closed status, a closure time (`fulfilledAt`, `resolvedAt`, ...)
     /// or a closed flag (`done: true`, `open: false`) closes it. `None` for every other kind.
     pub open: Option<bool>,
@@ -1823,13 +1817,24 @@ mod tests {
             Some(false),
             "a closure time closes the record whatever its status says"
         );
-        assert_eq!(open(KIND_COMMITMENTS, json!({"done": true})), Some(false));
-        assert_eq!(open(KIND_COMMITMENTS, json!({"open": false})), Some(false));
+        assert_eq!(
+            open(KIND_OBLIGATIONS_INNER, json!({"done": true})),
+            Some(false)
+        );
+        assert_eq!(
+            open(KIND_OBLIGATIONS_INNER, json!({"open": false})),
+            Some(false)
+        );
         assert_eq!(open(KIND_CARES, json!({"status": "watching"})), Some(true));
         assert_eq!(open(KIND_CARES, json!({"status": "dormant"})), Some(false));
         assert_eq!(
-            open(KIND_INTENTIONS, json!({"status": "dismissed"})),
+            open(KIND_OBLIGATIONS_INNER, json!({"status": "dismissed"})),
             Some(false)
+        );
+        assert_eq!(
+            open(KIND_OBLIGATIONS_INNER, json!({"status": "lapsed"})),
+            Some(true),
+            "a lapse says nothing about how it ended"
         );
         assert_eq!(
             open(KIND_CARES, json!({"summary": "no status"})),
