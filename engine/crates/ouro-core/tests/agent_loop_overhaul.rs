@@ -661,6 +661,36 @@ fn guidance_queued_before_the_turn_reaches_the_first_request() {
 }
 
 #[test]
+fn news_is_asked_for_with_the_guidance_that_just_came() {
+    let rig = Rig::new(Scripted::new(vec![
+        calls(&[("t1", "steer", json!({"text": "also check the logs"}))]),
+        say("ok"),
+    ]));
+    let mut heard = Vec::new();
+    let mut news = |history: &[Message]| {
+        heard.push(texts(history.last().unwrap()).join(" "));
+        vec![format!("news {}", heard.len())]
+    };
+    let observer = TurnObserver {
+        news: Some(&mut news),
+        ..TurnObserver::default()
+    };
+    let mut history = Vec::new();
+    run_turn_observed(
+        &rig.deps(),
+        &cfg(),
+        &mut history,
+        Message::user_text("go"),
+        observer,
+    )
+    .unwrap();
+    assert_eq!(heard, ["go", "also check the logs"]);
+    let second = &rig.model.requests()[1];
+    let last = second.messages.last().unwrap();
+    assert_eq!(texts(last), ["also check the logs", "news 2"]);
+}
+
+#[test]
 fn guidance_sent_while_tools_run_is_delivered_before_the_next_model_step() {
     let rig = Rig::new(Scripted::new(vec![
         calls(&[("t1", "steer", json!({"text": "also check the logs"}))]),

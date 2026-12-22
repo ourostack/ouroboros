@@ -173,7 +173,7 @@ pub struct TurnDeps<'a> {
 
 type OnDelta<'a> = &'a mut dyn FnMut(&str);
 type OnStep<'a> = &'a mut dyn FnMut(&[Message]);
-type News<'a> = &'a mut dyn FnMut() -> Vec<String>;
+type News<'a> = &'a mut dyn FnMut(&[Message]) -> Vec<String>;
 
 /// Optional callbacks into a running turn; all default to none.
 #[derive(Default)]
@@ -184,8 +184,8 @@ pub struct TurnObserver<'a> {
     /// results, delivered guidance, a continuation request, or the final reply. A host that saves
     /// history here knows, after a crash, which calls may have run without a result.
     pub on_step_complete: Option<OnStep<'a>>,
-    /// Asked before each model step for what the turn should know that happened since the last
-    /// one. It joins the history with the step's results; it never skips a tool call or waits.
+    /// Asked before each model step, with the history the step goes on from, for what the turn
+    /// should know that happened since the last one. It joins the history with the step's results; it never skips a tool call or waits.
     pub news: Option<News<'a>>,
 }
 
@@ -5594,6 +5594,18 @@ fn format_bound_orientation(
     ))
 }
 
+/// Adds `texts` to the user message `history` ends in, or to a new one.
+fn push_user_text(history: &mut Vec<Message>, texts: Vec<String>) {
+    if texts.is_empty() {
+        return;
+    }
+    let blocks = texts.into_iter().map(ContentBlock::text);
+    match history.last_mut() {
+        Some(last) if last.role == Role::User => last.content.extend(blocks),
+        _ => history.push(Message::user(blocks.collect())),
+    }
+}
+
 /// Moves queued guidance, and the host's news, into history as user text, after the step they
 /// arrived during; returns whether there was any. Guidance that arrives too late stays queued for
 /// the host.
@@ -5604,20 +5616,16 @@ fn deliver_steering(
     observer: &mut TurnObserver<'_>,
 ) -> bool {
     let guidance = deps.cancel.take_steering();
-    let news = observer
-        .news
-        .as_deref_mut()
-        .map(|news| news())
-        .unwrap_or_default();
-    if guidance.is_empty() && news.is_empty() {
+    let count = guidance.len();
+    push_user_text(history, guidance);
+    let news = match observer.news.as_deref_mut() {
+        Some(news) => news(history),
+        None => Vec::new(),
+    };
+    if count == 0 && news.is_empty() {
         return false;
     }
-    let count = guidance.len();
-    let blocks = guidance.into_iter().chain(news).map(ContentBlock::text);
-    match history.last_mut() {
-        Some(last) if last.role == Role::User => last.content.extend(blocks),
-        _ => history.push(Message::user(blocks.collect())),
-    }
+    push_user_text(history, news);
     if count > 0 {
         deps.telemetry
             .emit(event(deps, cfg, "turn_steered", Level::Info).attr("count", count));

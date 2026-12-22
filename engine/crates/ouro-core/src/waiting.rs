@@ -44,6 +44,11 @@ impl Waiting {
     }
 }
 
+/// Whether `text` is a line [`Waiting::line`] wrote, not something a person said.
+pub fn is_line(text: &str) -> bool {
+    text.starts_with('[') && text.contains(" has waited ") && text.contains(" for your reply; ")
+}
+
 fn span(ms: u64) -> String {
     let s = ms / 1000;
     if s < 120 {

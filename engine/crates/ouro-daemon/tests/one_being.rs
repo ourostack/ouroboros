@@ -1604,3 +1604,159 @@ fn the_agent_sets_a_persons_time_zone_and_its_guess_yields_to_what_they_say() {
         "{seen}"
     );
 }
+
+/// Open cards on the agent's desk; Pat ruled on one of them, and it's the finished card that says
+/// the most about hosting.
+fn desk(root: &Path) {
+    let card = |slug: &str, status: &str, title: &str, body: &str, log: &str| {
+        let dir = format!("desk/home/{slug}");
+        write(
+            root,
+            &format!("{dir}/task.md"),
+            &format!("---\ntitle: '{title}'\nstatus: {status}\n---\n\n{body}\n"),
+        );
+        write(root, &format!("{dir}/log.md"), log);
+    };
+    card(
+        "agent-runs-anywhere",
+        "processing",
+        "The agent survives any one machine dying",
+        "Two replicas run at once, and neither replica waits for the other machine.",
+        "## 2026-12-20\n\nPat, iMessage 00:01Z: \"replicate across every machine we own\".\n\n\
+         ## 2026-12-21\n\nRuled out (Pat, iMessage 00:06Z: \"no vps cus no imessage on vps\").\n",
+    );
+    card(
+        "old-hosting",
+        "done",
+        "Replicate the agent on a rented vps machine",
+        "Rent a vps machine and replicate the agent there. Pat: \"rent whatever machine you like\".",
+        "",
+    );
+    for (slug, title, body) in [
+        (
+            "garden",
+            "The garden is watered",
+            "Tomatoes and basil want water twice a day.",
+        ),
+        (
+            "taxes",
+            "Taxes are filed",
+            "The accountant needs both receipts before April.",
+        ),
+        (
+            "piano",
+            "The piano is tuned",
+            "The tuner comes on Thursday with new felt hammers.",
+        ),
+        (
+            "trip",
+            "The Lisbon trip is booked",
+            "Flights are held; hotel near the river is not.",
+        ),
+        (
+            "photos",
+            "Photos are sorted",
+            "Sort the summer album and print the best twelve.",
+        ),
+        (
+            "bikes",
+            "Bikes are serviced",
+            "Brake pads and one chain; the shop shuts on Mondays.",
+        ),
+        (
+            "books",
+            "The book club has a date",
+            "Six people, one novel, somebody brings cheese.",
+        ),
+    ] {
+        card(slug, "processing", title, body, "");
+    }
+}
+
+/// Runs a turn in Pat's chat and returns the requests its model saw.
+fn asked(d: &Daemon, session: &str, trust: Trust, text: &str) -> Vec<ModelRequest> {
+    let model = Recording(Mutex::new(Vec::new()));
+    let mut req = TurnRequest::new(session, text);
+    req.trust = trust;
+    d.run_turn(&req, &model).unwrap();
+    model.0.into_inner().unwrap()
+}
+
+const RULING: &str = "Ruled out (Pat, iMessage 00:06Z: \"no vps cus no imessage on vps\").";
+const BRIEF: &str = "agent replicas: rent a vps machine and replicate the agent across both?";
+
+#[test]
+fn a_turn_starts_with_what_a_person_already_ruled_about_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    desk(&root);
+    let d = Daemon::open(&root).unwrap();
+    let context = |seen: Vec<ModelRequest>| turn_context(&seen[0]);
+
+    let first = context(asked(&d, OWNER_CHAT, Trust::Family, BRIEF));
+    let (now, earlier) = (
+        first.find(RULING),
+        first.find("across every machine we own"),
+    );
+    assert!(now.is_some() && now < earlier, "newest first: {first}");
+    assert!(first.contains("home/agent-runs-anywhere"), "{first}");
+    assert!(
+        first.contains("neither replica waits"),
+        "the best passage: {first}"
+    );
+    assert!(
+        !first.contains("rent whatever machine"),
+        "a finished card: {first}"
+    );
+
+    // It is in the chat's history now.
+    let again = context(asked(&d, OWNER_CHAT, Trust::Family, BRIEF));
+    assert!(!again.contains("home/agent-runs-anywhere"), "{again}");
+    let small = context(asked(
+        &d,
+        "chat-small",
+        Trust::Family,
+        "morning! how are you?",
+    ));
+    assert!(!small.contains("your open card"), "{small}");
+    // A desk is for Family; someone else's chat doesn't hold what it says.
+    let sam = context(asked(&d, "chat-sam", Trust::Friend, BRIEF));
+    assert!(!sam.contains("your open card"), "{sam}");
+}
+
+/// Drafts [`BRIEF`] with a tool on its first step, whatever it was asked.
+struct DraftsBrief(Mutex<Vec<ModelRequest>>);
+
+impl ModelExecutor for DraftsBrief {
+    fn complete(
+        &self,
+        req: &ModelRequest,
+        cancel: &CancelToken,
+    ) -> Result<ModelStream, ModelError> {
+        let mut seen = self.0.lock().unwrap();
+        seen.push(req.clone());
+        let mut req = req.clone();
+        if seen.len() == 1 {
+            let draft = json!({ "session": BRIEF });
+            req.messages = vec![Message::user_text(format!("/tool peek_session {draft}"))];
+        }
+        SyntheticModel.complete(&req, cancel)
+    }
+}
+
+#[test]
+fn a_running_turn_sees_the_card_its_own_draft_touches_before_its_next_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    desk(&root);
+    let d = Daemon::open(&root).unwrap();
+    let model = DraftsBrief(Mutex::new(Vec::new()));
+    let mut req = TurnRequest::new(OWNER_CHAT, "ok go ahead");
+    req.trust = Trust::Family;
+    d.run_turn(&req, &model).unwrap();
+    let seen = model.0.into_inner().unwrap();
+    assert!(!turn_context(&seen[0]).contains("your open card"));
+    let news = seen[1].messages.last().unwrap().text();
+    assert!(news.contains(ouro_mind::now::NEWS_PREFIX), "{news}");
+    assert!(news.contains(RULING), "{news}");
+}
