@@ -925,6 +925,7 @@ mod tests {
                 agent: "keeper".into(),
                 started_at_ms: 1,
                 sense_socket: None,
+                sense_socket_id: None,
             },
         )
         .unwrap();
@@ -1018,6 +1019,7 @@ mod tests {
                 agent: "keeper".into(),
                 started_at_ms: 1,
                 sense_socket: None,
+                sense_socket_id: None,
             },
         )
         .unwrap();

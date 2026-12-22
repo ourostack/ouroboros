@@ -830,6 +830,7 @@ mod tests {
             agent: "nobody".into(),
             started_at_ms: 7,
             sense_socket: None,
+            sense_socket_id: None,
         };
         ouro_daemon::write_descriptor(dir.path(), &desc).unwrap();
         dir

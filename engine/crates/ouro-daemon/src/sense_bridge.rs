@@ -461,14 +461,13 @@ pub fn host_config_from_daemon(daemon: &Daemon, extra_bindings: Vec<SenseBinding
 #[cfg(any(unix, windows))]
 const ACCEPT_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 
-/// Which file a server made, told from anything put at its path since, so `stop()` never removes
-/// a newer daemon's socket or anyone else's file.
-#[cfg(any(unix, windows))]
-type FileIdentity = [i128; 4];
-
-/// On Unix: device, inode and change time.
+/// The socket file a Unix server made, told by device, inode and change time from anything put at
+/// its path since, so `stop()` never removes a newer daemon's socket or anyone else's file.
 #[cfg(unix)]
-fn identity(path: &Path) -> Option<FileIdentity> {
+type Made = [i128; 4];
+
+#[cfg(unix)]
+fn made_file(path: &Path) -> Option<Made> {
     use std::os::unix::fs::MetadataExt;
     let meta = std::fs::symlink_metadata(path).ok()?;
     Some([
@@ -479,28 +478,78 @@ fn identity(path: &Path) -> Option<FileIdentity> {
     ])
 }
 
-/// On Windows: the volume and file index Windows reports for an open handle to the file at `path`
-/// itself, never what a reparse point there leads to.
+/// The socket file a Windows server made: its volume and 128-bit file id, read from the file
+/// itself. `stop()` removes it through a handle that still shows that id.
 #[cfg(windows)]
-fn identity(path: &Path) -> Option<FileIdentity> {
-    use std::os::windows::fs::OpenOptionsExt;
-    const FILE_READ_ATTRIBUTES: u32 = 0x80;
-    const FILE_SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u64 = 0x400;
-    let file = std::fs::OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES)
-        .share_mode(FILE_SHARE_ALL)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)
-        .ok()?;
-    let info = winapi_util::file::information(&file).ok()?;
-    Some([
-        i128::from(info.volume_serial_number()),
-        i128::from(info.file_index()),
-        i128::from(info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT),
-        0,
-    ])
+type Made = ouro_sandbox::WindowsFile;
+
+#[cfg(windows)]
+fn made_file(path: &Path) -> Option<Made> {
+    ouro_sandbox::windows_file(path)
+        .ok()
+        .filter(|file| file.af_unix_socket)
+}
+
+/// The sense socket's file id, which the daemon records beside its path in `state/daemon.json`
+/// so a later daemon can tell that very file from any other (Windows only; Unix needs none).
+pub(crate) fn sense_socket_id(path: Option<&str>) -> Option<String> {
+    #[cfg(windows)]
+    {
+        made_file(Path::new(path?)).map(|file| file.id_text())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Removes a sense socket file at `path` that a dead daemon of this bundle left, so `up` can
+/// bind again after a crash or a power loss. Only on Windows, where `bind` refuses anything at
+/// the path (Unix's `bind` takes a stale socket over itself), and only when all of these hold:
+/// the file is an AF_UNIX socket; this bundle's `state/daemon.json` records exactly this path
+/// and this file's id; that daemon's process is gone; nothing answers on the socket. The delete
+/// goes through the handle that showed the id. Anything else is left where it is.
+pub fn clear_dead_sense_socket(daemon: &Daemon, path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let Ok(found) = ouro_sandbox::windows_file(path) else {
+            return false;
+        };
+        let Some(desc) = crate::read_descriptor(daemon.bundle().root()) else {
+            return false;
+        };
+        let recorded = desc.sense_socket.as_deref() == Some(&*path.to_string_lossy())
+            && desc.sense_socket_id.as_deref() == Some(found.id_text().as_str());
+        // A process check that can't see this process can't see that one is gone either.
+        let gone = ouro_sandbox::is_alive(std::process::id()) && !ouro_sandbox::is_alive(desc.pid);
+        if !found.af_unix_socket || !recorded || !gone {
+            return false;
+        }
+        match uds_windows::UnixStream::connect(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {}
+            _ => return false,
+        }
+        if !matches!(ouro_sandbox::remove_windows_file(path, &found), Ok(true)) {
+            return false;
+        }
+        EchoSink::stderr(daemon.telemetry_sink(), Level::Warn).emit(
+            TelemetryEvent::new(
+                "daemon",
+                "dead_sense_socket_removed",
+                Level::Warn,
+                daemon.clock().now_ms(),
+            )
+            .attr("path", path.to_string_lossy().into_owned())
+            .attr("pid", desc.pid),
+        );
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (daemon, path);
+        false
+    }
 }
 
 /// Whether a server may take over the file at its path once nothing answers on it, as a crashed
@@ -511,9 +560,8 @@ fn may_take_over(meta: &std::fs::Metadata) -> bool {
     meta.file_type().is_socket()
 }
 
-/// Windows marks an AF_UNIX socket file only by a reparse tag std can't read, and symlinks and
-/// other reparse points look the same without it. So nothing at the path is taken over: it is
-/// refused and left for the owner to remove.
+/// On Windows nothing at the path is taken over here: [`clear_dead_sense_socket`] removes only a
+/// socket proven to be a dead daemon's, and everything else is refused and left alone.
 #[cfg(windows)]
 fn may_take_over(_meta: &std::fs::Metadata) -> bool {
     false
@@ -522,8 +570,8 @@ fn may_take_over(_meta: &std::fs::Metadata) -> bool {
 #[cfg(unix)]
 const NOT_TAKEN_OVER: &str = "it is not a socket";
 #[cfg(windows)]
-const NOT_TAKEN_OVER: &str = "on Windows a stale sense socket can't be told from anyone else's \
-     file, so it is kept; check what it is, and pass `--sense-socket` a path where nothing exists";
+const NOT_TAKEN_OVER: &str = "it is not a sense socket this bundle's daemon left when it died, so \
+     it is kept; check what it is, and pass `--sense-socket` a path where nothing exists";
 
 /// Lets only the owner connect (`0600`). Windows has no mode bits: there the socket file keeps
 /// the ACL it inherits from the bundle's `state` folder.
@@ -561,7 +609,7 @@ pub struct SenseSocketServer {
     /// The socket file this server made; `None` when it could not be read, and then `stop()`
     /// leaves the file.
     #[cfg(any(unix, windows))]
-    made: Option<FileIdentity>,
+    made: Option<Made>,
 }
 
 impl SenseSocketServer {
@@ -608,7 +656,7 @@ impl SenseSocketServer {
             }
             let listener = SocketListener::bind(&path).map_err(no_af_unix_is_unsupported)?;
             restrict_to_owner(&path)?;
-            let made = identity(&path);
+            let made = made_file(&path);
 
             // Accept without blocking and check `stop` between tries: `stop()` must not depend on
             // the socket file still existing, since nothing else can wake a blocked `accept`.
@@ -682,8 +730,13 @@ impl SenseSocketServer {
                 let _ = t.join();
             }
             self.host.shutdown();
-            if self.made.is_some() && identity(&self.path) == self.made {
+            #[cfg(unix)]
+            if self.made.is_some() && made_file(&self.path) == self.made {
                 let _ = std::fs::remove_file(&self.path);
+            }
+            #[cfg(windows)]
+            if let Some(made) = &self.made {
+                let _ = ouro_sandbox::remove_windows_file(&self.path, made);
             }
         }
     }

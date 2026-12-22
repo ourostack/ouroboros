@@ -116,8 +116,9 @@ pub use providers::{
 };
 pub use rest::RestDecision;
 pub use sense_bridge::{
-    DaemonTurnRunner, SenseSocketServer, build_sense_host, default_sense_socket_path,
-    ensure_sense_token, host_config_from_daemon, sense_token_path, senses_snapshot,
+    DaemonTurnRunner, SenseSocketServer, build_sense_host, clear_dead_sense_socket,
+    default_sense_socket_path, ensure_sense_token, host_config_from_daemon, sense_token_path,
+    senses_snapshot,
 };
 pub use synthetic::{SYNTHETIC_PROVIDER, SyntheticModel};
 
