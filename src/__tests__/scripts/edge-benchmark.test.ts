@@ -328,6 +328,8 @@ describe("edge-benchmark same-runner baseline", () => {
       expect(homes.size).toBe(6)
       expect(turns).toEqual(["base", "head"])
       expect(current.stack.idleTakes.map(({ rssKb, pssKb }: { rssKb: number, pssKb: number }) => [rssKb, pssKb])).toEqual(head)
+      expect(current.stack.baselineIdleTakes).toEqual(baseline.stack.idleTakes)
+      expect(bench.medianBaseline([current]).stack.idleRssKb).toBe(current.stack.idleRssKb)
       expect(current).toMatchObject({ stack: { processes: 1, modules: 207 }, turn: { modelRequests: 1 } })
       return bench.ratchetViolations({ host: linuxArm, ...current }, { host: linuxArm, ...baseline }).map((row: { key: string }) => row.key)
     }

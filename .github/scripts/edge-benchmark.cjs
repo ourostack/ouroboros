@@ -899,7 +899,7 @@ async function measureStacks(sides, options, take = measureStack) {
     }
     return reading
   })
-  return readings.map((takes) => {
+  const parts = readings.map((takes) => {
     const { stack, turn } = takes[0]
     const idleTakes = takes.map(({ idle: { rssKb, pssKb, anonKb } }) => ({ rssKb, pssKb, anonKb }))
     return {
@@ -913,6 +913,9 @@ async function measureStacks(sides, options, take = measureStack) {
       turn,
     }
   })
+  // Keep one result file per host: readBaseline counts every JSON file as a separate run.
+  if (parts.length === 2) parts[1].stack.baselineIdleTakes = parts[0].stack.idleTakes
+  return parts
 }
 
 async function run(options) {
