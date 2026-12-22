@@ -1354,6 +1354,16 @@ def _ignore_sockets(directory: str, names: List[str]) -> List[str]:
     return skipped
 
 
+def _copy_if_there(source: str, dest: str) -> None:
+    """`shutil.copytree` copier: a server the daemon just stopped may still be closing its
+    database, so a file it removes meanwhile is not an error."""
+    try:
+        shutil.copy2(source, dest)
+    except FileNotFoundError:
+        if os.path.exists(source):
+            raise
+
+
 def make_temp_root(label: str) -> Path:
     """A temp dir short enough that `<bundle>/state/sense.sock` fits a Unix socket path."""
     bases = [None] + (["/tmp"] if os.path.isdir("/tmp") else [])
@@ -1569,7 +1579,8 @@ class World:
         if self.ctx.artifacts_dir:
             dest = self.ctx.artifacts_dir / self.label
             shutil.rmtree(dest, ignore_errors=True)
-            shutil.copytree(self.root, dest, ignore=_ignore_sockets)
+            shutil.copytree(self.root, dest, ignore=_ignore_sockets,
+                            copy_function=_copy_if_there)
             log(f"scenario {self.label}: artifacts copied to {dest}")
         if self.ctx.keep_artifacts:
             log(f"scenario {self.label}: artifacts kept in {self.root}")
