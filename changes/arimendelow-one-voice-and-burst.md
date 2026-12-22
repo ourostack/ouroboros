@@ -1,0 +1,3 @@
+An agent no longer answers twice in the same chat. Once a turn has written to the chat it is answering with `send_message`, its final text isn't sent there as a second message. The agent is told so once, and can send anything the person doesn't have yet, so an answer that follows an "on it" still arrives. This covers every chat sense, and turns that go on after an approval or a restart.
+
+On iMessage, Teams and Telegram, messages sent in quick succession get one answer. A turn starts once the person has been quiet for 3 seconds, so a typo and its fix ("flight is 1", then "**4") or a photo and its question are read together. A message that arrives later still reaches the turn that is running.

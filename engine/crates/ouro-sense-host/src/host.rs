@@ -59,7 +59,7 @@ use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // The host's own store of approvals and the decisions turns made on them.
 #[path = "copies.rs"]
@@ -147,6 +147,11 @@ struct Job {
     params: InboundParams,
     /// The words it steers a running turn with, when it asked to and its content can.
     steer: Option<String>,
+    /// The quick burst it can be part of: any (empty) for plain talk, words that steer or files
+    /// with or without them; for a replay, the turn it ran in. `None` always runs on its own.
+    burst: Option<String>,
+    /// When its conversation took it in.
+    at: Instant,
     /// Approval card bound at ingress time before queuing.
     bound_approval: IngressApprovalContext,
 }
@@ -240,6 +245,33 @@ impl Conv {
             turn: Turn::new(job, ck, now_ms),
             queue: VecDeque::new(),
         }
+    }
+
+    /// The rest of the burst `first` opened, taken off the queue: the same person's waiting
+    /// messages up to their first that is no part of it. Or, while more may come, how long until
+    /// `settle` has passed since the last of them.
+    fn burst(&mut self, first: &Job, ck: &str, settle: Duration) -> Result<Vec<Job>, Duration> {
+        let (mut rest, mut more) = (VecDeque::new(), Vec::new());
+        let mut over = false;
+        for job in &self.queue {
+            let theirs = self.turn.same_voice(job, ck);
+            over |= theirs && job.burst != first.burst;
+            if theirs && !over {
+                more.push(Job {
+                    burst: Some(self.turn.key.clone()),
+                    ..job.clone()
+                });
+            } else {
+                rest.push_back(job.clone());
+            }
+        }
+        let left = settle.saturating_sub(more.last().unwrap_or(first).at.elapsed());
+        if !over && !left.is_zero() {
+            return Err(left);
+        }
+        self.queue = rest;
+        self.turn.absorbed.extend(more.iter().cloned());
+        Ok(more)
     }
 
     /// Takes an arriving job: into the running turn as guidance when it asked to steer, the
@@ -931,6 +963,8 @@ impl Host {
             sense_id: sense_id.to_string(),
             key: key.clone(),
             steer: self.steer_guidance(&p),
+            burst: None,
+            at: Instant::now(),
             params: p,
             bound_approval: IngressApprovalContext::NoneOpen,
         };
@@ -1395,6 +1429,8 @@ impl Host {
         self.enqueue(Job {
             sense_id: sense_id.to_string(),
             key,
+            burst: (steer.is_some() || self.is_talk(&p)).then(String::new),
+            at: Instant::now(),
             params: p,
             steer,
             bound_approval: match bound_approval {
@@ -1416,7 +1452,8 @@ impl Host {
     }
 
     /// Admits a job to its conversation, unless the same job is already in flight.
-    fn start(&self, job: Job) {
+    fn start(&self, mut job: Job) {
+        job.at = Instant::now();
         if !lock(&self.inner.active_keys).insert(job.key.clone()) {
             return;
         }
@@ -1448,7 +1485,8 @@ impl Host {
     /// `first` is the job its turn record was opened with.
     fn drain(&self, ck: &str, first: Job) {
         let mut next = Some(first);
-        while let Some(job) = next {
+        while let Some(mut job) = next {
+            self.gather(&mut job, ck);
             let key = job.key.clone();
             let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| self.process(&job, ck)));
             let settled = outcome.unwrap_or_else(|_| {
@@ -1469,6 +1507,51 @@ impl Host {
             }
             self.release(&key);
             next = following;
+        }
+    }
+
+    /// Gathers the quick burst `job` opens (a thought in two messages, a photo and its question, a
+    /// typo and its fix) into it, once its sender has been quiet for `settle_ms`. Only where
+    /// people type: a sense that shows typing. What comes later steers the running turn.
+    fn gather(&self, job: &mut Job, ck: &str) {
+        let types = (lock(&self.inner.links).get(&job.sense_id))
+            .is_some_and(|link| link.capabilities.typing);
+        if job.burst.is_none() || !types {
+            return;
+        }
+        let settle = Duration::from_millis(self.inner.config.settle_ms);
+        let burst = loop {
+            let waiting = (lock(&self.inner.convs).get_mut(ck))
+                .map_or(Ok(Vec::new()), |conv| conv.burst(job, ck, settle));
+            match waiting {
+                Ok(burst) => break burst,
+                Err(left) => std::thread::sleep(left),
+            }
+        };
+        for next in burst {
+            // A replay gathers them again, for the turn's saved steps may already hold them all.
+            let _ = self.inner.store.join_turn(&job.key, &next.key, self.now());
+            let (into, from) = (&mut job.params, next.params);
+            let marker = self.reply_marker(&from);
+            let marker = marker.map(|text| ContentBlock::Text { text });
+            into.content_blocks.extend(marker);
+            into.content_blocks.extend(from.content_blocks);
+            into.attachments.extend(from.attachments);
+            let (Some(meta), Value::Object(mut newer)) =
+                (into.transport_meta.as_object_mut(), from.transport_meta)
+            else {
+                continue;
+            };
+            // Its newest message is the one to react to or answer inline.
+            if let Some(id) = newer.remove("message_id") {
+                meta.insert("message_id".into(), id);
+            }
+            if let Some(Value::Array(lost)) = newer.remove("attachment_errors")
+                && let Value::Array(all) =
+                    meta.entry("attachment_errors").or_insert_with(|| json!([]))
+            {
+                all.extend(lost);
+            }
         }
     }
 
@@ -1611,6 +1694,7 @@ impl Host {
             asked: String::new(),
             recovering: false,
             recovery_failed: false,
+            wrote: false,
             preface: None,
         };
         let store = &self.inner.store;
@@ -1883,20 +1967,7 @@ impl Host {
                 tenant_of(&job.params),
                 &job.params.transport_meta,
             ),
-            reply_to: (session_id
-                == conv_key(
-                    &self.unprompted_transport(&job.sense_id),
-                    &job.params.conversation_id,
-                ))
-            .then(|| ReplyTo {
-                sense: job.sense_id.clone(),
-                conversation_id: job.params.conversation_id.clone(),
-                message_id: job
-                    .params
-                    .transport_meta
-                    .get("message_id")
-                    .and_then(id_text),
-            }),
+            reply_to: self.reply_to(job, session_id),
             clean_context: ctx.recovering,
             inbound_key: Some(job.key.clone()),
         };
@@ -1931,6 +2002,17 @@ impl Host {
             reply
         };
         self.finish_reply(ctx, ck, reply, Some(stream))
+    }
+
+    /// Where `send_message` reaches the session `job`'s turn runs in, if it does.
+    fn reply_to(&self, job: &Job, session_id: &str) -> Option<ReplyTo> {
+        let (sense, p) = (&job.sense_id, &job.params);
+        let sent_to = conv_key(&self.unprompted_transport(sense), &p.conversation_id);
+        (session_id == sent_to).then(|| ReplyTo {
+            sense: sense.clone(),
+            conversation_id: p.conversation_id.clone(),
+            message_id: p.transport_meta.get("message_id").and_then(id_text),
+        })
     }
 
     fn typing(&self, link: &SenseLink, p: &InboundParams, state: TypingState) {
@@ -1978,6 +2060,7 @@ impl Host {
         stream: Option<StreamState>,
     ) -> bool {
         let stream_id = stream.as_ref().and_then(|s| s.id.clone());
+        let sent = reply == TurnReply::Sent;
         match reply {
             TurnReply::Text(t) => {
                 let kind = if stream_id.is_some() {
@@ -1987,7 +2070,7 @@ impl Host {
                 };
                 self.deliver(ctx, kind, stream_id, &t, None)
             }
-            TurnReply::Silent => {
+            TurnReply::Silent | TurnReply::Sent => {
                 if let (Some(id), Some(started)) = (stream_id, stream) {
                     // Finish the display only. A failed edit must never resend it as a message.
                     let _ = self.send_outbound_unjournaled(
@@ -1996,6 +2079,10 @@ impl Host {
                         Some(id),
                         &started.buffer,
                     );
+                }
+                if sent {
+                    ctx.wrote = true;
+                    return true;
                 }
                 if owed::is_owed_replay(&ctx.job.key) {
                     self.settle_judged(&ctx.job.params, &ctx.job.key);
@@ -2171,8 +2258,7 @@ impl Host {
         let finished = self.run_model(ctx, &ck, &session_id, brief, Vec::new());
         if finished
             && !ctx.recovery_failed
-            && ctx.sent > 0
-            && !self.in_doubt(&answer_key(&ctx.job.key, ctx.sent))
+            && (ctx.wrote || ctx.sent > 0 && !self.in_doubt(&answer_key(&ctx.job.key, ctx.sent)))
             && let Err(e) = self.inner.store.settle_owed(&ctx.job.key, self.now())
         {
             self.emit(
@@ -2750,6 +2836,7 @@ impl Host {
                 digest: approved.digest.clone(),
                 approved: approved.approved,
                 actor_trust: approved.actor_trust,
+                reply_to: self.reply_to(ctx.job, &approved.session_id),
             },
             &cancel,
         );
@@ -3069,6 +3156,18 @@ impl Host {
         })
     }
 
+    /// Whether `p`'s files, with any words beside them, are plain talk: nothing its own turn reads.
+    fn is_talk(&self, p: &InboundParams) -> bool {
+        let mut words = p.clone();
+        let files = std::mem::take(&mut words.attachments);
+        if words.content_blocks.is_empty() {
+            words.content_blocks.push(ContentBlock::Text {
+                text: "[file]".into(),
+            });
+        }
+        !files.is_empty() && self.steer_guidance(&words).is_some()
+    }
+
     /// Opens the conversation's mailbox for a turn whose model loop is about to run with
     /// `token`, taking in steering messages that arrived while it was starting.
     fn open_mailbox(&self, ck: &str, session_id: &str, token: &CancelToken) {
@@ -3094,8 +3193,15 @@ impl Host {
             let unseen = conv.close();
             if matches!(reply, TurnReply::NeedsApproval(_)) {
                 // Nothing answers what this turn took in if nobody approves, so each runs next,
-                // as a message sent while the card waits does.
-                for job in conv.turn.absorbed.drain(..).rev() {
+                // as a message sent while the card waits does. The burst it opened with is part of
+                // what it asks about.
+                let burst = Some(conv.turn.key.clone());
+                let (kept, steers) = std::mem::take(&mut conv.turn.absorbed)
+                    .into_iter()
+                    .partition(|job| job.burst == burst);
+                conv.turn.absorbed = kept;
+                let steers: Vec<Job> = steers;
+                for job in steers.into_iter().rev() {
                     conv.queue.push_front(job);
                 }
             }
@@ -4473,7 +4579,7 @@ impl Host {
     /// could be a text-only approval card) is NEVER replayed to mint a replacement checkpoint
     /// under an occupied outbound key. A turn whose answer already landed (perhaps through a
     /// same-key retry) is completed instead.
-    fn replay(&self, job: Job) -> bool {
+    fn replay(&self, mut job: Job) -> bool {
         if self.has_unresolved_approval_outbound(&job.key) {
             self.emit(
                 "turn_replay_deferred_approval_outbound",
@@ -4484,7 +4590,8 @@ impl Host {
         }
         // A message that joined a turn was answered by that turn's answer.
         let joined = self.inner.store.joined_turn(&job.key).ok().flatten();
-        if self.answered(&job.key) || joined.is_some_and(|turn| self.answered(&turn)) {
+        let turn = joined.unwrap_or_else(|| job.key.clone());
+        if self.answered(&job.key) || self.answered(&turn) {
             let completed = self.inner.store.complete_turn(&job.key).is_ok();
             self.emit(
                 "turn_already_answered",
@@ -4493,6 +4600,7 @@ impl Host {
             );
             return false;
         }
+        job.burst = Some(turn);
         self.enqueue(job);
         true
     }
@@ -4888,6 +4996,8 @@ struct Ctx<'a> {
     recovering: bool,
     /// Set when the recovery turn failed too.
     recovery_failed: bool,
+    /// Set when the turn answered with `send_message` ([`TurnReply::Sent`]).
+    wrote: bool,
     /// What the model is told before the turn's message (the chat's owed messages); never
     /// part of what a recovery turn quotes as the message.
     preface: Option<String>,
@@ -4939,6 +5049,8 @@ fn replay_job(sense_id: &str, t: ReplayTurn) -> Option<Job> {
         key: t.inbound_key,
         params,
         steer: None,
+        burst: None,
+        at: Instant::now(),
         bound_approval,
     })
 }

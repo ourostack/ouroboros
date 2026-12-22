@@ -25,7 +25,7 @@ use crate::policy::{
 };
 use crate::redact::SecretRedactor;
 use crate::telemetry::{Level, TelemetryEvent, TelemetrySink};
-use crate::waiting::Waiting;
+use crate::waiting::{NOT_SENT, Waiting};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -90,8 +90,9 @@ pub struct TurnConfig {
     pub max_tokens_continuations: u32,
     /// Most consecutive read-only tool calls run at the same time; 1 runs them one by one.
     pub max_parallel_reads: usize,
-    /// The person this turn answers on a chat, if any: each batch of tool results tells the
-    /// model how long they have waited (see [`Waiting`]).
+    /// The chat this turn answers, if any: each batch of tool results tells the model how long
+    /// the person has waited, and once it writes there with `send_message` its text no longer
+    /// goes there (see [`Waiting`]).
     pub waiting: Option<Waiting>,
     /// The address bound by the host, never taken from the model's tool input.
     pub chat: Option<serde_json::Value>,
@@ -5661,7 +5662,12 @@ fn drive(
     let mut continuations = 0u32;
     // When the agent last wrote to the person this turn answers (`cfg.waiting`).
     let mut last_word_ms: Option<u64> = None;
+    // Whether it wrote there with `send_message`: from then on its text goes nowhere.
+    let mut wrote = (cfg.waiting.as_ref()).is_some_and(|w| w.wrote || just_spoke_to(w, history));
     loop {
+        if wrote {
+            dctx.observer.on_delta = None;
+        }
         if let Some(fence) = dctx.ownership_fence {
             fence.verify_still_owner()?;
         }
@@ -5840,6 +5846,20 @@ fn drive(
                 );
                 continue;
             }
+            // Hand an unsent answer back, unless that is what it was just answering.
+            let handed_back = history.last().is_some_and(|m| m.text() == NOT_SENT);
+            if wrote && !handed_back && steps_left && !crate::is_silent_reply(&text) {
+                history.extend([message, Message::user_text(NOT_SENT)]);
+                deps.telemetry
+                    .emit(event(deps, cfg, "final_text_handed_back", Level::Info));
+                commit_step(
+                    history,
+                    dctx.observer,
+                    dctx.commit_history,
+                    dctx.ownership_fence,
+                )?;
+                continue;
+            }
             if stop == StopReason::MaxTokens
                 && continuations < cfg.max_tokens_continuations
                 && steps_left
@@ -5961,8 +5981,9 @@ fn drive(
                     let now = deps.clock.now_ms();
                     if spoke_to(w, &calls, &results) {
                         last_word_ms = Some(now);
+                        wrote = true;
                     }
-                    results.push(ContentBlock::text(w.line(now, last_word_ms)));
+                    results.extend(w.line(now, last_word_ms, wrote).map(ContentBlock::text));
                 }
                 history.push(Message::user(results));
                 commit_step(
@@ -6047,6 +6068,22 @@ fn spoke_to(w: &Waiting, calls: &[ToolCall], results: &[ContentBlock]) -> bool {
                 if *tool_use_id == c.id && !is_error)
         })
     })
+}
+
+/// Whether the last batch in `history`, an approved call's among them, wrote to them.
+fn just_spoke_to(w: &Waiting, history: &[Message]) -> bool {
+    let [.., asked, answered] = history else {
+        return false;
+    };
+    let calls = asked.tool_uses().into_iter();
+    let calls: Vec<ToolCall> = calls
+        .map(|(id, name, input)| ToolCall {
+            id: id.into(),
+            name: name.into(),
+            input: input.clone(),
+        })
+        .collect();
+    spoke_to(w, &calls, &answered.content)
 }
 
 enum Step {

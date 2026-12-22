@@ -274,6 +274,26 @@ fn the_consciousness_tbd_incident_answers_itself_once_the_fix_is_installed() {
 }
 
 #[test]
+fn a_recovery_turn_that_answered_with_send_message_settles_the_chat() {
+    let (runner, _) = model(|req| {
+        if req.clean_context {
+            return TurnReply::Sent;
+        }
+        TurnReply::Failed {
+            retryable: false,
+            outage: false,
+            detail: POISONED.into(),
+        }
+    });
+    let d = start(None, "v1", runner, T15);
+    let (client, rec) = connected(&d);
+    send(&d, &client, &in_group("s1", "ephy-ext", "A question"));
+    assert!(sent_to(&rec, GROUP).is_empty(), "its own send said it");
+    assert!(owed(&d).is_empty());
+    stop(d, client);
+}
+
+#[test]
 fn a_recovery_turn_quotes_the_chats_other_owed_messages_and_answers_by_default() {
     // The recovery turn fails on the first message, then answers on the second.
     let recoveries = Arc::new(Mutex::new(0));
