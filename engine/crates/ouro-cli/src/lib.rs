@@ -2024,7 +2024,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
             text,
         };
     }
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + UP_ANSWERS;
     while Instant::now() < deadline {
         if let Some((desc, _)) = live_client_for(&root) {
             let mut out = OutcomeBuilder::done(
@@ -2075,7 +2075,10 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
             code: "control_api_error".into(),
             exit: EXIT_ERROR,
             thing: "up".into(),
-            problem: "daemon did not report healthy on loopback within 15s".into(),
+            problem: format!(
+                "daemon did not report healthy on loopback within {}s",
+                UP_ANSWERS.as_secs()
+            ),
             fix: Some(format!(
                 "run `{TOOL_NAME} doctor --bundle {} --json` or `{TOOL_NAME} up --foreground` to inspect startup",
                 root.display()
@@ -2720,9 +2723,10 @@ fn read_bundle_manifest_meta(bundle_dir: &Path) -> Option<(Option<String>, bool)
     Some((name, is_library))
 }
 
-/// How long a starting daemon waits for its Desk: within the 15 seconds that `up` waits for the
-/// daemon it started.
+/// How long a starting daemon waits for its Desk.
 const DESK_AT_START: Duration = Duration::from_secs(10);
+/// How long `up` waits for the daemon it started: its Desk, then 15 seconds to start.
+const UP_ANSWERS: Duration = DESK_AT_START.saturating_add(Duration::from_secs(15));
 
 /// Makes the agent's own desk and fetches the Desk this build pins, before a daemon starts. The
 /// daemon starts without Desk when that takes longer than `limit` or fails; the fetch goes on, for

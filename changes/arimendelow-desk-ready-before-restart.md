@@ -1,1 +1,2 @@
 - `ouro-v2 restart` fetches the Desk a new build carries before it stops the old daemon. Before, a slow download meant the agent ran without Desk's skills and tools until its next restart.
+- `ouro-v2 up` no longer reports a failed start when the daemon was only slow to download Desk: it allows 10 seconds for the download and then 15 to start, where both had to fit in 15.
