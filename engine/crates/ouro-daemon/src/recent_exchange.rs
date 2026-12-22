@@ -21,6 +21,11 @@ pub const RECENT_OUTBOUND: usize = 3;
 /// The most characters of one message that are shown; longer ones are cut and end in `…`.
 pub const RECENT_TEXT_CHARS: usize = 280;
 
+/// A one-to-one chat is a conversation when each side said at least this much within
+/// [`LIVE_WINDOW_MS`]; fewer is a question and its answer.
+const LIVE_EACH: usize = 3;
+const LIVE_WINDOW_MS: u64 = 60 * 60 * 1000;
+
 /// One message in the chat, in the order it was said.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Said {
@@ -271,7 +276,7 @@ pub(crate) fn turn_taking(
         .map(|(s, _)| format!("{}: {}", s.who, s.text))
         .collect();
     if req.group.is_none() {
-        return (String::new(), owed);
+        return (alive(&said, now).unwrap_or_default(), owed);
     }
     let whose = questions.last().map_or_else(
         || "no open question".to_string(),
@@ -298,6 +303,37 @@ pub(crate) fn turn_taking(
         ),
         owed,
     )
+}
+
+/// How a one-to-one conversation is moving, while both sides are in it: a friendship is never
+/// owed, so `owed` alone reads every one of them as finished. `None` when it isn't a conversation.
+fn alive(said: &[Said], now: u64) -> Option<String> {
+    let mut at = 0;
+    let (mut theirs, mut yours) = (0, 0);
+    for s in said {
+        // A message sent outside a turn here has no time of its own.
+        at = s.at_ms.unwrap_or(at);
+        if now.saturating_sub(at) <= LIVE_WINDOW_MS {
+            *(if s.from_agent {
+                &mut yours
+            } else {
+                &mut theirs
+            }) += 1;
+        }
+    }
+    if theirs.min(yours) < LIVE_EACH {
+        return None;
+    }
+    let who = &said.iter().rfind(|s| !s.from_agent)?.who;
+    // The message this turn answers is the last one, and isn't unanswered yet.
+    let waiting = said.iter().rev().take_while(|s| !s.from_agent).count();
+    let quiet = match waiting.saturating_sub(1) {
+        0 => String::new(),
+        n => format!("; you stayed quiet after the {n} before this one"),
+    };
+    Some(format!(
+        "this conversation is alive: {theirs} from {who} and {yours} from you in the last hour{quiet}. Owing nothing doesn't finish it: if you're curious about something, disagree, or have something to tell them, say it. Rest when they're leaving or it has run its course."
+    ))
 }
 
 /// The `time_utc:` and `sender:` lines of a `<turn_context>` block.
@@ -359,6 +395,43 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "not json").unwrap();
         assert!(chat_history(&arc, dir.path(), "teams:c").is_err());
+    }
+
+    #[test]
+    fn a_live_one_to_one_says_so_even_when_nothing_is_owed() {
+        const MIN: u64 = 60_000;
+        let mut req = crate::TurnRequest::new("a2a:peer", "Recap: all shipped, no reply needed.");
+        req.sender_name = Some("Pat".into());
+        let mut history = Vec::new();
+        for n in 0..3 {
+            history.push(inbound("Pat", t0() + n * MIN, "I like the open ring."));
+            history.push(Message::assistant_text("So do I."));
+        }
+        let now = t0() + 5 * MIN;
+        let (line, owed) = turn_taking(&history, &req, "Blue", now);
+        assert!(owed.is_empty());
+        assert!(
+            line.starts_with(
+                "this conversation is alive: 4 from Pat and 3 from you in the last hour. "
+            ),
+            "{line}"
+        );
+
+        // It is dying: Pat kept writing and got silence.
+        for _ in 0..2 {
+            history.push(inbound("Pat", now, "Another update."));
+            history.push(Message::assistant_text("NO_REPLY"));
+        }
+        let (line, _) = turn_taking(&history, &req, "Blue", now);
+        assert!(
+            line.contains("you stayed quiet after the 2 before this one"),
+            "{line}"
+        );
+
+        // An hour on, or after a question and its answer, there is no conversation to keep.
+        let later = now + 61 * MIN;
+        assert_eq!(turn_taking(&history, &req, "Blue", later).0, "");
+        assert_eq!(turn_taking(&history[..2], &req, "Blue", now).0, "");
     }
 
     #[test]
