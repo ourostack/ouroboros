@@ -66,6 +66,8 @@ function mcpToolsList(script) {
 }
 
 async function main() {
+  // As on the Butler's image: its product says which profile is the owner's and which tools the Butler's own turns add.
+  require(path.join(distRoot, "heart", "product", "active.js")).loadProduct(path.join(distRoot, "products", "butler.js"))
   const { selectToolsForChannel, toolSelectionSchemas } = require(path.join(distRoot, "repertoire", "tools.js"))
   const { toAnthropicTools } = require(path.join(distRoot, "heart", "providers", "anthropic.js"))
   const { toResponsesTools } = require(path.join(distRoot, "heart", "streaming.js"))

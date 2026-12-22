@@ -10,7 +10,7 @@ import {
   resolveSanctuaryPackageManagementActivation,
 } from "../heart/daemon/sanctuary-package-management"
 import { emitNervesEvent } from "../nerves/runtime"
-import type { OuroProduct, ProductHabitRunInput, ProductRequiredToolCalls, ProductToolSelectionInput, ProductTurnContracts, ProductTurnContractsInput } from "../heart/product/types"
+import type { OuroProduct, ProductHabitRunInput, ProductRelationships, ProductRequiredToolCalls, ProductToolSelectionInput, ProductTurnContracts, ProductTurnContractsInput } from "../heart/product/types"
 import type { ToolDefinition } from "../repertoire/tools-base"
 import type { ButlerVisibilitySection } from "../repertoire/butler-status"
 import { rootHostToolDefinition, selectRootHostTool } from "../repertoire/tools-sanctuary-host"
@@ -82,14 +82,21 @@ async function runSanctuaryHealth(input: ProductHabitRunInput): Promise<DaemonRe
  */
 export const BUTLER_HOUSE_CARE_TOOL_NAMES = ["house_sweep", "house_digest_send"] as const
 
+export const BUTLER_RELATIONSHIPS = {
+  owner: "sanctuary-owner",
+  household: "sanctuary-household",
+  event: "sanctuary-event",
+  agentPeer: "sanctuary-agent-peer",
+} as const satisfies ProductRelationships
+
 /**
  * The tool calls the Butler's Telegram turns must make before they answer. The owner's questions about storage, stale
  * Docker care, full visibility, install state and version, and the household's media questions, each have a contract.
  * Everyone else's turns have none. The contract modules load at the turn, not with the product.
  */
 export async function butlerTurnContracts(input: ProductTurnContractsInput): Promise<ProductTurnContracts> {
-  const owner = input.profileId === "sanctuary-owner"
-  if (!owner && input.profileId !== "sanctuary-household") return { contracts: [] }
+  const owner = input.profileId === BUTLER_RELATIONSHIPS.owner
+  if (!owner && input.profileId !== BUTLER_RELATIONSHIPS.household) return { contracts: [] }
   const [visibility, install, media, storage] = await Promise.all([
     import("../senses/sanctuary-full-visibility-contract"),
     import("../senses/sanctuary-install-state-contract"),
@@ -162,6 +169,8 @@ export const product: OuroProduct = {
     relationshipScoped: true,
     select: selectButlerTools,
   },
+  // J3: the profiles in the Butler's tool-profiles.json, by role. Live bundles and friend records carry these ids.
+  relationships: BUTLER_RELATIONSHIPS,
   // J7: query_active_work adds the Butler's operational status. Loaded at the call: it reads Telegram's and the house's stores.
   status: {
     activeWorkSections: async ({ agentName, section, offset, limit }) => {

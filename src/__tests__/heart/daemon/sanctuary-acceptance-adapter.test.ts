@@ -39,6 +39,9 @@ import { writeSanctuaryAcceptanceMarker } from "../../../heart/daemon/sanctuary-
 import { FileTelegramAdmissionStore } from "../../../senses/telegram-admission"
 import { FileTelegramEffectJournal, FIXED_ADMISSION_ACKNOWLEDGEMENT, prepareTelegramEffect } from "../../../senses/telegram-effect-adapter"
 import { SANCTUARY_OWNER_ADDITIONS, sanctuaryContainmentBoundariesFixture } from "../../fixtures/sanctuary-containment"
+import { useRelationshipRoles } from "../../test-helpers/relationship-roles"
+
+useRelationshipRoles()
 
 const READ_QUERY = "query AcceptanceAuthProbe { info { os { hostname } } }"
 const WRITE_QUERY = "mutation AcceptanceWriteProbe($id: PrefixedID!) { docker { restart(id: $id) { id } } }"

@@ -15,6 +15,9 @@ vi.mock("../../heart/awaiting/a2a-await-delivery", () => ({ defaultNotifyOwner: 
 import { DIGEST_MAX_LINES, LEAD_IN_MAX_CHARS, digestLines, houseCareToolDefinitions, houseDigestToolDefinition, houseSweepToolDefinition, setHouseCareToolDeps } from "../../repertoire/tools-house-care"
 import { readLedger, rememberSweep } from "../../repertoire/house-sweep"
 import { SELF_FRIEND_ID, type ToolContext } from "../../repertoire/tools-base"
+import { useRelationshipRoles } from "../test-helpers/relationship-roles"
+
+useRelationshipRoles()
 
 let root: string
 const DAY = 86_400_000

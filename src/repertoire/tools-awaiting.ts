@@ -24,6 +24,7 @@ import type { CrossChatDeliveryDeps, CrossChatDeliveryRequest, CrossChatDirectDe
 import { advanceExternalEventFromAwait, externalEventAwaitRecordPath, getExternalEventRoot, readExternalEventRecord } from "../heart/external-events/router"
 import { advanceObligation, createObligation, fulfillObligation, readVerifiedObligations, readVerifiedPendingObligations } from "../arc/obligations"
 import { parseCadenceToMs } from "../heart/daemon/cadence"
+import { hasRelationshipRole } from "../heart/product/active"
 
 /**
  * Bundle-root-relative locations.
@@ -254,7 +255,7 @@ type Filer = { isOwner: boolean; name: string | null }
 async function lookupFiler(agentRoot: string, friendId: string | null): Promise<Filer> {
   try {
     const friend = friendId ? await new FileFriendStore(path.join(agentRoot, "friends")).get(friendId) : null
-    return { isOwner: Boolean(friend && friend.admissionState === "active" && friend.trustLevel === "family" && friend.capabilityProfileId === "sanctuary-owner"), name: friend?.name ?? null }
+    return { isOwner: Boolean(friend && friend.admissionState === "active" && friend.trustLevel === "family" && hasRelationshipRole(friend.capabilityProfileId, "owner")), name: friend?.name ?? null }
   } catch {
     return { isOwner: false, name: null }
   }

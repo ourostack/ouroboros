@@ -459,16 +459,16 @@ export const notesToolDefinitions: ToolDefinition[] = [
       if (a.type !== "name" && isOwnPersonaNote(a.key, a.content)) return withCode(OWN_PERSONA_NOTE_REFUSAL, "persona-note");
 
       const actor = ctx.relationshipAuthorization?.actor;
-      const isSanctuaryRelationship = ctx.context.friend?.capabilityProfileId?.startsWith("sanctuary-") === true;
+      const hasRelationshipProfile = ctx.context.friend?.capabilityProfileId !== undefined;
       const preferenceSource = a.source as RelationshipPolicyProvenance | undefined;
       const isReachChannel = a.type === "tool_preference" && a.key === "reachChannel";
-      if ((isSanctuaryRelationship || isReachChannel) && a.type === "tool_preference" && !["stated", "observed", "default"].includes(String(preferenceSource))) {
+      if ((hasRelationshipProfile || isReachChannel) && a.type === "tool_preference" && !["stated", "observed", "default"].includes(String(preferenceSource))) {
         return withCode("i need exact preference provenance: source must be stated, observed, or default", "preference-source-required");
       }
       if (isReachChannel && !(REACH_CHANNELS as readonly string[]).includes(a.content ?? "")) {
         return withCode("i can only reach people on bluebubbles or teams", "invalid-reach-channel");
       }
-      if (isSanctuaryRelationship && a.type === "tool_preference" && !isReachChannel && !["communication", "timing"].includes(a.key ?? "")) {
+      if (hasRelationshipProfile && a.type === "tool_preference" && !isReachChannel && !["communication", "timing"].includes(a.key ?? "")) {
         return withCode("Sanctuary relationship preferences are limited to communication or timing; desired state and action authority belong in steward policy", "preference-not-allowed");
       }
       if (actor?.trustLevel === "friend" && (actor.friendId !== friendId || a.type !== "tool_preference" || !["communication", "timing", "reachChannel"].includes(a.key ?? ""))) {
@@ -484,7 +484,7 @@ export const notesToolDefinitions: ToolDefinition[] = [
 
       // Record-domain logic lives in @ouro.bot/friends; this wrapper maps the
       // structured FriendOpResult back to the tool's first-person strings.
-      if ((isSanctuaryRelationship || isReachChannel) && a.type === "tool_preference" && preferenceSource) {
+      if ((hasRelationshipProfile || isReachChannel) && a.type === "tool_preference" && preferenceSource) {
         const current = await ctx.friendStore.get(friendId);
         if (!current) return withCode("i can't find the friend record on disk", "friend-not-found");
         if (current.relationshipPolicy?.preferences[a.key!] && a.override !== "true") return withCode(`relationship preference '${a.key}' already exists; call again with override: true to replace it`, "override-required");

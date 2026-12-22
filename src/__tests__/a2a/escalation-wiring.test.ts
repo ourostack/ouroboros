@@ -2,15 +2,15 @@ import * as fs from "node:fs"
 import * as path from "node:path"
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest"
 import { delegationOptionsFor, escalationOptionsFor, RUNNING_HARNESS_VERSION, sendOwnerNoticeViaTelegram } from "../../a2a/escalation-wiring"
-import { A2A_PRINCIPAL_PROFILE_ID } from "../../a2a/delegated-command"
 import { getAgentRoot } from "../../heart/identity"
 import { loadProduct } from "../../heart/product/active"
 import { product as butlerProduct } from "../../products/butler"
 import { BUTLER_PRODUCT_PATH } from "../test-helpers/butler-product"
+import { RELATIONSHIP_FIXTURE } from "../test-helpers/relationship-roles"
 import { registerGlobalLogSink, type LogEvent } from "../../nerves"
 
 const PATH = "/opt/example/dist/product.js"
-const fixture = { seamVersion: 1 as const, id: "example", agents: ["helper"] as [string] }
+const fixture = { seamVersion: 1 as const, id: "example", agents: ["helper"] as [string], relationships: { owner: "boss", household: "guest", event: "alarm", agentPeer: "colleague" } }
 
 const repoRoot = path.resolve(__dirname, "../../..")
 
@@ -42,7 +42,7 @@ describe("escalation wiring", () => {
     const notifyPrincipal = vi.fn().mockResolvedValue(undefined)
     loadProduct(PATH, () => ({ product: { ...fixture, a2a: { delegation: { notifyPrincipal } } } }))
     const { delegation } = delegationOptionsFor("helper")
-    expect(delegation).toMatchObject({ principalProfileId: A2A_PRINCIPAL_PROFILE_ID, agentRoot: getAgentRoot("helper") })
+    expect(delegation).toMatchObject({ principalProfileId: "boss", agentRoot: getAgentRoot("helper") })
     await delegation!.notifyPrincipal({ noticeId: "n", text: "t" })
     expect(notifyPrincipal).toHaveBeenCalledWith("helper", { noticeId: "n", text: "t" })
     expect(delegationOptionsFor("slugger")).toEqual({})
@@ -59,7 +59,9 @@ describe("escalation wiring", () => {
     onTestFinished(() => { vi.doUnmock("../../senses/telegram") })
     const timeout = vi.spyOn(AbortSignal, "timeout")
     loadProduct(BUTLER_PRODUCT_PATH, () => ({ product: butlerProduct }))
+    expect(butlerProduct.relationships).toEqual(RELATIONSHIP_FIXTURE)
     for (const name of ["butler", "sanctuary"]) {
+      expect(delegationOptionsFor(name).delegation?.principalProfileId).toBe("sanctuary-owner")
       expect(escalationOptionsFor(name, vi.fn()).escalation?.runningVersion).toBe(RUNNING_HARNESS_VERSION)
       await delegationOptionsFor(name).delegation!.notifyPrincipal({ noticeId: "n", text: "t" })
       expect(sendTelegramDelegatedAuditNotice).toHaveBeenLastCalledWith(name, expect.objectContaining({ noticeId: "n", text: "t", signal: expect.any(AbortSignal) }))

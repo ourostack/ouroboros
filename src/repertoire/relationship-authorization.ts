@@ -8,12 +8,13 @@ import type { ApprovalOwnerBinding } from "../heart/approval-store"
 import { readExternalEventRecord } from "../heart/external-events/router"
 import { emitNervesEvent } from "../nerves/runtime"
 import type { ToolContext } from "./tools-base"
+import { hasRelationshipRole, relationshipProfileId, requiredRelationshipProfileId } from "../heart/product/active"
 
 export function routineActionRequester(ctx?: ToolContext, eventTarget?: { friendId: string; target: { id: string; name: string } }): RoutineActionRequester | null {
   const relationship = ctx?.relationshipAuthorization
   if (!relationship) return null
   if (ctx?.currentExternalEvent) {
-    if (!eventTarget || relationship.profileId !== "sanctuary-event") return null
+    if (!eventTarget || !hasRelationshipRole(relationship.profileId, "event")) return null
     const events = [ctx.currentExternalEvent, ...(ctx.currentExternalEvent.relatedEvents ?? [])].filter((event) =>
       event.schemaVersion === 1 && event.source === "sanctuary-health" && event.eventId === `container:${eventTarget.target.id}:availability`)
     if (events.length !== 1) return null
@@ -28,8 +29,8 @@ export function routineActionRequester(ctx?: ToolContext, eventTarget?: { friend
   const session = ctx?.currentSession
   if (!actor || !session || session.channel !== "telegram" || session.friendId !== actor.friendId
     || [actor.friendId, actor.sessionEventId, relationship.requestId, session.key].some((value) => typeof value !== "string" || !value.trim())) return null
-  const kind = actor.trustLevel === "family" && relationship.profileId === "sanctuary-owner" ? "owner"
-    : actor.trustLevel === "friend" && relationship.profileId === "sanctuary-household" ? "household_request" : null
+  const kind = actor.trustLevel === "family" && hasRelationshipRole(relationship.profileId, "owner") ? "owner"
+    : actor.trustLevel === "friend" && hasRelationshipRole(relationship.profileId, "household") ? "household_request" : null
   if (!kind) return null
   return { kind, friendId: actor.friendId, profileId: relationship.profileId!, requestId: relationship.requestId!, sessionEventId: actor.sessionEventId, origin: { friendId: session.friendId, channel: session.channel, key: session.key } }
 }
@@ -41,7 +42,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 export function authorizeRestartApprovalRequester(ctx: ToolContext | undefined, args: Record<string, unknown>, binding: ApprovalOwnerBinding) {
   return authorizeRoutineActionRequester(ctx, args, {
     requester: {
-      kind: "owner", friendId: binding.friendId, profileId: "sanctuary-owner", requestId: binding.requestId,
+      kind: "owner", friendId: binding.friendId, profileId: requiredRelationshipProfileId("owner"), requestId: binding.requestId,
       sessionEventId: binding.sessionEventId, origin: { friendId: binding.friendId, channel: "telegram", key: binding.sessionKey },
     },
     profileVersion: binding.profileVersion,
@@ -61,7 +62,7 @@ export async function authorizeRoutineActionRequester(ctx: ToolContext | undefin
   const sanctuary = ctx.sanctuary
   const initialRequester = routineActionRequester(ctx)
   const event = ctx.currentExternalEvent && structuredClone(ctx.currentExternalEvent)
-  if (!initialRequester && (!event || event.source !== "sanctuary-health" || relationship.profileId !== "sanctuary-event")) return { allowed: false, reason: "routine action requires a current human request or health event" }
+  if (!initialRequester && (!event || event.source !== "sanctuary-health" || !hasRelationshipRole(relationship.profileId, "event"))) return { allowed: false, reason: "routine action requires a current human request or health event" }
   const unchanged = () => ctx.agentRoot === agentRoot && ctx.relationshipAuthorization === relationship && ctx.sanctuary === sanctuary
     && args.container === target && Object.keys(args).length === 1
     && isDeepStrictEqual(initialRequester, routineActionRequester(ctx)) && isDeepStrictEqual(event, ctx.currentExternalEvent)
@@ -80,7 +81,7 @@ export async function authorizeRoutineActionRequester(ctx: ToolContext | undefin
       || (expected && !isDeepStrictEqual(expected.requester, initialRequester))) return { allowed: false, reason: "routine request binding does not match live authorization" }
     return { allowed: true, requester: initialRequester, receiptId: authorization.receiptId, profileVersion: authorization.profileVersion }
   }
-  if (!sanctuary || authorization.profileId !== "sanctuary-event" || typeof authorization.friendId !== "string" || !authorization.friendId.trim()) return { allowed: false, reason: "current health event authorization is unavailable" }
+  if (!sanctuary || !hasRelationshipRole(authorization.profileId, "event") || typeof authorization.friendId !== "string" || !authorization.friendId.trim()) return { allowed: false, reason: "current health event authorization is unavailable" }
   let eventTarget: { id: string; name: string }
   if (expected) {
     if (expected.requester.kind !== "owner_event" || expected.requester.target.name !== target) return { allowed: false, reason: "current health event target binding changed" }
@@ -211,7 +212,7 @@ export function loadRelationshipCapabilityRegistry(agentRoot: string): Relations
 
 /** A family agent peer onboarded without a profile of its own gets the agent-peer profile, the same as every other family peer. */
 export function capabilityProfileIdOf(friend: FriendRecord): string | undefined {
-  return friend.capabilityProfileId ?? (friend.kind === "agent" && friend.trustLevel === "family" ? "sanctuary-agent-peer" : undefined)
+  return friend.capabilityProfileId ?? (friend.kind === "agent" && friend.trustLevel === "family" ? relationshipProfileId("agentPeer") : undefined)
 }
 
 export function relationshipSubjectFromFriend(friend: FriendRecord): RelationshipAuthorizationSubject {

@@ -88,3 +88,15 @@ describe("core harness files and Butler code (M3)", () => {
     expect([...samples.matchAll(IMPORT)].map((match) => match[1])).toEqual(["./a", "../b", "./c", "./d.js", "./e"])
   })
 })
+
+/** Butler code whose file names don't say so yet. It moves behind the product's tools next, and its line goes with it. */
+const BUTLER_CODE_WITH_CORE_NAMES = ["eval/transport/telegram-turn", "heart/steward-policy", "repertoire/tools-house-care", "repertoire/tools-steward-policy"]
+
+describe("core harness files and the Butler's relationship profiles (M3)", () => {
+  const PROFILE = /["'`]sanctuary-(?:owner|household|event|agent-peer)["'`]|startsWith\(["']sanctuary-["']\)/u
+  const naming = sourceFiles(SRC).filter((file) => !isButlerCode(moduleId(file)) && PROFILE.test(fs.readFileSync(file, "utf-8"))).map(moduleId).sort()
+
+  it("core asks the product for a role and never names a Butler profile", () => {
+    expect(naming, "Ask relationshipProfileId(role) or hasRelationshipRole(profileId, role) from heart/product/active.").toEqual(BUTLER_CODE_WITH_CORE_NAMES)
+  })
+})

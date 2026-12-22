@@ -3,8 +3,8 @@ import * as path from "node:path"
 import type { ConfirmDeps } from "../heart/failure-reports"
 import { emitNervesEvent } from "../nerves/runtime"
 import { getAgentRoot } from "../heart/identity"
-import { productDelegationNotifier, productFor } from "../heart/product/active"
-import { A2A_PRINCIPAL_PROFILE_ID, type A2ADelegationOptions } from "./delegated-command"
+import { productDelegationNotifier, productFor, requiredRelationshipProfileId } from "../heart/product/active"
+import type { A2ADelegationOptions } from "./delegated-command"
 
 /**
  * The version of the harness that is running, read from its own package.json once when this module loads. A fix is
@@ -32,7 +32,7 @@ export function delegationOptionsFor(agentName: string): { delegation?: A2ADeleg
   emitNervesEvent({ component: "senses", event: "senses.a2a_delegation_wired", message: "A2A server will accept delegated commands from granted peers", meta: { agentName } })
   return {
     delegation: {
-      principalProfileId: A2A_PRINCIPAL_PROFILE_ID,
+      principalProfileId: requiredRelationshipProfileId("owner"),
       agentRoot: getAgentRoot(agentName),
       notifyPrincipal,
     },

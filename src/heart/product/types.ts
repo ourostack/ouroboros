@@ -50,6 +50,12 @@ export interface OuroProduct {
   tools?: ProductTools
   /** What the agent reads about itself (J7). */
   status?: ProductStatus
+  /**
+   * The capability profiles this product gives people by their role (J3), as `tool-profiles.json` and friend records name
+   * them. Core asks for a role, never for a profile by name. One profile can't hold two roles. Without it, a friend's
+   * profile gives them no role, and a turn scoped to one gets no tools.
+   */
+  relationships?: ProductRelationships
   /** Core senses the product runs its own way (J6). */
   senses?: ProductSenses
   /** What the product's agent does for other agents over A2A beyond conversation (J8). */
@@ -60,10 +66,20 @@ export interface OuroProduct {
   evalHouse?(): Promise<TelegramTurnHouse>
 }
 
+/**
+ * What someone is to the agent: `owner`, whom it works for; `household`, a friend the owner admitted; `event`, a turn an
+ * external event started for the owner; `agentPeer`, another agent trusted as family.
+ */
+export type ProductRelationshipRole = "owner" | "household" | "event" | "agentPeer"
+
+/** The capability profile id behind each role. */
+export type ProductRelationships = Readonly<Record<ProductRelationshipRole, string>>
+
 export interface ProductA2A {
   /**
    * Accept delegated commands from peers the operator granted. A delegated command runs on the owner's menu, and core
-   * announces each one through `notifyPrincipal` before it runs; a rejection refuses the command.
+   * announces each one through `notifyPrincipal` before it runs; a rejection refuses the command. Needs `relationships`,
+   * which say who the owner is.
    */
   delegation?: { notifyPrincipal(agentName: string, notice: ProductNotice): Promise<void> }
   /** File failure reports from escalation peers, and confirm each one to the owner once the running version carries its fix. */

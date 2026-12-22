@@ -51,6 +51,9 @@ import { readStewardPolicy } from "../../heart/steward-policy"
 import { createProductionTelegramRelationshipComposition, createTelegramSenseApp } from "../../senses/telegram"
 import { butlerOwnerSession } from "../../products/butler-telegram"
 import type { TelegramBotApi, TelegramInboundMessage, TelegramLongPoll } from "../../senses/telegram-client"
+import { useRelationshipRoles } from "../test-helpers/relationship-roles"
+
+useRelationshipRoles()
 
 function stream(chunks: unknown[]) {
   return { [Symbol.asyncIterator]: async function* () { for (const chunk of chunks) yield chunk } }

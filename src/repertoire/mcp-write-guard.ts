@@ -12,6 +12,7 @@
 import { isReplayIdentity } from "../a2a/replay-harness"
 import { emitNervesEvent } from "../nerves/runtime"
 import type { ToolContext } from "./tools-base"
+import { hasRelationshipRole } from "../heart/product/active"
 
 /** MCP tools whose applied writes are family-only, and which stamp the caller for their audit line. */
 export const OWNER_ONLY_WRITE_TOOLS: ReadonlySet<string> = new Set(["media_quality_profile", "media_release_profile", "media_blocklist"])
@@ -53,7 +54,7 @@ export function callerRung(ctx: ToolContext | undefined): Rung {
   if (ctx === undefined) return "friend"
   // A relayed command speaks for the owner, but the relay's key may not delete library files or loosen quality rules in the owner's name.
   if (ctx.relationshipAuthorization?.relayed) return "friend"
-  if (ctx.relationshipAuthorization?.profileId === "sanctuary-owner") return "family"
+  if (hasRelationshipRole(ctx.relationshipAuthorization?.profileId, "owner")) return "family"
   const friendId = ctx?.context?.friend?.id ?? ctx?.relationshipAuthorization?.actor?.friendId
   // No friend and no relationship is the agent's own turn; a relationship with no friend behind it is not trusted as family.
   if (friendId === undefined) return ctx.relationshipAuthorization === undefined ? "family" : "friend"

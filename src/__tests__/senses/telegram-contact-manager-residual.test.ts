@@ -22,6 +22,9 @@ import { butlerOwnerSession } from "../../products/butler-telegram"
 import type { TelegramLongPollOptions } from "../../senses/telegram-client"
 import { withSessionTurnLease } from "../../mind/session-transaction"
 import { getSenseSessionPath } from "../../senses/shared-turn"
+import { useRelationshipRoles } from "../test-helpers/relationship-roles"
+
+useRelationshipRoles()
 
 const roots: string[] = []
 

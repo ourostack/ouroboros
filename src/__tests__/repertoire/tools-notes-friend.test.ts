@@ -3,6 +3,9 @@ import * as fs from "fs"
 import * as os from "os"
 import * as path from "path"
 import type { FriendRecord } from "@ouro.bot/friends"
+import { useRelationshipRoles } from "../test-helpers/relationship-roles"
+
+useRelationshipRoles()
 
 const mockTaskModule = {
   getBoard: vi.fn(),

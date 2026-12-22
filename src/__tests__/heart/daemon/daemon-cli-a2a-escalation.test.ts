@@ -11,6 +11,9 @@ import { escalationGrantsPath, readEscalationGrants } from "../../../a2a/escalat
 import { operatorTrustDir } from "../../../a2a/operator-trust"
 import { FileOutboxStore } from "../../../a2a/outbox-store"
 import { fileFailureReport } from "../../../heart/failure-reports"
+import { useRelationshipRoles } from "../../test-helpers/relationship-roles"
+
+useRelationshipRoles()
 
 let sodium: Sodium
 let server: A2AServerHandle | null = null

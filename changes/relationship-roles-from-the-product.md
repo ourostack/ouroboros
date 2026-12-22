@@ -1,0 +1,1 @@
+- The harness no longer names the Butler's relationship profiles. A product now says which capability profile is the owner's, the household's, an event's and a peer agent's, and core asks it for the role. A turn whose friend holds a profile no product knows gets no tools, instead of the full set.

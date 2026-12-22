@@ -8,7 +8,7 @@ import { ApprovalExecutionFailedError, commitApprovalProposal, executeApprovalDe
 import { getProviderRuntime, resumeApprovalContinuation, runAgent, type ApprovalCoordinator, type RunAgentOptions } from "../heart/core"
 import { getAgentRoot } from "../heart/identity"
 import { loadSessionEnvelopeFile, selectEffectiveSessionEvents } from "../heart/session-events"
-import { productAcceptanceMarker, productRunAcceptanceApproved } from "../heart/product/active"
+import { productAcceptanceMarker, productRunAcceptanceApproved, hasRelationshipRole } from "../heart/product/active"
 import { sanctuaryTelegramApprovalEvidenceMac } from "./telegram"
 import { saveSession } from "../mind/context"
 import { readSessionTransaction, withSessionTurnLease } from "../mind/session-transaction"
@@ -215,7 +215,7 @@ export function createTelegramApprovalRuntime(options: {
       let context = await options.resolveLiveToolContext(record)
       const relationship = context.relationshipAuthorization
       if (context.agentName !== owner.agentName || context.agentRoot !== owner.agentRoot
-        || relationship?.profileId !== "sanctuary-owner" || relationship.actor?.trustLevel !== "family"
+        || !relationship || !hasRelationshipRole(relationship.profileId, "owner") || relationship.actor?.trustLevel !== "family"
         || context.context?.friend.trustLevel !== "family" || context.context.friend.id !== relationship.actor.friendId
         || context.currentSession?.friendId !== relationship.actor.friendId
         || context.currentSession.key !== record.sessionKey || context.currentSession.sessionPath !== record.sessionPath) {
