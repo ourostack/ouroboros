@@ -105,13 +105,15 @@ fn probe_senses(data: &mut Value, probe: impl Fn(&str) -> Result<Value, String>)
 
 /// One printed line: an area (a sense, `lanes`, `work`, `imessage`, `bundle` or `build`), green or red,
 /// what it says, and for red, the fix and who makes it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Line {
     pub area: String,
     pub ok: bool,
     pub says: String,
     pub fix: Option<String>,
     pub actor: Option<String>,
+    /// Which problem a red line is, when its words change while the problem doesn't.
+    pub problem: Option<String>,
 }
 
 impl Line {
@@ -120,8 +122,7 @@ impl Line {
             area: area.into(),
             ok: true,
             says: says.into(),
-            fix: None,
-            actor: None,
+            ..Self::default()
         }
     }
 
@@ -135,6 +136,7 @@ impl Line {
                 .filter(|r| !r.is_empty())
                 .map(str::to_string),
             actor: d["actor"].as_str().map(str::to_string),
+            ..Self::default()
         }
     }
 
@@ -170,6 +172,7 @@ fn peers_line(peers: &Value) -> Line {
         says,
         fix: Some(fix),
         actor: Some("agent-runnable".into()),
+        ..Line::default()
     };
     let dark: Vec<&Value> = list.iter().filter(|p| p["dark"] == json!(true)).collect();
     if let Some(first) = dark.first() {
@@ -273,6 +276,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
                 says: text(&s["says"]),
                 fix: s["fix"].as_str().map(str::to_string),
                 actor: s["actor"].as_str().map(str::to_string),
+                ..Line::default()
             }
         });
     }
@@ -335,6 +339,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
                     "run `ouro-v2 use --lane {l} --provider <p> --model <m>`"
                 )),
                 actor: Some("agent-runnable".into()),
+                ..Line::default()
             });
         }
     }
@@ -358,7 +363,16 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     if work.is_empty() {
         out.push(Line::green("work", "nothing stuck"));
     }
-    out.extend(work.iter().map(|d| Line::red("work", d)));
+    out.extend(work.iter().map(|d| {
+        let latest = &data["self_healing"]["failed_turns"]["latest_started_ms"];
+        // The latest failure is the news; its age, and older ones leaving the window, aren't.
+        let problem = (d["code"] == "turn_failed_recently" && latest.is_u64())
+            .then(|| format!("turn failed at {latest}"));
+        Line {
+            problem,
+            ..Line::red("work", d)
+        }
+    }));
 
     let is_other = |d: &&Value| {
         let code = text(&d["code"]);
@@ -412,6 +426,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
             says: format!("failing check(s): {}", failing.join(", ")),
             fix: Some("run `ouro-v2 doctor --json` and repair what its diagnostics name".into()),
             actor: Some("agent-runnable".into()),
+            ..Line::default()
         });
     }
     let build = &data["build"];
@@ -422,6 +437,8 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
             says: text(&build["says"]),
             fix: build["fix"].as_str().map(str::to_string),
             actor: build["actor"].as_str().map(str::to_string),
+            // Main moving on changes the commit counts, not what is wrong.
+            problem: build["fix"].as_str().map(crate::doctor_tell::steady),
         });
     }
     out
