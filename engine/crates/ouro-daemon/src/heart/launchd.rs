@@ -189,6 +189,7 @@ pub fn senses(run: Runner<'_>, agents_dir: &Path, bundle: &Path) -> Vec<(String,
 pub fn daemons(run: Runner<'_>, bundle: &Path, described: Option<u32>) -> Vec<(String, String)> {
     let listed = run("ps", &["-axww", "-o", "pid=,comm="]).unwrap_or_default();
     let programs = listed.lines().filter_map(|l| l.trim().split_once(' '));
+    let real = |path: &Path| std::fs::canonicalize(path).ok();
     let daemon = |(pid, program): (&str, &str)| {
         let program = program.trim();
         // A shell whose own command line mentions `ouro-v2 up` is another program.
@@ -202,21 +203,17 @@ pub fn daemons(run: Runner<'_>, bundle: &Path, described: Option<u32>) -> Vec<(S
         if !(args.is_empty() || args.starts_with(' ')) || args.contains(" --check") {
             return None;
         }
-        // `ps` joins the arguments with spaces, which a path may hold, so a value ends at the
+        // `ps` joins the arguments with spaces, which a path may hold, so the path ends at the
         // next flag.
-        let value = |flag: &str| {
-            let (_, rest) = args.split_once(flag)?;
-            Some(rest.split(" --").next()?.trim())
-        };
-        let described = described.is_some_and(|known| known.to_string() == pid);
-        let ours = match (value(" --bundle "), value(" --agent ")) {
-            (Some(path), _) if Path::new(path).is_absolute() => Path::new(path) == bundle,
-            (None, Some(agent)) => {
-                let folder = format!("{agent}.ouro");
-                bundle.ends_with(Path::new("AgentBundles").join(&folder))
-                    || (described && bundle.ends_with(folder))
+        let named = args.split_once(" --bundle ").map(|(_, rest)| {
+            let path = rest.split_once(" --").map_or(rest, |(path, _)| path);
+            Path::new(path.trim())
+        });
+        let ours = match named {
+            Some(path) if path.is_absolute() => {
+                path == bundle || real(path).is_some_and(|path| Some(path) == real(bundle))
             }
-            _ => described,
+            _ => described.is_some_and(|known| known.to_string() == pid),
         };
         ours.then(|| (pid.to_string(), command.to_string()))
     };
@@ -406,7 +403,6 @@ mod tests {
         let ours = [
             "/x y/ouro-v2 up --foreground --bundle /h/AgentBundles/me.ouro/ --lane inner",
             "ouro-v2 up --bundle /h/AgentBundles/me.ouro",
-            "ouro-v2 up --foreground --agent me",
         ];
         let described = "ouro-v2 up --bundle ../me.ouro";
         let others = [
@@ -417,7 +413,6 @@ mod tests {
             "ouro-v2 up --bundle /h/AgentBundles/me.ouro --check",
             "ouro-v2 up --bundle /h/AgentBundles/me.ouro copy.ouro",
             "ouro-v2 up --bundle /h/AgentBundles/me.ouro.old --lane inner",
-            "ouro-v2 up --agent you",
             "ouro-v2 up",
         ];
         let all: Vec<&str> = [&ours[..], &[described], &others[..]].concat();
@@ -441,14 +436,29 @@ mod tests {
         };
         assert_eq!(found(None), ours);
         assert_eq!(
-            found(Some(3)),
-            all[..4],
+            found(Some(2)),
+            all[..3],
             "`daemon.json` settles a relative path"
         );
         // A `daemon.json` left behind may name a pid that is another program's now.
-        for pid in 4..12 {
+        for pid in 3..10 {
             assert_eq!(found(Some(pid)), ours, "{}", all[pid as usize]);
         }
+    }
+
+    #[test]
+    fn a_daemon_started_through_a_link_to_the_bundle_is_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("link.ouro");
+        let bundle = dir.path().join("me.ouro");
+        std::fs::create_dir(&bundle).unwrap();
+        std::os::unix::fs::symlink(&bundle, &link).unwrap();
+        let run = |_: &str, args: &[&str]| match args[0] {
+            "-axww" => Ok("7 ouro-v2\n".to_string()),
+            _ => Ok(format!("ouro-v2 up --bundle {}\n", link.display())),
+        };
+        assert_eq!(daemons(&run, &bundle, None).len(), 1);
+        assert_eq!(daemons(&run, dir.path(), None).len(), 0);
     }
 
     #[test]
