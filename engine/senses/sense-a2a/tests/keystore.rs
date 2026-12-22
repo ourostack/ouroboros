@@ -1,6 +1,6 @@
 //! Signing-key custody (`#1692`): the OS keychain through a scripted `security` and
-//! `secret-tool`, the `--plaintext-key-dir` fallback, moving v1's plaintext key file in, keeping
-//! key material out of every message, and narrowed delegation grants.
+//! `secret-tool`, the `--plaintext-key-dir` fallback, moving v1's plaintext key file in, and
+//! keeping key material out of every message.
 //!
 //! Nothing here touches this machine's real keychain: the keychain tests script the tool, and
 //! the binary tests stop before any key store is used. Every key is synthetic.
@@ -12,7 +12,6 @@ use sense_a2a::keystore::{
     A2AKeyStore, FileKeyStore, KeyCustody, KeyStoreError, KeychainKind, KeychainTool,
     MemoryKeyStore, OsKeychainKeyStore, ToolOutput, choose_store, load_or_mint_seed, open_identity,
 };
-use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::process::{Command, Stdio};
@@ -1028,6 +1027,7 @@ mod plaintext_files {
     use sense_a2a::keystore::{
         DEFAULT_IDENTITY_ID, KeyMove, SystemKeychainTool, move_key_file, v1_client_identity_file,
     };
+    use serde_json::{Value, json};
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
