@@ -242,6 +242,9 @@ pub struct VoiceHandler {
     calls: Mutex<HashMap<String, ActiveCallState>>,
     // Late turns can outlive their summaries. Keep only recent call IDs, never the audio.
     ended: Mutex<VecDeque<String>>,
+    /// Recent receipts. A repeated reply gets its own back instead of playing twice, so
+    /// `call_ended` means no attempt at that reply was ever spoken.
+    receipts: Mutex<VecDeque<DeliveryReceipt>>,
     summaries: Mutex<Vec<CallSummary>>,
 }
 
@@ -265,6 +268,7 @@ impl VoiceHandler {
             shutdown,
             calls: Mutex::new(HashMap::new()),
             ended: Mutex::new(VecDeque::new()),
+            receipts: Mutex::new(VecDeque::new()),
             summaries: Mutex::new(Vec::new()),
         }
     }
@@ -673,16 +677,28 @@ fn floor_refusal(decision: &FloorDecision) -> RpcError {
 impl SenseHandler for VoiceHandler {
     fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
         let response_id = format!("resp:{}", p.idempotency_key);
+        let mut receipts = lock(&self.receipts);
+        if let Some(r) = receipts
+            .iter()
+            .find(|r| r.external_message_id == response_id)
+        {
+            return Ok(r.clone());
+        }
         match self.speak_through_floor(
             &p.conversation_id,
             &response_id,
             &p.text,
             SpeakerRole::Assistant,
         )? {
-            Speech::Spoken => Ok(DeliveryReceipt {
-                external_message_id: response_id,
-                delivered_at: now_ms(),
-            }),
+            Speech::Spoken => {
+                let receipt = DeliveryReceipt {
+                    external_message_id: response_id,
+                    delivered_at: now_ms(),
+                };
+                receipts.push_front(receipt.clone());
+                receipts.truncate(512);
+                Ok(receipt)
+            }
             Speech::Held(decision) => Err(floor_refusal(&decision)),
         }
     }

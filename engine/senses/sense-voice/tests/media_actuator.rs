@@ -64,6 +64,16 @@ fn outbound(host: &MockHost, call_id: &str, key: &str, text: &str) -> OutboundPa
     }
 }
 
+/// The receipt for sending `reply` again.
+fn recv_repeat(host: &MockHost, reply: &OutboundParams, id: u64) -> Value {
+    let again = OutboundParams {
+        meta: host.meta(),
+        ..reply.clone()
+    };
+    assert!(host.push(method::OUTBOUND, &again, Some(id)));
+    recv_response(host, id, WAIT).unwrap()
+}
+
 fn action(host: &MockHost, request_id: &str, name: ActionName, args: Value) -> ActionRequest {
     ActionRequest {
         meta: host.meta(),
@@ -564,6 +574,7 @@ fn with_a_loopback_leg_caller_audio_reaches_the_model_and_barge_in_stops_playbac
     let playing = leg.playing("CA900");
     assert_eq!(playing.len(), 1);
     assert_eq!(playing[0].text, "Yes, on Sundays too.");
+    let first = recv_repeat(&host, &early, 90);
 
     // When the reply is done, a leg that fails to play the next one returns that failure, not
     // a receipt, and frees the floor so the retry plays.
@@ -642,6 +653,8 @@ fn with_a_loopback_leg_caller_audio_reaches_the_model_and_barge_in_stops_playbac
     assert_eq!(ended.code, code::TERMINAL);
     assert_eq!(ended.data.unwrap()["reason"], "call_ended");
     assert!(ended.message.contains("call ended"));
+    // One that did play keeps its receipt, so `call_ended` always means never spoken.
+    assert_eq!(recv_repeat(&host, &early, 91), first);
     assert_eq!(leg.events(), events);
 
     let unknown = outbound(&host, "never-registered", "other", "Hello?");

@@ -91,6 +91,10 @@ fn rig_and_turns() -> (Rig, Arc<Mutex<Vec<String>>>) {
 }
 
 fn connect_scripted(rig: &Rig, handler: Arc<Scripted>) -> SenseClient {
+    connect_as(rig, "chat", handler)
+}
+
+fn connect_as(rig: &Rig, sense: &str, handler: Arc<Scripted>) -> SenseClient {
     let h = rig.host.clone();
     let connector = move || -> std::io::Result<Connection> {
         let (plugin_end, host_end) = duplex();
@@ -99,10 +103,10 @@ fn connect_scripted(rig: &Rig, handler: Arc<Scripted>) -> SenseClient {
         Ok(plugin_end)
     };
     let caps = Capabilities {
-        streaming_edits: true,
+        streaming_edits: sense == "chat",
         ..Capabilities::default()
     };
-    let mut cfg = ClientConfig::new("chat", "tok-chat", caps);
+    let mut cfg = ClientConfig::new(sense, &format!("tok-{sense}"), caps);
     cfg.request_timeout = Duration::from_secs(3);
     let client = SenseClient::start(
         cfg,
@@ -284,6 +288,10 @@ fn when_nothing_gets_through_the_agent_is_told_on_its_next_turn_there() {
 
 /// Journals an answer as `attempted` at `at_ms`, as a send that timed out leaves it.
 fn stuck_answer(rig: &Rig, key: &str, at_ms: u64) {
+    stuck_on(rig, "chat-dm", key, at_ms);
+}
+
+fn stuck_on(rig: &Rig, transport: &str, key: &str, at_ms: u64) {
     use sha2::{Digest, Sha256};
     let payload = serde_json::to_value(OutboundParams {
         in_reply_to: None,
@@ -292,7 +300,7 @@ fn stuck_answer(rig: &Rig, key: &str, at_ms: u64) {
             seq: 1,
         },
         idempotency_key: key.into(),
-        transport: "chat-dm".into(),
+        transport: transport.into(),
         conversation_id: "c1".into(),
         thread_id: None,
         kind: OutboundKind::Message,
@@ -359,5 +367,95 @@ fn the_sweep_resends_a_recent_stuck_answer_and_gives_up_a_stale_one_telling_the_
     let text = turns.lock().unwrap()[0].clone();
     assert!(text.contains("too old to resend"), "{text}");
     assert!(text.ends_with("hi"), "{text}");
+    client.shutdown();
+}
+
+/// A host whose voice sense can be sent the same reply twice, as in production.
+fn call_rig() -> Rig {
+    rig_with(streaming_runner(Arc::default()), |c| {
+        c.senses[1].idempotent_outbound = true;
+    })
+}
+
+fn answer_on_call(rig: &Rig, client: &SenseClient, key: &str) -> ouro_arc::SideEffectRecord {
+    let msg = inbound("phone", "CA1", "+15550100", key, "Can you hear me?");
+    client.send_inbound(&msg).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let out = format!("out:voice:phone:{key}:1");
+    rig.store.get_side_effect(&out).unwrap().unwrap()
+}
+
+fn floor_held() -> RpcError {
+    RpcError::new(
+        code::RETRYABLE,
+        "voice floor held the reply: assistant_has_floor",
+    )
+}
+
+/// 2026-12-20: slugger's last reply on a call waited for the line in a 15 s gap between retries;
+/// the call was hung up in that gap, and the reply stayed "uncertain" though it never played.
+#[test]
+fn a_reply_held_on_a_call_plays_in_the_next_pause_or_is_settled_by_the_hangup() {
+    let rig = call_rig();
+    let sense = Scripted::new(|p, n| match (p.idempotency_key.contains(":pause:"), n) {
+        (true, 1..=2) | (false, 4..=5) => Err(floor_held()),
+        (true, _) => Ok(()),
+        (false, _) => Err(RpcError::call_ended()),
+    });
+    let client = connect_as(&rig, "voice", sense);
+
+    let played = answer_on_call(&rig, &client, "pause");
+    assert_eq!(played.status, SideEffectStatus::Receipt);
+    assert_eq!(played.attempts, 3);
+
+    let ended = answer_on_call(&rig, &client, "hangup");
+    assert_eq!(ended.status, SideEffectStatus::Cleared);
+    assert_eq!(ended.attempts, 3);
+    assert!(ended.receipt.is_none());
+    assert!(rig.host.take_alerts().is_empty(), "nobody left to tell");
+    client.shutdown();
+}
+
+#[test]
+fn a_reply_settled_while_it_waited_for_the_line_is_not_reported_lost() {
+    let rig = call_rig();
+    let store = rig.store.clone();
+    let sense = Scripted::new(move |p, _| {
+        let receipt = serde_json::json!({"external_message_id": "ext-1"});
+        store
+            .record_receipt(&p.idempotency_key, &receipt, 1)
+            .unwrap();
+        Err(floor_held())
+    });
+    let client = connect_as(&rig, "voice", sense);
+    let row = answer_on_call(&rig, &client, "settled");
+    assert_eq!(row.status, SideEffectStatus::Receipt);
+    assert!(rig.host.take_alerts().is_empty());
+    client.shutdown();
+}
+
+/// Voice knows what became of a reply, however many times it was held before the link dropped.
+#[test]
+fn a_held_reply_is_offered_to_voice_again_on_reconnect() {
+    let rig = call_rig();
+    let now = now_ms();
+    for key in ["out:voice:phone:live:1", "out:voice:phone:ended:1"] {
+        stuck_on(&rig, "phone", key, now);
+        for _ in 0..4 {
+            rig.store.retry_with_same_key(key, now).unwrap();
+        }
+    }
+    let sense = Scripted::new(|p, _| match p.idempotency_key.contains(":live:") {
+        true => Ok(()),
+        false => Err(RpcError::call_ended()),
+    });
+    let client = connect_as(&rig, "voice", sense);
+    let status = |name: &str| {
+        let key = format!("out:voice:phone:{name}:1");
+        rig.store.get_side_effect(&key).unwrap().unwrap().status
+    };
+    wait_for("both replies settled", || {
+        status("live") == SideEffectStatus::Receipt && status("ended") == SideEffectStatus::Cleared
+    });
     client.shutdown();
 }

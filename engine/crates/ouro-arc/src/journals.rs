@@ -839,26 +839,15 @@ impl ArcStore {
         })
     }
 
-    /// The target permanently refused this attempt before doing anything. Finish the
-    /// reply's turn in the same transaction so recovery cannot replay it after a crash.
-    /// A refusal on a retry cannot settle whether an earlier attempt landed.
-    pub fn record_refusal(
-        &self,
-        key: &str,
-        turn_key: Option<&str>,
-        now_ms: u64,
-    ) -> Result<SideEffectStatus> {
+    /// The target, which knows this key, says no attempt at it ever happened or will. Finish
+    /// the reply's turn in the same transaction so recovery cannot replay it after a crash.
+    pub fn record_refusal(&self, key: &str, turn_key: Option<&str>, now_ms: u64) -> Result<()> {
         self.transaction(|tx| {
             let rec = require_side_effect(tx, key)?;
             if rec.status != SideEffectStatus::Attempted {
                 return Err(not_allowed(key, &rec, "only an attempt can be refused"));
             }
-            let (status, name) = if rec.attempts == 1 {
-                (SideEffectStatus::Cleared, "side_effect.cleared")
-            } else {
-                (SideEffectStatus::Unknown, "side_effect.unknown")
-            };
-            set_side_effect(tx, key, status, None, now_ms)?;
+            set_side_effect(tx, key, SideEffectStatus::Cleared, None, now_ms)?;
             let mark = |name: String| -> Result<()> {
                 tx.conn().execute(
                     "INSERT OR REPLACE INTO control_flags (name, value, changed_at_ms) VALUES (?1, 1, ?2)",
@@ -878,8 +867,7 @@ impl ArcStore {
                     set_turn(tx, inbound, TurnStatus::Completed, turn.attempts, None, None)?;
                 }
             }
-            flight(tx, now_ms, name, &rec)?;
-            Ok(status)
+            flight(tx, now_ms, "side_effect.cleared", &rec)
         })
     }
 
