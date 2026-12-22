@@ -379,8 +379,7 @@ fn sync_line(sync: &Value) -> Line {
 /// and whether the agent outlives the loss of a machine ([`ouro_daemon::heart::copies::health`]).
 /// A silent copy is no fault while two others are alive on two machines, since they do its work.
 /// It is red when fewer than two copies are alive (sync off counts as one), when nothing shows
-/// the live ones run on two machines, or when this one can't tell the others what it does. Green
-/// with one copy only when `agent.json` says so (`"copies": false`).
+/// the live ones run on two machines, or when this one can't tell the others what it does.
 fn copies_line(copies: &Value) -> Line {
     use ouro_daemon::heart::copies as of;
     let empty = Vec::new();
@@ -429,13 +428,11 @@ fn copies_line(copies: &Value) -> Line {
     let health = of::health(copies);
     let add = "add a copy on another machine: clone the bundle there, update `ouro`, unlock the agent's vault and run `ouro-v2 up` (the engine README's \"One agent on several machines\")";
     let Some(problem) = health.problem else {
-        let says = if health.alone {
-            "one copy on purpose: agent.json has `\"copies\": false`, so if this machine goes down, the agent goes dark".to_string()
-        } else {
-            let (live, hosts) = (health.live.len(), health.hosts.len());
-            format!("{says}; {live} live copies, on {hosts} machines")
-        };
-        return Line::green("copies", says);
+        let (live, hosts) = (health.live.len(), health.hosts.len());
+        return Line::green(
+            "copies",
+            format!("{says}; {live} live copies, on {hosts} machines"),
+        );
     };
     let unseen = "The copies can't all see what the others do, so work may be done twice";
     let (says, fix, actor) = match (problem, health.off.as_deref()) {
@@ -464,7 +461,7 @@ fn copies_line(copies: &Value) -> Line {
         ),
         (of::COPIES_TOO_FEW, Some(_)) => (
             "`sync` is off in agent.json, so this agent runs as one copy, on this machine. If it goes down, the agent goes dark".to_string(),
-            format!("turn on `sync` with a git remote and {add}; or, to run one copy on purpose, put `\"copies\": false` in agent.json"),
+            format!("turn on `sync` with a git remote and {add}"),
             "human-choice",
         ),
         (of::COPIES_TOO_FEW, None) => {
@@ -1196,7 +1193,7 @@ mod tests {
     }
 
     #[test]
-    fn one_copy_is_red_unless_agent_json_says_it_runs_alone_on_purpose() {
+    fn one_copy_is_red_however_it_comes_to_be_alone() {
         let line = copies_line(&json!({"off": "sync_off"}));
         assert!(!line.ok);
         assert_eq!(line.problem.as_deref(), Some("copies_too_few"));
@@ -1208,7 +1205,7 @@ mod tests {
         assert!(
             line.fix
                 .unwrap()
-                .ends_with("put `\"copies\": false` in agent.json")
+                .starts_with("turn on `sync` with a git remote")
         );
         let line = copies_line(&json!({"off": "no_remote"}));
         assert!(!line.ok);
@@ -1216,12 +1213,6 @@ mod tests {
         assert!(line.says.contains("no remote"));
         let line = copies_line(&json!({"off": "no_machine_id"}));
         assert!(!line.ok && line.says.contains("machine.json"));
-        let line = copies_line(&json!({"alone": true}));
-        assert!(line.ok);
-        assert!(
-            line.says
-                .starts_with("one copy on purpose: agent.json has `\"copies\": false`")
-        );
         let mut d = data();
         d["copies"] = json!({"off": "sync_off"});
         assert!(lines(&d).iter().any(|l| l.area == "copies" && !l.ok));

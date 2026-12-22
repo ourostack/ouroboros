@@ -14,6 +14,11 @@
 //! - **Slow**: the first copy takes longer than 3 minutes but keeps going, a tool call every
 //!   minute or two, each writing a note of its progress. The other must never take it over.
 //!
+//! Each write the habit asks for names a file of its own, so every run of the tool in the world
+//! leaves one: a repeat can't hide by writing over the first. Two controls prove the checks bite:
+//! a takeover that finishes past the bound fails, and two copies that can't read each other's
+//! notes, so both run the habit, fail for the repeat.
+//!
 //! This is a test of `ouro-sim`, not one of its library scenarios: it drives `ouro-daemon`, which
 //! the simulator's library may not depend on (`tools/check-dag.py`).
 
@@ -56,7 +61,8 @@ const DOCTOR_WINDOW: u64 = 5 * MINUTE;
 /// long the run itself takes, which is nothing here.
 const BOUND: u64 = 4 * MINUTE;
 const PROMPT: &str = "Take the pulse";
-const EFFECT: &str = "pulse-effect.txt";
+/// The start of each effect file's name; the rest is the count of writes asked for so far.
+const EFFECT: &str = "pulse-effect-";
 
 fn git(dir: &Path, args: &[&str]) -> Result<(), String> {
     let out = Command::new("git")
@@ -79,6 +85,18 @@ enum First {
     /// It makes `steps` tool calls, each writing a note of its progress, `every` ms apart, before
     /// it does the work.
     Slow { steps: u32, every: u64 },
+    /// It does the work at once, as the other does.
+    Plain,
+}
+
+/// A run made to fail, to show the checks would catch it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Control {
+    None,
+    /// The copy that takes over is slow to finish, past the bound.
+    LateFinish,
+    /// The copies have different keys, so neither reads the other and both run the habit.
+    Blind,
 }
 
 struct Shared {
@@ -87,6 +105,10 @@ struct Shared {
     leader: Mutex<Option<&'static str>>,
     /// Lets a call that waits end at once: the run is over.
     release: AtomicBool,
+    /// Writes asked for so far, in the whole world.
+    effects: AtomicU32,
+    /// Until when the copy that takes over holds back its write (0: it doesn't).
+    late_until: AtomicU64,
 }
 
 /// One copy's model. The habit asks it to write the effect file, then to answer.
@@ -156,10 +178,17 @@ impl ModelExecutor for Model {
                     }
                     work = steps;
                 }
+                First::Plain => {}
             }
         }
         if step == work {
-            let effect = json!({"path": EFFECT, "content": format!("run by {}", self.label)});
+            let late = self.shared.late_until.load(SeqCst);
+            if late > 0 && !self.leads.load(SeqCst) {
+                self.park_until(late);
+            }
+            let n = self.shared.effects.fetch_add(1, SeqCst) + 1;
+            let effect = json!({"path": format!("{EFFECT}{n}.txt"),
+                "content": format!("run {n} by {}", self.label)});
             return Ok(Self::call("write_file", effect, step));
         }
         SyntheticModel.complete(request, cancel)
@@ -228,7 +257,7 @@ impl Drop for World {
 }
 
 impl World {
-    fn new(seed: u64, first: First) -> Result<Self, String> {
+    fn new(seed: u64, first: First, blind: bool) -> Result<Self, String> {
         let world = Self {
             seed,
             dir: tempfile::tempdir().map_err(|e| e.to_string())?,
@@ -237,13 +266,15 @@ impl World {
                 first,
                 leader: Mutex::default(),
                 release: AtomicBool::new(false),
+                effects: AtomicU32::new(0),
+                late_until: AtomicU64::new(0),
             }),
         };
         let remote = world.dir.path().join("remote.git");
         std::fs::create_dir(&remote).map_err(|e| e.to_string())?;
         git(&remote, &["init", "-q", "--bare"])?;
-        for label in ["a", "b"] {
-            world.bundle(label)?;
+        for (label, key) in [("a", "A"), ("b", if blind { "B" } else { "A" })] {
+            world.bundle(label, key)?;
         }
         Ok(world)
     }
@@ -254,7 +285,7 @@ impl World {
 
     /// One machine's clone of the bundle: an hourly habit that has never run, `sync` on, and the
     /// key the copies share already in place.
-    fn bundle(&self, label: &str) -> Result<(), String> {
+    fn bundle(&self, label: &str, key: &str) -> Result<(), String> {
         let root = self.root(label);
         let write = |rel: &str, text: &str| {
             let path = root.join(rel);
@@ -276,7 +307,8 @@ impl World {
             "habits/pulse.md",
             &format!("---\ntitle: Pulse\ninterval: 1h\nstatus: active\n---\n{PROMPT}.\n"),
         )?;
-        write("state/copies.key", &format!("{}=", "A".repeat(43)))?;
+        // 32 bytes, in base64 whose last character leaves no stray bits.
+        write("state/copies.key", &format!("{}A=", key.repeat(42)))?;
         git(&root, &["init", "-q"])?;
         let remote = self.dir.path().join("remote.git");
         git(
@@ -415,7 +447,7 @@ impl World {
                 let (path, name) = (entry.path(), entry.file_name());
                 if path.is_dir() && name != "state" && name != ".git" {
                     walk(&path, found);
-                } else if name == EFFECT {
+                } else if name.to_string_lossy().starts_with(EFFECT) {
                     found.push(std::fs::read_to_string(&path).unwrap_or_default());
                 }
             }
@@ -456,19 +488,42 @@ fn check_both_live(w: &World, view: &Twin, same_host: bool, now: u64) -> Result<
     Ok(())
 }
 
+/// The world holds one effect, the first write `by` asked for, and no other.
+fn one_effect(w: &World, by: &str) -> Result<(), String> {
+    let effects = w.effects();
+    if effects == [format!("run 1 by {by}")] {
+        return Ok(());
+    }
+    Err(w.fail(format!(
+        "the tool ran {} time(s) in the world, where it should have run once, for {by}: \
+         {effects:?}",
+        effects.len()
+    )))
+}
+
 pub fn run(seed: u64) -> Result<Proof, String> {
+    run_with(seed, Control::None)
+}
+
+pub fn run_with(seed: u64, control: Control) -> Result<Proof, String> {
     let mut rng = SimRng::from_seed(SimRng::derive_seed(seed, "host_lost"));
-    let lost = seed % 2 == 1;
+    let lost = match control {
+        Control::None => seed % 2 == 1,
+        Control::LateFinish => true,
+        Control::Blind => false,
+    };
     let same_host = (seed / 2) % 2 == 1;
     let first = if lost {
         First::Lost
+    } else if control == Control::Blind {
+        First::Plain
     } else {
         // Each call well inside the 3 minutes, all of them together well past it.
         let every = rng.gen_range_u64(8, 25) * STEP;
         let steps = (SILENT + MINUTE).div_ceil(every) as u32 + rng.gen_range(0, 3) as u32;
         First::Slow { steps, every }
     };
-    let w = World::new(seed, first)?;
+    let w = World::new(seed, first, control == Control::Blind)?;
     let (host_a, host_b) = if same_host {
         ("host-1", "host-1")
     } else {
@@ -483,6 +538,18 @@ pub fn run(seed: u64) -> Result<Proof, String> {
         same_host,
         ..Proof::default()
     };
+
+    if control == Control::Blind {
+        // Neither reads the other's note, so each runs the habit as if it were alone.
+        while a.finished_ms.is_none() || b.finished_ms.is_none() {
+            if w.clock.now_ms() > T0 + 15 * MINUTE {
+                return Err(w.fail("copies that can't read each other didn't both run it"));
+            }
+            w.step(&mut [&mut a, &mut b])?;
+        }
+        one_effect(&w, "a")?;
+        return Ok(proof);
+    }
 
     // Until one of them takes the habit up.
     while w.shared.leader.lock().unwrap().is_none() {
@@ -517,14 +584,14 @@ pub fn run(seed: u64) -> Result<Proof, String> {
             return Err(w.fail(format!("the slow run took {took} ms, inside the 3 minutes")));
         }
         w.pass(3 * MINUTE, &mut [&mut *first, &mut *other])?;
-        let effects = w.effects();
-        if !other.turns().is_empty() || effects != [format!("run by {}", first.label)] {
+        if !other.turns().is_empty() {
             return Err(w.fail(format!(
                 "a copy making progress for {took} ms was taken over: the other began runs at \
-                 {:?}, and the effects are {effects:?}",
+                 {:?}",
                 other.turns()
             )));
         }
+        one_effect(&w, first.label)?;
         return Ok(proof);
     }
 
@@ -535,6 +602,11 @@ pub fn run(seed: u64) -> Result<Proof, String> {
     )?;
     let lost_at = w.clock.now_ms();
     check_both_live(&w, other, same_host, lost_at)?;
+    if control == Control::LateFinish {
+        w.shared
+            .late_until
+            .store(lost_at + BOUND + 2 * STEP, SeqCst);
+    }
     while other.finished_ms.is_none() {
         if w.clock.now_ms() > lost_at + 10 * MINUTE {
             return Err(w.fail("the other copy never finished the run"));
@@ -557,17 +629,13 @@ pub fn run(seed: u64) -> Result<Proof, String> {
             finished - lost_at
         )));
     }
-    let effects = w.effects();
+    one_effect(&w, other.label)?;
     let latest = other.store.latest_habit_receipt("pulse").ok().flatten();
     let outcome = latest.map(|r| r.outcome).unwrap_or_default();
-    if effects != [format!("run by {}", other.label)]
-        || other.turns().len() != 1
-        || first.turns().len() != 1
-        || outcome != "completed"
-    {
+    if other.turns().len() != 1 || first.turns().len() != 1 || outcome != "completed" {
         return Err(w.fail(format!(
-            "after the takeover the effects are {effects:?}, the runs began at {:?} and {:?}, \
-             and the receipt says {outcome:?}",
+            "after the takeover the runs began at {:?} and {:?}, and the receipt says \
+             {outcome:?}",
             first.turns(),
             other.turns()
         )));
@@ -590,15 +658,14 @@ pub fn run(seed: u64) -> Result<Proof, String> {
     let mut back = w.start(first.label, &first.machine, &first.host)?;
     w.pass(5 * MINUTE, &mut [&mut back, &mut *other])?;
     check_both_live(&w, other, same_host, w.clock.now_ms())?;
-    let effects = w.effects();
-    if !back.turns().is_empty() || other.turns().len() != 1 || effects.len() != 1 {
+    if !back.turns().is_empty() || other.turns().len() != 1 {
         return Err(w.fail(format!(
-            "after the lost copy came back it began runs at {:?}, the other at {:?}, and the \
-             effects are {effects:?}",
+            "after the lost copy came back it began runs at {:?}, the other at {:?}",
             back.turns(),
             other.turns()
         )));
     }
+    one_effect(&w, other.label)?;
     // The call in flight on the lost machine ends with the world; nothing waits for it.
     first.tick = None;
     Ok(proof)

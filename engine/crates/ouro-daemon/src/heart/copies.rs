@@ -1168,18 +1168,9 @@ impl OtherCopies for Copies {
 }
 
 /// What doctor knows of the agent's copies: the list of them from their notes when its bundle
-/// syncs, `{"alone": true}` when `agent.json` says it runs as one copy on purpose
-/// (`"copies": false`), or `{"off": <why>}` when no other copy could hear of this one
-/// ([`Place::find`]). [`health`] judges it.
+/// syncs, or `{"off": <why>}` when no other copy could hear of this one ([`Place::find`]).
+/// [`health`] judges it.
 pub fn report(bundle: &Path, now: u64) -> Value {
-    let agent = std::fs::read_to_string(bundle.join("agent.json"));
-    let agent: Value = agent
-        .ok()
-        .and_then(|a| serde_json::from_str(&a).ok())
-        .unwrap_or_default();
-    if agent["copies"] == false {
-        return json!({"alone": true});
-    }
     match Place::find(bundle) {
         Ok(place) => report_at(&place, now),
         Err(why) => json!({"off": why}),
@@ -1243,24 +1234,16 @@ pub struct Health {
     /// Live copies that don't say which machine they run on: none counts as a machine of its
     /// own.
     pub unplaced: Vec<String>,
-    /// `agent.json` says the agent runs as one copy on purpose.
-    pub alone: bool,
     /// Why no other copy could hear of this one, when none could: [`SYNC_OFF`], [`NO_REMOTE`]
     /// or [`NO_MACHINE_ID`].
     pub off: Option<String>,
     /// What is wrong, the most pressing first: [`COPY_UNREADABLE`], [`COPY_NOT_HEARD`],
     /// [`COPIES_TOO_FEW`] or [`COPIES_ONE_MACHINE`]. `None` only for two live copies on two
-    /// machines that say so, or one alone on purpose.
+    /// machines that say so.
     pub problem: Option<&'static str>,
 }
 
 pub fn health(copies: &Value) -> Health {
-    if copies["alone"] == true {
-        return Health {
-            alone: true,
-            ..Health::default()
-        };
-    }
     if let Some(why) = copies["off"].as_str() {
         let problem = if why == SYNC_OFF {
             COPIES_TOO_FEW

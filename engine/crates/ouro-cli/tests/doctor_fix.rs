@@ -53,13 +53,11 @@ fn mode(path: &Path) -> u32 {
 }
 
 fn agent_json(name: &str) -> String {
-    // One copy on purpose: these bundles are about the repairs `--fix` makes.
     json!({
         "name": name,
         "outward": {"provider": "synthetic", "model": "m1"},
         "inner": {"provider": "synthetic", "model": "m1"},
         "senses": {"cli": {"enabled": true}},
-        "copies": false,
     })
     .to_string()
 }
@@ -118,6 +116,23 @@ fn dry_run(root: &Path) -> (i32, Value) {
         "--bundle",
         root.to_str().unwrap(),
     ])
+}
+
+/// What doctor says of these bundles, each an agent on one machine, whatever else it says: one
+/// finding, its copies, because `sync` is off, and nothing else red or in error.
+fn one_machine(exit: i32, v: &Value) {
+    assert_eq!(exit, EXIT_FINDINGS, "{v}");
+    assert_eq!(v["data"]["copies"], json!({"off": "sync_off"}), "{v}");
+    let diagnostics = v["data"]["diagnostics"].as_array().unwrap();
+    assert!(diagnostics.iter().all(|d| d["severity"] != "error"), "{v}");
+    if let Some(lines) = v["data"]["lines"].as_array() {
+        let red: Vec<&Value> = lines
+            .iter()
+            .filter(|l| l["ok"] == false)
+            .map(|l| &l["area"])
+            .collect();
+        assert_eq!(red, [&json!("copies")], "{v}");
+    }
 }
 
 fn diagnostics<'a>(report: &'a Value, code: &str) -> Vec<&'a Value> {
@@ -220,10 +235,8 @@ fn doctor_reports_what_fix_repairs_and_dry_run_plans_it_without_touching_disk() 
 
     // Plain doctor names every problem `--fix` repairs, with an agent-runnable repair.
     let (exit, report) = doctor(&root);
-    assert_eq!(
-        exit, EXIT_DONE,
-        "info and warnings are not failing checks: {report}"
-    );
+    // Info and warnings fail no check: the one finding is the copies.
+    one_machine(exit, &report);
     let missing = diagnostics(&report, "state_dir_missing");
     for path in ["state/media", "state/senses"] {
         let d = missing.iter().find(|d| mentions(d, path)).unwrap();
@@ -270,7 +283,7 @@ fn doctor_reports_what_fix_repairs_and_dry_run_plans_it_without_touching_disk() 
     // The dry run plans each repair, writes nothing, and says how to apply them.
     let before = snapshot(&root);
     let (exit, plan) = dry_run(&root);
-    assert_eq!(exit, EXIT_DONE, "{plan}");
+    one_machine(exit, &plan);
     assert_eq!(snapshot(&root), before, "--dry-run must not touch the disk");
     assert_eq!(plan["state"], "planned");
     assert_eq!(plan["action"], "doctor");
@@ -340,7 +353,7 @@ fn fix_makes_each_repair_and_doctor_then_reports_none_of_those_findings() {
     let db_before = std::fs::read(&db).unwrap();
 
     let (exit, done) = fix(&root);
-    assert_eq!(exit, EXIT_DONE, "{done}");
+    one_machine(exit, &done);
     assert_eq!(done["state"], "done");
     assert_eq!(done["postcondition"]["holds"], true, "{done}");
     let fixes = &done["data"]["fix"];
@@ -408,7 +421,7 @@ fn fix_makes_each_repair_and_doctor_then_reports_none_of_those_findings() {
         assert!(mentions(habits[0], "habits/README.md"), "{report}");
     }
     let (exit, after) = doctor(&root);
-    assert_eq!(exit, EXIT_DONE);
+    one_machine(exit, &after);
     assert_eq!(
         after["data"]["summary"]["warning"], 1,
         "only the README warning is left"
@@ -420,12 +433,12 @@ fn a_second_fix_writes_nothing_and_exits_zero() {
     let dir = tempfile::tempdir().unwrap();
     let root = untidy_bundle(dir.path());
     let (exit, first) = fix(&root);
-    assert_eq!(exit, EXIT_DONE, "{first}");
+    one_machine(exit, &first);
     assert!(first["data"]["fix"]["writes"].as_u64().unwrap() > 0);
 
     let settled = snapshot(&root);
     let (exit, second) = fix(&root);
-    assert_eq!(exit, EXIT_DONE, "{second}");
+    one_machine(exit, &second);
     assert_eq!(
         snapshot(&root),
         settled,
@@ -446,7 +459,7 @@ fn a_second_fix_writes_nothing_and_exits_zero() {
 
     // A dry run on the repaired bundle plans nothing either.
     let (exit, plan) = dry_run(&root);
-    assert_eq!(exit, EXIT_DONE);
+    one_machine(exit, &plan);
     assert!(entries(&plan, "planned").is_empty(), "{plan}");
     assert_eq!(snapshot(&root), settled);
 }
@@ -502,7 +515,7 @@ fn added_frontmatter_keeps_every_original_byte_and_reads_back_as_a_paused_habit(
     }
 
     let (exit, done) = fix(&root);
-    assert_eq!(exit, EXIT_DONE, "{done}");
+    one_machine(exit, &done);
     let bundle = Bundle::load(&root).unwrap();
     for (file, bytes, title, quoted) in cases {
         let path = format!("habits/{file}");
@@ -572,7 +585,7 @@ fn habit_files_fix_cannot_edit_without_guessing_are_left_byte_for_byte_and_named
     let target_before = snapshot(&root.join("elsewhere"));
 
     let (exit, done) = fix(&root);
-    assert_eq!(exit, EXIT_DONE, "{done}");
+    one_machine(exit, &done);
     assert_eq!(snapshot(&root.join("habits")), habits_before);
     assert_eq!(snapshot(&root.join("elsewhere")), target_before);
     assert!(
@@ -682,7 +695,7 @@ fn loose_state_folders_are_made_private_and_a_file_in_their_place_is_left_alone(
     assert_eq!(blocked[0]["severity"], "warning");
 
     let (exit, done) = fix(&root);
-    assert_eq!(exit, EXIT_DONE, "{done}");
+    one_machine(exit, &done);
     let media = entry(&done, "applied", "state/media");
     assert_eq!(media["action"], "chmod");
     assert_eq!(
@@ -731,7 +744,7 @@ fn a_state_folder_linked_from_elsewhere_is_never_followed() {
     assert!(mentions(broken[0], "state/senses"));
 
     let (exit, done) = fix(&root);
-    assert_eq!(exit, EXIT_DONE, "{done}");
+    one_machine(exit, &done);
     assert!(entries(&done, "applied").is_empty(), "{done}");
     assert_eq!(paths(&done, "skipped_manual"), ["state/senses"]);
     assert_eq!(
@@ -858,7 +871,13 @@ fn text_output_names_each_repair_and_what_is_left() {
 
     // Plain doctor points at `--fix` while there are repairs to make, and only then.
     let plain = call(&["doctor", "--bundle", b]);
-    assert_eq!(plain.exit, EXIT_DONE, "{}", plain.stderr);
+    assert_eq!(plain.exit, EXIT_FINDINGS, "{}", plain.stderr);
+    assert!(
+        plain.stdout.starts_with("untidy: 1 red\n")
+            && plain.stdout.contains("\n  copies  red    `sync` is off"),
+        "the one finding is the copies: {}",
+        plain.stdout
+    );
     assert!(
         plain.stdout.contains(&format!(
             "{repairs} safe repairs ready: `ouro-v2 doctor --fix --dry-run` lists them"
@@ -868,7 +887,7 @@ fn text_output_names_each_repair_and_what_is_left() {
     );
 
     let plan = call(&["doctor", "--fix", "--dry-run", "--bundle", b]);
-    assert_eq!(plan.exit, EXIT_DONE, "{}", plan.stderr);
+    assert_eq!(plan.exit, EXIT_FINDINGS, "{}", plan.stderr);
     assert!(plan.stderr.is_empty());
     let lines: Vec<&str> = plan.stdout.lines().collect();
     assert!(lines[0].starts_with("would make "), "{}", plan.stdout);
@@ -881,7 +900,7 @@ fn text_output_names_each_repair_and_what_is_left() {
     assert!(plan.stdout.contains("habits/README.md"), "{}", plan.stdout);
 
     let done = call(&["doctor", "--fix", "--bundle", b]);
-    assert_eq!(done.exit, EXIT_DONE, "{}", done.stderr);
+    assert_eq!(done.exit, EXIT_FINDINGS, "{}", done.stderr);
     assert!(done.stdout.starts_with("made "), "{}", done.stdout);
     assert!(
         done.stdout

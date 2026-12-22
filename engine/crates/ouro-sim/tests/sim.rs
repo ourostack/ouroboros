@@ -146,3 +146,13 @@ fn sim_host_lost_mid_run_is_finished_once_by_another_copy() {
         "both kinds ran"
     );
 }
+
+/// The host-lost checks bite: a takeover that finishes past the bound fails, and so does a run
+/// done twice, by two copies that can't read each other's notes.
+#[test]
+fn sim_host_lost_fails_a_late_finish_and_a_repeated_effect() {
+    let late = host_lost::run_with(1, host_lost::Control::LateFinish).unwrap_err();
+    assert!(late.contains("past the bound"), "{late}");
+    let repeat = host_lost::run_with(2, host_lost::Control::Blind).unwrap_err();
+    assert!(repeat.contains("the tool ran 2 time(s)"), "{repeat}");
+}

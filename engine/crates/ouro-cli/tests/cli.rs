@@ -15,7 +15,6 @@ fn write(root: &Path, rel: &str, text: &str) {
 
 fn bundle(dir: &Path, provider: &str) -> PathBuf {
     let root = dir.join("synthetic.ouro");
-    // One copy on purpose: a healthy agent on this one machine reads green.
     write(
         &root,
         "agent.json",
@@ -24,7 +23,6 @@ fn bundle(dir: &Path, provider: &str) -> PathBuf {
             "humanFacing": {"provider": provider, "model": "m1"},
             "agentFacing": {"provider": provider, "model": "m1"},
             "senses": {"cli": {"enabled": true}},
-            "copies": false,
         })
         .to_string(),
     );
@@ -155,8 +153,25 @@ fn status_doctor_inspect_and_migrate_work_against_a_synthetic_bundle() {
     assert_eq!(status["data"]["ready"], true);
     assert_eq!(status["data"]["state"]["db_present"], false);
 
+    // An agent on one machine: its one finding is its copies, since `sync` is off.
     let doctor = call(&["doctor", "--bundle", b, "--json"]);
-    assert_eq!(doctor.exit, EXIT_DONE);
+    assert_eq!(doctor.exit, EXIT_FINDINGS);
+    let lines = json_of(&doctor)["data"]["lines"].clone();
+    let red: Vec<&Value> = lines
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|l| l["ok"] == false)
+        .collect();
+    assert_eq!(red.len(), 1, "{lines}");
+    assert_eq!(red[0]["area"], "copies");
+    assert!(
+        red[0]["says"]
+            .as_str()
+            .unwrap()
+            .starts_with("`sync` is off"),
+        "{lines}"
+    );
 
     let inspect = json_of(&call(&["bundle", "inspect", "--bundle", b, "--json"]));
     assert_eq!(inspect["data"]["agent"], "synthetic");

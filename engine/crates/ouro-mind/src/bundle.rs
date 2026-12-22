@@ -465,7 +465,6 @@ const READ_KEYS: &[&str] = &[
     "vault",
     "desk",
     "desks",
-    "copies",
     "presence",
     "scheduler",
     "sync",
