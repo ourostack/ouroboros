@@ -23,23 +23,26 @@ use ouro_sense_sdk::telemetry::NullSink;
 use ouro_sense_sdk::transport::{Connection, Connector, duplex};
 use ouro_sense_sdk::{
     Capabilities, ClientConfig, ContentBlock, DeliveryReceipt, InboundParams, OutboundParams,
-    RpcError, SenseClient, SenseHandler,
+    RpcError, SenseClient, SenseHandler, now_ms,
 };
 use sense_a2a::crypto::{
     A2AIdentity, BindingOptions, FriendsKind, SealedEnvelope, message_envelope, message_id,
-    seal_envelope_as,
+    message_send_request, seal_envelope_as,
 };
 use sense_a2a::server::verify_and_build_inbound;
-use sense_a2a::{MemorySeenLedger, SeenLedger};
-use sense_teams::Hub;
+use sense_a2a::{A2AConfig, A2ASense, MemorySeenLedger, PeerEndpoint, SeenLedger};
 use sense_teams::activity::Activity;
+use sense_teams::connector::ConversationRef;
 use sense_teams::inbound::build_inbound;
+use sense_teams::{BotApi, Hub, OutboundConfig, StaticToken, TeamsHandler};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::io::{BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use zeroize::Zeroizing;
@@ -1083,233 +1086,448 @@ fn every_old_cut_off_run_is_given_up_at_once_though_a_recent_one_waits() {
     assert_eq!(left, [(recent, w.clock.now_ms())]);
 }
 
-/// One message from the agent, as the one it reached saw it.
+/// A message from the agent as its receiver saw it.
 #[derive(Debug, Clone)]
 struct Reply {
-    /// The machine whose copy sent it.
-    by: &'static str,
-    /// The chat it landed in.
+    /// The machine whose copy wrote it, read from the words each copy's [`Model`] signs.
+    by: String,
+    /// The chat it landed in: the Teams conversation, or the A2A signer's DID.
     chat: String,
-    /// Who it came from, as far as its receiver can tell: the bot in Teams, the signer's DID
-    /// over A2A.
+    /// Who it came from as the receiver sees it: the account Teams shows, or the A2A signer.
     from: String,
+    /// When it arrived, by the copies' clock.
     at_ms: u64,
 }
 
-/// The machines that sent `replies`, in order.
-fn by(replies: &[Reply]) -> Vec<&'static str> {
-    replies.iter().map(|r| r.by).collect()
+/// The machine whose model wrote `text`.
+fn writer(text: &str) -> String {
+    let signed = text
+        .rsplit_once(" (")
+        .and_then(|(_, m)| m.strip_suffix(')'));
+    signed.unwrap_or("nobody").to_string()
 }
 
-/// The bot Teams shows every message from the agent under: each copy's sense-teams posts with
-/// the bot's app id.
+/// The machines that wrote `replies`, in order.
+fn by(replies: &[Reply]) -> Vec<&str> {
+    replies.iter().map(|r| r.by.as_str()).collect()
+}
+
+/// The account Bot Framework names as each Teams message's recipient: the agent's bot.
 const BOT: &str = "28:twin-bot";
 
-/// Where the peer reaches the agent.
+/// Where peers reach the agent.
 const ORIGIN: &str = "https://twin.example";
 
-/// A copy's sense-teams, as the person in the chat sees it: each message it posts shows up.
-struct Teams {
-    machine: &'static str,
-    chat: Arc<Mutex<Vec<Reply>>>,
-    clock: Arc<ManualClock>,
+/// Holds each delivery that reaches it until a second one is on its way too, and remembers
+/// whether two ever were: proof that two copies were answering at the same moment, not just in
+/// the same stretch of the copies' clock. Off until a test turns it on.
+#[derive(Default)]
+struct Overlap {
+    on: AtomicBool,
+    waiting: Mutex<usize>,
+    both: Condvar,
+    met: AtomicBool,
 }
 
-impl SenseHandler for Teams {
-    fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
-        let at_ms = self.clock.now_ms();
-        self.chat.lock().unwrap().push(Reply {
-            by: self.machine,
-            chat: p.conversation_id,
-            from: BOT.into(),
-            at_ms,
-        });
-        Ok(DeliveryReceipt {
-            external_message_id: p.idempotency_key,
-            delivered_at: at_ms,
-        })
+impl Overlap {
+    fn hold(&self) {
+        if !self.on.load(SeqCst) {
+            return;
+        }
+        let mut waiting = self.waiting.lock().unwrap();
+        *waiting += 1;
+        if *waiting >= 2 {
+            self.met.store(true, SeqCst);
+        }
+        self.both.notify_all();
+        let alone = |n: &mut usize| *n < 2 && !self.met.load(SeqCst);
+        // 10 s: 3016 worker 12-22, far longer than two synthetic answers take; guess, not measured
+        let (mut waiting, _) = (self.both)
+            .wait_timeout_while(waiting, Duration::from_secs(10), alone)
+            .unwrap();
+        *waiting -= 1;
     }
 }
 
-/// The agent's peer over A2A. It opens each answer as sense-a2a's server does, and refuses one
-/// it has taken before.
+/// A loopback HTTP server that answers each request with the JSON `answer` makes of its method,
+/// path and JSON body, one thread per connection.
+struct Loopback {
+    url: String,
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+}
+
+type Answer = Arc<dyn Fn(&str, &str, Value) -> Value + Send + Sync>;
+
+fn serve(answer: Answer) -> Loopback {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = Arc::clone(&stop);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            if stopped.load(SeqCst) {
+                return;
+            }
+            if let Ok(stream) = stream {
+                let answer = Arc::clone(&answer);
+                std::thread::spawn(move || exchange(stream, answer.as_ref()));
+            }
+        }
+    });
+    Loopback {
+        url: format!("http://{addr}"),
+        addr,
+        stop,
+    }
+}
+
+/// Reads one request from `stream` and writes back what `answer` makes of it.
+fn exchange(stream: TcpStream, answer: &(dyn Fn(&str, &str, Value) -> Value + Send + Sync)) {
+    use std::io::BufRead as _;
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    if reader.read_line(&mut line).is_err() {
+        return;
+    }
+    let mut words = line.split_whitespace();
+    let (method, path) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+    let mut length = 0;
+    loop {
+        let mut header = String::new();
+        if reader.read_line(&mut header).is_err() || header.trim().is_empty() {
+            break;
+        }
+        if let Some((name, value)) = header.split_once(':')
+            && name.trim().eq_ignore_ascii_case("content-length")
+        {
+            length = value.trim().parse().unwrap_or(0);
+        }
+    }
+    let mut body = vec![0; length];
+    if reader.read_exact(&mut body).is_err() {
+        return;
+    }
+    let asked = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let said = answer(method, path, asked).to_string();
+    let mut stream = reader.into_inner();
+    let _ = write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{said}",
+        said.len()
+    );
+}
+
+impl Drop for Loopback {
+    fn drop(&mut self) {
+        self.stop.store(true, SeqCst);
+        let _ = TcpStream::connect(self.addr);
+    }
+}
+
+/// `s` with each `%XX` sense-teams wrote into a URL turned back into its byte.
+fn unescape(s: &str) -> String {
+    let mut out = Vec::new();
+    let mut rest = s.as_bytes();
+    while let Some((&b, tail)) = rest.split_first() {
+        let hex = tail.get(..2).and_then(|h| std::str::from_utf8(h).ok());
+        match (b, hex.and_then(|h| u8::from_str_radix(h, 16).ok())) {
+            (b'%', Some(byte)) => {
+                out.push(byte);
+                rest = &tail[2..];
+            }
+            _ => {
+                out.push(b);
+                rest = tail;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Bot Framework's connector, on a loopback port, as the person in the chat sees it: each
+/// message activity posted to it is a new message in the chat, and a put edits one. Typing
+/// shows no message.
+struct BotService {
+    server: Loopback,
+    /// Each message with the id the connector gave it.
+    chat: Arc<Mutex<Vec<(String, Reply)>>>,
+}
+
+impl BotService {
+    fn start(clock: Arc<ManualClock>, overlap: Arc<Overlap>) -> Self {
+        let chat: Arc<Mutex<Vec<(String, Reply)>>> = Arc::default();
+        let kept = Arc::clone(&chat);
+        let server = serve(Arc::new(
+            move |method: &str, path: &str, activity: Value| {
+                let conversation = path.strip_prefix("/v3/conversations/");
+                let Some((conversation, tail)) =
+                    conversation.and_then(|c| c.split_once("/activities"))
+                else {
+                    return json!({});
+                };
+                let text = activity["text"].as_str().unwrap_or_default();
+                if method == "PUT" {
+                    let edited = unescape(tail.trim_start_matches('/'));
+                    for known in kept.lock().unwrap().iter_mut().filter(|k| k.0 == edited) {
+                        known.1.by = writer(text);
+                    }
+                    return json!({"id": edited});
+                }
+                if activity["type"] != "message" {
+                    return json!({"id": "typing"});
+                }
+                overlap.hold();
+                let mut kept = kept.lock().unwrap();
+                let id = format!("m{}", kept.len() + 1);
+                let reply = Reply {
+                    by: writer(text),
+                    chat: unescape(conversation),
+                    from: activity["from"]["id"].as_str().unwrap_or_default().into(),
+                    at_ms: clock.now_ms(),
+                };
+                kept.push((id.clone(), reply));
+                json!({"id": id})
+            },
+        ));
+        Self { server, chat }
+    }
+}
+
+/// The text in a message.
+fn text_of(message: &InboundParams) -> String {
+    let texts = message.content_blocks.iter().filter_map(|b| match b {
+        ContentBlock::Text { text, .. } => Some(text.as_str()),
+        _ => None,
+    });
+    texts.collect()
+}
+
+/// The agent's peer over A2A, on a loopback port. It opens each answer posted to it as
+/// sense-a2a's server does, with its own key and ledger, and takes each message once.
 struct Peer {
     key: A2AIdentity,
-    seen: MemorySeenLedger,
-    took: Mutex<Vec<Reply>>,
-    /// Who sent each answer it refused, and why.
-    refused: Mutex<Vec<(&'static str, &'static str)>>,
+    server: Loopback,
+    took: Arc<Mutex<Vec<Reply>>>,
+    /// Why it refused each answer it refused.
+    refused: Arc<Mutex<Vec<String>>>,
 }
 
 impl Peer {
-    fn take(&self, by: &'static str, sealed: &SealedEnvelope, now: u64) {
-        let opts = BindingOptions::default();
-        match verify_and_build_inbound(sealed, &self.key, &self.seen, &opts, now, ORIGIN) {
-            Ok((answer, seen_key)) => {
-                self.seen.mark_seen(&seen_key, now);
-                self.took.lock().unwrap().push(Reply {
-                    by,
-                    chat: answer.conversation_id,
-                    from: answer.sender_external_id,
-                    at_ms: now,
-                });
+    fn start(key: A2AIdentity, clock: Arc<ManualClock>, overlap: Arc<Overlap>) -> Self {
+        let took: Arc<Mutex<Vec<Reply>>> = Arc::default();
+        let refused: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (me, kept, turned) = (key.clone(), Arc::clone(&took), Arc::clone(&refused));
+        let seen = MemorySeenLedger::default();
+        let server = serve(Arc::new(move |_: &str, _: &str, rpc: Value| {
+            let id = rpc["id"].clone();
+            let data = rpc["params"]["message"]["parts"][0]["data"].clone();
+            let Ok(sealed) = serde_json::from_value::<SealedEnvelope>(data) else {
+                let no = json!({"code": -32001, "message": "no sealed envelope"});
+                return json!({"jsonrpc": "2.0", "id": id, "error": no});
+            };
+            overlap.hold();
+            let (now, opts) = (now_ms(), BindingOptions::default());
+            match verify_and_build_inbound(&sealed, &me, &seen, &opts, now, "direct") {
+                Ok((answer, seen_key)) => {
+                    seen.mark_seen(&seen_key, now);
+                    let by = writer(&text_of(&answer));
+                    kept.lock().unwrap().push(Reply {
+                        by,
+                        chat: answer.conversation_id,
+                        from: answer.sender_external_id,
+                        at_ms: clock.now_ms(),
+                    });
+                    let taken = json!({"status": {"state": "TASK_STATE_SUBMITTED"}});
+                    json!({"jsonrpc": "2.0", "id": id, "result": taken})
+                }
+                Err((_, why)) => {
+                    turned.lock().unwrap().push(why.into());
+                    let no = json!({"code": -32001, "message": why});
+                    json!({"jsonrpc": "2.0", "id": id, "error": no})
+                }
             }
-            Err((_, why)) => self.refused.lock().unwrap().push((by, why)),
+        }));
+        Self {
+            key,
+            server,
+            took,
+            refused,
         }
     }
 }
 
-/// A copy's sense-a2a: it seals each answer with the key it holds, under the id sense-a2a gives
-/// it, and posts it to the peer.
-struct A2a {
-    machine: &'static str,
-    key: A2AIdentity,
-    peer: Arc<Peer>,
-    clock: Arc<ManualClock>,
+/// One copy's real sense-teams adapter and sense-a2a.
+struct Side {
+    hub: Arc<Hub>,
+    teams: SenseClient,
+    a2a: Option<A2ASense>,
 }
 
-impl SenseHandler for A2a {
-    fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
-        let now = self.clock.now_ms();
-        let to = &self.peer.key;
-        let id = message_id(&self.key.did, &to.did, &p.idempotency_key, &p.text);
-        let plain = message_envelope(&self.key.did, &p.text, now);
-        let kind = FriendsKind::Message;
-        let sealed = seal_envelope_as(&plain, kind, &self.key, &to.did, &to.x25519_public, &id)
-            .map_err(|e| RpcError::new(ouro_sense_sdk::code::INTERNAL_ERROR, e))?;
-        self.peer.take(self.machine, &sealed, now);
-        Ok(DeliveryReceipt {
-            external_message_id: format!("direct:{}", p.idempotency_key),
-            delivered_at: now,
-        })
+impl Drop for Side {
+    fn drop(&mut self) {
+        if let Some(a2a) = self.a2a.take() {
+            a2a.stop();
+        }
     }
 }
 
-/// Teams and A2A on each copy, with the person in Teams and the peer they reach.
+/// Each copy's sense-teams and sense-a2a, with the Teams service they post to and the peer they
+/// answer. Every copy holds the agent's A2A key.
 struct Reach {
-    /// What the person sees in Teams, every chat together.
-    teams: Arc<Mutex<Vec<Reply>>>,
-    peer: Arc<Peer>,
-    /// The agent's A2A key, copied to every machine.
+    bots: BotService,
+    peer: Peer,
     agent: A2AIdentity,
-    /// Each machine's sense-teams and sense-a2a, and what that sense-a2a has taken: each keeps
-    /// its own ledger.
-    senses: HashMap<&'static str, (SenseClient, SenseClient, MemorySeenLedger)>,
+    overlap: Arc<Overlap>,
+    sides: HashMap<&'static str, Side>,
 }
 
 impl World {
-    /// Teams and A2A on each of `copies`, every one holding the agent's A2A key.
+    /// Teams and A2A on each of `copies`.
     fn reach(&self, copies: &[&Copy]) -> Reach {
+        let overlap = Arc::new(Overlap::default());
+        let bots = BotService::start(self.clock.clone(), Arc::clone(&overlap));
+        let peer_key = A2AIdentity::from_seed(Zeroizing::new([9; 32]));
+        let peer = Peer::start(peer_key, self.clock.clone(), Arc::clone(&overlap));
         let agent = A2AIdentity::from_seed(Zeroizing::new([7; 32]));
-        let peer = Arc::new(Peer {
-            key: A2AIdentity::from_seed(Zeroizing::new([9; 32])),
-            seen: MemorySeenLedger::default(),
-            took: Mutex::default(),
-            refused: Mutex::default(),
-        });
-        let teams: Arc<Mutex<Vec<Reply>>> = Arc::default();
-        let mut senses = HashMap::new();
+        let mut sides = HashMap::new();
         for copy in copies {
-            let posts = Teams {
-                machine: copy.machine,
-                chat: Arc::clone(&teams),
-                clock: self.clock.clone(),
-            };
-            let seals = A2a {
-                machine: copy.machine,
-                key: agent.clone(),
-                peer: Arc::clone(&peer),
-                clock: self.clock.clone(),
-            };
-            let both = (
-                self.connect(copy, "teams", Arc::new(posts)),
-                self.connect(copy, "a2a", Arc::new(seals)),
-                MemorySeenLedger::default(),
+            let hub = Arc::new(Hub::new());
+            let api = BotApi::new(Arc::new(StaticToken("bot-token".into())), true);
+            let adapter = TeamsHandler::new(
+                Arc::clone(&hub),
+                Arc::new(api),
+                OutboundConfig::default(),
+                Arc::new(NullSink),
+                Arc::new(sense_teams::ShutdownSignal::default()),
             );
-            senses.insert(copy.machine, both);
+            let teams = self.connect(copy, sense_teams::capabilities(), Arc::new(adapter));
+            let mut cfg = A2AConfig::new("twin", "127.0.0.1:0", ORIGIN);
+            let contact = PeerEndpoint {
+                peer_did: peer.key.did.clone(),
+                direct_url: Some(peer.server.url.clone()),
+                relay_handle: None,
+                relay_send_credential: None,
+            };
+            cfg.peers.insert(peer.key.did.clone(), contact);
+            let (_, token) = ensure_sense_token(&self.root(copy.machine), "a2a").unwrap();
+            let seen: Arc<dyn SeenLedger> = Arc::new(MemorySeenLedger::default());
+            let host = Arc::new(Wire(copy.host.clone()));
+            let started = A2ASense::start(
+                cfg,
+                &token,
+                agent.clone(),
+                seen,
+                None,
+                host,
+                Arc::new(NullSink),
+            );
+            let a2a = started.unwrap();
+            assert!(a2a.client().wait_connected(Duration::from_secs(30)));
+            let side = Side {
+                hub,
+                teams,
+                a2a: Some(a2a),
+            };
+            sides.insert(copy.machine, side);
         }
         Reach {
-            teams,
+            bots,
             peer,
             agent,
-            senses,
+            overlap,
+            sides,
         }
     }
 
-    /// Connects `copy`'s sense `id`, run by `handler`.
-    fn connect(&self, copy: &Copy, id: &str, handler: Arc<dyn SenseHandler>) -> SenseClient {
-        let (_, token) = ensure_sense_token(&self.root(copy.machine), id).unwrap();
+    /// Connects `copy`'s sense-teams, run by `handler`.
+    fn connect(
+        &self,
+        copy: &Copy,
+        capabilities: Capabilities,
+        handler: Arc<dyn SenseHandler>,
+    ) -> SenseClient {
+        let (_, token) = ensure_sense_token(&self.root(copy.machine), "teams").unwrap();
         let sense = SenseClient::start(
-            ClientConfig::new(id, &token, Capabilities::default()),
+            ClientConfig::new("teams", &token, capabilities),
             Arc::new(Wire(copy.host.clone())),
             handler,
             Arc::new(NullSink),
         );
-        assert!(sense.wait_connected(Duration::from_secs(30)), "{id}");
+        assert!(sense.wait_connected(Duration::from_secs(30)));
         sense
     }
 }
 
 impl Reach {
-    /// Has Bot Framework post `message` to `copy`'s sense-teams, and returns the id sense-teams
-    /// gives it.
+    /// Ari's message `id` in his own Teams chat with the agent, as Bot Framework posts it.
+    fn teams_message(&self, id: &str) -> Activity {
+        serde_json::from_value(json!({
+            "type": "message",
+            "id": id,
+            "serviceUrl": self.bots.server.url,
+            "from": {"id": "29:1-ari", "aadObjectId": "aad-ari", "name": "Ari"},
+            "recipient": {"id": BOT, "name": "twin"},
+            "conversation": {"id": format!("a:1-chat-{id}"), "conversationType": "personal"},
+            "text": format!("question {id}"),
+        }))
+        .unwrap()
+    }
+
+    /// Hands `message` to `copy`'s sense-teams as its webhook does once it has verified it,
+    /// and returns the id sense-teams gives it.
     fn teams_to(&self, copy: &Copy, message: &Activity, now: u64) -> String {
-        let inbound = build_inbound(message, &Hub::new(), now, vec![], vec![]).unwrap();
-        assert!(
-            self.senses[copy.machine]
-                .0
-                .send_inbound(&inbound)
-                .unwrap()
-                .accepted
-        );
+        let side = &self.sides[copy.machine];
+        let answer_at = ConversationRef {
+            service_url: message.service_url.clone(),
+            bot: message.recipient.clone(),
+            user: message.from.clone(),
+        };
+        let tenant = message.tenant_id();
+        let chat = &message.conversation.id;
+        side.hub.remember_verified(chat, answer_at, tenant).unwrap();
+        let inbound = build_inbound(message, &side.hub, now, vec![], vec![]).unwrap();
+        assert!(side.teams.send_inbound(&inbound).unwrap().accepted);
         inbound.idempotency_key
     }
 
-    /// Has the peer post `sealed` to `copy`'s sense-a2a, which opens it with the agent's key and
-    /// checks it against its own ledger, and returns the id it gives it.
-    fn a2a_to(&self, copy: &Copy, sealed: &SealedEnvelope, now: u64) -> String {
-        let (_, sense, seen) = &self.senses[copy.machine];
-        let opts = BindingOptions::default();
-        let opened = verify_and_build_inbound(sealed, &self.agent, seen, &opts, now, ORIGIN);
-        let (inbound, seen_key) = opened.unwrap();
-        seen.mark_seen(&seen_key, now);
-        assert!(sense.send_inbound(&inbound).unwrap().accepted);
-        inbound.idempotency_key
-    }
-
-    /// The peer's message `text`, sealed to the agent as its sense-a2a seals one.
-    fn peer_message(&self, text: &str, now: u64) -> SealedEnvelope {
+    /// The peer's message `text`, sealed to the agent now as the peer's sense-a2a seals one.
+    fn peer_message(&self, text: &str) -> SealedEnvelope {
         let (peer, to) = (&self.peer.key, &self.agent);
         let id = message_id(&peer.did, &to.did, text, text);
-        let plain = message_envelope(&peer.did, text, now);
+        let plain = message_envelope(&peer.did, text, now_ms());
         let kind = FriendsKind::Message;
         seal_envelope_as(&plain, kind, peer, &to.did, &to.x25519_public, &id).unwrap()
     }
 
-    /// What the person has seen in Teams.
-    fn teams(&self) -> Vec<Reply> {
-        self.teams.lock().unwrap().clone()
+    /// Has the peer post `sealed` to `copy`'s sense-a2a, and returns the id it answers with.
+    fn a2a_to(&self, copy: &Copy, sealed: &SealedEnvelope) -> String {
+        let sense = self.sides[copy.machine].a2a.as_ref().unwrap();
+        let url = format!("http://{}/", sense.local_addr().unwrap());
+        let rpc = message_send_request("1", "message/send", sealed, &self.agent.did);
+        let posted = ureq::post(&url)
+            .set("Content-Type", "application/json")
+            .send_string(&rpc.to_string());
+        let said: Value = serde_json::from_str(&posted.unwrap().into_string().unwrap()).unwrap();
+        said["result"]["id"].as_str().unwrap().to_string()
     }
 
-    /// The answers the peer took, and those it refused.
-    fn peer(&self) -> (Vec<Reply>, Vec<(&'static str, &'static str)>) {
+    /// What the person has seen in Teams.
+    fn teams(&self) -> Vec<Reply> {
+        let chat = self.bots.chat.lock().unwrap();
+        chat.iter().map(|(_, reply)| reply.clone()).collect()
+    }
+
+    /// The answers the peer took, and why it refused any others.
+    fn peer(&self) -> (Vec<Reply>, Vec<String>) {
         let took = self.peer.took.lock().unwrap().clone();
         (took, self.peer.refused.lock().unwrap().clone())
     }
-}
 
-/// Ari's message `id` in his own Teams chat with the agent, as Bot Framework posts it.
-fn teams_message(id: &str) -> Activity {
-    serde_json::from_value(json!({
-        "type": "message",
-        "id": id,
-        "serviceUrl": "https://smba.trafficmanager.net/amer/",
-        "from": {"id": "29:1-ari", "aadObjectId": "aad-ari", "name": "Ari"},
-        "recipient": {"id": BOT, "name": "twin"},
-        "conversation": {"id": format!("a:1-chat-{id}"), "conversationType": "personal"},
-        "text": format!("question {id}"),
-    }))
-    .unwrap()
+    /// Stops `machine`'s sense-teams and sense-a2a, as its machine going down would.
+    fn stop(&mut self, machine: &str) {
+        let _ = self.sides.remove(machine);
+    }
 }
 
 /// The turn `copy` ran for the message its sense gave the id `id`, if it ran one.
@@ -1322,19 +1540,19 @@ fn turn_for(copy: &Copy, id: &str) -> Option<String> {
 }
 
 /// Bot Framework posts each Teams message to the bot's one address, and a peer each A2A message
-/// to the one address it has for the agent, so each reaches one copy. That copy answers it once
-/// and at once, and nothing holds the other copy back: two copies answer two people at the same
-/// moment, so there is no one copy the agent answers from.
+/// to the one address it has for the agent, so each reaches one copy, which answers it once.
+/// Nothing holds the other copy back: the mini's Teams answer and the studio's A2A answer are
+/// both on their way at the same moment, so no one copy answers for the agent.
 #[test]
-fn each_teams_or_a2a_message_is_answered_once_where_it_arrived_and_both_copies_answer_at_once() {
+fn each_teams_or_a2a_message_is_answered_once_where_it_arrived_while_the_other_copy_answers() {
     let w = World::new();
     let (a, b) = (w.start("mini"), w.start("studio"));
     let reach = w.reach(&[&a, &b]);
     w.pass(3 * MINUTE, &[&a, &b]);
-    let now = w.clock.now_ms();
-    let sealed = reach.peer_message("question two", now);
-    let teams = reach.teams_to(&a, &teams_message("one"), now);
-    let a2a = reach.a2a_to(&b, &sealed, now);
+    reach.overlap.on.store(true, SeqCst);
+    let sealed = reach.peer_message("question two");
+    let teams = reach.teams_to(&a, &reach.teams_message("one"), w.clock.now_ms());
+    let a2a = reach.a2a_to(&b, &sealed);
     for copy in [&a, &b] {
         assert!(
             copy.host.wait_idle(Duration::from_secs(30)),
@@ -1342,16 +1560,24 @@ fn each_teams_or_a2a_message_is_answered_once_where_it_arrived_and_both_copies_a
             copy.machine
         );
     }
+    assert!(
+        reach.overlap.met.load(SeqCst),
+        "both answers were on their way at once"
+    );
     let (chat, (took, refused)) = (reach.teams(), reach.peer());
     assert_eq!(by(&chat), ["mini"]);
     assert_eq!(by(&took), ["studio"]);
+    // Teams shows the answer from the account it named as the message's recipient, and the peer
+    // takes it from the agent's DID.
     assert_eq!(
-        (chat[0].at_ms, took[0].at_ms),
-        (now, now),
-        "at the same moment"
+        (chat[0].chat.as_str(), chat[0].from.as_str()),
+        ("a:1-chat-one", BOT)
     );
-    assert_eq!(chat[0].chat, "a:1-chat-one");
-    assert_eq!((&took[0].from, refused.len()), (&reach.agent.did, 0));
+    assert_eq!(
+        (&took[0].from, &took[0].chat),
+        (&reach.agent.did, &reach.agent.did)
+    );
+    assert!(refused.is_empty(), "{refused:?}");
     // Each message keeps the id the platform gave it, and only the copy it reached ran it.
     assert_eq!(teams, "teams:a:1-chat-one:one");
     assert!(
@@ -1360,52 +1586,76 @@ fn each_teams_or_a2a_message_is_answered_once_where_it_arrived_and_both_copies_a
     );
     assert!(turn_for(&a, &teams).is_some() && turn_for(&b, &teams).is_none());
     assert!(turn_for(&b, &a2a).is_some() && turn_for(&a, &a2a).is_none());
-    // A copy that made an A2A key of its own is another agent to the peer, and can't read a
-    // message sealed to this one.
+    // A copy holding a key of its own is another agent to the peer, and can't open a message
+    // sealed to this one.
     let own = A2AIdentity::from_seed(Zeroizing::new([8; 32]));
-    let seen = MemorySeenLedger::default();
-    let opts = BindingOptions::default();
-    let opened = verify_and_build_inbound(&sealed, &own, &seen, &opts, now, ORIGIN);
+    let (seen, opts) = (MemorySeenLedger::default(), BindingOptions::default());
+    let opened = verify_and_build_inbound(&sealed, &own, &seen, &opts, now_ms(), "direct");
     assert_eq!(opened.err(), Some((401, "unseal_failed")));
 }
 
-/// The same Teams or A2A message reaches a second copy if a delivery is retried after the bot was
-/// pointed at another machine, or a peer tries it again at the agent's new address. The copies
-/// don't look in each other's notes for Teams or A2A messages, so the second copy answers it too,
-/// though the first copy's note says it was answered: the person and the peer each get two
-/// answers.
-#[test]
-fn a_teams_or_a2a_message_that_reaches_both_copies_is_answered_by_both() {
-    let w = World::new();
-    let (a, b) = (w.start("mini"), w.start("studio"));
-    let reach = w.reach(&[&a, &b]);
-    w.pass(3 * MINUTE, &[&a, &b]);
-    let now = w.clock.now_ms();
-    let (message, sealed) = (
-        teams_message("one"),
-        reach.peer_message("question two", now),
-    );
-    let teams = reach.teams_to(&a, &message, now);
-    let a2a = reach.a2a_to(&a, &sealed, now);
-    assert!(a.host.wait_idle(Duration::from_secs(30)));
-    w.pass(2 * MINUTE, &[&a, &b]);
-    for id in [&teams, &a2a] {
-        let turn = turn_for(&a, id).unwrap();
-        assert!(
-            b.copies.done(&turn),
-            "the studio read that the mini answered {id}"
-        );
-    }
+/// What the copies' notes say when a Teams or A2A message reaches the second copy.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Notes {
+    /// The first copy's note says it answered the message.
+    SayAnswered,
+    /// The git remote is out of reach, so no note gets through.
+    RemoteAway,
+    /// The first copy stopped before any note of the answer went out.
+    FirstStopped,
+}
 
-    let later = w.clock.now_ms();
-    assert_eq!(reach.teams_to(&b, &message, later), teams);
-    assert_eq!(reach.a2a_to(&b, &sealed, later), a2a);
-    assert!(b.host.wait_idle(Duration::from_secs(30)));
-    let (chat, (took, refused)) = (reach.teams(), reach.peer());
-    assert_eq!(by(&chat), ["mini", "studio"]);
-    assert_eq!(by(&took), ["mini", "studio"]);
-    assert!(took.iter().all(|r| r.from == reach.agent.did), "{took:?}");
-    assert!(refused.is_empty(), "{refused:?}");
+/// The same Teams or A2A message reaches a second copy if a delivery is retried after the bot
+/// was pointed at another machine, or a peer tries it again at the agent's new address. The
+/// copies never look for Teams or A2A messages in each other's notes, so the second copy
+/// answers it too, whatever the notes say: the person and the peer each get two answers.
+#[test]
+fn a_teams_or_a2a_message_that_reaches_both_copies_is_answered_by_both_whatever_the_notes_say() {
+    for notes in [Notes::SayAnswered, Notes::RemoteAway, Notes::FirstStopped] {
+        let w = World::new();
+        let (a, b) = (w.start("mini"), w.start("studio"));
+        let mut reach = w.reach(&[&a, &b]);
+        w.pass(3 * MINUTE, &[&a, &b]);
+        if notes == Notes::RemoteAway {
+            std::fs::rename(w.dir.path().join("remote.git"), w.dir.path().join("away")).unwrap();
+            w.pass(MINUTE, &[&a, &b]);
+        }
+        let (message, sealed) = (
+            reach.teams_message("one"),
+            reach.peer_message("question two"),
+        );
+        let teams = reach.teams_to(&a, &message, w.clock.now_ms());
+        let a2a = reach.a2a_to(&a, &sealed);
+        assert!(a.host.wait_idle(Duration::from_secs(30)), "{notes:?}");
+        assert_eq!(by(&reach.teams()), ["mini"], "{notes:?}");
+        assert_eq!(by(&reach.peer().0), ["mini"], "{notes:?}");
+        match notes {
+            Notes::SayAnswered => {
+                w.pass(2 * MINUTE, &[&a, &b]);
+                for id in [&teams, &a2a] {
+                    let turn = turn_for(&a, id).unwrap();
+                    assert!(
+                        b.copies.done(&turn),
+                        "the studio read that the mini answered {id}"
+                    );
+                }
+            }
+            Notes::RemoteAway => w.pass(2 * MINUTE, &[&a, &b]),
+            Notes::FirstStopped => {
+                reach.stop("mini");
+                drop(a);
+            }
+        }
+        assert_eq!(reach.teams_to(&b, &message, w.clock.now_ms()), teams);
+        assert_eq!(reach.a2a_to(&b, &sealed), a2a);
+        assert!(b.host.wait_idle(Duration::from_secs(30)), "{notes:?}");
+        let (chat, (took, refused)) = (reach.teams(), reach.peer());
+        assert_eq!(by(&chat), ["mini", "studio"], "{notes:?}");
+        assert_eq!(by(&took), ["mini", "studio"], "{notes:?}");
+        assert!(chat.iter().all(|r| r.from == BOT), "{chat:?}");
+        assert!(took.iter().all(|r| r.from == reach.agent.did), "{took:?}");
+        assert!(refused.is_empty(), "{notes:?}: {refused:?}");
+    }
 }
 
 /// Only the copy a Teams message reached knows of it. While that copy is stuck on the answer, no
@@ -1418,7 +1668,7 @@ fn a_teams_message_whose_copy_is_stuck_is_answered_late_by_that_copy_alone() {
     w.pass(3 * MINUTE, &[&a, &b]);
     let hangs = w.hang_next();
     let now = w.clock.now_ms();
-    reach.teams_to(&a, &teams_message("one"), now);
+    reach.teams_to(&a, &reach.teams_message("one"), now);
     // Twice as long as a copy waits on work it knows another copy is stuck on.
     w.pass_for_chats_while_busy(6 * MINUTE, &[&a, &b]);
     assert_eq!((a.asked("question one"), b.asked("question one")), (1, 0));
@@ -1441,8 +1691,10 @@ fn until_answered(copies: &[&Copy]) {
 }
 
 /// Without the git remote the copies can't tell each other what they did. The first in line
-/// answers a message both hear at once, and the other answers it again once the first has been
-/// silent for 3 minutes: the person gets two answers.
+/// answers a message both copies hear at once, and the other answers it again once the first has
+/// been silent for 3 minutes: the person gets two answers. This is iMessage through a recording
+/// sense (the real one needs a Mac's Messages database); Teams and A2A never read the notes, so
+/// the remote doesn't change what they do (see the test above).
 #[test]
 fn with_the_remote_out_of_reach_a_message_both_copies_hear_is_answered_by_both() {
     let w = World::new();
@@ -1463,9 +1715,10 @@ fn with_the_remote_out_of_reach_a_message_both_copies_hear_is_answered_by_both()
     assert!(gap >= MINUTE && after <= 4 * MINUTE, "{chat:?}");
 }
 
-/// A copy publishes its note every 30 seconds. One that answers and stops before its next note
-/// reaches the remote leaves the others no word of the answer, so the next in line answers
-/// again: the person gets two answers.
+/// A copy that answers and stops before any note of it reaches the remote leaves the others no
+/// word of the answer, so the next in line answers it again: the person gets two answers. Here
+/// no note goes out between the message and the stop. Like the test above, this is iMessage
+/// through a recording sense; Teams and A2A never read the notes.
 #[test]
 fn an_answer_sent_just_before_its_copy_stops_is_given_again_by_the_other_copy() {
     let w = World::new();
