@@ -25,6 +25,7 @@ mod procinfo;
 mod seatbelt;
 mod seccomp;
 mod spec;
+mod stop;
 mod windows;
 
 use ouro_core::CancelToken;
@@ -52,6 +53,7 @@ pub use seccomp::{
     FilterSpec, Insn, build as build_seccomp_filter, evaluate as evaluate_seccomp_filter,
 };
 pub use spec::*;
+pub use stop::{stop_foreground, stop_if_told, watch_for_stop};
 
 #[cfg(target_os = "linux")]
 pub use landlock::abi_version as landlock_abi_version;
