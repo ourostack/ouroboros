@@ -193,7 +193,8 @@ export function v2SeedSource(agent: string, input: { privateDir: string; run: Ru
         const seed = (JSON.parse(fs.readFileSync(keyFile, "utf8")) as { seed?: unknown }).seed
         return typeof seed === "string" ? seed : null
       } finally {
-        fs.rmSync(dir, { recursive: true, force: true })
+        fs.rmSync(path.join(dir, "key.json"), { force: true })
+        fs.rmdirSync(dir)
       }
     },
   }
