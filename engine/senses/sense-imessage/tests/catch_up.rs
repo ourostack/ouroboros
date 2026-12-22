@@ -268,6 +268,28 @@ fn a_message_linked_to_its_chat_after_a_newer_row_was_handled_still_arrives() {
 }
 
 #[test]
+fn a_message_still_arrives_after_many_passes_over_a_long_history() {
+    let rows: Rows = Arc::default();
+    let bb = bluebubbles(&rows);
+    let host = Arc::new(Host::default());
+    let dir = tempfile::tempdir().unwrap();
+    // Far more rows than one read holds, so a place that slipped back would lose sight of the end.
+    rows.lock()
+        .unwrap()
+        .extend((1..=1_000).map(|i| row(i, -86_400_000, "history")));
+    let mut rig = sense(bb, &host, dir.path());
+    for _ in 0..10 {
+        rig.catch_up.pass();
+    }
+    let place = std::fs::read_to_string(dir.path().join("catch-up.json")).unwrap();
+    assert!(place.contains("\"next_row\":1001,"), "{place}");
+    rows.lock().unwrap().push(row(1_001, 1_000, "missed"));
+    rig.catch_up.pass();
+    rig.catch_up.pass();
+    assert_eq!(host.texts(), ["missed"]);
+}
+
+#[test]
 fn an_edit_reaches_the_host_though_bluebubbles_leaves_its_chat_out() {
     let rows: Rows = Arc::default();
     let mut edited = row(1, 1_000, "see you at 7");
