@@ -1197,9 +1197,8 @@ fn sense_socket_proactive_send_message_tool_and_control_api_work_end_to_end() {
     assert_eq!(std::fs::read_to_string(&sock_path).unwrap(), "not a socket");
     std::fs::remove_file(&sock_path).unwrap();
 
-    // A socket file nothing answers on. Unix takes any such socket over. Windows can't read a
-    // reparse tag, so it takes over only the file a daemon here made (see
-    // `a_crashed_daemons_sense_socket_is_taken_over`), and leaves this one.
+    // A socket file nothing answers on. Unix takes it over. Windows can't show it is a socket
+    // without its reparse tag, so it refuses it and leaves it for the owner to remove.
     leave_stale_socket(&sock_path);
     assert!(std::fs::symlink_metadata(&sock_path).is_ok());
     #[cfg(windows)]
@@ -1527,11 +1526,11 @@ fn the_sense_socket_stops_after_its_file_is_removed() {
     );
 }
 
-/// Re-entered by `a_crashed_daemons_sense_socket_is_taken_over`: binds the sense socket of the
-/// bundle named on stdin, then ends without `stop()`, as a crashed daemon does.
+/// Re-entered by `a_crashed_daemons_sense_socket`: binds the sense socket of the bundle named on
+/// stdin, then ends without `stop()`, as a crashed daemon does.
 #[cfg(any(unix, windows))]
 #[test]
-#[ignore = "child-process helper; run by a_crashed_daemons_sense_socket_is_taken_over"]
+#[ignore = "child-process helper; run by a_crashed_daemons_sense_socket"]
 fn sense_socket_left_by_a_crash() {
     let mut root = String::new();
     std::io::stdin().read_line(&mut root).unwrap();
@@ -1545,9 +1544,11 @@ fn sense_socket_left_by_a_crash() {
     std::process::exit(0);
 }
 
+/// A daemon that dies without stopping: on Unix its socket file stays and the next daemon takes it
+/// over; Windows deletes it with the process, since the daemon held it open to delete on close.
 #[cfg(any(unix, windows))]
 #[test]
-fn a_crashed_daemons_sense_socket_is_taken_over() {
+fn a_crashed_daemons_sense_socket() {
     let dir = tempfile::tempdir().unwrap();
     let root = synthetic_bundle(dir.path());
     Daemon::open(&root).unwrap().migrate_arc().unwrap();
@@ -1565,11 +1566,30 @@ fn a_crashed_daemons_sense_socket_is_taken_over() {
         .stdout(std::process::Stdio::null())
         .spawn()
         .unwrap();
-    writeln!(crashed.stdin.take().unwrap(), "{}", root.display()).unwrap();
-    assert!(crashed.wait().unwrap().success());
+    let told = writeln!(crashed.stdin.take().unwrap(), "{}", root.display());
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = crashed.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = crashed.kill();
+            let _ = crashed.wait();
+            panic!("the crashing daemon did not exit within 60 s");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    told.unwrap();
+    assert!(status.success());
+    #[cfg(unix)]
     assert!(
         std::fs::symlink_metadata(&sock_path).is_ok(),
         "the crashed daemon left its socket file"
+    );
+    #[cfg(windows)]
+    assert!(
+        std::fs::symlink_metadata(&sock_path).is_err(),
+        "Windows kept the crashed daemon's socket file"
     );
 
     let daemon = Arc::new(Daemon::open(&root).unwrap());
@@ -1581,6 +1601,35 @@ fn a_crashed_daemons_sense_socket_is_taken_over() {
         sense_socket_connector(&sock_path).connect().unwrap();
     }
     server.stop();
+    assert!(std::fs::symlink_metadata(&sock_path).is_err());
+}
+
+/// A daemon whose socket file was taken over by a newer daemon's stops without removing the
+/// newer one, which keeps answering.
+#[cfg(any(unix, windows))]
+#[test]
+fn a_stopping_daemon_leaves_a_newer_daemons_sense_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(dir.path());
+    let daemon = Arc::new(Daemon::open(&root).unwrap());
+    daemon.migrate_arc().unwrap();
+    let model: Arc<dyn ModelExecutor> = Arc::new(SyntheticModel);
+    let host = || {
+        let (daemon, model) = (Arc::clone(&daemon), Arc::clone(&model));
+        Arc::new(build_sense_host(daemon, model, LaneName::Outward, vec![]).unwrap())
+    };
+    let sock_path = ouro_daemon::default_sense_socket_path(&root);
+    let mut older = ouro_daemon::SenseSocketServer::bind(&sock_path, host()).unwrap();
+    std::fs::remove_file(&sock_path).unwrap();
+    let mut newer = ouro_daemon::SenseSocketServer::bind(&sock_path, host()).unwrap();
+
+    older.stop();
+    assert!(std::fs::symlink_metadata(&sock_path).is_ok());
+    {
+        use ouro_sense_sdk::transport::Connector;
+        sense_socket_connector(&sock_path).connect().unwrap();
+    }
+    newer.stop();
     assert!(std::fs::symlink_metadata(&sock_path).is_err());
 }
 
