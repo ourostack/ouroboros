@@ -83,12 +83,16 @@ fn clip(text: &str, max_chars: usize) -> (String, bool) {
 pub fn kill_tree(pid: u32, container: Option<&ContainerHandle>) {
     procinfo::kill_group(pid);
     if let Some(c) = container {
-        let _ = Command::new(c.runtime.binary())
-            .args(["rm", "-f", &c.name])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        remove_container(c);
     }
+}
+
+pub(crate) fn remove_container(c: &ContainerHandle) {
+    let _ = Command::new(c.runtime.binary())
+        .args(["rm", "-f", &c.name])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 pub(crate) fn start(
