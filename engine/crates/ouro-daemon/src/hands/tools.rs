@@ -45,8 +45,8 @@ use ouro_hands::plugins::{Lockfile, Plugin, PluginStore, load_pinned};
 use ouro_hands::skills::{Skill, SkillRegistry, SkillTools, load_bundle_skills_lenient};
 use ouro_hands::{
     CompositeTools, ENV_BRAVE_SEARCH_API_KEY, ENV_TAVILY_API_KEY, FsTools, HostedSearch,
-    JobManager, PatchTools, SearchHit, SearchKeyProvider, ShellTools, VisionTools, WebSearchTools,
-    WebTools,
+    JobManager, PatchTools, Place, SearchHit, SearchKeyProvider, ShellTools, VisionTools,
+    WebSearchTools, WebTools,
 };
 use ouro_mind::{DeskKind, DeskRecord};
 use ouro_providers::{
@@ -1861,10 +1861,14 @@ pub fn build_base_tools_with_credentials(
         Arc::clone(&spec.redactor),
     );
     let skill_tools = SkillTools::new(spec.skills);
-    let fs = FsTools::new(spec.workspace_root);
-    let patch = PatchTools::new(spec.workspace_root);
+    let place = Place {
+        root: spec.workspace_root.into(),
+        bundle: spec.bundle_root.into(),
+    };
+    let fs = FsTools::new(place.clone());
+    let patch = PatchTools::new(place.clone());
     let shell = ShellTools::new(
-        spec.workspace_root,
+        place.clone(),
         SandboxSpec::locked_down("workspace").temp_dir(spec.bundle_root.join("state/tmp")),
         spec.sandbox,
         Arc::clone(&jobs),
@@ -1886,7 +1890,7 @@ pub fn build_base_tools_with_credentials(
             provider: Mutex::new(None),
         }));
     }
-    let vision = VisionTools::new(spec.workspace_root);
+    let vision = VisionTools::new(place);
     let mut members: Vec<Arc<dyn ToolExecutor>> = vec![
         Arc::new(daemon_tools),
         Arc::new(schedule_tools),

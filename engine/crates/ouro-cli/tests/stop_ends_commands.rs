@@ -56,7 +56,8 @@ fn stopped_by(stop: impl FnOnce(&str, &ControlClient)) -> Option<i32> {
 
     let command = "echo $$ > pid.tmp; mv pid.tmp pid; sleep 30; touch x";
     let call = json!({"command": command, "cwd": root});
-    let message = json!({"message": format!("/tool shell {call}"), "inbound_key": "k"});
+    let message =
+        json!({"message": format!("/tool shell {call}"), "inbound_key": "k", "trust": "family"});
     let asked = std::thread::spawn({
         let desc = read_descriptor(&root).unwrap();
         move || ControlClient::from_descriptor(&desc).post_message("desk", &message)
