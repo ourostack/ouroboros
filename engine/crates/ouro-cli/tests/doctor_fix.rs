@@ -53,11 +53,13 @@ fn mode(path: &Path) -> u32 {
 }
 
 fn agent_json(name: &str) -> String {
+    // One copy on purpose: these bundles are about the repairs `--fix` makes.
     json!({
         "name": name,
         "outward": {"provider": "synthetic", "model": "m1"},
         "inner": {"provider": "synthetic", "model": "m1"},
         "senses": {"cli": {"enabled": true}},
+        "copies": false,
     })
     .to_string()
 }

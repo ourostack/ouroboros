@@ -37,11 +37,12 @@ fn all_checks_each_agent_where_it_lives() {
     assert!(text.contains("needs --all"), "{text}");
 
     let root = h.join("AgentBundles/here.ouro");
+    // One copy on purpose, so a healthy agent here reads all green.
     write(
         &root.join("agent.json"),
         &json!({"name": "here", "outward": {"provider": "synthetic", "model": "m1"},
                 "inner": {"provider": "synthetic", "model": "m1"},
-                "senses": {"cli": {"enabled": true}}})
+                "senses": {"cli": {"enabled": true}}, "copies": false})
         .to_string(),
     );
     write(&root.join("psyche/SOUL.md"), "I answer.");

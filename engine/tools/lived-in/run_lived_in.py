@@ -68,7 +68,10 @@ CHAT_GUID = f"iMessage;-;{FRIEND_HANDLE}"
 # The second sense of the cross-sense scenario: a real sense that needs nothing but a loopback port.
 SECOND_SENSE = "ahp"
 SCENARIO_IDS = ("A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "O", "P",
-                "R", "S", "T", "U", "W", "X", "Y")
+                "R", "S", "T", "U", "V", "W", "X", "Y")
+# Scenarios that spend minutes waiting on the agent's own clocks run on a thread of their own,
+# beside the others, each in worlds of its own (`run`): V waits for one copy to take over another.
+ALONGSIDE = frozenset({"V"})
 # The provider token in the world's credential file: the fake model ignores it, but no command,
 # report or reply may ever show it.
 PROVIDER_TOKEN = "lived-in-synthetic-token"
@@ -133,6 +136,15 @@ OUTAGE_ANSWER_SECONDS = 120.0
 MCP_SERVER = "pinger"
 MCP_TOOL = f"mcp__{MCP_SERVER}__ping"
 MCP_CRASH_CODE = 3
+# Scenario V: the habit two copies of the agent share, and the file its run writes.
+COPIES_HABIT_ID = "copies-pulse"
+COPIES_HABIT_PROMPT = "[Habit: Copies pulse"
+COPIES_EFFECT = "copies-pulse-effect.txt"
+# How long a run may stand still before another copy goes ahead (`heart::copies`' `SILENT`), and
+# the engine README's bound on a takeover: a run a lost copy was in is finished within 4 minutes
+# of its last note, plus however long the run itself takes.
+COPIES_SILENT_SECONDS = 180.0
+TAKEOVER_BOUND_SECONDS = 240.0
 # Scenario R: the habit note the owner wrote by hand, with no frontmatter (the em dash checks that
 # a body beyond ASCII is kept byte for byte), the title `doctor --fix` takes from its first
 # heading, and the code of each repair `doctor --fix` makes (`ouro_cli::doctor_fix`).
@@ -725,6 +737,8 @@ class Reply:
     tool_name: Optional[str] = None
     tool_args: Optional[Dict[str, Any]] = None
     hold: Optional[threading.Event] = None
+    # How long `hold` may keep the reply, when a scenario needs longer than `HOLD_LIMIT_SECONDS`.
+    hold_s: Optional[float] = None
     status: int = 200
     headers: Optional[Dict[str, str]] = None
     error: Optional[Dict[str, Any]] = None
@@ -1027,7 +1041,7 @@ class ModelMock:
             self.requests.append(request)
         reply = self._pick(request)
         if reply.hold is not None:
-            reply.hold.wait(HOLD_LIMIT_SECONDS)
+            reply.hold.wait(HOLD_LIMIT_SECONDS if reply.hold_s is None else reply.hold_s)
         request.answered = True
         request_id = f"li{request.seq}"
         if reply.status != 200:
@@ -1107,6 +1121,8 @@ def agent_json(webhook_port: int, extra_senses: Tuple[str, ...] = (),
         },
         "senses": senses,
         "vault": {"serverUrl": "https://vault.example.test", "email": "synthetic-slugger@example.test"},
+        # One machine runs this agent, on purpose: only scenario V runs copies of it.
+        "copies": False,
     }
 
 
@@ -4135,6 +4151,184 @@ def scenario_u(ctx: Context) -> ScenarioResult:
     return r
 
 
+def copies_refs(remote: Path) -> Dict[str, str]:
+    """Each copy's note on the shared remote (`refs/ouro/copies/<machine>`): its commit, by the
+    machine that wrote it."""
+    out = subprocess.run(["git", f"--git-dir={remote}", "for-each-ref",
+                          "--format=%(refname) %(objectname)", "refs/ouro/copies/"],
+                         capture_output=True, text=True, timeout=30, check=False)
+    refs = {}
+    for line in out.stdout.splitlines():
+        name, _, sha = line.partition(" ")
+        refs[name.rsplit("/", 1)[-1]] = sha
+    return refs
+
+
+def effect_files(bundle: Path, name: str) -> List[str]:
+    """What each file called `name` under the bundle holds, `state/` and `.git/` left out."""
+    found = []
+    for path in sorted(bundle.rglob(name)):
+        parts = path.relative_to(bundle).parts
+        if parts[0] not in ("state", ".git") and path.is_file():
+            found.append(path.read_text(encoding="utf-8", errors="replace"))
+    return found
+
+
+def doctor_line(data: Dict[str, Any], area: str) -> Dict[str, Any]:
+    """The line `ouro-v2 doctor --json` printed for `area` ({} when it printed none)."""
+    return next((l for l in dicts(data.get("lines")) if l.get("area") == area), {})
+
+
+def copy_of_the_agent(w: World, remote: Path, key: str, machine: str) -> None:
+    """Makes `w`'s bundle one copy of an agent that runs on several machines: `sync` on, to the
+    shared bare `remote`; the copies' key already in place, as for an agent without a vault; and a
+    machine of its own, as `ouro-v2` names one in its HOME's `~/.ouro-cli/machine.json`. The
+    operating system's own id for the machine is the real one, shared by every world here."""
+    agent_path = w.bundle / "agent.json"
+    agent = json.loads(agent_path.read_text(encoding="utf-8"))
+    agent.pop("copies", None)
+    agent["sync"] = {"enabled": True}
+    agent_path.write_text(json.dumps(agent, indent=2) + "\n", encoding="utf-8")
+    machine_file = w.home / ".ouro-cli" / "machine.json"
+    machine_file.parent.mkdir(parents=True, exist_ok=True)
+    machine_file.write_text(json.dumps({"schemaVersion": 1, "machineId": f"machine_{machine}",
+                                        "hostnameAliases": [machine]}) + "\n")
+    key_file = w.state / "copies.key"
+    key_file.parent.mkdir(parents=True, exist_ok=True)
+    key_file.write_text(key + "\n")
+    key_file.chmod(0o600)
+    for args in (["init", "-q"], ["config", "user.name", AGENT_NAME],
+                 ["config", "user.email", f"{AGENT_NAME}@example.test"],
+                 ["remote", "add", "origin", str(remote)]):
+        subprocess.run(["git", "-C", str(w.bundle), *args], capture_output=True, env=w.env,
+                       timeout=30, check=True)
+
+
+def _sees_at_work(w: World, machine: str) -> Dict[str, Any]:
+    """`ouro-v2 doctor --json` on `w`, once its copies list shows `machine` alive with a turn
+    begun ({} until then)."""
+    run = _doctor(w)
+    copies = run["data"].get("copies")
+    at_work = any(c.get("machine") == machine and c.get("alive") and c.get("acted_s_ago") is not None
+                  for c in dicts(copies))
+    return run if at_work else {}
+
+
+def scenario_v(ctx: Context) -> ScenarioResult:
+    r = ScenarioResult("V", TITLES["V"])
+    held = threading.Event()
+    prompt = when_user_says(COPIES_HABIT_PROMPT)
+    with World("V-first", ctx) as first, World("V-second", ctx) as second:
+        remote = first.root / "copies-remote.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(remote)], capture_output=True,
+                       timeout=30, check=True)
+        key = base64.b64encode(os.urandom(32)).decode()
+        copy_of_the_agent(first, remote, key, "first-copy")
+        copy_of_the_agent(second, remote, key, "second-copy")
+        try:
+            # 1. The first copy ran on its machine before, alone, and left its note on the remote.
+            first.start_daemon()
+            noted = wait_until(lambda: "machine_first-copy" in copies_refs(remote), 30, 0.25)
+            first.stop_daemon()
+            # 2. Both machines' bundles get the habit. Its run writes a file, then says so; the
+            # first copy's call to the model is held, so its run is under way when its machine
+            # goes down.
+            habit = habit_note("Copies pulse", "1h", "active")
+            for w, machine in ((first, "first-copy"), (second, "second-copy")):
+                (w.bundle / "habits").mkdir(exist_ok=True)
+                (w.bundle / "habits" / f"{COPIES_HABIT_ID}.md").write_text(habit, encoding="utf-8")
+                w.model.add_rule("pulse", prompt, Reply(
+                    tool_name="write_file",
+                    tool_args={"path": COPIES_EFFECT, "content": f"run by {machine}"},
+                    hold=held if w is first else None, hold_s=2 * TAKEOVER_BOUND_SECONDS))
+                w.model.add_rule("pulse-done", when_tool_returns(COPIES_EFFECT),
+                                 Reply(text="The pulse is taken."))
+            # 3. The first copy comes back on its own and takes the habit up at once.
+            first.start_daemon()
+            wait_until(lambda: first.model.requests_where(prompt), 90, 0.25)
+            began = first.model.requests_where(prompt)
+            # 4. The second machine comes up and sees the first copy at work on it.
+            second.start_daemon()
+            seen: Dict[str, Any] = {}
+            wait_until(lambda: seen.update(_sees_at_work(second, "machine_first-copy")) or seen,
+                       60, 1.0)
+            asked_before = len(second.model.requests_where(prompt))
+            first_request = first.model.requests_where(prompt)[:1]
+            answered_before = bool(first_request) and first_request[0].answered
+            # 5. The first machine goes down: its daemon is killed mid-run, with no goodbye.
+            if first.daemon is not None:
+                first.daemon.kill()
+                first.daemon.wait(timeout=10)
+            lost_at = time.monotonic()
+            # 6. The second copy takes the run over and finishes it.
+            done = wait_until(
+                lambda: any(x.get("outcome") == "completed"
+                            for x in second.habit_receipts(COPIES_HABIT_ID)),
+                TAKEOVER_BOUND_SECONDS + 60, 0.25)
+            finished_s = round(time.monotonic() - lost_at, 1)
+            taken = second.model.requests_where(prompt)
+            first_turn = first.habit_turn_status(COPIES_HABIT_ID)
+            first_receipts = [x.get("outcome") for x in first.habit_receipts(COPIES_HABIT_ID)]
+            second_receipts = [x.get("outcome") for x in second.habit_receipts(COPIES_HABIT_ID)]
+            effects = {"first": effect_files(first.bundle, COPIES_EFFECT),
+                       "second": effect_files(second.bundle, COPIES_EFFECT)}
+        finally:
+            held.set()
+        copies = dicts(seen.get("data", {}).get("copies"))
+        line = doctor_line(seen.get("data", {}), "copies")
+        hosts = sorted({str(c.get("host")) for c in copies if c.get("alive")})
+        taken_s = round(taken[0].arrived - lost_at, 1) if taken else None
+        since_first_s = round(taken[0].arrived - began[0].arrived, 1) if taken and began else None
+        run_s = round(finished_s - taken_s, 1) if taken_s is not None else None
+        r.metrics.update({
+            "first_note_on_remote": noted, "doctor_before": {"line": line, "hosts": hosts},
+            "seconds_from_loss_to_takeover": taken_s, "seconds_from_loss_to_finish": finished_s,
+            "seconds_the_run_took": run_s, "seconds_from_first_run_to_takeover": since_first_s,
+            "first_turn": first_turn, "receipts": {"first": first_receipts,
+                                                    "second": second_receipts},
+            "effects": effects,
+        })
+        mid_run = bool(began) and not answered_before and bool(seen) and asked_before == 0
+        r.check("first_copy_lost_mid_run", mid_run,
+                "the first copy took the habit up and its model call was still in flight when its "
+                "machine went down; the second copy, up beside it, had seen it at work and not "
+                "touched the habit" if mid_run
+                else f"the first copy began the run: {bool(began)}; its call was answered before "
+                     f"the loss: {answered_before}; the second copy saw it at work: {bool(seen)}; "
+                     f"the second copy had asked the model {asked_before} time(s)")
+        # The operating system's id for this machine names it the same for both; where it has
+        # none, doctor says it can't tell. Either way two copies here don't protect the agent.
+        says = str(line.get("says"))
+        unprotected = "run on one machine" in says if hosts != ["None"] \
+            else "can't tell which machine" in says
+        one_machine = line.get("ok") is False and len(copies) == 2 and len(hosts) == 1 \
+            and unprotected
+        r.check("doctor_says_both_copies_share_a_machine", one_machine,
+                f"with both copies up on this one machine, doctor's copies line was red: {says}"
+                if one_machine
+                else f"doctor's copies line was {json.dumps(line)[:400]} with hosts {hosts}")
+        waited = since_first_s is not None and since_first_s >= COPIES_SILENT_SECONDS
+        r.check("no_takeover_before_three_minutes", waited,
+                f"the second copy began the run {since_first_s}s after the first did, past the "
+                f"{COPIES_SILENT_SECONDS:g}s a run may stand still" if waited
+                else f"the second copy began the run {since_first_s}s after the first did")
+        within = done and taken_s is not None and taken_s <= TAKEOVER_BOUND_SECONDS
+        r.check("finished_within_the_bound", within,
+                f"the second copy finished the run {finished_s}s after the first machine went "
+                f"down: it took it up at {taken_s}s, inside the {TAKEOVER_BOUND_SECONDS:g}s bound, "
+                f"and the run itself took {run_s}s" if within
+                else f"finished: {done}, {finished_s}s after the loss; taken up at {taken_s}s")
+        once = effects == {"first": [], "second": ["run by second-copy"]} and len(taken) == 1 \
+            and second_receipts == ["completed"] and "completed" not in first_receipts \
+            and first_turn != "completed"
+        r.check("one_effect", once,
+                "one file was written, by the second copy, which ran the habit once; the first "
+                f"copy's run never finished (its turn is {first_turn!r})" if once
+                else f"effects {effects}, the second copy asked the model {len(taken)} time(s), "
+                     f"receipts {first_receipts} and {second_receipts}, first turn {first_turn!r}")
+    return r
+
+
 def scenario_w(ctx: Context) -> ScenarioResult:
     r = ScenarioResult("W", TITLES["W"])
     ids = (KEPT_HABIT, PAUSED_HABIT, RETIRED_HABIT)
@@ -4603,6 +4797,7 @@ SCENARIOS: Dict[str, Callable[[Context], ScenarioResult]] = {
     "S": scenario_s,
     "T": scenario_t,
     "U": scenario_u,
+    "V": scenario_v,
     "W": scenario_w,
     "X": scenario_x,
     "Y": scenario_y,
@@ -4627,6 +4822,7 @@ TITLES = {
     "S": "The owner's commands find a conversation and open no promise, with a pasted key redacted",
     "T": "A backup taken mid-turn is a checked, hashed copy holding the turn, and the turn lands",
     "U": "sense-a2a's loopback health reads ok with no keys, and the doctor counts it reachable",
+    "V": "A copy's machine goes down mid-run: the other copy finishes it once, within 4 minutes",
     "W": "A habit paused in its file skips the next tick, and a deleted one retires, with no chat",
     "X": "A streamed turn sends its reply as it is written, and a cancel stops a slow one at once",
     "Y": "The owner's backup, list and verify agree on one checked copy, with exact record counts",
@@ -4765,24 +4961,39 @@ def warm_up(ctx: Context) -> Dict[str, Any]:
     return seconds
 
 
+def run_one(sid: str, ctx: Context) -> ScenarioResult:
+    log(f"scenario {sid}: {TITLES[sid]}")
+    started = time.monotonic()
+    try:
+        result = SCENARIOS[sid](ctx)
+    except HarnessError as err:
+        result = ScenarioResult(sid, TITLES[sid], error=f"harness: {err}")
+    except Exception as err:  # report, keep going with the other scenarios
+        result = ScenarioResult(sid, TITLES[sid], error=f"{type(err).__name__}: {err}")
+    result.seconds = round(time.monotonic() - started, 1)
+    failed = [c.name for c in result.checks if not c.passed]
+    verdict = "PASS" if result.passed else "FAIL"
+    reason = result.error or (", ".join(failed) if failed else "")
+    log(f"scenario {sid}: {verdict} in {result.seconds}s" + (f" ({reason})" if reason else ""))
+    return result
+
+
 def run(ids: List[str], ctx: Context) -> List[ScenarioResult]:
-    results = []
+    """Runs each scenario and returns their results in `ids`' order. Those in `ALONGSIDE` start
+    first, each on a thread of its own, and the rest run one after another meanwhile: each
+    scenario has its own worlds, ports, processes and deadlines, so none waits on another."""
+    results: Dict[str, ScenarioResult] = {}
+    beside = [sid for sid in ids if sid in ALONGSIDE] if len(ids) > 1 else []
+    threads = [threading.Thread(target=lambda sid=sid: results.update({sid: run_one(sid, ctx)}),
+                                name=f"scenario-{sid}", daemon=True) for sid in beside]
+    for thread in threads:
+        thread.start()
     for sid in ids:
-        log(f"scenario {sid}: {TITLES[sid]}")
-        started = time.monotonic()
-        try:
-            result = SCENARIOS[sid](ctx)
-        except HarnessError as err:
-            result = ScenarioResult(sid, TITLES[sid], error=f"harness: {err}")
-        except Exception as err:  # report, keep going with the other scenarios
-            result = ScenarioResult(sid, TITLES[sid], error=f"{type(err).__name__}: {err}")
-        result.seconds = round(time.monotonic() - started, 1)
-        failed = [c.name for c in result.checks if not c.passed]
-        verdict = "PASS" if result.passed else "FAIL"
-        reason = result.error or (", ".join(failed) if failed else "")
-        log(f"scenario {sid}: {verdict} in {result.seconds}s" + (f" ({reason})" if reason else ""))
-        results.append(result)
-    return results
+        if sid not in beside:
+            results[sid] = run_one(sid, ctx)
+    for thread in threads:
+        thread.join()
+    return [results[sid] for sid in ids]
 
 
 def main(argv: Optional[List[str]] = None) -> int:
