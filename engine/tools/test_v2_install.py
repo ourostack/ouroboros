@@ -90,7 +90,14 @@ class LocalInstall(unittest.TestCase):
         self.assertEqual(data["version"], "v2-alpha.42")
         self.assertEqual(data["commit"], old)
         self.assertIsNone(data["on_main"])
-        self.assertEqual(self.install().returncode, 1)
+        # This checkout can't tell, but origin can: the install gets as far as building.
+        cargo = self.root / "cargo"
+        cargo.write_text("#!/bin/sh\nexit 1\n")
+        cargo.chmod(0o700)
+        env = self.env
+        self.env = dict(env, PATH=f"{self.root}:{env['PATH']}")
+        self.assertIn("cargo build", self.install().stderr)
+        self.env = env
         self.git("checkout", "--quiet", fork)
         self.commit("unmerged")
         self.build()
@@ -113,14 +120,14 @@ class LocalInstall(unittest.TestCase):
         self.assertEqual(self.install().returncode, 1)
         self.assertFalse(self.installed.exists())
 
-    def test_only_the_fresh_main_tip_can_replace_an_install(self):
+    def test_only_a_clean_commit_on_main_can_replace_an_install(self):
         self.installed.write_bytes(b"current")
         self.git("switch", "--quiet", "-c", "topic")
         self.commit("unmerged")
         self.build()
         refusal = self.install()
         self.assertEqual(refusal.returncode, 1, refusal.stderr)
-        self.assertIn("origin/main", refusal.stderr)
+        self.assertIn("is not on origin/main", refusal.stderr)
         print(refusal.stderr.strip())
         self.assertEqual(json.loads(self.install("--json").stdout)["error"]["code"], "update_failed")
         self.assertEqual(self.installed.read_bytes(), b"current")
@@ -149,11 +156,6 @@ class LocalInstall(unittest.TestCase):
             '(if cfg!(debug_assertions) { "ouro-v2" } else { include_str!("../release-binaries.txt") })'))
         self.git("add", "engine/crates", "engine/build-commit.rs")
         tip = self.commit("fix")
-        # Leave both HEAD and the local tracking ref stale; the remote has moved.
-        self.git("checkout", "--quiet", old)
-        self.git("update-ref", "refs/remotes/origin/main", old)
-        self.assertEqual(self.install().returncode, 1)
-        self.assertEqual(self.installed.read_bytes(), b"current")
         self.git("fetch", "--quiet", "origin")
         self.git("checkout", "--quiet", tip)
         manifest = crates / "ouro-cli/Cargo.toml"
@@ -167,8 +169,13 @@ class LocalInstall(unittest.TestCase):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.assertIn("cannot lock", self.install().stderr)
             self.assertEqual(self.installed.read_bytes(), b"current")
+        # Main moves on after this build; what was built still installs.
+        moved = self.git("commit-tree", f"{tip}^{{tree}}", "-p", tip, "-m", "moved on")
+        self.git("update-ref", "refs/heads/main", moved)
         result = self.install("--json")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"from {tip}, 1 commit behind origin/main", json.loads(result.stdout)["summary"])
+        self.assertEqual(json.loads(result.stdout)["data"]["engine"]["commits_behind_main"], 1)
         shipped = (ENGINE / "crates/ouro-core/release-binaries.txt").read_text().split()
         report = json.loads(result.stdout)["data"]
         self.assertCountEqual(report["installed_binaries"], shipped)

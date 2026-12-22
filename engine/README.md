@@ -73,14 +73,14 @@ cargo build --release --locked --bin ouro-v2
 
 ### Install a shared binary
 
-Test a branch in `target/`. To install from source, run this in `engine/` from a clean checkout at the freshly fetched `origin/main` tip. Choose the directory where your daemon starts `ouro-v2`:
+Test a branch in `target/`. To install from source, run this in `engine/` from a clean checkout of a commit on `origin/main`. Choose the directory where your daemon starts `ouro-v2`:
 
 ```bash
 cargo run --locked --bin ouro-v2 -- \
   update --from-main --install-dir "$HOME/.local/bin"
 ```
 
-The installer verifies `github.com/ourostack/ouroboros` as the source. It builds `ouro-v2` and every sense in the [release list](crates/ouro-core/release-binaries.txt) in a private checkout. It verifies each staged copy against the build output and checks its name and commit before rechecking the inputs and remote tip. One lock covers the whole install. If a replacement fails, the installer rolls back earlier replacements. Add `--json` to see `data.installed_binaries`.
+The installer verifies `github.com/ourostack/ouroboros` as the source. It builds `ouro-v2` and every sense in the [release list](crates/ouro-core/release-binaries.txt) in a private checkout. It verifies each staged copy against the build output and checks its name and commit before rechecking the inputs. Main can move on while it builds: any commit `origin/main` contains installs, and the answer names it and says how many commits behind main it is (`data.engine.commits_behind_main`). One lock covers the whole install. If a replacement fails, the installer rolls back earlier replacements. Add `--json` to see `data.installed_binaries`.
 
 `ouro-v2 update --check --install-dir <directory> --json` reports `not_installed` for an empty destination without writing there. The suggested command keeps the directory and any `--repo` you chose. `update` checks the destination again under the lock, installs into an empty directory and won't automatically replace a newer or unverified build. Use `--version <tag>` to choose a release explicitly.
 
