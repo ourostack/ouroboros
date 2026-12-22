@@ -38,7 +38,9 @@ fn bundle(dir: &Path) -> PathBuf {
 fn creds() -> CredentialManager {
     let creds = CredentialManager::new("mover", Arc::new(SecretRedactor::new()))
         .with_keychain(Arc::new(MemoryKeychain::new()));
-    creds.store("anthropic", "sk-ant-mover-key-0123456789").unwrap();
+    creds
+        .store("anthropic", "sk-ant-mover-key-0123456789")
+        .unwrap();
     creds
 }
 
@@ -131,7 +133,10 @@ fn a_model_that_answers_moves_the_lanes_and_keeps_every_other_byte() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
     let transport = Arc::new(FakeTransport::new());
-    transport.route("/v1/models", listing(&["claude-opus-5.6", "claude-opus-5.7"]));
+    transport.route(
+        "/v1/models",
+        listing(&["claude-opus-5.6", "claude-opus-5.7"]),
+    );
     transport.route("/v1/messages", answer());
     let moved = switch(
         &root,
@@ -143,7 +148,10 @@ fn a_model_that_answers_moves_the_lanes_and_keeps_every_other_byte() {
     assert_eq!(moved.len(), 2);
     assert_eq!(moved[0].from.as_deref(), Some("claude-opus-5.6"));
     let written = std::fs::read_to_string(root.join("agent.json")).unwrap();
-    assert_eq!(written, AGENT_JSON.replace("claude-opus-5.6", "claude-opus-5.7"));
+    assert_eq!(
+        written,
+        AGENT_JSON.replace("claude-opus-5.6", "claude-opus-5.7")
+    );
     // One test request per lane, on the new model, the outward one with its own effort.
     let asked = message_requests(&transport);
     assert_eq!(asked.len(), 2);
@@ -156,7 +164,10 @@ fn a_model_that_fails_its_test_leaves_agent_json_as_it_was_with_the_providers_er
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
     let transport = Arc::new(FakeTransport::new());
-    transport.route("/v1/models", listing(&["claude-opus-5.6", "claude-opus-5.7"]));
+    transport.route(
+        "/v1/models",
+        listing(&["claude-opus-5.6", "claude-opus-5.7"]),
+    );
     transport.route(
         "/v1/messages",
         FakeResponse::json(
@@ -188,9 +199,17 @@ fn a_model_the_listing_lacks_is_refused_before_it_is_asked_anything() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
     let transport = Arc::new(FakeTransport::new());
-    transport.route("/v1/models", listing(&["claude-opus-5.6", "claude-opus-5.7"]));
-    let err = switch(&root, "claude-opus-5.9", vec![LaneName::Outward], transport.clone())
-        .unwrap_err();
+    transport.route(
+        "/v1/models",
+        listing(&["claude-opus-5.6", "claude-opus-5.7"]),
+    );
+    let err = switch(
+        &root,
+        "claude-opus-5.9",
+        vec![LaneName::Outward],
+        transport.clone(),
+    )
+    .unwrap_err();
     match err {
         SwitchError::NotOffered { close, .. } => {
             assert_eq!(close.len(), 2, "{close:?}");
@@ -222,7 +241,10 @@ fn an_edit_made_while_the_test_runs_is_kept_and_nothing_is_written_over_it() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
     let inner = FakeTransport::new();
-    inner.route("/v1/models", listing(&["claude-opus-5.6", "claude-opus-5.7"]));
+    inner.route(
+        "/v1/models",
+        listing(&["claude-opus-5.6", "claude-opus-5.7"]),
+    );
     inner.route("/v1/messages", answer());
     let transport = Arc::new(EditsMidTest {
         inner,
