@@ -1772,7 +1772,7 @@ fn an_app_message_without_its_archive_fetches_it_once_and_fails_open() {
     let failed: Vec<_> = telemetry
         .events()
         .into_iter()
-        .filter(|e| e.name == "app_payload_failed")
+        .filter(|e| e.name == "message_fetch_failed")
         .collect();
     assert_eq!(failed.len(), 1);
     assert!(

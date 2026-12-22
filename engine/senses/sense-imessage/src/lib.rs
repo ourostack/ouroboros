@@ -5,7 +5,8 @@
 //!   tapbacks through `ouro-chat-sense::reaction`, preserve `threadOriginatorGuid` threading and
 //!   name the replied-to message in `transport_meta.reply_to`, stage attachments under a bounded
 //!   directory, and report `(transport = "imessage", sender_external_id)` as evidence only (never
-//!   claiming trust or friend identity).
+//!   claiming trust or friend identity). Messages the webhook never delivers are read from
+//!   BlueBubbles instead ([`catch_up`]).
 //! - Outbound replies go out once, whole, as plain messages (no streaming edits: an edit that
 //!   fails mid-reply would leave a sentence cut off on screen), with `ouro-chat-sense` Markdown
 //!   chunking, mobile formatting (real bold, italic, underline and strikethrough where the chat
@@ -14,6 +15,7 @@
 
 pub mod api;
 pub mod balloon;
+pub mod catch_up;
 pub mod event;
 pub mod find_my;
 pub mod format;
@@ -31,6 +33,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub use api::{BlueBubblesApi, BlueBubblesConfig, is_loopback_http_url};
+pub use catch_up::CatchUp;
 pub use format::{Bubble, Style, StyleRange, chunk_imessage, format_for_imessage, render_imessage};
 pub use health::{
     SendHealth, SendHealthSnapshot, UNHEALTHY_CONSECUTIVE_FAILURES, WebhookRejection,
@@ -72,6 +75,7 @@ pub struct IMessageConfig {
     pub allow_loopback_http: bool,
     pub max_attachment_bytes: u64,
     pub request_timeout: Duration,
+    pub catch_up_every: Duration,
     pub outbound: OutboundConfig,
 }
 
@@ -93,6 +97,8 @@ impl IMessageConfig {
             // A minute of iPhone video is tens of megabytes.
             max_attachment_bytes: 100 * 1024 * 1024,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            // BlueBubbles logs every request: faster would push its own history out of its log.
+            catch_up_every: Duration::from_secs(10),
             outbound: OutboundConfig::default(),
         }
     }
@@ -105,6 +111,7 @@ pub struct IMessageSense {
     send_health: Arc<SendHealth>,
     shutdown: Arc<ShutdownSignal>,
     upkeep: Option<std::thread::JoinHandle<()>>,
+    catch_up: Option<std::thread::JoinHandle<()>>,
 }
 
 /// The address BlueBubbles posts to: the webhook server's, on loopback when it listens on every
@@ -164,8 +171,18 @@ impl IMessageSense {
             Arc::clone(&client) as Arc<dyn InboundSink>,
             telemetry,
         ));
-        let server = WebhookServer::start(&cfg.listen, webhook, Arc::clone(&send_health))?;
+        let server =
+            WebhookServer::start(&cfg.listen, Arc::clone(&webhook), Arc::clone(&send_health))?;
         handler.set_webhook_url(webhook_url(server.local_addr(), &cfg.webhook_secret));
+        let catch_up = {
+            let mut catch_up = CatchUp::new(webhook);
+            let shutdown = Arc::clone(&shutdown);
+            std::thread::spawn(move || {
+                while !shutdown.wait(cfg.catch_up_every) {
+                    catch_up.pass();
+                }
+            })
+        };
         let upkeep = {
             let handler = Arc::clone(&handler);
             let shutdown = Arc::clone(&shutdown);
@@ -191,6 +208,7 @@ impl IMessageSense {
             send_health,
             shutdown,
             upkeep: Some(upkeep),
+            catch_up: Some(catch_up),
         })
     }
 
@@ -221,7 +239,10 @@ impl IMessageSense {
         self.handler.stop_all_typing();
         self.handler.flush_all();
         self.shutdown.trigger();
-        if let Some(t) = self.upkeep.take() {
+        for t in [self.upkeep.take(), self.catch_up.take()]
+            .into_iter()
+            .flatten()
+        {
             let _ = t.join();
         }
         if let Ok(client) = Arc::try_unwrap(self.client) {

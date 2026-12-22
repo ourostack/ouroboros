@@ -11,6 +11,8 @@ use std::time::Duration;
 use url::Url;
 
 const MAX_ERROR_BODY_BYTES: u64 = 4_096;
+/// Keeps one catch-up answer small, whatever piled up; the next pass reads on.
+const ROWS_PER_READ: usize = 200;
 
 /// Returns true when `raw` explicitly uses plain `http://` targeting a loopback host
 /// (`127.0.0.1`, `localhost`, or `[::1]`).
@@ -412,13 +414,52 @@ impl BlueBubblesApi {
         }))
     }
 
-    /// An app message's archive, decoded to JSON (`GET api/v1/message/<guid>?with=payloadData`):
-    /// webhooks leave it out.
-    pub fn fetch_payload_data(&self, message_guid: &str) -> Result<Value, RpcError> {
+    /// One message with the parts its webhook leaves out (`GET api/v1/message/<guid>?with=...`):
+    /// `payloadData` is an app message's archive, decoded to JSON.
+    pub fn fetch_message(&self, message_guid: &str, with: &str) -> Result<Value, RpcError> {
         let path = format!("api/v1/message/{}", encode_segment(message_guid));
-        let url = format!("{}&with=payloadData", self.endpoint(&path)?);
-        let body = handle_json_response(&path, self.agent.get(&url).call(), &self.password)?;
-        Ok(body["data"]["payloadData"].clone())
+        let url = format!("{}&with={with}", self.endpoint(&path)?);
+        let mut body = handle_json_response(&path, self.agent.get(&url).call(), &self.password)?;
+        Ok(body["data"].take())
+    }
+
+    /// The first [`ROWS_PER_READ`] messages at or past a row of the Messages database, sent or
+    /// received, in row order. BlueBubbles sorts by date, so the database picks the rows.
+    pub fn messages_from(&self, row: u64) -> Result<Vec<(u64, Value)>, RpcError> {
+        let mut rows = self.query_messages(json!({
+            "where": [{
+                "statement": "message.ROWID IN (SELECT ROWID FROM message WHERE ROWID >= :row \
+                              ORDER BY ROWID LIMIT :rows)",
+                "args": {"row": row, "rows": ROWS_PER_READ},
+            }],
+            "with": ["chat", "attachment"], "limit": ROWS_PER_READ,
+        }))?;
+        rows.sort_by_key(|(id, _)| *id);
+        Ok(rows)
+    }
+
+    /// The row of the newest message, by its date.
+    pub fn newest_row(&self) -> Result<Option<u64>, RpcError> {
+        let newest = self.query_messages(json!({"sort": "DESC", "limit": 1}))?;
+        Ok(newest.first().map(|(id, _)| *id))
+    }
+
+    fn query_messages(&self, ask: Value) -> Result<Vec<(u64, Value)>, RpcError> {
+        let mut body = self.post_json("api/v1/message/query", &ask)?;
+        let unreadable = || {
+            RpcError::new(
+                code::RETRYABLE,
+                "BlueBubbles sent an unreadable message list",
+            )
+        };
+        let Value::Array(messages) = body["data"].take() else {
+            return Err(unreadable());
+        };
+        messages
+            .into_iter()
+            .map(|m| Some((m["originalROWID"].as_u64()?, m)))
+            .collect::<Option<_>>()
+            .ok_or_else(unreadable)
     }
 
     /// The URLs BlueBubbles posts its events to.

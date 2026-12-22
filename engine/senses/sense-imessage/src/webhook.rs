@@ -86,10 +86,10 @@ impl DedupeRing {
 }
 
 pub struct Webhook {
-    cfg: WebhookConfig,
-    api: Arc<BlueBubblesApi>,
+    pub(crate) cfg: WebhookConfig,
+    pub(crate) api: Arc<BlueBubblesApi>,
     sink: Arc<dyn InboundSink>,
-    telemetry: Arc<dyn TelemetrySink>,
+    pub(crate) telemetry: Arc<dyn TelemetrySink>,
     seen: Mutex<DedupeRing>,
     chats: Mutex<HashMap<String, (u64, ChatInfo)>>,
 }
@@ -127,13 +127,31 @@ impl Webhook {
         if !self.verify_secret(presented_secret) {
             return Reply::text(401, "unauthorized");
         }
-        let Ok(mut body) = serde_json::from_slice::<Value>(raw_body) else {
-            return Reply::text(400, "invalid json");
-        };
-        self.fetch_app_payload(&mut body);
+        match serde_json::from_slice::<Value>(raw_body) {
+            Ok(body) => self.accept(body),
+            Err(_) => Reply::text(400, "invalid json"),
+        }
+    }
+
+    /// Hands the host one BlueBubbles event. 200: the host has it or nothing in it is for the
+    /// agent; 400: it can't be read; 429 or 503: try again later.
+    pub(crate) fn accept(&self, mut body: Value) -> Reply {
+        self.fetch_missing_parts(&mut body);
         let parsed = match parse_webhook_event(&body, now_ms()) {
             Ok(p) => p,
-            Err(e) => return Reply::text(400, &e),
+            Err(e) => {
+                self.telemetry.emit(
+                    TelemetryEvent::new(
+                        "sense_imessage",
+                        "inbound_unreadable",
+                        Level::Error,
+                        now_ms(),
+                    )
+                    .attr("guid", body["data"]["guid"].clone())
+                    .attr("error", e.as_str()),
+                );
+                return Reply::text(400, &e);
+            }
         };
         let ParsedEvent::Inbound {
             mut params,
@@ -221,9 +239,9 @@ impl Webhook {
             }
         }
         match self.sink.send_inbound(&params) {
-            Ok(_) => {
+            Ok(ack) => {
                 lock(&self.seen).insert(&params.idempotency_key);
-                Reply::text(200, "ok")
+                Reply::text(200, if ack.duplicate { "duplicate" } else { "ok" })
             }
             Err(ClientError::Backpressure) => Reply {
                 status: 429,
@@ -242,23 +260,37 @@ impl Webhook {
 }
 
 impl Webhook {
-    /// Adds an app message's archive, which the webhook leaves out, from BlueBubbles. Fails
-    /// open: without it the agent is told the app message couldn't be read.
-    fn fetch_app_payload(&self, body: &mut Value) {
-        let Some(guid) = crate::balloon::needs_payload(body).map(str::to_string) else {
+    /// Fetches what BlueBubbles leaves out of a webhook: an app message's archive, and the chat
+    /// of an `updated-message`, without which an edit has nowhere to go. Fails open: the agent
+    /// is told the app message couldn't be read, and the edit is logged as unreadable.
+    fn fetch_missing_parts(&self, body: &mut Value) {
+        let data = &body["data"];
+        let chatless = body["type"] == "updated-message"
+            && data["isFromMe"] != true
+            && data["chats"].as_array().is_none_or(Vec::is_empty)
+            && data["chatGuid"].is_null();
+        let fetched = if chatless {
+            let guid = data["guid"].as_str().unwrap_or_default();
+            self.api
+                .fetch_message(guid, "chats,attachments,payloadData")
+                .map(|message| body["data"] = message)
+        } else if let Some(guid) = crate::balloon::needs_payload(body) {
+            self.api
+                .fetch_message(guid, "payloadData")
+                .map(|mut message| body["data"]["payloadData"] = message["payloadData"].take())
+        } else {
             return;
         };
-        match self.api.fetch_payload_data(&guid) {
-            Ok(payload) => body["data"]["payloadData"] = payload,
-            Err(e) => self.telemetry.emit(
+        if let Err(e) = fetched {
+            self.telemetry.emit(
                 TelemetryEvent::new(
                     "sense_imessage",
-                    "app_payload_failed",
+                    "message_fetch_failed",
                     Level::Warn,
                     now_ms(),
                 )
                 .attr("error", e.message),
-            ),
+            );
         }
     }
 
