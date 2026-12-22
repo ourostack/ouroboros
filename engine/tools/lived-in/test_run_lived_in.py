@@ -1492,6 +1492,21 @@ class WorldDoorTests(unittest.TestCase):
         self.assertEqual((world.logs / "ouro-v2-cli.log").read_text(),
                          f"$ ouro-v2 --bundle <bundle> doctor --json\n{text}[exit 0]\n")
 
+    def test_stop_sense_waits_until_the_daemon_counts_the_sense_gone(self) -> None:
+        world = self.world()
+        running = mock.Mock(**{"poll.return_value": None})
+        with mock.patch.object(li, "_terminate"), \
+                mock.patch.object(world, "daemon", running), \
+                mock.patch.object(world, "sense_connected",
+                                  side_effect=[True, None, False]) as connected:
+            world.sense = mock.Mock()
+            world.stop_sense()
+            self.assertIsNone(world.sense)
+            self.assertEqual(connected.call_count, 3)
+            world.sense = mock.Mock()
+            world.stop_sense(wait=False)
+            self.assertEqual(connected.call_count, 3)
+
     def test_run_cli_hands_back_other_output_and_logs_each_run(self) -> None:
         world = self.world('echo "no problems found"\necho "warning: x" >&2\nexit 3\n')
         self.assertEqual(world.run_cli("doctor"), (3, None, "no problems found\n"))
