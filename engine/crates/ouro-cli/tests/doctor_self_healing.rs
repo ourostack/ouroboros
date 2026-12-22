@@ -116,8 +116,12 @@ fn doctor_prints_one_line_per_sense_and_says_who_fixes_a_red_one() {
         lines[2],
         "  lanes   green  outward synthetic/m1, inner synthetic/m1"
     );
-    assert_eq!(lines[3], "  work    green  nothing stuck");
-    assert!(lines[4].starts_with("  bundle  green"), "{}", text.stdout);
+    assert_eq!(
+        lines[3],
+        "  copies  green  one copy on purpose: agent.json has `\"copies\": false`, so if this machine goes down, the agent goes dark"
+    );
+    assert_eq!(lines[4], "  work    green  nothing stuck");
+    assert!(lines[5].starts_with("  bundle  green"), "{}", text.stdout);
 
     let v = json_of(&call(&["doctor", "--bundle", b, "--json"]));
     assert_eq!(v["data"]["ok"], false);
