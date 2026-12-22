@@ -12,6 +12,7 @@
 //! step or consequential tool call, and a barge-in cancels the turn at its next step. Guidance
 //! the turn never saw is the host's to requeue or report, so the daemon leaves it on the token.
 
+use crate::proprioception::receipts;
 use crate::{Daemon, TurnRequest};
 use ouro_core::telemetry::{EchoSink, Level, RedactingSink, TelemetryEvent, TelemetrySink};
 use ouro_core::{CancelToken, ModelExecutor, OsRng, Trust, random_hex};
@@ -134,6 +135,21 @@ fn reply_from_error(err: crate::DaemonError) -> TurnReply {
     }
 }
 
+impl DaemonTurnRunner {
+    /// What the sense sends for `report`. Another agent also gets what the turn ran.
+    fn reply(&self, report: crate::TurnReport, req: &TurnRequest) -> TurnReply {
+        let to = req.reply_to.as_ref();
+        let session = self.daemon.canonical_session(&req.session);
+        let ran = to
+            .filter(|to| to.sense == receipts::PEERS)
+            .and_then(|_| self.daemon.steering.ran(&session));
+        match (reply_from_report(report, to), ran) {
+            (TurnReply::Text(text), Some(ran)) => TurnReply::Text(receipts::with(&text, &ran)),
+            (reply, _) => reply,
+        }
+    }
+}
+
 impl TurnRunner for DaemonTurnRunner {
     fn run(&self, req: &SenseTurnRequest, on_delta: &mut dyn FnMut(&str)) -> TurnReply {
         self.run_inbound(req, &format!("sense:{}", random_hex(&OsRng, 12)), on_delta)
@@ -168,7 +184,7 @@ impl TurnRunner for DaemonTurnRunner {
                 if observe_answer(&turn, &report) {
                     self.daemon.observe_turn(&turn, Some(&report));
                 }
-                reply_from_report(report, turn.reply_to.as_ref())
+                self.reply(report, &turn)
             }
             Err(err) => reply_from_error(err),
         }
@@ -221,7 +237,7 @@ impl TurnRunner for DaemonTurnRunner {
             ))
         );
         let reply = match outcome.result {
-            Ok(report) => reply_from_report(report, req.reply_to.as_ref()),
+            Ok(report) => self.reply(report, &req),
             Err(err) => reply_from_error(err),
         };
         ResumeReply {
