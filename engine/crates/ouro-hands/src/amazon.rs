@@ -10,8 +10,9 @@ use serde_json::Value;
 
 pub(crate) const CAPTCHA_REFUSAL: &str = "Amazon refused this agent with a CAPTCHA, which agents don't solve; a person can open the link";
 
+/// Whether the page is Amazon's CAPTCHA form, not a page that writes about it.
 pub(crate) fn is_captcha(html: &str) -> bool {
-    html.contains("/errors/validateCaptcha")
+    html.contains("action=\"/errors/validateCaptcha\"")
 }
 
 /// The words to search Amazon for, when `site` or an inline `site:` asks for amazon.com.
@@ -55,12 +56,17 @@ pub(crate) fn parse_amazon_results(
             "the page held no product list".into()
         });
     }
-    Ok(products
+    let hits: Vec<SearchHit> = products
         .filter(|card| !card.contains("puis-sponsored-label-text"))
         .filter_map(|card| {
             let asin = card.split('"').next()?;
-            let heading = between(card, "<h2", "</h2>")?;
-            let title = clean_text(heading.split_once('>')?.1, 200);
+            // Some cards give the brand a heading of its own, ahead of the product's name.
+            let headings: Vec<&str> = card
+                .split("<h2")
+                .skip(1)
+                .filter_map(|rest| between(rest, ">", "</h2>"))
+                .collect();
+            let title = clean_text(&headings.join(" "), 200);
             let price = card
                 .match_indices("<span class=\"a-price\"")
                 .find(|(at, _)| {
@@ -95,7 +101,11 @@ pub(crate) fn parse_amazon_results(
             })
         })
         .take(max_results)
-        .collect())
+        .collect();
+    if truncated && hits.is_empty() {
+        return Err("the part of the page that was read held only ads".into());
+    }
+    Ok(hits)
 }
 
 fn between<'a>(text: &'a str, start: &str, end: &str) -> Option<&'a str> {
@@ -103,6 +113,85 @@ fn between<'a>(text: &'a str, start: &str, end: &str) -> Option<&'a str> {
         .1
         .split_once(end)
         .map(|(inner, _)| inner)
+}
+
+/// The text of the first element whose tag carries `marker`.
+fn element_text(html: &str, marker: &str) -> Option<String> {
+    let (_, rest) = html.split_once(marker)?;
+    Some(clean_text(between(rest, ">", "<")?, 400)).filter(|text| !text.is_empty())
+}
+
+/// The JSON value that follows `key` in a page's inline script.
+fn json_after(html: &str, key: &str) -> Option<Value> {
+    // An attribute can end in the same words, so only a key with a colon after it counts.
+    let rest = html
+        .split(key)
+        .skip(1)
+        .find_map(|rest| rest.trim_start().strip_prefix(':'))?;
+    serde_json::Deserializer::from_str(rest)
+        .into_iter()
+        .next()?
+        .ok()
+}
+
+/// The size, colour or format this page's price is for, then the ASIN of each one that differs
+/// from it in a single option.
+fn options(html: &str, market: &str, asin: &str) -> Option<String> {
+    let variants = json_after(html, "\"dimensionValuesDisplayData\"")?;
+    let labels = json_after(html, "\"variationDisplayLabels\"")?;
+    let dimensions = json_after(html, "\"dimensions\"")?;
+    let names: Vec<&str> = dimensions
+        .as_array()?
+        .iter()
+        .map(|key| labels.get(key.as_str()?)?.as_str())
+        .collect::<Option<_>>()?;
+    let values = |variant: &Value| -> Option<Vec<String>> {
+        let values = variant.as_array()?.iter();
+        values.map(|v| Some(clean_text(v.as_str()?, 200))).collect()
+    };
+    let chosen = values(variants.get(asin)?)?;
+    let picked: Vec<String> = names
+        .iter()
+        .zip(&chosen)
+        .map(|(name, value)| format!("{name} {value}"))
+        .collect();
+    let mut out = format!(
+        "Options: {}. The price, stock and delivery here are for this choice only.",
+        picked.join(", ")
+    );
+    let mut others: Vec<(usize, f64, String, &String)> = variants
+        .as_object()?
+        .iter()
+        .filter_map(|(other, variant)| {
+            let theirs = values(variant)?;
+            let mut differing = (0..names.len()).filter(|&i| theirs.get(i) != chosen.get(i));
+            let (at, None) = (differing.next()?, differing.next()) else {
+                return None;
+            };
+            let value = theirs.get(at)?.clone();
+            // Sizes read in order: 9, 9.5, 10.
+            let number = value.split(' ').next()?.parse().unwrap_or(f64::MAX);
+            Some((at, number, value, other))
+        })
+        .collect();
+    others.sort_by(|a, b| (a.0, &a.2).cmp(&(b.0, &b.2)));
+    others.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    if !others.is_empty() {
+        out.push_str(&format!(
+            " Fetch https://www.amazon.{market}/dp/<code> for another's:"
+        ));
+    }
+    for (at, name) in names.iter().enumerate() {
+        let list: Vec<String> = others
+            .iter()
+            .filter(|other| other.0 == at)
+            .map(|(_, _, value, code)| format!("{value} ({code})"))
+            .collect();
+        if !list.is_empty() {
+            out.push_str(&format!("\n  Other {name}: {}", list.join("; ")));
+        }
+    }
+    Some(out)
 }
 
 /// An Amazon product page as text: what a shopper decides on first, then the rest of the page
@@ -126,20 +215,15 @@ pub(crate) fn product_text(html: &str) -> Option<String> {
         clean_text(body.split("</span>").next()?, 400),
         format!("https://www.amazon.{market}/dp/{asin}"),
     ];
-    let prices: Vec<String> = html
-        .split_once("_buybox_group_1\":")
-        .and_then(|(_, json)| {
-            serde_json::Deserializer::from_str(json)
-                .into_iter::<Value>()
-                .next()?
-                .ok()
-        })
-        .and_then(|offers| {
-            offers
-                .as_array()?
-                .iter()
-                .map(offer_price)
-                .collect::<Option<_>>()
+    // Kindle and grocery pages have no offer list, only the price a screen reader is given.
+    let prices: Vec<String> = json_after(html, "_buybox_group_1\"")
+        .and_then(|offers| Some(offers.as_array()?.iter().filter_map(offer_price).collect()))
+        .filter(|prices: &Vec<String>| !prices.is_empty())
+        .or_else(|| {
+            Some(vec![element_text(
+                html,
+                "apex-pricetopay-accessibility-label",
+            )?])
         })
         .unwrap_or_default();
     out.push(if prices.is_empty() {
@@ -147,6 +231,7 @@ pub(crate) fn product_text(html: &str) -> Option<String> {
     } else {
         format!("Price: {}", prices.join(", "))
     });
+    out.extend(options(html, market, asin));
     let delivery = html
         .split_once("data-csa-c-delivery-price=\"")
         .and_then(|(_, rest)| {
@@ -170,7 +255,7 @@ pub(crate) fn product_text(html: &str) -> Option<String> {
         (stars, count) => stars.or(count),
     };
     for (name, value) in [
-        ("Stock", field("primary-availability-message\">", "<")),
+        ("Stock", element_text(html, "primary-availability-message")),
         ("Delivery", delivery),
         ("Sold by", seller),
         ("Rating", rating),
@@ -179,10 +264,16 @@ pub(crate) fn product_text(html: &str) -> Option<String> {
             out.push(format!("{name}: {value}"));
         }
     }
+    // Data and unfilled templates that Amazon's scripts would have replaced.
+    let text = html_to_text(body);
+    let page: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.starts_with("{\"") && !line.contains("${"))
+        .collect();
     Some(format!(
         "{}\n\nFrom the page:\n{}",
         out.join("\n"),
-        html_to_text(body)
+        page.join("\n")
     ))
 }
 
@@ -203,7 +294,7 @@ mod tests {
 
     const PAGE: &str = r#"<head><title>Amazon.com</title><link rel="canonical" href="https://www.amazon.com/clp/B0B41YH9B6"/></head>
 <div data-csa-c-asin=""></div><div>All Departments</div><div data-csa-c-asin="B0B41YH9B6"></div>
-<div>{"desktop_buybox_group_1":[{"displayPrice":"$109.99","buyingOptionType":"PRIME_SAVINGS_UPSELL"},{"displayPrice":"$119.99","buyingOptionType":"NEW"}]}</div>
+<div data-csa-c-content-id="desktop_buybox_group_1"> </div><div>{"desktop_buybox_group_1":[{"displayPrice":"$109.99","buyingOptionType":"PRIME_SAVINGS_UPSELL"},{"displayPrice":"$119.99","buyingOptionType":"NEW"}]}</div>
 <span class="a-size-medium primary-availability-message"> In Stock </span>
 <span data-csa-c-delivery-price="FREE" data-csa-c-delivery-time="Sunday, December 27">FREE</span>
 <div id="merchantInfoFeature_feature_div"><span class="offer-display-feature-text-message">Bestqi</span></div>
@@ -217,6 +308,48 @@ mod tests {
             product_text(PAGE).unwrap(),
             "ErGear & Desk\nhttps://www.amazon.com/dp/B0B41YH9B6\nPrice: $109.99 (with Prime), $119.99 (new)\nStock: In Stock\nDelivery: FREE, Sunday, December 27 (signed out, to the area Amazon guessed)\nSold by: Bestqi\nRating: 4.5 out of 5 stars, 11,966 reviews\n\nFrom the page:\nErGear & Desk\n\n(11,966)\nAbout this item"
         );
+    }
+
+    #[test]
+    fn a_page_without_an_offer_list_still_gives_its_price() {
+        let label = r#"<span data-l="{priceToPay}" class="aok-offscreen apex-pricetopay-accessibility-label"> $14.99 with 32 percent savings </span><b id="productTitle""#;
+        let page = PAGE
+            .replace("_buybox_group_1", "")
+            .replace("availability-message", "availability-message a-text-bold")
+            .replace("<span id=\"productTitle\"", label);
+        let text = product_text(&page).unwrap();
+        assert!(
+            text.contains("Price: $14.99 with 32 percent savings\nStock: In Stock"),
+            "{text}"
+        );
+        // One offer in an unknown shape doesn't hide the others.
+        let page = PAGE.replace("\"$109.99\"", "null");
+        let text = product_text(&page).unwrap();
+        assert!(text.contains("Price: $119.99 (new)\n"), "{text}");
+    }
+
+    #[test]
+    fn a_product_with_options_says_which_one_the_price_is_for() {
+        let data = r#"<script>"dimensions" : ["color_name","size_name"], "dimensionValuesDisplayData" : {"B0B41YH9B6":["Black","10"],"B000000095":["Black","9.5"],"B000000011":["Black","11"],"B0000WHITE":["White","10"],"B00WHITE11":["White","11"]}, "variationDisplayLabels" : {"size_name":"Size","color_name":"Color"}</script><p>${cardName} unavailable</p><p>{"raw":1}</p>"#;
+        let text = product_text(&format!("{PAGE}{data}")).unwrap();
+        assert!(
+            text.contains("\nOptions: Color Black, Size 10. The price, stock and delivery here are for this choice only. Fetch https://www.amazon.com/dp/<code> for another's:\n  Other Color: White (B0000WHITE)\n  Other Size: 9.5 (B000000095); 11 (B000000011)\nStock:"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("cardName") && !text.contains("raw"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn only_the_captcha_form_itself_is_a_refusal() {
+        assert!(is_captcha(
+            "<form method=\"get\" action=\"/errors/validateCaptcha\" name=\"\">"
+        ));
+        assert!(!is_captcha(
+            "<code>action=&quot;/errors/validateCaptcha&quot;</code> {\"t\":\"action=\\\"/errors/validateCaptcha\\\"\"}"
+        ));
     }
 
     #[test]

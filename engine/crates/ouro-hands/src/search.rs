@@ -634,7 +634,7 @@ impl ToolExecutor for WebSearchTools {
         vec![
             ToolDescriptor::new(
                 "web_search",
-                "Search the public web. Returns JSON hits (title, url, snippet), the backend that answered and notes on any that failed. It tries GitHub Copilot search, then Brave and Tavily when their keys are stored with `ouro-v2 auth`, then Wikipedia. With site amazon.com it reads Amazon's own search and gives each product's /dp/ link, price and rating. Optional max_results (default 5, at most 10) and site.",
+                "Search the public web. Returns JSON hits (title, url, snippet), the backend that answered and notes on any that failed. It tries GitHub Copilot search, then Brave and Tavily when their keys are stored with `ouro-v2 auth`, then Wikipedia. With site amazon.com it searches Amazon's products, not its help pages, and gives each one's /dp/ link, price and rating. Optional max_results (default 5, at most 10) and site.",
                 json!({
                     "type": "object",
                     "required": ["query"],
@@ -1418,7 +1418,7 @@ mod tests {
 
     fn amazon_card(asin: &str, title: &str, inner: &str) -> String {
         format!(
-            "<div role=\"listitem\" data-asin=\"{asin}\" data-index=\"3\" data-component-type=\"s-search-result\"><h2 aria-label=\"x\"><span>{title}</span></h2>{inner}</div>"
+            "<div role=\"listitem\" data-asin=\"{asin}\" data-index=\"3\" data-component-type=\"s-search-result\"><div><h2><span>Acme</span></h2></div><h2 aria-label=\"x\"><span>{title}</span></h2>{inner}</div>"
         )
     }
 
@@ -1486,12 +1486,12 @@ mod tests {
                 parsed.results,
                 vec![
                     hit(
-                        "Anker USB C & Cable",
+                        "Acme Anker USB C & Cable",
                         "https://www.amazon.com/dp/B088NRLMPV",
                         "$9.99 · 4.7 out of 5 stars · 93,551 ratings"
                     ),
                     hit(
-                        "Dune, 1965",
+                        "Acme Dune, 1965",
                         "https://www.amazon.com/dp/B003GRIVR8",
                         "no price shown · 1 rating"
                     ),
@@ -1555,7 +1555,8 @@ mod tests {
 
         // A download that stopped early drops the card it cut through.
         let cut = ad + &amazon_card("B088NRLMPV", "Cut", "");
-        assert!(parse_amazon_results(&cut, true, 5).unwrap().is_empty());
+        let refused = parse_amazon_results(&cut, true, 5).unwrap_err();
+        assert!(refused.contains("part of the page"), "{refused}");
     }
 
     #[test]
