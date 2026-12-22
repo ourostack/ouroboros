@@ -466,6 +466,68 @@ fn pulled_events_are_written_once_and_the_cursor_kept() {
 }
 
 #[test]
+fn app_store_events_are_recorded_once_with_the_state_they_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let token = dir.path().join("events-token");
+    std::fs::write(&token, "t").unwrap();
+    // The attribute names Apple documents differ by event type.
+    let event = |seq: u64, id: &str, kind: &str, attributes: Value| {
+        json!({"seq": seq, "id": id, "source": "appstore", "type": kind, "query": {"app": "Anyhoo"},
+               "received_at_ms": 1_797_876_060_000_u64, "payload": {"data": {"attributes": attributes}}})
+    };
+    let live = event(
+        1,
+        "e1",
+        "appStoreVersionAppVersionStateUpdated",
+        json!({"oldValue": "IN_REVIEW", "newValue": "READY_FOR_DISTRIBUTION"}),
+    );
+    let beta = event(
+        2,
+        "e2",
+        "buildBetaDetailExternalBuildStateUpdated",
+        json!({"oldExternalBuildState": "IN_BETA_REVIEW", "newExternalBuildState": "BETA_APPROVED"}),
+    );
+    let build = event(
+        3,
+        "e3",
+        "buildUploadStateUpdated",
+        json!({"newState": "COMPLETE"}),
+    );
+    let (url, _) = relay_server(vec![
+        (
+            200,
+            json!({"events": [live, beta, github_event(4, "g1")], "cursor": 4}),
+        ),
+        (200, json!({"events": [live, build], "cursor": 5})),
+    ]);
+    let w = world(Some(
+        json!({"enabled": true, "relay": url, "tokenFile": token}),
+    ));
+    let relay = Relay::of(&w.daemon).unwrap();
+    assert_eq!(pull(&w.daemon, &relay, 0).unwrap(), 3);
+    assert_eq!(pull(&w.daemon, &relay, 0).unwrap(), 1);
+    let kept = w
+        .daemon
+        .arc_store()
+        .unwrap()
+        .flight_events("2026-12-21")
+        .unwrap();
+    let kept: Vec<&Value> = kept.iter().filter(|e| e["event"] == "appstore").collect();
+    let lines: Vec<&str> = kept.iter().map(|e| e["line"].as_str().unwrap()).collect();
+    assert_eq!(
+        lines,
+        [
+            "appstore Anyhoo appStoreVersionAppVersionStateUpdated IN_REVIEW -> READY_FOR_DISTRIBUTION",
+            "appstore Anyhoo buildBetaDetailExternalBuildStateUpdated IN_BETA_REVIEW -> BETA_APPROVED",
+            "appstore Anyhoo buildUploadStateUpdated -> COMPLETE",
+        ]
+    );
+    assert_eq!(kept[0]["id"], "e1");
+    assert_eq!(kept[0]["at_ms"], 1_797_876_060_000_u64);
+    assert_eq!(kept[0]["payload"], live["payload"]);
+}
+
+#[test]
 fn the_relay_is_set_up_only_by_an_enabled_events_sense_that_names_one() {
     assert!(Relay::of(&world(None).daemon).is_none());
     assert!(

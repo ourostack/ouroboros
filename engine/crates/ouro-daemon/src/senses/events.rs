@@ -7,7 +7,8 @@
 //! holds it until the daemon takes it, so none is lost while the Mac sleeps or the daemon
 //! restarts. [`spawn_relay`] long-polls it. Each pull acknowledges the ones before it, and the
 //! cursor is kept in `ouro.db` only after the lines are written, so a crash between the two
-//! repeats an event (skipped by its id) rather than losing it.
+//! repeats an event (skipped by its id) rather than losing it. App Store events are also kept in
+//! `flight_events`, so the agent can look up an app's state instead of remembering it.
 //!
 //! `agent.json`: `"senses": {"events": {"enabled": true, "relay": "https://events.ouro.bot"}}`.
 //! The pull token is read from `tokenFile`, by default `~/.ouro-cli/v2/<agent>/events-token`.
@@ -172,13 +173,17 @@ fn github(kind: &str, p: &Value) -> String {
 
 fn appstore(event: &Value, kind: &str, p: &Value) -> String {
     let app = s(event, &["query", "app"]);
-    let attrs = &p["data"]["attributes"];
-    let (old, new) = (s(attrs, &["oldValue"]), s(attrs, &["newValue"]));
-    let change = if old.is_empty() && new.is_empty() {
-        String::new()
-    } else {
-        format!("{old} -> {new}")
+    // Apple names the states differently per event type: `newValue`, `newState`,
+    // `newExternalBuildState`. Some events give only the new one, and some neither.
+    let state = |prefix: &str| {
+        p["data"]["attributes"]
+            .as_object()
+            .and_then(|attrs| attrs.iter().find(|(key, _)| key.starts_with(prefix)))
+            .and_then(|(_, value)| value.as_str())
     };
+    let change = state("new").map_or_else(String::new, |new| {
+        format!("{} -> {new}", state("old").unwrap_or_default())
+    });
     format!(
         "appstore {} {kind} {change}",
         if app.is_empty() { "app" } else { app }
@@ -265,14 +270,23 @@ pub fn pull(daemon: &Daemon, relay: &Relay, wait_seconds: u64) -> Result<usize, 
     ids.drain(..over);
     let cursor = body["cursor"].as_u64().unwrap_or(after).max(after);
     let body = json!({"cursor": cursor, "ids": ids});
-    match record {
-        Some(r) => arc
-            .cas_update(KIND_EVENT_RELAY, "cursor", r.generation, &body)
-            .map(|_| ()),
-        None => arc
-            .put_record(KIND_EVENT_RELAY, "cursor", &body)
-            .map(|_| ()),
-    }
+    arc.transaction(|tx| {
+        // App Store events are the only record of a state change, so they are kept in the flight
+        // record, once: with the cursor, or not at all. GitHub's thousands a day are not.
+        for (event, line) in fresh.iter().zip(&lines) {
+            if event["source"] == "appstore" {
+                let at_ms = event["received_at_ms"].as_u64().unwrap_or_default();
+                tx.append_flight_event(
+                    &ouro_arc::day_from_ms(at_ms),
+                    &json!({"event": "appstore", "line": line, "id": event["id"], "at_ms": at_ms, "payload": event["payload"]}),
+                )?;
+            }
+        }
+        match &record {
+            Some(r) => tx.cas_update(KIND_EVENT_RELAY, "cursor", r.generation, &body),
+            None => tx.put_record(KIND_EVENT_RELAY, "cursor", &body),
+        }
+    })
     .map_err(|e| e.to_string())?;
     if !lines.is_empty() {
         let now_ms = daemon.clock().now_ms();
