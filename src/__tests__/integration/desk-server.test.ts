@@ -16,7 +16,8 @@ const clients: McpClient[] = []
 
 afterEach(async () => {
   for (const client of clients.splice(0)) client.shutdown()
-  for (const dir of temps.splice(0)) fs.rmSync(dir, { recursive: true, force: true })
+  // Desk delivers its commits in the background, so git may still be writing here.
+  for (const dir of temps.splice(0)) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
 })
 
 function temp(prefix: string): string {
