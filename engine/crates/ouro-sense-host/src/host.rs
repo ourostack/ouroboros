@@ -3092,6 +3092,13 @@ impl Host {
     fn close_mailbox(&self, ck: &str, reply: &TurnReply) {
         let closed = lock(&self.inner.convs).get_mut(ck).map(|conv| {
             let unseen = conv.close();
+            if matches!(reply, TurnReply::NeedsApproval(_)) {
+                // Nothing answers what this turn took in if nobody approves, so each runs next,
+                // as a message sent while the card waits does.
+                for job in conv.turn.absorbed.drain(..).rev() {
+                    conv.queue.push_front(job);
+                }
+            }
             let joined = conv.turn.absorbed.iter().map(|job| job.key.clone());
             (unseen, joined.collect::<Vec<_>>())
         });
