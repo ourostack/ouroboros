@@ -262,8 +262,9 @@ pub fn recovery(host: &str, tailnet: Option<bool>, kvm: &dyn Fn(&str) -> bool) -
     }
     let state = match tailnet {
         Some(true) => format!(
-            "{host} is still on the tailnet, so the machine is up and its agent is not: ssh in \
-             and restart the agent's daemon."
+            "{host} is still on the tailnet, so the machine is up and its agent is not: ssh in. \
+             If an upgrade or restart of the agent is running there, let it finish and check \
+             again; if not, restart the agent's daemon."
         ),
         Some(false) => format!(
             "{host} is off the tailnet too, so the machine is down or frozen, unless \
