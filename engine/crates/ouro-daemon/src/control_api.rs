@@ -66,12 +66,6 @@ impl DaemonDescriptor {
     pub fn base_url(&self) -> String {
         format!("http://{}", self.addr)
     }
-
-    /// Whether the process that wrote this still runs. Always false inside an agent's sandbox,
-    /// which can't look at processes.
-    pub fn is_running(&self) -> bool {
-        ouro_sandbox::is_alive(self.pid)
-    }
 }
 
 pub fn write_descriptor(bundle_root: &Path, desc: &DaemonDescriptor) -> std::io::Result<PathBuf> {
