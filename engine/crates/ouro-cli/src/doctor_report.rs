@@ -136,6 +136,18 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: 
         }
     }
     if let Some(servers) = status.as_ref().map(|s| &s["mcp_servers"]["servers"]) {
+        let mut servers = servers.clone();
+        let kept = daemon.bundle().root().join("state").join("mcp");
+        let redactor = daemon.redactor();
+        for server in servers.as_array_mut().into_iter().flatten() {
+            let tail = server["stderr_file"]
+                .as_str()
+                .and_then(|file| stderr_tail(&kept, std::path::Path::new(file)))
+                .map(|tail| redactor.redact(&tail));
+            if let Some(tail) = tail {
+                server["stderr_tail"] = json!(tail);
+            }
+        }
         data["mcp"] = json!({"servers": servers});
         if mcp_lines(&data["mcp"]).iter().any(|line| !line.ok) {
             data["ok"] = json!(false);
@@ -962,6 +974,35 @@ fn desk_line(desk: &Value) -> Option<Line> {
     ))
 }
 
+/// The last few lines a server's failed start printed, from the redacted file the daemon keeps
+/// in `kept` (`<bundle>/state/mcp`), on one line of at most 300 characters. Nothing for a file
+/// outside `kept` or one that can't be read.
+fn stderr_tail(kept: &std::path::Path, file: &std::path::Path) -> Option<String> {
+    let file = file.canonicalize().ok()?;
+    if file.parent()? != kept.canonicalize().ok()? {
+        return None;
+    }
+    let text = std::fs::read_to_string(file).ok()?;
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let tail = lines[lines.len().saturating_sub(3)..].join(" | ");
+    if tail.is_empty() {
+        return None;
+    }
+    const MAX: usize = 300; // Copilot 2026-12-22: one doctor row stays readable; guess, not measured
+    if tail.len() <= MAX {
+        return Some(tail);
+    }
+    let mut cut = tail.len() - MAX;
+    while !tail.is_char_boundary(cut) {
+        cut += 1;
+    }
+    Some(format!("…{}", &tail[cut..]))
+}
+
 fn is_desk_server(server: &Value) -> bool {
     let name = text(&server["name"]);
     name == "desk" || name.starts_with("desk-")
@@ -989,9 +1030,12 @@ fn mcp_lines(mcp: &Value) -> Vec<Line> {
             } else if let Some(after) = s["restart_after_secs"].as_u64() {
                 says.push_str(&format!("; a call restarts it after {after}s"));
             }
+            if let Some(tail) = s["stderr_tail"].as_str() {
+                says.push_str(&format!("; it printed: {tail}"));
+            }
             let fix = match s["stderr_file"].as_str() {
                 Some(file) => format!(
-                    "read what it printed in {file}, fix the cause or `mcpServers.{name}` in agent.json, then run ouro-v2 restart to try it at once"
+                    "read all it printed in {file}, fix the cause or `mcpServers.{name}` in agent.json, then run ouro-v2 restart to try it at once"
                 ),
                 None => format!(
                     "run the `mcpServers.{name}` command from agent.json by hand to see why it fails, fix it, then run ouro-v2 restart"
@@ -1433,6 +1477,31 @@ mod tests {
     }
 
     #[test]
+    fn the_stderr_tail_is_the_last_lines_of_the_kept_file_and_nothing_outside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let kept = dir.path().join("state").join("mcp");
+        std::fs::create_dir_all(&kept).unwrap();
+        let file = kept.join("friends.stderr");
+        std::fs::write(&file, "one\n\ntwo\nthree\nfour\n").unwrap();
+        assert_eq!(
+            stderr_tail(&kept, &file).as_deref(),
+            Some("two | three | four")
+        );
+
+        std::fs::write(&file, format!("{}é\n", "x".repeat(400))).unwrap();
+        let long = stderr_tail(&kept, &file).unwrap();
+        assert!(long.starts_with('…') && long.ends_with('é'), "{long}");
+        assert!(long.len() <= 300 + '…'.len_utf8(), "{}", long.len());
+
+        std::fs::write(&file, "\n  \n").unwrap();
+        assert_eq!(stderr_tail(&kept, &file), None, "nothing printed");
+        assert_eq!(stderr_tail(&kept, &kept.join("gone.stderr")), None);
+        let outside = dir.path().join("agent.json");
+        std::fs::write(&outside, "secret").unwrap();
+        assert_eq!(stderr_tail(&kept, &outside), None, "only the kept files");
+    }
+
+    #[test]
     fn the_mcp_line_is_red_for_a_server_that_wont_come_back_on_a_call_and_says_when_it_retries() {
         let lines = |servers: Value| mcp_lines(&json!({"servers": servers}));
         assert!(mcp_lines(&Value::Null).is_empty(), "no daemon, no line");
@@ -1452,7 +1521,8 @@ mod tests {
 
         let red = lines(json!([
             {"name": "friends", "status": "failed", "error": "the server process exited during startup (exit status: 1)",
-             "retry_after_secs": 60, "stderr_file": "/b/state/mcp/friends.stderr"},
+             "retry_after_secs": 60, "stderr_file": "/b/state/mcp/friends.stderr",
+             "stderr_tail": "npm error code ETARGET | npm error notarget No matching version found for @ouro.bot/friends@0.1.0-alpha.47."},
             {"name": "gh", "status": "failed", "error": "it kept stopping", "restart_after_secs": 12},
             {"name": "web", "status": "connected"},
         ]));
@@ -1463,14 +1533,14 @@ mod tests {
         );
         assert_eq!(
             red[0].says,
-            "`friends` isn't running: the server process exited during startup (exit status: 1); Ouro tries it again on the first turn after 60s"
+            "`friends` isn't running: the server process exited during startup (exit status: 1); Ouro tries it again on the first turn after 60s; it printed: npm error code ETARGET | npm error notarget No matching version found for @ouro.bot/friends@0.1.0-alpha.47."
         );
         assert!(
             red[0]
                 .fix
                 .as_deref()
                 .unwrap()
-                .starts_with("read what it printed in /b/state/mcp/friends.stderr"),
+                .starts_with("read all it printed in /b/state/mcp/friends.stderr"),
             "{red:?}"
         );
         assert_eq!(red[0].problem.as_deref(), Some("mcp_server_failed:friends"));
