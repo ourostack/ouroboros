@@ -49,7 +49,7 @@ use ouro_arc::{
 use ouro_core::hooks::Hooks;
 use ouro_core::policy::{ApprovalAnswer, ApprovalStore, PolicyEngine};
 use ouro_core::redact::SecretRedactor;
-use ouro_core::telemetry::{EchoSink, Level, TelemetryEvent, TelemetrySink};
+use ouro_core::telemetry::{EchoSink, Level, RedactingSink, TelemetryEvent, TelemetrySink};
 use ouro_core::turn::{
     ApprovalDisposition, HistoryCommitError, HistoryOwnershipFence, TurnConfig, TurnDeps,
     TurnError, TurnObserver, TurnOutcome, resume_turn_durable, run_turn_observed,
@@ -674,6 +674,8 @@ pub struct Daemon {
     habit_runner_slot: HabitRunnerSlot,
     /// Whether this process is the agent's daemon. A command that runs one turn itself isn't.
     serves: AtomicBool,
+    /// Whether stderr is a log ([`Self::log_provider_events`]).
+    logs_providers: AtomicBool,
     /// The running turns whose process wasn't gone for certain when [`Self::interrupted_turns`]
     /// last looked, each with its session. `None` until it first does.
     in_doubt: Mutex<Option<BTreeMap<String, Value>>>,
@@ -1854,6 +1856,7 @@ impl Daemon {
             lane_lookup: Mutex::new(CredentialLookup::default()),
             habit_runner_slot: HabitRunnerSlot::new(),
             serves: AtomicBool::new(false),
+            logs_providers: AtomicBool::new(false),
             in_doubt: Mutex::default(),
         })
     }
@@ -2065,6 +2068,22 @@ impl Daemon {
 
     pub fn telemetry_sink(&self) -> Arc<dyn TelemetrySink> {
         Arc::clone(&self.sink) as Arc<dyn TelemetrySink>
+    }
+
+    /// Writes the waits, fallbacks and refusals of the lanes built from here on to stderr too,
+    /// scrubbed. For a daemon, whose stderr is its log; in a chat it is the person's terminal.
+    pub fn log_provider_events(&self) {
+        self.logs_providers.store(true, Ordering::SeqCst);
+    }
+
+    fn provider_sink(&self) -> Arc<dyn TelemetrySink> {
+        if !self.logs_providers.load(Ordering::SeqCst) {
+            return self.telemetry_sink();
+        }
+        Arc::new(RedactingSink::new(
+            EchoSink::stderr(self.telemetry_sink(), Level::Warn),
+            self.redactor(),
+        ))
     }
 
     pub fn telemetry(&self) -> Vec<TelemetryEvent> {
@@ -2412,7 +2431,7 @@ impl Daemon {
             lookup,
             transport,
             Arc::clone(&self.clock),
-            self.telemetry_sink(),
+            self.provider_sink(),
         )
     }
 
@@ -2441,7 +2460,7 @@ impl Daemon {
                 self.running_agent().clone(),
                 Arc::clone(&self.credentials),
                 Arc::clone(&self.clock),
-                self.telemetry_sink(),
+                self.provider_sink(),
             )
             .with_lookup(lookup),
         )
