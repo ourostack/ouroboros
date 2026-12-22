@@ -187,8 +187,8 @@ It must be a regular file, in a folder, both owned by you and writable by nobody
 **v1's tunnel controller** (launchd's `bot.ouro.teams-tunnel`) points the bot too, so a copy on a machine where launchd has it, or any job with `teams-tunnel` in its label, or where launchd can't be asked, can't take Teams, and doctor says why. When no copy is set up yet and launchd on a live copy's machine has that job loaded, the `teams bot` line says so. A loaded job shows v1 can point the bot from there, not that the bot points there now or that Teams works; the `teams` line checks sense-teams. To move such a machine to the copies, leave v1's job as it is while you prepare, in this order:
 
 1. Give the machine a stable public address that reaches its sense-teams. v1's quick tunnel gets a new address each time it starts, so it can't be that address.
-2. Its operator writes `~/.ouro-cli/teams-endpoint/<agent>.json` with that address, and the copies say the machine is ready.
-3. Cut over in one sitting: point the bot at the stable address, check that a message arrives through it, then retire v1's job.
+2. Its operator writes `~/.ouro-cli/teams-endpoint/<agent>.json` with that address. The copy still can't report ready while v1's job is loaded, but it checks the address anyway, and the `teams bot` line says whether the address reaches sense-teams.
+3. Cut over in one sitting: point the bot at the stable address, check that a message arrives through it, then retire v1's job. Only then does the copy report ready.
 
 The cutover isn't seamless. Messages sent while the bot is switched can be missed. Stopping the job before the bot points elsewhere leaves the bot on an address that no longer answers, and until the job is retired it may point the bot back at its own tunnel when it restarts.
 

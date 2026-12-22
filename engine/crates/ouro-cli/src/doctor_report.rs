@@ -767,6 +767,24 @@ fn teams_bot_line(copies: &Value) -> Option<Line> {
         ));
     };
     let verdict = &teams(view)["verdict"];
+    // A machine moving off a tunnel job can't be ready yet, so where its move stands comes first
+    // while the bot points at it or at no copy.
+    let moving = |c: &&Value| {
+        c["alive"] == true
+            && teams(c)["offers"].is_string()
+            && teams(c)["why"] == "other_controller"
+            && matches!(teams(c)["controller"].as_str(), Some("v1" | "other"))
+    };
+    let tunnel = words
+        .iter()
+        .copied()
+        .filter(moving)
+        .max_by_key(|c| c["here"] == true);
+    let bot_nowhere = verdict["kind"] == "unclaimed";
+    let bot_on = |c: &Value| teams(c)["verdict"]["kind"] == "here";
+    if let Some(copy) = tunnel.filter(|c| bot_nowhere || bot_on(c)) {
+        return Some(moving_off_a_tunnel_job(copy));
+    }
     let (looker, holder) = (name(view), text(&verdict["holder"]));
     let looks = verdict["looks"].as_u64().unwrap_or(0);
     let disagree = || {
@@ -929,6 +947,68 @@ fn teams_bot_line(copies: &Value) -> Option<Line> {
     Some(Line::green("teams bot", says))
 }
 
+/// What a cutover off v1's tunnel job can't avoid.
+const CUTOVER_GAP: &str = "Messages sent while the bot is switched can be missed; stopping the \
+     job before the bot points elsewhere leaves it on an address that no longer answers; and until \
+     the job is retired, it may point the bot back at its own tunnel when it restarts";
+
+/// The `teams bot` line for a copy set up for Teams whose machine still has a tunnel job that
+/// moves the bot, while the bot points at it or at no copy: where the move off that job stands.
+/// The copy can't report ready until the job is retired, so the line follows its own proof of the
+/// address and where the bot points instead.
+fn moving_off_a_tunnel_job(copy: &Value) -> Line {
+    let w = &copy["teams"];
+    let here = if copy["here"] == true { " (here)" } else { "" };
+    let n = format!("{}{here}", text(&copy["name"]));
+    let job = if w["controller"] == "v1" {
+        "v1's Teams tunnel job (`bot.ouro.teams-tunnel`)"
+    } else {
+        "a job with `teams-tunnel` in its label"
+    };
+    let line = |says: String, fix: String| Line {
+        area: "teams bot".into(),
+        ok: false,
+        says,
+        problem: Some(fix.clone()),
+        fix: Some(fix),
+        actor: Some("human-choice".into()),
+    };
+    if w["proved"] != true {
+        let why = match w["unproved"].as_str() {
+            Some("other_bot") => "its sense-teams serves another bot",
+            Some("sense_unhealthy") => "its sense-teams isn't linked or can't send",
+            Some("health_unreadable") => "its sense-teams' health can't be read",
+            _ => "it doesn't reach its sense-teams",
+        };
+        return line(
+            format!(
+                "{n} is set up for Teams while launchd there still has {job} loaded, and its stable address isn't proved yet: {why}"
+            ),
+            format!(
+                "make {n}'s stable address reach its sense-teams first; leave {job} as it is and the bot where it points until this line says the address works"
+            ),
+        );
+    }
+    if w["verdict"]["kind"] == "here" {
+        return line(
+            format!(
+                "the bot points at {n}'s stable address, which reaches its sense-teams, but launchd there still has {job} loaded, so {n} can't report ready until it is retired"
+            ),
+            format!(
+                "check a message arrives through the stable address, then retire {job}; {n} reports ready after that. Until it is retired, it may point the bot back at its own tunnel when it restarts"
+            ),
+        );
+    }
+    line(
+        format!(
+            "{n}'s stable address reaches its sense-teams, but launchd there still has {job} loaded, so {n} can't report ready until it is retired; the bot points at an address no copy offers"
+        ),
+        format!(
+            "cut over in one sitting: point the bot at {n}'s stable address, check a message arrives through it, then retire {job}, after which {n} reports ready. {CUTOVER_GAP}"
+        ),
+    )
+}
+
 /// The `teams bot` line when no copy is set up to take Teams. It says when launchd on a live copy
 /// has v1's Teams tunnel job, or another like it, loaded, and the order for moving to the copies.
 /// A loaded job shows a controller is there, not where the bot points now or that Teams works.
@@ -950,12 +1030,10 @@ fn not_set_up(words: &[&Value], setup: &str) -> Line {
             "leave {job} as it is while you prepare, in this order: 1) give the machine ({on}) a \
              stable public address that reaches its sense-teams (a quick tunnel gets a new address \
              each time it starts); 2) its operator writes `~/.ouro-cli/teams-endpoint/<agent>.json` \
-             with that address, and the copies say it is ready; 3) cut over in one sitting: point \
-             the bot at the stable address, check a message arrives through it, then retire \
-             {job}. Messages sent while the bot is switched can be missed; stopping the job \
-             before the bot points elsewhere leaves it on an address that no longer answers; and \
-             until the job is retired, it may point the bot back at its own tunnel when it \
-             restarts"
+             with that address, and this line then says whether the address reaches sense-teams \
+             (the copy can't report ready while {job} is loaded); 3) cut over in one sitting: \
+             point the bot at the stable address, check a message arrives through it, then retire \
+             {job}, after which the copy reports ready. {CUTOVER_GAP}"
         )
     };
     let unknown_too = match (v1.is_empty() && other.is_empty(), unknown.is_empty()) {
@@ -2233,10 +2311,12 @@ mod tests {
         let steps = [
             "1) give the machine (mini (here)) a stable public address",
             "2) its operator writes `~/.ouro-cli/teams-endpoint/<agent>.json`",
-            "the copies say it is ready",
+            "this line then says whether the address reaches sense-teams",
+            "the copy can't report ready while v1's job (`bot.ouro.teams-tunnel`) is loaded",
             "3) cut over in one sitting: point the bot at the stable address",
             "check a message arrives through it",
             "then retire v1's job",
+            "after which the copy reports ready",
         ];
         for pair in steps.windows(2) {
             assert!(at(pair[0]) < at(pair[1]), "{pair:?}: {fix}");
@@ -2294,6 +2374,97 @@ mod tests {
                 .fix
                 .unwrap()
                 .starts_with("find out what that job does before changing anything")
+        );
+    }
+
+    #[test]
+    fn the_teams_bot_line_tells_a_copy_set_up_while_v1s_tunnel_job_is_loaded_where_its_move_stands()
+    {
+        let copy = |name: &str, here: bool, teams: Value| {
+            json!({"machine": format!("m-{name}"), "name": name, "here": here, "alive": true,
+                "seen_s_ago": 5, "teams": teams})
+        };
+        let mini = |proved: bool, verdict: &str| {
+            let mut w = json!({"bot": "b1", "offers": "a-mini", "points_at": "a-tunnel",
+                "why": "other_controller", "controller": "v1", "proved": proved,
+                "verdict": {"kind": verdict}});
+            if !proved {
+                w["unproved"] = json!("address_unproved");
+            }
+            if verdict == "here" {
+                w["points_at"] = json!("a-mini");
+            }
+            w
+        };
+        let line = |w: Value| teams_bot_line(&json!([copy("mini", true, w)])).unwrap();
+
+        // The address isn't proved: fix it first, and touch nothing else.
+        let first = line(mini(false, "unclaimed"));
+        assert_eq!(first.actor.as_deref(), Some("human-choice"));
+        assert_eq!(
+            first.says,
+            "mini (here) is set up for Teams while launchd there still has v1's Teams tunnel job \
+             (`bot.ouro.teams-tunnel`) loaded, and its stable address isn't proved yet: it \
+             doesn't reach its sense-teams"
+        );
+        assert!(first.fix.unwrap().starts_with("make mini (here)'s stable address reach its sense-teams first; leave v1's Teams tunnel job"));
+
+        // Proved, with the bot on no copy: the cutover, and its gap.
+        let ready = line(mini(true, "unclaimed"));
+        assert!(ready.says.ends_with(
+            "so mini (here) can't report ready until it is retired; the bot points at an address no copy offers"
+        ));
+        let fix = ready.fix.unwrap();
+        assert!(fix.starts_with("cut over in one sitting: point the bot at mini (here)'s stable address, check a message arrives through it, then retire v1's Teams tunnel job"), "{fix}");
+        assert!(
+            fix.contains("Messages sent while the bot is switched can be missed"),
+            "{fix}"
+        );
+        // Never the old advice that ignores the job.
+        assert!(
+            !fix.contains("decide whether the copies should watch Teams"),
+            "{fix}"
+        );
+
+        // The bot points at the stable address, and the job is still loaded.
+        let half = line(mini(true, "here"));
+        assert!(half.says.starts_with("the bot points at mini (here)'s stable address, which reaches its sense-teams, but launchd there still has"));
+        assert!(
+            half.fix
+                .unwrap()
+                .starts_with("check a message arrives through the stable address, then retire")
+        );
+
+        // A copy elsewhere moving off its job is named while the bot is on no copy.
+        let elsewhere = json!([
+            copy(
+                "studio",
+                true,
+                json!({"bot": "b1", "offers": "a-studio", "points_at": "a-tunnel",
+                "proved": true, "controller": "none", "verdict": {"kind": "unclaimed"}})
+            ),
+            copy("mini", false, mini(true, "unclaimed")),
+        ]);
+        let named = teams_bot_line(&elsewhere).unwrap();
+        assert!(
+            named
+                .says
+                .starts_with("mini's stable address reaches its sense-teams"),
+            "{}",
+            named.says
+        );
+
+        // Once the job is retired, the copy is judged as any other.
+        let mut done = mini(true, "here");
+        done["why"] = json!(null);
+        done["controller"] = json!("none");
+        let after = line(done);
+        assert!(
+            after
+                .says
+                .starts_with("mini (here) holds it; no other copy is ready for a handoff"),
+            "{}",
+            after.says
         );
     }
 

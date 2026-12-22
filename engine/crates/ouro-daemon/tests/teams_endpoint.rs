@@ -63,7 +63,7 @@ struct Net {
 struct Fake {
     machine: String,
     net: Arc<Net>,
-    controller: Controller,
+    controller: Arc<Mutex<Controller>>,
 }
 
 impl Look for Fake {
@@ -88,7 +88,7 @@ impl Look for Fake {
     }
 
     fn controller(&self) -> Controller {
-        self.controller
+        *lock(&self.controller)
     }
 
     fn read(&self, bot: &Bot) -> Result<String, Unread> {
@@ -113,6 +113,8 @@ struct Copy {
     log: Arc<MemorySink>,
     /// Its operator's setup, which a test may change.
     setup: Arc<Mutex<Option<Setup>>>,
+    /// What else on its machine may move the bot, which a test may change.
+    controller: Arc<Mutex<Controller>>,
 }
 
 impl Copy {
@@ -186,10 +188,11 @@ impl World {
         });
         let clock: Arc<dyn Clock> = self.clock.clone();
         let log = Arc::new(MemorySink::default());
+        let controller = Arc::new(Mutex::new(set_up.controller));
         let look = Fake {
             machine: machine.into(),
             net: Arc::clone(&self.net),
-            controller: set_up.controller,
+            controller: Arc::clone(&controller),
         };
         let setup = Arc::new(Mutex::new(setup));
         let current = Arc::clone(&setup);
@@ -226,6 +229,7 @@ impl World {
             endpoint,
             log,
             setup,
+            controller,
         }
     }
 
@@ -603,19 +607,78 @@ fn a_copy_not_set_up_still_says_what_else_on_its_machine_points_the_bot() {
     }
     // It reads nothing and asks nothing it isn't set up for.
     assert!(lock(&w.net.probed).is_empty());
+}
 
-    // Set up, a copy with v1's job loaded still can't take Teams, and says why.
+#[test]
+fn moving_a_machine_off_v1s_tunnel_job_proves_the_address_first_and_is_ready_only_after() {
+    // The bot points at v1's quick tunnel on the mini, and nothing is set up.
     let w = World::new();
-    let mini = w.copy("mini");
+    lock(&w.net.points).insert(BOT_A.into(), url("quick-tunnel"));
+    let mini = w.copy_as(
+        "mini",
+        As {
+            offers: None,
+            controller: Controller::V1,
+            ..As::usual("mini")
+        },
+    );
+    // Another copy, so the mini's note goes out each beat as it would with company.
     let studio = w.copy_as(
         "studio",
         As {
-            controller: Controller::V1,
+            offers: None,
             ..As::usual("studio")
         },
     );
-    w.pass(2 * MINUTE, &[&mini, &studio]);
-    let word = studio.endpoint.word().unwrap();
+    w.pass(MINUTE, &[&mini, &studio]);
+    let word = mini.endpoint.word().unwrap();
+    assert_eq!(
+        (word.why, word.controller),
+        (Some(Unready::NotSetUp), Some(Controller::V1))
+    );
+    assert_eq!(word.proved, None);
+
+    // 1-2) A stable address and the setup file, while v1's job stays: the address is proved, but
+    // the copy isn't ready, and the guard stands whatever the proof says.
+    let stable = Setup::parse(
+        &json!({"url": url("mini"), "health": "http://127.0.0.1:3978/health",
+            "bot": {"subscription": "sub-1", "resource_group": "rg", "name": "twin-bot",
+                    "app_id": BOT_A}})
+        .to_string(),
+    )
+    .unwrap();
+    lock(&w.net.down).insert(url("mini"));
+    *lock(&mini.setup) = Some(stable);
+    w.pass(MINUTE, &[&mini, &studio]);
+    let word = mini.endpoint.word().unwrap();
     assert_eq!(word.why, Some(Unready::OtherController));
-    assert_eq!(word.controller, Some(Controller::V1));
+    assert_eq!(
+        (word.proved, word.unproved),
+        (Some(false), Some(Unready::AddressUnproved))
+    );
+    lock(&w.net.down).remove(&url("mini"));
+    w.pass(MINUTE, &[&mini, &studio]);
+    let word = mini.endpoint.word().unwrap();
+    assert_eq!(word.why, Some(Unready::OtherController));
+    assert_eq!((word.proved, word.unproved), (Some(true), None));
+    assert!(!word.ready());
+    assert_eq!(word.verdict, Verdict::Unclaimed);
+    assert_eq!(w.says(&mini)["proved"], true);
+
+    // 3) The cutover: the bot is pointed at the stable address while the job still runs, so the
+    // copy still isn't ready; once the job is retired, it is.
+    lock(&w.net.points).insert(BOT_A.into(), url("mini"));
+    // It reads where the bot points every 5 minutes while nothing fails.
+    w.pass(6 * MINUTE, &[&mini, &studio]);
+    let word = mini.endpoint.word().unwrap();
+    assert_eq!(
+        (word.verdict, word.why),
+        (Verdict::Here, Some(Unready::OtherController))
+    );
+    *lock(&mini.controller) = Controller::None;
+    w.pass(MINUTE, &[&mini, &studio]);
+    let word = mini.endpoint.word().unwrap();
+    assert_eq!((word.verdict.clone(), word.why), (Verdict::Here, None));
+    assert!(word.ready());
+    assert_eq!(word.controller, Some(Controller::None));
 }

@@ -163,6 +163,14 @@ pub struct Word {
     /// Why it can't take Teams now, when it can't.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<Unready>,
+    /// Whether its own address reached its own sense-teams at its last look. Checked even while
+    /// another job stands in the way, so an operator moving off it can see the address works
+    /// first; `None` when it isn't set up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proved: Option<bool>,
+    /// Why that check failed, when it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unproved: Option<Unready>,
     /// A digest of where it read the bot pointing, when its last read worked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub points_at: Option<String>,
@@ -527,6 +535,16 @@ fn controller_in(listed: Option<&str>) -> Controller {
     }
 }
 
+/// Why a copy can't take Teams now, if it can't: another job that may move the bot comes first,
+/// however well its own address works.
+fn unready(controller: Controller, proof: Result<(), Unready>) -> Option<Unready> {
+    match controller {
+        Controller::V1 | Controller::Other => Some(Unready::OtherController),
+        Controller::Unknown => Some(Unready::ControllerUnknown),
+        Controller::None => proof.err(),
+    }
+}
+
 /// Whether `other` is heard: its note moved lately, and it didn't stop.
 fn heard(other: &Other) -> bool {
     !other.stopped && other.quiet_ms < QUIET
@@ -673,10 +691,15 @@ impl Endpoint {
                 ..State::default()
             };
         }
+        let proof = self
+            .look
+            .prove(&setup.url, &setup.health, &setup.bot.app_id);
         let mut word = Word {
             bot: Some(bot_digest(&setup.bot)),
             offers: Some(digest("address", &setup.url)),
-            why: self.unready(setup, controller),
+            why: unready(controller, proof),
+            proved: Some(proof.is_ok()),
+            unproved: proof.err(),
             ..Word::default()
         };
         let stale = state
@@ -701,19 +724,6 @@ impl Endpoint {
         word.points_at = Some(digest("address", &at));
         word.verdict = self.judge(&mut word, &at, state, others, observing);
         word
-    }
-
-    /// Why this copy can't take Teams now, if it can't.
-    fn unready(&self, setup: &Setup, controller: Controller) -> Option<Unready> {
-        match controller {
-            Controller::V1 | Controller::Other => return Some(Unready::OtherController),
-            Controller::Unknown => return Some(Unready::ControllerUnknown),
-            Controller::None => {}
-        }
-        let proved = self
-            .look
-            .prove(&setup.url, &setup.health, &setup.bot.app_id);
-        proved.err()
     }
 
     fn judge(
