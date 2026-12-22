@@ -1,0 +1,1 @@
+An agent no longer drops a good conversation because nobody is owed an answer. While both sides of a one-to-one chat are talking, each turn says how much each has said in the last hour and how many messages the agent has let pass, and `rest` asks whether the conversation is alive before the agent goes quiet.
