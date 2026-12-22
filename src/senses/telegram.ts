@@ -1363,11 +1363,12 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
     const outcome = await probe()
     const state = readOwnerRouteWatch()
     if (outcome.status === "delivered") {
+      // The record is cleared before the silent "back" notice goes out: one that sticks must not keep the next outage from being told.
+      if (state.failures || state.alertedAt) writeOwnerRouteWatch({ failures: 0, alertedAt: null })
       if (state.alertedAt) {
         await executeAuthorizedEffect({ idempotencyKey: `owner-route-watch:back:${state.alertedAt}`, target: configuredOwnerTarget(), authorClass: "butler", effect: { kind: "text", text: OWNER_ROUTE_BACK_TEXT, silent: true } })
         emitNervesEvent({ component: "senses", event: "senses.telegram_owner_route_back", message: "told the owner, silently, that the primary agent is reachable again", meta: { agentName: options.agentName, downSince: state.alertedAt } })
       }
-      if (state.failures || state.alertedAt) writeOwnerRouteWatch({ failures: 0, alertedAt: null })
       return
     }
     const failures = state.failures + 1
@@ -1376,7 +1377,7 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
       return
     }
     const alertedAt = new Date().toISOString()
-    await executeAuthorizedEffect({ idempotencyKey: `owner-route-watch:down:${alertedAt}`, target: configuredOwnerTarget(), authorClass: "butler", effect: { kind: "text", text: OWNER_ROUTE_DOWN_TEXT } })
+    await executeAuthorizedEffect({ idempotencyKey: `owner-route-watch:down:${alertedAt}`, target: configuredOwnerTarget(), authorClass: "butler", effect: { kind: "text", text: `${OWNER_ROUTE_DOWN_TEXT} What failed: ${outcome.detail}` } })
     writeOwnerRouteWatch({ failures, alertedAt })
     emitNervesEvent({ level: "warn", component: "senses", event: "senses.telegram_owner_route_down", message: "told the owner on Telegram that the primary agent has been unreachable for 15 minutes", meta: { agentName: options.agentName, detail: outcome.detail } })
   }
@@ -1428,15 +1429,16 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
       if (!artifact.obligationReturnId) continue
       const obligation = readObligation(agentRoot, artifact.obligationReturnId)
       if (obligation?.returnReadyAt && obligation.requestId === artifact.target.requestId
-        && obligation.owedTo?.friendId === artifact.target.friendId && obligation.owedTo.channel === "telegram"
-        && obligation.owedTo.key === artifact.target.sessionKey) fulfillObligation(agentRoot, obligation.id)
+        && obligation.owedTo?.friendId === artifact.target.friendId && obligation.owedTo.channel === "telegram") fulfillObligation(agentRoot, obligation.id)
     }
   }
   const deliverAwaitFollowUp = async (request: CrossChatDeliveryRequest): Promise<CrossChatDirectDeliveryResult> => {
     if (!request.requestId) return { status: "blocked", detail: "Telegram follow-up is missing its request binding" }
-    const sessionKey = canonicalizeTelegramSessionKey(request.key)
+    const requestedKey = canonicalizeTelegramSessionKey(request.key)
+    // The owner has one Telegram chat, so naming the owner is enough: a missing, guessed or outdated key still means that chat.
+    const sessionKey = request.friendId === configuredOwnerFriendId ? configuredOwnerSessionKey : requestedKey
     try {
-      const obligation = findPendingObligationForRequest(agentRoot, { requestId: request.requestId, owedTo: { friendId: request.friendId, channel: "telegram", key: sessionKey } })
+      const obligation = findPendingObligationForRequest(agentRoot, { requestId: request.requestId, owedTo: { friendId: request.friendId, channel: "telegram", key: requestedKey } })
       if (obligation && !obligation.returnReadyAt) markObligationReturnReady(agentRoot, obligation.id, request.deliveryId ?? `telegram-return:${request.requestId}`)
       const expiry = request.deliveryId?.endsWith(":expired") === true
       const artifact = await executeAuthorizedEffect({

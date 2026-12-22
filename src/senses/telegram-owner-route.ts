@@ -145,7 +145,7 @@ export function createA2AOwnerRoute(options: {
       const detail = await pinned(AbortSignal.timeout(options.timeoutMs ?? OWNER_ROUTE_SEND_TIMEOUT_MS))
       return detail ? { status: "unreachable", detail } : { status: "delivered" }
     } catch (error) {
-      return { status: "unreachable", detail: reason(error) }
+      return { status: "unreachable", detail: `A2A to ${options.cardUrl}: ${reason(error)}` }
     }
   }
   const route = async (item: OwnerRouteItem): Promise<OwnerRouteOutcome> => {
