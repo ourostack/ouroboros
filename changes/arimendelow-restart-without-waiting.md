@@ -1,0 +1,1 @@
+`ouro-v2 restart`, and the restart that ends an `ouro-v2 update`, no longer wait up to 10 minutes for running turns. They restart the daemon at once, and it goes on with each turn from its last saved step.

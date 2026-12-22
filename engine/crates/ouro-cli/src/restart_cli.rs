@@ -18,8 +18,6 @@ use std::io::Write;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// How long the turns running now have to finish before the restart cuts them off.
-const TURNS_FINISH: Duration = Duration::from_secs(10 * 60);
 /// How long the new daemon has to answer.
 const COMES_BACK: Duration = Duration::from_secs(60);
 /// Rounds of tries at the senses that will not load.
@@ -238,9 +236,9 @@ fn load_by_hand() -> String {
 }
 
 impl Restart<'_> {
-    /// What the launchd job does to the daemon that started at `old`: lets its turns finish,
-    /// reloads its LaunchAgent and its senses', and removes itself once a daemon answers. launchd
-    /// runs the job again until then.
+    /// What the launchd job does to the daemon that started at `old`: reloads its LaunchAgent and
+    /// its senses', and removes itself once a daemon answers. launchd runs the job again until
+    /// then. The new daemon goes on with the turns this cuts off.
     fn reload(&self, old: u64) -> ExecResult {
         let answers = || (self.started)() > old;
         let out = match self.reload_daemon(old) {
@@ -279,8 +277,6 @@ impl Restart<'_> {
         if (self.started)() > old {
             return Ok(String::new());
         }
-        wait(TURNS_FINISH, self.pause, || (self.turns)() == Some(0));
-        // Settings may have changed while it waited, so the last look is now.
         let found = launchd::find(self.run, self.agents_dir, self.agent, self.bundle);
         let (service, _) = found.map_err(|e| (format!("nothing was stopped: {e}"), refused()))?;
         let gone = service.unload(self.run, self.pause);
@@ -335,8 +331,8 @@ impl Restart<'_> {
         log(self.bundle, &format!("{failed}{text}"));
     }
 
-    /// Hands the restart to launchd. A running turn may be the caller's own, so with one the
-    /// answer comes at once and the restart waits; otherwise this waits for the new daemon.
+    /// Hands the restart to launchd. A running turn may be the caller's own, which the restart cuts
+    /// off, so with one the answer comes at once; otherwise this waits for the new daemon.
     fn ask(&self) -> ExecResult {
         let (old, turns) = (self.old, (self.turns)());
         if let Err(problem) = (self.submit)() {
@@ -344,17 +340,8 @@ impl Restart<'_> {
         }
         let agent = self.agent;
         if turns != Some(0) {
-            let (them, they) = match turns {
-                None => (
-                    "any turn it is running finishes".to_string(),
-                    "that turn is",
-                ),
-                Some(1) => ("its running turn finishes".to_string(), "that turn is"),
-                Some(n) => (format!("its {n} running turns finish"), "one of them is"),
-            };
             let summary = format!(
-                "The daemon for `{agent}` restarts as soon as {them}, or in {} minutes. If {they} yours, end it now; the next one runs on the new daemon.",
-                TURNS_FINISH.as_secs() / 60
+                "The daemon for `{agent}` is restarting. That cuts off the turns it is running, yours too if this is one, and the new daemon goes on with each from its last saved step."
             );
             return self.outcome(OutcomeState::Queued, summary);
         }
@@ -467,11 +454,7 @@ mod tests {
                 run: &|program, args| self.run(program, args),
                 old: 100,
                 started: &|| self.started.get(),
-                turns: &|| {
-                    let turns = self.turns.get();
-                    self.turns.set(turns.map(|n| n.saturating_sub(1)));
-                    turns
-                },
+                turns: &|| self.turns.get(),
                 submit: &|| {
                     self.run("submit", &[])?;
                     self.started.set(if self.works { 200 } else { 100 });
@@ -501,26 +484,19 @@ mod tests {
     }
 
     #[test]
-    fn with_turns_running_it_answers_at_once_so_the_caller_can_finish() {
+    fn with_turns_running_it_answers_at_once_and_says_they_go_on() {
         let mac = Mac::new(false);
         mac.turns.set(Some(2));
         let (state, text) = said(&mac.with(|here| here.ask()));
         assert_eq!(state, "queued");
-        assert!(
-            text.contains("its 2 running turns finish, or in 10 minutes"),
-            "{text}"
-        );
-        mac.turns.set(Some(1));
-        let (_, text) = said(&mac.with(|here| here.ask()));
-        assert!(text.contains("If that turn is yours, end it now"), "{text}");
+        assert!(text.contains("goes on with each"), "{text}");
         mac.turns.set(None);
         let result = mac.with(|here| here.ask());
-        let (state, text) = said(&result);
         assert_eq!(
-            state, "queued",
+            said(&result).0,
+            "queued",
             "a daemon that won't say may be running the caller"
         );
-        assert!(text.contains("any turn it is running finishes"), "{text}");
         let ExecResult::Outcome { outcome, .. } = result else {
             return;
         };
@@ -552,7 +528,7 @@ mod tests {
     }
 
     #[test]
-    fn the_job_waits_for_turns_reloads_the_plist_and_removes_itself() {
+    fn the_job_reloads_the_plist_whatever_turns_run_and_removes_itself() {
         let mac = Mac::new(false).failing("launchctl bootstrap", 1);
         mac.turns.set(Some(3));
         let loaded = Cell::new(true);
@@ -560,11 +536,7 @@ mod tests {
             let answer = mac.run(program, args)?;
             match args[0] {
                 "bootout" => {
-                    assert_eq!(
-                        mac.turns.get(),
-                        Some(0),
-                        "it waits before it stops anything"
-                    );
+                    assert_eq!(mac.turns.get(), Some(3), "it never waits for a turn");
                     loaded.set(false);
                 }
                 "bootstrap" => {

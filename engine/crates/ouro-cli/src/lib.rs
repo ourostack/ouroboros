@@ -303,7 +303,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "restart",
         aliases: &[],
-        summary: "Restart the daemon and its senses under launchd, on the binaries and settings now on disk; safe to run from inside the agent, whose running turns get 10 minutes to finish",
+        summary: "Restart the daemon and its senses under launchd, on the binaries and settings now on disk; safe to run from inside the agent, whose running turns go on after it",
         effect: AxEffect::Private,
         read_only: false,
         protocol: false,
@@ -2546,7 +2546,7 @@ fn restart_onto(dir: &Path, out: &mut OutcomeBuilder, text: &mut String) {
         let (says, next) = match &asked {
             Ok(()) => (
                 format!(
-                    ". {agent} still runs the old {old}, so its daemon and senses restart together once its running turns finish, within 10 minutes"
+                    ". {agent} still runs the old {old}, so its daemon and senses are restarting; its running turns go on after that"
                 ),
                 next_step(
                     format!(
