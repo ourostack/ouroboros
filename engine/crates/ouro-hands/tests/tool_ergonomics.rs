@@ -951,3 +951,65 @@ fn descriptors_offer_the_new_options_and_keep_the_old_ones() {
     let edit = schema("edit_file");
     assert_eq!(edit["required"], json!(["path", "old", "new"]));
 }
+
+// ---- a lesson in psyche/TACIT.md ----
+
+/// What `out` said, once it has written `text` to `path`.
+fn wrote(dir: &tempfile::TempDir, out: ToolOutcome, path: &str, text: &str) -> String {
+    assert!(!out.is_error, "{path}: {}", out.content);
+    assert_eq!(read(dir, path), text);
+    out.content
+}
+
+#[test]
+fn each_write_to_tacit_asks_whether_every_agent_needs_it_and_no_other_file_does() {
+    for (path, asks) in [
+        ("psyche/TACIT.md", true),
+        ("agents/me.ouro/psyche/TACIT.md", true),
+        ("psyche/SOUL.md", false),
+        ("diary/2026-12-22.md", false),
+        ("docs/TACIT.md", false),
+    ] {
+        let dir = workspace(&[]);
+        let fs = FsTools::new(dir.path());
+        let write = call(&fs, "write_file", json!({"path": path, "content": "one\n"}));
+        let edit = json!({"path": path, "old": "one", "new": "two"});
+        let said = [
+            wrote(&dir, write, path, "one\n"),
+            wrote(&dir, call(&fs, "edit_file", edit), path, "two\n"),
+            wrote(
+                &dir,
+                patch(
+                    &dir,
+                    &format!("--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-two\n+three\n"),
+                ),
+                path,
+                "three\n",
+            ),
+        ];
+        for said in said {
+            assert_eq!(
+                said.contains("does it apply to every agent?"),
+                asks,
+                "{said}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_patch_asks_about_a_lesson_moved_into_tacit_and_not_about_one_deleted() {
+    let dir = workspace(&[("notes.md", "one\n")]);
+    let moved = patch(
+        &dir,
+        "*** Begin Patch\n*** Update File: notes.md\n*** Move to: psyche/TACIT.md\n@@\n-one\n+two\n*** End Patch",
+    );
+    let said = wrote(&dir, moved, "psyche/TACIT.md", "two\n");
+    assert!(said.contains("does it apply to every agent?"), "{said}");
+    let gone = patch(
+        &dir,
+        "*** Begin Patch\n*** Delete File: psyche/TACIT.md\n*** End Patch",
+    );
+    assert!(!gone.is_error, "{}", gone.content);
+    assert!(!gone.content.contains("every agent"), "{}", gone.content);
+}

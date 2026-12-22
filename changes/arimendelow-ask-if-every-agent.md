@@ -1,0 +1,1 @@
+- When an agent writes a lesson into its own `psyche/TACIT.md`, `write_file`, `edit_file` and `apply_patch` now ask whether it applies to every agent, and say how to offer it to all of them. The write always goes ahead.
