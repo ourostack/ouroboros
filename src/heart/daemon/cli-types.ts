@@ -57,7 +57,8 @@ export type OuroCliCommand =
   | { kind: "vault.create"; agent?: string; email?: string; serverUrl?: string; store?: VaultUnlockStoreKind; generateUnlockSecret?: boolean; secretFile?: string }
   | { kind: "vault.replace"; agent?: string; email?: string; serverUrl?: string; store?: VaultUnlockStoreKind; generateUnlockSecret?: boolean; secretFile?: string }
   | { kind: "vault.recover"; agent?: string; sources: string[]; email?: string; serverUrl?: string; store?: VaultUnlockStoreKind; generateUnlockSecret?: boolean; secretFile?: string }
-  | { kind: "vault.unlock"; agent?: string; store?: VaultUnlockStoreKind; secretFile?: string }
+  | { kind: "vault.unlock"; agent?: string; store?: VaultUnlockStoreKind; secretFile?: string; fromEscrow?: string }
+  | { kind: "vault.escrow"; agent?: string; json?: boolean }
   | { kind: "vault.status"; agent?: string; store?: VaultUnlockStoreKind }
   | { kind: "vault.config.set"; agent?: string; key: string; value?: string; valueFile?: string; scope?: RuntimeConfigScope }
   | { kind: "vault.config.status"; agent?: string; scope?: RuntimeConfigStatusScope }
@@ -292,6 +293,8 @@ export interface OuroCliDeps {
    * Tests should set this to a tmpdir to avoid leaking state into the developer's home.
    */
   homeDir?: string
+  /** Fakes for the vault escrow's bundle reads, key stores and unlock secret; each defaults to the real one. */
+  vaultEscrow?: import("./vault-escrow-command").VaultEscrowDeps
   healthFilePath?: string
   readHealthState?: (healthPath: string) => DaemonHealthState | null
   readHealthUpdatedAt?: (healthPath: string) => number | null
@@ -408,7 +411,7 @@ export type AuthVerifyCliCommand = Extract<OuroCliCommand, { kind: "auth.verify"
 export type AuthSwitchCliCommand = Extract<OuroCliCommand, { kind: "auth.switch" }>
 export type ProviderCliCommand = Extract<OuroCliCommand, { kind: "provider.use" } | { kind: "provider.check" } | { kind: "provider.status" } | { kind: "provider.refresh" }>
 export type RepairCliCommand = Extract<OuroCliCommand, { kind: "repair" }>
-export type VaultCliCommand = Extract<OuroCliCommand, { kind: "vault.create" } | { kind: "vault.replace" } | { kind: "vault.recover" } | { kind: "vault.unlock" } | { kind: "vault.status" } | { kind: "vault.config.set" } | { kind: "vault.config.status" } | { kind: "vault.copies-key" } | { kind: "vault.share" } | { kind: "vault.item.set" } | { kind: "vault.item.status" } | { kind: "vault.item.list" }>
+export type VaultCliCommand = Extract<OuroCliCommand, { kind: "vault.create" } | { kind: "vault.replace" } | { kind: "vault.recover" } | { kind: "vault.unlock" } | { kind: "vault.escrow" } | { kind: "vault.status" } | { kind: "vault.config.set" } | { kind: "vault.config.status" } | { kind: "vault.copies-key" } | { kind: "vault.share" } | { kind: "vault.item.set" } | { kind: "vault.item.status" } | { kind: "vault.item.list" }>
 export type DnsCliCommand = Extract<OuroCliCommand, { kind: "dns.workflow" }>
 export type ChangelogCliCommand = Extract<OuroCliCommand, { kind: "changelog" }>
 export type ConfigModelCliCommand = Extract<OuroCliCommand, { kind: "config.model" }>
