@@ -2,7 +2,7 @@ use crate::common::*;
 use ouro_mind::diagnostics::codes;
 use ouro_mind::{
     Bundle, BundleError, DeskKind, DeskRecord, LaneName, PSYCHE_FILES, RepairActor, Severity,
-    ShellConfig, ShellNetworkMode, expand_tilde,
+    expand_tilde,
 };
 use serde_json::json;
 use tempfile::tempdir;
@@ -331,27 +331,7 @@ fn load_errors_are_explicit() {
 }
 
 #[test]
-fn shell_config_defaults_fail_closed_and_parses_opt_in_family_profile() {
-    let (_d, default_bundle) = bundle_with(agent_json());
-    assert_eq!(default_bundle.agent.shell, ShellConfig::default());
-    assert_eq!(
-        default_bundle.agent.shell.family_network,
-        ShellNetworkMode::Deny
-    );
-
-    let mut a = agent_json();
-    a["shell"] = json!({"familyNetwork": "allow"});
-    let (_d2, opted) = bundle_with(a);
-    assert_eq!(opted.agent.shell.family_network, ShellNetworkMode::Allow);
-    assert!(opted.diagnostic(codes::SHELL_CONFIG_INVALID).is_none());
-
-    // Invalid familyNetwork fails closed to Deny with a warning.
-    let mut bad = agent_json();
-    bad["shell"] = json!({"familyNetwork": "wide-open"});
-    let (_d3, bad_b) = bundle_with(bad);
-    assert_eq!(bad_b.agent.shell.family_network, ShellNetworkMode::Deny);
-    assert!(bad_b.diagnostic(codes::SHELL_CONFIG_INVALID).is_some());
-
+fn tilde_expands_to_home_and_rejects_other_users() {
     // Tilde expansion helper expands ~ and ~/... cleanly and rejects ~user.
     let home = std::path::Path::new("/Users/example");
     assert_eq!(expand_tilde("~/code", Some(home)), Some(home.join("code")));

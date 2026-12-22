@@ -1,9 +1,9 @@
-//! Workspace-confined read-only vision tool (`view_image`) that loads local PNG, JPEG, GIF, or
+//! Read-only vision tool (`view_image`) that loads local PNG, JPEG, GIF, or
 //! WebP files (up to 5 MiB) directly into the conversation as `ContentBlock::Media` pixels.
 
-use crate::fs::contain;
+use crate::fs::reach;
 use ouro_core::{
-    ContentBlock, Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome,
+    ContentBlock, Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
 };
 use serde_json::{Value, json};
 use std::io::Read;
@@ -21,7 +21,7 @@ impl VisionTools {
         Self { root: root.into() }
     }
 
-    fn view_image(&self, input: &Value) -> Result<(String, ContentBlock), String> {
+    fn view_image(&self, input: &Value, trust: Trust) -> Result<(String, ContentBlock), String> {
         let requested = input
             .get("path")
             .and_then(Value::as_str)
@@ -51,7 +51,7 @@ impl VisionTools {
             .root
             .canonicalize()
             .map_err(|e| format!("workspace root is unavailable: {e}"))?;
-        let path = contain(&self.root, requested)?;
+        let path = reach(&self.root, requested, trust)?;
 
         let meta =
             std::fs::metadata(&path).map_err(|e| format!("cannot read `{requested}`: {e}"))?;
@@ -186,14 +186,14 @@ impl ToolExecutor for VisionTools {
         vec![
             ToolDescriptor::new(
                 "view_image",
-                "Load a PNG, JPEG, GIF or WebP file from the workspace, up to 5 MiB, into the conversation so you can see it.",
+                "Load a PNG, JPEG, GIF or WebP file, up to 5 MiB, into the conversation so you can see it.",
                 json!({
                     "type": "object",
                     "required": ["path"],
                     "properties": {
                         "path": {
                             "type": "string",
-                            "description": "Workspace-relative path to a local PNG, JPEG, GIF, or WebP image file."
+                            "description": "Path of a PNG, JPEG, GIF or WebP image: workspace-relative, `~/...` or absolute. Outside the workspace needs Family trust."
                         },
                         "mime_type": {
                             "type": "string",
@@ -207,11 +207,11 @@ impl ToolExecutor for VisionTools {
         ]
     }
 
-    fn execute(&self, call: &ToolCall, _ctx: &ToolContext) -> ToolOutcome {
+    fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
         if call.name != "view_image" {
             return ToolOutcome::error(format!("unknown tool `{}`", call.name));
         }
-        match self.view_image(&call.input) {
+        match self.view_image(&call.input, ctx.trust) {
             Ok((summary, media)) => ToolOutcome::ok_with_media(summary, vec![media]),
             Err(e) => ToolOutcome::error(e),
         }

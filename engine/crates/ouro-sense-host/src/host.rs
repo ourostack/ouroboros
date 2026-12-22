@@ -3936,8 +3936,9 @@ impl Host {
         )
     }
 
-    /// Checks the local files a proactive message attaches, and stages a copy of each (see
-    /// [`media::prepare_outbound`]). The error names the file and says what is wrong with it.
+    /// Checks the local files a proactive message attaches and
+    /// stages a copy of each (see [`media::prepare_outbound`]). The error names the file and
+    /// says what is wrong with it.
     pub fn prepare_attachments(
         &self,
         files: &[OutboundFile],

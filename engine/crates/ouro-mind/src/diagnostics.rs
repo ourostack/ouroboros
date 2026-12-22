@@ -60,7 +60,6 @@ pub mod codes {
     pub const ENGINE_MARKER_LEGACY: &str = "engine_marker_legacy";
     pub const PSYCHE_FILE_MISSING: &str = "psyche_file_missing";
     pub const HABIT_FRONTMATTER_MISSING: &str = "habit_frontmatter_missing";
-    pub const SHELL_CONFIG_INVALID: &str = "shell_config_invalid";
     pub const IMESSAGE_WEBHOOK_REJECTED: &str = "imessage_webhook_rejected";
     pub const IMESSAGE_SEND_FAILING: &str = "imessage_send_failing";
     pub const SCHEDULER_SETTINGS_INVALID: &str = "scheduler_settings_invalid";

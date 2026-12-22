@@ -1,5 +1,5 @@
-//! `ouro-sandbox`: every shell command and local subprocess runs through here, never bare
-//! `exec` (RFC 0001 section 4.7).
+//! `ouro-sandbox`: every shell command and local subprocess runs through here (RFC 0001 section
+//! 4.7), confined unless its spec says it is the owner's own.
 //!
 //! * [`SandboxSpec`] declares a profile: filesystem allowlists, a [`NetworkScope`], limits and
 //!   whether a verified container may stand in.
@@ -11,9 +11,8 @@
 //!   [`SandboxError::Unavailable`] naming the missing guarantee when the profile cannot be
 //!   enforced. A container is used only when the profile allows it and its own canary passed.
 //!   There is no silent downgrade to partial or no isolation.
-//! * [`OwnerExecution`] on a spec widens it for the owner's own commands, and only when the
-//!   bundle granted it: other processes visible, the owner's `PATH`, reads anywhere. Writes and
-//!   network keep their declared scope.
+//! * [`SandboxSpec::unsandboxed`] is the owner's own commands: they run as their terminal would
+//!   run them, and the result's backend is [`BackendKind::Unsandboxed`].
 
 mod canary;
 mod container;
@@ -40,7 +39,6 @@ pub use landlock::{
     MAX_KNOWN_ABI, RulesetPlan, file_only, handled_fs, plan as landlock_plan, read_rights,
     write_rights,
 };
-pub use ouro_core::policy::OwnerExecution;
 pub use paths::{ResolvedPaths, canonical, resolve as resolve_paths, system_read_paths};
 pub use probe::{
     CanaryResult, Capabilities, ContainerObservation, ContainerProbe, HostOs, LandlockProbe,
@@ -50,7 +48,7 @@ pub use probe::{
 pub use procinfo::{
     ProcInfo, inspect as inspect_process, is_alive, kill_group, parse_linux_stat, parse_ps,
 };
-pub use seatbelt::{SeatbeltPlan, plan as seatbelt_plan, profile as seatbelt_profile};
+pub use seatbelt::profile as seatbelt_profile;
 pub use seccomp::{
     FilterSpec, Insn, build as build_seccomp_filter, evaluate as evaluate_seccomp_filter,
 };
@@ -150,6 +148,9 @@ impl Sandbox {
         spec: &SandboxSpec,
         cmd: &CommandSpec,
     ) -> Result<(Launch, bool), SandboxError> {
+        if spec.unsandboxed {
+            return Ok((exec::unsandboxed(cmd), false));
+        }
         let selection = self.select(spec)?;
         let container_config = match &spec.container {
             ContainerPolicy::Fallback(c) | ContainerPolicy::Only(c) => Some(c),

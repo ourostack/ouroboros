@@ -44,15 +44,15 @@ use ouro_core::{
 use ouro_hands::plugins::{Lockfile, Plugin, PluginStore, load_pinned};
 use ouro_hands::skills::{Skill, SkillRegistry, SkillTools, load_bundle_skills_lenient};
 use ouro_hands::{
-    CompositeTools, ENV_BRAVE_SEARCH_API_KEY, ENV_TAVILY_API_KEY, FamilyShellProfile, FsTools,
-    HostedSearch, JobManager, PatchTools, SearchHit, SearchKeyProvider, ShellTools, VisionTools,
-    WebSearchTools, WebTools,
+    CompositeTools, ENV_BRAVE_SEARCH_API_KEY, ENV_TAVILY_API_KEY, FsTools, HostedSearch,
+    JobManager, PatchTools, SearchHit, SearchKeyProvider, ShellTools, VisionTools, WebSearchTools,
+    WebTools,
 };
-use ouro_mind::{DeskKind, DeskRecord, ShellConfig, ShellNetworkMode};
+use ouro_mind::{DeskKind, DeskRecord};
 use ouro_providers::{
     CopilotConfig, CopilotProvider, HttpTransport, TransportConfig, UreqTransport,
 };
-use ouro_sandbox::{NetworkScope, Sandbox, SandboxSpec};
+use ouro_sandbox::{Sandbox, SandboxSpec};
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use ouro_sense_host::host::Host;
 use ouro_sense_host::media::{OutboundFile, OutboundMedia};
@@ -1716,7 +1716,6 @@ pub struct BaseToolsSpec<'a> {
     pub session_locks: SessionLocks,
     /// The turns running now, so `steer_session` can reach one; `None` where nothing runs.
     pub steering: Option<Arc<Steering>>,
-    pub shell_config: ShellConfig,
     pub extra: Vec<Arc<dyn ToolExecutor>>,
 }
 
@@ -1814,23 +1813,9 @@ impl HostedSearch for DaemonCopilotSearch {
     }
 }
 
-/// Converts `agent.json` `"shell"` configuration into the opt-in [`FamilyShellProfile`] applied
-/// strictly to `Trust::Family` shell turns.
-pub fn family_shell_profile(cfg: &ShellConfig) -> FamilyShellProfile {
-    let network = match cfg.family_network {
-        ShellNetworkMode::Deny => NetworkScope::Deny,
-        ShellNetworkMode::Loopback => NetworkScope::Loopback,
-        ShellNetworkMode::Allow => NetworkScope::Unrestricted,
-    };
-    FamilyShellProfile {
-        network,
-        owner_execution: cfg.owner_execution,
-    }
-}
-
 /// Builds the full base toolset for a bundle workspace: durable memory + FTS5 BM25 recall +
 /// read-only SQLite introspection + runtime status + friction reporting + progressive-disclosure
-/// skills + confined fs + multi-file patch + sandboxed shell with persistent `ouro-arc` background
+/// skills + fs + multi-file patch + shell with persistent `ouro-arc` background
 /// jobs + web reader + web search + configured MCP client tools + any caller-supplied extra
 /// executors.
 pub fn build_base_tools(spec: BaseToolsSpec<'_>) -> (Arc<dyn ToolExecutor>, Arc<JobManager>) {
@@ -1877,7 +1862,7 @@ pub fn build_base_tools_with_credentials(
     let skill_tools = SkillTools::new(spec.skills);
     let fs = FsTools::new(spec.workspace_root);
     let patch = PatchTools::new(spec.workspace_root);
-    let mut shell = ShellTools::new(
+    let shell = ShellTools::new(
         spec.workspace_root,
         SandboxSpec::locked_down("workspace").temp_dir(spec.bundle_root.join("state/tmp")),
         spec.sandbox,
@@ -1886,9 +1871,6 @@ pub fn build_base_tools_with_credentials(
     .with_overflow_dir(overflow_dir)
     .with_redactor(Arc::clone(&spec.redactor))
     .with_clock(Arc::clone(&spec.clock));
-    if spec.shell_config != ShellConfig::default() {
-        shell = shell.with_family_profile(family_shell_profile(&spec.shell_config));
-    }
     let web = WebTools::new();
     let mut web_search =
         WebSearchTools::new().with_key_provider(Arc::new(DaemonSearchKeyProvider {
