@@ -644,7 +644,7 @@ impl MessageKey {
 
     /// When it was said, for a message that no turn's own time covers.
     pub fn said_at_ms(&self) -> Option<u64> {
-        self.0.split_once("@")?.1.parse().ok()
+        self.0.split_once('@')?.1.split('.').next()?.parse().ok()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -714,7 +714,8 @@ impl Message {
 
     /// Notes when this was said, which places it among what the agent's other copies heard.
     pub fn said_at(mut self, at_ms: u64) -> Self {
-        self.key.0.push_str(&format!("@{at_ms}"));
+        let which = self.key.0.split('@').next().unwrap_or_default();
+        self.key = MessageKey(format!("{which}@{at_ms}"));
         self
     }
 

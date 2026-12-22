@@ -651,6 +651,28 @@ impl ArcStore {
         })
     }
 
+    /// The generation of a history's last save here, 0 with none. Unlike the history's own, it
+    /// stands still while only news from other copies arrives.
+    pub fn session_history_last_save(&self, session_id: &str) -> std::result::Result<u64, String> {
+        let mut guard = self.lock_conn();
+        let tx = guard.transaction().map_err(|e| e.to_string())?;
+        let saved: Option<i64> = tx
+            .query_row(
+                "SELECT CASE WHEN p.generation = h.generation THEN p.body ->> '$.saved' \
+                 ELSE h.generation END FROM runtime_blobs h \
+                 LEFT JOIN runtime_blobs p ON p.key = ?2 \
+                 WHERE h.key = ?1 AND h.authoritative = 1",
+                params![
+                    session_history_blob_key(session_id),
+                    history_places_key(session_id)
+                ],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        u64::try_from(saved.unwrap_or(0)).map_err(|e| e.to_string())
+    }
+
     /// Each session's history as [`Self::histories_unlike`] compares it, by session id.
     pub fn history_digests(&self) -> std::result::Result<HashMap<String, String>, String> {
         let mut out = HashMap::new();
@@ -757,12 +779,12 @@ impl ArcStore {
     }
 
     /// Persists authoritative session history JSON under `session_history:<session_id>` inside
-    /// an `IMMEDIATE` SQLite transaction using strict expected-generation CAS:
+    /// an `IMMEDIATE` SQLite transaction, over the generation the writer loaded or last saved:
     ///
-    /// - When `expected_generation == 0`, inserts the initial authoritative row (`generation = 1`,
-    ///   `authoritative = 1`) iff no row exists yet.
-    /// - When `expected_generation > 0`, updates the row iff it exists with `generation ==
-    ///   expected_generation` and `authoritative == 1`, advancing `generation` by 1.
+    /// - `expected_generation` is 0 when there was no row.
+    /// - A writer is stale once another writer here has saved since. One that only missed what
+    ///   other copies of the agent said ([`Self::join_history`]) isn't: its save keeps that too,
+    ///   and the stored generation may then be past the one returned.
     /// - Refuses writes against an unreconciled legacy (`authoritative = 0`) row with `Err(...)`
     ///   so no caller can bypass one-time reconciliation.
     /// - Returns `Ok(Some(new_gen))` on win, or `Ok(None)` on stale generation conflict while

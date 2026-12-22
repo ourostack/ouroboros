@@ -4976,7 +4976,8 @@ impl Daemon {
         }
         // The evidence rides on the turn's own user message and is saved with it, so `system`
         // stays byte-identical and every earlier turn goes out again exactly as it was cached.
-        let user_message = attach_turn_context(&user_message, &evidence);
+        let user_message =
+            attach_turn_context(&user_message, &evidence).said_at(self.clock.now_ms());
         let budget = self.budget(&cfg.model);
         // The provider's measure of the last request, as v1 trims by, plus the new message;
         // the estimate only when the session has no measure yet.

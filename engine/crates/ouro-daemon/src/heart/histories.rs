@@ -7,8 +7,8 @@
 //! arrived meanwhile.
 
 use crate::{
-    Daemon, load_session_history_authoritative, persist_session_history_cas,
-    record_session_id_logged, session_history_path, write_session_history_raw,
+    Daemon, load_session_history_authoritative, record_session_id_logged, session_history_path,
+    write_session_history_raw,
 };
 use ouro_arc::SharedHistory;
 use std::collections::HashMap;
@@ -45,8 +45,8 @@ fn take_one(daemon: &Daemon, given: &SharedHistory) -> Result<(), String> {
     // A history that is only a file so far would be hidden by the row this writes.
     let here = load_session_history_authoritative(&store, session, &path)?;
     if here.generation == 0 && !here.messages.is_empty() {
-        let said = &here.messages;
-        persist_session_history_cas(&store, root, &path, said, session, 0, sink, clock.as_ref())?;
+        // Joined, not saved, so a turn that read the file is not out of date.
+        store.join_history(&SharedHistory::unstored(session, &here.messages))?;
     }
     if let Some(text) = store.join_history(given)? {
         // The file only mirrors the store.

@@ -1698,7 +1698,8 @@ impl HabitRunner for LiveHabitRunner {
             &deps,
             &cfg,
             &mut history,
-            ouro_mind::prompt::attach_turn_context(&Message::user_text(prompt), &evidence),
+            ouro_mind::prompt::attach_turn_context(&Message::user_text(prompt), &evidence)
+                .said_at(now_ms),
             observer,
         )
         .map_err(|e| e.to_string())?;

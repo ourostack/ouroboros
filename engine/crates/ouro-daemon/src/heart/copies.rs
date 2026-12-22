@@ -551,8 +551,7 @@ impl Copies {
         let here = (self.here)();
         for turn in turns.iter_mut().filter(|t| t.state == "running") {
             let progress = if let Some((session, progress)) = here.sessions.get(&turn.key) {
-                let kept = store.session_history_blob_with_generation(session);
-                turn.trail = kept.map_err(err)?.map_or(0, |h| h.generation);
+                turn.trail = store.session_history_last_save(session)?;
                 Some(progress)
             } else {
                 here.others.get(&turn.chat)

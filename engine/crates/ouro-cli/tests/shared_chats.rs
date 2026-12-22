@@ -108,10 +108,22 @@ impl Drop for Up {
     }
 }
 
-fn until(what: &str, mut done: impl FnMut() -> bool) {
+/// Waits until every machine has been asked just this.
+fn until(machines: &[&Machine], what: &[&str]) {
     let began = Instant::now();
-    while !done() {
-        assert!(began.elapsed() < Duration::from_secs(90), "{what}");
+    while machines.iter().any(|m| m.asked() != what) {
+        let had = || {
+            let one = |m: &&Machine| {
+                let heard = m.home.join("AgentBundles/twin.ouro/state/histories.json");
+                (m.asked(), std::fs::read_to_string(heard))
+            };
+            machines.iter().map(one).collect::<Vec<_>>()
+        };
+        assert!(
+            began.elapsed() < Duration::from_secs(90),
+            "waited for {what:?}: {:#?}",
+            had()
+        );
         std::thread::sleep(Duration::from_millis(200));
     }
 }
@@ -138,7 +150,7 @@ fn a_chat_goes_on_on_another_machine_and_both_end_up_with_all_of_it() {
     one.say("first");
     one.say("second");
     let here = two.up();
-    until("two has the chat", || two.asked() == ["first", "second"]);
+    until(&[&two], &["first", "second"]);
     drop(here);
 
     // Apart, both go on.
@@ -148,9 +160,7 @@ fn a_chat_goes_on_on_another_machine_and_both_end_up_with_all_of_it() {
     std::fs::remove_file(all.join("down")).unwrap();
     let both = ["first", "second", "on one", "on two"];
     let _up = (one.up(), two.up());
-    until("both have all of it", || {
-        one.asked() == both && two.asked() == both
-    });
+    until(&[&one, &two], &both);
 
     let doctor = two.json(&["doctor"]);
     assert_eq!(doctor["data"]["histories"][0]["host"], "one", "{doctor}");

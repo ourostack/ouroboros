@@ -86,6 +86,19 @@ pub struct SharedHistory {
     gone: BTreeMap<String, Gone>,
 }
 
+impl SharedHistory {
+    /// A history that no store has yet, whole. A turn that read it before it was joined in can
+    /// still save.
+    pub fn unstored(session: &str, messages: &[Message]) -> Self {
+        let mut kept = Places::default().catch_up(messages, 0);
+        Self {
+            session: session.into(),
+            messages: kept.places.all(&kept.messages),
+            gone: BTreeMap::new(),
+        }
+    }
+}
+
 /// A history and its places.
 #[derive(Default)]
 pub(crate) struct Kept {
@@ -136,7 +149,8 @@ fn began(message: &Message) -> u64 {
         }
         _ => None,
     };
-    context.or(message.key.said_at_ms()).unwrap_or(0)
+    // The key has the millisecond; the context, which older builds also gave, only the second.
+    message.key.said_at_ms().or(context).unwrap_or(0)
 }
 
 /// The turn a place is in, and when that began.
@@ -163,7 +177,7 @@ fn place(before: Option<&str>, own: &mut String, message: &Message) -> String {
             return format!("{own}-{:06}-{key}!", n.unwrap_or(0) + 1);
         }
     }
-    let after = before.map_or(0, |b| turn_ms(b) + 1);
+    let after = before.map_or(0, |b| turn_ms(b).saturating_add(1));
     *own = format!("{:013}-{key}", began(message).max(after));
     format!("{own}-000000-{key}!")
 }
@@ -263,7 +277,7 @@ impl Places {
         let row = &entry.row;
         let gone = Gone {
             at: row.at.clone(),
-            life: row.life + 1,
+            life: row.life.saturating_add(1),
             upto: upto.get(turn_of(&row.at)).unwrap_or(&row.at).clone(),
             dropped_ms: now,
         };
@@ -292,7 +306,10 @@ impl Places {
             let key = message.key.as_str().to_string();
             let mut row = known.remove(&key).unwrap_or_else(|| {
                 let at = place(last.as_deref(), &mut self.own, &message);
-                let life = self.gone.remove(&key).map_or(1, |g| g.life + 1);
+                let life = self
+                    .gone
+                    .remove(&key)
+                    .map_or(1, |g| g.life.saturating_add(1));
                 Row::new(at, life, &message)
             });
             row.hash = content_hash(&message);
@@ -306,8 +323,13 @@ impl Places {
             self.drop_message(&Entry { row, message }, &upto, now);
         }
         (self.generation, self.saved) = (generation, generation);
-        self.release(&mut live, generation);
-        self.settle(live, HashMap::new(), None)
+        // What was held back stays so: whoever reads this history isn't shown it, so a save must
+        // not take it for dropped.
+        let held = std::mem::take(&mut self.held);
+        let mut kept = self.settle(live, HashMap::new(), None);
+        kept.places.held = held;
+        kept.places.digest = kept.places.digest_with_held(&kept.messages);
+        kept
     }
 
     /// Adds what was held back, as news from `generation`: no writer has seen it.
@@ -493,13 +515,13 @@ impl Places {
             let (Some(gone), Some(message)) = (self.gone.remove(&key), spare.remove(&key)) else {
                 continue;
             };
-            let mut row = Row::new(gone.at, gone.life + 1, &message);
+            let mut row = Row::new(gone.at, gone.life.saturating_add(1), &message);
             row.since = self.generation;
             live.insert(key, Entry { row, message });
         }
         let now = latest(&live);
         self.gone
-            .retain(|_, gone| gone.dropped_ms + REMEMBERED_MS > now);
+            .retain(|_, gone| gone.dropped_ms.saturating_add(REMEMBERED_MS) > now);
         let mut all: Vec<Entry> = live.into_values().collect();
         all.sort_by(|a, b| a.row.at.cmp(&b.row.at));
         self.digest = self.digest_of(&all);
@@ -537,10 +559,21 @@ impl Places {
         hash(&[&said])
     }
 
-    pub(crate) fn share(mut self, session: &str, messages: &[Message]) -> SharedHistory {
+    /// The history with what is held back from it, in order.
+    fn all(&mut self, messages: &[Message]) -> Vec<Entry> {
         let mut all: Vec<Entry> = self.entries(messages).into_values().collect();
         all.append(&mut self.held);
         all.sort_by(|a, b| a.row.at.cmp(&b.row.at));
+        all
+    }
+
+    fn digest_with_held(&self, messages: &[Message]) -> String {
+        let all = self.clone().all(messages);
+        self.digest_of(&all)
+    }
+
+    pub(crate) fn share(mut self, session: &str, messages: &[Message]) -> SharedHistory {
+        let all = self.all(messages);
         let private: BTreeSet<usize> = (0..all.len()).filter(|&i| self.private(&all, i)).collect();
         let shared = all.into_iter().enumerate();
         let shared = shared.filter(|(i, _)| !private.contains(i));

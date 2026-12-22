@@ -641,3 +641,145 @@ fn a_message_put_in_again_is_one_more_each_time() {
         assert_eq!(joined(&one).len(), n);
     }
 }
+
+#[test]
+fn questions_in_the_same_second_stay_in_the_order_asked() {
+    for _ in 0..8 {
+        let (one, two) = (Machine::new(0), Machine::new(0));
+        let now_ms = 1_800_000_001_000;
+        one.save(&[asks(1, "sooner").said_at(now_ms + 200), done()], 0);
+        two.save(&[asks(1, "later").said_at(now_ms + 700), done()], 0);
+        sync(&one, &two);
+        assert!(brief(&joined(&two)).ends_with("later\nDone."));
+    }
+}
+
+fn open_approval(m: &Machine) -> rusqlite::Connection {
+    let db = rusqlite::Connection::open(m._dir.path().join("ouro.db")).unwrap();
+    let ask = "INSERT INTO approvals (id, session_id, expires_at_ms, body, generation) VALUES ('x','chat',1,'{}',1)";
+    db.execute(ask, []).unwrap();
+    db
+}
+
+#[test]
+fn news_held_back_outlasts_an_older_builds_save() {
+    let (one, two) = (Machine::new(0), Machine::new(0));
+    let mut turn = vec![asks(1, "a")];
+    let at = one.save(&turn, 0);
+    turn.push(call("c"));
+    one.save(&turn, at);
+    let db = open_approval(&one);
+    two.save(&[asks(5, "said on two"), done()], 0);
+    one.take(&two);
+    db.execute("DELETE FROM approvals", []).unwrap();
+    turn.extend([result("c", "ok"), done()]);
+    without_keys(&one, &turn);
+    let (mut h, at) = one.load();
+    h.push(asks(9, "next"));
+    one.save(&h, at);
+    one.take(&two);
+    two.take(&one);
+    assert!(
+        brief(&joined(&one)).contains("said on two"),
+        "{}",
+        brief(&joined(&one))
+    );
+}
+
+#[test]
+fn a_call_that_waits_stays_last_after_an_older_builds_save() {
+    let (one, two) = (Machine::new(0), Machine::new(0));
+    let mut turn = vec![asks(1, "a")];
+    let at = one.save(&turn, 0);
+    turn.push(call("c"));
+    one.save(&turn, at);
+    let _db = open_approval(&one);
+    two.save(&[asks(5, "said on two"), done()], 0);
+    one.take(&two);
+    without_keys(&one, &turn);
+    one.store.history_digests().unwrap();
+    assert_eq!(brief(&joined(&one)), brief(&turn));
+}
+
+#[test]
+fn a_turn_that_read_a_history_no_store_had_still_saves() {
+    let one = Machine::new(0);
+    let mut turn = vec![Message::user_text("old"), done()];
+    let file = SharedHistory::unstored(CHAT, &turn);
+    one.store.join_history(&file).unwrap();
+    turn.push(asks(5, "running turn"));
+    let at = cas(&one, &turn, 0).unwrap();
+    assert_eq!(cas(&one, &turn, 0), None);
+    turn.push(done());
+    one.save(&turn, at);
+    assert_eq!(joined(&one), turn);
+}
+
+#[test]
+fn only_a_save_here_counts_as_getting_on() {
+    let (one, two) = (Machine::new(0), Machine::new(0));
+    let last = || one.store.session_history_last_save(CHAT).unwrap();
+    assert_eq!(last(), 0);
+    let turn = [asks(1, "hangs"), call("c"), result("c", "ok")];
+    let at = one.save(&turn[..1], 0);
+    let hung = last();
+    for i in 0..3 {
+        let (mut history, seen) = two.load();
+        history.push(asks(5 + i, "b"));
+        two.save(&history, seen);
+        one.take(&two);
+        assert_eq!(last(), hung);
+    }
+    one.save(&turn, at);
+    assert!(last() > hung);
+}
+
+fn shared(m: &Machine) -> serde_json::Value {
+    let mut all = m.store.histories_unlike(&HashMap::new()).unwrap();
+    serde_json::to_value(all.remove(0)).unwrap()
+}
+fn join_json(m: &Machine, v: serde_json::Value) {
+    let s: SharedHistory = serde_json::from_value(v).unwrap();
+    let _ = m.store.join_history(&s);
+}
+
+#[test]
+fn what_a_broken_copy_sends_does_no_harm_a_huge_count() {
+    let (one, two) = (Machine::new(0), Machine::new(0));
+    one.save(&[asks(1, "a"), done()], 0);
+    let mut v = shared(&one);
+    v["messages"][0]["row"]["life"] = serde_json::json!(u64::MAX);
+    join_json(&two, v);
+    let (h, at) = two.load();
+    let _ = cas(&two, &h[1..], at);
+}
+
+#[test]
+fn what_a_broken_copy_sends_does_no_harm_a_far_off_time() {
+    let (one, two) = (Machine::new(0), Machine::new(0));
+    let h = [asks(1, "a"), done(), asks(3, "b"), done()];
+    let at = one.save(&h, 0);
+    one.save(&h[2..], at);
+    let mut v = shared(&one);
+    for (_, g) in v["gone"].as_object_mut().unwrap() {
+        g["dropped_ms"] = serde_json::json!(u64::MAX);
+    }
+    join_json(&two, v);
+    two.load();
+}
+
+#[test]
+fn what_a_broken_copy_sends_does_no_harm_a_wrong_key() {
+    let (one, two) = (Machine::new(0), Machine::new(0));
+    one.save(&[asks(1, "a"), done()], 0);
+    let mut v = shared(&one);
+    v["messages"][1]["message"]["key"] = serde_json::json!("");
+    v["messages"][1]["row"]["key"] = serde_json::json!("zz");
+    join_json(&two, v);
+    for i in 0..3 {
+        let (mut h, at) = two.load();
+        h.push(asks(10 + i, "more"));
+        two.save(&h, at);
+    }
+    assert_eq!(joined(&two).len(), 5, "{}", brief(&joined(&two)));
+}
