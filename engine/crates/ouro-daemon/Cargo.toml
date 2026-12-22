@@ -32,6 +32,7 @@ zeroize.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 uds_windows.workspace = true
+winapi-util.workspace = true
 
 [dev-dependencies]
 rusqlite.workspace = true

@@ -461,11 +461,12 @@ pub fn host_config_from_daemon(daemon: &Daemon, extra_bindings: Vec<SenseBinding
 #[cfg(any(unix, windows))]
 const ACCEPT_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 
-/// The socket file a Unix server made, told by device, inode and change time from anything put at
-/// its path since, so `stop()` never removes a newer daemon's socket.
-#[cfg(unix)]
+/// Which file a server made, told from anything put at its path since, so `stop()` never removes
+/// a newer daemon's socket or anyone else's file.
+#[cfg(any(unix, windows))]
 type FileIdentity = [i128; 4];
 
+/// On Unix: device, inode and change time.
 #[cfg(unix)]
 fn identity(path: &Path) -> Option<FileIdentity> {
     use std::os::unix::fs::MetadataExt;
@@ -475,6 +476,30 @@ fn identity(path: &Path) -> Option<FileIdentity> {
         i128::from(meta.ino()),
         i128::from(meta.ctime()),
         i128::from(meta.ctime_nsec()),
+    ])
+}
+
+/// On Windows: the volume and file index Windows reports for an open handle to the file at `path`
+/// itself, never what a reparse point there leads to.
+#[cfg(windows)]
+fn identity(path: &Path) -> Option<FileIdentity> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const FILE_SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u64 = 0x400;
+    let file = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_ALL)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    let info = winapi_util::file::information(&file).ok()?;
+    Some([
+        i128::from(info.volume_serial_number()),
+        i128::from(info.file_index()),
+        i128::from(info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT),
+        0,
     ])
 }
 
@@ -497,8 +522,8 @@ fn may_take_over(_meta: &std::fs::Metadata) -> bool {
 #[cfg(unix)]
 const NOT_TAKEN_OVER: &str = "it is not a socket";
 #[cfg(windows)]
-const NOT_TAKEN_OVER: &str =
-    "Windows can't show it is a stale sense socket; if no daemon runs for this bundle, delete it";
+const NOT_TAKEN_OVER: &str = "Windows can't show it is a stale sense socket; if no daemon runs \
+     for this bundle (one may have been killed, or the machine lost power), delete it";
 
 /// Lets only the owner connect (`0600`). Windows has no mode bits: there the socket file keeps
 /// the ACL it inherits from the bundle's `state` folder.
@@ -512,34 +537,6 @@ fn restrict_to_owner(path: &Path) -> std::io::Result<()> {
 fn restrict_to_owner(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
-
-/// Opens the socket file `bind` just made so that closing it deletes that file object: the
-/// reparse point itself (not what it points to), sharing everything so senses still connect and
-/// the file can still be removed by name.
-#[cfg(windows)]
-fn delete_on_close(path: &Path) -> std::io::Result<std::fs::File> {
-    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-    const DELETE: u32 = 0x0001_0000;
-    const FILE_READ_ATTRIBUTES: u32 = 0x80;
-    const FILE_SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
-    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    let file = std::fs::OpenOptions::new()
-        .access_mode(DELETE | FILE_READ_ATTRIBUTES)
-        .share_mode(FILE_SHARE_ALL)
-        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
-    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
-        return Err(std::io::Error::other(format!(
-            "`{}` is not the socket file just made",
-            path.display()
-        )));
-    }
-    Ok(file)
-}
-
-#[cfg(windows)]
-const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
 /// A Windows older than 10 1803 has no AF_UNIX (`WSAEAFNOSUPPORT`); `up` then runs without the
 /// sense socket, as it did before Windows had one.
@@ -561,14 +558,10 @@ pub struct SenseSocketServer {
     stop: Arc<AtomicBool>,
     #[cfg(any(unix, windows))]
     thread: Option<JoinHandle<()>>,
-    /// The socket file this server made; `None` when it could not be read.
-    #[cfg(unix)]
+    /// The socket file this server made; `None` when it could not be read, and then `stop()`
+    /// leaves the file.
+    #[cfg(any(unix, windows))]
     made: Option<FileIdentity>,
-    /// The socket file this server made, held open to delete on close: Windows then removes that
-    /// very file when the server stops or its process ends, even killed, and never a file put at
-    /// the path since.
-    #[cfg(windows)]
-    made: Option<std::fs::File>,
 }
 
 impl SenseSocketServer {
@@ -615,18 +608,7 @@ impl SenseSocketServer {
             }
             let listener = SocketListener::bind(&path).map_err(no_af_unix_is_unsupported)?;
             restrict_to_owner(&path)?;
-            #[cfg(unix)]
             let made = identity(&path);
-            #[cfg(windows)]
-            let made = match delete_on_close(&path) {
-                Ok(file) => Some(file),
-                Err(e) => {
-                    // `bind` just made this file, so it is this server's to remove.
-                    drop(listener);
-                    let _ = std::fs::remove_file(&path);
-                    return Err(e);
-                }
-            };
 
             // Accept without blocking and check `stop` between tries: `stop()` must not depend on
             // the socket file still existing, since nothing else can wake a blocked `accept`.
@@ -700,12 +682,9 @@ impl SenseSocketServer {
                 let _ = t.join();
             }
             self.host.shutdown();
-            #[cfg(unix)]
             if self.made.is_some() && identity(&self.path) == self.made {
                 let _ = std::fs::remove_file(&self.path);
             }
-            #[cfg(windows)]
-            drop(self.made.take());
         }
     }
 }

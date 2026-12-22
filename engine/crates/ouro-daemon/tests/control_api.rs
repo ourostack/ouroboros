@@ -1544,8 +1544,8 @@ fn sense_socket_left_by_a_crash() {
     std::process::exit(0);
 }
 
-/// A daemon that dies without stopping: on Unix its socket file stays and the next daemon takes it
-/// over; Windows deletes it with the process, since the daemon held it open to delete on close.
+/// A daemon that dies without stopping leaves its socket file. Unix takes it over; Windows can't
+/// show it is a socket, so the next daemon refuses it and keeps it until the owner deletes it.
 #[cfg(any(unix, windows))]
 #[test]
 fn a_crashed_daemons_sense_socket() {
@@ -1581,20 +1581,22 @@ fn a_crashed_daemons_sense_socket() {
     };
     told.unwrap();
     assert!(status.success());
-    #[cfg(unix)]
     assert!(
         std::fs::symlink_metadata(&sock_path).is_ok(),
         "the crashed daemon left its socket file"
-    );
-    #[cfg(windows)]
-    assert!(
-        std::fs::symlink_metadata(&sock_path).is_err(),
-        "Windows kept the crashed daemon's socket file"
     );
 
     let daemon = Arc::new(Daemon::open(&root).unwrap());
     let model: Arc<dyn ModelExecutor> = Arc::new(SyntheticModel);
     let host = Arc::new(build_sense_host(daemon, model, LaneName::Outward, vec![]).unwrap());
+    #[cfg(windows)]
+    {
+        let refused = ouro_daemon::SenseSocketServer::bind(&sock_path, Arc::clone(&host));
+        assert!(refused.err().unwrap().to_string().contains("delete it"));
+        assert!(std::fs::symlink_metadata(&sock_path).is_ok());
+        // What the owner does, as the refusal says.
+        std::fs::remove_file(&sock_path).unwrap();
+    }
     let mut server = ouro_daemon::SenseSocketServer::bind(&sock_path, host).unwrap();
     {
         use ouro_sense_sdk::transport::Connector;
