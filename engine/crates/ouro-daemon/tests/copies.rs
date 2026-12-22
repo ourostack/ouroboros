@@ -217,8 +217,8 @@ impl World {
         }
     }
 
-    /// Starts the copy in `machine`'s bundle as machine `id` on host `host`.
-    fn start_as(&self, machine: &'static str, id: &str, host: &str) -> Copy {
+    /// Starts the copy in `machine`'s bundle as machine `id` on host `on`.
+    fn start_as(&self, machine: &'static str, id: &str, on: &str) -> Copy {
         let root = self.root(machine);
         let clock: Arc<dyn Clock> = self.clock.clone();
         let mut daemon = Daemon::open(&root).unwrap().with_clock(clock.clone());
@@ -235,7 +235,7 @@ impl World {
         let host =
             build_sense_host(daemon.clone(), executor.clone(), LaneName::Outward, vec![]).unwrap();
         let (seen, asked) = (host.clone(), Arc::downgrade(&daemon));
-        let place = self.place(machine, id, host);
+        let place = self.place(machine, id, on);
         let store = daemon.arc_store().unwrap();
         let copies = Arc::new(Copies::new(
             place,
