@@ -256,7 +256,7 @@ async function sealAndSendToPeer(input: {
 
 /** A failed send, in words the agent can pass on: which peer, at which address, and the exact error. */
 function sendFailure(peer: FriendRecord, error: unknown): string {
-  const route = peer.agentMeta?.a2a?.endpointUrl ?? peer.agentMeta?.a2a?.cardUrl
+  const route = peer.agentMeta?.a2a?.endpointUrl
   return `A2A to ${peer.name}${route ? ` at ${route}` : ""} failed: ${error instanceof Error ? error.message : /* v8 ignore next -- defensive non-Error transport failures @preserve */ String(error)}. If your owner needs to know, tell them this route and error`
 }
 

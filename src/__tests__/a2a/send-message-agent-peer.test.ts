@@ -103,6 +103,14 @@ describe("send_message to an agent friend", () => {
     expect(taken).toEqual(["should Ari read the saga?"])
   })
 
+  it("names the peer and the error when it has only a relay entry and no direct address", async () => {
+    const { peer, send } = await sender("relay-entry-only", identity().did, "family")
+    await new FileFriendStore(`${tmp!.agentRoot}/friends`).put(peer.id, { ...peer, agentMeta: { ...peer.agentMeta!, a2a: { ...peer.agentMeta!.a2a!, relay: { url: "https://relay.example", handle: "peer" } } } })
+    const result = await send()
+    expect(result.status).toBe("failed")
+    expect(result.detail).toMatch(/^A2A to Slugger failed: /)
+  })
+
   it("fails a message too long to be saved whole", async () => {
     const down = await closedOrigin()
     const { peer, send } = await sender("too-long", identity().did, "family", `${down}/a2a`)
