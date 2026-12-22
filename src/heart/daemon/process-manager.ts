@@ -73,7 +73,6 @@ export interface DaemonProcessManagerOptions {
   initialBackoffMs?: number
   maxBackoffMs?: number
   cooldownRecoveryMs?: number
-  maxCooldownRetries?: number
   startupStaleAfterMs?: number
   /** V8 old-space heap cap in MB for spawned workers. Omit to inherit from
    *  `daemonExecArgv` (`process.execArgv`) or `daemonNodeOptions`
@@ -157,7 +156,6 @@ interface AgentRuntimeState {
   respawnLoopTripped: boolean
   stopRequested: boolean
   cooldownTimer: unknown | null
-  cooldownRetryCount: number
   fastCrashCount: number
   stopFailureActive: boolean
   /** Set once the agent's home moved to another machine; it never starts here again. */
@@ -203,7 +201,6 @@ export class DaemonProcessManager {
   private readonly setTimeoutFn: (cb: () => void, delay: number) => unknown
   private readonly clearTimeoutFn: (timer: unknown) => void
   private readonly cooldownRecoveryMs: number
-  private readonly maxCooldownRetries: number
   private readonly startupStaleAfterMs: number
   private readonly stopTimeoutMs: number
   private readonly killTimeoutMs: number
@@ -292,7 +289,6 @@ export class DaemonProcessManager {
     this.initialBackoffMs = options.initialBackoffMs ?? 1_000
     this.maxBackoffMs = options.maxBackoffMs ?? 60_000
     this.cooldownRecoveryMs = options.cooldownRecoveryMs ?? 5 * 60 * 1_000
-    this.maxCooldownRetries = options.maxCooldownRetries ?? 3
     this.startupStaleAfterMs = options.startupStaleAfterMs ?? 45_000
     this.stopTimeoutMs = options.stopTimeoutMs ?? 4_000
     this.killTimeoutMs = options.killTimeoutMs ?? 2_000
@@ -338,7 +334,6 @@ export class DaemonProcessManager {
         respawnLoopTripped: false,
         stopRequested: false,
         cooldownTimer: null,
-        cooldownRetryCount: 0,
         fastCrashCount: 0,
         stopFailureActive: false,
         displacedReason: null,
@@ -405,6 +400,7 @@ export class DaemonProcessManager {
     state.startAttemptedAtMs = this.currentTimeMs()
     try {
       this.clearRestartTimer(state)
+      this.clearCooldownTimer(state)
       this.clearIdleTimer(state)
       state.stopRequested = false
       delete state.snapshot.idleUnloaded
@@ -415,13 +411,12 @@ export class DaemonProcessManager {
         try {
           result = await this.configCheckFn(agent)
         } catch (error) {
-          const errorReason = error instanceof Error ? error.message : String(error)
-          this.markConfigCheckFailed(
-            state,
-            `agent config validation threw: ${errorReason}`,
-            "Run 'ouro doctor' for diagnostics, then retry 'ouro up'.",
-          )
-          return
+          // Handled below like a failed check, once it is known that this start is still the current one and still wanted.
+          result = {
+            ok: false,
+            error: `agent config validation threw: ${error instanceof Error ? error.message : String(error)}`,
+            fix: "Run 'ouro doctor' for diagnostics, then retry 'ouro up'.",
+          }
         }
         if (!this.isStartAttemptCurrent(state, attemptId)) return
         if (state.stopRequested) {
@@ -490,23 +485,27 @@ export class DaemonProcessManager {
         return
       }
 
-      const agentArgs = state.config.getArgs?.() ?? state.config.args ?? []
-      const childEnv = state.config.env ? { ...process.env, ...state.config.env } : process.env
-      const childNodeOptionsCap = parseMaxOldSpaceMbFromNodeOptions(childEnv.NODE_OPTIONS)
-      const nodeArgs = this.workerMaxOldSpaceMb !== null && childNodeOptionsCap !== this.workerMaxOldSpaceMb
-        ? [`--max-old-space-size=${this.workerMaxOldSpaceMb}`]
-        : []
-      const args = [...nodeArgs, entryScript, "--agent", state.config.agentArg ?? agent, ...agentArgs]
-      const child = this.spawnFn("node", args, {
-        cwd: runCwd,
-        env: childEnv,
-        stdio: ["ignore", "ignore", "ignore", "ipc"],
-      })
-
-      /* v8 ignore next 7 -- defensive: spawn should always return a ChildProcess @preserve */
-      if (!child) {
+      let child: ChildProcess
+      let bootstrap: RuntimeCredentialBootstrap | null
+      try {
+        const agentArgs = state.config.getArgs?.() ?? state.config.args ?? []
+        const childEnv = state.config.env ? { ...process.env, ...state.config.env } : process.env
+        const childNodeOptionsCap = parseMaxOldSpaceMbFromNodeOptions(childEnv.NODE_OPTIONS)
+        const nodeArgs = this.workerMaxOldSpaceMb !== null && childNodeOptionsCap !== this.workerMaxOldSpaceMb
+          ? [`--max-old-space-size=${this.workerMaxOldSpaceMb}`]
+          : []
+        const args = [...nodeArgs, entryScript, "--agent", state.config.agentArg ?? agent, ...agentArgs]
+        bootstrap = state.config.getRuntimeCredentialBootstrap?.() ?? null
+        child = this.spawnFn("node", args, {
+          cwd: runCwd,
+          env: childEnv,
+          stdio: ["ignore", "ignore", "ignore", "ipc"],
+        })
+      } catch (error) {
         state.snapshot.status = "crashed"
-        emitNervesEvent({ level: "error", component: "daemon", event: "daemon.agent_spawn_failed", message: "spawn returned null", meta: { agent } })
+        state.snapshot.errorReason = `agent process could not be spawned: ${error instanceof Error ? error.message : String(error)}`
+        emitNervesEvent({ level: "error", component: "daemon", event: "daemon.agent_spawn_failed", message: "managed agent process could not be spawned", meta: { agent, error: state.snapshot.errorReason } })
+        this.notifySnapshotChange(state.snapshot)
         return
       }
       if (!this.isStartAttemptCurrent(state, attemptId)) {
@@ -544,7 +543,6 @@ export class DaemonProcessManager {
         this.rejectPendingDispatchesForChild(state, child, new Error(`Managed agent '${agent}' disconnected before acknowledged dispatch completed.`))
       })
 
-      const bootstrap = state.config.getRuntimeCredentialBootstrap?.() ?? null
       if (bootstrap) {
         const message: RuntimeCredentialBootstrapMessage = {
           type: "ouro.runtimeCredentialBootstrap",
@@ -622,7 +620,6 @@ export class DaemonProcessManager {
       })
       this.notifySnapshotChange(state.snapshot)
 
-      /* v8 ignore start — child process error handler; requires real spawn to trigger */
       child.on("error", (err) => {
         emitNervesEvent({
           level: "warn",
@@ -631,8 +628,9 @@ export class DaemonProcessManager {
           message: "managed agent process emitted error",
           meta: { agent, error: err.message },
         })
+        // A child that never got a pid never ran, and Node sends no exit for it.
+        if (child.pid === undefined) this.onExit(state, child, null, null)
       })
-      /* v8 ignore stop */
 
       child.once("exit", (code, signal) => {
         this.onExit(state, child, code, signal)
@@ -643,6 +641,8 @@ export class DaemonProcessManager {
         state.startAttemptedAtMs = null
         if (!state.process) {
           this.rejectPendingDispatchesForChild(state, null, new Error(`Managed agent '${agent}' startup ended before acknowledged dispatch completed.`))
+          // "crashed" always has a retry coming, whether the worker exited or never got to run.
+          if (state.snapshot.status === "crashed" && state.config.autoStart !== false && !this.shutdownRequested) this.scheduleCooldownRecovery(state)
         } else {
           this.armIdleTimer(state)
         }
@@ -974,7 +974,6 @@ export class DaemonProcessManager {
     const state = this.requireAgent(agent)
     this.clearRestartTimer(state)
     this.clearCooldownTimer(state)
-    state.cooldownRetryCount = 0
     state.crashTimestamps = []
     state.fastCrashCount = 0
     state.respawnLoopTripped = false
@@ -1149,47 +1148,31 @@ export class DaemonProcessManager {
       return
     }
 
-    // Fast-exit detection: repeated early exits, including clean exit-code-0
-    // terminations, indicate a startup/configuration or lifecycle fault rather
-    // than a stable long-lived worker. Bound them without claiming a crash.
-    const FAST_CRASH_THRESHOLD_MS = 5000
-    const FAST_CRASH_MAX = 3
-    if (runDuration < FAST_CRASH_THRESHOLD_MS) {
-      state.fastCrashCount = state.fastCrashCount + 1
-      if (state.fastCrashCount >= FAST_CRASH_MAX) {
-        state.snapshot.status = "crashed"
-        // Capture the fast-exit diagnosis on the snapshot so it surfaces via
-        // the pulse with a prescriptive, cause-neutral repair path.
-        state.snapshot.errorReason = `agent exited unexpectedly ${FAST_CRASH_MAX} times within ${FAST_CRASH_THRESHOLD_MS}ms of startup — likely a startup/configuration or lifecycle issue.`
-        state.snapshot.fixHint = `Inspect daemon logs and lifecycle/configuration, then run \`ouro up\` to restart.`
-        emitNervesEvent({
-          level: "error",
-          component: "daemon",
-          event: "daemon.agent_config_failure",
-          message: `agent exited unexpectedly ${FAST_CRASH_MAX} times within ${FAST_CRASH_THRESHOLD_MS}ms of startup. Not retrying. Inspect lifecycle/configuration and run \`ouro up\` to restart.`,
-          meta: { agent: state.config.name, fastUnexpectedExitCount: state.fastCrashCount, avgRunDurationMs: runDuration },
-        })
-        this.notifySnapshotChange(state.snapshot)
-        return // Don't schedule cooldown recovery — this needs human/agent intervention
-      }
-    } else {
-      // Reset the fast unexpected-exit counter on a stable run.
-      state.fastCrashCount = 0
-    }
-
+    // Repeated early exits, clean ones included, or too many exits in an hour mean something the worker needs is broken.
+    // That may be a config error or an outage that ends by itself, so the worker waits out the cooldown and gets one start,
+    // for as long as it takes.
+    const FAST_EXIT_THRESHOLD_MS = 5000
+    const FAST_EXIT_MAX = 3
+    state.fastCrashCount = runDuration < FAST_EXIT_THRESHOLD_MS ? state.fastCrashCount + 1 : 0
     state.crashTimestamps = state.crashTimestamps.filter((crashTs) => crashTs >= startOfHour(now))
     state.crashTimestamps.push(now)
 
-    if (state.crashTimestamps.length > this.maxRestartsPerHour) {
+    const exhausted = state.fastCrashCount >= FAST_EXIT_MAX
+      ? `agent exited unexpectedly ${FAST_EXIT_MAX} times within ${FAST_EXIT_THRESHOLD_MS}ms of startup`
+      : state.crashTimestamps.length > this.maxRestartsPerHour
+        ? `agent exceeded unexpected-exit restart limit (${this.maxRestartsPerHour}/hr)`
+        : null
+    if (exhausted) {
+      const cooldown = `${this.cooldownRecoveryMs / 60_000}m`
       state.snapshot.status = "crashed"
-      state.snapshot.errorReason = `agent exceeded unexpected-exit restart limit (${this.maxRestartsPerHour}/hr) — entering cooldown`
-      state.snapshot.fixHint = "investigate why the agent keeps exiting unexpectedly; cooldown will retry shortly"
+      state.snapshot.errorReason = `${exhausted}; retrying every ${cooldown}`
+      state.snapshot.fixHint = "Inspect daemon logs for why it exits; it comes back by itself once that clears."
       emitNervesEvent({
         level: "error",
         component: "daemon",
         event: "daemon.agent_restart_exhausted",
-        message: "managed agent exceeded unexpected-exit restart limit and is marked crashed",
-        meta: { agent: state.config.name, maxRestartsPerHour: this.maxRestartsPerHour },
+        message: `managed agent is marked crashed; one start every ${cooldown} until it stays up`,
+        meta: { agent: state.config.name, reason: exhausted, runDurationMs: runDuration },
       })
       this.notifySnapshotChange(state.snapshot)
       this.scheduleCooldownRecovery(state)
@@ -1215,21 +1198,9 @@ export class DaemonProcessManager {
   }
 
   private scheduleCooldownRecovery(state: AgentRuntimeState): void {
-    if (state.cooldownRetryCount >= this.maxCooldownRetries) {
-      emitNervesEvent({
-        level: "error",
-        component: "daemon",
-        event: "daemon.agent_permanent_failure",
-        message: "managed agent exhausted all cooldown retries — permanently stopped",
-        meta: { agent: state.config.name, cooldownRetryCount: state.cooldownRetryCount, maxCooldownRetries: this.maxCooldownRetries },
-      })
-      return
-    }
-
     this.clearCooldownTimer(state)
     state.cooldownTimer = this.setTimeoutFn(() => {
-      state.cooldownRetryCount += 1
-      state.crashTimestamps = []
+      state.cooldownTimer = null
       state.snapshot.backoffMs = this.initialBackoffMs
       state.snapshot.status = "starting"
       state.snapshot.restartCount += 1
@@ -1238,7 +1209,7 @@ export class DaemonProcessManager {
         component: "daemon",
         event: "daemon.agent_cooldown_recovery",
         message: "attempting cooldown recovery for managed agent",
-        meta: { agent: state.config.name, cooldownRetryCount: state.cooldownRetryCount },
+        meta: { agent: state.config.name },
       })
 
       void this.startAgent(state.config.name)
@@ -1248,7 +1219,7 @@ export class DaemonProcessManager {
       component: "daemon",
       event: "daemon.agent_cooldown_scheduled",
       message: `scheduled cooldown recovery in ${this.cooldownRecoveryMs}ms`,
-      meta: { agent: state.config.name, cooldownRecoveryMs: this.cooldownRecoveryMs, cooldownRetryCount: state.cooldownRetryCount },
+      meta: { agent: state.config.name, cooldownRecoveryMs: this.cooldownRecoveryMs },
     })
   }
 

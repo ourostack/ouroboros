@@ -8,7 +8,7 @@ describe("periodic health wiring composition", () => {
     const monitor = new HealthMonitor({
       processManager: {
         listAgentSnapshots: () => [
-          { name: "ouroboros", status: "crashed" },
+          { name: "ouroboros", status: "stopped" },
           { name: "slugger", status: "running" },
         ],
       },
@@ -49,7 +49,7 @@ describe("periodic health wiring composition", () => {
     const monitor = new HealthMonitor({
       processManager: {
         listAgentSnapshots: () => [
-          { name: "ouroboros", status: "crashed" },
+          { name: "ouroboros", status: "stopped" },
           { name: "slugger", status: "stopped" },
           { name: "helper", status: "running" },
         ],

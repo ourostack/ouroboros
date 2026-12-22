@@ -643,7 +643,7 @@ export function flushPulse(deps: FlushPulseDeps): FlushPulseResult {
   }
 
   // Drop delivered ids for agents that have healed since (this drops
-  // the original `agent_config_failure:...` IDs once the agent recovers,
+  // the original broken-state alert IDs once the agent recovers,
   // so a future relapse re-pages). Recovery alert IDs are NOT pruned by
   // pruneDeliveredState because they're tied to a healthy state, not a
   // broken state — they live in the delivered set until the same agent

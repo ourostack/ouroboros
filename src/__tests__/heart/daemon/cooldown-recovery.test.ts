@@ -38,6 +38,16 @@ describe("cooldown recovery", () => {
     return () => (t += 10_000)
   }
 
+  function spawnFreshChildren(): MockChild[] {
+    const children: MockChild[] = []
+    spawn.mockImplementation(() => {
+      const child = new MockChild()
+      children.push(child)
+      return child
+    })
+    return children
+  }
+
   beforeEach(() => {
     spawn.mockReset()
     now.mockReset()
@@ -59,7 +69,6 @@ describe("cooldown recovery", () => {
       clearTimeoutFn,
       maxRestartsPerHour: 0,
       cooldownRecoveryMs: 30_000,
-      maxCooldownRetries: 3,
     })
 
     await manager.startAgent("test-agent")
@@ -74,7 +83,7 @@ describe("cooldown recovery", () => {
     expect(cooldownTimer).toBeDefined()
   })
 
-  it("recovery attempt resets crash history and restarts agent", async () => {
+  it("recovery attempt restarts agent", async () => {
     const first = new MockChild()
     const second = new MockChild()
     spawn.mockReturnValueOnce(first).mockReturnValueOnce(second)
@@ -88,7 +97,6 @@ describe("cooldown recovery", () => {
       clearTimeoutFn,
       maxRestartsPerHour: 0,
       cooldownRecoveryMs: 30_000,
-      maxCooldownRetries: 3,
     })
 
     await manager.startAgent("test-agent")
@@ -105,58 +113,139 @@ describe("cooldown recovery", () => {
     expect(manager.getAgentSnapshot("test-agent")?.status).toBe("running")
   })
 
-  it("stops recovery after maxCooldownRetries exhausted", async () => {
-    now.mockImplementation(stableTime())
-    // Default spawn for any unexpected startAgent calls (e.g., from async timer callbacks)
-    spawn.mockReturnValue(new MockChild())
-
-    const manager = new DaemonProcessManager({
-      agents,
-      spawn,
-      now,
-      setTimeoutFn,
-      clearTimeoutFn,
-      maxRestartsPerHour: 0,
-      cooldownRecoveryMs: 10_000,
-      maxCooldownRetries: 2,
+  // ouroboros#2105: Butler's A2A exited on every start while the vault answered HTTP 429, used up its three cooldown
+  // retries, and stayed down for four days after the vault recovered.
+  it.each([
+    ["slow", 10_000, 0],
+    ["fast", 100, 100],
+  ])("keeps retrying a worker whose %s exits outlast any number of cooldowns, one start per cooldown", async (_kind, runMs, maxRestartsPerHour) => {
+    let currentTime = 1_000
+    now.mockImplementation(() => currentTime)
+    const children: MockChild[] = []
+    spawn.mockImplementation(() => {
+      children.push(new MockChild())
+      return children.at(-1)
     })
-
-    // Simulate 2 complete cooldown recovery cycles (each cycle = start -> crash -> cooldown -> recovery restart)
-    for (let i = 0; i < 2; i++) {
-      const child = new MockChild()
-      spawn.mockReturnValueOnce(child)
-
-      await manager.startAgent("test-agent")
-      child.emit("exit", 1, null)
-
-      expect(manager.getAgentSnapshot("test-agent")?.status).toBe("crashed")
-
-      // Find and fire the cooldown timer for this cycle
-      const cooldownIdx = timers.findIndex((t) => t.delay === 10_000)
-      expect(cooldownIdx).toBeGreaterThanOrEqual(0)
-
-      // The cooldown cb calls startAgent which needs a child
-      const recoveryChild = new MockChild()
-      spawn.mockReturnValueOnce(recoveryChild)
-
-      timers[cooldownIdx]!.cb()
-      // Wait for async startAgent to complete
-      await Promise.resolve()
-
-      // Should be running after recovery
-      expect(manager.getAgentSnapshot("test-agent")?.status).toBe("running")
-
-      // Crash again to trigger next cycle
-      recoveryChild.emit("exit", 1, null)
-
-      // Remove processed timers
-      timers.splice(0, timers.length)
+    const manager = new DaemonProcessManager({
+      agents, spawn, now, setTimeoutFn, clearTimeoutFn, maxRestartsPerHour, cooldownRecoveryMs: 300_000,
+    })
+    const exitAfterRun = () => {
+      currentTime += runMs
+      children.at(-1)!.emit("exit", 1, null)
     }
 
-    // After 2 cooldown retries, the agent should be crashed with NO new cooldown timer
+    await manager.startAgent("test-agent")
+    exitAfterRun()
+    while (manager.getAgentSnapshot("test-agent")?.status !== "crashed") {
+      timers.pop()!.cb()
+      exitAfterRun()
+    }
+
+    for (let cycle = 0; cycle < 10; cycle++) {
+      const startsBefore = children.length
+      const timer = timers.pop()!
+      expect(timer.delay).toBe(300_000)
+      currentTime += timer.delay
+      timer.cb()
+      expect(children).toHaveLength(startsBefore + 1)
+      expect(manager.getAgentSnapshot("test-agent")?.status).toBe("running")
+      if (cycle < 9) {
+        exitAfterRun()
+        expect(manager.getAgentSnapshot("test-agent")?.status).toBe("crashed")
+      }
+    }
+  })
+
+  it.each([
+    ["its config check throws", { configCheck: vi.fn().mockResolvedValueOnce({ ok: true }).mockRejectedValueOnce(new Error("vault down")).mockResolvedValue({ ok: true }) }],
+    ["its config check fails", { configCheck: vi.fn().mockResolvedValueOnce({ ok: true }).mockResolvedValueOnce({ ok: false, error: "vault down" }).mockResolvedValue({ ok: true }) }],
+    ["its entry script is missing", { existsSync: vi.fn().mockReturnValueOnce(true).mockReturnValueOnce(false).mockReturnValue(true) }],
+    ["its arguments can't be built", { agent: { getArgs: vi.fn().mockReturnValueOnce([]).mockImplementationOnce(() => { throw new Error("ENOSPC") }).mockReturnValue([]) } }],
+    ["its credentials can't be prepared", { agent: { getRuntimeCredentialBootstrap: vi.fn().mockReturnValueOnce(null).mockImplementationOnce(() => { throw new Error("ENOSPC") }).mockReturnValue(null) } }],
+    ["spawn throws", { failSpawn: () => { throw new Error("EAGAIN") } }],
+    ["spawn fails asynchronously", { failSpawn: (): MockChild => {
+      const child = new MockChild()
+      ;(child as { pid?: number }).pid = undefined
+      return child
+    } }],
+  ] as Array<[string, { configCheck?: () => Promise<{ ok: boolean }>; existsSync?: () => boolean; agent?: Partial<DaemonManagedAgent>; failSpawn?: () => MockChild }]>)("retries again when a cooldown start fails because %s", async (_why, { configCheck, existsSync, agent, failSpawn }) => {
+    now.mockImplementation(stableTime())
+    const first = new MockChild()
+    spawn.mockReturnValue(new MockChild())
+    spawn.mockReturnValueOnce(first)
+    if (failSpawn) spawn.mockImplementationOnce(failSpawn)
+    const manager = new DaemonProcessManager({
+      agents: [{ ...agents[0]!, ...agent }], spawn, now, setTimeoutFn, clearTimeoutFn, maxRestartsPerHour: 0, cooldownRecoveryMs: 300_000,
+      ...(configCheck ? { configCheck } : {}), ...(existsSync ? { existsSync } : {}),
+    })
+    await manager.startAgent("test-agent")
+    first.emit("exit", 1, null)
+
+    timers.pop()!.cb()
+    await new Promise((resolve) => setImmediate(resolve))
+    const failed = spawn.mock.results[1]?.value as MockChild | undefined
+    if (failed instanceof MockChild && failed.pid === undefined) failed.emit("error", new Error("spawn EAGAIN"))
     expect(manager.getAgentSnapshot("test-agent")?.status).toBe("crashed")
-    const newCooldownTimer = timers.find((t) => t.delay === 10_000)
-    expect(newCooldownTimer).toBeUndefined()
+
+    const retry = timers.pop()!
+    expect(retry.delay).toBe(300_000)
+    expect(timers).toHaveLength(0)
+    retry.cb()
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(manager.getAgentSnapshot("test-agent")?.status).toBe("running")
+  })
+
+  it("leaves a worker stopped when its config check fails after the stop", async () => {
+    now.mockImplementation(stableTime())
+    let failCheck!: (error: Error) => void
+    const configCheck = () => new Promise<{ ok: boolean }>((_resolve, reject) => { failCheck = reject })
+    const manager = new DaemonProcessManager({ agents, spawn, now, setTimeoutFn, clearTimeoutFn, configCheck })
+    const start = manager.startAgent("test-agent")
+    await manager.stopAgent("test-agent")
+    failCheck(new Error("vault down"))
+    await start
+    expect(manager.getAgentSnapshot("test-agent")?.status).toBe("stopped")
+    expect(timers).toHaveLength(0)
+    expect(spawn).not.toHaveBeenCalled()
+  })
+
+  it("keeps a running worker's status when an abandoned start's config check fails late", async () => {
+    let currentTime = 1_000
+    now.mockImplementation(() => currentTime)
+    spawn.mockImplementation(() => new MockChild())
+    let failCheck!: (error: Error) => void
+    const configCheck = vi.fn(async (): Promise<{ ok: boolean }> => ({ ok: true }))
+      .mockImplementationOnce(() => new Promise((_resolve, reject) => { failCheck = reject }))
+    const manager = new DaemonProcessManager({ agents, spawn, now, setTimeoutFn, clearTimeoutFn, configCheck, startupStaleAfterMs: 45_000 })
+    const abandoned = manager.startAgent("test-agent")
+    currentTime += 46_000
+    await manager.restartAgent("test-agent")
+    expect(manager.getAgentSnapshot("test-agent")?.status).toBe("running")
+    failCheck(new Error("vault down"))
+    await abandoned
+    expect(manager.getAgentSnapshot("test-agent")).toMatchObject({ status: "running", errorReason: null })
+  })
+
+  it("does not schedule a retry for a worker that isn't started automatically", async () => {
+    now.mockImplementation(stableTime())
+    spawn.mockImplementation(() => { throw new Error("EAGAIN") })
+    const manager = new DaemonProcessManager({ agents: [{ ...agents[0]!, autoStart: false }], spawn, now, setTimeoutFn, clearTimeoutFn })
+    await manager.startAgent("test-agent")
+    expect(manager.getAgentSnapshot("test-agent")?.status).toBe("crashed")
+    expect(timers).toHaveLength(0)
+  })
+
+  it("starting a worker by hand cancels its pending cooldown", async () => {
+    spawn.mockImplementation(() => new MockChild())
+    now.mockImplementation(stableTime())
+    const manager = new DaemonProcessManager({ agents, spawn, now, setTimeoutFn, clearTimeoutFn, maxRestartsPerHour: 0 })
+    await manager.startAgent("test-agent")
+    ;(spawn.mock.results[0]!.value as MockChild).emit("exit", 1, null)
+    clearTimeoutFn.mockClear()
+
+    await manager.startAgent("test-agent")
+
+    expect(clearTimeoutFn).toHaveBeenCalledWith(timers.length)
   })
 
   it("clearCooldownTimer is called on stopAgent", async () => {
@@ -172,7 +261,6 @@ describe("cooldown recovery", () => {
       clearTimeoutFn,
       maxRestartsPerHour: 0,
       cooldownRecoveryMs: 60_000,
-      maxCooldownRetries: 3,
     })
 
     await manager.startAgent("test-agent")
@@ -186,7 +274,7 @@ describe("cooldown recovery", () => {
     expect(clearTimeoutFn).toHaveBeenCalled()
   })
 
-  it("defaults to 5 minutes cooldown and 3 max retries", async () => {
+  it("defaults to 5 minutes cooldown", async () => {
     const child = new MockChild()
     spawn.mockReturnValue(child)
     now.mockImplementation(stableTime())
@@ -198,7 +286,6 @@ describe("cooldown recovery", () => {
       setTimeoutFn,
       clearTimeoutFn,
       maxRestartsPerHour: 0,
-      // No cooldownRecoveryMs or maxCooldownRetries — use defaults
     })
 
     await manager.startAgent("test-agent")
@@ -223,7 +310,6 @@ describe("cooldown recovery", () => {
       clearTimeoutFn,
       maxRestartsPerHour: 0,
       cooldownRecoveryMs: 10_000,
-      maxCooldownRetries: 3,
       initialBackoffMs: 500,
     })
 
@@ -240,7 +326,7 @@ describe("cooldown recovery", () => {
 
   it("marks agent as crashed after 3 consecutive fast crashes (config failure detection)", async () => {
     // Fast crash = exits within 5 seconds of starting
-    // After 3 consecutive fast crashes, stop retrying (likely config issue)
+    // After 3 consecutive fast crashes, wait out the cooldown (likely config issue)
     let currentTime = 1_000
     now.mockImplementation(() => currentTime)
 
@@ -253,23 +339,23 @@ describe("cooldown recovery", () => {
       maxRestartsPerHour: 100, // high limit so we hit fast-crash detection first
     })
 
+    const children = spawnFreshChildren()
+
     // 3 consecutive fast crashes (each runs for 100ms)
+    await manager.startAgent("test-agent")
     for (let i = 0; i < 3; i++) {
-      const child = new MockChild()
-      spawn.mockReturnValueOnce(child)
-      await manager.startAgent("test-agent")
       currentTime += 100 // 100ms run = fast crash
-      child.emit("exit", 1, null)
+      children[i].emit("exit", 1, null)
 
       if (i < 2) {
         // First two: should schedule restart
         expect(manager.getAgentSnapshot("test-agent")?.status).toBe("starting")
-        const timer = timers[timers.length - 1]
-        timer.cb() // fire restart timer
+        timers[timers.length - 1].cb() // fire restart timer
+        await vi.waitFor(() => expect(manager.getAgentSnapshot("test-agent")?.status).toBe("running"))
       }
     }
 
-    // After 3rd fast crash: should be marked crashed, no more restarts
+    // After 3rd fast crash: should be marked crashed until the cooldown
     expect(manager.getAgentSnapshot("test-agent")?.status).toBe("crashed")
   })
 
@@ -286,23 +372,20 @@ describe("cooldown recovery", () => {
       maxRestartsPerHour: 100,
     })
 
+    const children = spawnFreshChildren()
+
     // 2 fast crashes
+    await manager.startAgent("test-agent")
     for (let i = 0; i < 2; i++) {
-      const child = new MockChild()
-      spawn.mockReturnValueOnce(child)
-      await manager.startAgent("test-agent")
       currentTime += 100
-      child.emit("exit", 1, null)
-      const timer = timers[timers.length - 1]
-      timer.cb()
+      children[i].emit("exit", 1, null)
+      timers[timers.length - 1].cb()
+      await vi.waitFor(() => expect(manager.getAgentSnapshot("test-agent")?.status).toBe("running"))
     }
 
     // Then a stable run (10 seconds)
-    const stableChild = new MockChild()
-    spawn.mockReturnValueOnce(stableChild)
-    await manager.startAgent("test-agent")
     currentTime += 10_000 // 10s = stable
-    stableChild.emit("exit", 1, null)
+    children[2].emit("exit", 1, null)
 
     // Should still be restarting (fast-crash counter reset by stable run)
     expect(manager.getAgentSnapshot("test-agent")?.status).toBe("starting")
