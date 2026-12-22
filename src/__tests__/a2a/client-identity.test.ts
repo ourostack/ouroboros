@@ -109,6 +109,9 @@ describe("loadOrMintA2AIdentityFile", () => {
     // v2 may write no DID; the stored key then says who it is.
     fs.writeFileSync(file, JSON.stringify({ version: 1, movedTo: slotName() }))
     expect((await load()).did).toBe(other.did)
+    // Without a DID nothing says which sealed copy is this identity's, so none is guessed.
+    store.keys.clear()
+    await expect(load()).rejects.toThrow("says its key (DID not recorded) is in")
   })
 
   it("keeps the DID when the keychain is lost, and gives the new keychain the key back", async () => {

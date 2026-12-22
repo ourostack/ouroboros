@@ -123,6 +123,14 @@ describe("the spare copy", () => {
   })
 })
 
+describe("a tool this machine doesn't have", () => {
+  it.skipIf(process.platform === "win32")("fails the write and leaves nothing behind", () => {
+    const homeDir = home()
+    expect(() => a2aKeySlot("default", { platform: "win32", homeDir }).add(SEED)).toThrow(/Windows DPAPI protect failed: .*ENOENT/)
+    expect(fs.readdirSync(homeDir)).toEqual([])
+  })
+})
+
 describe("a2aKeySlotAt", () => {
   it("opens the exact slot a moved file names, whichever tool moved it", () => {
     const { calls, spawnSync } = tool(() => ({ status: 0, stdout: SEED }))
