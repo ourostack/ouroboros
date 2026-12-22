@@ -1,6 +1,7 @@
 //! The daemon's built-in toolset: durable memory (`desk_record_write`, `friend_note_write`,
 //! `desk_search`, `arc_query`), runtime introspection (`sense_status`), structured
-//! friction reporting and closing (`report_friction`, `resolve_friction`), proactive sense messaging (`send_message`), phone calls (`voice_call`), progressive-disclosure
+//! friction reporting and closing (`report_friction`, `resolve_friction`), proactive sense messaging (`send_message`), phone calls (`voice_call`), logins people share
+//! with the agent (`shared_login`), progressive-disclosure
 //! skills (`list_skills`, `load_skill`), sandboxed workspace shell + persistent `ouro-arc`
 //! background jobs (`ouro_hands::ShellTools`), confined filesystem tools (`ouro_hands::FsTools`),
 //! SSRF-hardened web reading (`ouro_hands::WebTools`), configured `agent.json` MCP client tools
@@ -122,7 +123,7 @@ const VOICE_CALL_WAIT: Duration = Duration::from_secs(55);
 
 /// A refusal that is the harness falling short, not a slip in the call, so noticing a gap and
 /// starting its fix are the same moment.
-fn harness_gap(text: impl std::fmt::Display) -> String {
+pub(super) fn harness_gap(text: impl std::fmt::Display) -> String {
     format!(
         "{text}\nIf this should have worked, it's a harness gap: this same turn, unasked, start a \
          lane to fix it (or give this to whoever already has it), then carry on another way."
@@ -1303,10 +1304,20 @@ impl ToolExecutor for DaemonTools {
                 }),
             )
             .with_effect(Effect::Read, false),
+            super::shared_login::descriptor(),
         ]
     }
 
     fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+        self.execute_cancellable(call, ctx, &CancelToken::new())
+    }
+
+    fn execute_cancellable(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> ToolOutcome {
         let result = match call.name.as_str() {
             "desk_record_write" => call.input["text"]
                 .as_str()
@@ -1348,6 +1359,7 @@ impl ToolExecutor for DaemonTools {
             "steer_session" => self.steer_session(&call.input, ctx),
             "peek_session" => self.peek_session(&call.input, ctx),
             "set_time_zone" => self.set_time_zone(&call.input, ctx),
+            "shared_login" => super::shared_login::run(&self.bundle_root, &call.input, ctx, cancel),
             other => Err(format!(
                 "unknown tool `{other}` in session {}",
                 ctx.session_id

@@ -328,6 +328,7 @@ export function usage(): string {
     "  ouro vault config status [--agent <name>] [--scope agent|machine|all]",
     "  ouro vault copies-key [--agent <name>] [--new]",
     "  ouro vault share [--agent <name>] --item <path>",
+    "  ouro vault shared-login [--agent <name>] [--item <name or host>]",
     "  ouro vault item set [--agent <name>] --item <path> --secret-field <name> [--public-field <key=value>] [--note <text>]",
     "  ouro vault item status [--agent <name>] --item <path>",
     "  ouro vault item list [--agent <name>] [--prefix <path-prefix>]",
@@ -1018,6 +1019,7 @@ function parseVaultCommand(args: string[]): OuroCliCommand {
   if (sub === "config") return parseVaultConfigCommand(args.slice(1))
   if (sub === "copies-key") return parseVaultCopiesKeyCommand(args.slice(1))
   if (sub === "share") return parseVaultShareCommand(args.slice(1))
+  if (sub === "shared-login") return parseVaultSharedLoginCommand(args.slice(1))
   if (sub === "item") return parseVaultItemCommand(args.slice(1))
   if (sub === "ops") return parseVaultOpsCommand(args.slice(1))
   const { agent, rest } = extractAgentFlag(args.slice(1))
@@ -1132,6 +1134,13 @@ function parseVaultShareCommand(args: string[]): OuroCliCommand {
   const item = rest[0] === "--item" ? rest[1]?.trim() : undefined
   if (!item || rest.length > 2) throw new Error("Usage: ouro vault share [--agent <name>] --item <path>")
   return { kind: "vault.share", ...(agent ? { agent } : {}), item }
+}
+
+function parseVaultSharedLoginCommand(args: string[]): OuroCliCommand {
+  const { agent, rest } = extractAgentFlag(args)
+  const item = rest[0] === "--item" ? rest[1]?.trim() : undefined
+  if (rest.length > 0 && (!item || rest.length > 2)) throw new Error("Usage: ouro vault shared-login [--agent <name>] [--item <name or host>]")
+  return { kind: "vault.shared-login", ...(agent ? { agent } : {}), ...(item ? { item } : {}) }
 }
 
 function parseVaultItemCommand(args: string[]): OuroCliCommand {

@@ -73,7 +73,7 @@ export interface FakeBitwarden {
 }
 
 /** A fake Bitwarden that accepts only the synthetic API key and answers sync with `sync` (or the account's). */
-export function fakeBitwarden(account: SyntheticAccount, options: { sync?: unknown; tokenKey?: string; dropWrites?: boolean } = {}): FakeBitwarden {
+export function fakeBitwarden(account: SyntheticAccount, options: { sync?: unknown; members?: unknown; tokenKey?: string; dropWrites?: boolean } = {}): FakeBitwarden {
   const calls: FakeBitwarden["calls"] = []
   const json = (status: number, body: unknown) => ({ status, body: JSON.stringify(body) })
   return {
@@ -94,6 +94,7 @@ export function fakeBitwarden(account: SyntheticAccount, options: { sync?: unkno
           return json(200, { access_token: ACCESS_TOKEN, expires_in: 3600, Key: options.tokenKey ?? encrypt(account.userKey, account.stretched) })
         }
         if (pathname === "/api/sync") return json(200, options.sync ?? account.sync)
+        if (pathname === `/api/organizations/${ORG_ID}/users/mini-details`) return json(options.members ? 200 : 403, options.members ?? {})
         const save = (id: string, cipher: object) => {
           if (options.dropWrites) return
           const ciphers = account.sync.ciphers as Array<{ id: string }>

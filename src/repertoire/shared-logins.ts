@@ -13,7 +13,7 @@
 
 import * as crypto from "node:crypto"
 import { emitNervesEvent } from "../nerves/runtime"
-import { NativeVaultReader, type NativeCollection, type NativeVaultItem, type NativeVaultReaderDeps } from "./bitwarden-native"
+import { NativeVaultReader, type NativeCollection, type NativeMember, type NativeVaultItem, type NativeVaultReaderDeps } from "./bitwarden-native"
 import { getCredentialStore } from "./credential-access"
 
 /** Bitwarden's US cloud, where agents' accounts live; its /identity and /api paths serve the reader. */
@@ -30,6 +30,14 @@ export class SharedLoginsNotSetUpError extends Error {
     this.name = "SharedLoginsNotSetUpError"
   }
 }
+
+/** What can go wrong reading a shared login, for the cards of both doors to it. */
+export const SHARED_LOGIN_ERRORS = [
+  { code: "shared-logins-not-set-up", means: "The agent's vault lacks the items that name its own Bitwarden account; the text names which.", fix: "Save the items the text names with credential_store if you hold their values; otherwise ask the person for the account's email, master password and API key." },
+  { code: "shared-login-not-found", means: "No shared login has that name or host; the text lists what is shared.", fix: "Retry with a name or host from the list, or ask the person to share the login you need." },
+  { code: "shared-login-ambiguous", means: "Several shared logins match that host; the text names them.", fix: "Ask again with one exact name from the text." },
+  { code: "shared-logins-read-failed", means: "The agent's Bitwarden account couldn't be read; the text gives the reason, such as a rejected API key or master password.", fix: "Retry once if it was a network error; if a saved secret was rejected, check the ops/bitwarden items with credential_get and ask the person for the current value." },
+]
 
 export interface SharedLoginSummary {
   name: string
@@ -79,12 +87,23 @@ function summary(item: NativeVaultItem): SharedLoginSummary {
   return { name: item.name, hosts, ...(login.username ? { username: login.username } : {}) }
 }
 
-/** Every login shared with the agent: names, hosts and usernames, never passwords. */
-export async function listSharedLogins(agentName: string, deps?: NativeVaultReaderDeps): Promise<{ account: string; logins: SharedLoginSummary[] }> {
+/** An organization that shares with the agent, and its members, or why they can't be read. */
+export interface SharingOrganization {
+  name: string
+  people: NativeMember[] | string
+}
+
+/** Every login shared with the agent (names, hosts and usernames, never passwords) and who shares them. */
+export async function listSharedLogins(agentName: string, deps?: NativeVaultReaderDeps): Promise<{ account: string; organizations: SharingOrganization[]; logins: SharedLoginSummary[] }> {
   const { reader, email } = await sharedLoginsReader(agentName, deps)
   const items = await reader.items()
+  const names = new Map((await reader.collections()).map((collection) => [collection.organizationId, collection.organization]))
+  const organizations = await Promise.all([...names].map(async ([id, name]) => {
+    const people = await reader.members(id)
+    return { name, people: typeof people === "number" ? `can't be read by this account (HTTP ${people})` : people }
+  }))
   emitNervesEvent({ component: "repertoire", event: "repertoire.shared_logins_listed", message: "listed shared logins", meta: { agentName, count: items.length } })
-  return { account: email, logins: items.filter((item) => item.login).map(summary) }
+  return { account: email, organizations, logins: items.filter((item) => item.login).map(summary) }
 }
 
 /**

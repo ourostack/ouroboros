@@ -36,6 +36,7 @@ import { agentConfigV2Hook } from "./hooks/agent-config-v2"
 import { getChangelogPath, getPackageVersion } from "../../mind/bundle-manifest"
 import { getCredentialStore, probeCredentialVaultAccess, resetCredentialStore } from "../../repertoire/credential-access"
 import { shareSecret } from "../../repertoire/shared-logins"
+import { readSharedLogin } from "../../repertoire/tools-shared-logins"
 import type { RuntimeMcpServers } from "../../repertoire/mcp-manager"
 import { createVaultAccount } from "../../repertoire/vault-setup"
 import type { HatchCredentialsInput } from "../hatch/hatch-flow"
@@ -675,6 +676,7 @@ type MissingAgentResolvableKind =
   | "vault.config.status"
   | "vault.copies-key"
   | "vault.share"
+  | "vault.shared-login"
   | "vault.item.set"
   | "vault.item.status"
   | "vault.item.list"
@@ -814,6 +816,7 @@ function agentResolutionFailureMode(command: OuroCliCommand): AgentResolutionFai
     case "vault.config.status":
     case "vault.copies-key":
     case "vault.share":
+    case "vault.shared-login":
     case "vault.item.set":
     case "vault.item.status":
     case "vault.item.list":
@@ -3599,6 +3602,16 @@ async function executeVaultShare(
   ].join("\n")
   deps.writeStdout(message)
   return message
+}
+
+async function executeVaultSharedLogin(
+  command: Extract<ResolvedOuroCliCommand, { kind: "vault.shared-login" }>,
+  deps: OuroCliDeps,
+): Promise<string> {
+  const { text, code } = await readSharedLogin(command.agent, command.item ?? "")
+  if (code) throw Object.assign(new Error(text), { code })
+  deps.writeStdout(text)
+  return text
 }
 
 async function executeVaultItemSet(
@@ -9457,6 +9470,10 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
 
   if (command.kind === "vault.share") {
     return executeVaultShare(command, deps)
+  }
+
+  if (command.kind === "vault.shared-login") {
+    return executeVaultSharedLogin(command, deps)
   }
 
   if (command.kind === "vault.item.status") {

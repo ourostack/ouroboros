@@ -20,6 +20,7 @@ import { guardInvocation } from "../../repertoire/guardrails"
 
 const tool = sharedLoginToolDefinitions[0]!
 const ACCOUNT = "agent-bw@example.test"
+const ORGANIZATIONS = [{ name: "Home", people: [{ email: "person@example.test", membership: "confirmed" }] }]
 const LOGINS = [
   { name: "GitHub", hosts: ["github.com"], username: "octo-person" },
   { name: "notes only", hosts: [] },
@@ -39,15 +40,15 @@ describe("shared_login", () => {
   })
 
   it("lists shared logins without passwords, and says how to get one", async () => {
-    listSharedLogins.mockResolvedValue({ account: ACCOUNT, logins: LOGINS })
+    listSharedLogins.mockResolvedValue({ account: ACCOUNT, organizations: ORGANIZATIONS, logins: LOGINS })
     const result = await tool.handler({})
-    expect(JSON.parse(result)).toEqual({ account: ACCOUNT, logins: LOGINS, next: "Call shared_login with a login's name or host to get its password." })
+    expect(JSON.parse(result)).toEqual({ account: ACCOUNT, organizations: ORGANIZATIONS, logins: LOGINS, next: "Ask again with a login's name or host to get its password." })
     expect(listSharedLogins).toHaveBeenCalledWith("slugger")
   })
 
   it("explains how sharing works when nothing is shared", async () => {
-    listSharedLogins.mockResolvedValue({ account: ACCOUNT, logins: [] })
-    expect(await tool.handler({ login: " " })).toBe(`Nothing is shared with ${ACCOUNT} yet. A person shares a login by moving it from their Bitwarden into a collection of an organization ${ACCOUNT} belongs to.`)
+    listSharedLogins.mockResolvedValue({ account: ACCOUNT, organizations: ORGANIZATIONS, logins: [] })
+    expect(JSON.parse(await tool.handler({ login: " " }))).toEqual({ account: ACCOUNT, organizations: ORGANIZATIONS, logins: [], next: `Nothing is shared with ${ACCOUNT} yet. A person shares a login by moving it from their Bitwarden into a collection of an organization ${ACCOUNT} belongs to.` })
   })
 
   it("returns the one login a name or host finds", async () => {
@@ -58,14 +59,14 @@ describe("shared_login", () => {
 
   it("names the candidates when several match", async () => {
     findSharedLogin.mockResolvedValue({ account: ACCOUNT, candidates: LOGINS })
-    expect(await tool.handler({ login: "github.com" })).toBe('2 shared logins match "github.com": "GitHub", "notes only". Call shared_login again with one exact name. (code: shared-login-ambiguous)')
+    expect(await tool.handler({ login: "github.com" })).toBe('2 shared logins match "github.com": "GitHub", "notes only". Ask again with one exact name. (code: shared-login-ambiguous)')
   })
 
   it("lists what is shared when nothing matches", async () => {
     findSharedLogin.mockResolvedValue({ account: ACCOUNT, candidates: [] })
-    listSharedLogins.mockResolvedValue({ account: ACCOUNT, logins: LOGINS })
+    listSharedLogins.mockResolvedValue({ account: ACCOUNT, organizations: ORGANIZATIONS, logins: LOGINS })
     expect(await tool.handler({ login: "npmjs.com" })).toBe(`No shared login matches "npmjs.com". Shared with ${ACCOUNT}: "GitHub" (github.com), "notes only". If the one you need isn't there, ask the person to share it. (code: shared-login-not-found)`)
-    listSharedLogins.mockResolvedValue({ account: ACCOUNT, logins: [] })
+    listSharedLogins.mockResolvedValue({ account: ACCOUNT, organizations: ORGANIZATIONS, logins: [] })
     expect(await tool.handler({ login: "npmjs.com" })).toMatch(/^No shared login matches "npmjs.com". Nothing is shared with .*\(code: shared-login-not-found\)$/)
   })
 

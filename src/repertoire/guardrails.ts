@@ -484,6 +484,8 @@ export const OURO_CLI_TRUST_MANIFEST: Record<string, TrustLevel> = {
   auth: "family",
   "auth verify": "family",
   "auth switch": "family",
+  // Prints a shared password, as the shared_login tool returns it: family only.
+  "vault shared-login": "family",
   rollback: "family",
   versions: "acquaintance",
 }

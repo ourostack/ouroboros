@@ -264,6 +264,17 @@ function decryptCollections(sync: unknown, orgKeys: Map<string, Buffer>): Native
   })
 }
 
+/** A member of one of the account's organizations. */
+export interface NativeMember {
+  email: string
+  name?: string
+  /** Only a confirmed member can open what the organization shares. */
+  membership: string
+}
+
+/** Bitwarden's OrganizationUserStatusType. */
+const MEMBERSHIP: Record<string, string> = { "-1": "revoked", "0": "invited", "1": "accepted, waiting to be confirmed", "2": "confirmed" }
+
 interface NativeSession {
   accessToken: string
   expiresAt: number
@@ -359,6 +370,21 @@ export class NativeVaultReader {
   async collections(): Promise<NativeCollection[]> {
     await this.items()
     return this.cache!.collections
+  }
+
+  /** Who belongs to an organization, or the HTTP status that refused: not every role may see its members. */
+  async members(organizationId: string): Promise<NativeMember[] | number> {
+    const answer = await this.withSession((session) => this.request(`/api/organizations/${encodeURIComponent(organizationId)}/users/mini-details`, {
+      method: "GET",
+      headers: { authorization: `Bearer ${session.accessToken}` },
+    }))
+    const data = field(readJson(answer), "data")
+    if (!ok(answer) || !Array.isArray(data)) return answer.status
+    return data.map((entry) => ({
+      email: stringField(entry, "email") ?? "",
+      ...(stringField(entry, "name") ? { name: stringField(entry, "name") } : {}),
+      membership: MEMBERSHIP[String(field(entry, "status"))] ?? "unknown",
+    }))
   }
 
   /**

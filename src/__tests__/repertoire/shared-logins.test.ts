@@ -31,6 +31,7 @@ describe("shared logins", () => {
     const result = await listSharedLogins(configuredAgent(), server.deps)
     expect(result).toEqual({
       account: ACCOUNT_EMAIL,
+      organizations: [],
       logins: [
         { name: "GitHub", hosts: ["github.com"], username: "octo-person" },
         { name: "npm", hosts: ["npmjs.com"], username: "npm-person" },
@@ -38,6 +39,29 @@ describe("shared logins", () => {
     })
     expect(JSON.stringify(result)).not.toContain("secret")
     expect(server.calls.every((call) => call.url.startsWith(`${SHARED_LOGINS_SERVER_URL}/`))).toBe(true)
+  })
+
+  it("says who belongs to the organization that shares, or that it may not see that", async () => {
+    const account = await syntheticAccount()
+    account.sync.collections = [{ id: "c1", organizationId: ORG_ID, name: encrypt("agents", account.orgKey) }]
+    const members = {
+      data: [
+        { email: "person@example.test", name: "A Person", status: 2 },
+        { email: "new@example.test", name: null, status: 0 },
+        { status: 9 },
+      ],
+    }
+    const list = async (options: { members?: unknown }) =>
+      (await listSharedLogins(configuredAgent(), fakeBitwarden(account, options).deps)).organizations
+    expect(await list({ members })).toEqual([{
+      name: "",
+      people: [
+        { email: "person@example.test", name: "A Person", membership: "confirmed" },
+        { email: "new@example.test", membership: "invited" },
+        { email: "", membership: "unknown" },
+      ],
+    }])
+    expect(await list({})).toEqual([{ name: "", people: "can't be read by this account (HTTP 403)" }])
   })
 
   it("finds a login by host or URL, with its password and notes", async () => {
