@@ -38,6 +38,16 @@ describe("cooldown recovery", () => {
     return () => (t += 10_000)
   }
 
+  function spawnFreshChildren(): MockChild[] {
+    const children: MockChild[] = []
+    spawn.mockImplementation(() => {
+      const child = new MockChild()
+      children.push(child)
+      return child
+    })
+    return children
+  }
+
   beforeEach(() => {
     spawn.mockReset()
     now.mockReset()
@@ -293,19 +303,19 @@ describe("cooldown recovery", () => {
       maxRestartsPerHour: 100, // high limit so we hit fast-crash detection first
     })
 
+    const children = spawnFreshChildren()
+
     // 3 consecutive fast crashes (each runs for 100ms)
+    await manager.startAgent("test-agent")
     for (let i = 0; i < 3; i++) {
-      const child = new MockChild()
-      spawn.mockReturnValueOnce(child)
-      await manager.startAgent("test-agent")
       currentTime += 100 // 100ms run = fast crash
-      child.emit("exit", 1, null)
+      children[i].emit("exit", 1, null)
 
       if (i < 2) {
         // First two: should schedule restart
         expect(manager.getAgentSnapshot("test-agent")?.status).toBe("starting")
-        const timer = timers[timers.length - 1]
-        timer.cb() // fire restart timer
+        timers[timers.length - 1].cb() // fire restart timer
+        await vi.waitFor(() => expect(manager.getAgentSnapshot("test-agent")?.status).toBe("running"))
       }
     }
 
@@ -326,23 +336,20 @@ describe("cooldown recovery", () => {
       maxRestartsPerHour: 100,
     })
 
+    const children = spawnFreshChildren()
+
     // 2 fast crashes
+    await manager.startAgent("test-agent")
     for (let i = 0; i < 2; i++) {
-      const child = new MockChild()
-      spawn.mockReturnValueOnce(child)
-      await manager.startAgent("test-agent")
       currentTime += 100
-      child.emit("exit", 1, null)
-      const timer = timers[timers.length - 1]
-      timer.cb()
+      children[i].emit("exit", 1, null)
+      timers[timers.length - 1].cb()
+      await vi.waitFor(() => expect(manager.getAgentSnapshot("test-agent")?.status).toBe("running"))
     }
 
     // Then a stable run (10 seconds)
-    const stableChild = new MockChild()
-    spawn.mockReturnValueOnce(stableChild)
-    await manager.startAgent("test-agent")
     currentTime += 10_000 // 10s = stable
-    stableChild.emit("exit", 1, null)
+    children[2].emit("exit", 1, null)
 
     // Should still be restarting (fast-crash counter reset by stable run)
     expect(manager.getAgentSnapshot("test-agent")?.status).toBe("starting")
