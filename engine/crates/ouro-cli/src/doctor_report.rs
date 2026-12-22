@@ -59,6 +59,9 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: 
         }
         data["sync"] = sync;
     }
+    if let Some(memory) = crate::memory::read() {
+        data["memory"] = memory;
+    }
     let status = crate::live_client_for(daemon.bundle().root())
         .and_then(|(_, c)| crate::live_status(&c).ok().or_else(|| c.health().ok()));
     let github: crate::doctor_build::Github = &crate::doctor_build::gh_api;
@@ -429,6 +432,9 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
             actor: Some("agent-runnable".into()),
             ..Line::default()
         });
+    }
+    if data["memory"].is_object() {
+        out.push(crate::memory::line(&data["memory"]));
     }
     let build = &data["build"];
     if build.is_object() {

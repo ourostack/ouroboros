@@ -1,0 +1,1 @@
+`ouro-v2 doctor` has a `memory` line on macOS, and `data.memory` in `--json`: the system's own pressure level and, above normal, the pages written out each second. It is red only when macOS calls the pressure critical. Free memory is left out because macOS keeps it near zero on purpose, so a low number says nothing.
