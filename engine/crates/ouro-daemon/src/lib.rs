@@ -691,6 +691,8 @@ pub struct Daemon {
     /// The running turns whose process wasn't gone for certain when [`Self::interrupted_turns`]
     /// last looked, each with its session. `None` until it first does.
     in_doubt: Mutex<Option<BTreeMap<String, Value>>>,
+    /// The later releases of the lanes' models their providers last listed ([Self::check_for_newer_models]).
+    newer_models: Mutex<Vec<models::Newer>>,
 }
 
 /// Maps a session id to a filesystem-safe filename. Pure ASCII `[A-Za-z0-9_-]` ids up to 64
@@ -1872,6 +1874,7 @@ impl Daemon {
             serves: AtomicBool::new(false),
             logs_providers: AtomicBool::new(false),
             in_doubt: Mutex::default(),
+            newer_models: Mutex::default(),
         })
     }
 
@@ -2811,6 +2814,86 @@ impl Daemon {
             &self.redactor(),
             self.telemetry_sink().as_ref(),
         )
+    }
+
+    /// Asks each lane provider what it lists now and keeps the later releases of the lanes'
+    /// models ([`models::newer_models`]) for [`Self::newer_model_notice`]. A provider that can't
+    /// be asked leaves what was known.
+    pub fn check_for_newer_models(&self) -> Vec<models::Newer> {
+        let polled = self.provider_offers();
+        if !polled.is_empty() && polled.iter().all(|(_, offer)| offer.is_err()) {
+            return self.newer_models();
+        }
+        let offers: Vec<providers::ProviderOffer> =
+            polled.into_iter().filter_map(|(_, o)| o.ok()).collect();
+        self.set_newer_models(models::newer_models(&self.bundle().agent, &offers))
+    }
+
+    /// Keeps `newer` as the later releases on offer, and logs each (`newer_model_offered`).
+    pub fn set_newer_models(&self, newer: Vec<models::Newer>) -> Vec<models::Newer> {
+        let now = self.clock.now_ms();
+        for n in &newer {
+            self.sink.emit(
+                TelemetryEvent::new("daemon", "newer_model_offered", Level::Info, now)
+                    .attr("model", format!("{}/{}", n.provider, n.model)),
+            );
+        }
+        *self
+            .newer_models
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = newer.clone();
+        newer
+    }
+
+    fn newer_models(&self) -> Vec<models::Newer> {
+        self.newer_models
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Checks for later releases now and every six hours after, until the daemon is gone.
+    pub fn watch_for_newer_models(daemon: std::sync::Weak<Self>) {
+        // 6 h: Copilot agent 12-22, the model catalog's own refresh; guess, not measured
+        let every = std::time::Duration::from_secs(6 * 60 * 60);
+        while let Some(d) = daemon.upgrade() {
+            d.check_for_newer_models();
+            drop(d);
+            std::thread::sleep(every);
+        }
+    }
+
+    /// For a Family turn: a later release of a lane's model that the agent hasn't been told
+    /// of, once per model (kept in `state/models-told.json`), with the command that moves it.
+    fn newer_model_notice(&self, req: &TurnRequest) -> Option<String> {
+        if req.trust != Trust::Family || req.transport.as_deref() == Some("subagent") {
+            return None;
+        }
+        let newer = self.newer_models();
+        if newer.is_empty() {
+            return None;
+        }
+        let path = self.bundle().root().join("state").join(models::TOLD_FILE);
+        let mut told = models::read_told(&path);
+        let fresh: Vec<&models::Newer> =
+            newer.iter().filter(|n| !told.contains(&n.key())).collect();
+        if fresh.is_empty() {
+            return None;
+        }
+        told.extend(fresh.iter().map(|n| n.key()));
+        if let Err(e) = models::write_told(&path, &told) {
+            self.sink.emit(
+                TelemetryEvent::new(
+                    "daemon",
+                    "newer_model_told_unsaved",
+                    Level::Warn,
+                    self.clock.now_ms(),
+                )
+                .attr("error", e.to_string()),
+            );
+            return None;
+        }
+        Some(models::notice(&fresh))
     }
 
     /// Logs lane problems to stderr too, off the daemon's startup thread.
@@ -4423,6 +4506,9 @@ impl Daemon {
             if let Some(owed) = arc_ref.and_then(|arc| self.owed_for_owner(arc, friend_id)) {
                 push_line(&mut evidence, &self.redactor.redact(&owed));
             }
+        }
+        if let Some(text) = self.newer_model_notice(req) {
+            push_line(&mut evidence, &text);
         }
         if let Some(text) = self.social_picture(req) {
             push_line(&mut evidence, &self.redactor.redact(&text));
