@@ -29,6 +29,7 @@ on:
       - ".github/workflows/rust-v2-release.yml"
       - "engine/Dockerfile.v2"
       - "engine/build-commit.rs"
+      - "engine/crates/ouro-core/release-binaries.txt"
       - "engine/.dockerignore"
       - "engine/tools/package-release.py"
       - "engine/tools/lived-in/**"
@@ -95,7 +96,7 @@ jobs:
         env:
           OURO_V2_VERSION: v2-dryrun
         run: |
-          BINS=(ouro-v2 sense-ahp sense-teams sense-imessage sense-telegram sense-mail sense-voice sense-a2a)
+          read -ra BINS < crates/ouro-core/release-binaries.txt
           BUILD_ARGS=()
           for b in "${BINS[@]}"; do
             BUILD_ARGS+=(--bin "$b")
@@ -130,7 +131,7 @@ jobs:
 
       - name: Run deterministic packaging self-test and dry-run archive flow
         run: |
-          BINS=(ouro-v2 sense-ahp sense-teams sense-imessage sense-telegram sense-mail sense-voice sense-a2a)
+          read -ra BINS < engine/crates/ouro-core/release-binaries.txt
           BIN_ARGS=()
           EXPECT_ARGS=()
           for b in "${BINS[@]}"; do
@@ -299,7 +300,7 @@ jobs:
         env:
           OURO_V2_VERSION: ${{ needs.resolve-version.outputs.version }}
         run: |
-          BINS=(ouro-v2 sense-ahp sense-teams sense-imessage sense-telegram sense-mail sense-voice sense-a2a)
+          read -ra BINS < crates/ouro-core/release-binaries.txt
           BUILD_ARGS=()
           for b in "${BINS[@]}"; do
             BUILD_ARGS+=(--bin "$b")
@@ -314,7 +315,7 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
         run: |
-          BINS=(ouro-v2 sense-ahp sense-teams sense-imessage sense-telegram sense-mail sense-voice sense-a2a)
+          read -ra BINS < crates/ouro-core/release-binaries.txt
           BIN="target/$TARGET/release/ouro-v2${{ matrix.ext }}"
           # Only the Intel Mac binary built on Apple Silicon is non-native.
           if [[ "$GITHUB_EVENT_NAME" == push && "$TARGET:$RUNNER_ARCH" != x86_64-apple-darwin:ARM64 ]]; then
@@ -363,7 +364,7 @@ jobs:
 
       - name: Package deterministic archive
         run: |
-          BINS=(ouro-v2 sense-ahp sense-teams sense-imessage sense-telegram sense-mail sense-voice sense-a2a)
+          read -ra BINS < engine/crates/ouro-core/release-binaries.txt
           BIN_ARGS=()
           for b in "${BINS[@]}"; do
             BIN_ARGS+=(--binary "engine/target/${{ matrix.target }}/release/${b}${{ matrix.ext }}")
@@ -445,7 +446,7 @@ jobs:
       - name: Generate and verify SHA256SUMS.txt
         run: |
           DIST="${{ runner.temp }}/release-dist"
-          BINS=(ouro-v2 sense-ahp sense-teams sense-imessage sense-telegram sense-mail sense-voice sense-a2a)
+          read -ra BINS < engine/crates/ouro-core/release-binaries.txt
           EXPECT_ARGS=()
           for b in "${BINS[@]}"; do
             EXPECT_ARGS+=(--expect-binary "$b")

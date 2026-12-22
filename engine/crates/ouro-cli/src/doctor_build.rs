@@ -60,6 +60,60 @@ fn short(commit: &str) -> &str {
 }
 
 const RELEASE_REPAIR: &str = "run `ouro-v2 update --check --json`, install data.latest_version with `ouro-v2 update --version <tag> --install-dir <daemon directory>`, then restart the daemon and senses";
+const SOURCE_REPAIR: &str = "from `engine/` in a clean checkout of the latest origin/main, run `cargo run --locked --bin ouro-v2 -- update --from-main --install-dir <daemon directory>`, then restart the daemon and senses";
+
+fn release(build: &Value) -> Option<crate::updater::ParsedVersion> {
+    build["version"]
+        .as_str()
+        .filter(|v| v.starts_with("v2-"))
+        .and_then(crate::updater::parse_version)
+}
+
+fn sense_issues(status: &Value, running: &[(String, String)], says: &mut String) -> Vec<Value> {
+    let daemon = &status["engine"];
+    let mut issues = Vec::new();
+    let mut add = |name: &str, source: &str, commit: Option<&str>, problem: &str| {
+        let detail = match problem {
+            "missing" => "is missing",
+            "unverified" => "has no verifiable build record",
+            "older" => "is older than the daemon",
+            _ => "differs from the daemon",
+        };
+        says.push_str(&format!("; {source} {name} {detail}"));
+        issues.push(json!({"binary":name, "source":source, "commit":commit, "problem":problem}));
+    };
+    for name in ouro_core::build::release_binaries().filter(|b| b.starts_with("sense-")) {
+        let file = &status["installed_senses"][name];
+        let commit = file["commit"].as_str();
+        let older = file["older"] == true
+            || release(file)
+                .zip(release(daemon))
+                .is_some_and(|(s, d)| s < d);
+        if let Some(problem) = file["problem"].as_str() {
+            add(name, "installed", None, problem);
+        } else if older {
+            add(name, "installed", commit, "older");
+        } else if commit.is_some()
+            && file["commit"] != daemon["commit"]
+            && file["commit"] != status["installed_engine"]["commit"]
+        {
+            add(name, "installed", commit, "different");
+        }
+        if let Some((_, live)) = running.iter().find(|(bin, _)| bin == name)
+            && live != "unknown"
+            && daemon["commit"].is_string()
+            && daemon["commit"] != live.as_str()
+        {
+            let problem = if older && commit == Some(live.as_str()) {
+                "older"
+            } else {
+                "different"
+            };
+            add(name, "running", Some(live), problem);
+        }
+    }
+    issues
+}
 
 /// Extend the existing running-build verdict with evidence from the daemon's launch path.
 /// An unrelated invoking CLI is never evidence that the daemon needs a restart.
@@ -68,7 +122,8 @@ pub(crate) fn report(
     senses: Option<&Value>,
     github: Option<Github>,
 ) -> Value {
-    let mut out = verdict(&running(status, senses), github);
+    let running = running(status, senses);
+    let mut out = verdict(&running, github);
     let Some(status) = status else { return out };
     let daemon = &status["engine"];
     let installed = &status["installed_engine"];
@@ -95,12 +150,6 @@ pub(crate) fn report(
             short(&commit_of(&installed["commit"]))
         ));
     }
-    let release = |b: &Value| {
-        b["version"]
-            .as_str()
-            .filter(|v| v.starts_with("v2-"))
-            .and_then(crate::updater::parse_version)
-    };
     let order = release(daemon)
         .zip(release(installed))
         .map(|(a, b)| a.cmp(&b));
@@ -136,18 +185,30 @@ pub(crate) fn report(
     } else if unknown {
         says.push_str("; can't tell which build is newer");
     }
+    let issues = sense_issues(status, &running, &mut says);
+    out["sense_issues"] = json!(issues);
     out["says"] = json!(says);
     let off_main = daemon["on_main"] == false && !out["main"].is_string();
-    if out["ok"] == true && (behind || unknown || off_main) {
+    if out["ok"] == true && (behind || unknown || off_main || !issues.is_empty()) {
         out["ok"] = json!(false);
         out["actor"] = json!("agent-runnable");
-        out["fix"] = json!(if behind && installed["on_main"] != false {
-            "restart the daemon from the installed binary, then run `ouro-v2 doctor`"
-        } else if unknown && !off_main && installed["commit"].is_string() {
-            "compare the commits in a full checkout before restarting: `git log --oneline <running>...<installed>`"
-        } else {
-            RELEASE_REPAIR
-        });
+        out["fix"] = json!(
+            if unknown && !off_main && !unverified && installed["commit"].is_string() {
+                "compare the commits in a full checkout before restarting: `git log --oneline <running>...<installed>`"
+            } else if issues.iter().any(|issue| issue["source"] == "installed") {
+                if release(daemon).is_some() {
+                    RELEASE_REPAIR
+                } else {
+                    SOURCE_REPAIR
+                }
+            } else if unverified || off_main || installed["on_main"] == false {
+                RELEASE_REPAIR
+            } else if !issues.is_empty() {
+                "restart the daemon and senses from the same installation, then run `ouro-v2 doctor`"
+            } else {
+                "restart the daemon from the installed binary, then run `ouro-v2 doctor`"
+            }
+        );
     }
     out
 }
@@ -255,7 +316,7 @@ pub(crate) fn verdict(running: &[(String, String)], github: Option<Github>) -> V
     let mut out = json!({"ok": !red, "says": said.join("; "), "running": listed, "main": main, "release": tag});
     if red {
         out["fix"] = json!(format!(
-            "install main {}: use `ouro-v2 update --from-main --install-dir <daemon directory>` for the daemon, or for a published release {RELEASE_REPAIR}",
+            "install main {}: {SOURCE_REPAIR}, or for a published release {RELEASE_REPAIR}",
             short(&main)
         ));
         out["actor"] = json!("agent-runnable");
@@ -399,6 +460,72 @@ mod tests {
                 .contains("can't tell which build is newer")
         );
         assert_eq!(result["missing_commits"], json!([]));
+    }
+
+    #[test]
+    fn a_running_sense_can_lag_after_the_files_are_updated() {
+        let mut status = json!({
+            "engine":{"commit": MAIN}, "installed_engine":{"commit": MAIN},
+            "installed_senses":{"sense-imessage":{"commit": MAIN}},
+        });
+        let live = json!({"senses":[
+            {"id":"imessage","connected":true,"health":{"commit":OLD}},
+            {"id":"teams","connected":false,"health":{"commit":OLD}},
+            {"id":"custom","connected":true,"health":{"commit":BRANCH}}
+        ]});
+        let result = report(Some(&status), Some(&live), None);
+        assert_eq!(result["ok"], false);
+        assert_eq!(
+            result["sense_issues"],
+            json!([
+                {"binary":"sense-imessage", "source":"running", "commit":OLD, "problem":"different"}
+            ])
+        );
+        assert!(result["fix"].as_str().unwrap().starts_with("restart"));
+        status["installed_build_unknown"] = json!(true);
+        assert_eq!(
+            report(Some(&status), Some(&live), None)["fix"],
+            RELEASE_REPAIR
+        );
+        status["installed_build_unknown"] = json!(false);
+        status["installed_engine"]["commit"] = json!(STRAY);
+        assert!(
+            report(Some(&status), Some(&live), None)["fix"]
+                .as_str()
+                .unwrap()
+                .starts_with("compare")
+        );
+    }
+
+    #[test]
+    fn release_order_is_evidence_but_a_different_commit_alone_is_not() {
+        let status = json!({
+            "engine":{"commit":MAIN,"version":"v2-alpha.20"},
+            "installed_engine":{"commit":MAIN,"version":"v2-alpha.20"},
+            "installed_senses":{
+                "sense-imessage":{"commit":OLD,"version":"v2-alpha.9"},
+                "sense-mail":{"commit":BRANCH},
+                "sense-teams":{"problem":"missing"},
+                "sense-voice":{"problem":"unverified"}
+            },
+        });
+        let result = report(Some(&status), None, None);
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["sense_issues"][0]["problem"], "older");
+        assert_eq!(result["sense_issues"][1]["problem"], "different");
+        assert!(
+            result["says"]
+                .as_str()
+                .unwrap()
+                .contains("sense-teams is missing")
+        );
+        assert!(
+            result["says"]
+                .as_str()
+                .unwrap()
+                .contains("sense-voice has no verifiable build record")
+        );
+        assert_eq!(result["fix"], RELEASE_REPAIR);
     }
 
     #[test]

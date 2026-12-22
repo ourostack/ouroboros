@@ -27,9 +27,7 @@ fn main() {
         .or_else(|| std::env::var("OURO_BUILD_COMMIT").ok())
         .unwrap_or_default();
     println!("cargo:rustc-env=OURO_BUILD_COMMIT={commit}");
-    if env::var("CARGO_PKG_NAME").as_deref() == Ok("ouro-cli") {
-        lineage(&commit);
-    }
+    lineage(&commit);
 }
 
 use std::{env, path::Path};

@@ -7,6 +7,11 @@ use std::sync::OnceLock;
 
 static COMMIT: OnceLock<&'static str> = OnceLock::new();
 
+/// The release workflow reads this same list for Cargo, packaging and archive verification.
+pub fn release_binaries() -> impl Iterator<Item = &'static str> {
+    include_str!("../release-binaries.txt").split_ascii_whitespace()
+}
+
 /// The release version: the release job's `OURO_V2_VERSION` tag, else the crate version.
 pub const VERSION: &str = match option_env!("OURO_V2_VERSION") {
     Some(v) if !v.is_empty() => v,

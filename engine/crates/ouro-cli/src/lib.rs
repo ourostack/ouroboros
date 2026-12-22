@@ -812,7 +812,7 @@ const COMMANDS: &[Command] = &[
             ),
             Flag::bool_opt(
                 "from-main",
-                "Build and install the verified origin/main tip in isolation from a matching clean checkout. Requires --install-dir; excludes --check, --version and --repo",
+                "Build and install ouro-v2 and all shipped senses from a clean checkout of the verified origin/main tip. Requires --install-dir; excludes --check, --version and --repo",
             ),
             Flag::str_opt(
                 "install-dir",
@@ -2520,27 +2520,27 @@ fn install_main(p: &Parsed) -> Result<ExecResult, Usage> {
         });
     };
     let (outcome, text) = match updater::install_main(Path::new(dir)) {
-        Ok((path, info)) => {
+        Ok((binaries, info)) => {
             let text = format!(
-                "installed origin/main {} at {}. Restart the daemon to use it",
+                "installed {} from origin/main {} in {dir}. Restart the daemon and senses to use them",
+                binaries.join(", "),
                 info["commit"].as_str().unwrap_or("unknown"),
-                path.display()
             );
             let mut out = OutcomeBuilder::done("update", &text);
             out.data = Some(json!({
                 "engine": info, "install_dir": dir,
-                "installed_binaries": [path.file_name().and_then(|s| s.to_str())],
+                "installed_binaries": binaries, "verified": true,
             }));
             out.postcondition = Postcondition {
                 checked: true, holds: Some(true),
-                how: "built in a fresh checkout, verified the inputs and current origin/main tip, then atomically replaced the binary".into(),
+                how: "verified each staged binary's SHA-256 and build record, rechecked the inputs and origin/main, then installed the set".into(),
             };
             (out, text)
         }
         Err(problem) => {
             let error = AxErrorShape {
                 code: "update_failed".into(), exit: EXIT_ERROR, thing: "--from-main".into(),
-                problem: format!("nothing installed: {problem}"),
+                problem: format!("installation failed: {problem}"),
                 fix: Some("rebuild from a clean, freshly fetched origin/main, or run `ouro-v2 update --check --json` and install data.latest_version with `ouro-v2 update --version <tag> --install-dir <directory>`".into()),
                 actor: Some("agent-runnable".into()), valid: None, detail: None,
             };
@@ -3193,11 +3193,18 @@ fn execute(
                     );
                     let mut lines = vec![headline.clone()];
                     if daemon_running {
-                        let build = doctor_build::report(Some(&data), None, None);
+                        let build = doctor_build::report(Some(&data), live_senses.as_ref(), None);
                         lines.push(format!(
                             "  build: {}",
                             build["says"].as_str().unwrap_or_default()
                         ));
+                        if build["sense_issues"]
+                            .as_array()
+                            .is_some_and(|issues| !issues.is_empty())
+                            && let Some(fix) = build["fix"].as_str()
+                        {
+                            lines.push(format!("    Fix: {fix}"));
+                        }
                         data["build"] = build;
                     }
                     for view in &lanes {

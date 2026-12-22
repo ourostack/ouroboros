@@ -123,7 +123,7 @@ fn run() -> Result<(), String> {
 }
 
 fn main() {
-    if ouro_sense_sdk::version_asked("sense-ahp", env!("OURO_BUILD_COMMIT")) {
+    if ouro_sense_sdk::sense_version_asked!() {
         return;
     }
     if let Err(e) = run() {

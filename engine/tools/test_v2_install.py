@@ -64,8 +64,9 @@ class LocalInstall(unittest.TestCase):
         self.git("commit", "--quiet", "--allow-empty", "-m", message)
         return self.git("rev-parse", "HEAD")
 
-    def build(self):
+    def build(self, *extra_bins):
         subprocess.run(["cargo", "build", "--quiet", "--locked", "--bin", "ouro-v2",
+                        *(arg for name in extra_bins for arg in ("--bin", name)),
                         "--target-dir", self.target], check=True, cwd=self.src / "engine", env=self.env)
 
     def install(self, *flags):
@@ -124,7 +125,10 @@ class LocalInstall(unittest.TestCase):
         self.assertEqual(json.loads(self.install("--json").stdout)["error"]["code"], "update_failed")
         self.assertEqual(self.installed.read_bytes(), b"current")
         self.git("switch", "--quiet", "main")
-        self.build()
+        self.build("sense-imessage")
+        sense = self.installed.parent / "sense-imessage"
+        previous = self.built.parent / sense.name
+        shutil.copy(previous, sense)
         old = self.git("rev-parse", "HEAD")
         # Cargo reads package metadata before running the shared build script. Have the
         # fixture restore the manifest at that exact boundary, before the clean stamp.
@@ -138,6 +142,11 @@ class LocalInstall(unittest.TestCase):
         entry.write_text(entry.read_text().replace("fn main() {", """fn main() {
             eprint!("{}", env!("CARGO_PKG_DESCRIPTION"));
         """, 1))
+        # Model a debug caller with an outdated embedded inventory. The checked source tree still ships every sense.
+        inventory = crates / "ouro-core/src/build.rs"
+        inventory.write_text(inventory.read_text().replace(
+            'include_str!("../release-binaries.txt")',
+            '(if cfg!(debug_assertions) { "ouro-v2" } else { include_str!("../release-binaries.txt") })'))
         self.git("add", "engine/crates", "engine/build-commit.rs")
         tip = self.commit("fix")
         # Leave both HEAD and the local tracking ref stale; the remote has moved.
@@ -159,14 +168,43 @@ class LocalInstall(unittest.TestCase):
             self.assertIn("cannot lock", self.install().stderr)
             self.assertEqual(self.installed.read_bytes(), b"current")
         result = self.install("--json")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout)["data"]["installed_binaries"], ["ouro-v2"])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        shipped = (ENGINE / "crates/ouro-core/release-binaries.txt").read_text().split()
+        report = json.loads(result.stdout)["data"]
+        self.assertCountEqual(report["installed_binaries"], shipped)
+        self.assertTrue(report["verified"])
         installed = self.run_in_repo(self.installed, "--version", "--json")
         self.assertNotIn("stale input", installed.stderr, "never publish the caller's cached output")
         data = json.loads(installed.stdout)["data"]
         self.assertEqual(data["commit"], tip)
         self.assertTrue(data["on_main"])
-        print(self.run_in_repo(self.installed, "--version").stdout.strip())
+        for name in shipped:
+            version = self.run_in_repo(self.installed.parent / name, "--version").stdout.strip()
+            self.assertEqual(version, f"{name} {data['version']} ({tip})")
+            print(version)
+        self.check_failed_installs(previous)
+        self.start_daemon()
+        for binary, stale in ((sense, False), (previous, True), (sense.with_suffix(".saved"), False)):
+            if stale:
+                sense.rename(sense.with_suffix(".saved"))
+                shutil.copy(binary, sense)
+            elif binary != sense:
+                binary.replace(sense)
+            for action in ("status", "doctor"):
+                args = (self.installed, action, "--bundle", "../lab.ouro")
+                result = self.run_in_repo(*args, "--json", check=False)
+                build = json.loads(result.stdout)["data"]["build"]
+                self.assertEqual(build["ok"], not stale, build)
+                text = self.run_in_repo(*args, check=False).stdout
+                self.assertEqual("older than the daemon" in text, stale, text)
+                if stale:
+                    self.assertEqual(result.returncode, 3 if action == "doctor" else 0)
+                    self.assertEqual(build["sense_issues"], [
+                        {"binary": sense.name, "source": "installed", "commit": old, "problem": "older"}
+                    ])
+                    self.assertIn("sense-imessage", text)
+                    self.assertIn("cargo run --locked --bin ouro-v2 -- update --from-main", text)
+                    print(build["says"])
         for origin in (".", "git@github.com:fork/ouroboros.git", "https://github.com/ourostack/ouroboros.git.bad"):
             self.git("remote", "set-url", "origin", origin)
             refused = self.install()
@@ -185,6 +223,46 @@ class LocalInstall(unittest.TestCase):
         self.build()
         self.assertEqual(self.install().returncode, 1)
         self.assertFalse(json.loads(self.run_in_repo(self.installed, "-V", "--json").stdout)["data"]["dirty"])
+
+    def check_failed_installs(self, previous):
+        # Reuse the real artifacts, injecting one fault after Cargo would normally finish.
+        cargo = self.root / "cargo"
+        cargo.write_text("""#!/bin/sh
+set -eu
+dest="$CARGO_TARGET_DIR/release"
+mkdir -p "$dest"
+cp "$HOME"/good/* "$dest/"
+case "$FAULT" in
+    missing) rm "$dest/sense-imessage" ;;
+    mixed) cp "$HOME/old" "$dest/sense-imessage" ;;
+    wrong) cp "$dest/sense-ahp" "$dest/sense-imessage" ;;
+    failed) exit 1 ;;
+esac
+""")
+        cargo.chmod(0o700)
+        shutil.copy(previous, self.root / "old")
+        dest = self.installed.parent
+        dest.rename(self.root / "good")
+        dest.mkdir()
+        self.installed.write_bytes(b"current")
+        (dest / "sense-a2a").write_bytes(b"previous")
+        (dest / "sense-a2a.bak").write_bytes(b"saved")
+        (dest / "sense-voice").mkdir()
+        env = self.env
+        for fault in ("missing", "mixed", "wrong", "failed", "rollback"):
+            self.env = dict(env, FAULT=fault, PATH=f"{self.root}:{env['PATH']}")
+            result = self.install("--json")
+            self.assertEqual(result.returncode, 1, result.stdout)
+            problem = json.loads(result.stdout)["error"]["problem"]
+            self.assertIn({"failed": "cargo build", "rollback": "sense-voice"}.get(fault, "sense-imessage"), problem)
+            self.assertEqual(self.installed.read_bytes(), b"current")
+            self.assertEqual((dest / "sense-a2a").read_bytes(), b"previous")
+            self.assertEqual((dest / "sense-a2a.bak").read_bytes(), b"saved")
+            self.assertEqual(sorted(p.name for p in dest.iterdir()),
+                             [".ouro-v2-install.lock", "ouro-v2", "sense-a2a", "sense-a2a.bak", "sense-voice"])
+        self.env = env
+        shutil.rmtree(dest)
+        (self.root / "good").rename(dest)
 
     def test_doctor_compares_the_daemon_with_its_replacement_even_from_a_third_cli(self):
         self.git("switch", "--quiet", "-c", "topic")

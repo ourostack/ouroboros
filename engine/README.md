@@ -80,7 +80,7 @@ cargo run --locked --bin ouro-v2 -- \
   update --from-main --install-dir "$HOME/.local/bin"
 ```
 
-The installer verifies `github.com/ourostack/ouroboros` as the source. It builds a fresh copy of that commit in a private directory and rechecks the inputs and remote tip before replacing `ouro-v2`. Only one installer can update a directory at a time.
+The installer verifies `github.com/ourostack/ouroboros` as the source. It builds `ouro-v2` and every sense in the [release list](crates/ouro-core/release-binaries.txt) in a private checkout. It verifies each staged copy against the build output and checks its name and commit before rechecking the inputs and remote tip. One lock covers the whole install. If a replacement fails, the installer rolls back earlier replacements. Add `--json` to see `data.installed_binaries`.
 
 `ouro-v2 update --check --install-dir <directory> --json` reports `not_installed` for an empty destination without writing there. The suggested command keeps the directory and any `--repo` you chose. `update` checks the destination again under the lock, installs into an empty directory and won't automatically replace a newer or unverified build. Use `--version <tag>` to choose a release explicitly.
 
@@ -88,7 +88,7 @@ For `ourostack/ouroboros` release lookups, `update` uses `GITHUB_TOKEN` first, t
 
 ### Check what is running
 
-Restart the daemon after installing. `ouro-v2 --version` identifies the CLI. `ouro-v2 status` and `ouro-v2 doctor` compare the running daemon with the binary now at its launch path.
+Restart the daemon and senses after installing. `ouro-v2 --version` identifies the CLI. `ouro-v2 status` and `ouro-v2 doctor` compare the running daemon with its launch file, the senses installed alongside it and the commits connected senses report. `data.build.sense_issues` in `--json` distinguishes an older installed file from a running sense that still needs a restart.
 
 `doctor` flags off-main builds and older running code, naming commits it can prove are missing. A missing launch file or a daemon too old to identify its replacement shows as unverified. If neither release tags nor the last 64 first-parent commits establish which build is newer, compare them before restarting.
 
