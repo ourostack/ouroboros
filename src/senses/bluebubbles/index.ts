@@ -181,7 +181,7 @@ const BLUEBUBBLES_VISIBLE_OUTBOUND_STATUSES = new Set<BlueBubblesOutboundRecord[
   "delivered",
 ])
 // A reply whose final send keeps failing stays pending for recovery this many
-// times, then gets a terminal receipt so one message cannot drain the budget.
+// times, then gets a terminal receipt so one message cannot be retried forever.
 const BLUEBUBBLES_REPLY_DELIVERY_MAX_ATTEMPTS = 3
 // A timed-out send may still land, so wait before checking the chat and retrying.
 const BLUEBUBBLES_REPLY_RETRY_DELAY_MS = 10 * 60_000
@@ -2220,7 +2220,7 @@ async function handleBlueBubblesNormalizedEvent(
 
   let activeTurnId: string | null = null
 
-  // The budget holds back recovery turns. A message a newer one has overtaken only goes into its session, so it spends none.
+  // A repeated or repeatedly failing recovery turn is held back. A message a newer one has overtaken only goes into its session, so it is never held.
   if (shouldUseBlueBubblesRecoveryBudget(source, options) && isLatestTurnCurrent(options.latestTurnCapability)) {
     const decision = reserveAutonomyBudget(getAgentRoot(agentName), {
       agent: agentName,

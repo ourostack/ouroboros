@@ -1,3 +1,3 @@
 Your agent no longer holds messages on its own because someone might be asleep; phones handle do-not-disturb. If you ask for something later, it schedules it for the time you give. A scheduled task runs at its time, day or night. Quiet hours are gone: `scheduler.quietHours` in `agent.json`, `urgency` on `schedule_task`, `quiet_hours` on `set_time_zone`, and "held for" on the now board. On its first start the daemon puts tasks that were held back on their schedule and drops the quiet hours it had stored. An agent still knows each person's local time.
 
-The Telegram sense no longer holds notices from 23:00 to 08:00. Its limit of three unprompted messages a day stays.
+The Telegram sense no longer holds notices from 23:00 to 08:00.

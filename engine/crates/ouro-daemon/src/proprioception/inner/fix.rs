@@ -144,7 +144,6 @@ pub(crate) fn dispatch(
     daemon: &Daemon,
     arc: &ArcStore,
     model: Arc<dyn ModelExecutor>,
-    cap: Option<u32>,
 ) -> crate::Result<bool> {
     let now = daemon.clock().now_ms();
     let chats = arc.owed_inbound(now.saturating_sub(OWED_WINDOW_MS))?;
@@ -164,7 +163,7 @@ pub(crate) fn dispatch(
         "Check the child record before retrying.",
         true,
     );
-    let Some(generation) = arc.reserve_habit_turn(&receipt, cap)? else {
+    let Some(generation) = arc.reserve_habit_turn(&receipt)? else {
         return Ok(false);
     };
     let incident = &key(&[&streak.id])[..12];
@@ -260,23 +259,16 @@ mod tests {
     }
 
     #[test]
-    fn overlapping_beats_cannot_reserve_the_same_fix_or_overspend_the_last_turn() {
+    fn overlapping_beats_cannot_reserve_the_same_fix() {
         let dir = tempfile::tempdir().unwrap();
         let arc = ArcStore::open_bundle(dir.path()).unwrap();
-        let claim = |id| HabitReceipt::new(id, "body-fix", "subagent", 1, "reserved", 0, "", true);
-        let first = claim("same");
+        let first = HabitReceipt::new("same", "body-fix", "subagent", 1, "reserved", 0, "", true);
         std::thread::scope(|scope| {
-            let a = scope.spawn(|| arc.reserve_habit_turn(&first, Some(2)).unwrap());
-            let b = scope.spawn(|| arc.reserve_habit_turn(&first, Some(2)).unwrap());
+            let a = scope.spawn(|| arc.reserve_habit_turn(&first).unwrap());
+            let b = scope.spawn(|| arc.reserve_habit_turn(&first).unwrap());
             assert_ne!(a.join().unwrap().is_some(), b.join().unwrap().is_some());
         });
         let other = ArcStore::open_bundle(dir.path()).unwrap();
-        assert!(
-            other
-                .reserve_habit_turn(&claim("another"), Some(1))
-                .unwrap()
-                .is_none()
-        );
-        assert!(other.reserve_habit_turn(&first, None).unwrap().is_none());
+        assert!(other.reserve_habit_turn(&first).unwrap().is_none());
     }
 }

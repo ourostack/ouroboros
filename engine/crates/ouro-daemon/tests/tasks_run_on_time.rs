@@ -398,7 +398,7 @@ fn tasks_an_older_build_held_for_quiet_hours_go_back_to_their_schedule() {
     assert_eq!(event.attrs["tasks_released"], 5);
     assert_eq!(event.attrs["rhythms_changed"], 1);
 
-    // Starting again undoes nothing, even a recurring task the daily cap has moved later since.
+    // Starting again undoes nothing, even a recurring task that has moved later since.
     store
         .create_scheduled_task(&stored_task("capped", "0 23 * * *", None, morning))
         .unwrap();

@@ -2,7 +2,7 @@ import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
 import { describe, expect, it } from "vitest"
-import { foldHeldNotices, isCriticalNoticeKey, OWNER_CHAT_HANDOFF_MS, ownerChatHandedOff, proactiveHoldReason, readHeldNotices, readReleasedHeldKeys, recordProactiveSend, recordReleasedHeldKeys, writeHeldNotices } from "../../senses/telegram-handoff"
+import { foldHeldNotices, isCriticalNoticeKey, OWNER_CHAT_HANDOFF_MS, ownerChatHandedOff, readHeldNotices, readReleasedHeldKeys, recordReleasedHeldKeys, writeHeldNotices } from "../../senses/telegram-handoff"
 
 const at = Date.parse("2026-10-11T04:27:28.812Z")
 const event = (role: string, content: string, observedAt: string | null = new Date(at).toISOString(), recordedAt = new Date(at).toISOString()) => ({
@@ -50,31 +50,7 @@ describe("held notices", () => {
   })
 })
 
-describe("proactive pacing", () => {
-  const la = { timeZone: "America/Los_Angeles" }
-  const ledger = () => path.join(fs.mkdtempSync(path.join(os.tmpdir(), "ouro-pacing-")), "proactive-sends.json")
-
-  it("caps a local day at three and starts over the next day", () => {
-    const file = ledger()
-    const noon = new Date("2026-10-20T19:00:00.000Z")
-    expect(proactiveHoldReason(file, noon, la)).toBeNull()
-    for (let i = 0; i < 3; i++) recordProactiveSend(file, noon, la)
-    expect(proactiveHoldReason(file, noon, la)).toBe("daily_cap")
-    expect(proactiveHoldReason(file, new Date("2026-10-21T16:00:00.000Z"), la)).toBeNull()
-    recordProactiveSend(file, new Date("2026-10-21T16:00:00.000Z"), la)
-    expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual({ day: "2026-10-21", count: 1 })
-    fs.writeFileSync(file, "{not json")
-    expect(proactiveHoldReason(file, noon, la)).toBeNull()
-    fs.writeFileSync(file, JSON.stringify({ day: 3 }))
-    expect(proactiveHoldReason(file, noon, la)).toBeNull()
-  })
-
-  it("never holds a message for the hour", () => {
-    for (let hour = 0; hour < 24; hour++) {
-      expect(proactiveHoldReason(ledger(), new Date(Date.UTC(2026, 9, 20, hour)), la)).toBeNull()
-    }
-  })
-
+describe("notice keys", () => {
   it("treats only failures of the array, disks and parity as critical", () => {
     expect(isCriticalNoticeKey('external-event:["sanctuary-health","disk:Disk:1:smart",2]')).toBe(true)
     expect(isCriticalNoticeKey('external-event:["sanctuary-health","parity:stale-or-failed",1]')).toBe(true)
@@ -90,7 +66,7 @@ describe("proactive pacing", () => {
     expect(folded.key).toMatch(/^held-batch:[0-9a-f]{32}$/u)
   })
 
-  it("remembers keys released inside a folded message, newest last, capped at 500, and reads a missing or corrupt file as empty", () => {
+  it("remembers keys newest last, capped at 500, and reads a missing or corrupt file as empty", () => {
     const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "released-keys-")), "telegram", "released-held-keys.json")
     expect(readReleasedHeldKeys(file)).toEqual([])
     recordReleasedHeldKeys(file, ["a", "b"])

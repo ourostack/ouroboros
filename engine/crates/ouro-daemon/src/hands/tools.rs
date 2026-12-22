@@ -76,7 +76,6 @@ pub struct RuntimeIntrospection {
     pub plugin_diagnostics: Vec<String>,
     pub skill_count: usize,
     pub skill_notes: Vec<String>,
-    pub habit_paid_turns_per_day: Option<u32>,
     pub habits_owner: Option<String>,
     pub habit_runner: HabitRunnerSlot,
 }
@@ -1650,7 +1649,6 @@ pub fn build_base_tools_with_credentials(
         Arc::clone(&spec.sandbox),
         jobs_dir,
     ));
-    let habit_paid_turns_per_day = spec.runtime_info.habit_paid_turns_per_day;
     let habits_owner = spec.runtime_info.habits_owner.clone();
     let habit_runner = spec.runtime_info.habit_runner.clone();
     let mut daemon_tools =
@@ -1665,7 +1663,6 @@ pub fn build_base_tools_with_credentials(
             .with_attachment_reads(spec.workspace_root, &spec.shell_config);
     let mut schedule_tools = ScheduleTools::new(Arc::clone(&spec.store), Arc::clone(&spec.clock))
         .with_redactor(Arc::clone(&spec.redactor))
-        .with_habit_paid_turns_per_day(habit_paid_turns_per_day)
         .with_habits_owner(habits_owner)
         .with_runner_slot(habit_runner)
         .with_bundle_root(spec.bundle_root.to_path_buf());

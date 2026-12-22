@@ -81,8 +81,8 @@ pub use runtime::{
 pub use schedule::{
     ClaimedScheduledTask, CronExpr, HabitDue, HabitReceipt, ScheduleExpr, ScheduledTask,
     UtcDateTime, extract_habit_after_activity_ms, extract_habit_last_run_ms,
-    extract_habit_schedule_str, extract_habit_status, format_iso8601_utc, next_utc_day_start_ms,
-    parse_interval_ms, parse_iso8601_utc_ms, start_of_utc_day_ms, utc_from_ms,
+    extract_habit_schedule_str, extract_habit_status, format_iso8601_utc, parse_interval_ms,
+    parse_iso8601_utc_ms, start_of_utc_day_ms, utc_from_ms,
 };
 pub use schema::SCHEMA_VERSION;
 pub use store::{

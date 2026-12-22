@@ -43,56 +43,22 @@ export function writeHeldNotices(filePath: string, notices: readonly HeldNotice[
   emitNervesEvent({ component: "senses", event: "senses.telegram_held_notices_saved", message: "saved the house notices held during a handoff", meta: { held: notices.length } })
 }
 
-/**
- * Proactive pacing: at most PROACTIVE_DAILY_CAP unprompted owner messages per local day, except critical ones (array or
- * disk failure, parity errors), at any hour. A message over the cap waits in the same held-notice file and goes out,
- * folded into one message, the next day.
- */
-export const PROACTIVE_DAILY_CAP = 3
-const CRITICAL_NOTICE = /\b(?:disk:[^"\s]*:smart|parity:|disk:array:state)/u
-
-export interface ProactivePacing { timeZone: string }
-interface ProactiveLedger { day: string; count: number }
-
-function localDay(now: Date, timeZone: string): string {
-  return new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" }).format(now)
-}
-
-export function isCriticalNoticeKey(key: string): boolean {
-  return CRITICAL_NOTICE.test(key)
-}
-
-function readProactiveLedger(filePath: string): ProactiveLedger | null {
-  try {
-    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as Partial<ProactiveLedger>
-    return typeof parsed.day === "string" && Number.isSafeInteger(parsed.count) ? { day: parsed.day, count: parsed.count! } : null
-  } catch {
-    return null
-  }
-}
-
-/** Why a non-critical proactive message must wait now, or null when it may go. */
-export function proactiveHoldReason(ledgerPath: string, now: Date, pacing: ProactivePacing): "daily_cap" | null {
-  const ledger = readProactiveLedger(ledgerPath)
-  return ledger?.day === localDay(now, pacing.timeZone) && ledger.count >= PROACTIVE_DAILY_CAP ? "daily_cap" : null
-}
-
-export function recordProactiveSend(ledgerPath: string, now: Date, pacing: ProactivePacing): void {
-  const day = localDay(now, pacing.timeZone)
-  const ledger = readProactiveLedger(ledgerPath)
-  fs.mkdirSync(path.dirname(ledgerPath), { recursive: true })
-  fs.writeFileSync(ledgerPath, JSON.stringify({ day, count: ledger?.day === day ? ledger.count + 1 : 1 }), { mode: 0o600 })
-}
-
 /** Several held notices go out as one message so a long wait never ends in a burst. */
 export function foldHeldNotices(held: readonly HeldNotice[]): HeldNotice {
   if (held.length === 1) return held[0]!
   return { key: `held-batch:${createHash("sha256").update(held.map((notice) => notice.key).join("\0")).digest("hex").slice(0, 32)}`, text: ["Earlier:", ...held.map((notice) => `- ${notice.text}`)].join("\n") }
 }
 
+const CRITICAL_NOTICE = /\b(?:disk:[^"\s]*:smart|parity:|disk:array:state)/u
+
+/** Array or disk failure and parity errors: urgent enough to fall back to Telegram when the owner's primary agent can't be reached. */
+export function isCriticalNoticeKey(key: string): boolean {
+  return CRITICAL_NOTICE.test(key)
+}
+
 const RELEASED_KEYS_LIMIT = 500
 
-/** Keys of held notices that went out inside a folded batch, so a retried decision sees its message already exists. */
+/** Keys of messages that went out inside a folded batch or that the owner's primary agent accepted, so a retried decision sees its message was already sent. */
 export function readReleasedHeldKeys(filePath: string): string[] {
   try {
     const parsed: unknown = JSON.parse(fs.readFileSync(filePath, "utf8"))

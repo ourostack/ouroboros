@@ -262,7 +262,7 @@ Shepherd never answers a decision the agent hands to its human. When a `prematur
 
 Before it answers, Shepherd checks, in order:
 
-1. **The loop guard.** Three automatic answers in a row in one terminal, with no human focus in between, or ten in an hour, stop answering. The return that trips it is logged as `loop_guard` and escalated once, and the status line says `stopped answering`. Until the human focuses that terminal, its later returns are logged as `loop_guard` with no judge call and no new escalation.
+1. **The loop guard.** Three automatic answers in a row in one terminal, with no human focus in between, stop answering. The return that trips it is logged as `loop_guard` and escalated once, and the status line says `stopped answering`. Until the human focuses that terminal, its later returns are logged as `loop_guard` with no judge call and no new escalation.
 2. **The human.** Shepherd never types into the terminal the human is in: on cmux, the focused surface of the selected workspace in a visible window, read from `system.tree` just before sending (cmux reports focus only when it changes, so a human who stays in one terminal sends no further events). A terminal the human left in the last 60 seconds is also theirs.
 3. **The screen.** It reads the terminal again; if the last lines changed since the judge saw them, it lets the return through.
 

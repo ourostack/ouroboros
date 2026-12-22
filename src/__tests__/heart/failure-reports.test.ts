@@ -661,8 +661,17 @@ describe("report origin", () => {
     // another origin still has room, and the owner too
     expect(await fileFailureReport(agentRoot, store, input({ error: "someone else", origin: from("o1") }), T0 + 11)).toMatchObject({ ok: true })
     expect(await fileFailureReport(agentRoot, store, input({ error: "the owner", origin: from("ari") }), T0 + 12)).toMatchObject({ ok: true })
+    expect(await fileFailureReport(agentRoot, store, input({ error: "one more peer", origin: from("o3") }), T0 + 12)).toMatchObject({ ok: true })
     expect(await fileFailureReport(agentRoot, store, input({ error: "past the whole budget", origin: from("o2") }), T0 + 13)).toMatchObject({ ok: false, reason: "rate_limited", detail: expect.stringContaining("an hour and") })
     expect(REPORTS_PER_ORIGIN_DAY).toBeGreaterThan(REPORTS_PER_ORIGIN_HOUR)
+  })
+
+  it("never counts the owner's reports or the agent's own, whoever else has filed", async () => {
+    const { agentRoot, store } = await setup()
+    for (const friendId of ["ari", "self", null]) {
+      for (let i = 0; i < REPORTS_PER_HOUR + 1; i += 1) expect(await fileFailureReport(agentRoot, store, input({ error: `${friendId} ${"q".repeat(i + 1)}`, origin: { friendId, channel: "inner", key: "k" } }), T0 + i)).toMatchObject({ ok: true })
+    }
+    expect(await fileFailureReport(agentRoot, store, input({ error: "a peer after all of those", origin: { friendId: "peer-a", channel: "a2a", key: "k" } }), T0 + 100)).toMatchObject({ ok: true })
   })
 
   it("also limits one origin per day", async () => {
