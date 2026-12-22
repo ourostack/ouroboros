@@ -1,10 +1,10 @@
 use ouro_sense_sdk::testing::MockHost;
 use ouro_sense_sdk::{
     ActionAuthorize, ActionName, ActionRequest, ComposedUi, ContentBlock, Decision, Frame, Limits,
-    NullSink, OutboundKind, OutboundParams, UiAction, UiStyle, method,
+    NullSink, OffsetFile, OutboundKind, OutboundParams, UiAction, UiStyle, method,
 };
-use sense_telegram::offset::{FileOffsetStore, OffsetStore};
 use sense_telegram::update::{ParsedUpdate, encode_approval_callback, parse_update};
+use sense_telegram::webhook::Offset;
 use sense_telegram::{TelegramConfig, TelegramSense};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -67,10 +67,13 @@ fn parses_callback_approval_and_atomic_offset_store_fails_loud_on_corruption() {
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("offset.json");
-    let store = FileOffsetStore::new(path.clone());
-    assert_eq!(store.load().unwrap(), 0);
-    store.save(105).unwrap();
-    assert_eq!(store.load().unwrap(), 105);
+    let store = OffsetFile::<Offset>::new(path.clone());
+    assert!(store.load().unwrap().is_none());
+    let next_update_id = 105;
+    store.save(&Offset { next_update_id }).unwrap();
+    assert_eq!(store.load().unwrap().unwrap().next_update_id, 105);
+    let on_disk = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(on_disk, "{\"nextUpdateId\":105}\n");
     // Corrupt file must fail loud instead of silently resetting to 0.
     std::fs::write(&path, "{not-valid-json").unwrap();
     assert!(store.load().is_err());
