@@ -153,11 +153,9 @@ fn peers_line(peers: &Value) -> Line {
         let by_url = (p["error"].is_null() && !local_url(p)).then_some(true);
         p["elsewhere"].as_bool().or(by_url)
     };
-    let named = |p: &Value| match (local_url(p), elsewhere(p)) {
-        (true, Some(true)) => format!("{} on another machine", text(&p["name"])),
-        (true, Some(false)) => format!("{} on this machine", text(&p["name"])),
-        (true, None) => text(&p["name"]),
-        (false, _) => format!("{} on {}", text(&p["name"]), text(&p["host"])),
+    let named = |p: &Value| match local_url(p) {
+        true => text(&p["name"]),
+        false => format!("{} on {}", text(&p["name"]), text(&p["host"])),
     };
     let join = |l: Vec<String>| l.join(", ");
     let red = |says: String, fix: String| Line {
@@ -179,7 +177,7 @@ fn peers_line(peers: &Value) -> Line {
                 "check the agent, or the proxy to it, behind its `url` in `state/senses/a2a/peers.json`".into()
             } else {
                 format!(
-                    "check `{host}` is up (`tailscale ping {host}`); if Housesitter keeps it, `housesitter status {host}` shows its screen and the recovery step"
+                    "check `{host}` is up (`tailscale ping {host}`) and its `url` in `state/senses/a2a/peers.json` reaches it; if Housesitter keeps it, `housesitter status {host}` shows its screen and the recovery step"
                 )
             },
         );
@@ -660,7 +658,7 @@ mod tests {
         };
         let proxied = one(json!(true), json!(null));
         assert!(proxied.ok);
-        assert_eq!(proxied.says, "watching Slugger on another machine");
+        assert_eq!(proxied.says, "watching Slugger");
         let local = one(json!(false), json!(null));
         assert!(!local.ok);
         assert!(local.says.contains("no agent on another machine notices"));
@@ -683,7 +681,7 @@ mod tests {
         assert!(mixed.ok);
         assert_eq!(
             mixed.says,
-            "watching Slugger on another machine; Butler on sanctuary didn't answer (timed out)"
+            "watching Slugger; Butler on sanctuary didn't answer (timed out)"
         );
         let own_name = with(json!([
             {"name": "me", "host": "this-mac", "dark": false, "elsewhere": false},

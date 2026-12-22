@@ -128,6 +128,7 @@ fn the_dark_prompt_tells_a_dead_agent_from_a_gone_machine() {
             "timed out",
             "`housesitter status aris-mac-mini`",
             "don't start a second one",
+            "If aris-mac-mini and its agent are both up, check that the URL still reaches them",
             "`gh pr list --author @me --state open`",
             "`a2a Ouroboros back aris-mac-mini`",
         ] {
@@ -206,6 +207,35 @@ fn a_dark_peer_wakes_the_agent_once_and_its_return_is_heard() {
         log,
         "a2a Ouroboros dark aris-mac-mini\na2a Ouroboros back aris-mac-mini\n"
     );
+}
+
+#[test]
+fn a_dark_peer_behind_a_proxy_is_named_by_its_last_card() {
+    let dir = tempfile::tempdir().unwrap();
+    let proxied = json!([{"name": "Slugger", "did": "did:key:a", "url": "http://127.0.0.1:18922"}]);
+    let daemon = a2a_daemon(dir.path(), proxied);
+    let root = daemon.bundle().root();
+    let says = |machine: &str| {
+        let card = json!({"metadata": {"ouro": {"machine": machine}}});
+        check(&daemon, &|_: &Peer| Ok(card.clone())).unwrap()
+    };
+    let miss = || check(&daemon, &|_: &Peer| Err("refused".into())).unwrap();
+    // The name goes into commands the agent is told to run, so only a hostname is taken.
+    for bad in ["x; rm -rf ~", "`id`", ""] {
+        says(bad);
+        assert_eq!(peers(root)[0].host, "127.0.0.1", "{bad:?}");
+    }
+    says("Ouroboros-Host.local");
+    for _ in 1..DARK_AFTER {
+        assert!(miss().is_empty());
+    }
+    assert_eq!(miss(), ["a2a Slugger dark ouroboros-host"]);
+    let task = daemon.arc_store().unwrap().list_scheduled_tasks().unwrap();
+    assert_eq!(task[0].title, "Slugger on ouroboros-host is dark");
+    assert!(task[0].prompt.contains("`tailscale ping ouroboros-host`"));
+    let doctor = report(&daemon, None, &probe_card).unwrap();
+    assert_eq!(doctor["peers"][0]["host"], "ouroboros-host");
+    assert_eq!(says("ouroboros-host"), ["a2a Slugger back ouroboros-host"]);
 }
 
 #[test]

@@ -16,7 +16,7 @@ pub mod transport;
 pub use client::{ClientConfig, ClientError, ReconnectPolicy, SenseClient, SenseHandler, now_ms};
 pub use health_publisher::HealthPublisher;
 pub use ouro_core::telemetry::{self, MemorySink, NullSink, TelemetrySink};
-pub use ouro_core::turn::read_local_machine_id;
+pub use ouro_core::turn::{read_local_machine_id, read_local_machine_name};
 pub use protocol::*;
 
 /// Generates `bytes` of OS-CSPRNG randomness encoded as lowercase hex (for nonces and tokens).

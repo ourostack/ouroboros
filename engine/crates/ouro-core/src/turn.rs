@@ -234,11 +234,20 @@ pub type PidLiveness<'a> = &'a dyn Fn(u32) -> bool;
 
 /// This machine's stable id, from `~/.ouro-cli/machine.json`; never writes it.
 pub fn read_local_machine_id() -> Option<String> {
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
-    let path = std::path::Path::new(&home).join(".ouro-cli/machine.json");
-    let val: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    let val = read_machine_file()?;
     let id = val.get("machineId").or_else(|| val.get("machine_id"))?;
     Some(id.as_str()?.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// The hostname this machine had when it got that id: a network can rename a Mac for a while.
+pub fn read_local_machine_name() -> Option<String> {
+    Some(read_machine_file()?["hostnameAliases"][0].as_str()?.into())
+}
+
+fn read_machine_file() -> Option<serde_json::Value> {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+    let path = std::path::Path::new(&home).join(".ouro-cli/machine.json");
+    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
 }
 
 /// Returns a stable host identifier for the current machine, cached for the life of the process.
