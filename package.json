@@ -22,7 +22,6 @@
     "skills/",
     "assets/",
     "vendor/desk/",
-    "desk.lock.json",
     "deploy/unraid/",
     "npm-shrinkwrap.json",
     "changelog.json"

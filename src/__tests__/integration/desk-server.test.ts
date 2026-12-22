@@ -33,7 +33,16 @@ function text(result: { content: Array<{ type: string; text?: string }> }): stri
   return result.content.map((part) => part.text ?? "").join("\n")
 }
 
-/** A bundle repository with a desk holding only the harness's record, pushed to a bare remote. */
+/** Every file the harness keeps in the desk folder, with its text. */
+function harnessFiles(desk: string): Record<string, string> {
+  return Object.fromEntries(["_record", "_friction"].flatMap((folder) =>
+    fs.readdirSync(path.join(desk, folder), { recursive: true, withFileTypes: true })
+      .filter((entry) => entry.isFile())
+      .map((entry) => path.join(entry.parentPath, entry.name))
+      .map((file) => [path.relative(desk, file), fs.readFileSync(file, "utf8")])))
+}
+
+/** A bundle repository with a desk holding only the harness's record and friction, pushed to a bare remote. */
 function syntheticBundle(): { bundle: string; desk: string; remote: string } {
   const remote = path.join(temp("bundle-remote-"), "bundle.git")
   git(path.dirname(remote), "init", "-q", "--bare", "-b", "main", remote)
@@ -44,6 +53,8 @@ function syntheticBundle(): { bundle: string; desk: string; remote: string } {
   fs.writeFileSync(path.join(bundle, "agent.json"), "{}\n")
   fs.mkdirSync(path.join(bundle, "desk", "_record", "notes"), { recursive: true })
   fs.writeFileSync(path.join(bundle, "desk", "_record", "notes", "note.md"), "a note\n")
+  fs.mkdirSync(path.join(bundle, "desk", "_friction"))
+  fs.writeFileSync(path.join(bundle, "desk", "_friction", "slow-start.json"), "{\"id\":\"fp-1\"}\n")
   git(bundle, "add", "-A")
   git(bundle, "commit", "-qm", "bundle")
   git(bundle, "remote", "add", "origin", remote)
@@ -75,6 +86,11 @@ describe("the built-in Desk", () => {
     expect(root).toEqual({ path: desk, source: "explicit-root" })
 
     fs.writeFileSync(path.join(bundle, "agent.json"), "{\"dirty\":true}\n")
+    // What the harness writes while Desk runs, and has not committed yet.
+    fs.appendFileSync(path.join(desk, "_record", "notes", "note.md"), "a second line\n")
+    fs.writeFileSync(path.join(desk, "_friction", "new.json"), "{\"id\":\"fp-2\"}\n")
+    const kept = harnessFiles(desk)
+    expect(Object.keys(kept)).toHaveLength(3)
     expect(text(await client.callTool("track_create", { slug: "errands", title: "Errands", scope: "Small things to do" }))).not.toMatch(/error/i)
     expect(JSON.parse(text(await client.callTool("task_create", { track: "errands", slug: "buy-milk", title: "Buy milk" })))).toMatchObject({ status: "created", path: "errands/buy-milk/task.md" })
 
@@ -86,6 +102,7 @@ describe("the built-in Desk", () => {
     while (pushed().length === 0 && Date.now() < pushDeadline) await new Promise((resolve) => setTimeout(resolve, 500))
     expect(pushed()).toEqual(["task_create: errands/buy-milk"])
     expect(git(bundle, "status", "--porcelain", "--", "agent.json")).toBe("M agent.json")
-    expect(git(bundle, "status", "--porcelain", "--", "desk")).toBe("")
+    expect(harnessFiles(desk)).toEqual(kept)
+    expect(git(bundle, "status", "--porcelain", "--", "desk").split("\n").map((line) => line.trim())).toEqual(["M desk/_record/notes/note.md", "?? desk/_friction/new.json"])
   })
 })
