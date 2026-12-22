@@ -1,0 +1,1 @@
+A turn is now finished once its answer is on its way, even when the sense can't confirm it landed, as happens when the sense restarts mid-turn. The answer is still resent until it lands or the agent is told it didn't. Before, the turn and any messages that joined it stayed open: `ouro-v2 doctor` called them stuck, and the next restart answered them a second time.

@@ -3262,7 +3262,9 @@ impl Host {
     ) -> bool {
         ctx.sent += 1;
         let key = answer_key(&ctx.job.key, ctx.sent);
-        self.deliver_keyed(ctx, &key, kind, stream_id, text, ui, None)
+        // A journaled answer is resent under its key until it lands or the agent is told it
+        // didn't, so the turn is over either way. Left open, its messages would be answered twice.
+        self.deliver_keyed(ctx, &key, kind, stream_id, text, ui, None) || self.plain_answer(&key)
     }
 
     /// What the call waiting on `p` would run with, read from the stored request its digest binds,
@@ -4248,6 +4250,7 @@ impl Host {
                         &eff.idempotency_key,
                         "a send was in flight at the crash and the sense cannot confirm it; not resending",
                     );
+                    self.tell_agent(&params, "the sense cannot confirm it");
                     continue;
                 }
                 if !self.owns_transport(sense_id, &params.transport) {
