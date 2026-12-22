@@ -7,6 +7,7 @@
 //
 //   node scripts/desk-vendor.cjs            make vendor/desk match the lock (build runs this)
 //   node scripts/desk-vendor.cjs --update   pin the newest Desk release, then vendor it
+//   node scripts/desk-vendor.cjs --check    fail when the pin is more than a day behind (a v2 release runs this first)
 
 const childProcess = require("child_process")
 const fs = require("fs")
@@ -17,6 +18,10 @@ const path = require("path")
 const LOCK = "engine/crates/ouro-daemon/desk.lock.json"
 const STAMP = ".ouro-desk.json"
 const SHA = /^[0-9a-f]{40}$/
+// How far behind a release's Desk may be: the day AGENTS.md gives Ouro ("kept within a day of them", Ari). Chosen by the
+// harness-defaults lane on 2026-12-22, after the pin was found two weeks old just before the first release to carry Desk
+// (#2973). Desk releases several times a day, so asking for the newest would refuse a release for a change minutes old.
+const BEHIND = "24 hours ago"
 
 function readLock(repoRoot, deps = defaultDeps()) {
   const lock = JSON.parse(deps.readFileSync(path.join(repoRoot, LOCK), "utf8"))
@@ -128,12 +133,32 @@ function updateLock(repoRoot, deps = defaultDeps()) {
   return { previous: lock.version, version: next.version, vendored: ensureVendored(repoRoot, deps) }
 }
 
+/** Refuses a pin that lacks a commit Desk released more than a day ago. */
+function checkPin(repoRoot, deps = defaultDeps()) {
+  const lock = readLock(repoRoot, deps)
+  const scratch = deps.mkdtempSync(path.join(deps.tmpdir(), "ouro-desk-check-"))
+  try {
+    git(["init", "-q"], scratch, deps)
+    // The history alone, without any files.
+    git(["fetch", "-q", "--filter=tree:0", deps.remoteUrl(lock.repository), `refs/heads/${lock.branch}`], scratch, deps)
+    const missing = Number(git(["rev-list", "--count", `--before=${BEHIND}`, "FETCH_HEAD", `^${lock.commit}`], scratch, deps))
+    if (missing > 0) {
+      throw new Error(`Desk ${lock.version} lacks ${missing} change(s) released more than a day ago. Run npm run desk:update, merge the new pin, and release from that commit.`)
+    }
+    return { version: lock.version }
+  } finally {
+    deps.rmSync(scratch, { recursive: true, force: true })
+  }
+}
+
 function runCli(argv = process.argv.slice(2), deps = defaultDeps()) {
   const repoRoot = path.resolve(__dirname, "..")
   try {
     if (argv.includes("--update")) {
       const result = updateLock(repoRoot, deps)
       deps.writeStdout(`Desk pinned at ${result.version} (was ${result.previous}) and vendored\n`)
+    } else if (argv.includes("--check")) {
+      deps.writeStdout(`Desk ${checkPin(repoRoot, deps).version} has every change released more than a day ago\n`)
     } else {
       const result = ensureVendored(repoRoot, deps)
       deps.writeStdout(`Desk ${result.version} at vendor/desk (${result.source})\n`)
@@ -167,4 +192,4 @@ if (require.main === module) {
   process.exitCode = runCli()
 }
 
-module.exports = { STAMP, cacheDir, ensureVendored, fetchLockedTree, holdsTree, readLock, runCli, updateLock, vendorDir }
+module.exports = { STAMP, cacheDir, checkPin, ensureVendored, fetchLockedTree, holdsTree, readLock, runCli, updateLock, vendorDir }

@@ -220,6 +220,15 @@ jobs:
           echo "is_tag=$IS_TAG" >> "$GITHUB_OUTPUT"
           echo "Resolved release version: $VERSION (is_tag=$IS_TAG)"
 
+      - name: Checkout
+        if: github.event_name == 'push'
+        uses: actions/checkout@v6
+
+      # Agents get Desk's rules from the binary, so a release carries a Desk at most a day old.
+      - name: Refuse a stale Desk
+        if: github.event_name == 'push'
+        run: node scripts/desk-vendor.cjs --check
+
   build-binaries:
     name: build (${{ matrix.target }})
     needs: resolve-version

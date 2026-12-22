@@ -1,0 +1,1 @@
+- Every agent's Desk moves to 3.2.1398, which tells agents to store every secret they hold in the shared vault without asking. A v2 release now refuses to build with a Desk that lacks a change released more than a day ago, and names the command that moves it.

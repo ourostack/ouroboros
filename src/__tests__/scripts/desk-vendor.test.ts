@@ -125,6 +125,25 @@ describe("desk-vendor", () => {
     expect(() => updateLock(root, deps(temp("home-"), repo))).toThrow(/no release branch/)
   })
 
+  it("refuses with --check a pin that lacks a change released more than a day ago, and allows a newer one", () => {
+    const { repo, commit } = fakeDesk()
+    const release = (daysAgo: number) => {
+      const date = new Date(Date.now() - daysAgo * 86_400_000).toISOString()
+      childProcess.execFileSync("git", ["commit", "-q", "--allow-empty", "-m", "release"], { cwd: repo, env: { ...process.env, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date } })
+      return git(repo, "rev-parse", "HEAD")
+    }
+    const check = (pin: string) => {
+      const out: string[] = []
+      const lock = JSON.stringify({ ...base, commit: pin, tree: "2".repeat(40) })
+      const code = runCli(["--check"], { ...deps("", repo, out), readFileSync: () => lock })
+      return { code, out: out.join("") }
+    }
+    const old = release(2)
+    release(0)
+    expect(check(commit)).toEqual({ code: 1, out: expect.stringMatching(/Desk 9\.9\.1 lacks 1 change\(s\) released more than a day ago\. Run npm run desk:update/) })
+    expect(check(old)).toEqual({ code: 0, out: "Desk 9.9.1 has every change released more than a day ago\n" })
+  })
+
   it("reports success and failure from the command line", () => {
     const out: string[] = []
     const failing = { ...deps("", ""), readFileSync: () => "{" }
