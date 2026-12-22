@@ -472,13 +472,10 @@ fn startup_deadline_reaps_a_stalled_server_and_its_child_without_showing_payload
     let pid = started_pids(root.path())[0];
     assert!(!ouro_sandbox::is_alive(pid));
     assert_reaped(pid);
-    for dir in [
-        root.path(),
-        #[cfg(unix)]
-        launcher.path(),
-    ] {
-        assert_stopped(read_lines(&dir.join("leaf.log"))[0].parse().unwrap());
-    }
+    let leaf = |dir: &Path| read_lines(&dir.join("leaf.log"))[0].parse().unwrap();
+    assert_stopped(leaf(root.path()));
+    #[cfg(unix)]
+    assert_stopped(leaf(launcher.path()));
     assert_eq!(server(&mcp, "rejected")["status"], "failed");
     let events = log.events();
     assert!(events.iter().any(|e| e.name == "mcp_server_error"
