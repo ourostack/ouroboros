@@ -68,3 +68,12 @@ export function needsWhy(name: string, reaches: string): CliErrorCard {
     fix: `Add --why "<reason>" saying why, then run it again.`,
   }
 }
+
+/** The computer's keychain refused to keep or give back the vault unlock secret. */
+export function keychainRefused(name: string): CliErrorCard {
+  return {
+    code: "keychain-refused",
+    means: `ouro ${name} got as far as this computer's keychain, which refused it; the message says what blocked it and why.`,
+    fix: "Run the same command in a terminal on this computer, outside any sandbox, with its owner logged in.",
+  }
+}

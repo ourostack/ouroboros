@@ -9,7 +9,7 @@ import { resolveDeskRecordPaths } from "../../mind/record-paths"
 import { resolveVaultConfig, type AgentProvider } from "../identity"
 import { emitNervesEvent } from "../../nerves/runtime"
 import { createVaultAccount } from "../../repertoire/vault-setup"
-import { promptConfirmedVaultUnlockSecret, resolveVaultUnlockStore, storeVaultUnlockSecret } from "../../repertoire/vault-unlock"
+import { promptConfirmedVaultUnlockSecret, resolveVaultUnlockStore, storeVaultUnlockSecret, vaultUnlockSecretName } from "../../repertoire/vault-unlock"
 
 const completeAdoptionTool: OpenAI.ChatCompletionFunctionTool = {
   type: "function",
@@ -220,8 +220,8 @@ async function execCompleteAdoption(
   try {
     vaultUnlockSecret = await promptConfirmedVaultUnlockSecret({
       promptSecret: deps.promptSecret,
-      question: `Choose Ouro vault unlock secret for ${vault.email}: `,
-      confirmQuestion: `Confirm Ouro vault unlock secret for ${vault.email}: `,
+      question: `Choose ${vaultUnlockSecretName({ agentName: name, email: vault.email })}: `,
+      confirmQuestion: `Confirm ${vaultUnlockSecretName({ agentName: name, email: vault.email })}: `,
       emptyError: "hatchling vault creation requires an unlock secret. Re-run `ouro hatch` in an interactive terminal and enter a human-chosen unlock secret.",
     })
   } catch (error) {

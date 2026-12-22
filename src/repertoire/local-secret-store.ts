@@ -84,13 +84,23 @@ export function localSecretFile(kind: keyof typeof FILE_STORES, slot: LocalSecre
 
 type Ran = ReturnType<typeof run>
 
+/** What stands between a command and the keychain, in Ouro AX's `Blocked by <by>: <why>. Fix: <fix>.` words. */
+const KEYCHAIN_REFUSALS = [
+  { says: /operation not permitted|unable to obtain authorization/i, because: "Blocked by the sandbox this command runs in: it closes the keychain. Fix: run the same command in a terminal, or from the owner's own chat with the agent." },
+  { says: /user interaction is not allowed/i, because: "Blocked by macOS: the login keychain is locked, or this process is outside the person's login session (as over ssh). Fix: run the same command in a terminal on this Mac while its owner is logged in." },
+]
+
 /** A keychain reached through its command-line tool. `missing` is that tool's way of saying there is no such item. */
 function keychainStore(name: string, missing: (ran: Ran) => boolean, commands: {
   read(slot: LocalSecretSlot): Ran
   write(slot: LocalSecretSlot, secret: string, replace: boolean): Ran
   remove(slot: LocalSecretSlot): Ran
 }): LocalSecretStore {
-  const failed = (doing: string, ran: Ran) => new Error(`failed to ${doing} ${name}: ${ran.detail || (ran.status === null ? "the tool was stopped" : `exit ${ran.status}`)}`)
+  const failed = (doing: string, ran: Ran) => {
+    const refusal = KEYCHAIN_REFUSALS.find(({ says }) => says.test(ran.detail))
+    const said = `failed to ${doing} ${name}: ${ran.detail || (ran.status === null ? "the tool was stopped" : `exit ${ran.status}`)}`
+    return refusal ? Object.assign(new Error(`${said.replace(/\.$/, "")}. ${refusal.because}`), { code: "keychain-refused" }) : new Error(said)
+  }
   return {
     read(slot) {
       const ran = commands.read(slot)

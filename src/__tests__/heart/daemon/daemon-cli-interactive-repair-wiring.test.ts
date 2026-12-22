@@ -88,7 +88,8 @@ vi.mock("../../../heart/auth/auth-flow", () => ({
   writeAgentModel: vi.fn(),
 }))
 
-vi.mock("../../../repertoire/vault-unlock", () => ({
+vi.mock("../../../repertoire/vault-unlock", async () => ({
+  vaultUnlockSecretName: (await vi.importActual<typeof import("../../../repertoire/vault-unlock")>("../../../repertoire/vault-unlock")).vaultUnlockSecretName,
   credentialVaultNotConfiguredError: (agentName: string, configPath: string) =>
     `credential vault is not configured in ${configPath}. Run 'ouro vault create --agent ${agentName}' to create this agent's vault before loading or storing credentials.`,
   isCredentialVaultNotConfiguredError: (message: string) =>
@@ -887,7 +888,7 @@ describe("ouro up: interactive repair wiring", () => {
     expect(capturedRunVaultUnlock).toBeDefined()
     await capturedRunVaultUnlock!("test-agent")
 
-    expect(promptSecret).toHaveBeenCalledWith("Ouro vault unlock secret for test-agent@ouro.bot: ")
+    expect(promptSecret).toHaveBeenCalledWith("Test-agent's Ouro vault unlock secret (test-agent@ouro.bot): ")
     expect(vaultMocks.probeCredentialVaultAccess).toHaveBeenCalledWith(
       "test-agent",
       "unlock-material",
