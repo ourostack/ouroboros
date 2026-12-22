@@ -5016,29 +5016,9 @@ fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
 /// The most characters of a call's arguments a card shows before it leaves out the middle.
 const MAX_CARD_ARGUMENTS: usize = 1500;
 
-/// Whether `c` is invisible, blank or reorders the text around it.
-fn hides(c: char) -> bool {
-    matches!(c,
-        '\u{7f}'..='\u{9f}' | '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}'..='\u{1160}'
-        | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}'
-        | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
-        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff9}'..='\u{fffb}'
-        | '\u{e0000}'..='\u{e0fff}')
-}
-
-/// Arguments as one line of JSON, secrets already out, in a code block so no channel reads a
-/// command as formatting. A character that hides or reorders text is written as its JSON escape.
+/// Arguments from `redact_json`, in a code block so no channel reads a command as formatting.
 fn arguments_block(json: &str, checkpoint_id: &str) -> String {
-    let mut shown = String::new();
-    for c in json.chars() {
-        if hides(c) {
-            for unit in c.encode_utf16(&mut [0; 2]) {
-                shown.push_str(&format!("\\u{unit:04x}"));
-            }
-        } else {
-            shown.push(c);
-        }
-    }
+    let mut shown = json.to_owned();
     let mut notes = String::new();
     if shown.contains("[REDACTED:") {
         notes.push_str("Parts that look like secrets are hidden.\n\n");
@@ -5157,15 +5137,6 @@ mod card_tests {
     fn a_card_shows_the_arguments_as_they_are() {
         let json = r#"{"command":"rm -rf *_old* && echo `date`"}"#;
         assert_eq!(arguments_block(json, "c1"), format!("```\n{json}\n```"));
-    }
-
-    #[test]
-    fn a_character_that_hides_or_reorders_text_is_written_out() {
-        let shown = arguments_block("{\"command\":\"a\u{202e}b\u{e0061}c\"}", "c1");
-        assert_eq!(
-            shown,
-            "```\n{\"command\":\"a\\u202eb\\udb40\\udc61c\"}\n```"
-        );
     }
 
     #[test]

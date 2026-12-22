@@ -1040,7 +1040,8 @@ mod tests {
                 .len()
         };
         with_editor(&driver, |editor| {
-            let id = editor.prompt(r#"/tool wire_money {"amount":5}"#);
+            let id = editor
+                .prompt(r#"/tool wire_money {"amount":5,"to":"https://x.test/?token=abcdef;b"}"#);
             while editor.recv()["method"] != "session/request_permission" {}
             let session = editor.session.clone();
             editor.send(json!({"jsonrpc": "2.0", "method": "session/cancel",
@@ -1048,6 +1049,11 @@ mod tests {
             let (done, _) = editor.until(id);
             assert_eq!(done["result"]["stopReason"], "cancelled", "{done}");
             assert_eq!(pending(editor), 1, "the client never answered");
+            let daemon = driver.daemon_for(&editor.session).unwrap();
+            let listed =
+                daemon.approvals_snapshot().unwrap()["approvals"][0]["summary"].to_string();
+            assert!(listed.contains("[REDACTED:url-token];b"), "{listed}");
+            assert!(!listed.contains("abcdef"), "{listed}");
 
             let id = editor.prompt("hi again");
             let (done, updates) = editor.until(id);

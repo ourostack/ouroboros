@@ -121,11 +121,22 @@ impl SecretRedactor {
         out
     }
 
-    /// `value` as one line of JSON without its secrets. Each string is redacted before it is
-    /// escaped, so a secret holding a quote or a newline is found; the line is redacted again for
-    /// what only shows beside its key.
+    /// `value` as one line of JSON for a person to check: secrets out, and any character that hides
+    /// or reorders text written as its JSON escape. Each string is redacted before it is escaped,
+    /// so a secret holding a quote or a newline is found; the line is redacted again for what only
+    /// shows beside its key.
     pub fn redact_json(&self, value: &Value) -> String {
-        self.redact(&self.redact_value(value).to_string())
+        let mut shown = String::new();
+        for c in self.redact(&self.redact_value(value).to_string()).chars() {
+            if hides(c) {
+                for unit in c.encode_utf16(&mut [0; 2]) {
+                    shown.push_str(&format!("\\u{unit:04x}"));
+                }
+            } else {
+                shown.push(c);
+            }
+        }
+        shown
     }
 
     /// Redacts every string, including object keys' values, inside a JSON value.
@@ -142,5 +153,31 @@ impl SecretRedactor {
             ),
             other => other.clone(),
         }
+    }
+}
+
+/// Whether `c` is invisible, a blank other than a space, or reorders the text around it.
+fn hides(c: char) -> bool {
+    matches!(c,
+        '\u{7f}'..='\u{a0}' | '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}'..='\u{1160}'
+        | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{2000}'..='\u{200f}'
+        | '\u{2028}'..='\u{202f}' | '\u{205f}'..='\u{206f}' | '\u{2800}' | '\u{3000}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff9}'..='\u{fffb}'
+        | '\u{e0000}'..='\u{e0fff}')
+}
+
+#[cfg(test)]
+mod redact_json_tests {
+    use super::*;
+
+    #[test]
+    fn a_character_that_hides_or_reorders_text_is_written_out() {
+        let call = serde_json::json!({"command": "a\u{202e}b\u{e0061}c\u{9b}d\u{a0}e é 👍"});
+        let shown = SecretRedactor::new().redact_json(&call);
+        assert_eq!(
+            shown,
+            r#"{"command":"a\u202eb\udb40\udc61c\u009bd\u00a0e é 👍"}"#
+        );
+        assert_eq!(serde_json::from_str::<Value>(&shown).unwrap(), call);
     }
 }
