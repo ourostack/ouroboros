@@ -1,0 +1,1 @@
+Ouro v2 keeps its control plane and senses running when a stored model credential is missing or unreadable. Doctor identifies the lane's auth repair and separately flags selected provider credentials without a readable vault copy. On macOS, `doctor --probe` reports that configured auto-login does not prove a login keychain password match; it never reads the saved login password.

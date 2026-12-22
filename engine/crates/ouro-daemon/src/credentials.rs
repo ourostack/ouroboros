@@ -293,6 +293,11 @@ impl OsKeychain {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             if !out.status.success() {
+                #[cfg(target_os = "macos")]
+                if out.status.code() != Some(44) {
+                    // errSecItemNotFound (-25300) is the security tool's exit 44.
+                    return Err(format!("macOS keychain lookup failed ({})", out.status));
+                }
                 return Ok(None);
             }
             let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -668,36 +673,26 @@ impl CredentialManager {
                 source: CredentialSource::Memory,
             });
         }
-        let item = Self::item_path(provider);
-        if let Some(vault) = &self.vault {
-            for field in ["apiKey", "token", "secret"] {
-                match vault.get_secret(&item, field) {
-                    Ok(Some(val)) if !val.trim().is_empty() => {
-                        let secret = self.cache_secret(provider, &val);
-                        return Ok(ResolvedCredential {
-                            secret,
-                            source: CredentialSource::Vault,
-                        });
-                    }
-                    Ok(_) => {}
-                    Err(detail) => {
-                        return Err(CredentialError::Backend {
-                            backend: vault.backend_name(),
-                            detail,
-                        });
-                    }
-                }
-            }
-        }
-        if let Ok(Some(val)) = self.keychain.get(&self.service_name(), &item)
-            && !val.trim().is_empty()
-        {
-            let secret = self.cache_secret(provider, &val);
+        if let Some(val) = self.provider_vault_secret(provider)? {
             return Ok(ResolvedCredential {
-                secret,
-                source: CredentialSource::Keychain,
+                secret: self.cache_secret(provider, &val),
+                source: CredentialSource::Vault,
             });
         }
+        let item = Self::item_path(provider);
+        let keychain_error = match self.keychain.get(&self.service_name(), &item) {
+            Ok(Some(val)) if !val.trim().is_empty() => {
+                return Ok(ResolvedCredential {
+                    secret: self.cache_secret(provider, &val),
+                    source: CredentialSource::Keychain,
+                });
+            }
+            Ok(_) => None,
+            Err(detail) => Some(CredentialError::Backend {
+                backend: self.keychain.backend_name(),
+                detail,
+            }),
+        };
         if lookup.allow_env_fallback {
             for key in provider_env_keys(provider) {
                 let found = match &lookup.env_override {
@@ -715,9 +710,37 @@ impl CredentialManager {
                 }
             }
         }
-        Err(CredentialError::Missing {
+        Err(keychain_error.unwrap_or_else(|| CredentialError::Missing {
             provider: provider.into(),
-        })
+        }))
+    }
+
+    fn provider_vault_secret(
+        &self,
+        provider: &str,
+    ) -> Result<Option<Zeroizing<String>>, CredentialError> {
+        let Some(vault) = &self.vault else {
+            return Ok(None);
+        };
+        let item = Self::item_path(provider);
+        for field in ["apiKey", "token", "secret"] {
+            let val = vault
+                .get_secret(&item, field)
+                .map_err(|detail| CredentialError::Backend {
+                    backend: vault.backend_name(),
+                    detail,
+                })?
+                .map(Zeroizing::new);
+            if val.as_ref().is_some_and(|v| !v.trim().is_empty()) {
+                return Ok(val);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Proof of a vault copy, not merely a working credential in memory or the OS keychain.
+    pub fn provider_has_vault_copy(&self, provider: &str) -> Result<bool, CredentialError> {
+        Ok(self.provider_vault_secret(provider)?.is_some())
     }
 
     /// Stores a provider credential in the agent vault (if configured) or OS keychain, and primes

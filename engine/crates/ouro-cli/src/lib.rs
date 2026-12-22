@@ -272,7 +272,7 @@ const COMMANDS: &[Command] = &[
             ),
             Flag::bool_opt(
                 "check",
-                "Say whether the daemon would start with these flags and the settings now on disk, and start nothing",
+                "Check the selected lane and bundle without starting the daemon",
             ),
             LANE,
             SYNTHETIC,
@@ -1484,9 +1484,12 @@ fn read_credential_lookup(
     stdin: &mut dyn Read,
 ) -> std::result::Result<CredentialLookup, String> {
     let inline = if let Some(path) = flag(p, "credential-file") {
-        std::fs::read_to_string(path)
-            .ok()
-            .map(|s| (s, CredentialSource::File))
+        Some((
+            std::fs::read_to_string(path).map_err(|error| {
+                format!("cannot read provider credential file: {}", error.kind())
+            })?,
+            CredentialSource::File,
+        ))
     } else if has(p, "credential-stdin") {
         let secret = read_bounded_stdin(stdin)?;
         Some((secret.as_str().to_string(), CredentialSource::Stdin))
@@ -1743,7 +1746,9 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
     if has(p, "check") {
         return match model_for(p, &daemon, lane, stdin) {
             Ok(_) => {
-                let text = format!("The daemon for `{agent}` would start.");
+                let text = format!(
+                    "The daemon for `{agent}` would start with its selected lane configured."
+                );
                 let out = OutcomeBuilder::done("up", &text);
                 ExecResult::Outcome {
                     text,
@@ -1796,15 +1801,25 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
     }
 
     if has(p, "foreground") {
-        let model = match model_for(p, &daemon, lane, stdin) {
-            Ok(m) => m,
-            Err(o) => return refused(o),
-        };
+        let model =
+            if has(p, "synthetic") || has(p, "credential-stdin") || has(p, "credential-file") {
+                match model_for(p, &daemon, lane, stdin) {
+                    Ok(m) => m,
+                    Err(o) => return refused(o),
+                }
+            } else {
+                daemon.deferred_lane_executor(
+                    lane,
+                    &CredentialLookup {
+                        allow_env_fallback: has(p, "allow-env"),
+                        ..CredentialLookup::default()
+                    },
+                )
+            };
         let daemon = Arc::new(daemon);
         daemon.log_unread_agent_json_keys();
-        // A lane model its provider does not offer fails every turn: say so in the log now.
         let checking = Arc::clone(&daemon);
-        std::thread::spawn(move || checking.log_unoffered_models());
+        std::thread::spawn(move || checking.log_lane_problems());
         let sense_host = build_sense_host(Arc::clone(&daemon), Arc::clone(&model), lane, vec![])
             .ok()
             .map(Arc::new);
@@ -1917,7 +1932,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
     }
 
     // Background mode: read optional stdin credential once (bounded + zeroized), validate
-    // model/bundle up front, spawn detached `ouro-v2 up --foreground`, and verify `/v1/health`
+    // explicit credential input up front, spawn detached `ouro-v2 up --foreground`, and verify `/v1/health`
     // before returning.
     let uses_synthetic = has(p, "synthetic")
         || daemon.bundle().agent.lane(lane).provider.as_deref() == Some(SYNTHETIC_PROVIDER);
@@ -1941,15 +1956,19 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         } else {
             None
         };
-    let model_check = match &forwarded_stdin {
-        Some(secret) => {
-            let mut cursor = std::io::Cursor::new(secret.as_bytes());
-            model_for(p, &daemon, lane, &mut cursor)
+    if forwarded_stdin.is_some() || has(p, "credential-file") {
+        let checked = match &forwarded_stdin {
+            Some(secret) => model_for(
+                p,
+                &daemon,
+                lane,
+                &mut std::io::Cursor::new(secret.as_bytes()),
+            ),
+            None => model_for(p, &daemon, lane, stdin),
+        };
+        if let Err(o) = checked {
+            return refused(o);
         }
-        None => model_for(p, &daemon, lane, stdin),
-    };
-    if let Err(o) = model_check {
-        return refused(o);
     }
     let exe = match std::env::current_exe() {
         Ok(e) => e,

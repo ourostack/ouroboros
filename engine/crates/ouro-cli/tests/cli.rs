@@ -1176,7 +1176,7 @@ fn background_up_forwards_credential_stdin_and_rejects_oversized_stdin() {
         &json!({
             "name": agent,
             "outward": {"provider": "github-copilot", "model": "gemini-4-neon"},
-            "inner": {"provider": "github-copilot", "model": "gemini-4-neon"},
+            "inner": {"provider": "synthetic", "model": "m1"},
             "senses": {"cli": {"enabled": true}},
         })
         .to_string(),
@@ -1208,15 +1208,76 @@ fn background_up_forwards_credential_stdin_and_rejects_oversized_stdin() {
         bundle: b.to_string(),
     };
 
-    // 1. Without --credential-stdin (and without --allow-env), startup is refused cleanly.
+    // A daemon with no stored Copilot credential still serves the other lane and the sense socket.
+    let degraded = dir.path().join("d.ouro");
+    let degraded_bundle = degraded.to_str().unwrap();
+    for path in ["agent.json", "psyche/SOUL.md"] {
+        write(
+            &degraded,
+            path,
+            &std::fs::read_to_string(root.join(path)).unwrap(),
+        );
+    }
+    let _degraded_guard = DownGuard {
+        exe,
+        bundle: degraded_bundle.to_string(),
+    };
     let no_cred = Command::new(exe)
-        .args(["up", "--bundle", b, "--json"])
+        .args(["up", "--bundle", degraded_bundle, "--json"])
         .stdin(Stdio::null())
         .output()
         .unwrap();
-    assert!(!no_cred.status.success());
+    assert!(no_cred.status.success(), "{no_cred:?}");
     let no_cred_json: Value = serde_json::from_slice(&no_cred.stdout).unwrap();
-    assert_eq!(no_cred_json["error"]["code"], "credential_required");
+    #[cfg(unix)]
+    assert!(Path::new(no_cred_json["data"]["sense_socket"].as_str().unwrap()).exists());
+    assert_eq!(no_cred_json["data"]["already_running"], false);
+    let desc = ouro_daemon::read_descriptor(&degraded).unwrap();
+    let client = ouro_daemon::ControlClient::from_descriptor(&desc);
+    let send = |lane: &str| {
+        client
+            .post_turn(
+                &format!("/v1/conversations/missing-credential-{lane}/messages"),
+                &json!({"lane": lane, "message": "Is this lane up?"}),
+            )
+            .unwrap()
+    };
+    let (status, outward) = send("outward");
+    assert_ne!(status, 200, "{outward}");
+    assert!(
+        outward.to_string().contains("needs a credential"),
+        "{outward}"
+    );
+    let (status, inner) = send("inner");
+    assert_eq!(status, 200, "{inner}");
+    assert_eq!(inner["status"], "completed", "{inner}");
+    assert!(client.health().is_ok());
+    let doctor = call(&["doctor", "--bundle", degraded_bundle, "--json"]);
+    assert_eq!(doctor.exit, EXIT_FINDINGS);
+    let report = json_of(&doctor);
+    let finding = report["data"]["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["code"] == "lane_credential_unavailable")
+        .expect("doctor names the unusable credential");
+    assert_eq!(finding["actor"], "agent-runnable");
+    assert!(finding["message"].as_str().unwrap().contains("`outward`"));
+    assert!(finding["repair"].as_str().unwrap().contains("ouro-v2 auth"));
+    let custody = report["data"]["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["code"] == "custody_provider_not_backed_up")
+        .expect("doctor separately identifies credentials without an available vault copy");
+    assert_eq!(custody["actor"], "agent-runnable");
+    assert!(
+        custody["message"]
+            .as_str()
+            .unwrap()
+            .contains("`github-copilot`")
+    );
+    assert_eq!(call(&["down", "--bundle", degraded_bundle]).exit, EXIT_DONE);
 
     // 2. Oversized --credential-stdin (> 64 KiB) is refused cleanly before spawning.
     let oversized = call_with(
@@ -1284,19 +1345,13 @@ fn up_check_says_whether_the_daemon_would_start_and_starts_nothing() {
     };
     let (exit, v) = check("synthetic");
     assert_eq!(exit, EXIT_DONE, "{v}");
-    assert_eq!(v["summary"], "The daemon for `synthetic` would start.");
+    assert_eq!(
+        v["summary"],
+        "The daemon for `synthetic` would start with its selected lane configured."
+    );
     let (exit, v) = check("no-such-provider");
     assert_ne!(exit, EXIT_DONE);
     assert_eq!(v["error"]["code"], "credential_required");
-    let root = bundle(dir.path(), "no-such-provider");
-    let up = call(&[
-        "up",
-        "--foreground",
-        "--bundle",
-        root.to_str().unwrap(),
-        "--json",
-    ]);
-    assert_eq!(json_of(&up)["error"], v["error"], "`up` refuses it alike");
 }
 
 #[test]

@@ -4,7 +4,7 @@
 //! [`LaneExecutorRegistry`] so every request runs on its own lane's provider. Cross-lane fallback
 //! is strictly forbidden.
 
-use crate::credentials::{CredentialLookup, CredentialManager};
+use crate::credentials::{CredentialError, CredentialLookup, CredentialManager};
 use crate::synthetic::{SYNTHETIC_PROVIDER, SyntheticModel};
 use crate::{DaemonError, Result};
 use ouro_core::telemetry::{Level, NullSink, TelemetryEvent, TelemetrySink};
@@ -145,12 +145,17 @@ fn build_one(
     if provider == SYNTHETIC_PROVIDER {
         return Ok(Arc::new(SyntheticModel));
     }
-    let resolved =
-        creds
-            .resolve(provider, lookup)
-            .map_err(|_| DaemonError::CredentialRequired {
+    let resolved = creds
+        .resolve(provider, lookup)
+        .map_err(|error| match error {
+            CredentialError::Backend { backend, .. } => DaemonError::CredentialUnreadable {
                 provider: provider.into(),
-            })?;
+                backend,
+            },
+            _ => DaemonError::CredentialRequired {
+                provider: provider.into(),
+            },
+        })?;
     let settings = provider_settings(provider, resolved.secret.as_str())?;
     if let ProviderSettings::Copilot(ref cfg) = settings {
         creds.register_redaction(cfg.credential_token());
@@ -265,9 +270,8 @@ pub fn lanes_share_executor(agent: &AgentConfig) -> bool {
         && parse_lane_fallbacks(agent, LaneName::Inner).is_empty()
 }
 
-/// The executor for a lane the daemon was not started with. It is built from `agent.json` and
-/// the stored credentials on its first request, so starting the daemon never needs the other
-/// lane's credential, and then cached. A build that fails answers that request with the reason
+/// An executor built from `agent.json` and stored credentials on its first request, then cached.
+/// A build that fails answers that request with the reason
 /// (`lane_executor_unavailable`) and is tried again on the next one.
 pub struct DeferredLaneExecutor {
     lane: LaneName,
@@ -364,10 +368,8 @@ impl ModelExecutor for DeferredLaneExecutor {
 /// How many of a provider's models a `model_not_offered` finding names.
 const NAMED_OFFERED_MODELS: usize = 12;
 
-/// What `doctor` finds asking each lane's provider for its live `/models`: a lane or
-/// `providerFallback` model the provider does not list is an error naming the model, the
-/// endpoint and what it does list. The check fails open: a provider with no stored credential,
-/// or one that cannot be reached or lists nothing, is skipped.
+/// Diagnoses unusable stored primary credentials and models their provider does not offer.
+/// A provider that cannot be reached or lists nothing is not evidence that a model is gone.
 pub fn model_offer_diagnostics(
     agent: &AgentConfig,
     creds: &CredentialManager,
@@ -379,7 +381,8 @@ pub fn model_offer_diagnostics(
         clock,
         sink: Arc::new(NullSink),
     };
-    let mut offered: HashMap<String, Option<(String, Vec<String>)>> = HashMap::new();
+    type Offer = std::result::Result<Option<(String, Vec<String>)>, &'static str>;
+    let mut offered: HashMap<String, Offer> = HashMap::new();
     let mut out = Vec::new();
     for lane in [LaneName::Outward, LaneName::Inner] {
         let selected = agent.lane(lane);
@@ -394,13 +397,33 @@ pub fn model_offer_diagnostics(
             let listing = offered.entry(provider.clone()).or_insert_with(|| {
                 let secret = creds
                     .resolve(&provider, &CredentialLookup::default())
-                    .ok()?;
-                let settings = provider_settings(&provider, secret.secret.as_str()).ok()?;
-                let (url, ids) = model_catalog(settings, &ctx).ok()?.offered().ok()?;
-                (!ids.is_empty()).then_some((url, ids))
+                    .map_err(|error| match error {
+                        CredentialError::Missing { .. } => "is missing",
+                        CredentialError::Backend { .. } => "could not be read",
+                        CredentialError::Invalid { .. } => "is invalid",
+                    })?;
+                let settings = provider_settings(&provider, secret.secret.as_str())
+                    .map_err(|_| "is invalid or the provider is unsupported")?;
+                Ok(model_catalog(settings, &ctx)
+                    .ok()
+                    .and_then(|catalog| catalog.offered().ok())
+                    .filter(|(_, ids)| !ids.is_empty()))
             });
-            let Some((url, ids)) = listing else {
-                continue;
+            let (url, ids) = match listing {
+                Ok(Some(offer)) => offer,
+                Err(why) if i == 0 => {
+                    out.push(Diagnostic::new(
+                        Severity::Error,
+                        "lane_credential_unavailable",
+                        format!("the `{}` lane's stored `{provider}` credential {why}", lane.as_str()),
+                        RepairActor::AgentRunnable,
+                        format!(
+                            "restore access to the credential store or pass the credential to `ouro-v2 auth --bundle <bundle> --provider {provider} --credential-stdin`; restart the agent if it had cached an invalid credential"
+                        ),
+                    ));
+                    continue;
+                }
+                _ => continue,
             };
             let last = |id: &str| id.rsplit('/').next().unwrap_or(id).to_ascii_lowercase();
             if ids.iter().any(|id| last(id) == last(&model)) {
