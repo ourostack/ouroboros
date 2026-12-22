@@ -229,6 +229,7 @@ fn sync_line(sync: &Value) -> Line {
         says,
         actor: fix.is_some().then(|| "agent-runnable".into()),
         fix,
+        ..Line::default()
     }
 }
 
