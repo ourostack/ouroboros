@@ -1,0 +1,1 @@
+The npm trust healer can repair publishing on every run, not only its first. Edge leaves its DevTools port file in the profile when it quits, and the healer read that old port and gave up with "could not reach Edge's DevTools"; it now clears the file before starting Edge. The GitHub owner browser shares the fix.
