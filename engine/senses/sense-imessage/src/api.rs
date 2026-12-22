@@ -382,6 +382,19 @@ impl BlueBubblesApi {
         })
     }
 
+    /// Who shares their location in Find My, as BlueBubbles last heard
+    /// (`GET api/v1/icloud/findmy/friends`). Empty on macOS 14 and later until BlueBubbles
+    /// ships server #824. Never its `refresh`, which quits and reopens Find My.
+    pub fn find_my_friends(&self) -> Result<Vec<Value>, RpcError> {
+        let path = "api/v1/icloud/findmy/friends";
+        let resp = self.agent.get(&self.endpoint(path)?).call();
+        let mut body = handle_json_response(path, resp, &self.password)?;
+        Ok(match body["data"].take() {
+            Value::Array(friends) => friends,
+            _ => Vec::new(),
+        })
+    }
+
     /// Whether the chat has a message sent from this account after `after_ms`, by any of its
     /// machines (`GET api/v1/chat/<guid>/message`).
     pub fn sent_after(&self, chat_guid: &str, after_ms: u64) -> Result<bool, RpcError> {

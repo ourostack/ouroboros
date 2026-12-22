@@ -10,6 +10,7 @@
 //! in flight is cleared again once it lands.
 
 use crate::api::{BlueBubblesApi, canonical_to_tapback};
+use crate::find_my;
 use crate::format::{Bubble, render_imessage};
 use ouro_chat_sense::stream::{StreamSession, StreamThrottle};
 use ouro_chat_sense::typing::TypingKeepalive;
@@ -791,6 +792,23 @@ impl SenseHandler for IMessageHandler {
                 match self.api.edit_message(guid, text) {
                     Ok(()) => ActionResult::ok(&req.request_id, json!({"edited": true})),
                     Err(e) => ActionResult::error(&req.request_id, e),
+                }
+            }
+            ActionName::PersonLocate => {
+                let handles: Vec<String> =
+                    serde_json::from_value(req.args["handles"].clone()).unwrap_or_default();
+                let name = req.args["name"].as_str().unwrap_or_default();
+                let found = match handles[..] {
+                    [] => Err("missing handles".to_string()),
+                    _ => {
+                        find_my::locate(&self.api, find_my::READER_SOCKET.as_ref(), &handles, name)
+                    }
+                };
+                match found {
+                    Ok(place) => ActionResult::ok(&req.request_id, place),
+                    Err(why) => {
+                        ActionResult::error(&req.request_id, RpcError::new(code::TERMINAL, why))
+                    }
                 }
             }
             _ => ActionResult::error(
