@@ -42,6 +42,9 @@ function certainlyNotArrived(error: unknown): boolean {
  */
 export interface MakeA2ATransportInput {
   fetchImpl?: typeof fetch
+  /** This agent's own card address, so a peer that refuses it can say which DID it has for that address. Sent only to the
+   * peer directly: a relay never sees it. */
+  senderCardUrl?: string
   relayContact?: RelayContact
   onDelivered?: (rung: DeliveredRung, detail?: DeliveryDetail) => void
   onRelayContactRefused?: () => void
@@ -95,7 +98,7 @@ export function makeA2ATransport(input: MakeA2ATransportInput = {}): A2ATranspor
       try {
         await postA2AMessageEnvelope({
           endpointUrl: target.address,
-          message,
+          message: input.senderCardUrl ? { ...message, metadata: { senderCardUrl: input.senderCardUrl } } as FriendsA2AMessage : message,
           ...(input.fetchImpl ? { fetchImpl: input.fetchImpl } : {}),
         })
         input.onDelivered?.("direct")

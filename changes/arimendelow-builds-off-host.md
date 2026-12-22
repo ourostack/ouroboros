@@ -1,0 +1,1 @@
+On a Mac that agents share, `cargo test`, `cargo check` and `cargo clippy` in the v2 engine can run on a GitHub runner instead, with the worktree's uncommitted files, and print the result as usual. Install `engine/tools/cargo` as `cargo` to turn it on; `cargo on-host test` still runs on the Mac.

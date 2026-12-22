@@ -36,6 +36,12 @@ describe("receive refusals", () => {
     expect(error.data).toEqual({ reason: "unbound_envelope", retry: false, next: "Upgrade the sending agent's harness (ouro) and send again." })
   })
 
+  it("names the DID the peer expected when the sender's key changed", () => {
+    const error = receiveRefusalError("share", "untrusted_source", { expectedDid: "did:key:zOld", senderDid: "did:key:zNew" })
+    expect(error.message).toBe("A2A share rejected: untrusted_source. this agent knows the agent at your address as did:key:zOld, but this message is signed by did:key:zNew. Next: Send with the key for did:key:zOld. If that key is gone, tell your owner both DIDs, so this agent can be linked to the new one.")
+    expect(error.data).toMatchObject({ reason: "untrusted_source", retry: false, expectedDid: "did:key:zOld", senderDid: "did:key:zNew" })
+  })
+
   it("falls back to a generic line for an unknown reason", () => {
     expect(receiveRefusalError("result", "something_new")).toEqual({
       message: "A2A result rejected: something_new. the message was refused. Next: Check the agent's logs.",

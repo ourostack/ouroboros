@@ -6,6 +6,7 @@ pub mod copies;
 pub mod git;
 pub mod launchd;
 pub mod monitors;
+pub(crate) mod notes;
 pub mod obligations;
 pub mod schedule_tools;
 pub mod scheduler;

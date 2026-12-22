@@ -105,6 +105,33 @@ async function seedFriend(store: FriendStore, did: string, trustLevel: TrustLeve
   })
 }
 
+describe("a sender whose key changed", () => {
+  const cardUrl = "https://peer.example/.well-known/agent-card.json"
+  const seedAt = (store: FriendStore, did: string, trustLevel: TrustLevel, card = cardUrl) =>
+    upsertAgentPeer(store, { name: `Peer ${did.slice(-6)}`, agentId: did, trustLevel, a2a: { did, agentId: did, cardUrl: card } })
+  const claiming = (message: A2AMessage, senderCardUrl: unknown): A2AMessage => ({ ...message, metadata: { senderCardUrl } })
+
+  it("is told which DID this agent has for its address, and still refused", async () => {
+    const { deps, store, recipient } = makeHarness()
+    const [before, now, merged] = [mintIdentity(), mintIdentity(), mintIdentity()]
+    await seedAt(store, merged.did, "stranger")
+    await seedAt(store, mintIdentity().did, "family", "https://other.example/.well-known/agent-card.json")
+    await seedAt(store, before.did, "family")
+    expect(await receiveInboundShare(claiming(sealedCoordinationFrom(now, recipient), cardUrl), deps))
+      .toEqual({ outcome: "rejected", reason: "untrusted_source", mismatch: { expectedDid: before.did, senderDid: now.did } })
+  })
+
+  it("gets the plain refusal when no trusted friend has that address, or none was given", async () => {
+    const { deps, store, recipient } = makeHarness()
+    await seedAt(store, mintIdentity().did, "stranger")
+    await seedAt(store, mintIdentity().did, "family", "https://other.example/.well-known/agent-card.json")
+    const plain = { outcome: "rejected", reason: "untrusted_source" }
+    expect(await receiveInboundShare(claiming(sealedCoordinationFrom(mintIdentity(), recipient), cardUrl), deps)).toEqual(plain)
+    expect(await receiveInboundShare(claiming(sealedCoordinationFrom(mintIdentity(), recipient), "https://unknown.example/card"), deps)).toEqual(plain)
+    expect(await receiveInboundShare(claiming(sealedCoordinationFrom(mintIdentity(), recipient), 7), deps)).toEqual(plain)
+  })
+})
+
 describe("inbound-share bridge (receiveShare → verified-DID keying)", () => {
   it("ignores a non-friends (text) message → not-a-share (caller falls back to text)", async () => {
     const { deps } = makeHarness()

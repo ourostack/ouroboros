@@ -1,0 +1,1 @@
+- Teams and mail now use patched versions of `axios`, `domutils` and `htmlparser2`, which clears six high-severity denial-of-service advisories (GHSA-6746-99mh-37fc, GHSA-42h4-gpjh-8xhf, GHSA-qx47-vpjg-465w, GHSA-f3vc-4w2g-4762, GHSA-5pwf-qwq7-cwxj, GHSA-pvqx-4ghw-x6gp).

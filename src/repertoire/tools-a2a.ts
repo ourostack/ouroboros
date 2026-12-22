@@ -212,7 +212,9 @@ interface Delivery {
 function relayTransportFor(input: { agentRoot: string; self: DidKeyIdentity; peer: FriendRecord; did: string }) {
   const cached = readRelayContact(input.agentRoot, input.did)
   let delivery: Delivery = { rung: "direct", directMayHaveArrived: false }
+  const senderCardUrl = localA2ACardUrl(input.agentRoot)
   const transport = makeA2ATransport({
+    ...(senderCardUrl ? { senderCardUrl } : {}),
     ...(cached?.contact ? { relayContact: cached.contact } : {}),
     onRelayContactRefused: () => markRelayContactStale(input.agentRoot, input.did),
     onDelivered: (rung, detail) => {

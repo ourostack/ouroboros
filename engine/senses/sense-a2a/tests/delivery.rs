@@ -163,6 +163,29 @@ fn named(events: &[TelemetryEvent], name: &str) -> Vec<TelemetryEvent> {
 }
 
 #[test]
+fn a_direct_send_carries_our_card_address_and_a_refusal_names_the_peers() {
+    let (url, asked) = peer(vec![(
+        200,
+        r#"{"jsonrpc":"2.0","id":$ID,"error":{"code":-32003,"message":"untrusted_source"}}"#,
+    )]);
+    let rig = Rig::new(Some(&url), false, None);
+    rig.handler.set_public_url("https://me.example:18921/a2a");
+
+    let err = rig.send("out-1").unwrap_err();
+    assert!(
+        err.message
+            .contains(&format!("at {url} refused the message: untrusted_source")),
+        "{}",
+        err.message
+    );
+    let asked = asked.lock().unwrap();
+    assert_eq!(
+        asked[0]["params"]["message"]["metadata"],
+        json!({"senderCardUrl": "https://me.example:18921/.well-known/agent-card.json"})
+    );
+}
+
+#[test]
 fn json_rpc_error_on_http_200_is_a_refusal_and_never_relayed() {
     let (url, asked) = peer(vec![(
         200,

@@ -127,6 +127,24 @@ describe("a2a_send_message — sealed via sendShare for DID-keyed peers", () => 
     expect(observedPeer).toBe(senderSelf.did)
   })
 
+  // 2026-12-22: Slugger's key changed, and the Butler, still holding the old one, answered only "untrusted_source".
+  it("shows which DID the peer has for this agent after its key changed", async () => {
+    tmp = createTmpBundle({ agentName: "send-changed-key" })
+    const seed = sodium.randombytes_buf(32)
+    const pair = sodium.crypto_sign_seed_keypair(seed)
+    const now = didKeyIdentityFromEd25519({ sodium, ed25519Pub: pair.publicKey, ed25519Priv: pair.privateKey })
+    cacheMachineRuntimeCredentialConfig(tmp.agentName, { a2a: { publicUrl: "https://sender.example", identity: { ed25519Seed: Buffer.from(seed).toString("base64url") } } })
+    const before = mintIdentity()
+    const recipient = mintIdentity()
+    recipientServer = await startA2AServer({ agentName: "recipient", agentRoot: tmp.agentRoot, port: 0, identity: asSelf(recipient), turnRunner: async () => ({ response: "ok" }) })
+    const store = new FileFriendStore(`${tmp.agentRoot}/friends`)
+    await upsertAgentPeer(store, { name: "Sender", agentId: before.did, trustLevel: "family", a2a: { did: before.did, agentId: before.did, cardUrl: "https://sender.example/.well-known/agent-card.json" } })
+    const peer = await upsertAgentPeer(store, { name: "Recipient", agentId: recipient.did, trustLevel: "family", a2a: { did: recipient.did, agentId: recipient.did, endpointUrl: recipientServer.endpointUrl } })
+
+    const out = await tool("a2a_send_message")({ friend_id: peer.id, message: "hello" }, localCtx(tmp.agentRoot, store))
+    expect(out).toContain(`untrusted_source. this agent knows the agent at your address as ${before.did}, but this message is signed by ${now.did}`)
+  })
+
   it("falls back to the legacy text send for a non-DID-keyed (legacy) peer", async () => {
     tmp = createTmpBundle({ agentName: "send-legacy-text" })
     seedSelfIdentity(tmp.agentName)

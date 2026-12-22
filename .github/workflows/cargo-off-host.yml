@@ -1,0 +1,71 @@
+name: cargo-off-host
+
+# Runs one cargo command from an agent's worktree, so the Mac the agents share doesn't.
+# engine/tools/cargo sends the worktree and prints the result; nobody starts this by hand.
+run-name: cargo ${{ join(fromJSON(inputs.args), ' ') }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Commit to run
+        required: true
+      os:
+        description: Runner
+        required: true
+      dir:
+        description: Folder to run in, from the repository root
+        required: true
+      args:
+        description: cargo's arguments, as a JSON array
+        required: true
+      sim-seed:
+        description: OURO_SIM_SEED
+      sim-seeds:
+        description: OURO_SIM_SEEDS
+
+permissions:
+  contents: read
+
+jobs:
+  cargo:
+    runs-on: ${{ inputs.os }}
+    env:
+      # The same flags as rust-v2.yml, or its cached build doesn't count.
+      RUSTFLAGS: "-C debuginfo=0"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.sha }}
+
+      - name: Install pinned toolchain
+        working-directory: engine
+        run: rustup show active-toolchain || rustup toolchain install
+
+      # Only reads the cache rust-v2.yml saves on main.
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: rust-v2-${{ inputs.os }}-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          restore-keys: rust-v2-${{ inputs.os }}-
+
+      - name: cargo
+        shell: bash
+        working-directory: ${{ inputs.dir }}
+        env:
+          ARGS: ${{ inputs.args }}
+          SIM_SEED: ${{ inputs.sim-seed }}
+          SIM_SEEDS: ${{ inputs.sim-seeds }}
+        run: |
+          [ -z "$SIM_SEED" ] || export OURO_SIM_SEED="$SIM_SEED"
+          [ -z "$SIM_SEEDS" ] || export OURO_SIM_SEEDS="$SIM_SEEDS"
+          args=()
+          while IFS= read -r -d '' arg; do args+=("${arg//@root@/$GITHUB_WORKSPACE}"); done < <(jq -j '.[] + "\u0000"' <<< "$ARGS")
+          echo "@@cargo-begin $GITHUB_WORKSPACE"
+          code=0
+          cargo "${args[@]}" 2>&1 || code=$?
+          printf '\n@@cargo-end %s\n' "$code"
+          exit "$code"

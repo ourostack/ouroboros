@@ -10,6 +10,7 @@ import {
 } from "@ouro.bot/friends/a2a-client"
 import {
   findFriendByDid,
+  isTrustedLevel,
   type ApprovalAnswer,
   type FriendRecord,
   type FriendStore,
@@ -21,6 +22,7 @@ import type { HarnessDidResolution } from "./did-resolution"
 import type { A2AIdentity } from "./identity"
 import { bindingWindowsWithinRetention } from "./seen-ledger"
 import type { A2AMessage } from "./types"
+import type { DidMismatch } from "./refusals"
 
 /**
  * The dependencies the inbound bridge needs. The stores are the agent's own
@@ -62,6 +64,8 @@ export type InboundShareResult =
       /** The message was rejected; do NOT run a turn. */
       outcome: "rejected"
       reason: string
+      /** Set when the sender's address belongs to a friend this agent knows under another DID. */
+      mismatch?: DidMismatch
     }
   | {
       /** The message carries no friends DataPart — the caller falls back to the
@@ -72,6 +76,22 @@ export type InboundShareResult =
 /** Whether the inbound message carries a friends data part (kind:"data"). */
 function hasDataPart(message: A2AMessage): boolean {
   return Array.isArray(message.parts) && message.parts.some((p) => p && p.kind === "data")
+}
+
+/**
+ * The DID this agent has for the card address an unknown sender gave, when that is another DID: the sender's key changed.
+ * The address is only a claim, so it words the refusal and never grants anything.
+ */
+async function didMismatch(message: A2AMessage, senderDid: string, store: FriendStore): Promise<DidMismatch | undefined> {
+  const claimed = message.metadata?.senderCardUrl
+  if (typeof claimed !== "string") return undefined
+  for (const friend of await store.listAll!()) {
+    const a2a = friend.agentMeta?.a2a
+    // A record merged away after a key change can keep the old DID at the same address, so only trusted ones count.
+    if (!isTrustedLevel(friend.trustLevel)) continue
+    if (a2a?.cardUrl === claimed && a2a.did && a2a.did !== senderDid) return { expectedDid: a2a.did, senderDid }
+  }
+  return undefined
 }
 
 /**
@@ -201,5 +221,6 @@ export async function receiveInboundShare(
     message: "rejected inbound A2A share",
     meta: { reason: result.reason, verifiedDid, trust },
   })
-  return { outcome: "rejected", reason: result.reason }
+  const mismatch = result.reason === "untrusted_source" && !record ? await didMismatch(message, verifiedDid, deps.store) : undefined
+  return { outcome: "rejected", reason: result.reason, ...(mismatch ? { mismatch } : {}) }
 }

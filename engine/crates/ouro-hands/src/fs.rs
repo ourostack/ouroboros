@@ -101,14 +101,17 @@ pub fn contain(root: &Path, requested: &str) -> Result<PathBuf, String> {
 /// which the engine doesn't run; its text is `EVERY_AGENT` in Desk's `hooks/lib/durable-files.cjs`.
 const EVERY_AGENT: &str = "If this is a lesson, does it apply to every agent? Then offer it to all of them: open a pull request, without private details, in the repository that owns the behaviour (desk for how agents work, ouroboros for the harness) and leave only a pointer here. Not sure yet? Keep it here with the date you'll decide. lesson-capture has the route.";
 
-/// `said`, what a tool answers after it wrote `written`, with [`EVERY_AGENT`] after it when one of
+/// How to write a line that won't stay true, in the words `ouro-daemon`'s `heart/notes.rs` checks.
+const FOR_A_WHILE: &str = "If a line is true only for a while, say until when: \"Drop this line once owner/repo#12 merges.\" or \"Drop this line after 2027-01-04.\", as a sentence of its own, deletes the line then, and \"until owner/repo#12 lands\" or \"until 2027-01-04\" comes back to your heartbeat to rewrite.";
+
+/// `said`, what a tool answers after it wrote `written`, with [`EVERY_AGENT`] and [`FOR_A_WHILE`] after it when one of
 /// them is an agent's `psyche/TACIT.md`. The diary is mostly status, so it is left out.
 pub(crate) fn ask_if_every_agent<'a>(
     said: String,
     written: impl IntoIterator<Item = &'a Path>,
 ) -> String {
     if written.into_iter().any(|p| p.ends_with("psyche/TACIT.md")) {
-        format!("{said}\n\n{EVERY_AGENT}")
+        format!("{said}\n\n{EVERY_AGENT}\n\n{FOR_A_WHILE}")
     } else {
         said
     }
