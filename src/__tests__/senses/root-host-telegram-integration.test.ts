@@ -2,7 +2,7 @@ import * as fs from "node:fs"
 import * as path from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { FileFriendStore, getChannelCapabilities } from "@ouro.bot/friends"
-import * as hostRuntime from "../../senses/root-host-approval-runtime"
+import * as hostRuntime from "../../products/root-host-approval-runtime"
 import * as admission from "../../senses/telegram-admission"
 import * as attachments from "../../senses/telegram-attachments"
 import { createProductionTelegramRelationshipComposition, createTelegramSenseApp, readOrCreateTelegramIdentityKey } from "../../senses/telegram"
@@ -18,7 +18,7 @@ useButlerProduct()
 const roots: string[] = []
 afterEach(() => { vi.restoreAllMocks(); for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true }) })
 
-async function fixture(enabled = true, duringCreate?: (options: Parameters<typeof hostRuntime.createRootHostApprovalRuntime>[0]) => void) {
+async function fixture(enabled = true, duringCreate?: (options: Parameters<typeof hostRuntime.createRootHostApprovalRuntime>[0]) => void, pins: Record<string, string> = {}) {
   const base = path.resolve(".s5-telegram-tests", String(roots.length))
   roots.push(base)
   const agentRoot = path.join(base, "sanctuary.ouro")
@@ -36,7 +36,7 @@ async function fixture(enabled = true, duringCreate?: (options: Parameters<typeo
   const create = vi.spyOn(hostRuntime, "createRootHostApprovalRuntime").mockImplementation((options) => { duringCreate?.(options); return host })
   const ordinary = { coordinator: vi.fn(() => ({ propose: ordinaryPropose })), recover: vi.fn(async () => undefined), close: vi.fn(), transport: { handleUpdate: vi.fn(async () => ({ handled: true })), reconcileExpired: vi.fn(async () => undefined) } }
   const observation: any = { targetHost: "sanctuary", keyId: "issuer", publicKeyDigest: `sha256:${"a".repeat(64)}` }
-  const port: any = { pins: { expectedTargetHost: "sanctuary", expectedBotId: "777", expectedOwnerUserId: "42", expectedOwnerChatId: "42", expectedKeyId: "issuer", expectedPublicKeyDigest: `sha256:${"a".repeat(64)}` }, refresh: vi.fn(async () => true), isHealthy: vi.fn(() => true), acceptsObservation: vi.fn((value) => value === observation), callbackForUpdate: vi.fn(() => ({ handled: true })) }
+  const port: any = { pins: { expectedTargetHost: "sanctuary", expectedBotId: "777", expectedOwnerUserId: "42", expectedOwnerChatId: "42", expectedKeyId: "issuer", expectedPublicKeyDigest: `sha256:${"a".repeat(64)}`, ...pins }, refresh: vi.fn(async () => true), isHealthy: vi.fn(() => true), acceptsObservation: vi.fn((value) => value === observation), callbackForUpdate: vi.fn(() => ({ handled: true })) }
   let handlers: any
   let prepared: any
   let turn: any
@@ -209,6 +209,17 @@ describe("root host Telegram production routing", () => {
       const { rootHost } = f.prepared().toolContext
       expect(rootHost.port).toBe(options.port)
       expect((await options.resolveContext(rootHost.binding)).rootHost!.port).toBe(options.port)
+    } finally { await f.app.stop() }
+  })
+
+  it.each([["expectedBotId", "778"], ["expectedOwnerUserId", "43"], ["expectedOwnerChatId", "43"]])("offers no host commands through a gateway whose %s isn't this owner's", async (pin, value) => {
+    const f = await fixture(true, undefined, { [pin]: value })
+    try {
+      expect(f.create).not.toHaveBeenCalled()
+      await f.message()
+      expect(f.prepared().toolContext.rootHost).toBeUndefined()
+      expect(await f.handlers.onUpdate({ update_id: 11, callback_query: {} })).toBe(true)
+      expect(f.ordinary.transport.handleUpdate).toHaveBeenCalledOnce()
     } finally { await f.app.stop() }
   })
 

@@ -3,7 +3,7 @@ import { createHash } from "node:crypto"
 import { authorityArtifactDigest, canonicalAuthorityJson, verifyAuthorityPayload, type SignedAuthorityPayload } from "../heart/daemon/sanctuary-authority-codec"
 import { validateHostProposalRequest, type FileSanctuaryHostAuthority, type HostProposalRequestV1 } from "../heart/daemon/sanctuary-host-authority"
 import type { SanctuaryTelegramAuthorityProtocolClient, SanctuaryTelegramAuthorityVerification } from "./telegram-authority-transport"
-import type { TelegramAuthorityTransportMetadata, TelegramUpdate } from "./telegram-client"
+import type { TelegramAuthorityTransportMetadata, TelegramUpdate } from "../senses/telegram-client"
 
 type Artifact = SignedAuthorityPayload<Record<string, unknown>>
 export type RootHostCorrelation = Parameters<FileSanctuaryHostAuthority["issuePermit"]>[0]

@@ -25,17 +25,6 @@ const ALLOWED: Record<string, readonly string[]> = {
   "heart/daemon/container-spec-auditor": [
     "heart/butler-agent",
   ],
-  "senses/root-host-approval-port": [
-    "heart/daemon/sanctuary-authority-codec",
-    "heart/daemon/sanctuary-host-authority",
-  ],
-  "senses/root-host-approval-runtime": [
-    "repertoire/tools-sanctuary-host",
-  ],
-  "senses/telegram-authority-transport": [
-    "heart/daemon/sanctuary-authority-codec",
-    "heart/daemon/sanctuary-telegram-authority-gateway",
-  ],
 }
 
 const SRC = path.resolve(process.cwd(), "src")

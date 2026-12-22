@@ -930,7 +930,7 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
   }
   let effectJournal: FileTelegramEffectJournal | undefined
   let approvalRuntime: TelegramApprovalRuntime | undefined
-  let hostApprovals: ProductHostApprovals | undefined
+  let hostApprovals: ProductHostApprovals | null | undefined
   const approvalCoordinatorFactory = (context: { sessionPath: string; baseSessionRevision: string }): import("../heart/core").ApprovalCoordinator => ({
     propose: (request) => {
       if (request.toolCall.type === "function" && request.toolCall.function.name === ownerSession?.hostApprovals.toolName) {
@@ -1148,25 +1148,12 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
       },
     }) : undefined)
     approvalTransport = options.approvalTransport ?? approvalRuntime?.transport
-    const port = authorityTransport?.hostApproval
-    if (ownerSession && port?.pins.expectedBotId === botId
-      && port.pins.expectedOwnerUserId === authorizedUserId && port.pins.expectedOwnerChatId === authorizedChatId) {
-      // The root host sends the approval card when a proposal is registered, so that counts as a send for the message.
-      const notingPort: typeof port = {
-        pins: port.pins,
-        refresh: () => port.refresh(),
-        isHealthy: () => port.isHealthy(),
-        acceptsObservation: (metadata) => port.acceptsObservation(metadata),
-        register: async (proposal) => {
-          noteTurnSpoke()
-          return port.register(proposal)
-        },
-        status: (registration) => port.status(registration),
-        execute: (correlation) => port.execute(correlation),
-        callbackForUpdate: (update) => port.callbackForUpdate(update),
-      }
+    const hostApproval = authorityTransport?.hostApproval
+    if (ownerSession && hostApproval) {
       hostApprovals = ownerSession.hostApprovals.start({
-        agentRoot, port: notingPort, effectBarrier: acceptanceAuditBarrier, approvalCoordinatorFactory,
+        agentRoot, hostApproval, owner: { botId: botId!, userId: authorizedUserId, chatId: authorizedChatId },
+        // The root host sends the approval card when a proposal is registered, so that counts as a send for the message.
+        noteCard: noteTurnSpoke, effectBarrier: acceptanceAuditBarrier, approvalCoordinatorFactory,
         resolveContext: async (binding) => {
           const sessionPath = getSenseSessionPath(options.agentName, configuredOwnerFriendId, "telegram", configuredOwnerSessionKey, agentRoot)
           if (binding.agentRoot !== agentRoot || binding.friendId !== configuredOwnerFriendId
@@ -1184,7 +1171,6 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
             ...toolContext, signin: async () => undefined, agentName: options.agentName, agentRoot,
             currentSession: { friendId: friend.id, channel: "telegram", key: binding.sessionKey, sessionPath },
             context: { friend, channel: getChannelCapabilities("telegram") }, friendStore, relationshipAuthorization,
-            rootHost: { port: notingPort },
           }
         },
         deliver: async (text, approvalId) => {

@@ -14,10 +14,10 @@ import { getSharedMcpManager } from "../repertoire/mcp-manager"
 import { digestJson } from "../repertoire/tool-arguments"
 import { preflightToolCall, selectToolsForChannel } from "../repertoire/tools"
 import type { ToolContext, ToolDefinition } from "../repertoire/tools-base"
-import { authorizeRootHostContext, RootHostAuthorizationError, validateRootHostToolArguments, type RootHostBinding } from "../repertoire/tools-sanctuary-host"
+import { authorizeRootHostContext, butlerRootHost, RootHostAuthorizationError, validateRootHostToolArguments, type RootHostBinding } from "../repertoire/tools-sanctuary-host"
 import type { RootHostApprovalPort, RootHostCorrelation, RootHostRegistration, RootHostStatus } from "./root-host-approval-port"
-import type { TelegramUpdate } from "./telegram-client"
-import { getSenseSessionPath } from "./shared-turn"
+import type { TelegramUpdate } from "../senses/telegram-client"
+import { getSenseSessionPath } from "../senses/shared-turn"
 
 export interface RootHostPendingApprovalV1 {
   schemaVersion: 1
@@ -191,7 +191,7 @@ export function createRootHostApprovalRuntime(options: {
     requireValid(record.binding.agentRoot === options.agentRoot)
     if (!await port.refresh()) throw new Error("Root host authority is unavailable")
     const context = await options.resolveContext(record.binding)
-    requireValid(context.rootHost?.port === port)
+    requireValid(butlerRootHost(context)?.port === port)
     await authorizeRootHostContext(context, record.binding)
     // The Butler is named after its bundle folder, the rule its host tool enforces.
     const owner = { agentName: path.basename(options.agentRoot, ".ouro"), agentRoot: options.agentRoot }
@@ -217,7 +217,7 @@ export function createRootHostApprovalRuntime(options: {
       const live = request.liveToolContext
       const { liveToolContext: _live, ...proposal } = request
       request = structuredClone(proposal)
-      requireValid(live?.rootHost?.port === port && request.toolCall.type === "function" && request.toolCall.function.name === "sanctuary_host_execute")
+      requireValid(live && butlerRootHost(live)?.port === port && request.toolCall.type === "function" && request.toolCall.function.name === "sanctuary_host_execute")
       requireValid(live.currentSession?.sessionPath === context.sessionPath && live.agentRoot === options.agentRoot)
       const binding = await authorizeRootHostContext(live)
       const preflight = await preflightToolCall("sanctuary_host_execute", request.arguments as Record<string, string>, live)
@@ -236,7 +236,7 @@ export function createRootHostApprovalRuntime(options: {
       requireValid(isDeepStrictEqual(request.frozenAssistantMessage.tool_calls![0], request.toolCall))
       const policy = checkDefinition(checkpoint, preflight.definition)
       requireValid(request.policyId === policy.policyId && request.actionClass === policy.actionClass)
-      const observation = live.rootHost.observation!
+      const observation = butlerRootHost(live)!.observation!
       barrier()
       const registration = await port.register({ ...args, ownerObservation: {
         digest: observation.observationDigest, updateId: observation.updateId, userId: observation.userId, chatId: observation.chatId, messageId: observation.messageId!,

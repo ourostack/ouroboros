@@ -6,7 +6,8 @@ import type { ProviderCapability } from "../heart/core"
 import { validateHostProposalRequest, type HostProposalRequestV1 } from "../heart/daemon/sanctuary-host-authority"
 import { loadSessionEnvelopeFile, selectEffectiveSessionEvents } from "../heart/session-events"
 import { getSenseSessionPath } from "../heart/session-path"
-import type { RootHostApprovalPort } from "../senses/root-host-approval-port"
+import type { RootHostApprovalPort } from "../products/root-host-approval-port"
+import type { TelegramAuthorityTransportMetadata } from "../senses/telegram-client"
 import { loadRelationshipCapabilityRegistry } from "./relationship-authorization"
 import { freezeToolValue } from "./tool-arguments"
 import { withCode } from "./tool-error-code"
@@ -37,9 +38,15 @@ const selections = new WeakMap<ToolDefinition, { binding: RootHostBinding; capab
 
 export class RootHostAuthorizationError extends Error {}
 
-/** Core keeps `rootHost.binding` opaque; only this file sets it, always to a RootHostBinding, so reading it back is exact. */
-function boundBinding(ctx: Pick<ToolContext, "rootHost"> | undefined): RootHostBinding | undefined {
-  return ctx?.rootHost?.binding as RootHostBinding | undefined
+/** What the Butler keeps on a turn to reach its root host. Only Butler code sets it, so reading it back is exact. */
+export interface ButlerRootHost {
+  port: RootHostApprovalPort
+  observation?: TelegramAuthorityTransportMetadata
+  binding?: RootHostBinding
+}
+
+export function butlerRootHost(ctx: Pick<ToolContext, "rootHost"> | undefined): ButlerRootHost | undefined {
+  return ctx?.rootHost as ButlerRootHost | undefined
 }
 
 function requireOwner(condition: unknown): asserts condition {
@@ -54,7 +61,7 @@ function ownerFriend(friend: FriendRecord | null | undefined, port: RootHostAppr
 }
 
 function currentCoordinates(ctx: RootHostSelectionContext): RootHostBinding {
-  const root = ctx.rootHost
+  const root = butlerRootHost(ctx)
   const relationship = ctx.relationshipAuthorization
   const actor = relationship?.actor
   const session = ctx.currentSession
@@ -82,7 +89,7 @@ function currentCoordinates(ctx: RootHostSelectionContext): RootHostBinding {
 }
 
 function observationAccepted(ctx: RootHostSelectionContext): boolean {
-  const root = ctx.rootHost!
+  const root = butlerRootHost(ctx)!
   return !!root.observation && root.port.acceptsObservation(root.observation)
     && root.observation.keyId === root.port.pins.expectedKeyId
     && root.observation.publicKeyDigest === root.port.pins.expectedPublicKeyDigest
@@ -90,11 +97,11 @@ function observationAccepted(ctx: RootHostSelectionContext): boolean {
 }
 
 export async function authorizeRootHostContext(ctx: ToolContext, expected?: RootHostBinding): Promise<RootHostBinding> {
-  const previous = boundBinding(ctx)
+  const previous = butlerRootHost(ctx)?.binding
   const provenance = previous && bindings.get(previous)
   if (previous) bindings.delete(previous)
   const coordinates = currentCoordinates(ctx)
-  const root = ctx.rootHost!
+  const root = butlerRootHost(ctx)!
   const port = root.port
   const relationship = ctx.relationshipAuthorization!
   const store = ctx.friendStore
@@ -184,9 +191,9 @@ export function validateRootHostToolArguments(args: Record<string, unknown>, tar
 
 export function selectRootHostTool(ctx?: RootHostSelectionContext, capabilities?: ReadonlySet<ProviderCapability>): ToolDefinition | undefined {
   try {
-    const binding = boundBinding(ctx)
+    const binding = butlerRootHost(ctx)?.binding
     const provenance = binding && bindings.get(binding)
-    if (!ctx || !binding || !provenance || provenance.port !== ctx.rootHost!.port || !capabilities?.has("approval-continuation")
+    if (!ctx || !binding || !provenance || provenance.port !== butlerRootHost(ctx)!.port || !capabilities?.has("approval-continuation")
       || !isDeepStrictEqual(binding, currentCoordinates(ctx)) || (!provenance.recovery && !observationAccepted(ctx))) return undefined
     const selected: ToolDefinition = Object.freeze({ ...rootHostToolDefinition, authorize: (call: ToolContext | undefined, args: Record<string, unknown>) => authorizeRootHostToolInvocation(call, selected, args) })
     selections.set(selected, { binding, capabilities })
@@ -198,8 +205,9 @@ export function selectRootHostTool(ctx?: RootHostSelectionContext, capabilities?
 
 export async function authorizeRootHostToolInvocation(ctx: ToolContext | undefined, definition: ToolDefinition | undefined, args: Record<string, unknown>): Promise<void> {
   const selected = definition && selections.get(definition)
-  requireOwner(ctx && selected && ctx.rootHost?.binding === selected.binding && ctx.toolSelection?.ordinary.includes(definition!))
-  if (!ctx.rootHost.port.isHealthy() && !await ctx.rootHost.port.refresh()) throw new Error(withCode("Sanctuary root host authority is unavailable", "root-host-unavailable"))
+  const root = butlerRootHost(ctx)
+  requireOwner(ctx && selected && root?.binding === selected.binding && ctx.toolSelection?.ordinary.includes(definition!))
+  if (!root.port.isHealthy() && !await root.port.refresh()) throw new Error(withCode("Sanctuary root host authority is unavailable", "root-host-unavailable"))
   requireOwner(selectRootHostTool(ctx, selected.capabilities))
   const provenance = bindings.get(selected.binding)!
   await authorizeRootHostContext(ctx, provenance.recovery ? selected.binding : undefined)

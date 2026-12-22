@@ -4,8 +4,9 @@ import type { PrivilegedProtectiveAction } from "../heart/external-events/router
 import type { ProductHostApprovals, ProductOwnerSession, ProductTelegramGateway, ProductTelegramGatewayInput } from "../heart/product/types"
 import { readMachineRuntimeCredentialConfig, readRuntimeCredentialConfig } from "../heart/runtime-credentials"
 import { emitNervesEvent } from "../nerves/runtime"
-import { authorizeRootHostContext, rootHostToolDefinition } from "../repertoire/tools-sanctuary-host"
-import { createRootHostApprovalRuntime } from "../senses/root-host-approval-runtime"
+import { authorizeRootHostContext, rootHostToolDefinition, type ButlerRootHost } from "../repertoire/tools-sanctuary-host"
+import type { RootHostApprovalPort } from "./root-host-approval-port"
+import { createRootHostApprovalRuntime } from "./root-host-approval-runtime"
 import { openSanctuaryResidentAuthority } from "../senses/sanctuary-authority-resident"
 import { renderSanctuaryGroundedResponse, sanctuaryGroundingDigest, type SanctuaryGroundingToolName } from "../senses/sanctuary-grounding"
 import { createSanctuaryInteractiveControl } from "../senses/sanctuary-interactive-control"
@@ -59,15 +60,34 @@ export const butlerOwnerSession: ProductOwnerSession = {
   groundedReply: (toolName, facts) => renderSanctuaryGroundedResponse(toolName as SanctuaryGroundingToolName, facts),
   hostApprovals: {
     toolName: rootHostToolDefinition.tool.function.name,
-    start: (options): ProductHostApprovals => {
-      const runtime = createRootHostApprovalRuntime(options)
+    start: ({ hostApproval, owner, noteCard, resolveContext, ...options }): ProductHostApprovals | null => {
+      const gateway = hostApproval as RootHostApprovalPort
+      if (gateway.pins.expectedBotId !== owner.botId || gateway.pins.expectedOwnerUserId !== owner.userId || gateway.pins.expectedOwnerChatId !== owner.chatId) return null
+      // The runtime and the tool accept only a turn that holds this very port, so nothing outside this function makes one.
+      const port: RootHostApprovalPort = {
+        pins: gateway.pins,
+        refresh: () => gateway.refresh(),
+        isHealthy: () => gateway.isHealthy(),
+        acceptsObservation: (metadata) => gateway.acceptsObservation(metadata),
+        register: async (proposal) => {
+          noteCard()
+          return gateway.register(proposal)
+        },
+        status: (registration) => gateway.status(registration),
+        execute: (correlation) => gateway.execute(correlation),
+        callbackForUpdate: (update) => gateway.callbackForUpdate(update),
+      }
+      const runtime = createRootHostApprovalRuntime({
+        ...options, port,
+        resolveContext: async (binding) => ({ ...await resolveContext(binding), rootHost: { port } satisfies ButlerRootHost }),
+      })
       return {
         coordinator: runtime.coordinator,
         handleUpdate: (update) => runtime.handleUpdate(update),
         recover: () => runtime.recover(),
         offer: async (context, observation) => {
-          if (!await options.port.refresh()) return
-          context.rootHost = { port: options.port, observation }
+          if (!await port.refresh()) return
+          context.rootHost = { port, observation } satisfies ButlerRootHost
           try { await authorizeRootHostContext(context) }
           catch { delete context.rootHost }
         },

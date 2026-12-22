@@ -1,0 +1,1 @@
+The Butler's code for reaching its host (the root gateway's transport and the host-command approvals) now lives with the Butler's product, and harness core passes it along without knowing what it is. Nothing changes for people who talk to it.
