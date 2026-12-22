@@ -53,6 +53,12 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: 
         }
         data["peers"] = peers;
     }
+    if let Some(sync) = crate::sync::report(daemon.bundle().root(), daemon.clock().now_ms()) {
+        if !sync_line(&sync).ok {
+            data["ok"] = json!(false);
+        }
+        data["sync"] = sync;
+    }
     let status = crate::live_client_for(daemon.bundle().root())
         .and_then(|(_, c)| crate::live_status(&c).ok().or_else(|| c.health().ok()));
     let github: crate::doctor_build::Github = &crate::doctor_build::gh_api;
@@ -211,6 +217,18 @@ fn peers_line(peers: &Value) -> Line {
     )
 }
 
+/// The `sync` line, for an agent whose bundle is pushed to a git remote.
+fn sync_line(sync: &Value) -> Line {
+    let (ok, says, fix) = crate::sync::says(sync);
+    Line {
+        area: "sync".into(),
+        ok,
+        says,
+        actor: fix.is_some().then(|| "agent-runnable".into()),
+        fix,
+    }
+}
+
 fn text(v: &Value) -> String {
     v.as_str().unwrap_or_default().to_string()
 }
@@ -323,6 +341,10 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
 
     if data["peers"].is_object() {
         out.push(peers_line(&data["peers"]));
+    }
+
+    if data["sync"].is_object() {
+        out.push(sync_line(&data["sync"]));
     }
 
     // A send with no receipt is already red on its sense's line; one problem, one red line.

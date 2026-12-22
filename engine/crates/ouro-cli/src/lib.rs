@@ -23,6 +23,7 @@ mod launchd_check;
 mod memory_cli;
 mod serve;
 mod serve_v1;
+mod sync;
 pub mod updater;
 
 use ax::{
@@ -1843,6 +1844,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
                 };
             }
         };
+        let syncing = sync::start(daemon.bundle().root());
         while !server.is_stopped() {
             std::thread::sleep(Duration::from_millis(50));
             let _ = daemon.flush_snapshots_if_due();
@@ -1851,6 +1853,10 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
             srv.stop();
         }
         let _ = daemon.flush_snapshots_now();
+        // First, so its descriptor is gone before a next daemon writes its own: sync may take a
+        // while to finish its step.
+        drop(server);
+        syncing.stop();
         let mut out = OutcomeBuilder::done("up", format!("Daemon for `{agent}` stopped cleanly."));
         out.data = Some(json!({"agent": agent, "stopped": true}));
         return ExecResult::Outcome {

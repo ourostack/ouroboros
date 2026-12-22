@@ -514,7 +514,6 @@ fn keys_the_engine_does_not_read_each_get_a_warning() {
         unread,
         vec![
             "`reflection` in agent.json is not read by this engine and does nothing",
-            "`sync` in agent.json is not read by this engine and does nothing",
             "`context.softCompactionRatio` in agent.json is not read by this engine and does nothing",
         ]
     );
