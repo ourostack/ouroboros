@@ -2730,17 +2730,28 @@ pub fn resolve_agent_bundle(
     })
 }
 
+/// `path` from the root of the file system. One that ends in `..` is followed to the folder it
+/// means, since an agent without a name in `agent.json` is named by its bundle's folder.
+fn absolute(path: &Path) -> PathBuf {
+    let full = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    match full.file_name() {
+        Some(_) => full,
+        None => full.canonicalize().unwrap_or(full),
+    }
+}
+
+/// The bundle a command is about, always as [`absolute`] gives it.
 fn resolve_bundle_dir(
     p: &Parsed,
 ) -> std::result::Result<PathBuf, std::result::Result<Box<OutcomeBuilder>, Usage>> {
     if let Some(bundle) = flag(p, "bundle") {
-        return Ok(PathBuf::from(bundle));
+        return Ok(absolute(Path::new(bundle)));
     }
     if let Some(agent_name) = flag(p, "agent") {
         let agent_home = env_agent_home();
         let user_home = user_home_dir();
         return match resolve_agent_bundle(agent_name, agent_home.as_deref(), user_home.as_deref()) {
-            Ok(path) => Ok(path),
+            Ok(path) => Ok(absolute(&path)),
             Err(AgentResolveError::InvalidName { name, reason }) => Err(Err(Usage {
                 thing: format!("--agent {name}"),
                 problem: reason,
@@ -2816,7 +2827,7 @@ fn resolve_bundle_dir(
             }
         };
     }
-    Ok(PathBuf::from("."))
+    Ok(absolute(Path::new(".")))
 }
 
 fn execute(
