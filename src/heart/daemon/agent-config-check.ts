@@ -4,6 +4,7 @@ import { PROVIDER_CREDENTIALS, type AgentProvider } from "../identity"
 import { emitNervesEvent } from "../../nerves/runtime"
 import type { PingResult, ProviderPingOptions } from "../provider-ping"
 import { getDefaultModelForProvider } from "../provider-models"
+import { withV1LaneKeys } from "../lane-keys"
 import type { ProviderLane } from "../provider-lanes"
 import {
   refreshProviderCredentialPool,
@@ -188,7 +189,7 @@ function readAgentConfigForProviderCheck(
   const privateRuntimeError = validatePrivateRuntimeConfig(agentName, agentJsonPath, parsed)
   if (privateRuntimeError) return { ok: false, result: privateRuntimeError }
 
-  return { ok: true, disabled: false, agentJsonPath, parsed }
+  return { ok: true, disabled: false, agentJsonPath, parsed: withV1LaneKeys(parsed) }
 }
 
 type ProviderSelectionResult =

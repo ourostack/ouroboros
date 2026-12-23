@@ -298,12 +298,6 @@ export const DEFAULT_AGENT_SENSES: AgentSensesConfig = {
 /** What agent.json carries for senses: Workbench is injected at runtime, so bundles need no `workbench` entry. */
 export type PersistedAgentSensesConfig = Omit<AgentSensesConfig, "workbench"> & { workbench?: AgentSenseConfig }
 
-/** Drops the disabled Workbench default before senses are written back to agent.json. */
-export function persistedSenses(senses: AgentSensesConfig): PersistedAgentSensesConfig {
-  const { workbench, ...rest } = senses
-  return workbench.enabled ? { ...rest, workbench } : rest
-}
-
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value)
 }

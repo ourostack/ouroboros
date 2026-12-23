@@ -113,6 +113,16 @@ describe("checkAgentConfig", () => {
     expect(checkAgentConfig("myagent", BUNDLES)).toEqual({ ok: true })
   })
 
+  it("reads the lanes under ouro-v2's names", () => {
+    mockReadFileSync.mockReturnValueOnce(agentJson({
+      humanFacing: undefined, agentFacing: undefined,
+      outward: { provider: "anthropic", model: "claude-opus-4-6" },
+      inner: { provider: "anthropic", model: "claude-opus-4-6" },
+    }))
+
+    expect(checkAgentConfig("myagent", BUNDLES)).toMatchObject({ ok: true })
+  })
+
   it("requires explicit humanFacing and agentFacing provider blocks", () => {
     mockReadFileSync.mockReturnValueOnce(JSON.stringify({ provider: "minimax" }))
 

@@ -1,0 +1,2 @@
+- `ouro connect`, `ouro auth`, `ouro use` and `ouro vault` now work for an agent that runs on `ouro-v2`, including one whose `agent.json` names its lanes `outward` and `inner`. They finish by naming the `ouro-v2` command that loads the change, and leave the older Ouro daemon alone.
+- Changing an agent's provider or model no longer removes senses or sense settings that only `ouro-v2` knows, such as `senses.imessage`, from its `agent.json`.

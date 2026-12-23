@@ -19,6 +19,7 @@ import { resolveMustResolveBeforeHandoff } from "./continuity"
 import { formatBridgeContext } from "../heart/bridges/manager"
 import { getAgentName, getAgentRoot } from "../heart/identity"
 import { readAgentConfigForAgent } from "../heart/auth/auth-flow"
+import { writeAgentConfigFile } from "../heart/lane-keys"
 import { buildActiveWorkFrame } from "../heart/active-work"
 import { decideDelegation } from "../heart/delegation"
 import { listActiveReturnObligationsForRoot, readPendingObligations } from "../arc/obligations"
@@ -456,7 +457,7 @@ async function writeFailoverAgentConfigSwitch(
       model: action.model,
     },
   }
-  fs.writeFileSync(configPath, `${JSON.stringify(nextConfig, null, 2)}\n`, "utf-8")
+  writeAgentConfigFile(configPath, nextConfig)
   return { ok: true }
 }
 

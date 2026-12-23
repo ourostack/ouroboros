@@ -4,8 +4,9 @@ import * as os from "os"
 import * as path from "path"
 import { githubDeviceLogin } from "./github-device-login"
 import { emitNervesEvent } from "../../nerves/runtime"
-import { getAgentBundlesRoot, normalizeSenses, persistedSenses, PROVIDER_CREDENTIALS, type AgentConfig, type AgentProvider, type AgentSensesConfig } from "../identity"
+import { getAgentBundlesRoot, normalizeSenses, PROVIDER_CREDENTIALS, type AgentConfig, type AgentProvider, type AgentSensesConfig } from "../identity"
 import { migrateAgentConfigV1ToV2 } from "../migrate-config"
+import { withV1LaneKeys, writeAgentConfigFile } from "../lane-keys"
 import { resolveModelForProviderSelection } from "../provider-models"
 import { validateAgentDisplayName } from "../../senses/shepherd/agent-presentation"
 import type { Facing } from "@ouro.bot/friends"
@@ -95,6 +96,8 @@ export function readAgentConfigForAgent(
     parsed = readJsonRecord(configPath, "agent config")
   }
 
+  parsed = withV1LaneKeys(parsed)
+
   // Validate v2 required facing fields
   const humanFacing = parsed.humanFacing as Record<string, unknown> | undefined
   const agentFacing = parsed.agentFacing as Record<string, unknown> | undefined
@@ -146,10 +149,9 @@ export function writeAgentProviderSelection(
   const resolved = resolveModelForProviderSelection(provider, previousFacing.model)
   const nextConfig = {
     ...config,
-    senses: persistedSenses(config.senses),
     [facingKey]: { ...previousFacing, provider, model: resolved.model },
   }
-  fs.writeFileSync(configPath, `${JSON.stringify(nextConfig, null, 2)}\n`, "utf8")
+  writeAgentConfigFile(configPath, nextConfig)
   emitNervesEvent({
     component: "daemon",
     event: "daemon.auth_provider_selected",
@@ -201,10 +203,9 @@ export function writeAgentModel(
   const provider = facingBlock.provider
   const nextConfig = {
     ...config,
-    senses: persistedSenses(config.senses),
     [facingKey]: { ...facingBlock, model: modelName },
   }
-  fs.writeFileSync(configPath, `${JSON.stringify(nextConfig, null, 2)}\n`, "utf8")
+  writeAgentConfigFile(configPath, nextConfig)
   emitNervesEvent({
     component: "daemon",
     event: "daemon.config_model_updated",
