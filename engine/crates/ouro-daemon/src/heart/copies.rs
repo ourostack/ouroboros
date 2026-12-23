@@ -222,6 +222,21 @@ impl Peer {
 }
 
 impl State {
+    /// Why this copy can't tell whether the machine `home` is up, when it can't: not hearing it
+    /// says something about this machine, not about that one.
+    fn cant_hear(&self, home: &str, now: u64) -> Option<&'static str> {
+        if now.saturating_sub(self.read_ms) >= SILENT {
+            return Some(NOTES_OUT_OF_REACH);
+        }
+        let mut notes = self.peers.values().map(|p| &p.note);
+        let known = notes.find(|n| is_home(home, &n.machine, &n.name));
+        // A note that can't be read tells its machine's id but not its name.
+        let mut unread = self.unread.iter();
+        unread
+            .any(|(machine, _)| known.is_none_or(|n| n.machine == *machine))
+            .then_some(COPY_UNREADABLE)
+    }
+
     fn heard_within(&self, now: u64, window: u64) -> bool {
         let mut peers = self.peers.values();
         peers.any(|p| now.saturating_sub(p.moved_ms) < window)
@@ -256,8 +271,8 @@ struct State {
     settle_until: u64,
     /// When the vault was last asked for the key, and whether it gave it.
     vault: Option<(u64, bool)>,
-    /// Another copy's recent note can't be read with the key here.
-    unread: bool,
+    /// The other machines whose note can't be read with the key here.
+    unread: Unread,
     /// Since when the notes can't be read.
     blind_since: Option<u64>,
     /// It has been logged that this copy acts all the same.
@@ -587,7 +602,9 @@ impl Copies {
         let ask = {
             let mut state = lock(&self.state);
             let ask = state.vault.is_none_or(|(asked, gave)| {
-                (!gave || state.unread) && now.saturating_sub(asked) >= VAULT_AGAIN
+                let mut unread = state.unread.iter();
+                let unread = unread.any(|(_, at)| now.saturating_sub(*at) < GONE);
+                (!gave || unread) && now.saturating_sub(asked) >= VAULT_AGAIN
             });
             if ask && state.noted_ms == 0 {
                 // Until it knows what the others are on, it starts nothing.
@@ -760,13 +777,17 @@ impl Copies {
             None,
         );
         // Offline, what was last read still says who is around.
-        let (notes, unread) = read_notes(&self.place).unwrap_or_default();
+        let read = read_notes(&self.place);
+        let fetched = fetched.and_then(|_| match read {
+            Some(_) => Ok(()),
+            None => Err("the notes can't be listed".to_string()),
+        });
+        let (notes, mut unread) = read.unwrap_or_default();
         let now = self.clock.now_ms();
         let (mut receipts, mut done) = (Vec::new(), Vec::new());
         let mut state = lock(&self.state);
-        state.unread = unread
-            .iter()
-            .any(|(m, at)| *m != self.place.machine && now.saturating_sub(*at) < GONE);
+        unread.retain(|(m, at)| *m != self.place.machine && now.saturating_sub(*at) < FORGOTTEN);
+        state.unread = unread;
         let known_here = notes.iter().any(|n| n.machine == self.place.machine);
         for note in notes {
             if note.machine == self.place.machine {
@@ -837,7 +858,7 @@ impl Copies {
                 let _ = self.store.complete_turn(&key);
             }
         }
-        fetched.map(|_| ())
+        fetched
     }
 
     /// Gives up the runs of `session` a restart cut off so long ago that the others' notes can't
@@ -980,7 +1001,8 @@ impl Copies {
     }
 
     /// Whether this copy does the work `key` of `chat` now. Work with a `home` is that machine's
-    /// for as long as its note is fresh, and any copy's once it goes quiet.
+    /// for as long as its note is fresh, and any copy's once this one has read the notes and
+    /// seen it go quiet.
     fn turn_of(&self, key: &str, chat: &str, sense: Option<&str>, home: Option<&str>) -> Say {
         if self.done(key) {
             return Say::Done;
@@ -1003,23 +1025,27 @@ impl Copies {
             asked.1 = now;
             asked.0
         };
-        if state.unsure(now) {
+        let own = place_in_line(&self.place.machine, chat);
+        let at_home = |id: &str, name: &str| home.is_some_and(|home| is_home(home, id, name));
+        let home_here = at_home(&self.place.machine, &self.place.name);
+        let away = home.filter(|_| !home_here);
+        if state.unsure(now) || away.is_some_and(|home| state.cant_hear(home, now).is_some()) {
             // Its turn to act is counted from when it can tell.
             state.asked.insert(key.into(), (now, now));
             return Say::Wait;
         }
-        let own = place_in_line(&self.place.machine, chat);
-        let at_home = |id: &str, name: &str| home.is_some_and(|home| is_home(home, id, name));
-        let home_here = at_home(&self.place.machine, &self.place.name);
         let (mut ahead, mut on_it) = (0, false);
         for peer in state.peers.values() {
             let home_there = at_home(&peer.note.machine, &peer.note.name);
+            // Whether work's own machine went quiet shows only in a look at the notes: with the
+            // remote just lost, time passes here and not there.
+            let seen = if home_there { state.read_ms } else { now };
             // One that stopped on purpose may only be starting again, as for an update.
-            let back_soon = home_there && now.saturating_sub(peer.moved_ms) < SILENT;
+            let back_soon = home_there && seen.saturating_sub(peer.moved_ms) < SILENT;
             if !peer.alive(now) && !back_soon {
                 continue;
             }
-            match peer.still(chat, now) {
+            match peer.still(chat, seen) {
                 Some(still) if still < SILENT => on_it = true,
                 // It hangs, so it is no reason to wait.
                 Some(_) => continue,
@@ -1065,7 +1091,7 @@ impl Copies {
     /// copy's to run.
     pub fn tasks_to_leave(&self) -> ouro_arc::Result<Vec<String>> {
         let mut leave = Vec::new();
-        if self.alone() {
+        if self.alone() && lock(&self.state).unread.is_empty() {
             return Ok(leave);
         }
         let now = self.clock.now_ms();
@@ -1099,6 +1125,40 @@ impl Copies {
             !key.starts_with("scheduled:") || on.as_ref() == Some(key) || running.contains(key)
         });
         Ok(leave)
+    }
+
+    /// The due work of other machines that waits because this copy can't hear them, each as
+    /// `{what, title, home, why}` for doctor.
+    pub fn waiting(&self) -> ouro_arc::Result<Vec<Value>> {
+        let now = self.clock.now_ms();
+        let mut due = Vec::new();
+        for task in self.store.list_scheduled_tasks()? {
+            let on = task.enabled && task.status == "active";
+            if on
+                && task.next_run_ms.is_some_and(|at| at <= now)
+                && crate::heart::monitors::of(&self.store, &task.id).is_none()
+            {
+                due.push(("task", task.title, task.machine_id));
+            }
+        }
+        for rec in self.store.list(ouro_arc::KIND_HABITS)? {
+            let home = rec.body["frontmatter"]["machine"].as_str();
+            let next = self.store.habit_due(&rec, now).next_ms;
+            if next.is_some_and(|at| at <= now) {
+                due.push(("habit", rec.id, home.map(str::to_string)));
+            }
+        }
+        let state = lock(&self.state);
+        if state.read_ms == 0 && now < state.settle_until {
+            // It has only just started.
+            return Ok(Vec::new());
+        }
+        let waits = due.into_iter().filter_map(|(what, title, home)| {
+            let home = home.filter(|h| !is_home(h, &self.place.machine, &self.place.name))?;
+            let why = state.cant_hear(&home, now)?;
+            Some(json!({"what": what, "title": title, "home": home, "why": why}))
+        });
+        Ok(waits.collect())
     }
 
     /// Publishes and reads until stopped, then says goodbye.
@@ -1330,6 +1390,8 @@ pub fn home_name<'a>(home: &str, machines: &'a [(String, String)]) -> Option<&'a
 
 /// Another copy's note can't be read with this machine's key.
 pub const COPY_UNREADABLE: &str = "copy_unreadable";
+/// The other copies' notes can't be fetched from the bundle's remote.
+pub const NOTES_OUT_OF_REACH: &str = "notes_out_of_reach";
 /// No other copy can hear this one: it writes no note, or can't (see [`Health::off`]).
 pub const COPY_NOT_HEARD: &str = "copy_not_heard";
 /// Fewer than two copies are alive, so losing one machine leaves the agent dark.
