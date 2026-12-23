@@ -1,0 +1,52 @@
+import * as fs from "fs"
+import * as os from "os"
+import * as path from "path"
+import { afterEach, beforeEach, describe, expect, it } from "vitest"
+import { macUpdates, renderMacUpdates } from "../../../heart/versioning/mac-updates"
+
+describe("what keeps ouro up to date on a Mac", () => {
+  let home: string
+  beforeEach(() => { home = fs.mkdtempSync(path.join(os.tmpdir(), "mac-updates-")) })
+  afterEach(() => { fs.rmSync(home, { recursive: true, force: true }) })
+
+  const bundle = (name: string, agent: string, engine?: string): void => {
+    const root = path.join(home, "AgentBundles", `${name}.ouro`)
+    fs.mkdirSync(root, { recursive: true })
+    fs.writeFileSync(path.join(root, "agent.json"), agent)
+    fs.writeFileSync(path.join(root, "bundle-meta.json"), JSON.stringify(engine ? { engine } : {}))
+  }
+  const v1Job = (): void => {
+    const dir = path.join(home, "Library", "LaunchAgents")
+    fs.mkdirSync(dir, { recursive: true })
+    fs.writeFileSync(path.join(dir, "bot.ouro.updater.plist"), "")
+  }
+
+  it("is ouro-v2's job when every agent runs there and v1's job isn't installed", () => {
+    bundle("slugger", "{}", "rust-v2")
+    bundle("boss", JSON.stringify({ autoUpdate: true }), "rust-v2")
+    expect(macUpdates(home)).toEqual({ by: "ouro-v2" })
+    expect(renderMacUpdates(macUpdates(home))).toContain("on (every agent here runs on ouro-v2")
+    v1Job()
+    expect(macUpdates(home)).toEqual({ by: "updater" })
+    expect(renderMacUpdates(macUpdates(home))).toContain("on (the bot.ouro.updater launchd job")
+  })
+
+  it("is held by one agent with autoUpdate off, whichever job there is", () => {
+    bundle("boss", "{}", "rust-v2")
+    bundle("slugger", JSON.stringify({ autoUpdate: false }), "rust-v2")
+    expect(macUpdates(home)).toEqual({ by: "held", heldBy: "slugger" })
+    v1Job()
+    expect(macUpdates(home)).toEqual({ by: "held", heldBy: "slugger" })
+    expect(renderMacUpdates(macUpdates(home))).toContain("off (`autoUpdate` is off in slugger's agent.json")
+    bundle("slugger", "not json", "rust-v2")
+    expect(macUpdates(home)).toEqual({ by: "held", heldBy: "slugger" })
+  })
+
+  it("is v1's alone on a Mac with a v1 agent, or none", () => {
+    expect(macUpdates(home)).toEqual({ by: "nothing" })
+    bundle("slugger", JSON.stringify({ autoUpdate: false }), "rust-v2")
+    bundle("butler", JSON.stringify({ senses: { teams: { enabled: true } } }))
+    expect(macUpdates(home)).toEqual({ by: "nothing" })
+    expect(renderMacUpdates(macUpdates(home))).toContain("turn on with `ouro self-update`")
+  })
+})

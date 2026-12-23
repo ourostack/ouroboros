@@ -6,6 +6,9 @@
 //! running. Then it restarts each agent the old build ran, checks the new build answers and that
 //! every doctor line that was green still is, and puts the old binaries back when not.
 //!
+//! Before any of that the job keeps v1's `ouro` up to date where nothing else does
+//! ([`crate::ouro_update`]).
+//!
 //! [`line`] is doctor's `update` line: what this install does, and red after a rollback.
 
 use crate::ax::{AxRef, OutcomeBuilder, OutcomeState};
@@ -325,7 +328,9 @@ pub(crate) fn run(host: &dyn Host) -> Done {
         .into_iter()
         .filter(|a| matches!(host.live(a), Live::Up(_)))
         .map(|a| {
-            let before = host.lines(&a).map(|l| green(&l)).unwrap_or_default();
+            let mut before = host.lines(&a).map(|l| green(&l)).unwrap_or_default();
+            // `ouro` is another program: how it does says nothing about this build.
+            before.remove(crate::ouro_update::AREA);
             (a, before)
         })
         .collect();
@@ -771,11 +776,21 @@ fn job(starter: Option<PathBuf>) -> Result<Done, String> {
     };
     // launchd names the job a process runs in XPC_SERVICE_NAME.
     if std::env::var("XPC_SERVICE_NAME").is_ok_and(|job| job == launchd::UPDATE_JOB) {
+        let log = |text: &str| {
+            let now = ouro_arc::format_iso8601_utc(SystemClock.now_ms());
+            let mut stdout = std::io::stdout();
+            let _ = writeln!(stdout, "{now} {text}");
+            let _ = stdout.flush();
+        };
+        // First, since it needs no lull and the run below may wait an hour for one.
+        if let Some(home) = crate::user_home_dir()
+            && let Some(did) =
+                crate::ouro_update::run(&home, &mac.agents(), &launchd::system, mac.now_ms())
+        {
+            log(&format!("ouro: {did}"));
+        }
         let done = run(&mac);
-        let now = ouro_arc::format_iso8601_utc(SystemClock.now_ms());
-        let mut stdout = std::io::stdout();
-        let _ = writeln!(stdout, "{now} {}", said(&done).0);
-        let _ = stdout.flush();
+        log(&said(&done).0);
         // Ends this process, which is why everything is said first.
         let _ = launchd::system("launchctl", &["remove", launchd::UPDATE_JOB]);
         return Ok(done);

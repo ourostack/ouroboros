@@ -7280,6 +7280,12 @@ async function executeSelfUpdate(command: SelfUpdateCliCommand, deps: OuroCliDep
   if (!deps.runSelfUpdate) {
     return returnCliFailure(deps, "self-update is not available in this runtime")
   }
+  const held = command.unattended ? deps.readMacUpdates?.() : null
+  if (held?.by === "held") {
+    const message = `self-update: held: \`autoUpdate\` is off for ${held.heldBy}; \`ouro self-update\` updates by hand`
+    deps.writeStdout(message)
+    return message
+  }
   const result = await deps.runSelfUpdate()
   const lines = [`self-update: ${result.outcome}: ${result.summary}`]
   // Install or refresh the hourly updater after the pass so its first run
@@ -7289,6 +7295,7 @@ async function executeSelfUpdate(command: SelfUpdateCliCommand, deps: OuroCliDep
       const agent = deps.ensureUpdaterAgent()
       if (agent === "installed") lines.push("unattended updater: installed (runs hourly and at login)")
       else if (agent === "written-reload-pending") lines.push("unattended updater: refreshed; reloads on the next interactive run")
+      else if (agent === "left-to-ouro-v2") lines.push("unattended updater: ouro-v2's hourly update job updates `ouro` here, so none of its own was installed")
       else if (agent === null && !command.unattended) lines.push("unattended updater: not available on this platform")
     } catch (error) {
       lines.push(`unattended updater: could not install: ${error instanceof Error ? error.message : /* v8 ignore next -- defensive: non-Error catch branch @preserve */ String(error)}`)
@@ -7327,6 +7334,13 @@ async function executeHostSelfUpdate(
         ...(current?.keepVersions !== undefined ? { keepVersions: current.keepVersions } : {}),
       }
     host.write(next)
+  }
+  const macUpdates = command.kind === "self-update.status" ? deps.readMacUpdates?.() ?? null : null
+  if (macUpdates) {
+    const { renderMacUpdates } = await import("../versioning/mac-updates")
+    const message = renderMacUpdates(macUpdates)
+    deps.writeStdout(message)
+    return message
   }
   const lines = [renderHostSelfUpdateConfig(command.kind === "self-update.status" ? current : host.read())]
   if (process.platform === "darwin") lines.push("(on macOS the launchd updater runs updates; this setting is for hosts without it)")

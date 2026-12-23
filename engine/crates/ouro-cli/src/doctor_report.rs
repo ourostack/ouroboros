@@ -60,6 +60,14 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, probe: bool) -> Value {
         data["ok"] = json!(false);
     }
     data["auto_update"] = update.to_json();
+    if let Some(ouro) = crate::user_home_dir()
+        .and_then(|home| crate::ouro_update::line(&home, &ouro_daemon::heart::launchd::system))
+    {
+        if !ouro.ok {
+            data["ok"] = json!(false);
+        }
+        data["auto_update_ouro"] = ouro.to_json();
+    }
     let held = status.as_ref().map(|s| &s["credentials_held"]);
     let over_ssh = std::env::var_os("SSH_CONNECTION").is_some();
     let unoffered: Vec<_> = daemon
@@ -1648,16 +1656,22 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
             ..Line::default()
         });
     }
-    let update = &data["auto_update"];
-    if update.is_object() {
-        out.push(Line {
-            area: "update".into(),
-            ok: update["ok"] != json!(false),
-            says: text(&update["says"]),
-            fix: update["fix"].as_str().map(str::to_string),
-            actor: update["actor"].as_str().map(str::to_string),
-            ..Line::default()
-        });
+    for (area, key) in [
+        ("update", "auto_update"),
+        (crate::ouro_update::AREA, "auto_update_ouro"),
+    ] {
+        let update = &data[key];
+        if update.is_object() {
+            out.push(Line {
+                area: area.into(),
+                ok: update["ok"] != json!(false),
+                says: text(&update["says"]),
+                fix: update["fix"].as_str().map(str::to_string),
+                actor: update["actor"].as_str().map(str::to_string),
+                problem: update["problem"].as_str().map(str::to_string),
+                ..Line::default()
+            });
+        }
     }
     out
 }
