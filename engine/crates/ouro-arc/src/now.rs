@@ -108,7 +108,7 @@ WITH moments AS (
          json_extract(payload, '$.params.conversation_id'),
          json_extract(payload, '$.params.thread_id'),
          json_extract(payload, '$.params.sender_external_id'),
-         coalesce((SELECT group_concat(json_extract(b.value, '$.text'), ' ')
+         coalesce((SELECT group_concat(json_extract(b.value, '$.text'), char(10))
                    FROM json_each(payload, '$.params.content_blocks') b
                    WHERE json_extract(b.value, '$.kind') = 'text'),
                   json_extract(payload, '$.message')),
@@ -122,7 +122,7 @@ WITH moments AS (
   FROM moments
 ), spanned AS (
   SELECT kind, key, message_id, session, sender,
-         coalesce(nullif(trim(text), ''), '[' || files || ' attached]') AS said, at
+         iif(trim(text) <> '', text, '[' || files || ' attached]') AS said, at
   FROM placed
   WHERE session IS NOT NULL AND (?1 IS NULL OR session = ?1)
     AND (nullif(trim(text), '') IS NOT NULL OR files > 0)
