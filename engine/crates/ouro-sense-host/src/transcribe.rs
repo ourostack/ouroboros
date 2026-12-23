@@ -52,17 +52,9 @@ impl Transcriber for Unavailable {
 /// Model files, best first: large-v3-turbo hears far better and knows many languages.
 const MODELS: [&str; 2] = ["ggml-large-v3-turbo-q5_0.bin", "ggml-base.en.bin"];
 
-/// Where tools are looked for besides `PATH`, which a launchd job may not carry.
-const TOOL_DIRS: [&str; 3] = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"];
-
-/// `PATH`'s folders, then [`TOOL_DIRS`].
+/// The folders tools are looked for in.
 pub(crate) fn tool_dirs() -> Vec<PathBuf> {
-    std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
-        .unwrap_or_default()
-        .into_iter()
-        .chain(TOOL_DIRS.iter().map(PathBuf::from))
-        .collect()
+    std::env::split_paths(&ouro_core::exec::tool_path()).collect()
 }
 
 #[derive(Debug, Clone)]

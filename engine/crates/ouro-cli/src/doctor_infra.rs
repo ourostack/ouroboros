@@ -88,6 +88,7 @@ fn newest_run(spec: &str) -> Result<String, String> {
         .rsplit_once('/')
         .ok_or_else(|| format!("`{spec}` isn't owner/repo/workflow.yml"))?;
     let out = Command::new("gh")
+        .env("PATH", ouro_core::exec::tool_path())
         .args(["run", "list", "--repo", repo, "--workflow", workflow])
         .args(["--branch", "main", "--status", "completed", "--limit", "1"])
         .args(["--json", "conclusion,createdAt,url"])

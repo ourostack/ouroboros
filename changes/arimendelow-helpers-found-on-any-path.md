@@ -1,0 +1,1 @@
+- `ouro-v2 doctor` finds `ouro`, Node, `gh` and `housesitter` whatever `PATH` it was started with, so a check over ssh no longer says it couldn't read an agent's vault when the vault is fine. If Node really is missing, the custody line says so.

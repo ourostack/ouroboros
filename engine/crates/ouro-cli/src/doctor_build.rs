@@ -10,20 +10,20 @@ pub(crate) type Github<'a> = &'a dyn Fn(&str, &str) -> Result<String, String>;
 
 const REPO: &str = crate::updater::DEFAULT_REPO;
 
-/// Runs `gh api`; tries `PATH` first, then Homebrew's places, since an ssh or launchd run may not
-/// have Homebrew on its `PATH`.
+/// Runs `gh api`.
 pub(crate) fn gh_api(path: &str, jq: &str) -> Result<String, String> {
-    let mut missing = String::new();
-    for gh in ["gh", "/opt/homebrew/bin/gh", "/usr/local/bin/gh"] {
-        match Command::new(gh).args(["api", path, "--jq", jq]).output() {
-            Ok(o) if o.status.success() => {
-                return Ok(String::from_utf8_lossy(&o.stdout).trim().to_string());
-            }
-            Ok(o) => return Err(String::from_utf8_lossy(&o.stderr).trim().to_string()),
-            Err(e) => missing = e.to_string(),
-        }
-    }
-    Err(format!("couldn't run `gh`: {missing}"))
+    let out = Command::new("gh")
+        .env("PATH", ouro_core::exec::tool_path())
+        .args(["api", path, "--jq", jq])
+        .output()
+        .map_err(|e| format!("couldn't run `gh`: {e}"))?;
+    let said = if out.status.success() {
+        Ok(out.stdout)
+    } else {
+        Err(out.stderr)
+    };
+    let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).trim().to_string();
+    said.map(text).map_err(text)
 }
 
 /// Each running binary and its commit: this `ouro-v2`, the daemon (from its `/v1/health`) and

@@ -18,7 +18,7 @@
 //! back: it reads no value.
 
 use ouro_daemon::Daemon;
-use ouro_daemon::credentials::{CredentialManager, output_by};
+use ouro_daemon::credentials::{CredentialError, CredentialManager, no_node, output_by};
 use ouro_mind::{Bundle, Diagnostic, LaneName, RepairActor, Severity};
 use std::collections::BTreeSet;
 use std::io::ErrorKind;
@@ -193,11 +193,17 @@ fn check_with_readable(
                             format!("save `{p}` to this agent's vault on a supported host")
                         },
                     ),
-                    Err(_) => (
+                    Err(e) => (
                         UNKNOWN,
-                        format!(
-                            "v2 couldn't read the agent's vault, so whether it holds the `{p}` credential is unknown"
-                        ),
+                        match e {
+                            // The reader's own words, which repeat nothing `ouro` printed.
+                            CredentialError::Backend { detail, .. } if !creds.vault_connected() => format!(
+                                "whether the agent's vault holds the `{p}` credential is unknown: {detail}"
+                            ),
+                            _ => format!(
+                                "v2 couldn't read the agent's vault, so whether it holds the `{p}` credential is unknown"
+                            ),
+                        },
                         RepairActor::AgentRunnable,
                         match &known {
                             Ok(name) if !creds.vault_connected() && cfg!(windows) => format!(
@@ -299,6 +305,9 @@ fn item_status(
         Err(_) => return Err(format!("{asked} couldn't start")),
     };
     if !out.status.success() {
+        if let Some(why) = no_node(&out.stderr) {
+            return Err(why.into());
+        }
         return Err(match out.status.code() {
             Some(code) => format!("{asked} refused or failed (exit code {code})"),
             None => format!("{asked} was stopped"),
@@ -551,7 +560,9 @@ mod tests {
         let bundle = vaulted(dir.path());
         let reader = creds().with_provider_vault(Arc::new(|| Err("fixture refusal".into())));
         let (findings, readable) = check_with_readable(&bundle, &reader, keeper(), not_asked);
-        assert_eq!(one(findings).code, UNKNOWN);
+        let found = one(findings);
+        assert_eq!(found.code, UNKNOWN);
+        assert!(found.message.ends_with("is unknown: fixture refusal"));
         assert!(readable.is_empty());
     }
 

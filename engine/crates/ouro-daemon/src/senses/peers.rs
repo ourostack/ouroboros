@@ -272,16 +272,9 @@ pub fn has_kvm(housesitter: &Path, host: &str, wait: Duration) -> bool {
     }
 }
 
-/// [`has_kvm`] by this machine's `housesitter`: where its deploy puts it, since the scheduled
-/// doctor's `PATH` lacks `~/.local/bin`, or else on `PATH`.
+/// [`has_kvm`] by this machine's `housesitter`.
 pub fn kvm_here(host: &str) -> bool {
-    let deployed = std::env::home_dir().map(|h| h.join(".local/bin/housesitter"));
-    let bin = deployed.filter(|p| p.exists());
-    has_kvm(
-        &bin.unwrap_or_else(|| "housesitter".into()),
-        host,
-        PROBE_TIMEOUT,
-    )
+    has_kvm(Path::new("housesitter"), host, PROBE_TIMEOUT)
 }
 
 /// How to bring back an agent on `host`, for the wake and doctor alike. `tailnet` is what the

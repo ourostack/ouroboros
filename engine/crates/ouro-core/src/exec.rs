@@ -12,6 +12,27 @@ use std::time::{Duration, Instant};
 /// still be working, so `scheduler.detachedTurnIdleMinutes` starts above it.
 pub const MAX_SHELL_TIMEOUT_MS: u64 = 600_000;
 
+/// `PATH`, then the folders this computer's tools go in, which the `PATH` of an ssh or launchd run
+/// can lack. A helper started with it is found the same way whoever started `ouro-v2`.
+pub fn tool_path() -> std::ffi::OsString {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    if cfg!(windows) {
+        return path;
+    }
+    let mut dirs: Vec<_> = std::env::split_paths(&path).collect();
+    dirs.extend(std::env::home_dir().map(|home| home.join(".local/bin")));
+    dirs.extend(
+        [
+            "/opt/homebrew/bin",
+            "/opt/homebrew/opt/node@22/bin",
+            "/usr/local/bin",
+            "/usr/bin",
+        ]
+        .map(Into::into),
+    );
+    std::env::join_paths(dirs).unwrap_or(path)
+}
+
 /// One piece of guidance for a running turn.
 #[derive(Debug)]
 struct Guidance {

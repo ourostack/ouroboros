@@ -188,8 +188,8 @@ impl KeychainBackend for MemoryKeychain {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct OsKeychain;
 
-/// Runs `cmd`, stopping it and all it started at `deadline` (`TimedOut`). With a deadline its
-/// stdin and stderr are null, so only what it prints to stdout comes back.
+/// Runs `cmd`, found on [`ouro_core::exec::tool_path`], stopping it and all it started at
+/// `deadline` (`TimedOut`).
 pub fn output_by(
     cmd: &mut Command,
     deadline: Option<Instant>,
@@ -219,6 +219,7 @@ pub(crate) fn output_fed_until(
     if stop() {
         return Err(ErrorKind::TimedOut.into());
     }
+    cmd.env("PATH", ouro_core::exec::tool_path());
     ouro_core::hooks::own_process_group(cmd);
     let mut child = cmd
         .stdin(if input.is_some() {
@@ -397,15 +398,11 @@ fn save_with_ouro(cmd: &mut Command, secret: &str, deadline: Instant) -> Result<
     if out.status.success() {
         return Ok(());
     }
-    Err(match said_code(&out.stderr).as_deref() {
-        Some("unknown-door") | Some("usage") => {
-            "the installed `ouro` can't save v2's credential to the vault yet; update it with `ouro up`".into()
-        }
-        Some(code) => {
-            format!("`ouro vault provider-credential --save-from` could not save it ({code})")
-        }
-        None => "`ouro vault provider-credential --save-from` could not save it".into(),
-    })
+    Err(refusal(
+        &out.stderr,
+        "`ouro vault provider-credential --save-from`",
+        "save v2's credential to the vault",
+    ))
 }
 
 /// The `code:` line `ouro` wrote to stderr, and nothing else it said.
@@ -414,6 +411,30 @@ fn said_code(stderr: &[u8]) -> Option<String> {
     String::from_utf8_lossy(stderr)
         .lines()
         .find_map(|line| line.trim().strip_prefix("code: ").map(str::to_owned))
+}
+
+/// What to say when `ouro` couldn't start for want of Node, which its launcher says on stderr.
+pub fn no_node(stderr: &[u8]) -> Option<&'static str> {
+    stderr
+        .starts_with(b"ouro needs Node ")
+        .then_some("`ouro` can't start: it needs Node 22 or newer, and none was found")
+}
+
+/// Why `asked` could not do `what`.
+#[cfg(unix)]
+fn refusal(stderr: &[u8], asked: &str, what: &str) -> String {
+    if let Some(why) = no_node(stderr) {
+        return why.into();
+    }
+    match said_code(stderr).as_deref() {
+        // An `ouro` from before this command. `self-update` leaves a stopped v1 daemon stopped;
+        // `ouro up` would start it.
+        Some("unknown-door" | "usage") => {
+            format!("the installed `ouro` is too old to {what}; update it with `ouro self-update`")
+        }
+        Some(code) => format!("{asked} could not {what} ({code})"),
+        None => format!("{asked} could not {what}"),
+    }
 }
 
 /// Runs `ouro vault provider-credential` and reads the Copilot credential it prints to the pipe.
@@ -435,19 +456,14 @@ fn read_with_ouro(cmd: &mut Command, deadline: Instant) -> ProviderVaultRead {
             .map_err(|_| "the vault holds an invalid Copilot credential")?;
         return Ok(Some(Zeroizing::new(raw.into())));
     }
-    match said_code(&out.stderr).as_deref() {
-        Some("provider-item-missing") => Ok(None),
-        // An `ouro` from before this command. `self-update` leaves a stopped v1 daemon stopped;
-        // `ouro up` would start it.
-        Some("unknown-door" | "usage") => Err(
-            "the installed `ouro` can't hand v2 the vault's credential yet; update it with `ouro self-update`"
-                .into(),
-        ),
-        Some(code) => Err(format!(
-            "`ouro vault provider-credential` could not read this agent's vault ({code})"
-        )),
-        None => Err("`ouro vault provider-credential` could not read this agent's vault".into()),
+    if said_code(&out.stderr).as_deref() == Some("provider-item-missing") {
+        return Ok(None);
     }
+    Err(refusal(
+        &out.stderr,
+        "`ouro vault provider-credential`",
+        "read this agent's vault",
+    ))
 }
 
 #[cfg(all(test, unix))]
@@ -477,7 +493,7 @@ fn ouro_saves_what_it_is_fed_or_says_why_it_could_not() {
     assert!(
         save("echo 'code: unknown-door' >&2; exit 1")
             .unwrap_err()
-            .contains("ouro up")
+            .contains("ouro self-update")
     );
     assert!(save("exit 1").unwrap_err().contains("could not save"));
 }
@@ -517,6 +533,12 @@ fn ouro_hands_on_the_vaults_copilot_credential_or_why_it_could_not() {
         let said = read(&format!("echo '{old}' >&2; exit 1")).unwrap_err();
         assert!(said.contains("update it with `ouro self-update`"), "{said}");
     }
+    // Its launcher's words on a machine with no Node.
+    assert_eq!(
+        read("echo 'ouro needs Node 22 or newer, but found: no node on PATH.' >&2; exit 1")
+            .unwrap_err(),
+        "`ouro` can't start: it needs Node 22 or newer, and none was found"
+    );
     assert!(read("exit 1").unwrap_err().contains("could not read"));
     assert!(
         read(r#"printf '{"other":1}'"#)
