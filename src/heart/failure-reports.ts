@@ -35,7 +35,7 @@ import { hasRelationshipRole } from "./product/active"
 export type FailureSeverity = "low" | "medium" | "high"
 
 export interface FailureReportInput {
-  ariWords: string
+  ownerWords: string
   tried: string
   error: string
   failedTool?: string
@@ -61,7 +61,7 @@ export interface FailureReportRecord {
   lastSeenAt: string
   occurrences: number
   severity: FailureSeverity
-  ariWords: string
+  ownerWords: string
   tried: string
   error: string
   failedTool: string | null
@@ -128,7 +128,8 @@ export function failureFingerprint(failedTool: string | undefined, error: string
 export function readFailureReport(agentRoot: string, id: string): FailureReportRecord | null {
   if (!REPORT_ID.test(id)) return null
   try {
-    return JSON.parse(fs.readFileSync(reportFile(agentRoot, id), "utf8")) as FailureReportRecord
+    const { ariWords, ...record } = JSON.parse(fs.readFileSync(reportFile(agentRoot, id), "utf8")) as FailureReportRecord & { ariWords?: string }
+    return ariWords === undefined ? record : { ...record, ownerWords: ariWords }
   } catch {
     return null
   }
@@ -138,7 +139,9 @@ function writeReport(agentRoot: string, record: FailureReportRecord): void {
   fs.mkdirSync(reportsDir(agentRoot), { recursive: true })
   const file = reportFile(agentRoot, record.id)
   const tmp = `${file}.${process.pid}.tmp`
-  fs.writeFileSync(tmp, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 })
+  // `ariWords` is this field's name in releases up to 0.1.0-alpha.2677. An upgrade can be rolled back to one of them, and it
+  // can't list a report without it, so both are written until every rollback target knows `ownerWords`.
+  fs.writeFileSync(tmp, `${JSON.stringify({ ...record, ariWords: record.ownerWords }, null, 2)}\n`, { mode: 0o600 })
   fs.renameSync(tmp, file)
 }
 
@@ -155,11 +158,11 @@ export function listFailureReports(agentRoot: string): FailureReportRecord[] {
   })
 }
 
-export function reportBody(record: Pick<FailureReportRecord, "shortId" | "severity" | "ariWords" | "tried" | "error" | "failedTool" | "origin">): string {
+export function reportBody(record: Pick<FailureReportRecord, "shortId" | "severity" | "ownerWords" | "tried" | "error" | "failedTool" | "origin">): string {
   const { origin } = record
   return [
     `Failure report ${record.shortId} (${record.severity})${origin.ownerOrigin ? "" : " - UNTRUSTED ORIGIN: not the owner's session"}`,
-    origin.ownerOrigin ? `The owner asked: ${record.ariWords}` : `A session with ${origin.friendName ?? "an unknown friend"} (${origin.trustLevel ?? "unknown trust"}) reported: ${record.ariWords}`,
+    origin.ownerOrigin ? `The owner asked: ${record.ownerWords}` : `A session with ${origin.friendName ?? "an unknown friend"} (${origin.trustLevel ?? "unknown trust"}) reported: ${record.ownerWords}`,
     `I tried: ${record.tried}`,
     `${record.failedTool ? `${record.failedTool} failed` : "I gave up"}: ${record.error}`,
     `Conversation: ${origin.channel ?? "unknown"}/${origin.key ?? "unknown"}`,
@@ -215,10 +218,10 @@ function isRealReport(agentRoot: string, record: FailureReportRecord): boolean {
 }
 
 export async function fileFailureReport(agentRoot: string, store: FriendStore, input: FailureReportInput, now: number = Date.now()): Promise<FileReportResult> {
-  const ariWords = cap(input.ariWords)
+  const ownerWords = cap(input.ownerWords)
   const tried = cap(input.tried)
   const error = cap(input.error)
-  if (!ariWords || !tried || !error) return { ok: false, reason: "invalid", detail: "ari_words, tried and error are all required" }
+  if (!ownerWords || !tried || !error) return { ok: false, reason: "invalid", detail: "owner_words, tried and error are all required" }
   const failedTool = input.failedTool?.trim() ? input.failedTool.trim().slice(0, 120) : null
   const fingerprint = failureFingerprint(failedTool ?? undefined, error)
   const origin = await resolveOrigin(store, input.origin)
@@ -255,7 +258,7 @@ export async function fileFailureReport(agentRoot: string, store: FriendStore, i
     const id = randomUUID()
     const record: FailureReportRecord = {
       id, shortId: id.slice(0, 8), fingerprint, createdAt: new Date(now).toISOString(), lastSeenAt: new Date(now).toISOString(), occurrences: 1,
-      severity: input.severity, ariWords, tried, error, failedTool, origin, replay,
+      severity: input.severity, ownerWords, tried, error, failedTool, origin, replay,
       recipients: holders.map(holder => holder.id), outboxEntries: {}, status: "open",
     }
     writeReport(agentRoot, record)
@@ -295,7 +298,7 @@ async function enqueueReport(agentRoot: string, record: FailureReportRecord, hol
       kind: "failure_report", body, durable: true,
       meta: {
         reportId: record.id, shortId: record.shortId, severity: record.severity, failedTool: record.failedTool, fingerprint: record.fingerprint,
-        ariWords: record.ariWords, conversation: { channel: record.origin.channel, key: record.origin.key }, origin: record.origin,
+        ownerWords: record.ownerWords, conversation: { channel: record.origin.channel, key: record.origin.key }, origin: record.origin,
         filedAt: record.createdAt, late,
       },
     }, now)
@@ -433,7 +436,7 @@ function resolveLocked(agentRoot: string, input: { id: string; version: string; 
 export function fixLiveNoticeText(records: FailureReportRecord[]): string {
   const byNote = new Map<string, Set<string>>()
   for (const record of records) {
-    const asked = record.origin.ownerOrigin ? `you asked: ${record.ariWords}` : `for ${record.origin.friendName ?? "a connected friend"}`
+    const asked = record.origin.ownerOrigin ? `you asked: ${record.ownerWords}` : `for ${record.origin.friendName ?? "a connected friend"}`
     byNote.set(record.resolution!.note, (byNote.get(record.resolution!.note) ?? new Set()).add(asked))
   }
   const lines = [...byNote].map(([note, asked]) => `${note} (${[...asked].sort().join("; ")})`)

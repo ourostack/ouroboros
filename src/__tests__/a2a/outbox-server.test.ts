@@ -61,7 +61,7 @@ describe("outbox/list and outbox/ack over the sealed wire", () => {
     await server!.close()
     server = null
     setEscalationGrant(agentRoot, peers.claude!.id, { grant: false, source: "test" })
-    const result = await fileFailureReport(agentRoot, store, { ariWords: "track a task", tried: "read history", error: "history incomplete", severity: "medium", origin: { friendId: peers.ari!.id, channel: "telegram", key: "k" } })
+    const result = await fileFailureReport(agentRoot, store, { ownerWords: "track a task", tried: "read history", error: "history incomplete", severity: "medium", origin: { friendId: peers.ari!.id, channel: "telegram", key: "k" } })
     expect(result).toMatchObject({ ok: false, saved: true })
     setEscalationGrant(agentRoot, peers.claude!.id, { grant: true, source: "test", did: peers.claude!.client.did })
     server = await startA2AServer({ agentName: tmp!.agentName, agentRoot, port: 0, identity: asSelf(), turnRunner: async () => ({ response: "chat" }) })
@@ -130,7 +130,7 @@ describe("outbox/list and outbox/ack over the sealed wire", () => {
 describe("report/resolve and the fix confirmation", () => {
   async function filed(escalation: NonNullable<Parameters<typeof startA2AServer>[0]["escalation"]>) {
     const ctx = await setup({ escalation })
-    const result = await fileFailureReport(ctx.agentRoot, ctx.store, { ariWords: "dim the lights", tried: "looked for a lights tool", error: "no lights tool", severity: "medium", origin: { friendId: ctx.peers.ari!.id, channel: "telegram", key: "k" } })
+    const result = await fileFailureReport(ctx.agentRoot, ctx.store, { ownerWords: "dim the lights", tried: "looked for a lights tool", error: "no lights tool", severity: "medium", origin: { friendId: ctx.peers.ari!.id, channel: "telegram", key: "k" } })
     if (!result.ok) throw new Error("setup failed")
     return { ...ctx, id: result.id }
   }

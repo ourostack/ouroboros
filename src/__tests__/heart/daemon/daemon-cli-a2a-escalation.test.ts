@@ -197,7 +197,7 @@ describe("outbox CLI execution against a live server", () => {
     expect(JSON.parse(await runOuroCli(["a2a", "outbox", "ack", "--to", cardUrl, "--ids", entry.id, "--identity-file", identityFile, "--json"], d))).toEqual({ acked: [entry.id], unknown: [] })
     const { setEscalationGrant } = await import("../../../a2a/escalation-grants")
     setEscalationGrant(agentRoot, peer.id, { grant: true, source: "test", did: client.did })
-    const filed = await fileFailureReport(agentRoot, store, { ariWords: "a", tried: "b", error: "c", severity: "low", origin: { friendId: null, channel: null, key: null } })
+    const filed = await fileFailureReport(agentRoot, store, { ownerWords: "a", tried: "b", error: "c", severity: "low", origin: { friendId: null, channel: null, key: null } })
     if (!filed.ok) throw new Error("setup failed")
     expect(JSON.parse(await runOuroCli(["a2a", "outbox", "resolve", "--to", cardUrl, "--report", filed.id, "--version", "0.1.0-alpha.9", "--note", "Fixed.", "--identity-file", identityFile, "--json"], d))).toEqual({ id: filed.id, status: "resolved" })
     expect(written.length).toBeGreaterThan(0)

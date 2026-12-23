@@ -92,7 +92,7 @@ describe("outbox command handling", () => {
     await store.put("claude", holder)
     await store.put("ari", friend("ari"))
     setEscalationGrant(agentRoot, "claude", { grant: true, source: "test", did: key.did })
-    const filed = await fileFailureReport(agentRoot, store, { ariWords: "a", tried: "b", error: "c", severity: "low", origin: { friendId: "ari", channel: "telegram", key: "k" } })
+    const filed = await fileFailureReport(agentRoot, store, { ownerWords: "a", tried: "b", error: "c", severity: "low", origin: { friendId: "ari", channel: "telegram", key: "k" } })
     if (!filed.ok) throw new Error("setup failed")
     const claim = { reportId: filed.id, version: "0.1.0-alpha.9", note: "Fixed." }
     const params = { id: filed.id, version: claim.version, note: claim.note, ...await signedResolution(key, claim) }

@@ -1,0 +1,1 @@
+A failure report's field for what the owner asked is now `owner_words` instead of `ari_words`, whoever the owner is. Older reports still read as before. The Butler's own files no longer name his first household.

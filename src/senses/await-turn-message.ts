@@ -64,7 +64,7 @@ export function buildAwaitTurnMessage(options: AwaitTurnMessageOptions): string 
   const ask = options.ownerAsk ?? null
   lines.push(ask ? `owner asked: ${ask.at}${ask.question ? ` ("${ask.question}")` : ""}` : "owner asked: never")
   if (!ask && options.lastObservation && WAITING_ON_OWNER.test(options.lastObservation)) {
-    lines.push("my owner has not been asked about this await, so \"awaiting a decision\" is not true. if the download is confirmed stalled, or media_queue marks it owner_decision_needed, ask now with verdict 'ask_owner', unless family or a family-trust agent such as Slugger already said to clear it: then that is the decision, so clear it with media_blocklist_stalled and go_ahead.")
+    lines.push("my owner has not been asked about this await, so \"awaiting a decision\" is not true. if the download is confirmed stalled, or media_queue marks it owner_decision_needed, ask now with verdict 'ask_owner', unless family or a family-trust agent already said to clear it: then that is the decision, so clear it with media_blocklist_stalled and go_ahead.")
   }
 
   if (options.checkpoint) {

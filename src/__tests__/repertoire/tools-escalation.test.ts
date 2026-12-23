@@ -23,13 +23,13 @@ async function withPeer() {
 describe("report_failure tool", () => {
   it("has a card, and its refusal without a runtime ends with the code the card names", async () => {
     expect(reportFailureToolDefinition.ax).toMatchObject({ id: "tool:report_failure", group: "turn-escalation", effect: "write" })
-    expect(await run({ ari_words: "a", tried: "b", error: "c" })).toBe("report_failure is unavailable: no agent runtime. (code: no-agent-runtime)")
+    expect(await run({ owner_words: "a", tried: "b", error: "c" })).toBe("report_failure is unavailable: no agent runtime. (code: no-agent-runtime)")
   })
 
   it("is shaped for the model: three required fields and a severity enum", () => {
     const fn = reportFailureToolDefinition.tool.function
     expect(fn.name).toBe("report_failure")
-    expect(fn.parameters).toMatchObject({ required: ["ari_words", "tried", "error"], additionalProperties: false })
+    expect(fn.parameters).toMatchObject({ required: ["owner_words", "tried", "error"], additionalProperties: false })
     expect((fn.parameters as { properties: { severity: { enum: string[] } } }).properties.severity.enum).toEqual(["low", "medium", "high"])
   })
 
@@ -46,26 +46,26 @@ describe("report_failure tool", () => {
   it("files into the escalation holder's outbox, taking the session from the runtime and defaulting severity", async () => {
     const { agentRoot, peerId } = await withPeer()
     setEscalationGrant(agentRoot, peerId, { grant: true, source: "test", did: "did:key:z6MkHolderOne" })
-    const out = JSON.parse(await run({ ari_words: "dim the lights", tried: "searched tools", error: "no lights tool", failed_tool: "lights", severity: "bogus" }, agentRoot, { friendId: "ari", channel: "telegram", key: "chat-1" }))
+    const out = JSON.parse(await run({ owner_words: "dim the lights", tried: "searched tools", error: "no lights tool", failed_tool: "lights", severity: "bogus" }, agentRoot, { friendId: "ari", channel: "telegram", key: "chat-1" }))
     expect(out).toMatchObject({ filed: true, duplicate: false, recipients: 1 })
     const entries = new FileOutboxStore(agentRoot).list(peerId).entries
     expect(entries).toHaveLength(1)
     expect(entries[0]!.body).toContain("telegram/chat-1")
     expect(entries[0]!.body).toContain("(medium)")
-    const again = JSON.parse(await run({ ari_words: "dim the lights", tried: "searched tools", error: "no lights tool", failed_tool: "lights", severity: "high" }, agentRoot))
+    const again = JSON.parse(await run({ owner_words: "dim the lights", tried: "searched tools", error: "no lights tool", failed_tool: "lights", severity: "high" }, agentRoot))
     expect(again.duplicate).toBe(true)
   })
 
   it("explains why nothing was filed, and treats non-string fields as missing", async () => {
     const { agentRoot } = await withPeer()
-    expect(await run({ ari_words: "x", tried: "y", error: "z" }, agentRoot)).toContain("no_escalation_peer")
-    expect(await run({ ari_words: 1, tried: null }, agentRoot)).toContain("invalid")
-    expect(await run({ ari_words: 1, tried: null }, agentRoot)).toMatch(/^Not filed \(invalid\): .* \(code: report-not-filed\)$/s)
+    expect(await run({ owner_words: "x", tried: "y", error: "z" }, agentRoot)).toContain("no_escalation_peer")
+    expect(await run({ owner_words: 1, tried: null }, agentRoot)).toContain("invalid")
+    expect(await run({ owner_words: 1, tried: null }, agentRoot)).toMatch(/^Not filed \(invalid\): .* \(code: report-not-filed\)$/s)
   })
 
   it("distinguishes a saved local report from a delivered escalation", async () => {
     const { agentRoot } = await withPeer()
-    const result = JSON.parse(await run({ ari_words: "track the task", tried: "read history", error: "incomplete history" }, agentRoot))
+    const result = JSON.parse(await run({ owner_words: "track the task", tried: "read history", error: "incomplete history" }, agentRoot))
     expect(result).toMatchObject({ filed: false, saved: true, delivery: "pending_authorization", recipients: 0 })
     expect(result.localPath).toContain(path.join(agentRoot, "state", "reports"))
     expect(result.recovery).toContain("human-required")
@@ -84,9 +84,9 @@ describe("failure_reports tool", () => {
   it("lists, reads and closes the agent's own report, naming recipients and when each copy went out", async () => {
     const { agentRoot, peerId } = await withPeer()
     setEscalationGrant(agentRoot, peerId, { grant: true, source: "test", did: "did:key:z6MkHolderOne" })
-    const filed = JSON.parse(await run({ ari_words: "remove the fake copy", tried: "media_blocklist", error: "fake file" }, agentRoot, { friendId: "ari", channel: "telegram", key: "c" }))
+    const filed = JSON.parse(await run({ owner_words: "remove the fake copy", tried: "media_blocklist", error: "fake file" }, agentRoot, { friendId: "ari", channel: "telegram", key: "c" }))
     expect(filed.next).toContain("failure_reports")
-    await run({ ari_words: "dim the lights", tried: "searched tools", error: "no lights tool" }, agentRoot)
+    await run({ owner_words: "dim the lights", tried: "searched tools", error: "no lights tool" }, agentRoot)
     const listed = JSON.parse(await reports({}, agentRoot)).reports
     expect(listed).toHaveLength(2)
     expect(listed.every((r: { status: string }) => r.status === "open")).toBe(true)
@@ -112,7 +112,7 @@ describe("failure_reports tool", () => {
     const { agentRoot } = await withPeer()
     const { fileFailureReport, listFailureReports } = await import("../../heart/failure-reports")
     const fs = await import("node:fs")
-    await fileFailureReport(agentRoot, new FileFriendStore(path.join(agentRoot, "friends")), { ariWords: "a", tried: "b", error: "c", severity: "low", origin: { friendId: null, channel: null, key: null } })
+    await fileFailureReport(agentRoot, new FileFriendStore(path.join(agentRoot, "friends")), { ownerWords: "a", tried: "b", error: "c", severity: "low", origin: { friendId: null, channel: null, key: null } })
     const [record] = listFailureReports(agentRoot)
     fs.writeFileSync(path.join(agentRoot, "state", "reports", `${record!.id}.json`), JSON.stringify({ ...record, recipients: ["gone"], status: "closed", closedAt: "2026-12-19T00:00:00.000Z", resolution: { version: "1.0.0", note: "Fixed." } }))
     expect(JSON.parse(await reports({ id: record!.id }, agentRoot))).toMatchObject({ recipients: ["gone"], fix: { version: "1.0.0", note: "Fixed." }, closedReason: "its fix went live" })
