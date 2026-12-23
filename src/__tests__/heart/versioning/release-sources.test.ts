@@ -335,6 +335,23 @@ describe("installRelease", () => {
     expect(fs.readdirSync(path.join(cliHome, "staging"))).toEqual([])
   })
 
+  it("where storage is small, gives npm and node-gyp a cache of their own and deletes it after each attempt", async () => {
+    const cliHome = home()
+    const write = npm([new Error("npm install failed")])
+    const caches: string[] = []
+    const execFile: ReleaseSourceDeps["execFile"] = async (command, args, options) => {
+      for (const folder of [options.env!.npm_config_cache!, options.env!.npm_config_devdir!]) {
+        expect(folder.startsWith(path.join(cliHome, "staging", "downloads-"))).toBe(true)
+        fs.mkdirSync(folder, { recursive: true })
+        caches.push(folder)
+      }
+      return write(command, args)
+    }
+    await expect(installRelease("0.1.0-alpha.896", lookup, cliHome, { execFile, discardDownloads: true })).resolves.toBe("github")
+    expect(new Set(caches).size).toBe(4)
+    expect(fs.readdirSync(path.join(cliHome, "staging"))).toEqual([])
+  })
+
   it("never installs over a half-written tree an earlier attempt left in versions/", async () => {
     const cliHome = home()
     const leftover = path.join(cliHome, "versions", "0.1.0-alpha.896", "node_modules", "core-js")

@@ -37,6 +37,8 @@ export interface SelfUpdateDeps {
   readState: () => SelfUpdateState | null
   writeState: (state: SelfUpdateState) => void
   lookupLatest: () => Promise<ReleaseLookup>
+  /** An earlier pass can install a version and then wait to switch to it. */
+  isInstalled?: (version: string) => boolean
   install: (version: string, lookup: ReleaseLookup) => Promise<ReleaseSourceName>
   validate: (version: string) => { ok: boolean; message?: string }
   smokeTest: (version: string) => Promise<{ ok: boolean; detail?: string }>
@@ -289,7 +291,8 @@ async function runLocked(deps: SelfUpdateDeps): Promise<SelfUpdateResult> {
   }
 
   // 3. Install (when there is room), validate, smoke test.
-  let space = deps.diskSpace?.() ?? null
+  const kept = deps.isInstalled?.(latest) === true
+  let space = kept ? null : deps.diskSpace?.() ?? null
   if (space && space.freeBytes < space.neededBytes && deps.reclaimDisk) {
     deps.reclaimDisk()
     space = deps.diskSpace?.() ?? null
@@ -301,7 +304,7 @@ async function runLocked(deps: SelfUpdateDeps): Promise<SelfUpdateResult> {
       latestVersion: latest,
     })
   }
-  const memory = deps.memory?.() ?? null
+  const memory = kept ? null : deps.memory?.() ?? null
   if (memory && memory.availableBytes < memory.floorBytes) {
     const mb = (bytes: number) => Math.round(bytes / (1024 * 1024))
     return finish("install-failed", {
@@ -309,9 +312,9 @@ async function runLocked(deps: SelfUpdateDeps): Promise<SelfUpdateResult> {
       latestVersion: latest,
     })
   }
-  let installSource: ReleaseSourceName
+  let installSource = lookupSource
   try {
-    installSource = await deps.install(latest, lookup)
+    if (!kept) installSource = await deps.install(latest, lookup)
   } catch (error) {
     const said = errorText(error)
     // Wait quietly only when every source said "not served yet"; one mirror's ETARGET must not hide another source's real failure.

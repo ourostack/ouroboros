@@ -355,6 +355,16 @@ describe("runSelfUpdate", () => {
     expect(stays.current).toBe("0.1.0-alpha.805")
     expect(stays.state).toMatchObject({ outcome: "deferred", failedVersions: [], consecutiveFailures: 0, latestVersion: "0.1.0-alpha.896" })
 
+    // The next pass finds it installed: no second download, and the switch as soon as there is memory.
+    const next = machine({ daemonRunning: true })
+    next.deps.isInstalled = (version) => version === "0.1.0-alpha.896"
+    next.deps.diskSpace = () => ({ freeBytes: 0, neededBytes: 287 * MB })
+    next.deps.memory = () => ({ availableBytes: 400 * MB, floorBytes: floor })
+    expect((await runSelfUpdate(next.deps)).outcome).toBe("updated")
+    expect(next.deps.install).not.toHaveBeenCalled()
+    expect(next.deps.smokeTest).toHaveBeenCalledWith("0.1.0-alpha.896")
+    expect(next.state).toMatchObject({ outcome: "updated", source: "github" })
+
     // A stopped daemon needs no restart, so low memory doesn't hold back the switch.
     const stopped = machine({ daemonRunning: false })
     stopped.deps.memory = () => ({ availableBytes: 300 * MB, floorBytes: floor })
