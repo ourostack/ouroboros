@@ -1,6 +1,8 @@
 import * as fs from "fs"
+import * as os from "os"
 import * as path from "path"
 
+import { JSDOM } from "jsdom"
 import { describe, expect, it, vi } from "vitest"
 
 const gh = require(path.resolve(__dirname, "../../../scripts/github-owner-browser.cjs"))
@@ -84,6 +86,67 @@ describe("github owner browser", () => {
     expect(result).toBe("ghcr.io/spoonjoy/spoonjoy is public: an anonymous pull token now comes back")
     expect(edge.navigations).toContain("https://github.com/orgs/spoonjoy/packages/container/spoonjoy/settings")
     expect(edge.actions.some((a) => a.includes('input[name=\\"verify\\"]') && a.includes('"spoonjoy"'))).toBe(true)
+  })
+
+  // A made-up settings page as real HTML, with the two things that stopped a real run: an error box GitHub keeps hidden,
+  // and a button behind the dialog with nearly the dialog button's words. jsdom has no layout, so visibility is `hidden`.
+  function settingsPage(errorHidden = true) {
+    const dom = new JSDOM(`<meta name="user-login" content="owner">
+      <div class="flash flash-error"${errorHidden ? " hidden" : ""}>There was an error creating your comment.</div>
+      <button type="button" id="open">Change visibility</button>
+      <div id="dialog" hidden><form>
+        <button type="submit">Close</button>
+        <input type="radio" name="visibility" value="private" checked><input type="radio" name="visibility" value="public">
+        <input type="text" name="verify"><button type="submit" id="confirm" disabled>I understand the consequences, change package visibility</button>
+      </form></div>`, { url: "https://github.com/orgs/o/packages/container/p/settings", runScripts: "outside-only" })
+    const { document, HTMLElement, Element } = dom.window
+    const shown = (e: Element) => !e.closest("[hidden]")
+    Object.defineProperty(HTMLElement.prototype, "innerText", { get(this: HTMLElement) { return this.textContent } })
+    Object.defineProperty(HTMLElement.prototype, "offsetParent", { get(this: HTMLElement) { return shown(this) ? document.body : null } })
+    Object.assign(Element.prototype, { checkVisibility(this: Element) { return shown(this) } })
+    const page = { opened: 0, sent: [] as string[] }
+    const dialog = document.getElementById("dialog")!
+    const verify = document.querySelector<HTMLInputElement>('input[name="verify"]')!
+    const confirm = document.getElementById("confirm") as HTMLButtonElement
+    document.getElementById("open")!.addEventListener("click", () => { page.opened++; dialog.hidden = false })
+    verify.addEventListener("input", () => { confirm.disabled = verify.value !== "p" })
+    dialog.querySelector("form")!.addEventListener("submit", (event) => {
+      event.preventDefault()
+      page.sent.push(`${(event as SubmitEvent).submitter!.id}:${document.querySelector<HTMLInputElement>("input[type=radio]:checked")!.value}`)
+      dialog.hidden = true
+    })
+    const edge = fakeEdge([])
+    const launch = async (options: { profile: string }) => {
+      const browser = await edge.launch(options)
+      return { ...browser, send: async (method: string, params: Record<string, unknown> = {}) => (method === "Runtime.evaluate" ? { result: { value: dom.window.eval(params.expression as string) } } : browser.send(method, params)) }
+    }
+    return { page, launch }
+  }
+
+  it("makes a package public on a page with a hidden error and two buttons that say change visibility", async () => {
+    const { page, launch } = settingsPage()
+    const result = await gh.packagePublic("o/p", { sharedPasskey: sharedResolver(), launch, fetch: async () => ({ ok: page.sent.length > 0 }), drive: quiet() })
+    expect(result).toContain("ghcr.io/o/p is public")
+    expect(page).toEqual({ opened: 1, sent: ["confirm:public"] })
+  })
+
+  it("stops, changing nothing, on an error a person can see", async () => {
+    const { page, launch } = settingsPage(false)
+    await expect(gh.packagePublic("o/p", { sharedPasskey: sharedResolver(), launch, fetch: async () => ({ ok: false }), drive: quiet() })).rejects.toThrow("There was an error creating your comment.")
+    expect(page).toEqual({ opened: 0, sent: [] })
+  })
+
+  it("saves what the page showed at a stop, readable by this account only, with token-like text blanked", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "stop-test-"))
+    const file = gh.saveStop({ steps: ["open dialog"], text: `Danger Zone ghp_${"a1".repeat(18)}` }, dir)
+    expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual({ steps: ["open dialog"], text: "Danger Zone <blanked>" })
+    expect(fs.statSync(file).mode & 0o777).toBe(0o600)
+    fs.rmSync(dir, { recursive: true })
+  })
+
+  it("says which steps it had taken when GitHub reports an error", async () => {
+    const edge = fakeEdge([signedIn, { buttons: ["Change visibility"] }, { trouble: "Not allowed." }])
+    await expect(gh.packagePublic("o/p", { sharedPasskey: sharedResolver(), launch: edge.launch, fetch: async () => ({ ok: false }), drive: quiet() })).rejects.toThrow('GitHub said "Not allowed." at https://github.com/x (steps taken on this page: open dialog)')
   })
 
   it("leaves a public package alone, opening no browser, and rejects a bad name", async () => {

@@ -65,8 +65,10 @@ const READ_PAGE = `(() => {
     deviceVerification: /\\/sessions\\/verified-device/.test(location.pathname),
     buttons: controls.map(label).filter(Boolean),
     inputs: [...document.querySelectorAll("input:not([type=hidden])")].filter((e) => e.offsetParent !== null).map((e) => e.name || e.id || e.type),
-    trouble: ((document.querySelector(".flash-error, .js-flash-alert, [role=alert]") || {}).innerText || "").trim(),
+    // Only an error a person can see: GitHub keeps hidden error boxes in its pages, and innerText reads those too.
+    trouble: [...document.querySelectorAll(".flash-error, .js-flash-alert, [role=alert]")].filter((e) => e.checkVisibility({ checkVisibilityCSS: true })).map((e) => e.innerText.trim()).find(Boolean) || "",
     text: text.slice(0, 2000),
+    visible: text.slice(0, 20000),
   }
 })()`
 
@@ -97,12 +99,18 @@ async function drive(tab, { url, done, steps = [], looks = 45, wait = edge.sleep
   if (url) await tab.page("Page.navigate", { url })
   let last = null
   const acted = new Map()
+  // A stop says the steps taken and carries what the page showed, which main() saves: a real run is too costly to repeat for that.
+  const stopped = (message) => {
+    const steps = [...acted.keys()]
+    const page = { url: last?.url.split("?")[0] ?? url, steps, trouble: last?.trouble ?? "", buttons: last?.buttons ?? [], inputs: last?.inputs ?? [], text: last?.visible ?? "" }
+    return Object.assign(new Error(`${message} (steps taken on this page: ${steps.join(", ") || "none"})`), { page })
+  }
   for (let look = 0; look < looks; look++) {
     await wait(2000)
     last = await tab.evaluate(READ_PAGE)
     if (!last) continue
     if (done(last)) return last
-    if (last.trouble && !/passkey/i.test(last.trouble)) throw new Error(`GitHub said "${last.trouble}" at ${last.url.split("?")[0]}`)
+    if (last.trouble && !/passkey/i.test(last.trouble)) throw stopped(`GitHub said "${last.trouble}" at ${last.url.split("?")[0]}`)
     const step = steps.find((s) => s.when(last))
     if (!step) continue
     // Give an action's answer a few looks to land before taking it again.
@@ -110,7 +118,7 @@ async function drive(tab, { url, done, steps = [], looks = 45, wait = edge.sleep
     acted.set(step.name, look)
     await step.act(tab, last, say)
   }
-  throw new Error(`GitHub did not get there; the page stayed at ${last?.url.split("?")[0] ?? url}, offering: ${last?.buttons.join(" | ") || "nothing"}`)
+  throw stopped(`GitHub did not get there; the page stayed at ${last?.url.split("?")[0] ?? url}, offering: ${last?.buttons.join(" | ") || "nothing"}`)
 }
 
 // Passkey sign-in and "confirm access": the virtual key answers by itself once a passkey button is pressed. arm() runs
@@ -119,6 +127,14 @@ const PASSKEY_STEPS = [
   { name: "passkey sign-in", when: (s) => s.passwordForm, act: async (tab) => { await tab.arm(); return tab.evaluate(click("/^(Sign in with a passkey|Continue with passkey)$/i")) } },
   { name: "confirm access", when: (s) => s.sudo, act: async (tab) => { await tab.arm(); return tab.evaluate(click("/passkey|security key/i")) } },
 ]
+
+// Presses the button matching `pattern` that sends the form holding `selector`. The page behind a dialog can have a button with the same words.
+const submitFormOf = (selector, pattern) => `(() => {
+  const form = document.querySelector(${JSON.stringify(selector)})?.form
+  const button = form && [...form.elements].find((e) => e.type === "submit" && !e.disabled && e.offsetParent !== null && ${pattern}.test(e.innerText || e.value || ""))
+  if (button) button.click()
+  return !!button
+})()`
 
 /** A fresh Edge profile with the owner's passkey plugged in; run(tab) does the work; the profile is deleted afterwards. */
 async function withOwnerTab(run, { owner = readOwner, launch = edge.launchEdge, credential } = {}) {
@@ -220,7 +236,7 @@ function packagePublic(spec, { fetch = globalThis.fetch, ...options } = {}) {
         { name: "confirm", when: (s) => s.inputs.includes("verify"), act: async (t) => {
           await t.evaluate(`(() => { const r = document.querySelector('input[type=radio][value="public"]'); if (r) r.click() })()`)
           await t.evaluate(fill('input[name="verify"]', name))
-          confirmed = await t.evaluate(click("/I understand|change (package )?visibility/i"))
+          confirmed = await t.evaluate(submitFormOf('input[name="verify"]', "/I understand|change (package )?visibility/i"))
         } },
         { name: "open dialog", when: (s) => s.buttons.some((b) => /^Change visibility$/i.test(b)), act: (t) => t.evaluate(click("/^Change visibility$/i")) },
       ],
@@ -321,6 +337,13 @@ function sayLine(line) {
   process.stdout.write(`${line}\n`)
 }
 
+/** Saves what the page showed when a flow stopped, for this account only, with anything long enough to be a token blanked. */
+function saveStop(page, dir = os.tmpdir()) {
+  const file = path.join(fs.mkdtempSync(path.join(dir, "github-stop-")), "page.json")
+  fs.writeFileSync(file, `${JSON.stringify(page, null, 2).replace(/[A-Za-z0-9_-]{30,}/g, "<blanked>")}\n`, { mode: 0o600 })
+  return file
+}
+
 async function main(argv) {
   const [command, arg] = argv
   const options = { drive: { say: sayLine } }
@@ -337,8 +360,9 @@ async function main(argv) {
 if (require.main === module) {
   main(process.argv.slice(2)).catch((error) => {
     process.stderr.write(`${error.message}\n`)
+    if (error.page) process.stderr.write(`what the page showed is saved in ${saveStop(error.page)}\n`)
     process.exit(1)
   })
 }
 
-module.exports = { approveDevice, check, drive, enrol, main, packagePublic, readOwner, removeProfile, storePasskey, withSharedTab, PASSKEY_NAME, READ_PAGE, VAULT_ITEM }
+module.exports = { approveDevice, check, drive, enrol, main, packagePublic, readOwner, removeProfile, saveStop, storePasskey, withSharedTab, PASSKEY_NAME, READ_PAGE, VAULT_ITEM }

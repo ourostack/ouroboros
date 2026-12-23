@@ -1,0 +1,1 @@
+When an agent changes a setting on GitHub's website for its owner, it no longer stops because of an error message GitHub keeps hidden in the page. It confirms with the dialog's own button. If it does stop, it says which steps it had taken and saves what the page showed.
