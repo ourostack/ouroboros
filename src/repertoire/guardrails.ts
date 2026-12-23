@@ -528,7 +528,8 @@ function resolveOuroSubcommand(command: string): string | null {
 
   // `--agent <name>` may come before the subcommand; it never changes which subcommand runs. That needs a plain name:
   // the shell reads `a\ whoami` as one word, and the subcommand that runs would be a later one than the one read here.
-  const words = afterOuro.split(/\s+/)
+  // Only these three separate words in the shell; \s also matches others, such as a no-break space.
+  const words = afterOuro.split(/[ \t\n]+/)
   if (words.some((word, index) => words[index - 1] === "--agent" && !/^[A-Za-z0-9][\w.-]*$/.test(word))) return null
   const tokens = words.filter((token, index, all) => token !== "--agent" && all[index - 1] !== "--agent")
   const twoWord = tokens.length >= 2 ? `${tokens[0]} ${tokens[1]}` : null

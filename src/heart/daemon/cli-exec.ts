@@ -1071,16 +1071,16 @@ async function openV2Chat(agent: string, deps: OuroCliDeps): Promise<boolean> {
   const bundleRoot = agentBundleRoot(agent, deps)
   const exitCode = await (deps.startV2Chat ?? startV2Chat)(agent, bundleRoot)
   if (exitCode === null) {
-    throw v2Missing(`${agent} runs on ouro-v2`, "the chat can't open", ["chat", "--bundle", bundleRoot])
+    throw v2Missing(`${agent} runs on ouro-v2`, "the chat can't open", `chat --bundle ${shellArg(bundleRoot)}`)
   }
   if (exitCode !== 0) deps.setExitCode?.(exitCode)
   return true
 }
 
-function v2Missing(why: string, effect: string, args: string[]): Error {
+function v2Missing(why: string, effect: string, run: string): Error {
   const message = [
     `${why}, and ouro-v2 isn't on this terminal's PATH or in ~/.local/bin, so ${effect}.`,
-    `If it is installed somewhere else, run it from there: <path to ouro-v2> ${args.map(shellArg).join(" ")}`,
+    `If it is installed somewhere else, run it from there: <path to ouro-v2> ${run}`,
     "If it isn't installed, install it, then run this again: https://github.com/ourostack/ouroboros/blob/main/engine/README.md#install-a-shared-binary",
   ].join("\n")
   return Object.assign(new Error(message), { code: "v2-missing" })
@@ -1094,7 +1094,11 @@ async function handToV2(command: Extract<OuroCliCommand, { kind: "v2.run" }>, de
   const args = agent ? [...command.args, "--bundle", agentBundleRoot(agent, deps)] : command.args
   /* v8 ignore next -- production default: tests stand in for ouro-v2 @preserve */
   const exitCode = await (deps.runV2Command ?? runV2Command)(name, args)
-  if (exitCode === null) throw v2Missing(`ouro-v2 does \`ouro ${name}\``, "it can't run", args)
+  if (exitCode === null) {
+    // The error is logged too, so it leaves out what was typed: that may be what someone searched an agent's memory for.
+    const bundle = agent ? ` --bundle ${shellArg(agentBundleRoot(agent, deps))}` : ""
+    throw v2Missing(`ouro-v2 does \`ouro ${name}\``, "it can't run", `${name} <the rest of what you typed, without --agent>${bundle}`)
+  }
   if (exitCode !== 0) deps.setExitCode?.(exitCode)
   return ""
 }
