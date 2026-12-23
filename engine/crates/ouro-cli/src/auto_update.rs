@@ -844,10 +844,6 @@ mod tests {
             self.steps.borrow_mut().push(step.into());
         }
 
-        fn did(&self, step: &str) -> bool {
-            self.steps.borrow().iter().any(|s| s == step)
-        }
-
         fn agent(&self) -> Agent {
             Agent {
                 name: "slugger".into(),
