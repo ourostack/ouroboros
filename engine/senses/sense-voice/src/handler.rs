@@ -20,7 +20,6 @@ use ouro_voice_sense::floor::{
     VoiceFloorController,
 };
 use ouro_voice_sense::reconnect::{AudioChunk, LinkState, RealtimeSessionManager, ReconnectConfig};
-use ouro_voice_sense::summary::{CallSummary, SpeakerRole, TranscriptRecorder};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -196,7 +195,8 @@ pub struct ActiveCallState {
     pub caller_external_id: String,
     pub floor: VoiceFloorController,
     pub link: RealtimeSessionManager,
-    pub transcript: TranscriptRecorder,
+    /// The last reply whose audio stopped before its end.
+    cut_short: Option<String>,
     /// Held while this call's caller audio is taken from the link and handed to the actuator,
     /// so live frames and a reconnect replay reach the model in order.
     audio_turn: Arc<Mutex<()>>,
@@ -233,6 +233,12 @@ enum Speech {
     Held(FloorDecision),
 }
 
+/// Why the agent did not hang up: something it said was not heard to its end.
+fn still_open(why: &str) -> RpcError {
+    let message = format!("The line is still open: {why}, so they may not have heard all you said");
+    RpcError::new(code::TERMINAL, message)
+}
+
 pub struct VoiceHandler {
     public_base_url: String,
     dialer: Dialer,
@@ -242,12 +248,13 @@ pub struct VoiceHandler {
     telemetry: Arc<dyn TelemetrySink>,
     shutdown: Arc<ShutdownSignal>,
     calls: Mutex<HashMap<String, ActiveCallState>>,
-    // Late turns can outlive their summaries. Keep only recent call IDs, never the audio.
+    /// Woken when a reply stops playing: heard to its end, cut off, or its call over.
+    speech_over: Condvar,
+    // A turn can outlive its call. Keep only recent call IDs, never the audio.
     ended: Mutex<VecDeque<String>>,
     /// Recent receipts. A repeated reply gets its own back instead of playing twice, so
     /// `call_ended` means no attempt at that reply was ever spoken.
     receipts: Mutex<VecDeque<DeliveryReceipt>>,
-    summaries: Mutex<Vec<CallSummary>>,
 }
 
 impl VoiceHandler {
@@ -269,9 +276,9 @@ impl VoiceHandler {
             telemetry,
             shutdown,
             calls: Mutex::new(HashMap::new()),
+            speech_over: Condvar::new(),
             ended: Mutex::new(VecDeque::new()),
             receipts: Mutex::new(VecDeque::new()),
-            summaries: Mutex::new(Vec::new()),
         }
     }
 
@@ -364,7 +371,6 @@ impl VoiceHandler {
         transport: &str,
         caller_external_id: &str,
         stream_sid: Option<&str>,
-        now: u64,
     ) {
         let mut floor = VoiceFloorController::new(call_id, transport, self.barge_in);
         if let Some(sid) = stream_sid {
@@ -377,7 +383,7 @@ impl VoiceHandler {
             caller_external_id: caller_external_id.into(),
             floor,
             link: RealtimeSessionManager::new(self.reconnect),
-            transcript: TranscriptRecorder::new(call_id, transport, caller_external_id, now),
+            cut_short: None,
             audio_turn: Arc::new(Mutex::new(())),
             speech_turn: Arc::new(Mutex::new(())),
             caller_audio_failing: false,
@@ -452,11 +458,9 @@ impl VoiceHandler {
         Some(cancel)
     }
 
-    pub fn on_caller_transcript(&self, call_id: &str, text: &str, now: u64) {
+    pub fn on_caller_transcript(&self, call_id: &str) {
         if let Some(call) = lock(&self.calls).get_mut(call_id) {
             call.floor.on_caller_transcript_final();
-            call.transcript
-                .record(SpeakerRole::Caller, text, now, false);
         }
     }
 
@@ -479,12 +483,7 @@ impl VoiceHandler {
             return None;
         };
         let response_id = format!("recover:{call_id}:{now}");
-        let delivery = match self.speak_through_floor(
-            call_id,
-            &response_id,
-            recovery_prompt,
-            SpeakerRole::System,
-        ) {
+        let delivery = match self.speak_through_floor(call_id, &response_id, recovery_prompt) {
             Ok(Speech::Spoken) => PromptDelivery::Spoken { response_id },
             Ok(Speech::Held(decision)) => PromptDelivery::Held {
                 reason: decision.reason,
@@ -508,6 +507,15 @@ impl VoiceHandler {
         if let Some(call) = lock(&self.calls).get_mut(call_id) {
             call.floor.on_assistant_speech_done(response_id);
         }
+        self.speech_over.notify_all();
+    }
+
+    /// As [`Self::on_assistant_speech_done`], for a reply the model did not finish.
+    pub fn on_assistant_speech_cut_short(&self, call_id: &str, response_id: &str) {
+        if let Some(call) = lock(&self.calls).get_mut(call_id) {
+            call.cut_short = Some(response_id.into());
+        }
+        self.on_assistant_speech_done(call_id, response_id);
     }
 
     /// Handles a transient Realtime/SIP socket drop without killing the phone call.
@@ -536,35 +544,148 @@ impl VoiceHandler {
             .count()
     }
 
-    pub fn end_call(&self, call_id: &str, reason: &str, now: u64) -> Option<CallSummary> {
-        let turn = self.speech_turn(call_id).ok()?;
-        let _dispatch = lock(&turn);
-        self.finish_call(call_id, reason, now)
+    /// Waits, however long it takes, until nothing the agent said is still playing to the caller.
+    /// An error, which says the line is open, if they talked over it.
+    fn until_heard(&self, call_id: &str) -> Result<(), RpcError> {
+        let mut talked_over = None;
+        let calls = self
+            .speech_over
+            .wait_while(lock(&self.calls), |calls| {
+                calls.get(call_id).is_some_and(|c| {
+                    let count = c.floor.barge_in_count();
+                    *talked_over.get_or_insert(count) == count
+                        && c.floor.active_response_id().is_some()
+                })
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        let call = calls.get(call_id).ok_or_else(|| self.gone(call_id))?;
+        if talked_over == Some(call.floor.barge_in_count()) {
+            Ok(())
+        } else {
+            Err(still_open("they were talking"))
+        }
     }
 
-    fn finish_call(&self, call_id: &str, reason: &str, now: u64) -> Option<CallSummary> {
+    /// Hangs up once the caller has heard everything being said to them, `last_words` included.
+    /// If they talk over it, the line stays open: they may not be done.
+    fn hang_up(
+        &self,
+        call_id: &str,
+        last_words: Option<&str>,
+        why: &str,
+    ) -> Result<Value, RpcError> {
+        self.until_heard(call_id)?;
+        if let Some(words) = last_words {
+            let id = format!("last:{call_id}:{}", now_ms());
+            let said = self.speak_through_floor(call_id, &id, &without_code(words))?;
+            if matches!(said, Speech::Held(_)) {
+                return Err(still_open("they were talking"));
+            }
+            self.until_heard(call_id)?;
+            let calls = lock(&self.calls);
+            if calls.get(call_id).and_then(|c| c.cut_short.as_ref()) == Some(&id) {
+                return Err(still_open("the voice model broke off"));
+            }
+        }
+        let turn = self.speech_turn(call_id)?;
+        let _dispatch = lock(&turn);
+        // Hang up first: if the line does not drop, the call and its floor stay as they were.
+        self.control.hangup(call_id, why).map_err(|mut e| {
+            e.message = format!("The line may still be open: {}", e.message);
+            if last_words.is_some() {
+                e.message += ". They did hear your last words";
+            }
+            e
+        })?;
+        self.finish_call(call_id);
+        self.telemetry.emit(
+            TelemetryEvent::new("sense_voice", "call_ended", Level::Info, now_ms())
+                .attr("call_id", call_id)
+                .attr("reason", why),
+        );
+        Ok(json!({"ended": true}))
+    }
+
+    pub fn end_call(&self, call_id: &str) {
+        if let Ok(turn) = self.speech_turn(call_id) {
+            let _dispatch = lock(&turn);
+            self.finish_call(call_id);
+        }
+    }
+
+    fn finish_call(&self, call_id: &str) {
         let mut call = {
             // Publish the hangup before a waiting reply can see the call disappear.
             let mut calls = lock(&self.calls);
-            let call = calls.remove(call_id)?;
+            let Some(call) = calls.remove(call_id) else {
+                return;
+            };
             let mut ended = lock(&self.ended);
             ended.push_front(call_id.into());
             ended.truncate(512);
             call
         };
-        let teardown = call.floor.request_hangup(reason);
+        let teardown = call.floor.request_hangup();
         if let Some(frame) = &teardown.cancel_frame {
             let _ = self.stop_speech(call_id, frame, teardown.twilio_clear_frame.as_ref());
         }
         call.floor.on_call_ended();
         call.link.close();
-        let summary = call.transcript.finalize(now, reason);
-        lock(&self.summaries).push(summary.clone());
-        Some(summary)
     }
 
-    pub fn take_summaries(&self) -> Vec<CallSummary> {
-        std::mem::take(&mut *lock(&self.summaries))
+    fn act(&self, req: &ActionRequest) -> Result<Value, RpcError> {
+        let cmd = decode_control_request(req)?;
+        if !self.is_media_live() {
+            return Err(media_unavailable(req.action.as_str()));
+        }
+        match cmd {
+            VoiceControlCommand::VoicePlaceCall { to, purpose, key } => {
+                self.place_call(&to, purpose, key)
+            }
+            VoiceControlCommand::ResponseCancel {
+                call_id,
+                response_id,
+            } => {
+                let (frame, clear) = {
+                    let mut calls = lock(&self.calls);
+                    let call = calls.get_mut(&call_id).ok_or_else(|| self.gone(&call_id))?;
+                    let was_playing = call.floor.active_response_id().is_some();
+                    let frame = call.floor.cancel_active_response(response_id.as_deref());
+                    // Flush the caller's queued audio only if this cancel stopped the reply
+                    // that was playing, not when it cancels some other response.
+                    let stopped_playback = was_playing && call.floor.active_response_id().is_none();
+                    let clear = call.floor.clear_frame().filter(|_| stopped_playback);
+                    (frame, clear)
+                };
+                self.stop_speech(&call_id, &frame, clear.as_ref())?;
+                Ok(json!({"cancelled": true, "frame": frame}))
+            }
+            VoiceControlCommand::VoiceSendDtmf { call_id, digits } => {
+                self.speech_turn(&call_id)?;
+                self.control.send_dtmf(&call_id, &digits)?;
+                Ok(json!({"sent_digits": digits}))
+            }
+            VoiceControlCommand::VoicePass {
+                call_id,
+                target,
+                warm_transfer,
+                ..
+            } => {
+                self.speech_turn(&call_id)?;
+                self.control
+                    .transfer_call(&call_id, &target, warm_transfer)?;
+                Ok(json!({"transferred": true, "target": target, "warm_transfer": warm_transfer}))
+            }
+            VoiceControlCommand::VoiceEndCall {
+                call_id,
+                last_words,
+                reason,
+            } => self.hang_up(
+                &call_id,
+                last_words.as_deref(),
+                reason.as_deref().unwrap_or("voice_end_call"),
+            ),
+        }
     }
 
     fn audio_turn(&self, call_id: &str) -> Option<Arc<Mutex<()>>> {
@@ -575,22 +696,26 @@ impl VoiceHandler {
 
     fn speech_turn(&self, call_id: &str) -> Result<Arc<Mutex<()>>, RpcError> {
         let calls = lock(&self.calls);
-        match calls.get(call_id) {
-            Some(call) => Ok(Arc::clone(&call.speech_turn)),
-            None if lock(&self.ended).iter().any(|id| id == call_id) => Err(RpcError::call_ended()),
-            None => Err(RpcError::new(code::TERMINAL, "unknown voice call")),
+        let turn = calls.get(call_id).map(|c| Arc::clone(&c.speech_turn));
+        turn.ok_or_else(|| self.gone(call_id))
+    }
+
+    /// Why there is no such call: it ended, or it never was.
+    fn gone(&self, call_id: &str) -> RpcError {
+        if lock(&self.ended).iter().any(|id| id == call_id) {
+            RpcError::call_ended()
+        } else {
+            RpcError::new(code::TERMINAL, "unknown voice call")
         }
     }
 
-    /// Plays `text` on the call through the floor gate that every reply passes. The transcript
-    /// records it only once the actuator has started playing it. If the actuator fails, the
-    /// floor is handed back so a reply that never played does not hold up the next one.
+    /// Plays `text` on the call through the floor gate that every reply passes. If the actuator
+    /// fails, the floor is handed back so a reply that never played does not hold up the next one.
     fn speak_through_floor(
         &self,
         call_id: &str,
         response_id: &str,
         text: &str,
-        role: SpeakerRole,
     ) -> Result<Speech, RpcError> {
         if !self.is_media_live() {
             return Err(media_unavailable("voice speech"));
@@ -615,10 +740,8 @@ impl VoiceHandler {
             {
                 call.floor.on_assistant_speech_done(response_id);
             }
+            self.speech_over.notify_all();
             return Err(e);
-        }
-        if let Some(call) = lock(&self.calls).get_mut(call_id) {
-            call.transcript.record(role, text, now_ms(), false);
         }
         Ok(Speech::Spoken)
     }
@@ -633,6 +756,7 @@ impl VoiceHandler {
         let result = self
             .control
             .cancel_response(call_id, cancel_frame, clear_frame);
+        self.speech_over.notify_all();
         if let Err(e) = &result {
             self.telemetry.emit(
                 TelemetryEvent::new("sense_voice", "speech_stop_failed", Level::Warn, now_ms())
@@ -722,12 +846,7 @@ impl SenseHandler for VoiceHandler {
         {
             return Ok(r.clone());
         }
-        match self.speak_through_floor(
-            &p.conversation_id,
-            &response_id,
-            &without_code(&p.text),
-            SpeakerRole::Assistant,
-        )? {
+        match self.speak_through_floor(&p.conversation_id, &response_id, &without_code(&p.text))? {
             Speech::Spoken => {
                 let receipt = DeliveryReceipt {
                     external_message_id: response_id,
@@ -742,106 +861,9 @@ impl SenseHandler for VoiceHandler {
     }
 
     fn execute_action(&self, req: &ActionRequest) -> ActionResult {
-        let cmd = match decode_control_request(req) {
-            Ok(c) => c,
-            Err(e) => return ActionResult::error(&req.request_id, e),
-        };
-        if !self.is_media_live() {
-            return ActionResult::error(&req.request_id, media_unavailable(req.action.as_str()));
-        }
-        let unknown_call = || {
-            ActionResult::error(
-                &req.request_id,
-                RpcError::new(code::TERMINAL, "unknown voice call"),
-            )
-        };
-        match cmd {
-            VoiceControlCommand::VoicePlaceCall { to, purpose, key } => {
-                match self.place_call(&to, purpose, key) {
-                    Ok(placed) => ActionResult::ok(&req.request_id, placed),
-                    Err(e) => ActionResult::error(&req.request_id, e),
-                }
-            }
-            VoiceControlCommand::ResponseCancel {
-                call_id,
-                response_id,
-            } => {
-                let (frame, clear) = {
-                    let mut calls = lock(&self.calls);
-                    let Some(call) = calls.get_mut(&call_id) else {
-                        return unknown_call();
-                    };
-                    let was_playing = call.floor.active_response_id().is_some();
-                    let frame = call.floor.cancel_active_response(response_id.as_deref());
-                    // Flush the caller's queued audio only if this cancel stopped the reply
-                    // that was playing, not when it cancels some other response.
-                    let stopped_playback = was_playing && call.floor.active_response_id().is_none();
-                    let clear = call.floor.clear_frame().filter(|_| stopped_playback);
-                    (frame, clear)
-                };
-                match self.stop_speech(&call_id, &frame, clear.as_ref()) {
-                    Ok(()) => ActionResult::ok(
-                        &req.request_id,
-                        json!({"cancelled": true, "frame": frame}),
-                    ),
-                    Err(e) => ActionResult::error(&req.request_id, e),
-                }
-            }
-            VoiceControlCommand::VoiceSendDtmf { call_id, digits } => {
-                if !lock(&self.calls).contains_key(&call_id) {
-                    return unknown_call();
-                }
-                match self.control.send_dtmf(&call_id, &digits) {
-                    Ok(()) => ActionResult::ok(&req.request_id, json!({"sent_digits": digits})),
-                    Err(e) => ActionResult::error(&req.request_id, e),
-                }
-            }
-            VoiceControlCommand::VoicePass {
-                call_id,
-                target,
-                warm_transfer,
-                ..
-            } => {
-                if !lock(&self.calls).contains_key(&call_id) {
-                    return unknown_call();
-                }
-                match self.control.transfer_call(&call_id, &target, warm_transfer) {
-                    Ok(()) => ActionResult::ok(
-                        &req.request_id,
-                        json!({"transferred": true, "target": target, "warm_transfer": warm_transfer}),
-                    ),
-                    Err(e) => ActionResult::error(&req.request_id, e),
-                }
-            }
-            VoiceControlCommand::VoiceEndCall { call_id, reason } => {
-                let why = reason.as_deref().unwrap_or("voice_end_call");
-                let Ok(turn) = self.speech_turn(&call_id) else {
-                    return unknown_call();
-                };
-                let _dispatch = lock(&turn);
-                if !lock(&self.calls).contains_key(&call_id) {
-                    return unknown_call();
-                }
-                // Hang up first: if the line does not drop, the call, its floor and its
-                // transcript stay as they were.
-                if let Err(e) = self.control.hangup(&call_id, why) {
-                    return ActionResult::error(&req.request_id, e);
-                }
-                let summary = self.finish_call(&call_id, why, now_ms());
-                self.telemetry.emit(
-                    TelemetryEvent::new("sense_voice", "call_ended", Level::Info, now_ms())
-                        .attr("call_id", call_id.as_str())
-                        .attr("reason", why),
-                );
-                ActionResult::ok(
-                    &req.request_id,
-                    json!({
-                        "ended": true,
-                        "duration_ms": summary.as_ref().map(|s| s.duration_ms),
-                        "utterances": summary.as_ref().map(|s| s.utterance_count),
-                    }),
-                )
-            }
+        match self.act(req) {
+            Ok(done) => ActionResult::ok(&req.request_id, done),
+            Err(e) => ActionResult::error(&req.request_id, e),
         }
     }
 

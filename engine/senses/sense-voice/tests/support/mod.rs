@@ -41,6 +41,7 @@ pub struct RecordingCallControl {
     caller_audio: Mutex<Vec<(String, AudioChunk)>>,
     events: Mutex<Vec<String>>,
     fail_next_speech: Mutex<Option<RpcError>>,
+    fail_next_hangup: Mutex<Option<RpcError>>,
 }
 
 impl RecordingCallControl {
@@ -72,6 +73,11 @@ impl RecordingCallControl {
     /// Makes the next `speak` fail with `err`, as a dropped leg would.
     pub fn fail_next_speech(&self, err: RpcError) {
         *lock(&self.fail_next_speech) = Some(err);
+    }
+
+    /// Makes the next `hangup` fail with `err`, as Twilio refusing it would.
+    pub fn fail_next_hangup(&self, err: RpcError) {
+        *lock(&self.fail_next_hangup) = Some(err);
     }
 
     fn push(&self, entry: String) {
@@ -147,6 +153,9 @@ impl CallControlSink for RecordingCallControl {
     }
 
     fn hangup(&self, call_id: &str, reason: &str) -> Result<(), RpcError> {
+        if let Some(err) = lock(&self.fail_next_hangup).take() {
+            return Err(err);
+        }
         self.push(format!("hangup:{call_id}:{reason}"));
         self.stop_playback(call_id, None);
         Ok(())

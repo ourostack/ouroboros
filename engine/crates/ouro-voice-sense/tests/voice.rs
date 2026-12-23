@@ -12,7 +12,6 @@ use ouro_voice_sense::floor::{
 };
 use ouro_voice_sense::media::{AudioArtifactClaims, MediaError, handle_audio, mint_audio_token};
 use ouro_voice_sense::reconnect::{LinkState, RealtimeSessionManager, ReconnectConfig};
-use ouro_voice_sense::summary::{SpeakerRole, TranscriptRecorder};
 use ouro_voice_sense::trust::{PSTN_CALLER_ID_MAX_TRUST, VoiceTrustLevel};
 use serde_json::json;
 
@@ -68,8 +67,7 @@ fn floor_gate_blocks_post_hangup_speech() {
         ctrl.gate_response_create("resp-delayed").action,
         GateAction::Delay
     );
-    let teardown = ctrl.request_hangup("caller_said_bye");
-    assert_eq!(teardown.call_id, "CA456");
+    ctrl.request_hangup();
     assert!(ctrl.is_terminal());
     assert_eq!(
         ctrl.gate_response_create("resp-after-hangup").action,
@@ -276,7 +274,7 @@ fn handle_audio_enforces_path_confinement_extension_allowlist_and_token_auth() {
 }
 
 #[test]
-fn single_use_call_tokens_and_control_actions_and_summaries() {
+fn single_use_call_tokens_and_control_actions() {
     assert!(is_safe_voice_id("CA_123-abc.1"));
     assert!(!is_safe_voice_id(".."));
     assert!(!is_safe_voice_id("a/b"));
@@ -377,25 +375,6 @@ fn single_use_call_tokens_and_control_actions_and_summaries() {
             .message
             .contains("`to`")
     );
-
-    // Post-call summary builds structured Markdown for desk/_record and arc.
-    let mut rec = TranscriptRecorder::new("CA999", "voice_pstn", "+15550100", 1_000);
-    rec.record(
-        SpeakerRole::Caller,
-        "Hi, checking on Tuesday.",
-        1_500,
-        false,
-    );
-    rec.record(
-        SpeakerRole::Assistant,
-        "Tuesday at 2 PM is open.",
-        2_100,
-        false,
-    );
-    let summary = rec.finalize(4_000, "caller_hangup");
-    assert_eq!(summary.duration_ms, 3_000);
-    assert_eq!(summary.utterance_count, 2);
-    assert!(summary.markdown.contains("Tuesday at 2 PM is open."));
 }
 
 #[test]
