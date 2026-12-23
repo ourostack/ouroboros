@@ -5,7 +5,7 @@ import { Readable } from "node:stream"
 import { describe, expect, it, vi } from "vitest"
 import { NativeVaultUnsupportedError } from "../../repertoire/bitwarden-native"
 import { readVaultUnlockRejection } from "../../repertoire/vault-unlock"
-import { readCopilotCredential, readVault, runProviderVaultReader } from "../../repertoire/v2-provider-vault"
+import { copilotCredentialFromV2, readCopilotCredential, readVault, runProviderVaultReader } from "../../repertoire/v2-provider-vault"
 
 const item = {
   id: "fixture",
@@ -94,5 +94,14 @@ describe("v2 provider vault read", () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true })
     }
+  })
+  it("maps what ouro-v2 auth stores to the vault's Copilot record, or says why it can't", () => {
+    expect(copilotCredentialFromV2(" gho_synthetic \n")).toEqual({ githubToken: "gho_synthetic" })
+    expect(copilotCredentialFromV2('{"githubToken":"gho_synthetic"}')).toEqual({ githubToken: "gho_synthetic" })
+    expect(copilotCredentialFromV2('{"token":"gho_synthetic","baseUrl":"https://copilot-api.example.ghe.com"}'))
+      .toEqual({ githubToken: "gho_synthetic", baseUrl: "https://copilot-api.example.ghe.com" })
+    expect(() => copilotCredentialFromV2("  ")).toThrow("empty")
+    expect(() => copilotCredentialFromV2('{"token":5}')).toThrow("no token")
+    expect(() => copilotCredentialFromV2('{"token":"t","baseUrl":5}')).toThrow("base URL")
   })
 })
