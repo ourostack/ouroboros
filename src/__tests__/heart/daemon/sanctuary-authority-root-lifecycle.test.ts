@@ -2038,11 +2038,11 @@ describe("in-place authority upgrade", () => {
 
   describe("predecessorHasBundleSync", () => {
     const ref = (tag: string) => `ghcr.io/ourostack/ouroboros-butler:${tag}`
-    it("is true for alpha 991 or later and for a release without a prerelease tag", () => {
-      for (const tag of ["0.1.0-alpha.991", "0.1.0-alpha.1200", "0.1.0", "0.2.3"]) expect(predecessorHasBundleSync(ref(tag)), tag).toBe(true)
+    it("is true for alpha 991 or later, for a release without a prerelease tag and for every release from his own repo", () => {
+      for (const tag of ["0.1.0-alpha.991", "0.1.0-alpha.1200", "0.1.0", "0.2.3", "0.2.0-alpha.1", "0.10.0-beta.1", "1.0.0-rc.1"]) expect(predecessorHasBundleSync(ref(tag)), tag).toBe(true)
     })
     it("is false for an earlier alpha and any other tag shape", () => {
-      for (const tag of ["0.1.0-alpha.990", "0.1.0-alpha.99", "0.1.0-alpha.991.1", "0.2.0-beta.1", "latest", ""]) expect(predecessorHasBundleSync(ref(tag)), tag).toBe(false)
+      for (const tag of ["0.1.0-alpha.990", "0.1.0-alpha.99", "0.1.0-alpha.991.1", "0.1.1-beta.1", "0.2.0-", "latest", ""]) expect(predecessorHasBundleSync(ref(tag)), tag).toBe(false)
       expect(predecessorHasBundleSync("no-tag-here")).toBe(false)
     })
   })
