@@ -830,7 +830,7 @@ describe("ouro up: interactive repair wiring", () => {
     await capturedRunAuthFlow!("test-agent", "github-copilot")
     await capturedRunAuthFlow!("test-agent")
 
-    expect(mocks.readAgentConfigForAgent).toHaveBeenCalledWith("test-agent", "/tmp/bundles")
+    expect(mocks.readAgentConfigForAgent).toHaveBeenCalledWith("test-agent", "/tmp/bundles", "checked")
     expect(injectedRunAuthFlow).toHaveBeenCalledWith({
       agentName: "test-agent",
       provider: "github-copilot",

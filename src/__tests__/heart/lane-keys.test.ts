@@ -83,6 +83,12 @@ describe("agent.json lanes under ouro-v2's names", () => {
     expect(() => readAgentConfigForAgent("slugger", bundle(agentJson).bundlesRoot)).toThrow("invalid senses.teams")
   })
 
+  it("doesn't choose lanes for an ouro-v2 agent that has none", () => {
+    const { bundlesRoot, read } = bundle({ enabled: true }, { engine: "rust-v2" })
+    readAgentConfigForAgent("slugger", bundlesRoot)
+    expect(read()).toEqual({ enabled: true })
+  })
+
   it("still refuses a sense that is neither on, off nor settings", () => {
     const { bundlesRoot } = bundle({ version: 2, outward: lane("o"), inner: lane("i"), senses: { teams: "yes" } })
     expect(() => readAgentConfigForAgent("slugger", bundlesRoot)).toThrow("invalid senses.teams")
