@@ -310,7 +310,7 @@ impl Place {
             return Err(NO_REMOTE);
         }
         let machine = ouro_core::turn::local_machine_id().map_err(|_| NO_MACHINE_ID)?;
-        let vault = crate::credentials::vault_cli(bundle).map(|(ouro, name)| {
+        let vault = ouro_core::ouro_cli::vault_cli(bundle).map(|(ouro, name)| {
             let args = ["vault", "copies-key", "--agent", &name].map(String::from);
             (ouro, args.to_vec())
         });

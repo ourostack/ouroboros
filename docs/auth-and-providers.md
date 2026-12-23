@@ -543,6 +543,12 @@ If the read fails, `ouro-v2 doctor --probe` turns the custody line red with the 
 
 The other way works too: `ouro-v2 auth --provider github-copilot --credential-stdin` stores the credential in the keychain, then saves a copy in the vault through `ouro vault provider-credential --agent <agent> --save-from /dev/stdin`, so a later reset finds it there. Its answer says whether the copy was saved; when it wasn't, the keychain still has the credential, and running the same `ouro-v2 auth` again once the vault can be unlocked saves the copy. The vault's Copilot record keeps a token and a base URL only, so a credential with another field, such as an integration id, is kept in the keychain and not saved to the vault. Windows doesn't save to the vault this way yet.
 
+### A v2 agent's A2A key, when its machine loses it
+
+An agent's peers know it by its A2A key, so losing the key would make it a stranger to all of them. `sense-a2a` keeps the key on its machine and, on every start, saves a copy in the agent's vault through `ouro vault a2a-key --agent <agent> --save-from /dev/stdin`. The item is `runtime/a2a-keys/<key id>`, one per DID, so a key changed on purpose gets its own copy and never replaces the old one.
+
+When a start finds no key for the DID that `a2a/public-identity.json` names, it runs `ouro vault a2a-key --agent <agent> --did <did>`, checks that what comes back makes exactly that DID, and puts it back. No one has to do anything as long as the vault holds the copy and this machine can still unlock the vault. If it can't get the key, it says why, keeps trying once a minute and never makes a new one. This covers agents in `~/AgentBundles/<agent>.ouro` whose `agent.json` names a vault. v1 keeps its key in the vault already, in the machine's runtime config.
+
 ## Existing Agents
 
 There is no hidden recovery path for a lost vault unlock secret.

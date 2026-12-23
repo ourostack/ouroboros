@@ -1,7 +1,7 @@
 //! `shared_login`: the logins the agent's people share with it in Bitwarden. `ouro vault
 //! shared-login` reads them, so v1's client is the only one; this runs it and hands on its words.
 
-use crate::credentials::{output_until, vault_cli};
+use ouro_core::ouro_cli::{output_until, vault_cli};
 use ouro_core::{CancelToken, Effect, ToolContext, ToolDescriptor, Trust};
 use serde_json::{Value, json};
 use std::path::Path;

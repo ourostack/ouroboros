@@ -5906,6 +5906,72 @@ describe("provider CLI command execution", () => {
     }
   })
 
+  it("keeps an A2A key in the vault and hands it back only through a pipe, with a code for each failure", async () => {
+    const { homeDir, bundlesRoot } = { homeDir: makeTempDir("a2a-key-home"), bundlesRoot: makeTempDir("a2a-key-bundles") }
+    writeAgentConfig(bundlesRoot, "Slugger")
+    const run = (args: string[], overrides: Partial<OuroCliDeps> = {}, agent = "Slugger") =>
+      runOuroCli(["vault", "a2a-key", "--agent", agent, ...args], makeCliDeps(homeDir, bundlesRoot, { isTTY: false, ...overrides }))
+    // The key for a seed of 32 sevens, as sense-a2a makes it.
+    const seed = Buffer.alloc(32, 7).toString("base64url")
+    const did = "did:key:z6MkvDqGT54cXesYGvABpF1UapVNwjCqRcafi4Px6Thv5T3Z"
+    const item = `runtime/a2a-keys/${did.slice("did:key:".length)}`
+    const stored = `Slugger:${item}`
+    const file = path.join(homeDir, "key.json")
+    const save = (text: string, overrides: Partial<OuroCliDeps> = {}) => {
+      fs.writeFileSync(file, text)
+      return run(["--save-from", file], overrides)
+    }
+    const stdoutIsTTY = Object.getOwnPropertyDescriptor(process.stdout, "isTTY")
+    mockVaultDeps.credentialProbeGet.mockImplementation(async () =>
+      mockVaultDeps.storedItems.has(stored) ? { domain: item, createdAt: NOW } : null)
+    try {
+      await expect(run(["--did", did])).rejects.toMatchObject({ code: "a2a-key-missing" })
+      expect(await save(JSON.stringify({ version: 1, did, seed }), { isTTY: true }))
+        .toBe(`saved Slugger's A2A key in the vault\ndid: ${did}\nitem: vault:Slugger:${item}\nsecret values were not printed`)
+      const record = mockVaultDeps.storedItems.get(stored)
+      expect(await save(JSON.stringify({ version: 1, did, seed }, null, 2))).toContain("the vault already has Slugger's A2A key")
+      expect(mockVaultDeps.storedItems.get(stored)).toBe(record)
+
+      const written: string[] = []
+      expect(JSON.parse(await run(["--did", did], { writeStdout: text => written.push(text) }))).toEqual({ version: 1, did, seed })
+      expect(written).toHaveLength(1)
+      const shown: string[] = []
+      await expect(run(["--did", did], { isTTY: true, writeStdout: text => shown.push(text) })).rejects.toMatchObject({ code: "private-protocol-required" })
+      Object.defineProperty(process.stdout, "isTTY", { configurable: true, value: true })
+      await expect(run(["--did", did], { isTTY: undefined, writeStdout: text => shown.push(text) })).rejects.toMatchObject({ code: "private-protocol-required" })
+      expect(shown).toEqual([])
+      await expect(run(["--did", "did:web:example.com"])).rejects.toMatchObject({ code: "usage" })
+
+      const other = Buffer.alloc(32, 8).toString("base64url")
+      for (const text of ["{nope", "null", "{}", JSON.stringify({ did, seed: "c2hvcnQ" }), JSON.stringify({ did, seed: other })]) {
+        const refused = await save(text).catch((error: Error) => error)
+        expect(refused).toMatchObject({ code: "a2a-key-unsupported" })
+        expect(String(refused)).not.toContain(other)
+      }
+      expect(JSON.parse(mockVaultDeps.rawSecrets.get(stored)!)).toEqual({ version: 1, did, seed })
+
+      vi.spyOn(mockVaultDeps.rawSecrets, "get").mockImplementationOnce(() => { throw new Error("vault login refused") })
+      await expect(run(["--did", did])).rejects.toMatchObject({ message: "vault login refused", code: "vault-read-failed" })
+      mockVaultDeps.rawSecrets.delete(stored)
+      mockVaultDeps.storedItems.delete(stored)
+      vi.spyOn(mockVaultDeps.rawSecrets, "set").mockImplementationOnce(() => { throw Object.assign(new Error("vault went away"), { code: "ETIMEDOUT" }) })
+      await expect(save(JSON.stringify({ did, seed }))).rejects.toMatchObject({ message: "vault went away", code: "vault-write-failed" })
+      await expect(run(["--did", did], {}, "SerpentGuide")).rejects.toThrow("no A2A key")
+      await expect(runOuroCli(["vault", "item", "set", "--agent", "Slugger", "--item", item, "--secret-field", "seed"], makeCliDeps(homeDir, bundlesRoot)))
+        .rejects.toThrow("sense-a2a saves its key there by itself")
+    } finally {
+      if (stdoutIsTTY) Object.defineProperty(process.stdout, "isTTY", stdoutIsTTY)
+      else Reflect.deleteProperty(process.stdout, "isTTY")
+      mockVaultDeps.rawSecrets.delete(stored)
+      mockVaultDeps.storedItems.delete(stored)
+    }
+    expect(parseOuroCommand(["vault", "a2a-key", "--did", did])).toEqual({ kind: "vault.a2a-key", did })
+    expect(parseOuroCommand(["vault", "a2a-key", "--save-from", "/dev/stdin"])).toEqual({ kind: "vault.a2a-key", saveFrom: "/dev/stdin" })
+    for (const args of [[], ["--did"], ["--seed", "x"], ["--did", did, "extra"]]) {
+      expect(() => parseOuroCommand(["vault", "a2a-key", ...args])).toThrow("Usage: ouro vault a2a-key")
+    }
+  })
+
   it("vault item set guards hidden entry, blank secrets, SerpentGuide, and harness-managed item names", async () => {
     emitTestEvent("provider cli vault item guards")
     const bundlesRoot = makeTempDir("provider-cli-vault-item-guards-bundles")

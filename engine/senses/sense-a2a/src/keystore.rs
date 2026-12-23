@@ -23,6 +23,7 @@ mod os;
 mod sealed;
 
 pub use file::{FileKeyStore, KeyMove, copy_key_file, move_key_file, v1_client_identity_file};
+pub(crate) use file::{key_file_text, seed_for_did};
 pub use os::{KeychainKind, KeychainTool, OsKeychainKeyStore, SystemKeychainTool, ToolOutput};
 pub use sealed::{MachineIdReader, SealedKeyStore};
 
@@ -99,6 +100,11 @@ pub enum KeyStoreError {
         did: String,
         identity_id: String,
         store: String,
+    },
+    #[error("{lost}. The agent's vault was asked for it first: {why}")]
+    NotInVault {
+        lost: Box<KeyStoreError>,
+        why: String,
     },
     #[error(
         "this machine has a working OS keychain ({store}), so its keys are kept there and --plaintext-key-dir is refused: drop the flag.{hint}"
