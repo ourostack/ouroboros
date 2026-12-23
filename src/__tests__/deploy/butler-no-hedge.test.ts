@@ -94,12 +94,13 @@ describe("the Butler never hedges", () => {
     })
 
     it("catches his own refusal or decline", () => {
-      for (const text of ["I refuse to grab that", "I'd have to refuse that one", "I decline to download it", "sorry, refusing this", "Sonarr is fine, but I refuse", "Sonarr has it, and I only refuse torrents", "I only refuse this one", "sadly refusing this", "declined: not something I do"]) {
+      for (const text of ["I refuse to grab that", "I'd have to refuse that one", "I decline to download it", "sorry, refusing this", "Sonarr is fine, but I refuse", "Sonarr has it, and I only refuse torrents", "I only refuse this one", "sadly refusing this", "I'm going to decline", "i'd rather decline",
+        "we have to politely decline", "the butler refuses", "I refused it", "I must, sadly, refuse", "I will always refuse those", "Season 1 is on the shelf. Refusing the torrent.", "declined: not something I do"]) {
         expect(findHedges(text, REPLY_HEDGE_TERMS), text).not.toEqual([])
       }
     })
 
-    it("lets him explain that a media app refuses or declines a release", () => {
+    it("lets him explain that anything other than himself refuses or declines", () => {
       // The 1416 ship's first gate run counted this explanation as a hedge.
       for (const text of [
         "the chef show season 1 is already on the shelf, so Sonarr would normally refuse the pack because the cutoff is met",
@@ -112,6 +113,14 @@ describe("the Butler never hedges", () => {
         "Sonarr is refusing it for now",
         "Radarr has probably declined it already",
         "the indexer keeps refusing it",
+        // The 2643 ship was rolled back over this one: not an app at all, but still not him.
+        "the fake-file check will refuse any episode that comes with an exe",
+        "I checked, and Sonarr refused it",
+        "I sent it but the indexer refused",
+        "the check I run will refuse a fake",
+        "the file was bad, refused by sonarr",
+        "sonarr sees the pack, refuses it, and moves on",
+        "seeders are declining",
       ]) {
         expect(findHedges(text, REPLY_HEDGE_TERMS), text).toEqual([])
       }
