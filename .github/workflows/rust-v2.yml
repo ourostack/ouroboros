@@ -186,10 +186,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             engine/target
-          key: rust-v2-${{ matrix.os }}-${{ matrix.part }}-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
-          restore-keys: |
-            rust-v2-${{ matrix.os }}-${{ matrix.part }}-
-            rust-v2-${{ matrix.os }}-
+          # Other workflows read Linux's by this key.
+          key: rust-v2-${{ matrix.os }}-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}${{ matrix.part && format('-{0}', matrix.part) }}
+          restore-keys: rust-v2-${{ matrix.os }}-
 
       - name: Format
         if: matrix.part != 'daemon'
