@@ -18,6 +18,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: rust-v2-${{ github.event.pull_request.number || github.run_id }}
@@ -52,6 +53,7 @@ jobs:
         id: detect
         env:
           GIT_NO_LAZY_FETCH: '1'
+          GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -129,6 +131,18 @@ jobs:
           if grep -Eq "$WATCH_PATTERN" "$CHANGED_FILE"; then
             echo "Matched paths (up to 20):"
             grep -E "$WATCH_PATTERN" "$CHANGED_FILE" | awk 'NR <= 20'
+
+            # A push to main brings a commit the merge queue has already passed, so testing it again
+            # only holds up scarce Mac runners. It still runs to save main's cargo cache: when the
+            # cache's key changed, or an OS has none. If GitHub can't answer, it runs.
+            if [ "$EVENT_NAME" = "push" ] && ! grep -Eq '^engine/(Cargo\.lock|rust-toolchain\.toml)$' "$CHANGED_FILE"; then
+              ACTIONS="repos/$GITHUB_REPOSITORY/actions"
+              PASSED="$(gh api "$ACTIONS/workflows/rust-v2.yml/runs?head_sha=$COMMIT_SHA&event=merge_group&status=success" --jq .total_count || echo 0)"
+              CACHED="$(gh api "$ACTIONS/caches?ref=refs/heads/main&key=rust-v2-&per_page=100" --jq '[.actions_caches[].key | capture("^rust-v2-(?<os>[a-z]+-latest)-").os] | unique | length' || echo 0)"
+              if [ "$PASSED" -gt 0 ] && [ "$CACHED" -eq 3 ]; then
+                emit "false" "the merge queue passed this exact commit"
+              fi
+            fi
             emit "true" "matched watched paths in ${BASE}..${TARGET}"
           fi
 
@@ -270,7 +284,7 @@ jobs:
           fi
 
           if [ "$ENGINE_CHANGED" = "false" ]; then
-            echo "rust-v2 gate passed: no engine/ or rust-v2.yml changes; heavy Rust jobs skipped."
+            echo "rust-v2 gate passed: nothing here needs the heavy Rust jobs; they were skipped."
             exit 0
           fi
 
