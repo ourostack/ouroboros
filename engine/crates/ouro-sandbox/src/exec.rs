@@ -138,6 +138,7 @@ pub fn run(
     overflow_dir: Option<&Path>,
 ) -> Result<RunOutput, SandboxError> {
     let mut launch = launch;
+    #[cfg(not(windows))]
     launch
         .command
         .stdin(Stdio::null())
