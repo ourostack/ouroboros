@@ -155,7 +155,7 @@ impl ClientHandler for SlowThinker {
 }
 
 #[test]
-fn a_call_outlives_its_limit_while_it_gets_on_or_waits_for_our_answer() {
+fn a_call_outlives_its_limit_while_it_gets_on_or_waits_for_our_answer_and_no_longer() {
     let (transport, peer) = ChannelTransport::pair();
     std::thread::spawn(move || {
         let tell = |message: Value| peer.to_client.send(message).unwrap();
@@ -176,7 +176,9 @@ fn a_call_outlives_its_limit_while_it_gets_on_or_waits_for_our_answer() {
                 );
                 let answer = peer.from_client.recv().unwrap();
                 assert_eq!(answer["id"], "s", "the call was given up: {answer}");
-                tell(json!({"jsonrpc": "2.0", "id": asked["id"], "result": {"content": []}}));
+                if asked["params"]["name"] == "reflect" {
+                    tell(json!({"jsonrpc": "2.0", "id": asked["id"], "result": {"content": []}}));
+                }
             }
         }
     });
@@ -188,6 +190,11 @@ fn a_call_outlives_its_limit_while_it_gets_on_or_waits_for_our_answer() {
     client
         .call_tool_cancellable("reflect", json!({}), &CancelToken::new())
         .unwrap();
+    let hung = client.call_tool_cancellable("hang", json!({}), &CancelToken::new());
+    assert!(matches!(hung, Err(McpError::Timeout { .. })), "{hung:?}");
+    let fixed = Some(Duration::from_millis(500));
+    let ended = client.call_tool_keyed("reflect", json!({}), None, None, fixed);
+    assert!(matches!(ended, Err(McpError::Timeout { .. })), "{ended:?}");
 }
 
 struct Scripted {
@@ -373,7 +380,7 @@ fn a_keyed_call_tells_the_server_its_key() {
     let (client, seen, tx, _init) = manual_server(vec![], Arc::new(DefaultHandler));
     let calling = std::thread::spawn(move || {
         client
-            .call_tool_keyed("book", json!({"for": 2}), Some("k1"), None)
+            .call_tool_keyed("book", json!({"for": 2}), Some("k1"), None, None)
             .unwrap();
     });
     let asked = next_non_notification(&seen);
