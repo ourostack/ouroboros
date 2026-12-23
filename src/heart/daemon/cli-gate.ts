@@ -142,15 +142,33 @@ function refuse(name: string, code: GateRefusal, message: string): GateResult {
   return { kind: "refuse", code, message };
 }
 
+function refuseFlag(name: string, flag: string, known: string[]): GateResult {
+  const suggestion = nearestFlag(flag, known);
+  const fix = suggestion ? `use ${suggestion}` : `drop ${flag}; \`ouro ${name} --help\` lists its flags`;
+  return refuse(name, "unknown-flag", `Unknown flag ${flag} for "ouro ${name}". Fix: ${fix}.`);
+}
+
+/**
+ * A misspelt flag is refused here, before ouro looks for an agent. ouro-v2 reads everything else about the line as it
+ * was typed, `--flag=value` included.
+ */
+function refuseUnknownV2Flag(name: string, rest: string[], flags: Map<string, boolean>): GateResult | null {
+  const known = [...new Set(["--agent", "--bundle", "--json", "--help", ...flags.keys()])];
+  for (const token of rest) {
+    const flag = token.split("=")[0]!;
+    if (flag.startsWith("--") && !known.includes(flag)) return refuseFlag(name, flag, known);
+  }
+  return null;
+}
+
 /** Checks a command line against its declaration; a pass returns the words the legacy dispatcher should read. */
 export function gateCommandArgs(args: string[]): GateResult {
   const match = matchCommand(args);
   if (!match) return { kind: "pass", args };
   const { shape, rest } = match;
   const { declaration, flags } = shape;
-  // ouro-v2 checks its own flags, so a handed-over line reaches it as typed.
-  if (declaration.v2) return { kind: "pass", args };
   const name = declaration.name;
+  if (declaration.v2) return refuseUnknownV2Flag(name, rest, flags) ?? { kind: "pass", args };
   const others = declaration.effect === "others";
   const known = [...new Set([...PARSER_FLAGS, ...GLOBAL_FLAGS, ...flags.keys()])];
 
@@ -172,11 +190,7 @@ export function gateCommandArgs(args: string[]): GateResult {
     const token = rest[index]!;
     if (!token.startsWith("--")) continue;
     if (known.includes(token)) continue;
-    const suggestion = nearestFlag(token, known);
-    const fix = suggestion
-      ? `use ${suggestion}`
-      : `drop ${token}; \`ouro ${name} --help\` lists its flags`;
-    return refuse(name, "unknown-flag", `Unknown flag ${token} for "ouro ${name}". Fix: ${fix}.`);
+    return refuseFlag(name, token, known);
   }
 
   if (others) {

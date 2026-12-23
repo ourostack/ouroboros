@@ -206,7 +206,12 @@ describe("commands ouro-v2 does", () => {
     }
   })
 
-  // ouro passes flags on unread, so what matters is that ouro-v2 has each command, still only reads, and takes --bundle.
+  it("refuses a misspelt flag before it looks for an agent, and names it", async () => {
+    const { run } = cli(home({}))
+    await expect(run("sessions", "--limt=2")).rejects.toThrow(/Unknown flag --limt .*use --limit/)
+    await expect(run("backup", "list", "--nonsense")).rejects.toThrow(/Unknown flag --nonsense .*ouro backup list --help/)
+  })
+
   it("matches ouro-v2's own command table", () => {
     const table = fs.readFileSync(path.join(__dirname, "../../../../engine/crates/ouro-cli/src/lib.rs"), "utf-8")
     for (const { name } of V2_COMMANDS) {
@@ -215,6 +220,12 @@ describe("commands ouro-v2 does", () => {
       const entry = table.slice(start, table.indexOf("\n    },\n", start))
       expect(entry, name).toContain("read_only: true")
       expect(entry, name).toMatch(/flags: &\[\s*BUNDLE/)
+      const flags = entry.slice(entry.indexOf("flags: &["), entry.indexOf("refusals:"))
+      const shared = [...flags.matchAll(/\b([A-Z][A-Z_]+),/g)].flatMap(([, constant]) => new RegExp(`const ${constant}: Flag =[^"]*"([^"]+)"`).exec(table)?.[1] ?? [])
+      const own = [...flags.matchAll(/Flag::\w+\(\s*"([^"]+)"/g)].map(([, flag]) => flag)
+      for (const flag of [...shared, ...own]) {
+        expect(gateCommandArgs([...name.split(" "), `--${flag}`], false).kind, `ouro ${name} refuses --${flag}, which ouro-v2 takes`).toBe("pass")
+      }
     }
     expect(DECLARED.every((command) => CLI_COMMANDS.includes(command))).toBe(true)
   })
