@@ -456,11 +456,11 @@ export const sessionToolDefinitions: ToolDefinition[] = [
       type: "function",
       function: {
         name: "query_active_work",
-        description: "read the current live world-state across visible sessions, coding lanes, private-runtime work, and return obligations. Sanctuary operational details support bounded section/offset/limit paging.",
+        description: "read the current live world-state across visible sessions, coding lanes, private-runtime work, and return obligations. When i run a house or service, its operational details follow, paged by section/offset/limit.",
         parameters: {
           type: "object",
           properties: {
-            section: { type: "string", enum: ["all", "health", "policy", "awaits", "telegram", "events", "actions", "provider"], description: "Sanctuary detail section; defaults to all" },
+            section: { type: "string", enum: ["all", "health", "policy", "awaits", "telegram", "events", "actions", "provider"], description: "operational detail section; defaults to all" },
             offset: { type: "string", description: "zero-based detail offset; defaults to 0" },
             limit: { type: "string", description: "detail rows per section, 1-20; defaults to 10" },
           },
