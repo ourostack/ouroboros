@@ -180,7 +180,6 @@ import {
 } from "./plugin-cli"
 import { executeDeskCommand } from "./cli-desk"
 import { executeDeskAdminCommand } from "./desk-admin"
-import { runMigrateToDesk } from "./migrate-to-desk"
 import { formatNerveEntry, parseDuration, reviewNerveEvents } from "../../nerves/review/core"
 import {
   parseStatusPayload,
@@ -9527,6 +9526,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
     /* v8 ignore start -- production default: uses real bundles root @preserve */
     const bundlesRoot = deps.bundlesRoot ?? getAgentBundlesRoot()
     /* v8 ignore stop */
+    const { runMigrateToDesk } = await import("./migrate-to-desk")
     const result = await runMigrateToDesk({
       agent: command.agent,
       ...(command.root ? { root: command.root } : {}),

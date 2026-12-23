@@ -9,6 +9,7 @@ function v2Errors(name: string): CliErrorCard[] {
     { code: "which-agent", means: `Several agents here run on ouro-v2 and ouro ${name} can't ask which one from a script.`, fix: `Name it: ouro ${name} --agent <name>.` },
     { code: "needs-v2", means: `ouro ${name} reads what ouro-v2 keeps, and the agent you named runs on v1.`, fix: "Name an agent that runs on ouro-v2; the text lists the ones here." },
     v2Missing(name),
+    unknownFlag(name),
   ]
 }
 
