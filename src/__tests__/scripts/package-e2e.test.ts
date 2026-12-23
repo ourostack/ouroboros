@@ -251,6 +251,9 @@ describe("package-e2e", () => {
       "",
       "bluebubbles host helper verified\n",
       "",
+      "",
+      "",
+      "extension api verified\n",
     ])
 
     const results = runPackageE2ESuite({
@@ -258,11 +261,12 @@ describe("package-e2e", () => {
       version: "0.1.0-alpha.430",
     }, deps)
 
-    expect(results).toHaveLength(5)
-    expect(results.map((result: { ok: boolean }) => result.ok)).toEqual([true, true, true, true, true])
+    expect(results).toHaveLength(6)
+    expect(results.map((result: { ok: boolean }) => result.ok)).toEqual([true, true, true, true, true, true])
     expect(results[2].message).toContain("semantic ownership SQLite")
     expect(results[3].message).toContain("BlueBubbles host helper")
     expect(results[4].message).toContain("package assets verified")
+    expect(results[5].message).toContain("extension modules, with types")
   })
 
   it("reports package asset failures from the local package e2e suite", () => {
@@ -283,7 +287,7 @@ describe("package-e2e", () => {
       version: "0.1.0-alpha.430",
     }, deps)
 
-    expect(results).toHaveLength(5)
+    expect(results).toHaveLength(6)
     expect(results[4].ok).toBe(false)
     expect(results[4].message).toContain("missing required package assets")
   })

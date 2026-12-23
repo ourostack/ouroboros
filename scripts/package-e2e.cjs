@@ -6,6 +6,7 @@ const os = require("os")
 const path = require("path")
 const { lastNonEmptyLine } = require("./release-smoke.cjs")
 const { validatePackageAssets } = require("./package-assets.cjs")
+const { runExtensionApiSmoke } = require("./extension-api-smoke.cjs")
 
 // The release tarball carries its own first-party packages, so installing it
 // must not need the registry that serves @ouro.bot; point that scope at a dead
@@ -255,6 +256,32 @@ function runLocalTarballBlueBubblesHostSmoke(input, deps = defaultDeps()) {
   }
 }
 
+function runLocalTarballExtensionSmoke(input, deps = defaultDeps()) {
+  const prefixDir = deps.mkdtempSync(path.join(deps.tmpdir(), "ouro-package-e2e-"))
+
+  try {
+    deps.execFileSync("npm", buildLocalInstallArgs(prefixDir, input.tarballPath), {
+      cwd: prefixDir,
+      encoding: "utf-8",
+      stdio: ["ignore", "pipe", "pipe"],
+    })
+
+    const result = runExtensionApiSmoke({
+      installDir: prefixDir,
+      contract: require("../docs/extension-api.json"),
+      env: localSmokeEnv(prefixDir, deps.env),
+    }, {
+      execFileSync: deps.execFileSync,
+      execPath: deps.execPath || process.execPath,
+      resolveTsc: () => require.resolve("typescript/bin/tsc"),
+      typeRoots: path.resolve(__dirname, "../node_modules/@types"),
+    })
+    return { ...result, binName: input.binName, resolvedPath: prefixDir }
+  } finally {
+    deps.rmSync(prefixDir, { recursive: true, force: true })
+  }
+}
+
 function runPackageE2ESuite(input, deps = defaultDeps()) {
   return [
     runLocalTarballBinVersionSmoke({
@@ -277,6 +304,10 @@ function runPackageE2ESuite(input, deps = defaultDeps()) {
       binName: "ouro",
     }, deps),
     runLocalTarballAssetSmoke({
+      tarballPath: input.tarballPath,
+      binName: "ouro",
+    }, deps),
+    runLocalTarballExtensionSmoke({
       tarballPath: input.tarballPath,
       binName: "ouro",
     }, deps),
@@ -363,6 +394,7 @@ module.exports = {
   runLocalTarballSemanticOwnershipSmoke,
   runLocalTarballBlueBubblesHostSmoke,
   runLocalTarballAssetSmoke,
+  runLocalTarballExtensionSmoke,
   runPackageE2ESuite,
   packCurrentRepo,
 }

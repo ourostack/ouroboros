@@ -5,6 +5,7 @@
     "module": "commonjs",
     "jsx": "react-jsx",
     "outDir": "dist",
+    "declaration": true,
     "rootDir": "src",
     "strict": true,
     "noUnusedLocals": true,
