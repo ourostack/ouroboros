@@ -1,4 +1,5 @@
 import * as fs from "node:fs"
+import * as path from "node:path"
 import { emitNervesEvent } from "../../nerves/runtime"
 
 export interface ContainerRuntimePolicy { scheduler: "supercronic"; updates: "disabled"; product?: string }
@@ -20,24 +21,25 @@ export function isContainerRuntimePolicy(value: unknown): value is ContainerRunt
   return policy.scheduler === "supercronic" && policy.updates === "disabled" && (policy.product === undefined || isProductModulePath(policy.product))
 }
 
-export function hasManagedAgentProcess(processArguments: string, agent: string): boolean {
+/** `harnessRoot` is the harness's own package: the daemon starts its children from there, wherever the image keeps it. */
+export function hasManagedAgentProcess(processArguments: string, agent: string, harnessRoot: string): boolean {
   const wanted = agent.trim()
   if (!wanted) return false
   const matches = processArguments.split("\n").filter((line) => {
     const fields = line.trim().split(/\s+/u)
-    const entryIndex = fields.findIndex((field) => field === "/opt/ouro/dist/heart/agent-entry.js")
+    const entryIndex = fields.findIndex((field) => field === path.join(harnessRoot, "dist/heart/agent-entry.js"))
     const agentIndex = fields.findIndex((field) => field === "--agent")
     return entryIndex >= 0 && agentIndex >= 0 && fields[agentIndex + 1] === wanted
   })
   return matches.length === 1
 }
 
-export function hasManagedTelegramProcess(processArguments: string, agent: string): boolean {
+export function hasManagedTelegramProcess(processArguments: string, agent: string, harnessRoot: string): boolean {
   const wanted = agent.trim()
   if (!wanted) return false
   const matches = processArguments.split("\n").filter((line) => {
     const fields = line.trim().split(/\s+/u)
-    const entryIndex = fields.findIndex((field) => field === "/opt/ouro/dist/senses/telegram-entry.js")
+    const entryIndex = fields.findIndex((field) => field === path.join(harnessRoot, "dist/senses/telegram-entry.js"))
     const agentIndex = fields.findIndex((field) => field === "--agent")
     return entryIndex >= 0 && agentIndex >= 0 && fields[agentIndex + 1] === wanted
   })

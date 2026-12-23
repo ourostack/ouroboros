@@ -1,3 +1,4 @@
+import { butlerPackageRoot, butlerPackageVersion } from "./butler-package"
 import { FIXED_USENET_SYSTEM_FAILSAFE } from "../senses/sanctuary-sab"
 import * as path from "node:path"
 
@@ -211,7 +212,7 @@ export const product: OuroProduct = {
   // J2: the packaged starter bundle is checked and migrated into the live bundle before anything starts.
   hostExternalEventRoot: "/mnt/user/appdata/ouro-butler/runtime/.ouro-cli/daemon/external-events",
   startup: (input) => {
-    const decision = resolveSanctuaryPackageManagementActivation({ ...input, argv: [...input.argv] })
+    const decision = resolveSanctuaryPackageManagementActivation({ ...input, argv: [...input.argv], repoRoot: butlerPackageRoot(), runtimePackageVersion: butlerPackageVersion() })
     return {
       preflight: () => { requireSanctuaryPackageManagementDecision(decision) },
       prepareManagedBundle: () => { prepareSanctuaryPackageManagedBundle(decision) },

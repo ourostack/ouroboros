@@ -3256,14 +3256,14 @@ ${call}`
 
   it("requires exactly one matching managed Telegram process", () => {
     const telegram = "node /opt/ouro/dist/senses/telegram-entry.js --agent sanctuary"
-    expect(hasManagedAgentProcess(telegram, "  ")).toBe(false)
-    expect(hasManagedTelegramProcess(`node daemon-entry.js\n${telegram}\n`, "sanctuary")).toBe(true)
-    expect(hasManagedTelegramProcess("node daemon-entry.js\n", "sanctuary")).toBe(false)
-    expect(hasManagedTelegramProcess(`${telegram}\n${telegram}\n`, "sanctuary")).toBe(false)
-    expect(hasManagedTelegramProcess("node /opt/ouro/dist/senses/telegram-entry.js --agent other\n", "sanctuary")).toBe(false)
-    expect(hasManagedTelegramProcess(telegram, "   ")).toBe(false)
-    expect(hasManagedTelegramProcess("node --agent sanctuary\n", "sanctuary")).toBe(false)
-    expect(hasManagedTelegramProcess("node /opt/ouro/dist/senses/telegram-entry.js\n", "sanctuary")).toBe(false)
+    expect(hasManagedAgentProcess(telegram, "  ", "/opt/ouro")).toBe(false)
+    expect(hasManagedTelegramProcess(`node daemon-entry.js\n${telegram}\n`, "sanctuary", "/opt/ouro")).toBe(true)
+    expect(hasManagedTelegramProcess("node daemon-entry.js\n", "sanctuary", "/opt/ouro")).toBe(false)
+    expect(hasManagedTelegramProcess(`${telegram}\n${telegram}\n`, "sanctuary", "/opt/ouro")).toBe(false)
+    expect(hasManagedTelegramProcess("node /opt/ouro/dist/senses/telegram-entry.js --agent other\n", "sanctuary", "/opt/ouro")).toBe(false)
+    expect(hasManagedTelegramProcess(telegram, "   ", "/opt/ouro")).toBe(false)
+    expect(hasManagedTelegramProcess("node --agent sanctuary\n", "sanctuary", "/opt/ouro")).toBe(false)
+    expect(hasManagedTelegramProcess("node /opt/ouro/dist/senses/telegram-entry.js\n", "sanctuary", "/opt/ouro")).toBe(false)
   })
 
   it("requires exactly one matching owned Supercronic child", () => {
