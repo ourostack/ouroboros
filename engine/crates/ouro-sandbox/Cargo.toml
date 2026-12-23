@@ -19,7 +19,9 @@ libc.workspace = true
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
+    "Win32_Security",
     "Win32_Storage_FileSystem",
+    "Win32_System_JobObjects",
     "Win32_System_Threading",
 ] }
 
@@ -30,7 +32,7 @@ tempfile.workspace = true
 uds_windows.workspace = true
 
 # Only this crate may use `unsafe` (RFC 0001 section 1): syscall FFI for Landlock, seccomp,
-# process groups and the Windows file facts in `winfile`. Every block carries a safety comment.
+# process groups, Windows jobs and file facts. Every block carries a safety comment.
 [lints.rust]
 unsafe_code = "deny"
 

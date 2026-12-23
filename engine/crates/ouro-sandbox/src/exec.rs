@@ -121,19 +121,13 @@ pub(crate) fn remove_container(c: &ContainerHandle) {
         .status();
 }
 
-pub(crate) fn start(
-    mut launch: Launch,
-) -> Result<(Child, Option<ContainerHandle>, BackendKind), SandboxError> {
+pub(crate) fn start(command: &mut Command) -> std::io::Result<Child> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        launch.command.process_group(0);
+        command.process_group(0);
     }
-    let child = launch
-        .command
-        .spawn()
-        .map_err(|e| SandboxError::Spawn(e.to_string()))?;
-    Ok((child, launch.container, launch.backend))
+    command.spawn()
 }
 
 pub fn run(
@@ -149,11 +143,7 @@ pub fn run(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let ((mut child, container, backend), _foreground) = Foreground::start(
-        || start(launch),
-        |(child, container, _)| (child.id(), container.clone()),
-    )?;
-    let pid = child.id();
+    let (mut child, foreground) = Foreground::start(&mut launch)?;
     let out = child
         .stdout
         .take()
@@ -178,13 +168,13 @@ pub fn run(
             timed_out = true;
         }
         if cancelled || timed_out {
-            kill_tree(pid, container.as_ref());
+            foreground.stop();
             break child.wait().ok();
         }
         std::thread::sleep(Duration::from_millis(5));
     };
     // The tool call is over: nothing it started may keep running.
-    kill_tree(pid, container.as_ref());
+    foreground.stop();
     let join = |h: Option<JoinHandle<Vec<u8>>>| h.and_then(|h| h.join().ok()).unwrap_or_default();
     let (out_bytes, err_bytes) = (join(out), join(err));
     let out_full = String::from_utf8_lossy(&out_bytes).into_owned();
@@ -205,7 +195,7 @@ pub fn run(
         stderr_truncated,
         timed_out,
         cancelled,
-        backend: backend.name(),
+        backend: launch.backend.name(),
         fell_back,
         overflow_artifact,
     })
@@ -244,14 +234,14 @@ pub fn spawn_detached(
         .stdin(Stdio::null())
         .stdout(Stdio::from(file))
         .stderr(Stdio::from(again));
-    let (child, container, backend) = start(launch)?;
+    let child = start(&mut launch.command).map_err(|e| SandboxError::Spawn(e.to_string()))?;
     let pid = child.id();
     Ok(Detached {
         pid,
         pgid: pid,
-        backend,
+        backend: launch.backend,
         fell_back,
         child,
-        container,
+        container: launch.container,
     })
 }
