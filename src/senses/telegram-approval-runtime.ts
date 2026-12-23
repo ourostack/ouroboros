@@ -559,9 +559,14 @@ export function createTelegramApprovalRuntime(options: {
               const current = await currentOptions(existing, "decision")
               const ownerApproval = ownerApprovalOf(existing.toolName)
               if (!current || !existing.ownerBinding || !ownerApproval) return { ok: false, reason: "approval owner binding is unavailable" }
-              const authorization = await ownerApproval.authorize(context.arguments, current.toolContext, existing.ownerBinding)
-              if (!authorization.allowed) return { ok: false, reason: authorization.reason }
-              const resolved = await ownerApproval.resolveTarget(context.arguments, current.toolContext)
+              let resolved: Awaited<ReturnType<ToolOwnerApproval["resolveTarget"]>>
+              try {
+                const authorization = await ownerApproval.authorize(context.arguments, current.toolContext, existing.ownerBinding)
+                if (!authorization.allowed) return { ok: false, reason: authorization.reason }
+                resolved = await ownerApproval.resolveTarget(context.arguments, current.toolContext)
+              } catch {
+                return { ok: false, reason: "the approved call could not be checked again" }
+              }
               if (!resolved.ok) return resolved
               approvedFor = Object.freeze({
                 approvalId: existing.approvalId, agentRoot, sessionPath: existing.sessionPath,

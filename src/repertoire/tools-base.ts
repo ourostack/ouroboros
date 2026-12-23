@@ -296,9 +296,10 @@ export type ToolApprovalPolicy =
     }
 
 /**
- * For a tool whose approval counts only for the request the owner made it in. Core binds the approval to that request and
+ * For a tool whose Telegram approval counts only for the request the owner made it in. Core binds the approval to that request and
  * checks again, before the call runs, that the owner, the session and the request are still the same; the tool says who may
  * ask and what exactly the call acts on. Core refuses the call when either can't be answered.
+ * A frontend's approvals bind no request, so they don't run this check; the tool's handler must hold there by itself.
  */
 export interface ToolOwnerApproval {
   /**
@@ -359,7 +360,7 @@ export interface ToolDefinition {
    * of `ApprovalExecutionFailedError` records the call as failed, with the error's message.
    */
   verifyApproved?(result: string): void;
-  /** For a tool that needs approval: binds each approval to the owner's own request, checked again before the call runs. */
+  /** For a tool that needs approval: binds each Telegram approval to the owner's own request, checked again before the call runs. */
   ownerApproval?: ToolOwnerApproval;
   terminalProjection?: {
     mode: "verbatim";

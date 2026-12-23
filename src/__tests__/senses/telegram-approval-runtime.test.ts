@@ -186,7 +186,7 @@ function ownerProposalContext(): ToolContext {
   }
 }
 
-function makeRuntime(effectBarrier: () => void = vi.fn(), toolContext: Partial<ToolContext> = { agentName: "sanctuary" }) {
+function makeRuntime(effectBarrier: () => void = vi.fn(), toolContext: Partial<ToolContext> = { agentName: "sanctuary" }, resolveOwnerRelationship?: Parameters<typeof createTelegramApprovalRuntime>[0]["resolveOwnerRelationship"]) {
   const effects = {
     sendText: runtimeMocks.approvalSendText,
     sendCard: vi.fn(),
@@ -216,6 +216,7 @@ function makeRuntime(effectBarrier: () => void = vi.fn(), toolContext: Partial<T
     }),
     effects,
     effectBarrier,
+    ...(resolveOwnerRelationship ? { resolveOwnerRelationship } : {}),
   })
 }
 
@@ -729,6 +730,27 @@ describe("Telegram approval runtime orchestration", () => {
       return { ...bound, state: "drifted" }
     })
     await expect(transportOptions().onDecision({ approvalId: "approval-1", decision: "approve" })).resolves.toMatchObject({ accepted: false })
+    expect(runtimeMocks.executeTool).not.toHaveBeenCalled()
+  })
+
+  it("refuses the approval when the tool's own check throws", async () => {
+    const binding = { friendId: "owner-friend", requestId: "request-1", sessionEventId: "evt-000001", sessionKey: baseRecord.sessionKey, profileVersion: 3 }
+    const bound = { ...baseRecord, state: "proposed", ownerBinding: binding }
+    const live = ownerProposalContext()
+    makeRuntime(vi.fn(), { agentName: "sanctuary" }, async () => live.relationshipAuthorization as never)
+    runtimeMocks.store.read.mockReturnValue(bound)
+    const resolveTarget = vi.fn(async () => { throw new Error("inventory is gone") })
+    runtimeMocks.resolveToolDefinition.mockImplementation((name) => ({
+      tool: { type: "function", function: { name } }, handler: vi.fn(),
+      ownerApproval: { authorize: async () => ({ allowed: true, binding }), resolveTarget },
+    }))
+    runtimeMocks.executeApprovalDecision.mockImplementation(async (options) => {
+      await expect(options.liveGuard({ record: bound, arguments: { container: "calibre-web" } })).resolves.toEqual({ ok: false, reason: "the approved call could not be checked again" })
+      await expect(options.execute(bound.toolName, { container: "calibre-web" })).resolves.toMatchObject({ kind: "rejected_before_handler", text: expect.stringContaining("not revalidated") })
+      return { ...bound, state: "drifted" }
+    })
+    await expect(transportOptions().onDecision({ approvalId: "approval-1", decision: "approve" })).resolves.toMatchObject({ accepted: false })
+    expect(resolveTarget).toHaveBeenCalledOnce()
     expect(runtimeMocks.executeTool).not.toHaveBeenCalled()
   })
 
