@@ -921,9 +921,10 @@ const COMMANDS: &[Command] = &[
                 "repo",
                 "GitHub repository in <owner>/<repo> form (default: ourostack/ouroboros)",
             ),
+            BUNDLE,
             Flag::bool_opt(
                 "at-lull",
-                "Set by the launchd job a daemon starts hourly while autoUpdate is on: wait up to an hour for a lull in every agent this install starts, install the latest release, restart them, check them and roll back a build that fails. Takes no other option",
+                "Set by the launchd job a daemon starts hourly while autoUpdate is on: wait up to an hour for a lull in every agent this install starts, install the latest release, restart them, check them and roll back a build that fails. Takes only --bundle, the agent that started it",
             ),
         ],
         refusals: &["unsupported_target", "checksum_mismatch", "update_failed"],
@@ -3135,7 +3136,7 @@ fn execute(
                     valid: vec!["--at-lull".into()],
                 });
             }
-            return Ok(auto_update::command());
+            return Ok(auto_update::command(flag(p, "bundle")));
         }
         if has(p, "from-main") {
             return install_main(p);
