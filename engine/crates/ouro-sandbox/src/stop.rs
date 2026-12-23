@@ -5,9 +5,12 @@ use crate::procinfo;
 use crate::spec::SandboxError;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::process::Child;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+#[cfg(windows)]
+use windows_spawn::{Child, Job};
 
 /// The foreground commands running now. Held while one starts, so none is missed.
 static RUNNING: Mutex<Vec<Arc<Running>>> = Mutex::new(Vec::new());
@@ -16,7 +19,7 @@ struct Running {
     pid: u32,
     container: Option<ContainerHandle>,
     #[cfg(windows)]
-    job: Mutex<Option<std::os::windows::io::OwnedHandle>>,
+    job: Mutex<Option<Job>>,
 }
 
 impl Running {
@@ -109,7 +112,7 @@ impl Foreground {
     pub(crate) fn start(launch: &mut Launch) -> Result<(Child, Self), SandboxError> {
         let mut running = running();
         #[cfg(windows)]
-        let (child, job) = crate::windows::spawn_foreground(&mut launch.command)
+        let (child, job) = crate::windows::spawn_foreground(&launch.command)
             .map_err(|e| SandboxError::Spawn(e.to_string()))?;
         #[cfg(not(windows))]
         let child = crate::exec::start(&mut launch.command)
