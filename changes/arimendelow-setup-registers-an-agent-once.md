@@ -1,0 +1,1 @@
+- `ouro setup --tool claude-code` no longer adds a second server for an agent that Claude Code already has one for under another name. It says which name it found and leaves that one as it is.
