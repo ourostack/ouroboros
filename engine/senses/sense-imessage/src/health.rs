@@ -200,14 +200,15 @@ impl SendHealth {
         let sanitized = sanitize_error_message(err, &s.redacted_secrets);
         s.consecutive_send_failures = s.consecutive_send_failures.saturating_add(1);
         s.last_error = Some(sanitized);
-        s.last_failure_ms = Some(now_ms);
+        s.last_failure_ms = s.last_failure_ms.max(Some(now_ms));
         self.keep(&s);
     }
 
     /// Records a person's message that reached the agent. One sent after the last failure shows
     /// iMessage works again; one sent before it, and only delivered now, shows nothing.
     pub fn record_received(&self, sent_at_ms: u64) {
-        self.prove(sent_at_ms);
+        // By the sender's clock, which may run ahead of this one.
+        self.prove(sent_at_ms.min(now_ms()));
     }
 
     fn prove(&self, at_ms: u64) {
@@ -221,18 +222,20 @@ impl SendHealth {
     /// Records Messages' verdict on a text this process sent, once. A text sent from another
     /// device, or in an earlier run, says nothing about this one.
     pub fn record_verdict(&self, guid: &str, verdict: &Verdict) {
-        let sent_ms = {
+        let text = {
             let mut accepted = lock(&self.accepted);
             let Some(place) = accepted.iter().position(|a| a.guid == guid) else {
                 return;
             };
-            accepted.remove(place).at_ms
+            accepted.remove(place)
         };
         match verdict {
             Ok(delivered_ms) => self.prove(*delivered_ms),
-            // One found late, after a newer text got through, is already disproved.
-            Err(_) if lock(&self.state).proven_ms > Some(sent_ms) => {}
-            Err(why) => self.record_failure(sent_ms, why),
+            // Found while its send waited: it failed just now.
+            Err(why) if text.looks == 0 => self.record_failure(now_ms(), why),
+            // Found later: a newer text that got through has already disproved it.
+            Err(_) if lock(&self.state).proven_ms > Some(text.at_ms) => {}
+            Err(why) => self.record_failure(text.at_ms, why),
         }
     }
 

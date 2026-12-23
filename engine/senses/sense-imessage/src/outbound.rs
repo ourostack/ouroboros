@@ -452,50 +452,67 @@ impl IMessageHandler {
         parts: usize,
         started: Instant,
     ) -> Result<(), RpcError> {
-        let left = VERDICT_BY.saturating_sub(started.elapsed());
-        let until = Instant::now() + self.cfg.verdict_wait.min(left);
-        if self.cfg.verdict_wait.is_zero() || !self.api.is_imessage(&p.conversation_id) {
+        let wait = VERDICT_BY
+            .saturating_sub(started.elapsed())
+            .min(self.cfg.verdict_wait);
+        let until = Instant::now() + wait;
+        // BlueBubbles itself may be slow: no lookup outlasts the wait.
+        let limit = || {
+            until
+                .saturating_duration_since(Instant::now())
+                .max(VERDICT_LOOK_EVERY)
+        };
+        if wait.is_zero() || !self.api.is_imessage(&p.conversation_id, Some(limit())) {
             return Ok(());
         }
         let key = &p.idempotency_key;
-        let files = (0..p.attachments.len()).map(|idx| format!("{key}:att:{idx}"));
-        let texts = (0..parts).map(|idx| format!("{key}:part:{idx}"));
-        let mut waiting: Vec<(String, String)> = {
+        let files = (0..p.attachments.len()).map(|n| (format!("{key}:att:{n}"), "file", n + 1));
+        let texts = (0..parts).map(|n| (format!("{key}:part:{n}"), "text", n + 1));
+        let mut waiting: Vec<(String, String, String)> = {
             let receipts = lock(&self.receipts);
             files
                 .chain(texts)
-                .filter_map(|k| Some((receipts.get(&k)?.external_message_id.clone(), k)))
+                .filter_map(|(k, kind, n)| {
+                    let guid = receipts.get(&k)?.external_message_id.clone();
+                    Some((guid, k, format!("{kind} {n}")))
+                })
                 .collect()
         };
         let sent = waiting.len();
-        let mut failed = Vec::new();
+        let (mut failed, mut delivered, mut unknown) = (Vec::new(), Vec::new(), Vec::new());
+        let mut why = None;
         loop {
-            waiting.retain(|(guid, key)| match self.api.look_up_verdict(guid) {
-                Ok(None) => true,
-                Ok(Some(Err(why))) => {
-                    lock(&self.receipts).remove(key);
-                    failed.push(why);
-                    false
+            waiting.retain(|(guid, key, name)| {
+                match self.api.look_up_verdict(guid, Some(limit())) {
+                    Ok(None) => return true,
+                    Ok(Some(Err(error))) => {
+                        lock(&self.receipts).remove(key);
+                        failed.push(name.clone());
+                        why.get_or_insert(error);
+                    }
+                    Ok(Some(Ok(_))) => delivered.push(name.clone()),
+                    // BlueBubbles can't say, and asking again now won't help.
+                    Err(_) => unknown.push(name.clone()),
                 }
-                // Delivered, or BlueBubbles can't say, and asking again won't help.
-                Ok(Some(Ok(_))) | Err(_) => false,
+                false
             });
             if waiting.is_empty() || Instant::now() >= until {
                 break;
             }
             std::thread::sleep(VERDICT_LOOK_EVERY);
         }
-        let Some(why) = failed.first() else {
+        let Some(mut why) = why else {
             return Ok(());
         };
-        let why = if sent == 1 {
-            why.clone()
-        } else {
-            format!(
-                "{} of this message's {sent} parts didn't go out, and the rest did: {why}",
-                failed.len()
-            )
-        };
+        if sent > 1 {
+            unknown.extend(waiting.into_iter().map(|(_, _, name)| name));
+            why = format!("{why}. Not sent: {}", failed.join(", "));
+            for (said, names) in [("Delivered", delivered), ("Not known yet", unknown)] {
+                if !names.is_empty() {
+                    why += &format!(". {said}: {}", names.join(", "));
+                }
+            }
+        }
         self.emit("message_undelivered", Level::Warn, &why);
         Err(RpcError::new(code::RETRYABLE, why))
     }
@@ -672,7 +689,7 @@ impl IMessageHandler {
 
     pub fn tick(&self, now: u64) {
         for guid in self.api.send_health().due_a_look(now) {
-            let _ = self.api.look_up_verdict(&guid);
+            let _ = self.api.look_up_verdict(&guid, None);
         }
         let streams: Vec<(String, Arc<Mutex<Stream>>)> = lock(&self.streams)
             .iter()
