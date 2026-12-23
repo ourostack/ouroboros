@@ -690,7 +690,7 @@ impl Copies {
             trail: 0,
             call: 0,
             limit_ms: 0,
-            unsent: false,
+            went_out: None,
         }));
         let here = (self.here)();
         for turn in turns.iter_mut().filter(|t| t.state == "running") {
@@ -1016,11 +1016,11 @@ impl Copies {
         Ok(())
     }
 
-    /// Whether another copy's note says the turn `key` is done, other than one to `overlook`.
-    fn says_done(&self, key: &str, overlook: impl Fn(&RecentTurn) -> bool) -> bool {
+    /// Whether `what` holds for the turn `key` in another copy's note.
+    fn any_says(&self, key: &str, what: impl Fn(&RecentTurn) -> bool) -> bool {
         lock(&self.state).peers.values().any(|p| {
             let mut turns = p.note.turns.iter();
-            turns.any(|t| t.key == key && t.state == "done" && !overlook(t))
+            turns.any(|t| t.key == key && what(t))
         })
     }
 
@@ -1028,8 +1028,13 @@ impl Copies {
     /// for as long as its note is fresh and `sense` is connected there, and any copy's once this
     /// one has read the notes and seen it go quiet.
     fn turn_of(&self, key: &str, chat: &str, sense: Option<&str>, home: Option<&str>) -> Say {
-        // An answer that never left its home machine can still be given here.
-        if self.says_done(key, |turn| home.is_some() && turn.unsent) {
+        // An answer that never left its home machine can still be given here, and one that may
+        // have left can't.
+        let over = |t: &RecentTurn| match t.went_out.filter(|_| home.is_some()) {
+            Some(went_out) => went_out,
+            None => t.state == "done",
+        };
+        if self.any_says(key, over) {
             return Say::Done;
         }
         let now = self.clock.now_ms();
@@ -1327,7 +1332,17 @@ impl OtherCopies for Copies {
     }
 
     fn done(&self, key: &str) -> bool {
-        self.says_done(key, |_| false)
+        self.any_says(key, |t| t.state == "done")
+    }
+
+    fn given(&self, key: &str) -> Say {
+        if self.any_says(key, |t| t.went_out == Some(true)) {
+            Say::Done
+        } else if lock(&self.state).unsure(self.clock.now_ms()) {
+            Say::Wait
+        } else {
+            Say::Act
+        }
     }
 
     fn say(&self, key: &str, chat: &str, sense: &str, home: Option<&str>) -> Say {

@@ -338,6 +338,9 @@ impl Copies for AnswersFirst {
     fn done(&self, _: &str) -> bool {
         true
     }
+    fn given(&self, _: &str) -> Say {
+        Say::Act
+    }
     fn say(&self, _: &str, _: &str, _: &str, _: Option<&str>) -> Say {
         Say::Act
     }
