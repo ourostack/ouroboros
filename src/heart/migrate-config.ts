@@ -5,6 +5,7 @@
 import * as fs from "fs"
 import * as path from "path"
 import { emitNervesEvent } from "../nerves/runtime"
+import { hasV2LaneKeys } from "./lane-keys"
 import { getDefaultModelForProvider } from "./provider-models"
 import type { AgentProvider } from "./identity"
 
@@ -34,7 +35,8 @@ export function migrateAgentConfigV1ToV2(agentRoot: string): void {
   }
 
   const version = typeof config.version === "number" ? config.version : 1
-  if (version >= 2) {
+  // A file with ouro-v2 lane names is already current, whatever its version says: migrating it would add default lanes.
+  if (version >= 2 || hasV2LaneKeys(config)) {
     emitNervesEvent({
       component: "config/identity",
       event: "config_identity.migrate_skip",

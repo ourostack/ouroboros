@@ -8805,6 +8805,60 @@ describe("provider CLI command execution", () => {
     expect(readAgentConfig(bundlesRoot, "Slugger").senses).toMatchObject({ telegram: { enabled: true } })
   })
 
+  describe("for an agent that runs on ouro-v2", () => {
+    const lane = { provider: "anthropic", model: "claude-opus-4-6" }
+
+    function v2Agent(live: boolean): { bundlesRoot: string; homeDir: string; next: string } {
+      const bundlesRoot = makeTempDir("provider-cli-connect-v2-bundles")
+      const bundleRoot = agentRoot(bundlesRoot, "Slugger")
+      writeJson(path.join(bundleRoot, "agent.json"), {
+        version: 2, enabled: true, outward: lane, inner: lane,
+        providerFallback: { outward: [{ provider: "minimax", model: "m" }], inner: [] },
+        senses: { imessage: { enabled: true } },
+      })
+      if (live) writeJson(path.join(bundleRoot, "state", "daemon.json"), { pid: process.pid })
+      return { bundlesRoot, homeDir: makeTempDir("provider-cli-connect-v2-home"), next: `ouro-v2 ${live ? "restart" : "up"} --bundle ${bundleRoot}` }
+    }
+
+    it.each([true, false])("turns Telegram on and names the ouro-v2 command (ouro-v2 running: %s)", async (live) => {
+      const { bundlesRoot, homeDir, next } = v2Agent(live)
+      const deps = makeCliDeps(homeDir, bundlesRoot, {
+        promptInput: async () => "424242",
+        promptSecret: async () => "123456:private-bot-token",
+      })
+
+      const result = await runOuroCli(["connect", "telegram", "--agent", "Slugger"], deps)
+
+      expect(result).toContain(`Next: run \`${next}\` so the daemon starts the Telegram long poll.`)
+      const written = readAgentConfig(bundlesRoot, "Slugger")
+      expect(written).toMatchObject({ outward: lane, inner: lane, senses: { imessage: { enabled: true }, telegram: { enabled: true } } })
+      expect(written).not.toHaveProperty("humanFacing")
+    })
+
+    it.each([
+      ["perplexity", []],
+      ["bluebubbles", ["http://127.0.0.1:1234", "", "", "", "", "clawdbot"]],
+    ])("connects %s without restarting the v1 daemon other agents use", async (target, answers) => {
+      const { bundlesRoot, homeDir, next } = v2Agent(true)
+      writeMachineIdentity(homeDir, "machine_v2")
+      const sendCommand = vi.fn(async () => ({ ok: true, summary: "" }))
+      const startDaemonProcess = vi.fn(async () => ({ pid: 1 }))
+      const deps = makeCliDeps(homeDir, bundlesRoot, {
+        checkSocketAlive: async () => true,
+        sendCommand,
+        startDaemonProcess,
+        promptInput: async () => answers.shift() ?? "",
+        promptSecret: async () => "secret",
+      })
+
+      const result = await runOuroCli(["connect", target, "--agent", "Slugger"], deps)
+
+      expect(result).toContain(`Slugger runs on ouro-v2; run \`${next}\` to load the change`)
+      expect(sendCommand).not.toHaveBeenCalled()
+      expect(startDaemonProcess).not.toHaveBeenCalled()
+    })
+  })
+
   it("rejects persistent Telegram setup for SerpentGuide before prompting", async () => {
     emitTestEvent("provider cli connect telegram serpent guide")
     const bundlesRoot = makeTempDir("provider-cli-connect-telegram-serpent-bundles")

@@ -51,6 +51,7 @@ import {
   resolveHatchCredentials,
   readAgentConfigForAgent,
 } from "../auth/auth-flow"
+import { writeAgentConfigFile } from "../lane-keys"
 import {
   providerCredentialMachineHomeDir,
   refreshProviderCredentialPool,
@@ -1075,6 +1076,13 @@ async function openV2Chat(agent: string, deps: OuroCliDeps): Promise<boolean> {
   }
   if (exitCode !== 0) deps.setExitCode?.(exitCode)
   return true
+}
+
+/** The command that makes `agent` pick up a change to its settings. */
+function startCommand(agent: string, deps: OuroCliDeps): string {
+  const bundleRoot = agentBundleRoot(agent, deps)
+  if (findLiveV2Daemon(bundleRoot)) return `ouro-v2 restart --bundle ${shellArg(bundleRoot)}`
+  return isV2Bundle(bundleRoot) ? `ouro-v2 up --bundle ${shellArg(bundleRoot)}` : "ouro up"
 }
 
 function v2AgentCheckLines(agent: string, deps: OuroCliDeps): string[] {
@@ -2370,7 +2378,7 @@ function writeAgentVaultConfig(
       serverUrl: vault.serverUrl,
     },
   }
-  fs.writeFileSync(configPath, `${JSON.stringify(nextConfig, null, 2)}\n`, "utf8")
+  writeAgentConfigFile(configPath, nextConfig)
   emitNervesEvent({
     component: "daemon",
     event: "daemon.vault_config_written",
@@ -2663,7 +2671,7 @@ async function executeVaultUnlock(
       {
         title: "Next moves",
         lines: [
-          `Run ouro up so Ouro can check ${command.agent} again.`,
+          `Run ${startCommand(command.agent, deps)} so Ouro can check ${command.agent} again.`,
           `If credentials are still missing, run ouro auth --agent ${command.agent} --provider <provider>.`,
         ],
       },
@@ -2771,7 +2779,7 @@ async function executeVaultCreate(
         title: "Next moves",
         lines: [
           `Authenticate the providers ${command.agent} should use with ouro auth --agent ${command.agent} --provider <provider>.`,
-          `Then run ouro up so Ouro can bring ${command.agent} online.`,
+          `Then run ${startCommand(command.agent, deps)} so Ouro can bring ${command.agent} online.`,
         ],
       },
     ],
@@ -2853,7 +2861,7 @@ async function executeVaultReplace(
         lines: [
           `Re-enter provider credentials with ouro auth --agent ${command.agent} --provider <provider>.`,
           `Re-enter runtime secrets with ouro connect --agent ${command.agent} or ouro vault config set --agent ${command.agent} --key <field>.`,
-          `Then run ouro repair --agent ${command.agent} or ouro up.`,
+          `Then run ouro repair --agent ${command.agent} or ${startCommand(command.agent, deps)}.`,
         ],
       },
     ],
@@ -2982,7 +2990,7 @@ async function executeVaultRecover(
         title: "Next moves",
         lines: [
           `Run ouro auth verify --agent ${command.agent} to re-check the stored providers.`,
-          `Then run ouro up so Ouro can check ${command.agent} again.`,
+          `Then run ${startCommand(command.agent, deps)} so Ouro can check ${command.agent} again.`,
         ],
       },
     ],
@@ -3380,6 +3388,7 @@ async function applyRuntimeChangeToRunningAgent(
   onProgress?: (message: string) => void,
   options: { skipRestartConfigCheck?: boolean } = {},
 ): Promise<string> {
+  if (runsOnV2(agent, deps)) return `${agent} runs on ouro-v2; run \`${startCommand(agent, deps)}\` to load the change`
   try {
     onProgress?.("checking whether Ouro is already running")
     const alive = await deps.checkSocketAlive(deps.socketPath)
@@ -3446,6 +3455,7 @@ async function applyLocalSenseChangeToRunningDaemon(
   deps: OuroCliDeps,
   onProgress?: (message: string) => void,
 ): Promise<string> {
+  if (runsOnV2(agent, deps)) return `${agent} runs on ouro-v2; run \`${startCommand(agent, deps)}\` to load the change`
   try {
     onProgress?.("checking whether Ouro is already running")
     const alive = await deps.checkSocketAlive(deps.socketPath)
@@ -4992,7 +5002,7 @@ async function executeConnectTeams(agent: string, deps: OuroCliDeps): Promise<st
       ...(syncSummary ? [syncSummary] : []),
     ],
     nextMoves: [
-      "Run ouro up so the daemon picks up the Teams sense change.",
+      `Run ${startCommand(agent, deps)} so the daemon picks up the Teams sense change.`,
       `Reopen the connections screen with ouro connect --agent ${agent} whenever you want to review capabilities.`,
     ],
     fallbackLines: [
@@ -5002,7 +5012,7 @@ async function executeConnectTeams(agent: string, deps: OuroCliDeps): Promise<st
       "agent.json: senses.teams.enabled = true",
       "secret was not printed",
       "",
-      "Next: run `ouro up` so the daemon picks up the Teams sense change.",
+      `Next: run \`${startCommand(agent, deps)}\` so the daemon picks up the Teams sense change.`,
       ...(syncSummary ? [syncSummary] : []),
     ],
   })
@@ -5633,7 +5643,7 @@ async function executeConnectMail(agent: string, deps: OuroCliDeps, input: MailS
       ...(outcome.syncSummary ? [outcome.syncSummary] : []),
     ],
     nextMoves: [
-      "Run ouro up so the daemon picks up the Mail sense.",
+      `Run ${startCommand(agent, deps)} so the daemon picks up the Mail sense.`,
     ],
     fallbackLines: [
       `Agent Mail connected for ${agent}`,
@@ -5646,7 +5656,7 @@ async function executeConnectMail(agent: string, deps: OuroCliDeps, input: MailS
       "agent.json: senses.mail.enabled = true",
       "private mail keys were not printed",
       "",
-      "Next: run `ouro up` so the daemon picks up the Mail sense.",
+      `Next: run \`${startCommand(agent, deps)}\` so the daemon picks up the Mail sense.`,
       ...(outcome.syncSummary ? [outcome.syncSummary] : []),
     ],
   })
@@ -5699,7 +5709,7 @@ async function executeAccountEnsure(
       ...(outcome.syncSummary ? [outcome.syncSummary] : []),
     ],
     nextMoves: [
-      "Run ouro up so the daemon picks up the Mail sense.",
+      `Run ${startCommand(command.agent, deps)} so the daemon picks up the Mail sense.`,
       "Keep production MX and autonomous send disabled until the final explicit confirmation.",
     ],
     fallbackLines: [
@@ -6148,7 +6158,7 @@ async function executeConnectVoice(agent: string, deps: OuroCliDeps): Promise<st
     `  ouro vault config set --agent ${agent} --scope machine --key voice.twilioPlaybackMode --value stream`,
     `  ouro vault config set --agent ${agent} --scope machine --key voice.twilioGreetingPrebufferMs --value 12000`,
     `  ouro vault config set --agent ${agent} --scope machine --key voice.twilioDefaultFriendId --value <friend-id>`,
-    "Then enable agent.json: senses.voice.enabled = true and restart with `ouro up`.",
+    `Then enable agent.json: senses.voice.enabled = true and restart with \`${startCommand(agent, deps)}\`.`,
     `The managed Voice entrypoint will listen at POST <public-url>/voice/agents/${agentPathSegment}/twilio/incoming.`,
     `The OpenAI SIP webhook should be registered as POST <public-url>/voice/agents/${agentPathSegment}/sip/openai for realtime.call.incoming events.`,
     `Standalone local smoke remains available with: node dist/senses/voice-twilio-entry.js --agent ${agent} --port 18910 --public-url https://<cloudflare-tunnel>.`,
@@ -6173,8 +6183,8 @@ async function executeConnectA2A(agent: string, deps: OuroCliDeps, bind: { host?
   const port = bind.port ?? defaultA2APort(agent)
   const message = [
     `A2A connected for ${agent}`,
-    ...(Object.keys(a2a).length > 0 ? [`This machine's A2A listener: ${bind.host ?? "127.0.0.1"}:${port}${bind.publicUrl ? `, advertised as ${bind.publicUrl}` : ""} (applies on the next \`ouro up\`).`] : []),
-    `The daemon-managed A2A sense will listen locally on port ${port} after \`ouro up\`.`,
+    ...(Object.keys(a2a).length > 0 ? [`This machine's A2A listener: ${bind.host ?? "127.0.0.1"}:${port}${bind.publicUrl ? `, advertised as ${bind.publicUrl}` : ""} (applies on the next \`${startCommand(agent, deps)}\`).`] : []),
+    `The daemon-managed A2A sense will listen locally on port ${port} after \`${startCommand(agent, deps)}\`.`,
     `Local agent card: http://127.0.0.1:${port}/.well-known/agent-card.json`,
     `Local JSON-RPC endpoint: http://127.0.0.1:${port}/a2a`,
     "For a public endpoint, expose that local port through your chosen tunnel and publish the resulting base URL:",
@@ -6250,7 +6260,7 @@ async function executeConnectTelegram(agent: string, deps: OuroCliDeps): Promise
       "token and numeric IDs were not printed",
       ...(syncSummary ? [syncSummary] : []),
     ],
-    nextMoves: ["Run ouro up so the daemon starts the Telegram long poll."],
+    nextMoves: [`Run ${startCommand(agent, deps)} so the daemon starts the Telegram long poll.`],
     fallbackLines: [
       `Telegram connected for ${agent}`,
       "capability: private Telegram sense",
@@ -6258,7 +6268,7 @@ async function executeConnectTelegram(agent: string, deps: OuroCliDeps): Promise
       "agent.json: senses.telegram.enabled = true",
       "token and numeric IDs were not printed",
       "",
-      "Next: run `ouro up` so the daemon starts the Telegram long poll.",
+      `Next: run \`${startCommand(agent, deps)}\` so the daemon starts the Telegram long poll.`,
       ...(syncSummary ? [syncSummary] : []),
     ],
   })
@@ -6421,7 +6431,7 @@ function writeAgentProviderBinding(input: {
       model: input.model,
     },
   }
-  fs.writeFileSync(configPath, `${JSON.stringify(nextConfig, null, 2)}\n`, "utf-8")
+  writeAgentConfigFile(configPath, nextConfig)
   emitNervesEvent({
     component: "daemon",
     event: "daemon.provider_selection_updated",
@@ -7117,7 +7127,7 @@ async function executeLegacyConfigModel(
       model: command.modelName,
     },
   }
-  fs.writeFileSync(configPath, `${JSON.stringify(nextConfig, null, 2)}\n`, "utf-8")
+  writeAgentConfigFile(configPath, nextConfig)
   const message = await appendBundleSyncSummary(
     `deprecated: updated ${command.agent} model in agent.json on ${lane}/${binding.provider}: ${binding.model} -> ${command.modelName}\nUse \`ouro use --agent ${command.agent} --lane ${lane} --provider ${binding.provider} --model ${command.modelName}\` next time.`,
     command.agent,

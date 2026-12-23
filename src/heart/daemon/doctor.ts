@@ -39,6 +39,7 @@ import type { BlueBubblesWebhookRegistrationState } from "../../senses/bluebubbl
 import { diagnoseOuroPath } from "../versioning/ouro-path-installer"
 import { refreshMachineRuntimeCredentialConfig, refreshRuntimeCredentialConfig } from "../runtime-credentials"
 import { loadOrCreateMachineIdentity } from "../machine-identity"
+import { withV1LaneKeys } from "../lane-keys"
 import { createDegradedHabitFile, parseHabitFile, type HabitFile } from "../habits/habit-parser"
 import { parseCadenceToCron } from "./cadence"
 import { defaultServicePath } from "./linux-service"
@@ -473,7 +474,7 @@ export function checkAgents(deps: DoctorDeps): DoctorCategory {
 
     let config: Record<string, unknown>
     try {
-      config = JSON.parse(deps.readFileSync(configPath)) as Record<string, unknown>
+      config = withV1LaneKeys(JSON.parse(deps.readFileSync(configPath)) as Record<string, unknown>)
     } catch {
       checks.push({ label: `${agentDir}/agent.json`, status: "fail", detail: "unparseable JSON" })
       continue

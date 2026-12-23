@@ -408,11 +408,11 @@ describe("checkAgents", () => {
     expect(cat.checks[0].detail).toContain("no agent bundles")
   })
 
-  it("passes for agent with valid agent.json", () => {
+  it.each([["humanFacing", "agentFacing"], ["outward", "inner"]])("passes for agent with valid agent.json (%s, %s)", (outward, inner) => {
     const validConfig = JSON.stringify({
       version: 2,
-      humanFacing: { provider: "anthropic", model: "claude-4" },
-      agentFacing: { provider: "anthropic", model: "claude-4" },
+      [outward]: { provider: "anthropic", model: "claude-4" },
+      [inner]: { provider: "anthropic", model: "claude-4" },
     })
     const deps = createMockDeps({
       existsSync: existsFor(["/tmp/bundles", "/tmp/bundles/test.ouro/agent.json"]),

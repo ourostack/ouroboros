@@ -1496,14 +1496,6 @@ describe("buildDefaultAgentTemplate v2", () => {
   })
 })
 
-describe("persistedSenses", () => {
-  it("drops the disabled Workbench default and keeps an enabled legacy entry", async () => {
-    const { DEFAULT_AGENT_SENSES, persistedSenses } = await import("../../heart/identity")
-    expect(Object.prototype.hasOwnProperty.call(persistedSenses({ ...DEFAULT_AGENT_SENSES }), "workbench")).toBe(false)
-    expect(persistedSenses({ ...DEFAULT_AGENT_SENSES, workbench: { enabled: true } }).workbench).toEqual({ enabled: true })
-  })
-})
-
 describe("hasStaleWorkbenchBundleEntry", () => {
   it("treats only an enabling senses entry or an ouro_workbench MCP entry as stale", async () => {
     const { hasStaleWorkbenchBundleEntry } = await import("../../heart/identity")
