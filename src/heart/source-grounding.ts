@@ -5,7 +5,7 @@
  * the prompt did not stop that. This check runs where an answer is about to be delivered and judges the answer against
  * what the turn actually looked up: a name that appears in no lookup result, and is not house vocabulary or the
  * person's own words, is a name the model made up. Only a lookup (a web search or page fetch, a catalog lookup, a
- * curl, the books tool) can clear a name that is claimed to come from a work. Memory, notes, the diary and ordinary
+ * curl) can clear a name that is claimed to come from a work. Memory, notes, the diary and ordinary
  * shell output cannot, because they may hold an earlier fabrication. Pure functions; the runtime calls them at settle
  * for agents that opt in (see ToolContext.answerGates).
  */
@@ -25,14 +25,21 @@ export interface GroundingFinding {
   message: string
 }
 
-const LOOKUP_TOOL_NAMES = new Set(["web_search", "media_search", "media_episodes"])
-const LOOKUP_TOOL_PATTERN = /^(web_fetch|fetch_url|fetch_page|read_url|read_page|browse\w*)$/
-/** A lookup is a command whose command word is curl or wget, or the books tool; echoing a URL, a here-string or a grep over text is not one. */
-const SHELL_LOOKUP_SEGMENT = /^\s*(?:\w+=\S*\s+)*(?:(?:sudo|env|command|time|nohup)\s+)*(?:(?:curl|wget)\b|books\s+(?:get|search|series|library\s+(?:find|search))\b)/
+/** The product's own ways to look a work up, beside the web tools and curl that every agent has. */
+export interface WorkLookups {
+  /** Tools whose result is a catalog's record of the work. */
+  tools?: readonly string[]
+  /** Shell commands that read a catalog, matched from the start of the command itself, past any `sudo` or `FOO=1`. */
+  command?: RegExp
+}
+
+const LOOKUP_TOOL_PATTERN = /^(web_search|web_fetch|fetch_url|fetch_page|read_url|read_page|browse\w*)$/
+/** What may stand before the command word. */
+const SHELL_COMMAND_PREFIX = /^\s*(?:\w+=\S*\s+)*(?:(?:sudo|env|command|time|nohup)\s+)*/
+/** A lookup is a command whose command word is curl or wget, or one the product names; echoing a URL, a here-string or a grep over text is not one. */
+const SHELL_WEB_COMMAND = /^(?:curl|wget)\b/
 const SHELL_SEGMENT_SEPARATOR = /&&|\|\||[;|\n]/
 
-/** The house's own catalog and status tools: what they return is the house's record, not a claim about a work. */
-const HOUSE_READ_TOOL = /^(?:media_|sanctuary_|unraid_|house_)/
 const STRONG_CUE = /\b(books?|novels?|movies?|films?|anime|saga|trilogy|albums?|episodes?|protagonists?)\b/i
 const WORK_CUE = /\b(books?|novels?|series|saga|trilogy|shows?|movies?|films?|anime|characters?|protagonists?|authors?|episodes?|seasons?|albums?|bands?|lore|cast)\b/i
 const COPULA_AFTER_NAME = /^(?:['’]s\b|\s+(?:is|was|are|were|isn['’]t|wasn['’]t|has|had|does|did)\b)/i
@@ -106,10 +113,12 @@ const LEAD_PHRASE = /^[ \t]*(?:[-*•]|\d+[.)])[ \t]+([a-z][a-z'’-]*(?: [a-z][
 const EMPHASIS_STOP = new Set(["important", "careful", "caution", "bottom", "line", "short", "version", "mostly", "definitely", "exactly", "really", "very", "free", "new", "heads", "tip"])
 const LOWERCASE_LIST_STOP = new Set(["others", "etc", "more", "many", "several", "various", "everyone", "anyone", "someone", "people", "these", "those", "them", "others", "similar", "same", "like"])
 
-/** True when the call read a primary source: a web search or page fetch, a catalog lookup, a curl, or the books tool. */
-export function isLookupToolCall(record: TurnToolRecord): boolean {
-  if (LOOKUP_TOOL_NAMES.has(record.name) || LOOKUP_TOOL_PATTERN.test(record.name)) return true
-  return record.name === "shell" && (record.args.command ?? "").split(SHELL_SEGMENT_SEPARATOR).some((segment) => SHELL_LOOKUP_SEGMENT.test(segment))
+/** True when the call read a primary source: a web search or page fetch, a curl, or one of the product's own catalog lookups. */
+export function isLookupToolCall(record: TurnToolRecord, lookups: WorkLookups = {}): boolean {
+  if (LOOKUP_TOOL_PATTERN.test(record.name) || lookups.tools?.includes(record.name)) return true
+  return record.name === "shell" && (record.args.command ?? "").split(SHELL_SEGMENT_SEPARATOR)
+    .map((segment) => segment.replace(SHELL_COMMAND_PREFIX, ""))
+    .some((command) => SHELL_WEB_COMMAND.test(command) || lookups.command?.test(command) === true)
 }
 
 const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
@@ -257,23 +266,22 @@ function claimsSomethingAbout(answer: string, name: string): boolean {
  * What is wrong with a reply about an external work, or null: it names things no lookup this turn contains (invented),
  * or states something about a work the person only named, with no lookup at all (unsourced_claim).
  */
-export function sourceGroundingFinding(input: { answer: string; userText: string; tools: readonly TurnToolRecord[]; latestUserText?: string; knownText?: string }): GroundingFinding | null {
+export function sourceGroundingFinding(input: { answer: string; userText: string; tools: readonly TurnToolRecord[]; latestUserText?: string; knownText?: string; lookups?: WorkLookups }): GroundingFinding | null {
   const answerCue = WORK_CUE.test(input.answer)
   // Only the latest message arms the name rule, and only when it asks for names; an old "what movies could I watch?" must not arm every later reply.
   // "who" and "name" alone are house questions too ("who's home?"), so a name question counts only beside a work cue in that message or the reply.
   const latest = input.latestUserText ?? input.userText
   const askedAboutWork = NAME_QUESTION_CUE.test(latest) && (WORK_CUE.test(latest) || answerCue)
   if (!answerCue && !askedAboutWork) return null
-  const lookups = input.tools.filter(isLookupToolCall)
+  const isLookup = (record: TurnToolRecord): boolean => isLookupToolCall(record, input.lookups)
+  const lookups = input.tools.filter(isLookup)
   const lookedUp = lookups.map((record) => record.result).join("\n")
-  // What the house's own catalog and status tools returned is the house's record, not a claim about a work.
-  const houseRead = input.tools.filter((record) => HOUSE_READ_TOOL.test(record.name)).map((record) => record.result).join("\n")
   const sawNothing = lookups.length === 0
   const names = namesIn(input.answer, { strict: askedAboutWork, prose: askedAboutWork && sawNothing && input.answer.length >= MIN_PROSE_LENGTH, reference: `${input.userText}\n${input.knownText ?? ""}` })
-  // Output of this turn's non-lookup tools (a calibredb listing, a sweep) is the house's record; memory tools are excluded because they may hold an earlier fabrication.
-  const otherRead = input.tools.filter((record) => !isLookupToolCall(record) && !MEMORY_TOOL.test(record.name) && !ECHO_COMMAND.test(record.args.command ?? "")).map((record) => record.result).join("\n")
+  // Output of this turn's non-lookup tools (a catalog listing, a status read) is the house's own record, not a claim about a work; memory tools are excluded because they may hold an earlier fabrication.
+  const otherRead = input.tools.filter((record) => !isLookup(record) && !MEMORY_TOOL.test(record.name) && !ECHO_COMMAND.test(record.args.command ?? "")).map((record) => record.result).join("\n")
   // A name already said or read in an earlier turn is known by design: the rule judges what this turn introduces, not what the conversation already holds.
-  const invented = names.filter((name) => !mentions(lookedUp, name) && !mentions(houseRead, name) && !mentions(otherRead, name) && !mentions(input.userText, name) && !mentions(input.knownText ?? "", name))
+  const invented = names.filter((name) => !mentions(lookedUp, name) && !mentions(otherRead, name) && !mentions(input.userText, name) && !mentions(input.knownText ?? "", name))
   // The person asked for names and the turn read nothing: one name they, the conversation and this turn's tools did not give is enough.
   const fromMemory = askedAboutWork && sawNothing ? invented : []
   if ((answerCue && invented.length > 0 && (invented.length >= 2 || STRONG_CUE.test(input.answer))) || fromMemory.length > 0) {
@@ -286,7 +294,7 @@ export function sourceGroundingFinding(input: { answer: string; userText: string
         : `${named} do not appear in anything you looked up this turn, so they may be made up. check them against the source you read, drop the ones it does not support, or look them up, then settle again.`,
     }
   }
-  const unsourced = names.filter((name) => mentions(input.userText, name) && !mentions(lookedUp, name) && !mentions(houseRead, name) && !mentions(otherRead, name) && claimsSomethingAbout(input.answer, name))
+  const unsourced = names.filter((name) => mentions(input.userText, name) && !mentions(lookedUp, name) && !mentions(otherRead, name) && claimsSomethingAbout(input.answer, name))
   if (answerCue && lookups.length === 0 && unsourced.length > 0) {
     return {
       kind: "unsourced_claim", names: unsourced, lookups: 0,
@@ -296,6 +304,6 @@ export function sourceGroundingFinding(input: { answer: string; userText: string
   return null
 }
 
-export function sourceGroundingError(input: { answer: string; userText: string; tools: readonly TurnToolRecord[] }): string | null {
+export function sourceGroundingError(input: { answer: string; userText: string; tools: readonly TurnToolRecord[]; lookups?: WorkLookups }): string | null {
   return sourceGroundingFinding(input)?.message ?? null
 }

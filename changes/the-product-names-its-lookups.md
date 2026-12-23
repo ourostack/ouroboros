@@ -1,0 +1,1 @@
+The check that keeps an agent from inventing facts about books, shows and films no longer has the Butler's own lookup tools written into the harness. A product turns the check on by naming its ways to look a work up (`answerGates.sourceGrounding`), beside the web tools and curl that count for every agent. The Butler's check works as before.

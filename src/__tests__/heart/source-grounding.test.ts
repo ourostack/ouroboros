@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest"
-import { addHouseVocabulary, candidateNames, namesIn, STRICT_OPENERS, isLookupToolCall, lowercaseEmphasisNames, lowercaseListNames, lowercaseProseNames, mentions, sourceGroundingError, sourceGroundingFinding, type TurnToolRecord } from "../../heart/source-grounding"
+import { addHouseVocabulary, candidateNames, namesIn, STRICT_OPENERS, isLookupToolCall as coreIsLookupToolCall, lowercaseEmphasisNames, lowercaseListNames, lowercaseProseNames, mentions, sourceGroundingError as coreGroundingError, sourceGroundingFinding as coreGroundingFinding, type TurnToolRecord } from "../../heart/source-grounding"
+import { BUTLER_WORK_LOOKUPS } from "../../senses/sanctuary-runtime"
+
+// The Butler's settings, as core gets them each turn.
+const isLookupToolCall = (record: TurnToolRecord) => coreIsLookupToolCall(record, BUTLER_WORK_LOOKUPS)
+const sourceGroundingFinding = (input: Parameters<typeof coreGroundingFinding>[0]) => coreGroundingFinding({ ...input, lookups: BUTLER_WORK_LOOKUPS })
+const sourceGroundingError = (input: Parameters<typeof coreGroundingError>[0]) => coreGroundingError({ ...input, lookups: BUTLER_WORK_LOOKUPS })
 
 // The running house's owner name is house vocabulary, as sanctuary-runtime registers it from house/house.json.
 addHouseVocabulary(["Alex"])
@@ -17,6 +23,21 @@ describe("isLookupToolCall", () => {
     for (const name of ["search_facts", "consult_notes", "consult_diary", "get_friend_note", "read_file"]) expect(isLookupToolCall({ name, args: {}, result: "" })).toBe(false)
     expect(isLookupToolCall({ name: "shell", args: { command: "ls -la" }, result: "" })).toBe(false)
     expect(isLookupToolCall({ name: "shell", args: {}, result: "" })).toBe(false)
+  })
+})
+
+describe("lookups a product adds", () => {
+  it("counts a catalog tool or command only for the product that names it", () => {
+    const calls: TurnToolRecord[] = [
+      { name: "media_search", args: {}, result: "Lindon" },
+      { name: "shell", args: { command: "FOO=1 sudo books search cradle" }, result: "Lindon" },
+    ]
+    for (const call of calls) {
+      expect(coreIsLookupToolCall(call)).toBe(false)
+      expect(coreIsLookupToolCall(call, BUTLER_WORK_LOOKUPS)).toBe(true)
+    }
+    expect(coreIsLookupToolCall({ name: "web_search", args: {}, result: "" })).toBe(true)
+    expect(coreIsLookupToolCall({ name: "shell", args: { command: "sudo curl https://x.org" }, result: "" })).toBe(true)
   })
 })
 

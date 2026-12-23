@@ -2112,7 +2112,7 @@ async function runCountedTurn(
     const retriesLeft = providerIterations < stepBudget - 1
     let groundingError: string | null = null
     const grounding = gates?.sourceGrounding && groundingRejections < ANSWER_GATE_MAX_REJECTIONS && retriesLeft
-      ? sourceGroundingFinding({ answer, userText: userTexts(messages).join("\n"), latestUserText: latestUserMessageText(messages.slice(0, turnStartLength)), knownText: priorTurnsText(messages.slice(0, turnStartLength)), tools: turnToolRecords })
+      ? sourceGroundingFinding({ answer, userText: userTexts(messages).join("\n"), latestUserText: latestUserMessageText(messages.slice(0, turnStartLength)), knownText: priorTurnsText(messages.slice(0, turnStartLength)), tools: turnToolRecords, lookups: gates.sourceGrounding })
       : null
     if (grounding) {
       groundingRejections += 1

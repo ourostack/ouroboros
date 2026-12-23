@@ -4053,9 +4053,9 @@ describe("settle answer gates (opt-in per agent)", () => {
   const INVENTED = "the show has Philomena, Magma and Bunty. same energy."
   const GROUNDED = "the books have Mensah and Gurathin. same energy."
   const searchTool = [{ type: "function", function: { name: "web_search", description: "search", parameters: { type: "object", properties: { query: { type: "string" } } } } }]
-  const GATES = { sourceGrounding: true, brevity: true }
+  const GATES = { sourceGrounding: {}, brevity: true }
   const searchCall = (id: string) => makeStream([makeChunk(undefined, [{ index: 0, id, function: { name: "web_search", arguments: JSON.stringify({ query: id }) } }])])
-  const run = async (opts: { execTool?: any; gates?: Record<string, boolean> | undefined; user?: string[]; prior?: any[]; extra?: Record<string, unknown>; context?: Record<string, unknown> } = {}) => {
+  const run = async (opts: { execTool?: any; gates?: Record<string, unknown> | undefined; user?: string[]; prior?: any[]; extra?: Record<string, unknown>; context?: Record<string, unknown> } = {}) => {
     const visible: string[] = []
     const { runAgent } = await import("../../heart/core")
     const messages = (opts.user ?? ["channel more perihelion from murderbot energy"]).flatMap((text, index) => (index === 0 ? [] : [{ role: "assistant", content: "ok." }]).concat([{ role: "user", content: text }]) as any[])

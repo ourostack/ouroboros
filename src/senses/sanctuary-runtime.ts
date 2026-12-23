@@ -20,7 +20,7 @@ import { readSanctuaryAcceptanceApproval, readSanctuaryAcceptanceMarker, sanctua
 import { projectSanctuaryGrounding, sanctuaryGroundingDigest, type SanctuaryToolGrounding } from "./sanctuary-grounding"
 import { probeSanctuaryEndpoint } from "./sanctuary-health"
 import { readSanctuaryHouse } from "./sanctuary-house"
-import { addHouseVocabulary } from "../heart/source-grounding"
+import { addHouseVocabulary, type WorkLookups } from "../heart/source-grounding"
 import { createSanctuarySabClient, sanctuarySabReadUnavailableCode } from "./sanctuary-sab"
 import { createSanctuaryMediaOptimizationClient } from "./sanctuary-media-optimization"
 import { getPackageVersion } from "../mind/bundle-manifest"
@@ -214,8 +214,14 @@ function currentStewardPolicy(agentRoot: string): ReturnType<typeof readStewardP
   return lastGoodPolicy.get(agentRoot) ?? null
 }
 
+/** How the Butler looks a book, show or film up besides the web: the media catalog's tools and the `books` command. */
+export const BUTLER_WORK_LOOKUPS: WorkLookups = Object.freeze({
+  tools: Object.freeze(["media_search", "media_episodes"]),
+  command: /^books\s+(?:get|search|series|library\s+(?:find|search))\b/,
+})
+
 /** The Sanctuary profile opts in to the settle-time checks: replies about a work are held to what the turn looked up, "on the shelf" to what a library lookup found, and a brevity request is honored. */
-export const SANCTUARY_ANSWER_GATES = { sourceGrounding: true, brevity: true } as const
+export const SANCTUARY_ANSWER_GATES = { sourceGrounding: BUTLER_WORK_LOOKUPS, brevity: true } as const
 
 export function createSanctuaryToolContext(agentName: string): Pick<ToolContext, "agentRoot" | "sanctuary" | "answerGates"> {
   emitNervesEvent({
