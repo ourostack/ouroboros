@@ -1791,3 +1791,39 @@ fn an_answer_sent_just_before_its_copy_stops_is_given_again_by_the_other_copy() 
     assert_eq!(chat.len(), 2);
     assert!(chat[1] - stopped <= 4 * MINUTE, "{chat:?}");
 }
+
+#[test]
+fn a_second_task_begun_here_does_not_hide_the_first_from_the_other_copy() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    w.pass(5 * MINUTE, &[&a, &b]);
+    let due = w.clock.now_ms() + MINUTE;
+    a.remind("bins", due);
+    a.remind("post", due + 1);
+    w.clock.advance(2 * MINUTE);
+    // This copy claims both, and neither has reached its turn yet.
+    let mut claimed = 0;
+    while claimed < 2 {
+        assert!(w.clock.now_ms() < due + 10 * MINUTE);
+        a.copies.beat();
+        b.copies.beat();
+        let leave = a.copies.tasks_to_leave().unwrap();
+        let now = w.clock.now_ms();
+        let run = a.store.claim_due_scheduled_task(now, "run", false, &leave);
+        claimed += usize::from(run.unwrap().is_some());
+        w.clock.advance(15 * SECOND);
+    }
+    for step in 0..8 {
+        a.copies.beat();
+        b.copies.beat();
+        b.copies.take_in_tasks().unwrap();
+        let leave = b.copies.tasks_to_leave().unwrap();
+        for id in ["bins", "post"] {
+            assert!(
+                leave.contains(&id.to_string()),
+                "step {step}: the other copy would run {id} too; it leaves {leave:?}"
+            );
+        }
+        w.clock.advance(15 * SECOND);
+    }
+}

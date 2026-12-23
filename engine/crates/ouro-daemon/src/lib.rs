@@ -3958,6 +3958,18 @@ impl Daemon {
         lock.try_lock().is_err()
     }
 
+    /// Whether a scheduled run in `session` would find it taken: by an active turn here, or by one
+    /// [`Self::interrupted_turns`] left to a process that may still live.
+    pub(crate) fn is_session_taken(&self, session: &str) -> bool {
+        self.is_session_busy(session) || self.is_session_in_doubt(&self.canonical_session(session))
+    }
+
+    fn is_session_in_doubt(&self, session: &str) -> bool {
+        let in_doubt = self.in_doubt.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut held = in_doubt.iter().flat_map(BTreeMap::values);
+        held.any(|taken| *taken == *session)
+    }
+
     /// The token a turn in `session` runs on. A daemon-made one is listed for steering until
     /// the returned listing is settled or dropped; the caller holds `session`'s lock throughout.
     fn open_mailbox(
@@ -4984,12 +4996,9 @@ impl Daemon {
         let Ok(guard) = session_lock.try_lock() else {
             return Ok(None);
         };
-        let in_doubt = self.in_doubt.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut held = in_doubt.iter().flat_map(BTreeMap::values);
-        if held.any(|session| *session == *req.session) {
+        if self.is_session_in_doubt(&req.session) {
             return Ok(None);
         }
-        drop(in_doubt);
         self.adopt_turn_executor(req.lane, &model);
         let m_ref = Arc::clone(&model);
         self.run_journaled(

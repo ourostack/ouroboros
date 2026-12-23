@@ -185,6 +185,9 @@ impl World {
              {while_held:?}\n  after it was let go: {:?}",
             self.model.seen()
         );
+        let seen = self.model.seen();
+        let starts = seen.iter().filter(|s| *s == "long started").count();
+        assert_eq!(starts, 1, "long ran again beside itself: {seen:?}");
         assert_eq!(self.status("long"), "completed");
         assert_eq!(self.status(id), "completed");
     }
@@ -231,4 +234,20 @@ fn two_tasks_due_at_once_start_together_without_waiting_for_the_next_tick() {
     w.due("next", 0);
     let handle = w.start_with_long_going(SchedulerConfig::default().tick_interval);
     w.next_starts_beside_long(handle, "next");
+}
+
+#[test]
+fn pausing_during_a_long_turn_starts_nothing_until_it_is_resumed() {
+    let w = World::new();
+    let handle = w.start_with_long_going(TICK);
+    w.daemon.set_paused(true).unwrap();
+    // A pass that began before the pause ends first.
+    std::thread::sleep(TICK * 10);
+    w.due("next", 0);
+    std::thread::sleep(TICK * 25);
+    let (seen, waiting) = (w.model.seen(), w.status("next"));
+    w.daemon.set_paused(false).unwrap();
+    w.next_starts_beside_long(handle, "next");
+    assert_eq!(seen, ["long started"]);
+    assert_eq!(waiting, "active");
 }
