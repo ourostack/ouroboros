@@ -5818,6 +5818,7 @@ describe("provider CLI command execution", () => {
     writeAgentConfig(bundlesRoot, "Slugger")
     const run = (overrides: Partial<OuroCliDeps> = {}, agent = "Slugger") =>
       runOuroCli(["vault", "provider-credential", "--agent", agent], makeCliDeps(homeDir, bundlesRoot, { isTTY: false, ...overrides }))
+    const stdoutIsTTY = Object.getOwnPropertyDescriptor(process.stdout, "isTTY")
     const poolPath = "vault:Slugger:providers/*"
     const holding = (credentials: Record<string, string>, config: Record<string, string> = {}) =>
       mockProviderCredentials.pools.set("Slugger", {
@@ -5851,8 +5852,13 @@ describe("provider CLI command execution", () => {
       const shown: string[] = []
       await expect(run({ isTTY: true, writeStdout: text => shown.push(text) })).rejects.toMatchObject({ code: "private-protocol-required" })
       expect(shown).toEqual([])
+      Object.defineProperty(process.stdout, "isTTY", { configurable: true, value: true })
+      await expect(run({ isTTY: undefined, writeStdout: text => shown.push(text) })).rejects.toMatchObject({ code: "private-protocol-required" })
+      expect(shown).toEqual([])
       await expect(run({}, "SerpentGuide")).rejects.toThrow("no provider credentials")
     } finally {
+      if (stdoutIsTTY) Object.defineProperty(process.stdout, "isTTY", stdoutIsTTY)
+      else Reflect.deleteProperty(process.stdout, "isTTY")
       mockProviderCredentials.pools.delete("Slugger")
     }
     expect(parseOuroCommand(["vault", "provider-credential"])).toEqual({ kind: "vault.provider-credential" })
