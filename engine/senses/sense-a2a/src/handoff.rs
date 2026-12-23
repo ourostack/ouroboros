@@ -6,11 +6,14 @@
 //! move to the new DID, so nobody has to reconnect the two agents. The old DID then belongs to no
 //! record, so its key counts for nothing here.
 
-use crate::crypto::{A2AIdentity, decode_did_key, jcs_bytes, parse_iso8601_utc_ms};
+use crate::crypto::{
+    A2AIdentity, decode_did_key, format_iso8601_utc_ms, jcs_bytes, parse_iso8601_utc_ms,
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// The envelope field that carries the sender's handoffs, oldest first.
@@ -90,6 +93,55 @@ fn signed_by(key: &[u8; 32], bytes: &[u8], signature: &str) -> bool {
         (Ok(key), Some(raw)) => key.verify(bytes, &Signature::from_bytes(&raw)).is_ok(),
         _ => false,
     }
+}
+
+/// `<bundle>/a2a/key-handoffs.json`: the handoffs between an agent's own keys, where v1 keeps
+/// them too. They are signatures over public keys, so the file holds no secret.
+fn own_handoffs_file(bundle: &Path) -> PathBuf {
+    bundle.join("a2a").join("key-handoffs.json")
+}
+
+/// The agent's own handoffs, oldest first. A damaged file is an error, never "none": without
+/// them, peers that missed a key change refuse this agent.
+pub fn own_handoffs(bundle: &Path) -> Result<Vec<KeyHandoff>, String> {
+    let file = own_handoffs_file(bundle);
+    let bad = |e: String| format!("cannot read `{}`: {e}", file.display());
+    let text = match std::fs::read_to_string(&file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(bad(e.to_string())),
+    };
+    let mut value: Value = serde_json::from_str(&text).map_err(|e| bad(e.to_string()))?;
+    serde_json::from_value(value[KEY_HANDOFFS_FIELD].take()).map_err(|e| bad(e.to_string()))
+}
+
+/// Signs the handoff from the agent's key `old` to `new` and keeps it in the bundle.
+pub fn keep_own_handoff(
+    bundle: &Path,
+    old: &A2AIdentity,
+    new: &A2AIdentity,
+    now_ms: u64,
+) -> Result<(), String> {
+    let mut kept = own_handoffs(bundle)?;
+    // Peers refuse a chain dated out of order, so a clock set back must not date this one early.
+    let last = kept
+        .iter()
+        .filter_map(|h| parse_iso8601_utc_ms(&h.issued_at))
+        .max();
+    let at = last.map_or(now_ms, |last| now_ms.max(last + 1));
+    kept.push(KeyHandoff::sign(old, new, &format_iso8601_utc_ms(at)));
+    let file = own_handoffs_file(bundle);
+    let text = format!("{:#}\n", json!({ KEY_HANDOFFS_FIELD: kept }));
+    let tmp = file.with_extension("json.tmp");
+    let write = || {
+        std::fs::create_dir_all(bundle.join("a2a"))?;
+        let mut out = std::fs::File::create(&tmp)?;
+        out.write_all(text.as_bytes())?;
+        // On disk before the old key goes: nothing could sign this again.
+        out.sync_all()?;
+        std::fs::rename(&tmp, &file)
+    };
+    write().map_err(|e| format!("cannot write `{}`: {e}", file.display()))
 }
 
 /// The files that say who a peer is.

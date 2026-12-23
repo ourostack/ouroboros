@@ -10,6 +10,7 @@
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::{Connector, stdio_connector};
 use sense_a2a::crypto::A2AIdentity;
+use sense_a2a::handoff::{keep_own_handoff, own_handoffs};
 use sense_a2a::keystore::{
     A2AKeyStore, DEFAULT_IDENTITY_ID, DEFAULT_KEYCHAIN_SERVICE, KeyMove, OpenedIdentity,
     OsKeychainKeyStore, canonical_store, choose_store, copy_key_file, keep_off_keychain,
@@ -36,7 +37,7 @@ const USAGE: &str = "usage:
     [--to-did <did>] [--conversation-id <id>] [--ephemeral]
   sense-a2a identity [--agent-name <name>] [--identity-id <id>] [--keychain-service <svc>] \\
     [--plaintext-key-dir <dir>] [--move-key-file <path> | --keep-off-keychain <expected-did>] \\
-    [--copy-key-to <path>] [--json]
+    [--change-key <bundle>] [--copy-key-to <path>] [--json]
 
   --peers-file  the agents this one can message: {\"peers\": [{\"did\": \"did:key:...\",
                 \"url\": \"https://...\"}]}, with optional relayHandle and relaySendCredential;
@@ -53,6 +54,10 @@ const USAGE: &str = "usage:
   --keep-off-keychain <expected-did>
                 keep this exact identity in a local file encrypted to this machine and OS user
                 instead of the login keychain, so it opens at boot and survives losing the keychain
+  --change-key <bundle>
+                give the agent in this bundle a new key, for one kept off the keychain. The old
+                key signs a handoff that goes out with every later message, so trusted peers
+                follow by themselves; restart the agent afterwards
   --copy-key-to <path>
                 write the key to a new plaintext file only this OS user can read, to put in a
                 vault or bring to another machine; delete the file once it is there";
@@ -273,6 +278,7 @@ struct IdentityArgs {
     move_key_file: Option<PathBuf>,
     keep_off_keychain: Option<String>,
     copy_key_to: Option<PathBuf>,
+    change_key: Option<PathBuf>,
     json: bool,
     plaintext_key_file: Option<PathBuf>,
 }
@@ -287,6 +293,7 @@ fn parse_identity(mut it: impl Iterator<Item = String>) -> Result<IdentityArgs, 
             "--keychain-service" => a.keychain_service = Some(val("--keychain-service")?),
             "--plaintext-key-dir" => a.plaintext_key_dir = Some(val("--plaintext-key-dir")?.into()),
             "--move-key-file" => a.move_key_file = Some(val("--move-key-file")?.into()),
+            "--change-key" => a.change_key = Some(val("--change-key")?.into()),
             "--copy-key-to" => a.copy_key_to = Some(val("--copy-key-to")?.into()),
             "--keep-off-keychain" => a.keep_off_keychain = Some(val("--keep-off-keychain")?),
             "--json" => a.json = true,
@@ -305,6 +312,19 @@ fn run_identity(args: Vec<String>) -> Result<(), String> {
         reject_plaintext_key_path(p).map_err(|e| e.to_string())?;
     }
     let id = client_identity_id(a.identity_id, a.agent_name.as_ref());
+    if let Some(bundle) = &a.change_key {
+        if a.move_key_file.is_some()
+            || a.keep_off_keychain.is_some()
+            || a.plaintext_key_dir.is_some()
+        {
+            return Err(
+                "--change-key cannot be combined with --move-key-file, --keep-off-keychain or --plaintext-key-dir"
+                    .into(),
+            );
+        }
+        let home = std::env::home_dir().ok_or("cannot find the home for the canonical A2A key")?;
+        eprintln!("sense-a2a: {}", change_key(&home, &id, bundle)?);
+    }
     let store: Box<dyn A2AKeyStore> = if let Some(expected) = &a.keep_off_keychain {
         if a.move_key_file.is_some() || a.plaintext_key_dir.is_some() {
             return Err("--keep-off-keychain cannot be combined with --move-key-file or --plaintext-key-dir".into());
@@ -338,6 +358,51 @@ fn run_identity(args: Vec<String>) -> Result<(), String> {
     }
     print!("{report}");
     Ok(())
+}
+
+/// Gives the agent in `bundle` a new key, keeping the handoff that leads its peers to it. Returns
+/// what the operator should know.
+fn change_key(home: &Path, id: &str, bundle: &Path) -> Result<String, String> {
+    let store = canonical_store(home, id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| {
+            format!(
+                "the key for `{id}` is not kept off the keychain, so it was not changed. Move it first with: sense-a2a identity --identity-id {id} --keep-off-keychain <its DID>"
+            )
+        })?;
+    let state = bundle.join("state");
+    let (old, new) = store
+        .change_key(id, |old, new| {
+            // The handoff has to go to the agent that uses this key.
+            match published_own_did(&state) {
+                Some(did) if did == old.did => {}
+                found => {
+                    return Err(format!(
+                        "the key was not changed: `{}` publishes {} and this key is {}. Name the bundle of the agent that uses it",
+                        bundle.display(),
+                        found.as_deref().unwrap_or("no DID"),
+                        old.did
+                    ));
+                }
+            }
+            keep_own_handoff(bundle, old, new, ouro_sense_sdk::now_ms())
+        })
+        .map_err(|e| e.to_string())?;
+    let mut lines = vec![format!(
+        "changed the key for `{id}` from {} to {}. The running agent signs with the old key until you restart it: ouro-v2 restart --bundle {}",
+        old.did,
+        new.did,
+        bundle.display()
+    )];
+    if let Err(e) = publish_own_did(&state, &new.did) {
+        lines.push(format!(
+            "the bundle still publishes the old DID ({e}); the restart publishes the new one"
+        ));
+    }
+    lines.push(
+        "a copy of the old key, such as one in a vault, no longer restores this agent: replace it using --copy-key-to".into(),
+    );
+    Ok(lines.join("\nsense-a2a: "))
 }
 
 /// What `sense-a2a identity` prints: the identity's DID and where its key is kept, after moving
@@ -484,10 +549,14 @@ fn run() -> Result<(), String> {
     let mut cfg = A2AConfig::new(&agent_name, &listen, &public_url);
     cfg.peers = peers;
     cfg.board_file = peers_file.as_deref().map(board_file_in);
-    cfg.peer_files = state_dir
-        .as_deref()
-        .and_then(bundle_of)
-        .map(|bundle| PeerFiles { bundle, peers_file });
+    let bundle = state_dir.as_deref().and_then(bundle_of);
+    if let Some(bundle) = &bundle {
+        cfg.own_handoffs = own_handoffs(bundle).unwrap_or_else(|e| {
+            eprintln!("sense-a2a: peers that missed a key change may refuse this agent: {e}");
+            Vec::new()
+        });
+    }
+    cfg.peer_files = bundle.map(|bundle| PeerFiles { bundle, peers_file });
     let sense = A2ASense::start(
         cfg,
         &sense_token,
@@ -570,6 +639,39 @@ mod tests {
         );
         let named = parse_identity(args(&["--client-identity-file", "/k.json"])).unwrap();
         assert_eq!(named.plaintext_key_file, Some(PathBuf::from("/k.json")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn changing_a_key_keeps_the_handoff_and_only_in_the_bundle_that_uses_the_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let (home, bundle) = (dir.path().join("home"), dir.path().join("bundle"));
+        let state = bundle.join("state");
+        let err = change_key(&home, "slugger", &bundle).unwrap_err();
+        assert!(err.contains("--keep-off-keychain"), "{err}");
+
+        let login = MemoryKeyStore::new();
+        login.store_seed("slugger", &[7; 32]).unwrap();
+        let old = open_identity(&login, "slugger", None).unwrap().identity.did;
+        let store = keep_off_keychain(&home, &login, "slugger", &old).unwrap();
+        let did = || open_identity(&store, "slugger", None).unwrap().identity.did;
+
+        // No published DID, or another agent's: nothing changes.
+        assert!(change_key(&home, "slugger", &bundle).is_err());
+        publish_own_did(&state, "did:key:zSomeoneElse").unwrap();
+        let err = change_key(&home, "slugger", &bundle).unwrap_err();
+        assert!(err.contains("did:key:zSomeoneElse"), "{err}");
+        assert_eq!(did(), old);
+        assert!(own_handoffs(&bundle).unwrap().is_empty());
+
+        publish_own_did(&state, &old).unwrap();
+        let said = change_key(&home, "slugger", &bundle).unwrap();
+        let new = did();
+        assert_ne!(new, old);
+        assert!(said.contains(&old) && said.contains(&new) && said.contains("ouro-v2 restart"));
+        assert_eq!(published_own_did(&state).as_deref(), Some(new.as_str()));
+        let kept = own_handoffs(&bundle).unwrap();
+        assert_eq!((&kept[0].old_did, &kept[0].new_did), (&old, &new));
     }
 
     #[test]

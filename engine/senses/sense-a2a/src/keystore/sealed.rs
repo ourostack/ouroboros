@@ -11,6 +11,7 @@
 
 use super::file::{KeyFileContent, key_path, private, read_key_file};
 use super::{A2AKeyStore, KeyCustody, KeyStoreError, did_of, lock, same_seed};
+use crate::crypto::A2AIdentity;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use chacha20poly1305::aead::{Aead, Payload};
@@ -211,6 +212,46 @@ impl SealedKeyStore {
         let dir = std::fs::File::open(&self.dir).ok()?;
         dir.lock().ok()?;
         Some(dir)
+    }
+
+    /// Replaces the identity's key with a new one. `hand_off` gets the old and new identities
+    /// first, to sign and keep what leads peers from one to the other: once the key is replaced
+    /// the old one can sign nothing. If anything fails, the old key stays.
+    pub fn change_key(
+        &self,
+        id: &str,
+        hand_off: impl FnOnce(&A2AIdentity, &A2AIdentity) -> Result<(), String>,
+    ) -> Result<(A2AIdentity, A2AIdentity), KeyStoreError> {
+        // Takes in a plaintext key left beside the sealed file, or says why it can't.
+        self.load_seed(id)?;
+        if let Some(why) = lock(&self.still_plaintext).clone() {
+            return Err(KeyStoreError::Backend(format!(
+                "the key was not changed, because it could not be encrypted here: {why}"
+            )));
+        }
+        let _held = self.locked();
+        // Read again under the lock, so two changes at once follow each other.
+        let old = self
+            .read_sealed(id)?
+            .and_then(|file| self.unseal(id, &file).ok())
+            .ok_or_else(|| {
+                KeyStoreError::Backend("the key did not open again, so it was not changed".into())
+            })?;
+        let old = A2AIdentity::from_seed(old);
+        let new = A2AIdentity::generate().map_err(KeyStoreError::Backend)?;
+        let body = self.seal(id, new.ed25519_seed())?;
+        let opens = serde_json::from_slice::<SealedFile>(&body)
+            .is_ok_and(|file| self.unseal(id, &file).is_ok());
+        if !opens {
+            return Err(KeyStoreError::Backend(
+                "the new key did not open once encrypted, so the old one was kept".into(),
+            ));
+        }
+        hand_off(&old, &new).map_err(KeyStoreError::Backend)?;
+        let path = self.sealed_path(id)?;
+        private::replace(&self.dir, &path, &body)
+            .map_err(|e| KeyStoreError::key_file(&path, format!("could not be written ({e})")))?;
+        Ok((old, new))
     }
 
     fn bring_a_copy(&self, id: &str) -> Result<String, KeyStoreError> {
