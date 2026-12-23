@@ -3179,8 +3179,12 @@ mod tests {
         );
     }
 
+    /// What the client of [`stalled`] asks for.
+    const ASKED: &str = "tidy up";
+
     /// Asks for one tool, then stands still until the turn is stopped, or finishes once `go` is
-    /// set.
+    /// set. Only the turn that was [`ASKED`] stalls: the scheduler may run the note about it too,
+    /// and shutdown waits for that turn.
     #[derive(Default)]
     struct Stalls {
         go: AtomicBool,
@@ -3192,6 +3196,9 @@ mod tests {
             request: &ModelRequest,
             cancel: &CancelToken,
         ) -> std::result::Result<ModelStream, ModelError> {
+            if !request.messages.iter().any(|m| m.text().contains(ASKED)) {
+                return SyntheticModel.complete(request, cancel);
+            }
             if request.messages.len() < 3 {
                 let call = ContentBlock::ToolUse {
                     id: "t1".into(),
@@ -3256,7 +3263,7 @@ mod tests {
             },
         )
         .unwrap();
-        let body = json!({"message": "tidy up", "inbound_key": "k-1"}).to_string();
+        let body = json!({"message": ASKED, "inbound_key": "k-1"}).to_string();
         step("connecting and sending the turn");
         let mut client = TcpStream::connect(server.local_addr()).unwrap();
         write!(
