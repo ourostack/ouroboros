@@ -588,6 +588,21 @@ fn a_teams_smiley_is_words_where_it_was_written_and_never_a_picture() {
             "OK &amp; good \u{1f44d} Pas grave",
         ),
         ("", smiley("Emoji", &yes, "\u{1f44d}"), "\u{1f44d}"),
+        // Right after a mention, which is still read as one.
+        (
+            "<at>Bot</at> ",
+            format!(
+                "<p><at id=\"0\">Bot</at>&nbsp;{}</p>",
+                smiley("Emoji", &yes, "\u{1f44d}")
+            ),
+            "\u{1f44d}",
+        ),
+        // Words that answer a card still do.
+        (
+            "Approve",
+            format!("<p>Approve {}</p>", smiley("Emoji", &yes, "\u{1f44d}")),
+            "Approve",
+        ),
         // A character made of several stays whole.
         (
             "us",

@@ -87,7 +87,8 @@ pub(crate) fn put_back(text: &str, html: &str) -> String {
     out
 }
 
-/// Where in `text` what `written` says ends, whatever the tags, spaces and entities in either.
+/// Where in `text` what `written` says ends, past any tag that closes there (a mention stays
+/// whole), whatever the tags, spaces and entities in either.
 fn after(text: &str, written: &str) -> Option<usize> {
     let mut said = letters(text);
     let mut end = 0;
@@ -97,6 +98,9 @@ fn after(text: &str, written: &str) -> Option<usize> {
             return None;
         }
         end = at;
+    }
+    while text[end..].starts_with("</") {
+        end += text[end..].find('>')? + 1;
     }
     Some(end)
 }

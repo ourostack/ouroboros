@@ -463,6 +463,11 @@ fn a_photo_reaches_a_sense_turn_as_a_picture_and_is_saved_by_handle() {
         matches!(b, ouro_core::ContentBlock::Media { handle, .. } if handle.starts_with("data:image/png;base64,"))
     });
     assert_eq!(pictures.count(), 1, "{blocks:?}");
+    let saved = std::fs::read_dir(w.dir.path().join("steady.ouro/state/sessions")).unwrap();
+    let saved: String = saved
+        .filter_map(|file| std::fs::read_to_string(file.unwrap().path()).ok())
+        .collect();
+    assert!(saved.contains("session-media:") && !saved.contains(";base64,"));
     assert_eq!(w.tools.ran(), vec!["lookup".to_string()]);
 }
 

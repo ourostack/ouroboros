@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::thread;
 use subtle::ConstantTimeEq;
 
 pub trait InboundSink: Send + Sync {
@@ -197,6 +198,10 @@ impl Webhook {
             mut params,
             pending_attachments,
         } = message;
+        // The same message can arrive again while its files wait to be fetched.
+        if lock(&self.seen).contains(&params.idempotency_key) {
+            return Reply::text(200, "duplicate");
+        }
         if !pending_attachments.is_empty() {
             let mut staged = Vec::new();
             let mut errors = Vec::new();
@@ -221,7 +226,11 @@ impl Webhook {
                                 .cfg
                                 .staging_dir
                                 .join(sanitize_filename(&desc.guid, &name));
-                            match std::fs::write(&path, &bytes) {
+                            // Renamed into place: the host may be reading an earlier copy.
+                            let part = path.with_extension(format!("{:?}", thread::current().id()));
+                            let written = std::fs::write(&part, &bytes)
+                                .and_then(|()| std::fs::rename(&part, &path));
+                            match written {
                                 Ok(()) => {
                                     slot.mime = mime;
                                     slot.name = Some(name);

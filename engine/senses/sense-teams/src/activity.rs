@@ -208,7 +208,16 @@ impl Activity {
     /// the smileys Teams leaves out of it.
     pub fn clean_text(&self) -> String {
         let text = self.text.as_deref().unwrap_or_default();
-        let mut text = crate::smiley::put_back(text, self.html().next().unwrap_or_default());
+        let html = self.html().next().unwrap_or_default();
+        self.clean(crate::smiley::put_back(text, html))
+    }
+
+    /// [`Self::clean_text`] without the smileys.
+    pub fn typed_text(&self) -> String {
+        self.clean(self.text.clone().unwrap_or_default())
+    }
+
+    fn clean(&self, mut text: String) -> String {
         for e in self.entities.iter().filter(|e| e.kind == "mention") {
             let Some(tag) = e.text.as_deref().filter(|t| !t.is_empty()) else {
                 continue;

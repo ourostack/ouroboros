@@ -251,7 +251,13 @@ fn message_blocks(
     attachments: &[AttachmentRef],
     errors: &[Value],
 ) -> Option<Vec<ContentBlock>> {
-    let text = act.clean_text();
+    // A card is answered by the words alone, whatever smiley they add.
+    let typed = act.typed_text();
+    let bare = typed.trim_matches(|c: char| c.is_ascii_punctuation());
+    let answers = ["1", "2", "approve", "deny"]
+        .iter()
+        .any(|answer| bare.eq_ignore_ascii_case(answer));
+    let text = if answers { typed } else { act.clean_text() };
     if text.is_empty() && act.value.is_object() {
         return Some(vec![approval_block(&act.value, hub, &act.conversation.id)?]);
     }

@@ -1853,7 +1853,7 @@ fn text_after_a_slow_or_failed_photo_reaches_the_host_while_it_downloads() {
             .set("X-BlueBubbles-Secret", "hook-secret")
             .send_string(&body.to_string())
             .unwrap();
-        assert_eq!(reply.into_string().unwrap(), "ok");
+        reply.into_string().unwrap()
     };
     let next = || {
         let frame = host.recv_method(method::INBOUND, Duration::from_secs(10));
@@ -1863,11 +1863,13 @@ fn text_after_a_slow_or_failed_photo_reaches_the_host_while_it_downloads() {
         params
     };
 
-    // Two photos, the second already gone, and text after them.
+    // A photo, the same one again, one already gone, and text after them.
     let slow = std::thread::spawn(move || post("photo-1", "", Some("att-slow")));
     std::thread::sleep(Duration::from_millis(100));
+    let again = std::thread::spawn(move || post("photo-1", "", Some("att-slow")));
+    std::thread::sleep(Duration::from_millis(100));
     let failed = std::thread::spawn(move || post("photo-2", "", Some("att-gone")));
-    post("text-1", "what do you think?", None);
+    assert_eq!(post("text-1", "what do you think?", None), "ok");
     assert_eq!(next()["transport_meta"]["message_id"], "text-1");
 
     arrived.send(()).unwrap();
@@ -1878,6 +1880,7 @@ fn text_after_a_slow_or_failed_photo_reaches_the_host_while_it_downloads() {
     assert_eq!(gone["transport_meta"]["message_id"], "photo-2");
     let errors = &gone["transport_meta"]["attachment_errors"];
     assert_eq!(errors[0]["name"], "a.png");
-    slow.join().unwrap();
-    failed.join().unwrap();
+    assert_eq!(slow.join().unwrap(), "ok");
+    assert_eq!(again.join().unwrap(), "duplicate");
+    assert_eq!(failed.join().unwrap(), "ok");
 }
