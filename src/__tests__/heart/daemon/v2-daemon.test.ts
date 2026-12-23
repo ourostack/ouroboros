@@ -214,6 +214,18 @@ describe("chat with an agent that runs on ouro-v2", () => {
 
     expect(deps.setExitCode).toHaveBeenCalledWith(3)
   })
+
+  it("says what to do when ouro-v2 is missing", async () => {
+    const bundlesRoot = tempRoot()
+    const bundleRoot = writeBundle(bundlesRoot, "slugger", { agentJson: V2_AGENT_JSON })
+    const deps = { ...chatDeps(bundlesRoot, ["slugger"]), startV2Chat: vi.fn(async () => null) }
+
+    const refusal = await runOuroCli(["chat", "slugger"], deps).catch((error: unknown) => error)
+
+    expect(refusal).toMatchObject({ code: "v2-missing" })
+    expect((refusal as Error).message).toContain(`<path to ouro-v2> chat --bundle ${bundleRoot}`)
+    expect((refusal as Error).message).toContain("engine/README.md#install-a-shared-binary")
+  })
 })
 
 describe("the home menu's other entries for an agent that runs on ouro-v2", () => {
@@ -305,12 +317,8 @@ describe("startV2Chat", () => {
     await expect(startV2Chat("slugger", homeDir, { searchPath, homeDir })).rejects.toThrow("ENOENT")
   })
 
-  it("says what to do when ouro-v2 is missing", async () => {
+  it("returns null when ouro-v2 is missing", async () => {
     const homeDir = path.dirname(tempRoot())
-    const bundleRoot = path.join(homeDir, "slugger.ouro")
-    const refusal = await startV2Chat("slugger", bundleRoot, { searchPath: "", homeDir }).catch((error: unknown) => error)
-    expect(refusal).toMatchObject({ code: "v2-missing" })
-    expect((refusal as Error).message).toContain(`<path to ouro-v2> chat --bundle ${bundleRoot}`)
-    expect((refusal as Error).message).toContain("engine/README.md#install-a-shared-binary")
+    expect(await startV2Chat("slugger", homeDir, { searchPath: "", homeDir })).toBeNull()
   })
 })

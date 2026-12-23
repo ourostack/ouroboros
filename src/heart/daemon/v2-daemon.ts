@@ -7,7 +7,6 @@ import * as fs from "fs"
 import * as os from "os"
 import * as path from "path"
 import { emitNervesEvent } from "../../nerves/runtime"
-import { shellArg } from "./mcp-canary"
 
 /** The ouro-v2 daemon serving a bundle now. */
 export interface LiveV2Daemon {
@@ -86,17 +85,10 @@ function isExecutableFile(file: string): boolean {
   }
 }
 
-/** Opens `ouro-v2 chat` on the bundle in this terminal and resolves with its exit code; throws `v2-missing` when ouro-v2 isn't installed. */
-export async function startV2Chat(agent: string, bundleRoot: string, lookup: OuroV2Lookup = {}): Promise<number> {
+/** Opens `ouro-v2 chat` on the bundle in this terminal and resolves with its exit code, or null when ouro-v2 isn't installed. */
+export async function startV2Chat(agent: string, bundleRoot: string, lookup: OuroV2Lookup = {}): Promise<number | null> {
   const binary = findOuroV2Binary(lookup)
-  if (!binary) {
-    const message = [
-      `${agent} runs on ouro-v2, and ouro-v2 isn't on this terminal's PATH or in ~/.local/bin, so the chat can't open.`,
-      `If it is installed somewhere else, run it from there: <path to ouro-v2> chat --bundle ${shellArg(bundleRoot)}`,
-      "If it isn't installed, install it, then run this again: https://github.com/ourostack/ouroboros/blob/main/engine/README.md#install-a-shared-binary",
-    ].join("\n")
-    throw Object.assign(new Error(message), { code: "v2-missing" })
-  }
+  if (!binary) return null
   emitNervesEvent({
     component: "daemon",
     event: "daemon.v2_chat_opened",
