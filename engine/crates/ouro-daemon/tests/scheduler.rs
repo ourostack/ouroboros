@@ -1600,14 +1600,17 @@ fn the_agent_tunes_its_own_habits_rhythm() {
         Trust::Family,
     );
     assert!(raw.contains("\"next_run\":\"paused"), "{raw}");
-    let (raw, _) = tune(
-        json!({"id": "heartbeat", "status": "active", "cadence": ""}),
-        Trust::Family,
-    );
-    let out: Value = serde_json::from_str(&raw).unwrap();
-    assert_eq!(out["rhythm"], "after 5m quiet");
-    // The owner's own messages here are activity: it runs 5 minutes after they go quiet.
-    assert_eq!(out["next_run"], "2026-12-10T08:05:00Z");
+    // The owner's messages here come over the CLI, so only one in a chat is activity.
+    for next_run in ["after the next conversation settles", "2026-12-10T08:05:00Z"] {
+        let (raw, _) = tune(
+            json!({"id": "heartbeat", "status": "active", "cadence": ""}),
+            Trust::Family,
+        );
+        let out: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(out["rhythm"], "after 5m quiet");
+        assert_eq!(out["next_run"], next_run);
+        person_says(&daemon, "m1", "hi");
+    }
 
     let (raw, err) = tune(
         json!({"id": "heartbeat", "machine": "nobody's-mac"}),
