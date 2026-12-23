@@ -145,6 +145,8 @@ export interface ProductOwnerSession {
   }
   /** A local door that acts as the owner in an acceptance run. */
   control(options: ProductOwnerControlOptions): { start(): Promise<void>; stop(): Promise<void> }
+  /** Settles work the last run left unfinished, before the sense takes messages. The sense starts anyway when this fails. */
+  recover?(context: ProductTurnContext): Promise<void>
 }
 
 export interface ProductToolReceipts {
@@ -332,8 +334,15 @@ export interface ProductTurnContextInput {
   externalEventSource?: string
 }
 
+/**
+ * What a product adds to the tool context for its own tools. Core declares nothing here: the product adds its fields with
+ * `declare module`, and core only carries them from `turnContext` to the tools.
+ */
+// eslint-disable-next-line @typescript-eslint/no-empty-object-type -- the product fills it in
+export interface ProductToolContext {}
+
 /** The part of a turn's tool context a product supplies. */
-export type ProductTurnContext = Partial<Pick<ToolContext, "agentRoot" | "sanctuary" | "answerGates">>
+export type ProductTurnContext = Partial<Pick<ToolContext, "agentRoot" | "answerGates">> & ProductToolContext
 
 export interface ProductEventSource {
   ready(agentName: string): Promise<void>

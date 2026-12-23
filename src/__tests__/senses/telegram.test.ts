@@ -1964,6 +1964,37 @@ describe("Telegram sense", () => {
     await app.stop()
   })
 
+  it("recovers through the owner session, and starts when the product has nothing to recover", async () => {
+    const productContext = { answerGates: {} }
+    const recover = vi.fn(async () => undefined)
+    const { recover: _recover, ...withoutRecovery } = butlerOwnerSession
+    for (const ownerSession of [{ ...butlerOwnerSession, recover }, withoutRecovery]) {
+      const poll = { pollOnce: vi.fn(), run: vi.fn(async () => undefined), stop: vi.fn() }
+      const app = createTelegramSenseApp({
+        ownerSession,
+        agentName: "sanctuary",
+        credentials: { botToken: "test-token", authorizedUserId: "42", authorizedChatId: "42" },
+        identityKey: "k".repeat(43),
+        _agentRoot: fs.mkdtempSync(path.join(os.tmpdir(), "telegram-recovery-hook-")),
+        productContext,
+        migrateIdentity: async () => undefined,
+        api: { request: vi.fn(), stop: vi.fn() },
+        offsetStore: { load: () => 0, save: vi.fn() },
+        createLongPoll: () => poll,
+        approvalRuntime: {
+          transport: { sendApproval: vi.fn(), handleUpdate: vi.fn(), terminalizeRecovered: vi.fn(), reconcileExpired: vi.fn(async () => undefined) },
+          coordinator: vi.fn(), recover: vi.fn(async () => undefined), close: vi.fn(), legacySubjects: vi.fn(() => []), migrateIdentity: vi.fn(),
+        } as never,
+        _createInteractiveControl: (() => ({ socketPath: "unused", start: vi.fn(), stop: vi.fn() })) as never,
+      })
+      await app.run()
+      expect(poll.run).toHaveBeenCalledOnce()
+      await app.stop()
+    }
+    expect(recover).toHaveBeenCalledExactlyOnceWith(productContext)
+    await expect(butlerOwnerSession.recover!({})).resolves.toBeUndefined()
+  })
+
   it("never stops the one-second observer after persistent reconciliation failures", async () => {
     vi.useFakeTimers()
     let finishPolling!: () => void
