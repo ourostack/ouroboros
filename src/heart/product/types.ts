@@ -117,6 +117,39 @@ export interface ProductAcceptance {
   marker(agentName: string): ProductAcceptanceMarker | null
   /** Runs an approved tool call inside the run, bound to its approval, so the run's evidence can name it. */
   runApproved<T>(approval: { approvalId: string; argumentDigest: string }, operation: () => T): T
+  /** How a run records the owner's Telegram turns. Without it, core still signs a turn's events, as v3, and writes no receipt. */
+  telegram?: ProductTelegramAcceptance
+}
+
+/** Which signing domain evidence uses. Both are in stored records, so neither changes. */
+export type TelegramEvidenceVersion = "v3" | "v4"
+
+export interface ProductTelegramAcceptance {
+  /** The signing domain this run's evidence uses. */
+  evidenceVersion(marker: ProductAcceptanceMarker): TelegramEvidenceVersion
+  /** The one tool whose facts must answer this message in this run, in place of the model's own words, or null. */
+  answeringTool(marker: ProductAcceptanceMarker, message: string): string | null
+  /** Records what one finished turn did. A throw is logged and never reaches the owner. */
+  recordTurn(turn: ProductTelegramTurnEvidence): Promise<void>
+}
+
+export interface ProductTelegramTurnEvidence {
+  marker: ProductAcceptanceMarker
+  /** The folder that holds the run's evidence: the agent's bundle. */
+  agentRoot: string
+  /** The key the sense signs its evidence with. */
+  identityKey: string
+  status: "success" | "error"
+  errorCategory: string | null
+  updateId: number
+  messageId: string
+  /** What the owner was sent, in order. */
+  deliveries: ReadonlyArray<{ messageId: number; text: string }>
+  /** Takes the sense's private values out of a text. */
+  redact(text: string): string
+  toolReceipts: ProductToolReceipts
+  providerInvocationCount: number
+  toolInvocationCount: number
 }
 
 export interface ProductSenses {
@@ -155,8 +188,6 @@ export interface ProductOwnerSession {
   profileId: string
   /** Runs a turn and records, on `receipts`, the digest of every tool result it used and the facts a reply may rest on. */
   collectToolReceipts<T>(operation: () => Promise<T>, receipts: ProductToolReceipts): Promise<{ result: T }>
-  /** The digest a grounding's facts must have. */
-  groundingDigest(facts: Record<string, unknown>): string
   /** The reply to send for one tool's facts, in place of the model's own words. */
   groundedReply(toolName: string, facts: Record<string, unknown>): string
   /** Commands on the host, each approved by the owner through the gateway. */

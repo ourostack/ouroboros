@@ -9,7 +9,7 @@ import { getProviderRuntime, resumeApprovalContinuation, runAgent, type Approval
 import { getAgentRoot } from "../heart/identity"
 import { loadSessionEnvelopeFile, selectEffectiveSessionEvents } from "../heart/session-events"
 import { productAcceptanceMarker, productRunAcceptanceApproved, hasRelationshipRole } from "../heart/product/active"
-import { sanctuaryTelegramApprovalEvidenceMac } from "./telegram"
+import { telegramApprovalEvidenceMac } from "./telegram-evidence"
 import { saveSession } from "../mind/context"
 import { readSessionTransaction, withSessionTurnLease } from "../mind/session-transaction"
 import type { RelationshipAuthorizationEvaluator } from "../repertoire/relationship-authorization"
@@ -469,7 +469,7 @@ export function createTelegramApprovalRuntime(options: {
               component: "senses",
               event: "senses.telegram_approval_continuation_delivered",
               message: "Telegram approval continuation result was delivered",
-              meta: { ...unsigned, evidenceMac: sanctuaryTelegramApprovalEvidenceMac(options.identityKey, "senses.telegram_approval_continuation_delivered", unsigned) },
+              meta: { ...unsigned, evidenceMac: telegramApprovalEvidenceMac(options.identityKey, "senses.telegram_approval_continuation_delivered", unsigned) },
             })
           }
         },
@@ -492,7 +492,7 @@ export function createTelegramApprovalRuntime(options: {
       return meta
     },
     effectBarrier,
-    signAcceptanceEvidence: (event, meta) => sanctuaryTelegramApprovalEvidenceMac(options.identityKey, event, meta),
+    signAcceptanceEvidence: (event, meta) => telegramApprovalEvidenceMac(options.identityKey, event, meta),
     commitAcceptanceEvidence,
     onSettlementComplete: async (approvalId) => { tokens.remove(approvalId) },
     acceptanceMessageIdDigest: (messageId) => createHash("sha256").update(opaqueTelegramMessageBinding(options.subject, messageId), "utf8").digest("hex"),

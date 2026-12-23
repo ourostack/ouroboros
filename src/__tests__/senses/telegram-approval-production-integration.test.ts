@@ -19,7 +19,8 @@ import { execTool, resolveToolDefinition } from "../../repertoire/tools"
 import { routineActionRequester } from "../../repertoire/unraid-restart-requester"
 import { stewardPolicyToolDefinition } from "../../repertoire/tools-steward-policy"
 import { createApprovedUnraidRestartExecutor, type ApprovedUnraidRestartOptions, type UnraidRestartAttempt } from "../../repertoire/unraid-restart"
-import { createProductionTelegramRelationshipComposition, createTelegramSenseApp, opaqueTelegramSubject, readOrCreateTelegramIdentityKey, sanctuaryTelegramApprovalEvidenceMac } from "../../senses/telegram"
+import { createProductionTelegramRelationshipComposition, createTelegramSenseApp, opaqueTelegramSubject, readOrCreateTelegramIdentityKey } from "../../senses/telegram"
+import { telegramApprovalEvidenceMac } from "../../senses/telegram-evidence"
 import { butlerOwnerSession } from "../../products/butler-telegram"
 import { createTelegramApprovalRuntime as createNativeTelegramApprovalRuntime } from "../../senses/telegram-approval-runtime"
 import { approvalRelayToken } from "../../a2a/approval-relay"
@@ -768,7 +769,7 @@ describe("production-composed Telegram approval lifecycle", { timeout: 20_000 },
       reason: decision === "approve" ? "accepted" : "decision_refused",
       evidenceMac: expect.stringMatching(/^[0-9a-f]{64}$/u),
     })
-    expect(settled?.meta.evidenceMac).toBe(sanctuaryTelegramApprovalEvidenceMac(identityKey, "telegram.callback_recovery_settled", settled!.meta))
+    expect(settled?.meta.evidenceMac).toBe(telegramApprovalEvidenceMac(identityKey, "telegram.callback_recovery_settled", settled!.meta))
     restarted.close()
   })
 
@@ -879,7 +880,7 @@ describe("production-composed Telegram approval lifecycle", { timeout: 20_000 },
     for (const event of [prompt, continuation, terminal, settled]) {
       expect(event.meta.checkpointDigest).toBe(suspension.checkpointDigest)
       expect(event.meta.suspendedSessionRevisionDigest).toBe(createHash("sha256").update(suspension.suspendedSessionRevision).digest("hex"))
-      expect(event.meta.evidenceMac).toBe(sanctuaryTelegramApprovalEvidenceMac(identityKey, event.event, event.meta))
+      expect(event.meta.evidenceMac).toBe(telegramApprovalEvidenceMac(identityKey, event.event, event.meta))
     }
     expect(Number(settled.meta.callbackAt)).toBeLessThanOrEqual(Number(continuation.meta.deliveredAt))
     expect(Number(continuation.meta.deliveredAt)).toBeLessThanOrEqual(Number(terminal.meta.terminalEditStartedAt))
@@ -936,7 +937,7 @@ describe("production-composed Telegram approval lifecycle", { timeout: 20_000 },
     await second.transport.handleUpdate(callback(String(bound.approveCallbackData), "query-stale"))
     const stale = events.filter((event) => event.event === "telegram.approval_stale_callback_settled")
     expect(stale).toHaveLength(1)
-    expect(stale[0]!.meta.evidenceMac).toBe(sanctuaryTelegramApprovalEvidenceMac(identityKey, stale[0]!.event, stale[0]!.meta))
+    expect(stale[0]!.meta.evidenceMac).toBe(telegramApprovalEvidenceMac(identityKey, stale[0]!.event, stale[0]!.meta))
     expect(pending(agentRoot)).toEqual([expect.objectContaining({ deliveryState: "terminal_tombstone", staleTap: expect.objectContaining({
       schemaVersion: "telegram-approval-stale-tap-v1", state: "consumed", consumedAt: clock.value,
     }) })])

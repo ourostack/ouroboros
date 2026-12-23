@@ -6,10 +6,8 @@ import {
   existsSync,
   fstatSync,
   fsyncSync,
-  lstatSync,
   mkdirSync,
   openSync,
-  readSync,
   readFileSync,
   readdirSync,
   renameSync,
@@ -48,8 +46,8 @@ import {
   type TelegramUpdate,
 } from "./telegram-client"
 import { MAX_INBOUND_ATTEMPTS, openInboundJournal, readInboundOutcome, type InboundJournal, type InboundOutcome, type PendingInbound } from "./inbound-journal"
-import { productAcceptanceEventMeta, productAcceptanceMarker, productOpensTelegramGateway, productSenseOwnerName, productSenseOwnerReply, productSenseTurnContracts, productTelegramGateway, productTelegramOwnerSession, productTurnContext, requiredRelationshipProfileId } from "../heart/product/active"
-import type { ProductHostApprovals, ProductOwnerSession, ProductToolReceipts, ProductTurnContext } from "../heart/product/types"
+import { productAcceptanceEventMeta, productAcceptanceMarker, productOpensTelegramGateway, productSenseOwnerName, productSenseOwnerReply, productSenseTurnContracts, productTelegramAcceptance, productTelegramGateway, productTelegramOwnerSession, productTurnContext, requiredRelationshipProfileId } from "../heart/product/active"
+import type { ProductHostApprovals, ProductOwnerSession, ProductTelegramAcceptance, ProductToolReceipts, ProductTurnContext } from "../heart/product/types"
 import { createTelegramApprovalRuntime, type TelegramApprovalRuntime } from "./telegram-approval-runtime"
 import { createTelegramAuditLedger, type TelegramAuditLedger } from "./telegram-audit-ledger"
 import { extractEventText, loadSessionEnvelopeFile, selectEffectiveSessionEvents } from "../heart/session-events"
@@ -100,6 +98,7 @@ import {
 } from "./telegram-effect-adapter"
 import { createTelegramChatActions } from "./telegram-chat-actions"
 import { writeFileAtomicSync } from "../heart/atomic-file"
+import { telegramDroppedUpdateMac, telegramEvidenceDigest, telegramLifecycleMac } from "./telegram-evidence"
 import { whileRepeating } from "./repeat-while"
 
 interface FullVisibilityProgress { fallback?: () => string | undefined }
@@ -253,15 +252,6 @@ type TelegramAcceptanceAuditRecord = {
   unregister: () => void
 }
 const telegramAcceptanceAudits = new Map<string, TelegramAcceptanceAuditRecord>()
-const TELEGRAM_TURN_RECEIPT_DOMAINS = {
-  "sanctuary-telegram-turn-receipt-v3": "ouroboros.telegram.turn-receipt.v3",
-  "sanctuary-telegram-turn-receipt-v4": "ouroboros.telegram.turn-receipt.v4",
-} as const
-const TELEGRAM_TURN_LEDGER_MAX_BYTES = 4 * 1024 * 1024
-const TELEGRAM_TURN_LEDGER_MAX_ROWS = 500
-const TELEGRAM_TURN_LEDGER_MAX_ROW_BYTES = 16 * 1024
-const telegramTurnLedgerTails = new Map<string, Promise<void>>()
-
 export function telegramAcceptanceAuditOwnerDigest(identityKey: string, agentName: string, root: string): string {
   return createHmac("sha256", identityKey)
     .update(`ouroboros.telegram.acceptance-audit-owner.v1\0${agentName}\0${root}`, "utf8")
@@ -317,176 +307,6 @@ function acquireTelegramAcceptanceAudit(
   } }
 }
 
-export function sanctuaryTelegramTurnReceiptDigest(identityKey: string, schemaVersion: keyof typeof TELEGRAM_TURN_RECEIPT_DOMAINS, purpose: string, value: string): string {
-  return createHmac("sha256", identityKey).update(`${TELEGRAM_TURN_RECEIPT_DOMAINS[schemaVersion]}\0${purpose}\0${value}`, "utf8").digest("hex")
-}
-
-function canonicalReceiptJson(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonicalReceiptJson).join(",")}]`
-  if (value && typeof value === "object") {
-    const record = value as Record<string, unknown>
-    return `{${Object.keys(record).filter((key) => record[key] !== undefined).sort().map((key) => `${JSON.stringify(key)}:${canonicalReceiptJson(record[key])}`).join(",")}}`
-  }
-  const rendered = JSON.stringify(value)
-  if (rendered === undefined) throw new Error("Telegram receipt contains an unsupported value")
-  return rendered
-}
-
-export function sanctuaryTelegramTurnReceiptMac(identityKey: string, value: Record<string, unknown>): string {
-  const unsigned = Object.fromEntries(Object.entries(value).filter(([key]) => key !== "receiptMac"))
-  return sanctuaryTelegramTurnReceiptDigest(identityKey, "sanctuary-telegram-turn-receipt-v4", "receipt", canonicalReceiptJson(unsigned))
-}
-
-export function sanctuaryTelegramAuditLifecycleMac(
-  identityKey: string,
-  schemaVersion: keyof typeof TELEGRAM_TURN_RECEIPT_DOMAINS,
-  event: string,
-  meta: Record<string, unknown>,
-): string {
-  const unsigned = Object.fromEntries(Object.entries(meta).filter(([key]) => key !== "lifecycleMac"))
-  return sanctuaryTelegramTurnReceiptDigest(identityKey, schemaVersion, "audit-lifecycle", canonicalReceiptJson({ event, meta: unsigned }))
-}
-
-export function sanctuaryTelegramUnauthorizedDropMac(
-  identityKey: string,
-  schemaVersion: keyof typeof TELEGRAM_TURN_RECEIPT_DOMAINS,
-  value: {
-    scenarioHandleDigest: string
-    updateDigest: string
-    senderIdentityDigest: string
-    authorizedIdentityDigest: string
-    senderDistinct: boolean
-    nextOffsetDigest: string
-  },
-): string {
-  return sanctuaryTelegramTurnReceiptDigest(identityKey, schemaVersion, "unauthorized-drop", canonicalReceiptJson(value))
-}
-
-export function sanctuaryTelegramApprovalEvidenceMac(
-  identityKey: string,
-  event: string,
-  meta: Record<string, unknown>,
-): string {
-  const unsigned = Object.fromEntries(Object.entries(meta).filter(([key]) => key !== "evidenceMac"))
-  return sanctuaryTelegramTurnReceiptDigest(identityKey, "sanctuary-telegram-turn-receipt-v3", "approval-evidence", canonicalReceiptJson({ event, meta: unsigned }))
-}
-
-function sameTelegramLedgerMetadata(left: import("node:fs").BigIntStats, right: import("node:fs").BigIntStats): boolean {
-  return left.dev === right.dev
-    && left.ino === right.ino
-    && left.mode === right.mode
-    && left.nlink === right.nlink
-    && left.uid === right.uid
-    && left.gid === right.gid
-    && left.size === right.size
-    && left.mtimeNs === right.mtimeNs
-    && left.ctimeNs === right.ctimeNs
-}
-
-function readStableBoundedTelegramLedger(filePath: string, afterPreReadStat?: (filePath: string) => void): string | null {
-  let handle: number
-  try {
-    handle = openSync(filePath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW)
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null
-    throw error
-  }
-  try {
-    const before = fstatSync(handle, { bigint: true })
-    if (!before.isFile()) throw new Error("Telegram turn receipt ledger must be a regular file")
-    if (before.size > BigInt(TELEGRAM_TURN_LEDGER_MAX_BYTES)) throw new Error("Telegram turn receipt ledger exceeds its bound")
-    afterPreReadStat?.(filePath)
-    const expectedBytes = Number(before.size)
-    const content = Buffer.allocUnsafe(expectedBytes)
-    let offset = 0
-    while (offset < expectedBytes) {
-      const bytesRead = readSync(handle, content, offset, expectedBytes - offset, offset)
-      if (bytesRead === 0) throw new Error("Telegram turn receipt ledger changed during read")
-      offset += bytesRead
-    }
-    const overflow = Buffer.allocUnsafe(1)
-    const overflowBytes = readSync(handle, overflow, 0, 1, expectedBytes)
-    const after = fstatSync(handle, { bigint: true })
-    const pathAfter = lstatSync(filePath, { bigint: true })
-    if (overflowBytes !== 0 || !sameTelegramLedgerMetadata(before, after)
-      || !pathAfter.isFile() || pathAfter.dev !== before.dev || pathAfter.ino !== before.ino) {
-      throw new Error("Telegram turn receipt ledger changed during read")
-    }
-    return content.toString("utf8")
-  } finally {
-    closeSync(handle)
-  }
-}
-
-function validateSanctuaryTurnReceipt(value: Record<string, unknown>, groundingDigest: ProductOwnerSession["groundingDigest"] | undefined): void {
-  const grounded = value.schemaVersion === "sanctuary-telegram-turn-receipt-v4"
-  const exactKeys = ["completedAt", "deliveries", "deliveryCount", "errorCategory", "providerInvocationCount", "responseDigest", "scenarioHandleDigest", "schemaVersion", "sequenceDigest", "status", "toolInvocationCount", "toolResultDigests", "updateDigest", ...(grounded ? ["receiptMac", "toolGroundings"] : [])].sort()
-  const deliveries = value.deliveries
-  if (JSON.stringify(Object.keys(value).sort()) !== JSON.stringify(exactKeys)
-    || (!grounded && value.schemaVersion !== "sanctuary-telegram-turn-receipt-v3")
-    || typeof value.scenarioHandleDigest !== "string" || !/^[0-9a-f]{64}$/u.test(value.scenarioHandleDigest)
-    || (value.status !== "success" && value.status !== "error")
-    || (value.status === "success"
-      ? value.errorCategory !== null
-      : typeof value.errorCategory !== "string" || value.errorCategory.length < 1 || value.errorCategory.length > 128)
-    || ![value.updateDigest, value.sequenceDigest, value.responseDigest].every((digest) => typeof digest === "string" && /^[0-9a-f]{64}$/u.test(digest))
-    || !Array.isArray(value.toolResultDigests) || value.toolResultDigests.length > 100 || !value.toolResultDigests.every((digest) => typeof digest === "string" && /^[0-9a-f]{64}$/u.test(digest))
-    || !Array.isArray(deliveries) || deliveries.length > 100 || !deliveries.every((delivery) => {
-      if (!delivery || typeof delivery !== "object" || Array.isArray(delivery)) return false
-      const record = delivery as Record<string, unknown>
-      return JSON.stringify(Object.keys(record).sort()) === JSON.stringify(grounded ? ["chunkDigest", "messageIdDigest", "redactedText", "utf16Units"] : ["chunkDigest", "messageIdDigest"])
-        && typeof record.chunkDigest === "string" && /^[0-9a-f]{64}$/u.test(record.chunkDigest)
-        && typeof record.messageIdDigest === "string" && /^[0-9a-f]{64}$/u.test(record.messageIdDigest)
-        && (!grounded || (typeof record.redactedText === "string" && record.redactedText.length === record.utf16Units && record.utf16Units <= 1_200))
-    })
-    || (grounded && (!Array.isArray(value.toolGroundings) || value.toolGroundings.length !== 1 || !value.toolGroundings.every((raw) => {
-      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false
-      const record = raw as Record<string, unknown>
-      if (JSON.stringify(Object.keys(record).sort()) !== JSON.stringify(["facts", "groundingDigest", "observedAt", "resultDigest", "sourceIdentityDigest", "toolName"]) || (record.toolName !== "unraid_get_system" && record.toolName !== "unraid_get_storage")
-        || typeof record.resultDigest !== "string" || !/^[0-9a-f]{64}$/u.test(record.resultDigest) || typeof record.groundingDigest !== "string" || !/^[0-9a-f]{64}$/u.test(record.groundingDigest)
-        || typeof record.sourceIdentityDigest !== "string" || !/^[0-9a-f]{64}$/u.test(record.sourceIdentityDigest) || typeof record.observedAt !== "string" || !Number.isFinite(Date.parse(record.observedAt)) || new Date(Date.parse(record.observedAt)).toISOString() !== record.observedAt
-        || !record.facts || typeof record.facts !== "object" || Array.isArray(record.facts)) return false
-      return groundingDigest?.(record.facts as Record<string, unknown>) === record.groundingDigest && (value.toolResultDigests as string[]).includes(record.resultDigest)
-    })))
-    || (grounded && (typeof value.receiptMac !== "string" || !/^[0-9a-f]{64}$/u.test(value.receiptMac)))
-    || ![value.providerInvocationCount, value.toolInvocationCount].every((count) => Number.isSafeInteger(count) && Number(count) >= 0 && Number(count) <= 1_000)
-    || !Number.isSafeInteger(value.deliveryCount) || value.deliveryCount !== deliveries.length
-    || typeof value.completedAt !== "string" || value.completedAt.length > 30 || !Number.isFinite(Date.parse(value.completedAt)) || new Date(Date.parse(value.completedAt)).toISOString() !== value.completedAt) throw new Error("Telegram turn receipt ledger row is invalid")
-}
-
-async function appendSanctuaryTurnReceipt(
-  agentRoot: string,
-  receipt: Record<string, unknown>,
-  groundingDigest: ProductOwnerSession["groundingDigest"] | undefined,
-  afterPreReadStat?: (filePath: string) => void,
-): Promise<void> {
-  const filePath = path.join(agentRoot, "state", "acceptance", "telegram-turns.ndjson")
-  const previous = telegramTurnLedgerTails.get(filePath) ?? Promise.resolve()
-  const current = previous.catch(() => undefined).then(() => {
-    mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 })
-    let existing: string[] = []
-    const raw = readStableBoundedTelegramLedger(filePath, afterPreReadStat)
-    if (raw !== null) {
-      existing = raw.split("\n").filter(Boolean)
-      if (existing.length > TELEGRAM_TURN_LEDGER_MAX_ROWS || existing.some((line) => Buffer.byteLength(line) > TELEGRAM_TURN_LEDGER_MAX_ROW_BYTES)) throw new Error("Telegram turn receipt ledger is invalid")
-      for (const line of existing) {
-        validateSanctuaryTurnReceipt(JSON.parse(line) as Record<string, unknown>, groundingDigest)
-      }
-    }
-    validateSanctuaryTurnReceipt(receipt, groundingDigest)
-    const serialized = JSON.stringify(receipt)
-    if (Buffer.byteLength(serialized) > TELEGRAM_TURN_LEDGER_MAX_ROW_BYTES) throw new Error("Telegram turn receipt exceeds its bound")
-    const lines = [...existing, serialized].slice(-TELEGRAM_TURN_LEDGER_MAX_ROWS)
-    let aggregateBytes = lines.reduce((total, line) => total + Buffer.byteLength(line) + 1, 0)
-    while (aggregateBytes > TELEGRAM_TURN_LEDGER_MAX_BYTES && lines.length > 1) {
-      aggregateBytes -= Buffer.byteLength(lines.shift()!) + 1
-    }
-    writeFileAtomicSync(filePath, `${lines.join("\n")}\n`)
-  })
-  telegramTurnLedgerTails.set(filePath, current)
-  try { await current } finally { if (telegramTurnLedgerTails.get(filePath) === current) telegramTurnLedgerTails.delete(filePath) }
-}
-
 export interface CreateTelegramSenseAppOptions {
   agentName: string
   credentials: TelegramSenseCredentials | TelegramGatewaySenseCredentials
@@ -502,6 +322,8 @@ export interface CreateTelegramSenseAppOptions {
   migrateIdentity?: () => Promise<void>
   subjectIndexHooks?: { afterCreateTemporary?: (temporaryPath: string) => void }
   acceptanceMarker?: () => { scenarioHandleDigest: string; label?: string } | null
+  /** How this agent's acceptance runs record a turn. Default: its product's. */
+  acceptanceEvidence?: ProductTelegramAcceptance
   acceptanceReceiptRoot?: string
   /**
    * Where the messages this agent starts itself go instead of the owner's Telegram: the owner's primary agent over A2A
@@ -511,13 +333,11 @@ export interface CreateTelegramSenseAppOptions {
   ownerRoute?: OwnerRoute
   /** Test seam for observing receipt evidence across a rejected turn. */
   _runWithToolReceiptCollection?: ProductOwnerSession["collectToolReceipts"]
-  /** Test seam for simulating a ledger mutation after its pre-read metadata check. */
-  _afterAcceptanceLedgerPreReadStat?: (filePath: string) => void
   /** Test seam for proving constructor/stop release error aggregation. */
   _acceptanceAuditReleaseHook?: () => void
   /** Test seam for proving exhaustion is fenced before effects. */
   _acceptanceAuditMaxBytes?: number
-  /** Test seam for isolating Sanctuary state without changing production root selection. */
+  /** Test seam for isolating an agent's state without changing production root selection. */
   _agentRoot?: string
   /** Test seam for inspecting production approval-runtime wiring. */
   _createApprovalRuntime?: typeof createTelegramApprovalRuntime
@@ -798,6 +618,7 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
     ?? options.ownerSession?.collectToolReceipts ?? (async (operation) => ({ result: await operation() }))
   // An injected turn body brings its own approvals and context, so the product's owner session stays out of its way.
   const ownerSession = options.runTurn ? undefined : options.ownerSession
+  const acceptanceEvidence = (): ProductTelegramAcceptance | null => options.acceptanceEvidence ?? productTelegramAcceptance(options.agentName)
   const readScenarioHandleDigest = (): string | undefined => (options.acceptanceMarker
     ? options.acceptanceMarker()
     : productAcceptanceMarker(options.agentName))?.scenarioHandleDigest
@@ -1755,9 +1576,9 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
     const inboundReference = `telegram-inbound:${createHmac("sha256", identityKey).update(`${message.updateId}\0${message.messageId}`).digest("hex")}`
     const acceptanceMarker = options.acceptanceMarker ? options.acceptanceMarker() : productAcceptanceMarker(options.agentName)
     const acceptanceMeta = productAcceptanceEventMeta(options.agentName)
-    const groundedAcceptance = acceptanceMarker?.label === "unit-16d-whats-up" || acceptanceMarker?.label === "unit-16d-1-space"
-    const acceptanceSchema = groundedAcceptance ? "sanctuary-telegram-turn-receipt-v4" : "sanctuary-telegram-turn-receipt-v3"
-    const auditDigest = (purpose: string, value: string): string => sanctuaryTelegramTurnReceiptDigest(identityKey, acceptanceSchema, purpose, value)
+    const productEvidence = acceptanceMarker ? acceptanceEvidence() : null
+    const evidenceVersion = productEvidence?.evidenceVersion(acceptanceMarker!) ?? "v3"
+    const auditDigest = (purpose: string, value: string): string => telegramEvidenceDigest(identityKey, evidenceVersion, purpose, value)
     const lifecycleCoordinates = acceptanceMarker ? {
       scenarioHandleDigest: acceptanceMarker.scenarioHandleDigest,
       turnDigest: auditDigest("turn", `${message.updateId}\0${message.messageId}`),
@@ -1769,7 +1590,7 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
     } : {}
     const lifecycleStartedAt = Date.now()
     const lifecycleMeta = (event: string, meta: Record<string, unknown>, lifecycleAt: number): Record<string, unknown> => acceptanceMarker
-      ? { ...meta, lifecycleAt, lifecycleMac: sanctuaryTelegramAuditLifecycleMac(identityKey, acceptanceSchema, event, { ...meta, lifecycleAt }) }
+      ? { ...meta, lifecycleAt, lifecycleMac: telegramLifecycleMac(identityKey, evidenceVersion, event, { ...meta, lifecycleAt }) }
       : meta
     emitNervesEvent({
       component: "senses",
@@ -1785,11 +1606,7 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
     const turnMetricsObserver = { providerInvocationCount: 0, toolInvocationCount: 0 }
     const toolReceiptObserver: ProductToolReceipts = { toolResultDigests: [], toolGroundings: [] }
     const normalizedRequest = message.text.normalize("NFKC").trim().toLocaleLowerCase("en-US")
-    const groundingIntentTool = groundedAcceptance
-      ? /^(?:what['’]?s up|status)\??$/u.test(normalizedRequest) ? "unraid_get_system"
-        : /^how much (?:space|storage) is left\??$/u.test(normalizedRequest) ? "unraid_get_storage"
-          : null
-      : null
+    const groundingIntentTool = productEvidence?.answeringTool(acceptanceMarker!, message.text) ?? null
     const bufferedGroundedDeliveries: string[] = []
     const turnEffects: TelegramEffectArtifact[] = []
     let deliveryOrdinal = 0
@@ -1871,7 +1688,7 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
       if (groundingIntentTool) {
         const grounding = toolReceiptObserver.toolGroundings?.length === 1 ? toolReceiptObserver.toolGroundings[0] : undefined
         if (!grounding || grounding.toolName !== groundingIntentTool || bufferedGroundedDeliveries.length > 1
-          || (bufferedGroundedDeliveries.length === 1 && bufferedGroundedDeliveries[0] !== "settle")) throw new Error("Canonical Sanctuary query did not produce exactly one matching grounded settle")
+          || (bufferedGroundedDeliveries.length === 1 && bufferedGroundedDeliveries[0] !== "settle")) throw new Error("The question did not produce exactly one matching grounded settle")
         const canonical = options.ownerSession!.groundedReply(grounding.toolName, grounding.facts)
         turnEffects.push(await deliverButlerEffect(canonical, `turn:${subject}:${message.updateId}:delivery:${deliveryOrdinal++}`, undefined, (messageId, chunk) => { deliveredMessageIds.push(messageId); deliveredChunks.push(chunk) }))
       } else {
@@ -1926,35 +1743,22 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
     } finally {
       if (acceptanceMarker) {
         acceptanceAuditBarrier()
-        const grounded = groundedAcceptance
-        const schemaVersion = grounded ? "sanctuary-telegram-turn-receipt-v4" : "sanctuary-telegram-turn-receipt-v3"
-        const hmac = (purpose: string, value: string): string => sanctuaryTelegramTurnReceiptDigest(identityKey, schemaVersion, purpose, value)
-        const redact = (value: string): string => [...transportPrivateValues, String(message.updateId), message.messageId]
-          .reduce((text, privateValue) => privateValue.length >= 5 ? text.replaceAll(privateValue, "[REDACTED]") : text, value)
-        const deliveries = deliveredMessageIds.map((messageId, index) => {
-          const chunk = deliveredChunks[index]!
-          const redactedText = redact(chunk)
-          return { messageIdDigest: hmac("delivery", String(messageId)), chunkDigest: hmac("chunk", grounded ? redactedText : chunk), ...(grounded ? { redactedText, utf16Units: redactedText.length } : {}) }
-        })
         try {
-          const receipt: Record<string, unknown> = {
-            schemaVersion,
-            scenarioHandleDigest: acceptanceMarker.scenarioHandleDigest,
+          await productEvidence?.recordTurn({
+            marker: acceptanceMarker,
+            agentRoot: options.acceptanceReceiptRoot ?? agentRoot,
+            identityKey,
             status: receiptStatus,
             errorCategory,
-            updateDigest: hmac("update", `${message.updateId}\0${message.messageId}`),
-            sequenceDigest: hmac("sequence", String(message.updateId)),
-            responseDigest: hmac("response", JSON.stringify(deliveries)),
-            toolResultDigests: toolReceiptObserver.toolResultDigests,
-            ...(grounded ? { toolGroundings: toolReceiptObserver.toolGroundings } : {}),
+            updateId: message.updateId,
+            messageId: message.messageId,
+            deliveries: deliveredMessageIds.map((messageId, index) => ({ messageId, text: deliveredChunks[index]! })),
+            redact: (text) => [...transportPrivateValues, String(message.updateId), message.messageId]
+              .reduce((redacted, privateValue) => privateValue.length >= 5 ? redacted.replaceAll(privateValue, "[REDACTED]") : redacted, text),
+            toolReceipts: toolReceiptObserver,
             providerInvocationCount: turnMetricsObserver.providerInvocationCount,
             toolInvocationCount: turnMetricsObserver.toolInvocationCount,
-            deliveryCount: deliveries.length,
-            deliveries,
-            completedAt: new Date().toISOString(),
-          }
-          if (grounded) receipt.receiptMac = sanctuaryTelegramTurnReceiptMac(identityKey, receipt)
-          await appendSanctuaryTurnReceipt(options.acceptanceReceiptRoot ?? agentRoot, receipt, options.ownerSession?.groundingDigest, options._afterAcceptanceLedgerPreReadStat)
+          })
         } catch (error) {
           emitNervesEvent({ level: "error", component: "senses", event: "senses.telegram_acceptance_receipt_error", message: "Telegram acceptance receipt persistence failed", meta: { agentName: options.agentName, scenarioHandleDigest: acceptanceMarker.scenarioHandleDigest, category: error instanceof Error ? error.name : "unknown" } })
         }
@@ -2191,9 +1995,8 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
         const messageId = update?.message?.message_id ?? update?.callback_query?.message?.message_id
         const senderId = update?.message?.from?.id
         if (!update || messageId === undefined || senderId === undefined) return { scenarioHandleDigest: marker.scenarioHandleDigest, ...auditOwnerMeta }
-        const schemaVersion = marker.label === "unit-16d-whats-up" || marker.label === "unit-16d-1-space"
-          ? "sanctuary-telegram-turn-receipt-v4" : "sanctuary-telegram-turn-receipt-v3"
-        const digest = (purpose: string, value: string): string => sanctuaryTelegramTurnReceiptDigest(identityKey, schemaVersion, purpose, value)
+        const evidenceVersion = acceptanceEvidence()?.evidenceVersion(marker) ?? "v3"
+        const digest = (purpose: string, value: string): string => telegramEvidenceDigest(identityKey, evidenceVersion, purpose, value)
         const senderDistinct = String(senderId) !== authorizedUserId
         if (distinctAccount !== senderDistinct) throw new Error("Telegram dropped-update identity classification mismatch")
         const binding = {
@@ -2204,7 +2007,7 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
           senderDistinct,
           nextOffsetDigest: digest("next-update-id", String(update.update_id + 1)),
         }
-        return { ...binding, ...auditOwnerMeta, dropMac: sanctuaryTelegramUnauthorizedDropMac(identityKey, schemaVersion, binding) }
+        return { ...binding, ...auditOwnerMeta, dropMac: telegramDroppedUpdateMac(identityKey, evidenceVersion, binding) }
       },
       onBeforeDispatch: acceptanceAuditBarrier,
       onDispatchSettled: acceptanceAuditBarrier,
