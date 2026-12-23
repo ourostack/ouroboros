@@ -525,10 +525,15 @@ fn concurrent_open_on_fresh_database_never_fails_with_database_is_locked() {
                 let store = store.unwrap_or_else(|e| {
                     panic!("round {round} thread {idx} failed to open fresh db: {e} ({context})")
                 });
+                let version = store.schema_version().unwrap_or_else(|e| {
+                    panic!(
+                        "round {round} thread {idx} failed to read schema version: {e} ({context})"
+                    )
+                });
                 assert_eq!(
-                    store.schema_version().unwrap(),
+                    version,
                     ouro_arc::SCHEMA_VERSION,
-                    "{context}"
+                    "round {round} thread {idx} schema version mismatch ({context})"
                 );
                 store
                     .put_record("cares", &format!("care-{idx}"), &json!({"idx": idx}))
