@@ -3,7 +3,7 @@ import * as os from "node:os"
 import * as path from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import {
-  loadImageProduct, loadProduct, productAcceptanceEventMeta, productAcceptanceMarker, productPrivilegedEventSource, productRunAcceptanceApproved, PRODUCT_SEAM_VERSION, productActiveWorkSections, productAgentAmong, productEventSource, productExplainsCareRisk, productFor, productHabit,
+  loadImageProduct, loadProduct, productAcceptanceEventMeta, productAcceptanceMarker, productPrivilegedEventSource, productRunAcceptanceApproved, PRODUCT_SEAM_VERSION, productActiveWorkSections, productAgentAmong, productEventSource, productExplainsCareRisk, productFor, productHabit, productIntroduction,
   productOpensTelegramGateway, productSense, productSenseOwnerName, productSenseOwnerReply, productSenseReadiness, productSenseRepairHint, productToolDefinitions, productTelegramGateway, productTelegramOwnerSession, productEvalHouse, hasRelationshipRole, isRelationshipProfile, relationshipProfileId, requiredRelationshipProfileId, productTools, productToolSelection, productTurnContext,
 } from "../../../heart/product/active"
 import type { ProductToolSelectionInput } from "../../../heart/product/types"
@@ -319,6 +319,18 @@ describe("the product seam", () => {
     expect(productSenseOwnerName("slugger", "telegram")).toBe("Owner")
     loadProduct(PATH, () => ({ product: { ...product, senses: { telegram: { ...base, ownerName: () => { throw new Error("house unreadable") } } } } }))
     expect(() => productSenseOwnerName("helper", "telegram")).toThrow("house unreadable")
+  })
+
+  it("introduces its own agent only, and fails the sense's start when it can't", () => {
+    const base = { needsMachineConfig: false, readiness: () => ({ configured: true, detail: "x" }), repairHint: () => "fix" }
+    const words = { name: "the Helper", from: "the Helper", owner: "Ada", why: "it is hers" }
+    loadProduct(PATH, () => ({ product: { ...product, senses: { telegram: base } } }))
+    expect(productIntroduction("helper")).toBeNull()
+    loadProduct(PATH, () => ({ product: { ...product, senses: { telegram: { ...base, introduction: () => words } } } }))
+    expect(productIntroduction("helper")).toEqual(words)
+    expect(productIntroduction("slugger")).toBeNull()
+    loadProduct(PATH, () => ({ product: { ...product, senses: { telegram: { ...base, introduction: () => { throw new Error("house unreadable") } } } } }))
+    expect(() => productIntroduction("helper")).toThrow("house unreadable")
   })
 
   it("opens the product's Telegram gateway for its own agent only, and fails the sense's start when it can't", async () => {

@@ -2262,9 +2262,9 @@ describe("Telegram sense", () => {
       await f.app.sendProactive("Downloads are flowing again.")
       expect(sends(f)).toEqual([])
       expect(ownerRoute.mock.calls.map(([item]: any[]) => [item.critical, item.dedupeKey, item.text])).toEqual([
-        [false, "butler-failure-fixed-7", "Plex is back up."],
-        [false, "butler-sanctuary-health-endpoint-media", "The shelf is down."],
-        [false, expect.stringMatching(/^butler-proactive-/u), "Downloads are flowing again."],
+        [false, "slugger-failure-fixed-7", "Plex is back up."],
+        [false, "slugger-sanctuary-health-endpoint-media", "The shelf is down."],
+        [false, expect.stringMatching(/^slugger-proactive-/u), "Downloads are flowing again."],
       ])
       // A retry of a routed decision is already sent: the primary agent is not told twice.
       await expect(f.app.sendExternalEventDecision({ source: "sanctuary-health", eventId: "endpoint:media", generation: 3, text: "The shelf is still down." })).resolves.toMatchObject({ status: "already_sent" })
@@ -2279,7 +2279,7 @@ describe("Telegram sense", () => {
       const f = fixture({ ownerRoute })
       await f.app.sendOwnerNotice({ noticeId: "failure-fixed:7", text: "Plex is back up." })
       await f.app.sendExternalEventDecision({ source: "sanctuary-health", eventId: "parity:stale-or-failed", generation: 1, text: "The parity check failed." })
-      expect(sends(f)).toEqual(["Slugger can't be reached, so this comes to you directly.\n\nThe parity check failed."])
+      expect(sends(f)).toEqual(["Your main agent can't be reached, so this comes to you directly.\n\nThe parity check failed."])
       expect(JSON.parse(fs.readFileSync(heldPath(f), "utf8"))).toEqual([{ key: "owner-notice:failure-fixed:7", text: "Plex is back up." }])
       // Still unreachable: the held notice stays held and nothing more reaches Telegram.
       await f.app.sendProactive("A second note.")
@@ -2310,14 +2310,14 @@ describe("Telegram sense", () => {
       expect(bodies()).toEqual([])
       await f.app.checkOwnerRoute()
       await f.app.checkOwnerRoute()
-      expect(bodies().map((body) => body.text)).toEqual(["Slugger (your phone bot) has been unreachable for 15 min; agents can't reach you through him. What failed: connect ETIMEDOUT"])
+      expect(bodies().map((body) => body.text)).toEqual(["Your main agent has been unreachable for 15 min, so agents can't reach you that way. What failed: connect ETIMEDOUT"])
       expect(bodies()[0]).not.toHaveProperty("disable_notification")
       up = true
       await f.app.checkOwnerRoute()
       await f.app.checkOwnerRoute()
       expect(bodies()).toHaveLength(2)
       expect(bodies()[1]).toMatchObject({ disable_notification: true })
-      expect(String(bodies()[1].text)).toContain("Slugger is reachable again")
+      expect(String(bodies()[1].text)).toContain("Your main agent is reachable again")
       // A new outage alerts again, and the count survives a restart.
       up = false
       await f.app.checkOwnerRoute()
@@ -2412,7 +2412,7 @@ describe("Telegram sense", () => {
       fs.mkdirSync(path.dirname(heldPath(f)), { recursive: true })
       fs.writeFileSync(heldPath(f), JSON.stringify([{ key: "external-event:[\"sanctuary-health\",\"disk:sdb:smart\",1]", text: "Disk sdb is failing SMART." }, { key: "owner-notice:x", text: "Quiet note." }]))
       await f.app.sendOwnerNotice({ noticeId: "y", text: "Another quiet note." })
-      expect(sends(f)).toEqual(["Slugger can't be reached, so this comes to you directly.\n\nDisk sdb is failing SMART."])
+      expect(sends(f)).toEqual(["Your main agent can't be reached, so this comes to you directly.\n\nDisk sdb is failing SMART."])
       expect(JSON.parse(fs.readFileSync(heldPath(f), "utf8")).map((n: any) => n.key)).toEqual(["owner-notice:x", "owner-notice:y"])
     })
   })

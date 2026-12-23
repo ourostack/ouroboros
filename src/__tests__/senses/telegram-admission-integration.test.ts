@@ -157,7 +157,7 @@ describe("Telegram admission integration", () => {
   // card still goes to Telegram so its buttons work, silently when the agent has it.
   it.each([
     ["delivered", { status: "delivered" as const }, true, "Unknown Telegram contact"],
-    ["unreachable", { status: "unreachable" as const, detail: "down" }, false, "Slugger can't be reached, so this comes to you directly."],
+    ["unreachable", { status: "unreachable" as const, detail: "down" }, false, "Your main agent can't be reached, so this comes to you directly."],
   ])("offers the owner card to the primary agent first (%s)", async (_label, outcome, silent, cardStart) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "telegram-admission-route-")); roots.push(root)
     let pollOptions!: TelegramLongPollOptions
@@ -185,7 +185,7 @@ describe("Telegram admission integration", () => {
     expect(ownerRoute).toHaveBeenCalledTimes(1)
     const [item] = ownerRoute.mock.calls[0] as unknown as [{ key: string; critical: boolean; text: string; dedupeKey: string }]
     expect(item).toMatchObject({ key: expect.stringMatching(/^owner-card:/u), critical: true, dedupeKey: expect.stringMatching(/^butler-owner-card-/u) })
-    expect(item.text).toContain("Options: Allow, Deny, Block. The buttons are on the card in the Butler's Telegram chat.")
+    expect(item.text).toContain("Options: Allow, Deny, Block. The buttons are on the card in butler's Telegram chat.")
     const card = requests[1]!.body
     expect(card.chat_id).toBe("42")
     expect(Boolean(card.disable_notification)).toBe(silent)

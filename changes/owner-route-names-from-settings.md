@@ -1,0 +1,1 @@
+Messages an agent sends through your main agent now use the names in your settings: the owner's name from the Butler's house file, and your main agent's from `senses.telegram.ownerNoticesTo.name` in `agent.json`. Without that name they say "your main agent".

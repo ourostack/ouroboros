@@ -134,6 +134,20 @@ export interface ProductTelegramSense extends ProductSense {
    * and tool context for the sense; without it, a turn is an ordinary Telegram turn.
    */
   ownerSession?(agentName: string): Promise<ProductOwnerSession>
+  /** How the agent introduces itself to the owner's primary agent when it sends the owner's notices there. */
+  introduction?(agentName: string): ProductIntroduction
+}
+
+/** The words that tell another agent whose notice it is relaying. */
+export interface ProductIntroduction {
+  /** What the owner calls the agent, mid-sentence: "the Butler". */
+  name: string
+  /** Who the notice is from. */
+  from: string
+  /** What the owner is called. */
+  owner: string
+  /** Why the notice is for the owner. */
+  why: string
 }
 
 export interface ProductOwnerSession {

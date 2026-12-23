@@ -3,7 +3,7 @@ import { readContainerRuntimePolicy } from "../daemon/container-runtime"
 import type { TelegramTurnHouse } from "../../eval/transport/telegram-turn"
 import type { ToolDefinition } from "../../repertoire/tools-base"
 import type {
-  OuroProduct, ProductAcceptanceMarker, ProductEventSource, ProductPrivilegedEventKind, ProductNotice, ProductOwnerReply, ProductOwnerSession, ProductHabit, ProductSense, ProductSenseReadiness, ProductSenseReadinessInput, ProductSenses, ProductStatusInput, ProductTelegramGateway, ProductTelegramGatewayInput,
+  OuroProduct, ProductAcceptanceMarker, ProductEventSource, ProductPrivilegedEventKind, ProductNotice, ProductIntroduction, ProductOwnerReply, ProductOwnerSession, ProductHabit, ProductSense, ProductSenseReadiness, ProductSenseReadinessInput, ProductSenses, ProductStatusInput, ProductTelegramGateway, ProductTelegramGatewayInput,
   ProductRelationshipRole, ProductToolSelectionInput, ProductTools, ProductTurnContracts, ProductTurnContractsInput, ProductTurnContext, ProductTurnContextInput,
 } from "./types"
 
@@ -302,6 +302,19 @@ export function productSenseOwnerName(agentName: string, sense: keyof ProductSen
     return own(agentName)
   } catch (error) {
     hookFailed(product!, "senses.ownerName", agentName, error, "the product's owner name failed, so the owner's turn fails")
+    throw error
+  }
+}
+
+/** How the agent introduces itself to the owner's primary agent (J6), or null when core does it. A throw stops the sense's start. */
+export function productIntroduction(agentName: string): ProductIntroduction | null {
+  const product = productFor(agentName)
+  const own = product?.senses?.telegram?.introduction
+  if (!own) return null
+  try {
+    return own(agentName)
+  } catch (error) {
+    hookFailed(product!, "senses.introduction", agentName, error, "the product's introduction failed, so the Telegram sense can't start")
     throw error
   }
 }
