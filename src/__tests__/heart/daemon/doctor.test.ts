@@ -602,6 +602,24 @@ describe("checkSenses", () => {
     expect(cat.checks).toEqual([{ label: "senses", status: "warn", detail: "no agents with senses config found" }])
   })
 
+  it("leaves BlueBubbles to ouro-v2 for an agent it runs, instead of suggesting a command that refuses", async () => {
+    const bundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "doctor-v2-"))
+    fs.mkdirSync(path.join(bundlesRoot, "test.ouro"))
+    fs.writeFileSync(path.join(bundlesRoot, "test.ouro", "bundle-meta.json"), JSON.stringify({ engine: "rust-v2" }))
+    seedRuntimeConfig("test", { bluebubbles: { serverUrl: "http://example.com", password: "pw" } })
+    const configPath = `${bundlesRoot}/test.ouro/agent.json`
+
+    const cat = await checkSenses(createMockDeps({
+      bundlesRoot,
+      existsSync: existsFor([bundlesRoot, configPath]),
+      readdirSync: readdirFor({ [bundlesRoot]: ["test.ouro"] }),
+      readFileSync: readFileFor({ [configPath]: JSON.stringify({ senses: { bluebubbles: { enabled: true } } }) }),
+    }))
+
+    expect(cat.checks.map(({ detail }) => detail)).toEqual(["enabled", `not checked here, because ouro-v2 runs it; run: ouro-v2 doctor --bundle '${bundlesRoot}/test.ouro'`])
+    fs.rmSync(bundlesRoot, { recursive: true })
+  })
+
   it("passes for well-formed senses config", async () => {
     const config = JSON.stringify({
       senses: {

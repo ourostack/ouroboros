@@ -161,7 +161,7 @@ import type {
 import { parseOuroCommand, inferAgentNameFromRemote } from "./cli-parse"
 import { isAgentProvider, usage } from "./cli-parse"
 import { getGroupedHelp, getCommandHelp } from "./cli-help"
-import { cliHelpJson } from "./cli-manifest"
+import { CLI_COMMANDS, cliHelpJson } from "./cli-manifest"
 import { setAnsweringHandle } from "../letters/answering"
 import { MailboxDoorError, renderMailboxResult, runMailboxAction } from "../letters/doors"
 
@@ -180,7 +180,6 @@ import {
 } from "./plugin-cli"
 import { executeDeskCommand } from "./cli-desk"
 import { executeDeskAdminCommand } from "./desk-admin"
-import { runMigrateToDesk } from "./migrate-to-desk"
 import { formatNerveEntry, parseDuration, reviewNerveEvents } from "../../nerves/review/core"
 import {
   parseStatusPayload,
@@ -255,7 +254,7 @@ import {
   vaultItemTemplateSecretFields,
 } from "./vault-items"
 import { buildMcpBridgeRepairGuidance, buildMcpDoctorNextSteps, formatMcpStatusCanaryResult, formatMcpStatusDoctorResult, runMcpStatusCanary, SETUP_CANARY_TIMEOUT_MS, shellArg } from "./mcp-canary"
-import { agentsOnV2OnlyMachine, findLiveV2Daemon, isV2Bundle, listChoosableAgents, runsOnOuroV2, startV2Chat } from "./v2-daemon"
+import { agentsOnV2OnlyMachine, findLiveV2Daemon, isV2Bundle, listChoosableAgents, runsOnOuroV2, runV2Command, startV2Chat } from "./v2-daemon"
 import { activatePortableGit } from "./portable-git"
 import { productTopLevelConfigKeys } from "../product/active"
 import {
@@ -1071,15 +1070,57 @@ async function openV2Chat(agent: string, deps: OuroCliDeps): Promise<boolean> {
   const bundleRoot = agentBundleRoot(agent, deps)
   const exitCode = await (deps.startV2Chat ?? startV2Chat)(agent, bundleRoot)
   if (exitCode === null) {
-    const message = [
-      `${agent} runs on ouro-v2, and ouro-v2 isn't on this terminal's PATH or in ~/.local/bin, so the chat can't open.`,
-      `If it is installed somewhere else, run it from there: <path to ouro-v2> chat --bundle ${shellArg(bundleRoot)}`,
-      "If it isn't installed, install it, then run this again: https://github.com/ourostack/ouroboros/blob/main/engine/README.md#install-a-shared-binary",
-    ].join("\n")
-    throw Object.assign(new Error(message), { code: "v2-missing" })
+    throw v2Missing(`${agent} runs on ouro-v2`, "the chat can't open", `chat --bundle ${shellArg(bundleRoot)}`)
   }
   if (exitCode !== 0) deps.setExitCode?.(exitCode)
   return true
+}
+
+function v2Missing(why: string, effect: string, run: string): Error {
+  const message = [
+    `${why}, and ouro-v2 isn't on this terminal's PATH or in ~/.local/bin, so ${effect}.`,
+    `If it is installed somewhere else, run it from there: <path to ouro-v2> ${run}`,
+    "If it isn't installed, install it, then run this again: https://github.com/ourostack/ouroboros/blob/main/engine/README.md#install-a-shared-binary",
+  ].join("\n")
+  return Object.assign(new Error(message), { code: "v2-missing" })
+}
+
+/** Runs a command ouro-v2 does, on the agent named or picked, and leaves the output and exit code to ouro-v2. */
+async function handToV2(command: Extract<OuroCliCommand, { kind: "v2.run" }>, deps: OuroCliDeps): Promise<string> {
+  const { name } = command
+  const namesBundle = command.args.some((word) => word === "--bundle" || word.startsWith("--bundle="))
+  const agent = namesBundle ? undefined : await agentForV2Command(command, deps)
+  const args = agent ? [...command.args, "--bundle", agentBundleRoot(agent, deps)] : command.args
+  /* v8 ignore next -- production default: tests stand in for ouro-v2 @preserve */
+  const exitCode = await (deps.runV2Command ?? runV2Command)(name, args)
+  if (exitCode === null) {
+    // The error is logged too, so it leaves out what was typed: that may be what someone searched an agent's memory for.
+    const bundle = agent ? ` --bundle ${shellArg(agentBundleRoot(agent, deps))}` : ""
+    throw v2Missing(`ouro-v2 does \`ouro ${name}\``, "it can't run", `${name} <the rest of what you typed, without --agent>${bundle}`)
+  }
+  if (exitCode !== 0) deps.setExitCode?.(exitCode)
+  return ""
+}
+
+async function agentForV2Command({ name, args, agent: named }: Extract<OuroCliCommand, { kind: "v2.run" }>, deps: OuroCliDeps): Promise<string | undefined> {
+  const onV2 = (await listCliAgents(deps)).filter((agent) => runsOnV2(agent, deps))
+  const choices = onV2.length > 0 ? `Agents here that run on ouro-v2: ${onV2.join(", ")}.` : "No agent here runs on ouro-v2."
+  let agent = named
+  if (!agent) {
+    // A backup given as a file needs no agent; one given by name is looked for in the agent's own backups.
+    const file = CLI_COMMANDS.find((declared) => declared.name === name)?.v2 === "agent-unless-file"
+      && args.slice(name.split(" ").length).some((word) => !word.startsWith("-") && (word.includes("/") || fs.existsSync(word)))
+    if (file) return onV2.length === 1 ? onV2[0] : undefined
+    const onV1 = name === "sessions" ? " For an agent on v1, run: ouro session list --agent <name>" : ""
+    if (onV2.length === 0) throw Object.assign(new Error(`\`ouro ${name}\` works for agents that run on ouro-v2. ${choices}${onV1}`), { code: "no-agent" })
+    const picked = await resolveMissingAgentName(deps, "throw", onV2)
+    if (!picked.ok) throw Object.assign(new Error(picked.message), { code: picked.code })
+    agent = picked.agent
+  }
+  if (runsOnV2(agent, deps)) return agent
+  if (!fs.existsSync(agentBundleRoot(agent, deps))) throw Object.assign(new Error(`There is no agent named ${agent} here. ${choices}`), { code: "no-agent" })
+  const instead = name === "sessions" ? ` For ${agent}, run: ouro session list --agent ${shellArg(agent)}` : ""
+  throw Object.assign(new Error(`\`ouro ${name}\` works for agents that run on ouro-v2, and ${agent} runs on v1. ${choices}${instead}`), { code: "needs-v2" })
 }
 
 /** The command that makes `agent` pick up a change to its settings. */
@@ -1096,6 +1137,13 @@ function v2AgentCheckLines(agent: string, deps: OuroCliDeps): string[] {
     `  Check ${agent}: ouro-v2 doctor --bundle ${bundle}`,
     `  Start ${agent}: ouro-v2 up --bundle ${bundle}`,
   ]
+}
+
+const V2_MESSAGES_SETUP = "https://github.com/ourostack/ouroboros/blob/main/docs/migrations/v1-to-v2-cutover.md#32-imessage-sense-sense-imessage"
+
+/** The command that says whether an ouro-v2 agent's iMessage works. */
+function v2MessagesCheck(agent: string, deps: OuroCliDeps): string {
+  return `ouro-v2 doctor --bundle ${shellArg(agentBundleRoot(agent, deps))}`
 }
 
 /**
@@ -2196,7 +2244,7 @@ async function installPortableGitForCli(deps: OuroCliDeps, force: boolean): Prom
 // ── toDaemonCommand ──
 
 function toDaemonCommand(command: Exclude<OuroCliCommand, import("../shepherd/operations").ShepherdOperation | { kind: "shepherd.chat" }
- | { kind: "daemon.up" } | { kind: "daemon.dev" } | { kind: "daemon.logs.prune" } | { kind: "hatch.start" } | AuthCliCommand | AuthVerifyCliCommand | AuthSwitchCliCommand | ProviderCliCommand | RepairCliCommand | VaultCliCommand | DnsCliCommand | FriendCliCommand | A2ACliCommand | GatewayServeCliCommand | A2AClientCliCommand | WhoamiCliCommand | VoiceCliCommand | SessionCliCommand | ThoughtsCliCommand | ChangelogCliCommand | ConfigModelCliCommand | ConfigModelsCliCommand | RollbackCliCommand | VersionsCliCommand | SelfUpdateCliCommand | AttentionCliCommand | PrivateDecisionsCliCommand | PrivateStatusCliCommand | WorkCardCliCommand | WorkGauntletCliCommand | WorkSentinelCliCommand | NervesReviewCliCommand | McpServeCliCommand | AcpServeCliCommand | McpCanaryCliCommand | McpDoctorCliCommand | SetupCliCommand | HookCliCommand | HabitLocalCliCommand | DeskCliCommand | DeskAdminCliCommand | MigrateToDeskCliCommand | DoctorCliCommand | RsvpCliCommand | CloneCliCommand | SyncCliCommand | HelpCliCommand | { kind: "bluebubbles.replay" } | { kind: "bluebubbles.context-smoke" } | { kind: "bluebubbles.host" } | { kind: "bluebubbles.host.collect" } | { kind: "connect" } | { kind: "account.ensure" } | { kind: "mail.backfill-indexes" } | { kind: "mail.sync-cache" } | { kind: "mail.sweep-orphans" } | { kind: "plugin.install" } | { kind: "plugin.list" } | { kind: "plugin.remove" } | { kind: "agent.move" } | { kind: "presence.join" } | { kind: "presence.handoff" } | { kind: "presence.status" } | { kind: "presence.failover" } | { kind: "presence.location" } | { kind: "sanctuary.git-exclude" } | { kind: "service.install" } | { kind: "service.uninstall" } | { kind: "self-update.enable" } | { kind: "self-update.disable" } | { kind: "self-update.status" } | { kind: "git.install" } | { kind: "git.status" } | { kind: "mailbox.action" } | { kind: "mailbox.handle.set" }>): DaemonCommand {
+ | { kind: "daemon.up" } | { kind: "daemon.dev" } | { kind: "daemon.logs.prune" } | { kind: "hatch.start" } | AuthCliCommand | AuthVerifyCliCommand | AuthSwitchCliCommand | ProviderCliCommand | RepairCliCommand | VaultCliCommand | DnsCliCommand | FriendCliCommand | A2ACliCommand | GatewayServeCliCommand | A2AClientCliCommand | WhoamiCliCommand | VoiceCliCommand | SessionCliCommand | ThoughtsCliCommand | ChangelogCliCommand | ConfigModelCliCommand | ConfigModelsCliCommand | RollbackCliCommand | VersionsCliCommand | SelfUpdateCliCommand | AttentionCliCommand | PrivateDecisionsCliCommand | PrivateStatusCliCommand | WorkCardCliCommand | WorkGauntletCliCommand | WorkSentinelCliCommand | NervesReviewCliCommand | McpServeCliCommand | AcpServeCliCommand | McpCanaryCliCommand | McpDoctorCliCommand | SetupCliCommand | HookCliCommand | HabitLocalCliCommand | DeskCliCommand | DeskAdminCliCommand | MigrateToDeskCliCommand | DoctorCliCommand | RsvpCliCommand | CloneCliCommand | SyncCliCommand | HelpCliCommand | { kind: "bluebubbles.replay" } | { kind: "bluebubbles.context-smoke" } | { kind: "bluebubbles.host" } | { kind: "bluebubbles.host.collect" } | { kind: "connect" } | { kind: "account.ensure" } | { kind: "mail.backfill-indexes" } | { kind: "mail.sync-cache" } | { kind: "mail.sweep-orphans" } | { kind: "plugin.install" } | { kind: "plugin.list" } | { kind: "plugin.remove" } | { kind: "agent.move" } | { kind: "presence.join" } | { kind: "presence.handoff" } | { kind: "presence.status" } | { kind: "presence.failover" } | { kind: "presence.location" } | { kind: "sanctuary.git-exclude" } | { kind: "service.install" } | { kind: "service.uninstall" } | { kind: "self-update.enable" } | { kind: "self-update.disable" } | { kind: "self-update.status" } | { kind: "git.install" } | { kind: "git.status" } | { kind: "v2.run" } | { kind: "mailbox.action" } | { kind: "mailbox.handle.set" }>): DaemonCommand {
   if (command.kind === "habit.probe") {
     return {
       kind: "habit.probe",
@@ -3482,7 +3530,6 @@ async function applyLocalSenseChangeToRunningDaemon(
   deps: OuroCliDeps,
   onProgress?: (message: string) => void,
 ): Promise<string> {
-  if (runsOnV2(agent, deps)) return `${agent} runs on ouro-v2; run \`${startCommand(agent, deps)}\` to load the change`
   try {
     onProgress?.("checking whether Ouro is already running")
     const alive = await deps.checkSocketAlive(deps.socketPath)
@@ -4192,6 +4239,8 @@ function connectMenuIsTTY(deps: OuroCliDeps): boolean {
 function readConnectBaySenseFlags(agent: string, deps: OuroCliDeps): {
   teamsEnabled: boolean
   blueBubblesEnabled: boolean
+  /** Whether ouro-v2 has its iMessage sense on; it takes either name, and a plain true. */
+  v2MessagesEnabled: boolean
   mailEnabled: boolean
   voiceEnabled: boolean
   a2aEnabled: boolean
@@ -4204,6 +4253,7 @@ function readConnectBaySenseFlags(agent: string, deps: OuroCliDeps): {
     senses?: {
       teams?: { enabled?: boolean }
       bluebubbles?: { enabled?: boolean }
+      imessage?: { enabled?: boolean } | boolean
       mail?: { enabled?: boolean }
       voice?: { enabled?: boolean }
       a2a?: { enabled?: boolean }
@@ -4225,6 +4275,7 @@ function readConnectBaySenseFlags(agent: string, deps: OuroCliDeps): {
   return {
     teamsEnabled: senses?.teams?.enabled === true,
     blueBubblesEnabled: senses?.bluebubbles?.enabled === true,
+    v2MessagesEnabled: [senses?.imessage, senses?.bluebubbles].some((sense: unknown) => sense === true || (sense as { enabled?: unknown } | undefined)?.enabled === true),
     mailEnabled: senses?.mail?.enabled === true,
     voiceEnabled: senses?.voice?.enabled === true,
     a2aEnabled: senses?.a2a?.enabled === true,
@@ -4376,6 +4427,7 @@ async function buildConnectMenu(
   const {
     teamsEnabled,
     blueBubblesEnabled,
+    v2MessagesEnabled,
     mailEnabled,
     voiceEnabled,
     a2aEnabled,
@@ -4492,7 +4544,8 @@ async function buildConnectMenu(
       ? "ready"
       : "missing"
     : runtimeConfigReadStatus(runtimeConfig)
-  const blueBubblesStatus = machineRuntime.ok
+  const messagesOnV2 = runsOnV2(agent, deps)
+  const blueBubblesStatus = messagesOnV2 ? (v2MessagesEnabled ? "run by ouro-v2" : "not attached") : machineRuntime.ok
     ? hasRuntimeConfigValue(machineRuntime.config, "bluebubbles.serverUrl")
       && hasRuntimeConfigValue(machineRuntime.config, "bluebubbles.password")
       && blueBubblesEnabled
@@ -4609,8 +4662,10 @@ async function buildConnectMenu(
       name: "BlueBubbles iMessage",
       section: "This machine",
       status: blueBubblesStatus,
-      description: "Local Mac Messages bridge.",
-      nextAction: connectEntryNeedsAttention({
+      description: messagesOnV2
+        ? v2MessagesEnabled ? "Check it with ouro-v2; this menu can't set it up." : `Off. Set it up for ouro-v2: ${V2_MESSAGES_SETUP}`
+        : "Local Mac Messages bridge.",
+      nextAction: messagesOnV2 ? (v2MessagesEnabled ? v2MessagesCheck(agent, deps) : undefined) : connectEntryNeedsAttention({
         option: "5",
         name: "BlueBubbles iMessage",
         section: "This machine",
@@ -5123,6 +5178,13 @@ export async function setupBlueBubblesHostForConnect(
 async function executeConnectBlueBubbles(agent: string, deps: OuroCliDeps): Promise<string> {
   if (agent === "SerpentGuide") {
     throw new Error("SerpentGuide has no persistent runtime credentials. Attach BlueBubbles on the hatchling agent instead.")
+  }
+  if (runsOnV2(agent, deps)) {
+    throw new Error([
+      `${agent} runs on ouro-v2, whose own iMessage program (sense-imessage) doesn't read what this command saves. Nothing was changed.`,
+      `  Check iMessage: ${v2MessagesCheck(agent, deps)}`,
+      `  Set it up: ${V2_MESSAGES_SETUP}`,
+    ].join("\n"))
   }
   const promptInput = requirePromptInput(deps, "BlueBubbles setup")
   const promptSecret = requirePromptSecret(deps, "BlueBubbles password entry")
@@ -6371,7 +6433,7 @@ async function executeConnect(
       `Run: ouro connect perplexity --agent ${command.agent}`,
       `Run: ouro connect embeddings --agent ${command.agent}`,
       `Run: ouro connect teams --agent ${command.agent}`,
-      `Run: ouro connect bluebubbles --agent ${command.agent}`,
+      `Run: ${runsOnV2(command.agent, deps) ? v2MessagesCheck(command.agent, deps) : `ouro connect bluebubbles --agent ${command.agent}`}`,
       `Run: ouro connect mail --agent ${command.agent}`,
       `Run: ouro connect voice --agent ${command.agent}`,
       `Run: ouro connect a2a --agent ${command.agent}`,
@@ -7883,6 +7945,8 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
     throw Object.assign(new Error(resolvedCommand.message), { code: resolvedCommand.code })
   }
   let command: ResolvedOuroCliCommand = resolvedCommand.command
+
+  if (command.kind === "v2.run") return handToV2(command, deps)
 
   if (command.kind === "hook") {
     await refreshHookSentinel(command, deps)
@@ -9483,6 +9547,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
     /* v8 ignore start -- production default: uses real bundles root @preserve */
     const bundlesRoot = deps.bundlesRoot ?? getAgentBundlesRoot()
     /* v8 ignore stop */
+    const { runMigrateToDesk } = await import("./migrate-to-desk")
     const result = await runMigrateToDesk({
       agent: command.agent,
       ...(command.root ? { root: command.root } : {}),
@@ -10395,6 +10460,9 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
 
   // ── session list (local, no daemon socket needed) ──
   if (command.kind === "session.list") {
+    if (command.agent && runsOnV2(command.agent, deps)) {
+      throw Object.assign(new Error(`${command.agent} runs on ouro-v2, whose conversations this command can't list. Run: ouro sessions --agent ${shellArg(command.agent)}`), { code: "runs-on-v2" })
+    }
     /* v8 ignore start -- production default: requires full identity setup @preserve */
     const scanner = deps.scanSessions ?? (async () => [] as SessionEntry[])
     /* v8 ignore stop */

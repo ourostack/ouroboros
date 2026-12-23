@@ -16,7 +16,7 @@ import type { Facing, TrustLevel } from "@ouro.bot/friends"
 import type { HatchCredentialsInput } from "../hatch/hatch-flow"
 import type { DnsWorkflowAction, OuroCliCommand, RsvpCliMode, RsvpCutoverAction, RsvpSmokeMode, RsvpSmokeSurface } from "./cli-types"
 import type { VaultItemTemplate } from "./vault-items"
-import { suggestCommand } from "./cli-help"
+import { getCommandHelp, suggestCommand } from "./cli-help"
 import { parseShepherdOperation, SHEPHERD_UUID } from "../shepherd/operations"
 import { parseNotifySession } from "../../senses/voice/local-audio-control"
 import type { LocalAudioJoinRequest } from "../../senses/voice/local-audio-transport"
@@ -277,6 +277,16 @@ function helpCommandName(args: string[]): string | undefined {
   return positional.length > 0 ? positional.join(" ") : undefined
 }
 
+/** The command a line with --help is about: the longest one its words name, so a search's own words are left out. */
+function helpForLine(args: string[]): string | undefined {
+  const words = helpCommandName(args[0] === "--agent" ? args.slice(2) : args)?.split(" ") ?? []
+  for (let count = words.length; count > 0; count--) {
+    const name = words.slice(0, count).join(" ")
+    if (getCommandHelp(name)) return name
+  }
+  return words.length > 0 ? words.join(" ") : undefined
+}
+
 function extractLaneFlag(args: string[]): { lane?: ProviderLane; rest: string[] } {
   const idx = args.indexOf("--lane")
   if (idx === -1 || idx + 1 >= args.length) return { rest: args }
@@ -421,6 +431,13 @@ export function usage(): string {
     "  ouro shepherd reconcile --agent <name> --expected-revision <n> --request-id <id> --id <id> --resolution retired|delivered|archived_uncertain_review|archived_uncertain_delivery [--reason <text>] [--json]",
     "  ouro shepherd maintenance --agent <name> --expected-revision <n> --request-id <id> --destination <path> [--json]",
     "  ouro session list [--agent <name>]",
+    "  ouro sessions [--agent <name>] [--show <session-id>] [--message <message-id>] [--limit <n>] [--json]",
+    "  ouro obligations [--agent <name>] [--status pending|closed|all] [--friend <id or name>] [--limit <n>] [--json]",
+    "  ouro memory search [--agent <name>] <words> [--kind <kind>] [--limit <n>] [--json]",
+    "  ouro ax usage [--agent <name>] [--days <n>] [--json]",
+    "  ouro bundle inspect [--agent <name>] [--json]",
+    "  ouro backup list [--agent <name>] [--json]",
+    "  ouro backup verify <file or name> [--agent <name>] [--json]",
     ...mailboxUsageLines().map((line) => `  ${line}`),
     "  ouro mailbox handle set <person> <handle> [--agent <name>]",
     "  ouro mcp list",
@@ -626,6 +643,22 @@ function parseMailboxCommand(args: string[]): OuroCliCommand {
     kind: "mailbox.action", action: parsed.action, input: parsed.input,
     ...(agent ? { agent } : {}), ...(parsed.json ? { json: true as const } : {}), ...(parsed.dryRun ? { dryRun: true as const } : {}),
   }
+}
+
+/** A command ouro-v2 does: the agent is read here, and every other word goes to ouro-v2 as typed. */
+function parseV2Command(name: string, args: string[]): OuroCliCommand {
+  const rest: string[] = []
+  let agent: string | undefined
+  for (let index = 0; index < args.length; index++) {
+    const word = args[index]!
+    if (word !== "--agent" && !word.startsWith("--agent=")) {
+      rest.push(word)
+      continue
+    }
+    agent = word === "--agent" ? args[++index] : word.slice("--agent=".length)
+    if (!agent || agent.startsWith("-")) throw new Error(`--agent needs a name. Run: ouro ${name} --agent <name>`)
+  }
+  return { kind: "v2.run", name, args: rest, ...(agent ? { agent } : {}) }
 }
 
 function parseHabitCommand(args: string[]): OuroCliCommand {
@@ -2993,12 +3026,41 @@ export function parseOuroCommand(args: string[]): OuroCliCommand {
 
   // ── per-command --help ──
   if (args.includes("--help") || args.includes("-h")) {
-    const command = helpCommandName(args)
+    const command = helpForLine(args)
     return command ? { kind: "help", command } : { kind: "help" }
   }
 
   if (head === "--agent" && second) {
-    return parseOuroCommand(args.slice(2))
+    const command = parseOuroCommand(args.slice(2))
+    return command.kind === "v2.run" ? { ...command, agent: command.agent ?? second } : command
+  }
+
+  // `ouro backup --agent <name> list`: the subcommand comes next, whichever side of the name it is on.
+  if (["memory", "ax", "bundle", "backup"].includes(head) && second?.startsWith("--agent")) {
+    let next = 1
+    while (args[next]?.startsWith("--agent")) next += args[next] === "--agent" ? 2 : 1
+    const word = args[next]
+    if (word && !word.startsWith("-")) return parseOuroCommand([head, word, ...args.slice(1, next), ...args.slice(next + 1)])
+  }
+
+  if (head === "sessions") return parseV2Command("sessions", args)
+  if (head === "obligations") return parseV2Command("obligations", args)
+  if (head === "memory") {
+    if (second === "search") return parseV2Command("memory search", args)
+    throw new Error("Usage: ouro memory search <words> --agent <name>")
+  }
+  if (head === "ax") {
+    if (second === "usage") return parseV2Command("ax usage", args)
+    throw new Error("Usage: ouro ax usage --agent <name>")
+  }
+  if (head === "bundle") {
+    if (second === "inspect") return parseV2Command("bundle inspect", args)
+    throw new Error("Usage: ouro bundle inspect --agent <name>")
+  }
+  if (head === "backup") {
+    if (second === "list") return parseV2Command("backup list", args)
+    if (second === "verify") return parseV2Command("backup verify", args)
+    throw new Error("Usage: ouro backup list --agent <name> | ouro backup verify <file>")
   }
 
   if (head === "hook") {

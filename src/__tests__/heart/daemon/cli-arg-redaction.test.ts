@@ -11,4 +11,9 @@ describe("redactCliArgs", () => {
     expect(redactCliArgs(["--value"])).toEqual(["--value"])
     expect(redactCliArgs([])).toEqual([])
   })
+
+  it("keeps what someone searched an agent's memory for out of the log", () => {
+    expect(redactCliArgs(["--agent", "slugger", "memory", "search", "my", "diagnosis"]))
+      .toEqual(["--agent", "slugger", "memory", "search", "[redacted]", "[redacted]"])
+  })
 })

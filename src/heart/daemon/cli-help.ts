@@ -399,6 +399,46 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
     example: "ouro session list",
     subcommands: ["list"],
   },
+  sessions: {
+    category: "Agents",
+    description: "List an ouro-v2 agent's saved conversations, or show one's messages",
+    usage: "ouro sessions [--agent <name>] [--show <session-id>] [--message <message-id>] [--limit <n>] [--json]",
+    example: "ouro sessions --limit 5",
+  },
+  obligations: {
+    category: "Agents",
+    description: "List the promises an ouro-v2 agent made, open ones unless --status says otherwise",
+    usage: "ouro obligations [--agent <name>] [--status pending|closed|all] [--friend <id or name>] [--limit <n>] [--json]",
+    example: "ouro obligations --status all",
+  },
+  memory: {
+    category: "Agents",
+    description: "Search what an ouro-v2 agent remembers",
+    usage: "ouro memory search [--agent <name>] <words> [--kind <kind>] [--limit <n>] [--json]",
+    example: "ouro memory search coffee order",
+    subcommands: ["search"],
+  },
+  backup: {
+    category: "Agents",
+    description: "List and check an ouro-v2 agent's backups",
+    usage: "ouro backup <list|verify>",
+    example: "ouro backup list",
+    subcommands: ["list", "verify"],
+  },
+  bundle: {
+    category: "System",
+    description: "Show what an ouro-v2 agent's bundle holds",
+    usage: "ouro bundle inspect [--agent <name>] [--json]",
+    example: "ouro bundle inspect",
+    subcommands: ["inspect"],
+  },
+  ax: {
+    category: "System",
+    description: "Show how an ouro-v2 agent used its tools and commands",
+    usage: "ouro ax usage [--agent <name>] [--days <n>] [--json]",
+    example: "ouro ax usage --days 7",
+    subcommands: ["usage"],
+  },
   gateway: {
     category: "System",
     description: "Run the credit gateway: one master key for agents, upstream Anthropic API keys spent in a fixed order",
@@ -452,6 +492,31 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
 
 const SUBCOMMAND_HELP: Record<string, CommandHelp> = {
   ...mailboxHelp().commands,
+  "memory search": {
+    description: "Search what an ouro-v2 agent remembers, newest first",
+    usage: "ouro memory search [--agent <name>] <words> [--kind <kind>] [--limit <n>] [--json]",
+    example: "ouro memory search coffee order",
+  },
+  "backup list": {
+    description: "List an ouro-v2 agent's backups, newest first",
+    usage: "ouro backup list [--agent <name>] [--json]",
+    example: "ouro backup list",
+  },
+  "backup verify": {
+    description: "Check an ouro-v2 backup without changing it",
+    usage: "ouro backup verify <file or name> [--agent <name>] [--json]",
+    example: "ouro backup verify ouro.db",
+  },
+  "bundle inspect": {
+    description: "Show an ouro-v2 agent's lanes, senses, habits, skills and plugins",
+    usage: "ouro bundle inspect [--agent <name>] [--json]",
+    example: "ouro bundle inspect",
+  },
+  "ax usage": {
+    description: "Show how an ouro-v2 agent used its tools, commands and skills, 30 days unless --days says otherwise",
+    usage: "ouro ax usage [--agent <name>] [--days <n>] [--json]",
+    example: "ouro ax usage --days 7",
+  },
   "git status": {
     description: "Show which git sync and clone use, and where it was found",
     usage: "ouro git status",

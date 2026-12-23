@@ -1,0 +1,1 @@
+- On Windows, a shell command that finished is no longer now and then reported to your agent as failed with "confirming foreground exit: Access is denied".

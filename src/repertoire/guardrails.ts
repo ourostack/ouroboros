@@ -486,6 +486,13 @@ export const OURO_CLI_TRUST_MANIFEST: Record<string, TrustLevel> = {
   "auth switch": "family",
   rollback: "family",
   versions: "acquaintance",
+  sessions: "friend",
+  obligations: "friend",
+  "memory search": "friend",
+  "ax usage": "friend",
+  "bundle inspect": "friend",
+  "backup list": "friend",
+  "backup verify": "friend",
 }
 
 // --- trust level comparison ---
@@ -519,8 +526,12 @@ function resolveOuroSubcommand(command: string): string | null {
   /* v8 ignore next -- bare "ouro" is caught upstream by checkShellTrustGuardrails @preserve */
   if (!afterOuro) return null
 
-  // `--agent <name>` may come before the subcommand; it never changes which subcommand runs.
-  const tokens = afterOuro.split(/\s+/).filter((token, index, all) => token !== "--agent" && all[index - 1] !== "--agent")
+  // `--agent <name>` may come before the subcommand; it never changes which subcommand runs. That needs a plain name:
+  // the shell reads `a\ whoami` as one word, and the subcommand that runs would be a later one than the one read here.
+  // Only these three separate words in the shell; \s also matches others, such as a no-break space.
+  const words = afterOuro.split(/[ \t\n]+/)
+  if (words.some((word, index) => words[index - 1] === "--agent" && !/^[A-Za-z0-9][\w.-]*$/.test(word))) return null
+  const tokens = words.filter((token, index, all) => token !== "--agent" && all[index - 1] !== "--agent")
   const twoWord = tokens.length >= 2 ? `${tokens[0]} ${tokens[1]}` : null
 
   // Two-word match first (e.g. "task board"), then one-word (e.g. "whoami")

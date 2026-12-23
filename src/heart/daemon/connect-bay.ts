@@ -13,6 +13,7 @@ export type ConnectMenuStatus =
   | "locked"
   | "attached"
   | "not attached"
+  | "run by ouro-v2"
 
 export type ConnectMenuSection = "Providers" | "Portable" | "This machine"
 
@@ -60,6 +61,7 @@ const CONNECT_STATUS_PRIORITY: Record<ConnectMenuStatus, number> = {
   "not attached": 5,
   ready: 6,
   attached: 6,
+  "run by ouro-v2": 6,
 }
 
 function escapeRegExp(value: string): string {
@@ -162,7 +164,7 @@ function providerHealthDetail(
 }
 
 function isProblemStatus(status: ConnectMenuStatus): boolean {
-  return status !== "ready" && status !== "attached"
+  return status !== "ready" && status !== "attached" && status !== "run by ouro-v2"
 }
 
 function providerEntrySummary(entry: ConnectMenuEntry): string {
