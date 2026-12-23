@@ -2,6 +2,7 @@ import * as fs from "fs"
 import * as os from "os"
 import * as path from "path"
 import { emitNervesEvent } from "../../nerves/runtime"
+import type { MacUpdates } from "./mac-updates"
 
 /**
  * Machine-local record of the unattended updater's last run. `ouro status`
@@ -94,10 +95,15 @@ function formatAge(ms: number): string {
  */
 export function formatUpdateStatusLine(
   state: SelfUpdateState | null,
-  options: { now: number; updaterInstalled: boolean | null; pinCleared?: boolean },
+  options: { now: number; macUpdates: MacUpdates | null; pinCleared?: boolean },
 ): string {
+  const missing = options.macUpdates?.by === "nothing"
+  if (options.macUpdates?.by === "held") {
+    const version = state?.currentVersion ? `, staying on ${state.currentVersion}` : ""
+    return `Updates: held${version}: \`autoUpdate\` is off for ${options.macUpdates.heldBy}; \`ouro self-update\` updates by hand`
+  }
   if (!state) {
-    return options.updaterInstalled === false
+    return missing
       ? "Updates: needs attention: the unattended updater is not installed; run `ouro self-update` once"
       : "Updates: no update check recorded yet; run `ouro self-update`"
   }
@@ -130,7 +136,7 @@ export function formatUpdateStatusLine(
   if (stale) {
     line += `; needs attention: the updater has not run since ${state.lastRunAt}`
   }
-  if (options.updaterInstalled === false) {
+  if (missing) {
     line += "; needs attention: the unattended updater is not installed; run `ouro self-update` once"
   }
   return line

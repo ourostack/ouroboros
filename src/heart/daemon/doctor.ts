@@ -100,7 +100,7 @@ export function checkCliPath(deps: DoctorDeps): DoctorCategory {
 /** The unattended updater's last recorded run, the same line `ouro status` shows. */
 function updaterCheck(deps: DoctorDeps): DoctorCheck {
   const state = readUpdateState({ homeDir: deps.homedir, readFileSync: (p) => deps.readFileSync(p) })
-  const detail = formatUpdateStatusLine(state, { now: Date.now(), updaterInstalled: null }).replace(/^Updates: /, "")
+  const detail = formatUpdateStatusLine(state, { now: Date.now(), macUpdates: null }).replace(/^Updates: /, "")
   return { id: "cli.updates", label: "unattended updates", status: detail.includes("needs attention") ? "warn" : "pass", detail }
 }
 

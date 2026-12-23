@@ -1,0 +1,458 @@
+//! Keeping `ouro` (v1's CLI, still needed for vaults and setup) up to date on a Mac whose agents
+//! all run on ouro-v2. Such a Mac has no v1 daemon and no v1 update job, so the hourly job in
+//! [`crate::auto_update`] runs `ouro`'s own update pass, and nothing v1 is started or written.
+//!
+//! The pass has no say in ouro-v2's own update: what it did is kept for doctor's `ouro` line
+//! ([`line`]) and changes nothing else.
+
+use crate::TOOL_NAME;
+use crate::auto_update::Agent;
+use crate::doctor_report::Line;
+use ouro_core::ouro_cli;
+use ouro_daemon::heart::launchd;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+/// Doctor's area for [`line`].
+pub(crate) const AREA: &str = "ouro";
+/// v1's own update job, which older `ouro` releases install.
+const V1_UPDATER: &str = "bot.ouro.updater";
+// 25 min: this session for #3238 12-23, `ouro`'s own 10-minute limit for an install, from each of
+// its two sources, plus 5 for lookups and checks; derived from INSTALL_TIMEOUT_MS in
+// src/heart/versioning/release-sources.ts.
+const PASS_ENDS_WITHIN: Duration = Duration::from_secs(25 * 60);
+// 3 passes: this session for #3238 12-23, the three hours after which `ouro status` calls its
+// updater stale, so one lost connection isn't a red line; derived from formatUpdateStatusLine.
+const UNREACHABLE_IS_RED: u32 = 3;
+
+/// What the last pass did, in `~/.ouro-cli/auto-update-ouro.json`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Kept {
+    pub at_ms: u64,
+    pub ok: bool,
+    pub says: String,
+    /// Passes in a row that reached no release source.
+    pub unreachable: u32,
+}
+
+/// Who keeps this Mac's `ouro` up to date.
+#[derive(Debug, PartialEq)]
+enum Keeper {
+    /// ouro-v2's hourly job, with the `ouro` it runs.
+    Us(PathBuf),
+    /// Nobody: this agent's `autoUpdate` is off, which holds both programs.
+    Held(String),
+    /// v1's own job, or v1 itself for an agent of its own.
+    V1,
+    /// There is no `ouro` here.
+    NoOuro,
+}
+
+fn keeper(home: &Path, agents: &[Agent], launchctl: launchd::Runner<'_>) -> Keeper {
+    let ouro = home.join(".ouro-cli/bin/ouro");
+    if !ouro.exists() {
+        return Keeper::NoOuro;
+    }
+    let Some(bundles) = v2_bundles(&home.join("AgentBundles")) else {
+        return Keeper::V1;
+    };
+    let off = agents
+        .iter()
+        .filter(|a| !a.auto_update)
+        .map(|a| a.name.clone());
+    let off = off.chain(
+        bundles
+            .iter()
+            .filter(|b| !updates_itself(b))
+            .map(|b| name(b)),
+    );
+    if let Some(agent) = off.into_iter().next() {
+        return Keeper::Held(agent);
+    }
+    if launchctl("launchctl", &["list", V1_UPDATER]).is_ok() {
+        return Keeper::V1;
+    }
+    Keeper::Us(ouro)
+}
+
+fn name(bundle: &Path) -> String {
+    bundle
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn object(file: &Path) -> Option<Value> {
+    let text = std::fs::read_to_string(file).ok()?;
+    serde_json::from_str(&text).ok().filter(Value::is_object)
+}
+
+/// Whether `autoUpdate` lets the agent's programs update; off when the bundle can't be read, as in
+/// [`crate::auto_update`].
+fn updates_itself(bundle: &Path) -> bool {
+    object(&bundle.join("agent.json"))
+        .is_some_and(|agent| agent.get("autoUpdate").is_none_or(|on| *on == true))
+}
+
+/// The bundles in `folder` when ouro-v2 runs all of their agents; `None` when v1 runs one, or
+/// there is no agent. The same reading as v1's `agentsOnV2OnlyMachine`
+/// (src/heart/daemon/v2-daemon.ts), so both programs agree on whose Mac this is.
+fn v2_bundles(folder: &Path) -> Option<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(folder).ok()?.flatten() {
+        let bundle = entry.path();
+        if bundle.extension().is_none_or(|e| e != "ouro") {
+            continue;
+        }
+        let agent = object(&bundle.join("agent.json"));
+        if agent.as_ref().is_some_and(|a| a["kind"] == "library") {
+            continue;
+        }
+        let meta = object(&bundle.join("bundle-meta.json")).unwrap_or_default();
+        let fallback_by_lane = agent
+            .as_ref()
+            .is_some_and(|a| a["providerFallback"].is_object());
+        if meta["engine"] == "rust-v2" || bundle.join("state/ouro.db").exists() || fallback_by_lane
+        {
+            found.push(bundle);
+            continue;
+        }
+        match agent {
+            Some(agent) if !v1_runs(&agent) => {}
+            // One that doesn't parse may be v1's.
+            None if !bundle.join("agent.json").exists() => {}
+            _ => return None,
+        }
+    }
+    found.sort();
+    Some(found).filter(|f| !f.is_empty())
+}
+
+/// Whether v1's daemon would run this agent: enabled, with a vault, sync or a sense other than
+/// the terminal (`isManageableAgentConfig` in src/heart/daemon/agent-discovery.ts).
+fn v1_runs(agent: &Value) -> bool {
+    let filled = |v: &Value| v.as_str().is_some_and(|s| !s.trim().is_empty());
+    let vault = filled(&agent["vault"]["email"]) && filled(&agent["vault"]["serverUrl"]);
+    let sense = agent["senses"].as_object().is_some_and(|senses| {
+        senses
+            .iter()
+            .any(|(name, sense)| name != "cli" && sense["enabled"] == true)
+    });
+    agent["enabled"] != false && (vault || agent["sync"]["enabled"] == true || sense)
+}
+
+fn kept_file(home: &Path) -> PathBuf {
+    home.join(".ouro-cli/auto-update-ouro.json")
+}
+
+fn kept(home: &Path) -> Option<Kept> {
+    let text = std::fs::read_to_string(kept_file(home)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Runs `ouro`'s update pass when it is ouro-v2's to run, and says what it did, for the job's log.
+/// `agents` are those the job's install starts.
+pub(crate) fn run(
+    home: &Path,
+    agents: &[Agent],
+    launchctl: launchd::Runner<'_>,
+    now_ms: u64,
+) -> Option<String> {
+    run_within(home, agents, launchctl, now_ms, PASS_ENDS_WITHIN)
+}
+
+fn run_within(
+    home: &Path,
+    agents: &[Agent],
+    launchctl: launchd::Runner<'_>,
+    now_ms: u64,
+    time: Duration,
+) -> Option<String> {
+    let Keeper::Us(ouro) = keeper(home, agents, launchctl) else {
+        return None;
+    };
+    let mut cmd = Command::new(ouro);
+    cmd.args(["self-update", "--unattended"])
+        // launchd starts this job with a PATH that lacks the folder Node is in.
+        .env("PATH", ouro_core::exec::tool_path())
+        .env("OURO_UNATTENDED", "1")
+        // The one switch every installed `ouro` knows that keeps a pass from installing v1's
+        // update job or touching v1's daemon. Without a test server's address beside it, which
+        // the next line sees to, it still updates from the real releases.
+        .env("OURO_SELF_UPDATE_E2E", "1")
+        .env_remove("OURO_SELF_UPDATE_E2E_GITHUB_BASE");
+    let (ok, says) = match ouro_cli::output_by(&mut cmd, Some(Instant::now() + time)) {
+        Ok(out) => (out.status.success(), said(&out)),
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => (
+            false,
+            format!(
+                "`ouro self-update` was stopped after {} min",
+                time.as_secs() / 60
+            ),
+        ),
+        Err(e) => (false, format!("`ouro` could not start: {e}")),
+    };
+    let unreachable = if !ok && says.starts_with("unreachable") {
+        kept(home).map_or(0, |k| k.unreachable) + 1
+    } else {
+        0
+    };
+    let kept = Kept {
+        at_ms: now_ms,
+        ok,
+        says,
+        unreachable,
+    };
+    let _ = serde_json::to_vec_pretty(&kept).map(|text| std::fs::write(kept_file(home), text));
+    Some(kept.says)
+}
+
+/// The pass's own result, or why there is none.
+fn said(out: &std::process::Output) -> String {
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let result = stdout
+        .lines()
+        .chain(stderr.lines())
+        .find_map(|l| l.trim().strip_prefix("self-update: "));
+    if let Some(result) = result {
+        return result.to_string();
+    }
+    if let Some(why) = ouro_cli::no_node(&out.stderr) {
+        return why.into();
+    }
+    let last = stderr.lines().rev().find(|l| !l.trim().is_empty());
+    match last {
+        Some(last) if !out.status.success() => {
+            format!("`ouro self-update` failed: {}", last.trim())
+        }
+        _ => format!("`ouro self-update` ended with {}", out.status),
+    }
+}
+
+/// Doctor's `ouro` line, on a Mac where ouro-v2 keeps `ouro` up to date or an agent holds it.
+pub(crate) fn line(home: &Path, launchctl: launchd::Runner<'_>) -> Option<Line> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    match keeper(home, &[], launchctl) {
+        Keeper::Us(_) => Some(says(kept(home).as_ref())),
+        Keeper::Held(agent) => Some(Line::green(
+            AREA,
+            format!("`autoUpdate` is off for {agent}, so `ouro` updates only by hand"),
+        )),
+        Keeper::V1 | Keeper::NoOuro => None,
+    }
+}
+
+fn says(kept: Option<&Kept>) -> Line {
+    let Some(kept) = kept else {
+        return Line::green(
+            AREA,
+            format!("`{TOOL_NAME}`'s hourly update job updates it too, and has not run yet"),
+        );
+    };
+    let when = ouro_arc::format_iso8601_utc(kept.at_ms);
+    if kept.ok || (1..UNREACHABLE_IS_RED).contains(&kept.unreachable) {
+        return Line::green(AREA, format!("last update check {when}: {}", kept.says));
+    }
+    Line {
+        area: AREA.into(),
+        ok: false,
+        says: format!("the update at {when} failed: {}", kept.says),
+        fix: Some(format!(
+            "it is tried again within the hour; `{TOOL_NAME} update --at-lull` tries now"
+        )),
+        actor: Some("agent-runnable".into()),
+        problem: Some("`ouro` can't update itself".into()),
+        ..Line::default()
+    }
+}
+
+#[cfg(all(test, unix))]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A home with an `ouro` that runs `script` for `self-update`, and the given bundles.
+    struct Home(tempfile::TempDir);
+
+    impl Home {
+        fn new(script: &str, bundles: &[(&str, Value, Value)]) -> Self {
+            let home = Home(tempfile::tempdir().unwrap());
+            let bin = home.path().join(".ouro-cli/bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let ouro = bin.join("ouro");
+            std::fs::write(
+                &ouro,
+                format!("#!/bin/sh\ncd \"$(dirname \"$0\")/..\"\n{script}\n"),
+            )
+            .unwrap();
+            std::fs::set_permissions(&ouro, std::fs::Permissions::from_mode(0o755)).unwrap();
+            for (name, agent, meta) in bundles {
+                let root = home.path().join(format!("AgentBundles/{name}.ouro"));
+                std::fs::create_dir_all(&root).unwrap();
+                std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
+                std::fs::write(root.join("bundle-meta.json"), meta.to_string()).unwrap();
+            }
+            home
+        }
+        fn path(&self) -> &Path {
+            self.0.path()
+        }
+        fn read(&self, file: &str) -> String {
+            std::fs::read_to_string(self.path().join(".ouro-cli").join(file)).unwrap_or_default()
+        }
+        fn run(&self) -> Option<String> {
+            run(self.path(), &[], &no_job, 1_000)
+        }
+        fn red(&self) -> bool {
+            !says(kept(self.path()).as_ref()).ok
+        }
+    }
+
+    fn no_job(_: &str, _: &[&str]) -> Result<String, String> {
+        Err("no such job".into())
+    }
+
+    fn v2(agent: Value) -> (&'static str, Value, Value) {
+        ("slugger", agent, json!({"engine": "rust-v2"}))
+    }
+
+    /// What installed releases do: without the switch a pass writes v1's update job and may
+    /// start v1's daemon. They look for Node on PATH.
+    const OLD_OURO: &str = r#"
+[ "$*" = "self-update --unattended" ] || exit 9
+case ":$PATH:" in *:/opt/homebrew/opt/node@22/bin:*) ;; *) echo "no node on PATH"; exit 7 ;; esac
+if [ "$OURO_SELF_UPDATE_E2E" != 1 ]; then
+  mkdir -p ../Library/LaunchAgents
+  touch ../Library/LaunchAgents/bot.ouro.updater.plist ../Library/LaunchAgents/bot.ouro.daemon.plist
+fi
+[ -z "$OURO_SELF_UPDATE_E2E_GITHUB_BASE" ] || exit 8
+echo 0.1.0-alpha.2744 > version
+echo "self-update: updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744""#;
+
+    #[test]
+    fn an_older_ouro_on_a_v2_only_mac_ends_on_the_newer_one_with_no_v1_job() {
+        let home = Home::new(OLD_OURO, &[v2(json!({"providerFallback": {}}))]);
+        std::fs::write(home.path().join(".ouro-cli/version"), "0.1.0-alpha.2720").unwrap();
+        assert_eq!(
+            home.run().unwrap(),
+            "updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744"
+        );
+        assert_eq!(home.read("version").trim(), "0.1.0-alpha.2744");
+        assert!(
+            !home.path().join("Library").exists(),
+            "a v1 job was written"
+        );
+        assert!(!home.red());
+    }
+
+    #[test]
+    fn an_agent_with_auto_update_off_holds_ouro_too() {
+        // The one that opts out need not be started by this install.
+        for off in [json!(false), json!("no")] {
+            let home = Home::new(OLD_OURO, &[v2(json!({"autoUpdate": off}))]);
+            assert_eq!(home.run(), None);
+            assert_eq!(home.read("version"), "");
+            assert_eq!(
+                keeper(home.path(), &[], &no_job),
+                Keeper::Held("slugger".into())
+            );
+        }
+        let home = Home::new(OLD_OURO, &[v2(json!({}))]);
+        let elsewhere = Agent {
+            name: "boss".into(),
+            root: "/elsewhere/boss.ouro".into(),
+            auto_update: false,
+        };
+        assert_eq!(run(home.path(), &[elsewhere], &no_job, 1_000), None);
+        assert_eq!(home.read("version"), "");
+    }
+
+    #[test]
+    fn a_mac_with_v1s_own_update_job_keeps_that_one() {
+        let home = Home::new(OLD_OURO, &[v2(json!({}))]);
+        let loaded = |program: &str, args: &[&str]| {
+            assert_eq!((program, args), ("launchctl", &["list", V1_UPDATER][..]));
+            Ok(String::new())
+        };
+        assert_eq!(run(home.path(), &[], &loaded, 1_000), None);
+        assert_eq!(home.read("version"), "");
+        assert!(line(home.path(), &loaded).is_none());
+    }
+
+    #[test]
+    fn whose_mac_it_is() {
+        let vault = json!({"email": "a@b", "serverUrl": "https://v"});
+        let v1 = |agent: Value| ("butler", agent, json!({}));
+        let ours = |extra: (&'static str, Value, Value)| {
+            let home = Home::new(OLD_OURO, &[v2(json!({"vault": vault})), extra]);
+            matches!(keeper(home.path(), &[], &no_job), Keeper::Us(_))
+        };
+        assert!(!ours(v1(json!({"vault": vault}))), "a v1 agent");
+        assert!(!ours(v1(json!({"senses": {"teams": {"enabled": true}}}))));
+        assert!(!ours(v1(json!("not an agent"))), "it may be v1's");
+        assert!(ours(v1(json!({"vault": vault, "enabled": false}))));
+        assert!(ours(v1(json!({"senses": {"cli": {"enabled": true}}}))));
+        assert!(ours(v1(json!({"vault": vault, "kind": "library"}))));
+        // An older v1 may have dropped the engine from bundle-meta.json.
+        let by_lane = json!({"vault": vault, "providerFallback": {"outward": []}});
+        assert!(ours(v1(by_lane)));
+        let nobody = Home::new(OLD_OURO, &[]);
+        assert_eq!(keeper(nobody.path(), &[], &no_job), Keeper::V1);
+        let none = Home::new(OLD_OURO, &[v2(json!({}))]);
+        std::fs::remove_file(none.path().join(".ouro-cli/bin/ouro")).unwrap();
+        assert_eq!(keeper(none.path(), &[], &no_job), Keeper::NoOuro);
+    }
+
+    #[test]
+    fn a_failed_pass_is_a_red_line_until_one_works() {
+        let agents = [v2(json!({}))];
+        let failing = "echo 'self-update: install-failed: npm said no'; exit 1";
+        let home = Home::new(failing, &agents);
+        assert_eq!(home.run().unwrap(), "install-failed: npm said no");
+        let red = says(kept(home.path()).as_ref());
+        assert!(!red.ok && red.says.contains("npm said no"), "{}", red.says);
+        assert!(red.fix.unwrap().contains("ouro-v2 update --at-lull"));
+
+        let works = Home::new(OLD_OURO, &agents);
+        let ouro = ".ouro-cli/bin/ouro";
+        std::fs::copy(works.path().join(ouro), home.path().join(ouro)).unwrap();
+        home.run();
+        assert!(!home.red());
+    }
+
+    #[test]
+    fn an_ouro_that_cannot_run_or_hangs_is_red() {
+        let agents = [v2(json!({}))];
+        let home = Home::new("echo 'ouro needs Node 22' >&2; exit 1", &agents);
+        assert!(home.run().unwrap().contains("needs Node 22 or newer"));
+        assert!(home.red());
+
+        let hangs = Home::new("exec sleep 60", &agents);
+        let time = Duration::from_millis(200);
+        let said = run_within(hangs.path(), &[], &no_job, 1_000, time).unwrap();
+        assert!(said.contains("was stopped"), "{said}");
+        assert!(hangs.red());
+    }
+
+    #[test]
+    fn a_lost_connection_is_red_only_when_it_lasts() {
+        let offline = "echo 'self-update: unreachable: no source answered'; exit 1";
+        let home = Home::new(offline, &[v2(json!({}))]);
+        let red: Vec<bool> = (0..4)
+            .map(|_| {
+                home.run();
+                home.red()
+            })
+            .collect();
+        assert_eq!(red, [false, false, true, true]);
+    }
+}

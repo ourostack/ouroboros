@@ -31,7 +31,7 @@ import { listHomeBundleAgents } from "./agent-discovery"
 import { getPackageVersion } from "../../mind/bundle-manifest"
 import { syncGlobalOuroBotWrapper as defaultSyncGlobalOuroBotWrapper } from "../versioning/ouro-bot-global-installer"
 import { readVersionIntent as defaultReadVersionIntent, writeVersionIntent as defaultWriteVersionIntent } from "../versioning/version-intent"
-import { ensureDefaultUpdaterAgent, isDefaultUpdaterAgentInstalled } from "../versioning/self-update-defaults"
+import { defaultMacUpdates, ensureDefaultUpdaterAgent } from "../versioning/self-update-defaults"
 import { acquireSelfUpdateLock } from "../versioning/self-update-lock"
 import { formatUpdateStatusLine, readUpdateState } from "../versioning/update-state"
 import { readHostSelfUpdateConfig, writeHostSelfUpdateConfig } from "../versioning/host-self-update"
@@ -1019,9 +1019,10 @@ export function createDefaultOuroCliDeps(socketPath = DEFAULT_DAEMON_SOCKET_PATH
       return runSelfUpdate(createDefaultSelfUpdateDeps({ socketPath }))
     },
     ensureUpdaterAgent: () => ensureDefaultUpdaterAgent(),
+    readMacUpdates: () => defaultMacUpdates(),
     readUpdateStatusLine: () => formatUpdateStatusLine(readUpdateState(), {
       now: Date.now(),
-      updaterInstalled: isDefaultUpdaterAgentInstalled(),
+      macUpdates: defaultMacUpdates(),
       pinCleared: defaultReadVersionIntent()?.mode !== "pinned",
     }),
     reExecFromNewVersion: (reArgs: string[]) => {

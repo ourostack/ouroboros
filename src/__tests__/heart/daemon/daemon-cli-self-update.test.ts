@@ -95,6 +95,29 @@ describe("ouro self-update: execution", () => {
     )
   })
 
+  it("leaves the hourly job to ouro-v2 where every agent runs there, and says so", async () => {
+    const deps = makeDeps({
+      runSelfUpdate: vi.fn(async () => ({ outcome: "current" as const, summary: "current at b" })),
+      ensureUpdaterAgent: () => "left-to-ouro-v2",
+      readMacUpdates: () => ({ by: "ouro-v2" }),
+    })
+    expect(await runOuroCli(["self-update"], deps)).toBe(
+      "self-update: current: current at b\nunattended updater: ouro-v2's hourly update job updates `ouro` here, so none of its own was installed",
+    )
+    expect(await runOuroCli(["self-update", "status"], { ...deps, hostSelfUpdate: { read: () => null, write: vi.fn() } }))
+      .toContain("unattended updates on this Mac: on")
+  })
+
+  it("does nothing unattended while an agent holds updates, and still updates by hand", async () => {
+    const runSelfUpdate = vi.fn(async () => ({ outcome: "current" as const, summary: "current at b" }))
+    const deps = makeDeps({ runSelfUpdate, readMacUpdates: () => ({ by: "held", heldBy: "slugger" }) })
+    expect(await runOuroCli(["self-update", "--unattended"], deps)).toBe("self-update: held: `autoUpdate` is off for slugger; `ouro self-update` updates by hand")
+    expect(runSelfUpdate).not.toHaveBeenCalled()
+    expect(deps.setExitCode).not.toHaveBeenCalled()
+    await runOuroCli(["self-update"], deps)
+    expect(runSelfUpdate).toHaveBeenCalledOnce()
+  })
+
   it("fails clearly when the runtime has no self-update", async () => {
     const deps = makeDeps()
     expect(await runOuroCli(["self-update"], deps)).toBe("self-update is not available in this runtime")

@@ -29,6 +29,7 @@ import type { RsvpSendBoundaryDeps } from "../../rsvp/outbound-state"
 import type { VersionIntent } from "../versioning/version-intent"
 import type { SelfUpdateResult } from "../versioning/self-update"
 import type { UpdaterAgentResult } from "../versioning/updater-launchd"
+import type { MacUpdates } from "../versioning/mac-updates"
 import type { Readable, Writable } from "stream"
 import type { McpServer, McpServerOptions } from "../mcp/mcp-server"
 import type { AcpServer, AcpServerOptions } from "../../senses/acp-server"
@@ -281,7 +282,9 @@ export interface OuroCliDeps {
   /** One unattended update pass (`ouro self-update`). */
   runSelfUpdate?: () => Promise<SelfUpdateResult>
   /** Install or refresh the launchd updater agent; null where unsupported. */
-  ensureUpdaterAgent?: () => UpdaterAgentResult | null
+  ensureUpdaterAgent?: () => UpdaterAgentResult | "left-to-ouro-v2" | null
+  /** What keeps `ouro` up to date by itself; null on hosts other than a Mac. */
+  readMacUpdates?: () => MacUpdates | null
   /** The "Updates:" line for `ouro status`; null when not available. */
   readUpdateStatusLine?: () => string | null
   existsSync?: (p: string) => boolean

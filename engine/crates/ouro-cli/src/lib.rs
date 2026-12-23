@@ -26,6 +26,7 @@ mod launchd_check;
 mod memory;
 mod memory_cli;
 mod models_cli;
+mod ouro_update;
 mod restart_cli;
 mod serve;
 mod serve_v1;
