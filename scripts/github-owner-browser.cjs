@@ -90,6 +90,9 @@ const fill = (selector, value) => `(() => {
   return true
 })()`
 
+/** What a stop keeps of the page, for saveStop(). */
+const pageShown = (state, steps, url) => ({ url: state?.url.split("?")[0] ?? url, steps, trouble: state?.trouble ?? "", buttons: state?.buttons ?? [], inputs: state?.inputs ?? [], text: state?.visible ?? "" })
+
 /**
  * Runs one GitHub flow: open `url`, then on each look at the page, finish when `done(state)` holds, or else take the
  * first of `steps` whose `when(state)` holds. Sign-in with the passkey and GitHub's "confirm access" (sudo) prompt are
@@ -102,8 +105,7 @@ async function drive(tab, { url, done, steps = [], looks = 45, wait = edge.sleep
   // A stop says the steps taken and carries what the page showed, which main() saves: a real run is too costly to repeat for that.
   const stopped = (message) => {
     const steps = [...acted.keys()]
-    const page = { url: last?.url.split("?")[0] ?? url, steps, trouble: last?.trouble ?? "", buttons: last?.buttons ?? [], inputs: last?.inputs ?? [], text: last?.visible ?? "" }
-    return Object.assign(new Error(`${message} (steps taken on this page: ${steps.join(", ") || "none"})`), { page })
+    return Object.assign(new Error(`${message} (steps taken on this page: ${steps.join(", ") || "none"})`), { page: pageShown(last, steps, url) })
   }
   for (let look = 0; look < looks; look++) {
     await wait(2000)
@@ -116,7 +118,7 @@ async function drive(tab, { url, done, steps = [], looks = 45, wait = edge.sleep
     // Give an action's answer a few looks to land before taking it again.
     if (look - (acted.get(step.name) ?? -Infinity) < 3) continue
     acted.set(step.name, look)
-    await step.act(tab, last, say)
+    await step.act(tab, last, say, stopped)
   }
   throw stopped(`GitHub did not get there; the page stayed at ${last?.url.split("?")[0] ?? url}, offering: ${last?.buttons.join(" | ") || "nothing"}`)
 }
@@ -128,13 +130,28 @@ const PASSKEY_STEPS = [
   { name: "confirm access", when: (s) => s.sudo, act: async (tab) => { await tab.arm(); return tab.evaluate(click("/passkey|security key/i")) } },
 ]
 
-// Presses the button matching `pattern` that sends the form holding `selector`. The page behind a dialog can have a button with the same words.
-const submitFormOf = (selector, pattern) => `(() => {
-  const form = document.querySelector(${JSON.stringify(selector)})?.form
-  const button = form && [...form.elements].find((e) => e.type === "submit" && !e.disabled && e.offsetParent !== null && ${pattern}.test(e.innerText || e.value || ""))
-  if (button) button.click()
-  return !!button
+// The settings page has two forms with a "verify" box, and the other one deletes the package. So every action names the visibility form.
+const inVisibilityForm = (body) => `(() => {
+  const form = document.querySelector('form[action$="/change_visibility"]')
+  const choice = form && form.querySelector('input[type=radio][value="public"]')
+  ${body}
 })()`
+
+// Selects "public" and returns true, or returns why it can't: GitHub greys the choice out when the organization doesn't allow it.
+const CHOOSE_PUBLIC = inVisibilityForm(`if (!choice) return "the dialog has no Public choice"
+  if (!choice.disabled) choice.click()
+  return choice.checked || "Public can't be selected: " + ((choice.closest("label") || choice.parentElement).innerText || "").replace(/\\s+/g, " ").trim()`)
+
+const typeName = (name) => inVisibilityForm(`const box = form.querySelector('input[name="verify"]')
+  box.focus()
+  box.value = ${JSON.stringify(name)}
+  for (const type of ["input", "change"]) box.dispatchEvent(new Event(type, { bubbles: true }))`)
+
+// Presses the dialog's confirm button, only while "public" is the selected choice.
+const PRESS_CONFIRM = inVisibilityForm(`const button = [...form.elements].find((e) => e.type === "submit" && !e.disabled && e.offsetParent !== null && /I understand|change (package )?visibility/i.test(e.innerText || e.value || ""))
+  if (!button || !choice.checked) return false
+  button.click()
+  return true`)
 
 /** A fresh Edge profile with the owner's passkey plugged in; run(tab) does the work; the profile is deleted afterwards. */
 async function withOwnerTab(run, { owner = readOwner, launch = edge.launchEdge, credential } = {}) {
@@ -227,26 +244,37 @@ function packagePublic(spec, { fetch = globalThis.fetch, ...options } = {}) {
   return withSharedTab(async (tab, who) => {
     await drive(tab, { url: "https://github.com/login", done: signedInAs(who.username), steps: PASSKEY_STEPS, ...options.drive })
     let confirmed = false
-    await drive(tab, {
-      url: `https://github.com/orgs/${org}/packages/container/${name}/settings`,
-      // Done once the confirmation was sent and its dialog has gone; the anonymous pull below is the real proof.
-      done: (s) => confirmed && !s.sudo && !s.inputs.includes("verify"),
-      steps: [
-        ...PASSKEY_STEPS,
-        { name: "confirm", when: (s) => s.inputs.includes("verify"), act: async (t) => {
-          await t.evaluate(`(() => { const r = document.querySelector('input[type=radio][value="public"]'); if (r) r.click() })()`)
-          await t.evaluate(fill('input[name="verify"]', name))
-          confirmed = await t.evaluate(submitFormOf('input[name="verify"]', "/I understand|change (package )?visibility/i"))
-        } },
-        { name: "open dialog", when: (s) => s.buttons.some((b) => /^Change visibility$/i.test(b)), act: (t) => t.evaluate(click("/^Change visibility$/i")) },
-      ],
-      ...options.drive,
-    })
+    let before
+    let after
+    try {
+      after = await drive(tab, {
+        url: `https://github.com/orgs/${org}/packages/container/${name}/settings`,
+        // Done once confirm was pressed and its dialog has gone. That alone proves nothing; the anonymous pull below does.
+        done: (s) => confirmed && !s.sudo && !s.inputs.includes("verify"),
+        steps: [
+          ...PASSKEY_STEPS,
+          { name: "confirm", when: (s) => s.inputs.includes("verify"), act: async (t, s, _say, stopped) => {
+            before = pageShown(s, ["open dialog"])
+            const chosen = await t.evaluate(CHOOSE_PUBLIC)
+            if (chosen !== true) throw stopped(`Confirm was not pressed, so nothing changed. ${chosen}`)
+            await t.evaluate(typeName(name))
+            confirmed = await t.evaluate(PRESS_CONFIRM)
+          } },
+          { name: "open dialog", when: (s) => s.buttons.some((b) => /^Change visibility$/i.test(b)), act: (t) => t.evaluate(click("/^Change visibility$/i")) },
+        ],
+        ...options.drive,
+      })
+    } catch (error) {
+      if (error.page) error.page.before = before
+      throw error
+    }
     for (let i = 0; i < 10; i++) {
       if (await anonymousPull()) return `ghcr.io/${org}/${name} is public: an anonymous pull token now comes back`
       await (options.drive?.wait ?? edge.sleep)(3000)
     }
-    throw new Error(`GitHub's settings page took the change, but ghcr.io/${org}/${name} still refuses an anonymous pull`)
+    // GitHub's notices use the same markup for good and bad news, so what it said is reported only when the pull fails.
+    const said = after.trouble ? ` GitHub said "${after.trouble}".` : ""
+    throw Object.assign(new Error(`Confirm was pressed with Public selected, but ghcr.io/${org}/${name} still refuses an anonymous pull.${said}`), { page: { ...pageShown(after, ["confirm"]), before } })
   }, options)
   })()
 }

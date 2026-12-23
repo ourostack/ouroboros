@@ -1,0 +1,1 @@
+`github-owner-browser.cjs package-public` presses GitHub's confirm button only when Public is selected. If the organization has public packages turned off, it stops before changing anything and quotes GitHub's note. If the package is still private after the press, it says what GitHub answered and saves the page from before and after.
