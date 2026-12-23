@@ -2611,8 +2611,9 @@ describe("the gate reads names with the release's own finder", () => {
   })
   it("tells lookups from other shell commands the same way", async () => {
     const grounding = await import("../../heart/source-grounding")
+    const { BUTLER_WORK_LOOKUPS } = await import("../../senses/sanctuary-runtime")
     for (const command of ["curl https://x", "echo https://x", "wget -q u | head", "books get 1", "ls", "sudo curl x", "FOO=1 curl x", "echo a && curl b"]) {
-      expect(gate.isLookupCall({ name: "shell", args: JSON.stringify({ command }) }), command).toBe(grounding.isLookupToolCall({ name: "shell", args: { command }, result: "" }))
+      expect(gate.isLookupCall({ name: "shell", args: JSON.stringify({ command }) }), command).toBe(grounding.isLookupToolCall({ name: "shell", args: { command }, result: "" }, BUTLER_WORK_LOOKUPS))
     }
   })
 })
