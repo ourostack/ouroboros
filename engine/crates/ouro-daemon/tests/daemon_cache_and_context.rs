@@ -9,24 +9,29 @@
 //! - Before a turn the oldest messages are dropped while the session measures over
 //!   `maxTokens × (1 − contextMargin/100)`, and after a provider `ContextOverflow` they are
 //!   dropped once more and the step sent again; nothing is summarized (docs/design/context.md).
+//! - Images leave a request before any message does: the oldest go once they outgrow it, and
+//!   more go when a provider still refuses its size, each leaving a note that says how to see
+//!   it again.
 //! - A follow-up that steers a running turn reaches the model and the saved session with its
 //!   look-alike `<turn_context>` tags inert, so the turn's own evidence is the only live block.
 //! - A session saved under a hashed file name lists, reads and locks under its own id.
 //! - A clean-context turn (a recovery after a failure) sends none of the stored history and
 //!   appends what it said to it.
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ouro_core::{
     CancelToken, Clock, ContentBlock, ManualClock, Message, ModelError, ModelEvent, ModelExecutor,
     ModelRequest, ModelStream, StopReason, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
     ToolOutcome, Trust, Usage,
 };
 use ouro_daemon::{Daemon, TurnReport, TurnRequest};
+use ouro_mind::LaneName;
 use ouro_mind::prompt::{
     TURN_CONTEXT_CONTRACT, attach_turn_context, neutralize_turn_context_tags, turn_context_of,
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// 2026-01-01T00:00:00Z.
@@ -589,6 +594,173 @@ fn an_overflow_with_nothing_to_trim_fails_with_the_provider_error() {
     );
     assert_eq!(model.requests(Call::Loop).len(), 1);
     assert!(events(&d, "context_overflow_retry").is_empty());
+}
+
+/// Takes screenshots of about 1.7 MB of base64 each, no two alike.
+#[derive(Default)]
+struct ScreenshotTool(AtomicU8);
+
+/// More screenshots than a 32 MB request holds.
+const SCREENSHOTS: usize = 20;
+
+impl ToolExecutor for ScreenshotTool {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        vec![ToolDescriptor::new(
+            "screenshot",
+            "Look at the synthetic screen.",
+            json!({"type": "object"}),
+        )]
+    }
+
+    fn execute(&self, _: &ToolCall, _: &ToolContext) -> ToolOutcome {
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.resize(1_250_000, self.0.fetch_add(1, Ordering::SeqCst));
+        let url = format!("data:image/png;base64,{}", STANDARD.encode(png));
+        ToolOutcome::ok_with_media(
+            "the screen",
+            vec![ContentBlock::media(url, "image/png", None)],
+        )
+    }
+}
+
+fn image_bytes(messages: &[Message]) -> usize {
+    messages
+        .iter()
+        .flat_map(Message::media_handles)
+        .map(str::len)
+        .sum()
+}
+
+/// A provider that refuses a request with more than `limit` bytes of images, as Copilot does.
+/// It asks for all the screenshots, then one more, then answers.
+fn looks_at_screenshots(limit: usize) -> Arc<Scripted> {
+    Scripted::new(move |_, request| {
+        if image_bytes(&request.messages) > limit {
+            return Err(ModelError::ContextOverflow(
+                "Request body too large.".into(),
+            ));
+        }
+        let looked = request.messages.iter().flat_map(Message::tool_uses).count();
+        let more = match looked {
+            0 => SCREENSHOTS,
+            SCREENSHOTS => 1,
+            _ => return reply("The screen is clear.", Usage::default()),
+        };
+        let mut events: Vec<_> = (looked..looked + more)
+            .map(|i| {
+                let call = ContentBlock::tool_use(format!("shot-{i}"), "screenshot", json!({}));
+                Ok(ModelEvent::Block(call))
+            })
+            .collect();
+        events.push(Ok(ModelEvent::Stop(StopReason::ToolUse)));
+        stream(events)
+    })
+}
+
+/// The notes in `messages` that stand for a screenshot, oldest first.
+fn left_out(messages: &[Message]) -> Vec<String> {
+    let results = messages.iter().flat_map(|m| &m.content);
+    results
+        .filter_map(|b| match b {
+            ContentBlock::ToolResult { media, .. } => match &media[..] {
+                [ContentBlock::Text { text, .. }] => Some(text.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn screenshots_that_outgrow_a_request_leave_it_oldest_first_and_can_be_seen_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({}));
+    let earlier = earlier_turns(200);
+    seed_history(&root, "screens", &earlier);
+    let (d, _) = daemon(&root);
+    let d = d.with_tools(Box::new(ScreenshotTool::default()));
+    let model = looks_at_screenshots(32_000_000);
+
+    let report = d
+        .run_turn(&turn("screens", "Is it clear?", "k1"), model.as_ref())
+        .unwrap();
+
+    assert_completed(&report);
+    assert_eq!(report.text, "The screen is clear.");
+    assert_eq!(report.trimmed_messages, 0);
+    let calls = model.requests(Call::Loop);
+    assert_eq!(calls.len(), 3, "no request was refused");
+    let sent = &calls[2].messages;
+    assert_eq!(unmarked(&sent[..earlier.len()]), unmarked(&earlier));
+
+    let notes = left_out(sent);
+    let shown = sent.iter().flat_map(Message::media_handles).count();
+    assert!(!notes.is_empty() && shown > 0);
+    assert_eq!(notes.len() + shown, SCREENSHOTS + 1);
+    // One more screenshot takes no other out, so the cached prompt before it stays as it was.
+    assert_eq!(notes, left_out(&calls[1].messages));
+    for (i, note) in notes.iter().enumerate() {
+        let path = note.split('`').nth(1).unwrap_or_else(|| panic!("{note}"));
+        assert!(note.contains("view_image"), "{note}");
+        let png = std::fs::read(path).unwrap();
+        assert_eq!(usize::from(png[8]), i, "the oldest screenshots leave first");
+    }
+}
+
+#[test]
+fn a_provider_that_takes_less_costs_a_turn_images_and_never_messages() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({}));
+    let earlier = earlier_turns(200);
+    seed_history(&root, "screens", &earlier);
+    let (d, _) = daemon(&root);
+    let d = d.with_tools(Box::new(ScreenshotTool::default()));
+    let model = looks_at_screenshots(10_000_000);
+
+    let report = d
+        .run_turn(&turn("screens", "Is it clear?", "k1"), model.as_ref())
+        .unwrap();
+
+    assert_completed(&report);
+    assert_eq!(report.trimmed_messages, 0);
+    let calls = model.requests(Call::Loop);
+    let sent = &calls.last().unwrap().messages;
+    assert_eq!(unmarked(&sent[..earlier.len()]), unmarked(&earlier));
+    assert!(
+        image_bytes(sent) > 0,
+        "the newest screenshot is still there"
+    );
+    let refused = calls
+        .iter()
+        .filter(|c| image_bytes(&c.messages) > 10_000_000)
+        .count();
+    assert_eq!(events(&d, "request_images_refused").len(), refused);
+    // The turn remembers what fits: the step after the refused one isn't refused.
+    assert!(image_bytes(&calls[calls.len() - 2].messages) <= 10_000_000);
+}
+
+#[test]
+fn a_sub_agents_screenshots_fit_its_requests_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({}));
+    let (d, _) = daemon(&root);
+    let d = d.with_tools(Box::new(ScreenshotTool::default()));
+    let model = looks_at_screenshots(32_000_000);
+
+    let done = d
+        .delegate_subagent(
+            "screens",
+            "Is it clear?",
+            LaneName::Inner,
+            Trust::Family,
+            model.clone() as Arc<dyn ModelExecutor>,
+        )
+        .unwrap();
+
+    assert_eq!(done["result"]["status"], "completed", "{done}");
+    let calls = model.requests(Call::Loop);
+    assert_eq!(calls.len(), 3, "no request was refused");
+    assert!(!left_out(&calls[2].messages).is_empty());
 }
 
 #[test]
