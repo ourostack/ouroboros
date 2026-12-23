@@ -9,7 +9,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::io;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -23,6 +23,8 @@ pub struct MockHost {
     /// Frames read past while waiting for a response, handed out first by [`MockHost::recv`].
     held: Mutex<VecDeque<Frame>>,
     pub handshakes: Mutex<Receiver<HandshakeParams>>,
+    /// Whether an ack says the host accepts the message, as it does until a test says otherwise.
+    pub accepts: Arc<AtomicBool>,
 }
 
 pub struct MockConnector {
@@ -46,6 +48,7 @@ struct MockHostInner {
     handshakes: Sender<HandshakeParams>,
     refuse: Mutex<u32>,
     auto_ack: bool,
+    accepts: Arc<AtomicBool>,
 }
 
 impl Connector for MockConnector {
@@ -105,7 +108,7 @@ fn serve(inner: &MockHostInner, conn: Connection) {
             && m == method::INBOUND
             && let Some(w) = lock(&inner.to_plugin).as_mut()
         {
-            let ack = serde_json::json!({"accepted": true, "duplicate": false, "seq": 1});
+            let ack = serde_json::json!({"accepted": inner.accepts.load(Ordering::SeqCst), "duplicate": false, "seq": 1});
             let _ = w.send(&Frame::ok(*id, &ack));
         }
         let _ = inner.frames.send(frame);
@@ -114,11 +117,12 @@ fn serve(inner: &MockHostInner, conn: Connection) {
 }
 
 impl MockHost {
-    /// `auto_ack` answers every `sense.inbound` with an accepted ack.
+    /// `auto_ack` answers every `sense.inbound` with an ack ([`MockHost::accepts`]).
     pub fn new(token: &str, limits: Limits, auto_ack: bool) -> (MockHost, MockConnector) {
         let (frames_tx, frames_rx) = mpsc::channel();
         let (hs_tx, hs_rx) = mpsc::channel();
         let to_plugin = Arc::new(Mutex::new(None));
+        let accepts = Arc::new(AtomicBool::new(true));
         let inner = Arc::new(MockHostInner {
             expected_token: token.into(),
             limits,
@@ -127,6 +131,7 @@ impl MockHost {
             handshakes: hs_tx,
             refuse: Mutex::new(0),
             auto_ack,
+            accepts: Arc::clone(&accepts),
         });
         let host = MockHost {
             to_plugin,
@@ -134,6 +139,7 @@ impl MockHost {
             frames: Mutex::new(frames_rx),
             held: Mutex::new(VecDeque::new()),
             handshakes: Mutex::new(hs_rx),
+            accepts,
         };
         (host, MockConnector { host: inner })
     }

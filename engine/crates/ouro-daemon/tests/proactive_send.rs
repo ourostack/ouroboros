@@ -468,10 +468,11 @@ impl World {
 
     /// A person writes `text` in `conversation_id`; returns once the host accepted it.
     fn deliver(&self, conversation_id: &str, text: &str) {
-        self.deliver_from(GUEST_PHONE, conversation_id, text);
+        assert!(self.deliver_from(GUEST_PHONE, conversation_id, text));
     }
 
-    fn deliver_from(&self, sender: &str, conversation_id: &str, text: &str) {
+    /// Whether the host accepts what `sender` writes, now journaled.
+    fn deliver_from(&self, sender: &str, conversation_id: &str, text: &str) -> bool {
         let plugin = self.plugin.as_ref().unwrap();
         let ack = plugin
             .send_inbound(&InboundParams {
@@ -486,7 +487,8 @@ impl World {
                 transport_meta: Value::Null,
             })
             .unwrap();
-        assert!(ack.accepted && !ack.duplicate, "{ack:?}");
+        assert!(!ack.duplicate, "{ack:?}");
+        ack.accepted
     }
 
     /// A person writes `text` in `conversation_id`; returns the agent's reply there.

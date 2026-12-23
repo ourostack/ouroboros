@@ -53,12 +53,28 @@ const BLOCKED: Outcome = Outcome {
 /// Sends one message in a `kind` conversation hosted by `tenant-1`, from `aad-user-1`, whose
 /// record in that conversation is `member` (none: Teams answers 404).
 fn send(allowed: &[&str], kind: &str, member: Option<Value>, known: Option<Trust>) -> Outcome {
+    send_through(&[], allowed, kind, member, known)
+}
+
+/// `send`, when Teams answers the first lookups with the statuses in `outage`.
+fn send_through(
+    outage: &[u16],
+    allowed: &[&str],
+    kind: &str,
+    member: Option<Value>,
+    known: Option<Trust>,
+) -> Outcome {
     let dir = tempfile::tempdir().unwrap();
     let fake = Fake::start();
+    for status in outage {
+        fake.fail_next_get(*status);
+    }
     if let Some(member) = member {
         fake.serve_file(MEMBER, member.to_string().as_bytes());
     }
     let mut config = HostConfig::new("testagent", MediaPolicy::new(dir.path()));
+    config.outage_replay.backoff_ms = vec![50];
+    config.outage_replay.tick = Some(Duration::from_millis(20));
     let teams = TransportBinding {
         transport: "teams".into(),
         trust_ceiling: Trust::Family,
@@ -197,6 +213,25 @@ fn a_failed_lookup_starts_no_turn_and_says_they_may_be_a_colleague() {
         got,
         Outcome {
             note: Some("may be one"),
+            ..BLOCKED
+        }
+    );
+}
+
+#[test]
+fn a_lookup_that_fails_in_passing_is_made_again() {
+    let colleague = || Some(json!({"id": "29:user-1", "tenantId": "tenant-1", "userRole": "user"}));
+    for status in [429, 503] {
+        let got = send_through(&[status], &["tenant-1"], "groupChat", colleague(), None);
+        assert_eq!(got, answered_as(Trust::Acquaintance, 2), "{status}");
+    }
+    // Teams never comes back: the message is noted once the attempts run out.
+    let got = send_through(&[503; 3], &["tenant-1"], "groupChat", colleague(), None);
+    assert_eq!(
+        got,
+        Outcome {
+            note: Some("may be one"),
+            lookups: 3,
             ..BLOCKED
         }
     );
