@@ -1190,10 +1190,10 @@ export function predecessorExpectsPsycheMount(imageReference: string): boolean {
   return release !== null && Number(release[1]) <= 978
 }
 
-/** Whether a release's image carries bundle sync (alpha.991 or later, or a release with no prerelease tag), so its resident gets the sync key mount. */
+/** Whether a release's image carries bundle sync (0.1.0-alpha.991 or later, which includes every release from his own repo, 0.2.0 on), so its resident gets the sync key mount. */
 export function predecessorHasBundleSync(imageReference: string): boolean {
   const tag = imageReference.slice(imageReference.lastIndexOf(":") + 1)
-  if (/^\d+\.\d+\.\d+$/u.test(tag)) return true
+  if (/^\d+\.\d+\.\d+$/u.test(tag) || /^(?:0\.(?:[2-9]|[1-9]\d+)|[1-9]\d*\.\d+)\.\d+-[0-9A-Za-z.-]+$/u.test(tag)) return true
   const release = /^0\.1\.0-alpha\.(\d+)$/u.exec(tag)
   return release !== null && Number(release[1]) >= 991
 }
