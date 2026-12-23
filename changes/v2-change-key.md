@@ -1,0 +1,1 @@
+- An agent on v2 can change its A2A key on purpose: `sense-a2a identity --agent-name <agent> --change-key <bundle>`, then `ouro-v2 restart --bundle <bundle>`. The old key signs a handoff that goes out with every later message, so trusted peers follow by themselves. It works for a key kept off the login keychain, and says how to move one that isn't.

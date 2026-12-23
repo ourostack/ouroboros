@@ -200,6 +200,47 @@ mod sealed {
     }
 
     #[test]
+    fn a_changed_key_replaces_the_old_one_only_after_the_handoff_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = on(dir.path(), "mac-one");
+        store.store_seed(ID, &SEED).unwrap();
+        let err = store.change_key(ID, |_, _| Err("disk full".into()));
+        assert!(err.unwrap_err().to_string().contains("disk full"));
+        assert_eq!(opened_did(&store), did(&SEED));
+
+        let mut handed = None;
+        let (old, new) = store
+            .change_key(ID, |old, new| {
+                assert_eq!(opened_did_unlocked(dir.path()), did(&SEED));
+                handed = Some((old.did.clone(), new.did.clone()));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(old.did, did(&SEED));
+        assert_eq!(handed, Some((old.did, new.did.clone())));
+        assert_eq!(opened_did(&on(dir.path(), "mac-one")), new.did);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        // An old copy put back beside it is refused, not taken for the key.
+        put_plain(dir.path(), &SEED);
+        let err = store.change_key(ID, |_, _| Ok(())).unwrap_err();
+        assert!(matches!(err, KeyStoreError::KeyConflict { .. }), "{err}");
+
+        // A key that can't be encrypted here is not changed.
+        let bare = tempfile::tempdir().unwrap();
+        put_plain(bare.path(), &SEED);
+        assert!(on(bare.path(), "").change_key(ID, |_, _| Ok(())).is_err());
+        assert_eq!(opened_did(&on(bare.path(), "")), did(&SEED));
+    }
+
+    /// The DID the sealed file names, read without the store's lock.
+    fn opened_did_unlocked(dir: &Path) -> String {
+        let text = std::fs::read_to_string(dir.join("slugger.sealed")).unwrap();
+        let file: serde_json::Value = serde_json::from_str(&text).unwrap();
+        file["did"].as_str().unwrap().to_owned()
+    }
+
+    #[test]
     fn a_damaged_or_relabelled_file_does_not_open() {
         let dir = tempfile::tempdir().unwrap();
         let store = on(dir.path(), "mac-one");

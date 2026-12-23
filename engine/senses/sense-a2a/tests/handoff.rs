@@ -1,9 +1,9 @@
 use ouro_sense_sdk::testing::MockHost;
-use ouro_sense_sdk::{Frame, Limits, NullSink, method, now_ms};
+use ouro_sense_sdk::{Frame, Limits, NullSink, SenseHandler, method, now_ms};
 use sense_a2a::crypto::{A2AIdentity, FriendsKind, format_iso8601_utc_ms, seal_envelope};
-use sense_a2a::handoff::{KeyHandoff, PeerFiles, follow};
+use sense_a2a::handoff::{KeyHandoff, PeerFiles, follow, keep_own_handoff, own_handoffs};
 use sense_a2a::seen::MemorySeenLedger;
-use sense_a2a::{A2AConfig, A2ASense, load_peers_file};
+use sense_a2a::{A2AConfig, A2ASense, PeerEndpoint, load_peers_file};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -240,4 +240,77 @@ fn the_first_message_from_a_changed_key_arrives_as_the_known_peer() {
     assert!(sense.handler().knows(&new.did) && !sense.handler().knows(&old.did));
     sense.stop();
     drop(bundle.dir);
+}
+
+#[test]
+fn an_agents_own_handoffs_stay_in_order_when_its_clock_goes_back() {
+    let [first, second, third] = ids();
+    let own = tempfile::tempdir().unwrap();
+    assert_eq!(own_handoffs(own.path()), Ok(Vec::new()));
+    let now = now_ms();
+    keep_own_handoff(own.path(), &first, &second, now).unwrap();
+    keep_own_handoff(own.path(), &second, &third, now - 60_000).unwrap();
+    let carried = json!(own_handoffs(own.path()).unwrap());
+    let peer = Bundle::new(&first.did, "family");
+    let moved = follow(&peer.files, &third.did, &carried).unwrap();
+    assert_eq!(moved, Some(first.did.clone()));
+
+    // A damaged file is reported and never written over.
+    let file = own.path().join("a2a/key-handoffs.json");
+    std::fs::write(&file, "{").unwrap();
+    assert!(own_handoffs(own.path()).is_err());
+    assert!(keep_own_handoff(own.path(), &third, &first, now).is_err());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "{");
+}
+
+/// Two v2 agents over HTTP: one changed its key, and its next message reaches the other as itself.
+#[test]
+fn a_message_sent_after_a_key_change_brings_the_handoff() {
+    let [them, old, new] = ids();
+    let bundle = Bundle::new(&old.did, "family");
+    let start = |cfg: A2AConfig, id: &A2AIdentity| {
+        let (host, connector) = MockHost::new("token", Limits::default(), true);
+        let seen = Arc::new(MemorySeenLedger::default());
+        let sense = A2ASense::start(
+            cfg,
+            "token",
+            id.clone(),
+            seen,
+            None,
+            Arc::new(connector),
+            Arc::new(NullSink),
+        )
+        .unwrap();
+        assert!(sense.client().wait_connected(Duration::from_secs(5)));
+        (host, sense)
+    };
+    let mut cfg = A2AConfig::new("them", "127.0.0.1:0", "http://127.0.0.1:1");
+    cfg.peer_files = Some(bundle.files.clone());
+    let (their_host, theirs) = start(cfg, &them);
+
+    let mut cfg = A2AConfig::new("me", "127.0.0.1:0", "http://127.0.0.1:1");
+    cfg.allow_loopback_http = true;
+    cfg.own_handoffs = vec![KeyHandoff::sign(&old, &new, &at(0))];
+    cfg.peers.insert(
+        them.did.clone(),
+        PeerEndpoint {
+            peer_did: them.did.clone(),
+            direct_url: Some(format!("http://{}/", theirs.local_addr().unwrap())),
+            relay_handle: None,
+            relay_send_credential: None,
+        },
+    );
+    let (_my_host, mine) = start(cfg, &new);
+    mine.handler()
+        .outbound(crate::delivery::message(&them.did, "k1"))
+        .unwrap();
+    let Some(Frame::Request { params, .. }) =
+        their_host.recv_method(method::INBOUND, Duration::from_secs(5))
+    else {
+        panic!("the message should reach the host");
+    };
+    assert_eq!(params["sender_external_id"], new.did);
+    assert!(bundle.holds(&new.did));
+    mine.stop();
+    theirs.stop();
 }

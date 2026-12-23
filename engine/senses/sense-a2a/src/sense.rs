@@ -19,7 +19,7 @@ use crate::crypto::{
     A2AIdentity, FriendsKind, SealedEnvelope, decode_did_key, message_envelope, message_id,
     message_send_request, seal_envelope_as, x25519_public_from_ed25519,
 };
-use crate::handoff::{self, PeerFiles};
+use crate::handoff::{self, KEY_HANDOFFS_FIELD, KeyHandoff, PeerFiles};
 use crate::health::{A2AHealth, A2AHealthReport};
 use crate::relay::RelayClient;
 use crate::seen::SeenLedger;
@@ -181,6 +181,8 @@ pub struct A2AConfig {
     pub board_file: Option<std::path::PathBuf>,
     /// The files to move when a trusted peer changes its key; without them no key change is followed.
     pub peer_files: Option<PeerFiles>,
+    /// The handoffs between this agent's own keys, sent with every message so peers follow.
+    pub own_handoffs: Vec<KeyHandoff>,
     pub allow_loopback_http: bool,
 }
 
@@ -194,6 +196,7 @@ impl A2AConfig {
             peers: HashMap::new(),
             board_file: None,
             peer_files: None,
+            own_handoffs: Vec::new(),
             allow_loopback_http: false,
         }
     }
@@ -213,6 +216,7 @@ pub struct A2AHandler {
     public_url: std::sync::OnceLock<String>,
     board_file: std::sync::OnceLock<std::path::PathBuf>,
     peer_files: std::sync::OnceLock<PeerFiles>,
+    own_handoffs: std::sync::OnceLock<Vec<KeyHandoff>>,
 }
 
 impl A2AHandler {
@@ -247,6 +251,7 @@ impl A2AHandler {
             public_url: std::sync::OnceLock::new(),
             board_file: std::sync::OnceLock::new(),
             peer_files: std::sync::OnceLock::new(),
+            own_handoffs: std::sync::OnceLock::new(),
         }
     }
 
@@ -263,6 +268,11 @@ impl A2AHandler {
     /// The files that say who a peer is; set once at start.
     pub fn set_peer_files(&self, files: PeerFiles) {
         let _ = self.peer_files.set(files);
+    }
+
+    /// The handoffs between this agent's own keys; set once at start.
+    pub fn set_own_handoffs(&self, handoffs: Vec<KeyHandoff>) {
+        let _ = self.own_handoffs.set(handoffs);
     }
 
     /// Follows the key change `did`'s verified message carried, before its trust is looked up.
@@ -489,6 +499,10 @@ impl A2AHandler {
         ) {
             fields.insert("board".into(), board);
         }
+        let handoffs = self.own_handoffs.get().filter(|h| !h.is_empty());
+        if let (Some(handoffs), Some(fields)) = (handoffs, plain.as_object_mut()) {
+            fields.insert(KEY_HANDOFFS_FIELD.into(), json!(handoffs));
+        }
         let sealed = seal_envelope_as(
             &plain,
             FriendsKind::Message,
@@ -663,6 +677,7 @@ impl A2ASense {
         if let Some(files) = cfg.peer_files {
             handler.set_peer_files(files);
         }
+        handler.set_own_handoffs(cfg.own_handoffs);
         let health = handler.health();
         health.register_secret(sense_token);
         let client = Arc::new(SenseClient::start(
