@@ -696,7 +696,7 @@ function buildPostbootIntegritySnapshot(input: {
     deliveryIdDigest: typeof row.deliveryId === "string" ? digest(row.deliveryId) : null,
   }))
   const deliveries = (input.health?.deliveredReceipts as JsonObject[] | undefined ?? []).map((row) => ({ idDigest: digest(row.deliveryId), recordDigest: digest(row) }))
-  const scenarioRelevantEvents = new Set(["telegram.callback_settled", "telegram.update_dropped", "approval.acceptance_transition", "senses.sanctuary_read_receipt", "senses.telegram_approved_restart_end"])
+  const scenarioRelevantEvents = new Set(["telegram.callback_settled", "telegram.update_dropped", "approval.acceptance_transition", "senses.sanctuary_read_receipt", "senses.telegram_approved_tool_end"])
   const restartAttempts = input.restartAttempts.map((row) => ({
     idDigest: digest(row.attemptId), recordDigest: digest(row), state: row.state,
   }))
@@ -1267,7 +1267,7 @@ export async function readDefaultSanctuaryScenarioFacts(
     const callbackEvents = boundEvents.filter((entry) => entry.event === "telegram.callback_settled" || entry.event === "telegram.callback_recovery_settled")
     const staleCallbackEvents = boundEvents.filter((entry) => entry.event === "telegram.approval_stale_callback_settled")
     const claimCount = boundEvents.filter((entry) => entry.event === "approval.acceptance_transition" && entry.meta.state === "claimed").length
-    const restartExecutionCount = boundEvents.filter((entry) => entry.event === "senses.telegram_approved_restart_end").length
+    const restartExecutionCount = boundEvents.filter((entry) => entry.event === "senses.telegram_approved_tool_end" && entry.meta.toolName === "unraid_restart_container").length
     const resultDigest = createHash("sha256").update(JSON.stringify({ state: record.state, result: record.result })).digest("hex")
     let resultTargetId: string | null = null
     if (record.toolName === "unraid_restart_container" && record.state === "succeeded") {

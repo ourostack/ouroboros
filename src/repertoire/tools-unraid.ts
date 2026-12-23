@@ -7,6 +7,7 @@ import type { ToolContext, ToolDefinition, ToolDoorCard, ToolErrorCard } from ".
 import { authorizeRestartApprovalRequester, authorizeRoutineActionRequester, routineActionDenied, routineActionRequester } from "./relationship-authorization"
 import { canonicalApprovalArguments } from "../heart/approval-store"
 import { inspectRoutineActionGrant } from "../heart/steward-policy"
+import { ApprovalExecutionFailedError } from "../heart/tool-approval"
 import { advanceObligation, createObligation, findPendingObligationForRequest, markObligationReturnReady, type Obligation } from "../arc/obligations"
 import type { UnraidRestartExecution } from "./unraid-restart"
 
@@ -356,6 +357,37 @@ function card(name: string, when: string, errors: readonly ToolErrorCard[], extr
   return { id: `tool:${name}`, group: "turn-sanctuary", when, effect: "read", errors, ...extra }
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+}
+
+function approvedResult(result: string, action: string): Record<string, unknown> {
+  let parsed: unknown
+  try { parsed = JSON.parse(result) } catch { parsed = null }
+  if (!isRecord(parsed)) throw new ApprovalExecutionFailedError(`approved ${action} returned an invalid result`)
+  return parsed
+}
+
+/** An approved resume counts only when the queue was read again afterwards and is running. */
+function verifyApprovedResume(result: string): void {
+  const { ok, data } = approvedResult(result, "download resume")
+  if (ok !== true || !isRecord(data) || data.verified !== true || !isRecord(data.after) || data.after.paused !== false) {
+    throw new ApprovalExecutionFailedError("approved download resume was not independently verified")
+  }
+}
+
+/** An approved restart counts only when the container was seen to restart and come back healthy. */
+function verifyApprovedRestart(result: string): void {
+  const { ok, data, error } = approvedResult(result, "restart")
+  if (ok === undefined) throw new ApprovalExecutionFailedError("approved restart returned an invalid result")
+  if (ok !== true) throw new ApprovalExecutionFailedError(isRecord(error) && typeof error.message === "string" ? error.message.slice(0, 240) : "approved restart failed")
+  const named = (value: unknown): boolean => typeof value === "string" && value.length > 0
+  if (!isRecord(data) || !isRecord(data.container) || !named(data.container.id) || !named(data.container.name)
+    || typeof data.beforeState !== "string" || typeof data.afterState !== "string" || data.observedRestart !== true || data.degraded !== false) {
+    throw new ApprovalExecutionFailedError("approved restart returned an invalid result")
+  }
+}
+
 function householdRepairObligation(selection: ToolContext["routineActionSelection"], target: string): Obligation | null {
   if (selection?.kind !== "standing" || selection.requester.kind !== "household_request") return null
   const { agentRoot, requester } = selection
@@ -501,6 +533,7 @@ export const unraidToolDefinitions: ToolDefinition[] = [
     handler: async (_args, ctx) => JSON.stringify(ctx?.sanctuary ? await ctx.sanctuary.resumeDownloadQueue() : JSON.parse(missingRuntime())),
     riskProfile: { mutates: "external_side_effect", risk: "high", reason: "resumes downloads that can spend prepaid provider credit" },
     approvalPolicy: () => ({ kind: "required", policyId: "sanctuary.downloads.resume.v1", actionClass: "sanctuary.downloads.resume", requiresSoleCall: true }),
+    verifyApproved: verifyApprovedResume,
   },
   {
     tool: {
@@ -585,6 +618,7 @@ export const unraidToolDefinitions: ToolDefinition[] = [
     },
     riskProfile: { mutates: "external_side_effect", risk: "high", reason: "restarts one existing allowlisted Docker container" },
     standingGrant: standingRestartGrant,
+    verifyApproved: verifyApprovedRestart,
     approvalPolicy: () => ({
       kind: "required",
       policyId: "sanctuary.unraid.restart.v1",

@@ -146,8 +146,13 @@ import { useButlerProduct } from "../test-helpers/butler-product"
 function success(text: string) { return { kind: "handler_succeeded" as const, text } }
 
 it("renders phone-clear Sanctuary approval prompts without internal names or JSON", () => {
-  expect(formatTelegramApprovalPrompt("sanctuary_resume_download_queue", {})).toBe("Resume household downloads? This can spend prepaid download credit. I’ll verify the queue actually resumed.")
-  expect(formatTelegramApprovalPrompt("unraid_restart_container", { container: "calibre-web" })).toBe("Restart calibre-web?")
+  expect(formatTelegramApprovalPrompt("sanctuary_resume_download_queue", {}, "Resume household downloads? This can spend prepaid download credit. I’ll verify the queue actually resumed.")).toBe("Resume household downloads? This can spend prepaid download credit. I’ll verify the queue actually resumed.")
+  expect(formatTelegramApprovalPrompt("unraid_restart_container", { container: "calibre-web" }, "Restart <container>?")).toBe("Restart calibre-web?")
+  for (const container of [undefined, 7, "", "x".repeat(129), "calibre-web\nand everything else"]) {
+    expect(formatTelegramApprovalPrompt("unraid_restart_container", { container }, "Restart <container>?"))
+      .toBe(`Approve unraid_restart_container with exact arguments ${JSON.stringify({ container })}?`)
+  }
+  expect(formatTelegramApprovalPrompt("move", { from: "<to>", to: "b" }, "Move <from> to <to>?")).toBe("Move <to> to b?")
   expect(formatTelegramApprovalPrompt("other_tool", { value: 1 })).toContain('Approve other_tool with exact arguments {"value":1}?')
 })
 
@@ -269,13 +274,10 @@ describe("Telegram approval runtime safety", () => {
     "preserves typed %s outcomes without treating successful-looking output as an effect",
     async (kind) => {
       const outcome = { kind, text: "Everything completed successfully." }
-      await expect(executeApprovedTelegramTool("unraid_restart_container", {}, async () => outcome, kind === "handler_failed" ? "scenario" : undefined, kind === "handler_failed" ? "approval" : undefined)).resolves.toBe(outcome)
+      await expect(executeApprovedTelegramTool("unraid_restart_container", {}, async () => outcome, kind === "handler_failed" ? { scenarioHandleDigest: "scenario", approvalId: "approval" } : undefined)).resolves.toBe(outcome)
       expect(runtimeMocks.emitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({
-        event: "senses.telegram_approved_restart_error", meta: expect.objectContaining({ outcome: kind }),
+        event: "senses.telegram_approved_tool_error", meta: expect.objectContaining({ outcome: kind }),
       }))
-      runtimeMocks.emitNervesEvent.mockClear()
-      await expect(executeApprovedTelegramTool("other_tool", {}, async () => outcome)).resolves.toBe(outcome)
-      expect(runtimeMocks.emitNervesEvent).not.toHaveBeenCalled()
     },
   )
 
@@ -296,7 +298,7 @@ describe("Telegram approval runtime safety", () => {
     expect(runtimeMocks.transport.sendApproval).not.toHaveBeenCalled()
 
     const execute = vi.fn(async () => "ok")
-    await expect(executeApprovedTelegramTool("unraid_restart_container", {}, execute, "a".repeat(64), "approval-1", barrier))
+    await expect(executeApprovedTelegramTool("unraid_restart_container", {}, execute, { scenarioHandleDigest: "a".repeat(64), approvalId: "approval-1", effectBarrier: barrier }))
       .rejects.toBe(barrierFailure)
     expect(execute).not.toHaveBeenCalled()
   })
@@ -319,55 +321,25 @@ describe("Telegram approval runtime safety", () => {
       .resolves.toBe(outcome)
   })
 
-  it("accepts only an independently verified approved download resume", async () => {
-    const result = '{"ok":true,"data":{"verified":true,"after":{"paused":false}}}'
-    await expect(executeApprovedTelegramTool("sanctuary_resume_download_queue", {}, vi.fn().mockResolvedValue(success(result)))).resolves.toEqual(success(result))
-    await expect(executeApprovedTelegramTool("sanctuary_resume_download_queue", {}, vi.fn().mockResolvedValue(success('{"ok":true,"data":{"verified":false,"after":{"paused":true}}}')))).rejects.toThrow("not independently verified")
-    for (const malformed of ["null", '{"ok":true,"data":null}', '{"ok":true,"data":{"verified":true,"after":null}}']) {
-      await expect(executeApprovedTelegramTool("sanctuary_resume_download_queue", {}, vi.fn().mockResolvedValue(success(malformed)))).rejects.toThrow("not independently verified")
-    }
-    await expect(executeApprovedTelegramTool("sanctuary_resume_download_queue", {}, vi.fn().mockResolvedValue(success("invalid")))).rejects.toThrow("invalid result")
-  })
-
   it("binds approved restart lifecycle events to the exact approval and scenario", async () => {
     const result = '{"ok":true,"data":{"container":{"id":"abc","name":"calibre-web"},"beforeState":"running","afterState":"running","observedRestart":true,"degraded":false}}'
-    await executeApprovedTelegramTool("unraid_restart_container", { container: "calibre-web" }, vi.fn().mockResolvedValue(success(result)), "a".repeat(64), "approval-1")
-    expect(runtimeMocks.emitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({ event: "senses.telegram_approved_restart_start", meta: { scenarioHandleDigest: "a".repeat(64), approvalId: "approval-1" } }))
-    expect(runtimeMocks.emitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({ event: "senses.telegram_approved_restart_end", meta: { scenarioHandleDigest: "a".repeat(64), approvalId: "approval-1", observedRestart: true } }))
+    await executeApprovedTelegramTool("unraid_restart_container", { container: "calibre-web" }, vi.fn().mockResolvedValue(success(result)), { scenarioHandleDigest: "a".repeat(64), approvalId: "approval-1" })
+    expect(runtimeMocks.emitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({ event: "senses.telegram_approved_tool_start", meta: { toolName: "unraid_restart_container", scenarioHandleDigest: "a".repeat(64), approvalId: "approval-1" } }))
+    expect(runtimeMocks.emitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({ event: "senses.telegram_approved_tool_end", meta: { toolName: "unraid_restart_container", scenarioHandleDigest: "a".repeat(64), approvalId: "approval-1" } }))
 
     runtimeMocks.emitNervesEvent.mockClear()
-    await expect(executeApprovedTelegramTool("unraid_restart_container", { container: "calibre-web" }, vi.fn().mockRejectedValue(new Error("failed")), "b".repeat(64), "approval-2")).rejects.toThrow("failed")
-    expect(runtimeMocks.emitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({ event: "senses.telegram_approved_restart_error", meta: expect.objectContaining({ scenarioHandleDigest: "b".repeat(64), approvalId: "approval-2" }) }))
+    await expect(executeApprovedTelegramTool("unraid_restart_container", { container: "calibre-web" }, vi.fn().mockRejectedValue(new Error("failed")), { scenarioHandleDigest: "b".repeat(64), approvalId: "approval-2" })).rejects.toThrow("failed")
+    expect(runtimeMocks.emitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({ event: "senses.telegram_approved_tool_error", meta: expect.objectContaining({ scenarioHandleDigest: "b".repeat(64), approvalId: "approval-2" }) }))
   })
 
-  it.each([
-    ['{"ok":false,"error":{"code":"ambiguous","message":"restart outcome is ambiguous","degraded":true}}', "restart outcome is ambiguous"],
-    ['{"ok":false,"error":{"message":"' + "x".repeat(300) + '"}}', "x".repeat(240)],
-    ['{"ok":false,"error":"failed"}', "approved restart failed"],
-    ['{"ok":false,"error":{}}', "approved restart failed"],
-    ["not-json", "approved restart returned an invalid result"],
-    ["null", "approved restart returned an invalid result"],
-    ["true", "approved restart returned an invalid result"],
-    ["[]", "approved restart returned an invalid result"],
-    ['{"data":{}}', "approved restart returned an invalid result"],
-    ['{"ok":true}', "approved restart returned an invalid result"],
-    ['{"ok":true,"data":null}', "approved restart returned an invalid result"],
-    ['{"ok":true,"data":true}', "approved restart returned an invalid result"],
-    ['{"ok":true,"data":{}}', "approved restart returned an invalid result"],
-    ['{"ok":true,"data":{"container":true}}', "approved restart returned an invalid result"],
-    ['{"ok":true,"data":{"container":{"name":"calibre-web"}}}', "approved restart returned an invalid result"],
-    ['{"ok":true,"data":{"container":{"id":"","name":"calibre-web"}}}', "approved restart returned an invalid result"],
-    ['{"ok":true,"data":{"container":{"id":"abc"}}}', "approved restart returned an invalid result"],
-    ['{"ok":true,"data":{"container":{"id":"abc","name":""}}}', "approved restart returned an invalid result"],
-    ['{"ok":true,"data":{"container":{"id":"abc","name":"calibre-web"}}}', "approved restart returned an invalid result"],
-    ['{"ok":true,"data":{"container":{"id":"abc","name":"calibre-web"},"beforeState":"running"}}', "approved restart returned an invalid result"],
-    ['{"ok":true,"data":{"container":{"id":"abc","name":"calibre-web"},"beforeState":"running","afterState":"running","observedRestart":false,"degraded":false}}', "approved restart returned an invalid result"],
-    ['{"ok":true,"data":{"container":{"id":"abc","name":"calibre-web"},"beforeState":"running","afterState":"running","observedRestart":true,"degraded":true}}', "approved restart returned an invalid result"],
-  ])("turns failed and structurally invalid approved restarts into failed approvals", async (result, message) => {
-    const execute = vi.fn().mockResolvedValue(success(result))
-
-    await expect(executeApprovedTelegramTool("unraid_restart_container", { container: "calibre-web" }, execute))
-      .rejects.toEqual(expect.objectContaining({ name: ApprovalExecutionFailedError.name, message }))
+  it("fails an approved call whose tool says the result doesn't show the approved effect", async () => {
+    const verifyApproved = vi.fn(() => { throw new ApprovalExecutionFailedError("the container never came back") })
+    await expect(executeApprovedTelegramTool("any_tool", {}, vi.fn().mockResolvedValue(success("done")), { verifyApproved }))
+      .rejects.toThrow("the container never came back")
+    expect(verifyApproved).toHaveBeenCalledExactlyOnceWith("done")
+    const events = runtimeMocks.emitNervesEvent.mock.calls.map(([event]) => event)
+    expect(events).toContainEqual(expect.objectContaining({ event: "senses.telegram_approved_tool_error", meta: { toolName: "any_tool", reason: "the container never came back" } }))
+    expect(events).not.toContainEqual(expect.objectContaining({ event: "senses.telegram_approved_tool_end" }))
   })
 
   it("does not reinterpret ordinary approved tool output", async () => {
@@ -380,10 +352,13 @@ describe("Telegram approval runtime safety", () => {
   it("rethrows ordinary and non-Error restart failures without misclassifying private detail", async () => {
     await expect(executeApprovedTelegramTool("ponder", {}, vi.fn().mockRejectedValue(new Error("ordinary failure"))))
       .rejects.toThrow("ordinary failure")
+    expect(runtimeMocks.emitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({
+      event: "senses.telegram_approved_tool_error", meta: { toolName: "ponder", reason: "Error" },
+    }))
     await expect(executeApprovedTelegramTool("unraid_restart_container", {}, vi.fn().mockRejectedValue("private failure")))
       .rejects.toBe("private failure")
     expect(runtimeMocks.emitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({
-      event: "senses.telegram_approved_restart_error",
+      event: "senses.telegram_approved_tool_error",
       meta: expect.objectContaining({ reason: "unknown" }),
     }))
   })
@@ -543,7 +518,10 @@ describe("Telegram approval runtime orchestration", () => {
       policyId: "restart-policy",
       frozenAssistantMessage: { role: "assistant", content: null },
       preCallMessages: [{ role: "user", content: "restart calibre-web" }],
-      liveToolContext: ownerProposalContext(),
+      liveToolContext: {
+        ...ownerProposalContext(),
+        toolSelection: { ordinary: [{ tool: { type: "function", function: { name: "unraid_restart_container" } }, ax: { confirm: "Restart <container>?" } }], engine: [] } as never,
+      },
     }
     await expect(coordinator.propose(request as never)).resolves.toEqual({
       approvalId: "approval-1",

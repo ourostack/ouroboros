@@ -71,98 +71,62 @@ export function approvalContinuationRunAgentOptions(
   return { toolContext: toolContext as ToolContext, approvalCoordinator }
 }
 
-/** The question the person is asked: the tool's declared `confirm` when its card has one, else a generic one with the exact arguments. */
+/**
+ * The question the person is asked: the tool's declared `confirm`, with each `<argument>` in it filled in from the call.
+ * A tool that declares none, or one with a blank this call can't fill in one short line, asks with the exact arguments.
+ */
 export function formatTelegramApprovalPrompt(toolName: string, args: Record<string, unknown>, declaredConfirm?: string): string {
-  if (toolName === "sanctuary_resume_download_queue") return "Resume household downloads? This can spend prepaid download credit. I’ll verify the queue actually resumed."
-  const container = args.container
-  if (toolName === "unraid_restart_container" && typeof container === "string" && container.length > 0 && container.length <= 128 && !container.includes("\n")) return `Restart ${container}?`
-  if (declaredConfirm) return declaredConfirm
-  return `Approve ${toolName} with exact arguments ${JSON.stringify(args)}?`
+  let unfilled = declaredConfirm === undefined
+  const question = declaredConfirm?.replace(/<([^<>]+)>/gu, (blank, name: string) => {
+    const value = args[name]
+    // 128: the bound the container question had here from the start, kept when the rule became every tool's (2026-12-23).
+    // Unsure it's the best number; a value over it is still shown, among the exact arguments.
+    if (typeof value === "string" && value.length > 0 && value.length <= 128 && !value.includes("\n")) return value
+    unfilled = true
+    return blank
+  })
+  return question === undefined || unfilled ? `Approve ${toolName} with exact arguments ${JSON.stringify(args)}?` : question
 }
 
 export async function executeApprovedTelegramTool(
   name: string,
   args: Record<string, unknown>,
   execute: (name: string, args: Record<string, unknown>) => Promise<ToolExecutionOutcome>,
-  scenarioHandleDigest?: string,
-  approvalId?: string,
-  effectBarrier: () => void = () => undefined,
+  options: {
+    /** The tool's own check of its result; a throw fails the approved call. */
+    verifyApproved?: ToolDefinition["verifyApproved"]
+    scenarioHandleDigest?: string
+    approvalId?: string
+    effectBarrier?: () => void
+  } = {},
 ): Promise<ToolExecutionOutcome> {
-  if (name === "unraid_restart_container") emitNervesEvent({
-    component: "senses",
-    event: "senses.telegram_approved_restart_start",
-    message: "approved Sanctuary restart execution started",
-    meta: { ...(scenarioHandleDigest ? { scenarioHandleDigest } : {}), ...(approvalId ? { approvalId } : {}) },
+  const { verifyApproved, scenarioHandleDigest, approvalId, effectBarrier } = options
+  const bound = { toolName: name, ...(scenarioHandleDigest ? { scenarioHandleDigest } : {}), ...(approvalId ? { approvalId } : {}) }
+  emitNervesEvent({
+    component: "senses", event: "senses.telegram_approved_tool_start",
+    message: "approved tool call started", meta: bound,
   })
   try {
-  effectBarrier()
-  const outcome = await execute(name, args)
-  if (outcome.kind !== "handler_succeeded") {
-    if (name === "unraid_restart_container") emitNervesEvent({
-      level: "error", component: "senses", event: "senses.telegram_approved_restart_error",
-      message: "approved Sanctuary restart did not complete",
-      meta: { ...(scenarioHandleDigest ? { scenarioHandleDigest } : {}), ...(approvalId ? { approvalId } : {}), outcome: outcome.kind },
+    effectBarrier?.()
+    const outcome = await execute(name, args)
+    if (outcome.kind !== "handler_succeeded") {
+      emitNervesEvent({
+        level: "error", component: "senses", event: "senses.telegram_approved_tool_error",
+        message: "approved tool call did not complete", meta: { ...bound, outcome: outcome.kind },
+      })
+      return outcome
+    }
+    verifyApproved?.(outcome.text)
+    emitNervesEvent({
+      component: "senses", event: "senses.telegram_approved_tool_end",
+      message: "approved tool call completed", meta: bound,
     })
     return outcome
-  }
-  const result = outcome.text
-  if (name === "sanctuary_resume_download_queue") {
-    let parsed: unknown
-    try { parsed = JSON.parse(result) } catch { throw new ApprovalExecutionFailedError("approved download resume returned an invalid result") }
-    const data = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as { ok?: unknown; data?: unknown }) : null
-    const verification = data?.data && typeof data.data === "object" && !Array.isArray(data.data) ? data.data as { verified?: unknown; after?: unknown } : null
-    const after = verification?.after && typeof verification.after === "object" && !Array.isArray(verification.after) ? verification.after as { paused?: unknown } : null
-    if (data?.ok !== true || verification?.verified !== true || after?.paused !== false) throw new ApprovalExecutionFailedError("approved download resume was not independently verified")
-    return outcome
-  }
-  if (name !== "unraid_restart_container") return outcome
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(result)
-  } catch {
-    throw new ApprovalExecutionFailedError("approved restart returned an invalid result")
-  }
-  if (!parsed || typeof parsed !== "object" || !("ok" in parsed)) {
-    throw new ApprovalExecutionFailedError("approved restart returned an invalid result")
-  }
-  if ((parsed as { ok?: unknown }).ok !== true) {
-    const error = (parsed as { error?: unknown }).error
-    const message = error && typeof error === "object" && typeof (error as { message?: unknown }).message === "string"
-      ? (error as { message: string }).message.slice(0, 240)
-      : "approved restart failed"
-    throw new ApprovalExecutionFailedError(message)
-  }
-  const data = (parsed as { data?: unknown }).data
-  const container = data && typeof data === "object" ? (data as { container?: unknown }).container : null
-  const validSuccess = data !== null
-    && typeof data === "object"
-    && container !== null
-    && typeof container === "object"
-    && typeof (container as { id?: unknown }).id === "string"
-    && (container as { id: string }).id.length > 0
-    && typeof (container as { name?: unknown }).name === "string"
-    && (container as { name: string }).name.length > 0
-    && typeof (data as { beforeState?: unknown }).beforeState === "string"
-    && typeof (data as { afterState?: unknown }).afterState === "string"
-    && (data as { observedRestart?: unknown }).observedRestart === true
-    && (data as { degraded?: unknown }).degraded === false
-  if (!validSuccess) {
-    throw new ApprovalExecutionFailedError("approved restart returned an invalid result")
-  }
-  emitNervesEvent({
-    component: "senses",
-    event: "senses.telegram_approved_restart_end",
-    message: "approved Sanctuary restart execution completed",
-    meta: { ...(scenarioHandleDigest ? { scenarioHandleDigest } : {}), ...(approvalId ? { approvalId } : {}), observedRestart: true },
-  })
-  return outcome
   } catch (error) {
-    if (name === "unraid_restart_container") emitNervesEvent({
-      level: "error",
-      component: "senses",
-      event: "senses.telegram_approved_restart_error",
-      message: "approved Sanctuary restart execution failed",
-      meta: { ...(scenarioHandleDigest ? { scenarioHandleDigest } : {}), ...(approvalId ? { approvalId } : {}), reason: error instanceof Error ? error.message.slice(0, 240) : "unknown" },
+    emitNervesEvent({
+      level: "error", component: "senses", event: "senses.telegram_approved_tool_error",
+      message: "approved tool call failed",
+      meta: { ...bound, reason: error instanceof ApprovalExecutionFailedError ? error.message.slice(0, 240) : error instanceof Error ? error.name : "unknown" },
     })
     throw error
   }
@@ -633,13 +597,12 @@ export function createTelegramApprovalRuntime(options: {
               const current = await currentOptions(existing, "decision")
               if (!current || !definition) return { kind: "rejected_before_handler", text: "current approved tool authority is unavailable" }
               const approvedToolContext = invocationContext(current, definition, restartApproval)
+              const { verifyApproved } = definition
               const execute = () => executeApprovedTelegramTool(
                 name,
                 args,
                 (toolName, toolArgs) => executeTool(toolName, toolArgs as Record<string, string>, approvedToolContext, options.dependencies?.executeTool),
-                decisionScenarioDigest,
-                existing.approvalId,
-                effectBarrier,
+                { verifyApproved, scenarioHandleDigest: decisionScenarioDigest, approvalId: existing.approvalId, effectBarrier },
               )
               return decisionScenarioDigest
                 ? productRunAcceptanceApproved(

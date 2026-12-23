@@ -24,7 +24,7 @@ describe("shell and web tools' Ouro AX cards", () => {
 
   it("says shell asks for approval, in the words the approval prompt uses", () => {
     expect(shell("shell").ax?.effect).toBe("consequential")
-    const prompt = formatTelegramApprovalPrompt("shell", { command: "docker restart x" })
+    const prompt = formatTelegramApprovalPrompt("shell", { command: "docker restart x" }, shell("shell").ax?.confirm)
     expect(prompt).toBe('Approve shell with exact arguments {"command":"docker restart x"}?')
     expect(shell("shell").ax?.confirm).toBe("Approve shell with exact arguments <the call's arguments as JSON>?")
   })
