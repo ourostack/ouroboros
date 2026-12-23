@@ -3055,7 +3055,7 @@ export function parseOuroCommand(args: string[]): OuroCliCommand {
   }
 
   // `ouro backup --agent <name> list`: the subcommand comes next, whichever side of the name it is on.
-  if (["memory", "ax", "bundle", "backup", "friction", "db", "approvals"].includes(head) && second?.startsWith("--agent")) {
+  if (["memory", "ax", "bundle", "backup", "friction", "db", "approvals", "auth"].includes(head) && second?.startsWith("--agent")) {
     let next = 1
     while (args[next]?.startsWith("--agent")) next += args[next] === "--agent" ? 2 : 1
     const word = args[next]

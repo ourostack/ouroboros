@@ -248,7 +248,7 @@ const whyFlag = (token: string): boolean => /^--why(-file)?(=|$)/.test(token);
 /** The reason as its own word after `--why`, or null when the line has none there: a flag that comes next is the command's own. */
 const wordAfterWhy = (args: readonly string[], index: number): string | null => {
   const next = args[index + 1];
-  return args[index]!.includes("=") || next === undefined || next.startsWith("--") ? null : next;
+  return args[index]!.includes("=") || next === undefined || /^-\S/.test(next) ? null : next;
 };
 
 function givesReason(args: readonly string[]): boolean {

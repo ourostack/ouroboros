@@ -496,8 +496,16 @@ describe("execTool", () => {
     // A group followed by any word that isn't a flag names something under it, even after another flag.
     expect(shellRiskProfile({ command: "ouro auth --json switch" })).toMatchObject({ risk: "high" })
     // What the shell or another flag reads as one value may hold the words of a read, with the command that runs after it.
-    for (const line of ["--agent a\\ sessions restart", "--agent=a\\ sessions restart", "--agent 'a sessions' approvals decide --why x", "--agent a\u00a0sessions restart", "backup --bundle list"]) {
+    for (const line of ["--agent a\\ sessions restart", "--agent=a\\ sessions restart", "--agent 'a sessions' approvals decide --why x", "--agent a\u00a0sessions restart", "backup --bundle list", "approvals --agent {a,decide,--checkpoint,c}", "approvals --why ${Z-x${IFS}decide}"]) {
       expect(shellRiskProfile({ command: `ouro ${line}` }), line).toMatchObject({ risk: "high" })
+    }
+    // Wherever the agent's name sits, a read is parsed as the command its words name.
+    const { CLI_COMMANDS } = await import("../../heart/daemon/cli-manifest")
+    const { parseOuroCommand } = await import("../../heart/daemon/cli-parse")
+    const kindOf = (words: string[]) => { try { return parseOuroCommand(words).kind } catch { return "refused" } }
+    for (const words of CLI_COMMANDS.filter((command) => command.ax?.effect === "read").map((command) => command.name.split(" ")).filter((words) => words.length > 1)) {
+      const between = [words[0]!, "--agent", "slugger", ...words.slice(1)]
+      expect([kindOf([...words, "--agent", "slugger"]), "refused"], between.join(" ")).toContain(kindOf(between))
     }
     for (const line of ["--agent slugger sessions", "--agent=slugger sessions", "backup --agent slugger list"]) {
       expect(shellRiskProfile({ command: `ouro ${line}` }), line).toMatchObject({ risk: "low" })

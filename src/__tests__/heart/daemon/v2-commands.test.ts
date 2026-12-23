@@ -251,7 +251,7 @@ describe("commands ouro-v2 does", () => {
     await expect(run(...line)).rejects.toThrow("needs-why")
     await expect(run(...line, "--why", "Ari said no", "--dry-run")).rejects.toThrow(/preview.*nothing was sent/)
     // A flag after a bare --why is the command's own: losing --deny would approve.
-    for (const why of [["--why"], ["--why", "--deny"], ["--why", " "], ["--why="], ["--why", "Ari said no", "--why"]]) {
+    for (const why of [["--why"], ["--why", "--deny"], ["--why", "-deny"], ["--why", " "], ["--why="], ["--why", "Ari said no", "--why"]]) {
       await expect(run(...line.slice(0, -1), ...why)).rejects.toThrow("needs-why")
     }
     for (const missing of [line.slice(0, 2), line.slice(0, 4), [...line.slice(0, 2), "--digest=d"]]) {
