@@ -1,0 +1,321 @@
+//! A daemon started while its credential store can't be read, as after a restart before the vault
+//! opens: its turns wait, status says what for, and each is answered once the store opens.
+
+use ouro_arc::{ArcStore, ScheduledTask, TurnStatus};
+use ouro_core::policy::ApprovalAnswer;
+use ouro_core::redact::SecretRedactor;
+use ouro_core::{CancelToken, ModelExecutor, Trust};
+use ouro_daemon::credentials::{CredentialLookup, CredentialManager};
+use ouro_daemon::{
+    ControlConfig, ControlServer, Daemon, DaemonError, DaemonTurnRunner, MemoryKeychain,
+    TurnRequest, VaultSecretBackend,
+};
+use ouro_mind::LaneName;
+use ouro_sense_host::runner::TurnRunner;
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Longer than any check here should take; a wait this long means the test is broken.
+const PATIENCE: Duration = Duration::from_secs(60);
+const MESSAGE: &str = "mcp-v1:desk:1";
+const REMINDER: &str = "scheduled:rem-1:1000";
+
+/// A vault that refuses every read until it is opened.
+struct Vault {
+    open: AtomicBool,
+    credential: String,
+}
+
+impl VaultSecretBackend for Vault {
+    fn get_secret(&self, item: &str, field: &str) -> Result<Option<String>, String> {
+        if !self.open.load(Ordering::SeqCst) {
+            return Err("the vault is locked".into());
+        }
+        let ours = item == "providers/github-copilot" && field == "apiKey";
+        Ok(ours.then(|| self.credential.clone()))
+    }
+    fn set_secret(&self, _: &str, _: &str, _: &str) -> Result<(), String> {
+        Err("read only".into())
+    }
+    fn delete_secret(&self, _: &str, _: &str) -> Result<(), String> {
+        Err("read only".into())
+    }
+    fn backend_name(&self) -> &'static str {
+        "vaultwarden"
+    }
+}
+
+/// A provider on this machine that answers every request, and notes each path asked for.
+fn provider() -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let paths = Arc::clone(&asked);
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let mut client = BufReader::new(client.unwrap());
+            let (mut line, mut length) = (String::new(), 0);
+            client.read_line(&mut line).unwrap();
+            let path = line.split(' ').nth(1).unwrap_or_default().to_string();
+            while line.trim() != "" {
+                line.clear();
+                client.read_line(&mut line).unwrap();
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = n.trim().parse().unwrap();
+                }
+            }
+            client.read_exact(&mut vec![0; length]).unwrap();
+            let chunk = json!({"choices": [{"index": 0, "delta": {"content": "Here now."},
+                "finish_reason": "stop"}]});
+            let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+            paths.lock().unwrap().push(path);
+            let _ = write!(
+                client.get_mut(),
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    (url, asked)
+}
+
+fn until<T>(what: &str, look: impl Fn() -> Option<T>) -> T {
+    let give_up = Instant::now() + PATIENCE;
+    loop {
+        if let Some(found) = look() {
+            return found;
+        }
+        assert!(Instant::now() < give_up, "never: {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+struct World {
+    _dir: tempfile::TempDir,
+    store: ArcStore,
+    vault: Arc<Vault>,
+    asked: Arc<Mutex<Vec<String>>>,
+    daemon: Arc<Daemon>,
+    model: Arc<dyn ModelExecutor>,
+}
+
+/// A throwaway agent with a reminder and a habit due, whose vault is shut.
+fn world() -> World {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("throwaway.ouro");
+    std::fs::create_dir_all(root.join("psyche")).unwrap();
+    std::fs::write(root.join("psyche/SOUL.md"), "Helpful.").unwrap();
+    std::fs::write(root.join(".gitignore"), "state/\n").unwrap();
+    let lane = json!({"provider": "github-copilot", "model": "gemini-4-neon"});
+    let agent = json!({"name": "throwaway", "outward": lane, "inner": lane});
+    std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
+    std::fs::create_dir_all(root.join("habits")).unwrap();
+    std::fs::write(
+        root.join("habits/pulse.md"),
+        "---\ntitle: Pulse\ncadence: 30m\nstatus: active\nlastRun: 2026-12-10T08:00:00Z\n---\nLook around.\n",
+    )
+    .unwrap();
+    let store = ArcStore::open_bundle(&root).unwrap();
+    let reminder: ScheduledTask = serde_json::from_value(json!({
+        "id": "rem-1", "title": "Note it", "prompt": "note it",
+        "schedule": "1970-01-01T00:00:01Z", "next_run_ms": 1000, "last_run_ms": null,
+        "enabled": true, "one_shot": true, "status": "active",
+    }))
+    .unwrap();
+    store.create_scheduled_task(&reminder).unwrap();
+
+    let (url, asked) = provider();
+    let vault = Arc::new(Vault {
+        open: AtomicBool::new(false),
+        credential: json!({"token": "gho_throwaway_0123456789", "base_url": url}).to_string(),
+    });
+    let creds = CredentialManager::new("throwaway", Arc::new(SecretRedactor::new()))
+        .with_keychain(Arc::new(MemoryKeychain::new()))
+        .with_vault(Arc::clone(&vault) as Arc<dyn VaultSecretBackend>);
+    let daemon = Arc::new(
+        Daemon::open(&root)
+            .unwrap()
+            .with_credentials(Arc::new(creds)),
+    );
+    let model = daemon.deferred_lane_executor(LaneName::Outward, &CredentialLookup::default());
+    World {
+        _dir: dir,
+        store,
+        vault,
+        asked,
+        daemon,
+        model,
+    }
+}
+
+fn serve(w: &World) -> ControlServer {
+    let (daemon, model) = (Arc::clone(&w.daemon), Arc::clone(&w.model));
+    ControlServer::start(daemon, model, None, ControlConfig::default()).unwrap()
+}
+
+/// What `n` waiting turns wait for.
+fn waiting(daemon: &Daemon, n: u64) -> Value {
+    until("the turns wait", || {
+        let wait = daemon.status().unwrap()["credential_waits"].get(0)?.clone();
+        (wait["turns"] == n).then_some(wait)
+    })
+}
+
+/// The message used no attempt, and nothing claimed the reminder: another copy of the agent may
+/// run it, and it can still be paused or cancelled.
+fn unstarted(store: &ArcStore) {
+    let turn = store.turn_attempt(MESSAGE).unwrap().unwrap();
+    assert_eq!((turn.status, turn.attempts), (TurnStatus::Pending, 0));
+    assert_eq!(turn.last_error, None);
+    assert!(store.turn_attempt(REMINDER).unwrap().is_none());
+    let task = store.get_scheduled_task("rem-1").unwrap().unwrap();
+    assert_eq!(task.body.status, "active");
+}
+
+#[test]
+fn turns_wait_for_an_unreadable_credential_and_run_once_it_opens() {
+    let w = world();
+    let server = serve(&w);
+    let (store, asked, daemon) = (&w.store, &w.asked, &w.daemon);
+    let client = server.client();
+
+    std::thread::scope(|s| {
+        let reply = s.spawn(|| {
+            client.post_message(
+                "desk",
+                &json!({"message": "are you there?", "inbound_key": MESSAGE, "transport": "mcp"}),
+            )
+        });
+        let wait = waiting(daemon, 3);
+        assert_eq!(wait["provider"], "github-copilot");
+        assert_eq!(wait["why"], "the vault is locked");
+        unstarted(store);
+        assert!(asked.lock().unwrap().is_empty());
+
+        w.vault.open.store(true, Ordering::SeqCst);
+        let reply: Value = reply.join().unwrap().unwrap();
+        assert_eq!(reply["text"], "Here now.", "{reply}");
+        until("the reminder's turn ends", || {
+            let turn = store.turn_attempt(REMINDER).unwrap()?;
+            (turn.status == TurnStatus::Completed && turn.attempts == 1).then_some(())
+        });
+    });
+    until("the habit's turn ends", || {
+        let receipt = store.latest_habit_receipt("pulse").unwrap()?;
+        (receipt.outcome == "completed").then_some(())
+    });
+    let status = daemon.status().unwrap();
+    assert_eq!(status["credential_waits"], json!([]), "nothing waits now");
+}
+
+#[test]
+fn a_daemon_that_stops_while_turns_wait_leaves_them_unstarted_for_the_next() {
+    let w = world();
+    let mut server = serve(&w);
+    let client = server.client();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let _ = client.post_message(
+                "desk",
+                &json!({"message": "are you there?", "inbound_key": MESSAGE, "transport": "mcp"}),
+            );
+        });
+        waiting(&w.daemon, 3);
+        let asked_to_stop = Instant::now();
+        server.shutdown();
+        assert!(asked_to_stop.elapsed() < Duration::from_secs(3));
+    });
+    unstarted(&w.store);
+}
+
+#[test]
+fn a_chat_turn_waits_too() {
+    let w = world();
+    let runner = DaemonTurnRunner::new(
+        Arc::clone(&w.daemon),
+        Arc::clone(&w.model),
+        LaneName::Outward,
+    );
+    std::thread::scope(|s| {
+        let ready = s.spawn(|| runner.wait_ready());
+        waiting(&w.daemon, 1);
+        assert!(!ready.is_finished());
+        w.vault.open.store(true, Ordering::SeqCst);
+        assert!(ready.join().unwrap());
+    });
+}
+
+/// Answering it at once would run the tool and then fail, with the answer used up.
+#[test]
+fn an_answered_approval_waits_before_its_tool_runs() {
+    let w = world();
+    let answer = ApprovalAnswer {
+        checkpoint_id: "cp-1".into(),
+        digest: "d".into(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    let req = TurnRequest::new("desk", "");
+    std::thread::scope(|s| {
+        let model = Arc::clone(&w.model);
+        let resumed = s.spawn(|| {
+            w.daemon
+                .resume_with_cancel_arc(&req, &answer, model, CancelToken::new())
+        });
+        waiting(&w.daemon, 1);
+        assert!(!resumed.is_finished());
+        w.vault.open.store(true, Ordering::SeqCst);
+        let ended = resumed.join().unwrap().unwrap_err();
+        assert!(
+            matches!(ended, DaemonError::NoPendingApproval(_)),
+            "{ended}"
+        );
+    });
+}
+
+#[test]
+fn a_waiting_message_can_be_cancelled() {
+    let w = world();
+    let server = serve(&w);
+    let client = server.client();
+    std::thread::scope(|s| {
+        let reply = s.spawn(|| {
+            client.post_message(
+                "desk",
+                &json!({"message": "are you there?", "inbound_key": MESSAGE, "transport": "mcp"}),
+            )
+        });
+        waiting(&w.daemon, 3);
+        client.cancel_turn("desk").unwrap();
+        let _ = reply.join().unwrap();
+    });
+    assert!(!w.vault.open.load(Ordering::SeqCst));
+    assert!(w.asked.lock().unwrap().is_empty(), "no model was asked");
+    waiting(&w.daemon, 2);
+}
+
+/// How an editor closes an approval it cancelled: only the answer is recorded, so no model is
+/// needed.
+#[test]
+fn a_cancelled_decline_does_not_wait() {
+    let w = world();
+    let declined = ApprovalAnswer {
+        checkpoint_id: "cp-1".into(),
+        digest: "d".into(),
+        approved: false,
+        actor_trust: Trust::Family,
+    };
+    let cancelled = CancelToken::new();
+    cancelled.cancel();
+    let (done, ended) = std::sync::mpsc::channel();
+    let (daemon, model) = (Arc::clone(&w.daemon), Arc::clone(&w.model));
+    std::thread::spawn(move || {
+        let req = TurnRequest::new("desk", "");
+        let _ = done.send(daemon.resume_with_cancel_arc(&req, &declined, model, cancelled));
+    });
+    assert!(ended.recv_timeout(PATIENCE).is_ok(), "it waited");
+}

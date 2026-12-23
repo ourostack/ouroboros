@@ -602,7 +602,24 @@ impl ModelError {
 
 pub type ModelStream = Box<dyn Iterator<Item = Result<ModelEvent, ModelError>> + Send>;
 
+/// Why a model can't be asked yet: its provider's credential can't be read, though it may be soon.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotYet {
+    pub provider: String,
+    pub why: String,
+}
+
 pub trait ModelExecutor: Send + Sync {
+    /// Set while the model can't be asked yet. A turn that hasn't started waits for it.
+    fn not_yet(&self) -> Option<NotYet> {
+        None
+    }
+
+    /// Whether the turn this model serves has been stopped, so it has nothing to wait for.
+    fn stopped(&self) -> bool {
+        false
+    }
+
     /// The provider's reported expiry for a cached token. Never sign in, open a vault or
     /// refresh a session to answer this.
     fn cached_token_expiry_ms(&self) -> Option<u64> {

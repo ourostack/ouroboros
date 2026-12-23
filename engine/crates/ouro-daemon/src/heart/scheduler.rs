@@ -22,6 +22,7 @@
 
 use crate::LaneExecutorRegistry;
 use crate::control_api::EventBus;
+use crate::credentials::CredentialWait;
 use crate::heart::schedule_tools::{HabitRunOutcome, HabitRunner};
 use crate::recent_exchange::recent_exchange;
 use crate::{
@@ -540,6 +541,9 @@ pub fn run_habit_now_on_daemon(
     })
 }
 
+const TASKS: usize = 0;
+const HABITS: usize = 1;
+
 /// Starts a claimed task's turn beside the loop that claimed it, given the pass's time.
 type StartRun<'a> = &'a dyn Fn(&ArcStore, &ClaimedScheduledTask, u64) -> std::io::Result<()>;
 
@@ -552,6 +556,8 @@ pub struct BackgroundScheduler {
     config: SchedulerConfig,
     events: Option<Arc<EventBus>>,
     reconciled: AtomicBool,
+    /// The due tasks and the due habits that wait for a credential.
+    waiting: [Mutex<Option<CredentialWait>>; 2],
     /// When the last `state/` sweep ran ([`crate::heart::upkeep`]), in ms; 0 before the first.
     swept_at_ms: AtomicU64,
 }
@@ -580,6 +586,7 @@ impl BackgroundScheduler {
             config,
             events: None,
             reconciled: AtomicBool::new(false),
+            waiting: Default::default(),
             swept_at_ms: AtomicU64::new(0),
         }
     }
@@ -633,6 +640,8 @@ impl BackgroundScheduler {
         };
         if let Some(arc) = self.ready(now_ms, &mut report) {
             self.run_tasks(&arc, now_ms, start, &mut report);
+        } else {
+            self.waits(TASKS, None);
         }
         report
     }
@@ -641,9 +650,27 @@ impl BackgroundScheduler {
     fn tick_habits(&self, report: &mut TickReport) {
         self.daemon.refresh_bundle();
         let now_ms = self.daemon.clock().now_ms();
+        let mut waiting = None;
         if let Some(arc) = self.ready(now_ms, report) {
-            self.run_habits(&arc, now_ms, report);
+            waiting = self.run_habits(&arc, now_ms, report);
         }
+        self.waits(HABITS, waiting);
+    }
+
+    /// Keeps what the due tasks or habits wait for until the next look, for `doctor`.
+    fn waits(&self, which: usize, waiting: Option<CredentialWait>) {
+        *self.waiting[which]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = waiting;
+    }
+
+    /// Set while `due` runs can't start because their model can't be asked yet. They stay due,
+    /// unclaimed, so they can be paused or cancelled, and another copy of the agent can run them.
+    fn held_up(&self, due: usize, now_ms: u64) -> Option<CredentialWait> {
+        let lane = scheduler_lane(&self.daemon);
+        let model = self.lanes.executor(lane);
+        let unread = (due > 0).then(|| self.daemon.not_yet(lane, model.as_ref()))??;
+        Some(self.daemon.credentials.wait_for(unread, due, now_ms))
     }
 
     /// At most once an hour, deletes week-old shell overflow logs and cuts oversized log files
@@ -794,6 +821,19 @@ impl BackgroundScheduler {
                 Err(e) => report.errors.push(e.to_string()),
             }
             self.undo_quiet_hours(arc, now_ms, report);
+        }
+
+        let due = arc.list_scheduled_tasks().map_or(0, |tasks| {
+            let due = |t: &&ScheduledTask| {
+                t.enabled && t.status == "active" && t.next_run_ms.is_some_and(|at| at <= now_ms)
+            };
+            tasks.iter().filter(due).count()
+        });
+        let waiting = self.held_up(due, now_ms);
+        let held_up = waiting.is_some();
+        self.waits(TASKS, waiting);
+        if held_up {
+            return;
         }
 
         // Every copy of the agent has its tasks: one of them runs each.
@@ -1204,8 +1244,14 @@ impl BackgroundScheduler {
         true
     }
 
-    /// Runs the due habits.
-    fn run_habits(&self, arc: &ArcStore, now_ms: u64, report: &mut TickReport) {
+    /// Runs the due habits. Set when they wait for a credential instead ([`Self::held_up`]).
+    fn run_habits(
+        &self,
+        arc: &ArcStore,
+        now_ms: u64,
+        report: &mut TickReport,
+    ) -> Option<CredentialWait> {
+        let (mut waiting, mut held) = (None, 0);
         // Every copy of the agent has the same habits: one of them runs each.
         let copies = self.daemon.copies();
         let max_runs = self.config.max_runs_per_tick.max(1);
@@ -1214,7 +1260,7 @@ impl BackgroundScheduler {
             Ok(list) => list,
             Err(e) => {
                 report.errors.push(e.to_string());
-                return;
+                return None;
             }
         };
 
@@ -1224,7 +1270,7 @@ impl BackgroundScheduler {
             }
             if self.daemon.is_paused() {
                 report.skipped_paused = true;
-                return;
+                return None;
             }
             let due = arc.habit_due(&rec, now_ms);
             if due.invalid_cadence {
@@ -1237,6 +1283,11 @@ impl BackgroundScheduler {
             let Some(due_ms) = due.next_ms.filter(|at| *at <= now_ms) else {
                 continue;
             };
+            if let Some(wait) = self.held_up(held + 1, now_ms) {
+                held += 1;
+                waiting = Some(wait);
+                continue;
+            }
             let trust = match resolve_habit_trust(&rec.body) {
                 Ok(trust) => trust,
                 Err(reason) => {
@@ -1346,12 +1397,13 @@ impl BackgroundScheduler {
                             report
                                 .errors
                                 .push(self.daemon.redactor().redact(&e.to_string()));
-                            return;
+                            return None;
                         }
                     }
                 }
             }
         }
+        waiting
     }
 
     /// Runs one habit turn in `habit:<habit_id>` and records its receipt. `None` when the

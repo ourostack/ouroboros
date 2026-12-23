@@ -1,10 +1,10 @@
 use crate::common::*;
 use ouro_arc::{SideEffectStatus, TurnStatus};
-use ouro_core::exec::{ModelError, Trust};
+use ouro_core::exec::{CancelToken, ModelError, Trust};
 use ouro_mind::testing::{RecordingTools, ScriptedModel};
 use ouro_sense_host::config::{SenseBinding, TransportBinding};
 use ouro_sense_host::runner::{
-    ApprovalDecision, ApprovalPrompt, CoreTurnRunner, ReplyTo, TurnReply,
+    ApprovalDecision, ApprovalPrompt, CoreTurnRunner, ReplyTo, TurnReply, TurnRequest, TurnRunner,
 };
 use ouro_sense_sdk::*;
 use serde_json::json;
@@ -2248,5 +2248,62 @@ fn an_approval_typed_with_a_file_never_waits_for_a_burst() {
     client.send_inbound(&yes).unwrap();
     assert!(rig.host.wait_idle(T));
     assert!(!rec.texts().is_empty());
+    client.shutdown();
+}
+
+/// A runner that stops before its model can be asked.
+struct NeverReady;
+
+impl TurnRunner for NeverReady {
+    fn wait_ready(&self) -> bool {
+        false
+    }
+    fn run(&self, _: &TurnRequest, _: &mut dyn FnMut(&str)) -> TurnReply {
+        panic!("a turn that isn't ready must not run")
+    }
+    fn resume(&self, _: &str, _: &ApprovalDecision, _: &CancelToken) -> TurnReply {
+        panic!("a turn that isn't ready must not run")
+    }
+}
+
+/// However many restarts it waits through, a message uses none of its attempts until it starts.
+#[test]
+fn a_message_that_waits_through_restarts_is_answered_on_its_first_attempt() {
+    let mut rig = rig_with(Arc::new(NeverReady), |_| {});
+    let (client, _) = connected(&rig, text_caps());
+    client.send_inbound(&dm("k1", "hello")).unwrap();
+    for _ in 0..4 {
+        assert!(rig.host.wait_idle(T));
+        let turn = rig.store.turn_attempt("chat:chat-dm:k1").unwrap().unwrap();
+        assert_eq!((turn.status, turn.attempts), (TurnStatus::Pending, 0));
+        assert_eq!(turn.last_error, None);
+        rig = reopen(rig, Arc::new(NeverReady));
+        let _ = connected(&rig, text_caps());
+    }
+    client.shutdown();
+
+    // A pause needs no model, so it doesn't wait for one.
+    let (client, _) = connected(&rig, text_caps());
+    let pause = inbound("chat-dm", "c2", "alice-ext", "k2", "/pause");
+    client.send_inbound(&pause).unwrap();
+    wait_for("the pause", || {
+        let turn = rig.store.turn_attempt("chat:chat-dm:k2").unwrap();
+        turn.is_some_and(|t| t.status == TurnStatus::Completed)
+    });
+    let resume = inbound("chat-dm", "c2", "alice-ext", "k3", "/resume");
+    client.send_inbound(&resume).unwrap();
+    wait_for("the resume", || {
+        let turn = rig.store.turn_attempt("chat:chat-dm:k3").unwrap();
+        turn.is_some_and(|t| t.status == TurnStatus::Completed)
+    });
+    client.shutdown();
+
+    let rig = reopen(rig, echo_runner());
+    let (client, _) = connected(&rig, text_caps());
+    let key = "chat:chat-dm:k1";
+    wait_for("the answer", || {
+        rig.store.turn_attempt(key).unwrap().unwrap().status == TurnStatus::Completed
+    });
+    assert_eq!(rig.store.turn_attempt(key).unwrap().unwrap().attempts, 1);
     client.shutdown();
 }

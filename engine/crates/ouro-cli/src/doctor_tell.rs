@@ -167,6 +167,11 @@ fn send(target: &str, members: &[Member], home: &Path, text: &str) -> Result<(),
     let root = m.local_root(Some(home));
     let (_, client) =
         crate::live_client_for(&root).ok_or_else(|| format!("{target}'s daemon isn't running"))?;
+    // The message would wait too, and each run would leave another. The next run after tells it.
+    let waits = client.status()?["credential_waits"].take();
+    if waits.as_array().is_some_and(|w| !w.is_empty()) {
+        return Err(format!("{target} can't read its credential yet"));
+    }
     client
         .post_message(
             "mcp:local:doctor",

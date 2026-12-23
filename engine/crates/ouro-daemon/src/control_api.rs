@@ -19,7 +19,7 @@ use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::turn::TurnError;
 use ouro_core::{
     CancelToken, ContentBlock, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream,
-    OsRng, Trust, random_hex,
+    NotYet, OsRng, Trust, random_hex,
 };
 use ouro_mind::LaneName;
 use ouro_sense_host::host::Host;
@@ -234,6 +234,7 @@ impl ServerState {
         self.stop.store(true, Ordering::SeqCst);
         #[cfg(windows)]
         self.daemon.foreground_exits.shutdown();
+        self.daemon.stopping.cancel();
         if let Some(sched) = self
             .scheduler
             .lock()
@@ -1937,6 +1938,14 @@ struct TurnModel {
 }
 
 impl ModelExecutor for TurnModel {
+    fn not_yet(&self) -> Option<NotYet> {
+        self.inner.not_yet()
+    }
+
+    fn stopped(&self) -> bool {
+        self.turn.stopped()
+    }
+
     fn complete(
         &self,
         request: &ModelRequest,

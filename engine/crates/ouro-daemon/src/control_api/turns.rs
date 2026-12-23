@@ -351,6 +351,10 @@ impl TurnHandle {
         true
     }
 
+    pub(super) fn stopped(&self) -> bool {
+        lock(&self.0.state).stopped.is_some()
+    }
+
     pub(super) fn asked_for(&self, tool: &str) {
         lock(&self.0.state).tool = Some(tool.to_string());
     }

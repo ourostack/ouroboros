@@ -173,6 +173,10 @@ impl TurnRunner for DaemonTurnRunner {
         true
     }
 
+    fn wait_ready(&self) -> bool {
+        self.daemon.wait_for_model(self.lane, self.model.as_ref())
+    }
+
     fn run(&self, req: &SenseTurnRequest, on_delta: &mut dyn FnMut(&str)) -> TurnReply {
         self.run_inbound(req, &format!("sense:{}", random_hex(&OsRng, 12)), on_delta)
     }

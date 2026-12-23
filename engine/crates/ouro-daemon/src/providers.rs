@@ -8,7 +8,9 @@ use crate::credentials::{CredentialError, CredentialLookup, CredentialManager};
 use crate::synthetic::{SYNTHETIC_PROVIDER, SyntheticModel};
 use crate::{DaemonError, Result};
 use ouro_core::telemetry::{Level, NullSink, TelemetryEvent, TelemetrySink};
-use ouro_core::{CancelToken, Clock, ModelError, ModelExecutor, ModelRequest, ModelStream, OsRng};
+use ouro_core::{
+    CancelToken, Clock, ModelError, ModelExecutor, ModelRequest, ModelStream, NotYet, OsRng,
+};
 use ouro_mind::{AgentConfig, Diagnostic, LaneName, RepairActor, Severity};
 use ouro_providers::{
     AnthropicConfig, BuildContext, CopilotConfig, FailoverChain, FailoverEntry, HttpTransport,
@@ -18,6 +20,7 @@ use ouro_providers::{
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FallbackTarget {
@@ -101,9 +104,10 @@ fn build_one(
     let resolved = creds
         .resolve(provider, lookup)
         .map_err(|error| match error {
-            CredentialError::Backend { backend, .. } => DaemonError::CredentialUnreadable {
+            CredentialError::Backend { backend, detail } => DaemonError::CredentialUnreadable {
                 provider: provider.into(),
                 backend,
+                why: detail,
             },
             _ => DaemonError::CredentialRequired {
                 provider: provider.into(),
@@ -303,9 +307,14 @@ pub fn lanes_share_executor(agent: &AgentConfig) -> bool {
         && parse_lane_fallbacks(agent, LaneName::Inner).is_empty()
 }
 
+// 5 s: harness-small-fixes lane 2026-12-23, short beside the 2 min a vault took to open after a
+// restart that day; guess, and the vault itself is read at most every 30 s.
+pub(crate) const LOOK_AGAIN: Duration = Duration::from_secs(5);
+
 /// An executor built from `agent.json` and stored credentials on its first request, then cached.
-/// A build that fails answers that request with the reason
-/// (`lane_executor_unavailable`) and is tried again on the next one.
+/// A build that fails answers that request with the reason (`lane_executor_unavailable`) and is
+/// tried again on the next one. While the credential store can't be read, as after a restart
+/// before the vault opens, [`ModelExecutor::not_yet`] says so and turns wait to start.
 pub struct DeferredLaneExecutor {
     lane: LaneName,
     agent: AgentConfig,
@@ -313,7 +322,14 @@ pub struct DeferredLaneExecutor {
     lookup: CredentialLookup,
     clock: Arc<dyn Clock>,
     sink: Arc<dyn TelemetrySink>,
-    built: Mutex<Option<Arc<dyn ModelExecutor>>>,
+    built: Mutex<Built>,
+}
+
+#[derive(Default)]
+struct Built {
+    executor: Option<Arc<dyn ModelExecutor>>,
+    /// When the credential store last couldn't be read, so waiting turns share one look.
+    unread: Option<(Instant, &'static str, String)>,
 }
 
 impl DeferredLaneExecutor {
@@ -331,7 +347,7 @@ impl DeferredLaneExecutor {
             lookup: CredentialLookup::default(),
             clock,
             sink,
-            built: Mutex::new(None),
+            built: Mutex::default(),
         }
     }
 
@@ -343,14 +359,28 @@ impl DeferredLaneExecutor {
         self
     }
 
-    fn executor(&self) -> std::result::Result<Arc<dyn ModelExecutor>, ModelError> {
+    fn provider(&self) -> String {
+        let provider = &self.agent.lane(self.lane).provider;
+        provider.clone().unwrap_or_default()
+    }
+
+    fn executor(&self) -> Result<Arc<dyn ModelExecutor>> {
         let mut built = self.built.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(exec) = built.as_ref() {
+        if let Some(exec) = &built.executor {
             return Ok(Arc::clone(exec));
+        }
+        if let Some((at, backend, why)) = &built.unread
+            && at.elapsed() < LOOK_AGAIN
+        {
+            return Err(DaemonError::CredentialUnreadable {
+                provider: self.provider(),
+                backend,
+                why: why.clone(),
+            });
         }
         let transport: Arc<dyn HttpTransport> =
             Arc::new(UreqTransport::new(&TransportConfig::default()));
-        match build_lane_executor(
+        let made = build_lane_executor(
             &self.agent,
             self.lane,
             &self.creds,
@@ -358,34 +388,50 @@ impl DeferredLaneExecutor {
             transport,
             Arc::clone(&self.clock),
             Arc::clone(&self.sink),
-        ) {
-            Ok(exec) => {
-                *built = Some(Arc::clone(&exec));
-                Ok(exec)
-            }
+        );
+        let was_unread = built.unread.take().is_some();
+        match &made {
+            Ok(exec) => built.executor = Some(Arc::clone(exec)),
             Err(error) => {
-                self.sink.emit(
-                    TelemetryEvent::new(
-                        "daemon",
-                        "lane_executor_unavailable",
-                        Level::Warn,
-                        self.clock.now_ms(),
-                    )
-                    .attr("lane", self.lane.as_str())
-                    .attr("error", error.to_string()),
-                );
-                Err(ModelError::Invalid(format!(
-                    "lane `{}` cannot run: {error}",
-                    self.lane.as_str()
-                )))
+                if let DaemonError::CredentialUnreadable { backend, why, .. } = error {
+                    built.unread = Some((Instant::now(), backend, why.clone()));
+                    // A wait is told once.
+                    if !was_unread {
+                        self.unavailable(error);
+                    }
+                }
             }
         }
+        made
+    }
+
+    fn unavailable(&self, error: &DaemonError) {
+        self.sink.emit(
+            TelemetryEvent::new(
+                "daemon",
+                "lane_executor_unavailable",
+                Level::Warn,
+                self.clock.now_ms(),
+            )
+            .attr("lane", self.lane.as_str())
+            .attr("error", error.to_string()),
+        );
     }
 }
 
 impl ModelExecutor for DeferredLaneExecutor {
+    fn not_yet(&self) -> Option<NotYet> {
+        match self.executor() {
+            Err(DaemonError::CredentialUnreadable { provider, why, .. }) => {
+                Some(NotYet { provider, why })
+            }
+            _ => None,
+        }
+    }
+
     fn cached_token_expiry_ms(&self) -> Option<u64> {
-        self.built.lock().ok()?.as_ref()?.cached_token_expiry_ms()
+        let built = self.built.lock().ok()?;
+        built.executor.as_ref()?.cached_token_expiry_ms()
     }
 
     fn complete(
@@ -393,7 +439,13 @@ impl ModelExecutor for DeferredLaneExecutor {
         request: &ModelRequest,
         cancel: &CancelToken,
     ) -> std::result::Result<ModelStream, ModelError> {
-        self.executor()?.complete(request, cancel)
+        let executor = self.executor().map_err(|error| {
+            if !matches!(error, DaemonError::CredentialUnreadable { .. }) {
+                self.unavailable(&error);
+            }
+            ModelError::Invalid(format!("lane `{}` cannot run: {error}", self.lane.as_str()))
+        })?;
+        executor.complete(request, cancel)
     }
 }
 

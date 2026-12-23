@@ -5,17 +5,19 @@
 //! is held in zeroized process memory and registered with [`SecretRedactor`] so it cannot leak
 //! into logs, telemetry, errors, or HTTP responses.
 
+use ouro_core::NotYet;
 pub use ouro_core::ouro_cli::{no_node, output_by};
 #[cfg(unix)]
 use ouro_core::ouro_cli::{output_fed_until, refusal, said_code, vault_cli};
 use ouro_core::redact::SecretRedactor;
 use serde::Serialize;
-use std::collections::HashMap;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 #[cfg(unix)]
 use std::path::Path;
 use std::process::Command;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Instant;
 use zeroize::Zeroizing;
 
@@ -704,6 +706,33 @@ pub struct CredentialManager {
     provider_vault_save: Option<Arc<ProviderVaultSaver>>,
     keychain: Arc<dyn KeychainBackend>,
     redactor: Arc<SecretRedactor>,
+    /// The turns waiting to read each provider's credential.
+    waits: Mutex<BTreeMap<String, Waiting>>,
+}
+
+struct Waiting {
+    since_ms: u64,
+    turns: usize,
+    why: String,
+}
+
+/// Turns' wait for a credential, over when dropped.
+pub(crate) struct CredentialWait {
+    creds: Arc<CredentialManager>,
+    provider: String,
+    turns: usize,
+}
+
+impl Drop for CredentialWait {
+    fn drop(&mut self) {
+        let mut waits = self.creds.waits();
+        if let Some(waiting) = waits.get_mut(&self.provider) {
+            waiting.turns -= self.turns;
+            if waiting.turns == 0 {
+                waits.remove(&self.provider);
+            }
+        }
+    }
 }
 
 type ProviderVaultReader = dyn Fn() -> Result<Option<Zeroizing<String>>, String> + Send + Sync;
@@ -1011,7 +1040,49 @@ impl CredentialManager {
             provider_vault_save: None,
             keychain: Arc::new(OsKeychain),
             redactor,
+            waits: Mutex::default(),
         }
+    }
+
+    fn waits(&self) -> MutexGuard<'_, BTreeMap<String, Waiting>> {
+        self.waits.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Notes that `turns` wait for a credential, until the answer drops.
+    pub(crate) fn wait_for(
+        self: &Arc<Self>,
+        unread: NotYet,
+        turns: usize,
+        now_ms: u64,
+    ) -> CredentialWait {
+        let mut waits = self.waits();
+        let waiting = waits.entry(unread.provider.clone()).or_insert(Waiting {
+            since_ms: now_ms,
+            turns: 0,
+            why: String::new(),
+        });
+        waiting.turns += turns;
+        waiting.why = self.redactor.redact(&unread.why);
+        CredentialWait {
+            creds: Arc::clone(self),
+            provider: unread.provider,
+            turns,
+        }
+    }
+
+    /// The credentials turns wait for, as `GET /v1/status` shows them.
+    pub(crate) fn credential_waits(&self, now_ms: u64) -> Vec<Value> {
+        self.waits()
+            .iter()
+            .map(|(provider, waiting)| {
+                json!({
+                    "provider": provider,
+                    "turns": waiting.turns,
+                    "waiting_ms": now_ms.saturating_sub(waiting.since_ms),
+                    "why": waiting.why,
+                })
+            })
+            .collect()
     }
 
     pub fn with_vault(mut self, vault: Arc<dyn VaultSecretBackend>) -> Self {

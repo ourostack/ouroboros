@@ -179,6 +179,13 @@ impl Job {
         relay::is_relay(&self.params.transport_meta)
     }
 
+    /// Whether it only asks the host for something, such as a pause, which needs no model.
+    fn is_control(&self) -> bool {
+        let one = self.params.content_blocks.as_slice();
+        matches!(one, [ContentBlock::Text { text }] if control::classify(text).is_some())
+            && self.params.attachments.is_empty()
+    }
+
     /// Whether the running turn can take it now: it steers, and its files are read.
     fn ready(&self) -> bool {
         self.steer.is_some() && self.files.iter().all(|file| file.get().is_some())
@@ -1795,6 +1802,9 @@ impl Host {
             {
                 return false;
             }
+            if !job.is_control() && !runner.wait_ready() {
+                return false;
+            }
             // The sense can disconnect while this conversation waits. Its next
             // connection owns recovery; do not spend an attempt on the absent link.
             let Some(link) = lock(&self.inner.links)
@@ -1810,6 +1820,10 @@ impl Host {
         // Whatever took the turn up (a fresh message, a reconnect or a replay), it no longer
         // waits; a failed attempt books the next replay.
         self.inner.replays.remove(&job.key);
+        #[cfg(not(windows))]
+        if !job.is_control() && !self.inner.runner.wait_ready() {
+            return false;
+        }
         let attempt = match self.inner.store.begin_turn(&job.key, max, self.now()) {
             Ok(TurnStart::Started { attempt }) => attempt,
             Ok(TurnStart::Exhausted { attempts }) => {
