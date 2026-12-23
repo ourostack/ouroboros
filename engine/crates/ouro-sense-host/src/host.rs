@@ -1623,10 +1623,12 @@ impl Host {
             let outcome = ouro_core::panics::catch(|| self.process(&job, ck));
             let settled = outcome.unwrap_or_else(|said| {
                 let why = format!("turn worker panicked: {said}");
-                let _ = self
-                    .inner
-                    .store
-                    .fail_turn(&key, &why, self.inner.config.max_turn_attempts);
+                let store = &self.inner.store;
+                let max = self.inner.config.max_turn_attempts;
+                if matches!(store.fail_turn(&key, &why, max), Ok(TurnStatus::Pending)) {
+                    let tried = store.turn_attempt(&key).ok().flatten();
+                    self.book_replay(&job, tried.map_or(1, |turn| turn.attempts));
+                }
                 self.alert("turn_panic", &key, &why);
                 false
             });

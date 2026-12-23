@@ -6070,42 +6070,88 @@ mod approval_durability_tests {
         }));
     }
 
-    #[test]
-    fn an_approved_turn_that_panics_fails_and_leaves_its_session_free() {
-        struct Panics;
-        impl ModelExecutor for Panics {
+    /// Approves a `deploy`, has that turn panic, and answers the replay the sense then makes.
+    /// Returns how the replay settled the approval, and how often the tool ran.
+    fn replay_after_a_panic(tool_panics: bool) -> (Option<ApprovalDisposition>, usize) {
+        struct Panics(DeployOnceTool, bool);
+        impl ToolExecutor for Panics {
+            fn descriptors(&self) -> Vec<ToolDescriptor> {
+                self.0.descriptors()
+            }
+            fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+                let ran = self.0.execute(call, ctx);
+                assert!(!self.1, "it blew up");
+                ran
+            }
+        }
+        struct Model(SuspendThenOutageModel, AtomicBool);
+        impl ModelExecutor for Model {
             fn complete(
                 &self,
-                _: &ModelRequest,
-                _: &CancelToken,
+                req: &ModelRequest,
+                cancel: &CancelToken,
             ) -> std::result::Result<ModelStream, ModelError> {
-                panic!("the model blew up")
+                assert!(!self.1.swap(false, Ordering::SeqCst), "it blew up");
+                self.0.complete(req, cancel)
             }
         }
         let dir = tempfile::tempdir().unwrap();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let tool = Panics(DeployOnceTool(runs.clone()), tool_panics);
         let daemon = Daemon::open(make_test_bundle(dir.path()))
             .unwrap()
-            .with_tools(Box::new(DeployOnceTool(Arc::default())));
-        let model = SuspendThenOutageModel {
+            .with_tools(Box::new(tool));
+        let daemon = Arc::new(daemon);
+        let calm = SuspendThenOutageModel {
             outage: AtomicBool::new(false),
         };
+        let model = Arc::new(Model(calm, AtomicBool::new(false)));
         let mut req = TurnRequest::new("sess-panic", "ship v9");
         req.trust = Trust::Family;
         let asked = daemon
-            .run_turn_unjournaled_arc(&req, Arc::new(model), CancelToken::new())
+            .run_turn_unjournaled_arc(&req, model.clone(), CancelToken::new())
             .unwrap();
         let approval = asked.approval.expect("approval payload");
-        let answer = ApprovalAnswer {
+        let decision = ouro_sense_host::runner::ApprovalDecision {
             checkpoint_id: approval["checkpoint_id"].as_str().unwrap().into(),
             digest: approval["digest"].as_str().unwrap().into(),
             approved: true,
             actor_trust: Trust::Family,
+            reply_to: None,
         };
-        let failed = daemon
-            .resume_with_cancel_arc(&req, &answer, Arc::new(Panics), CancelToken::new())
-            .unwrap_err();
-        assert!(failed.to_string().contains("the model blew up"), "{failed}");
+        let lane = LaneName::Outward;
+        let runner = DaemonTurnRunner::new(daemon.clone(), model.clone(), lane);
+        let resume = || {
+            use ouro_sense_host::runner::TurnRunner;
+            runner.resume_with_disposition("sess-panic", &decision, &CancelToken::new())
+        };
+        model.1.store(!tool_panics, Ordering::SeqCst);
+        let ouro_sense_host::runner::TurnReply::Failed {
+            retryable, detail, ..
+        } = resume().reply
+        else {
+            panic!("the turn panicked");
+        };
+        assert!(retryable && detail.contains("it blew up"), "{detail}");
         assert!(!daemon.is_session_busy("sess-panic"));
+
+        let replayed = resume();
+        assert!(replayed.checkpoint_retired);
+        let arc = daemon.arc_store().unwrap();
+        assert!(arc.get(&decision.checkpoint_id).unwrap().is_none());
+        (replayed.disposition, runs.load(Ordering::SeqCst))
+    }
+
+    #[test]
+    fn a_turn_that_panics_after_its_approved_tool_ran_is_replayed_without_running_it_again() {
+        let executed = (Some(ApprovalDisposition::Executed), 1);
+        assert_eq!(replay_after_a_panic(false), executed);
+    }
+
+    #[test]
+    fn an_approved_tool_that_panics_is_not_run_again_and_its_outcome_is_unknown() {
+        let unknown = (Some(ApprovalDisposition::InterruptedUnknown), 1);
+        assert_eq!(replay_after_a_panic(true), unknown);
     }
 
     #[test]
