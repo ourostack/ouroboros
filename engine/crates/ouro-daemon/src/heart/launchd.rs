@@ -51,7 +51,13 @@ pub fn runs_this_agent(args: &[String], bundle: &Path) -> bool {
         .iter()
         .position(|a| a == "--bundle")
         .and_then(|i| args.get(i + 1));
-    is_v2 && bundle_arg.is_none_or(|b| Path::new(b.trim_end_matches('/')) == bundle)
+    is_v2 && bundle_arg.is_none_or(|b| same_folder(Path::new(b.trim_end_matches('/')), bundle))
+}
+
+/// Whether both paths name one folder, through symlinks too.
+fn same_folder(a: &Path, b: &Path) -> bool {
+    let real = |path: &Path| std::fs::canonicalize(path).ok();
+    a == b || real(a).is_some_and(|a| Some(a) == real(b))
 }
 
 /// Runs a program and answers its output, or why it failed.
@@ -94,6 +100,10 @@ impl Service {
 
     pub fn target(&self) -> String {
         format!("{}/{}", self.domain, self.label)
+    }
+
+    pub fn loaded(&self, run: Runner<'_>) -> bool {
+        run("launchctl", &["print", &self.target()]).is_ok()
     }
 
     /// Whether launchd would load this job again once it is booted out.
@@ -159,6 +169,12 @@ impl Service {
 /// The loaded LaunchAgents that run a `sense-<id>` for the bundle at `bundle`, by id: the program
 /// is `sense-<id>` and its `--sense-socket` is the bundle's.
 pub fn senses(run: Runner<'_>, agents_dir: &Path, bundle: &Path) -> Vec<(String, Service)> {
+    let all = defined_senses(run, agents_dir, bundle).into_iter();
+    all.filter(|(_, service)| service.loaded(run)).collect()
+}
+
+/// [`senses`], loaded or not.
+fn defined_senses(run: Runner<'_>, agents_dir: &Path, bundle: &Path) -> Vec<(String, Service)> {
     let socket = bundle.join("state/sense.sock");
     let sense = |plist: PathBuf| {
         let args = ["-convert", "json", "-o", "-", &plist.to_string_lossy()];
@@ -174,7 +190,6 @@ pub fn senses(run: Runner<'_>, agents_dir: &Path, bundle: &Path) -> Vec<(String,
             .as_str()?
             .to_string();
         let service = Service::new(run, &label, plist).ok()?;
-        run("launchctl", &["print", &service.target()]).ok()?;
         Some((id.to_string(), service))
     };
     let files = std::fs::read_dir(agents_dir)
@@ -195,7 +210,6 @@ pub fn senses(run: Runner<'_>, agents_dir: &Path, bundle: &Path) -> Vec<(String,
 pub fn daemons(run: Runner<'_>, bundle: &Path, described: Option<u32>) -> Vec<(String, String)> {
     let listed = run("ps", &["-axww", "-o", "pid=,comm="]).unwrap_or_default();
     let programs = listed.lines().filter_map(|l| l.trim().split_once(' '));
-    let real = |path: &Path| std::fs::canonicalize(path).ok();
     let daemon = |(pid, program): (&str, &str)| {
         let program = program.trim();
         // A shell whose own command line mentions `ouro-v2 up` is another program.
@@ -216,9 +230,7 @@ pub fn daemons(run: Runner<'_>, bundle: &Path, described: Option<u32>) -> Vec<(S
             Path::new(path.trim())
         });
         let ours = match named {
-            Some(path) if path.is_absolute() => {
-                path == bundle || real(path).is_some_and(|path| Some(path) == real(bundle))
-            }
+            Some(path) if path.is_absolute() => same_folder(path, bundle),
             _ => described.is_some_and(|known| known.to_string() == pid),
         };
         ours.then(|| (pid.to_string(), command.to_string()))
@@ -253,7 +265,7 @@ fn defined(
         let named = label == own || args.iter().any(|a| a == "--bundle");
         if named && runs_this_agent(&args, bundle) {
             let service = Service::new(run, label, plist)?;
-            let loaded = run("launchctl", &["print", &service.target()]).is_ok();
+            let loaded = service.loaded(run);
             found.push((service, loaded, args));
         }
     }
@@ -294,8 +306,8 @@ pub fn find(
 }
 
 /// Unloads the LaunchAgent that runs `agent`'s daemon, which stops the daemon, and answers its
-/// label; `None` when none is loaded. While it is loaded, launchd starts a stopped daemon again.
-/// [`start`] and the next login load it.
+/// label; `None` when none is loaded. While it is loaded, launchd starts a stopped daemon again,
+/// and so does a restart under way, which goes first. [`start`] and the next login load it.
 pub fn stop(
     run: Runner<'_>,
     agents_dir: &Path,
@@ -303,15 +315,71 @@ pub fn stop(
     bundle: &Path,
     pause: Duration,
 ) -> Result<Option<String>, String> {
-    match defined(run, agents_dir, agent, bundle)? {
-        Some((service, true, _)) if service.unload(run, pause) => Ok(Some(service.label)),
-        Some((service, true, _)) => Err(format!(
-            "launchd still has {} loaded, so it would start the daemon again; `launchctl bootout {}` says why",
-            service.label,
-            service.target()
-        )),
-        _ => Ok(None),
+    let Some((service, was_loaded, _)) = defined(run, agents_dir, agent, bundle)? else {
+        return Ok(None);
+    };
+    if end_restarts(run, agent, pause)? {
+        // It may have ended between taking a sense away and bringing it back.
+        for (_, sense) in defined_senses(run, agents_dir, bundle) {
+            if !sense.loaded(run) && sense.loadable(run).is_ok() {
+                let _ = sense.load(run, pause, true);
+            }
+        }
     }
+    // The same goes for the daemon's job, so it may be here only now.
+    if !was_loaded && !service.loaded(run) {
+        return Ok(None);
+    }
+    if service.unload(run, pause) {
+        return Ok(Some(service.label));
+    }
+    Err(format!(
+        "launchd still has {} loaded, so it would start the daemon again; `launchctl bootout {}` says why",
+        service.label,
+        service.target()
+    ))
+}
+
+/// Whether [`stop`] stopped `agent`: its LaunchAgent is there and not loaded, and no restart is
+/// about to load it.
+pub fn stopped(run: Runner<'_>, agents_dir: &Path, agent: &str, bundle: &Path) -> bool {
+    // In this order: a restart leaves the list only once the job is loaded again.
+    restarts(run, agent).is_empty()
+        && matches!(
+            defined(run, agents_dir, agent, bundle),
+            Ok(Some((_, false, _)))
+        )
+}
+
+/// The labels of `agent`'s restarts under way ([`submit_restart`]).
+fn restarts(run: Runner<'_>, agent: &str) -> Vec<String> {
+    let prefix = restart_jobs(agent);
+    let listed = run("launchctl", &["list"]).unwrap_or_default();
+    let labels = listed.lines().filter_map(|l| l.split_whitespace().last());
+    let ours = labels.filter(|label| label.starts_with(&prefix));
+    ours.map(str::to_string).collect()
+}
+
+/// Removes `agent`'s [`restarts`] and waits for them to go; whether there were any.
+fn end_restarts(run: Runner<'_>, agent: &str, pause: Duration) -> Result<bool, String> {
+    let mut jobs = restarts(run, agent);
+    if jobs.is_empty() {
+        return Ok(false);
+    }
+    for job in &jobs {
+        let _ = run("launchctl", &["remove", job]);
+    }
+    for _ in 0..TRIES {
+        jobs = restarts(run, agent);
+        if jobs.is_empty() {
+            return Ok(true);
+        }
+        std::thread::sleep(pause);
+    }
+    Err(format!(
+        "a restart is under way that would start the daemon again, and launchd still has it; `launchctl remove {}` says why",
+        jobs.join(" ")
+    ))
 }
 
 /// Has launchd start `agent`'s daemon, loading its LaunchAgent when it isn't, and answers its
@@ -339,7 +407,12 @@ pub fn start(
 /// The launchd job that replaces `agent`'s daemon started at `old`. Each daemon has its own, so
 /// a restart asked of a new daemon is not lost in the end of the one that started it.
 pub fn restart_job(agent: &str, old: u64) -> String {
-    format!("{}.restart.{old}", label_for(agent))
+    format!("{}{old}", restart_jobs(agent))
+}
+
+/// What the labels of `agent`'s restart jobs start with.
+fn restart_jobs(agent: &str) -> String {
+    format!("{}.restart.", label_for(agent))
 }
 
 /// Where that job writes what it did.
@@ -644,6 +717,107 @@ mod tests {
         assert_eq!(stop(true), Ok(Some("bot.ouro.v2.slugger".into())));
         assert_eq!(stop(true), Ok(None), "it is not loaded any more");
         assert!(!calls.borrow().iter().any(|c| c.contains("bootout")));
+    }
+
+    #[test]
+    fn a_restart_under_way_cannot_start_a_stopped_daemon_again() {
+        let plists = [("bot.ouro.v2.slugger", UP.to_vec())];
+        let job = "bot.ouro.v2.slugger.restart.100";
+        let (restarting, loaded) = (std::cell::Cell::new(true), std::cell::Cell::new(false));
+        let calls: RefCell<Vec<String>> = RefCell::default();
+        let mac = mac(&plists, &[], &calls);
+        let stop = |lets_go: bool| {
+            let run = |program: &str, args: &[&str]| {
+                let answer = mac(program, args)?;
+                match args {
+                    ["list"] if restarting.get() => {
+                        return Ok(format!(
+                            "PID\tStatus\tLabel\n7\t0\t{job}\n-\t0\tbot.ouro.v2.slug.restart.5\n"
+                        ));
+                    }
+                    ["remove", label] => {
+                        assert_eq!(*label, job, "only its own");
+                        // The restart had taken the job away, and brings it back as it goes.
+                        if lets_go {
+                            restarting.set(false);
+                            loaded.set(true);
+                        }
+                    }
+                    ["bootout", _] => loaded.set(false),
+                    ["print", target] if target.contains("slugger") && !loaded.get() => {
+                        return Err("not loaded".into());
+                    }
+                    _ => {}
+                }
+                Ok(answer)
+            };
+            let (agents, bundle) = (Path::new("/agents"), Path::new(BUNDLE));
+            super::stop(&run, agents, "slugger", bundle, Duration::ZERO)
+        };
+        assert!(stop(false).unwrap_err().contains(job));
+        assert_eq!(stop(true), Ok(Some("bot.ouro.v2.slugger".into())));
+        assert!(!loaded.get() && !restarting.get());
+    }
+
+    #[test]
+    fn stopping_a_restart_brings_back_the_sense_it_had_taken_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let sense = dir.path().join("teams.plist");
+        std::fs::write(&sense, "").unwrap();
+        let job = "bot.ouro.v2.slugger.restart.100";
+        let (restarting, bootstraps) = (std::cell::Cell::new(true), RefCell::new(Vec::new()));
+        let run = |program: &str, args: &[&str]| -> Result<String, String> {
+            let last = *args.last().unwrap_or(&"");
+            let words = match program {
+                "id" => return Ok("501".into()),
+                "plutil" if last.ends_with("teams.plist") => vec![
+                    "/bin/sense-teams".to_string(),
+                    "--sense-socket".into(),
+                    format!("{BUNDLE}/state/sense.sock"),
+                ],
+                "plutil" if last.ends_with("bot.ouro.v2.slugger.plist") => {
+                    UP.map(str::to_string).to_vec()
+                }
+                "plutil" => return Err("no such file".into()),
+                _ => match args {
+                    ["list"] if restarting.get() => return Ok(format!("7\t0\t{job}\n")),
+                    ["remove", _] => {
+                        restarting.set(false);
+                        return Ok(String::new());
+                    }
+                    ["bootstrap", _, plist] => {
+                        bootstraps.borrow_mut().push(plist.to_string());
+                        return Ok(String::new());
+                    }
+                    ["print", target] if target.starts_with("gui/501/") => {
+                        return Err("not loaded".into());
+                    }
+                    _ => return Ok(String::new()),
+                },
+            };
+            Ok(json!({"Label": "ouro.teams", "ProgramArguments": words}).to_string())
+        };
+        let bundle = Path::new(BUNDLE);
+        assert_eq!(
+            super::stop(&run, dir.path(), "slugger", bundle, Duration::ZERO),
+            Ok(None)
+        );
+        assert_eq!(*bootstraps.borrow(), [sense.to_string_lossy()]);
+        assert!(super::stopped(&run, dir.path(), "slugger", bundle));
+        restarting.set(true);
+        assert!(!super::stopped(&run, dir.path(), "slugger", bundle));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_plist_may_name_the_bundle_through_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let (real, link) = (dir.path().join("real.ouro"), dir.path().join("link.ouro"));
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let args = ["ouro-v2", "up", "--bundle", real.to_str().unwrap()].map(str::to_string);
+        assert!(runs_this_agent(&args, &link));
+        assert!(!runs_this_agent(&args, dir.path()));
     }
 
     #[test]

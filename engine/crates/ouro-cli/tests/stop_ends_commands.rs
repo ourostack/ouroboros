@@ -117,6 +117,27 @@ fn a_daemon_told_to_stop_leaves_no_command_running() {
 
 #[cfg(unix)]
 #[test]
+fn a_daemon_told_to_stop_writes_its_last_changes_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let (mut daemon, client) = start(&root);
+    let task =
+        json!({"title": "ferns", "prompt": "water the ferns", "run_at": "2099-01-01T09:00:00Z"});
+    let message = json!({"message": format!("/tool schedule_task {task}"), "inbound_key": "p", "trust": "family"});
+    let reply = client.post_message("desk", &message).unwrap();
+    // Snapshots wait for two quiet seconds, and this comes well before.
+    assert!(signal("-TERM", &daemon.0.id().to_string()));
+    assert_eq!(daemon.0.wait().unwrap().signal(), Some(15));
+    let grep = Command::new("grep")
+        .args(["-rl", "water the ferns"])
+        .arg(root.join("arc"))
+        .output()
+        .unwrap();
+    assert!(grep.status.success(), "{reply}");
+}
+
+#[cfg(unix)]
+#[test]
 fn the_daemon_after_one_that_was_killed_ends_the_command_it_left() {
     let ended = stopped_by(|daemon, _| assert!(signal("-KILL", daemon)));
     assert_eq!(ended, Some(9));

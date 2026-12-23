@@ -2036,7 +2036,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         let syncing = sync::start(daemon.bundle().root());
         while !server.is_stopped() {
             std::thread::sleep(Duration::from_millis(50));
-            ouro_daemon::stop_if_told();
+            ouro_daemon::stop_if_told(|| drop(daemon.flush_snapshots_now()));
             let _ = daemon.flush_snapshots_if_due();
         }
         if let Some(mut srv) = sense_socket_server {
@@ -2140,7 +2140,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         Ok(None) => String::new(),
         Err(why) => {
             format!(
-                " It runs outside launchd until the next login, because launchd could not start it: {why}"
+                " It runs outside launchd, which won't start it again if it stops, because launchd could not start it: {why}"
             )
         }
     };
@@ -2516,10 +2516,8 @@ fn run_down(daemon: &Daemon) -> ExecResult {
             return refused(Box::new(failure("down", "stop_failed", problem, fix)));
         }
     };
-    // launchd ends the daemon with a signal, which leaves its last changes out of the snapshots
-    // and its descriptor in place.
+    // launchd ends the daemon with a signal, which leaves its descriptor in place.
     let by_launchd = answered && launch_agent.is_some();
-    let wrote = by_launchd && daemon.export_snapshots(ExportOptions::default()).is_ok();
     let stays = launch_agent.as_ref().map_or_else(String::new, |label| {
         format!(" launchd ({label}) won't start it until `{TOOL_NAME} up` or the next login.")
     });
@@ -2548,13 +2546,11 @@ fn run_down(daemon: &Daemon) -> ExecResult {
     remove_descriptor(root, desc.pid);
     let mut out = OutcomeBuilder::done(
         "down",
-        if shut_ok || wrote {
+        if shut_ok || by_launchd {
             format!(
                 "Stopped daemon for `{agent}` (pid {}) and flushed snapshots.{stays}",
                 desc.pid
             )
-        } else if by_launchd {
-            format!("Stopped daemon for `{agent}` (pid {}).{stays}", desc.pid)
         } else {
             format!(
                 "Cleaned up stale daemon descriptor for `{agent}` (pid {}).{stays}",
