@@ -2,7 +2,7 @@
 //! request reaches a provider; `ModelRequest::sendable()` sends anything else as a short note.
 
 use ouro_core::exec::ModelError;
-use ouro_core::message::{ContentBlock, Message};
+use ouro_core::message::Message;
 pub use ouro_core::message::{MediaSource as MediaRef, media_source};
 
 /// `handle` as a provider can be sent it. `ModelRequest::sendable()` has already turned any
@@ -16,19 +16,8 @@ pub fn resolve<'a>(handle: &'a str, mime_type: &'a str) -> Result<MediaRef<'a>, 
     })
 }
 
-fn block_has_media(block: &ContentBlock) -> bool {
-    match block {
-        ContentBlock::Media { .. } => true,
-        ContentBlock::ToolResult { media, .. } => media.iter().any(block_has_media),
-        _ => false,
-    }
-}
-
 pub fn has_media(messages: &[Message]) -> bool {
-    messages
-        .iter()
-        .flat_map(|m| &m.content)
-        .any(block_has_media)
+    messages.iter().any(|m| m.media_handles().next().is_some())
 }
 
 pub fn data_url(mime: &str, data: &str) -> String {

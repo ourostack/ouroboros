@@ -279,14 +279,6 @@ fn unsendable_media(handle: &str, mime_type: &str, max_px: u32) -> Option<String
     (w.max(h) > max_px).then(|| format!("{w}x{h} px is over the {max_px} px a provider takes"))
 }
 
-fn media_count(block: &ContentBlock) -> usize {
-    match block {
-        ContentBlock::Media { .. } => 1,
-        ContentBlock::ToolResult { media, .. } => media.iter().map(media_count).sum(),
-        _ => 0,
-    }
-}
-
 /// The block as a provider may be sent it, or `None` when there is nothing to send: blank text,
 /// blank summaries and blocks this version can't read go, an image a provider would refuse is a
 /// short note, a tool call's input is always a JSON object, and a tool result keeps its pairing
@@ -398,12 +390,11 @@ pub fn sendable_with_sources(messages: &[Message]) -> Vec<(Option<usize>, Messag
             .collect();
         (None, Message::user(results))
     };
-    let images: usize = messages
+    let images = messages
         .iter()
         .filter(|m| m.removed.is_none())
-        .flat_map(|m| &m.content)
-        .map(media_count)
-        .sum();
+        .flat_map(Message::media_handles)
+        .count();
     let max_px = if images > MANY_IMAGES {
         MAX_IMAGE_PX_MANY
     } else {
@@ -659,6 +650,28 @@ impl Message {
     /// Concatenated text blocks.
     pub fn text(&self) -> String {
         text_of(&self.content)
+    }
+
+    /// The handle of every image or file in the message, those a tool returned included.
+    pub fn media_handles(&self) -> impl Iterator<Item = &str> {
+        self.content
+            .iter()
+            .flat_map(|b| match b {
+                ContentBlock::ToolResult { media, .. } => media.as_slice(),
+                other => std::slice::from_ref(other),
+            })
+            .filter_map(|b| match b {
+                ContentBlock::Media { handle, .. } => Some(handle.as_str()),
+                _ => None,
+            })
+    }
+
+    /// The blocks a message's images and files can be in: its own and those a tool returned.
+    pub fn media_blocks_mut(&mut self) -> impl Iterator<Item = &mut ContentBlock> {
+        self.content.iter_mut().flat_map(|b| match b {
+            ContentBlock::ToolResult { media, .. } => media.as_mut_slice(),
+            other => std::slice::from_mut(other),
+        })
     }
 
     pub fn tool_uses(&self) -> Vec<(&str, &str, &Value)> {
