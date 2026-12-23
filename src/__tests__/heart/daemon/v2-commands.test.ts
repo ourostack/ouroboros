@@ -1,0 +1,177 @@
+import * as fs from "fs"
+import * as os from "os"
+import * as path from "path"
+import { afterEach, describe, expect, it, vi } from "vitest"
+
+import { gateCommandArgs } from "../../../heart/daemon/cli-gate"
+import { CLI_COMMANDS } from "../../../heart/daemon/cli-manifest"
+import { V2_COMMANDS as DECLARED } from "../../../heart/daemon/cli-commands/v2"
+import { runOuroCli, type OuroCliDeps } from "../../../heart/daemon/daemon-cli"
+import { runV2Command } from "../../../heart/daemon/v2-daemon"
+import { guardInvocation } from "../../../repertoire/guardrails"
+
+const V2_COMMANDS = DECLARED.filter((command) => command.v2)
+
+const roots: string[] = []
+const LANES = { version: 2, enabled: true, outward: { provider: "anthropic", model: "m" }, inner: { provider: "anthropic", model: "m" } }
+const VAULT = { vault: { email: "b@ouro.bot", serverUrl: "https://vault.ouroboros.bot" } }
+
+/** A temporary home whose agents run on the engine named. */
+function home(agents: Record<string, "v1" | "v2">): string {
+  const bundlesRoot = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "ouro-v2-commands-")), "AgentBundles")
+  roots.push(path.dirname(bundlesRoot))
+  fs.mkdirSync(bundlesRoot)
+  for (const [agent, engine] of Object.entries(agents)) {
+    const root = path.join(bundlesRoot, `${agent}.ouro`)
+    fs.mkdirSync(root)
+    fs.writeFileSync(path.join(root, "agent.json"), JSON.stringify(engine === "v2" ? LANES : { ...LANES, ...VAULT }))
+    if (engine === "v2") fs.writeFileSync(path.join(root, "bundle-meta.json"), JSON.stringify({ engine: "rust-v2" }))
+  }
+  return bundlesRoot
+}
+
+function cli(bundlesRoot: string, over: Partial<OuroCliDeps> = {}) {
+  const deps = {
+    socketPath: "/tmp/ouro-test.sock",
+    bundlesRoot,
+    sendCommand: vi.fn(async () => ({ ok: true })),
+    startDaemonProcess: vi.fn(async () => ({ pid: 1 })),
+    writeStdout: vi.fn(),
+    checkSocketAlive: vi.fn(async () => true),
+    cleanupStaleSocket: vi.fn(),
+    fallbackPendingMessage: vi.fn(() => ""),
+    canAskPerson: () => false,
+    setExitCode: vi.fn(),
+    runV2Command: vi.fn(async (_name: string, _args: string[]): Promise<number | null> => 0),
+    ...over,
+  }
+  const run = async (...args: string[]) => {
+    const gated = gateCommandArgs(args, false)
+    if (gated.kind !== "pass") throw new Error(JSON.stringify(gated))
+    return await runOuroCli(gated.args, deps)
+  }
+  return { deps, run }
+}
+
+afterEach(() => {
+  for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true })
+})
+
+describe("commands ouro-v2 does", () => {
+  it.each([
+    [["sessions", "--show", "s1", "--message", "m1", "--limit", "5", "--json"], "sessions"],
+    [["obligations", "--status", "all", "--friend", "Ari"], "obligations"],
+    [["memory", "search", "coffee", "order", "--kind", "note"], "memory search"],
+    [["ax", "usage", "--days=7"], "ax usage"],
+    [["bundle", "inspect"], "bundle inspect"],
+    [["backup", "list", "--json"], "backup list"],
+    [["backup", "verify", "a b.db"], "backup verify"],
+  ])("passes %j on with the only v2 agent's bundle and prints nothing itself", async (args, name) => {
+    const bundlesRoot = home({ butler: "v1", slugger: "v2" })
+    const { deps, run } = cli(bundlesRoot)
+
+    expect(await run(...args)).toBe("")
+
+    expect(deps.runV2Command.mock.calls).toEqual([[name, [...args, "--bundle", path.join(bundlesRoot, "slugger.ouro")]]])
+    expect(deps.writeStdout).not.toHaveBeenCalled()
+    expect(deps.setExitCode).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ["after the command", ["sessions", "--agent", "slugger", "--json"]],
+    ["joined with =", ["sessions", "--agent=slugger", "--json"]],
+    ["before the command", ["--agent", "slugger", "sessions", "--json"]],
+    ["twice, the nearer one winning", ["--agent", "other", "sessions", "--agent", "slugger", "--json"]],
+  ])("takes the agent's name %s", async (_where, args) => {
+    const bundlesRoot = home({ slugger: "v2", other: "v2" })
+    const { deps, run } = cli(bundlesRoot)
+    await run(...args)
+    expect(deps.runV2Command).toHaveBeenCalledWith("sessions", ["sessions", "--json", "--bundle", path.join(bundlesRoot, "slugger.ouro")])
+  })
+
+  it("leaves a line that names its own bundle as typed", async () => {
+    const { deps, run } = cli(home({}))
+    await run("sessions", "--bundle", "/x/a.ouro")
+    await run("sessions", "--bundle=/x/a.ouro")
+    expect(deps.runV2Command.mock.calls.map(([, args]) => args)).toEqual([["sessions", "--bundle", "/x/a.ouro"], ["sessions", "--bundle=/x/a.ouro"]])
+  })
+
+  it("exits as ouro-v2 did", async () => {
+    const { deps, run } = cli(home({ slugger: "v2" }), { runV2Command: vi.fn(async () => 3) })
+    await run("sessions")
+    expect(deps.setExitCode).toHaveBeenCalledWith(3)
+  })
+
+  it.each([
+    ["no agent here", {}, ["obligations"], "no-agent", "No agent here runs on ouro-v2."],
+    ["only v1 agents", { butler: "v1" }, ["obligations"], "no-agent", "No agent here runs on ouro-v2."],
+    ["several and no one to ask", { a: "v2", b: "v2", butler: "v1" }, ["obligations"], "which-agent", "a, b"],
+    ["an unknown name", { slugger: "v2" }, ["obligations", "--agent", "slugge"], "no-agent", "There is no agent named slugge here. Agents here that run on ouro-v2: slugger."],
+    ["a v1 agent", { butler: "v1", slugger: "v2" }, ["obligations", "--agent", "butler"], "needs-v2", "butler runs on v1. Agents here that run on ouro-v2: slugger."],
+    ["a v1 agent's sessions", { butler: "v1" }, ["sessions", "--agent", "butler"], "needs-v2", "For butler, run: ouro session list --agent butler"],
+  ] as Array<[string, Record<string, "v1" | "v2">, string[], string, string]>)("refuses with a code and the way on: %s", async (_case, agents, args, code, text) => {
+    const { deps, run } = cli(home(agents))
+    const refusal = await run(...args).catch((error: unknown) => error)
+    expect(refusal).toMatchObject({ code, message: expect.stringContaining(text) })
+    expect(deps.runV2Command).not.toHaveBeenCalled()
+  })
+
+  it("checks a backup file with no bundle unless one agent is meant", async () => {
+    const { deps, run } = cli(home({ a: "v2", b: "v2" }))
+    await run("backup", "verify", "/tmp/x.db")
+    expect(deps.runV2Command).toHaveBeenCalledWith("backup verify", ["backup", "verify", "/tmp/x.db"])
+  })
+
+  it("says how to get ouro-v2 when it is missing", async () => {
+    const { run } = cli(home({ slugger: "v2" }), { runV2Command: vi.fn(async () => null) })
+    await expect(run("sessions")).rejects.toMatchObject({ code: "v2-missing", message: expect.stringContaining("install-a-shared-binary") })
+  })
+
+  it.each([
+    [["sessions", "--agent"], "--agent needs a name. Run: ouro sessions --agent <name>"],
+    [["sessions", "--agent="], "--agent needs a name"],
+    [["sessions", "--agent", "--json"], "--agent needs a name"],
+  ])("refuses %j", async (args, text) => {
+    await expect(runOuroCli(args, cli(home({ slugger: "v2" })).deps)).rejects.toThrow(text)
+  })
+
+  it.each([
+    [["memory"], "Usage: ouro memory search"],
+    [["backup", "restore"], "Usage: ouro backup list --agent <name> | ouro backup verify <file>"],
+    [["ax"], "Usage: ouro ax usage"],
+    [["bundle"], "Usage: ouro bundle inspect"],
+  ])("names the subcommands for %j", async (args, text) => {
+    await expect(runOuroCli(args, cli(home({ slugger: "v2" })).deps)).rejects.toThrow(text)
+  })
+
+  it("runs the installed program on the terminal and returns its exit code, or null without one", async () => {
+    const homeDir = path.dirname(home({}))
+    const seen = path.join(homeDir, "args")
+    fs.writeFileSync(path.join(homeDir, "ouro-v2"), `#!/bin/sh\nprintf '%s\\n' "$@" > '${seen}'\nexit 3\n`, { mode: 0o755 })
+    expect(await runV2Command("memory search", ["memory", "search", "a b"], { searchPath: homeDir, homeDir })).toBe(3)
+    expect(fs.readFileSync(seen, "utf-8")).toBe("memory\nsearch\na b\n")
+    expect(await runV2Command("sessions", ["sessions"], { searchPath: "", homeDir })).toBeNull()
+  })
+
+  it("keeps an acquaintance from having an agent read these out, wherever a flag sits", () => {
+    const allowed = (command: string, trustLevel: "acquaintance" | "friend") =>
+      guardInvocation("shell", { command }, { readPaths: new Set(), trustLevel }).allowed
+    for (const line of [...V2_COMMANDS.map(({ name }) => `ouro ${name}`), "ouro memory --json search x", "ouro --agent slugger sessions"]) {
+      expect(allowed(line, "acquaintance"), line).toBe(false)
+      expect(allowed(line, "friend"), line).toBe(true)
+    }
+  })
+
+  // ouro passes flags on unread, so what matters is that ouro-v2 has each command, still only reads, and takes --bundle.
+  it("matches ouro-v2's own command table", () => {
+    const table = fs.readFileSync(path.join(__dirname, "../../../../engine/crates/ouro-cli/src/lib.rs"), "utf-8")
+    for (const { name } of V2_COMMANDS) {
+      const start = table.indexOf(`        name: "${name}",\n`)
+      expect(start, `ouro-v2 has no ${name}`).toBeGreaterThan(-1)
+      const entry = table.slice(start, table.indexOf("\n    },\n", start))
+      expect(entry, name).toContain("read_only: true")
+      expect(entry, name).toMatch(/flags: &\[\s*BUNDLE/)
+    }
+    expect(DECLARED.every((command) => CLI_COMMANDS.includes(command))).toBe(true)
+  })
+})

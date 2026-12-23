@@ -421,6 +421,13 @@ export function usage(): string {
     "  ouro shepherd reconcile --agent <name> --expected-revision <n> --request-id <id> --id <id> --resolution retired|delivered|archived_uncertain_review|archived_uncertain_delivery [--reason <text>] [--json]",
     "  ouro shepherd maintenance --agent <name> --expected-revision <n> --request-id <id> --destination <path> [--json]",
     "  ouro session list [--agent <name>]",
+    "  ouro sessions [--agent <name>] [--show <session-id>] [--message <message-id>] [--limit <n>] [--json]",
+    "  ouro obligations [--agent <name>] [--status pending|closed|all] [--friend <id or name>] [--limit <n>] [--json]",
+    "  ouro memory search [--agent <name>] <words> [--kind <kind>] [--limit <n>] [--json]",
+    "  ouro ax usage [--agent <name>] [--days <n>] [--json]",
+    "  ouro bundle inspect [--agent <name>] [--json]",
+    "  ouro backup list [--agent <name>] [--json]",
+    "  ouro backup verify <file or name> [--agent <name>] [--json]",
     ...mailboxUsageLines().map((line) => `  ${line}`),
     "  ouro mailbox handle set <person> <handle> [--agent <name>]",
     "  ouro mcp list",
@@ -626,6 +633,22 @@ function parseMailboxCommand(args: string[]): OuroCliCommand {
     kind: "mailbox.action", action: parsed.action, input: parsed.input,
     ...(agent ? { agent } : {}), ...(parsed.json ? { json: true as const } : {}), ...(parsed.dryRun ? { dryRun: true as const } : {}),
   }
+}
+
+/** A command ouro-v2 does: the agent is read here, and every other word goes to ouro-v2 as typed. */
+function parseV2Command(name: string, args: string[]): OuroCliCommand {
+  const rest: string[] = []
+  let agent: string | undefined
+  for (let index = 0; index < args.length; index++) {
+    const word = args[index]!
+    if (word !== "--agent" && !word.startsWith("--agent=")) {
+      rest.push(word)
+      continue
+    }
+    agent = word === "--agent" ? args[++index] : word.slice("--agent=".length)
+    if (!agent || agent.startsWith("-")) throw new Error(`--agent needs a name. Run: ouro ${name} --agent <name>`)
+  }
+  return { kind: "v2.run", name, args: rest, ...(agent ? { agent } : {}) }
 }
 
 function parseHabitCommand(args: string[]): OuroCliCommand {
@@ -2998,7 +3021,28 @@ export function parseOuroCommand(args: string[]): OuroCliCommand {
   }
 
   if (head === "--agent" && second) {
-    return parseOuroCommand(args.slice(2))
+    const command = parseOuroCommand(args.slice(2))
+    return command.kind === "v2.run" ? { ...command, agent: command.agent ?? second } : command
+  }
+
+  if (head === "sessions") return parseV2Command("sessions", args)
+  if (head === "obligations") return parseV2Command("obligations", args)
+  if (head === "memory") {
+    if (second === "search") return parseV2Command("memory search", args)
+    throw new Error("Usage: ouro memory search <words> --agent <name>")
+  }
+  if (head === "ax") {
+    if (second === "usage") return parseV2Command("ax usage", args)
+    throw new Error("Usage: ouro ax usage --agent <name>")
+  }
+  if (head === "bundle") {
+    if (second === "inspect") return parseV2Command("bundle inspect", args)
+    throw new Error("Usage: ouro bundle inspect --agent <name>")
+  }
+  if (head === "backup") {
+    if (second === "list") return parseV2Command("backup list", args)
+    if (second === "verify") return parseV2Command("backup verify", args)
+    throw new Error("Usage: ouro backup list --agent <name> | ouro backup verify <file>")
   }
 
   if (head === "hook") {
