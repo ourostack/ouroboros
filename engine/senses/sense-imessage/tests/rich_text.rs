@@ -255,7 +255,7 @@ fn bluebubbles(services: Value, formatted_status: u16) -> (IMessageHandler, Call
     .unwrap();
     let handler = IMessageHandler::new(
         Arc::new(api),
-        OutboundConfig::default(),
+        no_lookup(),
         Arc::new(NullSink),
         Arc::new(ShutdownSignal::default()),
     );
@@ -366,4 +366,12 @@ fn a_long_reply_sends_each_part_with_its_own_ranges() {
         )
     );
     assert_eq!(format_for_imessage("**Second** part"), "Second part");
+}
+
+/// A send that doesn't then ask what became of the text, for a stand-in server that counts calls.
+fn no_lookup() -> OutboundConfig {
+    OutboundConfig {
+        verdict_wait: Duration::ZERO,
+        ..OutboundConfig::default()
+    }
 }

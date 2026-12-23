@@ -166,7 +166,7 @@ impl BlueBubbles {
         .unwrap();
         IMessageHandler::new(
             Arc::new(api),
-            OutboundConfig::default(),
+            no_lookup(),
             Arc::new(NullSink),
             Arc::new(ShutdownSignal::default()),
         )
@@ -423,7 +423,7 @@ fn several_large_photos_go_out_even_when_bluebubbles_drops_idle_connections() {
             })
             .unwrap(),
         ),
-        OutboundConfig::default(),
+        no_lookup(),
         Arc::new(NullSink),
         Arc::new(ShutdownSignal::default()),
     );
@@ -455,7 +455,7 @@ fn a_failed_upload_names_the_file_and_why() {
             })
             .unwrap(),
         ),
-        OutboundConfig::default(),
+        no_lookup(),
         Arc::new(NullSink),
         Arc::new(ShutdownSignal::default()),
     );
@@ -481,4 +481,12 @@ fn a_failed_upload_names_the_file_and_why() {
         err.message
     );
     assert!(!err.message.contains("bb-secret-77"), "{}", err.message);
+}
+
+/// A send that doesn't then ask what became of the text, for a stand-in server that counts calls.
+fn no_lookup() -> OutboundConfig {
+    OutboundConfig {
+        verdict_wait: Duration::ZERO,
+        ..OutboundConfig::default()
+    }
 }
