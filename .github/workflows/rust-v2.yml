@@ -149,7 +149,7 @@ jobs:
           emit "false" "no watched paths changed in ${BASE}..${TARGET}"
 
   rust:
-    name: rust (${{ matrix.os }})
+    name: rust (${{ matrix.os }}${{ matrix.part && format(', {0}', matrix.part) }})
     needs: changes
     if: needs.changes.outputs.engine == 'true'
     runs-on: ${{ matrix.os }}
@@ -163,7 +163,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # ouro-daemon's tests run git thousands of times. On macOS and Windows, where starting a
+        # process is slow, they take about 20 minutes, so they get a job of their own there.
+        include:
+          - { os: ubuntu-latest, tests: --workspace }
+          - { os: macos-latest, part: daemon, tests: -p ouro-daemon }
+          - { os: macos-latest, part: rest, tests: --workspace --exclude ouro-daemon }
+          - { os: windows-latest, part: daemon, tests: -p ouro-daemon }
+          - { os: windows-latest, part: rest, tests: --workspace --exclude ouro-daemon }
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -179,17 +186,21 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             engine/target
-          key: rust-v2-${{ matrix.os }}-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
-          restore-keys: rust-v2-${{ matrix.os }}-
+          key: rust-v2-${{ matrix.os }}-${{ matrix.part }}-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          restore-keys: |
+            rust-v2-${{ matrix.os }}-${{ matrix.part }}-
+            rust-v2-${{ matrix.os }}-
 
       - name: Format
+        if: matrix.part != 'daemon'
         run: cargo fmt --all --check
 
       - name: Clippy
+        if: matrix.part != 'daemon'
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Test
-        run: cargo test --workspace --locked
+        run: cargo test ${{ matrix.tests }} --locked
 
       - name: Check a local install and a running daemon across builds
         if: matrix.os == 'ubuntu-latest'
