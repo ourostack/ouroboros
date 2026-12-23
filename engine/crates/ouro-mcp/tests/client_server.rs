@@ -178,6 +178,17 @@ fn a_call_outlives_its_limit_while_it_gets_on_or_waits_for_our_answer_and_no_lon
                 assert_eq!(answer["id"], "s", "the call was given up: {answer}");
                 if asked["params"]["name"] == "reflect" {
                     tell(json!({"jsonrpc": "2.0", "id": asked["id"], "result": {"content": []}}));
+                    continue;
+                }
+                // What it asks for other calls pauses this one's clock and doesn't wind it back.
+                for id in 0.. {
+                    std::thread::sleep(Duration::from_millis(100));
+                    tell(
+                        json!({"jsonrpc": "2.0", "id": id, "method": "elicitation/create", "params": {}}),
+                    );
+                    if peer.from_client.recv().unwrap()["method"] == "notifications/cancelled" {
+                        break;
+                    }
                 }
             }
         }
