@@ -1,0 +1,1 @@
+A chat no longer gets cards it never worked with: only what a person or the agent wrote links a card, not text the harness put in front of the turn. One looked-up card could pull in a second and a third that way, 61,000 characters in one session. Each changed card now shows as one line, its `track/slug` and the first sentence of its next step.

@@ -2038,6 +2038,41 @@ fn a_chat_hears_when_the_plan_it_worked_from_changes_or_closes() {
     assert!(!context("chat-other", "ok").contains(told));
 }
 
+/// On 2026-12-22 one looked-up card pulled in a second and a third, whole progress logs and all.
+#[test]
+fn cards_the_harness_showed_pull_in_no_others_and_a_long_next_step_shows_its_first_sentence() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let card = |id: &str, next: &str| {
+        let text = format!("---\nstatus: processing\n---\n\n**Next step:** {next}\n");
+        write(&root, &format!("desk/{id}/task.md"), &text);
+    };
+    let log = "Then we tried this and that. ".repeat(500);
+    card(
+        "home/boat",
+        &format!("1. Ask home/shed for the oars. {log}"),
+    );
+    card("home/shed", &format!("Lend home/roof the ladder. {log}"));
+    card("home/roof", "Fix the tiles before the rain.");
+    let d = Daemon::open(&root).unwrap();
+    let context = |text: &str| turn_context(&asked(&d, OWNER_CHAT, Trust::Family, text)[0]);
+
+    let seen = context("how is home/boat going?");
+    assert!(
+        seen.contains("- home/boat, next: 1. Ask home/shed for the oars.\n"),
+        "{seen}"
+    );
+    for text in ["and now?", "ok"] {
+        let seen = context(text);
+        assert!(!seen.contains("cards named in this chat"), "{seen}");
+    }
+    let seen = context("what about home/shed?");
+    assert!(
+        seen.contains("- home/shed, next: Lend home/roof the ladder.\n"),
+        "{seen}"
+    );
+}
+
 /// Its first step drops the plan the way another session would, while its turn runs.
 struct PlanDropped<'a>(&'a Path, Mutex<Vec<ModelRequest>>);
 
