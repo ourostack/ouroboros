@@ -87,10 +87,10 @@ describe("Unraid first-install script", () => {
     expect(source).not.toContain(TEST_HOUSE.householdName)
   })
 
-  it("is attached to every GitHub release so releases/latest/download/install.sh resolves", () => {
+  it("is attached to every GitHub release, where https://ouroboros.bot/butler/install.sh sends people", () => {
     const workflow = fs.readFileSync(path.join(ROOT, ".github/workflows/coverage.yml"), "utf8")
     const releaseJob = workflow.slice(workflow.indexOf("  github-release:"))
     expect(releaseJob).toContain('gh release create "$TAG" "$TARBALL" deploy/unraid/install.sh')
-    expect(source).toContain("https://github.com/ourostack/ouroboros/releases/latest/download/install.sh")
+    expect(source).toContain("https://ouroboros.bot/butler/install.sh")
   })
 })
