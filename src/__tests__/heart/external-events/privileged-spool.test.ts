@@ -7,7 +7,7 @@ import { pathToFileURL } from "node:url"
 
 import { afterEach, describe, expect, it, vi } from "vitest"
 
-import { claimExternalEvent, commitExternalEventDisposition, listExternalEventStatus, prepareButlerExternalEvents, readExternalEventRecord, recordExternalEvent, scanPrivilegedEventSpool as scanSpool } from "../../../heart/external-events/router"
+import { bindPrivilegedFailsafeArtifact, claimExternalEvent, commitExternalEventDisposition, listExternalEventStatus, prepareButlerExternalEvents, readExternalEventRecord, recordExternalEvent, scanPrivilegedEventSpool as scanSpool } from "../../../heart/external-events/router"
 import { loadProduct } from "../../../heart/product/active"
 import { BUTLER_PRODUCT_PATH, useButlerProduct } from "../../test-helpers/butler-product"
 
@@ -957,9 +957,27 @@ describe("privileged external-event spool", () => {
     expect(listExternalEventStatus(eventRoot)).toEqual([])
   })
 
-  it("keeps the reserved privileged source unavailable to ordinary event submission", () => {
-    expect(() => recordExternalEvent({ agent: "sanctuary", source: "sanctuary-usenet", eventType: "usenet.protective_action", eventId: "spoof" }, { root: root("ordinary-event") }))
+  it.each(["sanctuary", "butler", "slugger"])("keeps the reserved privileged source unavailable to ordinary event submission for %s", (agent) => {
+    expect(() => recordExternalEvent({ agent, source: "sanctuary-usenet", eventType: "usenet.protective_action", eventId: "spoof" }, { root: root("ordinary-event") }))
       .toThrow("reserved for privileged spool ingress")
+  })
+
+  it("opens a protective event even when its transition id reads as a recovery", () => {
+    const spoolRoot = root("ouro-privileged-protective-recovered")
+    const eventRoot = root("ouro-privileged-protective-recovered-events")
+    fs.chmodSync(spoolRoot, 0o755)
+    writeSpoolFile(spoolRoot, envelope({ transitionId: "recovered:20260829T195500Z" }))
+    spoofRootOwnership(spoolRoot)
+    expect(scanPrivilegedEventSpool({ spoolRoot, eventRoot, now: () => NOW }).accepted).toBe(1)
+    expect(readExternalEventRecord(listExternalEventStatus(eventRoot)[0]!.recordPath)).toMatchObject({ transition: "opened", executionState: "received", privilegedProtectiveAction: { action: "sabnzbd.pause" } })
+  })
+
+  it("binds a failsafe only to a record from the reserved source, whatever another record claims", () => {
+    const { recordPath } = recordExternalEvent({ agent: "sanctuary", source: "sanctuary-health", eventType: "usenet.protective_action", eventId: "claims" }, { root: root("ordinary-claims-protective") })
+    const action = { action: "sabnzbd.pause", actionReceipt: "r", transitionId: "t", critical: true, createdAt: NOW, expiresAt: NOW, verification: { verified: true, digest: "d".repeat(64), observedAt: NOW } }
+    fs.writeFileSync(recordPath, JSON.stringify({ ...JSON.parse(fs.readFileSync(recordPath, "utf8")), privilegedProtectiveAction: action }))
+    expect(readExternalEventRecord(recordPath).privilegedProtectiveAction).toEqual(action)
+    expect(() => bindPrivilegedFailsafeArtifact(recordPath, { artifactId: "a".repeat(64), verificationRef: "verified" })).toThrow("requires a privileged event")
   })
 
   it.each([" sanctuary-usenet", "sanctuary-usenet ", "\tsanctuary-usenet"])('rejects noncanonical reserved-source identity %j before deriving a path', (source) => {
