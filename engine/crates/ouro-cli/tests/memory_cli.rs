@@ -868,7 +868,9 @@ fn a_long_message_is_passed_on_exactly_as_it_was_sent() {
     let listed = call(&["sessions", "--show", "sam-chat", "--bundle", b]);
     for (command, sent) in whole.iter().zip([sent.as_str(), opening]) {
         let command = command.as_str().unwrap();
-        let args: Vec<&str> = command.split(' ').skip(1).collect();
+        // A Windows path is quoted for the shell.
+        let words = command.split(' ').skip(1);
+        let args: Vec<&str> = words.map(|word| word.trim_matches('\'')).collect();
         let out = call(&args);
         assert_eq!((out.exit, out.stderr.as_str()), (EXIT_DONE, ""));
         assert_eq!(out.stdout, sent);
