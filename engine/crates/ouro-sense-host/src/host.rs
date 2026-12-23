@@ -1093,7 +1093,7 @@ impl Host {
         if matches!(store.get_side_effect(handed.key), Ok(None)) {
             // It certainly didn't go out (a pause, a sense that left), so it can go later.
             let _ = store.fail_turn(&job.key, &error, self.inner.config.max_turn_attempts);
-            self.book_replay(ctx);
+            self.book_replay(job, ctx.attempt);
             return false;
         }
         self.alert("handed_message_unconfirmed", &job.key, &error);
@@ -1501,14 +1501,10 @@ impl Host {
             .binding(&link.sense_id)
             .ok_or_else(|| RpcError::new(code::FORBIDDEN, "sense is not configured"))?;
         // The transport must be one the host bound to this plugin; nothing else is honoured.
-        identity::bind_in_tenant(
-            binding,
-            self.inner.friends.as_ref(),
-            &p.transport,
-            &p.sender_external_id,
-            tenant_of(&p),
-        )
-        .map_err(|e| RpcError::new(code::FORBIDDEN, e.to_string()))?;
+        // A sense that checks its senders is asked once the turn starts, so here it may know them.
+        let may_vouch = || self.offers(&link.sense_id, ActionName::PersonVouch);
+        let sender = identity::bind_inbound(binding, self.inner.friends.as_ref(), &p, may_vouch)
+            .map_err(|e| RpcError::new(code::FORBIDDEN, e.to_string()))?;
         if self.inner.queued.load(Ordering::SeqCst) >= self.inner.config.max_queued_turns {
             return Err(RpcError::new(code::BACKPRESSURE, "too many turns queued"));
         }
@@ -1518,7 +1514,7 @@ impl Host {
             .admit(&link.sense_id, p, bound_approval)
             .map_err(|e| RpcError::new(code::INTERNAL_ERROR, e))?;
         Ok(InboundAck {
-            accepted: true,
+            accepted: sender.friend_trust > Trust::Stranger,
             duplicate: seq.is_none(),
             seq,
         })
@@ -1821,7 +1817,22 @@ impl Host {
         };
         // A message another of the agent's sessions left for this chat is the agent's own words.
         if sender.friend_trust == Trust::Stranger && !job.is_handed() {
-            return self.hold_stranger(job, ck, unchecked);
+            // They may be a colleague, so a check that failed in passing is made again.
+            if let Some(why) = &unchecked
+                && why.code == code::RETRYABLE
+                && attempt < max
+            {
+                if self
+                    .inner
+                    .store
+                    .fail_turn(&job.key, &why.message, max)
+                    .is_ok()
+                {
+                    self.book_replay(job, attempt);
+                }
+                return false;
+            }
+            return self.hold_stranger(job, ck, unchecked.map(|e| e.message));
         }
         let mut ctx = Ctx {
             link: &link,
@@ -1847,7 +1858,7 @@ impl Host {
 
     /// Asks a sense that can check its senders whether it knows this one. `Err` says why it
     /// couldn't tell.
-    fn sense_vouches(&self, sense_id: &str, p: &InboundParams) -> Result<bool, String> {
+    fn sense_vouches(&self, sense_id: &str, p: &InboundParams) -> Result<bool, RpcError> {
         if !self.offers(sense_id, ActionName::PersonVouch) {
             return Ok(false);
         }
@@ -1855,12 +1866,12 @@ impl Host {
             json!({"conversation_id": p.conversation_id, "transport_meta": p.transport_meta});
         let id = self
             .request_action(sense_id, ActionName::PersonVouch, args)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| RpcError::new(code::RETRYABLE, e.to_string()))?;
         let answer = self
             .wait_action_result(&id, SEND_TIMEOUT)
-            .ok_or("the sense didn't answer in time")?;
+            .ok_or_else(|| RpcError::new(code::RETRYABLE, "the sense didn't answer in time"))?;
         match answer.error {
-            Some(e) => Err(e.message),
+            Some(e) => Err(e),
             None => Ok(answer.result.is_some_and(|said| said["known"] == true)),
         }
     }
@@ -2362,7 +2373,7 @@ impl Host {
         // An outage keeps the turn for replay until the attempt bound abandons it.
         let finished = abandoned || status.is_none();
         if matches!(status, Some(Ok(TurnStatus::Pending))) {
-            self.book_replay(ctx);
+            self.book_replay(ctx.job, ctx.attempt);
             // A turn says it failed once: a replay that fails again stays quiet.
             if self.told_earlier(&ctx.job.key, ctx.attempt) {
                 return finished;
@@ -2779,18 +2790,16 @@ impl Host {
     }
 
     /// Books the turn to be replayed once the wait after this attempt is over.
-    fn book_replay(&self, ctx: &Ctx<'_>) {
-        let Some(wait_ms) = self.inner.config.outage_replay.wait_after(ctx.attempt) else {
+    fn book_replay(&self, job: &Job, attempt: u32) {
+        let Some(wait_ms) = self.inner.config.outage_replay.wait_after(attempt) else {
             return;
         };
         let due_ms = self.now().saturating_add(wait_ms);
-        self.inner
-            .replays
-            .book(&ctx.job.key, &ctx.job.sense_id, due_ms);
+        self.inner.replays.book(&job.key, &job.sense_id, due_ms);
         self.emit(
             "outage_replay_booked",
             Level::Info,
-            &[("attempt", json!(ctx.attempt)), ("wait_ms", json!(wait_ms))],
+            &[("attempt", json!(attempt)), ("wait_ms", json!(wait_ms))],
         );
         self.start_replay_thread();
     }

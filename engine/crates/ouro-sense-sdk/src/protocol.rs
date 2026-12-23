@@ -385,6 +385,7 @@ pub struct InboundParams {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InboundAck {
+    /// False for a stranger's message: the host journaled it, and no turn will answer it.
     pub accepted: bool,
     pub duplicate: bool,
     /// Journal sequence for a fresh event.

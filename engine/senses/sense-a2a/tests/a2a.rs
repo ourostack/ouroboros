@@ -15,6 +15,7 @@ use sense_a2a::{A2AConfig, A2ASense, MAX_A2A_REQUEST_BYTES, PeerEndpoint};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -358,6 +359,31 @@ fn a2a_sense_http_edge_hardening_signed_roundtrip_and_relay_fallback() {
     };
     assert_eq!(p3["sender_external_id"], outsider.did);
     assert!(p3["transport_meta"].get("peer").is_none());
+
+    // Nor does it hear "submitted" from a host that will start no turn for it, however often it
+    // sends the message.
+    host.accepts.store(false, Ordering::SeqCst);
+    let stranger = A2AIdentity::generate().unwrap();
+    let sealed = seal_envelope(
+        &json!({"fromAgentId": stranger.did, "text": "hi", "issuedAtMs": now_ms()}),
+        FriendsKind::Message,
+        &stranger,
+        &server_id.did,
+        &server_id.x25519_public,
+    )
+    .unwrap();
+    let mut rpc = out_rpc.clone();
+    rpc["params"]["message"]["parts"][0]["data"] = json!(sealed);
+    for _ in 0..2 {
+        let Err(ureq::Error::Status(403, answer)) =
+            ureq::post(&format!("http://{listen}/")).send_string(&rpc.to_string())
+        else {
+            panic!("a stranger's message should be refused");
+        };
+        let answer: Value = serde_json::from_str(&answer.into_string().unwrap()).unwrap();
+        let why = answer["error"]["message"].as_str().unwrap();
+        assert!(why.contains("doesn't know you"), "{why}");
+    }
 
     // Extreme ISO-8601 timestamps return None cleanly without integer overflow panics.
     assert_eq!(

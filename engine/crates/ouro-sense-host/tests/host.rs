@@ -134,7 +134,7 @@ fn a_strangers_message_starts_no_turn_however_it_arrives() {
         ("s4", "c1", "hi all"),
     ] {
         let p = inbound("chat-dm", conv, "nobody", key, text);
-        client.send_inbound(&p).unwrap();
+        assert!(!client.send_inbound(&p).unwrap().accepted);
         keys.push(format!("chat:chat-dm:{key}"));
     }
     wait_for("every message settled", || {

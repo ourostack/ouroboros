@@ -1,0 +1,2 @@
+- When a v2 agent on Teams can't check an unknown sender in a group chat because Teams is briefly busy or unreachable, it checks again after 15 seconds and then after a minute. A colleague is answered once the check works. If it never does, the agent's note says the check failed and that they may be a colleague.
+- An agent that sends an A2A message to a v2 agent that doesn't know it is now told so. It used to hear that the message was submitted, though nothing would answer it.

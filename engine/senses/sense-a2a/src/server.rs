@@ -452,6 +452,15 @@ fn serve_one(mut req: tiny_http::Request, ctx: &ServerContext) {
         inbound.transport_meta["board"] = Value::Null;
     }
     match ctx.client.send_inbound(&inbound) {
+        Ok(ack) if !ack.accepted => {
+            // Not marked seen, so the same message sent again hears this and not "replayed".
+            refuse(
+                req,
+                403,
+                "unknown_sender",
+                &json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32001, "message": "this agent doesn't know you: your key is in neither its peers file nor its friend records, so nothing will answer this message"}}),
+            );
+        }
         Ok(_) => {
             // Mark seen ONLY after cryptographic verification & host intake acceptance.
             ctx.seen.mark_seen(&seen_key, now);
