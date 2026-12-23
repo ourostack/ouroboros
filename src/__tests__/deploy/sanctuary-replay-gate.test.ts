@@ -2882,7 +2882,7 @@ describe("bundle sync around the run (M1c)", () => {
       expect(call.slice(0, 4)).toEqual(["docker", "exec", "-u", "10001:10001"])
       expect(call.slice(call.indexOf("git"), call.indexOf("git") + 7)).toEqual(["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-C", "/home/ouro/AgentBundles/sanctuary.ouro"])
     }
-    expect(new Set(gitRuns.map((call) => call[call.indexOf("-C") + 2]))).toEqual(new Set(["rev-parse", "status", "hash-object", "ls-remote", "log", "show", "ls-files"]))
+    expect(new Set(gitRuns.map((call) => call[call.indexOf("-C") + 2]))).toEqual(new Set(["rev-parse", "status", "ls-remote", "log", "show", "ls-files"]))
   }, 60_000)
 
   it("pushes nothing under psyche/ when the release marker is there for the read-only turn (I1)", async () => {
