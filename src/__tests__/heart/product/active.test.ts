@@ -123,6 +123,8 @@ describe("the product seam", () => {
       expect(() => fresh.productFor("butler")).toThrow(/did not load/u)
       expect(() => fresh.productFor("butler")).toThrow(/did not load/u)
       expect(() => fresh.productToolDefinitions()).toThrow(/did not load/u)
+      // The reserved event source too: answering none would let any caller record under it.
+      expect(() => fresh.productPrivilegedEventSource()).toThrow(/did not load/u)
       policy = null
       expect(fresh.productToolDefinitions()).toEqual([])
       expect(fresh.productFor("butler")).toBeNull()

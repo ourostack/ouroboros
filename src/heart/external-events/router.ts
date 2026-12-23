@@ -1599,7 +1599,7 @@ export function bindPrivilegedFailsafeArtifact(recordPath: string, input: { arti
   return withRecordLock(recordPath, () => {
     const record = readExternalEventRecord(recordPath)
     if (!isProductAgentName(record.agent) || record.source !== productPrivilegedEventSource()?.source || !record.privilegedProtectiveAction) {
-      throw new Error("System failsafe requires a privileged Sanctuary event")
+      throw new Error("System failsafe requires a privileged event the host acted on")
     }
     if (!/^[a-f0-9]{64}$/u.test(input.artifactId)) throw new Error("System failsafe artifact id is invalid")
     assertBoundedText(input.verificationRef, "failsafe verification reference", 512)
