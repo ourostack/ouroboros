@@ -30,8 +30,8 @@ describe("agent.json lanes under ouro-v2's names", () => {
     expect(config.agentFacing).toEqual(lane("i"))
   })
 
-  it("reads a file without a version and leaves it as it was", () => {
-    const agentJson = { outward: lane("o"), inner: lane("i") }
+  it.each([["outward", "inner"], ["humanFacing", "agentFacing"]])("reads %s and %s without a version and leaves the file as it was", (outward, inner) => {
+    const agentJson = { [outward]: lane("o"), [inner]: lane("i") }
     const { bundlesRoot, read } = bundle(agentJson)
     expect(readAgentConfigForAgent("slugger", bundlesRoot).config.humanFacing).toEqual(lane("o"))
     expect(read()).toEqual(agentJson)
@@ -68,5 +68,16 @@ describe("agent.json lanes under ouro-v2's names", () => {
       writeAgentModel("slugger", "human", "new", { bundlesRoot })
       expect((read() as { senses: unknown }).senses).toEqual(enabled ? { workbench: { enabled } } : {})
     }
+  })
+
+  it.each([{ outward: lane("o"), inner: lane("i") }, { humanFacing: lane("o"), agentFacing: lane("i"), providerFallback: { outward: [], inner: [] } }])(
+    "reads the sense shapes only ouro-v2 takes (%o)", (agentJson) => {
+      const { bundlesRoot } = bundle({ version: 2, ...agentJson, senses: { teams: true, bluebubbles: { port: 1 } } })
+      expect(readAgentConfigForAgent("slugger", bundlesRoot).config.senses).toMatchObject({ teams: { enabled: true }, bluebubbles: { enabled: false } })
+    })
+
+  it("still refuses a sense that is neither on, off nor settings", () => {
+    const { bundlesRoot } = bundle({ version: 2, outward: lane("o"), inner: lane("i"), senses: { teams: "yes" } })
+    expect(() => readAgentConfigForAgent("slugger", bundlesRoot)).toThrow("invalid senses.teams")
   })
 })
