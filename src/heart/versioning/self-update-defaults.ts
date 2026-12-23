@@ -12,6 +12,7 @@ import { isRuntimeReplacementStranded, runtimeReplacementMarkerPath } from "../d
 import { activateVersion, cliVersionAtLeast, getCurrentVersion, getOuroCliHome, pruneOldVersions, validateInstalledVersionForActivation } from "./ouro-version-manager"
 import { commandFailure, failureTail, installRelease, lookupLatestRelease, readGhToken, selfUpdateE2eOverrides, type ReleaseSourceDeps } from "./release-sources"
 import type { SelfUpdateDeps } from "./self-update"
+import { agentsOnV2OnlyMachine } from "../daemon/v2-daemon"
 import { acquireSelfUpdateLock, isSelfUpdateLockHeld } from "./self-update-lock"
 import { readUpdateState, writeUpdateState } from "./update-state"
 import { chooseUpdaterNodePath, ensureUpdaterAgent, isHostUserHome, restoreUpdaterAgentIfMissing, UPDATER_PLIST_LABEL, type UpdaterAgentRestoreResult, type UpdaterAgentResult } from "./updater-launchd"
@@ -197,6 +198,8 @@ export function createDefaultSelfUpdateDeps(options: { homeDir?: string; socketP
       // The package end-to-end test must never start a daemon on the host machine.
       if (process.platform !== "darwin" || process.env.OURO_SELF_UPDATE_E2E === "1") return false
       if (!fs.existsSync(path.join(homeDir, "Library", "LaunchAgents", `${DAEMON_PLIST_LABEL}.plist`))) return false
+      // `ouro up` starts no v1 daemon here, so there is none to bring back.
+      if (agentsOnV2OnlyMachine(path.join(homeDir, "AgentBundles")).length > 0) return false
       let markerWrittenAtMs: number | null = null
       try { markerWrittenAtMs = fs.statSync(runtimeReplacementMarkerPath(cliHome)).mtimeMs } catch { /* no replacement pending */ }
       return isRuntimeReplacementStranded({

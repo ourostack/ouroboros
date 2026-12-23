@@ -255,7 +255,7 @@ import {
   vaultItemTemplateSecretFields,
 } from "./vault-items"
 import { buildMcpBridgeRepairGuidance, buildMcpDoctorNextSteps, formatMcpStatusCanaryResult, formatMcpStatusDoctorResult, runMcpStatusCanary, SETUP_CANARY_TIMEOUT_MS, shellArg } from "./mcp-canary"
-import { findLiveV2Daemon, isV2Bundle, startV2Chat } from "./v2-daemon"
+import { agentsOnV2OnlyMachine, findLiveV2Daemon, isV2Bundle, runsOnOuroV2, startV2Chat } from "./v2-daemon"
 import { activatePortableGit } from "./portable-git"
 import { productTopLevelConfigKeys } from "../product/active"
 import {
@@ -1054,8 +1054,7 @@ function agentBundleRoot(agent: string, deps: OuroCliDeps): string {
 }
 
 function runsOnV2(agent: string, deps: OuroCliDeps): boolean {
-  const bundleRoot = agentBundleRoot(agent, deps)
-  return isV2Bundle(bundleRoot) || findLiveV2Daemon(bundleRoot) !== null
+  return runsOnOuroV2(agentBundleRoot(agent, deps))
 }
 
 /**
@@ -1092,6 +1091,29 @@ function v2AgentCheckLines(agent: string, deps: OuroCliDeps): string[] {
     `  Check ${agent}: ouro-v2 doctor --bundle ${bundle}`,
     `  Start ${agent}: ouro-v2 up --bundle ${bundle}`,
   ]
+}
+
+/**
+ * What `ouro up` says instead of starting the v1 daemon when every agent on this machine runs on ouro-v2; null when it
+ * should go on. The v1 daemon would run no agent there, and its launchd job can replace ouro-v2's.
+ */
+async function v2OnlyUpText(deps: OuroCliDeps): Promise<string | null> {
+  const agents = agentsOnV2OnlyMachine(deps.bundlesRoot ?? getAgentBundlesRoot())
+  if (agents.length === 0) return null
+  const v1DaemonAlive = await deps.checkSocketAlive(deps.socketPath)
+  // An update pass restarts the v1 daemon it found running through this command, and waits for it to answer on the new
+  // version. Leaving it on the old one would make the pass roll the release back, and every later one too.
+  const updatePass = v1DaemonAlive && process.env.OURO_UNATTENDED === "1"
+  emitNervesEvent({
+    component: "daemon",
+    event: "daemon.up_v2_only_machine",
+    message: updatePass ? "every agent runs on ouro-v2, but an update restarts the v1 daemon it found running" : "every agent runs on ouro-v2, so ouro up left the v1 daemon alone",
+    meta: { agents, v1DaemonAlive, updatePass },
+  })
+  if (updatePass) return null
+  const lines = agents.flatMap((agent) => v2AgentCheckLines(agent, deps))
+  if (v1DaemonAlive) lines.push("Ouro's older daemon is still running here, and `ouro up` left it as it was. No agent on this machine uses it.")
+  return lines.join("\n")
 }
 
 /** The home menu's "Start or check Ouro": `ouro up` for v1 agents, and the ouro-v2 commands for the rest. */
@@ -8388,6 +8410,13 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
         deps.writeStdout(`review changes with: ${changelogCommand}`)
       }
       printedUpdateMessage = true
+    }
+
+    const v2OnlyText = await v2OnlyUpText(deps)
+    if (v2OnlyText !== null) {
+      progress.end()
+      deps.writeStdout(v2OnlyText)
+      return v2OnlyText
     }
 
     // Run update hooks before starting daemon so user sees the output

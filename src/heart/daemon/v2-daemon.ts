@@ -7,6 +7,7 @@ import * as fs from "fs"
 import * as os from "os"
 import * as path from "path"
 import { emitNervesEvent } from "../../nerves/runtime"
+import { isLibraryKind, listAllBundleAgents } from "./agent-discovery"
 
 /** The ouro-v2 daemon serving a bundle now. */
 export interface LiveV2Daemon {
@@ -53,6 +54,26 @@ export function isV2Bundle(bundleRoot: string): boolean {
   if (fs.existsSync(path.join(bundleRoot, "state", "ouro.db"))) return true
   const fallback = readJsonObject(path.join(bundleRoot, "agent.json")).providerFallback
   return typeof fallback === "object" && fallback !== null && !Array.isArray(fallback)
+}
+
+/** Whether ouro-v2 runs this bundle's agent, or is meant to. */
+export function runsOnOuroV2(bundleRoot: string): boolean {
+  return isV2Bundle(bundleRoot) || findLiveV2Daemon(bundleRoot) !== null
+}
+
+/**
+ * The agents under `bundlesRoot` when all of them run on ouro-v2, so this machine has no use for the v1 daemon; empty
+ * when any runs on v1, or there are none. It counts ouro-v2 agents the v1 lists leave out for having no vault, sync or
+ * v1 sense. A v1 bundle left out for the same reason is a scaffold the v1 daemon wouldn't run either.
+ */
+export function agentsOnV2OnlyMachine(bundlesRoot: string): string[] {
+  const v2Agents: string[] = []
+  for (const row of listAllBundleAgents({ bundlesRoot })) {
+    if (!row.enabled || isLibraryKind(row.kind)) continue
+    if (runsOnOuroV2(path.join(bundlesRoot, `${row.name}.ouro`))) v2Agents.push(row.name)
+    else if (row.managementBlockedReason === undefined) return []
+  }
+  return v2Agents
 }
 
 function readJsonObject(file: string): Record<string, unknown> {

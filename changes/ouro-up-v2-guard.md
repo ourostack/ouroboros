@@ -1,0 +1,1 @@
+On a computer where every agent runs on `ouro-v2`, `ouro up` no longer installs or starts Ouro's older daemon, which could take over from `ouro-v2`. It still updates the `ouro` command, then prints the `ouro-v2` command that checks each agent and the one that starts it. Computers with an agent on the older daemon work as before.
