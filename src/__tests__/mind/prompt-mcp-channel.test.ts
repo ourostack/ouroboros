@@ -178,7 +178,14 @@ describe("runtimeInfoSection mcp channel", () => {
     const result = runtimeInfoSection("telegram")
     expect(result).toContain("telegram handler")
     expect(result).toContain("phone-native does not mean sterile")
-    expect(result).toContain("warm, dry, and capable")
+    expect(result).toContain("warm, dry, and capable, with one small flash of personality when it fits")
+
+    const { loadButlerProductNow } = await import("../test-helpers/butler-product")
+    const unload = await loadButlerProductNow()
+    const identity = await import("../../heart/identity")
+    vi.mocked(identity.getAgentName).mockReturnValue("butler")
+    expect(runtimeInfoSection("telegram")).toContain("one small flash of household-butler personality when it fits. i may use only Telegram-native *bold*, _italic_, and `inline code` markdown;")
+    unload()
   })
 
   it("a2a channel includes agent-peer trust guidance", async () => {

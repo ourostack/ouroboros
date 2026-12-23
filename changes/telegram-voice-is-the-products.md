@@ -1,0 +1,1 @@
+On Telegram, an agent other than the Butler is no longer told to show "household-butler personality", and `ouro vault config set` accepts the Butler's bare key names, such as `unraidReadApiKey`, only for the Butler.

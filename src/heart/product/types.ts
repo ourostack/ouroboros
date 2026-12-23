@@ -63,6 +63,8 @@ export interface OuroProduct {
    * profile gives them no role, and only the tools the profile lists.
    */
   relationships?: ProductRelationships
+  /** Config the product reads by a bare name, such as a key to the house's server. Every other config key is a dotted path. */
+  topLevelConfigKeys?: readonly string[]
   /** Core senses the product runs its own way (J6). */
   senses?: ProductSenses
   /** What the product's agent does for other agents over A2A beyond conversation (J8). */
@@ -167,6 +169,8 @@ export interface ProductTelegramSense extends ProductSense {
    * and tool context for the sense; without it, a turn is an ordinary Telegram turn.
    */
   ownerSession?(agentName: string): Promise<ProductOwnerSession>
+  /** The kind of personality the agent may show in a reply, as its prompt says it: "household-butler personality". */
+  personality?: string
   /** How the agent introduces itself to the owner's primary agent when it sends the owner's notices there. */
   introduction?(agentName: string): ProductIntroduction
 }

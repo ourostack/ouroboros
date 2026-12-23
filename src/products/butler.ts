@@ -250,6 +250,8 @@ export const product: OuroProduct = {
   },
   // J6: the Butler's Telegram holds no bot token. The root authority gateway holds it, so a token in the Butler's own config
   // is the misconfiguration, and both configs must be readable for the gateway to be validated at startup.
+  // sanctuary-runtime.ts reads these from the top level of this machine's config.
+  topLevelConfigKeys: ["unraidGraphqlUrl", "unraidReadApiKey", "unraidWriteApiKey", "sabnzbdApiKey"],
   senses: {
     telegram: {
       needsMachineConfig: true,
@@ -266,6 +268,7 @@ export const product: OuroProduct = {
         const { ownerName } = readSanctuaryHouse(getAgentRoot(agentName))
         return ownerName === DEFAULT_SANCTUARY_HOUSE.ownerName ? "Owner" : ownerName
       },
+      personality: "household-butler personality",
       introduction: (agentName) => {
         const { ownerName } = readSanctuaryHouse(getAgentRoot(agentName))
         return { name: "the Butler", from: `the Butler (${ownerName}'s house server)`, owner: ownerName, why: "it is about the house, and the Butler reports to the owner" }
