@@ -2399,7 +2399,7 @@ fn sending(
     let input = json!({"sense": "teams", "conversation_id": "chat-ari", "text": text});
     std::thread::spawn(move || {
         let cancel = CancelToken::new();
-        copies.send_through_another("teams", "cli:here", Trust::Family, key, &input, &cancel)
+        copies.send_through_another("cli:here", Trust::Family, key, &input, &cancel)
     })
 }
 
@@ -2538,21 +2538,94 @@ fn the_send_tool_and_the_control_api_reach_a_sense_on_another_machine() {
     );
 }
 
+/// Has the remote refuse what is left under `refs/ouro/<what>/` until the file returned is gone.
+fn refusing(w: &World, what: &str) -> PathBuf {
+    let hook = w.dir.path().join("remote.git/hooks/update");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    let script = format!("#!/bin/sh\ncase $1 in refs/ouro/{what}/*) exit 1;; esac\n");
+    std::fs::write(&hook, script).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    hook
+}
+
+#[test]
+fn a_message_that_cannot_be_handed_over_is_tried_until_it_is_too_old_and_then_is_unsent() {
+    for comes_back in [true, false] {
+        let (w, first, second, teams) = teams_on_the_first();
+        let up = [&first, &second];
+        let hook = refusing(&w, "calls");
+        let send = sending(&second, "ready", "call-1");
+        std::thread::sleep(Duration::from_secs(3));
+        w.pass(MINUTE, &up);
+        first.copies.make_calls();
+        assert!(!send.is_finished() && sent_by(&teams) == 0);
+        if comes_back {
+            std::fs::remove_file(&hook).unwrap();
+            std::thread::sleep(Duration::from_secs(5));
+            until_sent(&w, &up, send).unwrap();
+        } else {
+            let said = until_sent(&w, &up, send).unwrap_err();
+            assert!(said.never_sent, "{said:?}");
+        }
+        assert_eq!(sent_by(&teams), usize::from(comes_back));
+    }
+}
+
+#[test]
+fn a_message_goes_through_no_other_copy_while_either_one_is_paused() {
+    let (w, first, second, teams) = teams_on_the_first();
+    let up = [&first, &second];
+    for (paused, flag) in [
+        (&second, "paused"),
+        (&second, "paused:teams"),
+        (&first, "paused"),
+        (&first, "paused:teams"),
+    ] {
+        let store = &paused.store;
+        store.set_flag(flag, true, w.clock.now_ms()).unwrap();
+        let said = until_sent(&w, &up, sending(&second, "ready", "call-1")).unwrap_err();
+        assert!(said.never_sent && said.why.contains("paused"), "{said:?}");
+        store.set_flag(flag, false, w.clock.now_ms()).unwrap();
+    }
+    assert_eq!(sent_by(&teams), 0);
+    until_sent(&w, &up, sending(&second, "ready", "call-1")).unwrap();
+    assert_eq!(sent_by(&teams), 1);
+}
+
+/// The other machine sent it, and then the sense connects here.
+#[test]
+fn a_message_another_copy_may_have_sent_is_asked_about_there_though_its_sense_is_here_now() {
+    let (w, first, second, teams) = teams_on_the_first();
+    let input = json!({"sense": "teams", "conversation_id": "chat-ari", "text": "ready"});
+    let carries = |key: &str, input: &Value| second.copies.carries(true, "cli:here", key, input);
+    let hook = refusing(&w, "answers");
+    let send = sending(&second, "ready", "call-1");
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    while sent_by(&teams) == 0 {
+        assert!(std::time::Instant::now() < until, "it never went out");
+        first.copies.make_calls();
+    }
+    assert!(!until_sent(&w, &[&second], send).unwrap_err().never_sent);
+    std::fs::remove_file(&hook).unwrap();
+    assert!(carries("call-2", &input));
+    let mut other = input.clone();
+    other["text"] = json!("other words");
+    assert!(!carries("call-2", &other));
+    w.pass(MINUTE, &[&first, &second]);
+    let up = [&first, &second];
+    until_sent(&w, &up, sending(&second, "ready", "call-2")).unwrap();
+    assert_eq!(sent_by(&teams), 1);
+    // It has its receipt, so the same words are a new message.
+    assert!(!carries("call-3", &input));
+}
+
 /// The text goes out, and word of it can't get back before that machine goes quiet.
 #[test]
 fn a_message_whose_receipt_was_lost_is_not_known_and_asking_again_brings_the_receipt() {
     for restarts in [false, true] {
         let (w, mut first, second, mut teams) = teams_on_the_first();
-        let hook = w.dir.path().join("remote.git/hooks/update");
-        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-        std::fs::write(
-            &hook,
-            "#!/bin/sh\ncase $1 in refs/ouro/answers/*) exit 1;; esac\n",
-        )
-        .unwrap();
-        #[cfg(unix)]
-        std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-            .unwrap();
+        let hook = refusing(&w, "answers");
         let send = sending(&second, "ready", "call-1");
         let until = std::time::Instant::now() + Duration::from_secs(60);
         while sent_by(&teams) == 0 {

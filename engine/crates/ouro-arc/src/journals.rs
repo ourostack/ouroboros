@@ -1155,6 +1155,12 @@ impl ArcStore {
         self.record_local("steer", id, &note, now_ms)
     }
 
+    /// The receipt of a message another of the agent's machines sent for this one, kept under the
+    /// key it would have had here.
+    pub fn record_sent_elsewhere(&self, key: &str, receipt: &Value, now_ms: u64) -> Result<()> {
+        self.record_local("sent_elsewhere", key, receipt, now_ms)
+    }
+
     fn record_local(&self, action: &str, key: &str, receipt: &Value, now_ms: u64) -> Result<()> {
         self.transaction(|tx| {
             let attempt = SideEffectAttempt {

@@ -235,6 +235,10 @@ impl ServerState {
         #[cfg(windows)]
         self.daemon.foreground_exits.shutdown();
         self.daemon.stopping.cancel();
+        // A task's turn may be waiting on another machine.
+        if let Some(copies) = self.daemon.copies() {
+            copies.stop_calls();
+        }
         if let Some(sched) = self
             .scheduler
             .lock()
@@ -1218,16 +1222,17 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &TcpStream) ->
                     "no sense host is active on this daemon",
                 );
             };
-            if !host.is_connected(&sense_id)
-                && let Some(copies) = state.daemon.copies().filter(|c| c.has_others())
+            let input = json!({
+                "sense": sense_id,
+                "conversation_id": conversation_id,
+                "text": text,
+            });
+            let here = host.is_connected(&sense_id);
+            let copies = state.daemon.copies();
+            if let Some(copies) =
+                copies.filter(|c| c.carries(here, "api", &idempotency_key, &input))
             {
-                let input = json!({
-                    "sense": sense_id,
-                    "conversation_id": conversation_id,
-                    "text": text,
-                });
                 return match copies.send_through_another(
-                    &sense_id,
                     "api",
                     Trust::Family,
                     &idempotency_key,
