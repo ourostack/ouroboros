@@ -10648,6 +10648,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
       homedir: os.homedir(),
       envPath: process.env.PATH ?? "",
       platform: process.platform,
+      macUpdates: deps.readMacUpdates,
       observeHostedMailAuthority: async (agentName: string) => {
         const resolved = resolveHostedMailAuthority(agentName)
         if (!resolved.ok) return { ok: false as const, definitive: true, detail: resolved.error }

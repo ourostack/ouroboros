@@ -21,11 +21,28 @@ describe("what keeps ouro up to date on a Mac", () => {
     fs.writeFileSync(path.join(dir, "bot.ouro.updater.plist"), "")
   }
 
+  const ouroV2Ran = (hoursAgo: number): void => {
+    fs.mkdirSync(path.join(home, ".ouro-cli"), { recursive: true })
+    fs.writeFileSync(path.join(home, ".ouro-cli", "auto-update-ouro.json"), JSON.stringify({ at_ms: Date.now() - hoursAgo * 3_600_000 }))
+  }
+
   it("is ouro-v2's job when every agent runs there and v1's job isn't installed", () => {
     bundle("slugger", "{}", "rust-v2")
     bundle("boss", JSON.stringify({ autoUpdate: true }), "rust-v2")
-    expect(macUpdates(home)).toEqual({ by: "ouro-v2" })
+    ouroV2Ran(1)
+    expect(macUpdates(home)).toEqual({ by: "ouro-v2", works: true })
     expect(renderMacUpdates(macUpdates(home))).toContain("on (every agent here runs on ouro-v2")
+    v1Job()
+    expect(macUpdates(home)).toEqual({ by: "ouro-v2", works: true })
+  })
+
+  it("isn't called on when ouro-v2's job has not run lately", () => {
+    bundle("slugger", "{}", "rust-v2")
+    for (const ran of [() => {}, () => ouroV2Ran(49)]) {
+      ran()
+      expect(macUpdates(home)).toEqual({ by: "ouro-v2", works: false })
+      expect(renderMacUpdates(macUpdates(home))).toMatch(/not seen working .*`ouro self-update` updates `ouro` now/)
+    }
     v1Job()
     expect(macUpdates(home)).toEqual({ by: "updater" })
     expect(renderMacUpdates(macUpdates(home))).toContain("on (the bot.ouro.updater launchd job")

@@ -297,6 +297,12 @@ exec node "$ENTRY" "$@"
     const current = checkCliPath(createMockDeps({ readFileSync: readFileFor({ [statePath]: state("current", "current at 0.1.0-alpha.1836") }) }))
     expect(current.checks[1]).toMatchObject({ status: "pass", detail: expect.stringContaining("current at 0.1.0-alpha.1836") })
 
+    const held = checkCliPath(createMockDeps({
+      readFileSync: readFileFor({ [statePath]: state("current", "current").replace(/"lastRunAt":"[^"]*"/, '"lastRunAt":"2020-01-01T00:00:00.000Z"') }),
+      macUpdates: () => ({ by: "held", heldBy: "slugger" }),
+    }))
+    expect(held.checks[1]).toMatchObject({ status: "pass", detail: expect.stringContaining("off for slugger") })
+
     const none = checkCliPath(createMockDeps({ readFileSync: readFileFor({}) }))
     expect(none.checks[1]).toMatchObject({ status: "pass", detail: expect.stringContaining("no update check recorded yet") })
   })
