@@ -291,7 +291,11 @@ impl Host {
         let since = now.saturating_sub(OWED_WINDOW_MS);
         let read = store
             .forget_answers(since)
-            .and_then(|_| store.owed_anywhere(since));
+            .and_then(|_| match self.inner.copies.get() {
+                Some(_) => store.owed_anywhere(since),
+                // Nothing tells whether the other machine is still there.
+                None => store.owed_inbound(since),
+            });
         let chats = match read {
             Ok(chats) => chats,
             Err(e) => {
