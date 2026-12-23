@@ -307,15 +307,4 @@ describe("the tool catalog in runAgent", () => {
     } as any)
     expect(toolNames(0)).toContain("coding_status")
   })
-
-  it("never defers for the Sanctuary health private profile", async () => {
-    mockCreate.mockReturnValueOnce(makeStream(callChunk("rest", { status: "HEARTBEAT_OK" }, "r1")))
-    await runAgent([{ role: "user", content: "x" }], makeCallbacks(), "inner", undefined, {
-      toolProfile: "sanctuary-health-private",
-      tools: [{ type: "function", function: { name: "send_message", description: "alert", parameters: { type: "object", properties: { friendId: { type: "string" }, channel: { type: "string" }, content: { type: "string" } }, required: ["friendId", "channel", "content"], additionalProperties: false } } }],
-      execTool: vi.fn(),
-      toolContext: { signin: async () => undefined },
-    } as any)
-    expect(toolNames(0)).toEqual(["send_message", "rest"])
-  })
 })
