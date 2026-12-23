@@ -91,6 +91,7 @@ export type OuroCliCommand =
   | { kind: "voice.leave"; agent: string }
   | { kind: "voice.status"; agent: string }
   | { kind: "session.list"; agent?: string }
+  | { kind: "v2.run"; name: string; args: string[]; agent?: string }
   | { kind: "mailbox.action"; action: import("../letters/doors").MailboxActionId; input: Record<string, unknown>; agent?: string; json?: true; dryRun?: true }
   | { kind: "mailbox.handle.set"; person: string; handle: string; agent?: string }
   | { kind: "thoughts"; agent?: string; last?: number; json?: boolean; follow?: boolean }
@@ -228,6 +229,8 @@ export interface OuroCliDeps {
   startChat?: (agentName: string) => Promise<void>
   /** Opens an ouro-v2 agent's chat and resolves with its exit code, or null when ouro-v2 isn't installed; the real one is startV2Chat in v2-daemon.ts. */
   startV2Chat?: (agentName: string, bundleRoot: string) => Promise<number | null>
+  /** Runs a command ouro-v2 does and resolves with its exit code, or null when ouro-v2 isn't installed; the real one is runV2Command in v2-daemon.ts. */
+  runV2Command?: (name: string, args: string[]) => Promise<number | null>
   /** Opens a URL in the person's browser; `ouro desk` admin sign-in uses it. */
   openUrl?: (url: string) => Promise<void> | void
   startShepherdChat?: (options: { agent: string; session?: string; socketPath: string; web?: boolean }) => Promise<void>

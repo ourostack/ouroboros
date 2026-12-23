@@ -14,7 +14,7 @@ const GLOBAL_VALUE_FLAGS = ["--why", "--why-file", "--agent"];
 // the CLI reads.
 export const PARSER_FLAGS: readonly string[] = [
   "--account", "--action", "--admission", "--agent", "--alert-file", "--allow-send", "--answers", "--api-key",
-  "--api-key-file", "--apply", "--args", "--await", "--backup", "--base-url", "--binding", "--cadence", "--cancelled", "--card-url",
+  "--api-key-file", "--apply", "--args", "--await", "--backup", "--base-url", "--binding", "--bundle", "--cadence", "--cancelled", "--card-url",
   "--category", "--change-key", "--channel", "--clone", "--clone-path", "--commit", "--component", "--context", "--cooldown-minutes", "--copy-for-v2",
   "--credential-item", "--delegated", "--deployment", "--desk", "--did", "--dry-run", "--email", "--endpoint",
   "--event", "--event-type", "--evidence", "--exit-code", "--expires", "--external-id", "--facing",
@@ -148,6 +148,8 @@ export function gateCommandArgs(args: string[]): GateResult {
   if (!match) return { kind: "pass", args };
   const { shape, rest } = match;
   const { declaration, flags } = shape;
+  // ouro-v2 checks its own flags, so a handed-over line reaches it as typed.
+  if (declaration.v2) return { kind: "pass", args };
   const name = declaration.name;
   const others = declaration.effect === "others";
   const known = [...new Set([...PARSER_FLAGS, ...GLOBAL_FLAGS, ...flags.keys()])];

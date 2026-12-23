@@ -141,12 +141,30 @@ export async function startV2Chat(agent: string, bundleRoot: string, lookup: Our
     message: "handed the chat to ouro-v2",
     meta: { agent, bundleRoot, binary },
   })
+  return await runInTerminal(binary, ["chat", "--bundle", bundleRoot])
+}
+
+/** Runs one `ouro-v2` command line in this terminal and resolves with its exit code, or null when ouro-v2 isn't installed. */
+export async function runV2Command(name: string, args: string[], lookup: OuroV2Lookup = {}): Promise<number | null> {
+  const binary = findOuroV2Binary(lookup)
+  if (!binary) return null
+  // The arguments stay out of the log: a memory search's words can be private.
+  emitNervesEvent({
+    component: "daemon",
+    event: "daemon.v2_command_run",
+    message: "handed a command to ouro-v2",
+    meta: { command: name, binary },
+  })
+  return await runInTerminal(binary, args)
+}
+
+async function runInTerminal(binary: string, args: string[]): Promise<number> {
   // Ctrl-C reaches both processes. ouro-v2 decides what it means; this one must outlive it to pass on its exit code.
   const leaveToChild = (): void => {}
   process.on("SIGINT", leaveToChild)
   try {
     return await new Promise<number>((resolve, reject) => {
-      const child = spawn(binary, ["chat", "--bundle", bundleRoot], { stdio: "inherit" })
+      const child = spawn(binary, args, { stdio: "inherit" })
       child.once("error", reject)
       child.once("exit", (code, signal) => resolve(code ?? 128 + os.constants.signals[signal!]))
     })

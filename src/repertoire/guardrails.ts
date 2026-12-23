@@ -486,6 +486,13 @@ export const OURO_CLI_TRUST_MANIFEST: Record<string, TrustLevel> = {
   "auth switch": "family",
   rollback: "family",
   versions: "acquaintance",
+  sessions: "friend",
+  obligations: "friend",
+  "memory search": "friend",
+  "ax usage": "friend",
+  "bundle inspect": "friend",
+  "backup list": "friend",
+  "backup verify": "friend",
 }
 
 // --- trust level comparison ---
