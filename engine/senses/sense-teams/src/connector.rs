@@ -170,6 +170,19 @@ impl BotApi {
         self.post_activity(conv_id, r, None, &a, false).map(|_| ())
     }
 
+    /// The conversation's record of one member, by the id Teams sent them under.
+    pub fn member(&self, conv_id: &str, r: &ConversationRef, id: &str) -> Result<Value, RpcError> {
+        // A channel post's conversation id names its thread after a `;`; the channel has the members.
+        let conv = conv_id.split(';').next().unwrap_or(conv_id);
+        let url = format!(
+            "{}/v3/conversations/{}/members/{}",
+            r.service_url.trim_end_matches('/'),
+            encode_segment(conv),
+            encode_segment(id)
+        );
+        self.call("GET", &url, &Value::Null, &r.service_url, false)
+    }
+
     fn call(
         &self,
         method: &str,
@@ -195,12 +208,17 @@ impl BotApi {
                     return Err(RpcError::new(code::RETRYABLE, msg));
                 }
             };
-            let outcome = self
+            let request = self
                 .agent
                 .request(method, url)
-                .set("Authorization", &format!("Bearer {token}"))
-                .set("Content-Type", "application/json")
-                .send_string(&body.to_string());
+                .set("Authorization", &format!("Bearer {token}"));
+            let outcome = if body.is_null() {
+                request.call()
+            } else {
+                request
+                    .set("Content-Type", "application/json")
+                    .send_string(&body.to_string())
+            };
             match outcome {
                 Ok(resp) => {
                     if track_health {

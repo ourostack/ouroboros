@@ -31,6 +31,8 @@ const UPDATE: &str = "[update]";
 const UPDATE_TEXT: &str = "On it: checking the calendar first.";
 /// With [`UPDATE`], makes the model then call `book`, which waits for an approval.
 const BOOK: &str = "[book]";
+/// The sender bound to an acquaintance, who writes when no one else is named.
+const GUEST_PHONE: &str = "+15550100001";
 /// The sender bound to a Family friend.
 const FAMILY_PHONE: &str = "+15550100002";
 
@@ -70,6 +72,17 @@ fn bundle(dir: &Path) -> PathBuf {
             "name": "Ari",
             "trustLevel": "family",
             "externalIds": [{"provider": "imessage", "externalId": FAMILY_PHONE}],
+        })
+        .to_string(),
+    );
+    write_file(
+        &root,
+        "friends/friend-guest.json",
+        &json!({
+            "id": "friend-guest",
+            "name": "Guest",
+            "trustLevel": "acquaintance",
+            "externalIds": [{"provider": "imessage", "externalId": GUEST_PHONE}],
         })
         .to_string(),
     );
@@ -293,10 +306,45 @@ fn connect(host: &Host, sense: &str, token: &str, outbox: Arc<Outbox>) -> SenseC
     plugin
 }
 
+/// What went wrong: a text from a number nobody knows got a full model turn. Now it costs no
+/// model call and gets no answer, and the agent finds out at its next Family turn.
+#[test]
+fn a_text_from_an_unknown_number_never_reaches_the_model_and_family_turns_hear_of_it() {
+    let world = World::new();
+    let host = world.daemon.sense_host().unwrap();
+    let asked = || world.model.requests.lock().unwrap().len();
+    world.deliver_from("+15550100999", "chat-new", "hi, is this the assistant?");
+    // The same stranger in a group with people the agent knows.
+    world.deliver_from("+15550100999", "club", "hey everyone");
+    assert!(host.wait_idle(WAIT));
+    assert_eq!(asked(), 0);
+    assert!(world.outbox.sent().is_empty(), "{:?}", world.outbox.sent());
+
+    // Someone outside the family is still answered in that group, and isn't told who else wrote.
+    world.deliver_from(GUEST_PHONE, "club", "what time is it on?");
+    world.outbox.wait_for(1);
+    assert!(host.wait_idle(WAIT));
+    let shown = |prompt: &str| world.model.shown_with(prompt).pop().unwrap().1;
+    let guest = shown("what time is it on?");
+    assert!(!guest.contains("a stranger, "), "{guest}");
+
+    world.deliver_from(FAMILY_PHONE, "chat-ari", "anything new?");
+    world.outbox.wait_for(2);
+    let family = shown("anything new?");
+    // The one in the group is behind that chat's newer send, which the first look only counts.
+    for told in [
+        "imessage:chat-new <1m ago: a stranger, +15550100999, wrote",
+        "- 1 earlier in imessage chat with Guest: peek_session",
+    ] {
+        assert!(family.contains(told), "{told}: {family}");
+    }
+    assert!(!family.contains("is this the assistant"), "{family}");
+}
+
 #[test]
 fn rest_reacts_only_to_the_inbound_message_and_never_sends_text() {
     let world = World::new();
-    for (id, sender) in [("first", FAMILY_PHONE), ("second", "+15550100001")] {
+    for (id, sender) in [("first", FAMILY_PHONE), ("second", GUEST_PHONE)] {
         let p = InboundParams {
             idempotency_key: id.into(),
             transport: "imessage".into(),
@@ -436,7 +484,7 @@ impl World {
 
     /// A person writes `text` in `conversation_id`; returns once the host accepted it.
     fn deliver(&self, conversation_id: &str, text: &str) {
-        self.deliver_from("+15550100001", conversation_id, text);
+        self.deliver_from(GUEST_PHONE, conversation_id, text);
     }
 
     fn deliver_from(&self, sender: &str, conversation_id: &str, text: &str) {

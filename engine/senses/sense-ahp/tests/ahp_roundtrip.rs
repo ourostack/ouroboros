@@ -388,6 +388,7 @@ fn live_loopback_round_trip() {
             text: "Please summarise the plan.".into()
         }]
     );
+    assert_eq!(inbound.transport_meta["admitted"], true);
     let meta = &inbound.transport_meta["ahp"];
     assert_eq!(meta["peer"]["sender_session_id"], "sess-77");
     assert_eq!(meta["peer"]["sender_title"], "Sibling");

@@ -198,7 +198,7 @@ fn a_reply_after_hangup_is_resolved_without_a_receipt_or_a_resend() {
                 sent_at: 1,
                 content_blocks: vec![ContentBlock::Text { text: "Hi".into() }],
                 attachments: vec![],
-                transport_meta: Value::Null,
+                transport_meta: json!({"admitted": true}),
             })
             .unwrap();
         assert!(host.wait_idle(WAIT));

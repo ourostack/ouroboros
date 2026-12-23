@@ -2385,7 +2385,10 @@ impl State {
                     decision,
                 }],
                 attachments: vec![],
-                transport_meta: json!({"ahp": {"channel": chat_uri, "client_id": client_id}}),
+                transport_meta: json!({
+                    "ahp": {"channel": chat_uri, "client_id": client_id},
+                    "admitted": true,
+                }),
             },
             chat: chat_uri.into(),
             turn_id: None,

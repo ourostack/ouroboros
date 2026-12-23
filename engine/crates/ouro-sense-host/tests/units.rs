@@ -8,7 +8,7 @@ use ouro_sense_host::friends::{
     BundleFriends, ExternalId, FriendDirectory, FriendRecord, StaticFriends,
 };
 use ouro_sense_host::identity::{
-    BindError, GroupChat, Participant, bind, bind_in_tenant, group_chat,
+    BindError, GroupChat, Participant, bind, bind_in_tenant, bind_inbound, group_chat,
 };
 use ouro_sense_host::media::{MediaError, MediaPolicy, validate};
 use ouro_sense_host::notice::{Notice, NoticeOutcome, NoticeRouter};
@@ -184,6 +184,7 @@ fn teams_senders_match_migrated_aad_records_within_their_tenant() {
     .unwrap();
     let bundle = BundleFriends::new(dir.path());
     let fixed = StaticFriends(vec![FriendRecord {
+        admission_state: None,
         kind: None,
         id: "f3".into(),
         name: "Kim".into(),
@@ -236,6 +237,110 @@ fn teams_senders_match_migrated_aad_records_within_their_tenant() {
     )
     .unwrap();
     assert_eq!((spoof.effective, spoof.friend_id), (Trust::Stranger, None));
+}
+
+#[test]
+fn a_stranger_already_let_in_is_an_acquaintance_and_never_more() {
+    let record = |id: &str, provider: &str, trust: Trust, state: Option<&str>| FriendRecord {
+        kind: None,
+        admission_state: state.map(Into::into),
+        id: id.into(),
+        name: id.into(),
+        trust_level: trust,
+        external_ids: vec![ExternalId {
+            provider: provider.into(),
+            external_id: id.into(),
+            tenant_id: None,
+        }],
+    };
+    let friends = StaticFriends(vec![
+        record("stored-stranger", "aad", Trust::Stranger, None),
+        record("shut-out", "aad", Trust::Stranger, Some("revoked")),
+        record("pal", "aad", Trust::Friend, Some("active")),
+        record("+15550100111", "imessage-handle", Trust::Family, None),
+        record("+15550100222", "imessage-handle", Trust::Stranger, None),
+        record(
+            "+15550100333",
+            "imessage-handle",
+            Trust::Friend,
+            Some("revoked"),
+        ),
+    ]);
+    let binding = |sense: &str, transport: &str| {
+        let family = TransportBinding {
+            transport: transport.into(),
+            trust_ceiling: Trust::Family,
+        };
+        SenseBinding::new(sense, "t", vec![family], true)
+    };
+    let bound = |sense: &str, transport: &str, from: &str, meta: serde_json::Value, vouch: bool| {
+        let mut p = crate::common::inbound(transport, "c", from, "k", "hi");
+        p.transport_meta = meta;
+        let asked = std::cell::Cell::new(false);
+        let sender = bind_inbound(&binding(sense, transport), &friends, &p, || {
+            asked.set(true);
+            vouch
+        });
+        (sender.unwrap(), asked.get())
+    };
+    let trust = |sense: &str, transport: &str, from: &str, meta, vouch| {
+        bound(sense, transport, from, meta, vouch).0.effective
+    };
+    let none = || json!({});
+    let admitted = || json!({"admitted": true});
+
+    // Open: nothing says they were let in. A record that says stranger changes nothing.
+    for from in ["nobody", "stored-stranger", "shut-out"] {
+        assert_eq!(
+            trust("teams", "teams", from, none(), false),
+            Trust::Stranger
+        );
+    }
+    // Let in, by the message's own evidence or by the sense when asked.
+    for from in ["nobody", "stored-stranger"] {
+        for (meta, vouch) in [(admitted(), false), (none(), true)] {
+            assert_eq!(
+                trust("teams", "teams", from, meta, vouch),
+                Trust::Acquaintance
+            );
+        }
+    }
+    // Shut out stays out, whoever vouches.
+    assert_eq!(
+        trust("teams", "teams", "shut-out", admitted(), true),
+        Trust::Stranger
+    );
+    // Someone known keeps their trust, and nobody is asked about them.
+    let (pal, asked) = bound("teams", "teams", "pal", admitted(), true);
+    assert_eq!((pal.effective, asked), (Trust::Friend, false));
+    // The sense must say `true`, not something like it.
+    let claimed = json!({"admitted": "true", "claimed_trust": "family"});
+    assert_eq!(
+        trust("teams", "teams", "nobody", claimed, false),
+        Trust::Stranger
+    );
+    // A signer in the A2A peers file, and one that isn't.
+    let peer = json!({"peer": true});
+    assert_eq!(
+        trust("a2a", "a2a", "did:key:new", peer, false),
+        Trust::Acquaintance
+    );
+    assert_eq!(
+        trust("a2a", "a2a", "did:key:new", none(), false),
+        Trust::Stranger
+    );
+    // A call from a known friend's number is answered, but isn't taken to be them.
+    let caller = bound("voice", "voice_pstn", "+15550100111", none(), false).0;
+    assert_eq!(
+        (caller.effective, caller.friend_id),
+        (Trust::Acquaintance, None)
+    );
+    for from in ["+15550100222", "+15550100333", "+15550100444"] {
+        assert_eq!(
+            trust("voice", "voice_pstn", from, none(), false),
+            Trust::Stranger
+        );
+    }
 }
 
 #[test]
@@ -308,6 +413,7 @@ fn migrated_v1_provider_aliases_and_tenant_scoping_fail_closed() {
     let bundle = BundleFriends::new(dir.path());
     let static_dir = StaticFriends(vec![
         FriendRecord {
+            admission_state: None,
             kind: None,
             id: "friend-owner".into(),
             name: "Owner".into(),
@@ -336,6 +442,7 @@ fn migrated_v1_provider_aliases_and_tenant_scoping_fail_closed() {
             ],
         },
         FriendRecord {
+            admission_state: None,
             kind: None,
             id: "friend-peer".into(),
             name: "Peer".into(),

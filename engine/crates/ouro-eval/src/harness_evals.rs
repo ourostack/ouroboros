@@ -1270,6 +1270,7 @@ pub fn eval_trust_tier_isolation_and_anti_spoofing_matrix() -> EvalCaseReport {
         true,
     );
     let friends = StaticFriends(vec![FriendRecord {
+        admission_state: None,
         kind: None,
         id: "owner".into(),
         name: "Owner".into(),

@@ -255,6 +255,8 @@ fn an_imbox_reply_carries_the_real_subject_and_threading_headers() {
     assert_eq!(turn["conversation_id"], "friend@example.com");
     assert_eq!(turn["sender_external_id"], "friend@example.com");
     assert_eq!(turn["thread_id"], "<m0@example.com>");
+    // The Screener let them in; a Screener notice says nothing of the kind.
+    assert_eq!(turn["transport_meta"]["admitted"], true);
 
     let receipt = rig
         .reply(1, "friend@example.com", Some("<m0@example.com>"))
@@ -314,6 +316,7 @@ fn a_screener_notice_is_owner_private_and_a_reply_to_it_is_never_emailed() {
     assert_eq!(meta["reply_policy"], "withheld");
     assert_eq!(meta["screened_sender"], "stranger@example.org");
     assert_eq!(meta["placement"], "screener");
+    assert!(meta["admitted"].is_null());
     assert_eq!(meta["body_redacted"], true);
 
     // The reply completes the turn but goes nowhere, even into a conversation shaped like

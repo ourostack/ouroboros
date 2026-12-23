@@ -538,6 +538,9 @@ pub enum ActionName {
     ChannelPin,
     #[serde(rename = "person.locate")]
     PersonLocate,
+    /// Whether the sender of an inbound belongs to who runs the channel: `{"known": bool}`.
+    #[serde(rename = "person.vouch")]
+    PersonVouch,
 }
 
 impl ActionName {
@@ -553,6 +556,7 @@ impl ActionName {
             ActionName::ChannelDelete => "channel.delete",
             ActionName::ChannelPin => "channel.pin",
             ActionName::PersonLocate => "person.locate",
+            ActionName::PersonVouch => "person.vouch",
         }
     }
 

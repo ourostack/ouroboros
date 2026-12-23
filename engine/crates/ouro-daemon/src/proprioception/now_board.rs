@@ -188,7 +188,9 @@ impl View<'_> {
                 ..Span::default()
             })
             .unwrap_or_default();
-        moments.retain(|m| shows(m, self.session));
+        // Who wrote unasked is for the agent and Family, not for whoever reads this chat.
+        moments
+            .retain(|m| shows(m, self.session) && (self.whole || !m.key.starts_with("stranger:")));
         let (unseen, first) =
             self.steering
                 .look((self.session, self.whole), &moments, (since, now_ms), start);

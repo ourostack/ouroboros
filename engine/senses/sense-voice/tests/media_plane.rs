@@ -1314,6 +1314,8 @@ fn a_placed_call_rings_from_the_agents_number_and_lands_on_the_incoming_media_pa
         "[call connected: you called +15550142 and they picked up. Speak first: say who you are and why you're calling. You called to: to confirm Friday's order]"
     );
     assert_eq!(inbound["transport_meta"]["direction"], "outbound");
+    // Whoever the agent called was let in by the call itself.
+    assert_eq!(inbound["transport_meta"]["admitted"], true);
     assert_eq!(inbound["transport_meta"]["dialed_line"], "+15550199");
     let result = &got[method::ACTION_RESULT];
     assert_eq!(result["status"], "ok");
