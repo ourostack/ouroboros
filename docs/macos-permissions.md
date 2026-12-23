@@ -17,7 +17,7 @@ macOS remembers a grant by who signed the program and the identifier it was sign
 - **Coming from v2-alpha.68 or older:** those builds were unsigned, so grant once more after the first signed release. Remove the old `ouro-v2` entry before you add the new one.
 - **A build made on the Mac** (`ouro-v2 update --from-main`) isn't signed and gets none of the release's grants. They are back once a release is installed again.
 
-`ouro-v2 doctor` has a red `macos` line when the daemon had Full Disk Access and lost it, with the fix.
+`ouro-v2 doctor` has a red `macos` line when the daemon had Full Disk Access and lost it, with the fix. A Mac with System Integrity Protection off doesn't enforce Full Disk Access, so the line is always green there.
 
 ## Folders file search stays out of
 
