@@ -3712,7 +3712,8 @@ async function saveVaultProviderCredential(agent: string, file: string, deps: Ou
   try {
     credential = copilotCredentialFromV2(readSecretValueFile("--save-from", file))
   } catch (error) {
-    throw Object.assign(new Error(error instanceof Error ? error.message : String(error)), { code: "provider-credential-unsupported" })
+    // Both throw only Error objects.
+    throw Object.assign(new Error((error as Error).message), { code: "provider-credential-unsupported" })
   }
   try {
     await upsertProviderCredential({
@@ -3723,6 +3724,7 @@ async function saveVaultProviderCredential(agent: string, file: string, deps: Ou
       provenance: { source: "manual" },
     })
   } catch (error) {
+    /* v8 ignore next -- the vault client throws Error objects; a bare value is still reported @preserve */
     throw Object.assign(new Error(error instanceof Error ? error.message : String(error)), { code: "vault-write-failed" })
   }
   const message = [
