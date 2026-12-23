@@ -189,6 +189,10 @@ fn killing_a_daemon_ends_its_foreground_shell_and_child_before_resume() {
     assert!(record.ends_with("\nobserving\n"));
     let record: serde_json::Value = serde_json::from_str(record.lines().next().unwrap()).unwrap();
     assert_eq!(record["session"], "desk");
+    assert_eq!(
+        record["invocation"].as_str(),
+        pending[0].file_stem().unwrap().to_str()
+    );
     daemon.0.kill().unwrap();
     daemon.0.wait().unwrap();
     let (_next, _) = start(&root);
@@ -288,7 +292,7 @@ fn delayed_recovery(lose_observer: bool) {
     std::fs::create_dir_all(&gates).unwrap();
     let path = gates.join("held.job");
     let mut file = std::fs::File::create_new(&path).unwrap();
-    writeln!(file, "{}", json!({"session":"desk","boot":null})).unwrap();
+    writeln!(file, "{}", json!({"session":"desk","invocation":"held"})).unwrap();
 
     // Keep one last handle until recovery has actually tried to claim the turn.
     let outer = Job::create().unwrap();

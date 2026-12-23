@@ -276,7 +276,14 @@ impl ControlServer {
         config: ControlConfig,
     ) -> std::result::Result<Self, DaemonError> {
         let lanes = daemon.lane_executors_for(config.default_lane, model);
-        Self::start_with_lanes(daemon, lanes, sense_host, config)
+        #[cfg(windows)]
+        let starting = Arc::clone(&daemon);
+        let server = Self::start_with_lanes(daemon, lanes, sense_host, config);
+        #[cfg(windows)]
+        if server.is_err() {
+            starting.foreground_exits.shutdown();
+        }
+        server
     }
 
     /// Starts the Control API server, running every turn, approval, action and scheduled run on
@@ -1324,7 +1331,10 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &TcpStream) ->
                     let ran =
                         state
                             .daemon
-                            .decide_approval_arc(&answer, Some(&session), lane, model);
+                            .resume_approval(&answer, &session, lane, model, |_mailbox| {
+                                #[cfg(windows)]
+                                turn.watch_admission(_mailbox.cancel_token());
+                            });
                     turn.ended(&state.daemon, completed(&ran));
                     ran
                 });
@@ -1782,6 +1792,10 @@ fn cancel_turn(state: &ServerState, session: &str) -> Value {
         turn.transport.clone()
     });
     let (started, waiting) = state.turns.cancel(session, own.as_deref(), now);
+    #[cfg(windows)]
+    if started || waiting > 0 {
+        state.daemon.foreground_exits.wake_cancelled();
+    }
     let running = started || own.is_some();
     let cancelled = running || waiting > 0;
     let active = state.daemon.active_turns(state.sense_host.as_ref());
@@ -2653,7 +2667,8 @@ mod tests {
         .unwrap();
         assert!(!daemon.has_turns_in_doubt());
         let gate = root.join("state/foreground-jobs/late.job");
-        fs::write(&gate, "{\"session\":\"late\"}\n").unwrap();
+        let waiting = "{\"session\":\"late\",\"invocation\":\"late\"}\nobserving\n";
+        fs::write(&gate, waiting).unwrap();
         let watching = {
             let state = Arc::downgrade(&server.state);
             let daemon = daemon.clone();
@@ -2682,7 +2697,7 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        fs::write(gate, "{\"session\":\"late\"}\nexited\n").unwrap();
+        fs::write(gate, format!("{waiting}exited\n")).unwrap();
         result
             .recv_timeout(Duration::from_secs(30))
             .unwrap()

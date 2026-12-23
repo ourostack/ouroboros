@@ -319,7 +319,7 @@ fn windows_waits_for_the_last_foreground_exit_before_starting_another_attempt() 
         let path = gates.join(format!("{id}.job"));
         std::fs::write(
             &path,
-            format!("{}\n", json!({"session":"desk","boot":null})),
+            format!("{}\nobserving\n", json!({"session":"desk","invocation":id})),
         )
         .unwrap();
         path
@@ -555,7 +555,11 @@ fn windows_unreadable_exit_proof_only_holds_its_known_session() {
     let gates = root.join("state/foreground-jobs");
     std::fs::create_dir_all(&gates).unwrap();
     let path = gates.join("lost.job");
-    std::fs::write(&path, "{\"session\":\"desk\"}\n").unwrap();
+    std::fs::write(
+        &path,
+        "{\"session\":\"desk\",\"invocation\":\"lost\"}\nobserving\n",
+    )
+    .unwrap();
     daemon.interrupted_turns().unwrap();
     std::fs::write(path, [0xff]).unwrap();
     cut_off(&store, "desk", AFTER_CALL, 1, false);
@@ -591,7 +595,10 @@ fn windows_lost_observer_keeps_only_its_scheduled_task_in_doubt() {
     let gate = gates.join("previous.job");
     std::fs::write(
         &gate,
-        format!("{}\n", json!({"session":"scheduled:rem-1","boot":null})),
+        format!(
+            "{}\nobserving\n",
+            json!({"session":"scheduled:rem-1","invocation":"previous"})
+        ),
     )
     .unwrap();
     let scheduler =

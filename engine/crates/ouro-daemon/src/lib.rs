@@ -569,6 +569,8 @@ enum TurnMailbox {
     Own {
         transport: String,
         attempt: Option<u32>,
+        #[cfg(windows)]
+        cancel: CancelToken,
     },
     /// The caller's token (the sense host's, an ACP client's): steering the turn, and guidance
     /// still on the token when it returns, are the caller's.
@@ -587,6 +589,15 @@ impl TurnMailbox {
         Self::Own {
             transport: transport.to_string(),
             attempt,
+            #[cfg(windows)]
+            cancel: CancelToken::new(),
+        }
+    }
+
+    #[cfg(windows)]
+    fn cancel_token(&self) -> &CancelToken {
+        match self {
+            Self::Own { cancel, .. } | Self::Caller(cancel) => cancel,
         }
     }
 }
@@ -2960,6 +2971,8 @@ impl Daemon {
     pub fn observe_commands(&self) -> Result<()> {
         self.recheck_foreground()?;
         self.observe_commands.store(true, Ordering::SeqCst);
+        // A reconnect can already be waiting when ControlServer starts its rechecks.
+        self.serves.store(true, Ordering::SeqCst);
         Ok(())
     }
 
@@ -2985,12 +2998,15 @@ impl Daemon {
     }
 
     #[cfg(windows)]
-    fn admit_foreground(&self, session: &str) -> Result<()> {
+    fn admit_foreground(&self, session: &str, cancel: Option<&CancelToken>) -> Result<()> {
         self.recheck_foreground()?;
         if self.foreground_exits.sessions().contains(session) {
             // Standalone approvals have no server recheck loop. Leave the checkpoint
             // untouched and let the next invocation inspect the evidence again.
-            if !self.serves.load(Ordering::SeqCst) || !self.foreground_exits.wait(session) {
+            if !self.serves.load(Ordering::SeqCst) || !self.foreground_exits.wait(session, cancel) {
+                if cancel.is_some_and(CancelToken::is_cancelled) {
+                    return Err(TurnError::Model(ModelError::Cancelled).into());
+                }
                 return Err(DaemonError::ControlApi(format!(
                     "waiting for the previous Windows foreground command in {session} to exit"
                 )));
@@ -4087,7 +4103,13 @@ impl Daemon {
     ) -> (CancelToken, Option<OwnTurnListing<'_>>) {
         let (token, listing) = match mailbox {
             TurnMailbox::Caller(token) => (token, None),
-            TurnMailbox::Own { transport, attempt } => {
+            TurnMailbox::Own {
+                transport,
+                attempt,
+                #[cfg(windows)]
+                    cancel: token,
+            } => {
+                #[cfg(not(windows))]
                 let token = CancelToken::new();
                 self.steering.own().insert(
                     session.to_string(),
@@ -4985,7 +5007,7 @@ impl Daemon {
         on_delta: Option<&mut dyn FnMut(&str)>,
     ) -> Result<TurnReport> {
         #[cfg(windows)]
-        self.admit_foreground(&req.session)?;
+        self.admit_foreground(&req.session, None)?;
         let arc = &shared.arc;
         let now = self.clock.now_ms();
         let key = req
@@ -5751,7 +5773,7 @@ impl Daemon {
         let canonical = self.canonical_request(req);
         let req: &TurnRequest = &canonical;
         #[cfg(windows)]
-        if let Err(error) = self.admit_foreground(&req.session) {
+        if let Err(error) = self.admit_foreground(&req.session, Some(mailbox.cancel_token())) {
             return early_err(error);
         }
         let (model_name, pinned) = match self.pin_lane(req.lane) {
@@ -5889,6 +5911,11 @@ impl Daemon {
             news: Some(&mut news),
             ..TurnObserver::default()
         };
+        // Approval can execute a tool before the first model call observes cancellation.
+        #[cfg(windows)]
+        if cancel.is_cancelled() {
+            return early_err(TurnError::Model(ModelError::Cancelled).into());
+        }
         let resume = resume_turn_durable(
             &deps,
             &cfg,
@@ -5959,11 +5986,23 @@ impl Daemon {
         model: Arc<dyn ModelExecutor>,
     ) -> Result<TurnReport> {
         let session = self.resolve_approval_session(answer, session_override)?;
-        let mut req = TurnRequest::new(&session, "");
+        self.resume_approval(answer, &session, lane, model, |_| {})
+    }
+
+    fn resume_approval(
+        &self,
+        answer: &ApprovalAnswer,
+        session: &str,
+        lane: LaneName,
+        model: Arc<dyn ModelExecutor>,
+        listed: impl FnOnce(&TurnMailbox),
+    ) -> Result<TurnReport> {
+        let mut req = TurnRequest::new(session, "");
         req.lane = lane;
         req.trust = answer.actor_trust;
         let m_ref = Arc::clone(&model);
         let mailbox = TurnMailbox::own(&req, "cli", None);
+        listed(&mailbox);
         self.resume_inner(&req, answer, m_ref.as_ref(), Some(model), mailbox)
     }
 
@@ -6101,9 +6140,10 @@ mod approval_durability_tests {
             .unwrap();
         store.begin_turn("late", 3, 1).unwrap();
         let path = root.join("state/foreground-jobs/late.job");
+        let waiting = "{\"session\":\"desk\",\"invocation\":\"late\"}\nobserving\n";
         let recovered = daemon
             .recover_turns(|_| {
-                std::fs::write(&path, "{\"session\":\"desk\"}\n").unwrap();
+                std::fs::write(&path, waiting).unwrap();
                 true
             })
             .unwrap();
@@ -6111,8 +6151,80 @@ mod approval_durability_tests {
             recovered.is_empty(),
             "the command appeared before the prior owner died"
         );
-        std::fs::write(&path, "{\"session\":\"desk\"}\nexited\n").unwrap();
+        std::fs::write(&path, format!("{waiting}exited\n")).unwrap();
         assert_eq!(daemon.recover_turns(|_| true).unwrap().len(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_cancelled_control_approval_leaves_checkpoint_and_tool_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = make_test_bundle(dir.path());
+        let runs = Arc::new(AtomicUsize::new(0));
+        let daemon = Arc::new(
+            Daemon::open(&root)
+                .unwrap()
+                .with_tools(Box::new(DeployOnceTool(runs.clone()))),
+        );
+        let model = Arc::new(SuspendThenOutageModel {
+            outage: AtomicBool::new(false),
+        });
+        let mut req = TurnRequest::new("desk", "synthetic");
+        req.trust = Trust::Family;
+        let approval = daemon
+            .run_turn(&req, model.as_ref())
+            .unwrap()
+            .approval
+            .unwrap();
+        let id = approval["checkpoint_id"].as_str().unwrap().to_string();
+        let body = json!({"approved":true,"digest":approval["digest"]});
+        let server =
+            ControlServer::start(daemon.clone(), model, None, ControlConfig::default()).unwrap();
+        let gate = root.join("state/foreground-jobs/approval.job");
+        std::fs::write(
+            &gate,
+            "{\"session\":\"desk\",\"invocation\":\"approval\"}\nobserving\n",
+        )
+        .unwrap();
+        let client = server.client();
+        let deciding = std::thread::spawn({
+            let id = id.clone();
+            let body = body.clone();
+            move || client.decide_approval(&id, &body)
+        });
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !daemon.foreground_exits.sessions().contains("desk") {
+            assert!(!deciding.is_finished() && std::time::Instant::now() < until);
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            server.client().cancel_turn("desk").unwrap()["cancelled"],
+            true
+        );
+        while !deciding.is_finished() {
+            assert!(
+                std::time::Instant::now() < until,
+                "cancellation waited for exit proof"
+            );
+            std::thread::yield_now();
+        }
+        let error = deciding.join().unwrap().unwrap_err();
+        assert!(error.contains("cancelled"), "{error}");
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            0,
+            "approved effect ran after cancellation"
+        );
+        assert!(daemon.arc_store().unwrap().get(&id).unwrap().is_some());
+        std::fs::write(
+            gate,
+            "{\"session\":\"desk\",\"invocation\":\"approval\"}\nobserving\nexited\n",
+        )
+        .unwrap();
+        daemon.interrupted_turns().unwrap();
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        server.client().decide_approval(&id, &body).unwrap();
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
     }
 
     #[cfg(windows)]
@@ -6139,7 +6251,8 @@ mod approval_durability_tests {
         let gates = root.join("state/foreground-jobs");
         std::fs::create_dir_all(&gates).unwrap();
         let path = gates.join("pending.job");
-        std::fs::write(&path, "{\"session\":\"desk\"}\n").unwrap();
+        let waiting = "{\"session\":\"desk\",\"invocation\":\"pending\"}\nobserving\n";
+        std::fs::write(&path, waiting).unwrap();
         let decide = || daemon.decide_approval(&answer, None, LaneName::Outward, &model);
         assert!(
             decide().is_err(),
@@ -6154,7 +6267,7 @@ mod approval_durability_tests {
                 .unwrap()
                 .is_some()
         );
-        std::fs::write(path, "{\"session\":\"desk\"}\nexited\n").unwrap();
+        std::fs::write(path, format!("{waiting}exited\n")).unwrap();
         assert_eq!(decide().unwrap().status, "completed");
         assert_eq!(runs.load(Ordering::SeqCst), 1);
     }

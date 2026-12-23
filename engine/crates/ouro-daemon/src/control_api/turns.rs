@@ -294,6 +294,16 @@ pub(super) struct ApiTurn<'t> {
 }
 
 impl ApiTurn<'_> {
+    #[cfg(windows)]
+    pub(super) fn watch_admission(&self, token: &CancelToken) {
+        let mut state = lock(&self.run.state);
+        if state.stopped.is_some() {
+            token.cancel();
+        } else {
+            state.tokens.push(token.clone());
+        }
+    }
+
     pub(super) fn handle(&self) -> TurnHandle {
         TurnHandle(Arc::clone(&self.run))
     }

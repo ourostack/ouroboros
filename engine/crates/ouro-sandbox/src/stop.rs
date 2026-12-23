@@ -118,12 +118,50 @@ impl Foreground {
         _cancel: &ouro_core::CancelToken,
         #[cfg(windows)] deadline: std::time::Instant,
     ) -> Result<(Child, Self), SandboxError> {
+        Self::start_after(
+            launch,
+            #[cfg(windows)]
+            _cancel,
+            #[cfg(windows)]
+            deadline,
+            #[cfg(windows)]
+            |_| {},
+        )
+    }
+
+    fn start_after(
+        launch: &mut Launch,
+        #[cfg(windows)] _cancel: &ouro_core::CancelToken,
+        #[cfg(windows)] deadline: std::time::Instant,
+        #[cfg(windows)] prepared: impl FnOnce(&windows_spawn::SuspendedChild),
+    ) -> Result<(Child, Self), SandboxError> {
         #[cfg(windows)]
         let (suspended, job, observer) =
             crate::windows::prepare_foreground(&launch.command, _cancel, deadline)
                 .map_err(|e| SandboxError::Spawn(e.to_string()))?;
+        #[cfg(windows)]
+        prepared(&suspended);
         // A slow observer must not hold the process-wide shutdown lock.
         let mut running = running();
+        #[cfg(windows)]
+        if _cancel.is_cancelled() || std::time::Instant::now() >= deadline {
+            drop(running);
+            // No thread has been resumed. Drop both the suspended process and
+            // its kill-on-close job before retiring the never-started command.
+            drop(suspended);
+            drop(job);
+            if let Some(observer) = observer {
+                observer
+                    .abandon_before_resume()
+                    .map_err(|e| SandboxError::Spawn(e.to_string()))?;
+            }
+            let reason = if _cancel.is_cancelled() {
+                "cancelled before foreground launch"
+            } else {
+                "command deadline expired before foreground launch"
+            };
+            return Err(SandboxError::Spawn(reason.into()));
+        }
         #[cfg(windows)]
         let child = suspended
             .resume()
@@ -173,6 +211,66 @@ impl Drop for Foreground {
         if let Some(noted) = &self.1 {
             let _ = std::fs::remove_file(noted);
         }
+    }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn windows_cancel_or_deadline_at_the_launch_lock_never_runs_the_command() {
+    use std::os::windows::io::{AsHandle, AsRawHandle};
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::WaitForSingleObject};
+    for cancel_at_lock in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let command = crate::CommandSpec::new("cmd", &["/C", "echo ran>marker"], dir.path());
+        let cancel = ouro_core::CancelToken::new();
+        let deadline = if cancel_at_lock {
+            Instant::now() + Duration::from_secs(30)
+        } else {
+            Instant::now()
+        };
+        let (prepared, ready) = std::sync::mpsc::channel();
+        let held = running();
+        let launched = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let result = Foreground::start_after(
+                    &mut crate::exec::unsandboxed(&command),
+                    &cancel,
+                    deadline,
+                    |child| {
+                        prepared
+                            .send(child.as_handle().try_clone_to_owned().unwrap())
+                            .unwrap()
+                    },
+                );
+                if let Ok((mut child, foreground)) = result {
+                    child.wait().unwrap();
+                    foreground.stop();
+                    true
+                } else {
+                    false
+                }
+            });
+            let process = ready.recv_timeout(Duration::from_secs(10)).unwrap();
+            if cancel_at_lock {
+                cancel.cancel();
+            }
+            drop(held);
+            // SAFETY: this is our exact suspended fixture, pinned across refusal.
+            #[allow(unsafe_code)]
+            unsafe {
+                assert_eq!(
+                    WaitForSingleObject(process.as_raw_handle(), 5000),
+                    WAIT_OBJECT_0
+                );
+            }
+            worker.join().unwrap()
+        });
+        assert!(
+            !launched && !dir.path().join("marker").exists(),
+            "a suspended command ran after admission was revoked"
+        );
     }
 }
 

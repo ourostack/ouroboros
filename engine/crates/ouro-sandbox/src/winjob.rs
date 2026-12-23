@@ -5,8 +5,9 @@
 use ouro_core::{ForegroundScope, OsRng, random_hex};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::fs::{self, File};
-use std::io::{self, Read, Seek, Write};
+use std::fs::{self, File, TryLockError};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
@@ -98,7 +99,7 @@ fn startup_records() -> Option<(u64, u64)> {
     })
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default)]
 struct Boot {
     host: String,
@@ -183,11 +184,14 @@ impl Boot {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 struct Record {
     session: String,
     boot: Option<Boot>,
     owner: Option<String>,
+    #[serde(default)]
+    invocation: String,
 }
 
 fn owner() -> &'static str {
@@ -198,7 +202,7 @@ fn owner() -> &'static str {
 pub(crate) struct Observer {
     child: Child,
     job: Job,
-    file: File,
+    registration: Registration,
     path: PathBuf,
 }
 
@@ -231,15 +235,15 @@ impl Observer {
             OwnedHandle::from_raw_handle(handle)
         };
         fs::create_dir_all(&scope.directory)?;
-        let path = scope
-            .directory
-            .join(format!("{}.job", random_hex(&OsRng, 16)));
+        let invocation = random_hex(&OsRng, 16);
+        let path = scope.directory.join(format!("{invocation}.job"));
         let mut staging = tempfile::NamedTempFile::new_in(&scope.directory)?;
         let file = staging.as_file_mut();
         let record = Record {
             session: scope.session.clone(),
             boot: Boot::current(&scope.host),
             owner: Some(owner().into()),
+            invocation,
         };
         serde_json::to_writer(&mut *file, &record)?;
         file.write_all(b"\n")?;
@@ -251,17 +255,20 @@ impl Observer {
             .stdout(Stdio::from_borrowed(file)?)
             .stderr(Stdio::null())
             .spawn()?;
-        if let Err(error) = wait_until_ready(&mut child, staging.path(), cancel, deadline) {
-            stop_observer(&mut child)?;
-            return Err(error);
-        }
+        let _guard = match wait_until_ready(&mut child, staging.path(), cancel, deadline) {
+            Ok(guard) => guard,
+            Err(error) => {
+                stop_observer(&mut child)?;
+                return Err(error);
+            }
+        };
         // The suspended command cannot run until its complete record is visible.
         let file = staging.persist_noclobber(&path).map_err(|e| e.error)?;
-        Registration::store(&path, &file, &record)?;
+        let registration = Registration::store(&path, &file, record)?;
         Ok(Self {
             child,
             job,
-            file,
+            registration,
             path,
         })
     }
@@ -269,13 +276,32 @@ impl Observer {
     pub(crate) fn finish(&mut self) -> io::Result<()> {
         // The observer is insurance against our death, not a dependency for
         // cancellation. Confirm the job ourselves if the observer hasn't finished.
-        if !self.child.try_wait()?.is_some_and(|exit| exit.success()) {
-            wait_for_members(self.job.as_handle().as_raw_handle())?;
-            stop_observer(&mut self.child)?;
-            self.file.write_all(EXITED.as_bytes())?;
-            self.file.sync_data()?;
+        if self.child.try_wait()?.is_some_and(|exit| exit.success()) {
+            return self.retire();
         }
-        retire(&self.path, &crate::winfile::facts(&self.file)?.id_text())
+        wait_for_members(self.job.as_handle().as_raw_handle())?;
+        self.retire_and_stop()
+    }
+
+    pub(crate) fn abandon_before_resume(mut self) -> io::Result<()> {
+        self.retire_and_stop()
+    }
+
+    fn retire_and_stop(&mut self) -> io::Result<()> {
+        let retired = self.retire();
+        stop_observer(&mut self.child)?;
+        retired
+    }
+
+    fn retire(&mut self) -> io::Result<()> {
+        let lock = records_lock(directory(&self.path)?)?;
+        match lock.try_lock() {
+            Ok(()) => self.registration.retire(&self.path),
+            // Receipt writes never change the header or remove a name. Let the
+            // scanner finish the deletions rather than block cancellation on it.
+            Err(TryLockError::WouldBlock) => self.registration.mark_retired(),
+            Err(TryLockError::Error(error)) => Err(error),
+        }
     }
 }
 
@@ -294,7 +320,8 @@ fn wait_until_ready(
     path: &Path,
     cancel: &ouro_core::CancelToken,
     deadline: Instant,
-) -> io::Result<()> {
+) -> io::Result<File> {
+    let lock = records_lock(directory(path)?)?;
     loop {
         if cancel.is_cancelled() {
             return Err(io::Error::new(
@@ -314,7 +341,11 @@ fn wait_until_ready(
             )));
         }
         if fs::read(path)?.ends_with(READY.as_bytes()) {
-            return Ok(());
+            match lock.try_lock() {
+                Ok(()) => return Ok(lock),
+                Err(TryLockError::WouldBlock) => {}
+                Err(TryLockError::Error(error)) => return Err(error),
+            }
         }
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -425,37 +456,65 @@ fn wait_for_members(job: HANDLE) -> io::Result<()> {
     }
 }
 
-/// The registration outlives both the observer and its output path. A new file
-/// at the same name cannot supply exit evidence for a prior invocation.
+fn directory(path: &Path) -> io::Result<&Path> {
+    path.parent()
+        .ok_or_else(|| io::Error::other("missing foreground directory"))
+}
+
+// Serialize publication and retirement with enumeration through load, across
+// daemon processes. Never hold this file lock while waiting on a job or observer.
+fn records_lock(dir: &Path) -> io::Result<File> {
+    File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("records.lock"))
+}
+
+/// Keep the registration open: a concurrent owner can retire the job and
+/// unlink both names, but its durable receipt remains readable on this handle.
 #[derive(Deserialize, Serialize)]
 struct Registration {
     record: Record,
     identity: String,
+    #[serde(skip)]
+    saved: Option<File>,
 }
 
 impl Registration {
-    fn store(path: &Path, file: &File, record: &Record) -> io::Result<()> {
-        let dir = path
-            .parent()
-            .ok_or_else(|| io::Error::other("missing foreground directory"))?;
-        let mut staging = tempfile::NamedTempFile::new_in(dir)?;
-        let identity = crate::winfile::facts(file)?.id_text();
-        serde_json::to_writer(
-            staging.as_file_mut(),
-            &serde_json::json!({"record":record, "identity":identity}),
-        )?;
+    fn store(path: &Path, file: &File, record: Record) -> io::Result<Self> {
+        let mut staging = tempfile::NamedTempFile::new_in(directory(path)?)?;
+        let mut registration = Self {
+            record,
+            identity: crate::winfile::facts(file)?.id_text(),
+            saved: None,
+        };
+        serde_json::to_writer(staging.as_file_mut(), &registration)?;
         staging.as_file().sync_all()?;
-        staging
-            .persist_noclobber(path.with_extension("pending"))
-            .map_err(|e| e.error)?;
-        Ok(())
+        registration.saved = Some(
+            staging
+                .persist_noclobber(path.with_extension("pending"))
+                .map_err(|e| e.error)?,
+        );
+        Ok(registration)
+    }
+
+    fn read(path: &Path) -> io::Result<Self> {
+        let mut saved = File::options()
+            .read(true)
+            .write(true)
+            .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path.with_extension("pending"))?;
+        let mut text = String::new();
+        io::BufRead::read_line(&mut io::BufReader::new(&mut saved), &mut text)?;
+        let mut registration: Self = serde_json::from_str(&text)?;
+        registration.saved = Some(saved);
+        Ok(registration)
     }
 
     fn load(path: &Path) -> io::Result<Self> {
-        let saved = path.with_extension("pending");
-        let missing = match fs::read(&saved)
-            .and_then(|bytes| serde_json::from_slice(&bytes).map_err(io::Error::from))
-        {
+        let missing = match Self::read(path) {
             Ok(registration) => return Ok(registration),
             Err(error) => error.kind() == io::ErrorKind::NotFound,
         };
@@ -465,37 +524,73 @@ impl Registration {
         let mut text = String::new();
         io::BufRead::read_line(&mut io::BufReader::new(&mut file), &mut text)?;
         let record: Record = serde_json::from_str(&text)?;
-        if !missing {
+        if !missing || record.owner.as_deref() == Some(owner()) {
             // The header can identify the affected session, but a broken
             // registration cannot authenticate this file as its original proof.
             return Ok(Self {
                 record,
                 identity: String::new(),
+                saved: None,
             });
         }
-        let identity = crate::winfile::facts(&file)?.id_text();
-        if record.owner.as_deref() != Some(owner())
-            && let Err(e) = Self::store(path, &file, &record)
-            && e.kind() != io::ErrorKind::AlreadyExists
-        {
-            return Err(e);
-        }
-        Ok(Self { record, identity })
+        Self::store(path, &file, record)
     }
-}
 
-fn retire(path: &Path, identity: &str) -> io::Result<()> {
-    if let Err(e) = crate::winfile::remove_matching(path, |f| f.id_text() == identity)
-        && e.kind() != io::ErrorKind::NotFound
-    {
-        return Err(e);
+    fn receipt(&self) -> String {
+        format!("\nretired {} {}\n", self.record.invocation, self.identity)
     }
-    if let Err(e) = fs::remove_file(path.with_extension("pending"))
-        && e.kind() != io::ErrorKind::NotFound
-    {
-        return Err(e);
+
+    fn retired(&mut self) -> io::Result<bool> {
+        let header = serde_json::to_vec(&self)?;
+        let receipt = self.receipt();
+        let Some(saved) = self.saved.as_mut() else {
+            return Ok(false);
+        };
+        saved.rewind()?;
+        let mut bytes = Vec::new();
+        saved.read_to_end(&mut bytes)?;
+        let tail = bytes
+            .strip_prefix(header.as_slice())
+            .ok_or_else(|| io::Error::other("foreground registration changed"))?;
+        Ok(tail == receipt.as_bytes())
     }
-    Ok(())
+
+    fn mark_retired(&mut self) -> io::Result<()> {
+        if !self.retired()? {
+            let offset = serde_json::to_vec(&self)?.len() as u64;
+            let receipt = self.receipt();
+            let saved = self
+                .saved
+                .as_mut()
+                .ok_or_else(|| io::Error::other("missing foreground registration"))?;
+            // Overwrite any partial receipt, never the original registration.
+            saved.seek(SeekFrom::Start(offset))?;
+            saved.write_all(receipt.as_bytes())?;
+            saved.set_len(offset + receipt.len() as u64)?;
+            saved.sync_all()?;
+        }
+        Ok(())
+    }
+
+    fn retire(&mut self, path: &Path) -> io::Result<()> {
+        self.mark_retired()?;
+        let saved = self
+            .saved
+            .as_ref()
+            .ok_or_else(|| io::Error::other("missing foreground registration"))?;
+        let registration_id = crate::winfile::facts(saved)?.id_text();
+        for (name, identity) in [
+            (path.to_owned(), &self.identity),
+            (path.with_extension("pending"), &registration_id),
+        ] {
+            if let Err(e) = crate::winfile::remove_matching(&name, |f| f.id_text() == *identity)
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
 }
 
 struct Pending {
@@ -508,10 +603,17 @@ impl Pending {
     fn confirmed(&mut self, now: Option<&Boot>) -> io::Result<bool> {
         if self.registration.identity.is_empty() {
             let restored = Registration::load(&self.path)?;
-            if restored.record.session != self.registration.record.session {
+            if restored.record != self.registration.record || restored.identity.is_empty() {
                 return Ok(false);
             }
             self.registration = restored;
+        }
+        let id = &self.registration.record.invocation;
+        if id.is_empty() || self.path.file_stem().and_then(|s| s.to_str()) != Some(id.as_str()) {
+            return Ok(false);
+        }
+        if self.registration.retired()? {
+            return Ok(true);
         }
         if self
             .registration
@@ -536,7 +638,11 @@ impl Pending {
         file.rewind()?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
-        Ok(bytes.ends_with(b"\nexited\n"))
+        let Some(end) = bytes.iter().position(|byte| *byte == b'\n') else {
+            return Ok(false);
+        };
+        Ok(&bytes[end + 1..] == b"observing\nexited\n"
+            && serde_json::from_slice::<Record>(&bytes[..end])? == self.registration.record)
     }
 }
 
@@ -563,6 +669,8 @@ impl ForegroundExits {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         // Another live owner can still start a command after our first scan.
         fs::create_dir_all(dir)?;
+        let lock = records_lock(dir)?;
+        lock.lock()?;
         let pending = &mut state.pending;
         let mut paths = BTreeSet::new();
         for entry in fs::read_dir(dir)? {
@@ -578,8 +686,10 @@ impl ForegroundExits {
             if pending.iter().any(|p| p.path == path) {
                 continue;
             }
-            let registration = Registration::load(&path)?;
-            if registration.record.owner.as_deref() != Some(owner()) {
+            let mut registration = Registration::load(&path)?;
+            if registration.record.owner.as_deref() != Some(owner())
+                || matches!(registration.retired(), Ok(true))
+            {
                 pending.push(Pending {
                     path,
                     file: None,
@@ -591,7 +701,8 @@ impl ForegroundExits {
             // A missing or unreadable proof keeps only its registered session
             // visibly in doubt. Other sessions must still be checked.
             if matches!(pending[index].confirmed(now), Ok(true)) {
-                retire(&pending[index].path, &pending[index].registration.identity)?;
+                let entry = &mut pending[index];
+                entry.registration.retire(&entry.path)?;
                 pending.swap_remove(index);
                 self.changed.notify_all();
             }
@@ -622,21 +733,29 @@ impl ForegroundExits {
             .collect()
     }
 
-    pub fn wait(&self, session: &str) -> bool {
+    pub fn wake_cancelled(&self) {
+        let _state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        self.changed.notify_all();
+    }
+
+    pub fn wait(&self, session: &str, cancel: Option<&ouro_core::CancelToken>) -> bool {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let state = self
             .changed
             .wait_while(state, |s| {
                 !s.stopping
+                    && !cancel.is_some_and(ouro_core::CancelToken::is_cancelled)
                     && s.pending
                         .iter()
                         .any(|p| p.registration.record.session == session)
             })
             .unwrap_or_else(PoisonError::into_inner);
-        !state
-            .pending
-            .iter()
-            .any(|p| p.registration.record.session == session)
+        !state.stopping
+            && !cancel.is_some_and(ouro_core::CancelToken::is_cancelled)
+            && !state
+                .pending
+                .iter()
+                .any(|p| p.registration.record.session == session)
     }
 
     pub fn shutdown(&self) {
@@ -651,6 +770,141 @@ impl ForegroundExits {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn windows_exit_must_match_the_registered_invocation_even_in_the_same_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("first.job");
+        let pending = |id: &str| {
+            format!(
+                "{}\nobserving\n",
+                serde_json::json!({"session":"one","invocation":id})
+            )
+        };
+        fs::write(&path, pending("first")).unwrap();
+        let holds = ForegroundExits::default();
+        holds.recheck_at(dir.path(), None).unwrap();
+        fs::write(&path, format!("{}exited\n", pending("second"))).unwrap();
+        holds.recheck_at(dir.path(), None).unwrap();
+        assert!(
+            holds.sessions().contains("one"),
+            "the other invocation completed, not this one"
+        );
+        let restarted = ForegroundExits::default();
+        for wrong in [
+            "{\"session\":\"other\",\"invocation\":\"first\"}\nobserving\nexited\n",
+            "{\"session\":\"one\",\"invocation\":\"first\"}\nexited\n",
+            "{\"session\":\"one\",\"invocation\":\"first\"}\nobserving\njunk\nexited\n",
+        ] {
+            fs::write(&path, wrong).unwrap();
+            restarted.recheck_at(dir.path(), None).unwrap();
+            assert!(restarted.sessions().contains("one"));
+        }
+        fs::write(&path, format!("{}exited\n", pending("first"))).unwrap();
+        restarted.recheck_at(dir.path(), None).unwrap();
+        assert!(restarted.sessions().is_empty());
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn windows_retirement_survives_a_crash_between_the_two_deletions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("first.job");
+        fs::write(
+            &path,
+            "{\"session\":\"one\",\"invocation\":\"first\"}\nobserving\n",
+        )
+        .unwrap();
+        let holds = ForegroundExits::default();
+        holds.recheck_at(dir.path(), None).unwrap();
+        let saved = Registration::read(&path).unwrap();
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(EXITED.as_bytes())
+            .unwrap();
+        let mut retiring = Pending {
+            path: path.clone(),
+            file: None,
+            registration: saved,
+        };
+        assert!(retiring.confirmed(None).unwrap());
+        retiring.registration.mark_retired().unwrap();
+        fs::remove_file(&path).unwrap();
+        for _ in 0..2 {
+            let restarted = ForegroundExits::default();
+            restarted.recheck_at(dir.path(), None).unwrap();
+            assert!(
+                restarted.sessions().is_empty(),
+                "a confirmed retirement stayed in doubt"
+            );
+        }
+        assert!(!path.with_extension("pending").exists());
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn windows_concurrent_retirement_preserves_positive_proof_for_another_scanner() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("first.job");
+        let moved = dir.path().join("moved");
+        fs::write(
+            &path,
+            "{\"session\":\"one\",\"invocation\":\"first\"}\nobserving\n",
+        )
+        .unwrap();
+        let original = ForegroundExits::default();
+        original.recheck_at(dir.path(), None).unwrap();
+        fs::rename(&path, &moved).unwrap();
+        let peer = ForegroundExits::default();
+        peer.recheck_at(dir.path(), None).unwrap();
+        assert!(peer.sessions().contains("one"));
+        assert!(peer.wait("unrelated", None));
+        fs::OpenOptions::new()
+            .append(true)
+            .open(moved)
+            .unwrap()
+            .write_all(EXITED.as_bytes())
+            .unwrap();
+        original.recheck_at(dir.path(), None).unwrap();
+        assert!(!path.with_extension("pending").exists());
+        peer.recheck_at(dir.path(), None).unwrap();
+        assert!(peer.sessions().is_empty());
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn windows_retiring_during_a_scan_does_not_fail_unrelated_admission() {
+        let dir = tempfile::tempdir().unwrap();
+        let pending = dir.path().join("held.job");
+        fs::write(
+            &pending,
+            "{\"session\":\"waiting\",\"invocation\":\"held\"}\nobserving\n",
+        )
+        .unwrap();
+        let scans = [ForegroundExits::default(), ForegroundExits::default()];
+        let start = std::sync::Barrier::new(scans.len());
+        for id in 0..16 {
+            let rec = serde_json::json!({"session":"finished","invocation":id.to_string()});
+            fs::write(
+                dir.path().join(format!("{id}.job")),
+                format!("{rec}\nobserving\nexited\n"),
+            )
+            .unwrap();
+        }
+        std::thread::scope(|scope| {
+            for scan in &scans {
+                scope.spawn(|| {
+                    start.wait();
+                    scan.recheck_at(dir.path(), None).unwrap();
+                    assert_eq!(scan.sessions(), BTreeSet::from(["waiting".to_string()]));
+                    assert!(scan.wait("unrelated", None));
+                });
+            }
+        });
+    }
 
     #[test]
     #[allow(clippy::unwrap_used)]
@@ -681,9 +935,31 @@ mod tests {
     #[test]
     #[allow(clippy::unwrap_used)]
     fn windows_stalled_observer_cannot_hold_cancellation_after_the_job_ends() {
+        stalled_observer(false);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn windows_refused_launch_does_not_wait_for_a_concurrent_scan_or_stalled_observer() {
+        stalled_observer(true);
+    }
+
+    #[allow(clippy::unwrap_used)]
+    fn stalled_observer(refused: bool) {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("held.job");
-        let file = File::create_new(&path).unwrap();
+        let record = Record {
+            session: "one".into(),
+            invocation: "held".into(),
+            owner: Some(owner().into()),
+            boot: None,
+        };
+        fs::write(
+            &path,
+            format!("{}\nobserving\n", serde_json::to_string(&record).unwrap()),
+        )
+        .unwrap();
+        let registration = Registration::store(&path, &File::open(&path).unwrap(), record).unwrap();
         let child = Command::new("powershell").current_dir(temp.path())
             .args(["-NoProfile","-NonInteractive","-Command",
                 "$end = [DateTime]::UtcNow.AddSeconds(30); while (-not (Test-Path release) -and [DateTime]::UtcNow -lt $end) { Start-Sleep -Milliseconds 20 }"])
@@ -691,20 +967,38 @@ mod tests {
         let mut observer = Observer {
             child,
             job: Job::create().unwrap(),
-            file,
+            registration,
             path,
         };
         let (send, received) = std::sync::mpsc::channel();
+        let scan = refused.then(|| {
+            let scan = records_lock(temp.path()).unwrap();
+            scan.lock().unwrap();
+            scan
+        });
         std::thread::scope(|scope| {
-            scope.spawn(move || send.send(observer.finish()).unwrap());
+            scope.spawn(move || {
+                let result = if refused {
+                    observer.abandon_before_resume()
+                } else {
+                    observer.finish()
+                };
+                send.send(result).unwrap();
+            });
             let completed = received.recv_timeout(std::time::Duration::from_secs(5));
+            drop(scan);
             fs::write(temp.path().join("release"), "go").unwrap();
             assert!(
                 completed.is_ok(),
-                "finish blocked on the observer instead of checking the empty job"
+                "cleanup blocked on the observer or concurrent scan"
             );
             completed.unwrap().unwrap();
         });
+        let after = ForegroundExits::default();
+        after.recheck_at(temp.path(), None).unwrap();
+        assert!(after.sessions().is_empty());
+        assert!(!temp.path().join("held.pending").exists());
+        assert!(!temp.path().join("held.job").exists());
     }
 
     #[test]
@@ -712,7 +1006,7 @@ mod tests {
     fn windows_replaced_proof_or_unreadable_registration_cannot_release_a_session() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("fixture.job");
-        let data = "{\"session\":\"held\"}\n";
+        let data = "{\"session\":\"held\",\"invocation\":\"fixture\"}\nobserving\n";
         fs::write(&path, data).unwrap();
         let exits = ForegroundExits::default();
         exits.recheck_at(dir.path(), None).unwrap();
@@ -725,7 +1019,7 @@ mod tests {
         let next = ForegroundExits::default();
         next.recheck_at(dir.path(), None).unwrap();
         assert!(next.sessions().contains("held"));
-        assert!(next.wait("unrelated"));
+        assert!(next.wait("unrelated", None));
     }
 
     #[test]
@@ -739,7 +1033,7 @@ mod tests {
             uptime: 100,
             startup: Some((15, 16)),
         };
-        let record = serde_json::json!({"session":"one", "boot":boot});
+        let record = serde_json::json!({"session":"one", "boot":boot, "invocation":"fixture"});
         fs::write(&path, format!("{record}\n")).unwrap();
         let exits = ForegroundExits::default();
         exits.recheck_at(dir.path(), None).unwrap();

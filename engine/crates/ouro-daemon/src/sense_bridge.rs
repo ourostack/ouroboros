@@ -157,7 +157,7 @@ impl TurnRunner for DaemonTurnRunner {
     fn wait_for_foreground(&self, session: &str) -> bool {
         if let Err(error) = self
             .daemon
-            .admit_foreground(&self.daemon.canonical_session(session))
+            .admit_foreground(&self.daemon.canonical_session(session), None)
         {
             self.daemon.telemetry_sink().emit(
                 ouro_core::telemetry::TelemetryEvent::new(
