@@ -103,3 +103,90 @@ fn the_current_turn_is_never_trimmed() {
     assert_eq!(report.messages_dropped, turn_start);
     assert_eq!(messages, current);
 }
+
+/// A chat of `talk` exchanges, one turn that runs `calls` tool calls with big results, the
+/// agent's reply to it, and a new message: the shape of a busy chat after a long job.
+fn chat_then_long_run(talk: usize, calls: usize) -> Vec<Message> {
+    let mut messages = Vec::new();
+    for i in 0..talk {
+        messages.push(Message::user_text(format!("Pat: is the {i} train on time?")));
+        messages.push(Message::assistant_text(format!("Yes, train {i} leaves at 9.")));
+    }
+    messages.push(Message::user_text("Pat: can you sort out the router?"));
+    for i in 0..calls {
+        messages.push(Message::assistant(vec![ContentBlock::tool_use(
+            format!("run-{i}"),
+            "shell",
+            json!({"command": format!("cat /etc/router/{i}.conf")}),
+        )]));
+        messages.push(Message::user(vec![ContentBlock::tool_result(
+            format!("run-{i}"),
+            "x".repeat(4_000),
+            false,
+        )]));
+    }
+    messages.push(Message::assistant_text("The router is sorted."));
+    messages.push(Message::user_text("Pat: thanks! what time was that train again?"));
+    messages
+}
+
+fn said(messages: &[Message]) -> Vec<String> {
+    messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|b| match b {
+            ContentBlock::Text { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_long_tool_run_never_takes_the_chat_before_it_with_it() {
+    // 50 calls of about 1,000 tokens each: the run alone is over the 40,000 window's target.
+    let budget = ContextBudget::new(40_000, 20);
+    let original = chat_then_long_run(10, 50);
+    let mut messages = original.clone();
+    let current = messages.len() - 1;
+    let measured = ouro_core::message::estimate_tokens(&messages);
+    let report = trim_messages(&mut messages, &budget, measured, current);
+
+    assert!(report.trimmed(), "{report:?}");
+    assert_eq!(
+        said(&messages),
+        said(&original),
+        "every word people and the agent said stays; old tool output goes first. {DESIGN}"
+    );
+    assert!(
+        ouro_core::message::estimate_tokens(&messages) <= budget.target_tokens(),
+        "{report:?}"
+    );
+    assert_paired(&messages);
+}
+
+/// Every tool call is answered by the message after it, and every result answers a call.
+fn assert_paired(messages: &[Message]) {
+    let calls = |m: &Message| -> Vec<String> {
+        m.content
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::ToolUse { id, .. } => Some(id.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let results = |m: &Message| -> Vec<String> {
+        m.content
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::ToolResult { tool_use_id, .. } => Some(tool_use_id.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(messages[0].role, Role::User);
+    assert!(results(&messages[0]).is_empty(), "a result never opens the history");
+    for pair in messages.windows(2) {
+        assert_eq!(calls(&pair[0]), results(&pair[1]), "calls and results stay paired");
+    }
+}
