@@ -1,6 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod family_reach;
+#[cfg(unix)]
+mod live_database;
 mod plugins;
 mod shell_results;
 mod skills_tools;
