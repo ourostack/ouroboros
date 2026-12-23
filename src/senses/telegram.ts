@@ -86,7 +86,7 @@ import {
   abandonTelegramEffect,
   createTelegramAuthorizedEffectExecutor,
   createTelegramApprovalEffectPort,
-  FIXED_USENET_SYSTEM_FAILSAFE,
+  isSystemFailsafeNotice,
   FileTelegramEffectJournal,
   recordTelegramEffectsInSession,
   recoverTelegramEffectOutbox,
@@ -958,7 +958,7 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
       const admissionAuthorization = authorization as Extract<typeof authorization, { authorizationKind: "admission_gate" }>
       return { allowed: true, receiptId: admissionAuthorization.receiptId, expiresAt: admissionAuthorization.expiresAt, transport: { chatId: target.chatId } }
     }
-    if (input.authorClass === "system_failsafe" && (input.effect.kind !== "text" || input.effect.text !== FIXED_USENET_SYSTEM_FAILSAFE || !input.idempotencyKey.startsWith("system-failsafe:"))) {
+    if (input.authorClass === "system_failsafe" && (input.effect.kind !== "text" || !isSystemFailsafeNotice(input.effect.text) || !input.idempotencyKey.startsWith("system-failsafe:"))) {
       return { allowed: false, reason: "system failsafe shape is not fixed" }
     }
     if (target.friendId === configuredOwnerFriendId && target.sessionKey === configuredOwnerSessionKey

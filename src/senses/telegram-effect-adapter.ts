@@ -7,10 +7,9 @@ import { loadSessionEnvelopeFile, projectedSessionEventIds, selectEffectiveSessi
 import { currentSessionTurnLease, readSessionTransaction, withSessionTurnLease, writeSessionTransaction, type SessionTurnLease } from "../mind/session-transaction"
 import { escapeTelegramHtml, sendTelegramText, splitTelegramText, TelegramApiError, type TelegramBotApi } from "./telegram-client"
 import { renderTelegramMarkdown, renderTelegramMarkdownSafe, splitTelegramMarkdown } from "./telegram-markdown"
-import { productFor } from "../heart/product/active"
+import { productFor, productPrivilegedEventSource } from "../heart/product/active"
 
 export const FIXED_ADMISSION_ACKNOWLEDGEMENT = "Thanks — I’ve asked the person I work for. Your message is still unread and unprocessed; I’ll only read it if they welcome you in."
-export const FIXED_USENET_SYSTEM_FAILSAFE = "Quick heads-up: I paused downloads because the server was discarding most of what it fetched. Nothing needs doing this second — I’ll investigate and follow up when I’m back online."
 const SYSTEM_FAILSAFE_UNAVAILABLE_MS = 2 * 60_000
 
 export type TelegramEffectTarget =
@@ -558,6 +557,11 @@ export function createTelegramAuthorizedEffectExecutor(options: {
   }
 }
 
+/** Whether a text is, word for word, a notice the product declared for an action its host took. Nothing else may go out as a system failsafe. */
+export function isSystemFailsafeNotice(text: string): boolean {
+  return productPrivilegedEventSource()?.kinds.some((kind) => kind.protective && kind.failsafeNotice === text) ?? false
+}
+
 export async function reconcileTelegramSystemFailsafe(input: {
   record: ExternalEventRecord
   now?: () => string
@@ -570,10 +574,11 @@ export async function reconcileTelegramSystemFailsafe(input: {
   const { record } = input
   const action = record.privilegedProtectiveAction
   if (record.privilegedFailsafe) return { sent: false, reason: "already_recorded", artifactId: record.privilegedFailsafe.artifactId }
-  if (!productFor(record.agent) || record.source !== "sanctuary-usenet" || record.eventType !== "usenet.protective_action"
-    || record.priority !== "critical" || !action?.critical) return { sent: false, reason: "noncritical" }
+  const privileged = productPrivilegedEventSource()
+  const kind = record.source === privileged?.source ? privileged.kinds.find((each) => each.protective && each.eventType === record.eventType) : undefined
+  if (!productFor(record.agent) || !kind || record.priority !== "critical" || !action?.critical) return { sent: false, reason: "noncritical" }
   if (!action.verification.verified) return { sent: false, reason: "unverified" }
-  if (action.action !== "sabnzbd.pause") return { sent: false, reason: "policy_blocked" }
+  if (action.action !== kind.action || !kind.failsafeNotice) return { sent: false, reason: "policy_blocked" }
   if (record.dispatchEnabled === false) return { sent: false, reason: "policy_blocked" }
   if ((record.executionState !== "retry_wait" && record.executionState !== "dead_letter") || !record.lastError || record.attemptCount < 1) {
     return { sent: false, reason: "butler_available" }
@@ -588,11 +593,11 @@ export async function reconcileTelegramSystemFailsafe(input: {
     idempotencyKey: `system-failsafe:${action.transitionId}`,
     target: input.target,
     authorClass: "system_failsafe",
-    effect: { kind: "text", text: FIXED_USENET_SYSTEM_FAILSAFE },
+    effect: { kind: "text", text: kind.failsafeNotice },
   })
   await input.recordArtifact(artifact)
   input.bindArtifact(record.recordPath, { artifactId: artifact.id, verificationRef: verification.reference, recordedAt: now })
-  emitNervesEvent({ component: "senses", event: "senses.telegram_system_failsafe_sent", message: "sent verified Sanctuary system failsafe", meta: { artifactId: artifact.id, eventId: record.eventId, transitionId: action.transitionId } })
+  emitNervesEvent({ component: "senses", event: "senses.telegram_system_failsafe_sent", message: "sent the product's verified system failsafe", meta: { artifactId: artifact.id, eventId: record.eventId, transitionId: action.transitionId } })
   return { sent: true, reason: "sent", artifactId: artifact.id }
 }
 
@@ -607,8 +612,9 @@ export async function sweepTelegramSystemFailsafes(input: {
   scanCache?: ExternalEventScanCache
 }): Promise<{ inspected: number; sent: number }> {
   const scanned = (input.scanCache ?? new ExternalEventScanCache()).scan(input.eventRoot)
+  const source = productPrivilegedEventSource()?.source
   const records = scanned
-    .flatMap((entry) => entry.record && productFor(entry.record.agent) && entry.record.source === "sanctuary-usenet" && !entry.record.privilegedFailsafe ? [entry.record] : [])
+    .flatMap((entry) => entry.record && productFor(entry.record.agent) && entry.record.source === source && !entry.record.privilegedFailsafe ? [entry.record] : [])
     .sort((left, right) => left.eventId.localeCompare(right.eventId))
     .slice(0, 32)
   let sent = 0

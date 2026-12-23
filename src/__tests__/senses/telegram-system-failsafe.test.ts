@@ -12,15 +12,17 @@ vi.mock("fs", async (importOriginal) => {
 
 import { bindPrivilegedFailsafeArtifact, ExternalEventScanCache, readExternalEventRecord, type ExternalEventRecord } from "../../heart/external-events/router"
 import { createSabQueueProtectiveStateVerifier } from "../../products/butler-telegram"
+import { FIXED_USENET_SYSTEM_FAILSAFE } from "../../senses/sanctuary-sab"
 import {
-  FIXED_USENET_SYSTEM_FAILSAFE,
   FileTelegramEffectJournal,
   createTelegramAuthorizedEffectExecutor,
+  isSystemFailsafeNotice,
   reconcileTelegramSystemFailsafe,
   recordTelegramEffectsInSession,
   sweepTelegramSystemFailsafes,
 } from "../../senses/telegram-effect-adapter"
-import { useButlerProduct } from "../test-helpers/butler-product"
+import { loadProduct } from "../../heart/product/active"
+import { BUTLER_PRODUCT_PATH, useButlerProduct } from "../test-helpers/butler-product"
 
 const roots: string[] = []
 const target = { kind: "approved_relationship" as const, friendId: "ari", sessionKey: "telegram:ari" }
@@ -114,6 +116,29 @@ describe("Telegram system failsafe", () => {
     await expect(createSabQueueProtectiveStateVerifier({ loadApiKey: async () => "", fetch: vi.fn() })(action)).rejects.toThrow("credential is unavailable")
     const verify = createSabQueueProtectiveStateVerifier({ loadApiKey: async () => "test-only-secret", fetch: vi.fn(async () => new Response("null")) })
     await expect(verify(action)).rejects.toThrow("response is malformed")
+  })
+
+  it("sends only the words the product declared for the action its host took", async () => {
+    const execute = vi.fn()
+    const base = { now: () => "2026-08-29T19:58:01.000Z", target, verifyProtectiveState: vi.fn(async () => ({ verified: true, reference: "sab:paused" })), execute, recordArtifact: vi.fn(), bindArtifact: vi.fn() }
+    const other = record({ privilegedProtectiveAction: { ...record().privilegedProtectiveAction!, action: "sabnzbd.resume" } })
+    await expect(reconcileTelegramSystemFailsafe({ ...base, record: other })).resolves.toEqual({ sent: false, reason: "policy_blocked" })
+    await expect(reconcileTelegramSystemFailsafe({ ...base, record: record({ eventType: "usenet.health_observation" }) })).resolves.toEqual({ sent: false, reason: "noncritical" })
+    await expect(reconcileTelegramSystemFailsafe({ ...base, record: { ...record(), source: "sanctuary-health" } })).resolves.toEqual({ sent: false, reason: "noncritical" })
+    expect(isSystemFailsafeNotice(FIXED_USENET_SYSTEM_FAILSAFE)).toBe(true)
+    expect(isSystemFailsafeNotice(`${FIXED_USENET_SYSTEM_FAILSAFE} `)).toBe(false)
+
+    const kind = { eventType: "usenet.protective_action", action: "sabnzbd.pause" }
+    const load = (kinds: object[]) => loadProduct(BUTLER_PRODUCT_PATH, () => ({ product: { seamVersion: 1, id: "butler", agents: ["sanctuary"], eventSources: { "sanctuary-usenet": { ready: async () => {}, privileged: kinds } } } }))
+    load([{ ...kind, protective: true }])
+    await expect(reconcileTelegramSystemFailsafe({ ...base, record: record() })).resolves.toEqual({ sent: false, reason: "policy_blocked" })
+    // Words declared for something the host only saw are not a notice of an action it took.
+    load([{ ...kind, protective: false, failsafeNotice: "seen" }])
+    await expect(reconcileTelegramSystemFailsafe({ ...base, record: record() })).resolves.toEqual({ sent: false, reason: "noncritical" })
+    expect(isSystemFailsafeNotice("seen")).toBe(false)
+    loadProduct(undefined)
+    expect(isSystemFailsafeNotice(FIXED_USENET_SYSTEM_FAILSAFE)).toBe(false)
+    expect(execute).not.toHaveBeenCalled()
   })
 
   it("sends one fixed typed artifact after the bounded outage window and binds verification to the canonical event and owner session", async () => {
