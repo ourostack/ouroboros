@@ -169,10 +169,6 @@
       "types": "./dist/heart/turn-context.d.ts",
       "default": "./dist/heart/turn-context.js"
     },
-    "./mind/bundle-manifest": {
-      "types": "./dist/mind/bundle-manifest.d.ts",
-      "default": "./dist/mind/bundle-manifest.js"
-    },
     "./mind/context": {
       "types": "./dist/mind/context.d.ts",
       "default": "./dist/mind/context.js"

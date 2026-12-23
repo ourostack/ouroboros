@@ -304,12 +304,6 @@
     ],
     "types": []
   },
-  "mind/bundle-manifest": {
-    "values": [
-      "getPackageVersion"
-    ],
-    "types": []
-  },
   "mind/context": {
     "values": [
       "loadSession",
