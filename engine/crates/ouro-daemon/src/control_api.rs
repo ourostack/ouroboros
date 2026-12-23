@@ -2532,8 +2532,13 @@ impl Iterator for TurnEvents {
 }
 
 #[cfg(test)]
+#[path = "../tests/common/turn_watchdog.rs"]
+mod turn_watchdog;
+
+#[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use super::turn_watchdog::step;
     use super::*;
     use crate::SyntheticModel;
     use ouro_arc::{ArcStore, BackupReceipt, KIND_CARES};
@@ -3230,6 +3235,7 @@ mod tests {
         ControlServer,
         TcpStream,
     ) {
+        step("opening the synthetic bundle");
         let root = dir.join("keeper.ouro");
         write_bundle(&root);
         let clock = Arc::new(ManualClock::new(T0));
@@ -3239,6 +3245,7 @@ mod tests {
                 .with_clock(Arc::clone(&clock) as Arc<dyn ouro_core::Clock>),
         );
         let model = Arc::new(Stalls::default());
+        step("starting the Control API");
         let server = ControlServer::start(
             Arc::clone(&daemon),
             Arc::clone(&model) as Arc<dyn ModelExecutor>,
@@ -3250,6 +3257,7 @@ mod tests {
         )
         .unwrap();
         let body = json!({"message": "tidy up", "inbound_key": "k-1"}).to_string();
+        step("connecting and sending the turn");
         let mut client = TcpStream::connect(server.local_addr()).unwrap();
         write!(
             client,
@@ -3258,6 +3266,7 @@ mod tests {
             body.len()
         )
         .unwrap();
+        step("waiting for two model steps");
         until("two model steps", || {
             server.state.turns.steps("desk") == Some(2)
         });
@@ -3291,21 +3300,48 @@ mod tests {
         Some(format!("{} Fix: {}", failed["message"], failed["repair"]))
     }
 
+    fn run_detached_turn(expected_stall: Option<&str>) {
+        turn_watchdog::run(
+            "control_api::tests::detached_turn_process",
+            "detached turn",
+            expected_stall,
+        )
+    }
+
+    #[test]
+    fn a_stalled_detached_turn_fails_with_its_last_step_before_the_job_is_cancelled() {
+        run_detached_turn(Some(
+            "waiting for the detached turn without advancing the clock",
+        ));
+    }
+
     #[test]
     fn a_detached_turn_that_stands_still_is_stopped_and_its_agent_told_once() {
-        let dir = tempfile::tempdir().unwrap();
+        run_detached_turn(None);
+    }
+
+    #[test]
+    #[ignore = "run in its own process by the detached-turn tests"]
+    fn detached_turn_process() {
+        step("creating the detached turn fixture");
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
         let (_model, clock, daemon, server, client) = stalled(dir.path());
 
         // With its client waiting it is left alone. The first look finds its two steps, so the
         // count starts there.
+        step("sweeping with the client still connected");
         pass_minutes(&clock, &server, 15);
+        step("checking the connected turn's status");
         let status = server.client().status().unwrap();
         assert_eq!(status["detached_turns"], json!([]));
 
+        step("disconnecting the client");
         drop(client);
+        step("waiting for the client to be gone");
         until("the client gone", || {
             server.client().status().unwrap()["detached_turns"][0]["session"] == "desk"
         });
+        step("reading the detached turn's status");
         let seen = server.client().status().unwrap()["detached_turns"][0].clone();
         assert_eq!(seen["model_steps"], 2);
         assert_eq!(seen["last_tool"], "arc_query");
@@ -3314,15 +3350,23 @@ mod tests {
         assert_eq!(seen["transport"], "cli");
         assert!(seen["stopping_ms"].is_null());
 
-        pass_minutes(&clock, &server, 1);
+        // In the stall control, withhold the sweep that would let the same wait finish.
+        if !turn_watchdog::stall_at("waiting for the detached turn without advancing the clock") {
+            step("sweeping to stop the detached turn");
+            pass_minutes(&clock, &server, 1);
+            step("waiting for the turn to stop");
+        }
         until("the turn stopped", || {
             server.state.turns.steps("desk").is_none()
         });
+        step("sweeping after the turn stopped");
         pass_minutes(&clock, &server, 30);
+        step("reading the recorded stop reason");
         assert_eq!(
             why_it_ended(daemon.bundle().root()).unwrap(),
             "stood still: session `desk` made no tool call or model step for 15 minutes, stuck on `arc_query` with nobody waiting for its reply, so it was stopped"
         );
+        step("checking the doctor's report");
         let failed = failed_turn(&daemon).unwrap();
         assert!(
             failed.contains("session `desk`") && failed.contains("stuck on `arc_query`"),
@@ -3332,6 +3376,7 @@ mod tests {
             !failed.contains("restart") && !failed.contains(" cap"),
             "{failed}"
         );
+        step("checking the agent was told once");
         let told: Vec<_> = daemon
             .arc_store()
             .unwrap()
@@ -3348,6 +3393,13 @@ mod tests {
             "{}",
             told[0].prompt
         );
+        step("shutting down the Control API");
+        drop(server);
+        step("dropping the daemon");
+        drop(daemon);
+        step("removing the detached turn fixture");
+        drop(dir);
+        step("detached turn finished");
     }
 
     #[test]
