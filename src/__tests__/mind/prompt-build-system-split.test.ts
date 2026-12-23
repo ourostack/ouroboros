@@ -306,6 +306,25 @@ describe("buildSystem marks delegated turns (review of #1064, round 2, finding 8
     }
   })
 
+  it("explains once, in every prompt shape, the mark on a message the agent sent from another chat", async () => {
+    setupReadFileSync()
+    const { patchRuntimeConfig, resetConfigCache } = await import("../../heart/config")
+    resetConfigCache()
+    patchRuntimeConfig({ providers: { minimax: { apiKey: "test-key" } } })
+    const { buildSystem, resetPsycheCache, SENT_FROM_ELSEWHERE_GUIDANCE } = await import("../../mind/prompt")
+    const { recordedOutboundText } = await import("../../mind/outbound-record")
+    resetPsycheCache()
+    // The prompt quotes the mark the record really carries.
+    const quoted = /`([^`]+)`/.exec(SENT_FROM_ELSEWHERE_GUIDANCE)![1]!
+    expect(recordedOutboundText({ originLabel: "send_message", content: "tea?" }).startsWith(quoted)).toBe(true)
+    for (const prompt of [
+      await buildSystem("a2a", {}, undefined),
+      await buildSystem("cli", { relationshipContextScopes: ["own_requests"] }, undefined),
+    ]) {
+      expect(prompt.stable.split(SENT_FROM_ELSEWHERE_GUIDANCE)).toHaveLength(2)
+    }
+  })
+
   it("renders names as one short plain line so a name cannot forge a section", async () => {
     setupReadFileSync()
     const { patchRuntimeConfig, resetConfigCache } = await import("../../heart/config")

@@ -44,9 +44,13 @@ function deferredFileName(deliveryId: string): string {
 
 const RECORDED_OUTBOUND_PREFIX = "[you sent this via "
 
-/** The assistant text a delivered proactive send leaves in the friend's session. */
+/**
+ * The assistant text a delivered proactive send leaves in the friend's session. It says the send happened outside this
+ * chat, because the agent has no other trace of it here; `SENT_FROM_ELSEWHERE_GUIDANCE` in the system prompt explains the
+ * mark, without which agents take it for text someone slipped in and disown the message.
+ */
 export function recordedOutboundText(record: Pick<DeferredOutboundRecord, "content" | "originLabel">): string {
-  return `${RECORDED_OUTBOUND_PREFIX}${record.originLabel}] ${record.content}`
+  return `${RECORDED_OUTBOUND_PREFIX}${record.originLabel}, from outside this chat; an answer to it comes here] ${record.content}`
 }
 
 /** True for a session message written by recordedOutboundText, not by a turn answering the friend. */
@@ -66,7 +70,7 @@ function parseDeferred(raw: string): DeferredOutboundRecord | null {
 }
 
 /**
- * How a recorded message names the way it was sent: `[you sent this via <label>]`. Every record is the agent's own
+ * How a recorded message names the way it was sent: `[you sent this via <label>, ...]`. Every record is the agent's own
  * message, so a reply to it on any channel is a reply to the agent, which owns and can act on it.
  */
 export const OUTBOUND_ORIGIN_LABELS: Record<OutboundOrigin, string> = {

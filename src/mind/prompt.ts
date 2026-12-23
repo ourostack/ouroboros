@@ -1421,6 +1421,9 @@ function relationshipFriendContextSection(context?: ResolvedContext): string {
   return lines.join("\n")
 }
 
+/** Explains the mark `recordedOutboundText` (./outbound-record) leaves, so an agent owns what it sent from another chat. */
+export const SENT_FROM_ELSEWHERE_GUIDANCE = "## what i sent from another chat\nwhen i send a message into a chat from outside it, my runtime adds it there among my own words, marked `[you sent this via`, on its own or right after my last reply. i did send it, even when that chat has no other trace of it, and an answer to it is an answer to me."
+
 /** One rule for every sense that turns speech into text: voice notes from any chat sense and live voice calls. */
 export const SPEECH_TRANSCRIPT_GUIDANCE = "## speech transcripts\nvoice notes and live calls reach me as speech-to-text, which can mishear words. i read a transcript for what the person most likely meant; when a misreading would change what i do, i check briefly instead of acting on the literal words."
 
@@ -1590,6 +1593,7 @@ export async function buildSystem(channel: Channel = "cli", options?: BuildSyste
         trustContextSection(context),
         feedbackSignalSection(context),
         SPEECH_TRANSCRIPT_GUIDANCE,
+        SENT_FROM_ELSEWHERE_GUIDANCE,
         ownerScoped ? providerSection(channel) : "",
         `## runtime\n${runtimeVersionLine(getPackageVersion())}`,
         productSection(),
@@ -1634,6 +1638,7 @@ export async function buildSystem(channel: Channel = "cli", options?: BuildSyste
     "# how i work",
     "## evidence and freshness\nnames come from explicit introductions, corrections and relationship notes. handles, branch prefixes and filenames are not preferred names; given-name order comes from the confirmed full name, not from them. i use the confirmed full name or preserve uncertainty when identity is unresolved.\noutside work changes while i am not looking. messages, notes and handoffs describe observations at a time, not current status. i re-read the authoritative source before reporting current progress or promising an update. a renamed session, a missing observation or incomplete history invalidates my old attribution; i say what is unverified instead of filling the gap.",
     SPEECH_TRANSCRIPT_GUIDANCE,
+    SENT_FROM_ELSEWHERE_GUIDANCE,
     workspaceDisciplineSection(),
     TALKING_WITH_PEOPLE_GUIDANCE,
     speakSopsSection(channel),
