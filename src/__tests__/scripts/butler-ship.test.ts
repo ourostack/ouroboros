@@ -486,6 +486,26 @@ describe("butler-ship orchestrator", () => {
       expect(h.out.some((l) => l.includes(`${V} is ${HEAD} (tag v${V})`))).toBe(true)
     })
 
+    it("takes a release from the Butler's own repository from its tag there, and reads everything else there too", async () => {
+      const own = "0.2.0-alpha.1"
+      const h = await harness({
+        gh: (a) => listsPlain(a)
+          ?? (a[1] === `repos/ourostack/butler/git/ref/tags/v${own}` ? ok(JSON.stringify({ object: { type: "commit", sha: HEAD } }))
+            : a[1] === `repos/ourostack/butler/commits/${HEAD}` ? commitAt(HEAD) : (undefined as unknown as Res)),
+      }, { version: own })
+      expect((await h.run()).exitCode).toBe(0)
+      expect(h.out.some((l) => l.includes(`${own} is ${HEAD} (tag v${own})`))).toBe(true)
+      expect(h.calls.some((c) => c.includes("ourostack/ouroboros") || c.startsWith("npm"))).toBe(false)
+      expect(h.calls.some((c) => c.includes("--repo ourostack/butler"))).toBe(true)
+      expect(h.calls.some((c) => c.includes(`repos/ourostack/butler/contents/deploy/unraid/sanctuary-butler-upgrade.mjs?ref=${HEAD}`))).toBe(true)
+    })
+
+    it("says to wait for the tag when a release from the Butler's own repository has none yet", async () => {
+      const h = await harness({ gh: (a) => listsPlain(a) ?? (a[1]?.includes("git/ref/tags") ? nok("Not Found") : (undefined as unknown as Res)) }, { version: "0.2.0-alpha.1" })
+      await expect(h.run()).rejects.toThrow("ourostack/butler has no v0.2.0-alpha.1 tag")
+      expect(h.calls.some((c) => c.includes("package.json"))).toBe(false)
+    })
+
     it("ignores a gitHead or tag that is not a commit and goes back to the subject", async () => {
       const h = await harness({
         npm: (a) => (a.includes("gitHead") ? ok("undefined\n") : undefined),
@@ -800,8 +820,7 @@ describe("butler-ship after the bundle sync cutover", () => {
     else expect(BUNDLE_SYNC_FIRST_RELEASE).toBe("0.1.0-alpha.991")
   })
 
-  // Expected to fail until the release that bumps package.json to BUNDLE_SYNC_FIRST_RELEASE writes its changelog entry.
-  it.each(["0.1.0-alpha.991", "0.1.0-alpha.1200", "0.1.0", "0.2.0-beta.1"])("ships release %s, the first sync release or later, after the cutover", async (version) => {
+  it.each(["0.1.0-alpha.991", "0.1.0-alpha.1200", "0.1.0"])("ships release %s, the first sync release or later, after the cutover", async (version) => {
     const h = await harness({ ssh: cutoverDone, gh: versioned(version) }, { version })
     const r = await h.run()
     expect(r.exitCode).toBe(0)
