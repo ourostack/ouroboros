@@ -1,0 +1,1 @@
+`ouro-v2 doctor` says whether the running daemon still holds the lock on its own database. When it has lost it, the next program to open the database can crash the daemon or lose what it writes, so doctor names the daemon, says to restart it, and leaves the database alone on that run.

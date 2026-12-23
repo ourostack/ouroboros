@@ -722,6 +722,10 @@ const RECONNECT: std::time::Duration = std::time::Duration::from_secs(20);
 /// The repairs each sense gets, on this machine's running daemon ([`repairs`]).
 fn repair_senses(daemon: &Daemon) -> Vec<Value> {
     let root = daemon.bundle().root();
+    // Judging the senses opens the database.
+    if let Some((_, false)) = crate::doctor_report::database_lock(root) {
+        return Vec::new();
+    }
     let Some((_, client)) = crate::live_client_for(root) else {
         return Vec::new();
     };
