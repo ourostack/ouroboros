@@ -778,6 +778,22 @@ fn a_retried_send_message_call_neither_sends_nor_records_twice() {
     );
 }
 
+/// `arc_query` cuts a long cell for display; the host reads its own rows whole.
+#[test]
+fn a_long_last_message_does_not_hide_the_turn_running_in_the_chat() {
+    let world = World::new();
+    let long = format!("{HOLD} {}", "board ".repeat(4_000));
+    world.deliver_from(FAMILY_PHONE, "chat-14", &long);
+    world.model.wait_until_held();
+
+    let worker = "mcp:friend-ari:worker-3";
+    let receipt = world.send_message(worker, "chat-14", "The build is green.");
+    assert_eq!(receipt["handed"], true, "{receipt}");
+    assert!(world.outbox.sent().is_empty(), "sent past the turn");
+    world.model.release();
+    assert!(world.daemon.sense_host().unwrap().wait_idle(WAIT));
+}
+
 #[test]
 fn a_refused_repeat_is_not_called_a_harness_gap() {
     let world = World::new();
