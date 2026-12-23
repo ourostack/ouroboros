@@ -287,7 +287,7 @@ describe("Telegram admission integration", () => {
         source: {
           kind: "telegram_newly_admitted",
           authority: "presentation_only",
-          routingHint: "This is this person’s first admitted turn. Welcome them warmly and briefly explain what the household Butler can help with before answering their request. Their original message included attachments that were not downloaded; ask them to resend those attachments now.",
+          routingHint: "This is this person’s first admitted turn. Welcome them warmly and briefly explain what you can help with before answering their request. Their original message included attachments that were not downloaded; ask them to resend those attachments now.",
         },
       }),
     }))
@@ -350,7 +350,7 @@ describe("Telegram admission integration", () => {
         source: {
           kind: "telegram_newly_admitted",
           authority: "presentation_only",
-          routingHint: "This is this person’s first admitted turn. Welcome them warmly and briefly explain what the household Butler can help with before answering their request. Their original message included attachments that were not downloaded; ask them to resend those attachments now.",
+          routingHint: "This is this person’s first admitted turn. Welcome them warmly and briefly explain what you can help with before answering their request. Their original message included attachments that were not downloaded; ask them to resend those attachments now.",
         },
       },
     })
