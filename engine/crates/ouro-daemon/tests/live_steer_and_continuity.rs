@@ -372,17 +372,23 @@ impl Drop for SenseWorld {
 #[cfg(windows)]
 #[test]
 fn windows_reconnecting_sense_waits_before_attempt_two_without_holding_another_chat() {
-    reconnect_while_held(false);
+    reconnect_while_held(false, false);
 }
 
 #[cfg(windows)]
 #[test]
 fn windows_disconnect_during_wait_preserves_the_final_attempt() {
-    reconnect_while_held(true);
+    reconnect_while_held(true, false);
 }
 
 #[cfg(windows)]
-fn reconnect_while_held(disconnect: bool) {
+#[test]
+fn windows_early_reconnect_before_control_start_keeps_the_replay() {
+    reconnect_while_held(false, true);
+}
+
+#[cfg(windows)]
+fn reconnect_while_held(disconnect: bool, early: bool) {
     use std::io::Write;
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
@@ -415,9 +421,16 @@ fn reconnect_while_held(disconnect: bool) {
     write(
         &root,
         path,
-        &format!("{}\n", json!({"session":SAM_SESSION,"boot":null})),
+        &format!(
+            "{}\nobserving\n",
+            json!({"session":SAM_SESSION,"invocation":"held"})
+        ),
     );
-    assert!(daemon.interrupted_turns().unwrap().is_empty());
+    if early {
+        daemon.observe_commands().unwrap();
+    } else {
+        assert!(daemon.interrupted_turns().unwrap().is_empty());
+    }
     let host = build_sense_host(
         daemon.clone(),
         Arc::new(ouro_daemon::SyntheticModel),
@@ -435,6 +448,15 @@ fn reconnect_while_held(disconnect: bool) {
     });
     plugin.send_inbound(&message("fresh", "unrelated")).unwrap();
     assert_eq!(outbox.wait_for(1)[0].0, "unrelated");
+    let _server = early.then(|| {
+        ControlServer::start(
+            daemon.clone(),
+            Arc::new(ouro_daemon::SyntheticModel),
+            Some(host.clone()),
+            control_config(),
+        )
+        .unwrap()
+    });
     assert_eq!(store.turn_attempt(key).unwrap().unwrap().attempts, attempts);
     if disconnect {
         plugin.stop();
