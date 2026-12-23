@@ -1624,6 +1624,13 @@ fn a_bundle_that_runs_friends_reflects_after_conversations_and_dreams_daily() {
     );
     let dream = habit("friends-dream").expect("a dreaming habit");
     assert_eq!(dream["cadence"], "daily");
+    for habit in [&quick, &dream] {
+        let body = habit["body"].as_str().unwrap();
+        assert!(
+            body.contains("while the result's `unreflected` is above 0, call it again"),
+            "{body}"
+        );
+    }
     // The first dream comes a day after friends was set up.
     assert_eq!(dream["lastRun"], "2026-12-10T00:00:00Z");
 

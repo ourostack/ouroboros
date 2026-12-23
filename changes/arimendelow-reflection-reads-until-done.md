@@ -1,0 +1,1 @@
+- After a busy conversation, an agent's quick reflection and daily dream go on until every new observation has been read, instead of leaving the rest for later (needs friends 0.1.0-alpha.52).
