@@ -21,6 +21,6 @@ describe(".github/ouro-current.json", () => {
       .replace("{version}", "1.3.204")
       .replace("{releases}", "Ouro UI v1.3.204")
     expect(isChangeNotePath(fill(rules.changelog.path))).toBe(true)
-    expect(parseChangeNote(fill(rules.changelog.text))).toEqual(["Update the Ouro UI files to Ouro UI v1.3.204."])
+    expect(parseChangeNote(fill(rules.changelog.text))).toEqual(["Move to Ouro UI v1.3.204."])
   })
 })
