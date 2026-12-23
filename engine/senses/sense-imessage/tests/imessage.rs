@@ -748,6 +748,7 @@ fn a_failure_is_timed_by_when_it_was_found() {
 /// A message in parts names the ones that failed, and a retry sends only those.
 #[test]
 fn a_message_in_parts_says_which_did_not_go_out() {
+    use ouro_sense_sdk::SenseHandler;
     let accepted = |guid: &str| {
         ScriptedReply::Status(
             200,
