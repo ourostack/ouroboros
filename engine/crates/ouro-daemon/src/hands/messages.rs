@@ -65,21 +65,32 @@ fn other_way(home: &Path) -> String {
     }
 }
 
+/// Closes our side, which tells `imsg` to answer and exit, and reads what it says.
+#[cfg(unix)]
+fn read_answer(mut stream: std::os::unix::net::UnixStream) -> std::io::Result<String> {
+    use std::io::{ErrorKind, Read};
+    match stream.shutdown(std::net::Shutdown::Write) {
+        // macOS says this once `imsg` has answered and gone; the answer is still there to read.
+        Err(e) if e.kind() != ErrorKind::NotConnected => return Err(e),
+        _ => {}
+    }
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer)?;
+    Ok(answer)
+}
+
 /// Asks `imsg` for one thing.
 #[cfg(unix)]
 fn ask(home: &Path, kvm: Kvm, method: &str, params: Value) -> Result<Value, String> {
-    use std::io::{Read, Write};
+    use std::io::Write;
     let mut stream = std::os::unix::net::UnixStream::connect(socket(home)).map_err(|e| {
         format!("reading Messages isn't set up on this Mac ({e}). Run `ouro-v2 connect-messages` yourself, then try again; if macOS withholds the access, its error says how to give it.{}", other_way(home))
     })?;
     let request = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
-    let mut answer = String::new();
-    // Closing our side tells `imsg` to answer and exit.
-    stream
+    let answer = stream
         .set_read_timeout(Some(READ_TIMEOUT))
         .and_then(|()| writeln!(stream, "{request}"))
-        .and_then(|()| stream.shutdown(std::net::Shutdown::Write))
-        .and_then(|()| stream.read_to_string(&mut answer))
+        .and_then(|()| read_answer(stream))
         .map_err(|e| format!("`imsg` didn't finish answering: {e}. Try again."))?;
     let mut answer: Value = serde_json::from_str(answer.trim()).map_err(|e| {
         format!(
@@ -563,6 +574,14 @@ mod tests {
         mac.call(json!({"chat": chat})).unwrap();
         let asked = mac.asked.lock().unwrap();
         asked[1]["params"]["chat_id"].clone()
+    }
+
+    #[test]
+    fn an_answer_is_read_even_when_the_reader_has_already_gone() {
+        let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        theirs.write_all(b"answer").unwrap();
+        drop(theirs);
+        assert_eq!(read_answer(ours).unwrap(), "answer");
     }
 
     #[test]
