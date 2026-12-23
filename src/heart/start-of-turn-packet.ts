@@ -20,6 +20,8 @@ export interface StartOfTurnPacket {
   arcResume?: string
   recoverySentinel?: ContextLossSentinelView
   resumeHint: string
+  /** Every open intention. Rendered outside the token budget. */
+  openIntentions: string
   currentSessionTiming?: string
   friendContactTiming?: string
   tempo: TempoMode
@@ -109,7 +111,7 @@ function buildPresenceSection(peers: AgentPresence[]): string {
 }
 
 function buildResumeHint(view: TemporalView, obligations?: Obligation[]): string {
-  // Compose from authored obligation resumeHints and every open intention
+  // Compose from authored obligation resumeHints
   const hints: string[] = []
   const effectiveObligations = obligations ?? view.activeObligations
 
@@ -117,11 +119,6 @@ function buildResumeHint(view: TemporalView, obligations?: Obligation[]): string
     if (ob.meaning?.resumeHint) {
       hints.push(ob.meaning.resumeHint)
     }
-  }
-
-  // Each names its id, so intention_manage can close it; one left out would be forgotten.
-  for (const intent of view.openIntentions) {
-    hints.push(`${intent.content} [intention ${intent.id}]`)
   }
 
   if (hints.length === 0) {
@@ -133,6 +130,11 @@ function buildResumeHint(view: TemporalView, obligations?: Obligation[]): string
 
   if (hints.length === 0) return ""
   return hints.join("; ")
+}
+
+// Each names its id, so intention_manage can close it; one left out would be forgotten.
+function buildOpenIntentionsSection(view: TemporalView): string {
+  return view.openIntentions.map((intent) => `- ${intent.content} [intention ${intent.id}]`).join("\n")
 }
 
 interface ChangelogEntry {
@@ -225,6 +227,7 @@ export function buildStartOfTurnPacket(
     arcResume: opts?.flightRecorderResume ? formatFlightRecorderResume(opts.flightRecorderResume) : undefined,
     recoverySentinel: opts?.recoverySentinel,
     resumeHint: buildResumeHint(view, opts?.canonicalObligations ? effectiveObligations : undefined),
+    openIntentions: buildOpenIntentionsSection(view),
     currentSessionTiming: opts?.currentSessionTiming,
     friendContactTiming: opts?.friendContactTiming,
     tempo,
@@ -243,6 +246,7 @@ export function buildStartOfTurnPacket(
       caresTokens: estimateTokens(packet.cares),
       presenceTokens: estimateTokens(packet.presence),
       resumeHintTokens: estimateTokens(packet.resumeHint),
+      openIntentionsTokens: estimateTokens(packet.openIntentions),
     },
   })
 
@@ -254,7 +258,8 @@ export function buildStartOfTurnPacket(
  * Truncation priority (last truncated first):
  *   resumeHint (PROTECTED) > obligations > cares > plotLine > presence
  * So presence is truncated first, then plotLine, then cares, then obligations.
- * resumeHint is never truncated.
+ * resumeHint is trimmed only when the protected sections alone are over budget.
+ * Open intentions are outside the budget: never cut, and never the reason another section is.
  */
 export function renderStartOfTurnPacket(
   packet: StartOfTurnPacket,
@@ -285,7 +290,7 @@ export function renderStartOfTurnPacket(
     { label: "presence", content: packet.presence, priority: 1 },
   ].filter((s) => s.content.length > 0)
 
-  if (sections.length === 0) {
+  if (sections.length === 0 && !packet.openIntentions) {
     emitNervesEvent({
       component: "heart",
       event: "heart.start_of_turn_packet_rendered",
@@ -318,6 +323,12 @@ export function renderStartOfTurnPacket(
   if (tokens > budget.max) {
     const maxChars = budget.max * 4
     rendered = rendered.slice(0, maxChars)
+  }
+
+  if (packet.openIntentions) {
+    const intentions = labelPriorWorkSurface(`**Open intentions:**\n${packet.openIntentions}`, resumePriorWork)
+    rendered = rendered ? `${rendered}\n\n${intentions}` : intentions
+    tokens = estimateTokens(rendered)
   }
 
   emitNervesEvent({

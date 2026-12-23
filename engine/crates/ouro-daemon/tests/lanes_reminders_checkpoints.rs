@@ -453,6 +453,29 @@ fn a_daemon_given_one_lane_bound_executor_builds_the_inner_lane_from_agent_json(
 }
 
 #[test]
+fn old_promises_that_cannot_be_moved_are_logged_and_are_not_activity() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "april", json!({}));
+    let clock = Arc::new(ManualClock::new(ms("2026-12-10T08:30:00Z")));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+    daemon.arc_store().unwrap();
+    rusqlite::Connection::open(ouro_arc::bundle_db_path(&root))
+        .unwrap()
+        .execute_batch("DROP TABLE intentions")
+        .unwrap();
+    BackgroundScheduler::new(
+        Arc::clone(&daemon),
+        lane_bound("outward", &ScriptedModel::replying("Hi."), &daemon, &clock),
+        SchedulerConfig::default(),
+    )
+    .tick();
+    let logged = events(&daemon, "scheduler", "old_promises_not_moved");
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert_eq!(logged[0].level, Level::Warn);
+    assert!(events(&daemon, "scheduler", "state_swept").is_empty());
+}
+
+#[test]
 fn an_inner_lane_that_cannot_be_built_fails_loudly_and_never_borrows_outward() {
     let dir = tempfile::tempdir().unwrap();
     let root = make_bundle(
