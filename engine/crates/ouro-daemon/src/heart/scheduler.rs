@@ -10,8 +10,9 @@
 //! 2. No daily count of turns limits what runs: a habit's cadence and a task's schedule set its
 //!    pace.
 //! 3. A run waits only for its own session (`scheduled:<id>`, `habit:<id>`), never for the chat
-//!    that made it or the one it writes to: a send there reaches a turn already running. Habits
-//!    run on a thread of their own, so none waits for a task's turn to end either.
+//!    that made it or the one it writes to: a send there reaches a turn already running. In the
+//!    background each task's turn gets a thread of its own, however many are going, and habits
+//!    run one after another on another, so neither waits for a task's turn to end.
 //!
 //! Each tick first picks up edits to the bundle, as a turn does when it starts, so the scheduler
 //! never runs on a stale copy when no chat turn came between. A habit paused or edited in
@@ -29,8 +30,8 @@ use crate::{
     load_session_history_authoritative, persist_session_history_cas, sanitize,
 };
 use ouro_arc::{
-    ArcStore, DebouncedSnapshotExporter, HabitInput, HabitReceipt, KIND_HABITS,
-    KIND_SCHEDULED_TASKS, Record, ScheduleExpr, ScheduledTask, bundle_db_path,
+    ArcStore, ClaimedScheduledTask, DebouncedSnapshotExporter, HabitInput, HabitReceipt,
+    KIND_HABITS, KIND_SCHEDULED_TASKS, Record, ScheduleExpr, ScheduledTask, bundle_db_path,
     extract_habit_status, format_iso8601_utc,
 };
 use ouro_core::hooks::Hooks;
@@ -66,7 +67,9 @@ const REMINDER_RETRY_BACKOFF_MS: [u64; 2] = [60_000, 300_000];
 pub struct SchedulerConfig {
     /// Wall-clock interval between background ticks (default 30s).
     pub tick_interval: Duration,
-    /// Maximum due tasks/habits run in a single tick so shutdown remains responsive.
+    /// Maximum due habits run, and due tasks started, in a single tick so shutdown remains
+    /// responsive. It never limits how many tasks' turns are going at once: those past it start
+    /// on the next tick, even while the earlier ones still run.
     pub max_runs_per_tick: usize,
     /// Whether to run an initial tick immediately when the background thread starts.
     pub run_on_start: bool,
@@ -537,6 +540,9 @@ pub fn run_habit_now_on_daemon(
     })
 }
 
+/// Starts a claimed task's turn beside the loop that claimed it, given the pass's time.
+type StartRun<'a> = &'a dyn Fn(&ArcStore, &ClaimedScheduledTask, u64) -> std::io::Result<()>;
+
 /// Deterministic scheduler driving due `scheduled_tasks` and synced `habits` in `ouro.db`.
 /// Each run goes to the executor for its own lane (habits and tasks run on the inner lane when
 /// it is configured).
@@ -608,13 +614,14 @@ impl BackgroundScheduler {
     /// copy: a habit paused, edited or removed in `habits/` is synced into the store. Then it runs
     /// the due scheduled tasks and habits.
     pub fn tick(&self) -> TickReport {
-        let mut report = self.tick_tasks();
+        let mut report = self.tick_tasks(None);
         self.tick_habits(&mut report);
         report
     }
 
-    /// The half of a tick that keeps the store and runs due scheduled tasks.
-    fn tick_tasks(&self) -> TickReport {
+    /// The half of a tick that keeps the store and runs due scheduled tasks, each with `start`
+    /// when there is one ([`Self::run_tasks`]).
+    fn tick_tasks(&self, start: Option<StartRun>) -> TickReport {
         self.daemon.refresh_bundle();
         self.sweep_state();
         let now_ms = self.daemon.clock().now_ms();
@@ -625,7 +632,7 @@ impl BackgroundScheduler {
             ..TickReport::default()
         };
         if let Some(arc) = self.ready(now_ms, &mut report) {
-            self.run_tasks(&arc, now_ms, &mut report);
+            self.run_tasks(&arc, now_ms, start, &mut report);
         }
         report
     }
@@ -733,8 +740,16 @@ impl BackgroundScheduler {
         }
     }
 
-    /// Runs the due scheduled tasks.
-    fn run_tasks(&self, arc: &ArcStore, now_ms: u64, report: &mut TickReport) {
+    /// Claims the due scheduled tasks one by one and runs each: with `start`, which returns while
+    /// the turn goes on, or without it here, to its end. Only one thread may call this, since
+    /// reconciling resets every running task and the other copies are asked before each claim.
+    fn run_tasks(
+        &self,
+        arc: &ArcStore,
+        now_ms: u64,
+        start: Option<StartRun>,
+        report: &mut TickReport,
+    ) {
         // Reconcile any tasks left in `"running"` by a prior crashed process once per instance.
         if !self.reconciled.swap(true, Ordering::SeqCst) {
             match arc.reconcile_interrupted_scheduled_tasks() {
@@ -759,14 +774,15 @@ impl BackgroundScheduler {
         let copies = self.daemon.copies();
         let max_runs = self.config.max_runs_per_tick.max(1);
         let mut runs = 0usize;
-        let mut busy_task_ids: Vec<String> = Vec::new();
+        // A task is claimed once a pass: one released because its session is busy is still due.
+        let mut seen_task_ids: Vec<String> = Vec::new();
         while runs < max_runs {
             if self.daemon.is_paused() {
                 report.skipped_paused = true;
                 return;
             }
             // Asked again before each run: the one before may have taken a while.
-            let mut skipped_task_ids = busy_task_ids.clone();
+            let mut skipped_task_ids = seen_task_ids.clone();
             let left = copies.map_or(Ok(Vec::new()), |c| {
                 c.take_in_tasks()?;
                 c.tasks_to_leave()
@@ -811,317 +827,355 @@ impl BackgroundScheduler {
                 report.errors.extend(done.err().map(|e| e.to_string()));
                 continue;
             }
-            let target = reminder_target(&claimed.task)
-                .map(|(sense, conv)| (sense.to_string(), conv.to_string()));
-            let monitor = crate::heart::monitors::of(arc, &claimed.task.id);
-            // Each wake of a monitor is delivered afresh: only its own runs count as attempts.
-            let wake_ms = monitor
-                .as_ref()
-                .and_then(|m| m.wake.as_ref())
-                .map_or(0, |w| w.at_ms);
-            let attempt = if target.is_some() || claimed.task.one_shot {
-                reminder_attempt(arc, &claimed.task.id, wake_ms).unwrap_or_else(|e| {
-                    report.errors.push(e);
-                    MAX_REMINDER_ATTEMPTS
-                })
-            } else {
-                1
-            };
-            let recent = task_target_session(&claimed.task)
-                .map(|chat| recent_exchange(&self.daemon, &chat, now_ms));
-            let monitor = monitor
-                .as_ref()
-                .and_then(|m| {
-                    let wake = m.wake.as_ref()?;
-                    Some(crate::heart::monitors::wake_lines(
-                        m,
-                        wake,
-                        &claimed.task.id,
-                    ))
-                })
-                .unwrap_or_default();
-            let prompt = build_scheduled_task_prompt(
-                &claimed.task,
-                now_ms,
-                attempt,
-                recent.as_deref(),
-                &monitor,
-            );
-            let mut req = TurnRequest::new(&run_session, &prompt);
-            req.lane = scheduler_lane(&self.daemon);
-            req.trust = resolve_task_trust(&claimed.task);
-            req.transport = Some("scheduler".into());
-            let key = occurrence_key(arc, &run_session, occurrence_ms);
-            req.inbound_key = Some(key.clone());
-
-            let (mut outcome_str, steps, mut summary, paid_turn, delivered, waiting_on) = match self
-                .daemon
-                .try_run_scheduled_turn_arc(&req, self.lanes.executor(req.lane))
-            {
-                Ok(Some(r)) => {
-                    let summary = truncate_summary(&self.daemon.redactor().redact(&r.text));
-                    let paid = report_is_paid_turn(&r);
-                    let waiting_on = r
-                        .approval
-                        .as_ref()
-                        .and_then(|a| a.get("tool"))
-                        .and_then(Value::as_str)
-                        .map(str::to_string);
-                    // The daemon stopped after the turn finished and before the task was settled.
-                    let status = match r.status.as_str() {
-                        "duplicate" => "completed".into(),
-                        _ => r.status,
-                    };
-                    (status, r.steps, summary, paid, r.delivered, waiting_on)
-                }
-                // Invariant 4: the run's own session is still in a turn.
-                Ok(None) => {
-                    let _ = arc.release_scheduled_task_claim(&claimed);
-                    busy_task_ids.push(claimed.task.id.clone());
-                    report.skipped_session_busy += 1;
-                    self.emit(
-                        TelemetryEvent::new("scheduler", "session_busy", Level::Debug, now_ms)
-                            .attr("task_id", claimed.task.id.as_str())
-                            .attr("session_id", run_session.as_str()),
-                    );
-                    continue;
-                }
-                Err(e) => {
-                    let err_msg = self.daemon.redactor().redact(&e.to_string());
-                    report.errors.push(err_msg.clone());
-                    // A turn that failed keeps the steps it finished, a delivery among them.
-                    let delivered = if target.is_some() {
-                        self.daemon.saved_turn_deliveries(&run_session, &key)
-                    } else {
-                        Vec::new()
-                    };
-                    (
-                        "failed".to_string(),
-                        0,
-                        truncate_summary(&err_msg),
-                        false,
-                        delivered,
-                        None,
-                    )
-                }
-            };
-
-            let finished_ms = self.daemon.clock().now_ms();
-            let verdict = target.as_ref().map(|(sense, conv)| {
-                if delivered.iter().any(|d| d.is_to(sense, conv)) {
-                    return ReminderVerdict::Delivered;
-                }
-                let current = arc
-                    .get_scheduled_task(&claimed.task.id)
-                    .ok()
-                    .flatten()
-                    .map(|rec| rec.body);
-                let still_claimed = current.as_ref().is_some_and(|t| {
-                    t.status == "running"
-                        && t.claim_token.as_deref() == Some(claimed.claim_token.as_str())
-                });
-                if !still_claimed {
-                    let status = current.map_or_else(|| "deleted".to_string(), |t| t.status);
-                    return ReminderVerdict::Skipped(status);
-                }
-                let why = match (&waiting_on, outcome_str.as_str()) {
-                    (Some(tool), _) => format!("it is waiting for approval to run `{tool}`"),
-                    (None, "failed") => format!("the turn failed: {summary}"),
-                    (None, "completed" | "completed_truncated") => {
-                        "the turn ended without a successful `send_message`".to_string()
-                    }
-                    (None, other) => {
-                        format!("the turn ended `{other}` without a successful `send_message`")
-                    }
-                };
-                let backoff = usize::try_from(attempt.saturating_sub(1))
-                    .ok()
-                    .and_then(|i| REMINDER_RETRY_BACKOFF_MS.get(i));
-                match backoff {
-                    Some(wait_ms) if waiting_on.is_none() && attempt < MAX_REMINDER_ATTEMPTS => {
-                        ReminderVerdict::Retry {
-                            at_ms: finished_ms.saturating_add(*wait_ms),
-                            why,
-                        }
-                    }
-                    _ => {
-                        let title = &claimed.task.title;
-                        let id = &claimed.task.id;
-                        // A turn held for approval isn't run again: approving it may still send.
-                        let diagnostic = if waiting_on.is_some() {
-                            format!(
-                                "Reminder `{title}` ({id}) was not delivered to {sense} \
-                                 conversation `{conv}`: {why}. Decide it with `ouro-v2 \
-                                 approvals`; the reminder will not run again on its own."
-                            )
-                        } else {
-                            format!(
-                                "Reminder `{title}` ({id}) was not delivered to {sense} \
-                                 conversation `{conv}` after {attempt} attempt(s): {why}. Check \
-                                 the `{sense}` sense with `ouro-v2 senses`, then schedule the \
-                                 reminder again with `schedule_task`."
-                            )
-                        };
-                        ReminderVerdict::Undelivered { why, diagnostic }
-                    }
-                }
-            });
-
-            // A reminder's state follows its delivery, not just how the turn ended.
-            let task_outcome = if matches!(verdict, Some(ReminderVerdict::Delivered)) {
-                "completed".to_string()
-            } else {
-                outcome_str.clone()
-            };
-            if let Some(
-                ReminderVerdict::Retry { why, .. } | ReminderVerdict::Undelivered { why, .. },
-            ) = &verdict
-            {
-                if matches!(outcome_str.as_str(), "completed" | "completed_truncated") {
-                    outcome_str = "undelivered".into();
-                }
-                summary = truncate_summary(&format!("Not delivered: {why}."));
+            seen_task_ids.push(claimed.task.id.clone());
+            // Asked before the run starts, so that one that can't go on doesn't use up a start.
+            if self.daemon.is_session_taken(&run_session) {
+                self.leave_busy(arc, &claimed, now_ms, report);
+                continue;
             }
-
-            let receipt = HabitReceipt::new(
-                format!(
-                    "rcpt-{}-{finished_ms}-{}",
-                    claimed.task.id,
-                    random_hex(&OsRng, 4)
-                ),
-                claimed.task.id.clone(),
-                "scheduled_task",
-                finished_ms,
-                outcome_str.clone(),
-                steps,
-                summary,
-                paid_turn,
-            );
-            if let Err(e) = arc.record_habit_receipt(&receipt) {
+            let Some(start) = start else {
+                runs += usize::from(self.run_task(arc, claimed, now_ms, report));
+                continue;
+            };
+            if let Err(e) = start(arc, &claimed, now_ms) {
+                let _ = arc.release_scheduled_task_claim(&claimed);
+                self.emit(
+                    TelemetryEvent::new("scheduler", "run_not_started", Level::Warn, now_ms)
+                        .attr("task_id", claimed.task.id.as_str())
+                        .attr("error", e.to_string()),
+                );
                 report.errors.push(e.to_string());
+                return;
             }
-            let (target_sense, target_conv) = target.clone().unwrap_or_default();
-            let mut retry_at_ms = None;
-            let mut diagnostic = None;
-            match &verdict {
-                Some(ReminderVerdict::Skipped(status)) => {
-                    self.emit(
-                        TelemetryEvent::new(
-                            "scheduler",
-                            "reminder_skipped",
-                            Level::Info,
-                            finished_ms,
+            runs += 1;
+        }
+    }
+
+    /// Puts back a claimed task whose own session is still in a turn, to be claimed again later.
+    fn leave_busy(
+        &self,
+        arc: &ArcStore,
+        claimed: &ClaimedScheduledTask,
+        now_ms: u64,
+        report: &mut TickReport,
+    ) {
+        let _ = arc.release_scheduled_task_claim(claimed);
+        report.skipped_session_busy += 1;
+        self.emit(
+            TelemetryEvent::new("scheduler", "session_busy", Level::Debug, now_ms)
+                .attr("task_id", claimed.task.id.as_str())
+                .attr("session_id", format!("scheduled:{}", claimed.task.id)),
+        );
+    }
+
+    /// Runs the turn of a claimed task and settles the task by how it went. False when its session
+    /// turned out busy and the claim was released.
+    fn run_task(
+        &self,
+        arc: &ArcStore,
+        claimed: ClaimedScheduledTask,
+        now_ms: u64,
+        report: &mut TickReport,
+    ) -> bool {
+        let run_session = format!("scheduled:{}", claimed.task.id);
+        let occurrence_ms = claimed.task.next_run_ms.unwrap_or(now_ms);
+        let target = reminder_target(&claimed.task)
+            .map(|(sense, conv)| (sense.to_string(), conv.to_string()));
+        let monitor = crate::heart::monitors::of(arc, &claimed.task.id);
+        // Each wake of a monitor is delivered afresh: only its own runs count as attempts.
+        let wake_ms = monitor
+            .as_ref()
+            .and_then(|m| m.wake.as_ref())
+            .map_or(0, |w| w.at_ms);
+        let attempt = if target.is_some() || claimed.task.one_shot {
+            reminder_attempt(arc, &claimed.task.id, wake_ms).unwrap_or_else(|e| {
+                report.errors.push(e);
+                MAX_REMINDER_ATTEMPTS
+            })
+        } else {
+            1
+        };
+        let recent = task_target_session(&claimed.task)
+            .map(|chat| recent_exchange(&self.daemon, &chat, now_ms));
+        let monitor = monitor
+            .as_ref()
+            .and_then(|m| {
+                let wake = m.wake.as_ref()?;
+                Some(crate::heart::monitors::wake_lines(
+                    m,
+                    wake,
+                    &claimed.task.id,
+                ))
+            })
+            .unwrap_or_default();
+        let prompt = build_scheduled_task_prompt(
+            &claimed.task,
+            now_ms,
+            attempt,
+            recent.as_deref(),
+            &monitor,
+        );
+        let mut req = TurnRequest::new(&run_session, &prompt);
+        req.lane = scheduler_lane(&self.daemon);
+        req.trust = resolve_task_trust(&claimed.task);
+        req.transport = Some("scheduler".into());
+        let key = occurrence_key(arc, &run_session, occurrence_ms);
+        req.inbound_key = Some(key.clone());
+
+        let (mut outcome_str, steps, mut summary, paid_turn, delivered, waiting_on) = match self
+            .daemon
+            .try_run_scheduled_turn_arc(&req, self.lanes.executor(req.lane))
+        {
+            Ok(Some(r)) => {
+                let summary = truncate_summary(&self.daemon.redactor().redact(&r.text));
+                let paid = report_is_paid_turn(&r);
+                let waiting_on = r
+                    .approval
+                    .as_ref()
+                    .and_then(|a| a.get("tool"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                // The daemon stopped after the turn finished and before the task was settled.
+                let status = match r.status.as_str() {
+                    "duplicate" => "completed".into(),
+                    _ => r.status,
+                };
+                (status, r.steps, summary, paid, r.delivered, waiting_on)
+            }
+            // Invariant 4: the run's own session is still in a turn.
+            Ok(None) => {
+                self.leave_busy(arc, &claimed, now_ms, report);
+                return false;
+            }
+            Err(e) => {
+                let err_msg = self.daemon.redactor().redact(&e.to_string());
+                report.errors.push(err_msg.clone());
+                // A turn that failed keeps the steps it finished, a delivery among them.
+                let delivered = if target.is_some() {
+                    self.daemon.saved_turn_deliveries(&run_session, &key)
+                } else {
+                    Vec::new()
+                };
+                (
+                    "failed".to_string(),
+                    0,
+                    truncate_summary(&err_msg),
+                    false,
+                    delivered,
+                    None,
+                )
+            }
+        };
+
+        let finished_ms = self.daemon.clock().now_ms();
+        let verdict = target.as_ref().map(|(sense, conv)| {
+            if delivered.iter().any(|d| d.is_to(sense, conv)) {
+                return ReminderVerdict::Delivered;
+            }
+            let current = arc
+                .get_scheduled_task(&claimed.task.id)
+                .ok()
+                .flatten()
+                .map(|rec| rec.body);
+            let still_claimed = current.as_ref().is_some_and(|t| {
+                t.status == "running"
+                    && t.claim_token.as_deref() == Some(claimed.claim_token.as_str())
+            });
+            if !still_claimed {
+                let status = current.map_or_else(|| "deleted".to_string(), |t| t.status);
+                return ReminderVerdict::Skipped(status);
+            }
+            let why = match (&waiting_on, outcome_str.as_str()) {
+                (Some(tool), _) => format!("it is waiting for approval to run `{tool}`"),
+                (None, "failed") => format!("the turn failed: {summary}"),
+                (None, "completed" | "completed_truncated") => {
+                    "the turn ended without a successful `send_message`".to_string()
+                }
+                (None, other) => {
+                    format!("the turn ended `{other}` without a successful `send_message`")
+                }
+            };
+            let backoff = usize::try_from(attempt.saturating_sub(1))
+                .ok()
+                .and_then(|i| REMINDER_RETRY_BACKOFF_MS.get(i));
+            match backoff {
+                Some(wait_ms) if waiting_on.is_none() && attempt < MAX_REMINDER_ATTEMPTS => {
+                    ReminderVerdict::Retry {
+                        at_ms: finished_ms.saturating_add(*wait_ms),
+                        why,
+                    }
+                }
+                _ => {
+                    let title = &claimed.task.title;
+                    let id = &claimed.task.id;
+                    // A turn held for approval isn't run again: approving it may still send.
+                    let diagnostic = if waiting_on.is_some() {
+                        format!(
+                            "Reminder `{title}` ({id}) was not delivered to {sense} \
+                             conversation `{conv}`: {why}. Decide it with `ouro-v2 \
+                             approvals`; the reminder will not run again on its own."
                         )
+                    } else {
+                        format!(
+                            "Reminder `{title}` ({id}) was not delivered to {sense} \
+                             conversation `{conv}` after {attempt} attempt(s): {why}. Check \
+                             the `{sense}` sense with `ouro-v2 senses`, then schedule the \
+                             reminder again with `schedule_task`."
+                        )
+                    };
+                    ReminderVerdict::Undelivered { why, diagnostic }
+                }
+            }
+        });
+
+        // A reminder's state follows its delivery, not just how the turn ended.
+        let task_outcome = if matches!(verdict, Some(ReminderVerdict::Delivered)) {
+            "completed".to_string()
+        } else {
+            outcome_str.clone()
+        };
+        if let Some(ReminderVerdict::Retry { why, .. } | ReminderVerdict::Undelivered { why, .. }) =
+            &verdict
+        {
+            if matches!(outcome_str.as_str(), "completed" | "completed_truncated") {
+                outcome_str = "undelivered".into();
+            }
+            summary = truncate_summary(&format!("Not delivered: {why}."));
+        }
+
+        let receipt = HabitReceipt::new(
+            format!(
+                "rcpt-{}-{finished_ms}-{}",
+                claimed.task.id,
+                random_hex(&OsRng, 4)
+            ),
+            claimed.task.id.clone(),
+            "scheduled_task",
+            finished_ms,
+            outcome_str.clone(),
+            steps,
+            summary,
+            paid_turn,
+        );
+        if let Err(e) = arc.record_habit_receipt(&receipt) {
+            report.errors.push(e.to_string());
+        }
+        let (target_sense, target_conv) = target.clone().unwrap_or_default();
+        let mut retry_at_ms = None;
+        let mut diagnostic = None;
+        match &verdict {
+            Some(ReminderVerdict::Skipped(status)) => {
+                self.emit(
+                    TelemetryEvent::new("scheduler", "reminder_skipped", Level::Info, finished_ms)
                         .attr("task_id", claimed.task.id.as_str())
                         .attr("attempt", attempt)
                         .attr("status", status.as_str()),
-                    );
-                }
-                Some(ReminderVerdict::Retry { at_ms, why }) => {
-                    match arc.retry_scheduled_task(&claimed.task.id, &claimed.claim_token, *at_ms) {
-                        Ok(true) => {
-                            retry_at_ms = Some(*at_ms);
-                            self.emit(
-                                TelemetryEvent::new(
-                                    "scheduler",
-                                    "reminder_delivery_unverified",
-                                    Level::Warn,
-                                    finished_ms,
-                                )
-                                .attr("task_id", claimed.task.id.as_str())
-                                .attr("attempt", attempt)
-                                .attr("max_attempts", MAX_REMINDER_ATTEMPTS)
-                                .attr("outcome", outcome_str.as_str())
-                                .attr("target_sense", target_sense.as_str())
-                                .attr("conversation_id", target_conv.as_str())
-                                .attr("reason", why.as_str())
-                                .attr("retry_at_ms", *at_ms),
-                            );
-                        }
-                        // Cancelled between the check and the retry: nothing left to run.
-                        Ok(false) => {}
-                        Err(e) => report.errors.push(e.to_string()),
+                );
+            }
+            Some(ReminderVerdict::Retry { at_ms, why }) => {
+                match arc.retry_scheduled_task(&claimed.task.id, &claimed.claim_token, *at_ms) {
+                    Ok(true) => {
+                        retry_at_ms = Some(*at_ms);
+                        self.emit(
+                            TelemetryEvent::new(
+                                "scheduler",
+                                "reminder_delivery_unverified",
+                                Level::Warn,
+                                finished_ms,
+                            )
+                            .attr("task_id", claimed.task.id.as_str())
+                            .attr("attempt", attempt)
+                            .attr("max_attempts", MAX_REMINDER_ATTEMPTS)
+                            .attr("outcome", outcome_str.as_str())
+                            .attr("target_sense", target_sense.as_str())
+                            .attr("conversation_id", target_conv.as_str())
+                            .attr("reason", why.as_str())
+                            .attr("retry_at_ms", *at_ms),
+                        );
                     }
-                }
-                Some(ReminderVerdict::Undelivered {
-                    diagnostic: text, ..
-                }) => {
-                    if let Err(e) = arc.complete_scheduled_task(
-                        &claimed.task.id,
-                        &claimed.claim_token,
-                        "undelivered",
-                    ) {
-                        report.errors.push(e.to_string());
-                    }
-                    self.emit(
-                        TelemetryEvent::new(
-                            "scheduler",
-                            "reminder_delivery_failed",
-                            Level::Error,
-                            finished_ms,
-                        )
-                        .attr("task_id", claimed.task.id.as_str())
-                        .attr("attempt", attempt)
-                        .attr("max_attempts", MAX_REMINDER_ATTEMPTS)
-                        .attr("outcome", outcome_str.as_str())
-                        .attr("target_sense", target_sense.as_str())
-                        .attr("conversation_id", target_conv.as_str())
-                        .attr("diagnostic", text.as_str()),
-                    );
-                    report.errors.push(text.clone());
-                    diagnostic = Some(text.clone());
-                }
-                None | Some(ReminderVerdict::Delivered) => {
-                    // A task that runs once and tells no one gets the retries a reminder gets.
-                    let again = (task_outcome == "failed" && claimed.task.one_shot)
-                        .then(|| REMINDER_RETRY_BACKOFF_MS.get(attempt as usize - 1))
-                        .flatten()
-                        .map(|wait_ms| finished_ms.saturating_add(*wait_ms));
-                    let (id, claim) = (&claimed.task.id, &claimed.claim_token);
-                    let settled = match again {
-                        Some(at_ms) => arc.retry_scheduled_task(id, claim, at_ms).map(|_| ()),
-                        None => arc
-                            .complete_scheduled_task(id, claim, &task_outcome)
-                            .map(|_| ()),
-                    };
-                    retry_at_ms = again;
-                    if let Err(e) = settled {
-                        report.errors.push(e.to_string());
-                    }
+                    // Cancelled between the check and the retry: nothing left to run.
+                    Ok(false) => {}
+                    Err(e) => report.errors.push(e.to_string()),
                 }
             }
-            self.daemon.mark_snapshots_dirty();
-            let delivered_to_target = verdict
-                .as_ref()
-                .map(|v| matches!(v, ReminderVerdict::Delivered));
-            let mut ran =
-                TelemetryEvent::new("scheduler", "scheduled_task_ran", Level::Info, finished_ms)
+            Some(ReminderVerdict::Undelivered {
+                diagnostic: text, ..
+            }) => {
+                if let Err(e) = arc.complete_scheduled_task(
+                    &claimed.task.id,
+                    &claimed.claim_token,
+                    "undelivered",
+                ) {
+                    report.errors.push(e.to_string());
+                }
+                self.emit(
+                    TelemetryEvent::new(
+                        "scheduler",
+                        "reminder_delivery_failed",
+                        Level::Error,
+                        finished_ms,
+                    )
                     .attr("task_id", claimed.task.id.as_str())
-                    .attr("one_shot", claimed.task.one_shot)
+                    .attr("attempt", attempt)
+                    .attr("max_attempts", MAX_REMINDER_ATTEMPTS)
                     .attr("outcome", outcome_str.as_str())
-                    .attr("steps", steps);
-            if let Some(delivered) = delivered_to_target {
-                ran = ran.attr("delivered", delivered).attr("attempt", attempt);
+                    .attr("target_sense", target_sense.as_str())
+                    .attr("conversation_id", target_conv.as_str())
+                    .attr("diagnostic", text.as_str()),
+                );
+                report.errors.push(text.clone());
+                diagnostic = Some(text.clone());
             }
-            self.emit(ran);
-            self.publish_event(
-                "scheduler_task_ran",
-                json!({
-                    "task_id": claimed.task.id,
-                    "title": claimed.task.title,
-                    "outcome": outcome_str,
-                    "steps": steps,
-                    "one_shot": claimed.task.one_shot,
-                    "delivered": delivered_to_target,
-                    "attempt": target.as_ref().map(|_| attempt),
-                    "retry_at_ms": retry_at_ms,
-                    "diagnostic": diagnostic,
-                }),
-                finished_ms,
-            );
-            report.tasks_ran.push(claimed.task.id);
-            runs += 1;
+            None | Some(ReminderVerdict::Delivered) => {
+                // A task that runs once and tells no one gets the retries a reminder gets.
+                let again = (task_outcome == "failed" && claimed.task.one_shot)
+                    .then(|| REMINDER_RETRY_BACKOFF_MS.get(attempt as usize - 1))
+                    .flatten()
+                    .map(|wait_ms| finished_ms.saturating_add(*wait_ms));
+                let (id, claim) = (&claimed.task.id, &claimed.claim_token);
+                let settled = match again {
+                    Some(at_ms) => arc.retry_scheduled_task(id, claim, at_ms).map(|_| ()),
+                    None => arc
+                        .complete_scheduled_task(id, claim, &task_outcome)
+                        .map(|_| ()),
+                };
+                retry_at_ms = again;
+                if let Err(e) = settled {
+                    report.errors.push(e.to_string());
+                }
+            }
         }
+        self.daemon.mark_snapshots_dirty();
+        let delivered_to_target = verdict
+            .as_ref()
+            .map(|v| matches!(v, ReminderVerdict::Delivered));
+        let mut ran =
+            TelemetryEvent::new("scheduler", "scheduled_task_ran", Level::Info, finished_ms)
+                .attr("task_id", claimed.task.id.as_str())
+                .attr("one_shot", claimed.task.one_shot)
+                .attr("outcome", outcome_str.as_str())
+                .attr("steps", steps);
+        if let Some(delivered) = delivered_to_target {
+            ran = ran.attr("delivered", delivered).attr("attempt", attempt);
+        }
+        self.emit(ran);
+        self.publish_event(
+            "scheduler_task_ran",
+            json!({
+                "task_id": claimed.task.id,
+                "title": claimed.task.title,
+                "outcome": outcome_str,
+                "steps": steps,
+                "one_shot": claimed.task.one_shot,
+                "delivered": delivered_to_target,
+                "attempt": target.as_ref().map(|_| attempt),
+                "retry_at_ms": retry_at_ms,
+                "diagnostic": diagnostic,
+            }),
+            finished_ms,
+        );
+        report.tasks_ran.push(claimed.task.id);
+        true
     }
 
     /// Runs the due habits.
@@ -1374,9 +1428,10 @@ impl BackgroundScheduler {
                     !*stopped
                 };
                 let (kicked, never) = (AtomicBool::new(run_on_start), AtomicBool::new(false));
+                let this = &self;
                 std::thread::scope(|threads| {
-                    // Job monitors are read every second on a thread of their own, so a turn
-                    // that runs on another doesn't hold them up, and one that fires runs at once.
+                    // Job monitors are read every second on a thread of their own, so a slow pass
+                    // doesn't hold them up, and one that fires has its task claimed at once.
                     threads.spawn(|| {
                         while wait(interval.min(MONITOR_SCAN_INTERVAL), &never) {
                             let now_ms = self.daemon.clock().now_ms();
@@ -1398,8 +1453,19 @@ impl BackgroundScheduler {
                             self.tick_habits(&mut TickReport::default());
                         }
                     });
+                    // This thread alone claims tasks, and each turn it starts gets its own, so a
+                    // long one holds up no other. Stopping waits for the turns still going.
+                    let start = |arc: &ArcStore, claimed: &ClaimedScheduledTask, now_ms: u64| {
+                        let (arc, claimed) = (arc.clone(), claimed.clone());
+                        std::thread::Builder::new()
+                            .name("ouro-task-run".into())
+                            .spawn_scoped(threads, move || {
+                                this.run_task(&arc, claimed, now_ms, &mut TickReport::default());
+                            })
+                            .map(|_| ())
+                    };
                     while wait(interval, &kicked) {
-                        self.tick_tasks();
+                        this.tick_tasks(Some(&start));
                     }
                 });
             })

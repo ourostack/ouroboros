@@ -966,7 +966,12 @@ impl Copies {
         }
         let now = self.clock.now_ms();
         let mut on = None;
+        let mut running = Vec::new();
         for task in self.store.list_scheduled_tasks()? {
+            if let Some(at) = task.next_run_ms.filter(|_| task.status == "running") {
+                running.push(task_run(&task.id, at));
+                continue;
+            }
             let due = task.next_run_ms.filter(|at| *at <= now);
             let Some(due) = due.filter(|_| task.enabled && task.status == "active") else {
                 continue;
@@ -982,11 +987,12 @@ impl Copies {
                 on = Some(key);
             }
         }
-        // One this copy was to run and that is no longer due.
+        // One this copy was to run and that is no longer due. Those it has claimed stay: their
+        // turns may not be in the store yet, and until then nothing else tells the others.
         let mut state = lock(&self.state);
-        state
-            .acting
-            .retain(|key, _| !key.starts_with("scheduled:") || on.as_ref() == Some(key));
+        state.acting.retain(|key, _| {
+            !key.starts_with("scheduled:") || on.as_ref() == Some(key) || running.contains(key)
+        });
         Ok(leave)
     }
 

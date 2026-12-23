@@ -523,3 +523,126 @@ fn a_scheduled_run_that_failed_is_over_and_a_turn_someone_asked_for_can_be_sent_
     let asked = store.turn_attempt("mcp:desk:5").unwrap().unwrap();
     assert_eq!(asked.status, TurnStatus::Pending);
 }
+
+#[test]
+#[ignore = "child-process helper; run by the test below"]
+fn daemon_that_dies_in_tasks() {
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap_or_default();
+    if line.trim().is_empty() {
+        return;
+    }
+    let stuck = Arc::new(Stuck(Some(Default::default())));
+    let (_daemon, _model, _server) = start(Path::new(line.trim()), Arc::clone(&stuck));
+    stuck.wait_for(3);
+    println!("{STUCK}");
+    std::thread::sleep(PATIENCE);
+}
+
+#[test]
+fn a_daemon_killed_in_several_tasks_goes_on_with_each_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let store = ArcStore::open_bundle(&root).unwrap();
+    let ids = ["rem-1", "rem-2", "rem-3"];
+    for id in ids {
+        let task: ScheduledTask = serde_json::from_value(json!({
+            "id": id, "title": "Note it", "prompt": "note it",
+            "schedule": "1970-01-01T00:00:01Z", "next_run_ms": 1000, "last_run_ms": null,
+            "enabled": true, "one_shot": true, "status": "active",
+        }))
+        .unwrap();
+        store.create_scheduled_task(&task).unwrap();
+    }
+    let mut dying = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "restart_resumes_turns::daemon_that_dies_in_tasks",
+            "--nocapture",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(dying.stdin.as_mut().unwrap(), "{}", root.display()).unwrap();
+    let mut lines = BufReader::new(dying.stdout.take().unwrap()).lines();
+    assert!(lines.any(|line| line.unwrap().contains(STUCK)));
+    dying.kill().unwrap();
+    dying.wait().unwrap();
+    let status = |id: &str| store.get_scheduled_task(id).unwrap().unwrap().body.status;
+    assert_eq!(ids.map(status), ["running", "running", "running"]);
+    let (_daemon, _model, server) = start(&root, Arc::new(Stuck(None)));
+    let give_up = Instant::now() + PATIENCE;
+    while ids.iter().any(|id| status(id) != "completed") {
+        assert!(Instant::now() < give_up, "{:?}", ids.map(status));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(server);
+    for id in ids {
+        let turn = store
+            .turn_attempt(&format!("scheduled:{id}:1000"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (turn.status, turn.attempts),
+            (TurnStatus::Completed, 2),
+            "{id}"
+        );
+    }
+    let notes = std::fs::read_to_string(root.join("notes.txt")).unwrap();
+    let mut noted: Vec<&str> = notes.lines().collect();
+    noted.sort_unstable();
+    assert_eq!(
+        noted,
+        ["scheduled:rem-1", "scheduled:rem-2", "scheduled:rem-3"]
+    );
+}
+
+#[test]
+fn a_task_an_old_daemon_may_still_run_does_not_use_up_the_start_of_the_next() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let (daemon, model, store) = quiet(&root);
+    for (id, due) in [("rem-1", 1000), ("rem-2", 2000)] {
+        let task: ScheduledTask = serde_json::from_value(json!({
+            "id": id, "title": "Note it", "prompt": "note it",
+            "schedule": "1970-01-01T00:00:01Z", "next_run_ms": due, "last_run_ms": null,
+            "enabled": true, "one_shot": true, "status": "active",
+        }))
+        .unwrap();
+        store.create_scheduled_task(&task).unwrap();
+    }
+    // A process that lives until its input closes.
+    let mut old = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "restart_resumes_turns::daemon_that_dies",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    cut_off_in(old.id(), &store, "scheduled:rem-1", REMINDER, 1, false);
+    assert!(daemon.interrupted_turns().unwrap().is_empty());
+    // One start a pass, and one pass while the test waits.
+    let config = SchedulerConfig {
+        max_runs_per_tick: 1,
+        tick_interval: PATIENCE * 60,
+        ..SchedulerConfig::default()
+    };
+    let scheduler = BackgroundScheduler::new(daemon, model, config).spawn();
+    let status = |id: &str| store.get_scheduled_task(id).unwrap().unwrap().body.status;
+    let give_up = Instant::now() + PATIENCE;
+    while status("rem-2") != "completed" {
+        assert!(Instant::now() < give_up, "rem-2 is {}", status("rem-2"));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(scheduler);
+    drop(old.stdin.take());
+    old.wait().unwrap();
+    assert_eq!(status("rem-1"), "active");
+    let held = store.turn_attempt(REMINDER).unwrap().unwrap();
+    assert_eq!((held.status, held.attempts), (TurnStatus::Running, 1));
+}
