@@ -337,6 +337,21 @@ export type ProductTurnContext = Partial<Pick<ToolContext, "agentRoot" | "sanctu
 
 export interface ProductEventSource {
   ready(agentName: string): Promise<void>
+  /**
+   * The events this source may leave in the root-owned spool, when it is the product's one privileged source. Core then takes its
+   * events only from that spool, each at most once, and refuses them from any other caller.
+   */
+  privileged?: readonly ProductPrivilegedEventKind[]
+}
+
+/** One kind of event the product's host watch may leave in the root-owned spool. Anything else there is refused. */
+export interface ProductPrivilegedEventKind {
+  eventType: string
+  action: string
+  /** Whether the host already acted to protect the machine, so the event carries the proof of it. Otherwise it only reports what it saw. */
+  protective: boolean
+  /** The transition ids this kind may carry; any bounded id when left out. An observation whose id starts `recovered:` closes its incident. */
+  transitionId?: RegExp
 }
 
 export interface ProductHabit {

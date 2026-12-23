@@ -37,6 +37,7 @@ vi.mock("../../heart/awaiting/await-alert", () => ({ deliverAwaitAlert: vi.fn().
 import { readVerifiedPendingObligations } from "../../arc/obligations"
 import { claimExternalEvent, commitExternalEventDisposition, getExternalEventRoot, recordExternalEvent, scanPrivilegedEventSpool } from "../../heart/external-events/router"
 import { awaitingToolDefinitions, inspectRelationshipFollowUp } from "../../repertoire/tools-awaiting"
+import { loadButlerProductNow } from "../test-helpers/butler-product"
 
 const fileAwait = awaitingToolDefinitions.find((entry) => entry.tool.function.name === "await_condition")!
 const resolveAwait = awaitingToolDefinitions.find((entry) => entry.tool.function.name === "resolve_await")!
@@ -107,7 +108,8 @@ describe("await authority filesystem failures", () => {
     expect(() => claimExternalEvent(event.recordPath, { owner: "worker", expectedVersion: event.version, expectedGeneration: event.generation })).toThrow("record is busy")
   })
 
-  it("leaves a stale privileged replay lock alone when another contender wins its rename", () => {
+  it("leaves a stale privileged replay lock alone when another contender wins its rename", async () => {
+    const unload = await loadButlerProductNow()
     const spoolRoot = path.join(root, "privileged-spool")
     const eventRoot = path.join(root, "privileged-events")
     const lockPath = path.join(eventRoot, "sanctuary", "sanctuary-usenet", ".privileged-replay.lock")
@@ -118,7 +120,8 @@ describe("await authority filesystem failures", () => {
     fault.privilegedSpoolRoot = spoolRoot
     fault.renamePath = lockPath
 
-    expect(scanPrivilegedEventSpool({ spoolRoot, eventRoot })).toEqual({ accepted: 0, rejected: 0, replayed: 0 })
+    expect(scanPrivilegedEventSpool({ agent: "sanctuary", spoolRoot, eventRoot })).toEqual({ accepted: 0, rejected: 0, replayed: 0 })
     expect(fs.existsSync(lockPath)).toBe(true)
+    unload()
   })
 })

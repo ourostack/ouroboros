@@ -3,7 +3,7 @@ import * as os from "node:os"
 import * as path from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import {
-  loadImageProduct, loadProduct, productAcceptanceEventMeta, productAcceptanceMarker, productRunAcceptanceApproved, PRODUCT_SEAM_VERSION, productActiveWorkSections, productAgentAmong, productEventSource, productExplainsCareRisk, productFor, productHabit,
+  loadImageProduct, loadProduct, productAcceptanceEventMeta, productAcceptanceMarker, productPrivilegedEventSource, productRunAcceptanceApproved, PRODUCT_SEAM_VERSION, productActiveWorkSections, productAgentAmong, productEventSource, productExplainsCareRisk, productFor, productHabit,
   productOpensTelegramGateway, productSense, productSenseOwnerName, productSenseOwnerReply, productSenseReadiness, productSenseRepairHint, productToolDefinitions, productTelegramGateway, productTelegramOwnerSession, productEvalHouse, hasRelationshipRole, isRelationshipProfile, relationshipProfileId, requiredRelationshipProfileId, productTools, productToolSelection, productTurnContext,
 } from "../../../heart/product/active"
 import type { ProductToolSelectionInput } from "../../../heart/product/types"
@@ -59,6 +59,7 @@ describe("the product seam", () => {
       [{ product: { ...product, relationships: { ...relationships, household: " " } } }, /relationships do not name a profile for each/u],
       [{ product: { ...product, relationships: { ...relationships, household: "boss" } } }, /relationships give one profile two roles/u],
       [{ product: { ...product, a2a: { delegation: { notifyPrincipal: async () => {} } } } }, /takes delegated commands but its relationships do not say who the owner is/u],
+      [{ product: { ...product, eventSources: { one: { ready: async () => {}, privileged: [] }, two: { ready: async () => {}, privileged: [] } } } }, /more than one privileged event source/u],
     ]
     for (const [exported, problem] of cases) {
       expect(() => loadProduct(PATH, () => exported)).toThrow(problem)
@@ -184,6 +185,26 @@ describe("the product seam", () => {
     expect(productEventSource("helper", "toString")).toBeNull()
     loadProduct(PATH, () => ({ product }))
     expect(productEventSource("helper", "watch")).toBeNull()
+  })
+
+  it("names the product's one privileged event source for every caller, and none without one", () => {
+    const kinds = [{ eventType: "host.stopped", action: "app.stop", protective: true }]
+    loadProduct(PATH, () => ({ product: { ...product, eventSources: { watch: { ready: async () => {} }, guard: { ready: async () => {}, privileged: kinds } } } }))
+    expect(productPrivilegedEventSource()).toEqual({ source: "guard", kinds })
+    loadProduct(PATH, () => ({ product: { ...product, eventSources: { watch: { ready: async () => {} } } } }))
+    expect(productPrivilegedEventSource()).toBeNull()
+    loadProduct(PATH, () => ({ product }))
+    expect(productPrivilegedEventSource()).toBeNull()
+    loadProduct(undefined)
+    expect(productPrivilegedEventSource()).toBeNull()
+  })
+
+  it("lets the Butler's host watch pause SABnzbd or report on the news server, and nothing else", () => {
+    expect(Object.entries(butlerProduct.eventSources!).filter(([, source]) => source.privileged).map(([name]) => name)).toEqual(["sanctuary-usenet"])
+    expect(butlerProduct.eventSources!["sanctuary-usenet"]!.privileged!.map(({ eventType, action, protective }) => ({ eventType, action, protective }))).toEqual([
+      { eventType: "usenet.protective_action", action: "sabnzbd.pause", protective: true },
+      { eventType: "usenet.health_observation", action: "usenet.observe", protective: false },
+    ])
   })
 
   it("gives a turn the product's part of its tool context, and nothing for an agent without one", async () => {

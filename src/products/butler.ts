@@ -216,7 +216,14 @@ export const product: OuroProduct = {
   // J5: events from the house check and the Usenet watch wake the Butler only once its machine credentials are complete.
   eventSources: {
     "sanctuary-health": { ready: async (agent) => { await (await sanctuaryRuntime()).ensureSanctuarySourceRuntimeReady(agent, "sanctuary-health") } },
-    "sanctuary-usenet": { ready: async (agent) => { await (await sanctuaryRuntime()).ensureSanctuarySourceRuntimeReady(agent, "sanctuary-usenet") } },
+    "sanctuary-usenet": {
+      ready: async (agent) => { await (await sanctuaryRuntime()).ensureSanctuarySourceRuntimeReady(agent, "sanctuary-usenet") },
+      // The host's Usenet watch may pause SABnzbd, or say how the news server is doing.
+      privileged: [
+        { eventType: "usenet.protective_action", action: "sabnzbd.pause", protective: true },
+        { eventType: "usenet.health_observation", action: "usenet.observe", protective: false, transitionId: /^(?:auth-failed|stalled|recovered|indeterminate):\d{8}T\d{6}Z$/u },
+      ],
+    },
   },
   // J4: every turn gets the house runtime its tools read, and the answer gates the Butler opts in to.
   turnContext: async ({ agentName }) => (await sanctuaryRuntime()).createSanctuaryToolContext(agentName),
