@@ -16,7 +16,7 @@ function isRecord(value: unknown): value is JsonRecord {
 }
 
 /** Whether agent.json names a lane the ouro-v2 way. */
-function hasV2LaneKeys(parsed: JsonRecord): boolean {
+export function hasV2LaneKeys(parsed: JsonRecord): boolean {
   return LANE_KEYS.some(({ v2 }) => isRecord(parsed[v2]))
 }
 
@@ -34,13 +34,13 @@ function withV1Senses(senses: JsonRecord): JsonRecord {
 }
 
 /** agent.json as v1 code reads it: each lane under v1's name, taken from ouro-v2's name when the file has that, and
- * an ouro-v2 file's senses in v1's shape. */
-export function withV1LaneKeys(parsed: JsonRecord): JsonRecord {
+ * for an ouro-v2 agent the senses in v1's shape. */
+export function withV1LaneKeys(parsed: JsonRecord, runsOnV2 = hasV2LaneKeys(parsed)): JsonRecord {
   const read = { ...parsed }
   for (const { v1, v2 } of LANE_KEYS) {
     if (isRecord(parsed[v2])) read[v1] = parsed[v2]
   }
-  if ((hasV2LaneKeys(parsed) || isRecord(parsed.providerFallback)) && isRecord(parsed.senses)) {
+  if (runsOnV2 && isRecord(parsed.senses)) {
     read.senses = withV1Senses(parsed.senses)
   }
   return read

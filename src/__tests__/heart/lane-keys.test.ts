@@ -9,12 +9,13 @@ import { writeAgentConfigFile } from "../../heart/lane-keys"
 const roots: string[] = []
 const lane = (model: string) => ({ provider: "anthropic", model })
 
-function bundle(agentJson: Record<string, unknown>): { bundlesRoot: string; configPath: string; read: () => unknown } {
+function bundle(agentJson: Record<string, unknown>, bundleMeta?: Record<string, unknown>): { bundlesRoot: string; configPath: string; read: () => unknown } {
   const bundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-lane-keys-"))
   roots.push(bundlesRoot)
   const configPath = path.join(bundlesRoot, "slugger.ouro", "agent.json")
   fs.mkdirSync(path.dirname(configPath))
   fs.writeFileSync(configPath, JSON.stringify(agentJson))
+  if (bundleMeta) fs.writeFileSync(path.join(path.dirname(configPath), "bundle-meta.json"), JSON.stringify(bundleMeta))
   return { bundlesRoot, configPath, read: () => JSON.parse(fs.readFileSync(configPath, "utf-8")) }
 }
 
@@ -75,6 +76,12 @@ describe("agent.json lanes under ouro-v2's names", () => {
       const { bundlesRoot } = bundle({ version: 2, ...agentJson, senses: { teams: true, bluebubbles: { port: 1 } } })
       expect(readAgentConfigForAgent("slugger", bundlesRoot).config.senses).toMatchObject({ teams: { enabled: true }, bluebubbles: { enabled: false } })
     })
+
+  it("reads those shapes under v1's lane names when the bundle says it runs on ouro-v2", () => {
+    const agentJson = { version: 2, humanFacing: lane("o"), agentFacing: lane("i"), senses: { teams: true } }
+    expect(readAgentConfigForAgent("slugger", bundle(agentJson, { engine: "rust-v2" }).bundlesRoot).config.senses.teams.enabled).toBe(true)
+    expect(() => readAgentConfigForAgent("slugger", bundle(agentJson).bundlesRoot)).toThrow("invalid senses.teams")
+  })
 
   it("still refuses a sense that is neither on, off nor settings", () => {
     const { bundlesRoot } = bundle({ version: 2, outward: lane("o"), inner: lane("i"), senses: { teams: "yes" } })
