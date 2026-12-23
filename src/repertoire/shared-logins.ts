@@ -2,8 +2,9 @@
  * Logins a person shares with an agent from their own Bitwarden: they move a login into a
  * collection of an organization the agent's own Bitwarden account belongs to, and the agent reads
  * it here. The other way, {@link shareSecret} copies an item of the agent's own vault there, so a
- * secret the agent holds has a second copy its people can reach. Nothing here edits or deletes a
- * login a person shared.
+ * secret the agent holds has a second copy its people can reach. The one edit this makes to a login
+ * a person shared is {@link sharedPasskeySignIn} raising that passkey's signature counter by one on
+ * each use, the way Bitwarden's own app does, so the person's own copy keeps signing in.
  *
  * The agent's Bitwarden account is configured by two items in its own Ouro vault:
  * `ops/bitwarden/<agent>` (username = account email, password = master password) and
@@ -13,7 +14,7 @@
 
 import * as crypto from "node:crypto"
 import { emitNervesEvent } from "../nerves/runtime"
-import { NativeVaultReader, type NativeCollection, type NativeMember, type NativeVaultItem, type NativeVaultReaderDeps } from "./bitwarden-native"
+import { NativeNoFido2Error, NativeVaultReader, type NativeCollection, type NativeFido2Credential, type NativeMember, type NativeVaultItem, type NativeVaultReaderDeps } from "./bitwarden-native"
 import { getCredentialStore } from "./credential-access"
 
 /** Bitwarden's US cloud, where agents' accounts live; its /identity and /api paths serve the reader. */
@@ -198,4 +199,153 @@ export async function shareSecret(agentName: string, item: string, deps?: Native
   }
   emitNervesEvent({ component: "repertoire", event: "repertoire.secret_shared", message: "copied a secret to the shared vault", meta: { agentName, item, outcome } })
   return { name, organization: target.organization, collection: target.name, outcome }
+}
+
+/** A shared passkey ready for a virtual authenticator, with the counter handling its sign-in needs. */
+export interface SharedPasskeySignIn {
+  /** The agent's own Bitwarden account email, for the error messages that name it. */
+  account: string
+  /** The GitHub (or other site) username the passkey signs in as, from the shared login item. */
+  username?: string
+  /** The passkey as a DevTools virtual authenticator takes it; base64 fields, including the private key. */
+  credential: { credentialId: string; rpId: string; privateKey: string; userHandle?: string; isResidentCredential: true }
+  /** The counter stored right now, refused when below 1 (the owner's own copy counts from there). */
+  counter: number
+  /**
+   * The number to sign the next assertion with: one more than the greater of the freshly-read stored
+   * counter and `observed` (the count the authenticator has already reached this session), saved to
+   * the server and the whole item read back before it returns, so a lost, refused or lossy save never
+   * signs. Call it once before each press, passing the authenticator's current count so a stray extra
+   * assertion since the last call is caught up rather than skipped.
+   */
+  next: (observed?: number) => Promise<number>
+  /**
+   * Raise the stored counter to `observed` if the authenticator has gone past it — called before the
+   * browser closes (even on failure) so the vault is never left behind a number GitHub already saw.
+   * A no-op when the vault already holds `observed` or more.
+   */
+  settle: (observed: number) => Promise<void>
+}
+
+/** A server refusal that means the item changed since the read, so the save should start over. */
+const COUNTER_CONFLICT = /counter update for .* failed: HTTP (?:400|409)/
+
+/** The server's own stamps and the write-only request metadata, which a legitimate counter write changes; matched
+ * case-insensitively so a PascalCase sync (which `field()` tolerates elsewhere) is normalized the same way. */
+const VOLATILE_CIPHER_KEYS = new Set(["revisiondate", "creationdate", "encryptedfor", "lastknownrevisiondate"])
+
+/** A canonical string of a cipher with the fields a counter write legitimately changes removed, so two can be compared
+ * for "only the counter moved". Lower-cases every key (so camelCase and PascalCase compare equal, as the reader
+ * tolerates both), drops the volatile stamps and any null/undefined entry at every depth, and blanks any `counter`
+ * field — the one value this write means to change. A dropped or altered *present* value still shows as a difference. */
+function itemShapeWithoutCounter(cipher: Record<string, unknown> | null): string {
+  if (!cipher) return "∅"
+  const canon = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(canon)
+    if (value && typeof value === "object") {
+      const obj = value as Record<string, unknown>
+      const out: Record<string, unknown> = {}
+      for (const key of Object.keys(obj).sort()) {
+        const low = key.toLowerCase()
+        if (VOLATILE_CIPHER_KEYS.has(low) || obj[key] === null || obj[key] === undefined) continue
+        out[low] = low === "counter" ? "<counter>" : canon(obj[key])
+      }
+      return out
+    }
+    return value
+  }
+  return JSON.stringify(canon(cipher))
+}
+
+/**
+ * The one passkey a person shares with the agent for `rpId`, with a counter kept in step on each use.
+ * Stops unless exactly one shared login carries a passkey for `rpId`, and refuses a counter below 1
+ * (the owner's own copy counts from there, so raising it would lock the owner out). The counter save
+ * is the only edit this module makes to a shared login, and it reads the whole item back to confirm
+ * nothing else changed. Logs no secret.
+ */
+export async function sharedPasskeySignIn(agentName: string, rpId: string, deps?: NativeVaultReaderDeps): Promise<SharedPasskeySignIn> {
+  const { reader, email } = await sharedLoginsReader(agentName, deps)
+  reader.invalidate()
+  const items = (await reader.items()).filter((item) => item.login)
+  const found: Array<{ item: NativeVaultItem; cred: NativeFido2Credential }> = []
+  for (const item of items) {
+    try {
+      found.push({ item, cred: await reader.fido2Credential(item.id, rpId) })
+    } catch (error) {
+      if (!(error instanceof NativeNoFido2Error)) throw error
+    }
+  }
+  if (found.length !== 1) throw new Error(`${email} shares ${found.length} passkeys for ${rpId}; expected exactly one`)
+  const { item, cred } = found[0]!
+  if (!Number.isInteger(cred.counter) || cred.counter < 1) {
+    throw new Error(`the shared passkey for ${rpId} has counter ${cred.counter}; the owner's own copy counts from there, so raising it could lock the owner out — refusing`)
+  }
+  emitNervesEvent({ component: "repertoire", event: "repertoire.shared_passkey_resolved", message: "resolved a shared passkey", meta: { agentName, rpId } })
+  // Save `value` to the counter, then re-read the whole item and confirm only the counter (and the server's revision
+  // date) changed, and that the counter took. Expects the caller to have just synced, so rawItem() is fresh.
+  const saveVerified = async (value: number): Promise<void> => {
+    const before = reader.rawItem(item.id)
+    await reader.updateFido2Counter(item.id, rpId, value)
+    reader.invalidate()
+    await reader.items()
+    const after = reader.rawItem(item.id)
+    if (itemShapeWithoutCounter(before) !== itemShapeWithoutCounter(after)) {
+      throw new Error(`the shared passkey for ${rpId} changed in more than its counter when saved; not signing`)
+    }
+    const check = await reader.fido2Credential(item.id, rpId)
+    if (check.counter !== value) throw new Error(`the shared passkey counter did not take (wanted ${value}, found ${check.counter}); not signing`)
+  }
+  // Read the counter fresh, work out the value to save from it (null to skip — the vault already holds enough), and
+  // save it with the whole-item read-back, retrying only a conflict (the item changed under us) up to three times.
+  // Refuses a stored counter below 1 at read time. Used by both next() and settle() so neither can leave the vault
+  // behind the count GitHub has seen.
+  const saveWithRetry = async (compute: (current: number) => number | null): Promise<number | null> => {
+    let lastConflict = "unknown"
+    for (let attempt = 0; attempt < 3; attempt++) {
+      reader.invalidate()
+      await reader.items()
+      const current = await reader.fido2Credential(item.id, rpId)
+      if (!Number.isInteger(current.counter) || current.counter < 1) throw new Error(`the shared passkey for ${rpId} now reads counter ${current.counter}; refusing to sign`)
+      const value = compute(current.counter)
+      if (value === null) return null
+      try {
+        await saveVerified(value)
+      } catch (error) {
+        // A conflict means the item changed under us, so read again and retry; any other error is not ours to swallow.
+        if (error instanceof Error && COUNTER_CONFLICT.test(error.message)) { lastConflict = error.message; continue }
+        throw error
+      }
+      return value
+    }
+    throw new Error(`could not raise the shared passkey counter for ${rpId} after repeated conflicts; not signing (${lastConflict})`)
+  }
+  const next = async (observed = 0): Promise<number> => {
+    // One past the higher of the stored count and what the authenticator has already reached, so a stray assertion
+    // since the last call is caught up rather than signed over.
+    const raised = await saveWithRetry((current) => Math.max(current, Number.isInteger(observed) ? observed : 0) + 1)
+    emitNervesEvent({ component: "repertoire", event: "repertoire.shared_passkey_counter_raised", message: "raised a shared passkey counter", meta: { agentName, rpId } })
+    return raised! // compute never returns null, so a non-conflict outcome is always a number
+  }
+  const settle = async (observed: number): Promise<void> => {
+    if (!Number.isInteger(observed)) return
+    // Save the authenticator's final count only when it is past the vault's, with the same conflict retry as next(),
+    // so a stray assertion that advanced the key is never left unrecorded and the owner's copy is never stranded.
+    const saved = await saveWithRetry((current) => (observed <= current ? null : observed))
+    if (saved !== null) emitNervesEvent({ component: "repertoire", event: "repertoire.shared_passkey_counter_settled", message: "settled a shared passkey counter", meta: { agentName, rpId } })
+  }
+  return {
+    account: email,
+    ...(item.login!.username ? { username: item.login!.username } : {}),
+    credential: {
+      credentialId: cred.credentialId.toString("base64"),
+      rpId: cred.rpId,
+      privateKey: cred.privateKeyPkcs8.toString("base64"),
+      ...(cred.userHandle ? { userHandle: cred.userHandle.toString("base64") } : {}),
+      isResidentCredential: true,
+    },
+    counter: cred.counter,
+    next,
+    settle,
+  }
 }

@@ -1,11 +1,13 @@
 #!/usr/bin/env node
 // The agent's hands on github.com for the owner's account (arimendelow), so a GitHub web step, such as a package's
-// visibility, or a gh sign-in on a new machine, needs no one's phone. It signs in with a passkey held in Slugger's vault
-// (item ops/github/arimendelow), in Edge driven over the DevTools protocol (edge-devtools.cjs).
+// visibility, or a gh sign-in on a new machine, needs no one's phone. It signs in with a passkey in Edge driven over the
+// DevTools protocol (edge-devtools.cjs). The owner's real work (package-public, device) uses the passkey the owner
+// shares in their own Bitwarden, raising its signature counter by one on each use so the owner's own copy keeps working;
+// enrol/check manage the agent's separate enrolled passkey (vault item ops/github/arimendelow).
 //
 //   enrol                 one time: sign in with the vault's password, wait for the owner's one GitHub Mobile
-//                         approval (the digits to pick are printed), add the passkey and keep it in the vault
-//   check                 sign in with the passkey alone, in a fresh profile, and say who it signed in as
+//                         approval (the digits to pick are printed), add the agent's passkey and keep it in the vault
+//   check                 sign in with the agent's enrolled passkey alone, in a fresh profile, and say who it signed in as
 //   package-public <org>/<name>
 //                         make a container package public (GitHub has no API for this). It can't be made private again.
 //   device <code>         approve a gh (OAuth device flow) sign-in code, so `gh auth login` needs no phone
@@ -99,10 +101,11 @@ async function drive(tab, { url, done, steps = [], looks = 45, wait = edge.sleep
   throw new Error(`GitHub did not get there; the page stayed at ${last?.url.split("?")[0] ?? url}, offering: ${last?.buttons.join(" | ") || "nothing"}`)
 }
 
-// Passkey sign-in and "confirm access": the virtual key answers by itself once a passkey button is pressed.
+// Passkey sign-in and "confirm access": the virtual key answers by itself once a passkey button is pressed. arm() runs
+// first every time, so a shared key saves its next count before the press and a failed save stops before any click.
 const PASSKEY_STEPS = [
-  { name: "passkey sign-in", when: (s) => s.passwordForm, act: (tab) => tab.evaluate(click("/^(Sign in with a passkey|Continue with passkey)$/i")) },
-  { name: "confirm access", when: (s) => s.sudo, act: (tab) => tab.evaluate(click("/passkey|security key/i")) },
+  { name: "passkey sign-in", when: (s) => s.passwordForm, act: async (tab) => { await tab.arm(); return tab.evaluate(click("/^(Sign in with a passkey|Continue with passkey)$/i")) } },
+  { name: "confirm access", when: (s) => s.sudo, act: async (tab) => { await tab.arm(); return tab.evaluate(click("/passkey|security key/i")) } },
 ]
 
 /** A fresh Edge profile with the owner's passkey plugged in; run(tab) does the work; the profile is deleted afterwards. */
@@ -130,13 +133,70 @@ function check(options = {}) {
   }, options)
 }
 
+const SHARED_LOGINS = path.join(os.homedir(), ".ouro-cli/CurrentVersion/node_modules/@ouro.bot/cli/dist/repertoire/shared-logins.js")
+
+/** The installed CLI's shared-passkey sign-in, or a clear stop when it is too old to carry the count-safe save. */
+function loadSharedPasskey() {
+  let mod
+  try { mod = require(SHARED_LOGINS) } catch { mod = {} }
+  if (typeof mod.sharedPasskeySignIn !== "function") {
+    throw new Error("the installed Ouro CLI has no shared-passkey sign-in (update it with `ouro-v2 update`, then try again)")
+  }
+  return (rpId) => mod.sharedPasskeySignIn(VAULT_AGENT, rpId)
+}
+
+/**
+ * Runs `run(tab, who)` signed in with the passkey the owner shares in Bitwarden, in a fresh Edge profile that is
+ * deleted afterwards. Resolves the passkey (feature-detecting the installed CLI and refusing a bad counter) and checks
+ * it carries a username before any browser opens, so a stop leaves nothing on screen. Before closing — even when `run`
+ * fails — it raises the vault counter to whatever the key reached, so the vault is never left behind GitHub.
+ */
+async function withSharedTab(run, { sharedPasskey = loadSharedPasskey, rpId = "github.com", launch = edge.launchEdge, say = (line) => process.stderr.write(`${line}\n`) } = {}) {
+  const signin = await sharedPasskey()(rpId)
+  if (!signin.username) throw new Error(`the shared login for ${rpId} has no username; add one to the shared item`)
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), "github-shared-"))
+  const browser = await launch({ profile })
+  let tab
+  let outcome
+  try {
+    tab = await edge.openTab(browser, { credential: signin.credential, transport: "internal", shared: { next: signin.next } })
+    outcome = { ok: true, value: await run(tab, signin) }
+  } catch (error) {
+    outcome = { ok: false, error }
+  }
+  // Settle the count the key actually reached back to the vault before closing, whether or not the run worked. This
+  // matters most when a stray assertion pushed the key past the vault -- exactly when the owner's own copy would be
+  // refused if the vault lagged -- so a settle failure is reported with the count reached, never hidden. The run's
+  // own error still wins; a failure to settle after a working run is itself a failure worth throwing.
+  let settleError
+  let reached
+  if (tab) {
+    try {
+      reached = await tab.count()
+      if (reached !== undefined) await signin.settle(reached)
+    } catch (error) {
+      settleError = error
+      try { say(`could not settle the shared ${rpId} passkey counter to ${reached}: ${error.message}`) } catch { /* reporting must not skip cleanup */ }
+    }
+  }
+  // Clean up with each step guarded, so a close or remove failure can neither skip the profile delete (leaving a
+  // GitHub session on disk) nor replace the run's own error or the settle error we mean to throw.
+  try { await browser.close() } catch { /* best effort */ }
+  try { fs.rmSync(profile, { recursive: true, force: true }) } catch { /* best effort */ }
+  if (!outcome.ok) throw outcome.error
+  if (settleError) throw settleError
+  return outcome.value
+}
+
 /** Makes a container package public through its settings page; confirms it by pulling a token anonymously. */
 function packagePublic(spec, { fetch = globalThis.fetch, ...options } = {}) {
   const [org, name] = spec.split("/")
   if (!org || !name) throw new Error(`package-public takes <org>/<name>, got "${spec}"`)
   const anonymousPull = async () => (await fetch(`https://ghcr.io/token?scope=repository:${org}/${name}:pull`)).ok
-  return withOwnerTab(async (tab, who) => {
-    if (await anonymousPull()) return `ghcr.io/${org}/${name} is already public`
+  // The already-public check runs before any sign-in, so a package that is already public needs no browser at all.
+  return (async () => {
+  if (await anonymousPull()) return `ghcr.io/${org}/${name} is already public`
+  return withSharedTab(async (tab, who) => {
     await drive(tab, { url: "https://github.com/login", done: signedInAs(who.username), steps: PASSKEY_STEPS, ...options.drive })
     let confirmed = false
     await drive(tab, {
@@ -160,13 +220,14 @@ function packagePublic(spec, { fetch = globalThis.fetch, ...options } = {}) {
     }
     throw new Error(`GitHub's settings page took the change, but ghcr.io/${org}/${name} still refuses an anonymous pull`)
   }, options)
+  })()
 }
 
 /** Approves a gh device-flow code (the XXXX-XXXX that `gh auth login` prints). */
 function approveDevice(code, options = {}) {
   if (!/^[A-Z0-9]{4}-?[A-Z0-9]{4}$/i.test(code)) throw new Error(`device takes the 8-character code gh prints, got "${code}"`)
   const chars = code.replace("-", "").toUpperCase()
-  return withOwnerTab(async (tab, who) => {
+  return withSharedTab(async (tab, who) => {
     await drive(tab, { url: "https://github.com/login", done: signedInAs(who.username), steps: PASSKEY_STEPS, ...options.drive })
     await drive(tab, {
       url: "https://github.com/login/device",
@@ -268,4 +329,4 @@ if (require.main === module) {
   })
 }
 
-module.exports = { approveDevice, check, drive, enrol, main, packagePublic, readOwner, storePasskey, PASSKEY_NAME, READ_PAGE, VAULT_ITEM }
+module.exports = { approveDevice, check, drive, enrol, main, packagePublic, readOwner, storePasskey, withSharedTab, PASSKEY_NAME, READ_PAGE, VAULT_ITEM }
