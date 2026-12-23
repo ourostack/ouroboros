@@ -2,6 +2,7 @@
 //! as `dead` instead of leaving them `running` forever.
 
 use crate::error::{ArcError, Result};
+use crate::machine::remembered;
 use crate::store::ArcStore;
 use crate::util::{from_i64, to_i64};
 use rusqlite::{OptionalExtension, params};
@@ -65,6 +66,8 @@ pub struct JobRecord {
     pub exit_code: Option<i32>,
     pub log_path: String,
     pub generation: u64,
+    /// The machine it was started on ([`ArcStore::machine`]), the only one that can judge its pid.
+    pub machine_id: Option<String>,
 }
 
 type JobRow = (
@@ -78,10 +81,11 @@ type JobRow = (
     Option<i32>,
     String,
     i64,
+    Option<String>,
 );
 
 const JOB_COLS: &str = "job_id, pid, pgid, start_time_ns, command, sandbox_profile, status, \
-                        exit_code, log_path, generation";
+                        exit_code, log_path, generation, machine_id";
 
 fn read_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
     Ok((
@@ -95,11 +99,24 @@ fn read_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
         r.get(7)?,
         r.get(8)?,
         r.get(9)?,
+        r.get(10)?,
     ))
 }
 
 fn build_job(row: JobRow) -> Result<JobRecord> {
-    let (job_id, pid, pgid, start, command, profile, status, exit_code, log_path, generation) = row;
+    let (
+        job_id,
+        pid,
+        pgid,
+        start,
+        command,
+        profile,
+        status,
+        exit_code,
+        log_path,
+        generation,
+        machine_id,
+    ) = row;
     let narrow = |v: i64, col: &str| -> Result<u32> {
         u32::try_from(from_i64(v, "jobs", &job_id, col)?).map_err(|_| ArcError::CorruptRow {
             table: "jobs".into(),
@@ -117,6 +134,7 @@ fn build_job(row: JobRow) -> Result<JobRecord> {
         sandbox_profile: profile,
         exit_code,
         log_path,
+        machine_id,
         job_id,
     })
 }
@@ -126,7 +144,8 @@ impl ArcStore {
         self.transaction(|tx| {
             tx.conn().execute(
                 "INSERT INTO jobs (job_id, pid, pgid, start_time_ns, command, sandbox_profile, \
-                 status, log_path, generation) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'running', ?7, 1)",
+                 status, log_path, generation, machine_id) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'running', ?7, 1, ?8)",
                 params![
                     job.job_id,
                     job.pid,
@@ -134,7 +153,8 @@ impl ArcStore {
                     to_i64(job.start_time_ns, "start_time_ns")?,
                     job.command,
                     job.sandbox_profile,
-                    job.log_path
+                    job.log_path,
+                    remembered(tx)?
                 ],
             )?;
             Ok(())

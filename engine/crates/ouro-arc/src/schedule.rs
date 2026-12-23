@@ -8,6 +8,8 @@
 //! - Durable execution ledger in `habit_receipts` with UTC-day paid-turn counting.
 
 use crate::error::{ArcError, Result};
+use crate::jobs::KIND_JOB_MONITORS;
+use crate::machine::remembered;
 use crate::store::{ArcStore, KIND_HABIT_RECEIPTS, KIND_SCHEDULED_TASKS, Record};
 use crate::util::{day_from_ms, validate_id};
 use rusqlite::OptionalExtension;
@@ -1105,6 +1107,12 @@ impl ArcStore {
         skip_ids: &[String],
     ) -> Result<Option<ClaimedScheduledTask>> {
         self.transaction(|tx| {
+            let here = remembered(tx)?;
+            // A monitor's wake is for the machine whose job or events it watches.
+            let watched_elsewhere = |t: &ScheduledTask| {
+                let elsewhere = t.machine_id.is_some() && here.is_some() && t.machine_id != here;
+                elsewhere && matches!(tx.get_record(KIND_JOB_MONITORS, &t.id), Ok(Some(_)))
+            };
             let mut candidates: Vec<(ScheduledTask, u64)> = tx
                 .list_records(KIND_SCHEDULED_TASKS)?
                 .into_iter()
@@ -1115,6 +1123,7 @@ impl ArcStore {
                         && (!one_shot_only || t.one_shot)
                         && !skip_ids.iter().any(|s| s == &t.id)
                         && t.next_run_ms.is_some_and(|next| next <= now_ms)
+                        && !watched_elsewhere(t)
                 })
                 .collect();
             candidates.sort_by(|(a, _), (b, _)| {

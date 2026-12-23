@@ -162,9 +162,11 @@ The other copies leave that work alone while the machine's note is less than 3 m
 
 A copy that can't reach the bundle's git remote, or can't read a note because it lacks the key, can't tell whether that machine is up. It leaves the machine's work alone until it has read the notes and seen the machine go quiet, so the work runs late if the machine died meanwhile. `ouro-v2 doctor` then has a `waiting` line with the work and the reason. Work that names no machine, and messages from people, don't wait for this. With `sync` off or no remote in the bundle's git, the copy counts as the only one and runs everything.
 
+A background job, a monitor and an unfinished turn stay with the machine that started them for good, because their processes are there. Another copy never restarts or stops one: `job_kill` there says which machine it runs on. If that machine is lost, its jobs and monitors are lost with it.
+
 A task switched off (`enabled: false`) on one copy is off on that copy only. Cancelling it ends it on all of them.
 
-**A copied database.** You can set a new machine up from a copy of another's `state/ouro.db`. The database remembers the machine it was on, so the daemon that opens the copy leaves the old tasks to that machine. For this to work:
+**A copied database.** You can set a new machine up from a copy of another's `state/ouro.db`. The database remembers the machine it was on, so the daemon that opens the copy leaves the old tasks, jobs, monitors and unfinished turns to that machine. It also leaves it the messages that machine still owes an answer, except on iMessage and mail, where the copies settle who answers. For this to work:
 
 - Update the first machine, and let its daemon start once, before you copy the database. An older build doesn't write down which machine it is.
 - Leave `~/.ouro-cli/machine.json` out of the copy. Two machines with one id count as one copy.

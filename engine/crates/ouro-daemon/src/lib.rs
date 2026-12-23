@@ -3060,6 +3060,7 @@ impl Daemon {
         ouro_sandbox::note_foreground(commands, hands::tools::child_registry::owner());
         let mut in_doubt = self.in_doubt.lock().unwrap_or_else(PoisonError::into_inner);
         let left = RefCell::new(BTreeMap::new());
+        let elsewhere = arc.elsewhere();
         // Nothing is given up in here, so that the agent is told of it first.
         let found = arc.recover_incomplete_where(u32::MAX, |t| {
             let cut_off = t.payload["sense_id"].is_null()
@@ -3067,7 +3068,8 @@ impl Daemon {
                 && in_doubt
                     .as_ref()
                     .is_none_or(|turns| turns.contains_key(&t.inbound_key));
-            let gone = cut_off && owner_stopped(&t.payload["owner"]);
+            let gone = cut_off
+                && (elsewhere(t.machine_id.as_deref()) || owner_stopped(&t.payload["owner"]));
             #[cfg(windows)]
             let gone = gone
                 && match self.recheck_foreground() {
@@ -3121,9 +3123,11 @@ impl Daemon {
             let known = t.payload["command"] == true
                 || why == imessage_health::STOPPED_ON_REQUEST
                 || why.starts_with(imessage_health::STOOD_STILL);
-            if owner_stopped(&t.payload["owner"]) {
+            // Another machine tells of its own.
+            let theirs = elsewhere(t.machine_id.as_deref());
+            if theirs || owner_stopped(&t.payload["owner"]) {
                 failed.borrow_mut().insert(t.inbound_key.clone());
-                if !known {
+                if !known && !theirs {
                     untold
                         .borrow_mut()
                         .push((t.inbound_key.clone(), why.clone()));
@@ -3142,7 +3146,8 @@ impl Daemon {
         let mut lost: Vec<(String, String)> = Vec::new();
         for turn in found.replay {
             let command = turn.payload["command"] == true;
-            if turn.attempts >= MAX_TURN_ATTEMPTS {
+            let theirs = elsewhere(turn.machine_id.as_deref());
+            if turn.attempts >= MAX_TURN_ATTEMPTS && !theirs {
                 let why = format!(
                     "the daemon stopped each of the {MAX_TURN_ATTEMPTS} times this turn ran; it \
                      won't be tried again"
@@ -3163,6 +3168,10 @@ impl Daemon {
                 (Some(false), _) => {
                     "the daemon stopped while this turn ran, and its habit or task is no longer on"
                 }
+                _ if theirs => {
+                    "another machine was running this turn when the database was copied here, and \
+                     finishes it there"
+                }
                 (None, Ok(_)) if command => {
                     "the command running this turn was stopped; send the message again if it is \
                      still wanted"
@@ -3176,8 +3185,8 @@ impl Daemon {
                      little of it to run it again"
                 }
             };
-            // The scheduler looks after its own.
-            if !command && !heart::scheduler::is_occurrence(&turn.inbound_key) {
+            // The scheduler looks after its own, and so does another machine.
+            if !command && !theirs && !heart::scheduler::is_occurrence(&turn.inbound_key) {
                 untold.push((turn.inbound_key.clone(), why.into()));
             }
             lost.push((turn.inbound_key, why.into()));
