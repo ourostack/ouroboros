@@ -242,6 +242,7 @@ mod tests {
                         payload: serde_json::Value::Null,
                         received_at_ms: *n,
                         last_error: Some(error.to_string()),
+                        machine: None,
                     })
                     .collect(),
             };

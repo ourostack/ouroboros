@@ -31,7 +31,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use ouro_arc::{
-    ArcStore, HabitReceipt, KIND_SCHEDULED_TASKS, RecentTurn, ScheduledTask, format_iso8601_utc,
+    ArcStore, HabitReceipt, KIND_SCHEDULED_TASKS, RecentTurn, ScheduledTask, answers,
+    format_iso8601_utc,
 };
 use ouro_core::exec::{Clock, Progress};
 use ouro_core::telemetry::{EchoSink, Level, TelemetryEvent, TelemetrySink};
@@ -1016,11 +1017,11 @@ impl Copies {
         Ok(())
     }
 
-    /// Whether `what` holds for the turn `key` in another copy's note.
+    /// Whether `what` holds for a turn in another copy's note that answers the message `key` does.
     fn any_says(&self, key: &str, what: impl Fn(&RecentTurn) -> bool) -> bool {
         lock(&self.state).peers.values().any(|p| {
             let mut turns = p.note.turns.iter();
-            turns.any(|t| t.key == key && what(t))
+            turns.any(|t| answers(&t.key) == answers(key) && what(t))
         })
     }
 
