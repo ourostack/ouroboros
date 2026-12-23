@@ -232,15 +232,14 @@ pub fn agents_dir() -> PathBuf {
     Path::new(&home).join("Library/LaunchAgents")
 }
 
-/// The LaunchAgent that runs `agent`'s daemon and the program it starts, once `up --check` says
-/// that program would start with the arguments it is given, so nothing is stopped that would not
-/// come back.
-pub fn find(
+/// The LaunchAgent whose plist runs `agent`'s daemon, whether launchd has it loaded, and the
+/// command it runs. A loaded one comes before one that is only on disk.
+fn defined(
     run: Runner<'_>,
     agents_dir: &Path,
     agent: &str,
     bundle: &Path,
-) -> Result<(Service, String), String> {
+) -> Result<Option<(Service, bool, Vec<String>)>, String> {
     let own = label_for(agent);
     let mut found = Vec::new();
     for label in [own.as_str(), V1_LABEL] {
@@ -255,27 +254,86 @@ pub fn find(
         if named && runs_this_agent(&args, bundle) {
             let service = Service::new(run, label, plist)?;
             let loaded = run("launchctl", &["print", &service.target()]).is_ok();
-            found.push((!loaded, service, args));
+            found.push((service, loaded, args));
         }
     }
-    found.sort_by_key(|(unloaded, ..)| *unloaded);
-    let (_, service, args) = found.into_iter().next().ok_or_else(|| {
-        format!(
-            "no LaunchAgent in {} runs `ouro-v2` for {}; restart it with whatever starts it on this machine",
-            agents_dir.display(),
-            bundle.display()
-        )
-    })?;
+    found.sort_by_key(|(_, loaded, _)| !loaded);
+    Ok(found.into_iter().next())
+}
+
+/// Whether launchd would load `service`, and `up --check` says the program it starts with `args`
+/// would run.
+fn would_start(run: Runner<'_>, service: &Service, args: &[String]) -> Result<(), String> {
     service.loadable(run)?;
-    let program = args[0].clone();
     let mut check: Vec<&str> = args[1..].iter().map(String::as_str).collect();
     check.push("--check");
     if check.contains(&"--allow-env") {
         // Its credential may be in the plist's environment, which this process does not have.
         check.push("--synthetic");
     }
-    run(&program, &check)?;
-    Ok((service, program))
+    run(&args[0], &check).map(drop)
+}
+
+/// The LaunchAgent that runs `agent`'s daemon and the program it starts, once that program would
+/// start again, so nothing is stopped that would not come back.
+pub fn find(
+    run: Runner<'_>,
+    agents_dir: &Path,
+    agent: &str,
+    bundle: &Path,
+) -> Result<(Service, String), String> {
+    let (service, _, args) = defined(run, agents_dir, agent, bundle)?.ok_or_else(|| {
+        format!(
+            "no LaunchAgent in {} runs `ouro-v2` for {}; restart it with whatever starts it on this machine",
+            agents_dir.display(),
+            bundle.display()
+        )
+    })?;
+    would_start(run, &service, &args)?;
+    Ok((service, args[0].clone()))
+}
+
+/// Unloads the LaunchAgent that runs `agent`'s daemon, which stops the daemon, and answers its
+/// label; `None` when none is loaded. While it is loaded, launchd starts a stopped daemon again.
+/// [`start`] and the next login load it.
+pub fn stop(
+    run: Runner<'_>,
+    agents_dir: &Path,
+    agent: &str,
+    bundle: &Path,
+    pause: Duration,
+) -> Result<Option<String>, String> {
+    match defined(run, agents_dir, agent, bundle)? {
+        Some((service, true, _)) if service.unload(run, pause) => Ok(Some(service.label)),
+        Some((service, true, _)) => Err(format!(
+            "launchd still has {} loaded, so it would start the daemon again; `launchctl bootout {}` says why",
+            service.label,
+            service.target()
+        )),
+        _ => Ok(None),
+    }
+}
+
+/// Has launchd start `agent`'s daemon, loading its LaunchAgent when it isn't, and answers its
+/// label; `None` when no LaunchAgent runs this agent.
+pub fn start(
+    run: Runner<'_>,
+    agents_dir: &Path,
+    agent: &str,
+    bundle: &Path,
+    pause: Duration,
+) -> Result<Option<String>, String> {
+    let Some((service, loaded, args)) = defined(run, agents_dir, agent, bundle)? else {
+        return Ok(None);
+    };
+    if !loaded {
+        would_start(run, &service, &args)?;
+        service.load(run, pause, true)?;
+    }
+    // launchd can hold a job loaded without running it. Without `-k` this leaves a running one be.
+    // Whatever it answers the job is launchd's now, so a second daemon must not start beside it.
+    let _ = run("launchctl", &["kickstart", &service.target()]);
+    Ok(Some(service.label))
 }
 
 /// The launchd job that replaces `agent`'s daemon started at `old`. Each daemon has its own, so
@@ -551,6 +609,72 @@ mod tests {
         };
         assert_eq!(daemons(&run, &bundle, None).len(), 1);
         assert_eq!(daemons(&run, dir.path(), None).len(), 0);
+    }
+
+    #[test]
+    fn a_stopped_daemons_job_is_unloaded_so_launchd_leaves_it_stopped() {
+        let calls: RefCell<Vec<String>> = RefCell::default();
+        let loaded = std::cell::Cell::new(true);
+        let plists = [("bot.ouro.v2.slugger", UP.to_vec())];
+        let stop = |lets_go: bool| {
+            calls.borrow_mut().clear();
+            let mac = mac(&plists, &["--check", "print-disabled"], &calls);
+            let run = |program: &str, args: &[&str]| {
+                let answer = mac(program, args)?;
+                match args {
+                    ["bootout", _] if lets_go => loaded.set(false),
+                    ["print", target] if target.contains("slugger") && !loaded.get() => {
+                        return Err("not loaded".into());
+                    }
+                    _ => {}
+                }
+                Ok(answer)
+            };
+            let bundle = Path::new(BUNDLE);
+            super::stop(
+                &run,
+                Path::new("/agents"),
+                "slugger",
+                bundle,
+                Duration::ZERO,
+            )
+        };
+        assert!(stop(false).unwrap_err().contains("still has"));
+        // A daemon that could not start again is stopped all the same.
+        assert_eq!(stop(true), Ok(Some("bot.ouro.v2.slugger".into())));
+        assert_eq!(stop(true), Ok(None), "it is not loaded any more");
+        assert!(!calls.borrow().iter().any(|c| c.contains("bootout")));
+    }
+
+    #[test]
+    fn a_start_loads_the_agents_own_job_and_never_one_that_would_not_run() {
+        let calls: RefCell<Vec<String>> = RefCell::default();
+        let plists = [("bot.ouro.v2.slugger", UP.to_vec())];
+        let start = |plists: &[(&str, Vec<&str>)], fails: &[&str]| {
+            calls.borrow_mut().clear();
+            let run = mac(plists, fails, &calls);
+            let bundle = Path::new(BUNDLE);
+            super::start(
+                &run,
+                Path::new("/agents"),
+                "slugger",
+                bundle,
+                Duration::ZERO,
+            )
+        };
+        let did = |what: &str| calls.borrow().iter().any(|c| c.contains(what));
+        let label = Ok(Some("bot.ouro.v2.slugger".to_string()));
+        let unloaded = "print gui/501/";
+
+        assert_eq!(start(&plists, &[unloaded]), label);
+        assert!(did("bootstrap gui/501 /agents/bot.ouro.v2.slugger.plist"));
+        assert_eq!(start(&plists, &[]), label);
+        assert!(!did("bootstrap"), "it is loaded already");
+        assert!(did("kickstart gui/501/bot.ouro.v2.slugger"));
+
+        assert!(start(&plists, &[unloaded, "--check"]).is_err());
+        assert!(!did("bootstrap") && !did("kickstart"));
+        assert_eq!(start(&[], &[]), Ok(None));
     }
 
     #[test]
