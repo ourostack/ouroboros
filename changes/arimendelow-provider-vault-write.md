@@ -1,0 +1,1 @@
+- `ouro-v2 auth --provider github-copilot` on a Mac or Linux machine now also saves a copy of the credential in the agent's vault, so a keychain reset later doesn't need anyone to sign in again. Its answer says whether the copy was saved and, if not, why. It saves through `ouro vault provider-credential --save-from`, which prints no value.

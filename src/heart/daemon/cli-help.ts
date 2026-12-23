@@ -708,8 +708,8 @@ const SUBCOMMAND_HELP: Record<string, CommandHelp> = {
     example: "ouro vault shared-login --agent <agent>",
   },
   "vault provider-credential": {
-    description: "Hand the v2 daemon the agent's Copilot credential from its vault, read with this machine's saved unlock. The daemon runs it when the keychain has lost v2's copy, and saves what it gets back there. It writes only to a pipe.",
-    usage: "ouro vault provider-credential [--agent <name>]",
+    description: "Pass the agent's Copilot credential between the v2 daemon and its vault, using this machine's saved unlock. The daemon runs it alone when the keychain has lost v2's copy, and saves what it gets back there; it writes the credential only to a pipe. ouro-v2 auth runs it with --save-from to put a copy of the credential it was given in the vault; that prints no value.",
+    usage: "ouro vault provider-credential [--agent <name>] [--save-from <file>]",
     example: "ouro vault provider-credential --agent <agent>",
   },
   "vault item set": {

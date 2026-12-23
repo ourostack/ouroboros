@@ -29,6 +29,35 @@ export function copilotCredentialFromRecord(record: ProviderCredentialRecord): C
   return { githubToken, baseUrl }
 }
 
+const V2_COPILOT_FIELDS = new Set(["token", "githubToken", "base_url", "baseUrl"])
+
+/**
+ * The Copilot credential in what `ouro-v2 auth` stores: a bare token, or JSON with a token and
+ * an optional base URL. Throws on anything the vault's record can't keep, such as an integration id.
+ */
+export function copilotCredentialFromV2(raw: string): CopilotCredential {
+  const text = raw.trim()
+  if (!text.startsWith("{")) {
+    if (!text) throw new Error("the Copilot credential is empty")
+    return { githubToken: text }
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    throw new Error("the Copilot credential is not valid JSON")
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw new Error("the Copilot credential must be a JSON object")
+  const fields = parsed as Record<string, unknown>
+  const extra = Object.keys(fields).filter(key => !V2_COPILOT_FIELDS.has(key))
+  if (extra.length > 0) throw new Error(`the vault's Copilot record keeps only a token and a base URL, not ${extra.join(", ")}`)
+  const githubToken = fields.githubToken ?? fields.token
+  const baseUrl = fields.baseUrl ?? fields.base_url
+  if (typeof githubToken !== "string" || !githubToken.trim()) throw new Error("the Copilot credential has no token")
+  if (baseUrl !== undefined && (typeof baseUrl !== "string" || !baseUrl.trim())) throw new Error("the Copilot credential's base URL is empty")
+  return baseUrl === undefined ? { githubToken } : { githubToken, baseUrl }
+}
+
 export async function runProviderVaultReader(
   args: readonly string[],
   piped: boolean,

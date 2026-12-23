@@ -330,7 +330,7 @@ export function usage(): string {
     "  ouro vault copies-key [--agent <name>] [--new]",
     "  ouro vault share [--agent <name>] --item <path>",
     "  ouro vault shared-login [--agent <name>] [--item <name or host>]",
-    "  ouro vault provider-credential [--agent <name>]",
+    "  ouro vault provider-credential [--agent <name>] [--save-from <file>]",
     "  ouro vault item set [--agent <name>] --item <path> --secret-field <name> [--public-field <key=value>] [--note <text>]",
     "  ouro vault item status [--agent <name>] --item <path>",
     "  ouro vault item list [--agent <name>] [--prefix <path-prefix>]",
@@ -1157,8 +1157,9 @@ function parseVaultShareCommand(args: string[]): OuroCliCommand {
 
 function parseVaultProviderCredentialCommand(args: string[]): OuroCliCommand {
   const { agent, rest } = extractAgentFlag(args)
-  if (rest.length > 0) throw new Error("Usage: ouro vault provider-credential [--agent <name>]")
-  return { kind: "vault.provider-credential", ...(agent ? { agent } : {}) }
+  const saveFrom = rest[0] === "--save-from" ? rest[1]?.trim() : undefined
+  if (rest.length > 0 && (!saveFrom || rest.length > 2)) throw new Error("Usage: ouro vault provider-credential [--agent <name>] [--save-from <file>]")
+  return { kind: "vault.provider-credential", ...(agent ? { agent } : {}), ...(saveFrom ? { saveFrom } : {}) }
 }
 
 function parseVaultSharedLoginCommand(args: string[]): OuroCliCommand {

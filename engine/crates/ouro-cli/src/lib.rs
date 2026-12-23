@@ -2544,9 +2544,24 @@ fn run_auth(p: &Parsed, daemon: &Daemon, stdin: &mut dyn Read) -> ExecResult {
         }
         return match creds.store(provider, secret) {
             Ok(source) => {
+                let backup = creds.save_to_provider_vault(provider, secret);
+                let (said, vault) = match &backup {
+                    None => (String::new(), Value::Null),
+                    Some(Ok(())) => (
+                        ", and saved a copy in the agent's vault".to_string(),
+                        json!("saved"),
+                    ),
+                    Some(Err(why)) => (
+                        format!(", but couldn't save a copy in the agent's vault: {why}"),
+                        json!("not-saved"),
+                    ),
+                };
                 let mut out = OutcomeBuilder::done(
                     "auth",
-                    format!("Stored credential for `{provider}` in {}.", source.as_str()),
+                    format!(
+                        "Stored credential for `{provider}` in {}{said}.",
+                        source.as_str()
+                    ),
                 );
                 out.target = Some(AxRef {
                     kind: "provider".into(),
@@ -2557,13 +2572,20 @@ fn run_auth(p: &Parsed, daemon: &Daemon, stdin: &mut dyn Read) -> ExecResult {
                     "provider": provider,
                     "stored": true,
                     "source": source.as_str(),
+                    "vault": vault,
                 }));
                 out.next = vec![next_step(
                     format!("{TOOL_NAME} auth --provider {provider} --check --json"),
                     "verify credential lookup",
                 )];
+                if matches!(backup, Some(Err(_))) {
+                    out.next.push(next_step(
+                        format!("{TOOL_NAME} doctor --probe"),
+                        "see why the vault couldn't take the copy; run this auth again once it can",
+                    ));
+                }
                 ExecResult::Outcome {
-                    text: format!("auth {provider}: stored in {}", source.as_str()),
+                    text: format!("auth {provider}: stored in {}{said}", source.as_str()),
                     outcome: Box::new(out),
                 }
             }
