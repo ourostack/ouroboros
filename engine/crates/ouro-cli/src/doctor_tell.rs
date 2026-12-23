@@ -4,7 +4,7 @@
 //! line counts as told only once the message reached the agent, so a failed send tries again on
 //! the next run.
 
-use crate::doctor_fleet::Member;
+use crate::doctor_fleet::{INFRA, Member};
 use crate::doctor_report::Line;
 use ouro_daemon::senses::peers;
 use serde_json::{Value, json};
@@ -22,8 +22,23 @@ fn key(agent: &str, l: &Line) -> String {
     format!("{agent} {problem}")
 }
 
+/// Whether this run could not read the line told as `key`: its agent's doctor gave no report, or
+/// that area says part of it went unread.
+fn unread(key: &str, results: &[(Member, Vec<Line>)]) -> bool {
+    results.iter().any(|(m, lines)| {
+        let Some(line) = key.strip_prefix(&format!("{} ", m.agent)) else {
+            return false;
+        };
+        let reported = m.agent == INFRA || lines.iter().any(|l| l.area == "lanes");
+        !reported
+            || lines
+                .iter()
+                .any(|l| l.unread && line.starts_with(&format!("{}:", l.area)))
+    })
+}
+
 /// What is new since `told`: each red line not yet told (with its key), and each told key whose
-/// line is no longer red.
+/// line is no longer red. A line that wasn't read this time has not cleared.
 pub(crate) fn news<'a>(
     results: &'a [(Member, Vec<Line>)],
     told: &BTreeMap<String, String>,
@@ -40,14 +55,16 @@ pub(crate) fn news<'a>(
                 .map(move |l| (key(&m.agent, l), m.agent.as_str(), l))
         })
         .collect();
-    let fresh = red
-        .iter()
-        .filter(|(k, _, _)| !told.contains_key(k))
-        .cloned()
-        .collect();
+    // One problem can have a line per lane; it is told once.
+    let mut fresh: Vec<(String, &str, &Line)> = Vec::new();
+    for line in &red {
+        if !told.contains_key(&line.0) && !fresh.iter().any(|(k, _, _)| *k == line.0) {
+            fresh.push(line.clone());
+        }
+    }
     let cleared = told
         .keys()
-        .filter(|k| !red.iter().any(|(r, _, _)| r == *k))
+        .filter(|k| !red.iter().any(|(r, _, _)| r == *k) && !unread(k, results))
         .cloned()
         .collect();
     (fresh, cleared)
@@ -317,7 +334,7 @@ mod tests {
                         "message": format!("the `outward` lane's fallback model `{model}` {why}")})
                 })
                 .collect();
-            let lines = crate::doctor_report::lines(&json!({"diagnostics": found}));
+            let lines = crate::doctor_report::lines(&json!({"diagnostics": found, "lanes": {}}));
             let lanes = lines.into_iter().filter(|l| l.area == "lanes").collect();
             vec![(member("slugger"), lanes)]
         };
@@ -353,7 +370,6 @@ mod tests {
         let run = |says: &str| {
             let lines = crate::doctor_report::lines(&json!({"diagnostics": [
                 {"severity": "warning", "code": "imessage_send_failing", "message": says}]}));
-            let lines = lines.into_iter().filter(|l| l.area == "imessage").collect();
             vec![(member("slugger"), lines)]
         };
         let first = run("2 failures; last error: BlueBubbles HTTP 500");
@@ -362,10 +378,74 @@ mod tests {
             .into_iter()
             .map(|(k, _, l)| (k, l.says.clone()))
             .collect();
-        assert_eq!(told.len(), 1);
+        assert_eq!(told.len(), 1, "{told:?}");
         let later = run("3 failures; last error: BlueBubbles request timed out");
         let (fresh, cleared) = news(&later, &told);
         assert!(fresh.is_empty() && cleared.is_empty());
+    }
+
+    #[test]
+    fn a_model_no_longer_offered_is_told_once_however_many_lanes_and_ways_it_fails() {
+        let gone = |lane: &str, model: &str, offers: &str| {
+            json!({"severity": "error", "code": "model_not_offered", "repair": "r",
+                "actor": "human-choice",
+                "message": format!("the `{lane}` lane's model `{model}` is not offered by \
+                    `copilot` at u, so every turn on it fails; it offers 1: {offers}")})
+        };
+        let run = |found: Vec<Value>| {
+            let data = json!({"diagnostics": found, "lanes": {}});
+            vec![(member("slugger"), crate::doctor_report::lines(&data))]
+        };
+        let first = run(vec![
+            gone("outward", "gpt-6.1", "opus"),
+            gone("inner", "gpt-6.1", "opus"),
+            gone("outward", "claude-5.5", "opus"),
+        ]);
+        let (fresh, _) = news(&first, &BTreeMap::new());
+        let told: BTreeMap<_, _> = fresh
+            .into_iter()
+            .map(|(k, _, l)| (k, l.says.clone()))
+            .collect();
+        assert_eq!(told.len(), 2, "{told:?}");
+
+        let silent = json!({"severity": "error", "code": "lane_model_unanswered",
+            "message": "the `outward` lane's model `copilot/gpt-6.1` didn't answer"});
+        let later = run(vec![silent, gone("outward", "claude-5.5", "haiku")]);
+        let (fresh, cleared) = news(&later, &told);
+        assert!(
+            fresh.is_empty() && cleared.is_empty(),
+            "{fresh:?} {cleared:?}"
+        );
+    }
+
+    #[test]
+    fn what_could_not_be_read_has_not_cleared() {
+        let told = BTreeMap::from([
+            (
+                "slugger imessage: imessage_send_failing".to_string(),
+                "i".to_string(),
+            ),
+            ("slugger custody: copied".to_string(), "c".to_string()),
+            ("infra site: down".to_string(), "s".to_string()),
+        ]);
+        let data = |reachable: bool| {
+            json!({"lanes": {}, "senses": [{"sense": "imessage", "ok": true, "says": "connected"}],
+                "self_healing": {"imessage_probe": {"reachable": reachable}}})
+        };
+        let infra = || (member(INFRA), vec![line("site", true, "answers")]);
+        let cleared = |lines: Vec<Line>| {
+            let results = vec![(member("slugger"), lines), infra()];
+            news(&results, &told).1
+        };
+        // The sense is restarting: only what was read has cleared.
+        assert_eq!(
+            cleared(crate::doctor_report::lines(&data(false))),
+            ["infra site: down", "slugger custody: copied"]
+        );
+        assert_eq!(cleared(crate::doctor_report::lines(&data(true))).len(), 3);
+        // Its whole doctor gave no answer.
+        let lost = vec![line("doctor", false, "couldn't reach slugger")];
+        assert_eq!(cleared(lost), ["infra site: down"]);
     }
 
     #[test]

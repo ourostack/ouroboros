@@ -422,6 +422,8 @@ pub(crate) struct Line {
     pub actor: Option<String>,
     /// Which problem a red line is, when its words change while the problem doesn't.
     pub problem: Option<String>,
+    /// Part of this area couldn't be read, so a problem missing from it may still be there.
+    pub unread: bool,
 }
 
 impl Line {
@@ -449,7 +451,7 @@ impl Line {
     }
 
     pub fn to_json(&self) -> Value {
-        json!({"area": self.area, "ok": self.ok, "says": self.says, "fix": self.fix, "actor": self.actor, "problem": self.problem})
+        json!({"area": self.area, "ok": self.ok, "says": self.says, "fix": self.fix, "actor": self.actor, "problem": self.problem, "unread": self.unread})
     }
 }
 
@@ -1204,18 +1206,23 @@ const LANE_RED_CODES: [&str; 5] = [
     "lane_model_busy",
 ];
 
-/// The model a probe finding is about, which stays its problem whichever way it fails to answer.
-/// The words alone can't tell two models apart: a line is compared without its numbers.
+/// The model a lane finding is about, which stays its problem whichever way it fails. The words
+/// alone can't tell two models apart: a line is compared without its numbers.
 fn silent_model(d: &Value) -> Option<String> {
-    if !matches!(
-        d["code"].as_str(),
-        Some("lane_model_unanswered" | "lane_model_busy")
-    ) {
-        return None;
-    }
-    let mut quoted = d["message"].as_str()?.split('`').skip(1).step_by(2);
-    let model = quoted.find(|name| name.contains('/'))?;
-    Some(format!("{model} doesn't answer"))
+    let message = text(&d["message"]);
+    let mut quoted = message.split('`').skip(1).step_by(2);
+    let model = match d["code"].as_str() {
+        Some("lane_model_unanswered" | "lane_model_busy") => {
+            quoted.find(|name| name.contains('/')).map(str::to_string)
+        }
+        // "the `lane` lane's model `model` is not offered by `provider`".
+        Some("model_not_offered") => quoted
+            .nth(1)
+            .zip(quoted.next())
+            .map(|(model, provider)| format!("{provider}/{model}")),
+        _ => None,
+    };
+    model.map(|model| format!("{model} can't answer"))
 }
 
 /// The report's lines, read from its JSON alone.
@@ -1259,6 +1266,12 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
                 ..Line::default()
             }
         });
+    }
+    // The sense is on but its `/health` gave no answer, as while it restarts.
+    if data["self_healing"]["imessage_probe"]["reachable"] == false {
+        for l in out.iter_mut().filter(|l| l.area == "imessage") {
+            l.unread = true;
+        }
     }
     for d in diagnostics.iter().filter(finding) {
         if text(&d["code"]).starts_with("imessage_") {
