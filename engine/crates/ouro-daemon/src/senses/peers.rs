@@ -179,6 +179,11 @@ pub fn turned_red(seen: &mut Doctor, lines: &[Value]) -> Vec<String> {
         }
         red.insert(key);
     }
+    // An area that couldn't be read in full may still hold what was red in it.
+    for area in lines.iter().filter(|l| l["unread"] == true) {
+        let area = format!("{}:", area["area"].as_str().unwrap_or_default());
+        red.extend(seen.red.iter().filter(|k| k.starts_with(&area)).cloned());
+    }
     seen.red = red;
     fresh
 }
@@ -523,4 +528,27 @@ pub fn report(
         })
         .collect();
     Some(serde_json::json!({ "peers": list }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn an_area_that_could_not_be_read_keeps_what_was_red_in_it() {
+        let failing = json!({"area": "imessage", "ok": false, "says": "sends fail",
+            "problem": "imessage_send_failing"});
+        let sense = |unread: bool| json!({"area": "imessage", "ok": true, "says": "connected", "unread": unread});
+        let mut seen = Doctor::default();
+        assert_eq!(
+            turned_red(&mut seen, std::slice::from_ref(&failing)).len(),
+            1
+        );
+        assert!(turned_red(&mut seen, &[sense(true)]).is_empty());
+        let still = [sense(false), failing.clone()];
+        assert!(turned_red(&mut seen, &still).is_empty(), "it never cleared");
+        assert!(turned_red(&mut seen, &[sense(false)]).is_empty());
+        assert_eq!(turned_red(&mut seen, &[failing]).len(), 1, "it had cleared");
+    }
 }

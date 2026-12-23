@@ -340,7 +340,7 @@ fn check_member(m: &Member, home: Option<&Path>, mode: Mode) -> Vec<Line> {
 
 /// `fleet: all green` or `fleet: N of M agents red`, then `  agent  area  green|red  says`.
 /// The row the `infra` lines sit under.
-const INFRA: &str = "infra";
+pub(crate) const INFRA: &str = "infra";
 
 /// "all 3 agents green", or "2 of 3 agents red", then how the infra fared when there is any.
 fn headline(results: &[(Member, Vec<Line>)]) -> String {

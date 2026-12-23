@@ -1,2 +1,2 @@
-- The doctor no longer says iMessage has cleared just because Ouro restarted. After a message fails to send, iMessage stays red until a message goes out or a newer one comes in, and the notice includes the error code Messages gave.
+- The doctor no longer says a failed iMessage send has cleared just because Ouro restarted, or because it couldn't check. The notice stays until a message goes out or a newer one comes in, and it includes the error code Messages gave.
 - When two models stop answering at once, the doctor now tells you about each one and tells you when each one recovers. Before, two models whose names contain a number could share one notice, so one of them never got its "cleared".

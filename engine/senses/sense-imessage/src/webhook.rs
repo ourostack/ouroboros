@@ -283,9 +283,7 @@ impl Webhook {
         match self.sink.send_inbound(&params) {
             Ok(ack) => {
                 lock(&self.seen).insert(&params.idempotency_key);
-                if !ack.duplicate {
-                    self.api.send_health().record_received(params.sent_at);
-                }
+                self.api.send_health().record_received(params.sent_at);
                 Reply::text(200, if ack.duplicate { "duplicate" } else { "ok" })
             }
             Err(ClientError::Backpressure) => Reply {
