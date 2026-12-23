@@ -26,6 +26,15 @@ pub struct Launch {
     pub container: Option<ContainerHandle>,
 }
 
+/// The code a shell gives: 128 plus the signal for a command a signal ended.
+pub fn exit_code(status: std::process::ExitStatus) -> Option<i32> {
+    #[cfg(unix)]
+    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
+        return Some(128 + signal);
+    }
+    status.code()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RunOutput {
     pub exit_code: Option<i32>,
@@ -189,7 +198,7 @@ pub fn run(
         _ => None,
     };
     Ok(RunOutput {
-        exit_code: status.and_then(|s| s.code()),
+        exit_code: status.and_then(exit_code),
         stdout,
         stderr,
         stdout_truncated,

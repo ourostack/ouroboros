@@ -613,6 +613,17 @@ fn macos_shells_write_heredocs_and_their_own_streams_from_a_read_only_folder() {
     }
 }
 
+/// The shell of a lone command becomes that command, so nothing else is left to say 137.
+#[cfg(unix)]
+#[test]
+fn a_command_a_signal_ended_has_the_code_a_shell_gives() {
+    let work = tempfile::tempdir().unwrap();
+    let spec = SandboxSpec::unsandboxed("owner");
+    let sb = real(&spec).expect("no sandbox is needed");
+    let out = run(&sb, &spec, work.path(), &["/bin/sh", "-c", "kill -9 $$"]);
+    assert_eq!(out.exit_code, Some(137), "{out:?}");
+}
+
 /// As the owner and in a Friend's profile: exit codes are GNU's, and a command that starts others
 /// is stopped with them, so nothing holds the output open.
 #[cfg(target_os = "macos")]
