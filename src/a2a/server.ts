@@ -9,7 +9,7 @@ import { runSenseTurn } from "../senses/shared-turn"
 import { MAX_INBOUND_ATTEMPTS, openInboundJournal, type PendingInbound } from "../senses/inbound-journal"
 import { describeTurnSpokes, type TurnSpoke } from "../senses/turn-attempts"
 import { buildA2AAgentCard } from "./card"
-import { A2A_DEFAULT_HOST, defaultA2APort, normalizeA2APath } from "./config"
+import { A2A_DEFAULT_CONTEXT, A2A_DEFAULT_HOST, a2aPeerSessionId, defaultA2APort, normalizeA2APath } from "./config"
 import type { A2AIdentity } from "./identity"
 import { FileA2APinStore } from "./pin-store"
 import { FileA2ASeenLedger } from "./seen-ledger"
@@ -240,16 +240,12 @@ function headerString(req: http.IncomingMessage | undefined, key: string): strin
 }
 
 /* v8 ignore start -- default runner crosses into the full live agent pipeline; shared-turn covers that pipeline and server tests inject a deterministic runner @preserve */
-function storageKeyFor(peerExternalId: string): string {
-  return `a2a-${createHash("sha256").update(peerExternalId).digest("hex").slice(0, 24)}`
-}
-
 /** Runs an A2A turn through the shared sense pipeline: the runner the server uses unless it is given another. */
 export async function defaultTurnRunner(input: A2ATurnRunnerInput): Promise<A2ATurnRunnerOutput> {
   const result = await runSenseTurn({
     agentName: input.agentName,
     channel: "a2a",
-    friendId: storageKeyFor(input.peerAgentId),
+    friendId: a2aPeerSessionId(input.peerAgentId),
     sessionKey: input.sessionKey,
     userMessage: input.message,
     latencyMode: "standard",
@@ -721,7 +717,7 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
     if (continuationTask && isTerminalTaskState(continuationTask.status.state)) {
       return errorResponse(rpc.id, -32002, "task is terminal; start a new task")
     }
-    const contextId = inbound.contextId ?? continuationTask?.contextId ?? "default"
+    const contextId = inbound.contextId ?? continuationTask?.contextId ?? A2A_DEFAULT_CONTEXT
     const taskId = continuationTask?.id ?? randomUUID()
     const accessToken = continuationToken && continuationTask ? continuationToken : randomUUID()
     const clientTaskId = continuationTask ? taskA2AMetadata(continuationTask).clientTaskId as string | undefined : inbound.taskId

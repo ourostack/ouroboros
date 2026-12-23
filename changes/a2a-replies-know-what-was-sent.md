@@ -1,0 +1,1 @@
+- When an agent messages another agent and gets an answer, it now knows what it asked. Before, the answer arrived in a chat with no trace of the message, so the agent could deny having sent it.
