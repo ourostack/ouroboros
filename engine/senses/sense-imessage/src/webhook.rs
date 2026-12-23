@@ -158,6 +158,7 @@ impl Webhook {
     }
 
     fn read(&self, mut body: Value) -> Result<Message, Reply> {
+        self.note_own_text(&body);
         self.fetch_missing_parts(&mut body);
         let parsed = match parse_webhook_event(&body, now_ms()) {
             Ok(p) => p,
@@ -190,6 +191,25 @@ impl Webhook {
             params: *params,
             pending_attachments,
         })
+    }
+
+    /// What became of a text sent from this Mac. BlueBubbles posts it again once it is delivered,
+    /// and posts `message-send-error` when Messages fails one it had already accepted.
+    fn note_own_text(&self, body: &Value) {
+        let data = &body["data"];
+        let (true, Some(guid)) = (data["isFromMe"] == true, data["guid"].as_str()) else {
+            return;
+        };
+        let health = self.api.send_health();
+        if body["type"] == "message-send-error" {
+            let why = format!(
+                "Messages failed to send it after BlueBubbles accepted it (Messages error {})",
+                data["error"]
+            );
+            health.record_undelivered(now_ms(), guid, &why);
+        } else if let Some(at) = data["dateDelivered"].as_u64() {
+            health.record_delivered(guid, at);
+        }
     }
 
     /// Fetches a message's files and hands it to the host.

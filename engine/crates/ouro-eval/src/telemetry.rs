@@ -488,6 +488,7 @@ mod tests {
                 ok: false,
                 rejected_webhooks: 0,
                 consecutive_send_failures: 4,
+                unproven_since_ms: None,
             }),
             Vec::new(),
             &diagnostics,

@@ -508,12 +508,22 @@ fn health_endpoint_tracks_consecutive_send_failures_and_recovers() {
     assert!(body["last_failure_ms"].as_u64().is_some());
     assert!(body["last_success_ms"].is_null());
 
-    // 4. Subsequent successful send immediately recovers /health to 200 OK with count 0.
+    // 4. A send BlueBubbles accepts proves nothing; its delivery receipt recovers /health.
     let ok = send_outbound(&host, 103, "ok-1", "recovered")
         .unwrap()
         .unwrap();
     assert_eq!(ok["external_message_id"], "bb-recovered-1");
     let (status, body) = get_health(listen).unwrap();
+    assert_eq!((status, &body["ok"]), (503, &json!(false)));
+    assert!(body["unproven_since_ms"].as_u64().is_some());
+    post_own(
+        listen,
+        "updated-message",
+        "bb-recovered-1",
+        json!({"dateDelivered": ouro_sense_sdk::now_ms() + 1}),
+    );
+    let (status, body) = get_health(listen).unwrap();
+    assert!(body.get("unproven_since_ms").is_none(), "{body}");
     assert_eq!(status, 200);
     assert_eq!(body["ok"], true);
     assert_eq!(body["consecutive_send_failures"], 0);
@@ -624,8 +634,69 @@ fn send_text_timeouts_are_retryable_and_flip_health_without_leaking_secrets() {
 }
 
 /// A daemon restart starts this sense again: that proves nothing about sending.
+/// BlueBubbles posting what became of a text this Mac sent.
+fn post_own(listen: std::net::SocketAddr, event: &str, guid: &str, more: Value) {
+    let mut data = json!({"guid": guid, "isFromMe": true, "chatGuid": "iMessage;-;+15550199",
+        "dateCreated": 1, "text": "hi"});
+    data.as_object_mut()
+        .unwrap()
+        .extend(more.as_object().unwrap().clone());
+    let answer = ureq::post(&format!("http://{listen}/webhook"))
+        .set("X-BlueBubbles-Secret", "hook-secret")
+        .send_string(&json!({"type": event, "data": data}).to_string())
+        .unwrap();
+    assert_eq!(answer.into_string().unwrap(), "ignored");
+}
+
+/// Messages can fail a text after BlueBubbles accepted it. The agent hears it failed, health
+/// counts it once, and a retry sends it again.
 #[test]
-fn a_send_failure_outlives_a_restart_until_a_send_or_a_later_message_disproves_it() {
+fn a_text_messages_fails_after_bluebubbles_accepted_it_is_not_delivered() {
+    let accepted = |guid: &str| {
+        ScriptedReply::Status(
+            200,
+            json!({"status": 200, "data": {"guid": guid}}).to_string(),
+        )
+    };
+    let bb = start_scripted_bb(vec![accepted("late-1"), accepted("late-2")]).unwrap();
+    let (host, connector) = MockHost::new("tok-late", Limits::default(), true);
+    let staging = tempfile::tempdir().unwrap();
+    let cfg = IMessageConfig::new(
+        "127.0.0.1:0",
+        &format!("http://{bb}"),
+        "bb-pass",
+        "hook-secret",
+        staging.path().to_path_buf(),
+    );
+    let sense =
+        IMessageSense::start(cfg, "tok-late", Arc::new(connector), Arc::new(NullSink)).unwrap();
+    assert!(sense.client().wait_connected(Duration::from_secs(3)));
+    let listen = sense.local_addr().unwrap();
+    let health = || get_health(listen).unwrap().1;
+    assert!(
+        health()["unproven_since_ms"].is_u64(),
+        "a start proves nothing"
+    );
+
+    for _ in 0..2 {
+        post_own(listen, "message-send-error", "late-1", json!({"error": 22}));
+    }
+    let failed = send_outbound(&host, 1, "k", "hi").unwrap().unwrap_err();
+    assert_eq!(failed.code, code::RETRYABLE);
+    assert!(failed.message.contains("(Messages error 22)"), "{failed:?}");
+    assert_eq!(health()["consecutive_send_failures"], 1);
+
+    let delivered = json!({"dateDelivered": ouro_sense_sdk::now_ms() + 1});
+    post_own(listen, "updated-message", "late-2", delivered);
+    let sent = send_outbound(&host, 2, "k", "hi").unwrap().unwrap();
+    assert_eq!(sent["external_message_id"], "late-2");
+    assert_eq!(health()["consecutive_send_failures"], 0);
+    assert!(health()["unproven_since_ms"].is_null());
+    sense.stop();
+}
+
+#[test]
+fn a_send_failure_outlives_a_restart_until_a_receipt_or_a_later_message_disproves_it() {
     let refused = || {
         let body = json!({"status": 500, "message": "Message sent with an error. See attached message",
             "error": {"type": "iMessage Error", "message": "Message failed to send!"},
@@ -669,12 +740,19 @@ fn a_send_failure_outlives_a_restart_until_a_send_or_a_later_message_disproves_i
     assert!(error.contains("(Messages error 33)"), "got: {error}");
     let sent = send_outbound(&host, 3, "k-3", "hi").unwrap();
     assert!(sent.is_ok());
+    assert_eq!(
+        get_health(listen).unwrap().0,
+        503,
+        "accepted isn't delivered"
+    );
+    let delivered = json!({"dateDelivered": ouro_sense_sdk::now_ms() + 1});
+    post_own(listen, "updated-message", "bb-1", delivered);
     assert_eq!(get_health(listen).unwrap().0, 200);
     sense.stop();
 
     let (host, sense, listen) = start("tok-3");
     let (_, body) = get_health(listen).unwrap();
-    assert_eq!(body["consecutive_send_failures"], 0, "a send cleared it");
+    assert_eq!(body["consecutive_send_failures"], 0, "a receipt cleared it");
     let sent = send_outbound(&host, 4, "k-4", "hi").unwrap();
     assert!(sent.is_err());
     let failures = || get_health(listen).unwrap().1["consecutive_send_failures"].clone();

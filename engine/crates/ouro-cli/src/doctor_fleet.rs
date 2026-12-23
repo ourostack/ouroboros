@@ -349,7 +349,15 @@ fn headline(results: &[(Member, Vec<Line>)]) -> String {
         .iter()
         .filter(|(_, l)| l.iter().any(|l| !l.ok))
         .count();
+    let unproven = agents
+        .iter()
+        .filter(|(_, l)| l.iter().any(|l| l.ok && l.unread))
+        .count();
     let mut head = match red {
+        0 if unproven > 0 => format!(
+            "none of {} agents red, {unproven} with something unproven",
+            agents.len()
+        ),
         0 => format!("all {} agents green", agents.len()),
         n => format!("{n} of {} agents red", agents.len()),
     };
