@@ -3,6 +3,7 @@ import { readContainerRuntimePolicy } from "../daemon/container-runtime"
 import type { TelegramTurnHouse } from "../../eval/transport/telegram-turn"
 import type { ToolDefinition } from "../../repertoire/tools-base"
 import type {
+  ProductStandingPolicy,
   OuroProduct, ProductAcceptanceMarker, ProductTelegramAcceptance, ProductEventSource, ProductPrivilegedEventKind, ProductNotice, ProductIntroduction, ProductOwnerReply, ProductOwnerSession, ProductHabit, ProductSense, ProductSenseReadiness, ProductSenseReadinessInput, ProductSenses, ProductStatusInput, ProductTelegramGateway, ProductTelegramGatewayInput,
   ProductRelationshipRole, ProductToolSelectionInput, ProductTools, ProductTurnContracts, ProductTurnContractsInput, ProductTurnContext, ProductTurnContextInput,
 } from "./types"
@@ -179,6 +180,11 @@ function hookFailed(product: OuroProduct, hook: string, agent: string, error: un
 /** The product's own test for an incident that is the whole reason for a Care's risk, or undefined when it has none. */
 export function productExplainsCareRisk(agentName: string): OuroProduct["explainsCareRisk"] {
   return productFor(agentName)?.explainsCareRisk
+}
+
+/** The owner's standing policy for this agent, or null when its product has none. */
+export function productStandingPolicy(agentName: string, agentRoot: string): ProductStandingPolicy | null {
+  return productFor(agentName)?.standingPolicy?.(agentRoot) ?? null
 }
 
 /** The tools the product adds for this agent's turns (J3), or null when the agent has no product or the product adds none. */

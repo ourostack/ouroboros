@@ -128,7 +128,8 @@ vi.mock("../../repertoire/coding", () => ({
 
 import { baseToolDefinitions, type ToolDefinition } from "../../repertoire/tools-base"
 import { validateAdvertisedToolArguments } from "../../repertoire/tool-arguments"
-import { useButlerProduct } from "../test-helpers/butler-product"
+import { BUTLER_PRODUCT_PATH, useButlerProduct } from "../test-helpers/butler-product"
+import { loadProduct } from "../../heart/product/active"
 
 // ── Test helpers ─────────────────────────────────────────────────
 
@@ -484,6 +485,11 @@ describe("continuity tools", () => {
   })
 
   describe("external_event_disposition", () => {
+    // These events are the agent "ouroboros"'s, so it runs the Butler's product here and has his standing policy.
+    beforeEach(async () => {
+      const { product } = await import("../../products/butler")
+      loadProduct(BUTLER_PRODUCT_PATH, () => ({ product: { ...product, agents: [...product.agents, "ouroboros"] } }))
+    })
     const batchMember = (index: number) => ({
       schemaVersion: 1 as const,
       recordPath: `/events/ouroboros/sanctuary-health/service-${index}.json`,
@@ -687,6 +693,11 @@ describe("continuity tools", () => {
       mockReadExternalEventRecord.mockReturnValue({ agent: "ouroboros", source: "sanctuary-health", eventId: "books", transition: "opened", version: 4, generation: 2, observationRevision: "rev-2", executionState: "running", claimOwner: "lease-2" })
       mockReadStewardPolicy.mockReturnValue({ schemaVersion: 1, version: 1, desiredStates: { "service:other": { value: "on", provenance: "stated", version: 1, source: "ari" } }, routineActionGrants: {}, updatedAt: "2026-08-29T00:00:00.000Z" })
       await expect(findTool("external_event_disposition").handler({ recordPath: context.currentExternalEvent.recordPath, expectedGeneration: 2, classifiedRevision: "rev-2", classification: "expected", stewardPolicyKind: "none", decision: "silent", reason: "No applicable policy yet.", nextWake: "on_change" }, context)).resolves.toContain("handled")
+      // An agent without a product has no standing policy, whatever a policy file says.
+      loadProduct(undefined)
+      mockReadStewardPolicy.mockClear()
+      expect(() => findTool("external_event_disposition").handler({ recordPath: context.currentExternalEvent.recordPath, expectedGeneration: 2, classifiedRevision: "rev-2", classification: "expected", stewardPolicyKind: "current", stewardPolicyKey: "service:other", stewardPolicyVersion: 1, decision: "silent", reason: "Policy applies.", nextWake: "on_change" }, context)).toThrow("not the exact current key/version")
+      expect(mockReadStewardPolicy).not.toHaveBeenCalled()
     })
 
     it("validates Care incident ownership and the exact pending Await time", async () => {

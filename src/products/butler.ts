@@ -17,6 +17,7 @@ import type { ButlerVisibilitySection } from "../repertoire/butler-status"
 import { rootHostToolDefinition, selectRootHostTool } from "../repertoire/tools-sanctuary-host"
 import { chatToolDefinitions } from "../repertoire/tools-chat"
 import { houseCareToolDefinitions } from "../repertoire/tools-house-care"
+import { readStewardPolicy } from "../heart/steward-policy"
 import { stewardPolicyToolDefinition } from "../repertoire/tools-steward-policy"
 import { unraidToolDefinitions } from "../repertoire/tools-unraid"
 import { readOrCreateTelegramIdentityKey } from "../senses/telegram-identity-key"
@@ -240,6 +241,10 @@ export const product: OuroProduct = {
   relationships: BUTLER_RELATIONSHIPS,
   // J7: query_active_work adds the Butler's operational status. Loaded at the call: it reads Telegram's and the house's stores.
   explainsCareRisk: isManagedDockerCareIncidentBinding,
+  standingPolicy: (agentRoot) => {
+    const { version, desiredStates, routineActionGrants } = readStewardPolicy(agentRoot)
+    return { version, keys: [...Object.keys(desiredStates), ...Object.keys(routineActionGrants)] }
+  },
   status: {
     activeWorkSections: async ({ agentName, section, offset, limit }) => {
       const { formatButlerOperationalVisibility, readButlerOperationalVisibility } = await import("../repertoire/butler-status")
