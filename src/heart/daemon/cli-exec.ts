@@ -33,6 +33,7 @@ import { applyPendingUpdates, registerUpdateHook } from "../versioning/update-ho
 import { bundleMetaHook } from "./hooks/bundle-meta"
 import { agentConfigV2Hook } from "./hooks/agent-config-v2"
 import { getChangelogPath, getPackageVersion } from "../../mind/bundle-manifest"
+import { A2A_KEYS_PREFIX, readVaultA2AKey, saveVaultA2AKey } from "../../a2a/vault-key"
 import { getCredentialStore, probeCredentialVaultAccess, resetCredentialStore } from "../../repertoire/credential-access"
 type VaultEscrowModule = typeof import("./vault-escrow-command")
 // Loaded on use: the escrow pulls libsodium and the A2A client, which `ouro --version` and most commands never need.
@@ -694,6 +695,7 @@ type MissingAgentResolvableKind =
   | "vault.share"
   | "vault.shared-login"
   | "vault.provider-credential"
+  | "vault.a2a-key"
   | "vault.item.set"
   | "vault.item.status"
   | "vault.item.list"
@@ -836,6 +838,7 @@ function agentResolutionFailureMode(command: OuroCliCommand): AgentResolutionFai
     case "vault.share":
     case "vault.shared-login":
     case "vault.provider-credential":
+    case "vault.a2a-key":
     case "vault.item.set":
     case "vault.item.status":
     case "vault.item.list":
@@ -3545,6 +3548,9 @@ function freeformVaultItemReservedMessage(itemName: string): string | undefined 
   if (itemName === COPIES_KEY_ITEM) {
     return `Vault item "${itemName}" is reserved for harness-managed workflows. Use ouro vault copies-key.`
   }
+  if (itemName.startsWith(A2A_KEYS_PREFIX)) {
+    return `Vault item "${itemName}" is reserved for harness-managed workflows. The agent's sense-a2a saves its key there by itself.`
+  }
   if (itemName === "runtime/config" || /^runtime\/machines\/[^/]+\/config$/.test(itemName)) {
     return `Vault item "${itemName}" is reserved for harness-managed workflows. Use ouro connect or ouro vault config for runtime and sense configuration.`
   }
@@ -3701,6 +3707,39 @@ async function executeVaultProviderCredential(
   const payload = JSON.stringify(copilotCredentialFromRecord(found.record))
   deps.writeStdout(payload)
   return payload
+}
+
+/**
+ * Hands `sense-a2a` the agent's A2A key for `--did` from its vault, for a machine that lost it, and only through a pipe. With
+ * `--save-from` it saves the key in that file there instead, and prints no value.
+ */
+async function executeVaultA2AKey(command: Extract<ResolvedOuroCliCommand, { kind: "vault.a2a-key" }>, deps: OuroCliDeps): Promise<string> {
+  const { agent, did, saveFrom } = command
+  if (agent === "SerpentGuide") throw new Error("SerpentGuide has no persistent credential vault, and no A2A key.")
+  if (did && (deps.isTTY ?? process.stdout.isTTY === true)) {
+    throw Object.assign(
+      new Error(`ouro vault a2a-key --did prints a private key, so it writes only to a pipe. sense-a2a runs it by itself; to see which keys the vault has, run ouro vault item list --agent ${agent}.`),
+      { code: "private-protocol-required" },
+    )
+  }
+  const keyFile = saveFrom ? readSecretValueFile("--save-from", saveFrom) : undefined
+  try {
+    if (keyFile) {
+      const { did: savedDid, item, added } = await saveVaultA2AKey(getCredentialStore(agent), keyFile)
+      const message = `${added ? `saved ${agent}'s A2A key in the vault` : `the vault already has ${agent}'s A2A key`}\ndid: ${savedDid}\nitem: vault:${agent}:${item}\nsecret values were not printed`
+      deps.writeStdout(message)
+      return message
+    }
+    const text = await readVaultA2AKey(getCredentialStore(agent), did!)
+    if (text === null) throw Object.assign(new Error(`${agent}'s vault has no A2A key for ${did}.`), { code: "a2a-key-missing" })
+    deps.writeStdout(text)
+    return text
+  } catch (error) {
+    // The vault throws only Error objects, some with a code of their own that means nothing here.
+    const known = error as Error & { code?: string }
+    if (known.code === "usage" || known.code?.startsWith("a2a-key-")) throw known
+    throw Object.assign(new Error(known.message), { code: saveFrom ? "vault-write-failed" : "vault-read-failed" })
+  }
 }
 
 async function saveVaultProviderCredential(agent: string, file: string, deps: OuroCliDeps): Promise<string> {
@@ -9606,6 +9645,10 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
 
   if (command.kind === "vault.provider-credential") {
     return executeVaultProviderCredential(command, deps)
+  }
+
+  if (command.kind === "vault.a2a-key") {
+    return executeVaultA2AKey(command, deps)
   }
 
   if (command.kind === "vault.item.status") {

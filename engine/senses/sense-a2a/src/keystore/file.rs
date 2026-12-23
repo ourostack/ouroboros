@@ -99,6 +99,14 @@ fn parse_key_file(path: &Path, bytes: &[u8]) -> Result<KeyFileContent, KeyStoreE
     }
 }
 
+/// The seed in a key file's text, when it makes `did`.
+pub(crate) fn seed_for_did(text: &[u8], did: &str) -> Option<Zeroizing<[u8; 32]>> {
+    match parse_key_file(Path::new("the vault's copy"), text) {
+        Ok(KeyFileContent::Key { seed, did: made }) if made == did => Some(seed),
+        _ => None,
+    }
+}
+
 /// The outcome of [`move_key_file`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyMove {
@@ -190,7 +198,8 @@ pub fn move_key_file(
 }
 
 /// A key file's text for `seed`, in a buffer sized so it never reallocates and leaves a copy.
-fn key_file_body(seed: &[u8; 32]) -> Result<Zeroizing<Vec<u8>>, KeyStoreError> {
+/// What a key file holding `seed` says.
+pub(crate) fn key_file_text(seed: &[u8; 32]) -> Result<Zeroizing<Vec<u8>>, KeyStoreError> {
     let mut body = Zeroizing::new(Vec::with_capacity(512));
     serde_json::to_writer_pretty(
         &mut *body,
@@ -218,7 +227,7 @@ pub fn copy_key_file(
             store.backend_name()
         ))
     })?;
-    let body = key_file_body(&seed)?;
+    let body = key_file_text(&seed)?;
     private::write_here(path, &body)
         .map_err(|e| KeyStoreError::key_file(path, format!("could not be written ({e})")))?;
     Ok(did_of(&seed))
@@ -280,7 +289,7 @@ impl A2AKeyStore for FileKeyStore {
 
     fn store_seed(&self, identity_id: &str, seed: &[u8; 32]) -> Result<(), KeyStoreError> {
         let path = key_path(&self.dir, identity_id)?;
-        let body = key_file_body(seed)?;
+        let body = key_file_text(seed)?;
         private::create_new(&self.dir, &path, &body).map_err(|e| match e.kind() {
             std::io::ErrorKind::AlreadyExists => KeyStoreError::AlreadyStored {
                 identity_id: identity_id.into(),
