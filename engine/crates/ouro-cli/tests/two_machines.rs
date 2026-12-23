@@ -165,10 +165,7 @@ fn a_task_and_a_habit_stay_on_their_machine_until_it_stops() {
     };
     // Another reads as interrupted before it ever ran, as a clean-up of the copy can leave it.
     for id in [&soon[0], &later[0]] {
-        set(&second, id, &|task| {
-            (task.status, task.enabled) = ("interrupted".into(), false);
-            task.next_run_ms = None;
-        });
+        set(&second, id, &|task| task.status = "interrupted".into());
     }
     set(&second, &soon[0], &|task| task.last_run_ms = Some(1));
     set(&first, &soon[0], &|task| task.last_run_ms = Some(2));

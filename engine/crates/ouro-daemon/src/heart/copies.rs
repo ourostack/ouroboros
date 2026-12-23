@@ -439,15 +439,15 @@ fn is_home(home: &str, id: &str, name: &str) -> bool {
     home == id || bare(home) == bare(name)
 }
 
-/// Which of two copies' accounts of one task is the later. One cut off (`interrupted`) didn't end,
-/// so a copy that still means to run it knows more.
-fn how_far(t: &ScheduledTask) -> (bool, Option<u64>, bool, Option<u64>) {
-    (
-        t.status == "cancelled",
-        t.last_run_ms,
-        !t.enabled && !paused_here(t) && t.status != "interrupted",
-        t.next_run_ms,
-    )
+/// Which of two copies' accounts of one task is the later. At the same run, one that ended knows
+/// more than one still to run, and that one more than one cut off (`interrupted`).
+fn how_far(t: &ScheduledTask) -> (bool, Option<u64>, u8, Option<u64>) {
+    let stage = match t.status.as_str() {
+        "interrupted" => 0,
+        _ if t.enabled || paused_here(t) => 1,
+        _ => 2,
+    };
+    (t.status == "cancelled", t.last_run_ms, stage, t.next_run_ms)
 }
 
 /// The key the copies share.
