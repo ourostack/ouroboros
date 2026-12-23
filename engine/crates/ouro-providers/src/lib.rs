@@ -31,7 +31,9 @@ pub use copilot::{
 pub use factory::{BuildContext, ProviderSettings, build_executor, model_catalog};
 pub use failover::{AccountPool, FailoverChain, FailoverEntry, FailoverTransition, PooledExecutor};
 pub use responses::{OpenAiResponsesProvider, ResponsesConfig};
-pub use retry::{RecordingSleeper, RetryPolicy, RetryingExecutor, Sleeper, ThreadSleeper};
+pub use retry::{
+    RecordingSleeper, RetryPolicy, RetryingExecutor, Sleeper, ThreadSleeper, is_retryable,
+};
 pub use sse::{SseEvent, SseParser, SseReader};
 pub use transport::{
     FakeResponse, FakeTransport, HttpRequest, HttpResponse, HttpTransport, TransportConfig,

@@ -26,22 +26,17 @@ pub(crate) fn gh_api(path: &str, jq: &str) -> Result<String, String> {
     said.map(text).map_err(text)
 }
 
-/// Each running binary and its commit: this `ouro-v2`, the daemon (from its `/v1/health`) and
-/// each connected sense (from its heartbeat, in `/v1/senses`). `unknown` for a binary built
-/// before builds carried their commit.
-pub(crate) fn running(health: Option<&Value>, senses: Option<&Value>) -> Vec<(String, String)> {
+/// Each running binary and its commit: this `ouro-v2` and, from the daemon's `status`, the daemon
+/// and each connected sense. `unknown` for a binary built before builds carried their commit.
+pub(crate) fn running(status: Option<&Value>) -> Vec<(String, String)> {
     let mut out = vec![(
         "ouro-v2".to_string(),
         ouro_core::build::commit().to_string(),
     )];
-    if let Some(h) = health {
-        out.push(("daemon".into(), commit_of(&h["engine"]["commit"])));
-    }
-    let empty = Vec::new();
-    let senses = senses
-        .and_then(|v| v["senses"].as_array())
-        .unwrap_or(&empty);
-    for s in senses.iter().filter(|s| s["connected"] == json!(true)) {
+    let Some(status) = status else { return out };
+    out.push(("daemon".into(), commit_of(&status["engine"]["commit"])));
+    let senses = status["senses"]["senses"].as_array().into_iter().flatten();
+    for s in senses.filter(|s| s["connected"] == json!(true)) {
         let id = s["id"].as_str().unwrap_or("?");
         out.push((format!("sense-{id}"), commit_of(&s["health"]["commit"])));
     }
@@ -117,12 +112,12 @@ fn sense_issues(status: &Value, running: &[(String, String)], says: &mut String)
 
 /// What still runs another build than `commit`, the one now where the daemon starts: the daemon
 /// itself and any connected sense. Empty when the daemon starts from somewhere else.
-pub(crate) fn behind(status: &Value, senses: Option<&Value>, commit: &str) -> Vec<String> {
+pub(crate) fn behind(status: &Value, commit: &str) -> Vec<String> {
     if status["installed_engine"]["commit"] != commit {
         return Vec::new();
     }
     let ships = |bin: &str| ouro_core::build::release_binaries().any(|b| b == bin);
-    running(Some(status), senses)
+    running(Some(status))
         .into_iter()
         .skip(1) // This CLI, which runs nothing for the agent.
         .filter(|(bin, live)| bin == "daemon" || (ships(bin) && live != "unknown"))
@@ -133,12 +128,8 @@ pub(crate) fn behind(status: &Value, senses: Option<&Value>, commit: &str) -> Ve
 
 /// Extend the existing running-build verdict with evidence from the daemon's launch path.
 /// An unrelated invoking CLI is never evidence that the daemon needs a restart.
-pub(crate) fn report(
-    status: Option<&Value>,
-    senses: Option<&Value>,
-    github: Option<Github>,
-) -> Value {
-    let running = running(status, senses);
+pub(crate) fn report(status: Option<&Value>, github: Option<Github>) -> Value {
+    let running = running(status);
     let mut out = verdict(&running, github);
     let Some(status) = status else { return out };
     let daemon = &status["engine"];
@@ -349,7 +340,6 @@ mod tests {
     #[test]
     fn an_install_restarts_only_what_starts_from_it_and_runs_something_else() {
         let (old, new) = ("a".repeat(40), "b".repeat(40));
-        let status = |daemon: &str| json!({"engine": {"commit": daemon}, "installed_engine": {"commit": new}});
         let senses = json!({"senses": [
             {"id": "mail", "connected": true, "health": {"commit": old}},
             {"id": "a2a", "connected": true, "health": {"commit": new}},
@@ -357,15 +347,12 @@ mod tests {
             {"id": "imessage", "connected": true},
             {"id": "homemade", "connected": true, "health": {"commit": old}},
         ]});
+        let status = |daemon: &str| json!({"engine": {"commit": daemon}, "installed_engine": {"commit": new}, "senses": senses});
         // Slugger after `update`, `down` and `up`: a new daemon with its old senses.
-        assert_eq!(behind(&status(&new), Some(&senses), &new), ["sense-mail"]);
-        assert_eq!(
-            behind(&status(&old), Some(&senses), &new),
-            ["daemon", "sense-mail"]
-        );
-        assert!(behind(&status(&new), None, &new).is_empty());
+        assert_eq!(behind(&status(&new), &new), ["sense-mail"]);
+        assert_eq!(behind(&status(&old), &new), ["daemon", "sense-mail"]);
         // Its daemon starts from another directory, which this install didn't touch.
-        assert!(behind(&status(&old), Some(&senses), &old).is_empty());
+        assert!(behind(&status(&old), &old).is_empty());
     }
 
     const MAIN: &str = "1111111111111111111111111111111111111111";
@@ -394,18 +381,17 @@ mod tests {
 
     #[test]
     fn running_lists_this_binary_the_daemon_and_each_connected_sense() {
-        let health = json!({"engine": {"commit": MAIN}});
-        let senses = json!({"senses": [
+        let status = json!({"engine": {"commit": MAIN}, "senses": {"senses": [
             {"id": "teams", "connected": true, "health": {"commit": OLD}},
             {"id": "mail", "connected": true, "health": {"status": "ready"}},
             {"id": "voice", "connected": false},
-        ]});
-        let got = running(Some(&health), Some(&senses));
+        ]}});
+        let got = running(Some(&status));
         let bins: Vec<_> = got.iter().map(|(b, _)| b.as_str()).collect();
         assert_eq!(bins, ["ouro-v2", "daemon", "sense-teams", "sense-mail"]);
         assert_eq!(got[1].1, MAIN);
         assert_eq!(got[3].1, "unknown");
-        assert_eq!(running(None, None).len(), 1);
+        assert_eq!(running(None).len(), 1);
     }
 
     #[test]
@@ -491,7 +477,7 @@ mod tests {
             "engine":{"commit": OLD, "version":"0.1.0", "on_main":true},
             "installed_engine":{"commit": MAIN, "version":"v2-alpha.20", "on_main":true},
         });
-        let result = report(Some(&status), None, None);
+        let result = report(Some(&status), None);
         assert_eq!(result["ok"], false);
         assert!(
             result["says"]
@@ -509,12 +495,12 @@ mod tests {
             "engine":{"commit": MAIN}, "installed_engine":{"commit": MAIN},
             "installed_senses":{"sense-imessage":{"commit": MAIN}},
         });
-        let live = json!({"senses":[
+        status["senses"] = json!({"senses":[
             {"id":"imessage","connected":true,"health":{"commit":OLD}},
             {"id":"teams","connected":false,"health":{"commit":OLD}},
             {"id":"custom","connected":true,"health":{"commit":BRANCH}}
         ]});
-        let result = report(Some(&status), Some(&live), None);
+        let result = report(Some(&status), None);
         assert_eq!(result["ok"], false);
         assert_eq!(
             result["sense_issues"],
@@ -524,14 +510,11 @@ mod tests {
         );
         assert!(result["fix"].to_string().contains("--agent slugger`"));
         status["installed_build_unknown"] = json!(true);
-        assert_eq!(
-            report(Some(&status), Some(&live), None)["fix"],
-            RELEASE_REPAIR
-        );
+        assert_eq!(report(Some(&status), None)["fix"], RELEASE_REPAIR);
         status["installed_build_unknown"] = json!(false);
         status["installed_engine"]["commit"] = json!(STRAY);
         assert!(
-            report(Some(&status), Some(&live), None)["fix"]
+            report(Some(&status), None)["fix"]
                 .as_str()
                 .unwrap()
                 .starts_with("compare")
@@ -550,7 +533,7 @@ mod tests {
                 "sense-voice":{"problem":"unverified"}
             },
         });
-        let result = report(Some(&status), None, None);
+        let result = report(Some(&status), None);
         assert_eq!(result["ok"], false);
         assert_eq!(result["sense_issues"][0]["problem"], "older");
         assert_eq!(result["sense_issues"][1]["problem"], "different");
@@ -572,19 +555,19 @@ mod tests {
     #[test]
     fn an_old_daemon_cannot_claim_a_verified_install_or_be_mistaken_for_a_newer_cli() {
         let mut status = json!({"engine":{"version":"v2-alpha.17", "commit": OLD}});
-        let legacy = report(Some(&status), None, None);
+        let legacy = report(Some(&status), None);
         assert_eq!(legacy["ok"], false);
         assert_eq!(legacy["installed_verified"], false);
         assert!(legacy["says"].as_str().unwrap().contains("unverified"));
         status["installed_build_unknown"] = json!(true);
-        let missing = report(Some(&status), None, None);
+        let missing = report(Some(&status), None);
         assert_eq!(missing["ok"], false);
         assert!(missing["says"].as_str().unwrap().contains("launch file"));
         status["installed_build_unknown"] = json!(false);
         status["installed_engine"] = status["engine"].clone();
-        assert_eq!(report(Some(&status), None, None)["ok"], true);
+        assert_eq!(report(Some(&status), None)["ok"], true);
         status["installed_engine"] = json!({"version":"v2-alpha.18","commit": MAIN});
-        let result = report(Some(&status), None, None);
+        let result = report(Some(&status), None);
         assert_eq!(result["ok"], false);
         assert!(result["fix"].as_str().unwrap().contains("restart"));
     }

@@ -2744,7 +2744,7 @@ impl Daemon {
         )
     }
 
-    /// Calls each model in each lane's chain once, live ([`providers::probe_lane_models`]): what
+    /// Asks each model in each lane's chain, live ([`providers::probe_lane_models`]): what
     /// `doctor --probe` runs. Short timeouts keep a provider that hangs from holding it up.
     pub fn probe_lane_models(&self) -> Vec<providers::LaneProbe> {
         let transport = Arc::new(UreqTransport::new(&TransportConfig {
@@ -2757,6 +2757,7 @@ impl Daemon {
             &self.credentials,
             transport,
             self.clock(),
+            Arc::new(ouro_providers::ThreadSleeper),
             &self.redactor(),
         )
     }

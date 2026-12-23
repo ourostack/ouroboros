@@ -7,10 +7,14 @@ use ouro_arc::{
     ArcStore, HabitReceipt, InboundEvent, KIND_HABITS, SideEffectAttempt, bundle_db_path,
 };
 use ouro_cli::{EXIT_DONE, EXIT_FINDINGS, Output, run};
+use ouro_core::{CancelToken, ModelError, ModelExecutor, ModelRequest, ModelStream};
 use ouro_daemon::nerves::imessage_health::codes;
+use ouro_daemon::{ControlConfig, ControlServer, Daemon, SyntheticModel};
 use serde_json::{Value, json};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const PLANTED: &str = "PLANTED-PRIVATE-TEXT";
@@ -355,4 +359,70 @@ fn a_fresh_bundle_reads_as_healthy_with_every_counter_at_zero() {
         s["next"][0]["command"], "ouro-v2 run-turn --message <text> --json",
         "a healthy, ready agent is pointed at its work"
     );
+}
+
+/// Says when it is asked, then answers once the test lets it.
+struct Held(Mutex<(Sender<()>, Receiver<()>)>);
+
+impl ModelExecutor for Held {
+    fn complete(&self, r: &ModelRequest, c: &CancelToken) -> Result<ModelStream, ModelError> {
+        let held = self.0.lock().unwrap();
+        let _ = held.0.send(());
+        let _ = held.1.recv_timeout(std::time::Duration::from_secs(60));
+        SyntheticModel.complete(r, c)
+    }
+}
+
+#[test]
+fn doctor_asks_the_running_daemon_whether_an_old_turn_is_still_moving() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), "longturn", json!({"cli": {"enabled": true}}));
+    let ((asked_tx, asked), (release, held)) = (channel(), channel());
+    let server = ControlServer::start(
+        Arc::new(Daemon::open(&root).unwrap()),
+        Arc::new(Held(Mutex::new((asked_tx, held)))),
+        None,
+        ControlConfig::default(),
+    )
+    .unwrap();
+    let client = server.client();
+    let turn = std::thread::spawn(move || {
+        client.post_message("planning", &json!({"message": "hi", "trust": "family"}))
+    });
+    asked
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .unwrap();
+    // Its message came in from a sense 40 minutes ago.
+    let arc = ArcStore::open(&bundle_db_path(&root)).unwrap();
+    let payload = json!({"sense_id": "cli",
+        "params": {"transport": "cli", "conversation_id": "planning"}});
+    let since = now_ms() - 40 * MIN;
+    arc.record_inbound(
+        &InboundEvent {
+            transport: "cli",
+            idempotency_key: "cli:planning:1",
+            payload: &payload,
+        },
+        since,
+    )
+    .unwrap();
+    arc.begin_turn("cli:planning:1", 3, since).unwrap();
+
+    let doctor = || {
+        json_of(&call(&[
+            "doctor",
+            "--bundle",
+            root.to_str().unwrap(),
+            "--json",
+        ]))
+    };
+    let stuck = |report: &Value| codes_of(report).contains(&codes::TURN_STUCK.to_string());
+    let moving = doctor();
+    assert!(!stuck(&moving), "{moving}");
+
+    // The same record with no turn running it is stuck.
+    release.send(()).unwrap();
+    turn.join().unwrap().unwrap();
+    let left = doctor();
+    assert!(stuck(&left), "{left}");
 }

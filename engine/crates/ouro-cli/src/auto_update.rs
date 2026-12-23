@@ -647,9 +647,8 @@ impl Host for Mac {
         let Ok(status) = crate::live_status(&client) else {
             return false;
         };
-        let senses = client.senses().ok();
         status["engine"]["commit"] == commit
-            && crate::doctor_build::behind(&status, senses.as_ref(), commit).is_empty()
+            && crate::doctor_build::behind(&status, commit).is_empty()
     }
 
     fn lines(&self, agent: &Agent) -> Option<Vec<(String, bool)>> {

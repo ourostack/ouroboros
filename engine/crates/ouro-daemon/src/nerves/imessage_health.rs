@@ -1210,7 +1210,7 @@ fn run_self_healing(
     let bundle = daemon.bundle();
     let now_ms = daemon.clock().now_ms();
     let thresholds = SelfHealingThresholds::default();
-    let senses = check_senses(daemon, live);
+    let senses = check_senses(daemon, live.map(|status| &status["senses"]));
     let sense_diagnostics: Vec<Diagnostic> =
         senses.iter().filter_map(SenseVerdict::diagnostic).collect();
     let runtime = read_runtime_counters(&bundle_db_path(bundle.root()), live, now_ms, &thresholds);
@@ -1233,7 +1233,7 @@ fn run_self_healing(
     }
 }
 
-/// Adds each enabled sense's verdict (`live` is the running daemon's `GET /v1/senses`, `None`
+/// Adds each enabled sense's verdict (`live` is the running daemon's `GET /v1/status`, `None`
 /// when none runs) and the runtime self-healing scorecard to a report from
 /// [`Daemon::doctor`], then recomputes its `ok` and `summary`. The iMessage counts are read back
 /// from the report's own `imessage_health`, so `sense-imessage` is probed once.
@@ -2269,7 +2269,8 @@ mod tests {
 
         let mut doctor = daemon.doctor();
         handle.join().unwrap();
-        let live = json!({"paused": false, "senses": [{"id": "imessage", "connected": true}]});
+        let live = json!({"senses": {"paused": false,
+            "senses": [{"id": "imessage", "connected": true}]}});
         extend_doctor(&daemon, Some(&live), &mut doctor);
 
         let sh = &doctor["self_healing"];
