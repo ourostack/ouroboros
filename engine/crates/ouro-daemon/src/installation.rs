@@ -97,7 +97,7 @@ pub fn current() -> Value {
     info
 }
 
-/// Whether macOS lets this daemon, and so the shell it runs, read what Full Disk Access guards.
+/// Whether this daemon, and so the shell it runs, can read what Full Disk Access guards.
 /// `lost` when it once could and no longer can; `None` when it never could. macOS asks nobody
 /// about this permission, so trying it is silent.
 pub(crate) fn full_disk_access(home: &Path, bundle: &Path) -> Option<&'static str> {

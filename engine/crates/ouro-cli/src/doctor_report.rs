@@ -971,7 +971,7 @@ fn macos_line(macos: &Value) -> Option<Line> {
         ..Line::default()
     };
     match macos["full_disk_access"].as_str()? {
-        "granted" => Some(Line::green("macos", "Full Disk Access is on for ouro-v2")),
+        "granted" => Some(Line::green("macos", "ouro-v2 can read what Full Disk Access guards")),
         // macOS ties the grant to the release signature, which a build made on this Mac lacks.
         _ if !text(&macos["version"]).starts_with("v2-") => Some(red(
             "ouro-v2 lost Full Disk Access: this build was made on a Mac, so it lacks the signature macOS gave the access to",
