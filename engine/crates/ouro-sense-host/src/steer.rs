@@ -77,6 +77,9 @@ pub struct ActiveTurn {
     pub attempt: Option<u32>,
     /// When the host took the turn up (host clock, milliseconds since the Unix epoch).
     pub started_ms: u64,
+    /// How long it has stood still ([`ouro_core::CancelToken::still`]); before its model loop
+    /// runs, how long ago the host took it up.
+    pub still_ms: u64,
     /// Messages waiting behind the turn in progress.
     pub queued_count: usize,
     /// Whether guidance reaches the turn now: true while its model loop runs and it has not

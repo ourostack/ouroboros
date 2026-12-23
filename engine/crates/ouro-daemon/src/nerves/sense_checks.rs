@@ -62,7 +62,8 @@ pub struct SenseActivity {
     pub unconfirmed_sends: u64,
     /// Voice replies since the last delivered one that their call ended without.
     pub call_ended_replies: u64,
-    /// The turn status for the latest message: `pending`, `running`, `completed`, `abandoned`,
+    /// The turn status for the latest message, or that of the running turn it waits behind or
+    /// joined: `pending`, `running`, `completed`, `abandoned`,
     /// or `failed` (it completed with an error, so nothing was said).
     pub latest_turn: Option<String>,
 }
@@ -317,8 +318,8 @@ pub fn read_activity(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
     }
     let cutoff = now_ms.saturating_sub(SEND_UNCONFIRMED_AFTER_MS);
     // Keys carry the sense id (`<id>:<transport>:...` in, `out:<id>:...` out); a payload's
-    // `transport` need not be the id (sense-voice says `voice_pstn`). `send_message` keys name
-    // the calling session, not where the message went, so only the host's own sends count.
+    // `transport` need not be the id (sense-voice says `voice_pstn`). A `send_message` key names
+    // the session that called it: one the latest message's own chat sent to itself answers it.
     let call_over = match id {
         "voice" => now_ms.saturating_sub(CALL_OVER_AFTER_MS),
         _ => 0,
@@ -328,7 +329,9 @@ pub fn read_activity(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
         format!("action = 'sense.outbound' AND idempotency_key LIKE 'out:{like}:%' ESCAPE '\\'");
     let sql = format!(
         "WITH latest AS ( \
-           SELECT idempotency_key AS k, received_at_ms AS at FROM inbound_journal \
+           SELECT idempotency_key AS k, received_at_ms AS at, \
+                  json_extract(payload, '$.params.transport') AS tr, \
+                  json_extract(payload, '$.params.conversation_id') AS conv FROM inbound_journal \
            WHERE idempotency_key LIKE '{like}:%' ESCAPE '\\' AND NOT EXISTS ( \
              SELECT 1 FROM json_each(COALESCE(json_extract(payload, '$.params.content_blocks'), '[]')) \
              WHERE json_extract(value, '$.kind') IN ('reaction', 'approval_answer')) \
@@ -336,13 +339,24 @@ pub fn read_activity(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
          ), reply AS ( \
            SELECT MAX(COALESCE(resolved_at_ms, attempted_at_ms)) AS at FROM side_effect_journal \
            WHERE {ours} AND status = 'receipt' \
+         ), told AS ( \
+           SELECT MAX(COALESCE(j.resolved_at_ms, j.attempted_at_ms)) AS at \
+           FROM latest JOIN side_effect_journal j JOIN side_effect_payloads p USING (idempotency_key) \
+           WHERE j.action = 'sense.outbound' AND j.status = 'receipt' \
+             AND json_extract(p.payload, '$.conversation_id') = conv \
+             AND instr(j.idempotency_key, 'tool:send_message:' || tr || ':' || conv || ':') = 1 \
          ), missed AS ( \
            SELECT status, attempted_at_ms AS at FROM side_effect_journal \
            WHERE {ours} AND status <> 'receipt' AND attempted_at_ms > COALESCE((SELECT at FROM reply), 0) \
          ) \
          SELECT (SELECT at FROM latest) AS last_inbound_ms, \
-                (SELECT at FROM reply) AS last_reply_ms, \
+                (SELECT MAX(at) FROM (SELECT at FROM reply UNION ALL SELECT at FROM told)) \
+                  AS last_reply_ms, \
                 (SELECT CASE WHEN status = 'completed' AND last_error IS NOT NULL THEN 'failed' \
+                  WHEN status = 'pending' AND EXISTS (SELECT 1 FROM turn_attempts r \
+                    JOIN inbound_journal i ON i.idempotency_key = r.inbound_key, latest \
+                    WHERE r.status = 'running' AND json_extract(i.payload, '$.params.transport') = tr \
+                    AND json_extract(i.payload, '$.params.conversation_id') = conv) THEN 'running' \
                   ELSE status END FROM turn_attempts WHERE inbound_key = (SELECT k FROM latest)) \
                   AS latest_turn, \
                 (SELECT COUNT(*) FROM missed WHERE at > {call_over} \
@@ -476,6 +490,55 @@ mod tests {
     }
 
     #[test]
+    fn a_message_a_running_turn_answered_with_send_message_is_green() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = bundle(dir.path(), json!({"imessage": {"enabled": true}}));
+        let (arc, db) = store(&b);
+        let chat = "any;-;ari";
+        for (key, at) in [("1", NOW - 23 * MIN), ("2", NOW - 11 * MIN)] {
+            let payload = json!({"sense_id": "imessage", "params": {"transport": "imessage",
+                "conversation_id": chat, "content_blocks": [{"kind": "text", "text": "hi"}]}});
+            arc.record_inbound(
+                &InboundEvent {
+                    transport: "imessage",
+                    idempotency_key: &format!("imessage:imessage:{key}"),
+                    payload: &payload,
+                },
+                at,
+            )
+            .unwrap();
+        }
+        arc.begin_turn("imessage:imessage:1", 3, NOW - 23 * MIN)
+            .unwrap();
+        let l = live(json!([connected("imessage")]), false);
+        let send = |session: &str, to: &str, at: u64| {
+            let key = format!("tool:send_message:{session}:call-{at}:digest");
+            arc.save_side_effect_payload(&key, &json!({"conversation_id": to}))
+                .unwrap();
+            reply(&arc, &key, at, true);
+        };
+
+        // Sent before the message, by another session, or to someone else: none answers it.
+        send("imessage:any;-;ari", chat, NOW - 12 * MIN);
+        send("scheduled:task-1", chat, NOW - 9 * MIN);
+        send("imessage:any;-;ari", "any;-;jordan", NOW - 9 * MIN);
+        let unanswered = &run(&b, &db, Some(&l))[0];
+        assert_eq!(
+            unanswered.says,
+            "the latest message came in 11 min ago and has no reply; its turn is still running"
+        );
+        assert!(!unanswered.ok());
+
+        send("imessage:any;-;ari", chat, NOW - 10 * MIN);
+        let answered = &run(&b, &db, Some(&l))[0];
+        assert!(answered.ok(), "{}", answered.says);
+        assert_eq!(
+            answered.says,
+            "connected; last message 11 min ago, last reply 10 min ago"
+        );
+    }
+
+    #[test]
     fn an_answered_chat_and_a_quiet_agent_sense_are_green() {
         let dir = tempfile::tempdir().unwrap();
         let b = bundle(
@@ -492,7 +555,7 @@ mod tests {
             NOW - 30 * MIN,
         );
         reply(&arc, "out:imessage:imessage:1", NOW - 29 * MIN, true);
-        // A send_message key names the session that called it, not where it went: not counted.
+        // Another session's send_message answers nobody here.
         reply(&arc, "tool:send_message:imessage:x:1", NOW - 2 * MIN, true);
         // A heart on the reply wants no answer.
         inbound(

@@ -542,16 +542,18 @@ pub struct RuntimeCounters {
 }
 
 /// Reads the runtime counters from `db_path` through a read-only connection. A missing database
-/// reads as all zeros; a table this engine has not created yet counts as empty.
+/// reads as all zeros; a table this engine has not created yet counts as empty. `live` is the
+/// daemon's status, which says what each chat's turn is doing now.
 pub fn read_runtime_counters(
     db_path: &Path,
+    live: Option<&Value>,
     now_ms: u64,
     thresholds: &SelfHealingThresholds,
 ) -> RuntimeCounters {
     if !db_path.is_file() {
         return RuntimeCounters::default();
     }
-    read_counters(db_path, now_ms, thresholds).unwrap_or_else(|e| RuntimeCounters {
+    read_counters(db_path, live, now_ms, thresholds).unwrap_or_else(|e| RuntimeCounters {
         state_db: StateDb::Unreadable,
         error: Some(e.to_string()),
         ..RuntimeCounters::default()
@@ -560,6 +562,7 @@ pub fn read_runtime_counters(
 
 fn read_counters(
     db: &Path,
+    live: Option<&Value>,
     now_ms: u64,
     thresholds: &SelfHealingThresholds,
 ) -> ouro_arc::Result<RuntimeCounters> {
@@ -580,7 +583,12 @@ fn read_counters(
 
     if has("turn_attempts") && has("inbound_journal") {
         let cutoff = now_ms.saturating_sub(thresholds.stuck_turn_after_ms);
-        if let Some(row) = run_query(db, &turn_counts_sql(cutoff))?.first() {
+        if let Some(row) = run_query(
+            db,
+            &turn_counts_sql(cutoff, &moving_chats(live, thresholds)),
+        )?
+        .first()
+        {
             out.turns = TurnCounters {
                 incomplete: count(row, "incomplete"),
                 from_senses: count(row, "from_senses"),
@@ -636,6 +644,19 @@ fn read_counters(
     Ok(out)
 }
 
+/// The chats, each `[transport, conversation_id]`, whose running turn has made progress within the
+/// stuck-turn threshold.
+fn moving_chats(live: Option<&Value>, thresholds: &SelfHealingThresholds) -> Value {
+    live.and_then(|live| live["active_turns"].as_array())
+        .into_iter()
+        .flatten()
+        .filter(|turn| {
+            (turn["still_ms"].as_u64()).is_some_and(|still| still < thresholds.stuck_turn_after_ms)
+        })
+        .map(|turn| json!([turn["transport"], turn["conversation_id"]]))
+        .collect()
+}
+
 fn run_query(db: &Path, sql: &str) -> ouro_arc::Result<Vec<Value>> {
     let opts = QueryOptions {
         max_rows: 200,
@@ -656,13 +677,19 @@ fn millis(row: &Value, key: &str) -> Option<u64> {
 
 /// Counts of turns that have not completed. A turn's age runs from when it arrived; only turns
 /// that came from a sense (their payload names a `sense_id`) can be stuck, because those are the
-/// ones a sense's reconnect replays.
-fn turn_counts_sql(stuck_cutoff_ms: u64) -> String {
+/// ones a sense's reconnect replays. Those in a chat whose turn is `moving` are not stuck: that
+/// turn has them, or takes them next.
+fn turn_counts_sql(stuck_cutoff_ms: u64, moving: &Value) -> String {
+    let moving = moving.to_string().replace('\'', "''");
     format!(
         "WITH unsettled AS ( \
            SELECT t.status AS status, \
                   COALESCE(i.received_at_ms, t.last_started_ms) AS since_ms, \
-                  json_extract(i.payload, '$.sense_id') IS NOT NULL AS from_sense \
+                  json_extract(i.payload, '$.sense_id') IS NOT NULL AS from_sense, \
+                  EXISTS (SELECT 1 FROM json_each('{moving}') m \
+                    WHERE json_extract(m.value, '$[0]') = json_extract(i.payload, '$.params.transport') \
+                    AND json_extract(m.value, '$[1]') = json_extract(i.payload, '$.params.conversation_id')) \
+                    AS moving \
            FROM turn_attempts t \
            LEFT JOIN inbound_journal i ON i.idempotency_key = t.inbound_key \
            WHERE t.status IN ('pending', 'running', 'abandoned') \
@@ -673,9 +700,9 @@ fn turn_counts_sql(stuck_cutoff_ms: u64) -> String {
            MIN(CASE WHEN status <> 'abandoned' THEN since_ms END) AS oldest_ms, \
            COALESCE(SUM(CASE WHEN status <> 'abandoned' AND from_sense THEN 1 ELSE 0 END), 0) \
              AS from_senses, \
-           COALESCE(SUM(CASE WHEN status <> 'abandoned' AND from_sense \
+           COALESCE(SUM(CASE WHEN status <> 'abandoned' AND from_sense AND NOT moving \
              AND since_ms <= {stuck_cutoff_ms} THEN 1 ELSE 0 END), 0) AS stuck, \
-           MIN(CASE WHEN status <> 'abandoned' AND from_sense THEN since_ms END) \
+           MIN(CASE WHEN status <> 'abandoned' AND from_sense AND NOT moving THEN since_ms END) \
              AS oldest_sense_ms \
          FROM unsettled"
     )
@@ -1186,7 +1213,7 @@ fn run_self_healing(
     let senses = check_senses(daemon, live);
     let sense_diagnostics: Vec<Diagnostic> =
         senses.iter().filter_map(SenseVerdict::diagnostic).collect();
-    let runtime = read_runtime_counters(&bundle_db_path(bundle.root()), now_ms, &thresholds);
+    let runtime = read_runtime_counters(&bundle_db_path(bundle.root()), live, now_ms, &thresholds);
     let runtime_diagnostics = runtime_diagnostics(
         &runtime,
         bundle.root(),
@@ -1792,10 +1819,56 @@ mod tests {
     }
 
     #[test]
+    fn messages_a_moving_turn_has_taken_in_are_not_stuck_and_those_behind_a_still_one_are() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = bundle_db_path(dir.path());
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let arc = ouro_arc::ArcStore::open(&db).unwrap();
+        // One turn running for 22 minutes, and two messages that joined it: they stay pending
+        // with no attempt until it ends.
+        for (key, chat, ago) in [
+            ("imessage:imessage:a1", "any;-;o'neil", 22),
+            ("imessage:imessage:a2", "any;-;o'neil", 20),
+            ("imessage:imessage:a3", "any;-;o'neil", 18),
+            ("imessage:imessage:b1", "any;-;other", 16),
+        ] {
+            let payload = json!({"sense_id": "imessage",
+                "params": {"transport": "imessage", "conversation_id": chat}});
+            arc.record_inbound(
+                &ouro_arc::InboundEvent {
+                    transport: "imessage",
+                    idempotency_key: key,
+                    payload: &payload,
+                },
+                NOW - ago * MIN,
+            )
+            .unwrap();
+        }
+        arc.begin_turn("imessage:imessage:a1", 3, NOW - 22 * MIN)
+            .unwrap();
+        let thresholds = SelfHealingThresholds::default();
+        let read = |still_ms: Value| {
+            let live = json!({"active_turns": [{"transport": "imessage",
+                "conversation_id": "any;-;o'neil", "still_ms": still_ms}]});
+            let turns = read_runtime_counters(&db, Some(&live), NOW, &thresholds).turns;
+            (turns.stuck, turns.oldest_sense_received_ms)
+        };
+        // Only the other chat's message, which no turn has, is stuck.
+        assert_eq!(read(json!(5_000)), (1, Some(NOW - 16 * MIN)));
+        // A turn that has stood still that long is stuck, and what it took in with it.
+        assert_eq!(read(json!(15 * MIN)), (4, Some(NOW - 22 * MIN)));
+        // So is everything when the daemon can't say.
+        assert_eq!(read(Value::Null).0, 4);
+        let down = read_runtime_counters(&db, None, NOW, &thresholds);
+        assert_eq!(down.turns.stuck, 4);
+    }
+
+    #[test]
     fn a_missing_store_reads_as_zero() {
         let dir = tempfile::tempdir().unwrap();
         let counters = read_runtime_counters(
             &bundle_db_path(dir.path()),
+            None,
             NOW,
             &SelfHealingThresholds::default(),
         );
@@ -1818,7 +1891,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = seeded_store(dir.path());
         let thresholds = SelfHealingThresholds::default();
-        let counters = read_runtime_counters(&db, NOW, &thresholds);
+        let counters = read_runtime_counters(&db, None, NOW, &thresholds);
 
         assert_eq!(counters.state_db, StateDb::Present);
         assert_eq!(
@@ -1939,7 +2012,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = seeded_store(dir.path());
         let thresholds = SelfHealingThresholds::default();
-        let counters = read_runtime_counters(&db, NOW, &thresholds);
+        let counters = read_runtime_counters(&db, None, NOW, &thresholds);
         let mut diagnostics = runtime_diagnostics(
             &counters,
             dir.path(),
@@ -2044,7 +2117,7 @@ mod tests {
         )
         .unwrap();
         let thresholds = SelfHealingThresholds::default();
-        let counters = read_runtime_counters(&db, NOW, &thresholds);
+        let counters = read_runtime_counters(&db, None, NOW, &thresholds);
         assert_eq!(counters.state_db, StateDb::Unreadable);
         assert!(counters.error.is_some());
 
@@ -2077,7 +2150,7 @@ mod tests {
         let db = dir.path().join("old.db");
         // An empty database file: valid SQLite, no tables yet.
         std::fs::write(&db, b"").unwrap();
-        let counters = read_runtime_counters(&db, NOW, &SelfHealingThresholds::default());
+        let counters = read_runtime_counters(&db, None, NOW, &SelfHealingThresholds::default());
         assert_eq!(counters.state_db, StateDb::Present);
         assert_eq!(counters.turns, TurnCounters::default());
         assert!(counters.failing_habits.is_empty());

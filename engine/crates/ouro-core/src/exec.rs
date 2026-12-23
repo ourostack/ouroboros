@@ -18,12 +18,32 @@ struct TurnSignals {
     /// Each piece of guidance, and whether it should change what the turn is about to do.
     steering: Mutex<Vec<(String, bool)>>,
     beats: AtomicU64,
+    beat_at: BeatAt,
     /// The limit of each tool call under way that can say nothing for long, by its number.
     limits: Mutex<Vec<(u64, Duration)>>,
     parent: Option<Arc<TurnSignals>>,
 }
 
+/// When a turn last beat, or began.
+#[derive(Debug)]
+struct BeatAt(Mutex<Instant>);
+
+impl Default for BeatAt {
+    fn default() -> Self {
+        Self(Mutex::new(Instant::now()))
+    }
+}
+
 impl TurnSignals {
+    fn beat(&self) -> u64 {
+        *self
+            .beat_at
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Instant::now();
+        self.beats.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
     fn is_cancelled(&self) -> bool {
         if self.cancelled.load(Ordering::SeqCst) {
             return true;
@@ -79,7 +99,7 @@ impl CancelToken {
     /// Marks progress: the turn loop beats as each tool call starts and ends, and whatever sees
     /// a long call get on (a shell's output, a sub-agent's steps, the model's stream) beats too.
     pub fn beat(&self) {
-        self.0.root().beats.fetch_add(1, Ordering::SeqCst);
+        self.0.root().beat();
     }
 
     /// How many times the turn has beaten. A count that stands still is a turn that does too.
@@ -94,7 +114,7 @@ impl CancelToken {
     /// hangs.
     pub fn within(&self, limit: Duration) -> Within {
         let root = self.0.root();
-        let call = root.beats.fetch_add(1, Ordering::SeqCst) + 1;
+        let call = root.beat();
         lock_limits(root).push((call, limit));
         Within(self.clone(), call)
     }
@@ -108,6 +128,14 @@ impl CancelToken {
             call: longest.map_or(0, |(call, _)| *call),
             limit: longest.map_or(Duration::ZERO, |(_, limit)| *limit),
         }
+    }
+
+    /// How long the turn has stood still: since its last beat, past what a tool call under way
+    /// said it may be silent for.
+    pub fn still(&self) -> Duration {
+        let at = &self.0.root().beat_at.0;
+        let beat_at = *at.lock().unwrap_or_else(PoisonError::into_inner);
+        beat_at.elapsed().saturating_sub(self.progress().limit)
     }
 
     /// Queues guidance for the running turn. Blank text is ignored.
