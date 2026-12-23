@@ -714,8 +714,9 @@ fn said(done: &Done) -> (String, bool) {
     }
 }
 
-/// `ouro-v2 update --at-lull`, as the launchd job runs it. Only one runs at a time; the job is
-/// removed once it ends, and the daemon starts it again within the hour.
+/// `ouro-v2 update --at-lull`. launchd runs one job per label, so only its job does the work, and
+/// a run by hand asks for that job. The job is removed once it ends, and the daemon starts it
+/// again within the hour.
 pub(crate) fn command(starter: Option<&str>) -> ExecResult {
     let (out, text) = match job(starter.map(PathBuf::from)) {
         Ok(done) => {
@@ -757,45 +758,48 @@ pub(crate) fn command(starter: Option<&str>) -> ExecResult {
 }
 
 /// Runs the job once, and removes it from launchd however it ends, since launchd runs a
-/// submitted job again each time it exits. Run by hand, it leaves the launchd job alone.
+/// submitted job again each time it exits. Run by hand, it only asks launchd for the job.
 fn job(starter: Option<PathBuf>) -> Result<Done, String> {
-    let done = job_once(starter);
-    let now = ouro_arc::format_iso8601_utc(SystemClock.now_ms());
-    let text = match &done {
-        Ok(done) => said(done).0,
-        Err(why) => why.clone(),
-    };
-    let mut stdout = std::io::stdout();
-    let _ = writeln!(stdout, "{now} {text}");
-    let _ = stdout.flush();
-    // launchd names the job a process runs in XPC_SERVICE_NAME.
-    let ours = std::env::var("XPC_SERVICE_NAME").is_ok_and(|job| job == launchd::UPDATE_JOB);
-    if ours {
-        // Ends this process, which is why everything is said first.
-        let _ = launchd::system("launchctl", &["remove", launchd::UPDATE_JOB]);
-    }
-    done
-}
-
-/// One run under the lock.
-fn job_once(starter: Option<PathBuf>) -> Result<Done, String> {
     if !cfg!(target_os = "macos") {
         return Err("automatic updates run under macOS launchd".into());
     }
-    let state = state_dir().ok_or("no home folder to keep the update's state in")?;
-    let dir = updater::default_install_dir()?;
-    let target = updater::current_target()?;
-    std::fs::create_dir_all(&state).map_err(|e| format!("{}: {e}", state.display()))?;
-    let lock = state.join("auto-update.lock");
-    let lock = std::fs::File::create(&lock).map_err(|e| format!("{}: {e}", lock.display()))?;
-    if lock.try_lock().is_err() {
-        return Ok(Done::Waiting("another update is under way".into()));
-    }
-    Ok(run(&Mac {
-        dir,
+    let mac = Mac {
+        dir: updater::default_install_dir()?,
         starter,
-        state,
-        target,
+        state: state_dir().ok_or("no home folder to keep the update's state in")?,
+        target: updater::current_target()?,
+    };
+    // launchd names the job a process runs in XPC_SERVICE_NAME.
+    if std::env::var("XPC_SERVICE_NAME").is_ok_and(|job| job == launchd::UPDATE_JOB) {
+        let done = run(&mac);
+        let now = ouro_arc::format_iso8601_utc(SystemClock.now_ms());
+        let mut stdout = std::io::stdout();
+        let _ = writeln!(stdout, "{now} {}", said(&done).0);
+        let _ = stdout.flush();
+        // Ends this process, which is why everything is said first.
+        let _ = launchd::system("launchctl", &["remove", launchd::UPDATE_JOB]);
+        return Ok(done);
+    }
+    let agents = mac.agents();
+    let agent = agents
+        .iter()
+        .find(|a| mac.starter.as_ref() == Some(&a.root))
+        .or(agents.first())
+        .ok_or("no agent's LaunchAgent starts this install")?;
+    ask(&launchd::system, &launchd::agents_dir(), agent)
+}
+
+/// Asks launchd for the job, for `agent`.
+fn ask(run: launchd::Runner<'_>, agents_dir: &Path, agent: &Agent) -> Result<Done, String> {
+    let started = launchd::submit_update(run, agents_dir, &agent.name, &agent.root)?;
+    Ok(Done::Waiting(if started {
+        let log = launchd::update_log(&agent.root);
+        format!(
+            "started the update job, which waits for a lull; {} says what it did",
+            log.display()
+        )
+    } else {
+        "the update job is already under way".into()
     }))
 }
 
@@ -1258,6 +1262,64 @@ mod tests {
                 "{fix}"
             );
         }
+    }
+
+    /// Real launchd, under a label of the test's own: both runs find no job, both ask for one.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn two_runs_by_hand_at_once_start_one_job() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("keeper.ouro");
+        std::fs::create_dir_all(root.join("state")).unwrap();
+        let program = dir.path().join("ouro-v2");
+        std::fs::write(&program, "#!/bin/sh\necho ran\nexec sleep 60\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let plist = json!({"ProgramArguments": [program, "up", "--bundle", root]}).to_string();
+        let label = format!("{}.test-{}", launchd::UPDATE_JOB, std::process::id());
+        let both_looked = std::sync::Barrier::new(2);
+        let launchctl = |program: &str, args: &[&str]| {
+            if program == "plutil" {
+                return Ok(plist.clone());
+            }
+            let args: Vec<&str> = args
+                .iter()
+                .map(|a| {
+                    if *a == launchd::UPDATE_JOB {
+                        &label
+                    } else {
+                        *a
+                    }
+                })
+                .collect();
+            let said = launchd::system(program, &args);
+            if args[0] == "list" {
+                both_looked.wait();
+            }
+            said
+        };
+        let agent = Agent {
+            name: "keeper".into(),
+            root: root.clone(),
+            auto_update: true,
+        };
+        let asked: Vec<_> = std::thread::scope(|s| {
+            let runs = [(); 2].map(|()| s.spawn(|| ask(&launchctl, dir.path(), &agent)));
+            runs.map(|run| run.join().unwrap()).into()
+        });
+        let ran = || std::fs::read_to_string(launchd::update_log(&root)).unwrap_or_default();
+        for _ in 0..200 {
+            if !ran().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // Long enough for a second job to have started too.
+        std::thread::sleep(Duration::from_secs(1));
+        let ran = ran();
+        let _ = launchd::system("launchctl", &["remove", &label]);
+        assert!(asked.iter().all(Result::is_ok), "{asked:?}");
+        assert_eq!(ran, "ran\n");
     }
 
     #[test]
