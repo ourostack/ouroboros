@@ -57,6 +57,7 @@ pub(crate) fn line(memory: &Value) -> Line {
         }),
         actor: act.then(|| "agent-runnable".into()),
         problem: (!ok).then(|| "memory pressure is critical".into()),
+        ..Line::default()
     }
 }
 
