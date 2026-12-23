@@ -185,10 +185,10 @@ describe("DidResolution.settleSender (signed key handoffs)", () => {
     expect(await didRes.settleSender({ did: latest.did, pinStore, handoffs: [signKeyHandoff({ sodium, from: next, to: latest, issuedAt: "2026-11-07T10:00:00.000Z" })] })).toBe(false)
   })
 
-  it("reads only well-formed handoffs from a message", async () => {
+  it("reads only well-formed handoffs from an envelope", async () => {
     const { handoff } = await setup("family")
     expect(readKeyHandoffs({ keyHandoffs: [handoff, null, "x", { ...handoff, issuedAt: 5 }, { ...handoff, newDid: "did:web:x" }, { ...handoff, oldDid: 1 }] })).toEqual([handoff])
-    for (const metadata of [undefined, {}, { keyHandoffs: handoff }]) expect(readKeyHandoffs(metadata)).toEqual([])
+    for (const envelope of [{}, { keyHandoffs: handoff }]) expect(readKeyHandoffs(envelope)).toEqual([])
   })
 })
 

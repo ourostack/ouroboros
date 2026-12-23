@@ -1,0 +1,2 @@
+- `ouro a2a identity --agent <name> --change-key` gives an agent a new A2A key on purpose. The old key signs a handoff to the new one, and every sealed message the agent sends then carries it, so agents that trust it follow by themselves and nobody has to reconnect them. The handoff travels inside the seal, where a relay can't read it. Restart the daemon after changing the key.
+- A peer whose new key the owner already linked by hand is accepted even when its messages also carry a handoff.

@@ -234,8 +234,11 @@ export function makeDidResolution(input: MakeDidResolutionInput): HarnessDidReso
       if (pinned?.retiredBy !== undefined) return true
       if (pinned?.rotatedAt !== undefined) return finishMove(pinStore, did)
       const chain = await handoffsFromKnownDid(pinStore, did, handoffs)
-      // A pinned sender with its own friend record is already a peer in its own right: a handoff must not merge the two.
-      if (pinned && chain.length > 0 && await store?.findByExternalId("a2a-agent", did)) return true
+      if (chain.length === 0) return true
+      // A sender with its own friend record that is pinned or trusted is already a peer in its own right, perhaps because
+      // the owner linked the new key by hand: a handoff must not merge the two, or refuse it.
+      const own = await store?.findByExternalId("a2a-agent", did)
+      if (own && (pinned || isTrustedLevel(own.trustLevel ?? "stranger"))) return true
       for (const handoff of chain) {
         if (!(await rotateIn(pinStore, handoff))) return false
       }

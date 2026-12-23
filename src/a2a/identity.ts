@@ -15,6 +15,7 @@ import { loadOrCreateMachineIdentity } from "../heart/machine-identity"
 import { writeJsonAtomicSync } from "../heart/atomic-file"
 import { withFileLock } from "../heart/file-lock"
 import { a2aKeySlot, a2aKeySlotAt, type A2AKeySlot } from "./key-store"
+import { addOwnKeyHandoff, readOwnKeyHandoffs, signKeyHandoff, type KeyHandoff } from "./key-handoff"
 
 /**
  * The agent's self A2A cryptographic identity: a did:key over an Ed25519 seed.
@@ -27,6 +28,8 @@ import { a2aKeySlot, a2aKeySlotAt, type A2AKeySlot } from "./key-store"
 export interface A2AIdentity extends DidKeyIdentity {
   /** The base64url-encoded 32-byte Ed25519 seed this identity was derived from. */
   seed: string
+  /** The signed handoffs from this agent's earlier keys, when it has changed its key. Every sealed message carries them. */
+  handoffs?: KeyHandoff[]
 }
 
 /** The number of raw bytes in an Ed25519 seed. */
@@ -171,7 +174,7 @@ export async function loadSelfA2AIdentity(input: { agentName: string; sodium?: S
     throw new Error(`A2A identity requires readable machine runtime config at ${read.itemPath}: ${read.error}`)
   }
   const config = read.ok ? read.config : {}
-  return loadOrMintA2AIdentity({
+  return withOwnKeyHandoffs(getAgentRoot(input.agentName), await loadOrMintA2AIdentity({
     agentName: input.agentName,
     sodium,
     config,
@@ -180,7 +183,29 @@ export async function loadSelfA2AIdentity(input: { agentName: string; sodium?: S
       const seed = readStoredA2ASeed(next) as string
       await mergeMachineRuntimeCredentialConfig(input.agentName, machineId, { a2a: { identity: { ed25519Seed: seed } } })
     },
-  })
+  }))
+}
+
+/** The identity with the handoffs from its earlier keys, so whatever it signs can be followed by peers that know those. */
+export function withOwnKeyHandoffs(agentRoot: string, identity: A2AIdentity): A2AIdentity {
+  const handoffs = readOwnKeyHandoffs(agentRoot)
+  return handoffs.length > 0 ? { ...identity, handoffs } : identity
+}
+
+/**
+ * Give this agent a new A2A key on purpose. The old key signs a handoff to the new one, which every later message
+ * carries, so trusted peers follow by themselves. The handoff is kept before the key is replaced: the old key can't
+ * sign once it is gone, and a handoff to a key that was never used does no harm.
+ */
+export async function changeSelfA2AKey(input: { agentName: string; sodium?: Sodium }): Promise<{ oldDid: string; newDid: string }> {
+  const sodium = input.sodium ?? await ready()
+  const agentRoot = getAgentRoot(input.agentName)
+  const from = await loadSelfA2AIdentity({ agentName: input.agentName, sodium })
+  const to = deriveIdentity(sodium, mintSeed())
+  addOwnKeyHandoff(agentRoot, signKeyHandoff({ sodium, from, to, issuedAt: new Date().toISOString() }))
+  await mergeMachineRuntimeCredentialConfig(input.agentName, loadOrCreateMachineIdentity({ homeDir: os.homedir() }).machineId, { a2a: { identity: { ed25519Seed: to.seed } } })
+  publishOwnA2ADid(agentRoot, to.did)
+  return { oldDid: from.did, newDid: to.did }
 }
 
 /** Where the agent publishes its own DID inside its bundle: a public value (a DID is a public key), never the seed. */

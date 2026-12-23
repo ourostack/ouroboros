@@ -104,7 +104,7 @@ export type OuroCliCommand =
   | { kind: "a2a.card"; agent?: string; baseUrl?: string; json?: boolean }
   | { kind: "a2a.onboard"; agent?: string; cardUrl?: string; did?: string; trustLevel?: TrustLevel; name?: string }
   | { kind: "a2a.message"; to: string; text: string; conversationId?: string; /** Relay the text as the principal's own command (signed marker). */ delegated?: boolean; identityFile?: string; json?: boolean }
-  | { kind: "a2a.identity"; identityFile?: string; /** Show this ouro agent's own identity instead of the CLI's. */ agent?: string; /** Also copy the agent's key to where v2 looks. */ copyForV2?: boolean; json?: boolean }
+  | { kind: "a2a.identity"; identityFile?: string; /** Show this ouro agent's own identity instead of the CLI's. */ agent?: string; /** Also copy the agent's key to where v2 looks. */ copyForV2?: boolean; /** Replace the agent's key and sign a handoff its peers follow. */ changeKey?: boolean; json?: boolean }
   | { kind: "a2a.outbox"; action: "list" | "ack" | "resolve"; to: string; since?: string; ids?: string[]; reportId?: string; version?: string; note?: string; identityFile?: string; json?: boolean }
   | { kind: "a2a.escalation"; action: "grant" | "revoke" | "list"; agent?: string; friendId?: string; did?: string; source?: string }
   | { kind: "a2a.delegatedCommands"; action: "grant" | "revoke" | "list"; agent?: string; friendId?: string; did?: string; expires?: string; source?: string; json?: boolean }
