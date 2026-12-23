@@ -1,1 +1,1 @@
-A turn that looks at many screenshots no longer fails with "Request body too large". The oldest images leave the request first, each with a note that says how to look at it again, and nothing people said is dropped to make room for an image. Sub-agents get the same.
+A turn that looks at many screenshots no longer fails with "Request body too large". The oldest images leave the request first, each with a note that says how to look at it again, and if a provider still says the request is too large, images go before anything people said. Sub-agents get the same.

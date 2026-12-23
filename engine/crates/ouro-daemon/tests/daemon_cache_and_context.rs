@@ -25,13 +25,14 @@ use ouro_core::{
     ToolOutcome, Trust, Usage,
 };
 use ouro_daemon::{Daemon, TurnReport, TurnRequest};
+use ouro_hands::VisionTools;
 use ouro_mind::LaneName;
 use ouro_mind::prompt::{
     TURN_CONTEXT_CONTRACT, attach_turn_context, neutralize_turn_context_tags, turn_context_of,
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// 2026-01-01T00:00:00Z.
@@ -85,7 +86,7 @@ enum Call {
 
 fn call_kind(request: &ModelRequest) -> Call {
     let system: String = request.system.iter().map(|s| s.text.as_str()).collect();
-    if system.contains(TURN_CONTEXT_CONTRACT) {
+    if system.contains(TURN_CONTEXT_CONTRACT) || system.contains("sense: subagent") {
         Call::Loop
     } else if system.starts_with("beforeTrim memory flush") {
         Call::Flush
@@ -596,9 +597,17 @@ fn an_overflow_with_nothing_to_trim_fails_with_the_provider_error() {
     assert!(events(&d, "context_overflow_retry").is_empty());
 }
 
-/// Takes screenshots of about 1.7 MB of base64 each, no two alike.
-#[derive(Default)]
-struct ScreenshotTool(AtomicU8);
+/// Takes screenshots of about 1.7 MB of base64 each, no two alike; the one after the first
+/// [`SCREENSHOTS`] is `last` bytes.
+struct ScreenshotTool {
+    last: usize,
+}
+
+const SCREENSHOT_BYTES: usize = 1_250_000;
+
+fn screenshots(last: usize) -> Box<ScreenshotTool> {
+    Box::new(ScreenshotTool { last })
+}
 
 /// More screenshots than a 32 MB request holds.
 const SCREENSHOTS: usize = 20;
@@ -612,9 +621,11 @@ impl ToolExecutor for ScreenshotTool {
         )]
     }
 
-    fn execute(&self, _: &ToolCall, _: &ToolContext) -> ToolOutcome {
+    fn execute(&self, call: &ToolCall, _: &ToolContext) -> ToolOutcome {
         let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
-        png.resize(1_250_000, self.0.fetch_add(1, Ordering::SeqCst));
+        let n = call.input["n"].as_u64().unwrap() as usize;
+        let first = n < SCREENSHOTS;
+        png.resize(if first { SCREENSHOT_BYTES } else { self.last }, n as u8);
         let url = format!("data:image/png;base64,{}", STANDARD.encode(png));
         ToolOutcome::ok_with_media(
             "the screen",
@@ -648,7 +659,8 @@ fn looks_at_screenshots(limit: usize) -> Arc<Scripted> {
         };
         let mut events: Vec<_> = (looked..looked + more)
             .map(|i| {
-                let call = ContentBlock::tool_use(format!("shot-{i}"), "screenshot", json!({}));
+                let call =
+                    ContentBlock::tool_use(format!("shot-{i}"), "screenshot", json!({"n": i}));
                 Ok(ModelEvent::Block(call))
             })
             .collect();
@@ -678,7 +690,7 @@ fn screenshots_that_outgrow_a_request_leave_it_oldest_first_and_can_be_seen_agai
     let earlier = earlier_turns(200);
     seed_history(&root, "screens", &earlier);
     let (d, _) = daemon(&root);
-    let d = d.with_tools(Box::new(ScreenshotTool::default()));
+    let d = d.with_tools(screenshots(SCREENSHOT_BYTES));
     let model = looks_at_screenshots(32_000_000);
 
     let report = d
@@ -699,11 +711,26 @@ fn screenshots_that_outgrow_a_request_leave_it_oldest_first_and_can_be_seen_agai
     assert_eq!(notes.len() + shown, SCREENSHOTS + 1);
     // One more screenshot takes no other out, so the cached prompt before it stays as it was.
     assert_eq!(notes, left_out(&calls[1].messages));
+    let context = ToolContext {
+        bundle_id: "synthetic".into(),
+        session_id: "screens".into(),
+        trust: Trust::Family,
+        approved: false,
+        subagent_depth: 0,
+        action_key: None,
+    };
     for (i, note) in notes.iter().enumerate() {
         let path = note.split('`').nth(1).unwrap_or_else(|| panic!("{note}"));
         assert!(note.contains("view_image"), "{note}");
         let png = std::fs::read(path).unwrap();
         assert_eq!(usize::from(png[8]), i, "the oldest screenshots leave first");
+        let look = ToolCall {
+            id: "look".into(),
+            name: "view_image".into(),
+            input: json!({ "path": path }),
+        };
+        let seen = VisionTools::new(root.clone()).execute(&look, &context);
+        assert!(!seen.is_error && seen.media.len() == 1, "{}", seen.content);
     }
 }
 
@@ -714,7 +741,7 @@ fn a_provider_that_takes_less_costs_a_turn_images_and_never_messages() {
     let earlier = earlier_turns(200);
     seed_history(&root, "screens", &earlier);
     let (d, _) = daemon(&root);
-    let d = d.with_tools(Box::new(ScreenshotTool::default()));
+    let d = d.with_tools(screenshots(4_500_000));
     let model = looks_at_screenshots(10_000_000);
 
     let report = d
@@ -726,10 +753,8 @@ fn a_provider_that_takes_less_costs_a_turn_images_and_never_messages() {
     let calls = model.requests(Call::Loop);
     let sent = &calls.last().unwrap().messages;
     assert_eq!(unmarked(&sent[..earlier.len()]), unmarked(&earlier));
-    assert!(
-        image_bytes(sent) > 0,
-        "the newest screenshot is still there"
-    );
+    // The last screenshot is bigger than all the images the refusals left, and still goes.
+    assert!(image_bytes(sent) >= 6_000_000, "the newest is always sent");
     let refused = calls
         .iter()
         .filter(|c| image_bytes(&c.messages) > 10_000_000)
@@ -744,7 +769,7 @@ fn a_sub_agents_screenshots_fit_its_requests_too() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path(), json!({}));
     let (d, _) = daemon(&root);
-    let d = d.with_tools(Box::new(ScreenshotTool::default()));
+    let d = d.with_tools(screenshots(SCREENSHOT_BYTES));
     let model = looks_at_screenshots(32_000_000);
 
     let done = d
