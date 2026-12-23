@@ -1393,7 +1393,8 @@ impl<'a> SessionMediaExecutor<'a> {
 
     /// Leaves the oldest inline images out of `messages` once they add up to more than `limit`
     /// bytes, and returns what the rest add up to. Half of `limit` goes at a time, so a new image
-    /// seldom changes the cached prompt before it.
+    /// seldom changes the cached prompt before it. The newest stays, whatever its size, unless
+    /// `limit` is 0: the agent has yet to see it.
     fn fit(&self, messages: &mut [Message], limit: usize) -> usize {
         let handles = messages.iter().flat_map(Message::media_handles);
         let inline = handles.filter(|handle| handle.starts_with("data:"));
@@ -1412,6 +1413,9 @@ impl<'a> SessionMediaExecutor<'a> {
             } = block
                 && handle.starts_with("data:")
             {
+                if limit > 0 && left_out + handle.len() == total {
+                    break;
+                }
                 left_out += handle.len();
                 let mut why = "older images make room for newer ones".to_string();
                 if let Ok((stored, _)) = store_session_media(self.bundle_root, handle, mime_type) {
@@ -1442,8 +1446,8 @@ impl ModelExecutor for SessionMediaExecutor<'_> {
             .flat_map(Message::media_blocks_mut)
             .for_each(|block| self.materialize(block));
         let mut limit = self.image_bytes.load(Ordering::SeqCst);
+        let mut sent = self.fit(&mut request.messages, limit);
         loop {
-            let sent = self.fit(&mut request.messages, limit);
             let answer = self.inner.complete(&request, cancel);
             match answer.and_then(until_first_output) {
                 Err(error) if sent > 0 && is_context_overflow(&error) => {
@@ -1458,12 +1462,19 @@ impl ModelExecutor for SessionMediaExecutor<'_> {
                         .attr("error", error.to_string()),
                     );
                     limit = sent / 2;
+                    let fewer = self.fit(&mut request.messages, limit);
+                    sent = if fewer < sent {
+                        fewer
+                    } else {
+                        self.fit(&mut request.messages, 0)
+                    };
                 }
-                Ok(stream) => {
-                    self.image_bytes.store(limit, Ordering::SeqCst);
-                    return Ok(stream);
+                answer => {
+                    if answer.is_ok() && sent > 0 {
+                        self.image_bytes.store(limit, Ordering::SeqCst);
+                    }
+                    return answer;
                 }
-                refused => return refused,
             }
         }
     }
@@ -5111,10 +5122,11 @@ impl Daemon {
         if cut_off.is_some() {
             wrote_already(&mut cfg, &resume::delivered(&history, key));
         }
+        let log = self.log_sink();
         let model = SessionMediaExecutor::new(
             model,
             self.bundle().root(),
-            self.sink.as_ref(),
+            log.as_ref(),
             self.clock.as_ref(),
         );
         let rng = OsRng;
@@ -5197,7 +5209,6 @@ impl Daemon {
             ),
         };
         let trim = trim_messages(&mut history, &budget, measured, own);
-        let log = self.log_sink();
         if trim.trimmed() {
             log.emit(
                 TelemetryEvent::new(
@@ -5668,15 +5679,15 @@ impl Daemon {
         let mut cfg = self.conversation_turn_config(req, &model_name);
         let opened = resume::opened(&history);
         wrote_already(&mut cfg, &deliveries(&history[opened..]));
+        let log = self.log_sink();
         let model = SessionMediaExecutor::new(
             model,
             self.bundle().root(),
-            self.sink.as_ref(),
+            log.as_ref(),
             self.clock.as_ref(),
         );
         // Everything from here on is new: the turn's evidence is already in the saved history.
         let turn_start = history.len();
-        let log = self.log_sink();
         let looped = TrimmingExecutor::new(
             &model,
             self.budget(&cfg.model),
