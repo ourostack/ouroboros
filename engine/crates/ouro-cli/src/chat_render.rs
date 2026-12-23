@@ -793,7 +793,8 @@ fn restore_terminal() {
 }
 
 /// The controlling terminal in raw mode (no line buffering, no echo, Ctrl-C as a key) for as
-/// long as this lives. Dropping it, or a panic anywhere, puts the saved settings back.
+/// long as this lives. Dropping it, or a panic that ends the process, puts the saved settings
+/// back.
 pub(super) struct RawTerminal(());
 
 impl RawTerminal {
@@ -807,7 +808,10 @@ impl RawTerminal {
         PANIC_HOOK.get_or_init(|| {
             let previous = std::panic::take_hook();
             std::panic::set_hook(Box::new(move |info| {
-                restore_terminal();
+                // The chat goes on after a turn that panicked.
+                if !ouro_core::panics::caught() {
+                    restore_terminal();
+                }
                 previous(info);
             }));
         });

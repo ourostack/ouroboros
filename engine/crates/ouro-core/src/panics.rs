@@ -14,6 +14,11 @@ thread_local! {
     static CAUGHT: Cell<bool> = const { Cell::new(false) };
 }
 
+/// Whether [`catch`] will catch a panic on this thread.
+pub fn caught() -> bool {
+    CAUGHT.get()
+}
+
 /// Runs `work` on this thread. If it panics, returns what the panic said.
 pub fn catch<T>(work: impl FnOnce() -> T) -> Result<T, String> {
     let outer = CAUGHT.replace(true);
@@ -32,7 +37,7 @@ pub fn end_process_on_panic() {
     let report = take_hook();
     set_hook(Box::new(move |info| {
         report(info);
-        if !CAUGHT.get() {
+        if !caught() {
             std::process::abort();
         }
     }));

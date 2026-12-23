@@ -147,25 +147,6 @@ impl Children {
     }
 }
 
-/// Records `Interrupted` for a child whose thread ends without reporting, such as when the
-/// child's turn panics.
-struct ReportOnExit {
-    children: Arc<Children>,
-    id: String,
-}
-
-impl Drop for ReportOnExit {
-    fn drop(&mut self) {
-        self.children.finish(
-            &self.id,
-            ended(
-                SubagentStatus::Interrupted,
-                "the sub-agent stopped before reporting a result",
-            ),
-        );
-    }
-}
-
 fn ended(status: SubagentStatus, summary: impl Into<String>) -> SubagentResult {
     SubagentResult {
         status,
@@ -347,13 +328,12 @@ impl SubagentSpawner for LoopSubagentSpawner {
         let started = std::thread::Builder::new()
             .name(format!("ouro-{id}"))
             .spawn(move || {
-                // Made on the child's thread, so a thread that never starts reports `Failed`.
-                let report = ReportOnExit {
-                    children,
-                    id: child_id,
-                };
-                let result = run_child(&rt, &spec, cfg, &cancel);
-                report.children.finish(&report.id, result);
+                let ran = crate::panics::catch(|| run_child(&rt, &spec, cfg, &cancel));
+                let result = ran.unwrap_or_else(|said| {
+                    let why = format!("the sub-agent hit a bug and stopped: {said}");
+                    ended(SubagentStatus::Interrupted, why)
+                });
+                children.finish(&child_id, result);
             });
         if let Err(e) = started {
             self.children.finish(
