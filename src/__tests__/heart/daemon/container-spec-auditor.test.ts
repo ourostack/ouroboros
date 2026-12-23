@@ -282,6 +282,18 @@ describe("Sanctuary pre-activation container auditor", () => {
     expect(auditSanctuaryContainerSpec(spec, options)).toEqual({ ok: true, violations: [] })
   })
 
+  it("accepts the image from the Butler's own repo, and no other", () => {
+    const audit = (reference: string) => {
+      const spec = validInspect()
+      spec.Config.Image = reference
+      return auditSanctuaryContainerSpec(spec, { expectedImage: "sha256:" + "a".repeat(64), expectedImageReference: reference, expectedIcon, expectedEnvironment }).ok
+    }
+    expect(audit(expectedImageReference)).toBe(true)
+    expect(audit("ghcr.io/ourostack/butler:0.2.0-alpha.1")).toBe(true)
+    expect(audit("ghcr.io/ourostack/not-butler:0.2.0-alpha.1")).toBe(false)
+    expect(audit("ghcr.io/ourostack/butler:latest")).toBe(false)
+  })
+
   it("runs the packaged file-based auditor without echoing the inspect payload", () => {
     const output: string[] = []
     const exitCode = runContainerSpecAuditorCli([

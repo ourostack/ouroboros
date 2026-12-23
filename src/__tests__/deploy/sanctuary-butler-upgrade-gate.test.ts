@@ -1054,6 +1054,28 @@ describe("the Butler's name follows the image", () => {
     })
   })
 
+  describe("his image's two names", () => {
+    it("finds a harness-built release under the harness's name, and one from his own repo under his", () => {
+      expect(upgrade.imageReference("0.1.0-alpha.2676")).toBe("ghcr.io/ourostack/ouroboros-butler:0.1.0-alpha.2676")
+      expect(upgrade.imageReference("0.2.0-alpha.1")).toBe("ghcr.io/ourostack/butler:0.2.0-alpha.1")
+      expect(upgrade.imageReference("1.0.0")).toBe("ghcr.io/ourostack/butler:1.0.0")
+    })
+
+    it("prunes old images under both names, and keeps the live one and the one a rollback needs", () => {
+      const removed: string[] = []
+      const images: Record<string, string> = {
+        "ghcr.io/ourostack/ouroboros-butler": "sha256:old ghcr.io/ourostack/ouroboros-butler 0.1.0-alpha.1\nsha256:back ghcr.io/ourostack/ouroboros-butler 0.1.0-alpha.2\nsha256:gone ghcr.io/ourostack/ouroboros-butler <none>\n",
+        "ghcr.io/ourostack/butler": "sha256:live ghcr.io/ourostack/butler 0.2.0-alpha.2\nsha256:tried ghcr.io/ourostack/butler 0.2.0-alpha.1\n",
+      }
+      upgrade.pruneButlerImages((args: string[]) => {
+        if (args[0] === "images") return images[args.at(-1)!]
+        removed.push(args[1]!)
+        return ""
+      }, { targetImageId: "sha256:live", rollbackImageId: "sha256:back" })
+      expect(removed).toEqual(["ghcr.io/ourostack/ouroboros-butler:0.1.0-alpha.1", "ghcr.io/ourostack/butler:0.2.0-alpha.1"])
+    })
+  })
+
   describe("pinning the DockerMan template", () => {
     const reference = "ghcr.io/ourostack/ouroboros-butler:0.1.0-alpha.2000"
     const config = (target: string, host: string) => `  <Config Name="${target.includes("trust") ? "Trust" : "Bundle"}" Target="${target}" Default="${host}" Mode="rw" Type="Path">${host}</Config>\n`
@@ -1075,6 +1097,11 @@ describe("the Butler's name follows the image", () => {
     })
     it("moves a butler template back for a sanctuary image, and finishes a half-moved one", () => {
       expect(upgrade.pinTemplateText(template("butler"), reference, "sanctuary", parseDockerManTemplateXml).text).toBe(pinned("sanctuary"))
+      // His own repo's image and the harness's replace each other, for a ship and for its rollback.
+      const own = upgrade.imageReference("0.2.0-alpha.1")
+      const onOwn = upgrade.pinTemplateText(pinned("butler"), own, "butler", parseDockerManTemplateXml)
+      expect(onOwn).toEqual({ text: pinned("butler").replace(reference, own), warnings: [], skipped: false })
+      expect(upgrade.pinTemplateText(onOwn.text!, reference, "butler", parseDockerManTemplateXml).text).toBe(pinned("butler"))
       expect(upgrade.pinTemplateText(template("butler", { trust: "sanctuary" }), reference, "butler", parseDockerManTemplateXml).text).toBe(pinned("butler"))
     })
     it("drops a psyche Config under either name before moving the Targets", () => {

@@ -1,0 +1,1 @@
+The Butler's host tools can upgrade him to an image from his own repository (`ghcr.io/ourostack/butler`, versions from 0.2.0) and roll back to one built by the harness (`ghcr.io/ourostack/ouroboros-butler`). Old images are pruned under both names.

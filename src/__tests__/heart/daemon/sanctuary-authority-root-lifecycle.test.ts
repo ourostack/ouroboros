@@ -1580,6 +1580,8 @@ describe("fresh install: no predecessor resident, token or cursor", () => {
 describe("in-place authority upgrade", () => {
   const currentReference = "ghcr.io/ourostack/ouroboros-butler:0.1.0-alpha.830"
   const nextReference = "ghcr.io/ourostack/ouroboros-butler:0.1.0-alpha.835"
+  /** A release from the Butler's own repo. */
+  const ownReference = "ghcr.io/ourostack/butler:0.2.0-alpha.1"
   const programs = [
     "dist/heart/daemon/sanctuary-telegram-authority-entry.js",
     "dist/heart/daemon/sanctuary-host-supervisor-entry.js",
@@ -1647,7 +1649,7 @@ describe("in-place authority upgrade", () => {
           resident.exists = true
           resident.running = false
           resident.reference = String(args.at(-1))
-          resident.image = resident.reference === nextReference ? digest("next-image") : digest("new-image")
+          resident.image = resident.reference === nextReference || resident.reference === ownReference ? digest("next-image") : digest("new-image")
           return "created\n"
         }
         if (args[0] === "ps") return resident.exists ? `${JSON.stringify({ Names: "ouro-butler" })}\n` : ""
@@ -1677,6 +1679,13 @@ describe("in-place authority upgrade", () => {
     const epoch = JSON.parse(fs.readFileSync(f.p(`${rootPath}/epochs/fixture-epoch/epoch.json`), "utf8"))
     return { packageDigest: epoch.packageDigest, tokenDigest: epoch.tokenDigest, publicKeyDigest: epoch.publicKeyDigest, predecessorCursor: epoch.predecessorCursor, state: epoch.state }
   }
+
+  it("takes an image from the Butler's own repo, and refuses one from anywhere else", async () => {
+    const f = await upgradeFixture()
+    await expect(f.lifecycle.upgrade({ targetImageId: digest("next-image"), imageReference: "ghcr.io/ourostack/not-butler:0.2.0-alpha.1" })).rejects.toThrow()
+    await f.lifecycle.upgrade({ targetImageId: digest("next-image"), imageReference: ownReference })
+    expect(JSON.parse(fs.readFileSync(f.p(`${rootPath}/activation.json`), "utf8"))).toMatchObject({ targetImageId: digest("next-image"), rollbackImageId: digest("new-image"), state: "active" })
+  })
 
   it("moves the installed authority to the new package and image, keeping its epoch, token and cursor", async () => {
     const f = await upgradeFixture()
