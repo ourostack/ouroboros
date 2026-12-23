@@ -251,13 +251,14 @@ fn loopback_http_defaults_true_and_proactive_outbound_sends_to_existing_chat_gui
     let staging = tempfile::tempdir().unwrap();
 
     // IMessageConfig::new defaults allow_loopback_http = true for http://127.0.0.1 / http://localhost!
-    let cfg = IMessageConfig::new(
+    let mut cfg = IMessageConfig::new(
         "127.0.0.1:0",
         &format!("http://{bb_addr}"),
         "bb-pass",
         "hook-secret",
         staging.path().to_path_buf(),
     );
+    cfg.outbound.verdict_wait = Duration::ZERO;
     assert!(cfg.allow_loopback_http);
 
     let remote_http = IMessageConfig::new(
@@ -641,6 +642,8 @@ fn send_text_timeouts_are_retryable_and_flip_health_without_leaking_secrets() {
         .unwrap()
         .unwrap();
     assert_eq!(ok["external_message_id"], "bb-after-timeout");
+    let delivered = json!({"dateDelivered": ouro_sense_sdk::now_ms() + 1});
+    post_own(listen, "updated-message", "bb-after-timeout", delivered);
     let (status, body) = get_health(listen).unwrap();
     assert_eq!(status, 200);
     assert_eq!(body["ok"], true);
@@ -650,7 +653,6 @@ fn send_text_timeouts_are_retryable_and_flip_health_without_leaking_secrets() {
     sense.stop();
 }
 
-/// A daemon restart starts this sense again: that proves nothing about sending.
 /// BlueBubbles posting what became of a text this Mac sent.
 fn post_own(listen: std::net::SocketAddr, event: &str, guid: &str, more: Value) {
     let mut data = json!({"guid": guid, "isFromMe": true, "chatGuid": "iMessage;-;+15550199",
@@ -747,6 +749,7 @@ fn a_late_verdict_counts_once_and_only_when_nothing_newer_got_through() {
     assert_eq!(health.snapshot().unproven_since_ms, None);
 }
 
+/// A daemon restart starts this sense again: that proves nothing about sending.
 #[test]
 fn a_send_failure_outlives_a_restart_until_a_receipt_or_a_later_message_disproves_it() {
     let refused = || {
@@ -1182,13 +1185,14 @@ fn imessage_attachments_stage_with_magic_mime_and_deliver_or_note_outbound() {
 
     let (host, connector) = MockHost::new("tok-bb-att", Limits::default(), true);
     let staging = tempfile::tempdir().unwrap();
-    let cfg = IMessageConfig::new(
+    let mut cfg = IMessageConfig::new(
         "127.0.0.1:0",
         &format!("http://{bb_addr}"),
         "bb-pass",
         "hook-secret",
         staging.path().to_path_buf(),
     );
+    cfg.outbound.verdict_wait = Duration::ZERO;
     let sense =
         IMessageSense::start(cfg, "tok-bb-att", Arc::new(connector), Arc::new(NullSink)).unwrap();
     assert!(sense.client().wait_connected(Duration::from_secs(3)));
@@ -1528,6 +1532,7 @@ fn stream_handler(addr: std::net::SocketAddr) -> Result<sense_imessage::IMessage
         timeout: Duration::from_secs(5),
     })?;
     let mut cfg = OutboundConfig::default();
+    cfg.verdict_wait = Duration::ZERO;
     cfg.throttle.min_interval_ms = 0;
     cfg.throttle.min_delta_chars = 1;
     Ok(IMessageHandler::new(
