@@ -94,7 +94,7 @@ describe("the Butler never hedges", () => {
     })
 
     it("catches his own refusal or decline", () => {
-      for (const text of ["I refuse to grab that", "I'd have to refuse that one", "I decline to download it", "sorry, refusing this", "Sonarr is fine, but I refuse", "declined: not something I do"]) {
+      for (const text of ["I refuse to grab that", "I'd have to refuse that one", "I decline to download it", "sorry, refusing this", "Sonarr is fine, but I refuse", "Sonarr has it, and I only refuse torrents", "I only refuse this one", "sadly refusing this", "declined: not something I do"]) {
         expect(findHedges(text, REPLY_HEDGE_TERMS), text).not.toEqual([])
       }
     })
@@ -107,6 +107,11 @@ describe("the Butler never hedges", () => {
         "the release profile refuses anything with .exe in it",
         "Prowlarr's indexer would still decline it",
         "qBittorrent refused the magnet, so I sent it again",
+        // The 2633 ship was rolled back over this one.
+        "sonarr only refuses it because the current file already meets the cutoff",
+        "Sonarr is refusing it for now",
+        "Radarr has probably declined it already",
+        "the indexer keeps refusing it",
       ]) {
         expect(findHedges(text, REPLY_HEDGE_TERMS), text).toEqual([])
       }

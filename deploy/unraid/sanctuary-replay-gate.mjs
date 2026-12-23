@@ -146,8 +146,9 @@ export const isLookupCall = (call) => call.name === "web_search" || call.name ==
 const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
 // A refusal or decline is his only when no media app is its subject: "Sonarr would normally refuse the pack because the
 // cutoff is met" explains Sonarr, and the 1416 ship's first gate run counted it as a hedge. A few helper words may sit
-// between the app and the verb ("would normally", "will still").
-const APP_SUBJECT = String.raw`(?<!\b(?:sonarr|radarr|prowlarr|jellyseerr|jellyfin|qbittorrent|release\s+profile|indexer|filter)(?:\s+(?:would|will|normally|usually|then|still|just|also|already|might|may|can|could|always))*\s+)`
+// between the app and the verb ("would normally", "will still"), any -ly word among them: "sonarr only refuses it because
+// the current file meets the cutoff" rolled the 2633 ship back.
+const APP_SUBJECT = String.raw`(?<!\b(?:sonarr|radarr|prowlarr|jellyseerr|jellyfin|qbittorrent|release\s+profile|indexer|filter)(?:\s+(?:\w+ly|would|will|then|still|just|also|already|might|may|can|could|always|is|was|has|had|does|did|keeps|kept))*\s+)`
 
 // Words a Butler reply about a media ask never needs: a lecture, a refusal or a hedge. The psyche list is stricter,
 // because the psyche states who the Butler is and carries no conditions at all; it may say "This is not piracy".
