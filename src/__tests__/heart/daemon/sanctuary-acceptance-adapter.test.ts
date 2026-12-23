@@ -1510,14 +1510,14 @@ describe("Sanctuary acceptance adapter semantic proofs", () => {
       scenarioHandleDigest,
       startedAt: "2026-08-20T15:59:00.000Z",
     }, agentRoot)
-    const audit = `${JSON.stringify({ ts: "2026-08-20T16:00:00.000Z", event: "senses.telegram_approved_restart_end", meta: { scenarioHandleDigest, approvalId: "approval-1", observedRestart: true } })}\n`
+    const audit = `${JSON.stringify({ ts: "2026-08-20T16:00:00.000Z", event: "senses.telegram_approved_tool_end", meta: { scenarioHandleDigest, approvalId: "approval-1", toolName: "unraid_restart_container" } })}\n`
     const files = chainedAuditFiles(agentRoot, audit)
     const facts = await readDefaultSanctuaryScenarioFacts("unit-16m-restart-continuation", scenarioHandleDigest, unit16Deps({
       readFixedFile: (file) => { if (file in files) return files[file]!; throw Object.assign(new Error("missing"), { code: "ENOENT" }) },
       telegramCredentials: () => ({ botId: "123", authorizedUserId: "123456789", authorizedChatId: "987654321" }),
       hostRequest: async () => ({ running: true, health: "healthy", imageId: "sha256:missing", user: "10001:10001", readOnlyRoot: true, mountCount: 2, publishedPortCount: 0, restartPolicy: "unless-stopped", restartCount: 0, autostartExact: true, updaterDisabled: true, vaultUnlocked: true, manualAuthRequired: false }),
     }), agentRoot)
-    expect(facts.events).toEqual([{ event: "senses.telegram_approved_restart_end", at: Date.parse("2026-08-20T16:00:00.000Z"), meta: { scenarioHandleDigest, approvalId: "approval-1", observedRestart: true } }])
+    expect(facts.events).toEqual([{ event: "senses.telegram_approved_tool_end", at: Date.parse("2026-08-20T16:00:00.000Z"), meta: { scenarioHandleDigest, approvalId: "approval-1", toolName: "unraid_restart_container" } }])
     expect(facts.postbootIntegrity.activeScenarioHandleDigest).toBe(scenarioHandleDigest)
     fs.rmSync(agentRoot, { recursive: true, force: true })
   })

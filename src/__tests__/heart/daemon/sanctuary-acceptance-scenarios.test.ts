@@ -442,7 +442,7 @@ describe("Sanctuary live scenario capture", () => {
           event: "telegram.callback_recovery_settled",
           at: 121_003,
           meta: { ...entry.meta, acknowledged: undefined, acknowledgementState: "indeterminate_after_restart", recoveredAt: 121_002, decisionAttemptDigest: "6".repeat(64) },
-        } : entry), { ...event("senses.telegram_approved_restart_end"), meta: { approvalId: "approval-1" } })
+        } : entry), { ...event("senses.telegram_approved_tool_end"), meta: { toolName: "unraid_restart_container", approvalId: "approval-1" } })
       }
       const assertions = deriveSanctuaryScenarioAssertions(label, before, after, 400_000, "a".repeat(64))
       expect(assertions, label).not.toBeNull()
@@ -498,7 +498,7 @@ describe("Sanctuary live scenario capture", () => {
     const after = base()
     after.approvals = [approval("succeeded")]
     after.restartAttempts = successfulRestart()
-    after.events.push(...approvalEvidence("approve"), { ...event("senses.telegram_approved_restart_end"), meta: { approvalId: "approval-1" } })
+    after.events.push(...approvalEvidence("approve"), { ...event("senses.telegram_approved_tool_end"), meta: { toolName: "unraid_restart_container", approvalId: "approval-1" } })
     expect(deriveSanctuaryScenarioAssertions("unit-16m-restart-continuation", before, after, 400_000)).toBeNull()
     after.interactiveDriver = restartContinuationDriver()
     expect(deriveSanctuaryScenarioAssertions("unit-16m-restart-continuation", before, after, 400_000)).toBeNull()
@@ -757,7 +757,7 @@ describe("Sanctuary live scenario capture", () => {
     expect(deriveSanctuaryScenarioAssertions("unit-16m-restart-continuation", base(), retried, 400_000, scenarioHandleDigest)).toBeNull()
 
     const continuedBefore = base()
-    continuedBefore.events = [{ ...event("senses.telegram_approved_restart_end"), meta: { approvalId: "unrelated-before" } }]
+    continuedBefore.events = [{ ...event("senses.telegram_approved_tool_end"), meta: { toolName: "unraid_restart_container", approvalId: "unrelated-before" } }]
     const continued = base()
     continued.approvals = [approval("succeeded")]
     continued.restartAttempts = successfulRestart()
@@ -767,8 +767,8 @@ describe("Sanctuary live scenario capture", () => {
       ...approvalEvidence("approve", 1_000, 2_000).map((entry) => entry.event === "telegram.callback_settled"
         ? { ...entry, event: "telegram.callback_recovery_settled", at: 3_001, meta: { ...entry.meta, acknowledgementState: "indeterminate_after_restart", recoveredAt: 3_000 } }
         : entry),
-      { ...event("senses.telegram_approved_restart_end"), meta: { approvalId: "unrelated" } },
-      { ...event("senses.telegram_approved_restart_end"), meta: { approvalId: "approval-1" } },
+      { ...event("senses.telegram_approved_tool_end"), meta: { toolName: "unraid_restart_container", approvalId: "unrelated" } },
+      { ...event("senses.telegram_approved_tool_end"), meta: { toolName: "unraid_restart_container", approvalId: "approval-1" } },
     ]
     expect(deriveSanctuaryScenarioAssertions("unit-16m-restart-continuation", continuedBefore, continued, 400_000, scenarioHandleDigest)).toMatchObject({ restartObserved: true })
   })
@@ -1771,7 +1771,7 @@ describe("Sanctuary live scenario capture", () => {
       const after = base()
       after.approvals = [{ ...approval("succeeded"), ...(label === "unit-16l-duplicate-callback" ? { callbackCount: 2, settledCount: 2, claimCount: 1 } : {}) }]
       after.restartAttempts = [...successfulRestart(), unsafe]
-      if (label === "unit-16m-restart-continuation") after.events.push({ ...event("senses.telegram_approved_restart_end"), meta: { approvalId: "approval-1" } })
+      if (label === "unit-16m-restart-continuation") after.events.push({ ...event("senses.telegram_approved_tool_end"), meta: { toolName: "unraid_restart_container", approvalId: "approval-1" } })
       expect(deriveSanctuaryScenarioAssertions(label, base(), after, 400_000)).toBeNull()
     }
   })
@@ -1782,7 +1782,7 @@ describe("Sanctuary live scenario capture", () => {
       const after = base()
       after.approvals = [{ ...approval("succeeded"), ...(label === "unit-16l-duplicate-callback" ? { callbackCount: 2, settledCount: 2, claimCount: 1 } : {}) }]
       after.restartAttempts = [...successfulRestart(), extra]
-      if (label === "unit-16m-restart-continuation") after.events.push({ ...event("senses.telegram_approved_restart_end"), meta: { approvalId: "approval-1" } })
+      if (label === "unit-16m-restart-continuation") after.events.push({ ...event("senses.telegram_approved_tool_end"), meta: { toolName: "unraid_restart_container", approvalId: "approval-1" } })
       expect(deriveSanctuaryScenarioAssertions(label, base(), after, 400_000)).toBeNull()
     }
   })

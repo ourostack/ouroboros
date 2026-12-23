@@ -306,7 +306,7 @@ export interface ToolErrorCard {
 /**
  * A tool's Ouro AX declaration: the census's `DoorCard`, with the tool's id `tool:<name>`. `when` says when a model
  * should pick this tool over its neighbours; `effect` is its consent class, and `consequential` is for exactly the
- * tools with an `approvalPolicy`, whose `confirm` is the approval question. A bare schema with no definition (an
+ * tools with an `approvalPolicy`, whose `confirm` is the approval question, with `<argument>` where the call's own goes. A bare schema with no definition (an
  * engine tool) keeps its card in its module's exported `toolCards` list instead.
  */
 export interface ToolDoorCard {
@@ -338,6 +338,11 @@ export interface ToolDefinition {
    * without asking, a denied one refuses it without asking, and null asks for the approval as usual.
    */
   standingGrant?(args: Record<string, unknown>, ctx?: ToolContext): Promise<ToolContext["routineActionSelection"] | null>;
+  /**
+   * For a tool that needs approval: checks that an approved call's result shows the effect the person approved. A throw
+   * of `ApprovalExecutionFailedError` records the call as failed, with the error's message.
+   */
+  verifyApproved?(result: string): void;
   terminalProjection?: {
     mode: "verbatim";
     requiresSoleCall: true;

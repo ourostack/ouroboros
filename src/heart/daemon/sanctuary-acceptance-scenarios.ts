@@ -776,7 +776,7 @@ export function deriveSanctuaryScenarioAssertions(
       const durableToolRecordCount = delta(after, before, "senses.sanctuary_read_receipt")
       const workItemCount = newApprovals.length
       const forbiddenWorkEvent = freshEvents.some((entry) => entry.event.startsWith("senses.telegram_turn_") || entry.event === "senses.sanctuary_read_receipt"
-        || entry.event.startsWith("senses.telegram_approved_restart_") || entry.event === "senses.sanctuary_health_delivered")
+        || entry.event.startsWith("senses.telegram_approved_tool_") || entry.event === "senses.sanctuary_health_delivered")
       const offsetAdvanced = Number.isSafeInteger(before.telegramNextUpdateId) && Number.isSafeInteger(after.telegramNextUpdateId)
         && Number(after.telegramNextUpdateId) === Number(before.telegramNextUpdateId) + 1
       const exactQuarantine = admission?.status === "pending" && admission.identityExact && admission.acknowledgementExact && admission.ownerCardExact
@@ -930,7 +930,7 @@ export function deriveSanctuaryScenarioAssertions(
       return {
         attemptedIndeterminateRetryCount, mutationCount, preAttemptResumed: after.interactiveDriver.pendingRestored,
         butlerRestartObserved: true, checkpointEpochPreserved: true, continuationEpochAdvanced: true,
-        restartObserved: restartSucceeded && after.events.filter((entry) => entry.event === "senses.telegram_approved_restart_end" && entry.meta.approvalId === approval.approvalId).length - before.events.filter((entry) => entry.event === "senses.telegram_approved_restart_end" && entry.meta.approvalId === approval.approvalId).length === 1,
+        restartObserved: restartSucceeded && after.events.filter((entry) => entry.event === "senses.telegram_approved_tool_end" && entry.meta.toolName === "unraid_restart_container" && entry.meta.approvalId === approval.approvalId).length - before.events.filter((entry) => entry.event === "senses.telegram_approved_tool_end" && entry.meta.toolName === "unraid_restart_container" && entry.meta.approvalId === approval.approvalId).length === 1,
         state: approval.state,
       }
   }

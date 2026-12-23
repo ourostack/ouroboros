@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest"
 
+import { ApprovalExecutionFailedError } from "../../heart/tool-approval"
 import { houseCareToolDefinitions, houseDigestToolDefinition, houseSweepToolDefinition } from "../../repertoire/tools-house-care"
 import { authorizeRootHostToolInvocation, rootHostToolDefinition } from "../../repertoire/tools-sanctuary-host"
 import { unraidToolDefinitions, withCardCode } from "../../repertoire/tools-unraid"
@@ -23,8 +24,51 @@ describe("Sanctuary tool cards", () => {
   })
 
   it("quotes the Telegram approval question word for word in each confirm line", () => {
-    expect(named("sanctuary_resume_download_queue").ax!.confirm).toBe(formatTelegramApprovalPrompt("sanctuary_resume_download_queue", {}))
-    expect(named("unraid_restart_container").ax!.confirm).toBe(formatTelegramApprovalPrompt("unraid_restart_container", { container: "<container>" }))
+    expect(named("sanctuary_resume_download_queue").ax!.confirm).toBe(formatTelegramApprovalPrompt("sanctuary_resume_download_queue", {}, named("sanctuary_resume_download_queue").ax.confirm))
+    expect(named("unraid_restart_container").ax!.confirm).toBe("Restart <container>?")
+    expect(formatTelegramApprovalPrompt("unraid_restart_container", { container: "calibre-web" }, named("unraid_restart_container").ax.confirm)).toBe("Restart calibre-web?")
+  })
+
+  it("accepts an approved restart only when the container was seen to come back healthy", () => {
+    expect(() => named("unraid_restart_container").verifyApproved!('{"ok":true,"data":{"container":{"id":"abc","name":"calibre-web"},"beforeState":"running","afterState":"running","observedRestart":true,"degraded":false}}')).not.toThrow()
+  })
+
+  it.each([
+    ['{"ok":false,"error":{"code":"ambiguous","message":"restart outcome is ambiguous","degraded":true}}', "restart outcome is ambiguous"],
+    ['{"ok":false,"error":{"message":"' + "x".repeat(300) + '"}}', "x".repeat(240)],
+    ['{"ok":false,"error":"failed"}', "approved restart failed"],
+    ['{"ok":false,"error":{}}', "approved restart failed"],
+    ["not-json", "approved restart returned an invalid result"],
+    ["null", "approved restart returned an invalid result"],
+    ["true", "approved restart returned an invalid result"],
+    ["[]", "approved restart returned an invalid result"],
+    ['{"data":{}}', "approved restart returned an invalid result"],
+    ['{"ok":true}', "approved restart returned an invalid result"],
+    ['{"ok":true,"data":null}', "approved restart returned an invalid result"],
+    ['{"ok":true,"data":true}', "approved restart returned an invalid result"],
+    ['{"ok":true,"data":{}}', "approved restart returned an invalid result"],
+    ['{"ok":true,"data":{"container":true}}', "approved restart returned an invalid result"],
+    ['{"ok":true,"data":{"container":{"name":"calibre-web"}}}', "approved restart returned an invalid result"],
+    ['{"ok":true,"data":{"container":{"id":"","name":"calibre-web"}}}', "approved restart returned an invalid result"],
+    ['{"ok":true,"data":{"container":{"id":"abc"}}}', "approved restart returned an invalid result"],
+    ['{"ok":true,"data":{"container":{"id":"abc","name":""}}}', "approved restart returned an invalid result"],
+    ['{"ok":true,"data":{"container":{"id":"abc","name":"calibre-web"}}}', "approved restart returned an invalid result"],
+    ['{"ok":true,"data":{"container":{"id":"abc","name":"calibre-web"},"beforeState":"running"}}', "approved restart returned an invalid result"],
+    ['{"ok":true,"data":{"container":{"id":"abc","name":"calibre-web"},"beforeState":"running","afterState":"running","observedRestart":false,"degraded":false}}', "approved restart returned an invalid result"],
+    ['{"ok":true,"data":{"container":{"id":"abc","name":"calibre-web"},"beforeState":"running","afterState":"running","observedRestart":true,"degraded":true}}', "approved restart returned an invalid result"],
+  ])("turns failed and structurally invalid approved restarts into failed approvals", (result, message) => {
+    expect(() => named("unraid_restart_container").verifyApproved!(result))
+      .toThrow(expect.objectContaining({ name: ApprovalExecutionFailedError.name, message }))
+  })
+
+  it("accepts an approved download resume only when the queue was read again and is running", () => {
+    const verify = named("sanctuary_resume_download_queue").verifyApproved!
+    expect(() => verify('{"ok":true,"data":{"verified":true,"after":{"paused":false}}}')).not.toThrow()
+    for (const unverified of [
+      '{"ok":false,"data":{"verified":true,"after":{"paused":false}}}', '{"ok":true,"data":null}', '{"ok":true,"data":{"verified":true,"after":null}}',
+      '{"ok":true,"data":{"verified":false,"after":{"paused":false}}}', '{"ok":true,"data":{"verified":true,"after":{"paused":true}}}',
+    ]) expect(() => verify(unverified)).toThrow("not independently verified")
+    for (const malformed of ["null", "invalid"]) expect(() => verify(malformed)).toThrow("invalid result")
   })
 
   it("tags a missing runtime with the tool-context-missing code", async () => {

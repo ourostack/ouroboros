@@ -1,0 +1,1 @@
+An approval question on Telegram now shows what you're approving for every tool that asks: the words from the call are filled into the tool's own question, and a question that can't be filled in shows the exact arguments. The shell tool's question used to show a placeholder where the command belongs.
