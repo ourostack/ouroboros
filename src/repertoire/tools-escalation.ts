@@ -56,7 +56,9 @@ export const reportFailureToolDefinition: ToolDefinition = {
     return JSON.stringify({ filed: true, reportId: result.id, shortId: result.shortId, duplicate: result.duplicate, recipients: result.recipients, next: "If you fix this yourself later, close it with failure_reports so nobody chases it." })
   },
   riskProfile: { mutates: "none", risk: "low", reason: "files a de-duplicated failure report, which must stay possible during a correction hold and in habits" },
-  ax: { id: "tool:report_failure", group: "turn-escalation", when: "Pick this when a tool you need is missing or keeps failing in a way you can't get around, to hand it to the engineers who fix you.", effect: "write", errors: [
+  // Eager: it is the door for "no tool of mine does this", so an agent can't be expected to search for it. Held back, its
+  // description (file before you settle) stayed unseen, and the Butler twice told someone no and filed nothing.
+  ax: { id: "tool:report_failure", eager: true, group: "turn-escalation", when: "Pick this when a tool you need is missing or keeps failing in a way you can't get around, to hand it to the engineers who fix you.", effect: "write", errors: [
     { code: "no-agent-runtime", means: "This turn runs without an agent home, so there is nowhere to file from.", fix: "Tell the person plainly what failed; the report can be filed from a normal chat later." },
     { code: "report-not-filed", means: "The report was refused, usually because ari_words, tried or error is missing; the message gives the reason.", fix: "Fill in all three fields and call report_failure again." },
   ] },

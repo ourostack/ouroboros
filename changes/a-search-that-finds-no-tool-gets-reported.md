@@ -1,1 +1,2 @@
 - An agent that looks for a tool, finds none that helps and says it can't do the job is now asked once to report the missing tool, even when it calls that answer finished. Before, only an answer marked blocked was asked, so some gaps never reached anyone who could fill them.
+- `report_failure` is always on an agent's tool list. It used to wait behind `find_tools`, so an agent with no tool for a job had to think of searching for the way to say so.
