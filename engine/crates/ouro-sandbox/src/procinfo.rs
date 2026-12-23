@@ -73,6 +73,31 @@ pub fn is_alive(pid: u32) -> bool {
     inspect(pid).is_some_and(|p| !p.zombie)
 }
 
+/// When this machine last started; `None` when this system can't say.
+pub fn booted_at() -> Option<std::time::SystemTime> {
+    #[cfg(target_os = "linux")]
+    let said = std::fs::read_to_string("/proc/stat").ok()?;
+    #[cfg(not(target_os = "linux"))]
+    let said = {
+        let asked = std::process::Command::new("/usr/sbin/sysctl")
+            .args(["-n", "kern.boottime"])
+            .output()
+            .ok()?;
+        String::from_utf8_lossy(&asked.stdout).into_owned()
+    };
+    parse_boot(&said).map(|s| std::time::UNIX_EPOCH + std::time::Duration::from_secs(s))
+}
+
+/// The boot second in `/proc/stat` (`btime 1798044900`) or in `sysctl kern.boottime`
+/// (`{ sec = 1798044900, usec = 628234 } Wed ...`).
+fn parse_boot(said: &str) -> Option<u64> {
+    let mut words = said
+        .split([' ', '\n', ','])
+        .filter(|w| !matches!(*w, "" | "="));
+    words.find(|w| matches!(*w, "btime" | "sec"))?;
+    words.next()?.parse().ok()
+}
+
 /// Whether process `pid` holds a POSIX lock on `byte` of `file`; `None` when this system can't say.
 /// Asking takes no lock, but on macOS it opens and closes `file`, which drops any lock this process
 /// itself holds on it.
@@ -151,6 +176,17 @@ pub fn kill_group(pid: u32) {
 #[cfg(test)]
 mod tests {
     use super::locks_byte;
+
+    #[test]
+    fn the_boot_time_is_read_on_each_system() {
+        let mac = "{ sec = 1798044900, usec = 628234 } Wed Dec 23 08:55:00 2026\n";
+        assert_eq!(parse_boot(mac), Some(1_798_044_900));
+        let linux = "cpu 1 2 3\nctxt 99\nbtime 1798044900\nprocesses 7\n";
+        assert_eq!(parse_boot(linux), Some(1_798_044_900));
+        assert_eq!(parse_boot(""), None);
+        #[cfg(unix)]
+        assert!(booted_at().unwrap() < std::time::SystemTime::now());
+    }
 
     #[test]
     fn a_proc_locks_line_counts_only_for_its_own_process_file_and_bytes() {

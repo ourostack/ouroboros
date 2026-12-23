@@ -416,6 +416,40 @@ fn a_vanished_job_is_started_again_then_reported_crashed() {
     );
 }
 
+/// A shutdown signals every process, and the job's shell may still write its command's end down.
+#[test]
+fn a_job_the_machines_restart_ended_is_started_again_and_any_other_end_is_told() {
+    let w = world();
+    let ended = |command: &str, before_boot: bool| {
+        let id = w.monitor(command, json!({"wake_on": "exit"}))?;
+        assert!(wait_for(|| w.job(&id).status == JobStatus::Exited));
+        let job_id = w.record(&id).job_id;
+        if before_boot {
+            let exit = w.root.join("state/jobs").join(job_id).join("exit");
+            let exit = std::fs::File::options().write(true).open(exit).unwrap();
+            exit.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1))
+                .unwrap();
+        }
+        Some(id)
+    };
+    let Some(shut_down) = ended("kill -TERM $$", true) else {
+        return;
+    };
+    let finished = ended("exit 3", true).unwrap();
+    let signalled = ended("kill -TERM $$", false).unwrap();
+    assert_eq!(w.job(&shut_down).exit_code, Some(143));
+    let first_job = w.record(&shut_down).job_id;
+
+    let mut fired = w.scheduler.tick().monitors_fired;
+    fired.sort();
+    let mut told = [finished, signalled];
+    told.sort();
+    assert_eq!(fired, told);
+    let monitor = w.record(&shut_down);
+    assert_eq!(monitor.relaunches, 1);
+    assert_ne!(monitor.job_id, first_job);
+}
+
 #[test]
 fn a_monitor_whose_task_or_record_is_gone_is_retired_or_reported() {
     let w = world();

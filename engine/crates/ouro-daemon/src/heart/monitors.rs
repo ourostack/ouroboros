@@ -188,7 +188,7 @@ fn step(
 }
 
 /// Reads the job's new output, and notes how it ended once it has: stopping it at its expiry,
-/// and starting it again when its process vanished. Says whether its output has been read to
+/// and starting it again when its process vanished or a restart of the machine ended it. Says whether its output has been read to
 /// the end. A job whose status can't be read now is read again next scan.
 fn follow_job(
     daemon: &Daemon,
@@ -229,15 +229,16 @@ fn follow_job(
             exit_code,
         })
     };
+    let restarted = job.as_ref().is_some_and(|j| jobs.ended_by_restart(j));
     match job.as_ref().map(|j| (j.status, j.exit_code)) {
         Some((JobStatus::Running, _)) if now_ms >= monitor.expires_at_ms => {
             let _ = jobs.kill(&monitor.job_id);
             monitor.ended = end("expired", None);
         }
         Some((JobStatus::Running, _)) => {}
-        Some((JobStatus::Exited, code)) => monitor.ended = end("exited", code),
+        Some((JobStatus::Exited, code)) if !restarted => monitor.ended = end("exited", code),
         Some((JobStatus::Killed, _)) => monitor.ended = end("stopped", None),
-        Some((JobStatus::Dead, _)) | None => {
+        Some((JobStatus::Exited | JobStatus::Dead, _)) | None => {
             let relaunched = (monitor.relaunches < MAX_RELAUNCHES
                 && now_ms < monitor.expires_at_ms)
                 .then(|| relaunch(daemon, monitor, task))

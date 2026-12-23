@@ -1,0 +1,1 @@
+A background watch now survives its machine restarting even when the shutdown let the watched command's end be written down. Before, some watches ended for good at a restart as if their command had finished. A command that ends by itself, or that a signal ends without a restart, still wakes the agent as before.
