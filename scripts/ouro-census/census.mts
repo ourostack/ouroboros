@@ -16,7 +16,7 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, normalize, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { checkBaseline, checkBooklet, checkSources, checkWalkers, type WalkerSource } from "./baseline.mts";
+import { checkBaseline, checkBooklet, checkSources, checkWalkers, droppedApprovals, type ApprovalProof, type DroppedApprovals, type WalkerSource } from "./baseline.mts";
 import { BOOKLET_FIELDS, BOOKLET_WORDS, bookletTexts, bookletWordsIn, checkCard, checkDeclaredBy } from "./cards.mts";
 import { buildProductReport, renderText } from "./report.mts";
 import type { BookletAllow, CensusReport, Door, GroupCard, ProductWalker, ProductWalkerReport, WalkResult } from "./types.mts";
@@ -148,12 +148,12 @@ function inProgressWalker(stderr: string): string | null {
 }
 
 /** Start the isolated child, wait for its one JSON line, and return it. Throws CensusFailure for anything else. */
-export async function runWalkers(options: { config: string; root: string; timeoutMs?: number; childScript?: string }): Promise<WalkResult> {
+export async function runWalkers(options: { config: string; root: string; dropped?: readonly DroppedApprovals[]; timeoutMs?: number; childScript?: string }): Promise<WalkResult & { approvalDrops?: ApprovalProof[] }> {
   await readConfig(options.config);
   const timeoutMs = options.timeoutMs ?? TIMEOUT_MS;
   const home = await mkdtemp(join(tmpdir(), "ax-census-home-"));
   try {
-    const child = spawn(process.execPath, ["--import", pathToFileURL(GUARD).href, options.childScript ?? CHILD, resolve(options.config)], {
+    const child = spawn(process.execPath, ["--import", pathToFileURL(GUARD).href, options.childScript ?? CHILD, resolve(options.config), JSON.stringify(options.dropped ?? [])], {
       cwd: options.root,
       env: { PATH: process.env.PATH ?? "", HOME: home, TMPDIR: home },
       stdio: ["ignore", "pipe", "pipe"],
@@ -198,7 +198,7 @@ export async function runWalkers(options: { config: string; root: string; timeou
     if (lines.length !== 1) {
       throw new CensusFailure(`ax-census: the walkers printed ${lines.length} lines, not one JSON line; their stderr ends:\n${tail(stderr)}`);
     }
-    let result: WalkResult;
+    let result: WalkResult & { approvalDrops?: ApprovalProof[] };
     try {
       result = JSON.parse(lines[0]!);
     } catch {
@@ -311,7 +311,7 @@ export async function run(options: { argv: readonly string[]; io: Io; root?: str
     const baseline = await readBaseline(flags.baseline);
     const baseBaseline = flags.baseBaseline === "none" ? null : await readBaseline(flags.baseBaseline);
     const baseConfig = flags.baseConfig === "absent" ? null : await readConfig(flags.baseConfig);
-    const { doors, errors, unwalked = [], excluded = [] } = await runWalkers({ config: flags.config, root, timeoutMs: options.timeoutMs, childScript: options.childScript });
+    const { doors, errors, unwalked = [], excluded = [], approvalDrops = [] } = await runWalkers({ config: flags.config, root, dropped: droppedApprovals(config.sources, baseConfig?.sources ?? null), timeoutMs: options.timeoutMs, childScript: options.childScript });
     if (doors.length === 0 && errors.length === 0) {
       throw new CensusFailure("ax-census: the walkers found no doors; a census that counts nothing is broken, not clean");
     }
@@ -331,7 +331,7 @@ export async function run(options: { argv: readonly string[]; io: Io; root?: str
     const problems = [
       ...errors,
       ...checkBaseline({ gaps, baseline, base: { baseline: baseBaseline, hasConfig: baseConfig !== null, ...(baseConfig ? { kinds: [...kindsOf(baseConfig), ...seedless(baseConfig)] } : {}) }, kinds, ...(seed ? { seed } : {}) }),
-      ...checkSources(config.sources, baseConfig?.sources ?? null),
+      ...checkSources(config.sources, baseConfig?.sources ?? null, approvalDrops),
       ...checkWalkers(config.walkers, baseConfig?.walkers ?? null),
       ...checkBooklet(config.booklet, baseConfig?.booklet, used),
     ];

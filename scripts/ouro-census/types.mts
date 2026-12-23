@@ -124,6 +124,14 @@ export interface WalkResult {
   unwalked?: Gap[];
   /** Code left out under one of the closed exclusion categories, each with the census's own proof (design section 6). */
   excluded?: { hit: string; category: string }[];
+  /** tool-schemas: for each dropped approvals resolver, why the census can't prove it names no tool; null when it can. */
+  approvalDrops?: ApprovalDrop[];
+}
+
+/** One approvals resolver a branch's config dropped, and why its code doesn't prove it names no tool (null: it does). */
+export interface ApprovalDrop {
+  spec: string;
+  reason: string | null;
 }
 
 /** Where a walker reads from, as one source in `ax/census.config.json` names it. */
@@ -153,6 +161,8 @@ export interface WalkerOptions {
   passthrough?: string[];
   /** tool-schemas: functions that decide approval apart from a tool's policy, as `<file>#<function>`. */
   approvals?: string[];
+  /** tool-schemas: approvals the base branch's config has and this branch's dropped; set by the census, not a config. */
+  droppedApprovals?: string[];
   /**
    * argv-entries, tool-schemas: folders under `source` that hold another product's code vendored here (a copy of the
    * Ouro AX kit, say), whose doors that product's own census counts. Each is left out and reported as excluded.
