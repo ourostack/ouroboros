@@ -598,6 +598,7 @@ impl TurnMailbox {
         }
     }
 
+    #[cfg(windows)]
     fn cancel_token(&self) -> &CancelToken {
         match self {
             Self::Own { cancel, .. } | Self::Caller(cancel) => cancel,
@@ -5858,7 +5859,9 @@ impl Daemon {
         }
         // Before the answer is used up: the tool it allows runs only when the turn can go on. A
         // turn its caller already stopped only records the answer, and asks no model.
-        if !mailbox.cancel_token().is_cancelled() && !self.wait_for_model(req.lane, model) {
+        let already_stopped =
+            matches!(&mailbox, TurnMailbox::Caller(token) if token.is_cancelled());
+        if !already_stopped && !self.wait_for_model(req.lane, model) {
             return early_err(DaemonError::ControlApi(
                 "the daemon is stopping; the approval still waits for an answer".into(),
             ));
