@@ -5,4 +5,5 @@ mod e2e;
 mod inbound;
 mod jwt;
 mod outbound;
+mod strangers;
 mod teams_delight;

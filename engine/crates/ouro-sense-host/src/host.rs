@@ -910,16 +910,11 @@ impl Host {
         ) else {
             return Ok(Relayed::NoRunningTurn);
         };
-        let Ok(mut bound) = identity::bind_in_tenant(
-            binding,
-            self.inner.friends.as_ref(),
-            &transport,
-            &person.sender_external_id,
-            tenant_of(&person),
-        ) else {
+        let vouched = || self.sense_vouches(sense_id, &person);
+        let friends = self.inner.friends.as_ref();
+        let Ok(bound) = identity::bind_inbound(binding, friends, &person, vouched) else {
             return Ok(Relayed::NoRunningTurn);
         };
-        identity::cap_unlisted_peer(sense_id, &mut bound, &person.transport_meta);
         // A running turn has the person's trust, so only a sender trusted as much speaks into it.
         let mode = if trust < bound.effective {
             steer::QUEUE_MODE
@@ -934,6 +929,9 @@ impl Host {
             "participants",
             "chat_name",
             "peer",
+            "admitted",
+            "conversation_type",
+            "member_id",
         ] {
             if let Some(v) = person.transport_meta.get(field) {
                 transport_meta[field] = v.clone();
@@ -1709,17 +1707,15 @@ impl Host {
             return false;
         };
         let p = &job.params;
-        let Ok(sender) = identity::bind_in_tenant(
-            binding,
-            self.inner.friends.as_ref(),
-            &p.transport,
-            &p.sender_external_id,
-            tenant_of(p),
-        ) else {
+        let vouched = || self.sense_vouches(&job.sense_id, p);
+        let friends = self.inner.friends.as_ref();
+        let Ok(mut sender) = identity::bind_inbound(binding, friends, p, vouched) else {
             return self.inner.store.complete_turn(&job.key).is_ok();
         };
-        let mut sender = sender;
-        identity::cap_unlisted_peer(&job.sense_id, &mut sender, &p.transport_meta);
+        // A message another of the agent's sessions left for this chat is the agent's own words.
+        if sender.friend_trust == Trust::Stranger && !job.is_handed() {
+            return self.hold_stranger(job, ck);
+        }
         let mut ctx = Ctx {
             link: &link,
             job,
@@ -1740,6 +1736,61 @@ impl Host {
         (self.run_job(&mut ctx) && store.complete_turn(&job.key).is_ok())
             || (job.sense_id == "voice"
                 && matches!(store.turn_attempt(&job.key), Ok(Some(t)) if t.status == TurnStatus::Completed))
+    }
+
+    /// Asks a sense that can check its senders whether it knows this one. No answer is a no.
+    fn sense_vouches(&self, sense_id: &str, p: &InboundParams) -> bool {
+        let args =
+            json!({"conversation_id": p.conversation_id, "transport_meta": p.transport_meta});
+        self.offers(sense_id, ActionName::PersonVouch)
+            && self
+                .request_action(sense_id, ActionName::PersonVouch, args)
+                .ok()
+                .and_then(|id| self.wait_action_result(&id, SEND_TIMEOUT))
+                .and_then(|answer| answer.result)
+                .is_some_and(|said| said["known"] == true)
+    }
+
+    /// Settles a stranger's message without a turn: no model, media, control or approval sees
+    /// it. It stays in the journal, and the agent's own turns are told who wrote and where.
+    fn hold_stranger(&self, job: &Job, ck: &str) -> bool {
+        let p = &job.params;
+        let screened = p.transport_meta["screened_sender"].as_str();
+        let who = screened.unwrap_or(&p.sender_external_id);
+        let let_in = match screened {
+            Some(_) => "screening them in lets their mail through",
+            None => "a friend record of acquaintance or above lets them in",
+        };
+        let note = json!({
+            "session": session_of(ck, p),
+            "reason": format!(
+                "a stranger, {who}, wrote, and strangers don't start a turn. peek_session shows \
+                 what they said; {let_in}."
+            ),
+        });
+        if let Err(e) = self.inner.store.hold_stranger(&job.key, &note, self.now()) {
+            self.alert("stranger_not_recorded", &job.key, &e.to_string());
+            return false;
+        }
+        self.emit(
+            "stranger_held",
+            Level::Info,
+            &[
+                ("sense_id", json!(job.sense_id)),
+                ("transport", json!(p.transport)),
+            ],
+        );
+        // Nobody will speak on this call, so the line is not left open.
+        if self.offers(&job.sense_id, ActionName::VoiceEndCall) {
+            let args = json!({"call_id": p.conversation_id, "reason": "unknown caller"});
+            let ended = self
+                .request_action(&job.sense_id, ActionName::VoiceEndCall, args)
+                .and_then(|id| self.decide_action(&id, Decision::Granted));
+            if let Err(e) = ended {
+                self.alert("stranger_call_not_ended", &job.key, &e.to_string());
+            }
+        }
+        self.inner.store.complete_turn(&job.key).is_ok()
     }
 
     /// Returns whether the turn is finished (false leaves it incomplete for replay).
@@ -4934,6 +4985,10 @@ impl Host {
                 need: CONTROL_MIN_TRUST,
             });
         }
+        self.decide_action(request_id, decision)
+    }
+
+    fn decide_action(&self, request_id: &str, decision: Decision) -> Result<(), ActionError> {
         let (sense_id, digest) = {
             let actions = lock(&self.inner.actions);
             let e = actions
@@ -5357,7 +5412,7 @@ fn carry_on_note(a: &Approved, disposition: Option<ResumedDisposition>) -> Strin
 }
 
 /// The tenant a plugin reported in `transport_meta`; evidence only, used to narrow identity matches.
-fn tenant_of(p: &InboundParams) -> Option<&str> {
+pub(crate) fn tenant_of(p: &InboundParams) -> Option<&str> {
     p.transport_meta
         .get("tenant_id")
         .or_else(|| p.transport_meta.get("tenantId"))

@@ -159,6 +159,7 @@ Key runtime guarantees:
 Every inbound turn and tool call is governed by a host-owned 4-tier trust lattice (`Family` > `Friend` > `Acquaintance` > `Stranger`):
 
 1. **Host-owned identity & transport ceilings (`ouro-sense-host`):** Sense plugins authenticate over `sense.sock` with per-sense tokens and can only emit frames for transports registered to them (`code::FORBIDDEN` on cross-transport spoofing). Effective trust is computed exclusively by the host as `min(friend_trust, transport_ceiling)`, with tenant-scoped AAD matching (`tenant_id`/`tenantId`) failing closed to `Stranger` on mismatch or omission. Untrusted `transport_meta` claims are ignored.
+   - **A stranger starts no turn.** Every channel is open: a sender whose friend record doesn't raise them above `Stranger` is journaled and noted for the agent's Family turns and `peek_session`, and no model, control phrase or approval sees the message. A sense closes a channel by saying who was let in: `transport_meta.admitted: true` on a message, or `person.vouch`, which the host asks only about someone who would otherwise stay a stranger. That makes them an `Acquaintance`, never more, and never anyone whose record is `admissionState: revoked`. `identity::bind_inbound` holds the rule.
 2. **Tool policy & defense-in-depth:**
 
 | Tool Category | Examples | `Family` | `Friend` | `Acquaintance` | `Stranger` |

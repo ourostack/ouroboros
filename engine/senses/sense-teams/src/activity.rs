@@ -126,7 +126,8 @@ pub struct Activity {
 }
 
 impl Activity {
-    /// Tenant of the conversation, from `channelData.tenant.id` or the conversation account.
+    /// Tenant of the conversation, not of the sender (a chat can hold people from other
+    /// organisations), from `channelData.tenant.id` or the conversation account.
     pub fn tenant_id(&self) -> Option<&str> {
         self.channel_data
             .as_ref()

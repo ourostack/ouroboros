@@ -371,6 +371,7 @@ pub fn run_idle_daemon(bundle: &Path, senses: usize) -> Result<(), String> {
         });
     }
     let friends = StaticFriends(vec![FriendRecord {
+        admission_state: None,
         kind: None,
         id: "friend-alex".into(),
         name: "Alex Synthetic".into(),

@@ -149,7 +149,7 @@ fn a_reply_to_their_own_message_says_so() {
 fn in_a_group_the_quoted_author_is_named_from_the_friend_directory() {
     let group = "iMessage;+;chat-group";
     let chat = Chat::open("ok");
-    // `stranger-ext` has no friend record; Dana does.
+    // `stranger-ext` has no friend record, so only Dana's messages start turns.
     chat.say(
         group,
         "stranger-ext",
@@ -163,7 +163,8 @@ fn in_a_group_the_quoted_author_is_named_from_the_friend_directory() {
         "[replying to someone else: \"who's bringing chips?\" (message in-1)]\nme"
     );
     chat.say(group, "dana-ext", "in-3", "and salsa", json!({}));
-    chat.reply(group, "stranger-ext", "in-4", "great", "in-3");
+    let quoting = json!({"admitted": true, "reply_to": {"message_id": "in-3"}});
+    chat.say(group, "guest-ext", "in-4", "great", quoting);
     assert_eq!(
         chat.last(),
         "[replying to dana: \"and salsa\" (message in-3)]\ngreat"

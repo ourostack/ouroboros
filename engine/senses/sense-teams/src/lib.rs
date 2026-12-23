@@ -35,8 +35,16 @@
 //!   latest nonces sent with `X-Ouro-Probe` on a `GET` of the webhook, so the daemon can prove its
 //!   public address reaches this sense before it points the bot there.
 //!
+//! * **Who is let in.** With `--allowed-tenant` set, Teams is a closed channel: someone the agent
+//!   has no record of is an acquaintance once this sense vouches for them (`person.vouch`),
+//!   which it does for a one-on-one chat in an allowed tenant, and in a group chat or channel
+//!   for a sender Teams says is a member from an allowed tenant. Anyone else, and everyone when
+//!   no tenant is set, is a stranger, whose messages start no turn.
+//!
 //! # Limitations
 //!
+//! * What Teams reports as a guest's or an outside member's `tenantId` is not documented, so
+//!   guests are told apart by `userRole` as well; neither has been seen on live traffic.
 //! * A conversation's `serviceUrl` is learned from verified inbound activities. The references
 //!   persist atomically to `--conversations-file`, or by default to
 //!   `<state>/senses/teams/conversations.json`, `<state>` being `--state-dir` or the bundle
@@ -109,7 +117,7 @@ pub fn capabilities() -> Capabilities {
         media_upload: false,
         voice_realtime: false,
         composed_ui: true,
-        actions: vec![],
+        actions: vec![ouro_sense_sdk::ActionName::PersonVouch.as_str().into()],
     }
 }
 
@@ -250,13 +258,16 @@ impl TeamsSense {
             Arc::clone(&send_health),
         ));
         let shutdown = Arc::new(ShutdownSignal::default());
-        let handler = Arc::new(TeamsHandler::new(
-            Arc::clone(&hub),
-            api,
-            cfg.outbound.clone(),
-            Arc::clone(&telemetry),
-            Arc::clone(&shutdown),
-        ));
+        let handler = Arc::new(
+            TeamsHandler::new(
+                Arc::clone(&hub),
+                api,
+                cfg.outbound.clone(),
+                Arc::clone(&telemetry),
+                Arc::clone(&shutdown),
+            )
+            .with_allowed_tenants(cfg.allowed_tenants.clone()),
+        );
         let client = Arc::new(SenseClient::start(
             ClientConfig::new(SENSE_ID, sense_token, capabilities()),
             host,

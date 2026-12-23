@@ -137,6 +137,7 @@ pub fn build_inbound(
     let mut meta = json!({
         "message_id": activity_key(act),
         "bot_mentioned": act.bot_mentioned(),
+        "member_id": act.from.id,
     });
     if let Some(t) = &act.conversation.conversation_type {
         meta["conversation_type"] = Value::from(t.clone());

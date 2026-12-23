@@ -264,6 +264,9 @@ pub fn handle_media_stream_frame(
             let placed = (rec.direction == CallDirection::Outbound)
                 .then(|| handler.dialer().answered(&rec.call_id))
                 .flatten();
+            if placed.is_some() {
+                handler.mark_placed(&rec.call_id);
+            }
             if let Some(c) = client {
                 handler.deliver(
                     c,
