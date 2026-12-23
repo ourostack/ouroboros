@@ -327,6 +327,18 @@ function isExistingMcpServerFailure(error: unknown): boolean {
     || /already exists in .+ config/i.test(commandFailureText(error))
 }
 
+/** The other name Claude Code already has a server for this agent under. Each name starts its own process in every session. */
+function otherClaudeServerName(configPath: string, agent: string): string | undefined {
+  let servers: Record<string, { args?: string[] }>
+  try {
+    servers = JSON.parse(fs.readFileSync(configPath, "utf-8")).mcpServers
+  } catch {
+    return undefined // no config yet, or one `claude mcp add` will report on itself
+  }
+  return Object.entries(servers ?? {}).find(([name, { args = [] }]) =>
+    name !== `ouro-${agent}` && args.includes("mcp-serve") && args[args.indexOf("--agent") + 1] === agent)?.[0]
+}
+
 function registerMcpServer(addCommand: string, removeCommand: string): "registered" | "replaced" {
   try {
     execSync(addCommand, { stdio: "pipe" })
@@ -8907,7 +8919,8 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
       // 1. Register MCP server with Claude Code
       const mcpAddCmd = `${claudeCmd} mcp add ouro-${setupAgent} -s user -- ${mcpServeCommand}`
       const mcpRemoveCmd = `${claudeCmd} mcp remove -s user ouro-${setupAgent}`
-      const mcpRegistration = registerMcpServer(mcpAddCmd, mcpRemoveCmd)
+      const otherName = otherClaudeServerName(`${claudeConfigDir}.json`, setupAgent)
+      const mcpRegistration = otherName ? `already registered as ${otherName}, left as it is` : registerMcpServer(mcpAddCmd, mcpRemoveCmd)
 
       // 2. Write hooks config
       const settingsPath = path.join(claudeConfigDir, "settings.json")

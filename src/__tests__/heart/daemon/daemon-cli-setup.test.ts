@@ -141,6 +141,28 @@ describe("ouro setup command", () => {
       expect(calls.some((c: string) => c.includes("claude") && c.includes("mcp") && c.includes("add"))).toBe(true)
     })
 
+    it.each([
+      ["leaves the agent's server alone when it has another name", { slugger: { args: ["mcp-serve", "--agent", "slugger", "--friend", "f-1"] } }, false],
+      ["adds a server when only other agents and tools have one", { aria: { args: ["mcp-serve", "--agent", "aria"] }, web: { url: "https://example.com" } }, true],
+      ["replaces a server that already has the name it would use", { "ouro-slugger": { args: ["mcp-serve", "--agent", "slugger"] } }, true],
+      ["adds a server when there are none", undefined, true],
+    ])("claude-code setup %s", async (_what, mcpServers, adds) => {
+      mockReadFileSync.mockImplementation((file: string) => {
+        if (file === `${os.homedir()}/.claude.json`) return JSON.stringify({ mcpServers })
+        throw new Error(`no ${file}`)
+      })
+      const { runOuroCli, createDefaultOuroCliDeps } = await import("../../../heart/daemon/daemon-cli")
+      const deps = createDefaultOuroCliDeps()
+      deps.writeStdout = vi.fn()
+
+      const result = await runOuroCli(["setup", "--tool", "claude-code", "--agent", "slugger"], deps)
+      mockReadFileSync.mockReset()
+
+      const added = mockExecSync.mock.calls.some((c: any[]) => c[0].includes("claude mcp add ouro-slugger"))
+      expect(added).toBe(adds)
+      expect(result).toContain(adds ? "MCP server registered" : "MCP server already registered as slugger, left as it is")
+    })
+
     it("claude-code setup replaces an existing MCP server registration", async () => {
       const existingError = new Error("Command failed: claude mcp add ouro-test-agent")
       Object.assign(existingError, { stderr: Buffer.from("MCP server ouro-test-agent already exists in user config") })
