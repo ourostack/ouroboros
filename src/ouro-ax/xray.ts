@@ -208,7 +208,14 @@ const jsonValue = (s: string): unknown => {
   return p.ok ? p.value : undefined;
 };
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
-const hasStack = (s: string) => /^\s+at (?:async )?(?:\S+ \()?(?:file:\/\/|node:|\/|[A-Za-z]:\\)\S*:\d+:\d+\)?$/m.test(s);
+const FRAME = /^\s+at (?:async )?(?:\S+ \()?(?:file:\/\/|node:|\/|[A-Za-z]:\\)\S*:\d+:\d+\)?$/;
+const hasStack = (s: string) => s.split("\n").some((l) => FRAME.test(l));
+/** A stack trace from its error line on, without the source excerpt Node prints above it. */
+const traceOf = (s: string) => {
+  const all = s.split("\n");
+  const error = all.slice(0, all.findIndex((l) => FRAME.test(l))).findLastIndex((l) => /^\S*(?:Error|Exception)\b/.test(l));
+  return all.slice(Math.max(error, 0)).map((l) => l.trim()).filter(Boolean).join(" | ");
+};
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /** Splits a usage line into words, keeping a placeholder with spaces (`<message id>`) in one word. */
@@ -1502,7 +1509,7 @@ async function checkCli(ctx: Context) {
 
   // Across every call.
   const traced = calls.filter((c) => hasStack(c.stdout) || hasStack(c.stderr));
-  if (traced.length) for (const c of traced) rec.add("cli.no-stack-trace", c.shown, "fail", clip(c.stderr.split("\n").slice(0, 3).join(" | ")));
+  if (traced.length) for (const c of traced) rec.add("cli.no-stack-trace", c.shown, "fail", clip(traceOf(`${c.stderr}\n${c.stdout}`), 600));
   else rec.add("cli.no-stack-trace", `all ${calls.length} calls`, "pass");
   if (documented) {
     const known = documented;
