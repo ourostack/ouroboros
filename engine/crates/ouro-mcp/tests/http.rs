@@ -127,6 +127,82 @@ fn a_reply_stream_that_ends_without_its_answer_fails_the_call() {
     );
 }
 
+/// `Content-Length` ends the stream with its last byte, as fast as a server can.
+fn at_once(events: &str) -> Response {
+    Response::sse(&[events]).header("Content-Length", &events.len().to_string())
+}
+
+#[test]
+fn a_reply_stream_that_ends_right_after_its_answer_delivers_it() {
+    let script = Script::start(|req| {
+        let body = req.json();
+        let answer = match body["method"].as_str() {
+            Some("initialize") => init_result(&body["id"]),
+            Some("tools/call") => json!({"jsonrpc":"2.0","id":body["id"],"result":{"content":[]}}),
+            _ => return Response::empty(202),
+        };
+        at_once(&format!("data: {answer}\n\n"))
+    });
+    let client = connect(&script.url("/mcp"), quiet()).unwrap();
+    for _ in 0..50 {
+        client.call_tool("build", json!({})).unwrap();
+    }
+}
+
+#[test]
+fn a_reply_stream_that_ends_early_is_asked_for_the_rest_or_fails_the_call() {
+    let script = Script::start(|req| {
+        let body = req.json();
+        match body["method"].as_str() {
+            Some("initialize") => Response::json(200, &init_result(&body["id"])),
+            Some("tools/call") => {
+                let from = &body["params"]["name"];
+                at_once(&format!(
+                    "id: {}-{}\nretry: 10\ndata:\n\n",
+                    from.as_str().unwrap(),
+                    body["id"]
+                ))
+            }
+            None if req.method == "GET" => {
+                match req.header("last-event-id").unwrap().split_once('-') {
+                    Some(("resumed", id)) => at_once(&format!(
+                        "data: {}\n\n",
+                        json!({"jsonrpc":"2.0","id":id.parse::<u64>().unwrap(),"result":{"content":[]}})
+                    )),
+                    _ => Response::empty(405),
+                }
+            }
+            _ => Response::empty(202),
+        }
+    });
+    let client = connect(&script.url("/mcp"), quiet()).unwrap();
+    client.call_tool("resumed", json!({})).unwrap();
+    let error = client.call_tool("gone", json!({})).unwrap_err();
+    assert!(matches!(&error, McpError::Transport(_)), "{error}");
+}
+
+#[test]
+fn a_reply_that_stays_silent_times_out_and_is_not_a_lost_server() {
+    let script = Script::start(|req| {
+        let body = req.json();
+        match body["method"].as_str() {
+            Some("initialize") => Response::json(200, &init_result(&body["id"])),
+            Some("tools/call") => {
+                std::thread::sleep(Duration::from_secs(2));
+                Response::empty(202)
+            }
+            _ => Response::empty(202),
+        }
+    });
+    let options = HttpTransportOptions {
+        read_timeout: Duration::from_millis(300),
+        ..quiet()
+    };
+    let client = connect(&script.url("/mcp"), options).unwrap();
+    let error = client.call_tool("build", json!({})).unwrap_err();
+    assert!(matches!(&error, McpError::Timeout { .. }), "{error}");
+}
+
 #[test]
 fn expired_discovery_cannot_request_another_page() {
     let script = Script::start(|req| {
