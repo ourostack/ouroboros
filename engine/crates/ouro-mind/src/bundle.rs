@@ -134,6 +134,9 @@ pub struct AgentConfig {
     pub desks: BTreeMap<String, Value>,
     /// How long a turn nobody waits on may stand still (`scheduler` in `agent.json`).
     pub scheduler: SchedulerSettings,
+    /// Whether the daemon installs a newer `v2-*` release by itself at a lull: on unless
+    /// `"autoUpdate": false`. Any other value turns it off, with a warning.
+    pub auto_update: bool,
 }
 
 impl AgentConfig {
@@ -215,6 +218,23 @@ fn non_blank(v: Option<&Value>) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
+}
+
+fn parse_auto_update(obj: &Map<String, Value>, diags: &mut Vec<Diagnostic>) -> bool {
+    match obj.get("autoUpdate") {
+        None => true,
+        Some(Value::Bool(on)) => *on,
+        Some(_) => {
+            diags.push(Diagnostic::new(
+                Severity::Warning,
+                codes::AUTO_UPDATE_INVALID,
+                "`autoUpdate` in agent.json is not true or false, so this agent's install updates only by hand",
+                RepairActor::AgentRunnable,
+                "Set `autoUpdate` in agent.json to true or false, or remove it to update at a lull.",
+            ));
+            false
+        }
+    }
 }
 
 fn first_key<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a Value> {
@@ -430,6 +450,7 @@ const READ_KEYS: &[&str] = &[
     "vault",
     "desk",
     "desks",
+    "autoUpdate",
     "presence",
     "scheduler",
     "sync",
@@ -830,6 +851,7 @@ impl Bundle {
                 .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
                 .unwrap_or_default(),
             scheduler: parse_scheduler(&obj, &mut diagnostics),
+            auto_update: parse_auto_update(&obj, &mut diagnostics),
         };
         diagnostics.extend(agent_json_diagnostics(&obj, &name, &root));
         diagnostics.extend(unread_key_diagnostics(&obj));

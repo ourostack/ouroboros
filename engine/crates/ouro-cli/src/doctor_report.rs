@@ -26,6 +26,19 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: 
         }
         crate::doctor_fix::add_findings(&mut data, &[failed]);
     }
+    let installed = std::env::current_exe()
+        .ok()
+        .and_then(|exe| ouro_daemon::installation::Record::read(&exe))
+        .and_then(|record| record.tag);
+    let update = crate::auto_update::line(
+        daemon.bundle().agent.auto_update,
+        installed.as_deref(),
+        &crate::auto_update::read_state(),
+    );
+    if !update.ok {
+        data["ok"] = json!(false);
+    }
+    data["auto_update"] = update.to_json();
     let held = crate::live_client_for(daemon.bundle().root())
         .and_then(|(_, c)| c.status().ok())
         .map(|s| s["credentials_held"].clone());
@@ -385,7 +398,7 @@ pub(crate) struct Line {
 }
 
 impl Line {
-    fn green(area: &str, says: impl Into<String>) -> Self {
+    pub(crate) fn green(area: &str, says: impl Into<String>) -> Self {
         Self {
             area: area.into(),
             ok: true,
@@ -1398,6 +1411,17 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
             problem: build["fix"]
                 .as_str()
                 .map(ouro_daemon::senses::peers::steady),
+        });
+    }
+    let update = &data["auto_update"];
+    if update.is_object() {
+        out.push(Line {
+            area: "update".into(),
+            ok: update["ok"] != json!(false),
+            says: text(&update["says"]),
+            fix: update["fix"].as_str().map(str::to_string),
+            actor: update["actor"].as_str().map(str::to_string),
+            ..Line::default()
         });
     }
     out

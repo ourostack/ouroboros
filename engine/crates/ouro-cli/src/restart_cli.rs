@@ -25,7 +25,7 @@ const COMES_BACK: Duration = Duration::from_secs(60);
 const SENSE_ROUNDS: u32 = 10;
 
 /// When the daemon answering now started, or 0 with none.
-fn answering_since(bundle: &Path) -> u64 {
+pub(crate) fn answering_since(bundle: &Path) -> u64 {
     live_client_for(bundle).map_or(0, |(desc, _)| desc.started_at_ms)
 }
 
@@ -36,7 +36,7 @@ fn last_started(bundle: &Path) -> u64 {
 
 /// Whether a call failed because nothing listens there. A sandbox that keeps this process from
 /// the daemon fails it another way, and also hides whether the daemon's process is alive.
-fn nobody_there(error: &str) -> bool {
+pub(crate) fn nobody_there(error: &str) -> bool {
     // 401: the port now belongs to another agent's daemon.
     error.contains("Connection refused") || error.starts_with("HTTP 401")
 }

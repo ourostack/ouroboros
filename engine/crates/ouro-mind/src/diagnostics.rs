@@ -65,4 +65,5 @@ pub mod codes {
     pub const SCHEDULER_SETTINGS_INVALID: &str = "scheduler_settings_invalid";
     pub const AGENT_JSON_KEY_UNREAD: &str = "agent_json_key_unread";
     pub const LIMIT_UNOWNED: &str = "limit_unowned";
+    pub const AUTO_UPDATE_INVALID: &str = "auto_update_invalid";
 }

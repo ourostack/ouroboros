@@ -1,0 +1,1095 @@
+//! `ouro-v2 update --at-lull`: the launchd job a daemon starts once an hour while its agent's
+//! `autoUpdate` is on ([`ouro_daemon::heart::launchd::submit_update`]). It installs a newer
+//! `v2-*` release through the same [`updater::run_update`] as `ouro-v2 update`, and only at a
+//! lull: no turn running in any agent this install starts and nobody messaging them for
+//! [`QUIET_MS`], or, once the release has waited [`FALLBACK_MS`], the next moment with no turn
+//! running. Then it restarts each agent the old build ran, checks the new build answers and that
+//! every doctor line that was green still is, and puts the old binaries back when not.
+//!
+//! [`line`] is doctor's `update` line: what this install does, and red after a rollback.
+
+use crate::ax::{AxRef, OutcomeBuilder, OutcomeState};
+use crate::doctor_report::Line;
+use crate::{ExecResult, TOOL_NAME, failure, updater};
+use ouro_core::{Clock, SystemClock};
+use ouro_daemon::ControlClient;
+use ouro_daemon::heart::launchd;
+use ouro_daemon::installation::Record;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeSet;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+// 15 min: coordinating session for #2979 12-22, the issue's unnamed N, long enough for a
+// conversation to have paused and short enough for a lull most hours; guess, not measured.
+pub(crate) const QUIET_MS: u64 = 15 * 60 * 1000;
+// 24 h: Ari 12-22 in #2979 ("If none comes within 24h"), so a busy agent still updates daily;
+// documented in the issue.
+pub(crate) const FALLBACK_MS: u64 = 24 * 60 * 60 * 1000;
+// 1 min: coordinating session for #2979 12-22, fine next to the 15-minute window; guess, not
+// measured.
+const LOOK_EVERY: Duration = Duration::from_secs(60);
+// 60 looks: coordinating session for #2979 12-22, one hour, when the daemon starts the job
+// again; derived from the hourly start.
+const LOOKS: u32 = 60;
+// 12 min: coordinating session for #2979 12-22, the restart job's own 11-minute wait for a
+// daemon plus a minute for its senses; derived from restart_cli's COMES_BACK.
+const SETTLE_LOOKS: u32 = 72;
+// 10 s between checks of a restarted agent: coordinating session for #2979 12-22, so 72 of them
+// make the 12 minutes above; guess, not measured.
+const SETTLE_EVERY: Duration = Duration::from_secs(10);
+
+/// One agent this install starts.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Agent {
+    pub name: String,
+    pub root: PathBuf,
+    /// `autoUpdate` in its agent.json; off when the bundle can't be read.
+    pub auto_update: bool,
+}
+
+/// What an agent's daemon says now.
+pub(crate) enum Live {
+    /// No daemon runs: the next start runs whatever is installed.
+    Down,
+    /// Its `GET /v1/status`.
+    Up(Value),
+    /// One runs and could not be asked, so it may be busy.
+    Unsure(String),
+}
+
+/// What one run of the job did.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Done {
+    /// This agent's `autoUpdate` is off, which holds the binaries every agent here shares.
+    Held(String),
+    UpToDate,
+    /// The newest release is one that was put back; a newer one installs.
+    KnownBad(String),
+    /// No lull came while it looked; the daemon starts the job again within the hour.
+    Waiting(String),
+    /// Nothing was changed.
+    Failed(String),
+    Installed(String),
+    RolledBack {
+        tag: String,
+        why: String,
+    },
+    /// The old build was put back and could not be seen running.
+    Stuck {
+        tag: String,
+        from: String,
+        why: String,
+    },
+}
+
+/// The update that failed, for doctor.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Failure {
+    pub tag: String,
+    /// The build it was put back to.
+    pub from: String,
+    pub at_ms: u64,
+    pub why: String,
+    pub rolled_back: bool,
+    pub agents: Vec<String>,
+}
+
+/// What the job keeps between runs, in `~/.ouro-cli/auto-update.json`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct State {
+    /// The newer release waiting for a lull, and when it was first seen.
+    pub candidate: Option<String>,
+    pub seen_ms: u64,
+    pub failed: Option<Failure>,
+}
+
+/// The machine the job runs on; tests stand in a fake one.
+pub(crate) trait Host {
+    fn now_ms(&self) -> u64;
+    fn pause(&self, time: Duration);
+    /// Every agent whose LaunchAgent starts this install.
+    fn agents(&self) -> Vec<Agent>;
+    fn live(&self, agent: &Agent) -> Live;
+    /// The newest release, when it is newer than what is installed.
+    fn newer(&self) -> Result<Option<String>, String>;
+    /// The installed build: its release tag (or its commit) and its commit.
+    fn installed(&self) -> Option<(String, String)>;
+    /// Copies the installed binaries aside, for [`Host::put_back`].
+    fn keep(&self) -> Result<(), String>;
+    /// Installs `tag` with [`updater::run_update`].
+    fn install(&self, tag: &str) -> Result<(), String>;
+    fn put_back(&self) -> Result<(), String>;
+    /// Restarts `agent`'s daemon and senses, and returns once a new daemon answers.
+    fn restart(&self, agent: &Agent) -> Result<(), String>;
+    /// Whether `agent`'s daemon and its senses all run `commit`.
+    fn runs(&self, agent: &Agent, commit: &str) -> bool;
+    /// Doctor's lines for `agent`, by area and whether each is green, from the installed build.
+    fn lines(&self, agent: &Agent) -> Option<Vec<(String, bool)>>;
+    fn state(&self) -> State;
+    fn save(&self, state: &State);
+}
+
+/// How many turns `status` says are running, when it says.
+fn turns(status: &Value) -> Option<usize> {
+    status["active_turns"].as_array().map(Vec::len)
+}
+
+/// Whether every agent here is at a lull for a release first seen at `seen_ms`.
+fn at_lull(host: &dyn Host, agents: &[Agent], seen_ms: u64) -> Result<(), String> {
+    let now = host.now_ms();
+    let waited = now.saturating_sub(seen_ms) >= FALLBACK_MS;
+    for agent in agents {
+        let status = match host.live(agent) {
+            Live::Down => continue,
+            Live::Up(status) => status,
+            Live::Unsure(why) => return Err(format!("{} did not answer: {why}", agent.name)),
+        };
+        match turns(&status) {
+            Some(0) => {}
+            Some(n) => return Err(format!("{} is running {n} turn(s)", agent.name)),
+            None => return Err(format!("{} does not say what it runs", agent.name)),
+        }
+        if waited {
+            continue;
+        }
+        match status.get("last_inbound_ms").map(Value::as_u64) {
+            Some(None) => {}
+            Some(Some(at)) if now.saturating_sub(at) >= QUIET_MS => {}
+            Some(Some(at)) => {
+                let ago = now.saturating_sub(at) / 60_000;
+                return Err(format!("{} was messaged {ago} min ago", agent.name));
+            }
+            None => {
+                return Err(format!(
+                    "{} does not say when it was last messaged",
+                    agent.name
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The areas of `lines` that are green, each with no red line.
+fn green(lines: &[(String, bool)]) -> BTreeSet<String> {
+    let red: BTreeSet<&String> = lines.iter().filter(|(_, ok)| !ok).map(|(a, _)| a).collect();
+    lines
+        .iter()
+        .filter(|(area, _)| !red.contains(area))
+        .map(|(area, _)| area.clone())
+        .collect()
+}
+
+/// Restarts each of `agents` onto `commit`, once none runs a turn, and waits until it runs that
+/// build with every area of `before` still green. Answers why one did not.
+fn restart_onto(
+    host: &dyn Host,
+    agents: &[(Agent, BTreeSet<String>)],
+    commit: &str,
+) -> Result<(), String> {
+    for (agent, before) in agents {
+        let mut idle = false;
+        for _ in 0..LOOKS {
+            idle = match host.live(agent) {
+                Live::Down => true,
+                Live::Up(status) => turns(&status) == Some(0),
+                Live::Unsure(_) => false,
+            };
+            if idle {
+                break;
+            }
+            host.pause(LOOK_EVERY);
+        }
+        if !idle {
+            return Err(format!("{} kept running a turn for an hour", agent.name));
+        }
+        host.restart(agent)
+            .map_err(|e| format!("{} did not restart: {e}", agent.name))?;
+        let mut why = String::new();
+        for look in 0..SETTLE_LOOKS {
+            if look > 0 {
+                host.pause(SETTLE_EVERY);
+            }
+            if !host.runs(agent, commit) {
+                let build = commit.get(..12).unwrap_or(commit);
+                why = format!("{} does not run build {build}", agent.name);
+                continue;
+            }
+            let now = host.lines(agent).map(|lines| green(&lines));
+            let lost: Vec<&String> = match &now {
+                Some(now) => before.iter().filter(|a| !now.contains(*a)).collect(),
+                None => before.iter().collect(),
+            };
+            if lost.is_empty() {
+                why.clear();
+                break;
+            }
+            let lost: Vec<&str> = lost.iter().map(|a| a.as_str()).collect();
+            why = format!(
+                "doctor's {} line(s) for {} turned red",
+                lost.join(", "),
+                agent.name
+            );
+        }
+        if !why.is_empty() {
+            return Err(why);
+        }
+    }
+    Ok(())
+}
+
+/// One run of the job: finds a newer release, waits up to an hour for a lull, installs it,
+/// restarts every agent here and checks them, and puts the old build back when one fails.
+pub(crate) fn run(host: &dyn Host) -> Done {
+    let held = |agents: &[Agent]| {
+        agents
+            .iter()
+            .find(|a| !a.auto_update)
+            .map(|a| Done::Held(a.name.clone()))
+    };
+    if let Some(done) = held(&host.agents()) {
+        return done;
+    }
+    let mut state = host.state();
+    let tag = match host.newer() {
+        Ok(Some(tag)) => tag,
+        Ok(None) => {
+            if state.candidate.take().is_some() {
+                host.save(&state);
+            }
+            return Done::UpToDate;
+        }
+        Err(e) => return Done::Failed(format!("could not look for a release: {e}")),
+    };
+    if state.failed.as_ref().is_some_and(|f| f.tag == tag) {
+        return Done::KnownBad(tag);
+    }
+    if state.candidate.as_deref() != Some(tag.as_str()) {
+        state.candidate = Some(tag.clone());
+        state.seen_ms = host.now_ms();
+        host.save(&state);
+    }
+    let mut look = 0;
+    let agents = loop {
+        let agents = host.agents();
+        if let Some(done) = held(&agents) {
+            return done;
+        }
+        match at_lull(host, &agents, state.seen_ms) {
+            Ok(()) => break agents,
+            Err(why) if look + 1 >= LOOKS => {
+                return Done::Waiting(format!("{tag} waits for a lull: {why}"));
+            }
+            Err(_) => {}
+        }
+        look += 1;
+        host.pause(LOOK_EVERY);
+    };
+    let Some((from, from_commit)) = host.installed() else {
+        return Done::Failed("the installed build could not be read".into());
+    };
+    let running: Vec<(Agent, BTreeSet<String>)> = agents
+        .into_iter()
+        .filter(|a| matches!(host.live(a), Live::Up(_)))
+        .map(|a| {
+            let before = host.lines(&a).map(|l| green(&l)).unwrap_or_default();
+            (a, before)
+        })
+        .collect();
+    if let Err(e) = host.keep() {
+        return Done::Failed(format!("could not keep the installed build: {e}"));
+    }
+    if let Err(e) = host.install(&tag) {
+        return Done::Failed(format!("could not install {tag}: {e}"));
+    }
+    let checked = match host.installed() {
+        Some((_, commit)) => restart_onto(host, &running, &commit),
+        None => Err(format!(
+            "{tag} was installed and its build could not be read"
+        )),
+    };
+    let Err(why) = checked else {
+        state = State::default();
+        host.save(&state);
+        return Done::Installed(tag);
+    };
+    let only_build: Vec<(Agent, BTreeSet<String>)> = running
+        .iter()
+        .map(|(a, _)| (a.clone(), BTreeSet::new()))
+        .collect();
+    let back = host
+        .put_back()
+        .and_then(|()| match host.installed() {
+            Some((_, commit)) if commit == from_commit => Ok(()),
+            _ => Err(format!("{from} is not what is installed")),
+        })
+        .and_then(|()| restart_onto(host, &only_build, &from_commit));
+    let failed = Failure {
+        tag: tag.clone(),
+        from: from.clone(),
+        at_ms: host.now_ms(),
+        why: match &back {
+            Ok(()) => why.clone(),
+            Err(e) => format!("{why}; putting {from} back: {e}"),
+        },
+        rolled_back: back.is_ok(),
+        agents: running.iter().map(|(a, _)| a.name.clone()).collect(),
+    };
+    state.candidate = None;
+    state.failed = Some(failed.clone());
+    host.save(&state);
+    match back {
+        Ok(()) => Done::RolledBack { tag, why },
+        Err(_) => Done::Stuck {
+            tag,
+            from,
+            why: failed.why,
+        },
+    }
+}
+
+/// The command that puts `from` back by hand, with each agent's restart.
+fn recovery(failed: &Failure) -> String {
+    let mut steps = vec![format!("`{TOOL_NAME} update --version {}`", failed.from)];
+    steps.extend(
+        failed
+            .agents
+            .iter()
+            .map(|a| format!("`{TOOL_NAME} restart --agent {a}`")),
+    );
+    steps.join(", then ")
+}
+
+/// Doctor's `update` line for an agent whose `autoUpdate` is `on`, on an install whose build is
+/// `installed` (its tag), from what the job kept in `state`.
+pub(crate) fn line(on: bool, installed: Option<&str>, state: &State) -> Line {
+    let green = |says: &str| Line::green("update", says.to_string());
+    if !cfg!(target_os = "macos") {
+        return green(&format!(
+            "updates only by hand here, since automatic updates run under macOS launchd: run `{TOOL_NAME} update`"
+        ));
+    }
+    // A rollback is news while its build is installed; one it could not check, until another
+    // build is.
+    if let Some(failed) = &state.failed
+        && (installed == Some(failed.from.as_str())
+            || (!failed.rolled_back && installed == Some(failed.tag.as_str())))
+    {
+        let when = ouro_arc::format_iso8601_utc(failed.at_ms);
+        let (says, fix) = if failed.rolled_back {
+            (
+                format!(
+                    "the automatic update to {} failed at {when} ({}), so {} was put back",
+                    failed.tag, failed.why, failed.from
+                ),
+                format!(
+                    "a newer release installs at the next lull; `{TOOL_NAME} update --version {}` tries this one again",
+                    failed.tag
+                ),
+            )
+        } else {
+            (
+                format!(
+                    "the automatic update to {} failed at {when}, and {} could not be seen running again: {}",
+                    failed.tag, failed.from, failed.why
+                ),
+                format!("run {}", recovery(failed)),
+            )
+        };
+        return Line {
+            area: "update".into(),
+            ok: false,
+            says,
+            fix: Some(fix),
+            actor: Some("agent-runnable".into()),
+            ..Line::default()
+        };
+    }
+    if on {
+        green("installs a newer release by itself at a lull")
+    } else {
+        green("`autoUpdate` is off in agent.json, so this install updates only by hand")
+    }
+}
+
+/// Where the job keeps its state, beside the other machine-wide `ouro-v2` files.
+fn state_dir() -> Option<PathBuf> {
+    crate::user_home_dir().map(|home| home.join(".ouro-cli"))
+}
+
+/// What the job last kept, or nothing.
+pub(crate) fn read_state() -> State {
+    state_dir()
+        .and_then(|dir| std::fs::read_to_string(dir.join("auto-update.json")).ok())
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+/// This Mac, with the install the job's own program is in.
+struct Mac {
+    dir: PathBuf,
+    state: PathBuf,
+    target: updater::ReleaseTarget,
+}
+
+impl Mac {
+    fn main_binary(&self) -> PathBuf {
+        self.dir.join(self.target.main_binary_name())
+    }
+
+    fn kept(&self) -> PathBuf {
+        self.state.join("auto-update-previous")
+    }
+
+    fn options(&self, tag: Option<&str>) -> updater::UpdateOptions {
+        updater::UpdateOptions {
+            current_version: crate::cli_version().to_string(),
+            repo: updater::DEFAULT_REPO.to_string(),
+            requested_version: tag.map(str::to_string),
+            check_only: tag.is_none(),
+            install_dir: Some(self.dir.clone()),
+            target: self.target,
+        }
+    }
+
+    fn update(&self, tag: Option<&str>) -> Result<updater::UpdateResult, String> {
+        let transport = updater::HttpsReleaseTransport::new(crate::cli_version());
+        updater::run_update(&self.options(tag), &transport)
+    }
+
+    /// The names of the release's binaries on this platform.
+    fn binaries(&self) -> Vec<String> {
+        ouro_core::build::release_binaries()
+            .map(|b| format!("{b}{}", self.target.exe_suffix))
+            .collect()
+    }
+}
+
+impl Host for Mac {
+    fn now_ms(&self) -> u64 {
+        SystemClock.now_ms()
+    }
+
+    fn pause(&self, time: Duration) {
+        std::thread::sleep(time);
+    }
+
+    fn agents(&self) -> Vec<Agent> {
+        let home = crate::env_agent_home()
+            .or_else(|| crate::user_home_dir().map(|h| h.join("AgentBundles")));
+        let roots = home.and_then(|h| std::fs::read_dir(h).ok());
+        let here = self.dir.canonicalize().unwrap_or_else(|_| self.dir.clone());
+        let mut found = Vec::new();
+        for root in roots.into_iter().flatten().flatten().map(|e| e.path()) {
+            if !root.join("agent.json").is_file() {
+                continue;
+            }
+            let bundle = ouro_mind::Bundle::load(&root).ok();
+            let stem = root.file_stem().map(|s| s.to_string_lossy().into_owned());
+            let Some(name) = bundle.as_ref().map(|b| b.agent.name.clone()).or(stem) else {
+                continue;
+            };
+            let plist = launchd::agents_dir().join(format!("{}.plist", launchd::label_for(&name)));
+            let path = plist.to_string_lossy();
+            let args = launchd::system("plutil", &["-convert", "json", "-o", "-", &path])
+                .ok()
+                .and_then(|text| launchd::plist_arguments(&text))
+                .unwrap_or_default();
+            let program_dir = args
+                .first()
+                .and_then(|p| Path::new(p).parent())
+                .map(|d| d.canonicalize().unwrap_or_else(|_| d.to_path_buf()));
+            if launchd::runs_this_agent(&args, &root) && program_dir.as_ref() == Some(&here) {
+                found.push(Agent {
+                    name,
+                    auto_update: bundle.is_some_and(|b| b.agent.auto_update),
+                    root,
+                });
+            }
+        }
+        found
+    }
+
+    fn live(&self, agent: &Agent) -> Live {
+        let Some(desc) = crate::read_descriptor(&agent.root) else {
+            return Live::Down;
+        };
+        match ControlClient::from_descriptor(&desc).status() {
+            Ok(status) => Live::Up(status),
+            Err(e) if crate::restart_cli::nobody_there(&e) => Live::Down,
+            Err(e) => Live::Unsure(e),
+        }
+    }
+
+    fn newer(&self) -> Result<Option<String>, String> {
+        match self.update(None)? {
+            updater::UpdateResult::Check(rep) if rep.update_available => {
+                Ok(Some(rep.latest_version))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn installed(&self) -> Option<(String, String)> {
+        let record = Record::read(&self.main_binary()).filter(|r| !r.commit.is_empty())?;
+        let name = record.tag.clone().unwrap_or_else(|| record.commit.clone());
+        Some((name, record.commit))
+    }
+
+    fn keep(&self) -> Result<(), String> {
+        let kept = self.kept();
+        let _ = std::fs::remove_dir_all(&kept);
+        std::fs::create_dir_all(&kept).map_err(|e| format!("{}: {e}", kept.display()))?;
+        for name in self.binaries() {
+            let from = self.dir.join(&name);
+            if from.is_file() {
+                std::fs::copy(&from, kept.join(&name))
+                    .map_err(|e| format!("{}: {e}", from.display()))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn install(&self, tag: &str) -> Result<(), String> {
+        self.update(Some(tag)).map(drop)
+    }
+
+    fn put_back(&self) -> Result<(), String> {
+        let staging = self
+            .dir
+            .join(format!(".ouro-v2-put-back-{}", std::process::id()));
+        std::fs::create_dir_all(&staging).map_err(|e| format!("{}: {e}", staging.display()))?;
+        let mut staged = Vec::new();
+        for name in self.binaries() {
+            let kept = self.kept().join(&name);
+            if kept.is_file() {
+                let to = staging.join(&name);
+                std::fs::copy(&kept, &to).map_err(|e| format!("{}: {e}", kept.display()))?;
+                staged.push((name, to));
+            }
+        }
+        let placed = updater::install_binaries_atomically(&self.dir, &staged).map(drop);
+        let _ = std::fs::remove_dir_all(&staging);
+        placed
+    }
+
+    fn restart(&self, agent: &Agent) -> Result<(), String> {
+        let old = crate::read_descriptor(&agent.root).map_or(0, |d| d.started_at_ms);
+        crate::restart_cli::submit(&agent.name, &agent.root)?;
+        for _ in 0..SETTLE_LOOKS {
+            if crate::restart_cli::answering_since(&agent.root) > old {
+                return Ok(());
+            }
+            self.pause(SETTLE_EVERY);
+        }
+        Err("no new daemon answered".into())
+    }
+
+    fn runs(&self, agent: &Agent, commit: &str) -> bool {
+        let Some((_, client)) = crate::live_client_for(&agent.root) else {
+            return false;
+        };
+        let Ok(status) = crate::live_status(&client) else {
+            return false;
+        };
+        let senses = client.senses().ok();
+        status["engine"]["commit"] == commit
+            && crate::doctor_build::behind(&status, senses.as_ref(), commit).is_empty()
+    }
+
+    fn lines(&self, agent: &Agent) -> Option<Vec<(String, bool)>> {
+        let root = agent.root.to_string_lossy();
+        let out = std::process::Command::new(self.main_binary())
+            .args(["doctor", "--bundle", &root, "--json"])
+            .output()
+            .ok()?;
+        let report: Value = serde_json::from_slice(&out.stdout).ok()?;
+        let lines = report["data"]["lines"].as_array()?;
+        Some(
+            lines
+                .iter()
+                .filter_map(|l| Some((l["area"].as_str()?.to_string(), l["ok"] == true)))
+                .collect(),
+        )
+    }
+
+    fn state(&self) -> State {
+        std::fs::read_to_string(self.state.join("auto-update.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self, state: &State) {
+        let path = self.state.join("auto-update.json");
+        let _ = std::fs::create_dir_all(&self.state);
+        let _ = serde_json::to_vec_pretty(state).map(|text| std::fs::write(path, text));
+    }
+}
+
+/// What a run says, and whether it failed.
+fn said(done: &Done) -> (String, bool) {
+    match done {
+        Done::Held(agent) => (
+            format!(
+                "`autoUpdate` is off for {agent}, which shares this install, so nothing was installed"
+            ),
+            false,
+        ),
+        Done::UpToDate => ("already up to date".into(), false),
+        Done::KnownBad(tag) => (
+            format!("{tag} was put back after it failed, so it waits for a newer release"),
+            false,
+        ),
+        Done::Waiting(why) => (why.clone(), false),
+        Done::Failed(why) => (why.clone(), true),
+        Done::Installed(tag) => (
+            format!("installed {tag} at a lull and restarted each agent onto it"),
+            false,
+        ),
+        Done::RolledBack { tag, why } => (
+            format!("{tag} failed after the restart ({why}), so the build before it was put back"),
+            true,
+        ),
+        Done::Stuck { tag, from, why } => (
+            format!(
+                "{tag} failed after the restart, and {from} could not be seen running again: {why}"
+            ),
+            true,
+        ),
+    }
+}
+
+/// `ouro-v2 update --at-lull`, as the launchd job runs it. Only one runs at a time; the job is
+/// removed once it ends, and the daemon starts it again within the hour.
+pub(crate) fn command() -> ExecResult {
+    let (out, text) = match job() {
+        Ok(done) => {
+            let (text, failed) = said(&done);
+            let out = if failed {
+                failure(
+                    "update",
+                    "update_failed",
+                    text.clone(),
+                    format!("`{TOOL_NAME} doctor` says what to do next"),
+                )
+            } else {
+                let mut out = OutcomeBuilder::done("update", &text);
+                if matches!(done, Done::Waiting(_)) {
+                    out.state = OutcomeState::Queued;
+                }
+                if let Done::Installed(tag) = &done {
+                    out.target = Some(AxRef {
+                        kind: "release".into(),
+                        id: tag.clone(),
+                        name: None,
+                    });
+                }
+                out
+            };
+            (out, text)
+        }
+        Err(why) => (
+            failure(
+                "update",
+                "update_failed",
+                why.clone(),
+                format!("run `{TOOL_NAME} update` by hand"),
+            ),
+            why,
+        ),
+    };
+    crate::backup_cli::reply(out, text)
+}
+
+/// Runs the job once, under its lock, and removes it from launchd when it ends.
+fn job() -> Result<Done, String> {
+    if !cfg!(target_os = "macos") {
+        return Err("automatic updates run under macOS launchd".into());
+    }
+    let state = state_dir().ok_or("no home folder to keep the update's state in")?;
+    let dir = updater::default_install_dir()?;
+    let target = updater::current_target()?;
+    std::fs::create_dir_all(&state).map_err(|e| format!("{}: {e}", state.display()))?;
+    let lock = state.join("auto-update.lock");
+    let lock = std::fs::File::create(&lock).map_err(|e| format!("{}: {e}", lock.display()))?;
+    if lock.try_lock().is_err() {
+        return Ok(Done::Waiting("another update is under way".into()));
+    }
+    let done = run(&Mac { dir, state, target });
+    let now = ouro_arc::format_iso8601_utc(SystemClock.now_ms());
+    let (text, _) = said(&done);
+    let mut stdout = std::io::stdout();
+    let _ = writeln!(stdout, "{now} {text}");
+    let _ = stdout.flush();
+    // Ends this process when launchd runs it, which is why everything is said first.
+    let _ = launchd::system("launchctl", &["remove", launchd::UPDATE_JOB]);
+    Ok(done)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::cell::{Cell, RefCell};
+
+    const OLD: &str = "v2-alpha.47";
+    const NEW: &str = "v2-alpha.48";
+    const MIN: u64 = 60_000;
+
+    /// A test world: one agent on one install, a release, and every step it was asked for.
+    struct World {
+        now: Cell<u64>,
+        auto_update: Cell<bool>,
+        turns: RefCell<Vec<usize>>,
+        last_inbound: Cell<Option<u64>>,
+        release: Option<&'static str>,
+        installed: RefCell<&'static str>,
+        /// Whether the new build comes up running and green.
+        good: bool,
+        state: RefCell<State>,
+        steps: RefCell<Vec<String>>,
+    }
+
+    impl World {
+        fn new(good: bool) -> Self {
+            Self {
+                now: Cell::new(100 * FALLBACK_MS),
+                auto_update: Cell::new(true),
+                turns: RefCell::new(vec![0]),
+                last_inbound: Cell::new(None),
+                release: Some(NEW),
+                installed: RefCell::new(OLD),
+                good,
+                state: RefCell::default(),
+                steps: RefCell::default(),
+            }
+        }
+
+        fn step(&self, step: &str) {
+            self.steps.borrow_mut().push(step.into());
+        }
+
+        fn did(&self, step: &str) -> bool {
+            self.steps.borrow().iter().any(|s| s == step)
+        }
+
+        fn agent(&self) -> Agent {
+            Agent {
+                name: "slugger".into(),
+                root: PathBuf::from("/b/slugger.ouro"),
+                auto_update: self.auto_update.get(),
+            }
+        }
+    }
+
+    impl Host for World {
+        fn now_ms(&self) -> u64 {
+            self.now.get()
+        }
+        fn pause(&self, time: Duration) {
+            let ms = u64::try_from(time.as_millis()).unwrap();
+            self.now.set(self.now.get() + ms);
+            // Each pause moves to the next turn count the test scripted, and stays on the last.
+            let mut turns = self.turns.borrow_mut();
+            if turns.len() > 1 {
+                turns.remove(0);
+            }
+        }
+        fn agents(&self) -> Vec<Agent> {
+            vec![self.agent()]
+        }
+        fn live(&self, _: &Agent) -> Live {
+            let mut status = json!({"active_turns": vec![json!({}); self.turns.borrow()[0]]});
+            status["last_inbound_ms"] = json!(self.last_inbound.get());
+            Live::Up(status)
+        }
+        fn newer(&self) -> Result<Option<String>, String> {
+            Ok(self.release.map(str::to_string))
+        }
+        fn installed(&self) -> Option<(String, String)> {
+            let tag = *self.installed.borrow();
+            Some((tag.into(), format!("commit-of-{tag}")))
+        }
+        fn keep(&self) -> Result<(), String> {
+            self.step("keep");
+            Ok(())
+        }
+        fn install(&self, tag: &str) -> Result<(), String> {
+            assert_eq!(self.turns.borrow()[0], 0, "installed during a running turn");
+            self.step(&format!("install {tag}"));
+            *self.installed.borrow_mut() = NEW;
+            Ok(())
+        }
+        fn put_back(&self) -> Result<(), String> {
+            self.step("put back");
+            *self.installed.borrow_mut() = OLD;
+            Ok(())
+        }
+        fn restart(&self, _: &Agent) -> Result<(), String> {
+            assert_eq!(self.turns.borrow()[0], 0, "restarted during a running turn");
+            let tag = *self.installed.borrow();
+            self.step(&format!("restart onto {tag}"));
+            Ok(())
+        }
+        fn runs(&self, _: &Agent, commit: &str) -> bool {
+            commit == format!("commit-of-{}", self.installed.borrow())
+        }
+        fn lines(&self, _: &Agent) -> Option<Vec<(String, bool)>> {
+            let bad = *self.installed.borrow() == NEW && !self.good;
+            Some(vec![("lanes".into(), !bad), ("copies".into(), false)])
+        }
+        fn state(&self) -> State {
+            self.state.borrow().clone()
+        }
+        fn save(&self, state: &State) {
+            *self.state.borrow_mut() = state.clone();
+        }
+    }
+
+    #[test]
+    fn a_release_waits_out_the_quiet_window_then_installs() {
+        let world = World::new(true);
+        let now = world.now.get();
+        world.last_inbound.set(Some(now - 5 * MIN));
+        // It looks for an hour; ten minutes in, the quiet window has passed.
+        assert_eq!(run(&world), Done::Installed(NEW.into()));
+        assert_eq!(world.now.get(), now + 10 * MIN);
+        assert_eq!(
+            *world.steps.borrow(),
+            ["keep", "install v2-alpha.48", "restart onto v2-alpha.48"]
+        );
+        assert_eq!(world.state(), State::default());
+    }
+
+    #[test]
+    fn nothing_installs_while_messages_keep_coming_or_a_turn_runs() {
+        let world = World::new(true);
+        world
+            .last_inbound
+            .set(Some(world.now.get() + 2 * FALLBACK_MS));
+        let Done::Waiting(why) = run(&world) else {
+            panic!("a busy agent holds the update")
+        };
+        assert!(why.contains("was messaged"), "{why}");
+        assert!(world.steps.borrow().is_empty());
+        assert_eq!(world.state().candidate.as_deref(), Some(NEW));
+
+        let world = World::new(true);
+        *world.turns.borrow_mut() = vec![1];
+        let Done::Waiting(why) = run(&world) else {
+            panic!("a running turn holds the update")
+        };
+        assert!(why.contains("running 1 turn"), "{why}");
+        assert!(world.steps.borrow().is_empty());
+    }
+
+    #[test]
+    fn after_a_day_the_next_moment_with_no_turn_running_is_enough() {
+        let world = World::new(true);
+        let seen = world.now.get() - FALLBACK_MS - MIN;
+        world.save(&State {
+            candidate: Some(NEW.into()),
+            seen_ms: seen,
+            failed: None,
+        });
+        world.last_inbound.set(Some(world.now.get()));
+        *world.turns.borrow_mut() = vec![2, 1, 0];
+        assert_eq!(run(&world), Done::Installed(NEW.into()));
+        assert_eq!(world.steps.borrow()[1], "install v2-alpha.48");
+    }
+
+    #[test]
+    fn a_turn_that_starts_after_the_install_holds_the_restart_until_it_ends() {
+        struct Late(World);
+        impl Host for Late {
+            fn now_ms(&self) -> u64 {
+                self.0.now_ms()
+            }
+            fn pause(&self, time: Duration) {
+                self.0.pause(time)
+            }
+            fn agents(&self) -> Vec<Agent> {
+                self.0.agents()
+            }
+            fn live(&self, a: &Agent) -> Live {
+                self.0.live(a)
+            }
+            fn newer(&self) -> Result<Option<String>, String> {
+                self.0.newer()
+            }
+            fn installed(&self) -> Option<(String, String)> {
+                self.0.installed()
+            }
+            fn keep(&self) -> Result<(), String> {
+                self.0.keep()
+            }
+            fn install(&self, tag: &str) -> Result<(), String> {
+                self.0.install(tag)?;
+                *self.0.turns.borrow_mut() = vec![1, 1, 0];
+                Ok(())
+            }
+            fn put_back(&self) -> Result<(), String> {
+                self.0.put_back()
+            }
+            fn restart(&self, a: &Agent) -> Result<(), String> {
+                self.0.restart(a)
+            }
+            fn runs(&self, a: &Agent, c: &str) -> bool {
+                self.0.runs(a, c)
+            }
+            fn lines(&self, a: &Agent) -> Option<Vec<(String, bool)>> {
+                self.0.lines(a)
+            }
+            fn state(&self) -> State {
+                self.0.state()
+            }
+            fn save(&self, s: &State) {
+                self.0.save(s)
+            }
+        }
+        let late = Late(World::new(true));
+        let before = late.0.now.get();
+        assert_eq!(run(&late), Done::Installed(NEW.into()));
+        assert_eq!(late.0.now.get(), before + 2 * MIN, "it waited out the turn");
+    }
+
+    #[test]
+    fn an_agent_that_opts_out_holds_the_shared_install() {
+        let world = World::new(true);
+        world.auto_update.set(false);
+        assert_eq!(run(&world), Done::Held("slugger".into()));
+        assert!(world.steps.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_bad_build_is_put_back_and_doctor_says_so_in_red() {
+        let world = World::new(false);
+        let Done::RolledBack { tag, why } = run(&world) else {
+            panic!("a build that turns a line red is put back")
+        };
+        assert_eq!(tag, NEW);
+        assert!(why.contains("lanes"), "{why}");
+        assert_eq!(
+            *world.steps.borrow(),
+            [
+                "keep",
+                "install v2-alpha.48",
+                "restart onto v2-alpha.48",
+                "put back",
+                "restart onto v2-alpha.47"
+            ]
+        );
+        assert_eq!(*world.installed.borrow(), OLD);
+        let state = world.state();
+        let failed = state.failed.as_ref().unwrap();
+        assert!(failed.rolled_back);
+
+        let red = line(true, Some(OLD), &state);
+        if cfg!(target_os = "macos") {
+            assert!(!red.ok);
+            assert_eq!(red.area, "update");
+            assert!(red.says.contains("v2-alpha.48 failed"), "{}", red.says);
+            assert!(
+                red.says.contains("v2-alpha.47 was put back"),
+                "{}",
+                red.says
+            );
+            // Once another build is installed, the line is about that one.
+            assert!(line(true, Some("v2-alpha.49"), &state).ok);
+        } else {
+            assert!(red.ok && red.says.contains("only by hand"), "{}", red.says);
+        }
+
+        // It never tries the same bad build again; a newer one installs.
+        world.steps.borrow_mut().clear();
+        assert_eq!(run(&world), Done::KnownBad(NEW.into()));
+        assert!(world.steps.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_rollback_it_cannot_see_running_names_the_way_back() {
+        struct Broken(World);
+        impl Host for Broken {
+            fn now_ms(&self) -> u64 {
+                self.0.now_ms()
+            }
+            fn pause(&self, time: Duration) {
+                self.0.pause(time)
+            }
+            fn agents(&self) -> Vec<Agent> {
+                self.0.agents()
+            }
+            fn live(&self, a: &Agent) -> Live {
+                self.0.live(a)
+            }
+            fn newer(&self) -> Result<Option<String>, String> {
+                self.0.newer()
+            }
+            fn installed(&self) -> Option<(String, String)> {
+                self.0.installed()
+            }
+            fn keep(&self) -> Result<(), String> {
+                self.0.keep()
+            }
+            fn install(&self, tag: &str) -> Result<(), String> {
+                self.0.install(tag)
+            }
+            fn put_back(&self) -> Result<(), String> {
+                Err("disk full".into())
+            }
+            fn restart(&self, a: &Agent) -> Result<(), String> {
+                self.0.restart(a)
+            }
+            fn runs(&self, a: &Agent, c: &str) -> bool {
+                self.0.runs(a, c)
+            }
+            fn lines(&self, a: &Agent) -> Option<Vec<(String, bool)>> {
+                self.0.lines(a)
+            }
+            fn state(&self) -> State {
+                self.0.state()
+            }
+            fn save(&self, s: &State) {
+                self.0.save(s)
+            }
+        }
+        let broken = Broken(World::new(false));
+        let Done::Stuck { why, .. } = run(&broken) else {
+            panic!("an unverified rollback is stuck")
+        };
+        assert!(why.contains("disk full"), "{why}");
+        let state = broken.state();
+        assert!(!state.failed.as_ref().unwrap().rolled_back);
+        // The new build is still installed, and the line stays red until another is.
+        let red = line(true, Some(NEW), &state);
+        assert!(line(true, Some("v2-alpha.49"), &state).ok);
+        if cfg!(target_os = "macos") {
+            assert!(!red.ok);
+            let fix = red.fix.unwrap();
+            assert!(
+                fix.contains("ouro-v2 update --version v2-alpha.47")
+                    && fix.contains("ouro-v2 restart --agent slugger"),
+                "{fix}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_line_says_what_this_install_does() {
+        let state = State::default();
+        let on = line(true, Some(OLD), &state);
+        let off = line(false, Some(OLD), &state);
+        assert!(on.ok && off.ok);
+        if cfg!(target_os = "macos") {
+            assert!(on.says.contains("at a lull"), "{}", on.says);
+            assert!(off.says.contains("`autoUpdate` is off"), "{}", off.says);
+        } else {
+            assert!(on.says.contains("only by hand"), "{}", on.says);
+        }
+    }
+}

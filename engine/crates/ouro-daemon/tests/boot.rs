@@ -166,6 +166,14 @@ fn boots_inspects_and_reports_status_without_creating_state() {
     let status = d.status().unwrap();
     assert_eq!(status["ready"], true);
     assert_eq!(status["state"]["db_present"], false);
+    // Nobody has messaged it, and a new release installs at a lull where launchd runs the job.
+    assert_eq!(status.get("last_inbound_ms"), Some(&json!(null)));
+    let on = if cfg!(target_os = "macos") {
+        "on"
+    } else {
+        "unsupported"
+    };
+    assert_eq!(status["auto_update"], on);
     assert!(!root.join("state").exists());
     assert_eq!(d.doctor()["ok"], true);
 }

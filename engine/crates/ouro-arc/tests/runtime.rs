@@ -3533,3 +3533,26 @@ fn outbound_history_cas_defers_atomically_while_any_approval_checkpoint_active()
             .is_err()
     );
 }
+
+#[test]
+fn last_external_inbound_skips_the_agents_own_work() {
+    let b = bundle();
+    let s = store_in(b.path());
+    assert_eq!(s.last_external_inbound_ms().unwrap(), None);
+    let said = |transport: &str, key: &str, at: u64| {
+        let payload = json!({});
+        let ev = InboundEvent {
+            transport,
+            idempotency_key: key,
+            payload: &payload,
+        };
+        s.record_inbound(&ev, at).unwrap();
+    };
+    said("teams", "teams:1", 100);
+    said("habit", "habit:1", 200);
+    said("scheduler", "scheduler:1", 300);
+    said("subagent", "subagent:1", 400);
+    assert_eq!(s.last_external_inbound_ms().unwrap(), Some(100));
+    said("cli", "cli:1", 500);
+    assert_eq!(s.last_external_inbound_ms().unwrap(), Some(500));
+}

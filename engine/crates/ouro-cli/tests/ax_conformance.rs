@@ -433,6 +433,11 @@ fn every_standard_command_emits_valid_single_line_ax_outcome() {
     let unspecified = call(&["update", "--from-main"]);
     assert_eq!(unspecified.exit, EXIT_USAGE);
     assert_one_line_error_with_fix(&unspecified);
+    // The lull job installs where its own program is, so it takes no other option.
+    let lull = call(&["update", "--at-lull", "--check", "--json"]);
+    assert_eq!(lull.exit, EXIT_USAGE);
+    let v = assert_valid_ax_outcome(&lull);
+    assert_eq!(v["error"]["code"], "usage");
 
     // 11. down (when not running -> clean idempotent outcome)
     let down = call(&["down", "--bundle", b, "--json"]);

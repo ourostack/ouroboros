@@ -10,6 +10,7 @@
 //!   running, or operates directly on the local `.ouro` bundle otherwise.
 
 mod acp;
+mod auto_update;
 pub mod ax;
 mod backup_cli;
 mod cancel_cli;
@@ -919,6 +920,10 @@ const COMMANDS: &[Command] = &[
             Flag::str_opt(
                 "repo",
                 "GitHub repository in <owner>/<repo> form (default: ourostack/ouroboros)",
+            ),
+            Flag::bool_opt(
+                "at-lull",
+                "Set by the launchd job a daemon starts hourly while autoUpdate is on: wait up to an hour for a lull in every agent this install starts, install the latest release, restart them, check them and roll back a build that fails. Takes no other option",
             ),
         ],
         refusals: &["unsupported_target", "checksum_mismatch", "update_failed"],
@@ -3118,6 +3123,20 @@ fn execute(
     }
 
     if p.command == "update" {
+        if has(p, "at-lull") {
+            let others = ["check", "version", "from-main", "install-dir", "repo"];
+            if let Some(other) = others.iter().find(|key| has(p, key)) {
+                return Err(Usage {
+                    thing: "--at-lull".into(),
+                    problem: format!(
+                        "the lull job installs the latest release where its program is, so it takes no --{other}"
+                    ),
+                    fix: format!("run `{TOOL_NAME} update --{other} ...` without --at-lull"),
+                    valid: vec!["--at-lull".into()],
+                });
+            }
+            return Ok(auto_update::command());
+        }
         if has(p, "from-main") {
             return install_main(p);
         }
