@@ -674,7 +674,7 @@ fn slow_mcp(root: &Path, limit: Duration) -> McpClientTools {
     let redactor = Arc::new(SecretRedactor::new());
     let credentials = Arc::new(CredentialManager::new("twin", Arc::clone(&redactor)));
     McpClientTools::from_entries(root, vec![server], Vec::new(), credentials, redactor)
-        .with_timeout(limit)
+        .with_call_timeout(limit)
 }
 
 #[test]
