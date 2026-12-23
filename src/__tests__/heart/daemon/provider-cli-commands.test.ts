@@ -10459,9 +10459,11 @@ describe("provider CLI command execution", () => {
     writeProviderCredentialPool(homeDir, credentialPool())
     mockPingProvider.mockResolvedValue({ ok: false, message: "bad key", attempts: 2 })
 
-    const result = await runOuroCli(["check", "--agent", "Slugger", "--lane", "inner"], makeCliDeps(homeDir, bundlesRoot))
+    const setExitCode = vi.fn()
+    const result = await runOuroCli(["check", "--agent", "Slugger", "--lane", "inner"], { ...makeCliDeps(homeDir, bundlesRoot), setExitCode })
 
     expect(result).toContain("failed (bad key)")
+    expect(setExitCode).toHaveBeenCalledWith(1)
     const stateResult = readAgentProviderSelectionFixture(agentRoot(bundlesRoot, "Slugger"))
     expect(stateResult.ok).toBe(true)
     if (!stateResult.ok) throw new Error(stateResult.error)
@@ -10493,8 +10495,10 @@ describe("provider CLI command execution", () => {
     writeProviderCredentialPool(homeDir, credentialPool())
     mockPingProvider.mockResolvedValue({ ok: true, message: "ok" })
 
-    const result = await runOuroCli(["check", "--agent", "Slugger", "--lane", "inner"], makeCliDeps(homeDir, bundlesRoot))
+    const setExitCode = vi.fn()
+    const result = await runOuroCli(["check", "--agent", "Slugger", "--lane", "inner"], { ...makeCliDeps(homeDir, bundlesRoot), setExitCode })
 
+    expect(setExitCode).not.toHaveBeenCalled()
     expect(result).toContain("ready")
     const stateResult = readAgentProviderSelectionFixture(agentRoot(bundlesRoot, "Slugger"))
     expect(stateResult.ok).toBe(true)
@@ -10526,8 +10530,10 @@ describe("provider CLI command execution", () => {
     }))
     writeProviderCredentialPool(homeDir, credentialPool({ providers: {} }))
 
-    const result = await runOuroCli(["check", "--agent", "Slugger", "--lane", "inner"], makeCliDeps(homeDir, bundlesRoot))
+    const setExitCode = vi.fn()
+    const result = await runOuroCli(["check", "--agent", "Slugger", "--lane", "inner"], { ...makeCliDeps(homeDir, bundlesRoot), setExitCode })
 
+    expect(setExitCode).toHaveBeenCalledWith(1)
     expect(result).toContain("Slugger inner minimax / MiniMax-M2.5: unknown")
     expect(result).toContain("ouro auth --agent Slugger --provider minimax")
     expect(mockPingProvider).not.toHaveBeenCalled()

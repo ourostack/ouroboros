@@ -1,0 +1,1 @@
+`ouro check` and `ouro auth verify` now exit 1 when the provider refuses the key, the key is missing or the vault can't be read. They used to print the failure and exit 0, so a script that checked a new key was told it worked.

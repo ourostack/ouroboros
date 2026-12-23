@@ -6570,6 +6570,7 @@ async function executeProviderCheck(
         `${command.agent} ${command.lane} ${binding.provider} / ${binding.model}: unknown (${credential.error})`,
         `Run \`ouro auth --agent ${command.agent} --provider ${binding.provider}\` first.`,
       ].join("\n")
+      deps.setExitCode?.(1)
       return writeMessage(message)
     }
 
@@ -6586,6 +6587,8 @@ async function executeProviderCheck(
     })
     const status = pingResult.ok ? "ready" : `failed (${pingResult.message})`
     progress.completePhase(`checking ${binding.provider} / ${binding.model}`, status)
+    // A script reads the exit code, not the sentence.
+    if (!pingResult.ok) deps.setExitCode?.(1)
     const attempts = pingAttemptCount(pingResult)
     recordProviderLaneReadiness({
       agentRoot,
@@ -9791,6 +9794,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
         onProgress: (message) => progress.updateDetail(message),
       })
       if (!poolResult.ok) {
+        deps.setExitCode?.(1)
         progress.completePhase("reading provider credentials", poolResult.reason)
         const message = `vault unavailable: ${poolResult.error}\n${vaultUnlockReplaceRecoverFix(command.agent, "Then retry 'ouro auth verify'.")}`
         if (useTTYBoard) {
@@ -9817,6 +9821,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
       if (command.provider) {
         const record = poolResult.pool.providers[command.provider]
         if (!record) {
+          deps.setExitCode?.(1)
           const message = `${command.provider}: missing. Run \`ouro auth --agent ${command.agent} --provider ${command.provider}\`.`
           if (useTTYBoard) {
             return writeMessage(renderTTYBoard([{
@@ -9847,6 +9852,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
             (message) => progress.updateDetail(message),
           ),
         })
+        if (status !== "ok") deps.setExitCode?.(1)
         progress.completePhase(`verifying ${command.provider}`, status)
         const message = useTTYBoard
           ? renderTTYBoard([authVerifyItemFor(command.agent, command.provider, status)])
