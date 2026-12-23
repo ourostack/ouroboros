@@ -187,6 +187,8 @@ pub enum DaemonError {
     InvalidCredential { provider: String, detail: String },
     #[error("turn failed: {0}")]
     Turn(#[from] TurnError),
+    #[error("the turn hit a bug and stopped: {0}")]
+    TurnPanicked(String),
     #[error("session history at `{}` is unreadable: {detail}", path.display())]
     History { path: PathBuf, detail: String },
     #[error("hooks.json is invalid: {0}")]
@@ -213,7 +215,7 @@ impl DaemonError {
             Self::CredentialRequired { .. } => "credential_required",
             Self::CredentialUnreadable { .. } => "credential_unreadable",
             Self::InvalidCredential { .. } => "credential_error",
-            Self::Turn(_) => "turn_failed",
+            Self::Turn(_) | Self::TurnPanicked(_) => "turn_failed",
             Self::History { .. } => "history_unreadable",
             Self::Hooks(_) => "hooks_invalid",
             Self::NoPendingApproval(_) => "approval_not_found",
@@ -4920,16 +4922,19 @@ impl Daemon {
         let session_lock = self.session_lock(&req.session);
         let _guard =
             held.unwrap_or_else(|| session_lock.lock().unwrap_or_else(PoisonError::into_inner));
-        match self.attempt(
-            req,
-            model_name,
-            shared,
-            model,
-            child_model,
-            &key,
-            TurnMailbox::own(req, by, Some(attempt)),
-            on_delta,
-        ) {
+        let ran = ouro_core::panics::catch(|| {
+            self.attempt(
+                req,
+                model_name,
+                shared,
+                model,
+                child_model,
+                &key,
+                TurnMailbox::own(req, by, Some(attempt)),
+                on_delta,
+            )
+        });
+        match ran.unwrap_or_else(|said| Err(DaemonError::TurnPanicked(said))) {
             Ok(r) => {
                 arc.complete_turn(&key)?;
                 let _ = shared.exporter.flush_if_due();

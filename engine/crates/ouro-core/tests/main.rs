@@ -2,4 +2,5 @@
 
 mod agent_loop_overhaul;
 mod core_behavior;
+mod panics;
 mod waiting;

@@ -10,6 +10,7 @@ pub mod build;
 pub mod exec;
 pub mod hooks;
 pub mod message;
+pub mod panics;
 pub mod policy;
 pub mod redact;
 pub mod subagent;
