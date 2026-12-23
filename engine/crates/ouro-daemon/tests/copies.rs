@@ -847,6 +847,151 @@ fn work_waits_for_its_machine_while_that_one_is_busy_or_restarts() {
     }
 }
 
+/// The first machine's work waits on the second while `cut` keeps that one from hearing it, for
+/// longer than it takes to ask the vault again, and `mend` lets it hear. If the first died
+/// meanwhile, the second then does the work once.
+fn waits_until_it_can_hear(
+    why: &str,
+    prepare: impl Fn(&mut World),
+    cut: impl Fn(&World, &str),
+    mend: impl Fn(&World, &str),
+) {
+    for (home, second, dies) in [("mini", "studio", false), ("studio", "mini", true)] {
+        let mut w = World::new();
+        // Notes are dated by git, so this runs at the real time.
+        w.clock = Arc::new(ManualClock::new(now_ms()));
+        prepare(&mut w);
+        let pulse =
+            format!("---\ntitle: Pulse\ninterval: 10m\nmachine: {home}\n---\nTake the pulse.\n");
+        for machine in ["mini", "studio"] {
+            std::fs::write(w.root(machine).join("habits/pulse.md"), &pulse).unwrap();
+        }
+        let first = start_for(&mut w, home);
+        first.remind("later", w.clock.now_ms() + 8 * MINUTE);
+        w.pass(4 * MINUTE, &[&first]);
+        let to = w.root(second).join("state/ouro.db");
+        first.store.backup_to(&to).unwrap();
+        cut(&w, second);
+        let copy = start_for(&mut w, second);
+        // Work of no machine in particular doesn't wait for good.
+        copy.remind("own", w.clock.now_ms() + MINUTE);
+        let up = if dies {
+            vec![&copy]
+        } else {
+            vec![&first, &copy]
+        };
+
+        w.pass(17 * MINUTE, &up);
+        let ran = ["remember later", "Take the pulse"].map(|what| copy.asked(what));
+        assert_eq!(ran, [0, 0], "{home} can't be heard");
+        assert_eq!(first.asked("remember later"), usize::from(!dies));
+        assert_eq!(copy.asked("remember own"), 1);
+        let waiting = || copy.daemon.status().unwrap()["waiting_for_home"].clone();
+        if dies {
+            let waiting = waiting();
+            let waiting = waiting.as_array().unwrap();
+            assert_eq!(waiting.len(), 2, "{waiting:?}");
+            assert!(waiting.iter().all(|w| w["why"] == why && w["home"] == home));
+        }
+
+        mend(&w, second);
+        w.pass(17 * MINUTE, &up);
+        assert_eq!(copy.asked("remember later"), usize::from(dies));
+        assert_eq!(copy.asked("Take the pulse") > 0, dies);
+        assert_eq!(waiting(), json!([]));
+    }
+}
+
+fn start_for(w: &mut World, machine: &'static str) -> Copy {
+    #[cfg(unix)]
+    if w.dir.path().join("vault").exists() {
+        return start_with_vault(w, machine);
+    }
+    w.start(machine)
+}
+
+/// The second machine heard the first, which has not written for a while, and then loses the
+/// remote. Work of the first comes due every 15 seconds, through the moment its last note turns 3
+/// minutes old and the moment the last look at the notes does.
+#[test]
+fn work_waits_for_its_machine_when_the_remote_is_lost_after_it_was_heard() {
+    let (home, second) = ("mini", "studio");
+    let (w, first, copy) = set_up_from_a_copy(home, second);
+    w.pass(4 * MINUTE, &[&first, &copy]);
+    let remote = |at: &str| git(&w.root(second), &["remote", "set-url", "origin", at]);
+    let due: Vec<String> = (0..24).map(|i| format!("due-{i}-")).collect();
+    let asked = |copy: &Copy, id: &String| copy.asked(&format!("remember {id}"));
+    for (i, id) in due.iter().enumerate() {
+        first.remind(id, w.clock.now_ms() + (i as u64 + 5) * 15 * SECOND);
+    }
+    // A note of the same moment as its last isn't news.
+    w.clock.advance(SECOND);
+    first.copies.beat();
+    for _ in 0..4 {
+        w.clock.advance(15 * SECOND);
+        copy.copies.beat();
+        copy.scheduler.tick();
+    }
+    assert!(copy.store.get_scheduled_task(&due[0]).unwrap().is_some());
+    remote("../../remote.git");
+    w.pass(6 * MINUTE, &[&copy]);
+    for id in &due {
+        assert_eq!(asked(&copy, id), 0, "{id}: {home} can't be heard");
+    }
+    // The first did the first half of them, and then died.
+    let (did, left) = due.split_at(12);
+    for id in did {
+        let mut kept = first.store.get_scheduled_task(id).unwrap().unwrap();
+        (kept.body.status, kept.body.enabled) = ("completed".into(), false);
+        kept.body.last_run_ms = kept.body.next_run_ms.take();
+        let body = serde_json::to_value(&kept.body).unwrap();
+        let kind = ouro_arc::KIND_SCHEDULED_TASKS;
+        let gen_ = kept.generation;
+        first.store.cas_update(kind, id, gen_, &body).unwrap();
+    }
+    // It tells of an ended task once it has heard that the second still has it to run.
+    first.copies.beat();
+    w.clock.advance(SECOND);
+    first.copies.beat();
+    remote(w.dir.path().join("remote.git").to_str().unwrap());
+    w.pass(20 * MINUTE, &[&copy]);
+    assert!(did.iter().all(|id| asked(&copy, id) == 0), "done on {home}");
+    assert!(left.iter().all(|id| asked(&copy, id) == 1), "{home} died");
+}
+
+/// The second machine's bundle names its remote by a relative path, which the notes' own
+/// repository can't reach.
+#[test]
+fn work_waits_for_its_machine_while_the_remote_is_out_of_reach() {
+    let point = |w: &World, machine: &str, at: &str| {
+        git(&w.root(machine), &["remote", "set-url", "origin", at]);
+    };
+    waits_until_it_can_hear(
+        "notes_out_of_reach",
+        |_| (),
+        |w, second| point(w, second, "../../remote.git"),
+        |w, second| point(w, second, w.dir.path().join("remote.git").to_str().unwrap()),
+    );
+}
+
+/// The second machine starts for the first time with no key, and the vault refuses it one.
+#[test]
+#[cfg(unix)]
+fn work_waits_for_its_machine_while_the_vault_is_locked() {
+    let locked = |w: &World| w.dir.path().join("vault/locked");
+    waits_until_it_can_hear(
+        "copy_unreadable",
+        |w| {
+            for machine in ["mini", "studio"] {
+                std::fs::remove_file(w.root(machine).join("state/copies.key")).unwrap();
+            }
+            vault(w);
+        },
+        |w, _| std::fs::write(locked(w), "").unwrap(),
+        |w, _| std::fs::remove_file(locked(w)).unwrap(),
+    );
+}
+
 /// What a set-up may do to a copied database before its daemon opens it: mark what the first
 /// machine still means to run `interrupted`, with everything else as it was.
 fn mark_copied_tasks_interrupted(db: &rusqlite::Connection) {

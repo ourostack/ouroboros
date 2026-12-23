@@ -176,6 +176,11 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, probe: bool) -> Value {
         data["ok"] = json!(false);
     }
     data["copies"] = copies;
+    let waiting = status.as_ref().map(|s| s["waiting_for_home"].clone());
+    if let Some(waiting) = waiting.filter(|w| waiting_line(w).is_some()) {
+        data["ok"] = json!(false);
+        data["waiting"] = waiting;
+    }
     if !agent_cfg.desk {
         data["desk"] = json!({"off": true});
     } else if let Some(desk) = daemon.desk() {
@@ -669,6 +674,53 @@ fn sync_line(sync: &Value) -> Line {
     }
 }
 
+/// How to give every copy the key the others' notes are written with.
+const COPIES_KEY_FIX: &str = "the copies key is missing here or differs between machines. On each machine, unlock the vault with `ouro vault unlock --agent <name>`, update `ouro` if it doesn't know the next command, then run `ouro vault copies-key --agent <name>`: the copy uses the key within a minute. For an agent without a vault, copy `state/copies.key` in the bundle from one machine to the others";
+
+/// The `waiting` line: due work that belongs to another machine, left undone because this copy
+/// can't hear whether that machine is up. `None` when none waits.
+fn waiting_line(waiting: &Value) -> Option<Line> {
+    use ouro_daemon::heart::copies::{COPY_UNREADABLE, NOTES_OUT_OF_REACH};
+    let waiting = waiting.as_array()?;
+    let why = text(&waiting.first()?["why"]);
+    let work: Vec<String> = waiting
+        .iter()
+        .map(|w| {
+            format!(
+                "{} `{}` of {}",
+                text(&w["what"]),
+                text(&w["title"]),
+                text(&w["home"])
+            )
+        })
+        .collect();
+    let unread = why == COPY_UNREADABLE;
+    let (cause, fix, problem) = if unread {
+        (
+            "read the notes of the agent's other copies",
+            COPIES_KEY_FIX,
+            COPY_UNREADABLE,
+        )
+    } else {
+        (
+            "reach the bundle's git remote for the notes of the agent's other copies",
+            "check that `git fetch` in the bundle works from this machine and that its remote's URL is not a relative path",
+            NOTES_OUT_OF_REACH,
+        )
+    };
+    Some(Line {
+        area: "waiting".into(),
+        says: format!(
+            "{} waiting: this copy can't {cause}, so it can't tell whether the machine the work belongs to is doing it. It runs here once this copy can, if that machine is quiet",
+            and_list(&work)
+        ),
+        fix: Some(fix.into()),
+        actor: Some("agent-runnable".into()),
+        problem: Some(problem.into()),
+        ..Line::default()
+    })
+}
+
 /// The `copies` line: when each copy of the agent was last heard from and last started a turn,
 /// and whether the agent outlives the loss of a machine ([`ouro_daemon::heart::copies::health`]).
 /// A silent copy is no fault while two others are alive on two machines, since they do its work.
@@ -732,7 +784,7 @@ fn copies_line(copies: &Value) -> Line {
     let (says, fix, actor) = match (problem, health.off.as_deref()) {
         (of::COPY_UNREADABLE, _) => (
             format!("{says}. {unseen}"),
-            "the copies key is missing here or differs between machines. On each machine, unlock the vault with `ouro vault unlock --agent <name>`, update `ouro` if it doesn't know the next command, then run `ouro vault copies-key --agent <name>`: the copy uses the key within a minute. For an agent without a vault, copy `state/copies.key` in the bundle from one machine to the others".to_string(),
+            COPIES_KEY_FIX.to_string(),
             "agent-runnable",
         ),
         (of::COPY_NOT_HEARD, Some(of::NO_REMOTE)) => (
@@ -1478,6 +1530,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
         out.push(copies_line(&data["copies"]));
         out.extend(teams_bot_line(&data["copies"]));
     }
+    out.extend(waiting_line(&data["waiting"]));
 
     if data["sync"].is_object() {
         out.push(sync_line(&data["sync"]));
@@ -2224,6 +2277,32 @@ mod tests {
         let printed = render("butler", &lines(&d));
         assert_eq!(printed[0], "butler: all green");
         assert_eq!(printed[3], "  bundle  green  loads cleanly");
+    }
+
+    #[test]
+    fn work_that_waits_to_hear_its_machine_is_red_and_says_why() {
+        let mut d = data();
+        assert!(lines(&d).iter().all(|l| l.area != "waiting"));
+        for (why, says, fix) in [
+            (
+                "notes_out_of_reach",
+                "can't reach the bundle's git remote",
+                "`git fetch`",
+            ),
+            ("copy_unreadable", "can't read the notes", "copies-key"),
+        ] {
+            d["waiting"] = json!([
+                {"what": "habit", "title": "heartbeat", "home": "old-mac", "why": why},
+                {"what": "task", "title": "Bins", "home": "machine_old", "why": why},
+            ]);
+            let all = lines(&d);
+            let line = all.iter().find(|l| l.area == "waiting").unwrap();
+            assert!(!line.ok && line.says.contains(says), "{}", line.says);
+            let work = "habit `heartbeat` of old-mac and task `Bins` of machine_old waiting";
+            assert!(line.says.starts_with(work), "{}", line.says);
+            assert!(line.fix.as_ref().unwrap().contains(fix));
+            assert_eq!(line.problem.as_deref(), Some(why));
+        }
     }
 
     #[test]

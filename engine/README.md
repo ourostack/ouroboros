@@ -160,6 +160,8 @@ A scheduled task belongs to the machine it was made on, because its files are pr
 
 The other copies leave that work alone while the machine's note is less than 3 minutes old, even if the machine is busy or restarting. After that any copy runs it, so a machine that is off holds nothing up. If the machine's own run stands still for 3 minutes, another copy takes that over too.
 
+A copy that can't reach the bundle's git remote, or can't read a note because it lacks the key, can't tell whether that machine is up. It leaves the machine's work alone until it has read the notes and seen the machine go quiet, so the work runs late if the machine died meanwhile. `ouro-v2 doctor` then has a `waiting` line with the work and the reason. Work that names no machine, and messages from people, don't wait for this. With `sync` off or no remote in the bundle's git, the copy counts as the only one and runs everything.
+
 A task switched off (`enabled: false`) on one copy is off on that copy only. Cancelling it ends it on all of them.
 
 **A copied database.** You can set a new machine up from a copy of another's `state/ouro.db`. The database remembers the machine it was on, so the daemon that opens the copy leaves the old tasks to that machine. For this to work:

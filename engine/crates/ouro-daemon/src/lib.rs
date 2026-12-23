@@ -2687,6 +2687,9 @@ impl Daemon {
                 &self.redactor,
             ),
         });
+        if let Some(copies) = self.copies() {
+            status["waiting_for_home"] = json!(copies.waiting()?);
+        }
         if let Some(at) = last_inbound {
             status["last_inbound_ms"] = at;
         }

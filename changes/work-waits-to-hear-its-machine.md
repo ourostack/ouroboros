@@ -1,0 +1,1 @@
+An `ouro-v2` copy that can't reach the bundle's git remote, or can't read the other copies' notes because its vault is locked, no longer runs work that belongs to another machine. The work waits until this copy can read the notes and sees that the other machine has gone quiet. `ouro-v2 doctor` lists what is waiting, and why.
