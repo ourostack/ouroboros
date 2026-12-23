@@ -12,7 +12,7 @@ import { getAgentRoot, getAgentName, getRepoRoot, loadAgentConfig, type AgentSen
 import { recoverRuntimeCwd } from "../heart/runtime-cwd";
 import { loadConfig } from "../heart/config";
 import { readMachineRuntimeCredentialConfig, readRuntimeCredentialConfig } from "../heart/runtime-credentials";
-import { productSenseReadiness, productTelegramPersonality, isRelationshipProfile } from "../heart/product/active";
+import { productFor, productSenseReadiness, productTelegramPersonality, isRelationshipProfile } from "../heart/product/active";
 import { detectRuntimeMode } from "../heart/daemon/runtime-mode";
 import { isTrustedLevel, describeTrustContext, getChannelCapabilities, isRemoteChannel, channelToFacing, type Channel, type ChannelCapabilities, type ResolvedContext } from "@ouro.bot/friends";
 import { emitNervesEvent } from "../nerves/runtime";
@@ -441,8 +441,10 @@ function daemonStatus(preRead?: boolean): string {
 }
 
 /** The running version, said once for every prompt: it is read from this process, so the agent can state it as fact. */
-function runtimeVersionLine(version: string): string {
-  return `runtime version: ${version} (read from this running process at the start of the turn, so it is the version i am on now)`
+function runtimeVersionLine(harnessVersion: string): string {
+  const product = productFor(getAgentName())?.version
+  const line = `runtime version: ${product ?? harnessVersion} (read from this running process at the start of the turn, so it is the version i am on now)`
+  return product && product !== harnessVersion ? `${line}\nouroboros harness version: ${harnessVersion} (the software i run on, with its own version numbers)` : line
 }
 
 export function runtimeInfoSection(channel: Channel, options?: BuildSystemOptions): string {

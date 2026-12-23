@@ -21,6 +21,8 @@ export interface OuroProduct {
   seamVersion: 1
   /** Static id for logs and error text. Never compared with agent names. */
   id: string
+  /** The product's own running version, read once when its module loads. Leave it out when the product has no version apart from the harness's. */
+  version?: string
   /** The names this product's agent answers to: its current name first, then former ones. */
   agents: readonly [string, ...string[]]
   /**

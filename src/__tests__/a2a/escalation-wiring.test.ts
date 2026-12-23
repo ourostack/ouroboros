@@ -35,6 +35,11 @@ describe("escalation wiring", () => {
     expect(escalationOptionsFor("slugger", send)).toEqual({})
   })
 
+  it("compares a fix with the product's own version when the product has one, since its releases carry the fix", () => {
+    loadProduct(PATH, () => ({ product: { ...fixture, version: "7.1.0-alpha.3", a2a: { escalation: true } } }))
+    expect(escalationOptionsFor("helper", vi.fn()).escalation?.runningVersion).toBe("7.1.0-alpha.3")
+  })
+
   it("passes delegation only for an agent whose product accepts delegated commands, announcing each through the product", async () => {
     expect(delegationOptionsFor("helper")).toEqual({})
     loadProduct(PATH, () => ({ product: { ...fixture, a2a: { escalation: true } } }))

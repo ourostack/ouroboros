@@ -43,6 +43,8 @@ describe("the product seam", () => {
       [{ product: "butler" }, /does not export `product`/u],
       [{ product: { ...product, seamVersion: 2 } }, /seam version 2, and this harness runs version 1/u],
       [{ product: { ...product, id: "Example" } }, /id is not a lowercase name/u],
+      [{ product: { ...product, version: "v7.1" } }, /version is not a semantic version/u],
+      [{ product: { ...product, version: 7 } }, /version is not a semantic version/u],
       [{ product: { ...product, agents: [] } }, /agents are not a list/u],
       [{ product: { ...product, agents: "helper" } }, /agents are not a list/u],
       [{ product: { ...product, agents: ["helper", 7] } }, /agents are not a list/u],
