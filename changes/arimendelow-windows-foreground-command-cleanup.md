@@ -1,0 +1,1 @@
+On Windows, if the daemon is killed, its foreground commands and their children now stop before the turn resumes. Background jobs keep running. A command may still have finished its work before the crash.

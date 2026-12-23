@@ -1,16 +1,40 @@
-//! Stopping the foreground commands of a process that ends. Each leads its own process group, so
-//! without this it would run on, and a turn that goes on in the next process would repeat its
-//! work beside it.
+//! Stopping foreground commands when their owner ends, before another process resumes its turns.
 
-use crate::exec::{ContainerHandle, kill_tree, remove_container};
+use crate::exec::{ContainerHandle, Launch, remove_container};
 use crate::procinfo;
+use crate::spec::SandboxError;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::process::Child;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// The foreground commands running now. Held while one starts, so none is missed.
-static RUNNING: Mutex<Vec<(u32, Option<ContainerHandle>)>> = Mutex::new(Vec::new());
+static RUNNING: Mutex<Vec<Arc<Running>>> = Mutex::new(Vec::new());
+
+struct Running {
+    pid: u32,
+    container: Option<ContainerHandle>,
+    #[cfg(windows)]
+    job: Mutex<Option<std::os::windows::io::OwnedHandle>>,
+}
+
+impl Running {
+    fn stop(&self) {
+        #[cfg(windows)]
+        drop(
+            self.job
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+        );
+        #[cfg(unix)]
+        procinfo::kill_group(self.pid);
+        if let Some(container) = &self.container {
+            remove_container(container);
+        }
+    }
+}
 
 /// Where each foreground command is written down while it runs, and the process it belongs to.
 static NOTED: Mutex<Option<(PathBuf, Value)>> = Mutex::new(None);
@@ -18,7 +42,7 @@ static NOTED: Mutex<Option<(PathBuf, Value)>> = Mutex::new(None);
 /// The signal that told this process to stop, or 0.
 static TOLD: AtomicI32 = AtomicI32::new(0);
 
-fn running() -> MutexGuard<'static, Vec<(u32, Option<ContainerHandle>)>> {
+fn running() -> MutexGuard<'static, Vec<Arc<Running>>> {
     RUNNING.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -47,7 +71,7 @@ fn note(pid: u32, container: Option<&ContainerHandle>) -> Option<PathBuf> {
 
 /// Kills each foreground command written down in `dir` whose owner `gone` says has ended, and
 /// answers how many still ran. A process is killed only while it is the very one written down;
-/// Windows can't tell, so there none is.
+/// Windows ends foreground jobs when their owner dies; it never relies on a saved pid.
 pub fn stop_left_behind(dir: &Path, gone: impl Fn(&Value) -> bool) -> usize {
     let mut stopped = 0;
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -79,26 +103,38 @@ pub fn stop_left_behind(dir: &Path, gone: impl Fn(&Value) -> bool) -> usize {
 }
 
 /// A foreground command, until it is dropped.
-pub(crate) struct Foreground(u32, Option<PathBuf>);
+pub(crate) struct Foreground(Arc<Running>, Option<PathBuf>);
 
 impl Foreground {
-    /// Starts one with `start`, which answers its process id and container.
-    pub(crate) fn start<T, E>(
-        start: impl FnOnce() -> Result<T, E>,
-        ids: impl FnOnce(&T) -> (u32, Option<ContainerHandle>),
-    ) -> Result<(T, Self), E> {
+    pub(crate) fn start(launch: &mut Launch) -> Result<(Child, Self), SandboxError> {
         let mut running = running();
-        let started = start()?;
-        let (pid, container) = ids(&started);
-        running.push((pid, container.clone()));
+        #[cfg(windows)]
+        let (child, job) = crate::windows::spawn_foreground(&mut launch.command)
+            .map_err(|e| SandboxError::Spawn(e.to_string()))?;
+        #[cfg(not(windows))]
+        let child = crate::exec::start(&mut launch.command)
+            .map_err(|e| SandboxError::Spawn(e.to_string()))?;
+        let command = Arc::new(Running {
+            pid: child.id(),
+            container: launch.container.take(),
+            #[cfg(windows)]
+            job: Mutex::new(Some(job)),
+        });
+        running.push(Arc::clone(&command));
         drop(running);
-        Ok((started, Self(pid, note(pid, container.as_ref()))))
+        let path = note(command.pid, command.container.as_ref());
+        Ok((child, Self(command, path)))
+    }
+
+    /// Close the job before joining the readers: a descendant may still hold a pipe open.
+    pub(crate) fn stop(&self) {
+        self.0.stop();
     }
 }
 
 impl Drop for Foreground {
     fn drop(&mut self) {
-        running().retain(|(pid, _)| *pid != self.0);
+        running().retain(|cmd| !Arc::ptr_eq(cmd, &self.0));
         if let Some(noted) = &self.1 {
             let _ = std::fs::remove_file(noted);
         }
@@ -110,8 +146,8 @@ impl Drop for Foreground {
 #[must_use]
 pub fn stop_foreground() -> impl Sized {
     let running = running();
-    for (pid, container) in running.iter() {
-        kill_tree(*pid, container.as_ref());
+    for command in running.iter() {
+        command.stop();
     }
     running
 }
