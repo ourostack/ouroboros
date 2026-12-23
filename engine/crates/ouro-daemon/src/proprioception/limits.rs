@@ -11,7 +11,7 @@
 //! A turn reads them once, as it starts: one that waits for an approval goes on with what it had.
 
 use super::now_board::View;
-use super::peer_board::{boards, is_agent, shared};
+use super::peer_board::{boards, both, is_agent};
 use ouro_arc::{format_iso8601_utc, parse_iso8601_utc_ms};
 use ouro_core::redact::SecretRedactor;
 use ouro_mind::prompt::neutralize_turn_context_tags;
@@ -34,14 +34,9 @@ pub(crate) struct Limit {
     /// When it stops holding, in ISO 8601.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub until: Option<String>,
-}
-
-impl Limit {
-    /// Whether everyone it rests on is one of `people`.
-    pub(super) fn rests_on(&self, people: &[String]) -> bool {
-        let mut names = std::iter::once(&self.about).chain(&self.said_by);
-        names.all(|name| people.contains(name))
-    }
+    /// The records here of whom it is about and who said it: a first name can be two people's.
+    #[serde(skip)]
+    pub rests_on: Vec<String>,
 }
 
 /// The time `at` says. A date that can't be read bounds nothing: the limit shows, and the reader
@@ -72,7 +67,6 @@ pub(super) fn own(bundle_root: &Path, friends: &[FriendRecord], now_ms: u64) -> 
         .filter(|i| ms(i["validUntil"].as_str()).is_none_or(|until| now_ms < until))
         .filter_map(|i| {
             let (about, by) = (&i["about"]["person"], &i["saidBy"]);
-            // Someone not on record is no one a peer serves either, so it stays here.
             let other = (by.is_string() && by != about)
                 .then(|| name(by).unwrap_or_else(|| "someone else".into()));
             Some(Limit {
@@ -80,6 +74,10 @@ pub(super) fn own(bundle_root: &Path, friends: &[FriendRecord], now_ms: u64) -> 
                 said_by: other,
                 text: i["text"].as_str()?.to_string(),
                 until: i["validUntil"].as_str().map(str::to_string),
+                rests_on: [about, by]
+                    .iter()
+                    .filter_map(|id| id.as_str().map(str::to_string))
+                    .collect(),
             })
         })
         .collect();
@@ -107,7 +105,7 @@ pub(crate) fn told(
     let own = own(view.bundle_root, &friends, now_ms).into_iter();
     let mut limits: Vec<(Limit, String)> = own.map(|limit| (limit, String::new())).collect();
     for board in boards(view) {
-        let people = shared(&friends, &board.serves);
+        let (_, people) = both(&friends, &board.serves);
         let from = format!(
             " (from the agent {}, as of {})",
             clean(&board.who),
@@ -116,7 +114,11 @@ pub(crate) fn told(
         let theirs = board.rulings.into_iter();
         limits.extend(
             theirs
-                .filter(|l| l.rests_on(&people))
+                .filter(|l| {
+                    std::iter::once(&l.about)
+                        .chain(&l.said_by)
+                        .all(|n| people.contains(n))
+                })
                 .filter(|l| ms(l.until.as_deref()).is_none_or(|until| now_ms < until))
                 .map(|limit| (limit, from.clone())),
         );
