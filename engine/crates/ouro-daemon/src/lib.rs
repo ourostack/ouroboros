@@ -2978,12 +2978,19 @@ impl Daemon {
 
     #[cfg(windows)]
     fn recheck_foreground(&self) -> Result<()> {
-        self.foreground_exits
+        let warnings = self
+            .foreground_exits
             .recheck(
                 &self.bundle().root().join("state/foreground-jobs"),
                 heart::copies::host_id(),
             )
-            .map_err(|e| DaemonError::ControlApi(format!("checking Windows foreground exits: {e}")))
+            .map_err(|e| {
+                DaemonError::ControlApi(format!("checking Windows foreground exits: {e}"))
+            })?;
+        for warning in warnings {
+            self.log_sink().emit(warning);
+        }
+        Ok(())
     }
 
     #[cfg(windows)]
@@ -2994,6 +3001,7 @@ impl Daemon {
                 directory: self.bundle().root().join("state/foreground-jobs"),
                 session: self.canonical_session(session).into_owned(),
                 host: heart::copies::host_id().into(),
+                log: self.log_sink(),
             })
     }
 

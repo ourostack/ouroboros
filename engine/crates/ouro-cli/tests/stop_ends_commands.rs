@@ -267,6 +267,68 @@ fn windows_subagent_foreground_belongs_to_the_parent_session() {
 }
 
 #[cfg(windows)]
+fn keep_name(path: &Path) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    // FILE_SHARE_READ | FILE_SHARE_WRITE, without FILE_SHARE_DELETE.
+    std::fs::File::options()
+        .read(true)
+        .share_mode(1 | 2)
+        .open(path)
+        .unwrap()
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_reader_cannot_fail_a_finished_command_or_its_owners_next_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let (_daemon, client) = start(&root);
+    let asked = ask(
+        &root,
+        "powershell -NoProfile -NonInteractive -Command Set-Content active yes; \
+        $end = [DateTime]::UtcNow.AddSeconds(30); \
+        while (-not (Test-Path release) -and [DateTime]::UtcNow -lt $end) { Start-Sleep -Milliseconds 20 }; \
+        Write-Output ('fixture' + '-finished')",
+    );
+    wait_for("the command is running", || {
+        assert!(!asked.is_finished());
+        root.join("active").exists().then_some(())
+    });
+    let job = std::fs::read_dir(root.join("state/foreground-jobs"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "job"))
+        .unwrap();
+    let reader = keep_name(&job);
+    std::fs::write(root.join("release"), "go").unwrap();
+    let result = asked.join().unwrap();
+    let ask_again = |session: &str, key: &str| {
+        client.post_message(session, &json!({"message":"hello","inbound_key":key}))
+    };
+    let unrelated = ask_again("kitchen", "other");
+    let same = ask_again("desk", "next");
+    assert!(
+        result.as_ref().is_ok_and(|r| r["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("fixture-finished"))),
+        "command: {result:?}, unrelated: {unrelated:?}, next: {same:?}"
+    );
+    assert!(
+        result.unwrap()["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event == "foreground_cleanup_deferred")
+    );
+    assert_eq!(unrelated.unwrap()["status"], "completed");
+    assert_eq!(same.unwrap()["status"], "completed");
+    assert!(job.exists() && job.with_extension("pending").exists());
+    drop(reader);
+    assert_eq!(ask_again("desk", "cleanup").unwrap()["status"], "completed");
+    assert!(!job.exists() && !job.with_extension("pending").exists());
+}
+
+#[cfg(windows)]
 #[test]
 fn recovery_waits_for_actual_job_exit_even_after_the_original_owner_is_gone() {
     delayed_recovery(false);
@@ -367,9 +429,40 @@ fn delayed_recovery(lose_observer: bool) {
     );
     assert!(child.try_wait().unwrap().is_some());
     assert!(!root.join("late").exists());
+    let reader = keep_name(&path);
     let recovered = daemon.interrupted_turns().unwrap();
     assert_eq!(recovered.len(), 1);
+    assert!(daemon.status().unwrap()["waiting_for_foreground_exit"].is_null());
+    assert_eq!(
+        daemon
+            .run_turn(&TurnRequest::new("kitchen", "unrelated"), &SyntheticModel)
+            .unwrap()
+            .status,
+        "completed"
+    );
     daemon.run_turn(&recovered[0], &SyntheticModel).unwrap();
     assert_eq!(attempt().attempts, 2);
     assert_eq!(attempt().status, TurnStatus::Completed);
+    assert!(path.exists() && path.with_extension("pending").exists());
+    assert!(
+        daemon
+            .telemetry()
+            .iter()
+            .any(|e| e.name == "foreground_cleanup_deferred"
+                && e.attrs["invocation"] == "held"
+                && e.attrs["os_error"] == 32)
+    );
+    drop(reader);
+    // A cleanup retry cannot remove something else now using the same name.
+    let original = gates.join("original");
+    std::fs::rename(&path, &original).unwrap();
+    std::fs::write(&path, "replacement").unwrap();
+    assert!(daemon.interrupted_turns().unwrap().is_empty());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "replacement");
+    assert!(path.with_extension("pending").exists());
+    std::fs::remove_file(&path).unwrap();
+    std::fs::rename(original, &path).unwrap();
+    assert!(daemon.interrupted_turns().unwrap().is_empty());
+    assert!(!path.exists() && !path.with_extension("pending").exists());
+    assert_eq!(attempt().attempts, 2);
 }

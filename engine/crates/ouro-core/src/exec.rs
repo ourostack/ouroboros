@@ -109,11 +109,23 @@ pub struct CancelToken(
 /// The daemon session to which a running Windows command belongs. The turn's workers
 /// share the scope, including workers with their own cancellation fence.
 #[cfg(windows)]
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ForegroundScope {
     pub directory: std::path::PathBuf,
     pub session: String,
     pub host: String,
+    pub log: Arc<dyn crate::telemetry::TelemetrySink>,
+}
+
+#[cfg(windows)]
+impl std::fmt::Debug for ForegroundScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ForegroundScope")
+            .field("directory", &self.directory)
+            .field("session", &self.session)
+            .field("host", &self.host)
+            .finish_non_exhaustive()
+    }
 }
 
 impl CancelToken {

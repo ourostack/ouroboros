@@ -2,7 +2,8 @@
 //! kill-on-close job. A short-lived copy of the binary can query the outer job, so
 //! it can confirm exit even when Windows is still cleaning up after a forced stop.
 
-use ouro_core::{ForegroundScope, OsRng, random_hex};
+use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
+use ouro_core::{Clock, ForegroundScope, OsRng, SystemClock, random_hex};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs::{self, File, TryLockError};
@@ -10,7 +11,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 use windows_spawn::{Child, Command, Job, Stdio};
 use windows_sys::Win32::Foundation::{
@@ -204,6 +205,7 @@ pub(crate) struct Observer {
     job: Job,
     registration: Registration,
     path: PathBuf,
+    log: Arc<dyn TelemetrySink>,
 }
 
 impl Observer {
@@ -270,6 +272,7 @@ impl Observer {
             job,
             registration,
             path,
+            log: Arc::clone(&scope.log),
         })
     }
 
@@ -296,7 +299,14 @@ impl Observer {
     fn retire(&mut self) -> io::Result<()> {
         let lock = records_lock(directory(&self.path)?)?;
         match lock.try_lock() {
-            Ok(()) => self.registration.retire(&self.path),
+            Ok(()) => {
+                let warning = self.registration.retire(&self.path)?;
+                drop(lock);
+                if let Some(warning) = warning {
+                    self.log.emit(warning);
+                }
+                Ok(())
+            }
             // Receipt writes never change the header or remove a name. Let the
             // scanner finish the deletions rather than block cancellation on it.
             Err(TryLockError::WouldBlock) => self.registration.mark_retired(),
@@ -572,8 +582,24 @@ impl Registration {
         Ok(())
     }
 
-    fn retire(&mut self, path: &Path) -> io::Result<()> {
+    fn retire(&mut self, path: &Path) -> io::Result<Option<TelemetryEvent>> {
         self.mark_retired()?;
+        // Once the receipt is durable a sharing violation is housekeeping, not
+        // uncertainty about exit. Keep the receipt for the next scan to retry.
+        Ok(self.remove_files(path).err().map(|error| {
+            TelemetryEvent::new(
+                "sandbox",
+                "foreground_cleanup_deferred",
+                Level::Warn,
+                SystemClock.now_ms(),
+            )
+            .attr("invocation", self.record.invocation.as_str())
+            .attr("error", error.to_string())
+            .attr("os_error", error.raw_os_error())
+        }))
+    }
+
+    fn remove_files(&self, path: &Path) -> io::Result<()> {
         let saved = self
             .saved
             .as_ref()
@@ -583,10 +609,11 @@ impl Registration {
             (path.to_owned(), &self.identity),
             (path.with_extension("pending"), &registration_id),
         ] {
-            if let Err(e) = crate::winfile::remove_matching(&name, |f| f.id_text() == *identity)
-                && e.kind() != io::ErrorKind::NotFound
-            {
-                return Err(e);
+            match crate::winfile::remove_matching(&name, |f| f.id_text() == *identity) {
+                Ok(true) => {}
+                Ok(false) => return Err(io::Error::other("foreground file identity changed")),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
             }
         }
         Ok(())
@@ -661,11 +688,12 @@ pub struct ForegroundExits {
 }
 
 impl ForegroundExits {
-    pub fn recheck(&self, dir: &Path, host: &str) -> io::Result<()> {
+    pub fn recheck(&self, dir: &Path, host: &str) -> io::Result<Vec<TelemetryEvent>> {
         self.recheck_at(dir, Boot::current(host).as_ref())
     }
 
-    fn recheck_at(&self, dir: &Path, now: Option<&Boot>) -> io::Result<()> {
+    fn recheck_at(&self, dir: &Path, now: Option<&Boot>) -> io::Result<Vec<TelemetryEvent>> {
+        let mut warnings = Vec::new();
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         // Another live owner can still start a command after our first scan.
         fs::create_dir_all(dir)?;
@@ -702,7 +730,7 @@ impl ForegroundExits {
             // visibly in doubt. Other sessions must still be checked.
             if matches!(pending[index].confirmed(now), Ok(true)) {
                 let entry = &mut pending[index];
-                entry.registration.retire(&entry.path)?;
+                warnings.extend(entry.registration.retire(&entry.path)?);
                 pending.swap_remove(index);
                 self.changed.notify_all();
             }
@@ -710,7 +738,7 @@ impl ForegroundExits {
         if !pending.is_empty() {
             self.changed.notify_all();
         }
-        Ok(())
+        Ok(warnings)
     }
 
     /// Park the existing recheck worker when idle. A late admission can discover
@@ -969,6 +997,7 @@ mod tests {
             job: Job::create().unwrap(),
             registration,
             path,
+            log: Arc::new(ouro_core::telemetry::NullSink),
         };
         let (send, received) = std::sync::mpsc::channel();
         let scan = refused.then(|| {
