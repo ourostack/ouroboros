@@ -2,7 +2,7 @@
 //! `autoUpdate` is on ([`ouro_daemon::heart::launchd::submit_update`]). It installs a newer
 //! `v2-*` release through the same [`updater::run_update`] as `ouro-v2 update`, and only at a
 //! lull: no turn running in any agent this install starts and nobody messaging them for
-//! [`QUIET_MS`], or, once the release has waited [`FALLBACK_MS`], the next moment with no turn
+//! [`QUIET_MS`], or, after waiting [`FALLBACK_MS`] for a lull, the next moment with no turn
 //! running. Then it restarts each agent the old build ran, checks the new build answers and that
 //! every doctor line that was green still is, and puts the old binaries back when not.
 //!
@@ -100,8 +100,9 @@ pub(crate) struct Failure {
 /// What the job keeps between runs, in `~/.ouro-cli/auto-update.json`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct State {
-    /// The newer release waiting for a lull, and when it was first seen.
+    /// The newest release waiting for a lull.
     pub candidate: Option<String>,
+    /// When the wait began, even if a newer release has since replaced the first.
     pub seen_ms: u64,
     pub failed: Option<Failure>,
 }
@@ -137,7 +138,7 @@ fn turns(status: &Value) -> Option<usize> {
     status["active_turns"].as_array().map(Vec::len)
 }
 
-/// Whether every agent here is at a lull for a release first seen at `seen_ms`.
+/// Whether all agents can update now, given how long we've waited since `seen_ms`.
 fn at_lull(host: &dyn Host, agents: &[Agent], seen_ms: u64) -> Result<(), String> {
     let now = host.now_ms();
     let waited = now.saturating_sub(seen_ms) >= FALLBACK_MS;
@@ -295,8 +296,10 @@ pub(crate) fn run(host: &dyn Host) -> Done {
         return Done::KnownBad(tag);
     }
     if state.candidate.as_deref() != Some(tag.as_str()) {
+        if state.candidate.is_none() {
+            state.seen_ms = host.now_ms();
+        }
         state.candidate = Some(tag.clone());
-        state.seen_ms = host.now_ms();
         host.save(&state);
     }
     let mut look = 0;
@@ -812,7 +815,9 @@ mod tests {
 
     const OLD: &str = "v2-alpha.47";
     const NEW: &str = "v2-alpha.48";
+    const NEWER: &str = "v2-alpha.49";
     const MIN: u64 = 60_000;
+    const HOUR: u64 = 60 * MIN;
 
     /// A test world: one agent on one install, a release, and every step it was asked for.
     struct World {
@@ -890,8 +895,10 @@ mod tests {
         }
         fn install(&self, tag: &str) -> Result<(), String> {
             assert_eq!(self.turns.borrow()[0], 0, "installed during a running turn");
+            let release = self.release.unwrap();
+            assert_eq!(tag, release);
             self.step(&format!("install {tag}"));
-            *self.installed.borrow_mut() = NEW;
+            *self.installed.borrow_mut() = release;
             Ok(())
         }
         fn put_back(&self) -> Result<(), String> {
@@ -909,7 +916,7 @@ mod tests {
             commit == format!("commit-of-{}", self.installed.borrow())
         }
         fn lines(&self, _: &Agent) -> Option<Vec<(String, bool)>> {
-            let bad = *self.installed.borrow() == NEW && !self.good;
+            let bad = *self.installed.borrow() != OLD && !self.good;
             Some(vec![("lanes".into(), !bad), ("copies".into(), false)])
         }
         fn state(&self) -> State {
@@ -955,6 +962,59 @@ mod tests {
         };
         assert!(why.contains("running 1 turn"), "{why}");
         assert!(world.steps.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_newer_release_keeps_the_original_wait_across_runs() {
+        let mut world = World::new(true);
+        let start = world.now.get();
+        *world.turns.borrow_mut() = vec![1];
+        assert!(matches!(run(&world), Done::Waiting(_)));
+
+        world.now.set(start + 23 * HOUR);
+        world.release = Some(NEWER);
+        assert!(matches!(run(&world), Done::Waiting(_)));
+        assert_eq!(world.state().candidate.as_deref(), Some(NEWER));
+
+        let check = start + 25 * HOUR;
+        world.now.set(check);
+        world.last_inbound.set(Some(check));
+        *world.turns.borrow_mut() = vec![0];
+        assert_eq!(run(&world), Done::Installed(NEWER.into()));
+        assert_eq!(world.now.get(), check, "the first safe check was enough");
+    }
+
+    #[test]
+    fn a_replacement_can_install_at_exactly_one_day() {
+        let mut world = World::new(true);
+        let now = world.now.get();
+        world.save(&State {
+            candidate: Some(NEW.into()),
+            seen_ms: now - 24 * HOUR + MIN,
+            failed: None,
+        });
+        world.release = Some(NEWER);
+        world.last_inbound.set(Some(now));
+        assert_eq!(run(&world), Done::Installed(NEWER.into()));
+        assert_eq!(world.now.get(), now + MIN);
+    }
+
+    #[test]
+    fn finding_no_update_ends_the_wait() {
+        let mut world = World::new(true);
+        let now = world.now.get();
+        world.save(&State {
+            candidate: Some(NEW.into()),
+            seen_ms: now - 24 * HOUR,
+            failed: None,
+        });
+        world.release = None;
+        assert_eq!(run(&world), Done::UpToDate);
+
+        world.release = Some(NEWER);
+        world.last_inbound.set(Some(now));
+        assert_eq!(run(&world), Done::Installed(NEWER.into()));
+        assert_eq!(world.now.get(), now + 15 * MIN);
     }
 
     #[test]
@@ -1153,7 +1213,7 @@ mod tests {
 
     #[test]
     fn a_bad_build_is_put_back_and_doctor_says_so_in_red() {
-        let world = World::new(false);
+        let mut world = World::new(false);
         let Done::RolledBack { tag, why } = run(&world) else {
             panic!("a build that turns a line red is put back")
         };
@@ -1194,6 +1254,14 @@ mod tests {
         world.steps.borrow_mut().clear();
         assert_eq!(run(&world), Done::KnownBad(NEW.into()));
         assert!(world.steps.borrow().is_empty());
+
+        let now = world.now.get() + 24 * HOUR;
+        world.now.set(now);
+        world.release = Some(NEWER);
+        world.good = true;
+        world.last_inbound.set(Some(now));
+        assert_eq!(run(&world), Done::Installed(NEWER.into()));
+        assert_eq!(world.now.get(), now + 15 * MIN);
     }
 
     #[test]
