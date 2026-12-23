@@ -1214,13 +1214,18 @@ struct SelfHealingRun {
 fn run_self_healing(
     daemon: &Daemon,
     live: Option<&Value>,
-    imessage: SenseCheck<IMessageLive>,
-    imessage_diagnostics: Vec<Diagnostic>,
+    mut imessage: SenseCheck<IMessageLive>,
+    mut imessage_diagnostics: Vec<Diagnostic>,
 ) -> SelfHealingRun {
     let bundle = daemon.bundle();
     let now_ms = daemon.clock().now_ms();
     let thresholds = SelfHealingThresholds::default();
     let senses = check_senses(daemon, live.map(|status| &status["senses"]));
+    // Its `/health` is on the other machine, so no answer here says nothing.
+    let moved = |s: &SenseVerdict| s.sense == "imessage" && s.runs_on.is_some();
+    if senses.iter().any(moved) {
+        (imessage, imessage_diagnostics) = (SenseCheck::Off, Vec::new());
+    }
     let sense_diagnostics: Vec<Diagnostic> =
         senses.iter().filter_map(SenseVerdict::diagnostic).collect();
     let runtime = read_runtime_counters(&bundle_db_path(bundle.root()), live, now_ms, &thresholds);
@@ -2053,6 +2058,7 @@ mod tests {
                 actor: RepairActor::AgentRunnable,
             }),
             activity: Default::default(),
+            runs_on: None,
         };
         diagnostics.extend(teams.diagnostic());
         // The same code twice is one breach.

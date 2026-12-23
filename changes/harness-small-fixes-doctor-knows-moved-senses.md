@@ -1,0 +1,2 @@
+- `ouro-v2 doctor` no longer calls a sense broken when it runs on another machine. When another live copy of the agent has it connected, its line is green and says where it runs, and `doctor --fix` leaves it alone instead of starting it again here.
+- After a Mac restarts, the scheduled doctor sends one line that names what isn't working yet instead of one alarm per service. What is still red on the next run is sent then. Every red line is also checked again just before it is sent.

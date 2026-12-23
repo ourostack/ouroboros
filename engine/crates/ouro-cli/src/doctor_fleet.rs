@@ -438,11 +438,11 @@ pub(crate) fn outcome(
     tell: Option<&str>,
 ) -> (OutcomeBuilder, String) {
     let mut results = check_all(members, home, mode);
+    let check_infra = || -> Vec<Line> {
+        let checked = infra.iter().map(|e| crate::doctor_infra::check(e, home));
+        checked.collect()
+    };
     if !infra.is_empty() {
-        let lines = infra
-            .iter()
-            .map(|e| crate::doctor_infra::check(e, home))
-            .collect();
         results.push((
             Member {
                 agent: INFRA.into(),
@@ -451,11 +451,22 @@ pub(crate) fn outcome(
                 binary: None,
                 v1: false,
             },
-            lines,
+            check_infra(),
         ));
     }
-    let told = tell
-        .map(|t| crate::doctor_tell::tell(t, members, &results, home.unwrap_or(Path::new("~"))));
+    let again = |doubted: &[Member]| {
+        let (services, agents): (Vec<_>, Vec<_>) =
+            doubted.iter().cloned().partition(|m| m.agent == INFRA);
+        let mut read = check_all(&agents, home, Mode { fix: false, ..mode });
+        read.extend(services.into_iter().map(|m| (m, check_infra())));
+        read
+    };
+    let told = tell.map(|t| {
+        let home = home.unwrap_or(Path::new("~"));
+        let booted = ouro_sandbox::booted_at().map(crate::doctor_tell::ms);
+        let send = |text: &str| crate::doctor_tell::send(t, members, home, text);
+        crate::doctor_tell::tell(t, members, &mut results, home, booted, &again, &send)
+    });
     let red = results
         .iter()
         .filter(|(_, l)| l.iter().any(|l| !l.ok))

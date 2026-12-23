@@ -11,6 +11,9 @@
 //!   when the last reply on it was delivered, its sends with no delivery receipt since, and what
 //!   happened to the turn for the latest message.
 //!
+//! A sense that isn't connected here but is on another live copy of the agent runs there, and is
+//! green: `agent.json` is the same on every machine, so it can't say which one has the sense.
+//!
 //! A sense is red when the daemon isn't running or is paused, when the sense isn't connected,
 //! when it reports `error` or `needs_config`, when its replies went out with no receipt (on Voice,
 //! only while the call could still be up), or, on
@@ -76,6 +79,9 @@ pub struct SenseVerdict {
     pub says: String,
     pub problem: Option<Problem>,
     pub activity: SenseActivity,
+    /// The machine of another copy that has it, when it isn't connected here. Nothing here is to
+    /// be asked, repaired or started: two copies could then answer the same person.
+    pub runs_on: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,6 +110,7 @@ impl SenseVerdict {
             "unconfirmed_sends": a.unconfirmed_sends,
             "call_ended_replies": a.call_ended_replies,
             "latest_turn": a.latest_turn,
+            "runs_on": self.runs_on,
         })
     }
 
@@ -129,17 +136,32 @@ pub fn check_senses(daemon: &Daemon, live: Option<&Value>) -> Vec<SenseVerdict> 
         &bundle_db_path(daemon.bundle().root()),
         daemon.clock().now_ms(),
         &daemon.redactor(),
+        &|| crate::heart::copies::report(daemon.bundle().root(), daemon.clock().now_ms()),
     )
 }
 
-/// [`check_senses`] on its parts.
+/// The live copy on another machine that has sense `id` connected, by its machine's name.
+fn copy_with(copies: &Value, id: &str) -> Option<String> {
+    let has = |c: &&Value| {
+        let senses = c["senses"].as_array();
+        c["here"] == false
+            && c["alive"] == true
+            && senses.is_some_and(|all| all.iter().any(|s| s == id))
+    };
+    let name = &copies.as_array()?.iter().find(has)?["name"];
+    name.as_str().map(str::to_string)
+}
+
+/// [`check_senses`] on its parts. `copies` reads the agent's copies, when a sense isn't here.
 pub fn check(
     bundle: &Bundle,
     live: Option<&Value>,
     db: &Path,
     now_ms: u64,
     redactor: &SecretRedactor,
+    copies: &dyn Fn() -> Value,
 ) -> Vec<SenseVerdict> {
+    let copies = std::cell::LazyCell::new(copies);
     let restart = crate::heart::launchd::restart_command(bundle.root());
     let enabled = bundle
         .agent
@@ -149,7 +171,20 @@ pub fn check(
     enabled
         .map(|(id, _)| {
             let activity = read_activity(db, id, now_ms);
-            verdict(id, live, &restart, activity, now_ms, redactor)
+            let found = verdict(id, live, &restart, activity, now_ms, redactor);
+            let off = |p: &Problem| p.code == codes::SENSE_DISCONNECTED;
+            match found.problem.as_ref().filter(|p| off(p)) {
+                Some(_) => match copy_with(&copies, id) {
+                    Some(machine) => SenseVerdict {
+                        says: format!("runs on {machine}, not here"),
+                        problem: None,
+                        runs_on: Some(machine),
+                        ..found
+                    },
+                    None => found,
+                },
+                None => found,
+            }
         })
         .collect()
 }
@@ -174,6 +209,7 @@ fn verdict(
         says,
         problem: Some(Problem { code, fix, actor }),
         activity: activity.clone(),
+        runs_on: None,
     };
     let Some(live) = live else {
         return red(
@@ -277,6 +313,7 @@ fn verdict(
         says: green_says(&activity, now_ms),
         problem: None,
         activity,
+        runs_on: None,
     }
 }
 
@@ -460,7 +497,7 @@ mod tests {
     }
 
     fn run(b: &Bundle, db: &Path, l: Option<&Value>) -> Vec<SenseVerdict> {
-        check(b, l, db, NOW, &SecretRedactor::new())
+        check(b, l, db, NOW, &SecretRedactor::new(), &|| Value::Null)
     }
 
     #[test]
@@ -696,7 +733,12 @@ mod tests {
         let b = bundle(dir.path(), json!({"voice": {"enabled": true}}));
         let (arc, db) = store(&b);
         let l = live(json!([connected("voice")]), false);
-        let check_at = |now| check(&b, Some(&l), &db, now, &SecretRedactor::new()).remove(0);
+        let check_at = |now| {
+            check(&b, Some(&l), &db, now, &SecretRedactor::new(), &|| {
+                Value::Null
+            })
+            .remove(0)
+        };
         reply(&arc, "out:voice:ok", NOW - 40 * MIN, true);
         reply(&arc, "out:voice:lost", NOW - 30 * MIN, false);
 
@@ -741,13 +783,15 @@ mod tests {
         let redactor = SecretRedactor::new();
         redactor.add_vault_value("vault-secret-77");
 
-        let down = check(&b, None, &db, NOW, &redactor);
+        let check =
+            |live: Option<&Value>| super::check(&b, live, &db, NOW, &redactor, &|| Value::Null);
+        let down = check(None);
         assert!(
             down.iter()
                 .all(|v| v.problem.as_ref().unwrap().code == codes::DAEMON_NOT_RUNNING)
         );
 
-        let paused = check(&b, Some(&live(json!([]), true)), &db, NOW, &redactor);
+        let paused = check(Some(&live(json!([]), true)));
         assert_eq!(
             paused[0].problem.as_ref().unwrap().actor,
             RepairActor::HumanChoice
@@ -763,7 +807,7 @@ mod tests {
             ]),
             false,
         );
-        let v = check(&b, Some(&l), &db, NOW, &redactor);
+        let v = check(Some(&l));
         let by = |id: &str| v.iter().find(|x| x.sense == id).unwrap();
         assert_eq!(
             by("teams").problem.as_ref().unwrap().code,
@@ -790,6 +834,46 @@ mod tests {
             by("voice").problem.as_ref().unwrap().code,
             codes::SENSE_PAUSED
         );
+    }
+
+    #[test]
+    fn a_sense_that_moved_to_another_live_copy_is_green_and_says_where_it_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = bundle(dir.path(), json!({"imessage": {"enabled": true}}));
+        let db = bundle_db_path(b.root());
+        let off = live(json!([{"id": "imessage", "connected": false}]), false);
+        let run = |live: Option<&Value>, here: bool, alive: bool, senses: Value| {
+            let copies = json!([
+                {"name": "old-mac", "here": true, "alive": true, "senses": []},
+                {"name": "new-mac", "here": here, "alive": alive, "senses": senses},
+            ]);
+            check(&b, live, &db, NOW, &SecretRedactor::new(), &|| {
+                copies.clone()
+            })
+            .remove(0)
+        };
+        let moved = run(Some(&off), false, true, json!(["mail", "imessage"]));
+        assert!(moved.ok() && moved.diagnostic().is_none());
+        assert_eq!(moved.says, "runs on new-mac, not here");
+        assert_eq!(moved.to_json()["runs_on"], "new-mac");
+
+        // Nobody has it: that copy is gone, or hasn't got it either, or is this one's old note.
+        for nobody in [
+            run(Some(&off), false, false, json!(["imessage"])),
+            run(Some(&off), false, true, json!(["mail"])),
+            run(Some(&off), true, true, json!(["imessage"])),
+        ] {
+            assert_eq!(nobody.problem.unwrap().code, codes::SENSE_DISCONNECTED);
+            assert_eq!(nobody.runs_on, None);
+        }
+        // Connected here, or with no daemon here, it is judged as before.
+        let on = live(json!([connected("imessage")]), false);
+        assert_eq!(
+            run(Some(&on), false, true, json!(["imessage"])).runs_on,
+            None
+        );
+        let down = run(None, false, true, json!(["imessage"]));
+        assert_eq!(down.problem.unwrap().code, codes::DAEMON_NOT_RUNNING);
     }
 
     #[test]

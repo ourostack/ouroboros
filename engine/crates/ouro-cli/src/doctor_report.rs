@@ -415,7 +415,8 @@ fn probe_senses(data: &mut Value, probe: impl Fn(&str) -> Result<Value, String>)
                 Some("sense_sends_unconfirmed" | "sense_message_unanswered")
             )
     };
-    for s in senses.iter_mut().filter(asked) {
+    let here = |s: &&mut Value| s["runs_on"].is_null();
+    for s in senses.iter_mut().filter(here).filter(asked) {
         // A daemon too old to know `sense.probe`, or one that stopped, can't be asked.
         let Ok(answer) = probe(&text(&s["sense"])) else {
             continue;
