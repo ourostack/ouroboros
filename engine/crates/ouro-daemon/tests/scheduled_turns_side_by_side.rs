@@ -158,6 +158,7 @@ impl World {
             claimed_at_ms: None,
             created_at_ms: Some(at),
             trust: Some("friend".into()),
+            machine_id: None,
         };
         self.store.create_scheduled_task(&task).unwrap();
     }

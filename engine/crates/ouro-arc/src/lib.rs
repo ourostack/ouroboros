@@ -22,6 +22,7 @@ mod habits;
 mod import;
 mod jobs;
 mod journals;
+mod machine;
 mod now;
 mod owed;
 mod query;

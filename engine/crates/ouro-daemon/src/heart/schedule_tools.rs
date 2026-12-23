@@ -3,6 +3,7 @@
 //! triggering a synced habit (`schedule_task`, `list_scheduled_tasks`, `cancel_scheduled_task`,
 //! `run_habit_now`).
 
+use crate::heart::copies::{home_name, machines};
 use crate::heart::scheduler::resolve_habit_trust;
 use ouro_arc::{
     ArcStore, CronExpr, HabitReceipt, KIND_HABITS, ScheduleExpr, ScheduledTask,
@@ -176,6 +177,11 @@ impl ScheduleTools {
         Ok(self.scrub(&payload))
     }
 
+    /// The machines the agent runs on, by id and name.
+    fn machines(&self) -> Vec<(String, String)> {
+        self.bundle_root.as_deref().map_or(Vec::new(), machines)
+    }
+
     fn schedule_task(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
         need_friend("schedule_task", ctx)?;
         let title = text(input, "title")
@@ -298,6 +304,7 @@ impl ScheduleTools {
             claimed_at_ms: None,
             created_at_ms: Some(now_ms),
             trust: Some(trust_str(ctx.trust)),
+            machine_id: self.store.machine(),
         };
 
         self.store
@@ -330,6 +337,9 @@ impl ScheduleTools {
             .store
             .list_scheduled_tasks()
             .map_err(|e| e.to_string())?;
+        let machines = self.machines();
+        // One no copy goes by is shown as it was given.
+        let machine = |home: &str| home_name(home, &machines).unwrap_or(home).to_string();
         let mut scheduled_tasks = Vec::new();
         for task in all_tasks {
             let monitor = crate::heart::monitors::of(&self.store, &task.id);
@@ -354,6 +364,7 @@ impl ScheduleTools {
                 "target_sense": task.target_sense,
                 "target_conversation_id": task.target_conversation_id,
                 "created_by_session": task.created_by_session,
+                "machine": task.machine_id.as_deref().map(machine),
                 "last_receipt": last_receipt,
                 "monitor": monitor,
             }));
@@ -377,6 +388,7 @@ impl ScheduleTools {
                 "title": title,
                 "status": status,
                 "cadence": cadence,
+                "machine": rec.body["frontmatter"]["machine"].as_str().map(machine),
                 "after_activity_minutes": due.after_activity_ms.map(|ms| ms / 60_000),
                 "last_run_ms": effective_last,
                 "last_run_utc": effective_last.map(format_iso8601_utc),
@@ -474,7 +486,7 @@ impl ScheduleTools {
                 )
             })?;
         let mut changes: Vec<(&str, String)> = Vec::new();
-        for key in ["cadence", "after_activity", "status"] {
+        for key in ["cadence", "after_activity", "status", "machine"] {
             let Some(v) = input.get(key) else { continue };
             let v = v
                 .as_str()
@@ -495,12 +507,24 @@ impl ScheduleTools {
                 "status" if v != "active" && v != "paused" => {
                     return Err(format!("`status` is `active` or `paused`, not `{v}`"));
                 }
+                "machine" if !v.is_empty() => {
+                    let known = self.machines();
+                    if home_name(&v, &known).is_none() {
+                        let names: Vec<&str> = known.iter().map(|(_, name)| &**name).collect();
+                        return Err(format!(
+                            "`machine` `{v}` is none of the machines you run on: {}",
+                            names.join(", ")
+                        ));
+                    }
+                }
                 _ => {}
             }
             changes.push((key, v));
         }
         if changes.is_empty() {
-            return Err("pass at least one of `cadence`, `after_activity` or `status`".into());
+            return Err(
+                "pass at least one of `cadence`, `after_activity`, `status` or `machine`".into(),
+            );
         }
         let updated = set_frontmatter(&text, &changes)
             .ok_or_else(|| format!("habits/{id}.md has no `---` frontmatter to change"))?;
@@ -612,7 +636,7 @@ impl ToolExecutor for ScheduleTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "list_scheduled_tasks",
-                "List scheduled tasks and habits with each one's next run and latest receipt, and the pause flag. Monitors (`shell` with wake_on) are tasks with status `watching` and a `monitor` saying what they wait for. include_completed defaults to true.",
+                "List scheduled tasks and habits with each one's next run, latest receipt and the `machine` it belongs to, and the pause flag. Monitors (`shell` with wake_on) are tasks with status `watching` and a `monitor` saying what they wait for. include_completed defaults to true.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -635,7 +659,7 @@ impl ToolExecutor for ScheduleTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "tune_habit",
-                "Change one of your habits' rhythm: speed it up or slow it down (`cadence`), have it run once people have gone quiet after messaging you (`after_activity`), or pause and resume it (`status`). Only the keys you pass change in `habits/<id>.md`; pass \"\" to drop a rhythm. Returns the habit's rhythm and when it runs next. To run one now, use `run_habit_now`.",
+                "Change one of your habits' rhythm: speed it up or slow it down (`cadence`), have it run once people have gone quiet after messaging you (`after_activity`), pause and resume it (`status`), or say which machine it belongs to (`machine`). Only the keys you pass change in `habits/<id>.md`; pass \"\" to drop a rhythm. Returns the habit's rhythm and when it runs next. To run one now, use `run_habit_now`.",
                 json!({
                     "type": "object",
                     "required": ["id"],
@@ -643,7 +667,8 @@ impl ToolExecutor for ScheduleTools {
                         "id": {"type": "string", "description": "Habit identifier (stem of `habits/<id>.md`)."},
                         "cadence": {"type": "string", "description": "How often it runs, each run a model turn: an interval (`30m`, `6h`, `1d`) or a 5-field UTC cron (`0 4 * * *`). \"\" drops it."},
                         "after_activity": {"type": "string", "description": "Run once people have been quiet this long after messaging you (`10m`), at most once per conversation. \"\" drops it."},
-                        "status": {"type": "string", "enum": ["active", "paused"], "description": "`paused` stops it until you set `active` again."}
+                        "status": {"type": "string", "enum": ["active", "paused"], "description": "`paused` stops it until you set `active` again."},
+                        "machine": {"type": "string", "description": "The machine whose files or apps it needs, by name or id. While that machine is up, only it runs the habit; once it has been quiet for 3 minutes, another copy of you does. \"\" lets any copy run it."}
                     }
                 }),
             )

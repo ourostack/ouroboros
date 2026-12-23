@@ -286,6 +286,7 @@ fn stored_task(id: &str, schedule: &str, last_run: Option<&str>, next: &str) -> 
         claimed_at_ms: None,
         created_at_ms: Some(at("2026-12-10T20:00:00Z")),
         trust: Some("family".into()),
+        machine_id: None,
     }
 }
 

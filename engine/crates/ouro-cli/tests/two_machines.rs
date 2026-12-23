@@ -1,0 +1,202 @@
+#![cfg(unix)]
+//! One agent on two machines, as two real daemons on this one: each with its own home folder and
+//! machine id, the second set up from a copy of the first one's database while the first runs.
+//! It runs on the real clock, so it takes about 13 minutes and only runs when asked for:
+//!
+//! `cargo test -p ouro-cli --test ouro-cli two_machines -- --ignored --nocapture`
+//!
+//! `ouro-daemon`'s `copies` tests check the same on a simulated clock in every pull request.
+
+use ouro_arc::{ArcStore, KIND_SCHEDULED_TASKS, ScheduledTask, bundle_db_path};
+use ouro_daemon::{ControlClient, read_descriptor};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+struct Machine {
+    home: PathBuf,
+    daemon: Option<Child>,
+}
+
+impl Drop for Machine {
+    fn drop(&mut self) {
+        if let Some(mut daemon) = self.daemon.take() {
+            let _ = daemon.kill();
+            let _ = daemon.wait();
+        }
+    }
+}
+
+fn wait_for<T>(what: &str, within: Duration, look: impl Fn() -> Option<T>) -> T {
+    let give_up = Instant::now() + within;
+    loop {
+        if let Some(found) = look() {
+            return found;
+        }
+        assert!(Instant::now() < give_up, "never: {what}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let done = Command::new("git").arg("-C").arg(dir).args(args).status();
+    assert!(done.unwrap().success(), "git {args:?}");
+}
+
+impl Machine {
+    /// A home folder with a machine id and the agent's bundle, its habit belonging to `habits_on`.
+    fn new(world: &Path, name: &str, habits_on: &str) -> Self {
+        let home = world.join(name);
+        let machine = Self { home, daemon: None };
+        let root = machine.root();
+        let write = |path: PathBuf, text: String| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write(
+            machine.home.join(".ouro-cli/machine.json"),
+            json!({"machineId": format!("machine_{name}"), "hostnameAliases": [format!("{name}.local")]})
+                .to_string(),
+        );
+        let lane = json!({"provider": "synthetic", "model": "synthetic-1"});
+        let agent = json!({"name": "twin", "outward": lane, "inner": lane, "desk": false,
+            "sync": {"enabled": true}});
+        write(root.join("agent.json"), agent.to_string());
+        write(root.join(".gitignore"), "state/\n".into());
+        write(root.join("psyche/SOUL.md"), "Helpful.".into());
+        write(
+            root.join("habits/heartbeat.md"),
+            format!(
+                "---\ntitle: Heartbeat\ncadence: 7m\nmachine: {habits_on}\n---\nKeep the work moving.\n"
+            ),
+        );
+        write(
+            root.join("state/copies.key"),
+            format!("{}=\n", "A".repeat(43)),
+        );
+        git(&root, &["init", "-q", "-b", "main"]);
+        git(&root, &["remote", "add", "origin", "../../remote.git"]);
+        machine
+    }
+
+    fn root(&self) -> PathBuf {
+        self.home.join("twin.ouro")
+    }
+
+    fn start(&mut self) {
+        let daemon = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+            .args(["up", "--foreground", "--synthetic", "--bundle"])
+            .arg(self.root())
+            .env("HOME", &self.home)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = daemon.id();
+        self.daemon = Some(daemon);
+        wait_for("the daemon answers", Duration::from_secs(60), || {
+            let desc = read_descriptor(&self.root()).filter(|d| d.pid == pid)?;
+            let client = ControlClient::from_descriptor(&desc);
+            client.health().is_ok().then_some(())
+        });
+    }
+
+    /// What `tool` answers in a turn on this machine.
+    fn tool(&self, tool: &str, input: &Value) -> String {
+        let desc = read_descriptor(&self.root()).unwrap();
+        let message = json!({"message": format!("/tool {tool} {input}"), "trust": "family"});
+        let said = ControlClient::from_descriptor(&desc).post_message("desk", &message);
+        said.unwrap().to_string()
+    }
+
+    fn store(&self) -> ArcStore {
+        ArcStore::open(&bundle_db_path(&self.root())).unwrap()
+    }
+
+    fn remind(&self, title: &str, in_minutes: u64) -> String {
+        let ask = json!({"title": title, "prompt": title, "in_minutes": in_minutes});
+        self.tool("schedule_task", &ask);
+        let tasks = self.store().list_scheduled_tasks().unwrap();
+        tasks.into_iter().find(|t| t.title == title).unwrap().id
+    }
+
+    /// How many turns this machine itself ran for `chat`.
+    fn ran(&self, chat: &str) -> usize {
+        let turns = self.store().recent_turns(0, 300).unwrap();
+        turns.iter().filter(|t| t.chat == chat).count()
+    }
+}
+
+#[test]
+#[ignore = "takes about 13 minutes of real time"]
+fn a_task_and_a_habit_stay_on_their_machine_until_it_stops() {
+    let dir = tempfile::tempdir().unwrap();
+    git(
+        dir.path(),
+        &["init", "-q", "--bare", "-b", "main", "remote.git"],
+    );
+    let mut first = Machine::new(dir.path(), "old-mac", "old-mac");
+    let mut second = Machine::new(dir.path(), "new-mac", "old-mac");
+    first.start();
+    let soon = ["bins", "post", "milk"].map(|title| first.remind(title, 5));
+    let later = ["bread", "eggs", "tea"].map(|title| first.remind(title, 11));
+    let copy = bundle_db_path(&second.root());
+    first.store().backup_to(&copy).unwrap();
+    // A run that was under way at the copy reads as interrupted there; it then fails on its own
+    // machine, which will try it again.
+    let set = |machine: &Machine, change: &dyn Fn(&mut ScheduledTask)| {
+        let store = machine.store();
+        let mut kept = store.get_scheduled_task(&soon[0]).unwrap().unwrap();
+        change(&mut kept.body);
+        let body = serde_json::to_value(&kept.body).unwrap();
+        store
+            .cas_update(KIND_SCHEDULED_TASKS, &soon[0], kept.generation, &body)
+            .unwrap();
+    };
+    set(&second, &|task| {
+        (task.status, task.enabled) = ("interrupted".into(), false);
+        task.next_run_ms = None;
+        task.last_run_ms = Some(1);
+    });
+    set(&first, &|task| task.last_run_ms = Some(2));
+    let pulses = second.ran("habit:heartbeat");
+    second.start();
+    let began = Instant::now();
+    let at = |minutes: u64| {
+        std::thread::sleep(Duration::from_secs(minutes * 60).saturating_sub(began.elapsed()));
+    };
+
+    assert_eq!(second.store().machine().as_deref(), Some("machine_new-mac"));
+    for task in second.store().list_scheduled_tasks().unwrap() {
+        assert_eq!(task.machine_id.as_deref(), Some("machine_old-mac"));
+    }
+
+    at(7);
+    for id in &soon {
+        let chat = format!("scheduled:{id}");
+        assert_eq!((first.ran(&chat), second.ran(&chat)), (1, 0), "{id}");
+    }
+    let habit = (first.ran("habit:heartbeat"), second.ran("habit:heartbeat"));
+    println!("before the stop: the habit ran {habit:?} times");
+    assert!(habit.0 >= 1 && habit.1 == pulses, "{habit:?}");
+
+    let mut stopped = first.daemon.take().unwrap();
+    let pid = stopped.id().to_string();
+    Command::new("kill").arg(pid).status().unwrap();
+    stopped.wait().unwrap();
+    let within = Duration::from_secs(8 * 60);
+    for chat in later.map(|id| format!("scheduled:{id}")) {
+        wait_for("the other machine takes over", within, || {
+            (second.ran(&chat) == 1).then_some(())
+        });
+        assert_eq!(first.ran(&chat), 0);
+    }
+    wait_for("the other machine takes the habit over", within, || {
+        (second.ran("habit:heartbeat") > pulses).then_some(())
+    });
+    for id in &soon {
+        assert_eq!(second.ran(&format!("scheduled:{id}")), 0, "{id} ran again");
+    }
+}

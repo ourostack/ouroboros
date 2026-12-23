@@ -21,7 +21,8 @@ impl crate::Daemon {
     pub(crate) fn wake_agent(&self, title: String, prompt: String) -> crate::Result<String> {
         let now_ms = self.clock().now_ms();
         let id = format!("task-{now_ms}-{}", random_hex(&OsRng, 4));
-        self.arc_store()?.create_scheduled_task(&ScheduledTask {
+        let store = self.arc_store()?;
+        store.create_scheduled_task(&ScheduledTask {
             id: id.clone(),
             title,
             prompt,
@@ -38,6 +39,7 @@ impl crate::Daemon {
             claimed_at_ms: None,
             created_at_ms: Some(now_ms),
             trust: Some("family".into()),
+            machine_id: store.machine(),
         })?;
         self.mark_snapshots_dirty();
         Ok(id)
