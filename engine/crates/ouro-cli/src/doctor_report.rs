@@ -431,7 +431,7 @@ fn probe_senses(data: &mut Value, probe: impl Fn(&str) -> Result<Value, String>)
             let error = text(&answer["error"]);
             let (error, fix) = error.split_once(" Fix: ").unwrap_or((
                 &error,
-                "run `ouro-v2 doctor --fix`, which asks the sense to repair its own wiring; if it stays red, check the sense's credential (`ouro-v2 connect`) and its service's status",
+                "run `ouro-v2 doctor --fix`, which asks the sense to repair its own wiring; if it stays red, check the credential file its launchd job names and its service's status",
             ));
             s["says"] = json!(format!("its live round trip failed: {error}"));
             s["fix"] = json!(fix);

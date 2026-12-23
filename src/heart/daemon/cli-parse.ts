@@ -438,6 +438,18 @@ export function usage(): string {
     "  ouro bundle inspect [--agent <name>] [--json]",
     "  ouro backup list [--agent <name>] [--json]",
     "  ouro backup verify <file or name> [--agent <name>] [--json]",
+    "  ouro backup [--agent <name>] [--keep <n>] [--out <path>] [--json]",
+    "  ouro restart [--agent <name>] [--json]",
+    "  ouro cancel --session <id> [--agent <name>] [--json]",
+    "  ouro approvals [--agent <name>] [--json]",
+    "  ouro approvals decide --checkpoint <id> --digest <digest> --why <reason> [--deny] [--session <id>] [--lane <outward|inner>] [--trust <stranger|acquaintance|friend|family>] [--agent <name>] [--dry-run] [--json]",
+    "  ouro models [--agent <name>] [--use <model>] [--lane outward|inner|both] [--provider <provider>] [--json]",
+    "  ouro senses [--agent <name>] [--pause | --resume] [--json]",
+    "  ouro run-turn --message <text> [--session <id>] [--inbound-key <key>] [--lane outward|inner] [--trust stranger|acquaintance|friend|family] [--local] [--agent <name>] [--json]",
+    "  ouro friction add --component <what> --severity <level> [--evidence <text>] [--suggested-fix <text>] [--fingerprint <id>] [--agent <name>] <what got in the way>",
+    "  ouro db compact [--agent <name>] [--retain-days <n>] [--max-rows <n>] [--json]",
+    "  ouro migrate-arc [--agent <name>] [--export [--prune-stale]] [--json]",
+    "  ouro connect-messages [--json]",
     ...mailboxUsageLines().map((line) => `  ${line}`),
     "  ouro mailbox handle set <person> <handle> [--agent <name>]",
     "  ouro mcp list",
@@ -646,7 +658,14 @@ function parseMailboxCommand(args: string[]): OuroCliCommand {
 }
 
 /** A command ouro-v2 does: the agent is read here, and every other word goes to ouro-v2 as typed. */
-function parseV2Command(name: string, args: string[]): OuroCliCommand {
+type V2Command = Extract<OuroCliCommand, { kind: "v2.run" | "v2.read" }>
+
+/** A command ouro-v2 does that changes nothing. */
+function parseV2Read(name: string, args: string[]): V2Command {
+  return { ...parseV2Command(name, args), kind: "v2.read" }
+}
+
+function parseV2Command(name: string, args: string[]): V2Command {
   const rest: string[] = []
   let agent: string | undefined
   for (let index = 0; index < args.length; index++) {
@@ -3032,36 +3051,56 @@ export function parseOuroCommand(args: string[]): OuroCliCommand {
 
   if (head === "--agent" && second) {
     const command = parseOuroCommand(args.slice(2))
-    return command.kind === "v2.run" ? { ...command, agent: command.agent ?? second } : command
+    return command.kind === "v2.run" || command.kind === "v2.read" ? { ...command, agent: command.agent ?? second } : command
   }
 
   // `ouro backup --agent <name> list`: the subcommand comes next, whichever side of the name it is on.
-  if (["memory", "ax", "bundle", "backup"].includes(head) && second?.startsWith("--agent")) {
+  if (["memory", "ax", "bundle", "backup", "friction", "db"].includes(head) && second?.startsWith("--agent")) {
     let next = 1
     while (args[next]?.startsWith("--agent")) next += args[next] === "--agent" ? 2 : 1
     const word = args[next]
     if (word && !word.startsWith("-")) return parseOuroCommand([head, word, ...args.slice(1, next), ...args.slice(next + 1)])
   }
 
-  if (head === "sessions") return parseV2Command("sessions", args)
-  if (head === "obligations") return parseV2Command("obligations", args)
+  if (head === "sessions") return parseV2Read("sessions", args)
+  if (head === "obligations") return parseV2Read("obligations", args)
   if (head === "memory") {
-    if (second === "search") return parseV2Command("memory search", args)
+    if (second === "search") return parseV2Read("memory search", args)
     throw new Error("Usage: ouro memory search <words> --agent <name>")
   }
   if (head === "ax") {
-    if (second === "usage") return parseV2Command("ax usage", args)
+    if (second === "usage") return parseV2Read("ax usage", args)
     throw new Error("Usage: ouro ax usage --agent <name>")
   }
   if (head === "bundle") {
-    if (second === "inspect") return parseV2Command("bundle inspect", args)
+    if (second === "inspect") return parseV2Read("bundle inspect", args)
     throw new Error("Usage: ouro bundle inspect --agent <name>")
   }
   if (head === "backup") {
-    if (second === "list") return parseV2Command("backup list", args)
-    if (second === "verify") return parseV2Command("backup verify", args)
-    throw new Error("Usage: ouro backup list --agent <name> | ouro backup verify <file>")
+    if (second === "list") return parseV2Read("backup list", args)
+    if (second === "verify") return parseV2Read("backup verify", args)
+    return parseV2Command("backup", args)
   }
+  if (head === "restart") return parseV2Command("restart", args)
+  if (head === "cancel") return parseV2Command("cancel", args)
+  if (head === "models") return parseV2Command("models", args)
+  if (head === "senses") return parseV2Command("senses", args)
+  if (head === "approvals") {
+    // ouro-v2 lists and decides with one command; here deciding has its own, which says why.
+    if (second === "decide") return parseV2Command("approvals decide", ["approvals", ...args.slice(2)])
+    return parseV2Read("approvals", args)
+  }
+  if (head === "run-turn") return parseV2Command("run-turn", args)
+  if (head === "migrate-arc") return parseV2Command("migrate-arc", args)
+  if (head === "friction") {
+    if (second === "add") return parseV2Command("friction add", args)
+    throw new Error("Usage: ouro friction add --component <what> --severity <level> --agent <name> <what got in the way>")
+  }
+  if (head === "db") {
+    if (second === "compact") return parseV2Command("db compact", args)
+    throw new Error("Usage: ouro db compact --agent <name>")
+  }
+  if (head === "connect-messages") return { kind: "v2.run", name: "connect-messages", args }
 
   if (head === "hook") {
     const hookArgs = args.slice(1)
