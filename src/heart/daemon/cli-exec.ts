@@ -33,7 +33,7 @@ import { applyPendingUpdates, registerUpdateHook } from "../versioning/update-ho
 import { bundleMetaHook } from "./hooks/bundle-meta"
 import { agentConfigV2Hook } from "./hooks/agent-config-v2"
 import { getChangelogPath, getPackageVersion } from "../../mind/bundle-manifest"
-import { A2A_KEYS_PREFIX, readVaultA2AKey, saveVaultA2AKey } from "../../a2a/vault-key"
+import { A2A_KEYS_PREFIX, parseA2AKeyFile, readVaultA2AKey, saveVaultA2AKey } from "../../a2a/vault-key"
 import { getCredentialStore, probeCredentialVaultAccess, resetCredentialStore } from "../../repertoire/credential-access"
 type VaultEscrowModule = typeof import("./vault-escrow-command")
 // Loaded on use: the escrow pulls libsodium and the A2A client, which `ouro --version` and most commands never need.
@@ -3722,11 +3722,14 @@ async function executeVaultA2AKey(command: Extract<ResolvedOuroCliCommand, { kin
       { code: "private-protocol-required" },
     )
   }
-  const keyFile = saveFrom ? readSecretValueFile("--save-from", saveFrom) : undefined
+  const keyFile = saveFrom
+    ? await parseA2AKeyFile(readSecretValueFile("--save-from", saveFrom))
+      .catch((error: Error) => { throw Object.assign(error, { code: "a2a-key-unsupported" }) })
+    : undefined
   try {
     if (keyFile) {
-      const { did: savedDid, item, added } = await saveVaultA2AKey(getCredentialStore(agent), keyFile)
-      const message = `${added ? `saved ${agent}'s A2A key in the vault` : `the vault already has ${agent}'s A2A key`}\ndid: ${savedDid}\nitem: vault:${agent}:${item}\nsecret values were not printed`
+      const { item, added } = await saveVaultA2AKey(getCredentialStore(agent), keyFile)
+      const message = `${added ? `saved ${agent}'s A2A key in the vault` : `the vault already has ${agent}'s A2A key`}\ndid: ${keyFile.did}\nitem: vault:${agent}:${item}\nsecret values were not printed`
       deps.writeStdout(message)
       return message
     }
@@ -3737,7 +3740,7 @@ async function executeVaultA2AKey(command: Extract<ResolvedOuroCliCommand, { kin
   } catch (error) {
     // The vault throws only Error objects, some with a code of their own that means nothing here.
     const known = error as Error & { code?: string }
-    if (known.code === "usage" || known.code?.startsWith("a2a-key-")) throw known
+    if (known.code === "usage" || known.code === "a2a-key-missing") throw known
     throw Object.assign(new Error(known.message), { code: saveFrom ? "vault-write-failed" : "vault-read-failed" })
   }
 }
