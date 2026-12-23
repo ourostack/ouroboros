@@ -2,9 +2,9 @@
 //! Messages app's own copy by [`imsg`](https://imsg.sh).
 //!
 //! macOS gives Full Disk Access to the program *responsible* for a read. Under the daemon that is
-//! `ouro-v2`, whose ad-hoc signature changes with every update and takes the grant with it. So
-//! launchd starts `imsg` instead, one for each connection to [`socket`]: it answers for itself, and
-//! its Developer ID keeps the grant across its own updates. [`install`] sets that up.
+//! `ouro-v2`, and with it everything its shell runs. So launchd starts `imsg` instead, one for each
+//! connection to [`socket`]: it answers for itself, and its Developer ID keeps the grant across its
+//! own updates. [`install`] sets that up.
 //!
 //! `read_chat` is the only door to that socket. Nothing else, no shell and no other tool, should
 //! connect to it: `imsg rpc` also serves `send` and `chats.delete`, which act as the person whose
