@@ -254,7 +254,7 @@ import {
   vaultItemTemplateSecretFields,
 } from "./vault-items"
 import { buildMcpBridgeRepairGuidance, buildMcpDoctorNextSteps, formatMcpStatusCanaryResult, formatMcpStatusDoctorResult, runMcpStatusCanary, SETUP_CANARY_TIMEOUT_MS, shellArg } from "./mcp-canary"
-import { findLiveV2Daemon } from "./v2-daemon"
+import { findLiveV2Daemon, isV2Bundle, startV2Chat } from "./v2-daemon"
 import { activatePortableGit } from "./portable-git"
 import { productTopLevelConfigKeys } from "../product/active"
 import {
@@ -1039,13 +1039,51 @@ function daemonDown(kind: string): never {
  * daemon's queue, so nothing is queued, and the answer names the ouro-v2 command that reaches the agent.
  */
 function refuseMessageForV2Agent(agent: string, deps: OuroCliDeps): void {
-  const bundleRoot = path.join(deps.bundlesRoot ?? getAgentBundlesRoot(), `${agent}.ouro`)
+  const bundleRoot = agentBundleRoot(agent, deps)
   if (!findLiveV2Daemon(bundleRoot)) return
   const message = [
     `${agent} runs on ouro-v2, which doesn't read ouro msg's queue, so nothing was sent.`,
     `Send it with ouro-v2, which prints ${agent}'s reply: ouro-v2 run-turn --bundle ${shellArg(bundleRoot)} --message "<message>"`,
   ].join("\n")
   throw Object.assign(new Error(message), { code: "runs-on-v2" })
+}
+
+function agentBundleRoot(agent: string, deps: OuroCliDeps): string {
+  return path.join(deps.bundlesRoot ?? getAgentBundlesRoot(), `${agent}.ouro`)
+}
+
+function runsOnV2(agent: string, deps: OuroCliDeps): boolean {
+  const bundleRoot = agentBundleRoot(agent, deps)
+  return isV2Bundle(bundleRoot) || findLiveV2Daemon(bundleRoot) !== null
+}
+
+/**
+ * Opens an ouro-v2 agent's chat with ouro-v2 and returns true; returns false for a v1 agent. Every chat entry asks this
+ * before it starts the v1 daemon, which can't read a v2 agent.json and can take over ouro-v2's launchd job.
+ */
+async function openV2Chat(agent: string, deps: OuroCliDeps): Promise<boolean> {
+  if (!runsOnV2(agent, deps)) return false
+  const exitCode = await (deps.startV2Chat ?? startV2Chat)(agent, agentBundleRoot(agent, deps))
+  if (exitCode !== 0) deps.setExitCode?.(exitCode)
+  return true
+}
+
+function v2AgentCheckLines(agent: string, deps: OuroCliDeps): string[] {
+  const bundle = shellArg(agentBundleRoot(agent, deps))
+  return [
+    `${agent} runs on ouro-v2, which \`ouro up\` can't start or check.`,
+    `  Check ${agent}: ouro-v2 doctor --bundle ${bundle}`,
+    `  Start ${agent}: ouro-v2 up --bundle ${bundle}`,
+  ]
+}
+
+/** The home menu's "Start or check Ouro": `ouro up` for v1 agents, and the ouro-v2 commands for the rest. */
+async function startOrCheckFromHome(agents: string[], deps: OuroCliDeps): Promise<string> {
+  const v2Agents = agents.filter((agent) => runsOnV2(agent, deps))
+  const v2Text = v2Agents.flatMap((agent) => v2AgentCheckLines(agent, deps)).join("\n")
+  if (v2Agents.length > 0) deps.writeStdout(v2Text)
+  if (v2Agents.length > 0 && v2Agents.length === agents.length) return v2Text
+  return runOuroCli(["up"], deps)
 }
 
 function daemonUnavailableStatusJsonOutput(socketPath: string, healthFilePath?: string): string {
@@ -6853,7 +6891,16 @@ async function executeRepair(
   }
 
   else {
-    const reports = await Promise.all(uniqueAgents.map((agent) => readinessReportForAgent(agent, repairDeps)))
+    // The check below reads agent.json as v1 does, so it calls a healthy ouro-v2 agent broken.
+    const v2Agents = uniqueAgents.filter((agent) => runsOnV2(agent, deps))
+    for (const agent of v2Agents) {
+      repairDeps.writeStdout([
+        `${agent} runs on ouro-v2, which checks itself and names the fix for each problem.`,
+        `  Run: ouro-v2 doctor --bundle ${shellArg(agentBundleRoot(agent, deps))}`,
+      ].join("\n"))
+    }
+    const v1Agents = uniqueAgents.filter((agent) => !v2Agents.includes(agent))
+    const reports = await Promise.all(v1Agents.map((agent) => readinessReportForAgent(agent, repairDeps)))
     for (const report of reports) {
       if (report.ok) {
         repairDeps.writeStdout(`${report.agent}: ready`)
@@ -7758,6 +7805,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
     if (deps.startChat && deps.listDiscoveredAgents && args.length === 1) {
       const discovered = await Promise.resolve(deps.listDiscoveredAgents())
       if (discovered.includes(args[0])) {
+        if (await openV2Chat(args[0], deps)) return ""
         await ensureDaemonRunning(deps)
         await deps.startChat(args[0])
         return ""
@@ -7844,6 +7892,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
       const homeAction = resolveOuroHomeAction(await deps.promptInput!(homePrompt), buildOuroHomeActions(discovered))
       if (!homeAction) throw new Error("Invalid selection")
       if (homeAction.kind === "chat" && homeAction.agent) {
+        if (await openV2Chat(homeAction.agent, deps)) return ""
         await ensureDaemonRunning(deps)
         const health = await checkProviderHealthBeforeChat(homeAction.agent, deps)
         if (!health.ok) return health.output
@@ -7854,7 +7903,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
         command = { kind: "chat.connect", agent: homeAction.agent }
       /* v8 ignore start -- human home menu routing is exercised by dedicated CLI tests; V8 miscounts this chained dispatch block around recursive handoffs @preserve */
       } else if (homeAction.kind === "up") {
-        return runOuroCli(["up"], deps)
+        return startOrCheckFromHome(discovered, deps)
       } else if (homeAction.kind === "connect") {
         const targetAgent = discovered.length === 1
           ? discovered[0]
@@ -7951,6 +8000,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
       command = { kind: "hatch.start" }
     } else if (discovered.length === 1) {
       if (deps.startChat) {
+        if (await openV2Chat(discovered[0], deps)) return ""
         await ensureDaemonRunning(deps)
         const health = await checkProviderHealthBeforeChat(discovered[0], deps)
         if (!health.ok) return health.output
@@ -7964,6 +8014,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
         const answer = await deps.promptInput(prompt)
         const selected = discovered.includes(answer) ? answer : discovered[parseInt(answer, 10) - 1]
         if (!selected) throw new Error("Invalid selection")
+        if (await openV2Chat(selected, deps)) return ""
         await ensureDaemonRunning(deps)
         const health = await checkProviderHealthBeforeChat(selected, deps)
         if (!health.ok) return health.output
@@ -10321,6 +10372,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
       }
     }
     /* v8 ignore stop */
+    if (await openV2Chat(agent, deps)) return ""
     await ensureDaemonRunning(deps)
     // Check provider health before launching chat — fail fast with
     // actionable guidance instead of erroring mid-conversation.

@@ -62,6 +62,7 @@ import {
 import { defaultIsProcessAlive } from "./startup-tui"
 import { portableGitAsset } from "./portable-git"
 import { readDaemonTombstone } from "./daemon-tombstone"
+import { isV2Bundle } from "./v2-daemon"
 
 // ── Default implementations ──
 
@@ -191,6 +192,8 @@ export function readFirstBundleMetaVersion(bundlesRoot: string): string | undefi
       if (!entry.isDirectory() || !entry.name.endsWith(".ouro")) continue
       const agentJsonPath = path.join(bundlesRoot, entry.name, "agent.json")
       if (entry.name === "default.ouro" && !fs.existsSync(agentJsonPath)) continue
+      // An ouro-v2 bundle's runtimeVersion is ouro-v2's, not this CLI's.
+      if (isV2Bundle(path.join(bundlesRoot, entry.name))) continue
       const metaPath = path.join(bundlesRoot, entry.name, "bundle-meta.json")
       if (!fs.existsSync(metaPath)) continue
       const raw = fs.readFileSync(metaPath, "utf-8")

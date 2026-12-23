@@ -4,7 +4,7 @@ import * as path from "path"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
 import { runOuroCli, type OuroCliDeps } from "../../../heart/daemon/daemon-cli"
-import { findLiveV2Daemon } from "../../../heart/daemon/v2-daemon"
+import { findLiveV2Daemon, findOuroV2Binary, isV2Bundle, startV2Chat } from "../../../heart/daemon/v2-daemon"
 
 // A pid no process can have: Linux caps pids at 2^22 and macOS at 99998, so kill(pid, 0) answers ESRCH.
 const EXITED_PID = 2147483647
@@ -37,6 +37,43 @@ function msgDeps(bundlesRoot: string): OuroCliDeps {
     checkSocketAlive: vi.fn(async () => true),
     cleanupStaleSocket: vi.fn(),
     fallbackPendingMessage: vi.fn(() => path.join(bundlesRoot, "slugger.ouro", "inbox", "pending.jsonl")),
+  }
+}
+
+/** The lane-split fallback ouro-v2 reads (parse_lane_fallbacks in engine/crates/ouro-daemon/src/providers.rs) and v1 refuses. */
+const V2_AGENT_JSON = {
+  version: 2,
+  enabled: true,
+  outward: { provider: "anthropic", model: "claude-opus-4-6" },
+  inner: { provider: "anthropic", model: "claude-opus-4-6" },
+  providerFallback: { outward: [{ provider: "minimax", model: "m" }], inner: [] },
+}
+
+function writeBundle(bundlesRoot: string, agent: string, files: { agentJson?: unknown; meta?: unknown }): string {
+  const bundleRoot = path.join(bundlesRoot, `${agent}.ouro`)
+  fs.mkdirSync(bundleRoot, { recursive: true })
+  if (files.agentJson !== undefined) fs.writeFileSync(path.join(bundleRoot, "agent.json"), JSON.stringify(files.agentJson))
+  if (files.meta !== undefined) fs.writeFileSync(path.join(bundleRoot, "bundle-meta.json"), JSON.stringify(files.meta))
+  return bundleRoot
+}
+
+/** A stand-in ouro-v2 in `<root>/bin` that runs `script`. */
+function installOuroV2(root: string, script: string): string {
+  const bin = path.join(root, "bin")
+  fs.mkdirSync(bin, { recursive: true })
+  fs.writeFileSync(path.join(bin, "ouro-v2"), script, { mode: 0o755 })
+  return bin
+}
+
+function chatDeps(bundlesRoot: string, agents: string[], answers: string[] = []) {
+  return {
+    ...msgDeps(bundlesRoot),
+    listDiscoveredAgents: () => agents,
+    startChat: vi.fn(async () => {}),
+    startV2Chat: vi.fn(async () => 0),
+    setExitCode: vi.fn(),
+    promptInput: vi.fn(async () => answers.shift() ?? ""),
+    isTTY: true,
   }
 }
 
@@ -116,5 +153,164 @@ describe("ouro msg for an agent ouro-v2 serves", () => {
     await runOuroCli(["msg", "--to", "slugger", "hi"], deps)
 
     expect(deps.sendCommand).toHaveBeenCalledWith("/tmp/ouro-test.sock", expect.objectContaining({ kind: "message.send", to: "slugger", content: "hi" }))
+  })
+})
+
+describe("isV2Bundle", () => {
+  it("reads either sign: the engine marker, or a providerFallback split by lane", () => {
+    const root = tempRoot()
+    expect(isV2Bundle(writeBundle(root, "marked", { agentJson: { version: 2 }, meta: { engine: "rust-v2" } }))).toBe(true)
+    expect(isV2Bundle(writeBundle(root, "unmarked", { agentJson: V2_AGENT_JSON, meta: { runtimeVersion: "0.1.0" } }))).toBe(true)
+  })
+
+  it("leaves v1 and unreadable bundles alone", () => {
+    const root = tempRoot()
+    expect(isV2Bundle(path.join(root, "absent.ouro"))).toBe(false)
+    expect(isV2Bundle(writeBundle(root, "nulls", { agentJson: null, meta: null }))).toBe(false)
+    expect(isV2Bundle(writeBundle(root, "null-fallback", { agentJson: { providerFallback: null }, meta: {} }))).toBe(false)
+    expect(isV2Bundle(writeBundle(root, "list", { agentJson: { providerFallback: [{ provider: "minimax", model: "m" }] }, meta: { engine: "v1" } }))).toBe(false)
+  })
+})
+
+describe("chat with an agent that runs on ouro-v2", () => {
+  const entries: Array<[string, string[], string[], string[]]> = [
+    ["ouro chat <agent>", ["chat", "slugger"], ["slugger"], []],
+    ["ouro <agent>", ["slugger"], ["slugger"], []],
+    ["the home menu", [], ["slugger"], ["1"]],
+  ]
+  it.each(entries)("%s opens ouro-v2's chat without touching the v1 daemon", async (_name, args, agents, answers) => {
+    const bundlesRoot = tempRoot()
+    const bundleRoot = writeBundle(bundlesRoot, "slugger", { agentJson: V2_AGENT_JSON })
+    const deps = chatDeps(bundlesRoot, agents, answers)
+
+    await runOuroCli(args, deps)
+
+    expect(deps.startV2Chat).toHaveBeenCalledExactlyOnceWith("slugger", bundleRoot)
+    expect(deps.startChat).not.toHaveBeenCalled()
+    expect(deps.checkSocketAlive).not.toHaveBeenCalled()
+    expect(deps.startDaemonProcess).not.toHaveBeenCalled()
+    expect(deps.setExitCode).not.toHaveBeenCalled()
+  })
+
+  it.each([[["slugger"], []], [["other", "slugger"], ["2"]]])("plain `ouro` outside a menu does the same for %j", async (agents, answers) => {
+    const bundlesRoot = tempRoot()
+    const bundleRoot = writeBundle(bundlesRoot, "slugger", { agentJson: V2_AGENT_JSON })
+    const deps = { ...chatDeps(bundlesRoot, agents, answers), isTTY: false }
+
+    await runOuroCli([], deps)
+
+    expect(deps.startV2Chat).toHaveBeenCalledExactlyOnceWith("slugger", bundleRoot)
+    expect(deps.checkSocketAlive).not.toHaveBeenCalled()
+  })
+
+  it("knows a live ouro-v2 daemon when the files carry no sign, and passes on a failed chat's exit code", async () => {
+    const bundlesRoot = tempRoot()
+    const bundleRoot = writeBundle(bundlesRoot, "slugger", { agentJson: { version: 2 } })
+    writeDescriptor(bundleRoot, descriptor(process.pid))
+    const deps = chatDeps(bundlesRoot, ["slugger"])
+    deps.startV2Chat.mockResolvedValue(3)
+
+    await runOuroCli(["chat", "slugger"], deps)
+
+    expect(deps.setExitCode).toHaveBeenCalledWith(3)
+  })
+})
+
+describe("the home menu's other entries for an agent that runs on ouro-v2", () => {
+  it("names the ouro-v2 commands instead of starting the v1 daemon", async () => {
+    const bundlesRoot = tempRoot()
+    const bundleRoot = writeBundle(bundlesRoot, "slugger", { agentJson: V2_AGENT_JSON })
+    const deps = chatDeps(bundlesRoot, ["slugger"], ["2"])
+
+    const text = await runOuroCli([], deps)
+
+    expect(text).toBe([
+      "slugger runs on ouro-v2, which `ouro up` can't start or check.",
+      `  Check slugger: ouro-v2 doctor --bundle ${bundleRoot}`,
+      `  Start slugger: ouro-v2 up --bundle ${bundleRoot}`,
+    ].join("\n"))
+    expect(deps.writeStdout).toHaveBeenCalledWith(text)
+    expect(deps.checkSocketAlive).not.toHaveBeenCalled()
+    expect(deps.startDaemonProcess).not.toHaveBeenCalled()
+  })
+
+  it("still runs `ouro up` when a v1 agent is there too", async () => {
+    const bundlesRoot = tempRoot()
+    writeBundle(bundlesRoot, "slugger", { agentJson: V2_AGENT_JSON })
+    writeBundle(bundlesRoot, "other", { agentJson: { version: 2 } })
+    const deps = {
+      ...chatDeps(bundlesRoot, ["other", "slugger"], ["up"]),
+      checkSocketAlive: vi.fn(async () => { throw new Error("ouro up reached the v1 daemon") }),
+    }
+
+    await expect(runOuroCli([], deps)).rejects.toThrow("ouro up reached the v1 daemon")
+
+    expect(deps.writeStdout).toHaveBeenCalledWith(expect.stringContaining("Start slugger: ouro-v2 up --bundle"))
+    expect(deps.writeStdout).not.toHaveBeenCalledWith(expect.stringContaining("Start other"))
+  })
+
+  it("repair sends an enabled agent to ouro-v2's own check instead of calling its agent.json broken", async () => {
+    const bundlesRoot = tempRoot()
+    const bundleRoot = writeBundle(bundlesRoot, "slugger", { agentJson: V2_AGENT_JSON })
+    const deps = chatDeps(bundlesRoot, ["slugger"], ["4"])
+
+    expect(await runOuroCli([], deps)).toBe([
+      "slugger runs on ouro-v2, which checks itself and names the fix for each problem.",
+      `  Run: ouro-v2 doctor --bundle ${bundleRoot}`,
+    ].join("\n"))
+    expect(deps.promptInput).toHaveBeenCalledOnce()
+  })
+})
+
+describe("findOuroV2Binary", () => {
+  it("takes the first executable file on PATH, then ~/.local/bin", () => {
+    const homeDir = path.dirname(tempRoot())
+    const local = path.join(homeDir, ".local", "bin")
+    fs.mkdirSync(local, { recursive: true })
+    fs.writeFileSync(path.join(local, "ouro-v2"), "", { mode: 0o755 })
+    const onlyDir = path.join(homeDir, "dir")
+    fs.mkdirSync(path.join(onlyDir, "ouro-v2"), { recursive: true })
+    expect(findOuroV2Binary({ searchPath: `${onlyDir}${path.delimiter}`, homeDir })).toBe(path.join(local, "ouro-v2"))
+
+    const bin = installOuroV2(homeDir, "")
+    expect(findOuroV2Binary({ searchPath: `${onlyDir}${path.delimiter}${bin}`, homeDir })).toBe(path.join(bin, "ouro-v2"))
+    expect(findOuroV2Binary({ searchPath: bin, homeDir, platform: "win32" })).toBeNull()
+    vi.stubEnv("PATH", undefined)
+    expect(findOuroV2Binary({ homeDir })).toBe(path.join(local, "ouro-v2"))
+    vi.unstubAllEnvs()
+  })
+})
+
+describe("startV2Chat", () => {
+  it("runs ouro-v2 chat on the bundle and returns how it ended", async () => {
+    const homeDir = path.dirname(tempRoot())
+    const seen = path.join(homeDir, "args")
+    const bundleRoot = path.join(homeDir, "Agent Bundles", "slugger.ouro")
+    const listeners = process.listenerCount("SIGINT")
+    const searchPath = installOuroV2(homeDir, `#!/bin/sh\nprintf '%s\\n' "$@" > '${seen}'\nexit 3\n`)
+    expect(await startV2Chat("slugger", bundleRoot, { searchPath, homeDir })).toBe(3)
+    expect(fs.readFileSync(seen, "utf-8")).toBe(`chat\n--bundle\n${bundleRoot}\n`)
+
+    installOuroV2(homeDir, "#!/bin/sh\nkill -TERM $$\n")
+    const chat = startV2Chat("slugger", bundleRoot, { searchPath, homeDir })
+    // Ctrl-C while the chat is open is left to ouro-v2.
+    process.listeners("SIGINT").at(-1)!("SIGINT")
+    expect(await chat).toBe(143)
+    expect(process.listenerCount("SIGINT")).toBe(listeners)
+  })
+
+  it("fails when the program can't start", async () => {
+    const homeDir = path.dirname(tempRoot())
+    const searchPath = installOuroV2(homeDir, "#!/no/such/interpreter\n")
+    await expect(startV2Chat("slugger", homeDir, { searchPath, homeDir })).rejects.toThrow("ENOENT")
+  })
+
+  it("says what to do when ouro-v2 is missing", async () => {
+    const homeDir = path.dirname(tempRoot())
+    const bundleRoot = path.join(homeDir, "slugger.ouro")
+    const refusal = await startV2Chat("slugger", bundleRoot, { searchPath: "", homeDir }).catch((error: unknown) => error)
+    expect(refusal).toMatchObject({ code: "v2-missing" })
+    expect((refusal as Error).message).toContain(`<path to ouro-v2> chat --bundle ${bundleRoot}`)
+    expect((refusal as Error).message).toContain("engine/README.md#install-a-shared-binary")
   })
 })
