@@ -45,6 +45,11 @@ const passkey = { credentialId: "cred", rpId: "github.com", privateKey: "pk", si
 const owner = (fields: Record<string, unknown> = {}) => async () => ({ username: "owner", password: "pw-secret", passkey, item: {}, ...fields })
 const quiet = (said: string[] = []) => ({ wait: async () => {}, say: (line: string) => said.push(line) })
 
+// A shared-passkey resolver like the installed shared-logins module returns: a factory that feature-detects, then
+// resolves the one shared passkey with next()/settle() standing in for the counter save and close-time reconcile.
+const sharedCredential = { credentialId: "shared", rpId: "github.com", privateKey: "pk", isResidentCredential: true }
+const sharedResolver = (over: Record<string, unknown> = {}) => () => async () => ({ username: "owner", credential: sharedCredential, counter: 41, next: async () => 42, settle: async () => {}, ...over })
+
 describe("github owner browser", () => {
   it("signs in with the passkey alone in a fresh profile it deletes afterwards", async () => {
     const edge = fakeEdge([{ passwordForm: true, url: "https://github.com/login" }, {}, {}, signedIn])
@@ -75,28 +80,28 @@ describe("github owner browser", () => {
       { inputs: ["verify"] }, {}, {},
       { buttons: ["Change visibility"] },
     ])
-    const result = await gh.packagePublic("spoonjoy/spoonjoy", { owner: owner(), launch: edge.launch, fetch, drive: quiet() })
+    const result = await gh.packagePublic("spoonjoy/spoonjoy", { sharedPasskey: sharedResolver(), launch: edge.launch, fetch, drive: quiet() })
     expect(result).toBe("ghcr.io/spoonjoy/spoonjoy is public: an anonymous pull token now comes back")
     expect(edge.navigations).toContain("https://github.com/orgs/spoonjoy/packages/container/spoonjoy/settings")
     expect(edge.actions.some((a) => a.includes('input[name=\\"verify\\"]') && a.includes('"spoonjoy"'))).toBe(true)
   })
 
-  it("leaves a public package alone and rejects a bad name", async () => {
+  it("leaves a public package alone, opening no browser, and rejects a bad name", async () => {
     const edge = fakeEdge([])
-    expect(await gh.packagePublic("o/p", { owner: owner(), launch: edge.launch, fetch: async () => ({ ok: true }) })).toBe("ghcr.io/o/p is already public")
-    expect(edge.navigations).toEqual([])
+    expect(await gh.packagePublic("o/p", { launch: edge.launch, fetch: async () => ({ ok: true }) })).toBe("ghcr.io/o/p is already public")
+    expect(edge.profiles).toEqual([]) // the already-public check runs before any sign-in
     expect(() => gh.packagePublic("nope")).toThrow("package-public takes <org>/<name>")
   })
 
   it("says so when the settings page took the change but the package still isn't public", async () => {
     const edge = fakeEdge([signedIn, { inputs: ["verify"] }, {}])
     const drive = quiet()
-    await expect(gh.packagePublic("o/p", { owner: owner(), launch: edge.launch, fetch: async () => ({ ok: false }), drive })).rejects.toThrow("still refuses an anonymous pull")
+    await expect(gh.packagePublic("o/p", { sharedPasskey: sharedResolver(), launch: edge.launch, fetch: async () => ({ ok: false }), drive })).rejects.toThrow("still refuses an anonymous pull")
   })
 
   it("approves a gh device code in the per-character boxes, then authorizes", async () => {
     const edge = fakeEdge([signedIn, { inputs: ["user-code-0", "user-code-1"] }, {}, {}, { buttons: ["Authorize github"] }, {}, {}, { text: "Congratulations, you're all set!" }])
-    expect(await gh.approveDevice("abcd-1234", { owner: owner(), launch: edge.launch, drive: quiet() })).toBe("approved gh device code abcd-1234 as owner")
+    expect(await gh.approveDevice("abcd-1234", { sharedPasskey: sharedResolver(), launch: edge.launch, drive: quiet() })).toBe("approved gh device code abcd-1234 as owner")
     expect(edge.actions.some((a) => a.includes('"ABCD1234"'))).toBe(true)
     expect(edge.actions.some((a) => a.includes("^Authorize"))).toBe(true)
     expect(() => gh.approveDevice("123")).toThrow("8-character code")
@@ -150,5 +155,65 @@ describe("github owner browser", () => {
 
   it("names its commands when given an unknown one", async () => {
     await expect(gh.main(["nope"])).rejects.toThrow("usage: github-owner-browser.cjs enrol | check")
+  })
+})
+
+describe("github owner browser, shared sign-in", () => {
+  it("stops before opening a browser when the installed CLI has no shared sign-in", async () => {
+    const edge = fakeEdge([])
+    const sharedPasskey = () => { throw new Error("the installed Ouro CLI has no shared-passkey sign-in (update it with `ouro-v2 update`, then try again)") }
+    await expect(gh.withSharedTab(async () => "ran", { sharedPasskey, launch: edge.launch })).rejects.toThrow("no shared-passkey sign-in")
+    expect(edge.profiles).toEqual([])
+  })
+
+  it("refuses before opening a browser when the shared passkey can't be used", async () => {
+    const edge = fakeEdge([])
+    const sharedPasskey = () => async () => { throw new Error("the shared passkey for github.com has counter 0; the owner's own copy counts from there, so raising it could lock the owner out — refusing") }
+    await expect(gh.withSharedTab(async () => "ran", { sharedPasskey, launch: edge.launch })).rejects.toThrow("counter 0")
+    expect(edge.profiles).toEqual([])
+  })
+
+  it("asks for a username on the shared item when it has none, before opening a browser", async () => {
+    const edge = fakeEdge([])
+    await expect(gh.withSharedTab(async () => "ran", { sharedPasskey: sharedResolver({ username: undefined }), launch: edge.launch })).rejects.toThrow("has no username")
+    expect(edge.profiles).toEqual([])
+  })
+
+  it("raises the vault to the key's final count before closing, even when the run fails", async () => {
+    const edge = fakeEdge([], { made: [{ rpId: "github.com", credentialId: "shared", signCount: 77 }] })
+    const settled: number[] = []
+    const sharedPasskey = sharedResolver({ settle: async (n: number) => { settled.push(n) } })
+    await expect(gh.withSharedTab(async () => { throw new Error("flow blew up") }, { sharedPasskey, launch: edge.launch })).rejects.toThrow("flow blew up")
+    expect(settled).toEqual([77]) // the count the key reached is saved before the browser closes
+    expect(edge.closed()).toBe(1)
+  })
+
+  it("reports a failed settle with the count reached, without hiding the run's own error", async () => {
+    const edge = fakeEdge([], { made: [{ rpId: "github.com", credentialId: "shared", signCount: 88 }] })
+    const said: string[] = []
+    const sharedPasskey = sharedResolver({ settle: async () => { throw new Error("vault refused the settle") } })
+    await expect(gh.withSharedTab(async () => { throw new Error("flow blew up") }, { sharedPasskey, launch: edge.launch, say: (l: string) => said.push(l) }))
+      .rejects.toThrow("flow blew up") // the run's own error still wins
+    expect(said.some((l) => l.includes("88") && l.includes("vault refused the settle"))).toBe(true) // but the settle failure is reported
+    expect(edge.closed()).toBe(1)
+  })
+
+  it("fails loudly when the run worked but the final count could not be settled", async () => {
+    const edge = fakeEdge([], { made: [{ rpId: "github.com", credentialId: "shared", signCount: 88 }] })
+    const said: string[] = []
+    const sharedPasskey = sharedResolver({ settle: async () => { throw new Error("vault refused the settle") } })
+    await expect(gh.withSharedTab(async () => "worked", { sharedPasskey, launch: edge.launch, say: (l: string) => said.push(l) }))
+      .rejects.toThrow("vault refused the settle")
+    expect(said.some((l) => l.includes("88"))).toBe(true)
+    expect(edge.closed()).toBe(1)
+  })
+
+  it("does not press the passkey, and still cleans up, when the shared count won't save", async () => {
+    const edge = fakeEdge([{ passwordForm: true, url: "https://github.com/login" }])
+    const sharedPasskey = sharedResolver({ next: async () => { throw new Error("the save did not land") } })
+    await expect(gh.packagePublic("o/p", { sharedPasskey, launch: edge.launch, fetch: async () => ({ ok: false }), drive: quiet() })).rejects.toThrow("the save did not land")
+    expect(edge.actions.some((a) => a.includes("Sign in with a passkey"))).toBe(false)
+    expect(edge.closed()).toBe(1)
+    expect(fs.existsSync(edge.profiles[0])).toBe(false)
   })
 })
