@@ -29,7 +29,7 @@ case "$(uname -m)" in
   *) echo "no pinned uv for $(uname -m)" >&2; exit 1 ;;
 esac
 if [ ! -x "$WORK/bin/uv" ] || [ "$("$WORK/bin/uv" --version | cut -d' ' -f2)" != "$UV_VERSION" ]; then
-  curl -fsSL "https://github.com/astral-sh/uv/releases/download/$UV_VERSION/uv-$(uname -m)-unknown-linux-gnu.tar.gz" -o "$WORK/uv.tar.gz"
+  curl -fsSL --retry 5 "https://github.com/astral-sh/uv/releases/download/$UV_VERSION/uv-$(uname -m)-unknown-linux-gnu.tar.gz" -o "$WORK/uv.tar.gz"
   echo "$UV_SHA256  $WORK/uv.tar.gz" | sha256sum -c -
   tar -xzf "$WORK/uv.tar.gz" -C "$WORK/bin" --strip-components 1
 fi

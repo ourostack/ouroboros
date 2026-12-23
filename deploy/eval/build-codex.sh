@@ -18,7 +18,7 @@ apt-get install -y -qq --no-install-recommends build-essential ca-certificates c
 
 export RUSTUP_HOME="$OUT/rustup" CARGO_HOME="$OUT/cargo"
 if [ ! -x "$CARGO_HOME/bin/rustup" ]; then
-  curl -fsSL https://sh.rustup.rs -o "$OUT/rustup-init.sh"
+  curl -fsSL --retry 5 https://sh.rustup.rs -o "$OUT/rustup-init.sh"
   sh "$OUT/rustup-init.sh" -y -q --no-modify-path --profile minimal --default-toolchain none
 fi
 export PATH="$CARGO_HOME/bin:$PATH"
@@ -38,13 +38,13 @@ profile=ptrcomp_sandbox_release
 sums="rusty_v8_${profile}_${target}.sha256"
 mkdir -p "$OUT/v8"
 cd "$OUT/v8"
-curl -fsSL "$base/$sums" -o "$sums"
+curl -fsSL --retry 5 "$base/$sums" -o "$sums"
 expected="$(grep -F "  $sums" "$OUT/codex/third_party/v8/rusty_v8_$(echo "$version" | tr . _)_release_manifests.sha256" | cut -d ' ' -f 1)"
 test -n "$expected"
 echo "$expected  $sums" | sha256sum --check --quiet -
 test "$(wc -l < "$sums")" -eq 2
-curl -fsSL "$base/librusty_v8_${profile}_${target}.a.gz" -o "librusty_v8_${profile}_${target}.a.gz"
-curl -fsSL "$base/src_binding_${profile}_${target}.rs" -o "src_binding_${profile}_${target}.rs"
+curl -fsSL --retry 5 "$base/librusty_v8_${profile}_${target}.a.gz" -o "librusty_v8_${profile}_${target}.a.gz"
+curl -fsSL --retry 5 "$base/src_binding_${profile}_${target}.rs" -o "src_binding_${profile}_${target}.rs"
 sha256sum --check --quiet "$sums"
 
 cd "$OUT/codex/codex-rs"
