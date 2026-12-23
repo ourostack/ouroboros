@@ -91,7 +91,7 @@ fn follows_a_trusted_peer_across_every_change_it_missed() {
         "not a handoff",
         KeyHandoff::sign(&second, &third, &at(1)),
     ]);
-    let moved = follow(&bundle.files, &third.did, &carried, now_ms()).unwrap();
+    let moved = follow(&bundle.files, &third.did, &carried).unwrap();
     assert_eq!(moved.as_deref(), Some(first.did.as_str()));
     let record = bundle.record();
     assert!(bundle.holds(&third.did));
@@ -102,10 +102,7 @@ fn follows_a_trusted_peer_across_every_change_it_missed() {
     let peers = load_peers_file(bundle.files.peers_file.as_ref().unwrap()).unwrap();
     assert_eq!(peers.keys().collect::<Vec<_>>(), [&third.did]);
     // The next message carries the same handoffs and changes nothing.
-    assert_eq!(
-        follow(&bundle.files, &third.did, &carried, now_ms()),
-        Ok(None)
-    );
+    assert_eq!(follow(&bundle.files, &third.did, &carried), Ok(None));
 }
 
 #[test]
@@ -113,9 +110,8 @@ fn moves_nothing_for_a_handoff_it_should_not_follow() {
     let [old, new, thief] = ids();
     let good = KeyHandoff::sign(&old, &new, &at(0));
     let bundle = Bundle::new(&old.did, "family");
-    let now = now_ms();
     let refused = |did: &str, carried: Value| {
-        let out = follow(&bundle.files, did, &carried, now);
+        let out = follow(&bundle.files, did, &carried);
         assert!(bundle.holds(&old.did), "{carried}");
         out
     };
@@ -131,11 +127,12 @@ fn moves_nothing_for_a_handoff_it_should_not_follow() {
     let mut unasked = KeyHandoff::sign(&old, &thief, &at(0));
     unasked.new_did = new.did.clone();
     assert!(refused(&new.did, json!([unasked])).is_err());
-    // Dated ahead, or not a date.
-    for when in [format_iso8601_utc_ms(now + 3_600_000), "soon".into()] {
-        let handoff = KeyHandoff::sign(&old, &new, &when);
-        assert!(refused(&new.did, json!([handoff])).is_err());
-    }
+    // Not a date, or a chain whose second change is dated before its first.
+    let undated = KeyHandoff::sign(&old, &new, "soon");
+    assert!(refused(&new.did, json!([undated])).is_err());
+    let first = KeyHandoff::sign(&old, &thief, &at(1));
+    let second = KeyHandoff::sign(&thief, &new, &at(0));
+    assert!(refused(&new.did, json!([first, second])).is_err());
     // A loop of handoffs that never reaches a known DID ends.
     let [a, b] = ids();
     let round = json!([
@@ -150,20 +147,14 @@ fn keeps_untrusted_and_hand_linked_peers_apart() {
     let [old, new] = ids();
     let carried = json!([KeyHandoff::sign(&old, &new, &at(0))]);
     let stranger = Bundle::new(&old.did, "acquaintance");
-    assert_eq!(
-        follow(&stranger.files, &new.did, &carried, now_ms()),
-        Ok(None)
-    );
+    assert_eq!(follow(&stranger.files, &new.did, &carried), Ok(None));
     assert!(stranger.holds(&old.did));
 
     let linked = Bundle::new(&old.did, "family");
     linked.friend("again", &new.did, "friend");
-    assert_eq!(
-        follow(&linked.files, &new.did, &carried, now_ms()),
-        Ok(None)
-    );
+    assert_eq!(follow(&linked.files, &new.did, &carried), Ok(None));
     linked.friend("again", &new.did, "stranger");
-    let why = follow(&linked.files, &new.did, &carried, now_ms()).unwrap_err();
+    let why = follow(&linked.files, &new.did, &carried).unwrap_err();
     assert!(why.contains("`again` already holds the new DID"), "{why}");
     assert!(linked.holds(&old.did));
 }
@@ -176,14 +167,10 @@ fn a_failed_move_is_finished_by_the_next_message() {
     // A folder in the way of the record's temporary copy stops the second write.
     let blocker = bundle.friend_file("peer").with_extension("json.tmp");
     std::fs::create_dir(&blocker).unwrap();
-    assert!(follow(&bundle.files, &new.did, &carried, now_ms()).is_err());
+    assert!(follow(&bundle.files, &new.did, &carried).is_err());
     assert!(bundle.holds(&old.did));
     std::fs::remove_dir(&blocker).unwrap();
-    assert!(
-        follow(&bundle.files, &new.did, &carried, now_ms())
-            .unwrap()
-            .is_some()
-    );
+    assert!(follow(&bundle.files, &new.did, &carried).unwrap().is_some());
     assert!(bundle.holds(&new.did));
 }
 
@@ -196,7 +183,7 @@ fn a_private_peers_file_stays_private() {
     let file = bundle.files.peers_file.clone().unwrap();
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
     let carried = json!([KeyHandoff::sign(&old, &new, &at(0))]);
-    follow(&bundle.files, &new.did, &carried, now_ms()).unwrap();
+    follow(&bundle.files, &new.did, &carried).unwrap();
     let mode = std::fs::metadata(&file).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
 }

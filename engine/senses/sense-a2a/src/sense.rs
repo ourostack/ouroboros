@@ -271,7 +271,7 @@ impl A2AHandler {
             return;
         };
         let mut peers = lock(&self.peers);
-        match handoff::follow(files, did, carried, now_ms()) {
+        match handoff::follow(files, did, carried) {
             Ok(None) => {}
             Ok(Some(old)) => {
                 if let Some(mut peer) = peers.remove(&old) {

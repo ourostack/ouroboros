@@ -16,13 +16,6 @@ use std::path::{Path, PathBuf};
 /// The envelope field that carries the sender's handoffs, oldest first.
 pub const KEY_HANDOFFS_FIELD: &str = "keyHandoffs";
 
-/// friends' `MAX_ROTATION_HOPS`, so v1 and v2 follow the same peers: how many key changes one
-/// message may carry a peer across.
-const MAX_HOPS: usize = 16;
-
-/// friends' `ROTATION_CLOCK_SKEW_MS`, so v1 and v2 agree: how far ahead a peer's clock may run.
-const MAX_FUTURE_SKEW_MS: u64 = 2 * 60 * 1000;
-
 /// Keeps the new key's consent from matching a signature over any other JSON object.
 const CONSENT_CONTEXT: &[u8] = b"ourostack-friends/v1/key-successor-consent\0";
 
@@ -110,12 +103,7 @@ pub struct PeerFiles {
 /// Moves the peer that signs as `did` to that DID when the handoffs it `carried` lead there from
 /// a DID a trusted friend record holds. Returns the DID it moved from; `None` when there is
 /// nothing to follow. `Err` says why a handoff from a known peer was not followed.
-pub fn follow(
-    files: &PeerFiles,
-    did: &str,
-    carried: &Value,
-    now_ms: u64,
-) -> Result<Option<String>, String> {
+pub fn follow(files: &PeerFiles, did: &str, carried: &Value) -> Result<Option<String>, String> {
     let handoffs: Vec<KeyHandoff> = carried
         .as_array()
         .into_iter()
@@ -137,7 +125,8 @@ pub fn follow(
         if let Some(found) = holder(&step.old_did) {
             break found;
         }
-        if chain.len() == MAX_HOPS {
+        // Every handoff used and still nobody known: they lead round in a circle.
+        if chain.len() == handoffs.len() {
             return Ok(None);
         }
         current = &step.old_did;
@@ -161,8 +150,8 @@ pub fn follow(
     for step in chain.iter().rev() {
         match step.verified_at() {
             None => return Err("a handoff signature does not check out".into()),
-            Some(at) if at <= last || at > now_ms.saturating_add(MAX_FUTURE_SKEW_MS) => {
-                return Err("a handoff is dated out of order or in the future".into());
+            Some(at) if at <= last => {
+                return Err("a handoff is dated out of order".into());
             }
             Some(at) => last = at,
         }
