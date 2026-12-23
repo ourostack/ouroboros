@@ -1,0 +1,1 @@
+- A message can no longer be marked handled when the model sent back nothing. If a reply to a chat comes back empty, a refusal included, the agent tries once more. If that is empty too, the turn is recorded as failed with the reason, and a recovery turn answers. Only `rest` ends a chat's turn quietly.
