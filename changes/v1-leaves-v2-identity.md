@@ -1,0 +1,1 @@
+An agent that has moved to `ouro-v2` keeps its own A2A identity while the older `ouro` daemon still runs on the same machine. The older daemon no longer starts A2A for that agent or replaces its published key, and `ouro status` shows its A2A as running on `ouro-v2`. It recognises the agent even if an earlier release erased the `engine` mark from its `bundle-meta.json`.

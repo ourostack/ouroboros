@@ -288,7 +288,7 @@ describe("mcp canary", () => {
   it("passes senses that are absent from this machine by design", async () => {
     const child = createFakeChild([
       "daemon=running\thealth=ok\tdaemonVersion=1\tmcpVersion=1",
-      "sense=teams:not_attached\tdetail=runs on aris-mac-mini (presence roster)",
+      "sense=teams:not_attached\tdetail=runs on aris-mac-mini",
       "sense=cli:interactive\tdetail=local interactive terminal",
     ].join("\n"))
 

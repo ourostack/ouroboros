@@ -216,6 +216,16 @@ describe("backfillBundleMeta", () => {
     expect(meta.lastUpdated).toBe("2025-01-01T00:00:00Z")
   })
 
+  it("leaves an ouro-v2 bundle to write its own", () => {
+    const bundleRoot = createTempBundleRoot()
+    fs.mkdirSync(path.join(bundleRoot, "state"))
+    fs.writeFileSync(path.join(bundleRoot, "state", "ouro.db"), "")
+
+    backfillBundleMeta(bundleRoot)
+
+    expect(fs.existsSync(path.join(bundleRoot, "bundle-meta.json"))).toBe(false)
+  })
+
   it("handles non-existent bundleRoot gracefully", () => {
     expect(() => backfillBundleMeta("/nonexistent/bundle/root")).not.toThrow()
   })

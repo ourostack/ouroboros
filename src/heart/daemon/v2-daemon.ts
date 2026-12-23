@@ -43,12 +43,14 @@ function isProcessRunning(pid: number): boolean {
 }
 
 /**
- * Whether `bundleRoot` belongs to an ouro-v2 agent, running or not: its bundle-meta.json says so, or its agent.json has
- * `providerFallback` split by lane, which only ouro-v2 reads. The second sign matters because v1 releases before this
- * check rewrote bundle-meta.json without its `engine`.
+ * Whether `bundleRoot` belongs to an ouro-v2 agent, running or not: its bundle-meta.json says so, it holds ouro-v2's
+ * database (removed on a rollback to v1), or its agent.json has `providerFallback` split by lane, which only ouro-v2
+ * reads. The other signs matter because older v1 releases rewrote bundle-meta.json without its `engine`; the database
+ * stays on its machine, and the fallback travels with the bundle.
  */
 export function isV2Bundle(bundleRoot: string): boolean {
   if (readJsonObject(path.join(bundleRoot, "bundle-meta.json")).engine === "rust-v2") return true
+  if (fs.existsSync(path.join(bundleRoot, "state", "ouro.db"))) return true
   const fallback = readJsonObject(path.join(bundleRoot, "agent.json")).providerFallback
   return typeof fallback === "object" && fallback !== null && !Array.isArray(fallback)
 }

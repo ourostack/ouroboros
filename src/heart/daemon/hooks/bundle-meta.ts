@@ -169,6 +169,7 @@ export async function bundleMetaHook(ctx: UpdateHookContext): Promise<UpdateHook
   }
 
   const updated: BundleMeta = {
+    ...existing,
     runtimeVersion: ctx.currentVersion,
     bundleSchemaVersion: currentSchema < 3 ? 3 : currentSchema,
     lastUpdated: new Date().toISOString(),

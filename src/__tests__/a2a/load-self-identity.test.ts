@@ -253,6 +253,12 @@ describe("the DID published in the bundle is advisory and separate from readOwnA
       const blocked = path.join(root, "blocked")
       fs.writeFileSync(blocked, "file, not a directory")
       expect(() => publishOwnA2ADid(blocked, "did:key:z6MkX")).not.toThrow()
+      // ouro-v2 publishes its own key, and an earlier v1 may have dropped this bundle's engine
+      publishOwnA2ADid(root, "did:key:z6MkV2")
+      fs.mkdirSync(path.join(root, "state"))
+      fs.writeFileSync(path.join(root, "state", "ouro.db"), "")
+      publishOwnA2ADid(root, "did:key:z6MkRetired")
+      expect(readPublishedA2ADid(root)).toBe("did:key:z6MkV2")
     } finally {
       fs.rmSync(root, { recursive: true, force: true })
     }

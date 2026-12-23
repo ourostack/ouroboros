@@ -14,6 +14,7 @@ import { getAgentRoot } from "../heart/identity"
 import { loadOrCreateMachineIdentity } from "../heart/machine-identity"
 import { writeJsonAtomicSync } from "../heart/atomic-file"
 import { withFileLock } from "../heart/file-lock"
+import { isV2Bundle } from "../heart/daemon/v2-daemon"
 import { a2aKeySlot, a2aKeySlotAt, type A2AKeySlot } from "./key-store"
 import { addOwnKeyHandoff, readOwnKeyHandoffs, signKeyHandoff, type KeyHandoff } from "./key-handoff"
 
@@ -214,11 +215,12 @@ export const PUBLIC_A2A_IDENTITY_FILE = path.join("a2a", "public-identity.json")
 /**
  * Publish this agent's own DID into its bundle so a one-off operator command (which has no vault access) can compare against it
  * through the read-only bundle mount. Best effort: a read-only bundle just means the fallback stays unavailable.
+ * An ouro-v2 agent has its own key and publishes it itself, so its file is left alone.
  */
 export function publishOwnA2ADid(agentRoot: string, did: string): void {
   try {
     const file = path.join(agentRoot, PUBLIC_A2A_IDENTITY_FILE)
-    if (readPublishedA2ADid(agentRoot) === did) return
+    if (isV2Bundle(agentRoot) || readPublishedA2ADid(agentRoot) === did) return
     fs.mkdirSync(path.dirname(file), { recursive: true })
     fs.writeFileSync(file, `${JSON.stringify({ did }, null, 2)}\n`)
   } catch {

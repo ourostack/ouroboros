@@ -163,6 +163,14 @@ describe("isV2Bundle", () => {
     expect(isV2Bundle(writeBundle(root, "unmarked", { agentJson: V2_AGENT_JSON, meta: { runtimeVersion: "0.1.0" } }))).toBe(true)
   })
 
+  it("still knows a bundle whose engine v1 dropped by the database only ouro-v2 keeps", () => {
+    const bundleRoot = writeBundle(tempRoot(), "dropped", { agentJson: { version: 2 }, meta: { runtimeVersion: "0.1.0" } })
+    expect(isV2Bundle(bundleRoot)).toBe(false)
+    fs.mkdirSync(path.join(bundleRoot, "state"), { recursive: true })
+    fs.writeFileSync(path.join(bundleRoot, "state", "ouro.db"), "")
+    expect(isV2Bundle(bundleRoot)).toBe(true)
+  })
+
   it("leaves v1 and unreadable bundles alone", () => {
     const root = tempRoot()
     expect(isV2Bundle(path.join(root, "absent.ouro"))).toBe(false)
