@@ -491,4 +491,51 @@ describe("shared passkey sign-in", () => {
     const signin = await sharedPasskeySignIn(configuredAgent(), "github.com", deps)
     await expect(signin.next()).rejects.toThrow("more than its counter")
   })
+
+  // Bitwarden also returns the item's stored record as JSON text in a top-level `data`. A counter save leaves it out,
+  // and the server rebuilds it from what was sent. `rebuilt` can change that record or replace its text.
+  type StoredRecord = Record<string, unknown> & { Fido2Credentials: Array<Record<string, unknown>> }
+  async function signInWithStoredRecord({ first, rebuilt = (record) => JSON.stringify(record) }: { first?: string; rebuilt?: (record: StoredRecord) => string } = {}) {
+    const account = await syntheticAccount()
+    addGhPasskey(account)
+    const stored = () => (account.sync.ciphers as Array<{ id: string; data?: string; login: { fido2Credentials: Array<Record<string, unknown>> } }>).find((entry) => entry.id === "gh-pk")!
+    const record = (): StoredRecord => ({
+      Fido2Credentials: stored().login.fido2Credentials.map((cred) => ({ KeyValue: cred.keyValue, Counter: cred.counter })),
+      ServerOnly: "kept",
+    })
+    stored().data = first ?? JSON.stringify(record())
+    const server = fakeBitwarden(account)
+    const deps = { ...server.deps, request: async (url: string, init: VaultHttpRequest) => {
+      const answer = await server.deps.request(url, init)
+      if (init.method === "PUT" && new URL(url).pathname.startsWith("/api/ciphers/")) stored().data = rebuilt(record())
+      return answer
+    } }
+    return { account, signin: await sharedPasskeySignIn(configuredAgent(), "github.com", deps) }
+  }
+
+  it("signs when only the counter inside the server's stored record changed", async () => {
+    const { account, signin } = await signInWithStoredRecord()
+    expect(await signin.next()).toBe(42)
+    expect(await signin.next()).toBe(43)
+    expect(counterOf(account)).toBe(43)
+  })
+
+  it.each<[string, (record: StoredRecord) => string]>([
+    ["the private key changed", (record) => { record.Fido2Credentials[0]!.KeyValue = "2.changed"; return JSON.stringify(record) }],
+    ["a field only the server knows changed", (record) => JSON.stringify({ ...record, ServerOnly: "changed" })],
+    ["a field only the server knows disappeared", (record) => { delete record.ServerOnly; return JSON.stringify(record) }],
+  ])("does not sign when, only inside the server's stored record, %s", async (_what, rebuilt) => {
+    const { signin } = await signInWithStoredRecord({ rebuilt })
+    await expect(signin.next()).rejects.toThrow("more than its counter")
+  })
+
+  it.each([
+    ["not JSON", "opaque-1", "opaque-2"],
+    ["JSON but not an object", "[1]", "[2]"],
+  ])("does not sign when a stored record that is %s changed, and signs when it didn't", async (_what, first, second) => {
+    const changed = await signInWithStoredRecord({ first, rebuilt: () => second })
+    await expect(changed.signin.next()).rejects.toThrow("more than its counter")
+    const same = await signInWithStoredRecord({ first, rebuilt: () => first })
+    expect(await same.signin.next()).toBe(42)
+  })
 })

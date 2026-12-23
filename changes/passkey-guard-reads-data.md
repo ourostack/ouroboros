@@ -1,0 +1,1 @@
+An agent can sign in with a passkey its owner shares through Bitwarden again. The check that a sign-in changed only the passkey's counter now reads the server's own stored copy of the item, which it had been mistaking for an unexpected change and refusing every time. It still refuses if anything else in the item changed.
