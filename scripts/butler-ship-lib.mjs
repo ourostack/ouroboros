@@ -4,6 +4,9 @@ import semver from "semver"
 import { imageReference } from "../deploy/unraid/sanctuary-butler-upgrade.mjs"
 
 export const REPO = "ourostack/ouroboros"
+export const BUTLER_REPO = "ourostack/butler"
+/** The repository a release was built in. The image's name already says it: the harness's images are named ouroboros-butler. */
+export const releaseRepo = (version) => imageReference(version).includes("/ouroboros-butler:") ? REPO : BUTLER_REPO
 export const REMOTE_NODE = "/usr/local/bin/node"
 const AUTHORITY = "/mnt/user/appdata/ouro-authority"
 // The live release's own copy of the upgrade script. It verifies whatever is live, and a dry run's preflight uses it.
@@ -106,15 +109,17 @@ const COMMIT_SHA = /^[0-9a-f]{40}$/
 /**
  * Since versions are set when a change lands on main, no commit subject or package.json names a release. npm records
  * the commit each version was published from (gitHead), and the GitHub release job tags it v<version>; ask those first.
+ * A release from the Butler's own repository isn't on npm: its tag is the only record.
  */
 export async function findReleaseCommitByRegistry(deps, version) {
-  if (deps.npm) {
+  const repo = releaseRepo(version)
+  if (deps.npm && repo === REPO) {
     const r = await deps.npm(["view", `${NPM_PACKAGE}@${version}`, "gitHead"])
     const sha = r.code === 0 ? r.stdout.trim() : ""
     if (COMMIT_SHA.test(sha)) return { sha, from: "npm's gitHead" }
   }
   const readObject = async (endpoint) => {
-    const r = await deps.gh(["api", `repos/${REPO}/${endpoint}`])
+    const r = await deps.gh(["api", `repos/${repo}/${endpoint}`])
     if (r.code !== 0) return undefined
     try { return JSON.parse(r.stdout)?.object } catch { return undefined }
   }
@@ -278,14 +283,16 @@ export async function ship(opts, deps, timing = {}) {
   for (const step of ["resolve the release merge commit", "wait for its coverage-gate", `wait for ${imageReference(version)} on the host`, "read what the host runs before each step: a release already live is only verified, one still shipping is followed, and an upgrade that died partway is rolled back", "stage the release's upgrade and gate scripts", "preflight", ...(noGate || noBaseline ? [] : ["run the release's gate against the live version (the baseline)"]), `start the detached ${noGate ? "UNGATED " : ""}upgrade${plant ? ` (plant ${plant})` : ""}`, "follow the log to a terminal line", "verify"]) deps.log(`  - ${step}`)
 
   say("1. resolve the release commit")
-  const commits = JSON.parse(must(await deps.gh(["api", `repos/${REPO}/commits?sha=main&per_page=100`]), "listing main commits"))
+  const repo = releaseRepo(version)
+  const commits = JSON.parse(must(await deps.gh(["api", `repos/${repo}/commits?sha=main&per_page=100`]), "listing main commits"))
   const registered = await findReleaseCommitByRegistry(deps, version)
+  if (!registered && repo === BUTLER_REPO) throw new ShipError(`${repo} has no v${version} tag. Its release job tags a version once the image is published, so wait for that job and run this again.`)
   let sha = registered?.sha ?? findReleaseCommit(commits, version)
   if (!sha) {
     deps.log(`  no subject names ${version}; reading package.json at the latest main commits`)
     const unreadable = []
     sha = await findReleaseCommitByPackage(commits, version, async (ref) => {
-      const r = await deps.gh(["api", "-H", "Accept: application/vnd.github.raw", `repos/${REPO}/contents/package.json?ref=${ref}`])
+      const r = await deps.gh(["api", "-H", "Accept: application/vnd.github.raw", `repos/${repo}/contents/package.json?ref=${ref}`])
       if (r.code !== 0) return null
       try { return JSON.parse(r.stdout).version } catch { return null }
     }, FALLBACK_COMMIT_WALK, unreadable)
@@ -294,7 +301,7 @@ export async function ship(opts, deps, timing = {}) {
   if (!sha) throw new ShipError(`no commit on main names ${version} in its subject (looked at the latest 100), and neither npm's gitHead nor the v${version} tag exists yet. A release that was just published shows up there only after npm lists it and the verify-npm job tags it, so wait for that job and run this again; if the release never merged, merge it first.`)
   let mergedAt = commitDate(commits, sha)
   if (mergedAt === undefined) {
-    const r = await deps.gh(["api", `repos/${REPO}/commits/${sha}`])
+    const r = await deps.gh(["api", `repos/${repo}/commits/${sha}`])
     try { mergedAt = commitDate([JSON.parse(r.stdout)], sha) } catch { mergedAt = undefined }
   }
   deps.log(`  ok   ${version} is ${sha}${registered ? ` (${registered.from})` : ""}`)
@@ -311,7 +318,7 @@ export async function ship(opts, deps, timing = {}) {
 
   say("2. wait for coverage-gate")
   await waitFor(`coverage-gate on ${sha}`, t.coverage, async () => {
-    const runs = JSON.parse(must(await deps.gh(["run", "list", "--repo", REPO, "--workflow", "coverage-gate", "--commit", sha, "--event", "push", "--json", "status,conclusion"]), "listing coverage-gate runs"))
+    const runs = JSON.parse(must(await deps.gh(["run", "list", "--repo", repo, "--workflow", "coverage-gate", "--commit", sha, "--event", "push", "--json", "status,conclusion"]), "listing coverage-gate runs"))
     const state = coverageState(runs)
     if (runs.length === 0 && mergedAt !== undefined && deps.now() - mergedAt >= PUSH_RUN_GRACE_MS) throw new ShipError(`no push-triggered coverage-gate run exists for ${sha} ${Math.round((deps.now() - mergedAt) / 60_000)} minutes after the merge, so publish-container will never publish ${imageReference(version)}; a workflow_dispatch run does not publish. Re-trigger a push-event run (for example a new commit on main) instead of waiting`)
     if (state === "failure") throw new ShipError(`coverage-gate failed on ${sha}`)
@@ -337,7 +344,7 @@ export async function ship(opts, deps, timing = {}) {
     must(await deps.ssh(host, `mkdir -p ${stagedScript(version, "")}`), "making the release's script folder")
     for (const remote of [upgradeScript, gateScript]) {
       const src = `deploy/unraid/${remote.split("/").pop()}`
-      const body = must(await deps.gh(["api", "-H", "Accept: application/vnd.github.raw", `repos/${REPO}/contents/${src}?ref=${sha}`]), `fetching ${src} at ${sha}`)
+      const body = must(await deps.gh(["api", "-H", "Accept: application/vnd.github.raw", `repos/${repo}/contents/${src}?ref=${sha}`]), `fetching ${src} at ${sha}`)
       // Moved into place whole, because another ship of this release may be starting the same script.
       const arriving = `${remote}.${deps.now()}`
       must(await deps.scp(deps.writeTemp(src.split("/").pop(), body), host, arriving), `copying ${src} to the host`)
