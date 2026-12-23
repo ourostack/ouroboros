@@ -9,6 +9,9 @@ import {
   type TelegramAdmissionEffectRequest,
 } from "../../senses/telegram-admission"
 import { createTelegramLongPoll, type TelegramBotApi, type TelegramUpdate } from "../../senses/telegram-client"
+import { useRelationshipRoles } from "../test-helpers/relationship-roles"
+
+useRelationshipRoles()
 
 const roots: string[] = []
 

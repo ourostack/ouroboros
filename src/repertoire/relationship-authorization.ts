@@ -20,7 +20,7 @@ export function routineActionRequester(ctx?: ToolContext, eventTarget?: { friend
     if (events.length !== 1) return null
     const event = events[0]!
     return {
-      kind: "owner_event", friendId: eventTarget.friendId, profileId: relationship.profileId,
+      kind: "owner_event", friendId: eventTarget.friendId, profileId: relationship.profileId!,
       event: { schemaVersion: 1, recordPath: event.recordPath, agent: event.agent, source: event.source, eventId: event.eventId, generation: event.generation, observationRevision: event.observationRevision, claimOwner: event.claimOwner },
       target: { ...eventTarget.target },
     }

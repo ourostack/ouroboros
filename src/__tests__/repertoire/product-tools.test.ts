@@ -72,14 +72,15 @@ describe("a product's tools", () => {
     expect(select("cli", { relationshipAuthorization } as never).ordinary).toEqual([])
   })
 
-  it("scope any turn whose friend holds a profile, and give it no tools when no product knows that profile", () => {
-    const offered = (profileId: string) => names(select("cli", { relationshipAuthorization: { profileId, authorizedContextScopes: [], advertisedToolNames: ["query_active_work"], authorizeTool: vi.fn() } } as never))
-    expect(offered("boss")).toEqual([])
+  it("scope a turn whose profile holds a role, and leave any other profile to its own tool list", () => {
+    // shell is in core's own menu but never in a scoped one, so it shows which of the two the turn was given.
+    const offered = (profileId: string) => names(select("cli", { relationshipAuthorization: { profileId, authorizedContextScopes: [], advertisedToolNames: ["query_active_work", "shell"], authorizeTool: vi.fn() } } as never)).sort()
+    expect(offered("guest")).toEqual(["query_active_work", "shell"])
     loadProduct(PATH, () => ({ product: {
       seamVersion: PRODUCT_SEAM_VERSION, id: "example", agents: ["helper"], relationships: { owner: "boss", household: "guest", event: "alarm", agentPeer: "colleague" },
     } }))
-    expect(offered("boss")).toEqual(["query_active_work"])
-    expect(offered("stranger")).toEqual([])
+    expect(offered("guest")).toEqual(["query_active_work"])
+    expect(offered("reader")).toEqual(["query_active_work", "shell"])
   })
 
   it("re-select a relationship turn's tools at dispatch for a relationship-scoped product", async () => {

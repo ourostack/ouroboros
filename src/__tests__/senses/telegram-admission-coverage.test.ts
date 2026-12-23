@@ -4,6 +4,9 @@ import * as path from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { createTelegramAdmissionController, FileTelegramAdmissionStore, type TelegramAdmissionRecord } from "../../senses/telegram-admission"
 import { acquireSessionTurnLease } from "../../mind/session-transaction"
+import { useRelationshipRoles } from "../test-helpers/relationship-roles"
+
+useRelationshipRoles()
 
 const roots: string[] = []
 

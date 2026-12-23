@@ -93,9 +93,7 @@ import * as fs from "fs"
 import * as identity from "../../heart/identity"
 import type { ChannelCallbacks, ProviderRuntime, RunAgentOptions } from "../../heart/core"
 import type { TurnResult } from "../../heart/streaming"
-import { useRelationshipRoles } from "../test-helpers/relationship-roles"
-
-useRelationshipRoles()
+import { loadRelationshipRolesNow } from "../test-helpers/relationship-roles"
 
 async function setupMinimax() {
   vi.mocked(identity.loadAgentConfig).mockReturnValue({
@@ -152,6 +150,7 @@ function expectProviderOnlyRejection(messages: unknown[], callId: string, fragme
 describe("relationship-scoped canonical option boundaries", () => {
   beforeEach(async () => {
     vi.resetModules()
+    await loadRelationshipRolesNow()
     vi.mocked(fs.readFileSync).mockImplementation(defaultReadFileSync)
     mockCreate.mockReset()
     mockResponsesCreate.mockReset()
@@ -429,6 +428,7 @@ describe("settle answer versus reply text written beside it", () => {
 describe("runAgent tool loop guard", () => {
   beforeEach(async () => {
     vi.resetModules()
+    await loadRelationshipRolesNow()
     vi.mocked(fs.readFileSync).mockImplementation(defaultReadFileSync)
     mockCreate.mockReset()
     mockResponsesCreate.mockReset()

@@ -14,7 +14,7 @@ import { emitNervesEvent } from "../nerves/runtime";
 import type { ProviderCapability } from "../heart/core";
 import { guardInvocation } from "./guardrails";
 import { getAgentRoot } from "../heart/identity";
-import { productToolDefinitions, productTools, productToolSelection, hasRelationshipRole } from "../heart/product/active"
+import { productToolDefinitions, productTools, productToolSelection, hasRelationshipRole, isRelationshipProfile } from "../heart/product/active"
 import type { ProductToolSelectionContext } from "../heart/product/types"
 import { releaseReservedCommerceAuthority, reserveCommerceAuthority } from "../commerce/store";
 import { surfaceToolDefinition } from "./tools-surface";
@@ -174,13 +174,13 @@ export function selectToolsForChannel(
   const remote = channel !== undefined && !SANCTUARY_LOCAL_CHANNELS.has(channel)
   const product = productTools(context?.agentName)
   const sanctuary = (product?.relationshipScoped === true && (relationship !== undefined || remote))
-    || profileId !== undefined
+    || isRelationshipProfile(profileId)
   const owner = hasRelationshipRole(profileId, "owner")
   // A trusted peer agent acting for the owner gets the owner's chat tool menu. Host
   // execution and approval-gated routine actions stay Telegram-owner-only: the host
   // tool is only ever added on the Telegram channel, and the peer profile omits them.
   const ownerLike = owner || hasRelationshipRole(profileId, "agentPeer")
-  const knownSanctuaryProfile = relationship !== undefined && (ownerLike || hasRelationshipRole(profileId, "household") || hasRelationshipRole(profileId, "event"))
+  const knownSanctuaryProfile = isRelationshipProfile(profileId)
   const mcp = mcpManager ? mcpToolsAsDefinitions(mcpManager) : []
   const native = [...baseToolDefinitions, ...additionalDefinitions]
   const productDefinitions = productToolDefinitions()
@@ -531,7 +531,7 @@ export async function preflightToolCall(name: string, args: Record<string, strin
 
     const currentSelection = ctx?.selectCurrentTools?.()
       ?? (def?.authorize && def.authorizesRelationship ? selection
-        : relationship?.profileId !== undefined || (relationship && productTools(ctx?.agentName)?.relationshipScoped)
+        : isRelationshipProfile(relationship?.profileId) || (relationship && productTools(ctx?.agentName)?.relationshipScoped)
         ? selectToolsForChannel(undefined, undefined, undefined, undefined, undefined, undefined, ctx)
         : undefined)
     const current = currentSelection ? findDefinition(name, currentSelection) : def?.mcpBinding ? def
