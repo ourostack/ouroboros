@@ -5813,6 +5813,39 @@ describe("provider CLI command execution", () => {
     }
   })
 
+  it("hands v2 the Copilot credential from the vault only through a pipe, with a code for each failure", async () => {
+    const { homeDir, bundlesRoot } = { homeDir: makeTempDir("provider-credential-home"), bundlesRoot: makeTempDir("provider-credential-bundles") }
+    writeAgentConfig(bundlesRoot, "Slugger")
+    const run = (overrides: Partial<OuroCliDeps> = {}, agent = "Slugger") =>
+      runOuroCli(["vault", "provider-credential", "--agent", agent], makeCliDeps(homeDir, bundlesRoot, { isTTY: false, ...overrides }))
+    const item = "Slugger:providers/github-copilot"
+    const record = (credentials: Record<string, string>, config: Record<string, string> = {}) => JSON.stringify({
+      schemaVersion: 1, kind: "provider-credential", provider: "github-copilot", updatedAt: NOW,
+      credentials, config, provenance: { source: "auth-flow", updatedAt: NOW },
+    })
+
+    mockVaultDeps.rawSecrets.delete(item)
+    await expect(run()).rejects.toMatchObject({ code: "provider-item-missing" })
+    mockVaultDeps.rawSecrets.set(item, "not json")
+    await expect(run()).rejects.toMatchObject({ code: "vault-read-failed" })
+    mockVaultDeps.rawSecrets.set(item, record({ githubToken: " " }))
+    await expect(run()).rejects.toThrow("no compatible v2 credential")
+
+    mockVaultDeps.rawSecrets.set(item, record({ githubToken: "gho_synthetic" }, { baseUrl: "https://copilot-api.example.ghe.com" }))
+    const written: string[] = []
+    expect(JSON.parse(await run({ writeStdout: text => written.push(text) })))
+      .toEqual({ githubToken: "gho_synthetic", baseUrl: "https://copilot-api.example.ghe.com" })
+    expect(written).toHaveLength(1)
+
+    const shown: string[] = []
+    await expect(run({ isTTY: true, writeStdout: text => shown.push(text) })).rejects.toMatchObject({ code: "private-protocol-required" })
+    expect(shown).toEqual([])
+    await expect(run({}, "SerpentGuide")).rejects.toThrow("no provider credentials")
+    expect(parseOuroCommand(["vault", "provider-credential"])).toEqual({ kind: "vault.provider-credential" })
+    expect(() => parseOuroCommand(["vault", "provider-credential", "github-copilot"])).toThrow("Usage: ouro vault provider-credential")
+    mockVaultDeps.rawSecrets.delete(item)
+  })
+
   it("vault item set guards hidden entry, blank secrets, SerpentGuide, and harness-managed item names", async () => {
     emitTestEvent("provider cli vault item guards")
     const bundlesRoot = makeTempDir("provider-cli-vault-item-guards-bundles")

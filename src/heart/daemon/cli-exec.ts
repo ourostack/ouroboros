@@ -681,6 +681,7 @@ type MissingAgentResolvableKind =
   | "vault.copies-key"
   | "vault.share"
   | "vault.shared-login"
+  | "vault.provider-credential"
   | "vault.item.set"
   | "vault.item.status"
   | "vault.item.list"
@@ -822,6 +823,7 @@ function agentResolutionFailureMode(command: OuroCliCommand): AgentResolutionFai
     case "vault.copies-key":
     case "vault.share":
     case "vault.shared-login":
+    case "vault.provider-credential":
     case "vault.item.set":
     case "vault.item.status":
     case "vault.item.list":
@@ -3655,6 +3657,36 @@ async function executeVaultSharedLogin(
       deps.writeStdout(text)
       return text
   }
+}
+
+/**
+ * Hands the v2 daemon the agent's Copilot credential from its vault, for a machine whose keychain
+ * lost v2's copy. It reads the vault with this machine's saved unlock, as every other vault command
+ * does, and writes only to a pipe.
+ */
+async function executeVaultProviderCredential(
+  command: Extract<ResolvedOuroCliCommand, { kind: "vault.provider-credential" }>,
+  deps: OuroCliDeps,
+): Promise<string> {
+  if (deps.isTTY ?? process.stdout.isTTY === true) {
+    throw Object.assign(
+      new Error("ouro vault provider-credential prints a credential, so it writes only to a pipe. The v2 daemon runs it by itself; to see whether the vault has the credential, run ouro vault item status --item providers/github-copilot."),
+      { code: "private-protocol-required" },
+    )
+  }
+  if (command.agent === "SerpentGuide") {
+    throw new Error("SerpentGuide has no persistent credential vault, and no provider credentials.")
+  }
+  const { copilotCredentialFromRecord } = await import("../../repertoire/v2-provider-vault")
+  const found = await readProviderCredentialRecord(command.agent, "github-copilot", deps)
+  if (!found.ok) {
+    throw Object.assign(new Error(found.error), {
+      code: found.reason === "missing" ? "provider-item-missing" : "vault-read-failed",
+    })
+  }
+  const payload = JSON.stringify(copilotCredentialFromRecord(found.record))
+  deps.writeStdout(payload)
+  return payload
 }
 
 async function executeVaultItemSet(
@@ -9515,6 +9547,10 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
 
   if (command.kind === "vault.shared-login") {
     return executeVaultSharedLogin(command, deps)
+  }
+
+  if (command.kind === "vault.provider-credential") {
+    return executeVaultProviderCredential(command, deps)
   }
 
   if (command.kind === "vault.item.status") {

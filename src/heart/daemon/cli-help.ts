@@ -363,7 +363,7 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
     description: "Create, replace, recover, unlock, inspect, and populate the agent credential vault",
     usage: "ouro vault <create|replace|recover|unlock|escrow|status|config|item|ops> [--agent <name>]",
     example: "ouro vault status",
-    subcommands: ["create", "replace", "recover", "unlock", "escrow", "status", "config set", "config status", "vault copies-key", "vault share", "vault shared-login", "vault item set", "vault item status", "vault item list", "vault ops porkbun set", "vault ops porkbun status"],
+    subcommands: ["create", "replace", "recover", "unlock", "escrow", "status", "config set", "config status", "vault copies-key", "vault share", "vault shared-login", "vault provider-credential", "vault item set", "vault item status", "vault item list", "vault ops porkbun set", "vault ops porkbun status"],
   },
   thoughts: {
     category: "Internal",
@@ -706,6 +706,11 @@ const SUBCOMMAND_HELP: Record<string, CommandHelp> = {
     description: "Read the logins people share with the agent in Bitwarden. Alone it lists them without passwords, with the organization and its members; --item gives one login as JSON with its password. To use a password without anyone reading it, pipe it on: ouro vault shared-login --item <name> | jq -r .password | <command>.",
     usage: "ouro vault shared-login [--agent <name>] [--item <name or host>]",
     example: "ouro vault shared-login --agent <agent>",
+  },
+  "vault provider-credential": {
+    description: "Hand the v2 daemon the agent's Copilot credential from its vault, read with this machine's saved unlock. The daemon runs it when the keychain has lost v2's copy, and saves what it gets back there. It writes only to a pipe.",
+    usage: "ouro vault provider-credential [--agent <name>]",
+    example: "ouro vault provider-credential --agent <agent>",
   },
   "vault item set": {
     description: "Store an ordinary vault item / credential with no assumed use. Prompts for hidden secret fields, stores optional public fields and notes, and secret values are not printed.",
