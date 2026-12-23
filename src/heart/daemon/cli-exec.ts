@@ -1090,21 +1090,26 @@ function v2Missing(why: string, effect: string, args: string[]): Error {
 async function handToV2(command: Extract<OuroCliCommand, { kind: "v2.run" }>, deps: OuroCliDeps): Promise<string> {
   const { name } = command
   const namesBundle = command.args.some((word) => word === "--bundle" || word.startsWith("--bundle="))
-  const agent = namesBundle ? undefined : await agentForV2Command(name, command.agent, deps)
+  const agent = namesBundle ? undefined : await agentForV2Command(command, deps)
   const args = agent ? [...command.args, "--bundle", agentBundleRoot(agent, deps)] : command.args
+  /* v8 ignore next -- production default: tests stand in for ouro-v2 @preserve */
   const exitCode = await (deps.runV2Command ?? runV2Command)(name, args)
   if (exitCode === null) throw v2Missing(`ouro-v2 does \`ouro ${name}\``, "it can't run", args)
   if (exitCode !== 0) deps.setExitCode?.(exitCode)
   return ""
 }
 
-async function agentForV2Command(name: string, named: string | undefined, deps: OuroCliDeps): Promise<string | undefined> {
+async function agentForV2Command({ name, args, agent: named }: Extract<OuroCliCommand, { kind: "v2.run" }>, deps: OuroCliDeps): Promise<string | undefined> {
   const onV2 = (await listCliAgents(deps)).filter((agent) => runsOnV2(agent, deps))
   const choices = onV2.length > 0 ? `Agents here that run on ouro-v2: ${onV2.join(", ")}.` : "No agent here runs on ouro-v2."
   let agent = named
   if (!agent) {
-    if (CLI_COMMANDS.find((declared) => declared.name === name)?.v2 === "agent-if-one") return onV2.length === 1 ? onV2[0] : undefined
-    if (onV2.length === 0) throw Object.assign(new Error(`\`ouro ${name}\` works for agents that run on ouro-v2. ${choices}`), { code: "no-agent" })
+    // A backup given as a file needs no agent; one given by name is looked for in the agent's own backups.
+    const file = CLI_COMMANDS.find((declared) => declared.name === name)?.v2 === "agent-unless-file"
+      && args.slice(name.split(" ").length).some((word) => !word.startsWith("-") && (word.includes("/") || fs.existsSync(word)))
+    if (file) return onV2.length === 1 ? onV2[0] : undefined
+    const onV1 = name === "sessions" ? " For an agent on v1, run: ouro session list --agent <name>" : ""
+    if (onV2.length === 0) throw Object.assign(new Error(`\`ouro ${name}\` works for agents that run on ouro-v2. ${choices}${onV1}`), { code: "no-agent" })
     const picked = await resolveMissingAgentName(deps, "throw", onV2)
     if (!picked.ok) throw Object.assign(new Error(picked.message), { code: picked.code })
     agent = picked.agent
@@ -10451,6 +10456,9 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
 
   // ── session list (local, no daemon socket needed) ──
   if (command.kind === "session.list") {
+    if (command.agent && runsOnV2(command.agent, deps)) {
+      throw Object.assign(new Error(`${command.agent} runs on ouro-v2, whose conversations this command can't list. Run: ouro sessions --agent ${shellArg(command.agent)}`), { code: "runs-on-v2" })
+    }
     /* v8 ignore start -- production default: requires full identity setup @preserve */
     const scanner = deps.scanSessions ?? (async () => [] as SessionEntry[])
     /* v8 ignore stop */

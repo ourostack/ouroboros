@@ -16,7 +16,7 @@ import type { Facing, TrustLevel } from "@ouro.bot/friends"
 import type { HatchCredentialsInput } from "../hatch/hatch-flow"
 import type { DnsWorkflowAction, OuroCliCommand, RsvpCliMode, RsvpCutoverAction, RsvpSmokeMode, RsvpSmokeSurface } from "./cli-types"
 import type { VaultItemTemplate } from "./vault-items"
-import { suggestCommand } from "./cli-help"
+import { getCommandHelp, suggestCommand } from "./cli-help"
 import { parseShepherdOperation, SHEPHERD_UUID } from "../shepherd/operations"
 import { parseNotifySession } from "../../senses/voice/local-audio-control"
 import type { LocalAudioJoinRequest } from "../../senses/voice/local-audio-transport"
@@ -275,6 +275,16 @@ function helpCommandName(args: string[]): string | undefined {
     positional.push(arg)
   }
   return positional.length > 0 ? positional.join(" ") : undefined
+}
+
+/** The command a line with --help is about: the longest one its words name, so a search's own words are left out. */
+function helpForLine(args: string[]): string | undefined {
+  const words = helpCommandName(args[0] === "--agent" ? args.slice(2) : args)?.split(" ") ?? []
+  for (let count = words.length; count > 0; count--) {
+    const name = words.slice(0, count).join(" ")
+    if (getCommandHelp(name)) return name
+  }
+  return words.length > 0 ? words.join(" ") : undefined
 }
 
 function extractLaneFlag(args: string[]): { lane?: ProviderLane; rest: string[] } {
@@ -3016,13 +3026,19 @@ export function parseOuroCommand(args: string[]): OuroCliCommand {
 
   // ── per-command --help ──
   if (args.includes("--help") || args.includes("-h")) {
-    const command = helpCommandName(args)
+    const command = helpForLine(args)
     return command ? { kind: "help", command } : { kind: "help" }
   }
 
   if (head === "--agent" && second) {
     const command = parseOuroCommand(args.slice(2))
     return command.kind === "v2.run" ? { ...command, agent: command.agent ?? second } : command
+  }
+
+  // `ouro backup --agent <name> list`: the subcommand comes next, whichever side of the name it is on.
+  if (["memory", "ax", "bundle", "backup"].includes(head) && second?.startsWith("--agent")) {
+    const words = second === "--agent" ? 3 : 2
+    if (args.length > words) return parseOuroCommand([head, args[words]!, ...args.slice(1, words), ...args.slice(words + 1)])
   }
 
   if (head === "sessions") return parseV2Command("sessions", args)
