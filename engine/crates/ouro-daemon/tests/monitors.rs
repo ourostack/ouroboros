@@ -235,6 +235,21 @@ fn an_exit_monitor_wakes_once_when_its_command_exits_and_spends_no_turn_while_wa
     assert_eq!(w.status(&id), "completed");
 }
 
+/// macOS has no `timeout` of its own; without one the command never ran and only the fallback spoke.
+#[test]
+fn a_monitor_runs_the_command_inside_timeout() {
+    let w = world();
+    let Some(id) = w.monitor(
+        "timeout 20 echo reached it || echo NOTUP",
+        json!({"wake_on": "exit", "prompt": "Go on."}),
+    ) else {
+        return;
+    };
+    assert!(wait_for(|| w.job(&id).status == JobStatus::Exited));
+    let log = w.daemon.job_manager().unwrap().log_tail(&w.job(&id), 4000);
+    assert_eq!(log, "reached it\n");
+}
+
 #[test]
 fn a_line_monitor_queues_a_match_that_lands_during_a_wake_and_stops_after_max_wakes() {
     let w = world();

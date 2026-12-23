@@ -1,0 +1,1 @@
+On macOS, `timeout 120 <command>` now works in an agent's shell: foreground, background and `wake_on` jobs. macOS ships no `timeout`, so such commands failed without ever running. A `timeout` you installed yourself is still used first. Friend turns' sandboxed commands can also stop the processes they started, which macOS refused before.

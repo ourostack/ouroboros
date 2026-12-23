@@ -82,5 +82,6 @@ pub fn system_read_paths() -> Vec<PathBuf> {
         .iter()
         .map(PathBuf::from)
         .filter(|p| p.exists())
+        .chain(crate::timeout::dir())
         .collect()
 }

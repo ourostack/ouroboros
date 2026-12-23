@@ -37,7 +37,7 @@ pub fn profile(
     let mut p = String::from(
         "(version 1)\n(deny default)\n\
          (allow process-exec)\n(allow process-fork)\n\
-         (allow signal (target self))\n\
+         (allow signal (target self) (target same-sandbox))\n\
          (allow process-info* (target self))\n\
          (allow sysctl-read)\n\
          (allow file-read-metadata)\n\
@@ -87,7 +87,7 @@ pub fn prepare(spec: &SandboxSpec, cmd: &CommandSpec) -> Result<Launch, SandboxE
         .args(&cmd.args)
         .current_dir(&cmd.cwd)
         .env_clear()
-        .env("PATH", SYSTEM_PATH)
+        .env("PATH", crate::timeout::on_path(SYSTEM_PATH.into()))
         .envs(cmd.env.iter().map(|(k, v)| (k, v)));
     Ok(Launch {
         command,
