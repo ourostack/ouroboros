@@ -9,6 +9,7 @@ import {
   extractStructuredOutputsFromEvents,
   type StructuredOutput,
 } from "./structured-output"
+import { imageIdentity, leaveOldImages, leaveOldImagesBeforeSave } from "./saved-images"
 
 export interface SessionUsageData {
   input_tokens: number
@@ -680,9 +681,15 @@ function messageSourcesAgree(left: SourceMappedMessage, right: SourceMappedMessa
 
 function messageFingerprint(message: OpenAI.ChatCompletionMessageParam, captureContent = false): string {
   const normalized = normalizeMessage(message)
+  const content = Array.isArray(normalized.content)
+    ? normalized.content.map((part) => {
+      const image = imageIdentity(part)
+      return image === null ? part : { image }
+    })
+    : normalized.content
   return JSON.stringify({
     role: normalized.role,
-    content: captureContent ? truncateLargeEventContent(normalized.content, EVENT_CONTENT_MAX_CHARS).content : normalized.content,
+    content: captureContent ? truncateLargeEventContent(content, EVENT_CONTENT_MAX_CHARS).content : content,
     name: normalized.name,
     tool_call_id: normalized.toolCallId,
     tool_calls: normalized.toolCalls,
@@ -1615,6 +1622,8 @@ export function parseSessionEnvelope(raw: unknown, options: SessionEnvelopeParse
   // We preserve the original document order otherwise, so projection.eventIds
   // still resolves predictably.
   const events = dedupeEventsByIdLastWins(rawEvents)
+  // Before anything copies them: a session saved with hundreds of screenshots ran Node out of memory at the next save.
+  leaveOldImages(events)
 
   const projection = record.projection as Record<string, unknown>
 
@@ -1865,6 +1874,8 @@ export function buildCanonicalSessionEnvelope(options: SessionEnvelopeBuildOptio
 
   const projectionEventIds = selectProjectedEventIds(currentMessages, currentEventIds, trimmedMessages)
   const keptEvents = dropSupersededSystemPrompts(events, projectionEventIds, existing?.approvalSuspensions)
+
+  leaveOldImagesBeforeSave(keptEvents)
 
   // Projection omissions are not authority to delete native history.
   const projectionIdSet = new Set(projectionEventIds)

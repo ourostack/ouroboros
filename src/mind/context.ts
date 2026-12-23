@@ -14,6 +14,7 @@ import {
   type SessionEventOutbound,
   type SessionIngressRelations,
 } from "../heart/session-events"
+import { leaveOldImagesBeforeSave } from "../heart/saved-images"
 import type { StructuredOutput } from "../heart/structured-output"
 import { emitNervesEvent } from "../nerves/runtime"
 import * as fs from "fs"
@@ -488,6 +489,7 @@ export function postTurnTrim(
   const currentIngressTimes = preTrimMessages.map(getIngressTime)
   const currentIngressRelations = preTrimMessages.map(getIngressRelations)
   const currentMessages = sanitizeProviderMessages(messages)
+  leaveOldImagesBeforeSave(currentMessages)
   let tokenTrimmedMessages = trimMessages(currentMessages, maxTokens, contextMargin, usage?.input_tokens)
   const estimatedTokens = estimateTokensForMessages(tokenTrimmedMessages)
   // The measured count above covers only what was sent, which may be a trimmed request; the saved history is judged by

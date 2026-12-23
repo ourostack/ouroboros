@@ -1,0 +1,1 @@
+An agent that has looked at hundreds of screenshots can save its conversation again on a small machine. A saved conversation keeps its newest images, up to about 4 MB of them; older ones leave, each with a short note, and nothing anyone said goes. A conversation that is already too big shrinks the next time it is saved.
