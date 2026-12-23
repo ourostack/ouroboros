@@ -345,16 +345,13 @@ impl AcpDriver {
     /// Declines the approvals put to this session's client that it never answered, because
     /// it cancelled while asked. The cancelled token records each call as skipped and ends
     /// there, so nothing runs and the daemon's history pairs every tool call with a result.
-    fn decline_unanswered(&self, daemon: &Daemon, session_id: &str) {
+    fn decline_unanswered(&self, daemon: &Daemon, session_id: &str) -> ouro_daemon::Result<()> {
         let unanswered: Vec<(String, String)> = {
-            let mut asked = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
-            let ids: Vec<String> = asked
+            let asked = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
+            asked
                 .iter()
                 .filter(|(_, a)| a.session_id == session_id)
-                .map(|(id, _)| id.clone())
-                .collect();
-            ids.into_iter()
-                .filter_map(|id| asked.remove(&id).map(|a| (id, a.digest)))
+                .map(|(id, a)| (id.clone(), a.digest.clone()))
                 .collect()
         };
         let stopped = CancelToken::new();
@@ -366,14 +363,32 @@ impl AcpDriver {
                 approved: false,
                 actor_trust: self.trust,
             };
-            // A checkpoint that expired or was answered elsewhere has nothing left to close.
-            let _ = daemon.resume_with_cancel_arc(
+            let _resume = daemon.resume_with_cancel_arc_detailed(
                 &self.request(session_id, ""),
                 &answer,
                 Arc::clone(&self.model),
                 stopped.clone(),
             );
+            // A blocked decline still owes a result. Keep its id for the next prompt,
+            // unless another caller already retired the checkpoint.
+            #[cfg(windows)]
+            if !_resume.checkpoint_retired
+                && let Err(error) = _resume.result
+            {
+                use ouro_core::{policy::ApprovalError, turn::TurnError};
+                if !matches!(
+                    error,
+                    ouro_daemon::DaemonError::Turn(TurnError::Approval(ApprovalError::Unknown(_)))
+                ) {
+                    return Err(error);
+                }
+            }
+            self.asked
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&answer.checkpoint_id);
         }
+        Ok(())
     }
 }
 
@@ -457,7 +472,12 @@ impl AgentDriver for AcpDriver {
         let Some(daemon) = self.daemon_for(session_id) else {
             return unbound(emit);
         };
-        self.decline_unanswered(&daemon, session_id);
+        if let Err(error) = self.decline_unanswered(&daemon, session_id) {
+            emit(DriverEvent::Text(format!(
+                "The turn could not run: {error}"
+            )));
+            return DriverOutcome::done(AcpStopReason::Refusal);
+        }
         let before = Self::saved(&daemon, session_id);
         let req = self.request(session_id, text);
         let mut streamed = String::new();
@@ -1028,6 +1048,59 @@ mod tests {
 
     #[test]
     fn a_cancel_during_the_permission_request_leaves_the_session_usable() {
+        cancelled_permission(false);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_blocked_decline_keeps_the_cancelled_permission_until_exit() {
+        cancelled_permission(true);
+    }
+
+    fn hold_command(driver: &AcpDriver, editor: &Editor) -> impl FnOnce() + use<> {
+        let jobs = driver.daemon.bundle().root().join("state/foreground-jobs");
+        std::fs::create_dir_all(&jobs).unwrap();
+        let path = jobs.join("shared.job");
+        let record = json!({"session":AcpDriver::session(&editor.session),"invocation":"shared"});
+        std::fs::write(&path, format!("{record}\nobserving\n")).unwrap();
+        move || std::fs::write(path, format!("{record}\nobserving\nexited\n")).unwrap()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_acp_waits_for_a_command_from_control_in_the_same_session() {
+        use ouro_daemon::{ControlConfig, ControlServer};
+        let dir = tempfile::tempdir().unwrap();
+        let driver = driver_in(dir.path(), Strict);
+        with_editor(&driver, |editor| {
+            let session = AcpDriver::session(&editor.session);
+            let server = ControlServer::start(
+                driver.daemon.clone(),
+                driver.model.clone(),
+                None,
+                ControlConfig::default(),
+            )
+            .unwrap();
+            server
+                .client()
+                .post_message(&session, &json!({"message":"hello"}))
+                .unwrap();
+            drop(server);
+            let before = saved_messages(&driver, editor);
+            assert!(before > 0, "Control addressed the editor's session");
+            let exited = hold_command(&driver, editor);
+            let id = editor.prompt("too early");
+            let (done, updates) = editor.until(id);
+            assert_eq!(done["result"]["stopReason"], "refusal", "{updates:?}");
+            assert_eq!(saved_messages(&driver, editor), before);
+            exited();
+            let id = editor.prompt("ready");
+            let (_, updates) = editor.until(id);
+            assert_eq!(texts(&updates).concat(), "synthetic reply: ready");
+        });
+    }
+
+    fn cancelled_permission(held: bool) {
         let dir = tempfile::tempdir().unwrap();
         let ran = Arc::new(AtomicUsize::new(0));
         let driver = wired_in(dir.path(), Strict, &ran);
@@ -1053,6 +1126,18 @@ mod tests {
                 daemon.approvals_snapshot().unwrap()["approvals"][0]["summary"].to_string();
             assert!(listed.contains("[REDACTED:url-token];b"), "{listed}");
             assert!(!listed.contains("abcdef"), "{listed}");
+
+            if held {
+                let exited = hold_command(&driver, editor);
+                let before = saved_messages(&driver, editor);
+                let id = editor.prompt("not yet");
+                let (done, updates) = editor.until(id);
+                assert_eq!(done["result"]["stopReason"], "refusal", "{updates:?}");
+                assert!(texts(&updates).concat().contains("foreground command"));
+                assert_eq!(saved_messages(&driver, editor), before);
+                assert_eq!(pending(editor), 1);
+                exited();
+            }
 
             let id = editor.prompt("hi again");
             let (done, updates) = editor.until(id);

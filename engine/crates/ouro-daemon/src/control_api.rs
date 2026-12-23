@@ -1321,23 +1321,7 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &TcpStream) ->
                 approved,
                 actor_trust: trust,
             };
-            // The rest of the turn is a turn: it can be stopped, and outlives its client.
-            let ran = state
-                .daemon
-                .resolve_approval_session(&answer, session_override.as_deref())
-                .and_then(|session| {
-                    let turn = listed(state, &TurnRequest::new(&session, ""), client);
-                    let model = turn_model(&turn, state.lanes.executor(lane), None);
-                    let ran =
-                        state
-                            .daemon
-                            .resume_approval(&answer, &session, lane, model, |_mailbox| {
-                                #[cfg(windows)]
-                                turn.watch_admission(_mailbox.cancel_token());
-                            });
-                    turn.ended(&state.daemon, completed(&ran));
-                    ran
-                });
+            let ran = decide_listed(state, client, &answer, session_override.as_deref(), lane);
             match ran {
                 Ok(report) => {
                     let payload = report.to_json();
@@ -1394,13 +1378,24 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &TcpStream) ->
                     state.started_at_ms,
                 ));
             }
-            match state.daemon.execute_action_with_lanes(
+            #[cfg(windows)]
+            let executed = state.daemon.execute_action_with_decider(
                 &action,
                 &body,
                 state.sense_host.as_ref(),
                 &state.lanes,
                 state.default_lane,
-            ) {
+                |answer, session| decide_listed(state, client, answer, session, state.default_lane),
+            );
+            #[cfg(not(windows))]
+            let executed = state.daemon.execute_action_with_lanes(
+                &action,
+                &body,
+                state.sense_host.as_ref(),
+                &state.lanes,
+                state.default_lane,
+            );
+            match executed {
                 Ok(res) => {
                     state.events.publish(
                         "action_executed",
@@ -1516,6 +1511,29 @@ fn turn_request(
     turn_req.friend_id = text("friend_id");
     turn_req.sender_name = text("sender_name");
     Ok(turn_req)
+}
+
+/// The rest of the turn can be stopped even while it waits for foreground exit.
+fn decide_listed(
+    state: &ServerState,
+    client: &TcpStream,
+    answer: &ApprovalAnswer,
+    session_override: Option<&str>,
+    lane: LaneName,
+) -> crate::Result<TurnReport> {
+    let session = state
+        .daemon
+        .resolve_approval_session(answer, session_override)?;
+    let turn = listed(state, &TurnRequest::new(&session, ""), client);
+    let model = turn_model(&turn, state.lanes.executor(lane), None);
+    let ran = state
+        .daemon
+        .resume_approval(answer, &session, lane, model, |_mailbox| {
+            #[cfg(windows)]
+            turn.watch_admission(_mailbox.cancel_token());
+        });
+    turn.ended(&state.daemon, completed(&ran));
+    ran
 }
 
 /// Lists the turn `req` asks for, whose reply `client` waits for, so it can be stopped.

@@ -3011,8 +3011,9 @@ impl Daemon {
         if self.foreground_exits.sessions().contains(session) {
             // Standalone approvals have no server recheck loop. Leave the checkpoint
             // untouched and let the next invocation inspect the evidence again.
-            if !self.serves.load(Ordering::SeqCst) || !self.foreground_exits.wait(session, cancel) {
-                if cancel.is_some_and(CancelToken::is_cancelled) {
+            let serving = self.serves.load(Ordering::SeqCst);
+            if !serving || !self.foreground_exits.wait(session, cancel) {
+                if serving && cancel.is_some_and(CancelToken::is_cancelled) {
                     return Err(TurnError::Model(ModelError::Cancelled).into());
                 }
                 return Err(DaemonError::ControlApi(format!(
@@ -3388,7 +3389,16 @@ impl Daemon {
         model: &dyn ModelExecutor,
         default_lane: LaneName,
     ) -> Result<Value> {
-        self.execute_action_inner(action, input, sense_host, model, None, None, default_lane)
+        self.execute_action_inner(
+            action,
+            input,
+            sense_host,
+            model,
+            None,
+            None,
+            default_lane,
+            |answer, session| self.decide_approval(answer, session, default_lane, model),
+        )
     }
 
     /// Executes an action with `model` as the executor for `default_lane`; an action on the
@@ -3414,6 +3424,32 @@ impl Daemon {
         lanes: &LaneExecutorRegistry,
         default_lane: LaneName,
     ) -> Result<Value> {
+        self.execute_action_with_decider(
+            action,
+            input,
+            sense_host,
+            lanes,
+            default_lane,
+            |answer, session| {
+                self.decide_approval_arc(
+                    answer,
+                    session,
+                    default_lane,
+                    lanes.executor(default_lane),
+                )
+            },
+        )
+    }
+
+    fn execute_action_with_decider(
+        &self,
+        action: &str,
+        input: &Value,
+        sense_host: Option<&Host>,
+        lanes: &LaneExecutorRegistry,
+        default_lane: LaneName,
+        decide: impl FnOnce(&ApprovalAnswer, Option<&str>) -> Result<TurnReport>,
+    ) -> Result<Value> {
         let model = lanes.executor(default_lane);
         self.execute_action_inner(
             action,
@@ -3423,6 +3459,7 @@ impl Daemon {
             Some(Arc::clone(&model)),
             Some(lanes),
             default_lane,
+            decide,
         )
     }
 
@@ -3436,6 +3473,7 @@ impl Daemon {
         model_arc: Option<Arc<dyn ModelExecutor>>,
         lanes: Option<&LaneExecutorRegistry>,
         default_lane: LaneName,
+        decide: impl FnOnce(&ApprovalAnswer, Option<&str>) -> Result<TurnReport>,
     ) -> Result<Value> {
         let agent = self.bundle().agent.name.clone();
         match action {
@@ -3726,20 +3764,7 @@ impl Daemon {
                     approved,
                     actor_trust: Trust::Family,
                 };
-                let r = match model_arc {
-                    Some(m) => self.decide_approval_arc(
-                        &answer,
-                        input.get("session").and_then(Value::as_str),
-                        default_lane,
-                        m,
-                    )?,
-                    None => self.decide_approval(
-                        &answer,
-                        input.get("session").and_then(Value::as_str),
-                        default_lane,
-                        model,
-                    )?,
-                };
+                let r = decide(&answer, input.get("session").and_then(Value::as_str))?;
                 let view = self.composed_ui_view("approvals", sense_host).ok();
                 Ok(json!({
                     "ok": true,
@@ -4938,6 +4963,12 @@ impl Daemon {
         self.check_ready()?;
         let canonical = self.canonical_request(req);
         let req: &TurnRequest = &canonical;
+        // The sense host checks before claiming an attempt. A standalone ACP
+        // daemon has no host, but shares the serving daemon's conversations.
+        #[cfg(windows)]
+        if !self.serves.load(Ordering::SeqCst) {
+            self.admit_foreground(&req.session, Some(&cancel))?;
+        }
         let (model_name, pinned) = self.pin_lane(req.lane)?;
         let model: &dyn ModelExecutor = pinned.as_deref().unwrap_or(model);
         let child_model = pinned.clone().or(child_model);
@@ -5780,6 +5811,11 @@ impl Daemon {
         self.refresh_bundle();
         let canonical = self.canonical_request(req);
         let req: &TurnRequest = &canonical;
+        // ACP deliberately declines an unanswered call with an already-cancelled
+        // token so durable resume records the skipped result without running tools.
+        #[cfg(windows)]
+        let declining_unanswered = !answer.approved
+            && matches!(&mailbox, TurnMailbox::Caller(token) if token.is_cancelled());
         #[cfg(windows)]
         if let Err(error) = self.admit_foreground(&req.session, Some(mailbox.cancel_token())) {
             return early_err(error);
@@ -5921,7 +5957,7 @@ impl Daemon {
         };
         // Approval can execute a tool before the first model call observes cancellation.
         #[cfg(windows)]
-        if cancel.is_cancelled() {
+        if cancel.is_cancelled() && !declining_unanswered {
             return early_err(TurnError::Model(ModelError::Cancelled).into());
         }
         let resume = resume_turn_durable(
@@ -6166,6 +6202,23 @@ mod approval_durability_tests {
     #[cfg(windows)]
     #[test]
     fn windows_cancelled_control_approval_leaves_checkpoint_and_tool_untouched() {
+        cancelled_control_approval(None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_cancelled_decide_checkpoint_leaves_checkpoint_and_tool_untouched() {
+        cancelled_control_approval(Some("decide_checkpoint"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_cancelled_decide_approval_leaves_checkpoint_and_tool_untouched() {
+        cancelled_control_approval(Some("decide-approval"));
+    }
+
+    #[cfg(windows)]
+    fn cancelled_control_approval(action: Option<&'static str>) {
         let dir = tempfile::tempdir().unwrap();
         let root = make_test_bundle(dir.path());
         let runs = Arc::new(AtomicUsize::new(0));
@@ -6185,7 +6238,7 @@ mod approval_durability_tests {
             .approval
             .unwrap();
         let id = approval["checkpoint_id"].as_str().unwrap().to_string();
-        let body = json!({"approved":true,"digest":approval["digest"]});
+        let body = json!({"checkpoint_id":id,"approved":true,"digest":approval["digest"]});
         let server =
             ControlServer::start(daemon.clone(), model, None, ControlConfig::default()).unwrap();
         let gate = root.join("state/foreground-jobs/approval.job");
@@ -6198,31 +6251,25 @@ mod approval_durability_tests {
         let deciding = std::thread::spawn({
             let id = id.clone();
             let body = body.clone();
-            move || client.decide_approval(&id, &body)
+            move || match action {
+                Some(name) => client.action(name, &body),
+                None => client.decide_approval(&id, &body),
+            }
         });
         let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
         while !daemon.foreground_exits.sessions().contains("desk") {
             assert!(!deciding.is_finished() && std::time::Instant::now() < until);
             std::thread::yield_now();
         }
-        assert_eq!(
-            server.client().cancel_turn("desk").unwrap()["cancelled"],
-            true
-        );
-        while !deciding.is_finished() {
+        let cancelled = server.client().cancel_turn("desk").unwrap()["cancelled"] == true;
+        while cancelled && !deciding.is_finished() {
             assert!(
                 std::time::Instant::now() < until,
                 "cancellation waited for exit proof"
             );
             std::thread::yield_now();
         }
-        let error = deciding.join().unwrap().unwrap_err();
-        assert!(error.contains("cancelled"), "{error}");
-        assert_eq!(
-            runs.load(Ordering::SeqCst),
-            0,
-            "approved effect ran after cancellation"
-        );
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
         assert!(daemon.arc_store().unwrap().get(&id).unwrap().is_some());
         std::fs::write(
             gate,
@@ -6230,8 +6277,20 @@ mod approval_durability_tests {
         )
         .unwrap();
         daemon.interrupted_turns().unwrap();
-        assert_eq!(runs.load(Ordering::SeqCst), 0);
-        server.client().decide_approval(&id, &body).unwrap();
+        let result = deciding.join().unwrap();
+        assert_eq!(runs.load(Ordering::SeqCst), 0, "late execution: {result:?}");
+        assert!(cancelled);
+        let error = result.unwrap_err();
+        assert!(error.contains("cancelled"), "{error}");
+        assert!(daemon.arc_store().unwrap().get(&id).unwrap().is_some());
+        if let Some(name) = action {
+            let reply = server.client().action(name, &body).unwrap();
+            assert_eq!(reply["action"], name);
+            assert_eq!(reply["outcome"]["target"]["id"], id);
+            assert_eq!(reply["decision"], "approve");
+        } else {
+            server.client().decide_approval(&id, &body).unwrap();
+        }
         assert_eq!(runs.load(Ordering::SeqCst), 1);
     }
 
