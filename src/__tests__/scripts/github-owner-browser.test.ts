@@ -85,20 +85,30 @@ describe("github owner browser", () => {
     const result = await gh.packagePublic("spoonjoy/spoonjoy", { sharedPasskey: sharedResolver(), launch: edge.launch, fetch, drive: quiet() })
     expect(result).toBe("ghcr.io/spoonjoy/spoonjoy is public: an anonymous pull token now comes back")
     expect(edge.navigations).toContain("https://github.com/orgs/spoonjoy/packages/container/spoonjoy/settings")
-    expect(edge.actions.some((a) => a.includes('input[name=\\"verify\\"]') && a.includes('"spoonjoy"'))).toBe(true)
+    expect(edge.actions.some((a) => a.includes('input[name="verify"]') && a.includes('"spoonjoy"'))).toBe(true)
   })
 
-  // A made-up settings page as real HTML, with the two things that stopped a real run: an error box GitHub keeps hidden,
-  // and a button behind the dialog with nearly the dialog button's words. jsdom has no layout, so visibility is `hidden`.
-  function settingsPage(errorHidden = true) {
+  // GitHub's own settings page, trimmed by hand from the one saved on 2026-12-23: an error box it keeps hidden, a button
+  // behind the dialog with nearly the dialog button's words, a delete form with its own "verify" box, and the Public choice,
+  // greyed out when the organization doesn't allow it. jsdom has no layout, so visibility here is `hidden`.
+  function settingsPage({ errorHidden = true, publicOff = false, publicMissing = false, refuses = "" } = {}) {
+    const note = "<small>Setting is disabled by organization administrators.</small>"
     const dom = new JSDOM(`<meta name="user-login" content="owner">
       <div class="flash flash-error"${errorHidden ? " hidden" : ""}>There was an error creating your comment.</div>
-      <button type="button" id="open">Change visibility</button>
-      <div id="dialog" hidden><form>
-        <button type="submit">Close</button>
-        <input type="radio" name="visibility" value="private" checked><input type="radio" name="visibility" value="public">
-        <input type="text" name="verify"><button type="submit" id="confirm" disabled>I understand the consequences, change package visibility</button>
-      </form></div>`, { url: "https://github.com/orgs/o/packages/container/p/settings", runScripts: "outside-only" })
+      <form action="/orgs/o/packages/container/p/settings/change_visibility" method="post">
+        <button type="button" id="open">Change visibility</button>
+        <div id="dialog" hidden>
+          <button type="button" aria-label="Close"></button>
+          ${publicMissing ? "" : `<label><input type="radio" name="visibility" id="visibility_public" value="public"${publicOff ? " disabled" : ""}> Public <p class="note">Make this package visible to anyone.</p> ${publicOff ? note : ""}</label>`}
+          <label><input type="radio" name="visibility" id="visibility_private" value="private" checked> Private</label>
+          <label><input type="radio" name="visibility" id="visibility_internal" value="internal" disabled> Internal ${note}</label>
+          <input type="text" name="verify" id="verify">
+          <button type="submit" id="confirm">I understand the consequences, change package visibility</button>
+        </div>
+      </form>
+      <form action="/orgs/o/packages/container/p/settings/delete_package" method="post"><div hidden>
+        <input type="text" name="verify"><button type="submit" id="delete">I understand the consequences, delete this package</button>
+      </div></form>`, { url: "https://github.com/orgs/o/packages/container/p/settings", runScripts: "outside-only" })
     const { document, HTMLElement, Element } = dom.window
     const shown = (e: Element) => !e.closest("[hidden]")
     Object.defineProperty(HTMLElement.prototype, "innerText", { get(this: HTMLElement) { return this.textContent } })
@@ -107,13 +117,12 @@ describe("github owner browser", () => {
     const page = { opened: 0, sent: [] as string[] }
     const dialog = document.getElementById("dialog")!
     const verify = document.querySelector<HTMLInputElement>('input[name="verify"]')!
-    const confirm = document.getElementById("confirm") as HTMLButtonElement
     document.getElementById("open")!.addEventListener("click", () => { page.opened++; dialog.hidden = false })
-    verify.addEventListener("input", () => { confirm.disabled = verify.value !== "p" })
-    dialog.querySelector("form")!.addEventListener("submit", (event) => {
+    document.addEventListener("submit", (event) => {
       event.preventDefault()
-      page.sent.push(`${(event as SubmitEvent).submitter!.id}:${document.querySelector<HTMLInputElement>("input[type=radio]:checked")!.value}`)
+      page.sent.push(`${(event as SubmitEvent).submitter!.id}:${document.querySelector<HTMLInputElement>("input[type=radio]:checked")!.value}:${verify.value}`)
       dialog.hidden = true
+      if (refuses) document.querySelector<HTMLElement>(".flash-error")!.replaceWith(Object.assign(document.createElement("div"), { className: "flash flash-error", textContent: refuses }))
     })
     const edge = fakeEdge([])
     const launch = async (options: { profile: string }) => {
@@ -127,11 +136,37 @@ describe("github owner browser", () => {
     const { page, launch } = settingsPage()
     const result = await gh.packagePublic("o/p", { sharedPasskey: sharedResolver(), launch, fetch: async () => ({ ok: page.sent.length > 0 }), drive: quiet() })
     expect(result).toContain("ghcr.io/o/p is public")
-    expect(page).toEqual({ opened: 1, sent: ["confirm:public"] })
+    expect(page).toEqual({ opened: 1, sent: ["confirm:public:p"] })
+  })
+
+  const stopOf = (run: Promise<unknown>) => run.then(() => { throw new Error("it did not stop") }, (error: Error & { page: Record<string, unknown> & { before?: Record<string, unknown> } }) => error)
+
+  it("doesn't press confirm when the organization has Public turned off, and quotes GitHub's note", async () => {
+    const { page, launch } = settingsPage({ publicOff: true })
+    const stop = await stopOf(gh.packagePublic("o/p", { sharedPasskey: sharedResolver(), launch, fetch: async () => ({ ok: false }), drive: quiet() }))
+    expect(stop.message).toContain("Confirm was not pressed, so nothing changed. Public can't be selected: Public Make this package visible to anyone. Setting is disabled by organization administrators.")
+    expect(stop.page.text).toContain("Setting is disabled by organization administrators.")
+    expect(page).toEqual({ opened: 1, sent: [] })
+  })
+
+  it("doesn't press confirm when the dialog has no Public choice", async () => {
+    const { page, launch } = settingsPage({ publicMissing: true })
+    const stop = await stopOf(gh.packagePublic("o/p", { sharedPasskey: sharedResolver(), launch, fetch: async () => ({ ok: false }), drive: quiet() }))
+    expect(stop.message).toContain("the dialog has no Public choice")
+    expect(page.sent).toEqual([])
+  })
+
+  it("says what GitHub answered after the press, and keeps the page from before and after it", async () => {
+    const { page, launch } = settingsPage({ refuses: "You can't change this package." })
+    const stop = await stopOf(gh.packagePublic("o/p", { sharedPasskey: sharedResolver(), launch, fetch: async () => ({ ok: false }), drive: quiet() }))
+    expect(stop.message).toBe('Confirm was pressed with Public selected, but ghcr.io/o/p still refuses an anonymous pull. GitHub said "You can\'t change this package.".')
+    expect(page.sent).toEqual(["confirm:public:p"])
+    expect(stop.page.trouble).toBe("You can't change this package.")
+    expect(stop.page.before!.inputs).toContain("verify")
   })
 
   it("stops, changing nothing, on an error a person can see", async () => {
-    const { page, launch } = settingsPage(false)
+    const { page, launch } = settingsPage({ errorHidden: false })
     await expect(gh.packagePublic("o/p", { sharedPasskey: sharedResolver(), launch, fetch: async () => ({ ok: false }), drive: quiet() })).rejects.toThrow("There was an error creating your comment.")
     expect(page).toEqual({ opened: 0, sent: [] })
   })
@@ -156,7 +191,7 @@ describe("github owner browser", () => {
     expect(() => gh.packagePublic("nope")).toThrow("package-public takes <org>/<name>")
   })
 
-  it("says so when the settings page took the change but the package still isn't public", async () => {
+  it("says confirm was pressed when the package still isn't public", async () => {
     const edge = fakeEdge([signedIn, { inputs: ["verify"] }, {}])
     const drive = quiet()
     await expect(gh.packagePublic("o/p", { sharedPasskey: sharedResolver(), launch: edge.launch, fetch: async () => ({ ok: false }), drive })).rejects.toThrow("still refuses an anonymous pull")
