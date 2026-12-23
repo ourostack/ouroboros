@@ -158,6 +158,8 @@ struct Job {
     at: Instant,
     /// Approval card bound at ingress time before queuing.
     bound_approval: IngressApprovalContext,
+    /// The machine that took it in, when it was another one and came with its database.
+    came_from: Option<String>,
 }
 
 /// What the agent gets of one attachment.
@@ -1018,6 +1020,7 @@ impl Host {
             at: Instant::now(),
             params,
             bound_approval: IngressApprovalContext::NoneOpen,
+            came_from: None,
         };
         // The turn can't end between this look and the hand-off: ending takes the same lock.
         let mut convs = lock(&self.inner.convs);
@@ -1569,6 +1572,7 @@ impl Host {
                 Some(binding) => IngressApprovalContext::Open(binding),
                 None => IngressApprovalContext::NoneOpen,
             },
+            came_from: None,
         });
         Ok(Some(seq))
     }
@@ -4721,8 +4725,9 @@ impl Host {
                 .now()
                 .saturating_sub(self.inner.config.turn_replay_window_ms);
             for t in turns.replay {
-                // One that every copy hears waits for the others' word ([`Self::judge`]).
-                if store.elsewhere()(t.machine_id.as_deref())
+                // It waits for the others' word ([`Self::judge`]), when there is any to be had.
+                if self.inner.copies.get().is_none()
+                    && store.elsewhere()(t.machine_id.as_deref())
                     && !ouro_arc::HEARD_BY_EVERY_COPY.contains(&sense_id)
                 {
                     let _ = store.fail_turn(&t.inbound_key, "another machine is answering it", 0);
@@ -4819,6 +4824,9 @@ impl Host {
             burst: None,
             at: Instant::now(),
             bound_approval,
+            came_from: t
+                .machine_id
+                .filter(|id| self.inner.store.elsewhere()(Some(id))),
         })
     }
 
