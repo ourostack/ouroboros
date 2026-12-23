@@ -14,7 +14,7 @@ import { emitNervesEvent } from "../../nerves/runtime"
 import { resolveSessionPath } from "../../heart/config"
 import { loadSessionEnvelopeFile, parseSessionEnvelope } from "../../heart/session-events"
 import { appendSyntheticAssistantMessage, loadSession, saveSession } from "../../mind/context"
-import { drainOutboundRecords, recordOutboundInSession } from "../../mind/outbound-record"
+import { drainOutboundRecords, isRecordedOutboundText, recordedOutboundText, recordOutboundInSession } from "../../mind/outbound-record"
 import { refreshSystemPrompt } from "../../mind/prompt-refresh"
 import { acquireSessionTurnLease, withImmediateSessionTurnLease } from "../../mind/session-transaction"
 
@@ -69,7 +69,7 @@ describe("recordOutboundInSession", () => {
     const file = seedSession()
     expect(record()).toBe("recorded")
     const [event] = outboundEvents(file)
-    expect(event).toMatchObject({ role: "assistant", content: "[you sent this via Shepherd] Your agent needs you.",
+    expect(event).toMatchObject({ role: "assistant", content: "[you sent this via Shepherd, from outside this chat; an answer to it comes here] Your agent needs you.",
       provenance: { captureKind: "synthetic", outbound: { origin: "shepherd", deliveryId: "shepherd:abc" } } })
   })
 
@@ -111,7 +111,7 @@ describe("recordOutboundInSession", () => {
     const file = seedSession()
     writeDeferred("older.json", { content: "earlier", origin: "send_message", deliveryId: "d-older", originLabel: "send_message", recordedAt: "2026-10-24T10:00:00.000Z" })
     expect(record()).toBe("recorded")
-    expect(outboundEvents(file).map((event) => event.content)).toEqual(["[you sent this via send_message] earlier", "[you sent this via Shepherd] Your agent needs you."])
+    expect(outboundEvents(file).map((event) => event.content)).toEqual(["[you sent this via send_message, from outside this chat; an answer to it comes here] earlier", "[you sent this via Shepherd, from outside this chat; an answer to it comes here] Your agent needs you."])
   })
 
   it("a write failure returns failed and logs mind.outbound_record_error", () => {
@@ -173,12 +173,18 @@ describe("recordOutboundInSession", () => {
     expect(parsed.events.find((event) => event.provenance.outbound)?.provenance.outbound).toEqual({ origin: "shepherd", deliveryId: "shepherd:abc" })
   })
 
-  it("loadSession of the recorded session yields an assistant message beginning \"[you sent this via Shepherd]\"", () => {
+  it("loadSession of the recorded session yields an assistant message beginning \"[you sent this via Shepherd, from outside this chat; an answer to it comes here]\"", () => {
     seedSession()
     record()
     const messages = loadSession(sessionFile())!.messages
     expect(messages.at(-1)).toMatchObject({ role: "assistant" })
-    expect(String(messages.at(-1)!.content)).toMatch(/\[you sent this via Shepherd\] Your agent needs you\.$/)
+    expect(String(messages.at(-1)!.content)).toMatch(/\[you sent this via Shepherd, from outside this chat; an answer to it comes here\] Your agent needs you\.$/)
+  })
+
+  it("recognises records saved with the earlier wording as well as today's, and not an ordinary answer", () => {
+    expect(isRecordedOutboundText("[you sent this via Shepherd] Your agent needs you.")).toBe(true)
+    expect(isRecordedOutboundText(recordedOutboundText({ originLabel: "send_message", content: "tea?" }))).toBe(true)
+    expect(isRecordedOutboundText("you sent this to me")).toBe(false)
   })
 
   it("a turn on a session created by createIfMissing builds a valid provider request (system prompt added by prompt-refresh)", async () => {
@@ -202,7 +208,7 @@ describe("drainOutboundRecords", () => {
     writeDeferred("a.json", { content: "first", origin: "voice", deliveryId: "d-1", originLabel: "voice call", recordedAt: "2026-10-24T10:00:00.000Z" })
     const count = withImmediateSessionTurnLease(file, (lease) => drainOutboundRecords(agentRoot, "ari", "bluebubbles", KEY, lease))
     expect(count).toBe(2)
-    expect(outboundEvents(file).map((event) => event.content)).toEqual(["[you sent this via voice call] first", "[you sent this via Shepherd] second"])
+    expect(outboundEvents(file).map((event) => event.content)).toEqual(["[you sent this via voice call, from outside this chat; an answer to it comes here] first", "[you sent this via Shepherd, from outside this chat; an answer to it comes here] second"])
     expect(fs.readdirSync(deferredDir()).sort()).toEqual(["applied"])
     expect(fs.readdirSync(path.join(deferredDir(), "applied")).sort()).toEqual(["a.json", "b.json"])
   })
@@ -221,7 +227,7 @@ describe("drainOutboundRecords", () => {
       await turn.release()
       const events = loadSessionEnvelopeFile(file)!.events
       const pushed = events.find((event) => event.provenance.outbound?.deliveryId === "shepherd:0749")!
-      expect(pushed.content).toBe("[you sent this via a proactive message] Still broken: the tracker is stuck.")
+      expect(pushed.content).toBe("[you sent this via a proactive message, from outside this chat; an answer to it comes here] Still broken: the tracker is stuck.")
       expect(pushed.time).toMatchObject({ authoredAt: "2026-11-16T15:49:30.244Z", observedAt: "2026-11-16T15:49:30.244Z", recordedAt: "2026-11-16T15:49:49.834Z" })
       expect(events.at(-1)!.id).toBe(pushed.id)
     } finally {
@@ -239,7 +245,7 @@ describe("drainOutboundRecords", () => {
     fs.writeFileSync(path.join(deferredDir(), "applied", "old.json"), JSON.stringify({ content: "old", origin: "shepherd", deliveryId: "d-old", originLabel: "Shepherd", recordedAt: "2026-10-23T10:00:00.000Z" }))
     const count = withImmediateSessionTurnLease(file, (lease) => drainOutboundRecords(agentRoot, "ari", "bluebubbles", KEY, lease))
     expect(count).toBe(1)
-    expect(outboundEvents(file).map((event) => event.content)).toEqual(["[you sent this via reminder] kept"])
+    expect(outboundEvents(file).map((event) => event.content)).toEqual(["[you sent this via reminder, from outside this chat; an answer to it comes here] kept"])
     expect(fs.readdirSync(deferredDir()).sort()).toEqual(["applied", "half.json.tmp"])
     expect(errorEvents()).toHaveLength(2)
   })

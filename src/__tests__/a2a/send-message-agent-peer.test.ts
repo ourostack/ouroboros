@@ -68,7 +68,7 @@ describe("send_message to an agent friend", () => {
     expect(await send()).toEqual({ status: "delivered_now", detail: `message delivered to Slugger (${recipient.did}) over the direct rung.` })
     expect(heard).toMatchObject({ message: "should Ari read the saga?", peerAgentId: self.did })
     // 2026-12-22: Butler denied a message it had sent, because the chat Slugger's answer reached did not have it.
-    expect(answeredIn(recipient.did)).toEqual(["[you sent this via send_message] should Ari read the saga?"])
+    expect(answeredIn(recipient.did)).toEqual(["[you sent this via send_message, from outside this chat; an answer to it comes here] should Ari read the saga?"])
     other.cleanup()
   })
 
@@ -105,7 +105,7 @@ describe("send_message to an agent friend", () => {
     expect(result.status).toBe("forwarded")
     expect(result.detail).toContain(`A2A to Slugger at ${down}/a2a failed: `)
     expect(result.detail).toContain("sent again every 30 seconds until Slugger takes it")
-    expect(answeredIn(recipient.did)).toEqual(["[you sent this via send_message] should Ari read the saga?"])
+    expect(answeredIn(recipient.did)).toEqual(["[you sent this via send_message, from outside this chat; an answer to it comes here] should Ari read the saga?"])
     const taken: string[] = []
     expect(await pushOutboxes({ agentRoot: tmp!.agentRoot, store: friends, identity: self, deliver: async ({ text }) => { taken.push(text); return { taskId: "t" } } })).toEqual({ pushed: 1, failed: 0 })
     expect(taken).toEqual(["should Ari read the saga?"])

@@ -12,7 +12,7 @@ afterEach(() => { fs.rmSync(root, { recursive: true, force: true }) })
 const record = (deliveryId: string) => recordOutboundInSession({
   agentRoot: root, friendId: "ari", channel: "teams", key: "chat-1", content: "build is out", origin: "proactive", deliveryId, originLabel: "a proactive message",
 })
-const copies = () => (fs.readFileSync(resolveSessionPath("ari", "teams", "chat-1", { agentRoot: root, confined: true }), "utf-8").match(/\[you sent this via a proactive message\] build is out/g) ?? []).length
+const copies = () => (fs.readFileSync(resolveSessionPath("ari", "teams", "chat-1", { agentRoot: root, confined: true }), "utf-8").match(/\[you sent this via a proactive message, from outside this chat; an answer to it comes here\] build is out/g) ?? []).length
 
 describe("a replayed proactive send in the Teams session history", () => {
   it("is recorded once per delivery id over two replays, and once per send when ids are random", () => {

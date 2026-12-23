@@ -1,0 +1,1 @@
+An agent now recognises a message it sent into one chat from another. Its prompt explains how such a message is marked, and the mark says it came from outside that chat and that answers to it come there. Before, an agent could find its own message in a chat and tell the other side it hadn't sent it.
