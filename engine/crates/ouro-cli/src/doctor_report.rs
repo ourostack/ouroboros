@@ -389,26 +389,43 @@ fn probe_senses(data: &mut Value, probe: impl Fn(&str) -> Result<Value, String>)
         return;
     };
     let mut failed = false;
-    for s in senses.iter_mut().filter(|s| s["ok"] == json!(true)) {
+    // One whose replies go missing is asked too: what it answers may be why.
+    let asked = |s: &&mut Value| {
+        s["ok"] == true
+            || matches!(
+                s["code"].as_str(),
+                Some("sense_sends_unconfirmed" | "sense_message_unanswered")
+            )
+    };
+    for s in senses.iter_mut().filter(asked) {
         // A daemon too old to know `sense.probe`, or one that stopped, can't be asked.
         let Ok(answer) = probe(&text(&s["sense"])) else {
             continue;
         };
         if let Some(says) = answer["says"].as_str() {
+            if s["ok"] == false {
+                continue;
+            }
             s["says"] = json!(format!("{}; {says}", text(&s["says"])));
         } else if answer["ok"] == json!(false) {
             failed = true;
-            s["ok"] = json!(false);
             s["says"] = json!(format!(
                 "its live round trip failed: {}",
                 text(&answer["error"])
             ));
-            s["code"] = json!("sense_probe_failed");
+            if s["ok"] == true {
+                s["code"] = json!("sense_probe_failed");
+            }
             s["fix"] = json!(
                 "run `ouro-v2 doctor --fix`, which asks the sense to repair its own wiring; if it stays red, check the sense's credential (`ouro-v2 connect`) and its service's status"
             );
             s["actor"] = json!("agent-runnable");
+            s["ok"] = json!(false);
         }
+    }
+    // A line shows one problem. Another it was red for before has not cleared until it is green.
+    for s in senses.iter_mut().filter(|s| s["ok"] == false) {
+        s["unread"] = json!(true);
     }
     if failed {
         data["ok"] = json!(false);
@@ -1283,6 +1300,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
                 says: text(&s["says"]),
                 fix: s["fix"].as_str().map(str::to_string),
                 actor: s["actor"].as_str().map(str::to_string),
+                unread: s["unread"] == true,
                 ..Line::default()
             }
         });
@@ -2043,6 +2061,31 @@ mod tests {
         );
         assert_eq!(printed[4], "  voice   green  connected");
         assert_eq!(d["ok"], json!(false));
+    }
+
+    #[test]
+    fn a_sense_whose_replies_go_missing_is_asked_why() {
+        let red = |sense: &str| {
+            json!({"sense": sense, "ok": false, "says": "2 replies have no receipt",
+                "code": "sense_sends_unconfirmed", "fix": "f", "actor": "agent-runnable"})
+        };
+        let mut d = data();
+        d["senses"] = json!([red("imessage"), red("teams")]);
+        probe_senses(&mut d, |id| match id {
+            "imessage" => Ok(json!({"ok": false, "error": "iMessage is signed out on bot"})),
+            _ => Ok(json!({"ok": true, "says": "answers"})),
+        });
+        let lines = lines(&d);
+        let says = |area: &str| {
+            let line = lines.iter().find(|l| l.area == area).unwrap();
+            assert!(!line.ok && line.unread, "{line:?}");
+            line.says.clone()
+        };
+        assert_eq!(
+            says("imessage"),
+            "its live round trip failed: iMessage is signed out on bot"
+        );
+        assert_eq!(says("teams"), "2 replies have no receipt");
     }
 
     #[test]

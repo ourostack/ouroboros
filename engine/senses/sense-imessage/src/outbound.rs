@@ -825,8 +825,16 @@ impl SenseHandler for IMessageHandler {
         }
     }
 
-    /// BlueBubbles answers, and posts its events to this sense.
+    /// BlueBubbles answers, iMessage is signed in, and events are posted to this sense.
     fn probe(&self) -> Result<String, RpcError> {
+        if let Some(user) = self.api.signed_out_user() {
+            return Err(RpcError::new(
+                code::TERMINAL,
+                format!(
+                    "iMessage is signed out on {user}, so nothing goes out or comes in; sign in to Messages there with this agent's Apple account"
+                ),
+            ));
+        }
         match self.webhook_registered()? {
             Some(false) => Err(RpcError::new(
                 code::TERMINAL,
@@ -1010,6 +1018,39 @@ mod tests {
             "BlueBubbles webhook already registered"
         );
         assert_eq!(lock(&hooks).iter().filter(|u| *u == ours).count(), 1);
+    }
+
+    #[test]
+    fn a_probe_names_the_user_whose_imessage_is_signed_out() {
+        // What BlueBubbles 1.9.9 answered on macOS 27.3.1 before and after a sign-in.
+        let out = json!({"apple_id": null, "active_alias": null, "login_status_message": null});
+        let signed_in = json!({"apple_id": "bot@example.com", "active_alias": "bot@example.com"});
+        let probe = |account: serde_json::Value, info: serde_json::Value| {
+            let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", server.server_addr().to_ip().unwrap());
+            std::thread::spawn(move || {
+                for req in server.incoming_requests() {
+                    let data = match req.url().split('?').next().unwrap_or_default() {
+                        "/api/v1/icloud/account" => account.clone(),
+                        "/api/v1/server/info" => info.clone(),
+                        _ => json!([]),
+                    };
+                    let reply = json!({"status": 200, "data": data}).to_string();
+                    let _ = req.respond(tiny_http::Response::from_string(reply));
+                }
+            });
+            handler(&url).probe().map_err(|e| e.message)
+        };
+        let named = probe(out.clone(), json!({"computer_id": "bot@mac"})).unwrap_err();
+        assert!(
+            named.starts_with("iMessage is signed out on bot, so nothing goes out or comes in"),
+            "{named}"
+        );
+        let unnamed = probe(out, json!({})).unwrap_err();
+        assert!(unnamed.contains("on the Messages user,"), "{unnamed}");
+        assert!(probe(signed_in, json!({})).is_ok());
+        // Without its Private API, BlueBubbles can't tell.
+        assert!(probe(json!({}), json!({})).is_ok());
     }
 
     #[test]
