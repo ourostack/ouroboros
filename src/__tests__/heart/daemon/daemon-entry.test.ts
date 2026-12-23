@@ -66,23 +66,21 @@ const supercronicMocks = vi.hoisted(() => ({
   stop: vi.fn(async () => undefined),
 }))
 
-// The Butler's root-host tool reaches the product registry through relationship authorization and the external-event router.
-// Loaded from the registry's own mock factory below, that loop never resolves, so the daemon's tests stand the tool in.
-vi.mock("../../../repertoire/tools-sanctuary-host", () => ({
-  rootHostToolDefinition: {
-    tool: { type: "function", function: { name: "sanctuary_host_execute", parameters: { type: "object" } } },
-    ax: { id: "tool:sanctuary_host_execute" },
-    handler: async () => "",
-  },
-  selectRootHostTool: () => undefined,
-}))
+const imageProduct = vi.hoisted(() => ({ product: undefined as unknown }))
 
-// The image names the Butler's product, so the entry's first load registers the Butler's names.
+// The image names the Butler's product, so the entry's first load registers the Butler's names. importDaemonEntry has the
+// product ready before that: the product's own tools import this registry, so a mock factory that waited on the product here
+// would never resolve.
 vi.mock("../../../heart/product/active", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../../heart/product/active")>()
-  const { product } = await import("../../../products/butler")
-  return { ...actual, loadImageProduct: () => actual.loadProduct("/opt/ouro/dist/products/butler.js", () => ({ product })) }
+  return { ...actual, loadImageProduct: () => actual.loadProduct("/opt/ouro/dist/products/butler.js", () => ({ product: imageProduct.product })) }
 })
+
+/** Starts the daemon as the Butler's image does, with its product in the module graph the test is using now. */
+async function importDaemonEntry(): Promise<typeof import("../../../heart/daemon/daemon-entry")> {
+  imageProduct.product = (await import("../../../products/butler")).product
+  return import("../../../heart/daemon/daemon-entry")
+}
 
 vi.mock("../../../heart/daemon/container-runtime", () => ({
   readContainerRuntimePolicy: () => supercronicMocks.policy,
@@ -430,7 +428,7 @@ describe("daemon entrypoint", () => {
 
     vi.spyOn(process, "argv", "get").mockReturnValue(["node", "daemon-entry.js"])
 
-    await import("../../../heart/daemon/daemon-entry")
+    await importDaemonEntry()
     await vi.waitFor(() => expect(start).toHaveBeenCalledTimes(1))
 
     expect(daemonCtor).toHaveBeenCalledTimes(1)
@@ -487,7 +485,7 @@ describe("daemon entrypoint", () => {
     })
     vi.spyOn(process, "argv", "get").mockReturnValue(["node", "daemon-entry.js", "--package-managed-agent", "sanctuary"])
 
-    await expect(import("../../../heart/daemon/daemon-entry")).rejects.toThrow("human-required: roll back to a verified Ouro Butler release or install that release again")
+    await expect(importDaemonEntry()).rejects.toThrow("human-required: roll back to a verified Ouro Butler release or install that release again")
     expect(exit).toHaveBeenCalledOnce()
     expect(exit).toHaveBeenCalledWith(1)
     expect(configureDaemonRuntimeLogger).toHaveBeenCalledWith("daemon")
@@ -518,7 +516,7 @@ describe("daemon entrypoint", () => {
     vi.spyOn(process, "argv", "get").mockReturnValue(["node", "daemon-entry.js"])
 
     try {
-      await expect(import("../../../heart/daemon/daemon-entry")).rejects.toThrow("agent-runnable: fix the folder")
+      await expect(importDaemonEntry()).rejects.toThrow("agent-runnable: fix the folder")
       expect(prepare).toHaveBeenCalledWith(expect.any(String), ["butler"])
       expect(exit).toHaveBeenCalledWith(1)
       expect(capturedEvents).toContainEqual(expect.objectContaining({ level: "error", component: "daemon", event: "daemon.entry_error" }))
@@ -627,7 +625,7 @@ describe("daemon entrypoint", () => {
 
     vi.spyOn(process, "argv", "get").mockReturnValue(["node", "daemon-entry.js", "--socket", options.socketPath])
 
-    await import("../../../heart/daemon/daemon-entry")
+    await importDaemonEntry()
     await Promise.resolve()
 
     const processManagerOptions = processManagerCtor.mock.calls[0]?.[0] as {
@@ -707,7 +705,7 @@ describe("daemon entrypoint", () => {
 
     vi.spyOn(process, "argv", "get").mockReturnValue(["node", "daemon-entry.js", "--socket", options.socketPath])
 
-    await import("../../../heart/daemon/daemon-entry")
+    await importDaemonEntry()
     await vi.waitFor(() => expect(habitSchedulerOptionsMock).toHaveBeenCalled())
 
     const schedulerOptions = habitSchedulerOptionsMock.mock.calls[0]?.[0] as {
@@ -784,7 +782,7 @@ describe("daemon entrypoint", () => {
 
     const argvSpy = vi.spyOn(process, "argv", "get").mockReturnValue(["node", "daemon-entry.js"])
 
-    await import("../../../heart/daemon/daemon-entry")
+    await importDaemonEntry()
     await vi.waitFor(() => expect(start).toHaveBeenCalledTimes(1))
     expect(configureDaemonRuntimeLogger).toHaveBeenCalledWith("daemon")
     expect(processManagerCtor).toHaveBeenCalledTimes(1)
@@ -1103,7 +1101,7 @@ describe("daemon entrypoint", () => {
     vi.doMock("../../../nerves/runtime", () => ({ emitNervesEvent: vi.fn() }))
     vi.doMock("../../../heart/daemon/runtime-logging", () => ({ configureDaemonRuntimeLogger: vi.fn() }))
 
-    await import("../../../heart/daemon/daemon-entry")
+    await importDaemonEntry()
 
     await vi.waitFor(() => expect(checkAgentConfigWithProviderHealth).toHaveBeenCalledWith("slugger", expect.any(String), { pingProvider: expect.any(Function) }))
     expect(sanctuaryPackageManagementMocks.prepare).not.toHaveBeenCalled()
@@ -1157,7 +1155,7 @@ describe("daemon entrypoint", () => {
     vi.doMock("../../../nerves/runtime", () => ({ emitNervesEvent }))
     vi.doMock("../../../heart/daemon/runtime-logging", () => ({ configureDaemonRuntimeLogger: vi.fn() }))
 
-    await import("../../../heart/daemon/daemon-entry")
+    await importDaemonEntry()
 
     await vi.waitFor(() => {
       expect(emitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({
@@ -1208,7 +1206,7 @@ describe("daemon entrypoint", () => {
     vi.doMock("../../../nerves/runtime", () => ({ emitNervesEvent }))
     vi.doMock("../../../heart/daemon/runtime-logging", () => ({ configureDaemonRuntimeLogger: vi.fn() }))
 
-    await import("../../../heart/daemon/daemon-entry")
+    await importDaemonEntry()
 
     await vi.waitFor(() => {
       expect(emitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({
@@ -1259,7 +1257,7 @@ describe("daemon entrypoint", () => {
     vi.doMock("../../../nerves/runtime", () => ({ emitNervesEvent }))
     vi.doMock("../../../heart/daemon/runtime-logging", () => ({ configureDaemonRuntimeLogger: vi.fn() }))
 
-    await import("../../../heart/daemon/daemon-entry")
+    await importDaemonEntry()
 
     await vi.waitFor(() => {
       expect(emitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({
@@ -1328,7 +1326,7 @@ describe("daemon entrypoint", () => {
     })
     const cached = providerCredentials.cacheProviderCredentialRecords("slugger", [minimax, openaiCodex])
 
-    await import("../../../heart/daemon/daemon-entry")
+    await importDaemonEntry()
 
     await vi.waitFor(() => {
       expect(emitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({
@@ -1378,7 +1376,7 @@ describe("daemon entrypoint", () => {
     vi.doMock("../../../nerves/runtime", () => ({ emitNervesEvent }))
     vi.doMock("../../../heart/daemon/runtime-logging", () => ({ configureDaemonRuntimeLogger: vi.fn() }))
 
-    await import("../../../heart/daemon/daemon-entry")
+    await importDaemonEntry()
 
     await vi.waitFor(() => {
       expect(emitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({
@@ -1700,7 +1698,7 @@ describe("daemon entrypoint", () => {
     const argvSpy = vi.spyOn(process, "argv", "get").mockReturnValue(["node", "daemon-entry.js"])
 
     try {
-      await import("../../../heart/daemon/daemon-entry")
+      await importDaemonEntry()
       await vi.waitFor(() => expect(habitSchedulerStartMock).toHaveBeenCalled())
 
       const daemonOptions = daemonCtor.mock.calls[0]?.[0] as {
@@ -1829,7 +1827,7 @@ describe("daemon entrypoint", () => {
 
     const argvSpy = vi.spyOn(process, "argv", "get").mockReturnValue(["node", "daemon-entry.js"])
 
-    await import("../../../heart/daemon/daemon-entry")
+    await importDaemonEntry()
 
     const daemonOptions = daemonCtor.mock.calls[0]?.[0] as {
       scheduler: {
@@ -1956,7 +1954,7 @@ describe("daemon entrypoint", () => {
 
     const argvSpy = vi.spyOn(process, "argv", "get").mockReturnValue(["node", "daemon-entry.js"])
 
-    await import("../../../heart/daemon/daemon-entry")
+    await importDaemonEntry()
     await vi.waitFor(() => expect(refreshContextLossSentinel).toHaveBeenCalled())
 
     const bundlesRoot = path.join(testHomeRoot, "AgentBundles")
@@ -2100,7 +2098,7 @@ describe("daemon entrypoint", () => {
       "/tmp/custom.sock",
     ])
 
-    await import("../../../heart/daemon/daemon-entry")
+    await importDaemonEntry()
     await Promise.resolve()
     await Promise.resolve()
 
@@ -2166,7 +2164,7 @@ describe("daemon entrypoint", () => {
     vi.doMock("../../../nerves/runtime", () => ({ emitNervesEvent }))
     vi.doMock("../../../heart/daemon/runtime-logging", () => ({ configureDaemonRuntimeLogger }))
 
-    await import("../../../heart/daemon/daemon-entry")
+    await importDaemonEntry()
     await vi.waitFor(() => expect(start).toHaveBeenCalledTimes(1))
     expect(habitSchedulerStartMock).toHaveBeenCalledTimes(1)
     expect(habitSchedulerStartPeriodicReconciliationMock).not.toHaveBeenCalled()
@@ -2229,7 +2227,7 @@ describe("daemon entrypoint", () => {
       "   ",
     ])
 
-    await import("../../../heart/daemon/daemon-entry")
+    await importDaemonEntry()
     await Promise.resolve()
 
     expect(emitNervesEvent).toHaveBeenCalledWith(
@@ -2289,7 +2287,7 @@ describe("daemon entrypoint", () => {
 
     const argvSpy = vi.spyOn(process, "argv", "get").mockReturnValue(["node", "daemon-entry.js"])
 
-    await import("../../../heart/daemon/daemon-entry")
+    await importDaemonEntry()
     await Promise.resolve()
 
     expect(emitNervesEvent).toHaveBeenCalledWith(
@@ -2379,7 +2377,7 @@ describe("daemon entrypoint", () => {
     const argvSpy = vi.spyOn(process, "argv", "get").mockReturnValue(["node", "daemon-entry.js", "--socket", "/tmp/small-host.sock"])
     const execArgvSpy = vi.spyOn(process, "execArgv", "get").mockReturnValue([])
 
-    await import("../../../heart/daemon/daemon-entry")
+    await importDaemonEntry()
     await Promise.resolve()
 
     expect(processManagerCtor).toHaveBeenCalledWith(expect.objectContaining({
