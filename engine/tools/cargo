@@ -68,10 +68,16 @@ run=$(jq -n --arg sha "$sha" --arg os "$os" --arg dir "${dir:-.}" --arg args "$j
   stop "GitHub didn't start the run (see above)."
 url=https://github.com/$repo/actions/runs/$run
 say "running on $os: $url"
-SECONDS=0
-# A dropped connection is worth waiting out; a run or sign-in that is gone is not.
+SECONDS=0 seen=
+# A dropped connection is worth waiting out; a run or sign-in that is gone is not. GitHub can also
+# answer 404 for a run it has just made: three did on 2026-12-23. The minute it gets to show up is
+# this script's author's guess.
 until answer=$(gh api "repos/$repo/actions/runs/$run" --jq .status 2>&1); [ "$answer" = completed ]; do
-  case "$answer" in *"HTTP 401"* | *"HTTP 404"*) stop "can't follow $url: $answer" ;; esac
+  case "$answer" in
+    *"HTTP 401"*) stop "can't follow $url: $answer" ;;
+    *"HTTP 404"*) [ -z "$seen" ] && [ "$SECONDS" -lt 60 ] || stop "can't follow $url: $answer" ;;
+    queued | in_progress) seen=1 ;;
+  esac
   sleep 10
 done
 id=$run run=
