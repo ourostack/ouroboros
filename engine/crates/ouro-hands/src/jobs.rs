@@ -171,7 +171,8 @@ impl JobManager {
         let job_id = id.clone();
         std::thread::spawn(move || {
             let status = detached.child.wait().ok();
-            let code = read_exit(&dir, &job_id).or_else(|| status.and_then(|s| s.code()));
+            let code =
+                read_exit(&dir, &job_id).or_else(|| status.and_then(ouro_sandbox::exit_code));
             if let Ok(Some(job)) = store.get_job(&job_id)
                 && job.status == JobStatus::Running
             {
