@@ -331,6 +331,23 @@ fn start_scripted_bb(replies: Vec<ScriptedReply>) -> std::io::Result<std::net::S
         for mut req in server.incoming_requests() {
             let mut body = String::new();
             let _ = req.as_reader().read_to_string(&mut body);
+            // Looking a sent text up again isn't one of the scripted calls.
+            if *req.method() == tiny_http::Method::Get && req.url().starts_with("/api/v1/message/")
+            {
+                let guid = req.url()["/api/v1/message/".len()..].split('?').next();
+                let fate = guid.and_then(|g| g.split_once("-error-"));
+                let error = fate.and_then(|(_, n)| n.parse::<i64>().ok());
+                let (status, data) = match error {
+                    Some(error) => (200, json!({"error": error, "dateDelivered": null})),
+                    None => (404, Value::Null),
+                };
+                let reply = json!({"status": status, "data": data}).to_string();
+                let _ = req.respond(
+                    tiny_http::Response::from_string(reply)
+                        .with_status_code(tiny_http::StatusCode(status as u16)),
+                );
+                continue;
+            }
             let next = queue
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -658,7 +675,7 @@ fn a_text_messages_fails_after_bluebubbles_accepted_it_is_not_delivered() {
             json!({"status": 200, "data": {"guid": guid}}).to_string(),
         )
     };
-    let bb = start_scripted_bb(vec![accepted("late-1"), accepted("late-2")]).unwrap();
+    let bb = start_scripted_bb(vec![accepted("late-error-22"), accepted("late-2")]).unwrap();
     let (host, connector) = MockHost::new("tok-late", Limits::default(), true);
     let staging = tempfile::tempdir().unwrap();
     let cfg = IMessageConfig::new(
@@ -678,21 +695,56 @@ fn a_text_messages_fails_after_bluebubbles_accepted_it_is_not_delivered() {
         "a start proves nothing"
     );
 
-    for _ in 0..2 {
-        post_own(listen, "message-send-error", "late-1", json!({"error": 22}));
-    }
     let failed = send_outbound(&host, 1, "k", "hi").unwrap().unwrap_err();
     assert_eq!(failed.code, code::RETRYABLE);
     assert!(failed.message.contains("(Messages error 22)"), "{failed:?}");
+    // BlueBubbles posting the same failure doesn't count it again.
+    post_own(
+        listen,
+        "message-send-error",
+        "late-error-22",
+        json!({"error": 22}),
+    );
     assert_eq!(health()["consecutive_send_failures"], 1);
 
-    let delivered = json!({"dateDelivered": ouro_sense_sdk::now_ms() + 1});
-    post_own(listen, "updated-message", "late-2", delivered);
     let sent = send_outbound(&host, 2, "k", "hi").unwrap().unwrap();
     assert_eq!(sent["external_message_id"], "late-2");
+    let delivered = json!({"dateDelivered": ouro_sense_sdk::now_ms() + 1});
+    post_own(listen, "updated-message", "phone-sent", delivered.clone());
+    assert_eq!(
+        health()["consecutive_send_failures"],
+        1,
+        "another device's text"
+    );
+    post_own(listen, "updated-message", "late-2", delivered);
     assert_eq!(health()["consecutive_send_failures"], 0);
     assert!(health()["unproven_since_ms"].is_null());
     sense.stop();
+}
+
+#[test]
+fn a_late_verdict_counts_once_and_only_when_nothing_newer_got_through() {
+    let health = sense_imessage::SendHealth::new();
+    let now = ouro_sense_sdk::now_ms();
+    let failures = || health.snapshot().consecutive_send_failures;
+    for (at, guid) in [(1, "a"), (2, "b"), (3, "c")] {
+        health.record_accepted(now + at, guid);
+    }
+    assert!(health.due_a_look(now + 59_000).is_empty());
+    assert_eq!(health.due_a_look(now + 61_000), ["a", "b", "c"]);
+    assert!(health.due_a_look(now + 61_000).is_empty());
+    assert_eq!(health.due_a_look(now + 601_000), ["a", "b", "c"]);
+    assert!(health.due_a_look(now + 9_000_000).is_empty());
+
+    let failed = Err("Messages error 22".to_string());
+    health.record_verdict("a", &failed);
+    health.record_verdict("a", &failed);
+    assert_eq!(failures(), 1);
+    assert_eq!(health.snapshot().unproven_since_ms, Some(now + 1));
+    health.record_verdict("c", &Ok(now + 4));
+    health.record_verdict("b", &failed);
+    assert_eq!(failures(), 0);
+    assert_eq!(health.snapshot().unproven_since_ms, None);
 }
 
 #[test]

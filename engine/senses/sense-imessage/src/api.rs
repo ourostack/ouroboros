@@ -2,7 +2,7 @@
 //! attachments. Never leaks the server password in error strings.
 
 use crate::format::{Bubble, StyleRange};
-use crate::health::{SendHealth, sanitize_error_message};
+use crate::health::{SendHealth, Verdict, sanitize_error_message};
 use ouro_sense_sdk::{RpcError, code, now_ms};
 use serde_json::{Value, json};
 use std::io::Read;
@@ -136,7 +136,7 @@ impl BlueBubblesApi {
                 temp_guid,
             )
         };
-        let outcome = if bubble.formatting.is_empty() || !self.shows_formatting(chat_guid) {
+        let outcome = if bubble.formatting.is_empty() || !self.is_imessage(chat_guid) {
             send(&[])
         } else {
             send(&bubble.formatting).or_else(|refused| {
@@ -149,16 +149,16 @@ impl BlueBubblesApi {
         };
         let now = now_ms();
         match &outcome {
-            Ok(_) => self.send_health.record_ok(now),
+            Ok(guid) => self.send_health.record_accepted(now, guid),
             Err(err) => self.send_health.record_failure(now, &err.message),
         }
         outcome
     }
 
-    /// Whether a chat shows rich text: blue bubbles only. Since macOS 26 a chat's guid says
+    /// Whether a chat is iMessage, which shows rich text and gives receipts. Since macOS 26 a chat's guid says
     /// `any` instead of its service, so its people's service answers. A lookup that fails
     /// answers no, since plain text reads right everywhere.
-    fn shows_formatting(&self, chat_guid: &str) -> bool {
+    pub(crate) fn is_imessage(&self, chat_guid: &str) -> bool {
         match chat_guid.split(';').next() {
             Some("iMessage") => true,
             Some("any") => self
@@ -259,8 +259,9 @@ impl BlueBubblesApi {
         let now = now_ms();
         match outcome {
             Ok(parsed) => {
-                self.send_health.record_ok(now);
-                Ok(extract_guid(&parsed).unwrap_or_else(|| temp_guid.to_string()))
+                let guid = extract_guid(&parsed).unwrap_or_else(|| temp_guid.to_string());
+                self.send_health.record_accepted(now, &guid);
+                Ok(guid)
             }
             Err(err) => {
                 self.send_health.record_failure(now, &err.message);
@@ -481,6 +482,16 @@ impl BlueBubblesApi {
             .map(drop)
     }
 
+    /// What Messages says of a text it was given, kept in the send health; `None` while it has
+    /// said nothing.
+    pub fn look_up_verdict(&self, guid: &str) -> Result<Option<Verdict>, RpcError> {
+        let verdict = verdict_of(&self.fetch_message(guid, "chats")?);
+        if let Some(verdict) = &verdict {
+            self.send_health.record_verdict(guid, verdict);
+        }
+        Ok(verdict)
+    }
+
     /// The Mac user whose Messages has no iMessage account in use, so nothing goes out or comes
     /// in. `None` when one is, and when BlueBubbles can't tell: it needs its Private API for this.
     pub fn signed_out_user(&self) -> Option<String> {
@@ -518,6 +529,16 @@ fn encode_segment(seg: &str) -> String {
         }
     }
     out
+}
+
+/// Messages' verdict in a BlueBubbles message: its error, or when it was delivered.
+pub(crate) fn verdict_of(message: &Value) -> Option<Verdict> {
+    match message["error"].as_i64() {
+        Some(error) if error != 0 => Some(Err(format!(
+            "Messages failed to send it after BlueBubbles accepted it (Messages error {error})"
+        ))),
+        _ => message["dateDelivered"].as_u64().map(Ok),
+    }
 }
 
 fn handle_json_response(
