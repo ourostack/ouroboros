@@ -114,6 +114,13 @@ fn step(
         return save(arc, id, generation, &monitor, None).map_err(|e| e.to_string());
     };
     let mut task = task_rec.body.clone();
+    let job = jobs.store().get_job(&monitor.job_id).ok().flatten();
+    let elsewhere = arc.elsewhere();
+    if elsewhere(task.machine_id.as_deref()) || elsewhere(job.and_then(|j| j.machine_id).as_deref())
+    {
+        // The machine that runs its job watches it.
+        return Ok(());
+    }
     if task.status == "cancelled" {
         let _ = jobs.kill(&monitor.job_id);
         monitor.done = true;

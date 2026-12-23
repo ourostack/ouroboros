@@ -7,9 +7,7 @@
 //! silent, never when another copy has answered.
 
 use super::*;
-
-/// Senses whose account several machines can read at once.
-const HEARD_BY_EVERY_COPY: [&str; 2] = ["imessage", "mail"];
+use ouro_arc::HEARD_BY_EVERY_COPY;
 
 /// How often held messages are judged again.
 const JUDGE_EVERY: Duration = Duration::from_secs(2);

@@ -433,6 +433,21 @@ fn only_a_turn_still_wanted_goes_on_after_a_restart() {
 }
 
 #[test]
+fn a_turn_another_machine_was_running_when_the_database_was_copied_is_left_to_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let (daemon, model, store) = quiet(&root);
+    store.set_machine("old-mac").unwrap();
+    cut_off(&store, "desk", AFTER_CALL, 1, false);
+    store.set_machine("new-mac").unwrap();
+    assert!(daemon.interrupted_turns().unwrap().is_empty());
+    let turn = store.turn_attempt(AFTER_CALL).unwrap().unwrap();
+    assert_eq!(turn.status, TurnStatus::Abandoned);
+    assert!(turn.last_error.unwrap().contains("another machine"));
+    assert!(model.1.lock().unwrap().is_empty(), "the model isn't asked");
+}
+
+#[test]
 fn a_task_is_settled_by_what_its_turn_did_before_the_restart() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());

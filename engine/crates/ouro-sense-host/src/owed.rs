@@ -345,6 +345,7 @@ impl Host {
                     attempts: 0,
                     last_started_ms: None,
                     last_error: None,
+                    machine_id: None,
                 },
             ) else {
                 continue;

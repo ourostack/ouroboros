@@ -21,6 +21,8 @@ pub enum JobError {
     Registry(String),
     #[error("unknown job `{0}`")]
     Unknown(String),
+    #[error("job `{0}` runs on another of your machines ({1}); stop it there")]
+    Elsewhere(String, String),
     #[error("job files: {0}")]
     Io(String),
 }
@@ -77,6 +79,15 @@ fn container_of(job: &JobRecord) -> Option<ContainerHandle> {
     })
 }
 
+fn process_alive(job: &JobRecord) -> bool {
+    match inspect_process(job.pid) {
+        Some(info) => {
+            !info.zombie && (job.start_time_ns == 0 || token(info.start_token) == job.start_time_ns)
+        }
+        None => false,
+    }
+}
+
 impl JobManager {
     /// `dir` holds one folder per job (log and exit-code files); keep it under agent state.
     pub fn new(store: Arc<ArcStore>, sandbox: Arc<Sandbox>, dir: impl Into<PathBuf>) -> Self {
@@ -92,25 +103,22 @@ impl JobManager {
         &self.store
     }
 
-    fn alive(&self, job: &JobRecord) -> bool {
-        match inspect_process(job.pid) {
-            Some(info) => {
-                !info.zombie
-                    && (job.start_time_ns == 0 || token(info.start_token) == job.start_time_ns)
-            }
-            None => false,
-        }
+    /// Another machine's job runs until that machine says otherwise: its pid means nothing here.
+    fn alive(&self) -> impl Fn(&JobRecord) -> bool + use<> {
+        let elsewhere = self.store.elsewhere();
+        move |job| elsewhere(job.machine_id.as_deref()) || process_alive(job)
     }
 
     /// Re-attaches after a restart. Live jobs stay `running`; finished ones take their recorded
     /// exit code; the rest become `dead`. Returns the ids marked dead.
     pub fn reconcile(&self) -> Result<Vec<String>, JobError> {
+        let alive = self.alive();
         for job in self.store.list_jobs(Some(JobStatus::Running))? {
-            if !self.alive(&job) {
+            if !alive(&job) {
                 self.finalize(&job);
             }
         }
-        Ok(self.store.mark_orphans_dead(&|j| self.alive(j))?)
+        Ok(self.store.mark_orphans_dead(&alive)?)
     }
 
     fn finalize(&self, job: &JobRecord) {
@@ -188,10 +196,11 @@ impl JobManager {
             .store
             .get_job(id)?
             .ok_or_else(|| JobError::Unknown(id.into()))?;
-        if job.status == JobStatus::Running && !self.alive(&job) {
+        let alive = self.alive();
+        if job.status == JobStatus::Running && !alive(&job) {
             self.finalize(&job);
             self.store
-                .mark_orphans_dead(&|j| j.job_id != id || self.alive(j))?;
+                .mark_orphans_dead(&|j| j.job_id != id || alive(j))?;
             job = self
                 .store
                 .get_job(id)?
@@ -209,6 +218,11 @@ impl JobManager {
         let job = self.status(id)?;
         if job.status != JobStatus::Running {
             return Ok(job);
+        }
+        if let Some(machine) = job.machine_id.as_deref()
+            && self.store.elsewhere()(Some(machine))
+        {
+            return Err(JobError::Elsewhere(id.into(), machine.into()));
         }
         // Record first so the monitor thread cannot relabel the death as an ordinary exit.
         let _ = self
@@ -243,6 +257,7 @@ impl JobManager {
             "status": job.status.as_str(),
             "exit_code": job.exit_code,
             "command": job.command,
+            "machine": job.machine_id,
             "sandbox": mode(&job.sandbox_profile),
             "log_tail": self.log_tail(job, tail_bytes),
         })

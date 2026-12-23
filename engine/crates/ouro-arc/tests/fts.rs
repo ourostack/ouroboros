@@ -29,8 +29,13 @@ fn bundled_sqlite_enables_fts5_and_migrates_memory_fts_table() {
     std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
     {
         let conn = Connection::open(&db_path).unwrap();
-        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA user_version = 2;")
-            .unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE jobs (job_id TEXT PRIMARY KEY);
+             CREATE TABLE turn_attempts (inbound_key TEXT PRIMARY KEY);
+             PRAGMA user_version = 2;",
+        )
+        .unwrap();
     }
     let upgraded = ArcStore::open(&db_path).unwrap();
     assert_eq!(upgraded.schema_version().unwrap(), SCHEMA_VERSION);

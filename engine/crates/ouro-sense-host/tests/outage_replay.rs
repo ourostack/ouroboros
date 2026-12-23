@@ -343,6 +343,30 @@ fn a_turn_whose_sense_is_away_is_replayed_by_its_reconnect_instead() {
 }
 
 #[test]
+fn a_turn_another_machine_took_in_before_the_database_was_copied_is_left_to_it() {
+    let provider = Arc::new(Provider::default());
+    let (rig, clock) = rig(provider.runner(), |_| {});
+    rig.store.set_machine("old-mac").unwrap();
+    let (client, _rec) = connected(&rig, text_caps());
+    fail_first_attempt(&rig, &client, &provider);
+    client.shutdown();
+    wait_for("the sense to go", || !rig.host.is_connected("chat"));
+    provider.set_down(false);
+    rig.store.set_machine("new-mac").unwrap();
+
+    clock.advance(15_000);
+    let (client, rec) = connected(&rig, text_caps());
+    wait_for("the reconnect's look", || {
+        turn(&rig, KEY).0 == TurnStatus::Abandoned
+    });
+    assert_eq!(rig.host.poll_outage_replays(), 0);
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(provider.runs(), 1, "it isn't answered here");
+    assert!(rec.texts().is_empty());
+    client.shutdown();
+}
+
+#[test]
 fn a_turn_whose_answer_already_landed_is_completed_instead_of_run_again() {
     let provider = Arc::new(Provider::default());
     let (rig, clock) = rig(provider.runner(), |_| {});

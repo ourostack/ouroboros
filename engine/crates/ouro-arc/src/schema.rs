@@ -230,7 +230,7 @@ fn migration_7() -> String {
 }
 
 /// Highest schema version this build understands.
-pub const SCHEMA_VERSION: u32 = 7;
+pub const SCHEMA_VERSION: u32 = 8;
 
 pub(crate) fn migrations() -> Vec<String> {
     vec![
@@ -241,6 +241,8 @@ pub(crate) fn migrations() -> Vec<String> {
         migration_5(),
         migration_6(),
         migration_7(),
+        // Version 8 only adds the columns below.
+        String::new(),
     ]
 }
 
@@ -306,6 +308,11 @@ pub(crate) fn migrate(conn: &mut Connection, phase: &mut OpenPhase) -> Result<()
         }
         if version == 6 {
             column("runtime_blobs", "generation", "INTEGER NOT NULL DEFAULT 1")?;
+        }
+        if version == 8 {
+            // The machine that made each row; see `ArcStore::set_machine`.
+            column("jobs", "machine_id", "TEXT")?;
+            column("turn_attempts", "machine_id", "TEXT")?;
         }
         if version == 7 {
             column(
