@@ -328,6 +328,8 @@ export interface ToolDoorCard {
   destructive?: true;
   idempotent?: true;
   confirm?: string;
+  /** The decision, issue or policy that asked for this tool's approval step; the Ouro AX X-ray's `tools.approval-source` reads it. */
+  approvalSource?: string;
   eager?: true;
 }
 
