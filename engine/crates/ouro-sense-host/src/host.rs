@@ -4012,6 +4012,11 @@ impl Host {
         params: &OutboundParams,
         approval: Option<ApprovalIdentity>,
     ) -> Result<(), LinkError> {
+        // Past this check a send that fails may still have arrived.
+        if !link.is_open() {
+            let _ = self.inner.store.mark_unsent(key, self.now());
+            return Err(LinkError::Disconnected);
+        }
         let host = self.clone();
         let out_key = key.to_string();
         let payload_digest = approval_digest_in_params(params);
@@ -4578,6 +4583,17 @@ impl Host {
                 waiting = true;
                 continue;
             }
+            match self.may_resend(key) {
+                Say::Act => {}
+                Say::Wait => {
+                    waiting = true;
+                    continue;
+                }
+                Say::Done => {
+                    handled += 1;
+                    continue;
+                }
+            }
             handled += 1;
             let why = self.too_late_to_resend(rec, now).or_else(|| {
                 (!rec.supports_idempotency).then_some("the sense cannot confirm a resend")
@@ -4647,6 +4663,16 @@ impl Host {
                     );
                     continue;
                 };
+                match self.may_resend(&eff.idempotency_key) {
+                    Say::Done => continue,
+                    // The sweep looks again.
+                    Say::Wait if matches!(eff.decision, RecoveryDecision::RetrySameKey) => {
+                        self.inner.replays.request_sweep();
+                        self.start_replay_thread();
+                        continue;
+                    }
+                    _ => {}
+                }
                 if matches!(eff.decision, RecoveryDecision::Unknown) {
                     self.alert(
                         "outbound_unknown",

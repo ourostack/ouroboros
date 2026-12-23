@@ -25,7 +25,7 @@ use ouro_sense_sdk::telemetry::NullSink;
 use ouro_sense_sdk::transport::{Connection, Connector, duplex};
 use ouro_sense_sdk::{
     Capabilities, ClientConfig, ContentBlock, DeliveryReceipt, InboundParams, OutboundParams,
-    RpcError, SenseClient, SenseHandler, now_ms,
+    RpcError, SenseClient, SenseHandler, code, now_ms,
 };
 use sense_a2a::crypto::{
     A2AIdentity, BindingOptions, FriendsKind, SealedEnvelope, message_envelope, message_id,
@@ -108,6 +108,8 @@ struct Phone {
     sent: Arc<Mutex<Vec<String>>>,
     chat: Chat,
     clock: Arc<ManualClock>,
+    /// Its messages arrive, but its word that they did is lost.
+    unconfirmed: bool,
 }
 
 /// When each message from the agent landed in the chat, whichever machine sent it.
@@ -117,6 +119,9 @@ impl SenseHandler for Phone {
     fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
         self.sent.lock().unwrap().push(p.text);
         self.chat.lock().unwrap().push(self.clock.now_ms());
+        if self.unconfirmed {
+            return Err(RpcError::new(code::INTERNAL_ERROR, "the word was lost"));
+        }
         Ok(DeliveryReceipt {
             external_message_id: "sent".into(),
             delivered_at: 1,
@@ -298,6 +303,7 @@ impl World {
                 sent: Arc::clone(&sent),
                 chat: Arc::clone(&self.chat),
                 clock: self.clock.clone(),
+                unconfirmed: false,
             }),
             Arc::new(NullSink),
         );
@@ -2152,11 +2158,16 @@ struct Chatting {
 
 impl World {
     fn teams_on(&self, copy: &Copy) -> Chatting {
+        self.teams_that(copy, false)
+    }
+
+    fn teams_that(&self, copy: &Copy, unconfirmed: bool) -> Chatting {
         let sent = Arc::default();
         let phone = Phone {
             sent: Arc::clone(&sent),
             chat: Arc::default(),
             clock: self.clock.clone(),
+            unconfirmed,
         };
         let sense = self.connect(copy, Capabilities::default(), Arc::new(phone));
         Chatting { sense, sent }
@@ -2166,9 +2177,24 @@ impl World {
 /// The first machine is answering a Teams message when its database is copied. Its Teams then
 /// goes away. Returns what lets its model go on.
 fn copied_while_answering() -> (World, Copy, Arc<AtomicBool>) {
+    let (w, first, teams, hangs) = copied_with_teams_up(false);
+    teams.sense.shutdown();
+    until_teams_is_gone(&first);
+    (w, first, hangs)
+}
+
+fn until_teams_is_gone(copy: &Copy) {
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while copy.host.is_connected("teams") {
+        assert!(std::time::Instant::now() < until, "Teams never went away");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn copied_with_teams_up(unconfirmed: bool) -> (World, Copy, Chatting, Arc<AtomicBool>) {
     let w = World::new();
     let first = w.start("mini");
-    let teams = w.teams_on(&first);
+    let teams = w.teams_that(&first, unconfirmed);
     w.pass(MINUTE, &[&first]);
     let hangs = w.hang_next();
     let mut message = w.message("one");
@@ -2188,12 +2214,7 @@ fn copied_while_answering() -> (World, Copy, Arc<AtomicBool>) {
         .unwrap()
         .execute("VACUUM INTO ?1", [to.to_str().unwrap()])
         .unwrap();
-    teams.sense.shutdown();
-    while first.host.is_connected("teams") {
-        assert!(std::time::Instant::now() < until, "Teams never went away");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    (w, first, hangs)
+    (w, first, teams, hangs)
 }
 
 fn sent_by(teams: &Chatting) -> usize {
@@ -2236,6 +2257,24 @@ fn an_answer_the_old_machine_could_not_send_after_a_move_is_given_by_the_new_one
     w.pass_for_chats_while_busy(8 * MINUTE, &[&first, &second]);
     let turns = first.store.recent_turns(T0, 50).unwrap();
     assert_eq!(sent_by(&there), 1, "{turns:?}");
+    // Its Teams comes back, and what it couldn't send then has been answered since.
+    let back = w.teams_on(&first);
+    w.pass_for_chats_while_busy(5 * MINUTE, &[&first, &second]);
+    assert_eq!((sent_by(&back), sent_by(&there)), (0, 1));
+}
+
+#[test]
+fn an_answer_that_may_have_arrived_before_a_move_is_not_given_again() {
+    let (w, first, teams, hangs) = copied_with_teams_up(true);
+    hangs.store(false, SeqCst);
+    assert!(first.host.wait_idle(Duration::from_secs(30)));
+    let arrived = Arc::clone(&teams.sent);
+    teams.sense.shutdown();
+    until_teams_is_gone(&first);
+    let second = w.start("studio");
+    let there = w.teams_on(&second);
+    w.pass_for_chats_while_busy(8 * MINUTE, &[&first, &second]);
+    assert_eq!((arrived.lock().unwrap().len(), sent_by(&there)), (1, 0));
 }
 
 /// Waits, with no time passing for the copies, until one of `copies` has answered: the first in
