@@ -5,9 +5,15 @@
 //! revokes Apple Events TCC permission with `-1743` or BlueBubbles times out repeatedly),
 //! alongside inbound webhook delivery timestamps and secret-redacted webhook rejection
 //! diagnostics.
+//!
+//! The last failure is kept on disk, because the daemon restarts this sense with itself: a new
+//! process has proved nothing, so only a send that worked, or a message received after the
+//! failure, clears it.
 
 use crate::outbound::lock;
+use ouro_sense_sdk::OffsetFile;
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 /// Consecutive outbound send failures required before `GET /health` reports `503 Service
@@ -52,15 +58,63 @@ struct SendHealthState {
     redacted_secrets: Vec<String>,
 }
 
+/// What outlives the process: the failures nothing has disproved yet.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Failing {
+    consecutive_send_failures: u32,
+    last_error: Option<String>,
+    last_failure_ms: Option<u64>,
+}
+
 /// Thread-safe tracker for BlueBubbles outbound `send_text` / reply / edit health.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct SendHealth {
     state: Mutex<SendHealthState>,
+    file: Option<OffsetFile<Failing>>,
 }
 
 impl SendHealth {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Starts from the failures an earlier run left in `path`, and keeps them there.
+    pub fn kept_in(path: PathBuf) -> Self {
+        let file = OffsetFile::<Failing>::new(path);
+        let failing = file.load().unwrap_or_else(|e| {
+            eprintln!("sense-imessage: the last send failure can't be read: {e}");
+            None
+        });
+        let failing = failing.unwrap_or_default();
+        Self {
+            state: Mutex::new(SendHealthState {
+                consecutive_send_failures: failing.consecutive_send_failures,
+                last_error: failing.last_error,
+                last_failure_ms: failing.last_failure_ms,
+                ..SendHealthState::default()
+            }),
+            file: Some(file),
+        }
+    }
+
+    fn keep(&self, s: &SendHealthState) {
+        let Some(file) = &self.file else { return };
+        let failing = Failing {
+            consecutive_send_failures: s.consecutive_send_failures,
+            last_error: s.last_error.clone(),
+            last_failure_ms: s.last_failure_ms,
+        };
+        if let Err(e) = file.save(&failing) {
+            eprintln!("sense-imessage: the last send failure can't be kept: {e}");
+        }
+    }
+
+    fn clear(&self, s: &mut SendHealthState) {
+        if s.consecutive_send_failures > 0 {
+            s.consecutive_send_failures = 0;
+            s.last_error = None;
+            self.keep(s);
+        }
     }
 
     /// Registers a secret string (such as the BlueBubbles server password or webhook secret) so it
@@ -84,8 +138,7 @@ impl SendHealth {
     /// `last_error`.
     pub fn record_ok(&self, now_ms: u64) {
         let mut s = lock(&self.state);
-        s.consecutive_send_failures = 0;
-        s.last_error = None;
+        self.clear(&mut s);
         s.last_success_ms = Some(now_ms);
     }
 
@@ -96,6 +149,16 @@ impl SendHealth {
         s.consecutive_send_failures = s.consecutive_send_failures.saturating_add(1);
         s.last_error = Some(sanitized);
         s.last_failure_ms = Some(now_ms);
+        self.keep(&s);
+    }
+
+    /// Records a person's message that reached the agent. One sent after the last failure shows
+    /// iMessage works again; one sent before it, and only delivered now, shows nothing.
+    pub fn record_received(&self, sent_at_ms: u64) {
+        let mut s = lock(&self.state);
+        if Some(sent_at_ms) > s.last_failure_ms {
+            self.clear(&mut s);
+        }
     }
 
     /// Records an authenticated inbound webhook handled cleanly (`200 OK`).

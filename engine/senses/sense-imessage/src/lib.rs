@@ -133,7 +133,9 @@ impl IMessageSense {
         host: Arc<dyn Connector>,
         telemetry: Arc<dyn TelemetrySink>,
     ) -> std::io::Result<IMessageSense> {
-        let send_health = Arc::new(SendHealth::new());
+        let send_health = Arc::new(SendHealth::kept_in(
+            cfg.staging_dir.join("send-health.json"),
+        ));
         send_health.register_secret(&cfg.password);
         send_health.register_secret(&cfg.webhook_secret);
         let api = Arc::new(

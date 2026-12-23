@@ -623,6 +623,97 @@ fn send_text_timeouts_are_retryable_and_flip_health_without_leaking_secrets() {
     sense.stop();
 }
 
+/// A daemon restart starts this sense again: that proves nothing about sending.
+#[test]
+fn a_send_failure_outlives_a_restart_until_a_send_or_a_later_message_disproves_it() {
+    let refused = || {
+        let body = json!({"status": 500, "message": "Message sent with an error. See attached message",
+            "error": {"type": "iMessage Error", "message": "Message failed to send!"},
+            "data": {"guid": "g", "error": 33}});
+        ScriptedReply::Status(500, body.to_string())
+    };
+    let sent = ScriptedReply::Status(
+        200,
+        json!({"status": 200, "data": {"guid": "bb-1"}}).to_string(),
+    );
+    let bb = start_scripted_bb(vec![refused(), refused(), sent, refused()]).unwrap();
+    let staging = tempfile::tempdir().unwrap();
+    let start = |token: &str| {
+        let (host, connector) = MockHost::new(token, Limits::default(), true);
+        let cfg = IMessageConfig::new(
+            "127.0.0.1:0",
+            &format!("http://{bb}"),
+            "bb-pass",
+            "hook-secret",
+            staging.path().to_path_buf(),
+        );
+        let sense =
+            IMessageSense::start(cfg, token, Arc::new(connector), Arc::new(NullSink)).unwrap();
+        assert!(sense.client().wait_connected(Duration::from_secs(3)));
+        let listen = sense.local_addr().unwrap();
+        (host, sense, listen)
+    };
+
+    let (host, sense, _) = start("tok-1");
+    for id in [1, 2] {
+        let sent = send_outbound(&host, id, &format!("k-{id}"), "hi").unwrap();
+        assert!(sent.is_err());
+    }
+    sense.stop();
+
+    let (host, sense, listen) = start("tok-2");
+    let (status, body) = get_health(listen).unwrap();
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(body["consecutive_send_failures"], 2);
+    let error = body["last_error"].as_str().unwrap();
+    assert!(error.contains("(Messages error 33)"), "got: {error}");
+    let sent = send_outbound(&host, 3, "k-3", "hi").unwrap();
+    assert!(sent.is_ok());
+    assert_eq!(get_health(listen).unwrap().0, 200);
+    sense.stop();
+
+    let (host, sense, listen) = start("tok-3");
+    let (_, body) = get_health(listen).unwrap();
+    assert_eq!(body["consecutive_send_failures"], 0, "a send cleared it");
+    let sent = send_outbound(&host, 4, "k-4", "hi").unwrap();
+    assert!(sent.is_err());
+    let failures = || get_health(listen).unwrap().1["consecutive_send_failures"].clone();
+    let failed_at = get_health(listen).unwrap().1["last_failure_ms"]
+        .as_u64()
+        .unwrap();
+    let receive = |guid: &str, sent_at: u64| {
+        let body = json!({"type": "new-message", "data": {
+            "guid": guid, "isFromMe": false, "chatGuid": "iMessage;-;+15550199",
+            "handle": {"address": "+15550199"}, "text": "hello", "dateCreated": sent_at}});
+        let answer = ureq::post(&format!("http://{listen}/webhook"))
+            .set("X-BlueBubbles-Secret", "hook-secret")
+            .send_string(&body.to_string())
+            .unwrap();
+        assert_eq!(answer.into_string().unwrap(), "ok");
+    };
+    receive("sent-before", failed_at - 1);
+    assert_eq!(failures(), 1, "it was on its way before the failure");
+    receive("sent-after", failed_at + 1);
+    assert_eq!(failures(), 0);
+    sense.stop();
+}
+
+#[test]
+fn an_unreadable_or_unwritable_failure_record_stops_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("send-health.json");
+    std::fs::write(&path, "not json").unwrap();
+    let health = SendHealth::kept_in(path);
+    assert_eq!(health.snapshot().consecutive_send_failures, 0);
+
+    // A file where its folder should be.
+    let blocked = dir.path().join("blocked");
+    std::fs::write(&blocked, "").unwrap();
+    let health = SendHealth::kept_in(blocked.join("send-health.json"));
+    health.record_failure(1, "refused");
+    assert_eq!(health.snapshot().consecutive_send_failures, 1);
+}
+
 #[test]
 fn send_health_never_leaks_passwords_or_tokens_in_last_error() {
     let password = "my-super-secret-bb-pass";

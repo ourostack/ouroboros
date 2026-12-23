@@ -307,6 +307,68 @@ mod tests {
     }
 
     #[test]
+    fn each_model_that_goes_red_and_recovers_is_told_and_cleared_once() {
+        let run = |models: &[(&str, &str, &str)]| {
+            let found: Vec<Value> = models
+                .iter()
+                .map(|(model, code, why)| {
+                    json!({"severity": "error", "code": code, "repair": "r",
+                        "actor": "agent-runnable",
+                        "message": format!("the `outward` lane's fallback model `{model}` {why}")})
+                })
+                .collect();
+            let lines = crate::doctor_report::lines(&json!({"diagnostics": found}));
+            let lanes = lines.into_iter().filter(|l| l.area == "lanes").collect();
+            vec![(member("slugger"), lanes)]
+        };
+        let (gpt, sonnet) = ("copilot/gpt-6.1", "copilot/claude-5.5");
+        let (silent, busy) = ("lane_model_unanswered", "lane_model_busy");
+        let mut told = BTreeMap::new();
+
+        let both = run(&[
+            (gpt, silent, "didn't answer"),
+            (sonnet, silent, "didn't answer"),
+        ]);
+        let (fresh, _) = news(&both, &told);
+        for (k, _, l) in &fresh {
+            told.insert(k.clone(), l.says.clone());
+        }
+        assert_eq!(told.len(), 2, "{told:?}");
+
+        // Another reason is the same problem, and one model recovering clears only that model.
+        let one = run(&[(gpt, busy, "turned a one-line request away")]);
+        let (fresh, cleared) = news(&one, &told);
+        assert!(fresh.is_empty(), "{fresh:?}");
+        assert_eq!(cleared.len(), 1);
+        assert!(told.remove(&cleared[0]).unwrap().contains(sonnet));
+
+        let (fresh, cleared) = news(&run(&[]), &told);
+        assert!(fresh.is_empty());
+        assert_eq!(cleared.len(), 1);
+        assert!(told[&cleared[0]].contains(gpt));
+    }
+
+    #[test]
+    fn a_send_failure_that_changes_its_words_has_not_cleared() {
+        let run = |says: &str| {
+            let lines = crate::doctor_report::lines(&json!({"diagnostics": [
+                {"severity": "warning", "code": "imessage_send_failing", "message": says}]}));
+            let lines = lines.into_iter().filter(|l| l.area == "imessage").collect();
+            vec![(member("slugger"), lines)]
+        };
+        let first = run("2 failures; last error: BlueBubbles HTTP 500");
+        let told: BTreeMap<_, _> = news(&first, &BTreeMap::new())
+            .0
+            .into_iter()
+            .map(|(k, _, l)| (k, l.says.clone()))
+            .collect();
+        assert_eq!(told.len(), 1);
+        let later = run("3 failures; last error: BlueBubbles request timed out");
+        let (fresh, cleared) = news(&later, &told);
+        assert!(fresh.is_empty() && cleared.is_empty());
+    }
+
+    #[test]
     fn nothing_new_sends_nothing_and_a_failed_send_records_nothing() {
         let home = tempfile::tempdir().unwrap();
         let members = vec![member("slugger")];

@@ -558,7 +558,13 @@ fn extract_json_error_detail(body: &Value, password: &str) -> Option<String> {
         vec![password.to_string()]
     };
     let clean = sanitize_error_message(raw, &secrets);
-    (!clean.is_empty()).then_some(clean)
+    // BlueBubbles says only "see attached message" when Messages itself refused to send. The
+    // code Messages gave is on that message.
+    let messages_error = body["data"]["error"].as_i64().filter(|code| *code != 0);
+    Some(match messages_error {
+        Some(code) => format!("{clean} (Messages error {code})"),
+        None => clean,
+    })
 }
 
 fn is_timeout_transport(t: &ureq::Transport) -> bool {
