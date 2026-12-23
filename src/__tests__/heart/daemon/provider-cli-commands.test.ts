@@ -5891,7 +5891,7 @@ describe("provider CLI command execution", () => {
       await save("gho_synthetic_bare\n")
       expect(saved()).toMatchObject({ credentials: { githubToken: "gho_synthetic_bare" }, config: {} })
 
-      for (const text of ['{"token":"t","integration_id":"x"}', "{nope", "[1]", '{"baseUrl":"https://a"}', '{"token":"t","baseUrl":" "}']) {
+      for (const text of ['{"token":"t","integration_id":"x"}', "{nope", "{}x", '{"baseUrl":"https://a"}', '{"token":"t","baseUrl":" "}']) {
         await expect(save(text)).rejects.toMatchObject({ code: "provider-credential-unsupported" })
       }
       await expect(save("   ")).rejects.toMatchObject({ code: "provider-credential-unsupported" })

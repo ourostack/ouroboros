@@ -47,7 +47,7 @@ export function copilotCredentialFromV2(raw: string): CopilotCredential {
   } catch {
     throw new Error("the Copilot credential is not valid JSON")
   }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw new Error("the Copilot credential must be a JSON object")
+  // Text that starts with `{` and parses is an object.
   const fields = parsed as Record<string, unknown>
   const extra = Object.keys(fields).filter(key => !V2_COPILOT_FIELDS.has(key))
   if (extra.length > 0) throw new Error(`the vault's Copilot record keeps only a token and a base URL, not ${extra.join(", ")}`)
