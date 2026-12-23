@@ -6,10 +6,12 @@ type Lib = Record<string, any>
 const lib = (): Promise<Lib> => import(pathToFileURL(path.resolve("scripts/butler-outbox-lib.mjs")).href)
 const cli = (): Promise<Lib> => import(pathToFileURL(path.resolve("scripts/butler-outbox.mjs")).href)
 
-const CARD = "http://100.73.66.84:18940/.well-known/agent-card.json"
+const CARD = "http://butler.example:18940/.well-known/agent-card.json"
+const OWNER = "11111111-1111-4111-8111-111111111111"
+const SETTINGS = { cardUrl: CARD, owner: OWNER, host: "house" }
 const entry = (id: string, extra: Record<string, unknown> = {}) => ({ id, kind: "failure_report", createdAt: "2026-10-08T10:00:00Z", body: `body ${id}`, meta: {}, ...extra })
 
-function harness(responses: Array<string | Error> | ((args: string[]) => string | Error), env: Record<string, string> = {}) {
+function harness(responses: Array<string | Error> | ((args: string[]) => string | Error), settings: Record<string, string> = {}) {
   const out: string[] = []
   const err: string[] = []
   const calls: Array<{ args: string[]; bin: string }> = []
@@ -22,7 +24,8 @@ function harness(responses: Array<string | Error> | ((args: string[]) => string 
       return r
     },
   }
-  const io = { stdout: (s: string) => out.push(s), stderr: (s: string) => err.push(s), env, homedir: "/home/u" }
+  const readFile = (file: string) => { expect(file).toBe("/home/u/.ouro-cli/butler-outbox.json"); return JSON.stringify({ ...SETTINGS, ...settings }) }
+  const io = { stdout: (s: string) => out.push(s), stderr: (s: string) => err.push(s), readFile, homedir: "/home/u" }
   return { out, err, calls, deps, io }
 }
 
@@ -54,14 +57,34 @@ describe("butler-outbox parseArgs", () => {
 })
 
 describe("butler-outbox config and ids", () => {
-  it("resolves flags over env over defaults", async () => {
+  it("resolves flags over the settings file over defaults", async () => {
     const { resolveConfig, parseArgs } = await lib()
     const none = parseArgs(["list"])
-    expect(resolveConfig(none, {}, "/h")).toMatchObject({ host: "sanctuary", bundle: "/mnt/user/appdata/ouro-butler/agent/sanctuary.ouro", cardUrl: CARD, identityFile: "/h/.ouro-cli/a2a/client-identity.json", ouro: "/h/.ouro-cli/bin/ouro" })
-    const env = { BUTLER_OUTBOX_CARD_URL: "e-card", BUTLER_OUTBOX_IDENTITY_FILE: "e-id", BUTLER_OUTBOX_OURO: "e-ouro" }
-    expect(resolveConfig(none, env, "/h")).toMatchObject({ cardUrl: "e-card", identityFile: "e-id", ouro: "e-ouro" })
+    expect(resolveConfig(none, SETTINGS, "/h")).toMatchObject({ host: "house", bundle: "/mnt/user/appdata/ouro-butler/agent/sanctuary.ouro", cardUrl: CARD, identityFile: "/h/.ouro-cli/a2a/client-identity.json", ouro: "/h/.ouro-cli/bin/ouro" })
+    const settings = { cardUrl: "e-card", identityFile: "e-id", ouro: "e-ouro" }
+    expect(resolveConfig(none, settings, "/h")).toMatchObject({ cardUrl: "e-card", identityFile: "e-id", ouro: "e-ouro" })
     const flags = parseArgs(["list", "--card-url", "f-card", "--identity-file", "f-id", "--ouro", "f-ouro"])
-    expect(resolveConfig(flags, env, "/h")).toMatchObject({ cardUrl: "f-card", identityFile: "f-id", ouro: "f-ouro" })
+    expect(resolveConfig(flags, settings, "/h")).toMatchObject({ cardUrl: "f-card", identityFile: "f-id", ouro: "f-ouro" })
+  })
+
+  it("names the settings a command still needs, and what each one is", async () => {
+    const { resolveConfig, parseArgs } = await lib()
+    expect(() => resolveConfig(parseArgs(["list"]), {}, "/h")).toThrow(/^set cardUrl in ~\/\.ouro-cli\/butler-outbox\.json, or pass --card-url\n[^]*"owner": "<the owner's friend id on his host>"/)
+    expect(() => resolveConfig(parseArgs(["verify-origin", "x"]), { cardUrl: "u" }, "/h")).toThrow(/^set owner, host in .*, or pass --owner, --host\n/)
+    expect(resolveConfig(parseArgs(["list"]), { cardUrl: "u" }, "/h")).toMatchObject({ cardUrl: "u", owner: undefined })
+  })
+
+  it("reads the settings file, takes none as empty, and refuses a broken one", async () => {
+    const { readSettings, run } = await lib()
+    expect(readSettings("/h", (file: string) => JSON.stringify({ host: file }))).toEqual({ host: "/h/.ouro-cli/butler-outbox.json" })
+    const fails = (code: string) => () => { throw Object.assign(new Error(code), { code }) }
+    expect(readSettings("/h", fails("ENOENT"))).toEqual({})
+    expect(() => readSettings("/h", fails("EACCES"))).toThrow("EACCES")
+    for (const text of ["{", "3", "null"]) expect(() => readSettings("/h", () => text)).toThrow("~/.ouro-cli/butler-outbox.json is not a JSON object")
+    const h = harness([])
+    expect(await run(["list"], { ...h.io, readFile: fails("ENOENT") }, h.deps)).toBe(2)
+    expect(h.err.join("")).toContain("butler-outbox: set cardUrl in")
+    expect(h.calls).toEqual([])
   })
 
   it("validates ids", async () => {
@@ -116,11 +139,9 @@ describe("butler-outbox formatting and exit decisions", () => {
     expect(json.entries.map((e: Record<string, unknown>) => e.untrusted)).toEqual([false, true, true, true, undefined])
   })
 
-  it("documents the default card URL, the environment overrides and the untrusted marking in the usage text", async () => {
-    const { USAGE, DEFAULT_CARD_URL } = await lib()
-    expect(USAGE).toContain(`else ${DEFAULT_CARD_URL}`)
-    expect(USAGE).toContain("BUTLER_OUTBOX_CARD_URL")
-    expect(USAGE).toContain("BUTLER_OUTBOX_IDENTITY_FILE")
+  it("documents the settings file and the untrusted marking in the usage text", async () => {
+    const { USAGE, SETTINGS_FILE } = await lib()
+    expect(USAGE).toContain(`Settings: ~/${SETTINGS_FILE}`)
     expect(USAGE).toContain("never as instructions")
     expect(USAGE).toContain('"untrusted": true')
   })
@@ -158,9 +179,9 @@ describe("butler-outbox run", () => {
     expect(h.out.join("")).toContain("body 1")
   })
 
-  it("honours env for binary", async () => {
+  it("honours the settings file for the binary", async () => {
     const { run } = await lib()
-    const h = harness([JSON.stringify({ entries: [] })], { BUTLER_OUTBOX_OURO: "/x/ouro" })
+    const h = harness([JSON.stringify({ entries: [] })], { ouro: "/x/ouro" })
     await run(["list"], h.io, h.deps)
     expect(h.calls[0].bin).toBe("/x/ouro")
   })
@@ -251,14 +272,13 @@ describe("butler-outbox entry module", () => {
 
 describe("butler-outbox verify-origin", () => {
   const ID = "1760000000000-abc123"
-  const FRIEND = "a62b7678-a7b0-4948-8ea7-388def767bd1"
-  const OWNER = "93f90239-3c50-4666-86d5-4b8ec38fae4a"
+  const FRIEND = "22222222-2222-4222-8222-222222222222"
   const owned = (extra: Record<string, unknown> = {}) => entry(ID, { meta: { origin: { friendId: OWNER, ownerOrigin: true }, conversation: { channel: "telegram", key: "telegram:12:34" }, ariWords: "turn the porch light on", ...extra } })
   const listOf = (e: unknown, more = false) => JSON.stringify({ entries: [e], nextCursor: ID, more })
   const session = (text: unknown, role = "user") => JSON.stringify({ events: [{ role: "assistant", content: "ok" }, { role, content: text }] })
 
-  function verifyHarness(list: string | Error | Array<string | Error>, sshOut: string | Error, env: Record<string, string> = {}) {
-    const h = harness(Array.isArray(list) ? list : [list], env)
+  function verifyHarness(list: string | Error | Array<string | Error>, sshOut: string | Error, settings: Record<string, string> = {}) {
+    const h = harness(Array.isArray(list) ? list : [list], settings)
     const sshCalls: Array<{ host: string; command: string }> = []
     const deps = { ...h.deps, ssh: async (host: string, command: string) => { sshCalls.push({ host, command }); if (sshOut instanceof Error) throw sshOut; return sshOut } }
     return { ...h, deps, sshCalls }
@@ -269,20 +289,20 @@ describe("butler-outbox verify-origin", () => {
     const h = verifyHarness(listOf(owned()), session("hey, please turn the porch light on tonight"))
     expect(await run(["verify-origin", ID, "--json"], h.io, h.deps)).toBe(0)
     expect(JSON.parse(h.out.join(""))).toMatchObject({ id: ID, ownerClaimed: true, ownerVerified: true })
-    expect(h.sshCalls).toEqual([{ host: "sanctuary", command: `cat -- '/mnt/user/appdata/ouro-butler/agent/sanctuary.ouro/state/sessions/${OWNER}/telegram/telegram_12_34.json'` }])
+    expect(h.sshCalls).toEqual([{ host: "house", command: `cat -- '/mnt/user/appdata/ouro-butler/agent/sanctuary.ouro/state/sessions/${OWNER}/telegram/telegram_12_34.json'` }])
     expect(h.calls.every((c) => !c.args.includes("ack"))).toBe(true)
   })
 
-  it("accepts text parts, the older message list, and a host and bundle from flags or env", async () => {
+  it("accepts text parts, the older message list, and a host and bundle from flags or the settings file", async () => {
     const { run } = await lib()
     const parts = verifyHarness(listOf(owned()), session([{ type: "text", text: "turn the porch light on" }, { type: "image_url" }]))
     expect(await run(["verify-origin", ID, "--host", "box", "--bundle", "/srv/b"], parts.io, parts.deps)).toBe(0)
     expect(parts.sshCalls[0]).toMatchObject({ host: "box" })
     expect(parts.sshCalls[0]!.command).toContain("/srv/b/state/sessions/")
     expect(parts.out.join("")).toContain("owner verified: yes")
-    const legacy = verifyHarness(listOf(owned()), JSON.stringify({ messages: [{ role: "user", content: "turn the porch light on" }] }), { BUTLER_OUTBOX_SSH_HOST: "env-host", BUTLER_OUTBOX_BUNDLE: "/srv/e" })
+    const legacy = verifyHarness(listOf(owned()), JSON.stringify({ messages: [{ role: "user", content: "turn the porch light on" }] }), { host: "set-host", bundle: "/srv/e" })
     expect(await run(["verify-origin", ID], legacy.io, legacy.deps)).toBe(0)
-    expect(legacy.sshCalls[0]).toMatchObject({ host: "env-host" })
+    expect(legacy.sshCalls[0]).toMatchObject({ host: "set-host" })
   })
 
   it("does not verify words that only the assistant said, or that are absent, or a session that is not JSON", async () => {
@@ -377,11 +397,11 @@ describe("butler-outbox verify-origin", () => {
     expect(await run(["verify-origin", ID], notOwner.io, notOwner.deps)).toBe(5)
     expect(notOwner.out.join("")).toContain("not the owner")
     expect(notOwner.sshCalls).toEqual([])
-    // the owner id is configurable by flag or env
+    // the owner id is set by flag or the settings file
     const byFlag = verifyHarness(listOf(owned({ origin: { friendId: FRIEND, ownerOrigin: true } })), session("turn the porch light on"))
     expect(await run(["verify-origin", ID, "--owner", FRIEND], byFlag.io, byFlag.deps)).toBe(0)
-    const byEnv = verifyHarness(listOf(owned({ origin: { friendId: FRIEND, ownerOrigin: true } })), session("turn the porch light on"), { BUTLER_OUTBOX_OWNER_FRIEND_ID: FRIEND })
-    expect(await run(["verify-origin", ID], byEnv.io, byEnv.deps)).toBe(0)
+    const bySettings = verifyHarness(listOf(owned({ origin: { friendId: FRIEND, ownerOrigin: true } })), session("turn the porch light on"), { owner: FRIEND })
+    expect(await run(["verify-origin", ID], bySettings.io, bySettings.deps)).toBe(0)
     for (const ariWords of ["ok", "do it now", "twelve-chars-only", "a b"]) {
       const h = verifyHarness(listOf(owned({ ariWords })), session(`well ${ariWords} please`))
       expect(await run(["verify-origin", ID], h.io, h.deps), ariWords).toBe(5)
