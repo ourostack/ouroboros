@@ -2941,8 +2941,7 @@ impl<'e> Chat<'e> {
         let daemon = self.daemon;
         let checked = self.busy(scope, "checking", move || {
             let agent = daemon.bundle().agent.name.clone();
-            let live = crate::live_senses(daemon.bundle().root());
-            let data = crate::doctor_report::report(daemon, &agent, live.as_ref(), false);
+            let data = crate::doctor_report::report(daemon, &agent, false);
             (agent, data)
         });
         match checked {

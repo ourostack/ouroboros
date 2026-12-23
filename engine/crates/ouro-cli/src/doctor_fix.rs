@@ -697,8 +697,7 @@ fn left_note(skipped: &[Value]) -> String {
 }
 
 fn doctor_report(daemon: &Daemon, scan: &Scan, agent: &str, probe: bool) -> Value {
-    let live = crate::live_senses(daemon.bundle().root());
-    let mut data = crate::doctor_report::report(daemon, agent, live.as_ref(), probe);
+    let mut data = crate::doctor_report::report(daemon, agent, probe);
     add_findings(&mut data, &scan.diagnostics);
     data
 }

@@ -12,11 +12,11 @@ use ouro_core::{CancelToken, Clock, ModelError, ModelExecutor, ModelRequest, Mod
 use ouro_mind::{AgentConfig, Diagnostic, LaneName, RepairActor, Severity};
 use ouro_providers::{
     AnthropicConfig, BuildContext, CopilotConfig, FailoverChain, FailoverEntry, HttpTransport,
-    OpenAiCompatConfig, ProviderSettings, ResponsesConfig, RetryPolicy, RetryingExecutor,
-    ThreadSleeper, TransportConfig, UreqTransport, build_executor, model_catalog,
+    OpenAiCompatConfig, ProviderSettings, ResponsesConfig, RetryPolicy, RetryingExecutor, Sleeper,
+    ThreadSleeper, TransportConfig, UreqTransport, build_executor, is_retryable, model_catalog,
 };
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,14 +173,29 @@ pub fn build_lane_executor(
             .map_err(|e| DaemonError::Turn(ouro_core::turn::TurnError::Model(e)))?;
         Arc::new(chain)
     };
-    Ok(Arc::new(RetryingExecutor::new(
+    Ok(Arc::new(waiting(
+        models,
+        clock,
+        Arc::new(ThreadSleeper),
+        sink,
+    )))
+}
+
+/// `models`, waiting out a rate limit or an outage as long as a turn may.
+fn waiting(
+    models: Arc<dyn ModelExecutor>,
+    clock: Arc<dyn Clock>,
+    sleeper: Arc<dyn Sleeper>,
+    sink: Arc<dyn TelemetrySink>,
+) -> RetryingExecutor {
+    RetryingExecutor::new(
         models,
         RetryPolicy::default(),
         clock,
         Arc::new(OsRng),
-        Arc::new(ThreadSleeper),
+        sleeper,
         sink,
-    )))
+    )
 }
 
 /// One model executor per lane, so each request runs on the provider its own lane names.
@@ -498,17 +513,27 @@ pub struct LaneProbe {
     /// `false` for the lane's own model, `true` for a `providerFallback` entry.
     pub fallback: bool,
     /// How long it took to answer, or why it didn't.
-    pub answered: std::result::Result<u64, String>,
+    pub answered: std::result::Result<u64, Unanswered>,
 }
 
-/// Calls every model in each lane's chain (its own, then each `providerFallback` entry) once,
-/// with a one-line request and a tiny token limit, so a chain that can't answer shows before a
-/// person needs it. A model both lanes use is called once. The synthetic provider is skipped.
+/// Why a probed model didn't answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unanswered {
+    pub why: String,
+    /// It was still rate limited or unavailable after the waits a turn makes.
+    pub busy: bool,
+}
+
+/// Asks every model in each lane's chain (its own, then each `providerFallback` entry) one line
+/// with a tiny token limit, so a chain that can't answer shows before a person needs it. Each
+/// waits out a rate limit as a turn does, all at once, so the slowest sets how long this takes.
+/// A model both lanes use is asked once. The synthetic provider is skipped.
 pub fn probe_lane_models(
     agent: &AgentConfig,
     creds: &CredentialManager,
     transport: Arc<dyn HttpTransport>,
     clock: Arc<dyn Clock>,
+    sleeper: Arc<dyn Sleeper>,
     redactor: &ouro_core::redact::SecretRedactor,
 ) -> Vec<LaneProbe> {
     let ctx = BuildContext {
@@ -516,57 +541,80 @@ pub fn probe_lane_models(
         clock: Arc::clone(&clock),
         sink: Arc::new(NullSink),
     };
-    let mut seen: HashMap<(String, String), std::result::Result<u64, String>> = HashMap::new();
-    let mut out = Vec::new();
+    let mut chain = Vec::new();
     for lane in [LaneName::Outward, LaneName::Inner] {
         let selected = agent.lane(lane);
         let primary = selected.provider.clone().zip(selected.model.clone());
         let fallbacks = parse_lane_fallbacks(agent, lane)
             .into_iter()
             .map(|t| (t.provider, t.model));
-        for (i, (provider, model)) in primary.into_iter().chain(fallbacks).enumerate() {
-            if provider == SYNTHETIC_PROVIDER {
-                continue;
-            }
-            let answered = seen
-                .entry((provider.clone(), model.clone()))
-                .or_insert_with(|| {
-                    let executor = build_one(&provider, creds, &CredentialLookup::default(), &ctx)
-                        .map_err(|e| redactor.redact(&e.to_string()))?;
-                    let mut request = ModelRequest::new(
-                        lane.as_str(),
-                        &model,
-                        vec![ouro_core::Message::user_text("Reply with the word OK.")],
-                    );
-                    request.max_tokens = 16;
-                    ask_once(executor.as_ref(), &request, clock.as_ref(), redactor)
-                })
-                .clone();
-            out.push(LaneProbe {
-                lane: lane.as_str(),
-                provider,
-                model,
-                fallback: i > 0,
-                answered,
-            });
-        }
+        let models = primary.into_iter().chain(fallbacks).enumerate();
+        chain.extend(
+            models
+                .filter(|(_, (provider, _))| provider != SYNTHETIC_PROVIDER)
+                .map(|(i, model)| (lane.as_str(), i > 0, model)),
+        );
     }
-    out
+    let ask = |(provider, model): &(String, String)| {
+        let executor =
+            build_one(provider, creds, &CredentialLookup::default(), &ctx).map_err(|e| {
+                Unanswered {
+                    why: redactor.redact(&e.to_string()),
+                    busy: false,
+                }
+            })?;
+        let executor = waiting(
+            executor,
+            Arc::clone(&clock),
+            Arc::clone(&sleeper),
+            Arc::new(NullSink),
+        );
+        let mut request = ModelRequest::new(
+            "probe",
+            model,
+            vec![ouro_core::Message::user_text("Reply with the word OK.")],
+        );
+        request.max_tokens = 16;
+        ask_once(&executor, &request, clock.as_ref()).map_err(|e| Unanswered {
+            why: redactor.redact(&e.to_string()),
+            busy: is_retryable(&e),
+        })
+    };
+    let models: BTreeSet<_> = chain.iter().map(|(_, _, model)| model).collect();
+    let answers: BTreeMap<_, _> = std::thread::scope(|s| {
+        let asked: Vec<_> = models
+            .into_iter()
+            .map(|model| (model, s.spawn(|| ask(model))))
+            .collect();
+        asked
+            .into_iter()
+            .filter_map(|(model, answer)| Some((model, answer.join().ok()?)))
+            .collect()
+    });
+    chain
+        .iter()
+        .filter_map(|(lane, fallback, model)| {
+            Some(LaneProbe {
+                lane,
+                provider: model.0.clone(),
+                model: model.1.clone(),
+                fallback: *fallback,
+                answered: answers.get(model)?.clone(),
+            })
+        })
+        .collect()
 }
 
-/// Sends `request` once and reads the whole answer: how long it took, or the provider's own
-/// error with secrets redacted.
+/// Sends `request` and reads the whole answer: how long it took.
 fn ask_once(
     executor: &dyn ModelExecutor,
     request: &ModelRequest,
     clock: &dyn Clock,
-    redactor: &ouro_core::redact::SecretRedactor,
-) -> std::result::Result<u64, String> {
+) -> std::result::Result<u64, ModelError> {
     let began = clock.now_ms();
     executor
         .complete(request, &CancelToken::new())
-        .and_then(ouro_core::collect_response)
-        .map_err(|e| redactor.redact(&e.to_string()))?;
+        .and_then(ouro_core::collect_response)?;
     Ok(clock.now_ms().saturating_sub(began))
 }
 
@@ -594,7 +642,8 @@ pub fn test_model(
     request.max_tokens = settings.max_tokens.unwrap_or(4096).min(4096);
     request.effort = settings.effort;
     request.thinking = settings.thinking.clone();
-    ask_once(executor.as_ref(), &request, ctx.clock.as_ref(), redactor)
+    ask_once(executor.as_ref(), &request, ctx.clock.as_ref())
+        .map_err(|e| redactor.redact(&e.to_string()))
 }
 
 /// The models a provider lists for this agent's own credential, with what the listing says of
@@ -639,24 +688,49 @@ pub fn provider_offer(
         models: catalog.list(),
     })
 }
-pub fn lane_probe_diagnostic(p: &LaneProbe) -> Option<Diagnostic> {
-    let why = p.answered.as_ref().err()?;
-    let which = if p.fallback {
-        "fallback model"
-    } else {
-        "model"
+
+/// One finding per model that didn't answer, naming each lane that uses it.
+pub fn lane_probe_diagnostics(probes: &[LaneProbe]) -> Vec<Diagnostic> {
+    let mut silent: Vec<(&LaneProbe, &Unanswered, Vec<String>)> = Vec::new();
+    for p in probes {
+        let Err(why) = &p.answered else { continue };
+        let kind = if p.fallback {
+            "fallback model"
+        } else {
+            "model"
+        };
+        let used = format!("the `{}` lane's {kind}", p.lane);
+        match silent
+            .iter_mut()
+            .find(|(q, ..)| (&q.provider, &q.model) == (&p.provider, &p.model))
+        {
+            Some((.., lanes)) => lanes.push(used),
+            None => silent.push((p, why, vec![used])),
+        }
+    }
+    let finding = |(p, Unanswered { why, busy }, lanes): (&LaneProbe, &Unanswered, Vec<String>)| {
+        let provider = &p.provider;
+        let which = format!("{} `{provider}/{}`", lanes.join(" and "), p.model);
+        let (code, says, fix) = if *busy {
+            (
+                "lane_model_busy",
+                format!(
+                    "{which} turned a one-line request away for as long as a turn waits: {why}"
+                ),
+                format!(
+                    "see what else is using the `{provider}` account and whether the provider reports an outage; a turn moves to the lane's next model meanwhile, if it has one"
+                ),
+            )
+        } else {
+            (
+                "lane_model_unanswered",
+                format!("{which} didn't answer a one-line request: {why}"),
+                format!(
+                    "check the `{provider}` credential (`ouro-v2 provider refresh`) and the provider's status; if the model is gone, pick another with `ouro-v2 models --use <model> --lane <lane> --provider {provider}`"
+                ),
+            )
+        };
+        Diagnostic::new(Severity::Error, code, says, RepairActor::AgentRunnable, fix)
     };
-    Some(Diagnostic::new(
-        Severity::Error,
-        "lane_model_unanswered",
-        format!(
-            "the `{}` lane's {which} `{}/{}` didn't answer a one-line request: {why}",
-            p.lane, p.provider, p.model
-        ),
-        RepairActor::AgentRunnable,
-        format!(
-            "check the `{}` credential (`ouro-v2 provider refresh`) and the provider's status; if the model is gone, pick another with `ouro-v2 models --use <model> --lane {} --provider {}`",
-            p.provider, p.lane, p.provider
-        ),
-    ))
+    silent.into_iter().map(finding).collect()
 }

@@ -12,11 +12,10 @@ use ouro_mind::{Diagnostic, RepairActor, Severity};
 use serde_json::{Value, json};
 
 /// Every finding a doctor report can hold, gathered: bundle, lanes and their live `/models`
-/// offer, plugins, sandbox, launchd, each enabled sense (`live` is the running daemon's
-/// `GET /v1/senses`, `None` when no daemon runs) and stuck runtime work.
+/// offer, plugins, sandbox, launchd, each enabled sense and stuck runtime work.
 /// With `probe`, each model in each lane's chain is also called once, live, and each green
 /// sense runs its own round trip ([`probe_senses`]).
-pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: bool) -> Value {
+pub(crate) fn report(daemon: &Daemon, agent: &str, probe: bool) -> Value {
     let database = database_lock(daemon.bundle().root());
     if let Some((pid, false)) = database {
         let mut data = json!({"ok": false, "database": {"pid": pid, "locked": false}});
@@ -35,11 +34,12 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: 
         crate::doctor_fix::add_findings(&mut data, &[lost]);
         return data;
     }
+    let status = crate::live_status_for(daemon.bundle().root());
     let mut data = daemon.doctor();
     if let Some((pid, _)) = database {
         data["database"] = json!({"pid": pid, "locked": true});
     }
-    imessage_health::extend_doctor(daemon, live, &mut data);
+    imessage_health::extend_doctor(daemon, status.as_ref(), &mut data);
     crate::launchd_check::extend_doctor(agent, daemon.bundle().root(), &mut data);
     if let Some(failed) = crate::restart_cli::last_failure(daemon.bundle().root()) {
         if failed.severity == ouro_mind::Severity::Error {
@@ -60,17 +60,15 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: 
         data["ok"] = json!(false);
     }
     data["auto_update"] = update.to_json();
-    let held = crate::live_client_for(daemon.bundle().root())
-        .and_then(|(_, c)| c.status().ok())
-        .map(|s| s["credentials_held"].clone());
+    let held = status.as_ref().map(|s| &s["credentials_held"]);
     let over_ssh = std::env::var_os("SSH_CONNECTION").is_some();
     let unoffered: Vec<_> = daemon
         .model_offer_diagnostics()
         .into_iter()
         .filter(|d| match d.code.as_str() {
-            "lane_credential_not_stored" => probe || unheld(held.as_ref(), d),
+            "lane_credential_not_stored" => probe || unheld(held, d),
             // An ssh login can't open the login keychain, whatever the daemon can.
-            "lane_credential_unreadable" => !over_ssh || unheld(held.as_ref(), d),
+            "lane_credential_unreadable" => !over_ssh || unheld(held, d),
             _ => true,
         })
         .collect();
@@ -128,10 +126,7 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: 
     }
     if probe {
         let probes = daemon.probe_lane_models();
-        let failed: Vec<_> = probes
-            .iter()
-            .filter_map(ouro_daemon::providers::lane_probe_diagnostic)
-            .collect();
+        let failed = ouro_daemon::providers::lane_probe_diagnostics(&probes);
         if !failed.is_empty() {
             data["ok"] = json!(false);
         }
@@ -166,8 +161,6 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: 
     if let Some(memory) = crate::memory::read() {
         data["memory"] = memory;
     }
-    let status = crate::live_client_for(daemon.bundle().root())
-        .and_then(|(_, c)| crate::live_status(&c).ok().or_else(|| c.health().ok()));
     let mut copies =
         ouro_daemon::heart::copies::report(daemon.bundle().root(), daemon.clock().now_ms());
     // Its last note outlives a daemon that died.
@@ -213,7 +206,7 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, live: Option<&Value>, probe: 
         }
     }
     let github: crate::doctor_build::Github = &crate::doctor_build::gh_api;
-    data["build"] = crate::doctor_build::report(status.as_ref(), live, probe.then_some(github));
+    data["build"] = crate::doctor_build::report(status.as_ref(), probe.then_some(github));
     if let Some(turns) = status.as_ref().and_then(|s| s["detached_turns"].as_array()) {
         let mut turns = turns.clone();
         for turn in &mut turns {
@@ -1203,11 +1196,12 @@ const RUNTIME_CODES: [&str; 5] = [
 ];
 
 /// Lane findings that mean turns can't run on the lane as written.
-const LANE_RED_CODES: [&str; 4] = [
+const LANE_RED_CODES: [&str; 5] = [
     "model_not_offered",
     "lane_missing",
     "provider_model_missing",
     "lane_model_unanswered",
+    "lane_model_busy",
 ];
 
 /// The report's lines, read from its JSON alone.
@@ -1947,13 +1941,17 @@ mod tests {
             printed[1].ends_with("; all 2 models in the lanes' chains answered a live request"),
             "{printed:?}"
         );
-        d["diagnostics"] = json!([{"severity": "error", "code": "lane_model_unanswered",
-            "message": "the `outward` lane's fallback model `x/y` didn't answer", "repair": "r",
-            "actor": "agent-runnable"}]);
-        let printed = render("a", &lines(&d));
-        assert!(
-            printed[1].starts_with("  lanes   red    the `outward` lane's fallback model `x/y`")
-        );
+        for code in ["lane_model_unanswered", "lane_model_busy"] {
+            d["diagnostics"] = json!([{"severity": "error", "code": code,
+                "message": "the `outward` lane's fallback model `x/y` didn't answer",
+                "repair": "r", "actor": "agent-runnable"}]);
+            let printed = render("a", &lines(&d));
+            assert!(
+                printed[1]
+                    .starts_with("  lanes   red    the `outward` lane's fallback model `x/y`"),
+                "{printed:?}"
+            );
+        }
     }
 
     #[test]

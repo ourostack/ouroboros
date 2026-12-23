@@ -16,7 +16,7 @@ use ouro_daemon::{
 };
 use ouro_mind::prompt::turn_context_of;
 use ouro_mind::{Bundle, LaneName};
-use ouro_providers::{FakeResponse, FakeTransport, ProviderSettings};
+use ouro_providers::{FakeResponse, FakeTransport, ProviderSettings, RecordingSleeper};
 use ouro_sense_host::identity::{BoundSender, GroupChat, Participant};
 use ouro_sense_host::runner::{
     FrictionNote, ReplyTo, SILENT_REPLY, TurnReply, TurnRequest as SenseTurnRequest, TurnRunner,
@@ -1537,10 +1537,15 @@ fn doctor_names_a_lane_model_its_provider_does_not_offer_and_fails_open_otherwis
     }
 }
 
-/// `doctor --probe`: each model in each lane's chain is called once; one both lanes use is
-/// called once; a model that can't answer, or has no credential, is named with its fix.
-#[test]
-fn a_live_lane_probe_calls_each_model_once_and_names_the_ones_that_do_not_answer() {
+/// What `doctor --probe` finds when `m1`, the model of both lanes, is answered by `transport`, and
+/// how long it waited. The outward lane also falls back to `claude-x`, which has no credential.
+fn lane_probe(
+    transport: &Arc<FakeTransport>,
+) -> (
+    Vec<ouro_daemon::providers::LaneProbe>,
+    Vec<ouro_mind::Diagnostic>,
+    u64,
+) {
     let dir = tempfile::tempdir().unwrap();
     let root = synthetic_bundle(
         dir.path(),
@@ -1550,7 +1555,6 @@ fn a_live_lane_probe_calls_each_model_once_and_names_the_ones_that_do_not_answer
             "providerFallback": {"outward": [{"provider": "anthropic", "model": "claude-x"}]},
         })),
     );
-    let agent = Bundle::load(&root).unwrap().agent;
     let creds = CredentialManager::new("probe-agent", Arc::new(SecretRedactor::new()))
         .with_keychain(Arc::new(MemoryKeychain::new()));
     creds
@@ -1560,33 +1564,53 @@ fn a_live_lane_probe_calls_each_model_once_and_names_the_ones_that_do_not_answer
                 .to_string(),
         )
         .unwrap();
-    let transport = Arc::new(FakeTransport::new());
     let clock = Arc::new(ManualClock::new(1_000));
+    let sleeper = Arc::new(RecordingSleeper::advancing(clock.clone()));
     let probes = ouro_daemon::providers::probe_lane_models(
-        &agent,
+        &Bundle::load(&root).unwrap().agent,
         &creds,
-        transport,
+        transport.clone(),
         clock,
+        sleeper.clone(),
         &SecretRedactor::new(),
     );
-    let seen: Vec<(&str, &str, bool)> = probes
+    let found = ouro_daemon::providers::lane_probe_diagnostics(&probes);
+    (probes, found, sleeper.total_ms())
+}
+
+fn limited() -> FakeResponse {
+    FakeResponse::new(429, "busy").with_header("retry-after", "1")
+}
+
+/// `doctor --probe`: a model that can't answer, or has no credential, is named with its fix.
+#[test]
+fn a_live_lane_probe_asks_each_model_and_names_the_one_that_does_not_answer() {
+    let transport = Arc::new(FakeTransport::new());
+    transport.route("/models", FakeResponse::new(404, "no listing"));
+    // A one-second rate limit is waited out, as a turn would, and is no finding.
+    transport.push(limited()).push(FakeResponse::sse(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+    ));
+    let (probes, found, waited) = lane_probe(&transport);
+    let seen: Vec<(&str, &str, bool, bool)> = probes
         .iter()
-        .map(|p| (p.lane, p.model.as_str(), p.fallback))
+        .map(|p| (p.lane, p.model.as_str(), p.fallback, p.answered.is_ok()))
         .collect();
     assert_eq!(
         seen,
         [
-            ("outward", "m1", false),
-            ("outward", "claude-x", true),
-            ("inner", "m1", false)
+            ("outward", "m1", false, true),
+            ("outward", "claude-x", true, false),
+            ("inner", "m1", false, true)
         ]
     );
-    assert!(probes.iter().all(|p| p.answered.is_err()), "{probes:?}");
-    assert_eq!(
-        probes[0].answered, probes[2].answered,
-        "one call for the shared model"
-    );
-    let d = ouro_daemon::providers::lane_probe_diagnostic(&probes[1]).unwrap();
+    assert_eq!(waited, 1_000);
+    let requests = transport.requests();
+    let asked = requests.iter().filter(|r| !r.url.ends_with("/models"));
+    assert_eq!(asked.count(), 2, "both lanes share one answer");
+    let [d] = found.as_slice() else {
+        panic!("{found:?}")
+    };
     assert_eq!(d.code, "lane_model_unanswered");
     assert!(
         d.message
@@ -1594,12 +1618,30 @@ fn a_live_lane_probe_calls_each_model_once_and_names_the_ones_that_do_not_answer
         "{}",
         d.message
     );
-    assert!(!d.message.contains("gho_probe_bearer"), "{}", d.message);
-    let ok = ouro_daemon::providers::LaneProbe {
-        answered: Ok(5),
-        ..probes[0].clone()
+}
+
+#[test]
+fn a_model_limited_past_a_turns_own_wait_is_one_finding_that_blames_no_credential() {
+    let transport = Arc::new(FakeTransport::new());
+    transport.route("copilot.example", limited());
+    let (_, found, waited) = lane_probe(&transport);
+    assert!((60_000..=120_000).contains(&waited), "{waited}");
+    let busy: Vec<_> = found
+        .iter()
+        .filter(|d| d.code == "lane_model_busy")
+        .collect();
+    let [d] = busy.as_slice() else {
+        panic!("{found:?}")
     };
-    assert!(ouro_daemon::providers::lane_probe_diagnostic(&ok).is_none());
+    assert!(
+        d.message.starts_with(
+            "the `outward` lane's model and the `inner` lane's model `github-copilot/m1` turned"
+        ) && d.message.contains("rate limited"),
+        "{}",
+        d.message
+    );
+    assert!(!d.repair.contains("refresh"), "{}", d.repair);
+    assert!(!d.message.contains("gho_probe_bearer"), "{}", d.message);
 }
 
 #[test]

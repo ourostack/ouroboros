@@ -27,6 +27,12 @@ use std::time::{Duration, Instant};
 
 /// How long one machine gets to answer before its agent's line says it didn't.
 const REMOTE_SECONDS: u64 = 90;
+
+/// [`REMOTE_SECONDS`], and with `probe` as long again as a model may spend waiting out a limit.
+fn time_to_answer(mode: Mode) -> Duration {
+    let waits = ouro_providers::RetryPolicy::default().max_elapsed_ms;
+    Duration::from_secs(REMOTE_SECONDS) + Duration::from_millis(if mode.probe { waits } else { 0 })
+}
 const DEFAULT_REMOTE_BINARY: &str = "~/.local/bin/ouro-v2";
 
 /// One agent in `fleet.json`.
@@ -273,13 +279,10 @@ fn check_member(m: &Member, home: Option<&Path>, mode: Mode) -> Vec<Line> {
             args.push("--json".into());
             args.extend(mode.flags().into_iter().map(String::from));
             let me = std::env::current_exe().unwrap_or_else(|_| "ouro-v2".into());
-            return match run_with_limit(
-                &me.to_string_lossy(),
-                &args,
-                Duration::from_secs(REMOTE_SECONDS),
-            )
-            .and_then(|out| serde_json::from_str::<Value>(out.trim()).map_err(|e| e.to_string()))
-            {
+            return match run_with_limit(&me.to_string_lossy(), &args, time_to_answer(mode))
+                .and_then(|out| {
+                    serde_json::from_str::<Value>(out.trim()).map_err(|e| e.to_string())
+                }) {
                 Ok(outcome) => lines_of_outcome(m, &outcome),
                 Err(why) => vec![red(
                     "doctor",
@@ -294,8 +297,7 @@ fn check_member(m: &Member, home: Option<&Path>, mode: Mode) -> Vec<Line> {
         return match ouro_daemon::Daemon::open(&root) {
             Ok(daemon) => {
                 let daemon = daemon.with_desk(crate::user_home_dir());
-                let live = crate::live_senses(&root);
-                let data = doctor_report::report(&daemon, &m.agent, live.as_ref(), mode.probe);
+                let data = doctor_report::report(&daemon, &m.agent, mode.probe);
                 lines_of_outcome(m, &json!({"data": data}))
             }
             Err(e) => vec![red(
@@ -313,7 +315,7 @@ fn check_member(m: &Member, home: Option<&Path>, mode: Mode) -> Vec<Line> {
         host.clone(),
         remote_command(m, mode),
     ];
-    match run_with_limit("ssh", &args, Duration::from_secs(REMOTE_SECONDS)) {
+    match run_with_limit("ssh", &args, time_to_answer(mode)) {
         Ok(out) => match serde_json::from_str::<Value>(out.trim()) {
             Ok(outcome) => lines_of_outcome(m, &outcome),
             Err(e) => vec![red(

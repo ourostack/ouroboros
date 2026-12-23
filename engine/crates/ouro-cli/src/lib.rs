@@ -1748,9 +1748,17 @@ fn doctor_for_fleet(p: &Parsed) -> Option<std::result::Result<ExecResult, Usage>
     }))
 }
 
-/// The running daemon's `GET /v1/senses`, or `None` when no daemon runs for this bundle.
-pub(crate) fn live_senses(bundle_root: &Path) -> Option<Value> {
-    live_client_for(bundle_root).and_then(|(_, client)| client.senses().ok())
+/// The running daemon's `GET /v1/status`, or `None` when no daemon runs for this bundle. One that
+/// can't read its own database still says how it and its senses are.
+pub(crate) fn live_status_for(bundle_root: &Path) -> Option<Value> {
+    let (_, client) = live_client_for(bundle_root)?;
+    live_status(&client)
+        .or_else(|_| {
+            let mut health = client.health()?;
+            health["senses"] = client.senses()?;
+            Ok::<_, String>(health)
+        })
+        .ok()
 }
 
 /// A turn's outcome. Its follow-up commands name the bundle, so running one reaches the same agent.
@@ -2719,7 +2727,7 @@ fn restart_onto(dir: &Path, out: &mut OutcomeBuilder, text: &mut String) {
         let Ok(status) = live_status(&client) else {
             continue;
         };
-        let behind = doctor_build::behind(&status, client.senses().ok().as_ref(), &commit);
+        let behind = doctor_build::behind(&status, &commit);
         if behind.is_empty() {
             continue;
         }
@@ -3500,9 +3508,10 @@ fn execute(
                         chat::LaneView::of(&daemon, LaneName::Outward),
                         chat::LaneView::of(&daemon, LaneName::Inner),
                     ];
-                    let live_senses = daemon_running.then(|| data["senses"].clone());
-                    let healing =
-                        imessage_health::self_healing_scorecard(&daemon, live_senses.as_ref());
+                    let healing = imessage_health::self_healing_scorecard(
+                        &daemon,
+                        daemon_running.then_some(&data),
+                    );
                     if let Some(obj) = data.as_object_mut() {
                         obj.insert("daemon_running".into(), json!(daemon_running));
                         obj.insert("self_healing".into(), healing.to_json());
@@ -3530,7 +3539,7 @@ fn execute(
                     );
                     let mut lines = vec![headline.clone()];
                     if daemon_running {
-                        let build = doctor_build::report(Some(&data), live_senses.as_ref(), None);
+                        let build = doctor_build::report(Some(&data), None);
                         lines.push(format!(
                             "  build: {}",
                             build["says"].as_str().unwrap_or_default()
@@ -3639,8 +3648,7 @@ fn execute(
             doctor_fix::run(&daemon, agent, has(p, "dry-run"), has(p, "probe"))
         }
         "doctor" => {
-            let live = live_senses(daemon.bundle().root());
-            let mut data = doctor_report::report(&daemon, &agent, live.as_ref(), has(p, "probe"));
+            let mut data = doctor_report::report(&daemon, &agent, has(p, "probe"));
             let repairs = doctor_fix::extend_doctor(&daemon, &mut data);
             let lines = doctor_report::lines(&data);
             let red = lines.iter().filter(|l| !l.ok).count();
