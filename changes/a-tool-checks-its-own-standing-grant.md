@@ -1,0 +1,1 @@
+- A tool can now say whether a standing grant already covers a call, so the harness no longer names the Butler's restart tool when it decides whether to ask for approval. Approvals work as before.

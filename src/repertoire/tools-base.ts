@@ -333,6 +333,11 @@ export interface ToolDefinition {
   summaryKeys?: string[];
   riskProfile?: ToolRiskProfile | ToolRiskProfileResolver;
   approvalPolicy?: ToolApprovalPolicyResolver;
+  /**
+   * For a tool that needs approval: whether a standing grant already covers this exact call. A standing selection runs it
+   * without asking, a denied one refuses it without asking, and null asks for the approval as usual.
+   */
+  standingGrant?(args: Record<string, unknown>, ctx?: ToolContext): Promise<ToolContext["routineActionSelection"] | null>;
   terminalProjection?: {
     mode: "verbatim";
     requiresSoleCall: true;

@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto"
+import { isDeepStrictEqual } from "node:util"
 import { emitNervesEvent } from "../nerves/runtime"
 import { UnraidClient, UnraidClientError, type UnraidErrorCode } from "./unraid-client"
 import { withCode } from "./tool-error-code"
 import type { ToolContext, ToolDefinition, ToolDoorCard, ToolErrorCard } from "./tools-base"
-import { authorizeRestartApprovalRequester, authorizeRoutineActionRequester, routineActionDenied } from "./relationship-authorization"
+import { authorizeRestartApprovalRequester, authorizeRoutineActionRequester, routineActionDenied, routineActionRequester } from "./relationship-authorization"
 import { canonicalApprovalArguments } from "../heart/approval-store"
 import { inspectRoutineActionGrant } from "../heart/steward-policy"
 import { advanceObligation, createObligation, findPendingObligationForRequest, markObligationReturnReady, type Obligation } from "../arc/obligations"
@@ -402,6 +403,23 @@ function readDefinition(name: string, description: string, method: "listContaine
   }
 }
 
+/** Whether the owner's standing policy covers this exact restart for the person or event that asks. */
+async function standingRestartGrant(args: Record<string, unknown>, ctx?: ToolContext): Promise<ToolContext["routineActionSelection"] | null> {
+  const agentRoot = ctx?.agentRoot
+  const relationship = ctx?.relationshipAuthorization
+  const sanctuary = ctx?.sanctuary
+  const target = typeof args?.container === "string" ? args.container : ""
+  const authorization = await authorizeRoutineActionRequester(ctx, args)
+  if (!authorization.allowed) return { kind: "denied", reason: authorization.reason }
+  const currentRequester = routineActionRequester(ctx, authorization.requester.kind === "owner_event" ? { friendId: authorization.requester.friendId, target: authorization.requester.target } : undefined)
+  if (!ctx || !agentRoot || ctx.agentRoot !== agentRoot || ctx.relationshipAuthorization !== relationship || ctx.sanctuary !== sanctuary
+    || args.container !== target || Object.keys(args).length !== 1 || !isDeepStrictEqual(currentRequester, authorization.requester)) return { kind: "denied", reason: "routine request binding changed after authorization" }
+  const key = `unraid.restart:${target}`
+  const decision = inspectRoutineActionGrant(agentRoot, { key, action: "unraid.container.restart", target, requester: authorization.requester, authorizationVersion: authorization.profileVersion })
+  if (!decision.allowed) return decision.approvalFallback ? null : { kind: "denied", reason: decision.reason }
+  return Object.freeze({ kind: "standing", agentRoot, key, target, expectedPolicyVersion: decision.policyVersion, expectedDesiredStateVersion: decision.desiredStateVersion, expectedGrantVersion: decision.grantVersion, requester: structuredClone(decision.requester), authorizationVersion: decision.authorizationVersion })
+}
+
 export const unraidToolDefinitions: ToolDefinition[] = [
   readDefinition("unraid_list_containers", "List bounded Sanctuary Docker container status.", "listContainers", card("unraid_list_containers", "Pick this first for a container question: which household apps are running, stopped, restarting or kept off on purpose.", unraidReadErrors("unraid_list_containers"))),
   {
@@ -566,6 +584,7 @@ export const unraidToolDefinitions: ToolDefinition[] = [
       return JSON.stringify(withCardCode(await runTrackedRestart(ctx, target, execution)))
     },
     riskProfile: { mutates: "external_side_effect", risk: "high", reason: "restarts one existing allowlisted Docker container" },
+    standingGrant: standingRestartGrant,
     approvalPolicy: () => ({
       kind: "required",
       policyId: "sanctuary.unraid.restart.v1",
