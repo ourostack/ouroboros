@@ -785,7 +785,7 @@ pub fn html_to_text(html: &str) -> String {
     }
 }
 
-fn strip_html_comments(input: &str) -> String {
+pub(crate) fn strip_html_comments(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
     while let Some(start) = rest.find("<!--") {
@@ -833,7 +833,30 @@ fn extract_tag_inner(html: &str, tag: &str) -> Option<String> {
     Some(html[open_end..open_end + close_start].to_string())
 }
 
-fn strip_tag_blocks(input: &str, tag: &str) -> String {
+/// What follows an element whose opening tag has just been read, past any of the same tag nested
+/// in it. `None` when it never closes.
+pub(crate) fn after_element<'a>(after_open: &'a str, tag: &str) -> Option<&'a str> {
+    let mut cursor = after_open;
+    let mut depth = 1usize;
+    while depth > 0 {
+        let (close_start, close_end) = find_tag_start(cursor, tag, true)?;
+        match find_tag_start(&cursor[..close_start], tag, false) {
+            Some((start, end)) => {
+                if !cursor[start..end].trim_end().ends_with("/>") {
+                    depth += 1;
+                }
+                cursor = &cursor[end..];
+            }
+            None => {
+                depth -= 1;
+                cursor = &cursor[close_end..];
+            }
+        }
+    }
+    Some(cursor)
+}
+
+pub(crate) fn strip_tag_blocks(input: &str, tag: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
     while let Some((open_start, open_end)) = find_tag_start(rest, tag, false) {
@@ -844,30 +867,11 @@ fn strip_tag_blocks(input: &str, tag: &str) -> String {
             rest = after_open;
             continue;
         }
-        // Track nesting depth for container elements like `<nav>`.
         if tag == "nav" {
-            let mut cursor = after_open;
-            let mut depth = 1usize;
-            while depth > 0 {
-                let next_open = find_tag_start(cursor, tag, false);
-                let next_close = find_tag_start(cursor, tag, true);
-                match (next_open, next_close) {
-                    (Some((os, oe)), Some((cs, _))) if os < cs => {
-                        if !cursor[os..oe].trim_end().ends_with("/>") {
-                            depth += 1;
-                        }
-                        cursor = &cursor[oe..];
-                    }
-                    (_, Some((_, ce))) => {
-                        depth -= 1;
-                        cursor = &cursor[ce..];
-                    }
-                    (_, None) => {
-                        return out;
-                    }
-                }
-            }
-            rest = cursor;
+            let Some(after) = after_element(after_open, tag) else {
+                return out;
+            };
+            rest = after;
         } else if let Some((_, close_end)) = find_tag_start(after_open, tag, true) {
             rest = &after_open[close_end..];
         } else {

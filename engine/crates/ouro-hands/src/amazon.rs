@@ -5,7 +5,7 @@
 //! here retries, disguises itself or looks for another way in.
 
 use crate::search::{SearchHit, clean_text};
-use crate::web::html_to_text;
+use crate::web::{after_element, html_to_text, strip_html_comments, strip_tag_blocks};
 use serde_json::Value;
 
 pub(crate) const CAPTCHA_REFUSAL: &str = "Amazon refused this agent with a CAPTCHA, which agents don't solve; a person can open the link";
@@ -279,7 +279,7 @@ pub(crate) fn product_text(html: &str) -> Option<String> {
         }
     }
     // Data and unfilled templates that Amazon's scripts would have replaced.
-    let text = html_to_text(body);
+    let text = html_to_text(&shown(body));
     let page: Vec<&str> = text
         .lines()
         .filter(|line| !line.starts_with("{\"") && !line.contains("${"))
@@ -289,6 +289,30 @@ pub(crate) fn product_text(html: &str) -> Option<String> {
         out.join("\n"),
         page.join("\n")
     ))
+}
+
+/// The page without its unfilled templates (`aok-hidden`) or the price block of each offer that
+/// isn't picked. Other hidden parts stay: the specification table is one until it is opened.
+fn shown(html: &str) -> String {
+    // Scripts hold markup of their own, which would throw off where an element ends.
+    let html = strip_tag_blocks(&strip_html_comments(html), "script");
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html.as_str();
+    while let Some((before, tag)) = rest.split_once('<') {
+        out.push_str(before);
+        let (attributes, after) = tag.split_once('>').unwrap_or((tag, ""));
+        let hidden = attributes.contains("aok-hidden")
+            || attributes.contains("id=\"apex_desktop_") && attributes.contains("display:none");
+        let name = attributes.split_whitespace().next().unwrap_or_default();
+        rest = match hidden.then(|| after_element(after, name)).flatten() {
+            Some(after) => after,
+            None => {
+                out.push('<');
+                tag
+            }
+        };
+    }
+    out + rest
 }
 
 /// One buy-box offer, such as `$119.99 (new)`. Some prices are only for Prime members.
@@ -395,5 +419,31 @@ mod tests {
         assert!(!text.contains("Stock:"), "{text}");
         assert_eq!(product_text(&PAGE.replace("productTitle", "x")), None);
         assert_eq!(product_text("<p>Hello</p>"), None);
+    }
+    /// Markup from https://www.amazon.com/dp/B08BFMV68M and B08PP48979 on 2026-12-22.
+    #[test]
+    fn page_text_leaves_out_unfilled_countdowns_and_the_price_of_an_offer_not_picked() {
+        let page = r#"<link rel="canonical" href="https://www.amazon.com/x/dp/B08BFMV68M"/>
+            <div data-csa-c-asin="B08BFMV68M"></div><span id="productTitle"> Kettle </span>
+            <span id="deals_countdown_timer_from_hours_screen_reader_label" class="aok-hidden">Limited time deal NO_OF_HOURS hours NO_OF_MINUTES minutes</span>
+            <span>Limited time deal</span>
+            <div id="apex_desktop_newAccordionRow"
+                 style=""><div><span>$53.99</span></div><div>FREE Returns</div></div>
+            <div id="apex_desktop_usedAccordionRow"
+                 style="display:none;"><script>x = "<div>";</script><div><span>$51.29</span></div><div>FREE Returns</div></div>
+            <div style="display:none;">Wattage 1500 watts</div>"#;
+        let text = product_text(page).unwrap();
+        let (_, body) = text.split_once("From the page:\n").unwrap();
+        let lines: Vec<&str> = body.lines().filter(|line| !line.is_empty()).collect();
+        assert_eq!(
+            lines,
+            [
+                "Kettle",
+                "Limited time deal",
+                "$53.99",
+                "FREE Returns",
+                "Wattage 1500 watts"
+            ]
+        );
     }
 }

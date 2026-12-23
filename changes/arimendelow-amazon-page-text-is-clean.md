@@ -1,0 +1,1 @@
+- An Amazon product page read with `fetch_url` no longer shows the page's unfilled countdown ("NO_OF_HOURS hours"), or a second price and returns block for an offer that isn't the one picked.
