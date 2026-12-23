@@ -1147,4 +1147,40 @@ describe("the Butler's name follows the image", () => {
       expect(preflight).toContain("templatePinProblem(version)")
     })
   })
+
+  describe("verify's Telegram login check", () => {
+    const TOKEN = "123:secret"
+    const ACTIVE = "/mnt/user/appdata/ouro-authority/active.json"
+    const reads = (botId = "123") => (file: string) => file === ACTIVE ? JSON.stringify({ botId, tokenPath: "/epoch/current-token" }) : file === "/epoch/current-token" ? `${TOKEN}\n` : ""
+    const answers = (body: unknown) => vi.fn(async () => ({ json: async () => body }))
+
+    it("passes when Telegram accepts the token the gateway runs on", async () => {
+      const ask = answers({ ok: true, result: { id: 123 } })
+      expect(await upgrade.telegramLoginProblem({ read: reads(), ask })).toBeNull()
+      expect(ask).toHaveBeenCalledWith(`https://api.telegram.org/bot${TOKEN}/getMe`, expect.objectContaining({ signal: expect.any(AbortSignal) }))
+    })
+    it("fails on a revoked token, another bot, no answer or no token, and never names the token", async () => {
+      const problems = [
+        await upgrade.telegramLoginProblem({ read: reads(), ask: answers({ ok: false, error_code: 401, description: "Unauthorized" }) }),
+        await upgrade.telegramLoginProblem({ read: reads(), ask: answers({ ok: true, result: { id: 999 } }) }),
+        await upgrade.telegramLoginProblem({ read: reads("999"), ask: answers({ ok: true, result: { id: 123 } }) }),
+        await upgrade.telegramLoginProblem({ read: reads(), ask: vi.fn(async () => { throw new Error(`fetch failed for bot${TOKEN}`) }) }),
+        await upgrade.telegramLoginProblem({ read: () => { throw new Error("ENOENT") }, ask: vi.fn() }),
+      ]
+      expect(problems).toEqual([
+        "Telegram did not accept the bot token (getMe failed)",
+        "the bot token does not belong to the bot Telegram names",
+        "the gateway's token belongs to a different bot",
+        "Telegram could not be reached, so his login is unchecked",
+        "the gateway's Telegram token can't be read",
+      ])
+      expect(problems.join()).not.toContain(TOKEN)
+    })
+    it("is what verify runs, instead of looking for 401 in the container log", () => {
+      const body = source.slice(source.indexOf("async function verify("))
+      expect(body).toContain("await telegramLoginProblem()")
+      expect(body).not.toContain('includes("401")')
+      expect(source).toContain('args.phase === "verify") await verify(args.gate)')
+    })
+  })
 })
