@@ -151,7 +151,8 @@ function fixture(input: {
     acceptanceReceiptRoot: input.acceptanceReceiptRoot,
     _agentRoot: agentRoot,
     _runWithToolReceiptCollection: input.runWithToolReceiptCollection,
-    acceptanceEvidence: { ...butlerTelegramAcceptance, recordTurn: (turn) => recordButlerTelegramTurn(turn, input.afterAcceptanceLedgerPreReadStat) },
+    // The Butler's own turns take the evidence from his loaded product, as in production.
+    ...(input.agentName === "sanctuary" ? {} : { acceptanceEvidence: { ...butlerTelegramAcceptance, recordTurn: (turn) => recordButlerTelegramTurn(turn, input.afterAcceptanceLedgerPreReadStat) } }),
     authorizeEffect: input.authorizeEffect,
     authorizeRelationshipEffect: input.authorizeRelationshipEffect,
     privilegedFailsafe: input.privilegedFailsafe,

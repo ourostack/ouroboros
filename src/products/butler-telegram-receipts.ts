@@ -143,7 +143,7 @@ function isGrounded(marker: ProductAcceptanceMarker): boolean {
   return marker.label === "unit-16d-whats-up" || marker.label === "unit-16d-1-space"
 }
 
-/** Writes one turn's receipt to the run's ledger, every private value in it a digest. */
+/** Writes one turn's receipt to the run's ledger. Telegram's ids go in as digests; a grounded run also keeps the redacted reply and the tool's facts. */
 export async function recordButlerTelegramTurn(turn: ProductTelegramTurnEvidence, afterPreReadStat?: (filePath: string) => void): Promise<void> {
   const grounded = isGrounded(turn.marker)
   const digest = (purpose: string, value: string): string => telegramEvidenceDigest(turn.identityKey, grounded ? "v4" : "v3", purpose, value)
