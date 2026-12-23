@@ -24,6 +24,7 @@ mod personal_continuity;
 mod proactive_send;
 mod process_leases;
 mod restart_resumes_turns;
+mod scheduled_turns_side_by_side;
 mod scheduler;
 mod scheduler_config_wiring;
 mod scheduler_hot_reload;
