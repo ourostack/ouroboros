@@ -1403,4 +1403,250 @@ mod tests {
             assert!(on.says.contains("only by hand"), "{}", on.says);
         }
     }
+
+    /// The real job, launchd and restarts, with the real v2-alpha.74 as the build before and this
+    /// build standing in for a newer release that turns out bad.
+    #[cfg(target_os = "macos")]
+    struct Trial {
+        mac: Mac,
+        agent: Agent,
+        /// This build's `ouro-v2`.
+        new: PathBuf,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Trial {
+        fn say(&self, key: &str, message: &str) -> String {
+            let desc = crate::read_descriptor(&self.agent.root).unwrap();
+            let message = json!({"message": message, "trust": "family", "inbound_key": key});
+            let said = ControlClient::from_descriptor(&desc).post_message("terminal", &message);
+            said.unwrap().to_string()
+        }
+
+        /// A turn and a background job, both on the build that runs now.
+        fn use_it(&self, key: &str) {
+            let said = self.say(
+                key,
+                &format!("/tool shell {}", json!({"command": "echo works"})),
+            );
+            assert!(said.contains("works"), "{key}: {said}");
+            let job = json!({"command": "sleep 1", "background": true});
+            let said = self.say(&format!("{key}-job"), &format!("/tool shell {job}"));
+            assert!(said.contains("job_id"), "{key}: {said}");
+        }
+
+        fn runs_build(&self, binary: &Path) -> bool {
+            self.runs(&self.agent, &Record::read(binary).unwrap().commit)
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Host for Trial {
+        fn now_ms(&self) -> u64 {
+            self.mac.now_ms()
+        }
+        fn pause(&self, _: Duration) {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        fn agents(&self) -> Vec<Agent> {
+            self.mac.agents()
+        }
+        fn live(&self, agent: &Agent) -> Live {
+            self.mac.live(agent)
+        }
+        fn newer(&self) -> Result<Option<String>, String> {
+            Ok(Some("v2-alpha.999".into()))
+        }
+        fn installed(&self) -> Option<(String, String)> {
+            self.mac.installed()
+        }
+        fn keep(&self) -> Result<(), String> {
+            self.mac.keep()
+        }
+        fn install(&self, _: &str) -> Result<(), String> {
+            let staged = self.mac.dir.join("staged");
+            std::fs::copy(&self.new, &staged).map_err(|e| e.to_string())?;
+            std::fs::rename(staged, self.mac.main_binary()).map_err(|e| e.to_string())
+        }
+        fn put_back(&self) -> Result<(), String> {
+            self.mac.put_back()
+        }
+        fn restart(&self, agent: &Agent) -> Result<(), String> {
+            self.mac.restart(agent)
+        }
+        fn runs(&self, agent: &Agent, commit: &str) -> bool {
+            self.mac.runs(agent, commit)
+        }
+        fn lines(&self, agent: &Agent) -> Option<Vec<(String, bool)>> {
+            let lines = self.mac.lines(agent)?;
+            if !self.runs_build(&self.new) {
+                return Some(lines);
+            }
+            // The new build works, takes messages, and one of doctor's lines turns red.
+            if self.mac.state().seen_ms == 1 {
+                self.use_it("on-the-new-build");
+                let state = State {
+                    seen_ms: 2,
+                    ..self.mac.state()
+                };
+                self.mac.save(&state);
+            }
+            Some(lines.into_iter().map(|(area, _)| (area, false)).collect())
+        }
+        fn state(&self) -> State {
+            self.mac.state()
+        }
+        fn save(&self, state: &State) {
+            self.mac.save(state);
+        }
+    }
+
+    /// Run it on a Mac no agent lives on, since it adds a LaunchAgent:
+    /// `cargo test -p ouro-cli --lib goes_back_to_v2_alpha_74 -- --ignored`
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "downloads a release and adds a LaunchAgent"]
+    fn a_failed_update_goes_back_to_v2_alpha_74_on_the_same_database() {
+        const BEFORE: &str = "v2-alpha.74";
+        let agents_dir = launchd::agents_dir();
+        let ours = std::fs::read_dir(&agents_dir)
+            .into_iter()
+            .flatten()
+            .flatten();
+        let lives_here = |name: String| name.starts_with("bot.ouro.");
+        assert!(
+            !ours
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .any(lives_here),
+            "an agent lives on this Mac"
+        );
+        let world = tempfile::tempdir().unwrap();
+        let dir = world.path().canonicalize().unwrap();
+        let sh = |script: &str| {
+            let mut shell = std::process::Command::new("sh");
+            shell.args(["-ec", script]).current_dir(&dir);
+            let done = shell.output().unwrap();
+            assert!(
+                done.status.success(),
+                "{script}: {}",
+                String::from_utf8_lossy(&done.stderr)
+            );
+        };
+        let target = updater::current_target().unwrap();
+        let asset = target.archive_name(BEFORE);
+        let releases = format!(
+            "https://github.com/{}/releases/download",
+            updater::DEFAULT_REPO
+        );
+        sh(&format!(
+            "curl -fsSL -o old.tgz {releases}/{BEFORE}/{asset}; mkdir old bin; tar -xzf old.tgz -C old; \
+             cp \"$(find old -name ouro-v2 -type f)\" bin/ouro-v2; cp bin/ouro-v2 before"
+        ));
+        let root = dir.join("twin.ouro");
+        std::fs::create_dir_all(root.join("psyche")).unwrap();
+        std::fs::write(root.join("psyche/SOUL.md"), "Helpful.").unwrap();
+        let lane = json!({"provider": "synthetic", "model": "synthetic-1"});
+        let agent = json!({"name": "twin", "outward": lane, "inner": lane, "desk": false,
+            "autoUpdate": true});
+        std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
+        let label = launchd::label_for("twin");
+        let plist = agents_dir.join(format!("{label}.plist"));
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        let args = [
+            dir.join("bin/ouro-v2").to_string_lossy().into_owned(),
+            "up".into(),
+            "--foreground".into(),
+            "--synthetic".into(),
+            "--bundle".into(),
+            root.to_string_lossy().into_owned(),
+        ];
+        let args: String = args
+            .iter()
+            .map(|a| format!("<string>{a}</string>"))
+            .collect();
+        std::fs::write(
+            &plist,
+            format!(
+                "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>Label</key>\
+                 <string>{label}</string><key>RunAtLoad</key><true/><key>KeepAlive</key><true/>\
+                 <key>ProgramArguments</key><array>{args}</array></dict></plist>"
+            ),
+        )
+        .unwrap();
+        let trial = Trial {
+            mac: Mac {
+                dir: dir.join("bin"),
+                starter: Some(root.clone()),
+                state: dir.join("kept"),
+                target,
+            },
+            agent: Agent {
+                name: "twin".into(),
+                root: root.clone(),
+                auto_update: true,
+            },
+            new: std::env::current_exe()
+                .unwrap()
+                .ancestors()
+                .nth(2)
+                .unwrap()
+                .join("ouro-v2"),
+        };
+        let service = launchd::Service::new(&launchd::system, &label, plist.clone()).unwrap();
+        service
+            .load(&launchd::system, Duration::from_secs(1), true)
+            .unwrap();
+        // Unloaded however this ends.
+        struct Leave<'a>(&'a launchd::Service, &'a Path);
+        impl Drop for Leave<'_> {
+            fn drop(&mut self) {
+                self.0.unload(&launchd::system, Duration::from_secs(1));
+                let _ = std::fs::remove_file(self.1);
+            }
+        }
+        let _leave = Leave(&service, &plist);
+        let up = |binary: &Path| {
+            (0..60).any(|_| {
+                trial.pause(Duration::ZERO);
+                trial.runs_build(binary)
+            })
+        };
+        let before = dir.join("before");
+        assert!(up(&before), "v2-alpha.74 starts");
+        trial.use_it("before");
+        // Seen long ago, so it doesn't wait for a quiet quarter of an hour.
+        trial.save(&State {
+            candidate: Some("v2-alpha.999".into()),
+            seen_ms: 1,
+            failed: None,
+        });
+
+        let done = run(&trial);
+        assert!(matches!(done, Done::RolledBack { .. }), "{done:?}");
+        assert!(up(&before), "v2-alpha.74 runs again");
+        trial.use_it("after");
+        let answered = |store: &ouro_arc::ArcStore| {
+            let done = Some(ouro_arc::TurnStatus::Completed);
+            for key in ["before", "on-the-new-build", "after"] {
+                let turn = store.turn_attempt(key).unwrap();
+                assert_eq!(turn.map(|t| t.status), done, "{key}");
+            }
+        };
+        // This build opens it again: the rows v2-alpha.74 added are this machine's.
+        trial.install("").unwrap();
+        trial.restart(&trial.agent).unwrap();
+        assert!(up(&trial.new), "this build runs again");
+        trial.use_it("forward");
+        let store = ouro_arc::ArcStore::open_bundle(&root).unwrap();
+        answered(&store);
+        let elsewhere = store.elsewhere();
+        let jobs = store.list_jobs(None).unwrap();
+        assert_eq!(jobs.len(), 4, "one from each time: {jobs:?}");
+        assert!(jobs.iter().all(|job| !elsewhere(job.machine_id.as_deref())));
+        assert_eq!(
+            jobs.iter().filter(|j| j.machine_id.is_none()).count(),
+            2,
+            "{jobs:?}"
+        );
+    }
 }
