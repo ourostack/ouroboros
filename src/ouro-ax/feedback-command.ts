@@ -21,13 +21,14 @@ import { leaks, redactText, type RedactOptions } from "./redact.ts";
  * - `{ issues: "<repo url>" }`: the answer is a link to a new issue in that repository, filled in. Nothing leaves the
  *   computer: the person reads the form and presses Submit, which is their yes.
  * - `{ post: "<intake url>", send }`: the feedback goes to the tool's own intake, which other people read, so it takes
- *   `--why` and `--dry-run`. The preview shows exactly what would go and a token; only `--confirm <token>` sends, and
- *   only while what would go is still what the preview showed.
+ *   `--why`, which the receipt keeps, and sends when the agent calls it. `--dry-run` shows exactly what would go and a
+ *   token; with `--confirm <token>` it sends only while what would go is still what the preview showed.
  *
  * @claim "words shaped like a secret refuse the" registry/ouro/ax/feedback-command.test.mts verify:testExists(registry/ouro/ax/feedback-command.test.mts::words shaped like a secret refuse the feedback, naming the fix, and nothing is sent)
  * @claim "An error the tool did" registry/ouro/ax/cli.test.mts verify:testExists(registry/ouro/ax/cli.test.mts::an error the tool did not expect names its feedback command as the fix, when it has one)
  * @claim "a wait that answers with less than was asked names it" registry/ouro/ax/cli.test.mts verify:testExists(registry/ouro/ax/cli.test.mts::an answer with less than was asked names the feedback command as a next step, when the tool has one)
- * @claim "only while what would go is still what the preview showed" registry/ouro/ax/feedback-command.test.mts verify:testExists(registry/ouro/ax/feedback-command.test.mts::an intake gets only what the preview showed: no token, an old token or changed words are refused, and nothing is sent)
+ * @claim "sends when the agent calls it" registry/ouro/ax/feedback-command.test.mts verify:testExists(registry/ouro/ax/feedback-command.test.mts::an intake gets what the agent sends, with its reason on the receipt, and a token from a preview sends only those words)
+ * @claim "only while what would go is still what the preview showed" registry/ouro/ax/feedback-command.test.mts verify:testExists(registry/ouro/ax/feedback-command.test.mts::an intake gets what the agent sends, with its reason on the receipt, and a token from a preview sends only those words)
  * @example
  * defineCli({ name: "notes", about: ["notes: rooms to talk in."], commands: [...commands, feedbackCommand({ tool: "notes", version: "1.2.0", to: { issues: "https://github.com/acme/notes" } })] });
  */
@@ -120,7 +121,7 @@ function feedbackCommand(options: FeedbackOptions): CommandDef<Outcome> {
     summary: `Tell the people who make ${tool} what went wrong; --dry-run shows exactly what would go.`,
     effect: "others",
     args: [what],
-    flags: { confirm: { type: "string", placeholder: "<token>", description: "The token --dry-run gave, so only what the person saw goes." } },
+    flags: { confirm: { type: "string", placeholder: "<token>", description: "The token --dry-run gave, so only what the preview showed goes." } },
     output: "an outcome (outcome/1)",
     examples: [`${tool} feedback "watch never ends after a reply" --why "Jo asked: tell them" --dry-run`],
     plan: (input) => {
@@ -131,14 +132,14 @@ function feedbackCommand(options: FeedbackOptions): CommandDef<Outcome> {
         audience,
         state: "planned",
         summary: `Would send this to ${host}, for ${audience.who}:\n${t}`,
-        next: [nextStep(again(input, ["--confirm", feedbackToken(t)]), "send exactly this, once the person says yes")],
+        next: [nextStep(again(input, ["--confirm", feedbackToken(t)]), "send exactly this")],
       });
     },
     run: async (input) => {
       const t = text(input);
       const given = input["confirm"];
-      if (given !== feedbackToken(t)) {
-        throw new AxError({ code: "feedback-unconfirmed", exit: USAGE, thing: "feedback", problem: typeof given === "string" ? "what would go is not what the preview showed" : "feedback goes only after the person has seen its preview", fix: again(input, ["--dry-run"]) });
+      if (given !== undefined && given !== feedbackToken(t)) {
+        throw new AxError({ code: "feedback-unconfirmed", exit: USAGE, thing: "feedback", problem: "what would go is not what the preview showed", fix: again(input, ["--dry-run"]) });
       }
       const { id } = await to.send(t);
       return outcome({

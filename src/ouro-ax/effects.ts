@@ -1,4 +1,4 @@
-export { AGENT_KINDS, agentKindWords, audienceLines, DEFAULT_HEADINGS, DRY_RUN_FLAG, effectAnnotations, namesLine, ONLY_YOU, privateResult, WHY_FLAG, WHY_PLACEHOLDER };
+export { AGENT_KINDS, agentKindWords, audienceLines, DEFAULT_HEADINGS, DRY_RUN_FLAG, effectAnnotations, isGateSource, namesLine, ONLY_YOU, privateResult, WHY_FLAG, WHY_PLACEHOLDER };
 export type { AgentKind, Audience, Effect, EffectHeadings };
 
 // The export list comes first because the shadcn CLI drops comments before a file's
@@ -26,9 +26,9 @@ interface Audience {
 
 const ONLY_YOU: Audience = Object.freeze({ only: true, who: "only you" });
 
-/** The flag an "others" command takes: who asked, and what they said. */
+/** The flag an "others" command takes to record its reason. */
 const WHY_FLAG = "why";
-const WHY_PLACEHOLDER = "<who asked you, and what they said>";
+const WHY_PLACEHOLDER = "<reason and requester, if any>";
 
 /** The flag that previews an "others" command's effect and audience without acting. */
 const DRY_RUN_FLAG = "dry-run";
@@ -73,6 +73,19 @@ function audienceLines(a: { doing: string; done: string; where: string; as: stri
     preview: `${a.doing} to ${a.where} as ${a.as}. ${who} will see it.`,
     result: `${a.done} to ${a.where} as ${a.as}. ${who} can see it.`,
   };
+}
+
+/**
+ * Whether a gate's `source` links to who asked for it: one HTTPS address of a specific page (a decision record, an
+ * issue, a provider's policy), not a bare host and not a sentence.
+ *
+ * @example isGateSource("https://github.com/acme/call/issues/12") // true
+ * @claim "not a bare host and not a sentence" registry/ouro/ax/cli.test.mts verify:testExists(registry/ouro/ax/cli.test.mts::a gate's source is one https link to a page, and defineCli refuses anything else with the fix)
+ */
+function isGateSource(value: unknown): value is string {
+  if (typeof value !== "string" || !value.startsWith("https://") || /\s/.test(value)) return false;
+  const url = URL.parse(value);
+  return url !== null && !url.username && !url.password && (url.pathname !== "/" || url.hash !== "");
 }
 
 /** The result line of a private action: what changed, and that nobody else saw it. */

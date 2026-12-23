@@ -11,6 +11,7 @@ import { homedir } from "node:os";
 import { basename, isAbsolute, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { CLAIM_SET, claimSetText, type Claim, type ClaimSurface, isChecksReport, type ChecksReport, isReservedPersonOnly, type UiEntry, devCommandIn, devCommandsIn, sourceCheckoutTexts, checkFailureCopyAllow, vagueFailureIn, vagueFailuresIn, type FailureCopyAllow, isGenericAudience, isOutcome, OUTCOME_STATES, validateOutcome, hasAnsi, stripAnsi, isWait, validateWait, checkWorkEvent, quietPipes, runCli, defineCli, defineCommand, parse, type FlagSpec, type Input, defineExitCodes, AxError, isAxError, shellWord as typedWord } from "./xray.kit.mts";
+import { isGateSource } from "./xray.kit.mts";
 
 /**
  * The Ouro AX conformance checker: it calls a CLI, an HTTP API, an MCP server or a harness's in-turn tools the way an
@@ -755,6 +756,18 @@ async function checkCli(ctx: Context) {
       else rec.add("cli.help-effects", c.name, "fail", `help --json gives ${c.name} no effect (private or others)`);
     }
   } else rec.add("cli.help-effects", "help", "fail", "no help JSON, so no command says who sees it");
+
+  // Gates that stop the agent (a switch only the person turns on, a person-only word, a self scope) link to who asked for them.
+  if (help) {
+    const listed = (key: string) => [at(help, key)].flat().filter(isRecord);
+    const gates = [
+      ...listed("switches").map((s) => ({ what: `switch ${String(s["name"])}`, source: s["source"] })),
+      ...listed("personOnly").map((p) => ({ what: `person-only ${String(p["name"])}`, source: p["source"] })),
+      ...listed("commands").filter((c) => c["scope"] === "self").map((c) => ({ what: `${String(c["name"])} (scope: self)`, source: c["scopeSource"] })),
+    ];
+    if (!gates.length) rec.add("cli.gate-source", "help", "pass", "no switch, person-only word or self scope stops the agent");
+    for (const g of gates) rec.add("cli.gate-source", g.what, isGateSource(g.source) ? "pass" : "fail", isGateSource(g.source) ? clip(g.source, 120) : "help --json links no source for who asked for this gate: add one, or remove the gate");
+  }
 
   // Words: the required ones first, optional ones bracketed in usage with their defaults as the schema types them.
   const worded = commands.map((c) => ({ name: c.name, ...wordProblems(c) })).filter((w) => w.words > 0);
@@ -1767,6 +1780,12 @@ async function checkMcp(ctx: Context) {
 
 /** The effects an in-turn tool's card may declare. */
 const TOOL_EFFECTS = ["read", "write", "consequential", "person-only"];
+
+function approvalSource(value: unknown): URL | null {
+  if (typeof value !== "string" || !value.startsWith("https://") || /\s/.test(value)) return null;
+  const url = URL.parse(value);
+  return url && !url.username && !url.password && (url.pathname !== "/" || url.hash) ? url : null;
+}
 /** The outcome states that report something done or about to be: the others carry the error card's code. */
 const DONE_STATES = ["done", "queued", "planned"];
 
@@ -1821,6 +1840,10 @@ async function checkTools(ctx: Context) {
       if (effect === "consequential") {
         const confirm = typeof ax["confirm"] === "string" && ax["confirm"].trim() ? ax["confirm"] : null;
         rec.add("tools.consequential-confirms", tname, confirm ? "pass" : "fail", confirm ? clip(confirm, 120) : "no ax.confirm, the question the person is asked before it runs");
+      }
+      if (effect === "consequential" || Object.hasOwn(ax, "confirm")) {
+        const source = approvalSource(ax["approvalSource"]);
+        rec.add("tools.approval-source", tname, source ? "pass" : "fail", source ? clip(source.href, 120) : "link the policy requiring approval in ax.approvalSource, or remove the approval requirement");
       }
       const required = isRecord(schema) && Array.isArray(schema["required"]) ? schema["required"].map(String) : [];
       if (!required.length) continue;

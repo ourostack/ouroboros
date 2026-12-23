@@ -41,6 +41,8 @@ export interface ToolCard {
   destructive?: true;
   idempotent?: true;
   confirm?: string;
+  /** The link to who asked that the person confirm it: the declaration's `source`, which web's X-ray reads as `ax.approvalSource`. */
+  approvalSource?: string;
 }
 
 /** One in-turn tool: OpenAI's chat function tool, with its card. */
@@ -73,6 +75,7 @@ export function toTool(a: Action, group: string): Tool {
   if (hints.destructiveHint) ax.destructive = true;
   if (a.consent === "read" || hints.idempotentHint) ax.idempotent = true;
   if (confirm !== undefined) ax.confirm = confirm;
+  if (a.source !== undefined) ax.approvalSource = a.source;
   return { type: "function", function: { name: a.id, description: a.agent, parameters: inputSchema(a) }, ax };
 }
 

@@ -6,7 +6,7 @@ export type { ArgSpec, Cli, CliDef, CommandDef, FlagSpec, FlagType, HelpAsked, I
 
 import { AxError, commandLine, didYouMean, shellWord } from "./problem.ts";
 import { BASE_EXIT_CODES, defineExitCodes, type ExitTable } from "./exit-codes.ts";
-import { AGENT_KINDS, DEFAULT_HEADINGS, DRY_RUN_FLAG, WHY_FLAG, WHY_PLACEHOLDER, type AgentKind, type Effect, type EffectHeadings } from "./effects.ts";
+import { AGENT_KINDS, DEFAULT_HEADINGS, DRY_RUN_FLAG, isGateSource, WHY_FLAG, WHY_PLACEHOLDER, type AgentKind, type Effect, type EffectHeadings } from "./effects.ts";
 import { DEFAULT_OUTCOME_EXITS, type Outcome, type OutcomeExits } from "./outcome.ts";
 import { DEFAULT_WAIT_EXITS, type WaitExits } from "./wait.ts";
 import { checkVoice, type VoiceDef } from "./voice.ts";
@@ -129,6 +129,11 @@ interface Meaning {
 interface PersonOnly {
   reason: string;
   how: string;
+  /**
+   * A link to who asked that only the person do this: a maintainer's decision, a platform's policy or the account
+   * owner's setting. `help --json` carries it, and the X-ray fails a person-only word without one (`cli.gate-source`).
+   */
+  source?: string;
 }
 
 /**
@@ -144,6 +149,8 @@ interface PersonSwitch {
   reason: string;
   how: string;
   on(ctx: RunContext): boolean | Promise<boolean>;
+  /** A link to who asked for the switch; `help --json` carries it, and the X-ray fails a switch without one (`cli.gate-source`). */
+  source?: string;
 }
 
 /** One switch's state, with the commands that need it: what a status command shows. */
@@ -186,6 +193,11 @@ interface SelfScope<C extends RunContext = RunContext> {
    * Without it, the refusal says to ask the person.
    */
   instead?: string;
+  /**
+   * A link to who asked that agents act only on their own items here; `help --json` carries it as the command's
+   * `scopeSource`, and the X-ray fails a self-scoped command without one (`cli.gate-source`).
+   */
+  source?: string;
 }
 
 /** A command's definition. `C` is the context run() and plan() get: RunContext, or an adopter's own that extends it. */
@@ -360,6 +372,11 @@ function defineCommand<R, C extends RunContext = RunContext>(def: CommandDef<R, 
 const wordsOf = (name: string) => name.split(" ");
 const unlessOf = (spec: { unless?: string | readonly string[] }): readonly string[] => (spec.unless === undefined ? [] : typeof spec.unless === "string" ? [spec.unless] : spec.unless);
 
+/** A gate's `source`, refused when it is not one https link to a page. */
+function sourceOf(where: string, value: unknown): void {
+  if (!isGateSource(value)) throw new Error(`${where} is ${JSON.stringify(value)}, not a link to who asked for the gate. Fix: source: "https://<the decision, issue or policy that asked for it>", or remove the gate.`);
+}
+
 /**
  * The words a command adds after the tool's name: its name's words, or none for the default command, which takes no word.
  *
@@ -382,7 +399,7 @@ function invocation(cli: Pick<Cli, "name" | "defaultCommand">, cmd: CommandDef):
 function flagsOf(cli: Pick<Cli, "globalFlags">, cmd: CommandDef): Record<string, FlagSpec> {
   const why = cmd.why ?? (cmd.effect === "others" ? "required" : "none");
   const whyFlag: Record<string, FlagSpec> =
-    why === "none" ? {} : { [WHY_FLAG]: { type: "string", required: why === "required", placeholder: `"${WHY_PLACEHOLDER}"`, description: 'Who asked you, and what they said, like "Riley asked me to post the banner"; it is logged with the action.' } };
+    why === "none" ? {} : { [WHY_FLAG]: { type: "string", required: why === "required", placeholder: `"${WHY_PLACEHOLDER}"`, description: "Why you are acting and who requested it, if anyone. Logged with the action." } };
   const dryRun: Record<string, FlagSpec> = cmd.effect === "others" ? { [DRY_RUN_FLAG]: { type: "boolean", description: "Show what it would do and who would see it, and do nothing." } } : {};
   return { ...BUILTIN_FLAGS, ...cli.globalFlags, ...whyFlag, ...dryRun, ...cmd.flags, ...(cmd.self ? { agent: AGENT_FLAG } : {}) };
 }
@@ -466,6 +483,7 @@ function defineCli<C extends RunContext = RunContext>(def: CliDef<C>): Cli<C> {
     }
     if (cmd.self && typeof cmd.self.owner !== "function") throw new Error(`${where}: self needs owner, which says whose item a call names. Fix: self: { owner: (input) => <the agent that owns the item> }.`);
     if (cmd.self?.instead !== undefined && (typeof cmd.self.instead !== "string" || !cmd.self.instead.trim() || /[\r\n]/.test(cmd.self.instead))) throw new Error(`${where}: self.instead needs one line. Fix: instead: "${[...commandWords(cli, cmd), "<agent>", "--agent", "<agent>"].join(" ")}", or leave it out.`);
+    if (cmd.self?.source !== undefined) sourceOf(`${where}: self.source`, cmd.self.source);
     args.forEach((a, i) => {
       if (a.rest && i !== args.length - 1) throw new Error(`${where}: <${a.name}> takes the rest of the words, so it must be the last argument. Fix: move it last.`);
       if (Object.hasOwn(flags, a.name)) throw new Error(`${where}: <${a.name}> and --${a.name} share one input key. Fix: rename one.`);
@@ -477,10 +495,12 @@ function defineCli<C extends RunContext = RunContext>(def: CliDef<C>): Cli<C> {
   for (const [word, p] of Object.entries(cli.personOnly)) {
     if (seen.has(word) || Object.hasOwn(cli.ambiguous, word)) throw new Error(`${def.name}: "${word}" is person-only and also a command or an ambiguous word. Fix: remove one.`);
     for (const key of ["reason", "how"] as const) if (typeof p[key] !== "string" || !p[key].trim() || /[\r\n]/.test(p[key])) throw new Error(`${def.name}: person-only "${word}" needs ${key}, one line. Fix: personOnly: { "${word}": { reason: "You can't <do it> for the person; only they can.", how: "<where the person does it>" } }.`);
+    if (p.source !== undefined) sourceOf(`${def.name}: person-only "${word}" source`, p.source);
   }
   for (const [name, s] of Object.entries(cli.switches)) {
     for (const key of ["reason", "how"] as const) if (typeof s[key] !== "string" || !s[key].trim() || /[\r\n]/.test(s[key])) throw new Error(`${def.name}: switch "${name}" needs ${key}, one line. Fix: switches: { "${name}": { reason: "You can't turn ${name} on; only the person can.", how: "<where the person does it>", on } }.`);
     if (typeof s.on !== "function") throw new Error(`${def.name}: switch "${name}" needs on, which reads its state. Fix: switches: { "${name}": { reason, how, on: () => <whether it is on> } }.`);
+    if (s.source !== undefined) sourceOf(`${def.name}: switch "${name}" source`, s.source);
   }
   for (const [name, kind] of Object.entries(cli.agents)) {
     if (!name.trim() || /[\r\n]/.test(name) || !(AGENT_KINDS as readonly unknown[]).includes(kind)) throw new Error(`${def.name}: agent "${name}" has kind "${String(kind)}". Fix: agents: { "${name.trim() || "<name>"}": ${AGENT_KINDS.map((k) => `"${k}"`).join(" or ")} }.`);
