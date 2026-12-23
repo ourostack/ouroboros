@@ -555,3 +555,114 @@ fn reactions_avoid_message_id_collision_and_suppress_blank_turns() {
     // Still only 3 events total (message + like + heart).
     assert_eq!(r.sink.events.lock().unwrap().len(), 3);
 }
+
+/// The html Teams writes for a smiley: the shape captured in
+/// <https://github.com/NousResearch/hermes-agent/pull/100699>, `src` on the test's own server.
+fn smiley(kind: &str, src: &str, alt: &str) -> String {
+    format!(
+        r#"<span title="Oui" class="animated-emoticon-20-yes" itemscope=""><img itemscope="" itemtype="http://schema.skype.com/{kind}" itemid="yes" src="{src}/20_f.png" title="Oui" alt="{alt}" style="width:20px; height:20px"></span>"#
+    )
+}
+
+#[test]
+fn a_teams_smiley_is_words_where_it_was_written_and_never_a_picture() {
+    let fake = Fake::start();
+    let png = b"\x89PNG\r\n\x1a\nsynthetic";
+    fake.serve_file("/v3/emoticons/yes/default/100_f.png", png);
+    fake.serve_file("/v3/attachments/photo/views/original", png);
+    let r = rig(&[], true, 1 << 20);
+    let yes = format!("{}/v3/emoticons/yes/default", fake.url);
+    let reply = format!(
+        r#"<blockquote itemtype="http://schema.skype.com/Reply" itemid="1"><p>so {}</p></blockquote><p>fine</p>"#,
+        smiley("Emoji", &yes, "\u{1f44d}")
+    );
+    let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+    let cases = [
+        // The smiley sits between the words around it, past a mention and an entity.
+        (
+            "<at>Bot</at> OK &amp; good  Pas grave",
+            format!(
+                "<p><at id=\"0\">Bot</at> OK &amp; good {}&nbsp;Pas grave</p>",
+                smiley("Emoji", &yes, "\u{1f44d}")
+            ),
+            "OK &amp; good \u{1f44d} Pas grave",
+        ),
+        ("", smiley("Emoji", &yes, "\u{1f44d}"), "\u{1f44d}"),
+        // Right after a mention, which is still read as one.
+        (
+            "<at>Bot</at> ",
+            format!(
+                "<p><at id=\"0\">Bot</at>&nbsp;{}</p>",
+                smiley("Emoji", &yes, "\u{1f44d}")
+            ),
+            "\u{1f44d}",
+        ),
+        // Words that answer a card still do.
+        (
+            "Approve",
+            format!("<p>Approve {}</p>", smiley("Emoji", &yes, "\u{1f44d}")),
+            "Approve",
+        ),
+        // A character made of several stays whole.
+        (
+            "us",
+            format!("<p>us {}</p>", smiley("Emoji", &yes, family)),
+            &format!("us {family}"),
+        ),
+        // A custom one has only a name, which is no word they typed: not even an answer.
+        (
+            "",
+            smiley("CustomEmoji", &yes, "approve"),
+            "[approve emoji]",
+        ),
+        // Text the html doesn't match keeps its smiley, at the end.
+        (
+            "other words",
+            format!("<p>words {}</p>", smiley("Emoji", &yes, "\u{1f44d}")),
+            "other words \u{1f44d}",
+        ),
+        // One in the message they quote is not theirs.
+        ("<quoted messageId=\"1\"/>fine", reply, "fine"),
+    ];
+    for (i, (text, html, said)) in cases.iter().enumerate() {
+        let mut act = message(&fake.url, &format!("e{i}"), text);
+        act["entities"] = json!([
+            {"type": "mention", "text": "<at>Bot</at>", "mentioned": {"id": "28:bot-1", "name": "Bot"}},
+        ]);
+        act["attachments"] = json!([
+            {"contentType": "image/*", "contentUrl": format!("{yes}/100_f.png")},
+            {"contentType": "text/html", "content": html},
+        ]);
+        assert_eq!(post(&r, &act).status, 200);
+        let events = r.sink.wait_events(i + 1);
+        let words = ContentBlock::Text {
+            text: (*said).to_string(),
+        };
+        assert_eq!(events[i].content_blocks, [words], "{html}");
+        assert!(events[i].attachments.is_empty(), "{html}");
+    }
+
+    // A photo beside a smiley is still a photo, and plain text after it is itself.
+    let mut act = message(&fake.url, "photo", "look");
+    act["attachments"] = json!([
+        {"contentType": "image/*", "contentUrl": format!("{yes}/100_f.png")},
+        {"contentType": "image/*", "contentUrl": format!("{}/v3/attachments/photo/views/original", fake.url)},
+        {"contentType": "text/html", "content": format!(
+            r#"<p>look {}<img itemtype="http://schema.skype.com/AMSImage" src="{}/v3/attachments/photo/views/original" alt="image"></p>"#,
+            smiley("Emoji", &yes, "\u{1f44d}"), fake.url
+        )},
+    ]);
+    post(&r, &act);
+    post(&r, &message(&fake.url, "after", "what do you think?"));
+    let events = r.sink.wait_events(cases.len() + 2);
+    let find = |id: &str| {
+        let found = events.iter().find(|e| e.transport_meta["message_id"] == id);
+        found.unwrap()
+    };
+    let words = |text: &str| [ContentBlock::Text { text: text.into() }];
+    assert_eq!(find("photo").content_blocks, words("look \u{1f44d}"));
+    assert_eq!(find("photo").attachments.len(), 1);
+    assert_eq!(find("after").content_blocks, words("what do you think?"));
+    let fetched = fake.requests.lock().unwrap();
+    assert!(!fetched.iter().any(|g| g.path.contains("/emoticons/")));
+}

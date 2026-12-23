@@ -150,8 +150,10 @@ struct Job {
     params: InboundParams,
     /// The words it steers a running turn with, when it asked to and its content can.
     steer: Option<String>,
-    /// The quick burst it can be part of: any (empty) for plain talk, words that steer or files
-    /// with or without them; for a replay, the turn it ran in. `None` always runs on its own.
+    /// What its attachments hold, once read (see [`Host::read_files`]), in the same order.
+    files: Vec<Arc<OnceLock<FileRead>>>,
+    /// The quick burst it can be part of: any (empty) for what can steer; for a replay, the turn
+    /// it ran in. `None` always runs on its own.
     burst: Option<String>,
     /// When its conversation took it in.
     at: Instant,
@@ -159,10 +161,59 @@ struct Job {
     bound_approval: IngressApprovalContext,
 }
 
+/// What the agent gets of one attachment.
+struct FileRead {
+    /// The lines about it: what it is and where, its transcript, or why it can't be used.
+    notes: Vec<String>,
+    /// Its picture, and that picture as a model is sent it.
+    picture: Option<(StagedMedia, ouro_core::ContentBlock)>,
+}
+
+/// An unread file for each of `p`'s attachments.
+fn unread_files(p: &InboundParams) -> Vec<Arc<OnceLock<FileRead>>> {
+    p.attachments.iter().map(|_| Arc::default()).collect()
+}
+
 impl Job {
     /// Whether another of the agent's sessions handed it over (see [`relay`]).
     fn is_handed(&self) -> bool {
         relay::is_relay(&self.params.transport_meta)
+    }
+
+    /// Whether the running turn can take it now: it steers, and its files are read.
+    fn ready(&self) -> bool {
+        self.steer.is_some() && self.files.iter().all(|file| file.get().is_some())
+    }
+
+    /// Whether it is only a reaction (a tapback), which runs no model: it answers nothing and
+    /// holds up nothing sent after it.
+    fn is_bare_reaction(&self) -> bool {
+        let blocks = &self.params.content_blocks;
+        !blocks.is_empty()
+            && (blocks.iter()).all(|b| matches!(b, ContentBlock::Reaction { .. }))
+            && self.files.is_empty()
+            && self.file_notes().is_empty()
+    }
+
+    fn read(&self) -> impl Iterator<Item = &FileRead> {
+        self.files.iter().filter_map(|file| file.get())
+    }
+
+    /// The lines about its files, then about those its sense received but could not stage, so
+    /// none is ever silently lost.
+    fn file_notes(&self) -> Vec<String> {
+        let lost = self.params.transport_meta.get("attachment_errors");
+        let lost = lost.and_then(Value::as_array).into_iter().flatten();
+        let field = |e: &Value, k: &str| e[k].as_str().unwrap_or("unknown").to_string();
+        (self.read().flat_map(|file| file.notes.clone()))
+            .chain(lost.map(|e| {
+                format!(
+                    "[attachment \"{}\" could not be received: {}]",
+                    field(e, "name"),
+                    field(e, "reason")
+                )
+            }))
+            .collect()
     }
 }
 
@@ -245,10 +296,14 @@ impl Mailbox {
     fn push(&mut self, job: Job) {
         // The person's words can change what the turn does next; a handed message only adds to
         // what it says, so it costs the turn no step.
-        match &job.steer {
-            Some(words) if job.is_handed() => self.token.note(words.clone()),
-            Some(words) => self.token.steer(words.clone()),
-            None => {}
+        if let Some(words) = job.steer.as_ref().filter(|_| job.is_handed()) {
+            self.token.note(words.clone());
+        } else if let Some(words) = &job.steer {
+            let words = (!words.is_empty()).then(|| words.clone());
+            let lines: Vec<String> = words.into_iter().chain(job.file_notes()).collect();
+            let pictures = job.read().filter_map(|file| file.picture.as_ref());
+            let pictures = pictures.map(|(_, block)| block.clone()).collect();
+            self.token.steer_with(lines.join("\n"), pictures);
         }
         self.steers.push(Some(job));
     }
@@ -289,53 +344,45 @@ impl Conv {
         Ok(more)
     }
 
-    /// Takes an arriving job: into the running turn as guidance when it asked to steer, the
-    /// turn can take it, and nothing else from the same person is waiting (their waiting
-    /// message would be the one it follows up); otherwise onto the back of the queue. Returns
-    /// whether it steered.
-    fn admit(&mut self, job: Job, ck: &str) -> bool {
-        if self.joinable(&job, ck)
-            && let Some(mailbox) = self.turn.open_mailbox()
-        {
-            mailbox.push(job);
-            return true;
-        }
+    /// Takes an arriving job onto the back of the queue, and from there into the running turn
+    /// when it can join it. Returns how many joined.
+    fn admit(&mut self, job: Job, ck: &str) -> usize {
         self.queue.push_back(job);
-        false
+        self.join(ck)
     }
 
-    /// Whether `job` would go into the running turn as guidance rather than wait behind it.
-    fn joinable(&self, job: &Job, ck: &str) -> bool {
-        let waiting = self.queue.iter().any(|q| self.turn.same_voice(q, ck));
-        let open = (self.turn.mailbox.as_ref()).is_some_and(|m| !m.token.is_cancelled());
-        job.steer.is_some() && !waiting && self.turn.same_voice(job, ck) && open
+    /// Puts the person's waiting messages into the running turn as guidance, in order, up to
+    /// their first that can't join it: a message is never reordered past one it follows up. A
+    /// bare reaction stays waiting, and is passed.
+    /// Returns how many joined.
+    fn join(&mut self, ck: &str) -> usize {
+        if self.turn.open_mailbox().is_none() {
+            return 0;
+        }
+        let (mut blocked, mut joined) = (false, 0);
+        for job in std::mem::take(&mut self.queue) {
+            let theirs = self.turn.same_voice(&job, ck);
+            blocked |= theirs && !job.ready() && !job.is_bare_reaction();
+            match self.turn.open_mailbox() {
+                Some(mailbox) if theirs && !blocked && job.ready() => {
+                    mailbox.push(job);
+                    joined += 1;
+                }
+                _ => self.queue.push_back(job),
+            }
+        }
+        joined
     }
 
     /// Opens the mailbox for a turn whose model loop is about to run in `session_id`, and takes
-    /// in steering messages that arrived while it was starting: the person's waiting messages
-    /// up to their first one that does not steer. Returns how many it took.
+    /// in what arrived while it was starting. Returns how many joined.
     fn open(&mut self, ck: &str, session_id: &str, token: CancelToken) -> usize {
         self.turn.session_id = session_id.to_string();
-        let mut mailbox = Mailbox {
+        self.turn.mailbox = Some(Mailbox {
             token,
             steers: Vec::new(),
-        };
-        let mut blocked = false;
-        let mut rest = VecDeque::with_capacity(self.queue.len());
-        for job in std::mem::take(&mut self.queue) {
-            if !blocked && self.turn.same_voice(&job, ck) {
-                if job.steer.is_some() {
-                    mailbox.push(job);
-                    continue;
-                }
-                blocked = true;
-            }
-            rest.push_back(job);
-        }
-        self.queue = rest;
-        let taken = mailbox.steers.len();
-        self.turn.mailbox = Some(mailbox);
-        taken
+        });
+        self.join(ck)
     }
 
     /// Closes the mailbox. Guidance the turn took stays with it; messages it never saw go back
@@ -960,6 +1007,7 @@ impl Host {
             sense_id: sense_id.to_string(),
             key: key.clone(),
             steer: self.steer_guidance(&params),
+            files: unread_files(&params),
             burst: None,
             at: Instant::now(),
             params,
@@ -991,13 +1039,11 @@ impl Host {
         self.inner.queued.fetch_add(1, Ordering::SeqCst);
         let joined = conv.admit(job, &ck);
         drop(convs);
-        if joined {
-            self.emit_steered(&transport, 1);
-        }
+        self.emit_steered(&transport, joined);
         self.emit(
             "relay_handed",
             Level::Info,
-            &[("sense_id", json!(sense_id)), ("joined", json!(joined))],
+            &[("sense_id", json!(sense_id)), ("joined", json!(joined > 0))],
         );
         Ok(Relayed::Handed)
     }
@@ -1090,6 +1136,58 @@ impl Host {
         self.inner.telemetry.emit(e);
     }
 
+    /// Reads `job`'s files, each once however many ask: a message's own turn and the running one
+    /// it may join share what was read.
+    fn read_files(&self, job: &Job) {
+        for (att, file) in job.params.attachments.iter().zip(&job.files) {
+            file.get_or_init(|| self.read_file(&job.params.transport, att));
+        }
+    }
+
+    fn read_file(&self, transport: &str, att: &AttachmentRef) -> FileRead {
+        let m = match media::validate(&self.inner.config.media, transport, att) {
+            Ok(m) => m,
+            Err(e) => {
+                let error = json!(e.to_string());
+                self.emit("media_rejected", Level::Warn, &[("error", error)]);
+                return FileRead {
+                    notes: vec![media::describe_unused(att, &e)],
+                    picture: None,
+                };
+            }
+        };
+        let mut notes = vec![m.describe()];
+        notes.extend(self.hear(&m));
+        let picture = self.look(&m).and_then(|picture| {
+            let Some(picture) = picture else {
+                return Ok(None);
+            };
+            let block = (picture.block()).map_err(|why| self.no_picture("image", why))?;
+            Ok(Some((picture, block)))
+        });
+        match &picture {
+            Ok(Some((picture, _))) if picture.original != m.original => {
+                let made = picture.name.as_deref().unwrap_or_default();
+                notes.push(format!("[attached below: {made}]"));
+            }
+            Ok(_) => {}
+            Err(note) => notes.push(note.clone()),
+        }
+        FileRead {
+            notes,
+            picture: picture.ok().flatten(),
+        }
+    }
+
+    fn no_picture(&self, what: &str, why: &str) -> String {
+        self.emit(
+            "media_preview_failed",
+            Level::Warn,
+            &[("error", json!(why))],
+        );
+        format!("[{what}: no picture of it, {why}]")
+    }
+
     /// The transcript line for an audio attachment, when the host has a transcriber.
     fn hear(&self, m: &StagedMedia) -> Option<String> {
         let what = match m.mime.split('/').next() {
@@ -1129,14 +1227,7 @@ impl Host {
         }
         let policy = &self.inner.config.media;
         let what = if video { "video" } else { "image" };
-        let no_picture = |why: String| {
-            self.emit(
-                "media_preview_failed",
-                Level::Warn,
-                &[("error", json!(why))],
-            );
-            format!("[{what}: no picture of it, {why}]")
-        };
+        let no_picture = |why: String| self.no_picture(what, &why);
         let ffmpeg = policy
             .ffmpeg
             .as_ref()
@@ -1467,7 +1558,8 @@ impl Host {
         self.enqueue(Job {
             sense_id: sense_id.to_string(),
             key,
-            burst: (steer.is_some() || self.is_talk(&p)).then(String::new),
+            burst: steer.is_some().then(String::new),
+            files: unread_files(&p),
             at: Instant::now(),
             params: p,
             steer,
@@ -1499,23 +1591,30 @@ impl Host {
         let transport = job.params.transport.clone();
         self.inner.queued.fetch_add(1, Ordering::SeqCst);
         let now = self.now();
-        let (start, steered) = {
+        let unread = (job.steer.is_some() && !job.files.is_empty()).then(|| job.clone());
+        let (start, joined) = {
             let mut convs = lock(&self.inner.convs);
             match convs.get_mut(&ck) {
                 Some(conv) => (None, conv.admit(job, &ck)),
                 None => {
                     convs.insert(ck.clone(), Conv::new(&job, &ck, now));
-                    (Some(job), false)
+                    (Some(job), 0)
                 }
             }
         };
-        if steered {
-            self.emit_steered(&transport, 1);
-        }
+        self.emit_steered(&transport, joined);
+        let host = self.clone();
         let Some(job) = start else {
+            // It joins once its files are read; if the turn ends first, its own turn uses them.
+            if let Some(job) = unread {
+                std::thread::spawn(move || {
+                    host.read_files(&job);
+                    let joined = (lock(&host.inner.convs).get_mut(&ck)).map_or(0, |c| c.join(&ck));
+                    host.emit_steered(&transport, joined);
+                });
+            }
             return;
         };
-        let host = self.clone();
         std::thread::spawn(move || host.drain(&ck, job));
     }
 
@@ -1575,6 +1674,7 @@ impl Host {
             into.content_blocks.extend(marker);
             into.content_blocks.extend(from.content_blocks);
             into.attachments.extend(from.attachments);
+            job.files.extend(next.files);
             let (Some(meta), Value::Object(mut newer)) =
                 (into.transport_meta.as_object_mut(), from.transport_meta)
             else {
@@ -1875,49 +1975,8 @@ impl Host {
             .content_blocks
             .iter()
             .any(|b| matches!(b, ContentBlock::Text { .. }));
-        let mut media_notes = Vec::new();
-        let mut staged_media = Vec::new();
-        for att in &p.attachments {
-            match media::validate(&self.inner.config.media, &p.transport, att) {
-                Ok(m) => {
-                    media_notes.push(m.describe());
-                    media_notes.extend(self.hear(&m));
-                    match self.look(&m) {
-                        Ok(Some(picture)) => {
-                            if let (true, Some(made)) =
-                                (picture.original != m.original, &picture.name)
-                            {
-                                media_notes.push(format!("[attached below: {made}]"));
-                            }
-                            staged_media.push(picture);
-                        }
-                        Ok(None) => {}
-                        Err(note) => media_notes.push(note),
-                    }
-                }
-                Err(e) => {
-                    self.emit(
-                        "media_rejected",
-                        Level::Warn,
-                        &[("error", json!(e.to_string()))],
-                    );
-                    media_notes.push(media::describe_unused(att, &e));
-                }
-            }
-        }
-        // What a sense received but could not stage still reaches the agent, never silently lost.
-        let unfetched = p
-            .transport_meta
-            .get("attachment_errors")
-            .and_then(Value::as_array);
-        for e in unfetched.into_iter().flatten() {
-            let field = |k: &str| e.get(k).and_then(Value::as_str).unwrap_or("unknown");
-            media_notes.push(format!(
-                "[attachment \"{}\" could not be received: {}]",
-                field("name"),
-                field("reason")
-            ));
-        }
+        self.read_files(ctx.job);
+        let media_notes = ctx.job.file_notes();
 
         if let Some((request_id, digest, decision)) = answer {
             return self.handle_answer(ctx, &ck, &request_id, &digest, decision);
@@ -2038,7 +2097,9 @@ impl Host {
             ctx.preface = Some(self.owed_preface(&owed));
         }
         let session_id = ctx.session_id.clone();
-        self.run_model(ctx, &ck, &session_id, text, staged_media)
+        let pictures = ctx.job.read().filter_map(|file| file.picture.as_ref());
+        let pictures = pictures.map(|(staged, _)| staged.clone()).collect();
+        self.run_model(ctx, &ck, &session_id, text, pictures)
     }
 
     /// Runs the model on `text` in `session_id`, streaming, steerable and barge-in-able, and
@@ -3260,21 +3321,10 @@ impl Host {
             return None;
         }
         Some(match self.reply_marker(p) {
+            Some(marker) if words.is_empty() => marker,
             Some(marker) if !words.contains(&marker) => format!("{marker}\n{words}"),
             _ => words,
         })
-    }
-
-    /// Whether `p`'s files, with any words beside them, are plain talk: nothing its own turn reads.
-    fn is_talk(&self, p: &InboundParams) -> bool {
-        let mut words = p.clone();
-        let files = std::mem::take(&mut words.attachments);
-        if words.content_blocks.is_empty() {
-            words.content_blocks.push(ContentBlock::Text {
-                text: "[file]".into(),
-            });
-        }
-        !files.is_empty() && self.steer_guidance(&words).is_some()
     }
 
     /// Opens the conversation's mailbox for a turn whose model loop is about to run with
@@ -3290,9 +3340,7 @@ impl Host {
                 None => return,
             }
         };
-        if taken > 0 {
-            self.emit_steered(&transport, taken);
-        }
+        self.emit_steered(&transport, taken);
     }
 
     /// Closes the conversation's mailbox once the turn's model loop has returned `reply`. A failed
@@ -3329,6 +3377,9 @@ impl Host {
     }
 
     fn emit_steered(&self, transport: &str, count: usize) {
+        if count == 0 {
+            return;
+        }
         self.emit(
             "turn_steered",
             Level::Info,
@@ -4694,6 +4745,7 @@ impl Host {
             sense_id: sense_id.to_string(),
             key: t.inbound_key,
             steer: joins.then(|| self.steer_guidance(&params)).flatten(),
+            files: unread_files(&params),
             params,
             burst: None,
             at: Instant::now(),

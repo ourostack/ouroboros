@@ -11,10 +11,12 @@
 //!   sense keeps a message out of the running turn with `transport_meta.mode = "queue"`
 //!   ([`QUEUE_MODE`]), as sense-ahp does for messages its client queued rather than sent as
 //!   steering; `"steer"` ([`STEER_MODE`]) asks for the default outright. The host steers only
-//!   with plain text ([`guidance`]) from the same person, through the same sense, in the same
+//!   with words and files ([`guidance`]) from the same person, through the same sense, in the same
 //!   session as the running turn, and only when nothing else from them is still waiting: a
 //!   person's messages are never reordered, so a follow-up always steers the turn answering
-//!   their latest message. Anything else waits its turn as before.
+//!   their latest message. A message with files joins once they are read (a voice note is
+//!   transcribed), and what they sent after it follows. A
+//!   bare reaction doesn't steer, and holds up nothing sent after it. Anything else waits its turn as before.
 //! * A host caller steers with [`crate::host::Host::steer_active_turn`].
 //! * Guidance a turn never saw is not lost. A message runs next, as its own turn; guidance a
 //!   host caller sent is reported as `steer_undelivered`.
@@ -38,18 +40,24 @@ pub const STEER_MODE: &str = "steer";
 pub const QUEUE_MODE: &str = "queue";
 
 /// The words an inbound message steers with, when its sense lets it (no mode, or
-/// [`STEER_MODE`]; [`QUEUE_MODE`] or any other mode waits) and its content can steer: plain
-/// text that is not blank, with no attachments, reactions or approval answers (those have their
-/// own handling and need a turn of their own) and not a control phrase. `None` means the
-/// message runs as its own turn. Whether a running turn takes it is decided when it arrives.
+/// [`STEER_MODE`]; [`QUEUE_MODE`] or any other mode waits) and its content can steer: text that
+/// is not a control phrase, blank only beside a file, and no reactions or approval answers
+/// (those have their own handling and need a turn of their own). `None` means the message runs
+/// as its own turn. Whether a running turn takes it is decided when it arrives.
 pub fn guidance(p: &InboundParams) -> Option<String> {
     let may_steer = match p.transport_meta.get("mode") {
         None | Some(Value::Null) => true,
         Some(mode) => mode.as_str() == Some(STEER_MODE),
     };
-    if !may_steer || !p.attachments.is_empty() {
+    if !may_steer {
         return None;
     }
+    // A file its sense could not fetch is still something they sent.
+    let lost = p.transport_meta.get("attachment_errors");
+    let files = !p.attachments.is_empty()
+        || lost
+            .and_then(Value::as_array)
+            .is_some_and(|lost| !lost.is_empty());
     let mut lines = Vec::with_capacity(p.content_blocks.len());
     for block in &p.content_blocks {
         match block {
@@ -58,10 +66,10 @@ pub fn guidance(p: &InboundParams) -> Option<String> {
         }
     }
     let text = lines.join("\n");
-    if text.trim().is_empty() || control::classify(&text).is_some() {
-        return None;
+    if text.trim().is_empty() {
+        return files.then(String::new);
     }
-    Some(text)
+    control::classify(&text).is_none().then_some(text)
 }
 
 /// One conversation the host is working in, as status surfaces show it. A conversation is

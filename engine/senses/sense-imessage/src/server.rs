@@ -2,13 +2,14 @@
 //! `POST /`) and health (`GET /health`). Enforces body cap before parse.
 
 use crate::health::{SendHealth, WebhookRejection};
-use crate::webhook::Webhook;
+use crate::webhook::{Message, Reply, Webhook};
 use ouro_sense_sdk::now_ms;
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent};
 use std::io::Read;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Sender, channel};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use tiny_http::{Header, Method, Response, Server, StatusCode};
@@ -35,10 +36,18 @@ impl WebhookServer {
             .ok_or_else(|| std::io::Error::other("listener has no IP address"))?;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
+        // Messages with files have a thread of their own, so a slow download holds up only those.
+        let (files, waiting) = channel::<(tiny_http::Request, Message)>();
+        let (fetcher, health) = (Arc::clone(&webhook), Arc::clone(&send_health));
+        std::thread::spawn(move || {
+            for (req, message) in waiting {
+                answer(req, fetcher.hand_over(message), &health);
+            }
+        });
         let thread = std::thread::spawn(move || {
             while !stop_flag.load(Ordering::SeqCst) {
                 match server.recv_timeout(Duration::from_millis(100)) {
-                    Ok(Some(req)) => serve_one(req, &webhook, &send_health),
+                    Ok(Some(req)) => serve_one(req, &webhook, &send_health, &files),
                     Ok(None) => {}
                     Err(_) => break,
                 }
@@ -114,7 +123,12 @@ fn record_and_log_webhook_rejection(
     eprintln!("{}", format_webhook_rejection_log(method, &rejection));
 }
 
-fn serve_one(mut req: tiny_http::Request, webhook: &Webhook, send_health: &SendHealth) {
+fn serve_one(
+    mut req: tiny_http::Request,
+    webhook: &Webhook,
+    send_health: &SendHealth,
+    files: &Sender<(tiny_http::Request, Message)>,
+) {
     let url_str = req.url().to_string();
     let method_str = req.method().to_string();
     let path = url_str.split(['?', '#']).next().unwrap_or("");
@@ -162,7 +176,14 @@ fn serve_one(mut req: tiny_http::Request, webhook: &Webhook, send_health: &SendH
             .respond(Response::from_string("payload too large").with_status_code(StatusCode(413)));
         return;
     }
-    let reply = webhook.handle(secret.as_deref(), &buf);
+    let reply = match webhook.open(secret.as_deref(), &buf) {
+        Ok(message) if message.has_files() => {
+            let _ = files.send((req, message));
+            return;
+        }
+        Ok(message) => webhook.hand_over(message),
+        Err(reply) => reply,
+    };
     if reply.status == 401 {
         let reason = if secret.is_none() {
             "missing webhook secret"
@@ -170,7 +191,12 @@ fn serve_one(mut req: tiny_http::Request, webhook: &Webhook, send_health: &SendH
             "invalid webhook secret"
         };
         record_and_log_webhook_rejection(send_health, &method_str, 401, path, reason);
-    } else if reply.status == 200 {
+    }
+    answer(req, reply, send_health);
+}
+
+fn answer(req: tiny_http::Request, reply: Reply, send_health: &SendHealth) {
+    if reply.status == 200 {
         send_health.record_inbound_ok(now_ms());
     }
     let mut resp = Response::from_string(reply.body).with_status_code(StatusCode(reply.status));

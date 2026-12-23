@@ -5598,19 +5598,18 @@ fn format_bound_orientation(
     ))
 }
 
-/// Adds `texts` to the user message `history` ends in, or to a new one.
-fn push_user_text(history: &mut Vec<Message>, texts: Vec<String>) {
-    if texts.is_empty() {
+/// Adds `blocks` to the user message `history` ends in, or to a new one.
+fn push_user_blocks(history: &mut Vec<Message>, blocks: Vec<ContentBlock>) {
+    if blocks.is_empty() {
         return;
     }
-    let blocks = texts.into_iter().map(ContentBlock::text);
     match history.last_mut() {
         Some(last) if last.role == Role::User => last.content.extend(blocks),
-        _ => history.push(Message::user(blocks.collect())),
+        _ => history.push(Message::user(blocks)),
     }
 }
 
-/// Moves queued guidance, and the host's news, into history as user text, after the step they
+/// Moves queued guidance, and the host's news, into history as the user's, after the step they
 /// arrived during; returns whether there was any. Guidance that arrives too late stays queued for
 /// the host.
 fn deliver_steering(
@@ -5619,9 +5618,12 @@ fn deliver_steering(
     history: &mut Vec<Message>,
     observer: &mut TurnObserver<'_>,
 ) -> bool {
-    let guidance = deps.cancel.take_steering();
+    let guidance = deps.cancel.take_guidance();
     let count = guidance.len();
-    push_user_text(history, guidance);
+    let blocks = guidance
+        .into_iter()
+        .flat_map(|(text, pictures)| std::iter::once(ContentBlock::text(text)).chain(pictures));
+    push_user_blocks(history, blocks.collect());
     let news = match observer.news.as_deref_mut() {
         Some(news) => news(history),
         None => Vec::new(),
@@ -5629,7 +5631,7 @@ fn deliver_steering(
     if count == 0 && news.is_empty() {
         return false;
     }
-    push_user_text(history, news);
+    push_user_blocks(history, news.into_iter().map(ContentBlock::text).collect());
     if count > 0 {
         deps.telemetry
             .emit(event(deps, cfg, "turn_steered", Level::Info).attr("count", count));

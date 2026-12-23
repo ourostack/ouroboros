@@ -923,6 +923,7 @@ dependencies = [
 name = "ouro-sense-host"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "ouro-arc",
  "ouro-core",
  "ouro-mind",

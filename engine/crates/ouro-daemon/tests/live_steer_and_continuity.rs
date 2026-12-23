@@ -25,8 +25,8 @@ use ouro_sense_host::runner::{TurnReply, TurnRequest as SenseTurnRequest, TurnRu
 use ouro_sense_host::steer::SteerError;
 use ouro_sense_sdk::transport::{Connection, duplex};
 use ouro_sense_sdk::{
-    BargeIn, Capabilities, ClientConfig, DeliveryReceipt, InboundParams, NullSink, OutboundParams,
-    RpcError, SenseClient, SenseHandler,
+    AttachmentRef, BargeIn, Capabilities, ClientConfig, DeliveryReceipt, InboundParams, NullSink,
+    OutboundParams, RpcError, SenseClient, SenseHandler,
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -287,7 +287,7 @@ fn connect(host: &Host, token: &str, outbox: Arc<Outbox>) -> SenseClient {
 /// A daemon whose sense host has an iMessage plugin connected, with the trip tools and the trip
 /// model: Sam's messages run through `DaemonTurnRunner`.
 struct SenseWorld {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     daemon: Arc<Daemon>,
     host: Host,
     model: Arc<ScriptedModel>,
@@ -316,7 +316,7 @@ impl SenseWorld {
         let outbox = Arc::new(Outbox::default());
         let plugin = connect(&host, &token, Arc::clone(&outbox));
         Self {
-            _dir: dir,
+            dir,
             daemon,
             host,
             model,
@@ -333,6 +333,10 @@ impl SenseWorld {
 
     /// Sam writes `text`; returns once the host accepted it.
     fn sam_writes(&self, key: &str, text: &str) {
+        self.sam_sends(key, text, Vec::new());
+    }
+
+    fn sam_sends(&self, key: &str, text: &str, attachments: Vec<AttachmentRef>) {
         let ack = self
             .plugin()
             .send_inbound(&InboundParams {
@@ -343,7 +347,7 @@ impl SenseWorld {
                 sender_external_id: SAM_PHONE.into(),
                 sent_at: 1_000,
                 content_blocks: vec![ouro_sense_sdk::ContentBlock::Text { text: text.into() }],
-                attachments: Vec::new(),
+                attachments,
                 transport_meta: Value::Null,
             })
             .unwrap();
@@ -418,6 +422,53 @@ fn a_steer_reaches_a_sense_turn_before_its_next_step() {
         w.steer("and a window seat"),
         Err(SteerError::NotSteerable(SAM_SESSION.into()))
     );
+}
+
+#[test]
+fn a_photo_reaches_a_sense_turn_as_a_picture_and_is_saved_by_handle() {
+    let w = SenseWorld::new();
+    w.sam_writes("k1", "find a table for tonight and book it");
+    w.gate.wait_reached(1);
+    let staging = w.dir.path().join("steady.ouro/state/senses/staging");
+    std::fs::create_dir_all(&staging).unwrap();
+    let path = staging.join("menu.png");
+    let png = b"\x89PNG\r\n\x1a\npixels";
+    std::fs::write(&path, png).unwrap();
+    let menu = AttachmentRef {
+        handle: "attachment:imessage:menu".into(),
+        mime: "image/png".into(),
+        bytes: png.len() as u64,
+        name: Some("menu.png".into()),
+        path: Some(path.to_string_lossy().into()),
+    };
+    w.sam_sends("k2", "this place", vec![menu]);
+    w.sam_writes("k3", "is it any good?");
+    wait_for("the photo and its text", || {
+        let steered = events(&w.daemon, "sense_host", "turn_steered");
+        steered
+            .iter()
+            .filter_map(|e| e.attrs["count"].as_u64())
+            .sum::<u64>()
+            == 2
+    });
+    w.gate.release();
+    let sent = w.outbox.wait_for(1);
+    assert!(w.host.wait_idle(WAIT));
+    let at = |what: &str| sent[0].1.find(what).unwrap_or_else(|| panic!("{sent:?}"));
+    assert!(at("this place") < at("menu.png") && at("menu.png") < at("is it any good?"));
+
+    let requests = w.model.requests();
+    let blocks = &requests[1].messages.last().unwrap().content;
+    let pictures = blocks.iter().filter(|b| {
+        matches!(b, ouro_core::ContentBlock::Media { handle, .. } if handle.starts_with("data:image/png;base64,"))
+    });
+    assert_eq!(pictures.count(), 1, "{blocks:?}");
+    let saved = std::fs::read_dir(w.dir.path().join("steady.ouro/state/sessions")).unwrap();
+    let saved: String = saved
+        .filter_map(|file| std::fs::read_to_string(file.unwrap().path()).ok())
+        .collect();
+    assert!(saved.contains("session-media:") && !saved.contains(";base64,"));
+    assert_eq!(w.tools.ran(), vec!["lookup".to_string()]);
 }
 
 #[test]
