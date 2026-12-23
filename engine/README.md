@@ -86,6 +86,8 @@ The installer verifies `github.com/ourostack/ouroboros` as the source. It builds
 
 For `ourostack/ouroboros` release lookups, `update` uses `GITHUB_TOKEN` first, then `GH_TOKEN`. If neither is set, it asks `gh` to use your existing github.com sign-in. If `gh` is unavailable or signed out, `update` still checks public releases anonymously.
 
+On macOS, grant the few permissions the engine needs once, up front: [macOS permissions](../docs/macos-permissions.md) lists each one, which program asks and what stops working without it.
+
 ### Check what is running
 
 Every `ouro-v2 update`, including one that finds nothing new to install, ends by running `ouro-v2 restart` for each agent that starts from that directory and still runs an older daemon or sense. To restart one yourself, run `ouro-v2 restart --agent <agent>`. It reloads the daemon's LaunchAgent and those of its senses at once, and the new daemon goes on with the turns that cut off, each from its last saved step. Nothing is stopped unless `ouro-v2 up --check` says the daemon would start again. A launchd job outside the daemon does the restart and writes what it did to `state/restart.log`, and keeps at it until a daemon answers. `ouro-v2 doctor` is red while no daemon answers after a restart. An agent can run it from its own shell in a Family turn.

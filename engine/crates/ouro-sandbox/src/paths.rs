@@ -84,3 +84,22 @@ pub fn system_read_paths() -> Vec<PathBuf> {
         .filter(|p| p.exists())
         .collect()
 }
+
+/// The folders under a home that macOS guards with a privacy prompt the first time a program
+/// reads inside them (Desktop, Documents, Downloads, the Music and Photos libraries, Movies,
+/// iCloud Drive, cloud-storage apps). Programs that walk a broad tree skip these so the walk
+/// never asks the owner for access it doesn't need. The home is made canonical when it exists.
+pub fn protected_folders(home: &Path) -> Vec<PathBuf> {
+    const NAMES: &[&str] = &[
+        "Desktop",
+        "Documents",
+        "Downloads",
+        "Movies",
+        "Music",
+        "Pictures",
+        "Library/CloudStorage",
+        "Library/Mobile Documents",
+    ];
+    let home = canonical(home).unwrap_or_else(|_| home.to_path_buf());
+    NAMES.iter().map(|name| home.join(name)).collect()
+}
