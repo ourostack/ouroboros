@@ -23,6 +23,7 @@ import { readSnapshot, snapshotSummary } from "../../senses/app-sessions/store"
 import { waitingStatusLines } from "../../senses/app-sessions/waiting-status"
 import { DaemonProcessManager } from "./process-manager"
 import { emitOwnershipChange, effectiveOwner, findRosterMachine, isSharedSense, mayRunSense, readLocalPresenceSettings, readPresenceForAgent } from "./presence"
+import { isV2Bundle } from "./v2-daemon"
 import { A2A_DEFAULT_PATH, defaultA2APort, normalizeA2APath } from "../../a2a/config"
 import { isWatchedSense, snapshotTurnsInFlight, type TurnsInFlightSnapshot } from "../../senses/turn-watch"
 // HTTP health probe import intentionally removed — see the comment in
@@ -857,7 +858,7 @@ export class DaemonSenseManager implements DaemonSenseManagerLike {
     /* v8 ignore next -- production default; tests inject the clock @preserve */
     this.monotonicNow = options.monotonicNow ?? (() => performance.now())
     /* v8 ignore start -- production default reads the real roster and machine identity; tests inject presenceOwner @preserve */
-    this.presenceOwner = options.presenceOwner ?? ((agent, sense) => {
+    const rosterOwner = options.presenceOwner ?? ((agent: string, sense: string) => {
       if (!isSharedSense(sense)) return null
       const presence = readPresenceForAgent(path.join(bundlesRoot, `${agent}.ouro`))
       if (!presence) return null
@@ -868,6 +869,10 @@ export class DaemonSenseManager implements DaemonSenseManagerLike {
     })
     this.presenceFlagOn = options.presenceFlagOn ?? (() => readLocalPresenceSettings().enabled)
     /* v8 ignore stop */
+    // ouro-v2 serves its agents' A2A with a key of its own; v1's would answer their peers with a retired one.
+    this.presenceOwner = (agent, sense) => sense === "a2a" && isV2Bundle(path.join(bundlesRoot, `${agent}.ouro`))
+      ? { owns: false, owner: "ouro-v2" }
+      : rosterOwner(agent, sense)
     this.contexts = new Map(
       options.agents.map((agent) => {
         const { senses, workbenchHasStaleBundleEntry } = readAgentSenses(path.join(bundlesRoot, `${agent}.ouro`, "agent.json"))
@@ -907,7 +912,7 @@ export class DaemonSenseManager implements DaemonSenseManagerLike {
         const ownership = this.presenceOwner(parsed.agent, parsed.sense)
         if (ownership && !ownership.owns) {
           this.notOwnerSkipped.add(name)
-          return { ok: false, skip: true, error: `${parsed.sense}: not owner; ${parsed.agent}'s presence roster gives it to ${ownership.owner ?? "another machine"}` }
+          return { ok: false, skip: true, error: `${parsed.sense}: not owner; ${parsed.agent}'s runs on ${ownership.owner ?? "another machine"}` }
         }
         this.notOwnerSkipped.delete(name)
         const context = this.contexts.get(parsed.agent)
@@ -1426,7 +1431,7 @@ export class DaemonSenseManager implements DaemonSenseManagerLike {
             status: "not_attached",
             detail: ownership.waiting
               ? "starts here once the previous owner lets go (presence handoff)"
-              : `runs on ${ownership.ownerName ?? ownership.owner ?? "another machine"} (presence roster)`,
+              : `runs on ${ownership.ownerName ?? ownership.owner ?? "another machine"}`,
           }
         }
         return {

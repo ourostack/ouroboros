@@ -170,7 +170,7 @@ describe("sense ownership in the daemon", () => {
       presenceOwner: (_agent, sense) => (presenceApplies && sense === "teams" ? { owns: ownsTeams, owner: ownsTeams ? MINI : LAPTOP } : null),
     })
     const skipped = await options!.configCheck("slugger:teams")
-    expect(skipped).toEqual({ ok: false, skip: true, error: "teams: not owner; slugger's presence roster gives it to machine_laptop" })
+    expect(skipped).toEqual({ ok: false, skip: true, error: "teams: not owner; slugger's runs on machine_laptop" })
 
     await manager.reconcilePresence()
     expect(startAgent).not.toHaveBeenCalled()
@@ -209,11 +209,40 @@ describe("sense ownership in the daemon", () => {
     }))
     const { DaemonSenseManager } = await import("../../../heart/daemon/sense-manager")
     const manager = new DaemonSenseManager({ agents: ["slugger"], bundlesRoot, presenceOwner: () => ({ owns: false, owner: null }) })
-    expect((await options!.configCheck("slugger:teams")).error).toBe("teams: not owner; slugger's presence roster gives it to another machine")
+    expect((await options!.configCheck("slugger:teams")).error).toBe("teams: not owner; slugger's runs on another machine")
     await expect(manager.reconcilePresence()).resolves.toBeUndefined()
     expect(manager.listSenseRows().find((row) => row.sense === "teams")).toEqual({
-      agent: "slugger", sense: "teams", label: "Teams", enabled: true, status: "not_attached", detail: "runs on another machine (presence roster)",
+      agent: "slugger", sense: "teams", label: "Teams", enabled: true, status: "not_attached", detail: "runs on another machine",
     })
+  })
+
+  it("leaves A2A to ouro-v2 for its bundles, even one whose engine v1 dropped or that moved while v1 ran", async () => {
+    const root = bundle("slugger", { senses: { a2a: { enabled: true }, mail: { enabled: true } } })
+    let options: { configCheck: (name: string) => Promise<{ ok: boolean; skip?: boolean; error?: string }> } | null = null
+    const stopAgent = vi.fn(async () => undefined)
+    vi.resetModules()
+    vi.doMock("../../../heart/daemon/process-manager", () => ({
+      DaemonProcessManager: class {
+        constructor(opts: typeof options) { options = opts }
+        stopAgent = stopAgent
+        startAutoStartAgents = vi.fn(async () => undefined)
+        stopAll = vi.fn(async () => undefined)
+        listAgentSnapshots = () => [{ name: "slugger:a2a", status: "running", pid: 42 }, { name: "slugger:mail", status: "running", pid: 43 }]
+      },
+    }))
+    const { DaemonSenseManager } = await import("../../../heart/daemon/sense-manager")
+    const manager = new DaemonSenseManager({ agents: ["slugger"], bundlesRoot, presenceOwner: () => null })
+    await manager.reconcilePresence()
+    expect(stopAgent).not.toHaveBeenCalled()
+
+    fs.writeFileSync(path.join(root, "bundle-meta.json"), JSON.stringify({ runtimeVersion: "0.1.0-alpha.2664", bundleSchemaVersion: 3 }))
+    fs.mkdirSync(path.join(root, "state"), { recursive: true })
+    fs.writeFileSync(path.join(root, "state", "ouro.db"), "")
+
+    expect(await options!.configCheck("slugger:a2a")).toEqual({ ok: false, skip: true, error: "a2a: not owner; slugger's runs on ouro-v2" })
+    expect(manager.listSenseRows().find((row) => row.sense === "a2a")).toMatchObject({ status: "not_attached", detail: "runs on ouro-v2" })
+    await manager.reconcilePresence()
+    expect(stopAgent).toHaveBeenCalledExactlyOnceWith("slugger:a2a")
   })
 
   it("shows a shared sense a peer runs as absent by design, naming the peer, or waiting during a handoff", async () => {
@@ -230,7 +259,7 @@ describe("sense ownership in the daemon", () => {
     let ownership: { owns: boolean; owner: string | null; ownerName?: string; waiting?: boolean } | null = { owns: false, owner: MINI, ownerName: "aris-mac-mini" }
     const manager = new DaemonSenseManager({ agents: ["slugger"], bundlesRoot, presenceOwner: () => ownership })
     const teams = () => manager.listSenseRows().find((row) => row.sense === "teams")!
-    expect(teams()).toMatchObject({ status: "not_attached", detail: "runs on aris-mac-mini (presence roster)" })
+    expect(teams()).toMatchObject({ status: "not_attached", detail: "runs on aris-mac-mini" })
     ownership = { owns: false, owner: LAPTOP, ownerName: "Aris-MacBook-Pro", waiting: true }
     expect(teams()).toMatchObject({ status: "not_attached", detail: "starts here once the previous owner lets go (presence handoff)" })
     ownership = { owns: true, owner: LAPTOP }

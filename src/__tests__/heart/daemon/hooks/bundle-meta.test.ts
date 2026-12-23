@@ -47,6 +47,16 @@ describe("bundleMetaHook", () => {
     expect(updated.runtimeVersion).toBe("0.1.0")
   })
 
+  it("keeps the fields it doesn't own", async () => {
+    const agentRoot = createTempDir("bundle-meta-hook-keep-")
+    const metaPath = path.join(agentRoot, "bundle-meta.json")
+    fs.writeFileSync(metaPath, JSON.stringify({ runtimeVersion: "0.0.1", bundleSchemaVersion: 3, engine: "rust-v2", migrations: { arcV1Import: {} } }))
+
+    await bundleMetaHook({ agentRoot, currentVersion: "0.1.0", previousVersion: "0.0.1" })
+
+    expect(JSON.parse(fs.readFileSync(metaPath, "utf-8"))).toMatchObject({ runtimeVersion: "0.1.0", engine: "rust-v2", migrations: { arcV1Import: {} } })
+  })
+
   it("saves old runtimeVersion as previousRuntimeVersion", async () => {
     const agentRoot = createTempDir("bundle-meta-hook-prev-")
     const metaPath = path.join(agentRoot, "bundle-meta.json")

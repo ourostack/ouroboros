@@ -1,5 +1,6 @@
 import * as fs from "fs"
 import * as path from "path"
+import { isV2Bundle } from "../heart/daemon/v2-daemon"
 import { emitNervesEvent } from "../nerves/runtime"
 
 export interface BundleManifestEntry {
@@ -99,9 +100,7 @@ export function backfillBundleMeta(bundleRoot: string): void {
 
   const metaPath = path.join(bundleRoot, "bundle-meta.json")
   try {
-    if (fs.existsSync(metaPath)) {
-      return
-    }
+    if (fs.existsSync(metaPath) || isV2Bundle(bundleRoot)) return
     const meta = createBundleMeta()
     fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2) + "\n", "utf-8")
     emitNervesEvent({
