@@ -38,7 +38,7 @@ jobs:
           cache: npm
 
       - name: Install Dependencies
-        run: npm ci
+        run: bash scripts/ci-install.sh
 
       - name: Fetch the pinned Desk release
         run: |

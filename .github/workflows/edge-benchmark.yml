@@ -57,7 +57,7 @@ jobs:
           cache: npm
 
       - name: Install Dependencies
-        run: npm ci
+        run: bash scripts/ci-install.sh
 
       - name: Pack
         # prepack builds, so this is one build. The side's folder is inside the artifact, so the bench job finds

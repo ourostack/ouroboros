@@ -51,7 +51,7 @@ jobs:
           cache: npm
 
       - name: Install Dependencies
-        run: npm ci
+        run: bash scripts/ci-install.sh
 
       # A missing change note, a leftover version bump or wrapper drift fails here,
       # before any coverage shard starts.
@@ -135,7 +135,7 @@ jobs:
           cache: npm
 
       - name: Install Dependencies
-        run: npm ci
+        run: bash scripts/ci-install.sh
 
       - name: Run Coverage Shard
         run: node .github/scripts/coverage-gate-sharded.cjs shard --index ${{ matrix.shard }} --count 16 --out .coverage-shard
@@ -171,7 +171,7 @@ jobs:
           cache: npm
 
       - name: Install Dependencies
-        run: npm ci
+        run: bash scripts/ci-install.sh
 
       - name: Lint and changelog gate
         run: node .github/scripts/coverage-gate-sharded.cjs static
@@ -209,7 +209,7 @@ jobs:
           cache: npm
 
       - name: Install Dependencies
-        run: npm ci
+        run: bash scripts/ci-install.sh
 
       - name: Download Coverage Shards
         uses: actions/download-artifact@v8
@@ -256,7 +256,7 @@ jobs:
           cache: npm
 
       - name: Install Dependencies
-        run: npm ci
+        run: bash scripts/ci-install.sh
 
       - name: Run Hermetic Integration Lane
         run: npm run test:integration
@@ -279,7 +279,7 @@ jobs:
           cache: npm
 
       - name: Install Dependencies
-        run: npm ci
+        run: bash scripts/ci-install.sh
 
       - name: Household fake tests
         run: python3 -m unittest discover -s src/eval/fakes -v
@@ -330,7 +330,7 @@ jobs:
           cache: npm
 
       - name: Install Dependencies
-        run: npm ci
+        run: bash scripts/ci-install.sh
 
       - name: Run Local Package E2E Lane
         run: |
@@ -355,7 +355,7 @@ jobs:
           cache: npm
 
       - name: Install Dependencies
-        run: npm ci
+        run: bash scripts/ci-install.sh
 
       - name: Build Packaged Unraid Image
         run: |
@@ -701,7 +701,7 @@ jobs:
 
       - name: Install Dependencies
         if: steps.release-version.outputs.release == 'true'
-        run: npm ci
+        run: bash scripts/ci-install.sh
 
       # Writes the version into package.json, the lockfiles, the wrapper and the Sanctuary
       # deploy files, and the change notes into changelog.json, in this checkout only.
