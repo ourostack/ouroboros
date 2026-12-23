@@ -8876,8 +8876,27 @@ describe("provider CLI command execution", () => {
       await expect(runOuroCli(["auth", "--agent", "Slugger"], deps)).rejects.toThrow("unsupported provider 'openai'")
     })
 
-    it("keeps BlueBubbles on when agent.json says it with a plain true", async () => {
+    it("says ouro-v2 runs iMessage instead of offering BlueBubbles setup", async () => {
       const { bundlesRoot, homeDir } = v2Agent(true)
+      writeMachineIdentity(homeDir, "machine_v2")
+      const before = readAgentConfig(bundlesRoot, "Slugger")
+      const check = `ouro-v2 doctor --bundle ${agentRoot(bundlesRoot, "Slugger")}`
+      const promptSecret = vi.fn(async () => "secret")
+      const deps = makeCliDeps(homeDir, bundlesRoot, { promptSecret })
+
+      const listed = await runOuroCli(["connect", "--agent", "Slugger"], { ...deps, promptInput: undefined })
+      expect(listed).toMatch(/BlueBubbles iMessage.*run by ouro-v2/)
+      expect(listed).toContain(`Run: ${check}`)
+      expect(listed).not.toContain("connect bluebubbles")
+
+      await expect(runOuroCli(["connect", "--agent", "Slugger"], { ...deps, promptInput: async () => "5" })).rejects.toThrow(check)
+      await expect(runOuroCli(["connect", "bluebubbles", "--agent", "Slugger"], { ...deps, promptInput: async () => "" })).rejects.toThrow("Slugger runs on ouro-v2")
+      expect(promptSecret).not.toHaveBeenCalled()
+      expect(readAgentConfig(bundlesRoot, "Slugger")).toEqual(before)
+    })
+
+    it("keeps BlueBubbles on when agent.json says it with a plain true", async () => {
+      const { bundlesRoot, homeDir } = v2Agent(false)
       writeMachineIdentity(homeDir, "machine_v2")
       writeJson(path.join(agentRoot(bundlesRoot, "Slugger"), "agent.json"), { version: 2, outward: lane, inner: lane, senses: { bluebubbles: true } })
       const answers = ["http://127.0.0.1:1234", "", "", "", "", "clawdbot"]
@@ -8894,7 +8913,6 @@ describe("provider CLI command execution", () => {
 
     it.each([
       ["perplexity", []],
-      ["bluebubbles", ["http://127.0.0.1:1234", "", "", "", "", "clawdbot"]],
     ])("connects %s without restarting the v1 daemon other agents use", async (target, answers) => {
       const { bundlesRoot, homeDir, next } = v2Agent(true)
       writeMachineIdentity(homeDir, "machine_v2")
