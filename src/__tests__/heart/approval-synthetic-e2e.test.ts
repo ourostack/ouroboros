@@ -1,7 +1,9 @@
+import { spawn } from "node:child_process"
+
 import { afterEach, describe, expect, it } from "vitest"
 
 import { openApprovalStore } from "../../heart/approval-store"
-import { runSyntheticApprovalScenario, syntheticApprovalProductionSeams } from "../fixtures/synthetic-approval-harness"
+import { runSyntheticApprovalScenario, syntheticApprovalProductionSeams, waitForApprovalWorker } from "../fixtures/synthetic-approval-harness"
 import {
   DOCKER_RESTART,
   countTerminalPairs,
@@ -188,5 +190,23 @@ describe("synthetic approval vertical slice", { timeout: 20_000 }, () => {
     expect(readNdjson<ProviderEntry>(artifacts.providerLogPath).filter((entry) => entry.kind === "continuation")).toHaveLength(0)
     expect(countTerminalPairs(readProviderMessages(artifacts))).toBe(0)
     expect(deliveries).toEqual([expect.objectContaining({ kind: "direct", text: expect.stringContaining("session changed") })])
+  })
+
+  it("reports the pending approval step and reaps a stuck worker on timeout", async ({ onTestFinished }) => {
+    const child = spawn(process.execPath, ["-e", `
+      process.send("loading modules")
+      process.send("runAgent")
+      process.stdin.resume()
+    `], { stdio: ["pipe", "pipe", "pipe", "ipc"] })
+    onTestFinished(() => { child.stdin?.end() })
+    const controller = new AbortController()
+    const timeout = new Error("Test timed out")
+    const result = waitForApprovalWorker(child, "origin", controller.signal)
+    child.on("message", step => { if (step === "runAgent") controller.abort(timeout) })
+
+    await expect(result).rejects.toBe(timeout)
+    expect(timeout.message).toContain(`origin (pid ${child.pid})`)
+    expect(timeout.message).toContain("latest observed phase runAgent")
+    expect(child.signalCode).toBe("SIGKILL")
   })
 })
