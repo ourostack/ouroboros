@@ -34,7 +34,7 @@ import {
   resetAwaitToolDeps,
 } from "../../repertoire/tools-awaiting"
 import { expectedCappedContent, expectedTruncationMarker, expectCappedAgentContent, makeOversizedAgentContent } from "../helpers/content-cap"
-import { claimExternalEvent, commitExternalEventDisposition, externalEventAwaitRecordPath, getExternalEventRoot, prepareButlerExternalEvents, readExternalEventRecord, recordExternalEvent } from "../../heart/external-events/router"
+import { claimExternalEvent, commitExternalEventDisposition, externalEventAwaitRecordPath, getExternalEventRoot, prepareProductExternalEvents, readExternalEventRecord, recordExternalEvent } from "../../heart/external-events/router"
 import { advanceObligation, createObligation, readVerifiedPendingObligations } from "../../arc/obligations"
 import { useButlerProduct } from "../test-helpers/butler-product"
 
@@ -403,7 +403,7 @@ describe("tools-awaiting", () => {
         expect(fs.readFileSync(path.join(agentRoot, "awaiting", "books-recheck.md"), "utf8")).toContain(`filed_from_key: ${first.recordPath}`)
 
         // The release under the other name starts and takes over the folder; the Await still names the old path.
-        expect(prepareButlerExternalEvents(root, [runningAs])).toBe("adopted")
+        expect(prepareProductExternalEvents(root, [runningAs])).toBe("adopted")
         mockGetAgentName.mockReturnValue(runningAs)
         const moved = path.join(root, runningAs, "guard", "books.json")
         expect(externalEventAwaitRecordPath(runningAs, first.recordPath, root)).toBe(moved)
@@ -415,7 +415,7 @@ describe("tools-awaiting", () => {
         expect(result.advancedExternalEvents).toEqual([moved])
         expect(readExternalEventRecord(moved)).toMatchObject({ agent: runningAs, executionState: "queued", generation: 2, disposition: null })
       } finally {
-        prepareButlerExternalEvents("/nonexistent", [])
+        prepareProductExternalEvents("/nonexistent", [])
         if (previousHome === undefined) delete process.env.HOME
         else process.env.HOME = previousHome
       }

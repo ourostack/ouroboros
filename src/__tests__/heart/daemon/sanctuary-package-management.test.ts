@@ -4,6 +4,7 @@ import * as os from "node:os"
 import * as path from "node:path"
 import { registerGlobalLogSink } from "../../../nerves"
 import {
+  createSanctuaryBundlePreparationFailure,
   prepareSanctuaryPackageManagedBundle,
   resolveSanctuaryPackageManagementActivation,
   resolveSanctuaryPackageManagedRoots,
@@ -46,6 +47,21 @@ afterEach(() => {
 })
 
 describe("Sanctuary package-management activation", () => {
+  it("turns the Butler's structured repair actions into plain guidance", () => {
+    const messages = [
+      createSanctuaryBundlePreparationFailure("restart_from_verified_release").message,
+      createSanctuaryBundlePreparationFailure("run_verified_update_recovery").message,
+      createSanctuaryBundlePreparationFailure("roll_back_or_install_verified_release").message,
+    ]
+
+    expect(messages).toEqual([
+      "Ouro Butler's installation needs attention\n  human-required: restart Ouro Butler from its verified release so the installed bundle can finish updating",
+      "Ouro Butler's installation needs attention\n  human-required: resume the reviewed Butler update recovery procedure",
+      "Ouro Butler's installation needs attention\n  human-required: roll back to a verified Ouro Butler release or install that release again",
+    ])
+    expect(messages.join("\n")).not.toMatch(/(?:restart_from|run_verified|roll_back)/u)
+  })
+
   it("rejects relative directory identities", () => {
     expect(inspectSanctuaryDirectoryFromBase("relative", [])).toBeNull()
   })
@@ -113,7 +129,7 @@ describe("Sanctuary package-management activation", () => {
     const { decision } = resolve({ managedAgents, argv })
     expect(decision.kind).toBe("invalid")
     if (decision.kind !== "invalid") throw new Error("expected invalid decision")
-    expect(decision.failure.message).toBe("Sanctuary installation needs attention\n  human-required: roll back to a verified Ouro Butler release or install that release again")
+    expect(decision.failure.message).toBe("Ouro Butler's installation needs attention\n  human-required: roll back to a verified Ouro Butler release or install that release again")
   })
 
   it("does not inspect roots or activate package behavior in development", () => {

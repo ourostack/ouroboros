@@ -207,6 +207,7 @@ export const product: OuroProduct = {
   id: "butler",
   agents: BUTLER_AGENT_NAMES,
   // J2: the packaged starter bundle is checked and migrated into the live bundle before anything starts.
+  hostExternalEventRoot: "/mnt/user/appdata/ouro-butler/runtime/.ouro-cli/daemon/external-events",
   startup: (input) => {
     const decision = resolveSanctuaryPackageManagementActivation({ ...input, argv: [...input.argv] })
     return {

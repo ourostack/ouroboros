@@ -24,7 +24,7 @@ import { buildHabitPrivateWakeCommand } from "../../../heart/daemon/habit-privat
 import { readPrivateTurnLedger } from "../../../heart/private-runtime"
 import { readHabitLastRun } from "../../../heart/habits/habit-runtime-state"
 import { listHabitRunReceipts } from "../../../arc/flight-recorder"
-import { claimExternalEvent, commitExternalEventDisposition, externalEventRecordPath, failExternalEventAttempt, listExternalEventStatus, prepareButlerExternalEvents, readExternalEventRecord, reconcileExternalEvent, recordExternalEvent } from "../../../heart/external-events/router"
+import { claimExternalEvent, commitExternalEventDisposition, externalEventRecordPath, failExternalEventAttempt, listExternalEventStatus, prepareProductExternalEvents, readExternalEventRecord, reconcileExternalEvent, recordExternalEvent } from "../../../heart/external-events/router"
 import { cacheProviderCredentialRecords, createProviderCredentialRecord, resetProviderCredentialCache } from "../../../heart/provider-credentials"
 import { clearProviderReadinessCache, recordProviderLaneReadiness } from "../../../heart/provider-readiness-cache"
 import * as providerBindingResolver from "../../../heart/provider-binding-resolver"
@@ -1538,7 +1538,7 @@ describe("daemon command plane branches", () => {
     const { daemon, processManager } = make(socketPath, bundlesRoot, { privateRuntimePolicyDeps: privateRuntimePolicyDeps(ledgerPath, "allow"), externalEventRoot })
     processManager.listAgentSnapshots.mockReturnValue([registeredSnapshot("butler")])
     try {
-      expect(prepareButlerExternalEvents(externalEventRoot, ["butler"])).toBe("adopted")
+      expect(prepareProductExternalEvents(externalEventRoot, ["butler"])).toBe("adopted")
       await (daemon as any).reconcileExternalEvents()
       expect(processManager.sendToAgent).toHaveBeenCalledWith("butler", expect.objectContaining({ type: "message" }))
       expect(processManager.sendToAgent).not.toHaveBeenCalledWith("sanctuary", expect.anything())
@@ -1552,7 +1552,7 @@ describe("daemon command plane branches", () => {
       expect(submitted).toMatchObject({ ok: true, data: { event: expect.objectContaining({ agent: "butler" }), wake: expect.objectContaining({ message: "woke private runtime for butler" }) } })
       expect(fs.existsSync(path.join(externalEventRoot, "sanctuary"))).toBe(false)
     } finally {
-      prepareButlerExternalEvents(externalEventRoot, [])
+      prepareProductExternalEvents(externalEventRoot, [])
       fs.rmSync(bundlesRoot, { recursive: true, force: true })
       fs.rmSync(externalEventRoot, { recursive: true, force: true })
       fs.rmSync(ledgerPath, { force: true })
@@ -1930,12 +1930,12 @@ describe("daemon command plane branches", () => {
     const { daemon, processManager } = make(socketPath, undefined, { externalEventRoot, privilegedEventSpoolRoot: spoolRoot, privilegedEventScanner: scanner })
     // The process list no longer names the Butler (it has not started yet): the scan still follows the start's Butler.
     processManager.listAgentSnapshots.mockImplementation(() => [{ name: "slugger" }] as never)
-    prepareButlerExternalEvents(externalEventRoot, [butler, "slugger"])
+    prepareProductExternalEvents(externalEventRoot, [butler, "slugger"])
     try {
       await daemon.start()
       expect(scanner).toHaveBeenLastCalledWith({ spoolRoot, eventRoot: externalEventRoot, agent: butler })
     } finally {
-      prepareButlerExternalEvents(externalEventRoot, [])
+      prepareProductExternalEvents(externalEventRoot, [])
       await daemon.stop()
       fs.rmSync(externalEventRoot, { recursive: true, force: true })
       fs.rmSync(spoolRoot, { recursive: true, force: true })

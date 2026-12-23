@@ -1,20 +1,17 @@
 import { emitNervesEvent } from "../../nerves/runtime"
 import { writeDaemonTombstone } from "./daemon-tombstone"
-import { ButlerExternalEventAdoptionError } from "../external-events/router"
+import { ExternalEventAdoptionError } from "../external-events/router"
 import { productAgentAmong, productFor } from "../product/active"
 import type { ProductStartup, ProductStartupInput } from "../product/types"
 
 const REDACTED_BOOTSTRAP_STARTUP_ERROR = "container credential bootstrap rejected; recoverable claim retained for reconciliation"
-const SANCTUARY_BUNDLE_RECOVERY_GUIDANCE = {
-  restart_from_verified_release: "restart Ouro Butler from its verified release so the installed bundle can finish updating",
-  run_verified_update_recovery: "resume the reviewed Butler update recovery procedure",
-  roll_back_or_install_verified_release: "roll back to a verified Ouro Butler release or install that release again",
-} as const
-const REDACTED_SANCTUARY_BUNDLE_PREPARATION_ERROR = `Sanctuary installation needs attention\n  human-required: ${SANCTUARY_BUNDLE_RECOVERY_GUIDANCE.run_verified_update_recovery}`
+/** Shown when a packaged bundle can't be prepared and the product gave no advice of its own. */
+const REDACTED_BUNDLE_PREPARATION_ERROR = "The packaged agent bundle needs attention\n  human-required: roll back to a verified release, or install that release again"
 const REDACTED_DAEMON_PREPARATION_ERROR = "provider runtime preparation failed before startup; run `ouro doctor` for diagnosis"
 export const PUBLIC_DAEMON_STARTUP_FAILURE_REASON = "startupFailurePublic"
 
-class DaemonPreparationFailure extends Error {
+/** A failed start whose message is safe to show the owner as it is. Any other error's message is replaced. */
+export class DaemonPreparationFailure extends Error {
   override readonly name = "DaemonPreparationFailure"
 }
 
@@ -39,10 +36,6 @@ export function createProviderReadinessPreparationFailure(issues: ReadonlyArray<
     lines.push(...issue.actions.map((action) => `  ${action.actor}: ${action.command}`))
   }
   return new DaemonPreparationFailure(lines.join("\n"))
-}
-
-export function createSanctuaryBundlePreparationFailure(action: keyof typeof SANCTUARY_BUNDLE_RECOVERY_GUIDANCE): Error {
-  return new DaemonPreparationFailure(`Sanctuary installation needs attention\n  human-required: ${SANCTUARY_BUNDLE_RECOVERY_GUIDANCE[action]}`)
 }
 
 export interface DaemonBootstrapStartupInput {
@@ -98,16 +91,16 @@ function failFastDaemonStartup(input: {
   input.exit(1)
 }
 
-export function failFastSanctuaryBundlePreparationStartup(input: { failure: unknown; exit: (code: number) => void }): void {
-  const message = input.failure instanceof DaemonPreparationFailure ? input.failure.message : REDACTED_SANCTUARY_BUNDLE_PREPARATION_ERROR
+export function failFastBundlePreparationStartup(input: { failure: unknown; exit: (code: number) => void }): void {
+  const message = input.failure instanceof DaemonPreparationFailure ? input.failure.message : REDACTED_BUNDLE_PREPARATION_ERROR
   failFastDaemonStartup({ exit: input.exit, errorMessage: message, eventMessage: message })
 }
 
-const REDACTED_BUTLER_EXTERNAL_EVENTS_ERROR = "Butler external events need attention\n  agent-runnable: read the daemon.external_events_adoption_failed event, fix the external-events folder it names, then restart the daemon"
+const REDACTED_EXTERNAL_EVENTS_ERROR = "External events need attention\n  agent-runnable: read the daemon.external_events_adoption_failed event, fix the external-events folder it names, then restart the daemon"
 
-/** The running Butler could not take over its other name's external events: stop the start, saying what to fix. */
-export function failFastButlerExternalEventsStartup(input: { failure: unknown; exit: (code: number) => void }): void {
-  const message = input.failure instanceof ButlerExternalEventAdoptionError ? input.failure.message : REDACTED_BUTLER_EXTERNAL_EVENTS_ERROR
+/** The running product's agent could not take over its other name's external events: stop the start, saying what to fix. */
+export function failFastExternalEventsStartup(input: { failure: unknown; exit: (code: number) => void }): void {
+  const message = input.failure instanceof ExternalEventAdoptionError ? input.failure.message : REDACTED_EXTERNAL_EVENTS_ERROR
   failFastDaemonStartup({ exit: input.exit, errorMessage: message, eventMessage: message })
 }
 
@@ -118,7 +111,7 @@ export async function startDaemonAfterContainerCredentialBootstrap(
     const preflight = input.preflight?.()
     if (preflight) await preflight
   } catch (error) {
-    return failDaemonPreparation(input, error, REDACTED_SANCTUARY_BUNDLE_PREPARATION_ERROR)
+    return failDaemonPreparation(input, error, REDACTED_BUNDLE_PREPARATION_ERROR)
   }
   try {
     await input.loadBootstrap()
@@ -131,7 +124,7 @@ export async function startDaemonAfterContainerCredentialBootstrap(
     const preparation = input.prepareManagedBundle?.()
     if (preparation) await preparation
   } catch (error) {
-    return failDaemonPreparation(input, error, REDACTED_SANCTUARY_BUNDLE_PREPARATION_ERROR)
+    return failDaemonPreparation(input, error, REDACTED_BUNDLE_PREPARATION_ERROR)
   }
   try {
     await input.prepareDaemon?.()
@@ -159,6 +152,6 @@ export function productStartupFor(input: ProductStartupInput): ProductStartup | 
     message: "a package-managed bundle has no product to prepare it",
     meta: { managedAgents: [...input.managedAgents], agent },
   })
-  const failure = createSanctuaryBundlePreparationFailure("roll_back_or_install_verified_release")
+  const failure = new DaemonPreparationFailure(REDACTED_BUNDLE_PREPARATION_ERROR)
   return { preflight: () => { throw failure }, prepareManagedBundle: () => { throw failure } }
 }

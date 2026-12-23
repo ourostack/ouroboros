@@ -439,28 +439,28 @@ function isRecord(value: unknown): value is ExternalEventRecord {
     && validGrant
 }
 
-// The Butler this daemon runs, set once at daemon start. Records saved under the Butler's other name are its records.
-let runningButler: string | null = null
+// The product's agent this daemon runs, set once at daemon start. Records saved under its other name are its records.
+let runningProduct: string | null = null
 
 /** Whether this name (an agent, a record's `agent` or an event folder) is one of the product's names. */
 function isProductAgentName(name: unknown): name is string {
   return productFor(name) !== null
 }
 
-/** The agent a record or new event belongs to: a Butler name means the running Butler, or the Butler folder it sits in. */
+/** The agent a record or new event belongs to: either of a product's names means the running agent, or the product folder it sits in. */
 function eventAgent(agent: string, folder?: string): string {
   if (!isProductAgentName(agent)) return agent
-  if (runningButler) return runningButler
+  if (runningProduct) return runningProduct
   return folder !== undefined && isProductAgentName(folder) ? folder : agent
 }
 
-/** The record as the daemon sees it: owned by the running Butler, at the path it was read from. */
-function normaliseButlerRecord(record: ExternalEventRecord, recordPath: string): ExternalEventRecord {
+/** The record as the daemon sees it: owned by the running agent, at the path it was read from. */
+function normaliseProductRecord(record: ExternalEventRecord, recordPath: string): ExternalEventRecord {
   const agent = eventAgent(record.agent, path.basename(path.dirname(path.dirname(recordPath))))
   return agent === record.agent && record.recordPath === recordPath ? record : { ...record, agent, recordPath }
 }
 
-/** The record exactly as saved, after checking it sits where its identity says (or in the other Butler name's folder). */
+/** The record exactly as saved, after checking it sits where its identity says (or in its other name's folder). */
 function readStoredExternalEventRecord(recordPath: string): ExternalEventRecord {
   const parsed: unknown = JSON.parse(fs.readFileSync(recordPath, "utf8"))
   if (!isRecord(parsed)) throw new Error(`External event record is invalid: ${recordPath}`)
@@ -468,7 +468,7 @@ function readStoredExternalEventRecord(recordPath: string): ExternalEventRecord 
   const here = path.resolve(recordPath)
   const expectedPath = path.resolve(externalEventRecordPath(root, parsed))
   if (path.resolve(parsed.recordPath) === here && expectedPath === here) return parsed
-  // A Butler record whose folder was adopted under the Butler's other name: it names the folder it was written in, or this one.
+  // A record whose folder was adopted under the agent's other name: it names the folder it was written in, or this one.
   const folder = path.basename(path.dirname(path.dirname(recordPath)))
   const adopted = isProductAgentName(parsed.agent) && isProductAgentName(folder)
     && path.resolve(externalEventRecordPath(root, { ...parsed, agent: folder })) === here
@@ -478,13 +478,13 @@ function readStoredExternalEventRecord(recordPath: string): ExternalEventRecord 
 }
 
 export function readExternalEventRecord(recordPath: string): ExternalEventRecord {
-  return normaliseButlerRecord(readStoredExternalEventRecord(recordPath), recordPath)
+  return normaliseProductRecord(readStoredExternalEventRecord(recordPath), recordPath)
 }
 
 /**
  * The record an external-event Await names. Its key is the record's absolute path when it was filed; once the running
- * Butler has taken over its other name's event folder, the same record sits under the running name's folder instead.
- * Only a Butler's Await, keyed under a Butler name's folder, is looked up again.
+ * agent has taken over its other name's event folder, the same record sits under the running name's folder instead.
+ * Only the product agent's Await, keyed under one of its names' folders, is looked up again.
  */
 export function externalEventAwaitRecordPath(agentName: string, filedFromKey: string, root = getExternalEventRoot()): string {
   const resolvedRoot = path.resolve(root)
@@ -493,21 +493,19 @@ export function externalEventAwaitRecordPath(agentName: string, filedFromKey: st
   return path.join(resolvedRoot, agentName, ...rest)
 }
 
-export type ButlerExternalEventAdoption = "none" | "adopted" | "merged" | "skipped"
+export type ExternalEventAdoption = "none" | "adopted" | "merged" | "skipped"
 
-/** Why the running Butler could not take over its other name's event folder. The daemon does not start until it is fixed. */
-export class ButlerExternalEventAdoptionError extends Error {
-  override readonly name = "ButlerExternalEventAdoptionError"
+/** Why the running agent could not take over its other name's event folder. The daemon does not start until it is fixed. */
+export class ExternalEventAdoptionError extends Error {
+  override readonly name = "ExternalEventAdoptionError"
 }
 
-/** Where adoption keeps the other name's copy of a record that differs from the running Butler's. It starts with `.`, so no scan reads it as an agent. */
-export const BUTLER_ADOPTION_CONFLICTS_FOLDER = ".adoption-conflicts"
-/** The external-events folder as the Unraid host sees it, for guidance a person or agent follows from outside the container. */
-const BUTLER_HOST_EXTERNAL_EVENT_ROOT = "/mnt/user/appdata/ouro-butler/runtime/.ouro-cli/daemon/external-events"
+/** Where adoption keeps the other name's copy of a record that differs from the running agent's. It starts with `.`, so no scan reads it as an agent. */
+export const ADOPTION_CONFLICTS_FOLDER = ".adoption-conflicts"
 
-/** The running Butler, as the daemon start set it; null outside the daemon, or when it manages no Butler (or both). */
-export function runningButlerAgent(): string | null {
-  return runningButler
+/** The product's agent this daemon runs, as the start set it; null outside the daemon, or when it manages none of its names (or both). */
+export function runningProductAgent(): string | null {
+  return runningProduct
 }
 
 /** The lock folders the event store makes: a record's `<id>.json.lock`, `.capacity.lock`, and `.privileged-replay.lock`. */
@@ -515,7 +513,7 @@ function isEventStoreLock(name: string): boolean {
   return name.endsWith(".json.lock") || name === ".capacity.lock" || name === ".privileged-replay.lock"
 }
 
-interface ButlerEventFolderMerge {
+interface EventFolderMerge {
   moves: Array<{ from: string; to: string }>
   replays: Array<{ from: string; to: string }>
   /** Entries both folders have that differ: the running folder's copy stays, the other's goes to quarantine at `relative`. */
@@ -523,7 +521,7 @@ interface ButlerEventFolderMerge {
 }
 
 /** What merging `from` into `to` would do, worked out before anything moves. */
-function planButlerEventFolderMerge(from: string, to: string, relative = "", plan: ButlerEventFolderMerge = { moves: [], replays: [], conflicts: [] }): ButlerEventFolderMerge {
+function planEventFolderMerge(from: string, to: string, relative = "", plan: EventFolderMerge = { moves: [], replays: [], conflicts: [] }): EventFolderMerge {
   for (const entry of fs.readdirSync(from, { withFileTypes: true })) {
     const source = path.join(from, entry.name)
     const target = path.join(to, entry.name)
@@ -533,7 +531,7 @@ function planButlerEventFolderMerge(from: string, to: string, relative = "", pla
     let targetStat: fs.Stats | null = null
     try { targetStat = fs.lstatSync(target) } catch { targetStat = null }
     if (!targetStat) plan.moves.push({ from: source, to: target })
-    else if (entry.isDirectory() && targetStat.isDirectory()) planButlerEventFolderMerge(source, target, at, plan)
+    else if (entry.isDirectory() && targetStat.isDirectory()) planEventFolderMerge(source, target, at, plan)
     else if (entry.isFile() && targetStat.isFile() && entry.name === PRIVILEGED_REPLAY_STATE_FILE) plan.replays.push({ from: source, to: target })
     // A byte-identical copy is dropped with the folder; anything else both folders have is a conflict.
     else if (!entry.isFile() || !targetStat.isFile() || !fs.readFileSync(source).equals(fs.readFileSync(target))) plan.conflicts.push({ from: source, relative: at })
@@ -555,15 +553,15 @@ function quarantinedNonce(recordPath: string): string | null {
   return typeof nonce === "string" ? nonce : null
 }
 
-interface ButlerEventFolderMergeResult { moved: number; quarantined: number; quarantine: string }
+interface EventFolderMergeResult { moved: number; quarantined: number; quarantine: string }
 
 /**
- * Merge the other name's event folder into the running Butler's. The privileged replay manifests are combined first, so no
+ * Merge the other name's event folder into the running agent's. The privileged replay manifests are combined first, so no
  * accepted envelope is accepted twice. Each record the running folder lacks moves over. A record both have that differs keeps
  * the running folder's copy, and the other's moves to `quarantine`: never deleted, and never a reason not to start.
  */
-function mergeButlerEventFolders(from: string, to: string, quarantine: string, butler: string, now: string): ButlerEventFolderMergeResult {
-  const plan = planButlerEventFolderMerge(from, to)
+function mergeEventFolders(from: string, to: string, quarantine: string, agent: string, now: string): EventFolderMergeResult {
+  const plan = planEventFolderMerge(from, to)
   const privileged = productPrivilegedEventSource()
   const nonces = plan.conflicts.filter((conflict) => privileged !== null && path.dirname(conflict.from) === path.join(from, privileged.source)).map((conflict) => quarantinedNonce(conflict.from)).filter((nonce): nonce is string => nonce !== null)
   for (const replay of plan.replays) {
@@ -576,7 +574,7 @@ function mergeButlerEventFolders(from: string, to: string, quarantine: string, b
     }
     let merged = mergeReplayManifests(running, other)
     for (const nonce of nonces) merged = replayAdd(merged, nonce)
-    atomicWriteJson(replay.to, replayStateFromManifest(merged, now, butler, running.source), "Privileged replay manifest")
+    atomicWriteJson(replay.to, replayStateFromManifest(merged, now, agent, running.source), "Privileged replay manifest")
     // Gone at once, so a start interrupted after this point does not combine (and count) the same manifest again.
     fs.unlinkSync(replay.from)
   }
@@ -601,19 +599,20 @@ function removeMergedEventFolder(dir: string): void {
 }
 
 /**
- * At daemon start, the running Butler takes over the event folder saved under its other name (from before the rename,
+ * At daemon start, the product's agent takes over the event folder saved under its other name (from before the rename,
  * or from the release a rollback left): a same-filesystem rename, or a merge when both folders exist. Records that
  * differ are quarantined, not lost. Only a rename that fails stops the start: records left outside the running
- * Butler's folder can't be settled. A symlinked other folder is left alone, with a warning.
+ * agent's folder can't be settled. A symlinked other folder is left alone, with a warning.
  */
-export function prepareButlerExternalEvents(root: string, managedAgents: readonly string[], now: () => string = () => new Date().toISOString()): ButlerExternalEventAdoption {
-  const butler = productAgentAmong(managedAgents)
-  runningButler = butler
-  if (!butler) return "none"
-  // The product's other name: the Butler has exactly two, the one it runs as and the one from before the rename.
-  const otherName = productFor(butler)!.agents.find((name) => name !== butler)
+export function prepareProductExternalEvents(root: string, managedAgents: readonly string[], now: () => string = () => new Date().toISOString()): ExternalEventAdoption {
+  const agent = productAgentAmong(managedAgents)
+  runningProduct = agent
+  if (!agent) return "none"
+  // The product's other name, from before it was renamed. A product with more former names than one has only its first taken over.
+  const product = productFor(agent)!
+  const otherName = product.agents.find((name) => name !== agent)
   if (otherName === undefined) return "none"
-  const own = path.join(root, butler)
+  const own = path.join(root, agent)
   const other = path.join(root, otherName)
   let otherStat: fs.Stats
   try { otherStat = fs.lstatSync(other) } catch { return "none" }
@@ -622,17 +621,17 @@ export function prepareButlerExternalEvents(root: string, managedAgents: readonl
       level: "warn",
       component: "daemon",
       event: "daemon.external_events_adoption_skipped",
-      message: "left the Butler's other-name external-events entry alone: it is not a plain folder",
-      meta: { butler, from: other, to: own, symlink: otherStat.isSymbolicLink() },
+      message: "left the product's other-name external-events entry alone: it is not a plain folder",
+      meta: { agent, from: other, to: own, symlink: otherStat.isSymbolicLink() },
     })
     return "skipped"
   }
   const merging = fs.existsSync(own)
   const at = now()
-  const quarantine = path.join(root, BUTLER_ADOPTION_CONFLICTS_FOLDER, otherName, at)
-  let result: ButlerEventFolderMergeResult = { moved: 0, quarantined: 0, quarantine }
+  const quarantine = path.join(root, ADOPTION_CONFLICTS_FOLDER, otherName, at)
+  let result: EventFolderMergeResult = { moved: 0, quarantined: 0, quarantine }
   try {
-    if (merging) result = mergeButlerEventFolders(other, own, quarantine, butler, at)
+    if (merging) result = mergeEventFolders(other, own, quarantine, agent, at)
     else fs.renameSync(other, own)
   } catch (error) {
     const reason = error instanceof Error ? error.message : /* v8 ignore next -- fs throws Error objects @preserve */ String(error)
@@ -640,13 +639,13 @@ export function prepareButlerExternalEvents(root: string, managedAgents: readonl
       level: "error",
       component: "daemon",
       event: "daemon.external_events_adoption_failed",
-      message: "could not move the Butler's other-name external events to the running Butler",
-      meta: { butler, from: other, to: own, quarantine, merging, error: reason },
+      message: "could not move the product's other-name external events to the running agent",
+      meta: { agent, from: other, to: own, quarantine, merging, error: reason },
     })
-    throw new ButlerExternalEventAdoptionError([
-      `Butler external events need attention: ${merging ? "merging" : "moving"} ${other} into ${own} failed: ${reason}`,
+    throw new ExternalEventAdoptionError([
+      `External events need attention: ${merging ? "merging" : "moving"} ${other} into ${own} failed: ${reason}`,
       `  agent-runnable: move what is left in ${other} into ${own}, putting any record ${own} already has into ${quarantine} instead, then restart the daemon`,
-      `  on the Unraid host these are ${BUTLER_HOST_EXTERNAL_EVENT_ROOT}/${otherName}, ${BUTLER_HOST_EXTERNAL_EVENT_ROOT}/${butler} and ${BUTLER_HOST_EXTERNAL_EVENT_ROOT}/${path.relative(root, quarantine)}`,
+      ...(product.hostExternalEventRoot ? [`  on the host these are ${[otherName, agent, path.relative(root, quarantine)].map((entry) => `${product.hostExternalEventRoot}/${entry}`).join(", ")}`] : []),
     ].join("\n"))
   }
   if (result.quarantined > 0) {
@@ -654,15 +653,15 @@ export function prepareButlerExternalEvents(root: string, managedAgents: readonl
       level: "warn",
       component: "daemon",
       event: "daemon.external_events_adoption_quarantined",
-      message: "kept the running Butler's copy of records both event folders had, and quarantined the other name's copy",
-      meta: { butler, from: other, to: own, quarantined: result.quarantined, quarantine },
+      message: "kept the running agent's copy of records both event folders had, and quarantined the other name's copy",
+      meta: { agent, from: other, to: own, quarantined: result.quarantined, quarantine },
     })
   }
   emitNervesEvent({
     component: "daemon",
     event: "daemon.external_events_adopted",
-    message: merging ? "merged the Butler's other-name external-event folder into the running Butler's" : "moved the Butler's other-name external-event folder to the running Butler",
-    meta: { butler, from: other, to: own, merging, moved: merging ? result.moved : null, quarantined: result.quarantined },
+    message: merging ? "merged the product's other-name external-event folder into the running agent's" : "moved the product's other-name external-event folder to the running agent",
+    meta: { agent, from: other, to: own, merging, moved: merging ? result.moved : null, quarantined: result.quarantined },
   })
   return merging ? "merged" : "adopted"
 }
@@ -762,7 +761,7 @@ function parseRepairManifest(manifestPath: string): ExternalEventRepairManifest 
   return value as ExternalEventRepairManifest
 }
 
-/** The folder a reviewed repair's record is in: its own agent's, or the other Butler name's once the daemon adopted it. */
+/** The folder a reviewed repair's record is in: its own agent's, or its other name's once the daemon adopted it. */
 function repairFolderAgent(root: string, entry: ExternalEventRepairEntry): string {
   if (!isProductAgentName(entry.agent)) return entry.agent
   const names = [entry.agent, ...productFor(entry.agent)!.agents.filter((name) => name !== entry.agent)]
@@ -1070,7 +1069,7 @@ function readExisting(recordPath: string): { record: ExternalEventRecord | null;
   if (!fs.existsSync(recordPath)) return { record: null, corruptDuplicateCount: 0 }
   try {
     const parsed: unknown = JSON.parse(fs.readFileSync(recordPath, "utf8"))
-    if (isRecord(parsed)) return { record: normaliseButlerRecord(parsed, recordPath), corruptDuplicateCount: 0 }
+    if (isRecord(parsed)) return { record: normaliseProductRecord(parsed, recordPath), corruptDuplicateCount: 0 }
     const duplicateCount = parsed && typeof parsed === "object" && !Array.isArray(parsed) && typeof (parsed as { duplicateCount?: unknown }).duplicateCount === "number"
       ? Number((parsed as { duplicateCount: number }).duplicateCount) + 1
       : 1
@@ -1133,7 +1132,7 @@ function exhaustedRecoverySlot(record: { agent: string; source: string; eventId:
 
 function recordExternalEventInternal(given: ExternalEventInput, options: RecordExternalEventOptions = {}): ExternalEventRecord {
   validateExternalEventInput(given)
-  // An event naming the Butler's other name is the running Butler's, filed in its folder.
+  // An event naming the agent's other name is the running agent's, filed in its folder.
   const input = { ...given, agent: eventAgent(given.agent) }
   const now = options.now?.() ?? new Date().toISOString()
   const root = options.root ?? getExternalEventRoot()
@@ -1550,7 +1549,7 @@ export function scanPrivilegedEventSpool(options: { spoolRoot: string; eventRoot
         }
         const transition: ExternalEventTransition = !protective && envelope.transitionId.startsWith("recovered:") ? "recovered" : "opened"
         const quietInitialReceipt = transition === "recovered" && !fs.existsSync(externalEventRecordPath(eventRoot, { agent, source: envelope.source, eventId: envelope.incidentKey }))
-        // The host's emitter may still name the Butler by its other name; the event is filed under the Butler this daemon runs.
+        // The host's emitter may still use the agent's other name; the event is filed under the one this daemon runs.
         recordExternalEventInternal({
           agent,
           source: envelope.source,
