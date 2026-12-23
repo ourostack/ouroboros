@@ -1,0 +1,1 @@
+The `read_chat` docs now say plainly that `read_chat` is the only way to reach the Messages reader. The program behind it can also send and delete messages as you, so no other tool or shell should talk to its socket.
