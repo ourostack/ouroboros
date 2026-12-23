@@ -15,7 +15,7 @@ Ouro Butler is an agent that lives on your Unraid server and looks after it with
 Open the Unraid web terminal (the `>_` icon at the top right), then download the installer, read it if you like, and run it:
 
 ```bash
-curl -fsSLo /tmp/ouro-butler-install.sh https://github.com/ourostack/ouroboros/releases/latest/download/install.sh
+curl -fsSLo /tmp/ouro-butler-install.sh https://ouroboros.bot/butler/install.sh
 less /tmp/ouro-butler-install.sh   # optional: read it first
 bash /tmp/ouro-butler-install.sh
 ```

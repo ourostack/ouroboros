@@ -2,7 +2,7 @@
 # Ouro Butler installer for Unraid 7.2 or newer.
 #
 # Run it as root in the Unraid web terminal. Download it and read it first if you like:
-#   curl -fsSLo /tmp/ouro-butler-install.sh https://github.com/ourostack/ouroboros/releases/latest/download/install.sh
+#   curl -fsSLo /tmp/ouro-butler-install.sh https://ouroboros.bot/butler/install.sh
 #   bash /tmp/ouro-butler-install.sh
 #
 # What it does, in order (each step says what it is doing as it goes):
