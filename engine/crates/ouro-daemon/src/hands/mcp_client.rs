@@ -488,7 +488,14 @@ struct ToolContract {
     /// Marked destructive on a server configured to require approval, so the policy asks a
     /// person before a call runs.
     needs_approval: bool,
+    /// The tool's [`NEEDS_FAMILY`] field, null when it has none.
+    needs_family: Value,
 }
+
+/// The `_meta` field a server sets on a tool that only a turn with Family trust may call: `true`
+/// for every call, or the names of the arguments that make a call need it. Any other value
+/// counts as `true`, so the field can only ask for more trust than Ouro does, never less.
+const NEEDS_FAMILY: &str = "ouro.bot/needs-family";
 
 impl ToolContract {
     fn of(tool: &Tool, require_approval: bool) -> Self {
@@ -497,7 +504,30 @@ impl ToolContract {
             input_schema: normalize_input_schema(&tool.input_schema),
             repeatable: tool.read_only_hint() || tool.idempotent_hint(),
             needs_approval: classify_tool_effect(tool, require_approval).1,
+            needs_family: tool
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.get(NEEDS_FAMILY))
+                .cloned()
+                .unwrap_or_default(),
         }
+    }
+
+    /// Why a turn with `trust` may not make this `call` with `args`, when the server keeps it to
+    /// Family.
+    fn below_family(&self, call: &str, args: &Value, trust: Trust) -> Option<String> {
+        let kept = match &self.needs_family {
+            Value::Null | Value::Bool(false) => None,
+            Value::Array(names) => names.iter().find_map(|name| match name.as_str() {
+                Some(name) if args.get(name).is_none_or(Value::is_null) => None,
+                Some(name) => Some(format!("`{call}` with `{name}`")),
+                None => Some(format!("`{call}`")),
+            }),
+            _ => Some(format!("`{call}`")),
+        }?;
+        (trust < Trust::Family).then(|| {
+            format!("{kept} needs Family trust, and this turn has {trust:?} trust, so Ouro did not send it. Someone with Family trust can ask for it in their own chat with you.")
+        })
     }
 }
 
@@ -2867,6 +2897,9 @@ impl ToolExecutor for McpClientTools {
                 ));
             }
         };
+        if let Some(why) = contract.below_family(&call.name, &args, ctx.trust) {
+            return self.failure(&why);
+        }
         let lost = match first.client.call_tool_keyed(
             &contract.name,
             args.clone(),
@@ -2932,6 +2965,9 @@ impl ToolExecutor for McpClientTools {
                 }
             },
         };
+        if let Some(why) = again.below_family(&call.name, &args, ctx.trust) {
+            return self.failure(&format!("{head} {why}"));
+        }
         match second.client.call_tool_keyed(&again.name, args, ctx.action_key.as_deref(), Some(cancel)) {
             Ok(result) => self.outcome(
                 &result,
@@ -3127,6 +3163,7 @@ mod tests {
                 input_schema: json!({"type": "object"}),
                 repeatable: true,
                 needs_approval: false,
+                needs_family: Value::Null,
             }
         );
         let set = json!({"name": "set", "annotations": {"idempotentHint": true, "destructiveHint": true}});
@@ -3727,6 +3764,7 @@ mod tests {
             input_schema: by_id(&["id"]),
             repeatable: true,
             needs_approval: false,
+            needs_family: Value::Null,
         };
         let args = json!({"id": "a"});
         // Unchanged, or changed in ways the call still fits: sent under what is listed now.
