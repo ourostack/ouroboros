@@ -37,4 +37,13 @@ describe("CI's dependency install", () => {
     const plain = fs.readdirSync(dir).filter((file) => /^\s*(run: )?npm ci\s*$/m.test(fs.readFileSync(path.join(dir, file), "utf8")))
     expect(plain).toEqual([])
   })
+
+  it("comes from the commit under test in a job that checks out an older one, which may not have the script", () => {
+    const dir = path.join(root, ".github/workflows")
+    const jobs = fs.readdirSync(dir).flatMap((file) => fs.readFileSync(path.join(dir, file), "utf8").split(/^(?= {2}[\w-]+:$)/m))
+    const older = jobs.filter((job) => /git checkout --detach/.test(job) && job.includes("ci-install.sh"))
+    expect(older).toHaveLength(1)
+    expect(older[0]).toContain('git show "$GITHUB_SHA:scripts/ci-install.sh"')
+    expect(older[0]).not.toContain("bash scripts/ci-install.sh")
+  })
 })

@@ -56,8 +56,11 @@ jobs:
           node-version: 22
           cache: npm
 
+      # The install script comes from the commit under test: the base is an older commit, which may not have it.
       - name: Install Dependencies
-        run: bash scripts/ci-install.sh
+        run: |
+          git show "$GITHUB_SHA:scripts/ci-install.sh" > "$RUNNER_TEMP/ci-install.sh"
+          bash "$RUNNER_TEMP/ci-install.sh"
 
       - name: Pack
         # prepack builds, so this is one build. The side's folder is inside the artifact, so the bench job finds
