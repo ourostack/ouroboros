@@ -69,7 +69,10 @@ function usageLinesFor(name: string): string[] {
 function shapeOf(declaration: CliCommandDeclaration): CommandShape {
   const flags = new Map<string, boolean>();
   let positionals = 0;
+  // An ouro-v2 command passes on only its own flags, so `approvals` doesn't take those of `approvals decide`.
+  const longer = declaration.v2 ? CLI_COMMANDS.filter(({ name }) => name.startsWith(`${declaration.name} `)) : [];
   for (const line of usageLinesFor(declaration.name)) {
+    if (longer.some(({ name }) => line.startsWith(`  ouro ${name} `))) continue;
     for (const match of line.matchAll(/(?<![\w-])(--[a-z][\w-]*)( <[^>]+>)?/g)) flags.set(match[1]!, Boolean(match[2]));
     const bare = line.replace(/\[[^\]]*\]/g, " ").replace(/(?<![\w-])--[a-z][\w-]*( <[^>]+>)?/g, " ");
     const after = bare.split(/\s+/).filter((token) => token.startsWith("<") && !token.includes("|"));
@@ -156,7 +159,11 @@ function refuseUnknownV2Flag(name: string, rest: string[], flags: Map<string, bo
   const known = [...new Set(["--agent", "--bundle", "--json", "--help", ...flags.keys()])];
   for (const token of rest) {
     const flag = token.split("=")[0]!;
-    if (flag.startsWith("--") && !known.includes(flag)) return refuseFlag(name, flag, known);
+    if (!flag.startsWith("--") || known.includes(flag)) continue;
+    const longer = SHAPES.find((shape) => shape.declaration.name.startsWith(`${name} `) && shape.flags.has(flag));
+    return longer
+      ? refuse(name, "unknown-flag", `Unknown flag ${flag} for "ouro ${name}". Fix: run \`ouro ${longer.declaration.name}\`, which takes it.`)
+      : refuseFlag(name, flag, known);
   }
   return null;
 }
@@ -168,8 +175,11 @@ export function gateCommandArgs(args: string[]): GateResult {
   const { shape, rest } = match;
   const { declaration, flags } = shape;
   const name = declaration.name;
-  if (declaration.v2) return refuseUnknownV2Flag(name, rest, flags) ?? { kind: "pass", args };
   const others = declaration.effect === "others";
+  if (declaration.v2) {
+    const refused = refuseUnknownV2Flag(name, rest, flags);
+    if (refused || !others) return refused ?? { kind: "pass", args };
+  }
   const known = [...new Set([...PARSER_FLAGS, ...GLOBAL_FLAGS, ...flags.keys()])];
 
   if (others && rest.includes("--help")) {
@@ -186,15 +196,14 @@ export function gateCommandArgs(args: string[]): GateResult {
     return { kind: "help", text };
   }
 
-  for (let index = 0; index < rest.length; index++) {
-    const token = rest[index]!;
+  for (const token of declaration.v2 ? [] : rest) {
     if (!token.startsWith("--")) continue;
     if (known.includes(token)) continue;
     return refuseFlag(name, token, known);
   }
 
   if (others) {
-    const valued = new Set([...GLOBAL_VALUE_FLAGS, ...[...flags].filter(([, takes]) => takes).map(([flag]) => flag)]);
+    const valued = new Set([...GLOBAL_VALUE_FLAGS, "--bundle", ...[...flags].filter(([, takes]) => takes).map(([flag]) => flag)]);
     let extra = 0;
     for (let index = 0; index < rest.length; index++) {
       const token = rest[index]!;

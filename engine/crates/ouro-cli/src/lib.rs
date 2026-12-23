@@ -4944,6 +4944,56 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
+    fn every_command_the_engine_suggests_exists() {
+        fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    sources(&path, out);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(crates).unwrap() {
+            let src = entry.unwrap().path().join("src");
+            if src.is_dir() {
+                sources(&src, &mut files);
+            }
+        }
+        let mut found = 0;
+        for file in files {
+            let text = std::fs::read_to_string(&file).unwrap();
+            for suggestion in text.split("`ouro-v2 ").skip(1) {
+                let words: Vec<&str> = suggestion
+                    .split('`')
+                    .next()
+                    .unwrap()
+                    .split_whitespace()
+                    .take(2)
+                    .collect();
+                // A flag of the program itself, or a name filled in at run time.
+                if words
+                    .first()
+                    .is_none_or(|word| !word.starts_with(|c: char| c.is_ascii_lowercase()))
+                {
+                    continue;
+                }
+                found += 1;
+                assert!(
+                    lookup(&words).is_some(),
+                    "{} suggests `ouro-v2 {}`, which doesn't exist",
+                    file.display(),
+                    words.join(" ")
+                );
+            }
+        }
+        assert!(found > 0, "no suggestions found, so this checks nothing");
+    }
+
+    #[test]
     fn update_follow_up_keeps_the_selected_repo_and_install_directory() {
         for dir in ["/opt/shared bin", r"C:\Program Files\Ouro"] {
             let args = [

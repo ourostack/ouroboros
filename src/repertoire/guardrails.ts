@@ -493,6 +493,18 @@ export const OURO_CLI_TRUST_MANIFEST: Record<string, TrustLevel> = {
   "bundle inspect": "friend",
   "backup list": "friend",
   "backup verify": "friend",
+  backup: "friend",
+  restart: "friend",
+  cancel: "friend",
+  models: "friend",
+  senses: "friend",
+  approvals: "friend",
+  "approvals decide": "family",
+  "run-turn": "friend",
+  "friction add": "friend",
+  "db compact": "friend",
+  "migrate-arc": "friend",
+  "connect-messages": "friend",
 }
 
 // --- trust level comparison ---

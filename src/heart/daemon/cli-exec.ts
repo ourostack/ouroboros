@@ -1085,11 +1085,20 @@ function v2Missing(why: string, effect: string, run: string): Error {
   return Object.assign(new Error(message), { code: "v2-missing" })
 }
 
+/** What does the same job for an agent on v1, by the ouro-v2 command's name. */
+const V1_INSTEAD: Readonly<Record<string, string>> = {
+  "sessions": "session list",
+  "models": "config models",
+  "run-turn": "msg",
+  "friction add": "desk friction add",
+}
+
 /** Runs a command ouro-v2 does, on the agent named or picked, and leaves the output and exit code to ouro-v2. */
-async function handToV2(command: Extract<OuroCliCommand, { kind: "v2.run" }>, deps: OuroCliDeps): Promise<string> {
+async function handToV2(command: Extract<OuroCliCommand, { kind: "v2.run" | "v2.read" }>, deps: OuroCliDeps): Promise<string> {
   const { name } = command
   const namesBundle = command.args.some((word) => word === "--bundle" || word.startsWith("--bundle="))
-  const agent = namesBundle ? undefined : await agentForV2Command(command, deps)
+  const forMachine = CLI_COMMANDS.find((declared) => declared.name === name)?.v2 === "machine"
+  const agent = namesBundle || forMachine ? undefined : await agentForV2Command(command, deps)
   const args = agent ? [...command.args, "--bundle", agentBundleRoot(agent, deps)] : command.args
   /* v8 ignore next -- production default: tests stand in for ouro-v2 @preserve */
   const exitCode = await (deps.runV2Command ?? runV2Command)(name, args)
@@ -1102,7 +1111,7 @@ async function handToV2(command: Extract<OuroCliCommand, { kind: "v2.run" }>, de
   return ""
 }
 
-async function agentForV2Command({ name, args, agent: named }: Extract<OuroCliCommand, { kind: "v2.run" }>, deps: OuroCliDeps): Promise<string | undefined> {
+async function agentForV2Command({ name, args, agent: named }: Extract<OuroCliCommand, { kind: "v2.run" | "v2.read" }>, deps: OuroCliDeps): Promise<string | undefined> {
   const onV2 = (await listCliAgents(deps)).filter((agent) => runsOnV2(agent, deps))
   const choices = onV2.length > 0 ? `Agents here that run on ouro-v2: ${onV2.join(", ")}.` : "No agent here runs on ouro-v2."
   let agent = named
@@ -1111,7 +1120,7 @@ async function agentForV2Command({ name, args, agent: named }: Extract<OuroCliCo
     const file = CLI_COMMANDS.find((declared) => declared.name === name)?.v2 === "agent-unless-file"
       && args.slice(name.split(" ").length).some((word) => !word.startsWith("-") && (word.includes("/") || fs.existsSync(word)))
     if (file) return onV2.length === 1 ? onV2[0] : undefined
-    const onV1 = name === "sessions" ? " For an agent on v1, run: ouro session list --agent <name>" : ""
+    const onV1 = V1_INSTEAD[name] ? ` For an agent on v1, run: ouro ${V1_INSTEAD[name]} --agent <name>` : ""
     if (onV2.length === 0) throw Object.assign(new Error(`\`ouro ${name}\` works for agents that run on ouro-v2. ${choices}${onV1}`), { code: "no-agent" })
     const picked = await resolveMissingAgentName(deps, "throw", onV2)
     if (!picked.ok) throw Object.assign(new Error(picked.message), { code: picked.code })
@@ -1119,7 +1128,7 @@ async function agentForV2Command({ name, args, agent: named }: Extract<OuroCliCo
   }
   if (runsOnV2(agent, deps)) return agent
   if (!fs.existsSync(agentBundleRoot(agent, deps))) throw Object.assign(new Error(`There is no agent named ${agent} here. ${choices}`), { code: "no-agent" })
-  const instead = name === "sessions" ? ` For ${agent}, run: ouro session list --agent ${shellArg(agent)}` : ""
+  const instead = V1_INSTEAD[name] ? ` For ${agent}, run: ouro ${V1_INSTEAD[name]} --agent ${shellArg(agent)}` : ""
   throw Object.assign(new Error(`\`ouro ${name}\` works for agents that run on ouro-v2, and ${agent} runs on v1. ${choices}${instead}`), { code: "needs-v2" })
 }
 
@@ -2244,7 +2253,7 @@ async function installPortableGitForCli(deps: OuroCliDeps, force: boolean): Prom
 // ── toDaemonCommand ──
 
 function toDaemonCommand(command: Exclude<OuroCliCommand, import("../shepherd/operations").ShepherdOperation | { kind: "shepherd.chat" }
- | { kind: "daemon.up" } | { kind: "daemon.dev" } | { kind: "daemon.logs.prune" } | { kind: "hatch.start" } | AuthCliCommand | AuthVerifyCliCommand | AuthSwitchCliCommand | ProviderCliCommand | RepairCliCommand | VaultCliCommand | DnsCliCommand | FriendCliCommand | A2ACliCommand | GatewayServeCliCommand | A2AClientCliCommand | WhoamiCliCommand | VoiceCliCommand | SessionCliCommand | ThoughtsCliCommand | ChangelogCliCommand | ConfigModelCliCommand | ConfigModelsCliCommand | RollbackCliCommand | VersionsCliCommand | SelfUpdateCliCommand | AttentionCliCommand | PrivateDecisionsCliCommand | PrivateStatusCliCommand | WorkCardCliCommand | WorkGauntletCliCommand | WorkSentinelCliCommand | NervesReviewCliCommand | McpServeCliCommand | AcpServeCliCommand | McpCanaryCliCommand | McpDoctorCliCommand | SetupCliCommand | HookCliCommand | HabitLocalCliCommand | DeskCliCommand | DeskAdminCliCommand | MigrateToDeskCliCommand | DoctorCliCommand | RsvpCliCommand | CloneCliCommand | SyncCliCommand | HelpCliCommand | { kind: "bluebubbles.replay" } | { kind: "bluebubbles.context-smoke" } | { kind: "bluebubbles.host" } | { kind: "bluebubbles.host.collect" } | { kind: "connect" } | { kind: "account.ensure" } | { kind: "mail.backfill-indexes" } | { kind: "mail.sync-cache" } | { kind: "mail.sweep-orphans" } | { kind: "plugin.install" } | { kind: "plugin.list" } | { kind: "plugin.remove" } | { kind: "agent.move" } | { kind: "presence.join" } | { kind: "presence.handoff" } | { kind: "presence.status" } | { kind: "presence.failover" } | { kind: "presence.location" } | { kind: "sanctuary.git-exclude" } | { kind: "service.install" } | { kind: "service.uninstall" } | { kind: "self-update.enable" } | { kind: "self-update.disable" } | { kind: "self-update.status" } | { kind: "git.install" } | { kind: "git.status" } | { kind: "v2.run" } | { kind: "mailbox.action" } | { kind: "mailbox.handle.set" }>): DaemonCommand {
+ | { kind: "daemon.up" } | { kind: "daemon.dev" } | { kind: "daemon.logs.prune" } | { kind: "hatch.start" } | AuthCliCommand | AuthVerifyCliCommand | AuthSwitchCliCommand | ProviderCliCommand | RepairCliCommand | VaultCliCommand | DnsCliCommand | FriendCliCommand | A2ACliCommand | GatewayServeCliCommand | A2AClientCliCommand | WhoamiCliCommand | VoiceCliCommand | SessionCliCommand | ThoughtsCliCommand | ChangelogCliCommand | ConfigModelCliCommand | ConfigModelsCliCommand | RollbackCliCommand | VersionsCliCommand | SelfUpdateCliCommand | AttentionCliCommand | PrivateDecisionsCliCommand | PrivateStatusCliCommand | WorkCardCliCommand | WorkGauntletCliCommand | WorkSentinelCliCommand | NervesReviewCliCommand | McpServeCliCommand | AcpServeCliCommand | McpCanaryCliCommand | McpDoctorCliCommand | SetupCliCommand | HookCliCommand | HabitLocalCliCommand | DeskCliCommand | DeskAdminCliCommand | MigrateToDeskCliCommand | DoctorCliCommand | RsvpCliCommand | CloneCliCommand | SyncCliCommand | HelpCliCommand | { kind: "bluebubbles.replay" } | { kind: "bluebubbles.context-smoke" } | { kind: "bluebubbles.host" } | { kind: "bluebubbles.host.collect" } | { kind: "connect" } | { kind: "account.ensure" } | { kind: "mail.backfill-indexes" } | { kind: "mail.sync-cache" } | { kind: "mail.sweep-orphans" } | { kind: "plugin.install" } | { kind: "plugin.list" } | { kind: "plugin.remove" } | { kind: "agent.move" } | { kind: "presence.join" } | { kind: "presence.handoff" } | { kind: "presence.status" } | { kind: "presence.failover" } | { kind: "presence.location" } | { kind: "sanctuary.git-exclude" } | { kind: "service.install" } | { kind: "service.uninstall" } | { kind: "self-update.enable" } | { kind: "self-update.disable" } | { kind: "self-update.status" } | { kind: "git.install" } | { kind: "git.status" } | { kind: "v2.run" | "v2.read" } | { kind: "mailbox.action" } | { kind: "mailbox.handle.set" }>): DaemonCommand {
   if (command.kind === "habit.probe") {
     return {
       kind: "habit.probe",
@@ -7946,7 +7955,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
   }
   let command: ResolvedOuroCliCommand = resolvedCommand.command
 
-  if (command.kind === "v2.run") return handToV2(command, deps)
+  if (command.kind === "v2.run" || command.kind === "v2.read") return handToV2(command, deps)
 
   if (command.kind === "hook") {
     await refreshHookSentinel(command, deps)

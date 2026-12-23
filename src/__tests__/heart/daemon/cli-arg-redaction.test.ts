@@ -16,4 +16,11 @@ describe("redactCliArgs", () => {
     expect(redactCliArgs(["--agent", "slugger", "memory", "search", "my", "diagnosis"]))
       .toEqual(["--agent", "slugger", "memory", "search", "[redacted]", "[redacted]"])
   })
+
+  it("keeps what an agent is told, or told it got stuck on, out of the log", () => {
+    expect(redactCliArgs(["run-turn", "--message", "my diagnosis", "--session", "s"]))
+      .toEqual(["run-turn", "--message", "[redacted]", "--session", "s"])
+    expect(redactCliArgs(["friction", "add", "--severity", "low", "my", "diagnosis"]))
+      .toEqual(["friction", "add", "[redacted]", "[redacted]", "[redacted]", "[redacted]"])
+  })
 })

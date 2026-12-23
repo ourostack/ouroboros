@@ -62,9 +62,10 @@ export interface CliCommandDeclaration {
   example?: string;
   /**
    * ouro-v2 does this command: ouro adds the agent's --bundle and passes everything else through. "agent" needs an
-   * agent, asking when several could be meant; "agent-unless-file" uses the only ouro-v2 agent and otherwise adds nothing.
+   * agent, asking when several could be meant; "agent-unless-file" uses the only ouro-v2 agent and otherwise adds nothing;
+   * "machine" is about the whole computer and adds nothing.
    */
-  v2?: "agent" | "agent-unless-file";
+  v2?: "agent" | "agent-unless-file" | "machine";
   ax?: CliDoorCard;
 }
 

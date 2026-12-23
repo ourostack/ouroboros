@@ -188,7 +188,7 @@ fn verdict(
         return red(
             "paused, so messages wait unanswered".into(),
             codes::SENSE_PAUSED,
-            "run `ouro-v2 resume` when the pause should end".into(),
+            "run `ouro-v2 senses --resume` when the pause should end".into(),
             RepairActor::HumanChoice,
         );
     }
@@ -210,7 +210,7 @@ fn verdict(
             .unwrap_or_else(|| format!("sense-{id} reports {status} and gives no reason"));
         let fix = if status == "needs_config" {
             format!(
-                "finish setting up sense-{id} (`ouro-v2 connect` names what it needs), then run {restart}"
+                "set what that names in sense-{id}'s launchd job (`sense-{id} --help` lists its options), then run {restart}"
             )
         } else {
             format!("fix what sense-{id} names, then check again; its log has the details")
@@ -784,7 +784,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .fix
-                .contains("ouro-v2 connect")
+                .contains("`sense-a2a --help`")
         );
         assert_eq!(
             by("voice").problem.as_ref().unwrap().code,

@@ -778,7 +778,7 @@ pub fn lane_probe_diagnostics(probes: &[LaneProbe]) -> Vec<Diagnostic> {
                 "lane_model_unanswered",
                 format!("{which} didn't answer a one-line request: {why}"),
                 format!(
-                    "check the `{provider}` credential (`ouro-v2 provider refresh`) and the provider's status; if the model is gone, pick another with `ouro-v2 models --use <model> --lane <lane> --provider {provider}`"
+                    "check that the `{provider}` credential is there (`ouro-v2 auth --provider {provider} --check`) and the provider's status; if the model is gone, pick another with `ouro-v2 models --use <model> --lane <lane> --provider {provider}`"
                 ),
             )
         };
