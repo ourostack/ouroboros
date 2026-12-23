@@ -758,7 +758,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "sessions",
         aliases: &[],
-        summary: "List saved sessions with message counts and when each changed, or show one's recent messages, redacted",
+        summary: "List saved sessions with message counts and when each changed, or show one's recent messages or one whole message, redacted",
         effect: AxEffect::Private,
         read_only: true,
         protocol: false,
@@ -771,6 +771,11 @@ const COMMANDS: &[Command] = &[
                 "Show this session's most recent messages instead of the list",
             )
             .shown_as("session-id"),
+            Flag::str_opt(
+                "message",
+                "Print only this message's text, whole and as it was sent, to pipe or pass on",
+            )
+            .shown_as("message-id"),
             Flag::number(
                 "limit",
                 1,
@@ -783,6 +788,9 @@ const COMMANDS: &[Command] = &[
             "bundle_unreadable",
             "session_not_found",
             "history_unreadable",
+            "message_not_found",
+            "message_ambiguous",
+            "arc_store_error",
         ],
         example: "ouro-v2 sessions --limit 5 --json",
     },
@@ -1807,6 +1815,11 @@ enum ExecResult {
         json: Value,
     },
     Outcome {
+        outcome: Box<OutcomeBuilder>,
+        text: String,
+    },
+    /// Text for a pipe: no newline is added, and what keeps it from being exact goes to stderr.
+    Exact {
         outcome: Box<OutcomeBuilder>,
         text: String,
     },
@@ -4862,7 +4875,17 @@ pub fn run_with(args: &[String], stdin: &mut dyn Read, stdout: Stdout) -> Output
             stderr: String::new(),
             exit: EXIT_DONE,
         },
-        Ok(ExecResult::Outcome { outcome, text }) => render_outcome(&outcome, text, parsed.json),
+        Ok(ExecResult::Exact { outcome, text }) if !parsed.json => Output {
+            stdout: text,
+            stderr: match outcome.postcondition.holds {
+                Some(true) => String::new(),
+                _ => format!("{TOOL_NAME}: {}\n", outcome.postcondition.how),
+            },
+            exit: outcome.exit_code(),
+        },
+        Ok(ExecResult::Outcome { outcome, text } | ExecResult::Exact { outcome, text }) => {
+            render_outcome(&outcome, text, parsed.json)
+        }
         Err(u) => usage_output(u, parsed.json),
     };
     record_cli_use(&parsed, out.exit);

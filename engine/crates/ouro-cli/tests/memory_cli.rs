@@ -2,10 +2,11 @@
 //! bundles: what each prints as text and as `outcome/1` JSON, how each refuses, and that a secret
 //! in a memory, a promise, a conversation or a typed word never reaches the output.
 
-use ouro_arc::{ArcStore, MEMORY_KINDS, bundle_db_path};
+use ouro_arc::{ArcStore, InboundEvent, MEMORY_KINDS, bundle_db_path};
 use ouro_cli::ax::validate_outcome;
 use ouro_cli::{EXIT_DONE, EXIT_ERROR, EXIT_USAGE, Output, run};
-use ouro_core::Message;
+use ouro_core::{ContentBlock, Message};
+use ouro_mind::prompt::attach_turn_context;
 use serde_json::{Value, json};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -257,7 +258,7 @@ fn help_lists_the_three_commands_with_their_words_flags_and_ranges() {
     let sessions = command("sessions");
     assert_eq!(
         sessions["usage"],
-        "ouro-v2 sessions [--bundle <bundle>] [--agent <agent>] [--show <session-id>] [--limit <N>]"
+        "ouro-v2 sessions [--bundle <bundle>] [--agent <agent>] [--show <session-id>] [--message <message-id>] [--limit <N>]"
     );
     assert_eq!(sessions["readOnly"], true);
     assert_eq!(
@@ -817,6 +818,92 @@ fn sessions_lists_canonical_ids_newest_first_and_shows_redacted_turns() {
     assert_eq!(v["data"]["session"], "[REDACTED:anthropic]");
     assert_eq!(v["target"]["id"], "[REDACTED:anthropic]");
     call(&["sessions", "--show", ANTHROPIC_KEY, "--bundle", b]);
+}
+
+/// Sam's long message arrives over A2A while its opening is quoted in the turn context, as a
+/// message in flight is on the now board.
+#[test]
+fn a_long_message_is_passed_on_exactly_as_it_was_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let b = root.to_str().unwrap();
+    let opening = "Jordan, the picnic plan has changed.";
+    let sent = format!(
+        "  {opening}\n\n{}\nA literal <turn_context> tag, café, 🧺.\n\n",
+        "Bring a blanket.\n".repeat(200)
+    );
+    let deliver = |id: &str, chat: &str, blocks: Value| {
+        let key = format!("a2a:{chat}:{id}");
+        let payload = json!({"session": chat, "params": {
+            "transport": "a2a",
+            "conversation_id": chat,
+            "sender_external_id": "sam",
+            "content_blocks": blocks,
+            "transport_meta": {"message_id": id},
+        }});
+        let event = InboundEvent {
+            idempotency_key: &key,
+            transport: "a2a",
+            payload: &payload,
+        };
+        let store = ArcStore::open_bundle(&root).unwrap();
+        store.record_inbound(&event, JAN_2026 * 1000).unwrap();
+    };
+    let text = |text: &str| json!({"kind": "text", "text": text});
+    deliver("m1", "sam-chat", json!([text(&sent)]));
+    deliver("m2", "sam-chat", json!([text(opening)]));
+    deliver("m3", "sam-chat", json!([text("hi")]));
+    let context = format!("now:\n- in flight: \"{opening}\"\nnote: Pat is planning a surprise");
+    let mut turn = attach_turn_context(&Message::user_text(&sent), &context);
+    // A second message steered the turn.
+    turn.content.push(ContentBlock::text(opening));
+    let reply = Message::assistant_text("This is long. ".repeat(200));
+    save_session(&root, "sam-chat", &[turn, reply], JAN_2026);
+
+    // The cut turn carries a command for each message in it, which prints that message's bytes.
+    let (_, v) = call_json(&["sessions", "--show", "sam-chat", "--bundle", b]);
+    let messages = &v["data"]["messages"];
+    assert_eq!(messages[0]["clipped"], true);
+    let whole = messages[0]["whole"].as_array().unwrap();
+    let listed = call(&["sessions", "--show", "sam-chat", "--bundle", b]);
+    for (command, sent) in whole.iter().zip([sent.as_str(), opening]) {
+        let command = command.as_str().unwrap();
+        let args: Vec<&str> = command.split(' ').skip(1).collect();
+        let out = call(&args);
+        assert_eq!((out.exit, out.stderr.as_str()), (EXIT_DONE, ""));
+        assert_eq!(out.stdout, sent);
+        assert!(listed.stdout.contains(command), "{}", listed.stdout);
+    }
+    assert_eq!(whole.len(), 2);
+    assert_eq!(messages[1]["clipped"], true);
+    assert_eq!(messages[1]["whole"], Value::Null);
+
+    // The id the turn context gives works too, and the reply says whose it is.
+    let (_, v) = call_json(&["sessions", "--message", "m1", "--bundle", b]);
+    assert_eq!(v["data"]["text"], sent);
+    assert_eq!(v["data"]["session"], "sam-chat");
+
+    // Two messages can share an id: the refusal gives the exact ones.
+    deliver("m1", "pat-chat", json!([text("Hi"), text("there\n")]));
+    let (out, v) = call_json(&["sessions", "--message", "m1", "--bundle", b]);
+    assert_eq!(out.exit, EXIT_ERROR);
+    assert_eq!(v["error"]["code"], "message_ambiguous");
+    let valid = v["error"]["valid"].as_array().unwrap();
+    assert_eq!(valid, &["a2a:sam-chat:m1", "a2a:pat-chat:m1"]);
+    let pat = ["sessions", "--message", "a2a:pat-chat:m1", "--bundle", b];
+    assert_eq!(call(&pat).stdout, "Hi\nthere\n");
+    let (_, v) = call_json(&["sessions", "--message", "m9", "--bundle", b]);
+    assert_eq!(v["error"]["code"], "message_not_found");
+
+    // A secret stays out, and the copy says it isn't exact.
+    deliver(
+        "m4",
+        "sam-chat",
+        json!([text(&format!("key {GITHUB_TOKEN}"))]),
+    );
+    let out = call(&["sessions", "--message", "m4", "--bundle", b]);
+    assert_eq!(out.stdout, "key [REDACTED:github]");
+    assert!(out.stderr.contains("not an exact copy"), "{}", out.stderr);
 }
 
 #[test]

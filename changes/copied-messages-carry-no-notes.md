@@ -1,0 +1,1 @@
+- An agent can pass on a message exactly as it was sent. `ouro-v2 sessions --message <id>` prints one message whole, without the agent's turn context, ready to pipe. When `sessions --show` cuts a long message, it now gives the command that prints each message in it whole.

@@ -24,11 +24,12 @@ use crate::ax::{
 use crate::{ExecResult, Parsed, arg, daemon_error_outcome, failure, flag};
 use ouro_arc::{
     ArcStore, DEFAULT_MEMORY_LIMIT, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, MAX_MEMORY_LIMIT,
-    bundle_db_path, format_iso8601_utc,
+    MomentKind, Span, bundle_db_path, format_iso8601_utc,
 };
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{ToolCall, ToolContext, ToolExecutor, Trust};
 use ouro_daemon::{Daemon, DaemonError, DaemonTools, MemoryTools};
+use ouro_mind::prompt::neutralize_turn_context_tags;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -678,11 +679,71 @@ fn unknown_session(
     ))
 }
 
-/// `ouro-v2 sessions [--limit N] [--show <session-id>]`.
+/// `ouro-v2 sessions [--limit N] [--show <session-id> | --message <message-id>]`.
 pub(crate) fn sessions(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
-    match flag(p, "show") {
-        Some(requested) => show_session(p, daemon, requested),
-        None => list_sessions(p, daemon, agent),
+    match (flag(p, "message"), flag(p, "show")) {
+        (Some(id), _) => show_message(p, daemon, id),
+        (None, Some(requested)) => show_session(p, daemon, requested),
+        (None, None) => list_sessions(p, daemon, agent),
+    }
+}
+
+/// One message as its sender wrote it. It comes from the journal, because saved history also
+/// holds what the harness put around it.
+fn show_message(p: &Parsed, daemon: &Daemon, id: &str) -> ExecResult {
+    let redactor = daemon.redactor();
+    let named = open_store(daemon).and_then(|store| match store {
+        Some(store) => store.moments_named(id, None).map_err(|e| e.to_string()),
+        None => Ok(Vec::new()),
+    });
+    let named = match named {
+        Ok(named) => named,
+        Err(problem) => return finish(store_failure("sessions", problem, daemon), "", &redactor),
+    };
+    let [message] = &named[..] else {
+        let scope = bundle_scope(p, daemon);
+        let (code, problem, fix) = if named.is_empty() {
+            (
+                "message_not_found",
+                format!("no message has the id `{id}`"),
+                format!(
+                    "pass the `message_id` in its turn context or its `id` in `peek_session`, or run a `whole` command `{TOOL_NAME} sessions --show <session-id>{scope} --json` gives for a clipped message"
+                ),
+            )
+        } else {
+            (
+                "message_ambiguous",
+                format!("{} messages have the id `{id}`", named.len()),
+                "pass one of the exact ids listed as valid".to_string(),
+            )
+        };
+        let mut out = failure("sessions", code, problem, fix);
+        if let Some(error) = out.error.as_mut() {
+            error.valid = Some(named.into_iter().map(|m| m.key).collect());
+        }
+        return finish(out, "", &redactor);
+    };
+    let exact = redactor.redact(&message.text) == message.text;
+    let mut out = OutcomeBuilder::done("sessions", format!("message `{id}`, whole"));
+    out.target = Some(conversation_ref(&message.session));
+    out.postcondition = Postcondition {
+        checked: true,
+        holds: Some(exact),
+        how: if exact {
+            "read from the journal exactly as it was sent".into()
+        } else {
+            "not an exact copy: secrets in it are shown as [REDACTED:…]".into()
+        },
+    };
+    out.data = Some(json!({
+        "id": message.key,
+        "session": message.session,
+        "at": format_iso8601_utc(message.at_ms),
+        "text": message.text,
+    }));
+    match finish(out, &message.text, &redactor) {
+        ExecResult::Outcome { outcome, text } => ExecResult::Exact { outcome, text },
+        other => other,
     }
 }
 
@@ -787,19 +848,56 @@ fn show_session(p: &Parsed, daemon: &Daemon, requested: &str) -> ExecResult {
     }
     let total = all.len();
     let first = total.saturating_sub(limit);
+    let span = Span {
+        session: Some(&session),
+        ..Span::default()
+    };
+    let store = open_store(daemon).ok().flatten();
+    let sent = store.and_then(|s| s.timeline(&span).ok());
+    // The commands that print what a user turn holds: one turn can hold several messages, each on
+    // lines of its own. Longest first, so a message that quotes a shorter one is not split.
+    let mut sent: Vec<(String, String)> = sent
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|m| m.kind == MomentKind::Received)
+        .map(|m| {
+            let text = redactor.redact(&neutralize_turn_context_tags(&m.text));
+            (format!("\n{text}\n"), m.key)
+        })
+        .collect();
+    sent.sort_by_key(|(text, _)| std::cmp::Reverse(text.len()));
+    let whole = |turn: &str| -> Vec<String> {
+        let mut left = format!("\n{turn}\n");
+        let mut found = Vec::new();
+        for (text, key) in &sent {
+            if let Some(at) = left.find(text) {
+                // Same length, so every place found still counts from the start of the turn.
+                left.replace_range(at + 1..at + text.len() - 1, &"\0".repeat(text.len() - 2));
+                found.push((at, key));
+            }
+        }
+        found.sort_unstable();
+        let command = |key| format!("{TOOL_NAME} sessions --message {}{scope}", shell_word(key));
+        found.into_iter().map(|(_, key)| command(key)).collect()
+    };
     let messages: Vec<Value> = all
         .iter()
         .enumerate()
         .skip(first)
         .map(|(index, m)| {
-            let (text, clipped) = cut(m["text"].as_str().unwrap_or_default(), MESSAGE_CHARS);
-            json!({
+            let full = m["text"].as_str().unwrap_or_default();
+            let (text, clipped) = cut(full, MESSAGE_CHARS);
+            let mut shown = json!({
                 "index": index,
                 "role": m["role"],
                 "text": text,
                 "clipped": clipped,
                 "blocks": m["blocks"],
-            })
+            });
+            if clipped && m["role"] == "user" {
+                shown["whole"] = json!(whole(full));
+            }
+            shown
         })
         .collect();
     let summary = format!(
@@ -832,6 +930,12 @@ fn show_session(p: &Parsed, daemon: &Daemon, requested: &str) -> ExecResult {
             m["index"],
             m["role"].as_str().unwrap_or("unknown")
         ));
+        for command in m["whole"].as_array().into_iter().flatten() {
+            lines.push(format!(
+                "      whole: {}",
+                command.as_str().unwrap_or_default()
+            ));
+        }
     }
     let word = shell_word(&session);
     let mut out = OutcomeBuilder::done("sessions", &summary);
