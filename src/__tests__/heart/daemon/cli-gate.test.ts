@@ -40,6 +40,8 @@ describe("the flag gate in front of the ouro CLI", () => {
 
   it("requires --why on a command other people see, and removes it before the dispatcher reads the words", () => {
     expect(gateCommandArgs(["msg", "--to", "inbox-agent", "hello"])).toMatchObject({ kind: "refuse", code: "needs-why" })
+    expect(gateCommandArgs(["msg", "hello", "--why", "--to", "inbox-agent"])).toMatchObject({ kind: "refuse", code: "needs-why" })
+    expect(gateCommandArgs(["msg", "--to", "inbox-agent", "hello", "--why=Ari asked"])).toEqual({ kind: "pass", args: ["msg", "--to", "inbox-agent", "hello"] })
     const result = gateCommandArgs(["msg", "--to", "inbox-agent", "hello", "--why", "they asked"])
     expect(result).toEqual({ kind: "pass", args: ["msg", "--to", "inbox-agent", "hello"] })
   })

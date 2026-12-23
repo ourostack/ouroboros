@@ -495,6 +495,13 @@ describe("execTool", () => {
     expect(shellRiskProfile({ command: "ouro --agent slugger status" })).toMatchObject({ risk: "low" })
     // A group followed by any word that isn't a flag names something under it, even after another flag.
     expect(shellRiskProfile({ command: "ouro auth --json switch" })).toMatchObject({ risk: "high" })
+    // What the shell or another flag reads as one value may hold the words of a read, with the command that runs after it.
+    for (const line of ["--agent a\\ sessions restart", "--agent=a\\ sessions restart", "--agent 'a sessions' approvals decide --why x", "--agent a\u00a0sessions restart", "backup --bundle list"]) {
+      expect(shellRiskProfile({ command: `ouro ${line}` }), line).toMatchObject({ risk: "high" })
+    }
+    for (const line of ["--agent slugger sessions", "--agent=slugger sessions", "backup --agent slugger list"]) {
+      expect(shellRiskProfile({ command: `ouro ${line}` }), line).toMatchObject({ risk: "low" })
+    }
   })
 
   it("treats a shell line that runs ouro beside another command as risky, whatever the first command is", async () => {

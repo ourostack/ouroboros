@@ -38,7 +38,7 @@ export const PARSER_FLAGS: readonly string[] = [
 ];
 
 /** The error codes the gate raises, as the commands' Ouro AX cards name them. */
-export type GateRefusal = "unknown-flag" | "extra-words" | "needs-why";
+export type GateRefusal = "unknown-flag" | "extra-words" | "needs-why" | "needs-approval";
 
 export type GateResult =
   | { kind: "pass"; args: string[] }
@@ -198,7 +198,7 @@ export function gateCommandArgs(args: string[]): GateResult {
 
   for (const token of declaration.v2 ? [] : rest) {
     if (!token.startsWith("--")) continue;
-    if (known.includes(token)) continue;
+    if (known.includes(token) || (others && whyFlag(token))) continue;
     return refuseFlag(name, token, known);
   }
 
@@ -220,12 +220,16 @@ export function gateCommandArgs(args: string[]): GateResult {
         `"ouro ${name}" takes no words after its command. Fix: run \`ouro ${name} --help\` and drop the extra words.`,
       );
     }
-    if (!rest.includes("--why") && !rest.includes("--why-file")) {
+    if (!givesReason(rest)) {
       return refuse(
         name,
         "needs-why",
         `ouro ${name} needs --why: other people will see this, so say who asked you and what they said. Fix: add --why "<who asked you, and what they said>" to the command.`,
       );
+    }
+    if (name === "approvals decide" && !["--checkpoint", "--digest"].every((flag) => rest.some((token) => token.split("=")[0] === flag))) {
+      // ouro-v2 lists approvals when neither is given, which would look like a decision made.
+      return refuse(name, "needs-approval", `"ouro ${name}" needs --checkpoint and --digest; nothing was decided. Fix: run \`ouro approvals\`, which shows both for each waiting approval.`);
     }
     if (rest.includes("--dry-run")) {
       const json = rest.includes("--json");
@@ -239,11 +243,24 @@ export function gateCommandArgs(args: string[]): GateResult {
   return { kind: "pass", args: withoutWhy(args) };
 }
 
+const whyFlag = (token: string): boolean => /^--why(-file)?(=|$)/.test(token);
+
+/** The reason as its own word after `--why`, or null when the line has none there: a flag that comes next is the command's own. */
+const wordAfterWhy = (args: readonly string[], index: number): string | null => {
+  const next = args[index + 1];
+  return args[index]!.includes("=") || next === undefined || next.startsWith("--") ? null : next;
+};
+
+function givesReason(args: readonly string[]): boolean {
+  const flags = args.flatMap((token, index) => (whyFlag(token) ? [index] : []));
+  return flags.length > 0 && flags.every((index) => (wordAfterWhy(args, index) ?? args[index]!.split("=").slice(1).join("=")).trim() !== "");
+}
+
 function withoutWhy(args: string[]): string[] {
   const out: string[] = [];
   for (let index = 0; index < args.length; index++) {
-    if (args[index] === "--why" || args[index] === "--why-file") {
-      index++;
+    if (whyFlag(args[index]!)) {
+      if (wordAfterWhy(args, index) !== null) index++;
       continue;
     }
     out.push(args[index]!);

@@ -1085,12 +1085,12 @@ function v2Missing(why: string, effect: string, run: string): Error {
   return Object.assign(new Error(message), { code: "v2-missing" })
 }
 
-/** What does the same job for an agent on v1, by the ouro-v2 command's name. */
+/** What does the same job for an agent on v1, by the ouro-v2 command's name; the agent's name goes last. */
 const V1_INSTEAD: Readonly<Record<string, string>> = {
-  "sessions": "session list",
-  "models": "config models",
-  "run-turn": "msg",
-  "friction add": "desk friction add",
+  "sessions": "session list --agent",
+  "models": "config models --agent",
+  "run-turn": 'msg "<message>" --why "<who asked you, and what they said>" --to',
+  "friction add": 'desk friction add "<what got in the way>" --agent',
 }
 
 /** Runs a command ouro-v2 does, on the agent named or picked, and leaves the output and exit code to ouro-v2. */
@@ -1120,7 +1120,7 @@ async function agentForV2Command({ name, args, agent: named }: Extract<OuroCliCo
     const file = CLI_COMMANDS.find((declared) => declared.name === name)?.v2 === "agent-unless-file"
       && args.slice(name.split(" ").length).some((word) => !word.startsWith("-") && (word.includes("/") || fs.existsSync(word)))
     if (file) return onV2.length === 1 ? onV2[0] : undefined
-    const onV1 = V1_INSTEAD[name] ? ` For an agent on v1, run: ouro ${V1_INSTEAD[name]} --agent <name>` : ""
+    const onV1 = V1_INSTEAD[name] ? ` For an agent on v1, run: ouro ${V1_INSTEAD[name]} <name>` : ""
     if (onV2.length === 0) throw Object.assign(new Error(`\`ouro ${name}\` works for agents that run on ouro-v2. ${choices}${onV1}`), { code: "no-agent" })
     const picked = await resolveMissingAgentName(deps, "throw", onV2)
     if (!picked.ok) throw Object.assign(new Error(picked.message), { code: picked.code })
@@ -1128,7 +1128,7 @@ async function agentForV2Command({ name, args, agent: named }: Extract<OuroCliCo
   }
   if (runsOnV2(agent, deps)) return agent
   if (!fs.existsSync(agentBundleRoot(agent, deps))) throw Object.assign(new Error(`There is no agent named ${agent} here. ${choices}`), { code: "no-agent" })
-  const instead = V1_INSTEAD[name] ? ` For ${agent}, run: ouro ${V1_INSTEAD[name]} --agent ${shellArg(agent)}` : ""
+  const instead = V1_INSTEAD[name] ? ` For ${agent}, run: ouro ${V1_INSTEAD[name]} ${shellArg(agent)}` : ""
   throw Object.assign(new Error(`\`ouro ${name}\` works for agents that run on ouro-v2, and ${agent} runs on v1. ${choices}${instead}`), { code: "needs-v2" })
 }
 
