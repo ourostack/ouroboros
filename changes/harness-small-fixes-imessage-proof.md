@@ -1,3 +1,3 @@
-- The doctor calls iMessage green only once a text has a delivery receipt or one has come in since iMessage last failed or started. Until then it says `unproven` and for how long, and wakes no one for it.
+- The doctor calls iMessage green only once a text has a delivery receipt or one has come in since iMessage last failed or started. Until then it says `unproven` and for how long, and wakes no one for it. A failed send stays red until then too: Messages accepting the next text no longer clears it.
 - When Messages fails a text to an iMessage chat within about 3 seconds of taking it, your agent is now told it failed, with the Messages error number and, for a message sent in parts, which parts. Before, it was told the text was delivered.
 - When iMessage is signed out on the Mac that sends your agent's messages, the doctor now says so and names the Mac user to sign in on. Before, it only said that BlueBubbles had failed. This needs BlueBubbles' Private API to be on.
