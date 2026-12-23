@@ -11,7 +11,7 @@
 
 ## Verified Resource Budgets & Engineering Bar
 
-Measured on Linux `x86_64` release builds (`lto = "thin"`, `strip = true`, `panic = "abort"`, Rust `1.100.1`, edition `2024`) and enforced continuously in CI:
+Measured on Linux `x86_64` release builds (`lto = "thin"`, `strip = true`, Rust `1.100.1`, edition `2024`) and enforced continuously in CI:
 
 | Metric | Measured on `main` | RFC 0001 Target / Gate | How it is verified |
 |---|---|---|---|

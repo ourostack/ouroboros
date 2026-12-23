@@ -74,7 +74,6 @@ panic = "deny"
 [profile.release]
 lto = "thin"
 strip = true
-panic = "abort"
 
 # Why: every agent lane builds its own target/. Line tables keep backtrace
 # file:line. Incremental is off as in CI: a lane's usual test/clippy mix

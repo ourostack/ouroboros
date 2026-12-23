@@ -456,6 +456,25 @@ fn writes_and_consequential_calls_run_alone_in_call_order() {
 }
 
 #[test]
+fn a_tool_that_panics_fails_its_call_and_the_one_beside_it_still_answers() {
+    let rig = Rig::new(Scripted::new(vec![
+        // Without a tag, `read` panics.
+        calls(&[
+            ("r1", "read", json!({})),
+            ("r2", "read", json!({"tag": "two"})),
+        ]),
+        say("done"),
+    ]));
+    let mut history = Vec::new();
+    let out = rig.run(&cfg(), &mut history);
+    assert!(matches!(out, TurnOutcome::Completed { ref text, .. } if text == "done"));
+    let said = format!("{:?}", tool_results(&history[2]));
+    assert!(said.contains("the tool hit a bug"), "{said}");
+    assert!(said.contains("Option::unwrap()"), "{said}");
+    assert!(said.contains("two:alone"), "{said}");
+}
+
+#[test]
 fn max_parallel_reads_caps_each_batch() {
     let rig = Rig::new(Scripted::new(vec![
         calls(&[

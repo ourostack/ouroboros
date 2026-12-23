@@ -43,10 +43,11 @@ macro_rules! sense_version_asked {
     }};
 }
 
-/// The first thing a sense binary's `main` does: records the commit it was built from (each
+/// The first thing a sense binary's `main` does: makes a panic end the process, records the commit it was built from (each
 /// heartbeat carries it to the daemon) and answers `--version` / `-V` with
 /// `<name> <version> (<commit>)`. `true` means it printed that and `main` should exit.
 pub fn version_asked(name: &str, commit: &'static str) -> bool {
+    ouro_core::panics::end_process_on_panic();
     ouro_core::build::set_commit(commit);
     let asked = std::env::args()
         .nth(1)

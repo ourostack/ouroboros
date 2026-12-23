@@ -6213,7 +6213,15 @@ fn execute_group(
                     ..base.clone()
                 };
                 cancel.beat();
-                let out = tools.execute_cancellable(&member.call, &ctx, cancel);
+                let out = crate::panics::catch(|| {
+                    tools.execute_cancellable(&member.call, &ctx, cancel)
+                })
+                .unwrap_or_else(|said| {
+                    ToolOutcome::error(format!(
+                        "the tool hit a bug and stopped, maybe partway: {said}. Check what it did \
+                         before you call it again."
+                    ))
+                });
                 cancel.beat();
                 Ok(Some(out))
             }
