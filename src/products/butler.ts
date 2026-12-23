@@ -1,3 +1,4 @@
+import { FIXED_USENET_SYSTEM_FAILSAFE } from "../senses/sanctuary-sab"
 import * as path from "node:path"
 
 import { BUTLER_AGENT_NAMES } from "../heart/butler-agent"
@@ -220,7 +221,7 @@ export const product: OuroProduct = {
       ready: async (agent) => { await (await sanctuaryRuntime()).ensureSanctuarySourceRuntimeReady(agent, "sanctuary-usenet") },
       // The host's Usenet watch may pause SABnzbd, or say how the news server is doing.
       privileged: [
-        { eventType: "usenet.protective_action", action: "sabnzbd.pause", protective: true },
+        { eventType: "usenet.protective_action", action: "sabnzbd.pause", protective: true, failsafeNotice: FIXED_USENET_SYSTEM_FAILSAFE },
         { eventType: "usenet.health_observation", action: "usenet.observe", protective: false, transitionId: /^(?:auth-failed|stalled|recovered|indeterminate):\d{8}T\d{6}Z$/u },
       ],
     },

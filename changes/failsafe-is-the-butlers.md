@@ -1,0 +1,1 @@
+The words the owner gets when the host pauses downloads and the Butler can't take over now come from the Butler's own code. The core keeps the rule that only a declared notice can go out that way, once, after the pause is confirmed.

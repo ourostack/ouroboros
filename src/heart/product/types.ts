@@ -352,6 +352,11 @@ export interface ProductPrivilegedEventKind {
   protective: boolean
   /** The transition ids this kind may carry; any bounded id when left out. An observation whose id starts `recovered:` closes its incident. */
   transitionId?: RegExp
+  /**
+   * For a protective kind: the exact words the owner gets on Telegram when the agent could not handle the event itself. Core sends
+   * them once, only after the product confirms the protection still holds. Without them the owner is not told this way.
+   */
+  failsafeNotice?: string
 }
 
 export interface ProductHabit {

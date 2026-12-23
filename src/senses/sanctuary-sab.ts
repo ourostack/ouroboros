@@ -2,6 +2,9 @@ import { createHash } from "node:crypto"
 
 import { emitNervesEvent } from "../nerves/runtime"
 
+/** What the owner reads when the host paused SABnzbd and the Butler could not take it from there. */
+export const FIXED_USENET_SYSTEM_FAILSAFE = "Quick heads-up: I paused downloads because the server was discarding most of what it fetched. Nothing needs doing this second — I’ll investigate and follow up when I’m back online."
+
 const BASE_URL = "http://127.0.0.1:8090/api"
 export const SANCTUARY_SAB_CREDENTIAL_UNAVAILABLE = "SAB queue verification credential is unavailable"
 export type SanctuarySabReadUnavailableCode = "credential_unavailable" | "request_unavailable" | "malformed_response"
