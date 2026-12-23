@@ -1,8 +1,10 @@
 import { createHash } from "crypto"
 import * as fs from "fs"
 import * as path from "path"
+import type OpenAI from "openai"
 import { isValidSessionCoordinate, resolveSessionPath, sanitizeKey } from "../heart/config"
 import type { OutboundOrigin } from "../heart/session-events"
+import { RECORDED_SEND_CALL_ID_PREFIX } from "../heart/structured-output"
 import { emitNervesEvent } from "../nerves/runtime"
 import { appendSyntheticAssistantMessage } from "./context"
 import { currentSessionTurnLease, SessionTurnBusyError, withImmediateSessionTurnLease, type SessionTurnLease } from "./session-transaction"
@@ -42,20 +44,39 @@ function deferredFileName(deliveryId: string): string {
   return `${createHash("sha256").update(deliveryId).digest("hex").slice(0, 32)}.json`
 }
 
-const RECORDED_OUTBOUND_PREFIX = "[you sent this via "
+/** How a send was saved before 2026-12-23, as assistant text. Chats still hold these; `SENT_FROM_ELSEWHERE_GUIDANCE` explains them. */
+const TEXT_RECORD_PREFIX = "[you sent this via "
 
 /**
- * The assistant text a delivered proactive send leaves in the friend's session. It says the send happened outside this
- * chat, because the agent has no other trace of it here; `SENT_FROM_ELSEWHERE_GUIDANCE` in the system prompt explains the
- * mark, without which agents take it for text someone slipped in and disown the message.
+ * What a send leaves in the chat it reached: a `send_message` call and its result, the shape a send made inside that chat
+ * has. As assistant text, however marked, agents took it for something slipped into their own reply and told the friend
+ * they had not sent it.
  */
-export function recordedOutboundText(record: Pick<DeferredOutboundRecord, "content" | "originLabel">): string {
-  return `${RECORDED_OUTBOUND_PREFIX}${record.originLabel}, from outside this chat; an answer to it comes here] ${record.content}`
+export function recordedOutboundMessages(
+  chat: { friendId: string; channel: string; key: string },
+  record: Pick<DeferredOutboundRecord, "content" | "originLabel" | "deliveryId">,
+  sentAt: string,
+): OpenAI.ChatCompletionMessageParam[] {
+  const id = `${RECORDED_SEND_CALL_ID_PREFIX}${createHash("sha256").update(record.deliveryId).digest("hex").slice(0, 24)}`
+  return [
+    {
+      role: "assistant",
+      content: null,
+      tool_calls: [{ id, type: "function", function: { name: "send_message", arguments: JSON.stringify({ ...chat, content: record.content }) } }],
+    },
+    {
+      role: "tool",
+      tool_call_id: id,
+      content: `sent into this chat from outside it, via ${record.originLabel}, at ${sentAt.slice(0, 16).replace("T", " ")} UTC. an answer to it comes here.`,
+    },
+  ]
 }
 
-/** True for a session message written by recordedOutboundText, not by a turn answering the friend. */
-export function isRecordedOutboundText(text: string): boolean {
-  return text.startsWith(RECORDED_OUTBOUND_PREFIX)
+/** True for a session message that records a send, in either form, and not a turn answering the friend. */
+export function isRecordedOutbound(message: OpenAI.ChatCompletionMessageParam): boolean {
+  if (message.role !== "assistant") return false
+  if (message.content) return typeof message.content === "string" && message.content.startsWith(TEXT_RECORD_PREFIX)
+  return message.tool_calls?.[0]?.id.startsWith(RECORDED_SEND_CALL_ID_PREFIX) ?? false
 }
 
 function recordError(message: string, meta: Record<string, string | number | null>): void {
@@ -70,7 +91,7 @@ function parseDeferred(raw: string): DeferredOutboundRecord | null {
 }
 
 /**
- * How a recorded message names the way it was sent: `[you sent this via <label>, ...]`. Every record is the agent's own
+ * How a record's result names the way it was sent. Every record is the agent's own
  * message, so a reply to it on any channel is a reply to the agent, which owns and can act on it.
  */
 export const OUTBOUND_ORIGIN_LABELS: Record<OutboundOrigin, string> = {
@@ -118,7 +139,7 @@ function drainUnderLease(agentRoot: string, friendId: string, channel: string, k
   for (const { name, record } of entries) {
     if (!record) {
       recordError("skipped an unreadable deferred outbound record", { friendId, channel, file: name })
-    } else if (appendSyntheticAssistantMessage(lease.sessionPath, recordedOutboundText(record), lease,
+    } else if (appendSyntheticAssistantMessage(lease.sessionPath, recordedOutboundMessages({ friendId, channel, key }, record, record.recordedAt), lease,
       { outbound: { origin: record.origin, deliveryId: record.deliveryId }, createIfMissing: true, sentAt: record.recordedAt })) {
       count += 1
     } else {
@@ -148,7 +169,7 @@ export function recordOutboundInSession(input: {
     try {
       return withImmediateSessionTurnLease(sessionPath, (lease) => {
         drainOutboundRecords(agentRoot, friendId, channel, key, lease)
-        const appended = appendSyntheticAssistantMessage(sessionPath, recordedOutboundText(input), lease,
+        const appended = appendSyntheticAssistantMessage(sessionPath, recordedOutboundMessages({ friendId, channel, key }, input, new Date().toISOString()), lease,
           { outbound: { origin, deliveryId }, createIfMissing: true })
         if (appended) return "recorded" as const
         recordError("could not append an outbound record to its session", { friendId, channel, deliveryId })

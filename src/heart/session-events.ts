@@ -1892,7 +1892,8 @@ export function buildCanonicalSessionEnvelope(options: SessionEnvelopeBuildOptio
 
 export function appendSyntheticAssistantEvent(
   envelope: SessionEnvelope,
-  content: string,
+  /** Plain assistant text, or the messages to append in order (a send_message call and its result). */
+  content: string | OpenAI.ChatCompletionMessageParam[],
   recordedAt: string,
   outbound?: SessionEventOutbound,
   /** When the message was really sent, when that is earlier than now: a record that waited out another turn. */
@@ -1902,23 +1903,20 @@ export function appendSyntheticAssistantEvent(
   // (from pruning, archive replay, or self-heal dedup) cannot collide with
   // an existing event id. Same fix pattern as line 1046.
   const sequence = nextEventSequence(envelope.events)
-  const event = buildEventFromMessage(
-    { role: "assistant", content },
-    sequence,
-    recordedAt,
-    "synthetic",
-    null,
-    null,
-  )
-  if (outbound) event.provenance = { ...event.provenance, outbound: { origin: outbound.origin, deliveryId: outbound.deliveryId } }
-  if (sentAt) event.time = { ...event.time, authoredAt: sentAt, observedAt: sentAt }
+  const messages: OpenAI.ChatCompletionMessageParam[] = typeof content === "string" ? [{ role: "assistant", content }] : content
+  const appended = messages.map((message, index) => {
+    const event = buildEventFromMessage(message, sequence + index, recordedAt, "synthetic", null, null)
+    if (outbound) event.provenance = { ...event.provenance, outbound: { origin: outbound.origin, deliveryId: outbound.deliveryId } }
+    if (sentAt) event.time = { ...event.time, authoredAt: sentAt, observedAt: sentAt }
+    return event
+  })
   const priorIds = projectedSessionEventIds(envelope)
   const updated: SessionEnvelope = {
     ...envelope,
-    events: [...envelope.events, event],
+    events: [...envelope.events, ...appended],
     projection: {
       ...envelope.projection,
-      eventIds: [...priorIds, event.id],
+      eventIds: [...priorIds, ...appended.map((event) => event.id)],
       projectedAt: recordedAt,
       trimmed: new Set(priorIds).size < selectEffectiveSessionEvents(envelope.events).length,
     },

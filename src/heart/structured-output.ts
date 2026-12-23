@@ -20,6 +20,7 @@ export interface StructuredOutputSourceEvent {
   role: string
   content: unknown
   toolCalls?: Array<{
+    id?: string
     function?: {
       name?: string
       arguments?: string
@@ -39,6 +40,9 @@ export interface ExtractStructuredOutputTextOptions {
 export interface ExtractStructuredOutputEventsOptions {
   emitTelemetry?: boolean
 }
+
+/** Starts the id of a `send_message` call saved in the chat it reached (see mind/outbound-record), so its words were said in that chat. */
+export const RECORDED_SEND_CALL_ID_PREFIX = "sent_"
 
 const ORDERED_LIST_LINE_RE = /^\s*(\d+)[.)]\s+(.+?)\s*$/
 const MAX_ITEMS_PER_OUTPUT = 25
@@ -86,7 +90,7 @@ export function extractVisibleTextFromAssistantToolCalls(toolCalls: StructuredOu
       parts.push(args.answer)
     } else if (name === "speak" && typeof args.message === "string") {
       parts.push(args.message)
-    } else if (name === "surface" && typeof args.content === "string") {
+    } else if ((name === "surface" || name === "send_message" && toolCall.id?.startsWith(RECORDED_SEND_CALL_ID_PREFIX)) && typeof args.content === "string") {
       parts.push(args.content)
     }
   }

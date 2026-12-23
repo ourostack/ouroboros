@@ -372,12 +372,12 @@ export function saveSession(
 }
 
 /**
- * Appends an assistant message the agent did not produce in this session's own turn. With `createIfMissing`, a missing
+ * Appends an assistant message (or a call and its result) the agent did not produce in this session's own turn. With `createIfMissing`, a missing
  * session starts as an empty envelope. With `outbound`, a delivery already recorded here is not recorded again.
  */
 export function appendSyntheticAssistantMessage(
   filePath: string,
-  content: string,
+  content: string | OpenAI.ChatCompletionMessageParam[],
   lease?: SessionTurnLease,
   options: { outbound?: SessionEventOutbound; createIfMissing?: boolean; sentAt?: string } = {},
 ): boolean {

@@ -1,0 +1,1 @@
+An agent now owns the messages it sent into a chat from outside it, even when something else arrives there before the answer. Such a message is saved in that chat as the agent's own `send_message` call and its result, instead of as marked text at the end of its last reply, which agents often took for something slipped in and denied sending.

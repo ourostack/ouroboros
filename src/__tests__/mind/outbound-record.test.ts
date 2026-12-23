@@ -14,7 +14,7 @@ import { emitNervesEvent } from "../../nerves/runtime"
 import { resolveSessionPath } from "../../heart/config"
 import { loadSessionEnvelopeFile, parseSessionEnvelope } from "../../heart/session-events"
 import { appendSyntheticAssistantMessage, loadSession, saveSession } from "../../mind/context"
-import { drainOutboundRecords, isRecordedOutboundText, recordedOutboundText, recordOutboundInSession } from "../../mind/outbound-record"
+import { drainOutboundRecords, isRecordedOutbound, recordedOutboundMessages, recordOutboundInSession } from "../../mind/outbound-record"
 import { refreshSystemPrompt } from "../../mind/prompt-refresh"
 import { acquireSessionTurnLease, withImmediateSessionTurnLease } from "../../mind/session-transaction"
 
@@ -49,7 +49,11 @@ function writeDeferred(name: string, value: unknown): void {
 }
 
 function outboundEvents(file: string) {
-  return loadSessionEnvelopeFile(file)!.events.filter((event) => event.provenance.outbound)
+  return loadSessionEnvelopeFile(file)!.events.filter((event) => event.provenance.outbound && event.role === "assistant")
+}
+
+function sentWords(file: string): string[] {
+  return outboundEvents(file).map((event) => JSON.parse(event.toolCalls[0]!.function.arguments).content)
 }
 
 const errorEvents = () => vi.mocked(emitNervesEvent).mock.calls.map(([entry]) => entry).filter((entry) => entry.event === "mind.outbound_record_error")
@@ -69,7 +73,7 @@ describe("recordOutboundInSession", () => {
     const file = seedSession()
     expect(record()).toBe("recorded")
     const [event] = outboundEvents(file)
-    expect(event).toMatchObject({ role: "assistant", content: "[you sent this via Shepherd, from outside this chat; an answer to it comes here] Your agent needs you.",
+    expect(event).toMatchObject({ role: "assistant", content: null,
       provenance: { captureKind: "synthetic", outbound: { origin: "shepherd", deliveryId: "shepherd:abc" } } })
   })
 
@@ -111,7 +115,7 @@ describe("recordOutboundInSession", () => {
     const file = seedSession()
     writeDeferred("older.json", { content: "earlier", origin: "send_message", deliveryId: "d-older", originLabel: "send_message", recordedAt: "2026-10-24T10:00:00.000Z" })
     expect(record()).toBe("recorded")
-    expect(outboundEvents(file).map((event) => event.content)).toEqual(["[you sent this via send_message, from outside this chat; an answer to it comes here] earlier", "[you sent this via Shepherd, from outside this chat; an answer to it comes here] Your agent needs you."])
+    expect(sentWords(file)).toEqual(["earlier", "Your agent needs you."])
   })
 
   it("a write failure returns failed and logs mind.outbound_record_error", () => {
@@ -173,31 +177,44 @@ describe("recordOutboundInSession", () => {
     expect(parsed.events.find((event) => event.provenance.outbound)?.provenance.outbound).toEqual({ origin: "shepherd", deliveryId: "shepherd:abc" })
   })
 
-  it("loadSession of the recorded session yields an assistant message beginning \"[you sent this via Shepherd, from outside this chat; an answer to it comes here]\"", () => {
+  it("reaches the model as the agent's own send_message call and its result, right after what it last said there", () => {
+    // 2026-12-23: saved as marked text, Butler took it for something slipped into his reply and told Slugger he hadn't sent it.
     seedSession()
-    record()
-    const messages = loadSession(sessionFile())!.messages
-    expect(messages.at(-1)).toMatchObject({ role: "assistant" })
-    expect(String(messages.at(-1)!.content)).toMatch(/\[you sent this via Shepherd, from outside this chat; an answer to it comes here\] Your agent needs you\.$/)
+    record({ origin: "send_message", originLabel: "send_message", content: "tea?" })
+    const [, reply, result] = loadSession(sessionFile())!.messages as any[]
+    expect(reply).toMatchObject({ role: "assistant", content: "hello\n\n", tool_calls: [{ type: "function", function: { name: "send_message" } }] })
+    expect(JSON.parse(reply.tool_calls[0].function.arguments)).toEqual({ friendId: "ari", channel: "bluebubbles", key: KEY, content: "tea?" })
+    expect(result).toMatchObject({ role: "tool", tool_call_id: reply.tool_calls[0].id })
+    expect(result.content).toMatch(/^sent into this chat from outside it, via send_message, at \d{4}-\d\d-\d\d \d\d:\d\d UTC\. an answer to it comes here\.$/)
   })
 
-  it("recognises records saved with the earlier wording as well as today's, and not an ordinary answer", () => {
-    expect(isRecordedOutboundText("[you sent this via Shepherd] Your agent needs you.")).toBe(true)
-    expect(isRecordedOutboundText(recordedOutboundText({ originLabel: "send_message", content: "tea?" }))).toBe(true)
-    expect(isRecordedOutboundText("you sent this to me")).toBe(false)
+  it("keeps a numbered list it sent, so the friend can answer by number", () => {
+    record({ content: "pick one:\n1. lantern\n2. harbour" })
+    expect(loadSession(sessionFile())!.structuredOutputs![0]!.items.map((item) => item.text)).toEqual(["lantern", "harbour"])
+  })
+
+  it("recognises a record in either saved form, and not an ordinary answer", () => {
+    const [call, result] = recordedOutboundMessages({ friendId: "ari", channel: "a2a", key: "default" }, { originLabel: "send_message", content: "tea?", deliveryId: "d" }, "2026-12-23T07:20:00.000Z")
+    expect(isRecordedOutbound(call!)).toBe(true)
+    expect(isRecordedOutbound(result!)).toBe(false)
+    expect(isRecordedOutbound({ role: "assistant", content: "[you sent this via Shepherd] Your agent needs you." })).toBe(true)
+    expect(isRecordedOutbound({ role: "assistant", content: "you sent this to me" })).toBe(false)
+    expect(isRecordedOutbound({ role: "assistant", content: [{ type: "text", text: "hi" }] })).toBe(false)
+    expect(isRecordedOutbound({ role: "assistant", content: null })).toBe(false)
+    expect(isRecordedOutbound({ role: "assistant", content: null, tool_calls: [{ id: "call_1", type: "function", function: { name: "send_message", arguments: "{}" } }] })).toBe(false)
   })
 
   it("a turn on a session created by createIfMissing builds a valid provider request (system prompt added by prompt-refresh)", async () => {
     record()
     const messages = loadSession(sessionFile())!.messages
-    expect(messages.map((message) => message.role)).toEqual(["assistant"])
+    expect(messages.map((message) => message.role)).toEqual(["assistant", "tool"])
     await refreshSystemPrompt(messages, "bluebubbles")
     messages.push({ role: "user", content: "what do you need?" })
-    expect(messages.map((message) => message.role)).toEqual(["system", "assistant", "user"])
+    expect(messages.map((message) => message.role)).toEqual(["system", "assistant", "tool", "user"])
     saveSession(sessionFile(), messages)
     const saved = loadSessionEnvelopeFile(sessionFile())!
-    expect(saved.events.filter((event) => event.provenance.outbound)).toHaveLength(1)
-    expect(loadSession(sessionFile())!.messages.map((message) => message.role)).toEqual(["system", "assistant", "user"])
+    expect(saved.events.filter((event) => event.provenance.outbound)).toHaveLength(2)
+    expect(loadSession(sessionFile())!.messages.map((message) => message.role)).toEqual(["system", "assistant", "tool", "user"])
   })
 })
 
@@ -208,7 +225,7 @@ describe("drainOutboundRecords", () => {
     writeDeferred("a.json", { content: "first", origin: "voice", deliveryId: "d-1", originLabel: "voice call", recordedAt: "2026-10-24T10:00:00.000Z" })
     const count = withImmediateSessionTurnLease(file, (lease) => drainOutboundRecords(agentRoot, "ari", "bluebubbles", KEY, lease))
     expect(count).toBe(2)
-    expect(outboundEvents(file).map((event) => event.content)).toEqual(["[you sent this via voice call, from outside this chat; an answer to it comes here] first", "[you sent this via Shepherd, from outside this chat; an answer to it comes here] second"])
+    expect(sentWords(file)).toEqual(["first", "second"])
     expect(fs.readdirSync(deferredDir()).sort()).toEqual(["applied"])
     expect(fs.readdirSync(path.join(deferredDir(), "applied")).sort()).toEqual(["a.json", "b.json"])
   })
@@ -227,9 +244,10 @@ describe("drainOutboundRecords", () => {
       await turn.release()
       const events = loadSessionEnvelopeFile(file)!.events
       const pushed = events.find((event) => event.provenance.outbound?.deliveryId === "shepherd:0749")!
-      expect(pushed.content).toBe("[you sent this via a proactive message, from outside this chat; an answer to it comes here] Still broken: the tracker is stuck.")
+      expect(sentWords(file)).toEqual(["Still broken: the tracker is stuck."])
       expect(pushed.time).toMatchObject({ authoredAt: "2026-11-16T15:49:30.244Z", observedAt: "2026-11-16T15:49:30.244Z", recordedAt: "2026-11-16T15:49:49.834Z" })
-      expect(events.at(-1)!.id).toBe(pushed.id)
+      expect(events.at(-2)!.id).toBe(pushed.id)
+      expect(events.at(-1)).toMatchObject({ role: "tool", toolCallId: pushed.toolCalls[0]!.id, content: "sent into this chat from outside it, via a proactive message, at 2026-11-16 15:49 UTC. an answer to it comes here." })
     } finally {
       vi.useRealTimers()
     }
@@ -245,7 +263,7 @@ describe("drainOutboundRecords", () => {
     fs.writeFileSync(path.join(deferredDir(), "applied", "old.json"), JSON.stringify({ content: "old", origin: "shepherd", deliveryId: "d-old", originLabel: "Shepherd", recordedAt: "2026-10-23T10:00:00.000Z" }))
     const count = withImmediateSessionTurnLease(file, (lease) => drainOutboundRecords(agentRoot, "ari", "bluebubbles", KEY, lease))
     expect(count).toBe(1)
-    expect(outboundEvents(file).map((event) => event.content)).toEqual(["[you sent this via reminder, from outside this chat; an answer to it comes here] kept"])
+    expect(sentWords(file)).toEqual(["kept"])
     expect(fs.readdirSync(deferredDir()).sort()).toEqual(["applied", "half.json.tmp"])
     expect(errorEvents()).toHaveLength(2)
   })
