@@ -343,13 +343,28 @@ fn a_consequential_tool_waits_for_a_digest_bound_approval_then_resumes() {
         digest: approval["digest"].as_str().unwrap().into(),
         ..wrong
     };
+    assert!(d.resume(&req, &right, &Stopped).is_err());
+    assert_eq!(ran.load(Ordering::SeqCst), 0, "a stopped turn runs nothing");
+
     let done = d.resume(&req, &right, &SyntheticModel).unwrap();
-    assert_eq!(done.status, "completed");
+    assert_eq!(done.status, "completed", "and its approval is still open");
     assert_eq!(ran.load(Ordering::SeqCst), 1);
     assert!(
         d.resume(&req, &right, &SyntheticModel).is_err(),
         "single use"
     );
+}
+
+/// The model of a turn stopped while it waited to start.
+struct Stopped;
+
+impl ModelExecutor for Stopped {
+    fn stopped(&self) -> bool {
+        true
+    }
+    fn complete(&self, _: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        Err(ModelError::Cancelled)
+    }
 }
 
 /// Keeps the messages of the last request.

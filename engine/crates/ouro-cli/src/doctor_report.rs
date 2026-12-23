@@ -218,6 +218,19 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, probe: bool) -> Value {
         }
         data["detached_turns"] = json!(turns);
     }
+    if let Some(waits) = status
+        .as_ref()
+        .and_then(|s| s["credential_waits"].as_array())
+    {
+        let mut waits = waits.clone();
+        for wait in &mut waits {
+            wait["agent"] = json!(agent);
+        }
+        if waits.iter().any(|w| !credential_wait_line(w).ok) {
+            data["ok"] = json!(false);
+        }
+        data["credential_waits"] = json!(waits);
+    }
     if data["build"]["ok"] == json!(false) {
         data["ok"] = json!(false);
     }
@@ -480,6 +493,40 @@ impl Line {
 
 /// How long a stopped turn may take to end before its line is red.
 const SLOW_STOP_MS: u64 = 60_000;
+
+// 10 min: harness-small-fixes lane 2026-12-23, well past the 2 min a vault took to open after a
+// restart that day, so a restart alone wakes nobody; guess.
+const LONG_CREDENTIAL_WAIT_MS: u64 = 10 * 60_000;
+
+/// The turns waiting for a credential the daemon can't read yet. Red once the wait is longer than
+/// a restart explains.
+fn credential_wait_line(wait: &Value) -> Line {
+    let waited = wait["waiting_ms"].as_u64().unwrap_or(0);
+    let turns = match wait["turns"].as_u64().unwrap_or(0) {
+        1 => "1 turn has".to_string(),
+        n => format!("{n} turns have"),
+    };
+    let ok = waited < LONG_CREDENTIAL_WAIT_MS;
+    let provider = text(&wait["provider"]);
+    Line {
+        area: "turns".into(),
+        ok,
+        says: format!(
+            "{turns} waited up to {} for the `{provider}` credential, which the daemon can't read yet ({}); each runs by itself once it can",
+            imessage_health::age_text(waited),
+            text(&wait["why"])
+        ),
+        fix: (!ok).then(|| {
+            let agent = text(&wait["agent"]);
+            format!(
+                "fix what it says (often `ouro vault unlock --agent {agent}`); `ouro vault status --agent {agent}` says whether the vault is open"
+            )
+        }),
+        actor: (!ok).then(|| "agent-runnable".into()),
+        problem: Some(format!("credential_wait {provider}")),
+        ..Line::default()
+    }
+}
 
 /// One line per turn whose client has gone: how long it has run and when it last made progress.
 /// Red only when it was stopped and won't end, since one that stands still is stopped by itself.
@@ -1437,6 +1484,8 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     }
     let detached = data["detached_turns"].as_array().unwrap_or(&empty);
     out.extend(detached.iter().map(detached_line));
+    let waits = data["credential_waits"].as_array().unwrap_or(&empty);
+    out.extend(waits.iter().map(credential_wait_line));
 
     // A send with no receipt is already red on its sense's line; one problem, one red line.
     let sends_on_a_sense = sense_codes.contains(&"sense_sends_unconfirmed");
@@ -1928,6 +1977,31 @@ mod tests {
             ]
         );
         assert_eq!(lines[1].to_json()["ok"], false);
+    }
+
+    #[test]
+    fn turns_waiting_for_a_credential_say_so_and_turn_red_only_after_a_while() {
+        let mut d = json!({"credential_waits": [
+            {"agent": "keeper", "provider": "github-copilot", "turns": 2, "waiting_ms": 120_000, "why": "vault-locked"}
+        ]});
+        let says = |d: &Value| lines(d).into_iter().find(|l| l.area == "turns").unwrap();
+        let line = says(&d);
+        assert!(line.ok, "a restart alone is no fault");
+        assert!(
+            line.says.starts_with("2 turns have waited up to 2")
+                && line.says.contains("`github-copilot` credential")
+                && line.says.contains("(vault-locked)"),
+            "{}",
+            line.says
+        );
+        d["credential_waits"][0]["waiting_ms"] = json!(LONG_CREDENTIAL_WAIT_MS);
+        let line = says(&d);
+        assert!(!line.ok);
+        assert!(
+            line.fix
+                .unwrap()
+                .contains("ouro vault unlock --agent keeper")
+        );
     }
 
     #[test]

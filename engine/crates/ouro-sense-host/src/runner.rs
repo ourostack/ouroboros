@@ -198,6 +198,12 @@ pub trait TurnRunner: Send + Sync {
         true
     }
 
+    /// Waits until a turn can start, as while the model's credential can't be read yet. False
+    /// when the runner stops first, which leaves the turn for the next start.
+    fn wait_ready(&self) -> bool {
+        true
+    }
+
     /// `on_delta` receives text as it is produced; a runner that cannot stream just returns
     /// the final text.
     fn run(&self, req: &TurnRequest, on_delta: &mut dyn FnMut(&str)) -> TurnReply;

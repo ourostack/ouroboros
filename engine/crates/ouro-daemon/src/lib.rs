@@ -71,7 +71,9 @@ use ouro_mind::{
     Bundle, BundleError, ContextBudget, Diagnostic, LaneName, Severity, trim_messages,
 };
 use ouro_providers::wire::is_context_overflow;
-use ouro_providers::{HttpTransport, TransportConfig, UreqTransport, model_context_window};
+use ouro_providers::{
+    HttpTransport, Sleeper, ThreadSleeper, TransportConfig, UreqTransport, model_context_window,
+};
 use ouro_sandbox::Sandbox;
 use ouro_sense_host::host::Host;
 use ouro_sense_host::media::{StagedMedia, magic_matches, read_vlm_image_bytes};
@@ -185,6 +187,7 @@ pub enum DaemonError {
     CredentialUnreadable {
         provider: String,
         backend: &'static str,
+        why: String,
     },
     #[error("invalid credential for provider `{provider}`: {detail}")]
     InvalidCredential { provider: String, detail: String },
@@ -595,7 +598,6 @@ impl TurnMailbox {
         }
     }
 
-    #[cfg(windows)]
     fn cancel_token(&self) -> &CancelToken {
         match self {
             Self::Own { cancel, .. } | Self::Caller(cancel) => cancel,
@@ -701,6 +703,8 @@ pub struct Daemon {
     habit_runner_slot: HabitRunnerSlot,
     /// Whether this process is the agent's daemon. A command that runs one turn itself isn't.
     serves: AtomicBool,
+    /// Cancelled once the daemon starts to stop, so a turn waiting to start ends its wait.
+    stopping: CancelToken,
     /// Whether stderr is a log ([`Self::log_provider_events`]).
     logs_providers: AtomicBool,
     /// The running turns whose process wasn't gone for certain when [`Self::interrupted_turns`]
@@ -1862,6 +1866,7 @@ impl Daemon {
             lane_lookup: Mutex::new(CredentialLookup::default()),
             habit_runner_slot: HabitRunnerSlot::new(),
             serves: AtomicBool::new(false),
+            stopping: CancelToken::new(),
             logs_providers: AtomicBool::new(false),
             in_doubt: Mutex::default(),
             #[cfg(windows)]
@@ -2447,8 +2452,9 @@ impl Daemon {
         )
     }
 
-    /// Starts serving without waiting for stored credentials. A turn gets the provider error
-    /// if its lane cannot be built; other lanes and the sense host do not depend on that lookup.
+    /// Starts serving without waiting for stored credentials. A turn waits to start while the
+    /// store can't be read, and gets the provider error if its lane cannot be built; other lanes
+    /// and the sense host do not depend on that lookup.
     pub fn deferred_lane_executor(
         &self,
         lane: LaneName,
@@ -2651,6 +2657,7 @@ impl Daemon {
                 "inner": self.bundle().agent.inner.is_complete(),
             },
             "credentials_held": self.credentials.held_providers(),
+            "credential_waits": self.credentials.credential_waits(self.clock.now_ms()),
             "skills_count": self.extensions().skill_names().len(),
             "plugins_count": self.extensions().plugins.len(),
             "pending_approvals": pending_approvals,
@@ -2767,7 +2774,7 @@ impl Daemon {
             &self.credentials,
             transport,
             self.clock(),
-            Arc::new(ouro_providers::ThreadSleeper),
+            Arc::new(ThreadSleeper),
             &self.redactor(),
         )
     }
@@ -4549,6 +4556,37 @@ impl Daemon {
         }
     }
 
+    /// Why the model a turn on `lane` would run on now can't be asked yet.
+    pub(crate) fn not_yet(
+        &self,
+        lane: LaneName,
+        model: &dyn ModelExecutor,
+    ) -> Option<ouro_core::NotYet> {
+        let pinned = self.pin_lane(lane).ok().and_then(|(_, pinned)| pinned);
+        pinned.as_deref().unwrap_or(model).not_yet()
+    }
+
+    /// Waits while `lane`'s model can't be asked yet, however long that takes, and looks again at
+    /// an edited `agent.json` too. Called before a turn starts, so the wait uses none of its
+    /// attempts and a restart takes it up as new. Over at once when the turn is stopped. False when
+    /// the daemon stops first.
+    pub(crate) fn wait_for_model(&self, lane: LaneName, model: &dyn ModelExecutor) -> bool {
+        // Dropping the last look's wait only after the next one is noted keeps when it began.
+        let mut _waiting = None;
+        while !model.stopped() {
+            let Some(unread) = self.not_yet(lane, model) else {
+                break;
+            };
+            _waiting = Some(self.credentials.wait_for(unread, 1, self.clock.now_ms()));
+            let pause = u64::try_from(providers::LOOK_AGAIN.as_millis()).unwrap_or(u64::MAX);
+            if !ThreadSleeper.sleep(pause, &self.stopping) {
+                return false;
+            }
+            self.refresh_bundle();
+        }
+        true
+    }
+
     fn budget(&self, model: &str) -> ContextBudget {
         let ctx = &self.bundle().agent.context;
         let model_window = model_context_window(model);
@@ -5050,6 +5088,20 @@ impl Daemon {
             },
             now,
         )?;
+        // The scheduler looks before it claims, so that another copy of the agent can run it.
+        if held.is_none() && !self.wait_for_model(req.lane, model) {
+            return Ok(report(&key, "in_progress", ""));
+        }
+        // The lane may have been edited while it waited.
+        let (model_name, pinned) = match self.pin_lane(req.lane) {
+            Ok((name, pinned)) => (name, pinned),
+            Err(_) => (model_name.to_string(), None),
+        };
+        // Only its own model knows that it was stopped.
+        let pinned = pinned.filter(|_| !model.stopped());
+        let model = pinned.as_deref().unwrap_or(model);
+        let child_model = pinned.clone().or(child_model);
+        let now = self.clock.now_ms();
         // A turn that won't run again: what it left says whether it waits on a person, and what it
         // sent before it was cut off.
         let ended = |status: &str, text: &str| {
@@ -5083,7 +5135,7 @@ impl Daemon {
         let ran = alone(|| {
             self.attempt(
                 req,
-                model_name,
+                &model_name,
                 shared,
                 model,
                 child_model,
@@ -5803,6 +5855,16 @@ impl Daemon {
         #[cfg(windows)]
         if let Err(error) = self.admit_foreground(&req.session, Some(mailbox.cancel_token())) {
             return early_err(error);
+        }
+        // Before the answer is used up: the tool it allows runs only when the turn can go on. A
+        // turn its caller already stopped only records the answer, and asks no model.
+        if !mailbox.cancel_token().is_cancelled() && !self.wait_for_model(req.lane, model) {
+            return early_err(DaemonError::ControlApi(
+                "the daemon is stopping; the approval still waits for an answer".into(),
+            ));
+        }
+        if model.stopped() {
+            return early_err(TurnError::Model(ModelError::Cancelled).into());
         }
         let (model_name, pinned) = match self.pin_lane(req.lane) {
             Ok(pin) => pin,
