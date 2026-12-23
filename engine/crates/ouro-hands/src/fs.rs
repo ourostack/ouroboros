@@ -3,6 +3,7 @@
 //! that resolves (through `..` or a symlink) outside the root is refused before anything is touched.
 
 use crate::{diagnose, grep, text};
+use ouro_arc::not_live_db;
 use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust};
 use regex::Regex;
 use serde_json::{Value, json};
@@ -125,7 +126,7 @@ pub(crate) enum Access {
 
 /// The file `requested` names for a turn at `trust`: anywhere on the machine for Family, whose
 /// turns act as the owner. Everyone else stays inside the workspace, and writes nothing in the
-/// bundle's [`OWNERS`]. A leading `~/` is the home folder.
+/// bundle's [`OWNERS`]. Nobody reaches the running database. A leading `~/` is the home folder.
 pub(crate) fn reach(
     place: &Place,
     requested: &str,
@@ -139,7 +140,7 @@ pub(crate) fn reach(
         }
         _ => PathBuf::from(requested),
     };
-    match contain(root, &named.to_string_lossy()) {
+    let found = match contain(root, &named.to_string_lossy()) {
         Err(_) if trust == Trust::Family => {
             Ok(root.canonicalize().map_or(named.clone(), |r| r.join(named)))
         }
@@ -152,7 +153,9 @@ pub(crate) fn reach(
             ))
         }
         found => found,
-    }
+    }?;
+    not_live_db(&found).map_err(|e| e.to_string())?;
+    Ok(found)
 }
 
 /// Resolves `requested` against `root` and proves the result stays inside it,

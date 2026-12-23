@@ -13,6 +13,7 @@ use crate::preview::Ffmpeg;
 use crate::transcribe::Transcriber;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use ouro_arc::not_live_db;
 use ouro_core::ContentBlock;
 use ouro_sense_sdk::AttachmentRef;
 pub use ouro_sense_sdk::media::sniff_mime;
@@ -230,8 +231,9 @@ pub fn validate(
     // Trust the file, not the claim.
     let mut head = [0u8; 16];
     let n = {
-        let mut f =
-            std::fs::File::open(&real).map_err(|e| MediaError::Unreadable(e.to_string()))?;
+        let mut f = not_live_db(&real)
+            .and_then(std::fs::File::open)
+            .map_err(|e| MediaError::Unreadable(e.to_string()))?;
         f.read(&mut head)
             .map_err(|e| MediaError::Unreadable(e.to_string()))?
     };
@@ -338,6 +340,7 @@ pub fn prepare_outbound(
         std::io::ErrorKind::NotFound => MediaError::NotFound,
         _ => MediaError::CannotRead(e.kind().to_string()),
     })?;
+    not_live_db(&real).map_err(|e| MediaError::CannotRead(e.to_string()))?;
     let meta =
         std::fs::metadata(&real).map_err(|e| MediaError::CannotRead(e.kind().to_string()))?;
     if !meta.is_file() {

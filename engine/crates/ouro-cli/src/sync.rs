@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 use std::{fs, thread};
 
+use ouro_arc::not_live_db;
 use ouro_core::{Clock, SystemClock};
 use ouro_daemon::heart::git::{address, git_in, run_until};
 use serde_json::{Value, json};
@@ -351,7 +352,8 @@ impl Repo<'_> {
             let kept = kept_path(self.root).join(SystemClock.now_ms().to_string());
             for (file, known) in files.iter().zip(known.lines()) {
                 let held = hold.join(file);
-                let same = fs::read(&held).ok() == fs::read(self.root.join(file)).ok();
+                let text = |p: &Path| not_live_db(p).and_then(fs::read).ok();
+                let same = text(&held) == text(&self.root.join(file));
                 if known.ends_with(" missing") && !same {
                     let to = kept.join(file);
                     to.parent()

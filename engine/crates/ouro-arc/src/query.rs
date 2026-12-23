@@ -123,7 +123,7 @@ pub struct CompactReceipt {
     pub vacuumed: bool,
 }
 
-fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
     let mut name = db_path.as_os_str().to_os_string();
     name.push(suffix);
     PathBuf::from(name)

@@ -3,6 +3,7 @@
 //! a whole file, so a multi-megabyte log (such as a shell call's `full_output`) can be paged or
 //! searched in bounded memory.
 
+use ouro_arc::not_live_db;
 use std::fs::File;
 use std::io::{BufRead, BufReader, ErrorKind, Read};
 use std::path::Path;
@@ -15,7 +16,8 @@ pub(crate) const MAX_LINE_BYTES: usize = 1 << 20;
 pub(crate) const MAX_LINE_CHARS: usize = 2_000;
 
 pub(crate) fn open(path: &Path) -> std::io::Result<BufReader<File>> {
-    Ok(BufReader::with_capacity(64 * 1024, File::open(path)?))
+    let file = File::open(not_live_db(path)?)?;
+    Ok(BufReader::with_capacity(64 * 1024, file))
 }
 
 /// True when the file's first bytes hold a NUL, which text files never do.
