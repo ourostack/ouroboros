@@ -542,6 +542,9 @@ pub enum ActionName {
     /// Whether the sender of an inbound belongs to who runs the channel: `{"known": bool}`.
     #[serde(rename = "person.vouch")]
     PersonVouch,
+    /// Lets a mail sender in or turns them away: `{"changed": bool}`.
+    #[serde(rename = "mail.decide_sender")]
+    MailDecideSender,
 }
 
 impl ActionName {
@@ -558,6 +561,7 @@ impl ActionName {
             ActionName::ChannelPin => "channel.pin",
             ActionName::PersonLocate => "person.locate",
             ActionName::PersonVouch => "person.vouch",
+            ActionName::MailDecideSender => "mail.decide_sender",
         }
     }
 

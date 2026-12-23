@@ -321,7 +321,7 @@ fn autonomy_policy_gate_and_hey_and_imap_adapters() {
             }) as Box<dyn ImapStream>)
         }),
     );
-    let polled = imap.poll_inbound().unwrap();
+    let polled = imap.poll_inbound().unwrap().messages;
     assert_eq!(polled.len(), 1);
     assert_eq!(polled[0].sender, "bob@example.com");
     assert_eq!(polled[0].plaintext.as_ref().unwrap().text, "IMAP body");
@@ -358,6 +358,17 @@ fn mail_sense_work_substrate_encrypted_roundtrip_to_mock_host() {
             "rawSize": 400,
             "authentication": {"spf": "pass", "dkim": "pass", "dmarc": "pass", "arc": "none"},
             "encrypted": enc
+        }],
+        "senderPolicies": [{
+            "schemaVersion": 1,
+            "policyId": "pol-1",
+            "agentId": "assistant",
+            "scope": "native",
+            "match": {"kind": "email", "value": "friend@example.com"},
+            "action": "allow",
+            "actor": {"kind": "agent", "agentId": "assistant"},
+            "reason": "allow",
+            "createdAt": "2026-12-08T00:00:00Z"
         }]
     })
     .to_string();
@@ -374,19 +385,6 @@ fn mail_sense_work_substrate_encrypted_roundtrip_to_mock_host() {
     private_keys.insert(key_id.clone(), priv_pem);
     let cfg = MailSenseConfig {
         resolved_mailbox: sample_mailbox(&key_id, &pub_pem),
-        sender_policies: vec![MailSenderPolicyRecord {
-            schema_version: 1,
-            policy_id: "pol-1".into(),
-            agent_id: "assistant".into(),
-            scope: "native".into(),
-            matcher: MailSenderPolicyMatch {
-                kind: SenderPolicyMatchKind::Email,
-                value: "friend@example.com".into(),
-            },
-            action: MailSenderPolicyAction::Allow,
-            reason: "allow".into(),
-            created_at: "2026-12-08T00:00:00Z".into(),
-        }],
         private_keys,
         autonomy_policy: None,
         poll_interval: Duration::ZERO,
@@ -456,7 +454,6 @@ fn mail_sense_logs_why_a_read_failed() {
     );
     let cfg = MailSenseConfig {
         resolved_mailbox: sample_mailbox("k1", ""),
-        sender_policies: vec![],
         private_keys: BTreeMap::new(),
         autonomy_policy: None,
         poll_interval: Duration::ZERO,
@@ -503,7 +500,7 @@ fn mail_sense_logs_why_a_read_failed() {
 #[test]
 fn mail_sense_rejects_embedded_smtp_config_and_enforces_outbound_autonomy_gate() {
     use ouro_sense_sdk::{OutboundKind, OutboundParams};
-    use sense_mail::adapters::{MailOutboundRequest, MailPollItem};
+    use sense_mail::adapters::{MailOutboundRequest, MailPoll};
     use sense_mail::contract::{MailAutonomyPolicy, MailAutonomyRateLimit};
 
     struct StaticAdapter;
@@ -511,8 +508,8 @@ fn mail_sense_rejects_embedded_smtp_config_and_enforces_outbound_autonomy_gate()
         fn name(&self) -> &'static str {
             "static"
         }
-        fn poll_inbound(&self) -> Result<Vec<MailPollItem>, ouro_sense_sdk::RpcError> {
-            Ok(vec![])
+        fn poll_inbound(&self) -> Result<MailPoll, ouro_sense_sdk::RpcError> {
+            Ok(MailPoll::default())
         }
         fn send_outbound(
             &self,
@@ -525,7 +522,6 @@ fn mail_sense_rejects_embedded_smtp_config_and_enforces_outbound_autonomy_gate()
     let (_, pub_pem, _) = generate_rsa_keypair("smtp-check").unwrap();
     let bad_cfg = MailSenseConfig {
         resolved_mailbox: sample_mailbox("k1", &pub_pem),
-        sender_policies: vec![],
         private_keys: BTreeMap::new(),
         autonomy_policy: None,
         poll_interval: Duration::ZERO,
@@ -541,7 +537,6 @@ fn mail_sense_rejects_embedded_smtp_config_and_enforces_outbound_autonomy_gate()
     let (host, connector) = MockHost::new("tok-mail-2", Limits::default(), true);
     let cfg = MailSenseConfig {
         resolved_mailbox: sample_mailbox("k1", &pub_pem),
-        sender_policies: vec![],
         private_keys: BTreeMap::new(),
         autonomy_policy: Some(MailAutonomyPolicy {
             schema_version: 1,
@@ -968,7 +963,6 @@ fn mail_sense_outbound_end_to_end_matches_mail_worker_contract() {
     let (host, connector) = MockHost::new("tok-mail-e2e", Limits::default(), true);
     let cfg = MailSenseConfig {
         resolved_mailbox: sample_mailbox("k1", &pub_pem),
-        sender_policies: vec![],
         private_keys: BTreeMap::new(),
         autonomy_policy: Some(MailAutonomyPolicy {
             schema_version: 1,
@@ -1046,4 +1040,69 @@ fn mail_sense_outbound_end_to_end_matches_mail_worker_contract() {
     assert_eq!(health.consecutive_send_failures, 0);
     assert!(health.last_success_ms.is_some());
     sense.stop();
+}
+
+#[test]
+fn a_sender_decision_goes_to_the_mail_worker_and_its_answer_comes_back() {
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let addr = server.server_addr().to_ip().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        // The mail worker's decision door (ouro-work-substrate apps/mail-worker/src/control.ts).
+        for (status, answer) in [
+            (200, r#"{"ok":true,"changed":true}"#),
+            (400, r#"{"ok":false,"error":"Invalid email address: bo"}"#),
+            (200, "<html>"),
+        ] {
+            let mut req = server.recv().unwrap();
+            let mut raw = String::new();
+            req.as_reader().read_to_string(&mut raw).unwrap();
+            let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            tx.send((req.method().to_string(), req.url().to_string(), body))
+                .unwrap();
+            let resp = tiny_http::Response::from_string(answer).with_status_code(status);
+            req.respond(resp).unwrap();
+        }
+    });
+    let door = |base_url: String| {
+        WorkSubstrateAdapter::new(WorkSubstrateConfig {
+            base_url,
+            bearer_token: "substrate-tok".into(),
+            agent_id: "assistant".into(),
+            allow_loopback_http: true,
+            timeout: Duration::from_secs(5),
+        })
+        .unwrap()
+    };
+    let mail = door(format!("http://{addr}"));
+    let allow = MailSenderPolicyAction::Allow;
+    assert!(
+        mail.decide_sender("bo/x@example.com", allow, "Ari asked")
+            .unwrap()
+    );
+    let (method, url, body) = rx.recv().unwrap();
+    assert_eq!(method, "PUT");
+    assert_eq!(url, "/v1/mail/assistant/senders/bo%2Fx@example.com");
+    assert_eq!(body, json!({"action": "allow", "reason": "Ari asked"}));
+
+    let refused = mail.decide_sender("bo", allow, "x").unwrap_err();
+    assert!(refused.message.contains("Invalid email address: bo"));
+    let unclear = mail
+        .decide_sender("bo@example.com", allow, "x")
+        .unwrap_err();
+    assert!(unclear.message.contains("safe to repeat"), "{unclear:?}");
+
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_addr = closed.local_addr().unwrap();
+    drop(closed);
+    let away = door(format!("http://{closed_addr}"));
+    let away = away
+        .decide_sender("bo@example.com", allow, "x")
+        .unwrap_err();
+    assert!(away.message.contains("didn't answer"), "{away:?}");
+
+    // A mailbox read some other way says so.
+    let hey = HeyAdapter::new("hey", "ari@example.com");
+    let hey = hey.decide_sender("bo@example.com", allow, "x").unwrap_err();
+    assert!(hey.message.contains("only a hosted mailbox"), "{hey:?}");
 }

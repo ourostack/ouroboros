@@ -24,7 +24,7 @@ pub mod sense;
 pub mod threads;
 
 pub use adapters::{
-    HeyAdapter, ImapAdapter, ImapConfig, MailAdapter, MailOutboundRequest, MailPollItem,
+    HeyAdapter, ImapAdapter, ImapConfig, MailAdapter, MailOutboundRequest, MailPoll, MailPollItem,
     WorkSubstrateAdapter, WorkSubstrateConfig,
 };
 pub use contract::{
@@ -39,7 +39,7 @@ pub use contract::{
 };
 pub use crypto::{CryptoError, decrypt_mail_payload, encrypt_for_mail_key, generate_rsa_keypair};
 pub use health::{HealthServer, MailHealth, MailHealthReport};
-pub use policy::{load_autonomy_policy, load_sender_policies};
+pub use policy::load_autonomy_policy;
 pub use sense::{
     MailHandler, MailSense, MailSenseConfig, OWNER_PRIVATE_PREFIX, OWNER_PRIVATE_SCREENER,
     SCREENER_SENDER_ID, ShutdownSignal, capabilities,

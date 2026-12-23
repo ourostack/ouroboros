@@ -12,10 +12,11 @@
 //! ([`crate::health`]). A send the autonomy gate holds back is a decision, not a failure, so it
 //! is not counted.
 
-use crate::adapters::{MailAdapter, MailOutboundRequest, MailPollItem};
+use crate::adapters::{MailAdapter, MailOutboundRequest, MailPoll, MailPollItem};
 use crate::contract::{
     InboundMailInput, InboundMailOutcome, MailAutonomyPolicy, MailConfigError,
-    MailSenderPolicyRecord, ResolvedMailAddress, evaluate_autonomy_policy, evaluate_inbound_mail,
+    MailSenderPolicyAction, MailSenderPolicyRecord, ResolvedMailAddress,
+    classify_resolved_mail_placement, evaluate_autonomy_policy, evaluate_inbound_mail,
     normalize_mail_address, reject_embedded_smtp,
 };
 use crate::health::{HealthServer, MailHealth, MailHealthReport};
@@ -24,9 +25,11 @@ use crate::{SENSE_ID, TRANSPORT};
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::Connector;
 use ouro_sense_sdk::{
-    Capabilities, ClientConfig, ContentBlock, DeliveryReceipt, InboundParams, OutboundKind,
-    OutboundParams, RpcError, SenseClient, SenseHandler, code, now_ms,
+    ActionName, ActionRequest, ActionResult, Capabilities, ClientConfig, ContentBlock,
+    DeliveryReceipt, InboundParams, OutboundKind, OutboundParams, RpcError, SenseClient,
+    SenseHandler, code, now_ms,
 };
+use serde::Deserialize;
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -59,7 +62,7 @@ pub fn capabilities() -> Capabilities {
         media_upload: false,
         voice_realtime: false,
         composed_ui: false,
-        actions: vec![],
+        actions: vec![ActionName::MailDecideSender.as_str().into()],
     }
 }
 
@@ -87,7 +90,6 @@ impl ShutdownSignal {
 #[derive(Debug, Clone)]
 pub struct MailSenseConfig {
     pub resolved_mailbox: ResolvedMailAddress,
-    pub sender_policies: Vec<MailSenderPolicyRecord>,
     pub private_keys: BTreeMap<String, String>,
     pub autonomy_policy: Option<MailAutonomyPolicy>,
     pub poll_interval: Duration,
@@ -254,6 +256,29 @@ impl SenseHandler for MailHandler {
         };
         lock(&self.receipts).insert(p.idempotency_key, receipt.clone());
         Ok(receipt)
+    }
+
+    fn execute_action(&self, request: &ActionRequest) -> ActionResult {
+        #[derive(Deserialize)]
+        struct Decision {
+            sender: String,
+            action: MailSenderPolicyAction,
+            reason: String,
+        }
+        let decided = if request.action == ActionName::MailDecideSender {
+            serde_json::from_value::<Decision>(request.args.clone())
+                .map_err(|e| RpcError::new(code::TERMINAL, e.to_string()))
+                .and_then(|d| self.adapter.decide_sender(&d.sender, d.action, &d.reason))
+        } else {
+            Err(RpcError::new(
+                code::UNSUPPORTED,
+                format!("mail can't do `{}`", request.action.as_str()),
+            ))
+        };
+        match decided {
+            Ok(changed) => ActionResult::ok(&request.request_id, json!({"changed": changed})),
+            Err(e) => ActionResult::error(&request.request_id, e),
+        }
     }
 
     fn pause(&self, paused: bool) {
@@ -470,10 +495,13 @@ fn poll_once(
     threads: &ThreadBook,
     health: &MailHealth,
 ) -> Result<usize, RpcError> {
-    let items = match adapter.poll_inbound() {
-        Ok(items) => {
+    let MailPoll {
+        mut messages,
+        sender_policies,
+    } = match adapter.poll_inbound() {
+        Ok(poll) => {
             health.record_poll_ok(now_ms());
-            items
+            poll
         }
         Err(e) => {
             health.record_poll_failure();
@@ -485,19 +513,40 @@ fn poll_once(
             return Err(e);
         }
     };
+    // Oldest first, so what someone wrote while they waited is read in the order they wrote it.
+    messages.sort_by_key(|m| m.received_at_ms);
     let mut delivered = 0usize;
-    for item in items {
-        if lock(seen).contains(&item.message_id) {
+    for item in messages {
+        // Done once for each place a message lands, so mail that waited starts its turn when
+        // its sender is let in.
+        let placement = classify_resolved_mail_placement(
+            &sender_policies,
+            &cfg.resolved_mailbox,
+            &item.sender,
+            item.authentication.as_ref(),
+        )
+        .placement;
+        let key = format!("{placement:?}:{}", item.message_id);
+        if lock(seen).contains(&key) {
             continue;
         }
-        match process_item(client, &item, cfg, adapter.name(), telemetry, threads) {
+        let done = process_item(
+            client,
+            &item,
+            &sender_policies,
+            cfg,
+            adapter.name(),
+            telemetry,
+            threads,
+        );
+        match done {
             ItemDisposition::Delivered => {
                 health.record_inbound(now_ms());
-                lock(seen).insert(item.message_id);
+                lock(seen).insert(key);
                 delivered += 1;
             }
             ItemDisposition::SettledWithoutDelivery => {
-                lock(seen).insert(item.message_id);
+                lock(seen).insert(key);
             }
             ItemDisposition::RetryLater => {}
         }
@@ -508,13 +557,14 @@ fn poll_once(
 fn process_item(
     client: &SenseClient,
     item: &MailPollItem,
+    sender_policies: &[MailSenderPolicyRecord],
     cfg: &MailSenseConfig,
     adapter_name: &str,
     telemetry: &dyn TelemetrySink,
     threads: &ThreadBook,
 ) -> ItemDisposition {
     let outcome = match evaluate_inbound_mail(&InboundMailInput {
-        sender_policies: &cfg.sender_policies,
+        sender_policies,
         resolved: &cfg.resolved_mailbox,
         sender: &item.sender,
         authentication: item.authentication.as_ref(),
@@ -554,6 +604,10 @@ fn process_item(
         InboundMailOutcome::ScreenerCandidate { sender, .. } => {
             // Body-safe: NEVER the subject or body of unscreened mail. Owner-private: never a
             // conversation with the sender, so no reply to the notice can reach them.
+            let held = match normalize_mail_address(&sender) {
+                Ok(_) => "until `mail_sender` lets them in",
+                Err(_) => "because nothing proves that address wrote it",
+            };
             let params = InboundParams {
                 idempotency_key: format!("mail:screener:{}", item.message_id),
                 transport: TRANSPORT.into(),
@@ -564,8 +618,8 @@ fn process_item(
                 content_blocks: vec![ContentBlock::Text {
                     text: format!(
                         "New unscreened email in Screener from {sender}. Its subject and body \
-                         are withheld until the sender is screened in. This is a private \
-                         notice: replies here are not emailed to anyone."
+                         are withheld {held}. This is a private notice: replies here are \
+                         not emailed to anyone."
                     ),
                 }],
                 attachments: vec![],

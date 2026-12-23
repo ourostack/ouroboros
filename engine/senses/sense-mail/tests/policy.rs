@@ -1,27 +1,14 @@
-//! Sender and autonomy policy files load in both shapes, refuse policies that could never
-//! apply, and reach the binary through its flags.
+//! The autonomy policy file refuses a policy that could never apply, and reaches the binary
+//! through its flag.
 
-use sense_mail::contract::{MailConfigError, MailSenderPolicyAction};
-use sense_mail::{load_autonomy_policy, load_sender_policies};
+use sense_mail::contract::MailConfigError;
+use sense_mail::load_autonomy_policy;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
-
-fn sender_policy(id: &str, agent: &str, scope: &str, kind: &str, value: &str) -> Value {
-    json!({
-        "schemaVersion": 1,
-        "policyId": id,
-        "agentId": agent,
-        "scope": scope,
-        "match": {"kind": kind, "value": value},
-        "action": "allow",
-        "reason": "known",
-        "createdAt": "2026-12-08T00:00:00Z",
-    })
-}
 
 fn autonomy(agent: &str, mailbox: &str, recipients: &[&str]) -> Value {
     json!({
@@ -51,99 +38,6 @@ fn refused(result: Result<impl std::fmt::Debug, MailConfigError>, says: &str) {
         }
         other => panic!("expected a refusal saying `{says}`, got {other:?}"),
     }
-}
-
-#[test]
-fn sender_policies_load_as_a_list_or_wrapped_and_refuse_ones_that_never_apply() {
-    let dir = tempfile::tempdir().unwrap();
-    let ok = sender_policy(
-        "p1",
-        "assistant",
-        "native",
-        "email",
-        "Friend <F@Example.com>",
-    );
-    let domain = sender_policy("p2", "assistant", "source:hey", "domain", "@example.org");
-
-    let list = write(dir.path(), "list.json", &json!([ok, domain]).to_string());
-    let loaded = load_sender_policies(&list, "assistant").unwrap();
-    assert_eq!(loaded.len(), 2);
-    assert_eq!(loaded[0].action, MailSenderPolicyAction::Allow);
-    let wrapped = write(
-        dir.path(),
-        "wrapped.json",
-        &json!({"policies": [ok]}).to_string(),
-    );
-    assert_eq!(
-        load_sender_policies(&wrapped, "assistant").unwrap().len(),
-        1
-    );
-
-    let cases = [
-        (
-            json!([sender_policy(
-                "p",
-                "someone-else",
-                "native",
-                "email",
-                "f@example.com"
-            )]),
-            "is for agent `someone-else`",
-        ),
-        (
-            json!([sender_policy(
-                "p",
-                "assistant",
-                "everyone",
-                "email",
-                "f@example.com"
-            )]),
-            "has scope `everyone`",
-        ),
-        (
-            json!([sender_policy(
-                "p",
-                "assistant",
-                "native",
-                "email",
-                "not an address"
-            )]),
-            "can never match",
-        ),
-        (
-            json!([sender_policy(
-                "p",
-                "assistant",
-                "native",
-                "domain",
-                "localhost"
-            )]),
-            "can never match",
-        ),
-        (
-            json!([sender_policy(
-                "p",
-                "assistant",
-                "native",
-                "thread",
-                "<t@example.com>"
-            )]),
-            "can never match",
-        ),
-        (json!([ok, ok]), "appears twice"),
-        (json!({"rules": []}), "expected a list"),
-        (json!([{"policyId": "p"}]), "sender policy:"),
-    ];
-    for (i, (body, says)) in cases.into_iter().enumerate() {
-        let path = write(dir.path(), &format!("bad-{i}.json"), &body.to_string());
-        refused(load_sender_policies(&path, "assistant"), says);
-    }
-    let junk = write(dir.path(), "junk.json", "{not json");
-    refused(load_sender_policies(&junk, "assistant"), "not valid JSON");
-    refused(
-        load_sender_policies(&dir.path().join("missing.json"), "assistant"),
-        "cannot read",
-    );
 }
 
 #[test]
@@ -213,38 +107,21 @@ fn base_args(token: &Path) -> Vec<String> {
 }
 
 #[test]
-fn the_binary_refuses_policy_files_for_another_agent_or_mailbox() {
+fn the_binary_refuses_an_autonomy_policy_for_another_mailbox() {
     let dir = tempfile::tempdir().unwrap();
     let token = write(dir.path(), "mail.token", "tok");
-    let senders = write(
-        dir.path(),
-        "senders.json",
-        &json!([sender_policy(
-            "p",
-            "someone-else",
-            "native",
-            "email",
-            "f@example.com"
-        )])
-        .to_string(),
-    );
     let auto = write(
         dir.path(),
         "auto.json",
         &autonomy("assistant", "other@ouro.bot", &[]).to_string(),
     );
-    for (flag, file, says) in [
-        ("--sender-policies-file", &senders, "is for agent"),
-        ("--autonomy-policy-file", &auto, "is for mailbox"),
-    ] {
-        let mut args = base_args(&token);
-        args.extend([flag.to_string(), file.display().to_string()]);
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let out = sense_mail(&args).output().unwrap();
-        assert_eq!(out.status.code(), Some(2));
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(stderr.contains(says), "{flag}: {stderr}");
-    }
+    let mut args = base_args(&token);
+    args.extend(["--autonomy-policy-file".into(), auto.display().to_string()]);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = sense_mail(&args).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("is for mailbox"), "{stderr}");
 }
 
 /// Starts the binary and returns the first telemetry event it prints with one of `names`.

@@ -1,6 +1,6 @@
 //! The daemon's built-in toolset: durable memory (`desk_record_write`, `friend_note_write`,
 //! `desk_search`, `arc_query`), runtime introspection (`sense_status`), structured
-//! friction reporting and closing (`report_friction`, `resolve_friction`), proactive sense messaging (`send_message`), phone calls (`voice_call`), where people are (`whereabouts`),
+//! friction reporting and closing (`report_friction`, `resolve_friction`), proactive sense messaging (`send_message`), phone calls (`voice_call`), where people are (`whereabouts`), who may reach you by mail (`mail_sender`),
 //! logins people share with the agent (`shared_login`), progressive-disclosure
 //! skills (`list_skills`, `load_skill`), sandboxed workspace shell + persistent `ouro-arc`
 //! background jobs (`ouro_hands::ShellTools`), confined filesystem tools (`ouro_hands::FsTools`),
@@ -107,6 +107,11 @@ const PIN: &str = "[shared location: ";
 /// How long `whereabouts` waits: the sense's own wait for the Find My reader (60 seconds) and
 /// for BlueBubbles after it.
 const LOCATE_WAIT: Duration = Duration::from_secs(80);
+/// The sense that reads and sends the agent's mail.
+const MAIL_SENSE: &str = "mail";
+/// How long `mail_sender` waits: the sense's own wait for the mail service (15 seconds) and
+/// the trip to it.
+const DECIDE_WAIT: Duration = Duration::from_secs(20);
 /// The sense that places phone calls.
 const VOICE_SENSE: &str = "voice";
 /// How long `voice_call` waits to hear whether the call was answered: the sense's own wait
@@ -400,6 +405,67 @@ impl DaemonTools {
             _ => Err(result
                 .error
                 .map_or_else(|| "the iMessage sense gave no reason".into(), |e| e.message)),
+        }
+    }
+
+    /// `mail_sender`: lets a mail sender in, or turns them away.
+    fn mail_sender(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
+        if ctx.trust < Trust::Family {
+            return Err(format!(
+                "`mail_sender` decides who may reach you by mail, which needs Family trust; effective trust is {:?}. Ask someone in the family to decide.",
+                ctx.trust
+            ));
+        }
+        let sender = required_str(input, "sender")?;
+        let reason = required_str(input, "reason")?;
+        let (action, next) = match required_str(input, "decision")? {
+            "let_in" => (
+                "allow",
+                "Their mail starts a turn from now on, and what was waiting among your newest 25 messages does within a minute.",
+            ),
+            "turn_away" => (
+                "discard",
+                "Their mail is kept unread and starts nothing from now on.",
+            ),
+            other => {
+                return Err(format!(
+                    "`decision` is `let_in` or `turn_away`, not `{other}`"
+                ));
+            }
+        };
+        if sender.contains("(unverified)") {
+            return Err(
+                "nothing proves that mail came from that address, so no decision reaches it, not even \
+                 one on the address alone. If you know them, ask them another way whether they wrote."
+                    .into(),
+            );
+        }
+        let host = self.connected_host(MAIL_SENSE)?;
+        if !host.offers(MAIL_SENSE, ActionName::MailDecideSender) {
+            return Err(harness_gap(
+                "the mail sense is disconnected or too old to decide on senders (`sense_status` says which)",
+            ));
+        }
+        let args = json!({"sender": sender, "action": action, "reason": reason});
+        let request = host
+            .request_action(MAIL_SENSE, ActionName::MailDecideSender, args)
+            .map_err(|e| e.to_string())?;
+        let result = host
+            .wait_action_result(&request, DECIDE_WAIT)
+            .ok_or_else(|| {
+                harness_gap("the mail sense didn't answer in time; it's safe to repeat")
+            })?;
+        match (result.status, result.result) {
+            (ActionStatus::Ok, Some(done)) => Ok(json!({
+                "sender": sender,
+                "decision": input["decision"],
+                "changed": done["changed"],
+                "next": next,
+            })
+            .to_string()),
+            _ => Err(result
+                .error
+                .map_or_else(|| "the mail sense gave no reason".into(), |e| e.message)),
         }
     }
 
@@ -1396,6 +1462,20 @@ impl ToolExecutor for DaemonTools {
             )
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
+                "mail_sender",
+                "Let someone's mail reach you, or turn it away. Mail from an address nobody has decided on waits in the Screener, and you're told who wrote. `peek_session` on `mail:owner-private:mail-screener` shows who has written, decided on or not. Let them in and each message starts a turn, recent ones still waiting included; turn them away and nothing they send does. It takes effect at once, a later decision replaces it, and repeating one is safe. Decide when family asks, or when you know who it is. Family trust.",
+                json!({
+                    "type": "object",
+                    "required": ["sender", "decision", "reason"],
+                    "properties": {
+                        "sender": {"type": "string", "description": "Their email address, like `sam@example.com`."},
+                        "decision": {"type": "string", "enum": ["let_in", "turn_away"]},
+                        "reason": {"type": "string", "description": "Who decided and why, in a sentence. It's kept with the decision."}
+                    }
+                }),
+            )
+            .with_effect(Effect::Write, false),
+            ToolDescriptor::new(
                 "peek_session",
                 "Read what happened in a session, in full, newest first, and whether a turn is running there now. Each entry has a `kind`: `sent` is yours, `by` the session of yours that sent it; `received` came in, `by` that person; `rested` is why you said nothing; `steer_pending` is guidance from `steer_session` the session has not acted on yet, `steer_delivered` once it has. `since`, `until` and `limit` have no maximum; `older` in the result is the call for the next page. To pass a message on word for word, pipe `ouro-v2 sessions --message <id>`. Family trust.",
                 json!({
@@ -1464,6 +1544,7 @@ impl ToolExecutor for DaemonTools {
             "steer_session" => self.steer_session(&call.input, ctx),
             "peek_session" => self.peek_session(&call.input, ctx),
             "whereabouts" => self.whereabouts(&call.input, ctx),
+            "mail_sender" => self.mail_sender(&call.input, ctx),
             "set_time_zone" => self.set_time_zone(&call.input, ctx),
             "shared_login" => super::shared_login::run(&self.bundle_root, &call.input, ctx, cancel),
             other => Err(format!(

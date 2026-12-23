@@ -6,7 +6,7 @@ use ouro_sense_sdk::transport::{Connector, stdio_connector};
 use sense_mail::{
     HeyAdapter, MailAdapter, MailCompartmentKind, MailPlacement, MailSense, MailSenseConfig,
     ResolvedMailAddress, WorkSubstrateAdapter, WorkSubstrateConfig, load_autonomy_policy,
-    load_sender_policies, reject_embedded_smtp, resolve_threads_file,
+    reject_embedded_smtp, resolve_threads_file,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -17,11 +17,9 @@ use std::time::Duration;
 const USAGE: &str = "usage: sense-mail (--sense-socket <path> | --stdio) --token-file <path> \\
 --agent-id <id> --mailbox <addr> (--work-substrate-url <url> --api-token-file <path> | --hey-bin <path>) \\
 [--private-key-id <id> --private-key-file <path>] [--poll-secs <n>] \\
-[--sender-policies-file <path>] [--autonomy-policy-file <path>] [--state-dir <path>] \\
+[--autonomy-policy-file <path>] [--state-dir <path>] \\
 [--health-listen <addr:port>]
 
-  --sender-policies-file  sender policy records (a JSON list, or {\"policies\": [...]}) that
-                          let known senders into the Imbox; everyone else waits in Screener
   --autonomy-policy-file  the autonomous-send policy for this mailbox; without one, outbound
                           mail is not gated, and the sense warns at startup
   --state-dir             where reply threads are kept (<dir>/senses/mail/threads.json), so
@@ -54,7 +52,6 @@ struct Args {
     private_key_id: Option<String>,
     private_key_file: Option<PathBuf>,
     poll_secs: Option<u64>,
-    sender_policies_file: Option<PathBuf>,
     autonomy_policy_file: Option<PathBuf>,
     state_dir: Option<PathBuf>,
     health_listen: Option<String>,
@@ -79,9 +76,6 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--poll-secs" => {
                 let s = val("--poll-secs")?;
                 a.poll_secs = Some(s.parse::<u64>().map_err(|_| "bad --poll-secs")?);
-            }
-            "--sender-policies-file" => {
-                a.sender_policies_file = Some(val("--sender-policies-file")?.into());
             }
             "--autonomy-policy-file" => {
                 a.autonomy_policy_file = Some(val("--autonomy-policy-file")?.into());
@@ -134,10 +128,6 @@ fn run() -> Result<(), String> {
     let sense_token = read_file(&token_file, "token")?;
     let agent_id = a.agent_id.ok_or("--agent-id is required")?;
     let mailbox = a.mailbox.ok_or("--mailbox is required")?;
-    let sender_policies = match &a.sender_policies_file {
-        Some(path) => load_sender_policies(path, &agent_id).map_err(|e| e.to_string())?,
-        None => vec![],
-    };
     let autonomy_policy = match &a.autonomy_policy_file {
         Some(path) => {
             Some(load_autonomy_policy(path, &agent_id, &mailbox).map_err(|e| e.to_string())?)
@@ -185,7 +175,6 @@ fn run() -> Result<(), String> {
             default_placement: MailPlacement::Screener,
             source: None,
         },
-        sender_policies,
         private_keys,
         autonomy_policy,
         poll_interval: Duration::from_secs(a.poll_secs.unwrap_or(30)),
