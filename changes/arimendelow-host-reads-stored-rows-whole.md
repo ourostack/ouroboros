@@ -1,0 +1,2 @@
+- A long last message in a chat (over about 16,000 characters, as another agent's often is) no longer hides the chat from `send_message`: a send from another of the agent's sessions reaches the turn running there instead of being refused with "no one has written in ... yet".
+- A reply to a long message, the person's or the agent's own, tells the agent what it quotes again.

@@ -10,7 +10,7 @@ use crate::backoff::{
 use crate::error::{ArcError, Result};
 use crate::store::{ArcStore, Tx};
 use crate::util::{day_from_ms, from_i64, to_i64};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, params, params_from_iter};
 use serde_json::{Value, json};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -453,6 +453,16 @@ impl ArcStore {
             })?;
             Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
         })
+    }
+
+    /// The JSON that `sql`, a lookup of one stored payload, finds, whole however long it is
+    /// ([`ArcStore::query_readonly`] cuts long cells for display).
+    pub fn find_payload(&self, sql: &str, bind: &[&str]) -> Result<Option<Value>> {
+        let found: Option<String> = self.read_transaction(|tx| {
+            let row = (tx.conn()).query_row(sql, params_from_iter(bind), |r| r.get(0));
+            Ok(row.optional()?)
+        })?;
+        Ok(found.map(|raw| serde_json::from_str(&raw)).transpose()?)
     }
 
     /// When this machine last sent something to `conversation_id`, of what it sent since

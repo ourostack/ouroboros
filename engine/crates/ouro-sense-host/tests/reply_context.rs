@@ -171,6 +171,21 @@ fn in_a_group_the_quoted_author_is_named_from_the_friend_directory() {
     chat.client.shutdown();
 }
 
+/// `arc_query` cuts a long cell for display; the host reads its own rows whole.
+#[test]
+fn a_reply_to_a_long_message_still_quotes_it() {
+    let long: &'static str = "pasta ".repeat(4_000).leak();
+    let chat = Chat::open(long);
+    chat.say(DM, "dana-ext", "in-1", long, json!({}));
+    chat.reply(DM, "dana-ext", "in-2", "yes", "in-1");
+    let quoted = "[replying to their own message: \"pasta pasta";
+    assert!(chat.last().starts_with(quoted), "{}", chat.last());
+    chat.reply(DM, "dana-ext", "in-3", "yes", "sent-1");
+    let quoted = "[replying to you: \"pasta pasta";
+    assert!(chat.last().starts_with(quoted), "{}", chat.last());
+    chat.client.shutdown();
+}
+
 #[test]
 fn a_message_the_host_never_handled_is_named_by_its_id() {
     let chat = Chat::open("ok");

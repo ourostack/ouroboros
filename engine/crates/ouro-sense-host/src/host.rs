@@ -1056,19 +1056,14 @@ impl Host {
     /// The last message someone wrote in a chat (not one the agent relayed into it): its
     /// sender is who the chat's turns answer.
     fn chat_person(&self, transport: &str, conversation_id: &str) -> Option<InboundParams> {
-        if conversation_id.contains('\0') || transport.contains('\0') {
-            return None;
-        }
         let sql = format!(
-            "SELECT payload FROM inbound_journal WHERE transport = {transport} \
-             AND json_extract(payload, '$.params.conversation_id') = {conversation} \
+            "SELECT payload FROM inbound_journal WHERE transport = ?1 \
+             AND json_extract(payload, '$.params.conversation_id') = ?2 \
              AND json_extract(payload, '$.params.transport_meta.{meta}') IS NULL \
              ORDER BY seq DESC LIMIT 1",
-            transport = sql_text(transport),
-            conversation = sql_text(conversation_id),
             meta = relay::RELAY_META,
         );
-        let payload = self.recall_payload(&sql)?;
+        let payload = self.recall_payload(&sql, &[transport, conversation_id])?;
         serde_json::from_value(payload.get("params")?.clone()).ok()
     }
 
@@ -3326,27 +3321,22 @@ impl Host {
     /// Finds a replied-to message among what this host handled in the same conversation:
     /// first the agent's own sends (by the id on their receipt), then inbound messages.
     fn recall_quote(&self, p: &InboundParams, id: &str) -> Option<Quote> {
-        let fits = |v: &str| !v.contains('\0') && v.chars().count() <= MAX_QUOTED_ID_CHARS;
-        if !fits(id) || !fits(&p.conversation_id) || !fits(&p.transport) {
+        let bind = [&*p.transport, &*p.conversation_id, id];
+        if (bind.iter()).any(|v| v.chars().count() > MAX_QUOTED_ID_CHARS) {
             return None;
         }
-        let (transport, conversation, id) = (
-            sql_text(&p.transport),
-            sql_text(&p.conversation_id),
-            sql_text(id),
-        );
         let sent = format!(
-            "SELECT p.payload AS payload FROM side_effect_journal j \
+            "SELECT p.payload FROM side_effect_journal j \
              JOIN side_effect_payloads p ON p.idempotency_key = j.idempotency_key \
              WHERE j.action = {action} AND j.receipt IS NOT NULL \
-             AND json_extract(j.receipt, '$.external_message_id') = {id} \
-             AND json_extract(p.payload, '$.transport') = {transport} \
-             AND json_extract(p.payload, '$.conversation_id') = {conversation} \
+             AND json_extract(j.receipt, '$.external_message_id') = ?3 \
+             AND json_extract(p.payload, '$.transport') = ?1 \
+             AND json_extract(p.payload, '$.conversation_id') = ?2 \
              ORDER BY j.rowid DESC LIMIT 1",
             action = sql_text(method::OUTBOUND),
         );
         let own = self
-            .recall_payload(&sent)
+            .recall_payload(&sent, &bind)
             .and_then(|v| serde_json::from_value::<OutboundParams>(v).ok())
             .and_then(|out| describe_sent(&out));
         if let Some(text) = own {
@@ -3355,14 +3345,12 @@ impl Host {
                 text,
             });
         }
-        let heard = format!(
-            "SELECT payload FROM inbound_journal WHERE transport = {transport} \
-             AND json_extract(payload, '$.params.conversation_id') = {conversation} \
-             AND (json_extract(payload, '$.params.transport_meta.message_guid') = {id} \
-             OR CAST(json_extract(payload, '$.params.transport_meta.message_id') AS TEXT) = {id}) \
-             ORDER BY seq DESC LIMIT 1"
-        );
-        let payload = self.recall_payload(&heard)?;
+        let heard = "SELECT payload FROM inbound_journal WHERE transport = ?1 \
+             AND json_extract(payload, '$.params.conversation_id') = ?2 \
+             AND (json_extract(payload, '$.params.transport_meta.message_guid') = ?3 \
+             OR CAST(json_extract(payload, '$.params.transport_meta.message_id') AS TEXT) = ?3) \
+             ORDER BY seq DESC LIMIT 1";
+        let payload = self.recall_payload(heard, &bind)?;
         let inbound: InboundParams = serde_json::from_value(payload.get("params")?.clone()).ok()?;
         let text = describe_heard(&inbound)?;
         Some(Quote {
@@ -3371,28 +3359,16 @@ impl Host {
         })
     }
 
-    /// The `payload` column of a one-row read-only lookup in the journals.
-    fn recall_payload(&self, sql: &str) -> Option<Value> {
-        let found = self.inner.store.query_readonly(
-            sql,
-            QueryOptions {
-                max_rows: 1,
-                max_bytes: DEFAULT_QUERY_MAX_BYTES,
-            },
-        );
-        let rows = match found {
-            Ok(r) => r.rows,
-            Err(e) => {
-                self.emit(
-                    "reply_context_unavailable",
-                    Level::Warn,
-                    &[("error", json!(e.to_string()))],
-                );
-                return None;
-            }
-        };
-        let raw = rows.first()?.get("payload")?.as_str()?;
-        serde_json::from_str(raw).ok()
+    /// The payload a one-row lookup in the journals finds.
+    fn recall_payload(&self, sql: &str, bind: &[&str]) -> Option<Value> {
+        (self.inner.store.find_payload(sql, bind)).unwrap_or_else(|e| {
+            self.emit(
+                "reply_context_unavailable",
+                Level::Warn,
+                &[("error", json!(e.to_string()))],
+            );
+            None
+        })
     }
 
     /// Who wrote a quoted message, as the turn text names them.
