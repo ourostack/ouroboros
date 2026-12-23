@@ -3,7 +3,7 @@ import * as path from "node:path"
 import { createHash, randomUUID } from "node:crypto"
 import { AsyncLocalStorage } from "node:async_hooks"
 
-import { getAgentBundlesRoot, getAgentRoot, getRepoRoot } from "../heart/identity"
+import { getAgentBundlesRoot, getAgentRoot } from "../heart/identity"
 import { isButlerAgent } from "../heart/butler-agent"
 import { inspectSanctuaryPackageManagedBundle } from "../heart/daemon/sanctuary-bundle-migration"
 import { resolveSanctuaryPackageManagedRoots } from "../heart/daemon/sanctuary-package-management"
@@ -23,7 +23,7 @@ import { readSanctuaryHouse } from "./sanctuary-house"
 import { addHouseVocabulary, type WorkLookups } from "../heart/source-grounding"
 import { createSanctuarySabClient, sanctuarySabReadUnavailableCode } from "./sanctuary-sab"
 import { createSanctuaryMediaOptimizationClient } from "./sanctuary-media-optimization"
-import { getPackageVersion } from "../mind/bundle-manifest"
+import { butlerPackageRoot, butlerPackageVersion } from "../products/butler-package"
 
 const sanctuaryToolReceipts = new AsyncLocalStorage<string[]>()
 const sanctuaryToolGroundings = new AsyncLocalStorage<SanctuaryToolGrounding[]>()
@@ -282,8 +282,8 @@ export function createSanctuaryToolContext(agentName: string): Pick<ToolContext,
       getNotifications: acceptanceRead("unraid_get_notifications", reads.getNotifications),
       getSystem: acceptanceRead("unraid_get_system", reads.getSystem),
       getInstallState: acceptanceRead("sanctuary_get_install_state", async () => inspectSanctuaryPackageManagedBundle({
-        ...resolveSanctuaryPackageManagedRoots({ repoRoot: getRepoRoot(), bundlesRoot: getAgentBundlesRoot(), ...(isButlerAgent(agentName) ? { agent: agentName } : {}) }),
-        runtimePackageVersion: getPackageVersion(),
+        ...resolveSanctuaryPackageManagedRoots({ repoRoot: butlerPackageRoot(), bundlesRoot: getAgentBundlesRoot(), ...(isButlerAgent(agentName) ? { agent: agentName } : {}) }),
+        runtimePackageVersion: butlerPackageVersion(),
       })),
       checkServices: acceptanceRead("unraid_check_services", async () => {
         const house = readSanctuaryHouse(agentRoot)

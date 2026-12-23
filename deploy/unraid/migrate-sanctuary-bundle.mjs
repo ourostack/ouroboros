@@ -53,10 +53,10 @@ export function runSanctuaryBundleOperation(args, dependencies) {
 
 export async function runSanctuaryBundleCli(args = process.argv.slice(2), output = process.stdout) {
   const migration = await import("../../dist/heart/daemon/sanctuary-bundle-migration.js")
-  const manifest = await import("../../dist/mind/bundle-manifest.js")
+  const butler = await import("../../dist/products/butler-package.js")
   const result = runSanctuaryBundleOperation(args, {
     commit: migration.commitSanctuaryPackageManagedBundle,
-    getPackageVersion: manifest.getPackageVersion,
+    getPackageVersion: butler.butlerPackageVersion,
     inspect: migration.inspectSanctuaryPackageManagedBundle,
     migrate: migration.migrateSanctuaryPackageManagedBundle,
     rollback: migration.rollbackSanctuaryPackageManagedBundle,

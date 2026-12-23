@@ -53,10 +53,10 @@ const runtimeMocks = vi.hoisted(() => {
   }
 })
 
-vi.mock("../../heart/identity", () => ({ getAgentRoot: runtimeMocks.getAgentRoot, getRepoRoot: vi.fn(() => "/opt/ouro"), getAgentBundlesRoot: vi.fn(() => "/home/ouro/AgentBundles") }))
+vi.mock("../../heart/identity", () => ({ getAgentRoot: runtimeMocks.getAgentRoot, getAgentBundlesRoot: vi.fn(() => "/home/ouro/AgentBundles") }))
 vi.mock("../../heart/daemon/sanctuary-bundle-migration", () => ({ inspectSanctuaryPackageManagedBundle: runtimeMocks.inspectSanctuaryPackageManagedBundle }))
 vi.mock("../../heart/daemon/sanctuary-package-management", () => ({ resolveSanctuaryPackageManagedRoots: runtimeMocks.resolveSanctuaryPackageManagedRoots }))
-vi.mock("../../mind/bundle-manifest", () => ({ getPackageVersion: runtimeMocks.getPackageVersion }))
+vi.mock("../../products/butler-package", () => ({ butlerPackageRoot: () => "/opt/ouro", butlerPackageVersion: runtimeMocks.getPackageVersion }))
 vi.mock("../../heart/runtime-credentials", () => ({
   readMachineRuntimeCredentialConfig: runtimeMocks.readMachineRuntimeCredentialConfig,
   refreshMachineRuntimeCredentialConfig: runtimeMocks.refreshMachineRuntimeCredentialConfig,

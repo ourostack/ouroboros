@@ -4,7 +4,7 @@ import * as path from "node:path"
 import { execFileSync } from "node:child_process"
 import { emitNervesEvent } from "../../nerves/runtime"
 import { getAgentBundlesRoot, getRepoRoot } from "../identity"
-import { getPackageVersion } from "../../mind/bundle-manifest"
+import { butlerPackageRoot, butlerPackageVersion } from "../../products/butler-package"
 import { hasManagedAgentProcess, hasManagedSupercronicProcess, hasManagedTelegramProcess } from "./container-runtime"
 import { inspectSanctuaryPackageManagedBundle } from "./sanctuary-bundle-migration"
 import { resolveSanctuaryPackageManagementActivation } from "./sanctuary-package-management"
@@ -24,7 +24,7 @@ export function runContainerHealthcheck(options: { argv?: string[]; now?: () => 
   const given = index >= 0 ? argv[index + 1] : undefined
   const agent = isButlerAgent(given) ? butlerOnDisk(getAgentBundlesRoot(), fs.existsSync) ?? undefined : given
   if (!agent) fail("missing agent")
-  const packageManagement = resolveSanctuaryPackageManagementActivation({ mode: "production", argv, managedAgents: [agent], repoRoot: getRepoRoot(), bundlesRoot: getAgentBundlesRoot(), runtimePackageVersion: getPackageVersion() })
+  const packageManagement = resolveSanctuaryPackageManagementActivation({ mode: "production", argv, managedAgents: [agent], repoRoot: butlerPackageRoot(), bundlesRoot: getAgentBundlesRoot(), runtimePackageVersion: butlerPackageVersion() })
   if (packageManagement.kind !== "active") fail("invalid package-managed Sanctuary activation")
   let installState
   try {
@@ -52,8 +52,8 @@ export function runContainerHealthcheck(options: { argv?: string[]; now?: () => 
   let processArguments = ""
   try { processArguments = execFileSync("ps", ["-eo", "args="], { encoding: "utf8", timeout: 2_000 }) }
   catch { fail("managed process inventory is unavailable") }
-  if (!hasManagedAgentProcess(processArguments, agent)) fail("managed agent is not running exactly once")
-  if (!hasManagedTelegramProcess(processArguments, agent)) fail("managed Telegram sense is not running exactly once")
+  if (!hasManagedAgentProcess(processArguments, agent, getRepoRoot())) fail("managed agent is not running exactly once")
+  if (!hasManagedTelegramProcess(processArguments, agent, getRepoRoot())) fail("managed Telegram sense is not running exactly once")
   if (!hasManagedSupercronicProcess(processArguments, agent)) fail("managed Supercronic scheduler is not running exactly once")
   emitNervesEvent({ component: "daemon", event: "daemon.container_healthcheck_end", message: "container healthcheck passed", meta: { agent } })
 }

@@ -8,6 +8,8 @@ const { statSync, readFileSync, existsSync, homedir, execFileSync } = vi.hoisted
   execFileSync: vi.fn(),
 }))
 
+const harness = vi.hoisted(() => ({ root: "/opt/ouro" }))
+
 const packageManagement = vi.hoisted(() => ({
   resolve: vi.fn(),
   inspect: vi.fn(),
@@ -16,8 +18,8 @@ const packageManagement = vi.hoisted(() => ({
 vi.mock("node:fs", () => ({ statSync, readFileSync, existsSync }))
 vi.mock("node:os", () => ({ homedir }))
 vi.mock("node:child_process", () => ({ execFileSync }))
-vi.mock("../../../heart/identity", () => ({ getRepoRoot: () => "/opt/ouro", getAgentBundlesRoot: () => "/home/ouro/AgentBundles" }))
-vi.mock("../../../mind/bundle-manifest", () => ({ getPackageVersion: () => "0.1.0-alpha.798" }))
+vi.mock("../../../heart/identity", () => ({ getRepoRoot: () => harness.root, getAgentBundlesRoot: () => "/home/ouro/AgentBundles" }))
+vi.mock("../../../products/butler-package", () => ({ butlerPackageRoot: () => "/opt/ouro", butlerPackageVersion: () => "0.1.0-alpha.798" }))
 vi.mock("../../../heart/daemon/sanctuary-package-management", () => ({
   resolveSanctuaryPackageManagementActivation: packageManagement.resolve,
 }))
@@ -55,6 +57,16 @@ describe("container healthcheck", () => {
     packageManagement.resolve.mockReset().mockReturnValue({ kind: "active", packageRoot: "/opt/ouro/deploy/unraid/sanctuary.ouro", agentRoot: "/home/ouro/AgentBundles/sanctuary.ouro", runtimePackageVersion: "0.1.0-alpha.798" })
     packageManagement.inspect.mockReset().mockReturnValue({ ok: true, data: { runtimePackageVersion: "0.1.0-alpha.798", packagedBundleVersion: "0.1.0-alpha.798", liveBundleVersion: "0.1.0-alpha.798", parity: "exact", mismatchCodes: [], journalState: "absent", ready: true, repair: { actor: "none", action: "none" } } })
     process.exitCode = undefined
+    harness.root = "/opt/ouro"
+  })
+
+  it("finds the harness's processes under the harness's own folder, and the starter bundle under the Butler's", () => {
+    harness.root = "/opt/ouro/node_modules/@ouro.bot/cli"
+    expect(() => run()).toThrow("managed agent is not running exactly once")
+    execFileSync.mockReturnValue(`${AGENT}\n${TELEGRAM}\n${SUPERCRONIC}\n`.replaceAll("/opt/ouro/dist", `${harness.root}/dist`))
+    process.exitCode = undefined
+    expect(() => run()).not.toThrow()
+    expect(packageManagement.resolve).toHaveBeenLastCalledWith(expect.objectContaining({ repoRoot: "/opt/ouro", runtimePackageVersion: "0.1.0-alpha.798" }))
   })
 
   it("passes only for a fresh healthy PID-1 daemon with one managed Telegram and scheduler process", () => {

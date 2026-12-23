@@ -25,7 +25,7 @@ import { loadProduct } from "../../../heart/product/active"
 import type { OuroProduct, ProductStartupInput } from "../../../heart/product/types"
 
 describe("a product prepares its bundle at startup (J2)", () => {
-  const base: ProductStartupInput = { mode: "production", argv: ["node", "daemon-entry.js"], managedAgents: ["host"], repoRoot: "/opt/ouro", bundlesRoot: "/bundles", runtimePackageVersion: "1.0.0" }
+  const base: ProductStartupInput = { mode: "production", argv: ["node", "daemon-entry.js"], managedAgents: ["host"], bundlesRoot: "/bundles" }
   const flagged: ProductStartupInput = { ...base, argv: ["node", "daemon-entry.js", "--package-managed-agent", "host"] }
   const fixture = (startup?: OuroProduct["startup"]): OuroProduct => ({ seamVersion: 1, id: "fixture", agents: ["host", "former-host"], ...(startup ? { startup } : {}) })
   afterEach(() => { loadProduct(undefined) })

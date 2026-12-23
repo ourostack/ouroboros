@@ -152,7 +152,7 @@ describe("the product seam", () => {
   })
 
   it("has the Butler prepare its packaged bundle only when the daemon is told to manage one", () => {
-    const input = { mode: "production" as const, managedAgents: ["butler"], repoRoot: "/opt/ouro", bundlesRoot: "/bundles", runtimePackageVersion: "1.0.0" }
+    const input = { mode: "production" as const, managedAgents: ["butler"], bundlesRoot: "/bundles" }
     const plain = butlerProduct.startup!({ ...input, argv: ["node", "daemon-entry.js"] })
     expect(() => plain.preflight()).not.toThrow()
     expect(() => plain.prepareManagedBundle()).not.toThrow()

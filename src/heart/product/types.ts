@@ -461,9 +461,7 @@ export interface ProductStartupInput {
   argv: readonly string[]
   /** The bundles homed on this machine. */
   managedAgents: readonly string[]
-  repoRoot: string
   bundlesRoot: string
-  runtimePackageVersion: string
 }
 
 export interface ProductStartup {

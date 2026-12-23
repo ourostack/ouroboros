@@ -1,0 +1,1 @@
+The Butler's healthcheck, startup and install report now take his folder and version from his own package, and find the harness's processes under the harness's folder. Nothing changes in today's image, where the two are the same; it lets him move to his own repository.
