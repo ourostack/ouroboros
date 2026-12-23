@@ -1,0 +1,1 @@
+- A limit or lesson that names a person now reaches the agents who serve them even when someone else on record has the same first name in another case. Since v2-alpha.65, one leftover stranger's record named `ari` kept everything that names Ari off the board Slugger sends Ouroboros.

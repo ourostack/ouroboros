@@ -2439,7 +2439,8 @@ fn a_lesson_written_down_twice_asks_what_code_still_allows_it() {
     assert!(!seen.contains(asks), "{seen}");
 }
 
-const DEFERRED: &str = "\"the release app isn't coming any time soon\": don't ask before the 4th";
+const DEFERRED: &str =
+    "\"the release app isn't coming any time soon\": don't ask Pat before the 4th";
 
 /// What friends keeps about one person, each limit as `correct` writes it.
 fn impressions(root: &Path, person: &str, kept: serde_json::Value) {
@@ -2532,6 +2533,9 @@ fn a_limit_reaches_the_family_agents_who_serve_the_same_person() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
     know_peer(&root, "family");
+    // A stranger's record with Pat's name in another case doesn't hold back what names Pat.
+    let namesake = r#"{"id": "friend-namesake", "name": "pat", "trustLevel": "stranger"}"#;
+    write(&root, "friends/friend-namesake.json", namesake);
     let pat = |text: &str| limit("friend-owner", "friend-owner", text, None);
     impressions(
         &root,

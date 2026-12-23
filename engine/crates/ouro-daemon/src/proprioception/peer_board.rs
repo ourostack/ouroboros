@@ -160,9 +160,12 @@ fn names_others(text: &str, friends: &[FriendRecord], people: &[String]) -> bool
         .iter()
         .filter(|f| !is_agent(f))
         .filter_map(|f| f.name.split_whitespace().next());
-    let others = names.filter(|n| !people.iter().any(|p| p == n));
-    let others: Vec<String> = others.map(str::to_lowercase).collect();
-    // A person types a name in any case.
+    // A person types a name in any case, and a stranger's record may have one of theirs in another.
+    let people: Vec<String> = people.iter().map(|p| p.to_lowercase()).collect();
+    let others: Vec<String> = names
+        .map(str::to_lowercase)
+        .filter(|name| !people.contains(name))
+        .collect();
     text.split(|c: char| !c.is_alphanumeric())
         .any(|word| others.contains(&word.to_lowercase()))
 }
