@@ -42,7 +42,8 @@ struct Ended {
     answered: bool,
     last_id: Option<String>,
     retry_ms: Option<u64>,
-    timed_out: bool,
+    /// Why it could not be read on, when it did not just end.
+    failed: Option<ErrorKind>,
 }
 
 pub struct HttpTransport {
@@ -173,7 +174,7 @@ impl Shared {
             }
             !self.closed.load(Ordering::SeqCst)
         });
-        ended.timed_out = read.is_err_and(|e| timed_out(&e));
+        ended.failed = read.err().map(|e| e.kind());
         ended
     }
 
@@ -195,10 +196,17 @@ impl Shared {
             if self.closed.load(Ordering::SeqCst) {
                 return Err(McpError::Closed);
             }
-            if ended.timed_out {
-                return Err(McpError::Timeout {
-                    method: "reply".into(),
-                });
+            match ended.failed {
+                Some(ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                    return Err(McpError::Timeout {
+                        method: "reply".into(),
+                    });
+                }
+                // Asked for the rest, the server would send the same again.
+                Some(ErrorKind::InvalidData) => {
+                    return Err(McpError::Protocol("the reply is too large to read".into()));
+                }
+                _ => {}
             }
             let lost =
                 || McpError::Transport("the server ended its reply without an answer".into());
@@ -206,6 +214,9 @@ impl Shared {
             retry_ms = ended.retry_ms.unwrap_or(retry_ms);
             let from = last_id.as_deref().ok_or_else(lost)?;
             sleep_unless_closed(self, Duration::from_millis(retry_ms.clamp(10, 30_000)));
+            if !lock(&self.reading).contains(&request.to_string()) {
+                return Ok(());
+            }
             let mut req = self
                 .request("GET", "text/event-stream", self.token()?.as_deref())
                 .set("Last-Event-ID", from);
@@ -346,7 +357,9 @@ impl HttpTransport {
 
 impl Transport for HttpTransport {
     fn send(&self, message: &Value) -> Result<()> {
-        let id = message.get("id").map(Value::to_string);
+        // Our answer to a server's question carries the question's id, which can equal a request's.
+        let asks = message.get("method").is_some();
+        let id = message.get("id").filter(|_| asks).map(Value::to_string);
         // From before it goes out, so that a cancel is never too early to stop the reading.
         if let Some(id) = &id {
             lock(&self.shared.reading).insert(id.clone());
