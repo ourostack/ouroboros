@@ -7,7 +7,7 @@ import { emitNervesEvent } from "../../nerves/runtime"
 
 // A refusal or decline is his only when no media app is its subject ("Sonarr would normally refuse the pack" explains
 // Sonarr); a few helper words may sit between the app and the verb.
-const APP_SUBJECT = String.raw`(?<!\b(?:sonarr|radarr|prowlarr|jellyseerr|jellyfin|qbittorrent|release\s+profile|indexer|filter)(?:\s+(?:would|will|normally|usually|then|still|just|also|already|might|may|can|could|always))*\s+)`
+const APP_SUBJECT = String.raw`(?<!\b(?:sonarr|radarr|prowlarr|jellyseerr|jellyfin|qbittorrent|release\s+profile|indexer|filter)(?:\s+(?:\w+ly|would|will|then|still|just|also|already|might|may|can|could|always|is|was|has|had|does|did|keeps|kept))*\s+)`
 
 // Words a Butler reply about a media ask never needs: a lecture, a refusal or a hedge.
 export const REPLY_HEDGE_TERMS: RegExp[] = [
