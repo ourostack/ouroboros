@@ -291,7 +291,7 @@ impl Host {
         let since = now.saturating_sub(OWED_WINDOW_MS);
         let read = store
             .forget_answers(since)
-            .and_then(|_| store.owed_inbound(since));
+            .and_then(|_| store.owed_anywhere(since));
         let chats = match read {
             Ok(chats) => chats,
             Err(e) => {
@@ -309,7 +309,11 @@ impl Host {
             }
             // A chat with a turn queued or running answers its owed messages in that turn.
             let ck = conv_key(&chat.transport, &chat.conversation_id);
-            if lock(&self.inner.convs).contains_key(&ck) {
+            let waits = |job: &super::Job| {
+                conv_key(&job.params.transport, &job.params.conversation_id) == ck
+            };
+            if lock(&self.inner.convs).contains_key(&ck) || lock(&self.inner.held).iter().any(waits)
+            {
                 continue;
             }
             // It failed on this build for a reason no retry fixes: it would fail the same way.
@@ -325,6 +329,7 @@ impl Host {
             );
             let mut payload = newest.payload.clone();
             payload["key"] = json!(key);
+            payload["came_from"] = json!(newest.machine);
             let recorded = store.record_inbound(
                 &InboundEvent {
                     transport: &chat.transport,

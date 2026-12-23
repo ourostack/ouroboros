@@ -9,7 +9,7 @@
 //! because the sense host shows a chat's owed messages to every turn it runs there. Only turns
 //! received since a cut-off are read, so an old failure never haunts a chat forever. A message
 //! that another machine took in is owed there ([`ArcStore::elsewhere`]), unless every copy hears
-//! it ([`HEARD_BY_EVERY_COPY`]).
+//! it ([`HEARD_BY_EVERY_COPY`]) or its sense has moved here ([`ArcStore::owed_anywhere`]).
 //!
 //! This is the one definition the sense host's replay, its recovery brief and the owner's turn
 //! context all read.
@@ -63,6 +63,15 @@ pub struct OwedMessage {
     pub received_at_ms: u64,
     /// Why its turn failed, as recorded.
     pub last_error: Option<String>,
+    /// The other machine whose message it is.
+    pub machine: Option<String>,
+}
+
+/// The message a turn answers: a turn that answers an owed message has a key of its own.
+pub fn answers(key: &str) -> &str {
+    key.strip_prefix(OWED_REPLAY_PREFIX)
+        .and_then(|k| k.split_once(':'))
+        .map_or(key, |(_build, inbound)| inbound)
 }
 
 /// A chat's owed messages, oldest first.
@@ -142,6 +151,17 @@ impl ArcStore {
     /// The chats with owed messages among turns received since `since_ms`, in the order their
     /// oldest owed message arrived.
     pub fn owed_inbound(&self, since_ms: u64) -> Result<Vec<OwedChat>> {
+        let mut chats = self.owed_anywhere(since_ms)?;
+        for chat in &mut chats {
+            chat.messages.retain(|m| m.machine.is_none());
+        }
+        chats.retain(|chat| !chat.messages.is_empty());
+        Ok(chats)
+    }
+
+    /// [`Self::owed_inbound`] with the messages another machine took in and never answered. One
+    /// whose answer may have arrived stays that machine's to judge.
+    pub fn owed_anywhere(&self, since_ms: u64) -> Result<Vec<OwedChat>> {
         let since = to_i64(since_ms, "since_ms")?;
         let elsewhere = self.elsewhere();
         self.transaction(|tx| {
@@ -166,7 +186,8 @@ impl ArcStore {
                 let heard_here = payload["sense_id"]
                     .as_str()
                     .is_some_and(|sense| HEARD_BY_EVERY_COPY.contains(&sense));
-                if elsewhere(machine.as_deref()) && !heard_here {
+                let machine = machine.filter(|m| !heard_here && elsewhere(Some(m)));
+                if machine.is_some() && last_error.as_deref() == Some(REPLY_UNCONFIRMED) {
                     continue;
                 }
                 let message = OwedMessage {
@@ -174,6 +195,7 @@ impl ArcStore {
                     payload,
                     received_at_ms: u64::try_from(at).unwrap_or(0),
                     last_error,
+                    machine,
                 };
                 match chats
                     .iter_mut()
@@ -191,7 +213,8 @@ impl ArcStore {
         })
     }
 
-    /// The owed messages of one chat since `since_ms`, oldest first.
+    /// The owed messages of one chat since `since_ms`, oldest first, whichever machine took them
+    /// in: the chat's sense is here now.
     pub fn owed_in_chat(
         &self,
         transport: &str,
@@ -199,7 +222,7 @@ impl ArcStore {
         since_ms: u64,
     ) -> Result<Vec<OwedMessage>> {
         Ok(self
-            .owed_inbound(since_ms)?
+            .owed_anywhere(since_ms)?
             .into_iter()
             .find(|c| c.transport == transport && c.conversation_id == conversation_id)
             .map(|c| c.messages)
