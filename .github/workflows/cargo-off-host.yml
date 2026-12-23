@@ -64,8 +64,9 @@ jobs:
           [ -z "$SIM_SEEDS" ] || export OURO_SIM_SEEDS="$SIM_SEEDS"
           args=()
           while IFS= read -r -d '' arg; do args+=("${arg//@root@/$GITHUB_WORKSPACE}"); done < <(jq -j '.[] + "\u0000"' <<< "$ARGS")
+          # engine/tools/cargo reads cargo's exit code from the last line. The run itself fails only
+          # when the runner does, because GitHub emails the owner about every failed run.
           echo "@@cargo-begin $GITHUB_WORKSPACE"
           code=0
           cargo "${args[@]}" 2>&1 || code=$?
           printf '\n@@cargo-end %s\n' "$code"
-          exit "$code"

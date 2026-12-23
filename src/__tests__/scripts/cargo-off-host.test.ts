@@ -155,4 +155,17 @@ describe("engine/tools/cargo", { timeout: 60_000 }, () => {
     expect(run.stderr).toContain("the runner stopped before cargo finished")
     expect(run.stderr).toContain("cargo on-host test")
   })
+
+  it("reports cargo's failure in the log without failing the run, so GitHub emails nobody", () => {
+    const workflow = fs.readFileSync(path.resolve(__dirname, "../../../.github/workflows/cargo-off-host.yml"), "utf8")
+    const step = workflow.slice(workflow.lastIndexOf("run: |") + "run: |".length)
+    const { base } = setUp()
+    fs.writeFileSync(path.join(base, "bin/cargo"), '#!/bin/bash\necho "cargo $*"\nexit 101\n', { mode: 0o755 })
+    const run = childProcess.spawnSync("bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", step], {
+      encoding: "utf8",
+      env: { ...process.env, PATH: `${base}/bin:${process.env.PATH}`, ARGS: '["test","@root@/a"]', GITHUB_WORKSPACE: "/w" },
+    })
+    expect(run.stdout).toBe("@@cargo-begin /w\ncargo test /w/a\n\n@@cargo-end 101\n")
+    expect(run.status).toBe(0)
+  })
 })
