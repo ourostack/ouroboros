@@ -535,6 +535,12 @@ This read-only path is for an agent in `%USERPROFILE%\AgentBundles\<agent>.ouro`
 
 The daemon passes the unlock to the installed reader over a private pipe and keeps the returned token in memory. Restart v2 after rotating the provider token. If the vault rejects the saved unlock, v2 honors the same rejection record as v1; rerun `ouro vault unlock` to verify and save the correct unlock. The reader does not store a provider token in the Windows profile or re-seed the keychain. DPAPI protects the unlock from other accounts, not arbitrary software running as the same user; run the copy as its own non-admin account, and do not give its tools access to the profile outside the bundle. This is not a Windows sandbox or unattended service installer.
 
+### GitHub Copilot on Mac and Linux v2, when the keychain loses it
+
+`ouro-v2` keeps the Copilot credential in the OS keychain (service `ouroboros-v2.<agent>`, account `providers/github-copilot`). When that copy is gone, say after a keychain reset, it asks the agent's vault instead, for an agent in `~/AgentBundles/<agent>.ouro` whose `agent.json` names a vault. It runs `~/.ouro-cli/bin/ouro vault provider-credential --agent <agent>` (or the `ouro` on its PATH when that one isn't installed). That command opens the vault with this machine's saved unlock, the keychain or the `sealed-file` store that outlives a keychain reset, reads `providers/github-copilot`, and writes the credential only to the daemon's pipe; it refuses a terminal. The daemon keeps the credential in memory and puts it back in the keychain, so the next start doesn't need the vault. No person has to sign in again as long as the vault holds the item and this machine can still unlock the vault.
+
+If the read fails, `ouro-v2 doctor --probe` turns the custody line red with the reason. Run `ouro vault provider-credential --agent <agent> | wc -c` under the account running the copy: it says why on stderr without showing the credential. A missing unlock is fixed with `ouro vault unlock --agent <agent>`; a missing item, with `ouro auth --agent <agent> --provider github-copilot`. Other providers aren't read this way yet.
+
 ## Existing Agents
 
 There is no hidden recovery path for a lost vault unlock secret.

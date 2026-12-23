@@ -1,13 +1,13 @@
 import { Socket } from "node:net"
 import { DEFAULT_VAULT_SERVER_URL, defaultStableVaultEmail } from "../heart/identity"
-import { parseProviderCredentialRecord, providerCredentialItemName } from "../heart/provider-credentials"
+import { parseProviderCredentialRecord, providerCredentialItemName, type ProviderCredentialRecord } from "../heart/provider-credentials"
 import { emitNervesEvent } from "../nerves/runtime"
 import { NativeVaultReader, NativeVaultUnsupportedError, type NativeVaultItem } from "./bitwarden-native"
 import { bitwardenAppDataDir, readVaultUnlockRejection, recordVaultUnlockRejection } from "./vault-unlock"
 
 const provider = "github-copilot"
 
-type CopilotCredential = { githubToken: string; baseUrl?: string }
+export type CopilotCredential = { githubToken: string; baseUrl?: string }
 class RejectedVaultUnlock extends Error {}
 
 export function readCopilotCredential(items: readonly NativeVaultItem[]): CopilotCredential | null {
@@ -15,7 +15,11 @@ export function readCopilotCredential(items: readonly NativeVaultItem[]): Copilo
   if (found.length === 0) return null
   const password = found[0].login?.password
   if (found.length !== 1 || !password) throw new Error("ambiguous or unreadable Copilot item")
-  const record = parseProviderCredentialRecord(password, provider)
+  return copilotCredentialFromRecord(parseProviderCredentialRecord(password, provider))
+}
+
+/** The v2 Copilot credential in a vault record, or an error when the record has no usable one. */
+export function copilotCredentialFromRecord(record: ProviderCredentialRecord): CopilotCredential {
   const githubToken = record.credentials.githubToken
   const baseUrl = record.config.baseUrl
   if (typeof githubToken !== "string" || !githubToken.trim()

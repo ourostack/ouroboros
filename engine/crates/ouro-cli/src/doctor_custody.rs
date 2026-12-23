@@ -200,8 +200,11 @@ fn check_with_readable(
                         ),
                         RepairActor::AgentRunnable,
                         match &known {
-                            Ok(name) if !creds.vault_connected() => format!(
+                            Ok(name) if !creds.vault_connected() && cfg!(windows) => format!(
                                 "verify the Windows vault reader is installed, then run `ouro vault unlock --agent {name}` under the Windows account running the copy and retry `ouro-v2 doctor --probe`"
+                            ),
+                            Ok(name) if !creds.vault_connected() => format!(
+                                "run `ouro vault provider-credential --agent {name} | wc -c` under the account running the copy to see why it can't read the vault, fix what it says (often `ouro vault unlock --agent {name}`), then retry `ouro-v2 doctor --probe`"
                             ),
                             Ok(name) => see_why(name, &p),
                             Err(_) => "make the vault v2 reads answer again, then run `ouro-v2 doctor --probe` again".into(),

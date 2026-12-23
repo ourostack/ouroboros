@@ -321,6 +321,100 @@ pub(crate) fn vault_cli(bundle: &Path) -> Option<(PathBuf, String)> {
     Some((ouro.unwrap_or_else(|| "ouro".into()), name.into()))
 }
 
+/// Reads the Copilot credential in the vault of the agent in `bundle` through `ouro vault
+/// provider-credential`, which opens the vault with this machine's saved unlock (the keychain,
+/// or the sealed file that outlives it). It is how a Mac or Linux copy whose keychain lost v2's
+/// copy gets it back. `None` for an agent without a vault.
+#[cfg(unix)]
+pub(crate) fn unix_provider_vault(bundle: &Path) -> Option<Arc<ProviderVaultReader>> {
+    let (ouro, agent) = vault_cli(bundle)?;
+    Some(Arc::new(move || {
+        let mut cmd = Command::new(&ouro);
+        cmd.args(["vault", "provider-credential", "--agent", &agent]);
+        // 30 s, as the Windows reader: a first vault sync takes seconds (Ari's agents, 2026-12-23).
+        read_with_ouro(
+            &mut cmd,
+            Instant::now() + std::time::Duration::from_secs(30),
+        )
+    }))
+}
+
+/// Runs `ouro vault provider-credential` and reads the Copilot credential it prints to the pipe.
+/// Only its `code:` line is kept from what it says on stderr.
+#[cfg(unix)]
+fn read_with_ouro(cmd: &mut Command, deadline: Instant) -> ProviderVaultRead {
+    let out = output_by(cmd, Some(deadline)).map_err(|e| {
+        format!(
+            "`ouro vault provider-credential` did not complete ({})",
+            e.kind()
+        )
+    })?;
+    let bytes = Zeroizing::new(out.stdout);
+    if out.status.success() && bytes.first() == Some(&b'{') {
+        let raw = std::str::from_utf8(&bytes)
+            .map_err(|_| "`ouro vault provider-credential` returned invalid data")?
+            .trim();
+        ouro_providers::CopilotConfig::from_credential_str(raw)
+            .map_err(|_| "the vault holds an invalid Copilot credential")?;
+        return Ok(Some(Zeroizing::new(raw.into())));
+    }
+    let said = String::from_utf8_lossy(&out.stderr);
+    match said
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("code: "))
+    {
+        Some("provider-item-missing") => Ok(None),
+        Some("unknown-door") => Err(
+            "the installed `ouro` can't hand v2 the vault's credential yet; update it with `ouro up`"
+                .into(),
+        ),
+        Some(code) => Err(format!(
+            "`ouro vault provider-credential` could not read this agent's vault ({code})"
+        )),
+        None => Err("`ouro vault provider-credential` could not read this agent's vault".into()),
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn ouro_hands_on_the_vaults_copilot_credential_or_why_it_could_not() {
+    let read = |script: &str| {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", script]);
+        read_with_ouro(
+            &mut cmd,
+            Instant::now() + std::time::Duration::from_secs(10),
+        )
+    };
+    let found = read(r#"printf '{"githubToken":"gho_synthetic"}'"#).unwrap();
+    assert_eq!(
+        found.as_deref().map(String::as_str),
+        Some(r#"{"githubToken":"gho_synthetic"}"#)
+    );
+    assert_eq!(
+        read("echo 'no credentials stored' >&2; echo 'code: provider-item-missing' >&2; exit 1")
+            .unwrap(),
+        None
+    );
+    let refused =
+        read("echo 'gho_leaked in a message' >&2; echo 'code: vault-read-failed' >&2; exit 1")
+            .unwrap_err();
+    assert!(refused.contains("(vault-read-failed)"));
+    assert!(!refused.contains("gho_leaked"), "only the code is kept");
+    assert!(
+        read("echo 'code: unknown-door' >&2; exit 1")
+            .unwrap_err()
+            .contains("ouro up")
+    );
+    assert!(read("exit 1").unwrap_err().contains("could not read"));
+    assert!(
+        read(r#"printf '{"other":1}'"#)
+            .unwrap_err()
+            .contains("invalid Copilot credential")
+    );
+}
+
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 #[test]
 #[allow(clippy::unwrap_used)]
@@ -1080,6 +1174,11 @@ impl CredentialManager {
             }),
         };
         if let Some(val) = self.read_provider_vault(provider)? {
+            // Put the vault's copy back where this machine keeps v2's, so the next start doesn't
+            // need the vault. A keychain that can't take it costs only that.
+            if keychain_error.is_none() {
+                let _ = self.keychain.set(&self.service_name(), &item, &val);
+            }
             return Ok(ResolvedCredential {
                 secret: self.cache_secret(provider, &val),
                 source: CredentialSource::Vault,

@@ -60,6 +60,41 @@ fn cached_or_keychain_only_credentials_are_not_counted_as_vault_copies() {
     assert!(manager.provider_has_vault_copy("anthropic").unwrap());
 }
 
+#[test]
+fn a_lost_keychain_copy_comes_back_from_the_vault_and_is_put_back() {
+    let payload = r#"{"githubToken":"gho_synthetic_recovered"}"#;
+    let keychain = Arc::new(MemoryKeychain::new());
+    let reads = Arc::new(AtomicUsize::new(0));
+    let count = reads.clone();
+    let recovering = CredentialManager::new("reset-mac", Arc::new(SecretRedactor::new()))
+        .with_keychain(keychain.clone())
+        .with_provider_vault(Arc::new(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+            Ok(Some(zeroize::Zeroizing::new(payload.into())))
+        }));
+    let found = recovering
+        .resolve("github-copilot", &CredentialLookup::default())
+        .unwrap();
+    assert!(matches!(found.source, CredentialSource::Vault));
+    assert_eq!(
+        keychain
+            .get("ouroboros-v2.reset-mac", "providers/github-copilot")
+            .unwrap()
+            .as_deref(),
+        Some(payload)
+    );
+
+    // The next start finds it in the keychain and doesn't ask the vault.
+    let restarted = CredentialManager::new("reset-mac", Arc::new(SecretRedactor::new()))
+        .with_keychain(keychain.clone())
+        .with_provider_vault(Arc::new(|| Err("the vault isn't asked".into())));
+    let found = restarted
+        .resolve("github-copilot", &CredentialLookup::default())
+        .unwrap();
+    assert!(matches!(found.source, CredentialSource::Keychain));
+    assert_eq!(reads.load(Ordering::Relaxed), 1);
+}
+
 fn agent(extra: Value) -> Value {
     let mut base = json!({
         "name": "synthetic",
