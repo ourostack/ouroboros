@@ -907,7 +907,7 @@ impl Host {
         ) else {
             return Ok(Relayed::NoRunningTurn);
         };
-        let vouched = || self.sense_vouches(sense_id, &person);
+        let vouched = || self.sense_vouches(sense_id, &person).unwrap_or(false);
         let friends = self.inner.friends.as_ref();
         let Ok(bound) = identity::bind_inbound(binding, friends, &person, vouched) else {
             return Ok(Relayed::NoRunningTurn);
@@ -1709,14 +1709,21 @@ impl Host {
             return false;
         };
         let p = &job.params;
-        let vouched = || self.sense_vouches(&job.sense_id, p);
+        let mut unchecked = None;
+        let vouched = || match self.sense_vouches(&job.sense_id, p) {
+            Ok(known) => known,
+            Err(why) => {
+                unchecked = Some(why);
+                false
+            }
+        };
         let friends = self.inner.friends.as_ref();
         let Ok(mut sender) = identity::bind_inbound(binding, friends, p, vouched) else {
             return self.inner.store.complete_turn(&job.key).is_ok();
         };
         // A message another of the agent's sessions left for this chat is the agent's own words.
         if sender.friend_trust == Trust::Stranger && !job.is_handed() {
-            return self.hold_stranger(job, ck);
+            return self.hold_stranger(job, ck, unchecked);
         }
         let mut ctx = Ctx {
             link: &link,
@@ -1740,22 +1747,30 @@ impl Host {
                 && matches!(store.turn_attempt(&job.key), Ok(Some(t)) if t.status == TurnStatus::Completed))
     }
 
-    /// Asks a sense that can check its senders whether it knows this one. No answer is a no.
-    fn sense_vouches(&self, sense_id: &str, p: &InboundParams) -> bool {
+    /// Asks a sense that can check its senders whether it knows this one. `Err` says why it
+    /// couldn't tell.
+    fn sense_vouches(&self, sense_id: &str, p: &InboundParams) -> Result<bool, String> {
+        if !self.offers(sense_id, ActionName::PersonVouch) {
+            return Ok(false);
+        }
         let args =
             json!({"conversation_id": p.conversation_id, "transport_meta": p.transport_meta});
-        self.offers(sense_id, ActionName::PersonVouch)
-            && self
-                .request_action(sense_id, ActionName::PersonVouch, args)
-                .ok()
-                .and_then(|id| self.wait_action_result(&id, SEND_TIMEOUT))
-                .and_then(|answer| answer.result)
-                .is_some_and(|said| said["known"] == true)
+        let id = self
+            .request_action(sense_id, ActionName::PersonVouch, args)
+            .map_err(|e| e.to_string())?;
+        let answer = self
+            .wait_action_result(&id, SEND_TIMEOUT)
+            .ok_or("the sense didn't answer in time")?;
+        match answer.error {
+            Some(e) => Err(e.message),
+            None => Ok(answer.result.is_some_and(|said| said["known"] == true)),
+        }
     }
 
     /// Settles a stranger's message without a turn: no model, media, control or approval sees
-    /// it. It stays in the journal, and the agent's own turns are told who wrote and where.
-    fn hold_stranger(&self, job: &Job, ck: &str) -> bool {
+    /// it. It stays in the journal, and the agent's own turns are told who wrote and where, and
+    /// why the check of who they are failed when it did (`unchecked`).
+    fn hold_stranger(&self, job: &Job, ck: &str, unchecked: Option<String>) -> bool {
         let p = &job.params;
         let screened = p.transport_meta["screened_sender"].as_str();
         let who = screened.unwrap_or(&p.sender_external_id);
@@ -1763,12 +1778,16 @@ impl Host {
             Some(_) => "screening them in lets their mail through",
             None => "a friend record of acquaintance or above lets them in",
         };
+        let told = match unchecked {
+            Some(why) => format!(
+                "{who} wrote and got no turn, because checking whether they are a colleague \
+                 failed ({why}). They may be one"
+            ),
+            None => format!("a stranger, {who}, wrote, and strangers don't start a turn"),
+        };
         let note = json!({
             "session": session_of(ck, p),
-            "reason": format!(
-                "a stranger, {who}, wrote, and strangers don't start a turn. peek_session shows \
-                 what they said; {let_in}."
-            ),
+            "reason": format!("{told}. peek_session shows what they said; {let_in}."),
         });
         if let Err(e) = self.inner.store.hold_stranger(&job.key, &note, self.now()) {
             self.alert("stranger_not_recorded", &job.key, &e.to_string());

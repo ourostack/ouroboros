@@ -327,6 +327,12 @@ fn a_text_from_an_unknown_number_never_reaches_the_model_and_family_turns_hear_o
     let shown = |prompt: &str| world.model.shown_with(prompt).pop().unwrap().1;
     let guest = shown("what time is it on?");
     assert!(!guest.contains("a stranger, "), "{guest}");
+    // Nor does any of what the stranger said there come with their turn.
+    let given = world.model.shown_with("what time is it on?");
+    assert!(
+        !given.iter().any(|(_, text)| text.contains("hey everyone")),
+        "{given:?}"
+    );
 
     world.deliver_from(FAMILY_PHONE, "chat-ari", "anything new?");
     world.outbox.wait_for(2);
