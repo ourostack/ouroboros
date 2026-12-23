@@ -63,17 +63,29 @@ export function runsOnOuroV2(bundleRoot: string): boolean {
 
 /**
  * The agents under `bundlesRoot` when all of them run on ouro-v2, so this machine has no use for the v1 daemon; empty
- * when any runs on v1, or there are none. It counts ouro-v2 agents the v1 lists leave out for having no vault, sync or
- * v1 sense. A v1 bundle left out for the same reason is a scaffold the v1 daemon wouldn't run either.
+ * when any runs on v1, or there are none. It reads the folders itself: the v1 lists leave out an ouro-v2 agent that is
+ * disabled, has no vault, sync or v1 sense, or has an agent.json that doesn't parse, and none of those makes it v1's.
  */
 export function agentsOnV2OnlyMachine(bundlesRoot: string): string[] {
+  const rows = new Map(listAllBundleAgents({ bundlesRoot }).map((row) => [row.name, row]))
   const v2Agents: string[] = []
-  for (const row of listAllBundleAgents({ bundlesRoot })) {
-    if (!row.enabled || isLibraryKind(row.kind)) continue
-    if (runsOnOuroV2(path.join(bundlesRoot, `${row.name}.ouro`))) v2Agents.push(row.name)
-    else if (row.managementBlockedReason === undefined) return []
+  for (const agent of bundleNames(bundlesRoot)) {
+    const bundleRoot = path.join(bundlesRoot, `${agent}.ouro`)
+    const row = rows.get(agent)
+    if (row && isLibraryKind(row.kind)) continue
+    if (runsOnOuroV2(bundleRoot)) v2Agents.push(agent)
+    // No row with an agent.json there means it doesn't parse: it may be a v1 agent.
+    else if (row ? row.enabled && row.managementBlockedReason === undefined : fs.existsSync(path.join(bundleRoot, "agent.json"))) return []
   }
   return v2Agents
+}
+
+function bundleNames(bundlesRoot: string): string[] {
+  try {
+    return fs.readdirSync(bundlesRoot).filter((name) => name.endsWith(".ouro")).map((name) => name.slice(0, -".ouro".length)).sort()
+  } catch {
+    return []
+  }
 }
 
 function readJsonObject(file: string): Record<string, unknown> {

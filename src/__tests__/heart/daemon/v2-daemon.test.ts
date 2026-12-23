@@ -362,6 +362,22 @@ describe("ouro up when every agent on the machine runs on ouro-v2", () => {
     expect(deps.ensureUpdaterAgent).toHaveBeenCalledOnce()
   })
 
+  it.each([
+    ["is disabled", JSON.stringify({ ...V2_AGENT_JSON, enabled: false })],
+    ["has an agent.json that doesn't parse", "<<<<<<< HEAD"],
+  ])("counts an ouro-v2 agent that %s", async (_label, agentJson) => {
+    const bundlesRoot = tempRoot()
+    const slugger = writeBundle(bundlesRoot, "slugger", { meta: { engine: "rust-v2" } })
+    fs.writeFileSync(path.join(slugger, "agent.json"), agentJson)
+    fs.mkdirSync(path.join(bundlesRoot, "leftover.ouro"))
+
+    expect(await runOuroCli(["up"], upDeps(bundlesRoot))).toContain(`Start slugger: ouro-v2 up --bundle ${slugger}`)
+
+    // One that may be a v1 agent keeps the v1 daemon.
+    fs.writeFileSync(path.join(bundlesRoot, "leftover.ouro", "agent.json"), "<<<<<<< HEAD")
+    await expect(runOuroCli(["up"], upDeps(bundlesRoot))).rejects.toThrow(PAST_THE_GUARD)
+  })
+
   it("leaves a v1 daemon that is still running alone and says so", async () => {
     const bundlesRoot = tempRoot()
     writeBundle(bundlesRoot, "slugger", { agentJson: V2_AGENT_JSON })
