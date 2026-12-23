@@ -328,7 +328,8 @@ fn drop_line(root: &Path, file: &Path, line: &str, why: &str, now_ms: u64) -> st
 pub(crate) fn on_github(full: &str) -> Ended {
     let path = full.replacen('#', "/issues/", 1);
     let mut gh = std::process::Command::new("gh");
-    gh.args(["api", &format!("repos/{path}")]);
+    gh.env("PATH", ouro_core::exec::tool_path())
+        .args(["api", &format!("repos/{path}")]);
     let said = super::git::run_until(
         gh,
         None,
