@@ -316,8 +316,11 @@ impl Observer {
 }
 
 fn stop_observer(child: &mut Child) -> io::Result<()> {
+    // Windows denies ending a process that is already exiting, and we own this one, so a denial
+    // can only mean that.
     if child.try_wait()?.is_none()
         && let Err(error) = child.kill()
+        && error.kind() != io::ErrorKind::PermissionDenied
         && child.try_wait()?.is_none()
     {
         return Err(error);
@@ -932,6 +935,23 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn windows_stopping_an_observer_that_is_already_exiting_is_no_failure() {
+        // Whether a killed process is still exiting at the next call is up to Windows, so try many.
+        for _ in 0..200 {
+            let mut child = Command::new("cmd")
+                .args(["/D", "/C", "set /p input="])
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.kill().unwrap();
+            let stopped = stop_observer(&mut child);
+            child.wait().unwrap();
+            stopped.unwrap();
+        }
     }
 
     #[test]
