@@ -131,14 +131,19 @@ fn status(rig: &Rig, key: &str) -> Option<TurnStatus> {
     rig.store.turn_attempt(key).unwrap().map(|t| t.status)
 }
 
-/// The snapshot with start times zeroed: they come from the wall clock.
+/// The snapshot with times zeroed: they come from the wall clock.
 fn snapshot(rig: &Rig) -> Vec<ActiveTurn> {
     rig.host
         .active_turns_snapshot()
         .into_iter()
         .map(|t| {
             assert!(t.started_ms > 0, "a listed turn says when it started");
-            ActiveTurn { started_ms: 0, ..t }
+            assert!(t.still_ms < 60_000, "it is moving: {t:?}");
+            ActiveTurn {
+                started_ms: 0,
+                still_ms: 0,
+                ..t
+            }
         })
         .collect()
 }
@@ -158,6 +163,7 @@ fn turn(
         session_id: session_id.into(),
         attempt,
         started_ms: 0,
+        still_ms: 0,
         queued_count,
         steerable,
     }

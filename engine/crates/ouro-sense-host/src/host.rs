@@ -359,7 +359,7 @@ impl Conv {
         Some(self.close())
     }
 
-    fn snapshot(&self) -> ActiveTurn {
+    fn snapshot(&self, now_ms: u64) -> ActiveTurn {
         let t = &self.turn;
         ActiveTurn {
             transport: t.transport.clone(),
@@ -367,6 +367,9 @@ impl Conv {
             session_id: t.session_id.clone(),
             attempt: t.attempt,
             started_ms: t.started_ms,
+            still_ms: (t.mailbox.as_ref()).map_or(now_ms.saturating_sub(t.started_ms), |m| {
+                m.token.still().as_millis() as u64
+            }),
             queued_count: self.queue.len(),
             steerable: t.mailbox.as_ref().is_some_and(|m| !m.token.is_cancelled()),
         }
@@ -798,7 +801,7 @@ impl Host {
     pub fn active_turns_snapshot(&self) -> Vec<ActiveTurn> {
         let mut turns: Vec<ActiveTurn> = lock(&self.inner.convs)
             .values()
-            .map(Conv::snapshot)
+            .map(|conv| conv.snapshot(self.now()))
             .collect();
         turns.sort_by(|a, b| {
             (a.started_ms, &a.transport, &a.conversation_id).cmp(&(
