@@ -44,6 +44,18 @@ describe("update hook registry", () => {
 })
 
 describe("applyPendingUpdates", () => {
+  it("leaves an ouro-v2 bundle and its engine marker alone", async () => {
+    const bundlesRoot = createTempDir("update-hooks-v2-")
+    const agentDir = path.join(bundlesRoot, "slugger.ouro")
+    fs.mkdirSync(agentDir)
+    fs.writeFileSync(path.join(agentDir, "bundle-meta.json"), JSON.stringify({ engine: "rust-v2", runtimeVersion: "v2-alpha.72" }))
+    const hook = vi.fn((_ctx: UpdateHookContext): UpdateHookResult => ({ ok: true }))
+    registerUpdateHook(hook)
+
+    expect(await applyPendingUpdates(bundlesRoot, "0.1.0")).toEqual({ updated: [] })
+    expect(hook).not.toHaveBeenCalled()
+  })
+
   it("iterates .ouro bundles and detects version mismatch", async () => {
     const bundlesRoot = createTempDir("update-hooks-test-")
     const agentDir = path.join(bundlesRoot, "test-agent.ouro")

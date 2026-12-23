@@ -6,6 +6,7 @@ import valid from "semver/functions/valid"
 const semver = { gte, valid }
 import { emitNervesEvent } from "../../nerves/runtime"
 import type { BundleMeta } from "../../mind/bundle-manifest"
+import { isV2Bundle } from "../daemon/v2-daemon"
 
 export interface UpdateHookContext {
   agentRoot: string
@@ -85,6 +86,17 @@ export async function applyPendingUpdates(bundlesRoot: string, currentVersion: s
           component: "daemon",
           event: "daemon.update_hook_skip_no_agent_default",
           message: "skipping no-agent default bundle during pending updates",
+          meta: { agentRoot },
+        })
+        continue
+      }
+
+      // ouro-v2 keeps its own bundle-meta.json and migrates its own bundles.
+      if (isV2Bundle(agentRoot)) {
+        emitNervesEvent({
+          component: "daemon",
+          event: "daemon.update_hook_skip_v2_bundle",
+          message: "skipping an ouro-v2 bundle during pending updates",
           meta: { agentRoot },
         })
         continue

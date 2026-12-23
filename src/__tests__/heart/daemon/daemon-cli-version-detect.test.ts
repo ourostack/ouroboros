@@ -48,6 +48,16 @@ describe("readFirstBundleMetaVersion", () => {
     expect(readFirstBundleMetaVersion(bundlesRoot)).toBeUndefined()
   })
 
+  it("skips an ouro-v2 bundle, whose runtimeVersion is another program's", () => {
+    const bundlesRoot = createTempDir("version-detect-v2-")
+    for (const [name, meta] of [["a", { engine: "rust-v2", runtimeVersion: "v2-alpha.72" }], ["b", { runtimeVersion: "0.1.0-alpha.67" }]] as const) {
+      fs.mkdirSync(path.join(bundlesRoot, `${name}.ouro`))
+      fs.writeFileSync(path.join(bundlesRoot, `${name}.ouro`, "bundle-meta.json"), JSON.stringify(meta))
+    }
+
+    expect(readFirstBundleMetaVersion(bundlesRoot)).toBe("0.1.0-alpha.67")
+  })
+
   it("skips default.ouro without an agent.json", () => {
     const bundlesRoot = createTempDir("version-detect-default-skip-")
     const defaultDir = path.join(bundlesRoot, "default.ouro")
