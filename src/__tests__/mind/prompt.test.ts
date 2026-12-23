@@ -1985,6 +1985,23 @@ describe("runtimeInfoSection", () => {
     expect(result).toContain(`runtime version: ${getPackageVersion()}`)
   })
 
+  it("gives a product's agent the product's version as its own, and names the harness's only when they differ", async () => {
+    setupReadFileSync()
+    vi.mocked(fs.existsSync).mockReturnValue(false)
+    const { runtimeInfoSection } = await import("../../mind/prompt")
+    const { getPackageVersion } = await import("../../mind/bundle-manifest")
+    const { loadProduct } = await import("../../heart/product/active")
+    onTestFinished(() => { loadProduct(undefined) })
+    const withVersion = (version: string): string => {
+      loadProduct("/opt/example/product.js", () => ({ product: { seamVersion: 1, id: "example", version, agents: ["testagent"] } }))
+      return runtimeInfoSection("cli")
+    }
+    const apart = withVersion("7.1.0")
+    expect(apart).toContain("runtime version: 7.1.0 (read from this running process")
+    expect(apart).toContain(`ouroboros harness version: ${getPackageVersion()} (`)
+    expect(withVersion(getPackageVersion())).not.toContain("ouroboros harness version")
+  })
+
   it("includes 'previously' line when previousRuntimeVersion differs from current", async () => {
     const bundleMeta = {
       runtimeVersion: "0.0.9",

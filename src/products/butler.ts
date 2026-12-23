@@ -208,6 +208,7 @@ export function selectButlerTools(input: ProductToolSelectionInput): readonly To
 export const product: OuroProduct = {
   seamVersion: 1,
   id: "butler",
+  version: butlerPackageVersion(),
   agents: BUTLER_AGENT_NAMES,
   // J2: the packaged starter bundle is checked and migrated into the live bundle before anything starts.
   hostExternalEventRoot: "/mnt/user/appdata/ouro-butler/runtime/.ouro-cli/daemon/external-events",

@@ -1,3 +1,4 @@
+import semverValid from "semver/functions/valid"
 import { emitNervesEvent } from "../../nerves/runtime"
 import { readContainerRuntimePolicy } from "../daemon/container-runtime"
 import type { TelegramTurnHouse } from "../../eval/transport/telegram-turn"
@@ -34,9 +35,10 @@ function invalid(modulePath: string, problem: string): Error {
 function validProduct(value: unknown, modulePath: string): OuroProduct {
   const product = value && typeof value === "object" ? (value as { product?: unknown }).product : undefined
   if (!product || typeof product !== "object") throw invalid(modulePath, "it does not export `product`")
-  const { seamVersion, id, agents } = product as Record<string, unknown>
+  const { seamVersion, id, version, agents } = product as Record<string, unknown>
   if (seamVersion !== PRODUCT_SEAM_VERSION) throw invalid(modulePath, `it is for seam version ${String(seamVersion)}, and this harness runs version ${PRODUCT_SEAM_VERSION}`)
   if (typeof id !== "string" || !/^[a-z][a-z0-9-]*$/u.test(id)) throw invalid(modulePath, "its id is not a lowercase name")
+  if (version !== undefined && (typeof version !== "string" || semverValid(version) !== version)) throw invalid(modulePath, "its version is not a semantic version")
   if (!Array.isArray(agents) || agents.length === 0 || !agents.every((name) => typeof name === "string" && /^[a-z][a-z0-9-]*$/u.test(name))) {
     throw invalid(modulePath, "its agents are not a list of agent names")
   }

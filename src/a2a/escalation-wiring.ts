@@ -18,8 +18,10 @@ export const RUNNING_HARNESS_VERSION: string = (JSON.parse(fs.readFileSync(path.
  */
 export function escalationOptionsFor(agentName: string, sendOwnerNotice: (input: { noticeId: string; text: string }) => Promise<void>): { escalation?: ConfirmDeps } {
   if (productFor(agentName)?.a2a?.escalation !== true) return {}
-  emitNervesEvent({ component: "senses", event: "senses.a2a_escalation_wired", message: "A2A server will confirm resolved failure reports to the owner", meta: { agentName, runningVersion: RUNNING_HARNESS_VERSION } })
-  return { escalation: { runningVersion: RUNNING_HARNESS_VERSION, notifyOwner: sendOwnerNotice } }
+  // A report about a product is fixed in a release of that product, so its own version decides when the fix is live.
+  const runningVersion = productFor(agentName)?.version ?? RUNNING_HARNESS_VERSION
+  emitNervesEvent({ component: "senses", event: "senses.a2a_escalation_wired", message: "A2A server will confirm resolved failure reports to the owner", meta: { agentName, runningVersion } })
+  return { escalation: { runningVersion, notifyOwner: sendOwnerNotice } }
 }
 
 /**
