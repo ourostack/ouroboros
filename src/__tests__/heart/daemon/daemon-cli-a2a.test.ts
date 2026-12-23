@@ -246,6 +246,19 @@ describe("ouro A2A client commands (identity + sealed message)", () => {
     expect(() => parseOuroCommand(["a2a", "identity", "--agent", "slugger", "--identity-file", "/x"])).toThrow(/Usage: ouro a2a identity/)
   })
 
+  it("changes an agent's own key and says what still has to happen", async () => {
+    const identity = await import("../../../a2a/identity")
+    const change = vi.spyOn(identity, "changeSelfA2AKey").mockResolvedValue({ oldDid: "did:key:zOld", newDid: "did:key:zNew" })
+    try {
+      const text = await runOuroCli(["a2a", "identity", "--agent", "slugger", "--change-key"], createMockDeps())
+      expect(text).toContain("old did: did:key:zOld\nnew did: did:key:zNew\nRestart the daemon to use the new key (`ouro stop`, then `ouro up`)")
+      expect(JSON.parse(await runOuroCli(["a2a", "identity", "--agent", "slugger", "--change-key", "--json"], createMockDeps()))).toMatchObject({ agent: "slugger", oldDid: "did:key:zOld", newDid: "did:key:zNew" })
+      expect(change).toHaveBeenCalledWith({ agentName: "slugger" })
+    } finally { change.mockRestore() }
+    expect(() => parseOuroCommand(["a2a", "identity", "--change-key"])).toThrow(/Usage: ouro a2a identity/)
+    expect(() => parseOuroCommand(["a2a", "identity", "--agent", "slugger", "--change-key", "--copy-for-v2"])).toThrow(/Usage: ouro a2a identity/)
+  })
+
   it("prints the client identity DID, minting the key file once", async () => {
     const dir = mkdtempSync(join(tmpdir(), "ouro-a2a-id-"))
     try {

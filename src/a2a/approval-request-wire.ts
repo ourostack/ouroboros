@@ -9,10 +9,11 @@
  *   not at the top of the part, so a receiver that doesn't know the tag finds no friends part there and refuses the
  *   message as malformed. It never opens it as a chat and shows the token to its model.
  */
-import { sealEnvelope, keyAgreementFromDidKey, type DidKeyIdentity, type Sodium } from "@ouro.bot/friends/a2a-client"
+import { sealEnvelope, keyAgreementFromDidKey, type Sodium } from "@ouro.bot/friends/a2a-client"
 import { prepareMessage } from "@ouro.bot/friends"
 
 import { emitNervesEvent } from "../nerves/runtime"
+import { withKeyHandoffs, type WithKeyHandoffs } from "./key-handoff"
 import { openChatMessage, type OpenChatMessageInput } from "./sealed-chat"
 import type { A2AMessage, A2AMessagePart } from "./types"
 
@@ -75,7 +76,7 @@ export function newRelayCode(randomBytes: (size: number) => Uint8Array): string 
 /** Seal a request to the recipient and wrap it in the tagged part. Throws on a malformed payload. */
 export function sealApprovalRequest(input: {
   sodium: Sodium
-  from: DidKeyIdentity
+  from: WithKeyHandoffs
   recipientDid: string
   recipientEd25519Pub: Uint8Array
   payload: ApprovalRequestPayload
@@ -86,7 +87,7 @@ export function sealApprovalRequest(input: {
   if (!prepared.ok) throw new Error(`cannot prepare approval request: ${prepared.status}`)
   const sealed = sealEnvelope({
     sodium: input.sodium,
-    envelope: prepared.envelope as unknown as Record<string, unknown>,
+    envelope: withKeyHandoffs(prepared.envelope as unknown as Record<string, unknown>, input.from),
     friendsKind: "message",
     fromIdentity: input.from,
     recipientDid: input.recipientDid,

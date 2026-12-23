@@ -27,6 +27,7 @@ import {
 } from "@ouro.bot/friends/a2a-client"
 import { MAX_MESSAGE_TEXT_CHARS, prepareMessage, type ApprovalAnswer, type FriendStore, type MissionStore } from "@ouro.bot/friends"
 import { emitNervesEvent } from "../nerves/runtime"
+import { withKeyHandoffs, type WithKeyHandoffs } from "./key-handoff"
 import type { A2AMessage, A2AMessagePart } from "./types"
 
 /** What an agent replies when its turn produced no text; sealed like any reply. */
@@ -35,7 +36,7 @@ export const EMPTY_CHAT_REPLY = "(no reply)"
 export interface SealChatMessageInput {
   sodium: Sodium
   /** The sender's own identity (signs the envelope). */
-  from: DidKeyIdentity
+  from: WithKeyHandoffs
   recipientDid: string
   /** The recipient's Ed25519 public key (from its pinned DID or did:key). */
   recipientEd25519Pub: Uint8Array
@@ -59,7 +60,7 @@ export function sealChatMessage(input: SealChatMessageInput): { parts: A2AMessag
   if (!prepared.ok) throw new Error(`cannot prepare chat message: ${prepared.status}`)
   const sealed = sealEnvelope({
     sodium: input.sodium,
-    envelope: prepared.envelope as unknown as Record<string, unknown>,
+    envelope: withKeyHandoffs(prepared.envelope as unknown as Record<string, unknown>, input.from),
     friendsKind: "message",
     fromIdentity: input.from,
     recipientDid: input.recipientDid,

@@ -39,7 +39,7 @@ Promise.all([
 ])
   .then(async ([
     { startA2AServer },
-    { loadOrMintA2AIdentity, readStoredA2ASeed, publishOwnA2ADid, readPublishedA2ADid },
+    { loadOrMintA2AIdentity, readStoredA2ASeed, publishOwnA2ADid, readPublishedA2ADid, withOwnKeyHandoffs },
     { waitForRuntimeCredentialBootstrap, readMachineRuntimeCredentialConfig, refreshMachineRuntimeCredentialConfig, mergeMachineRuntimeCredentialConfig },
     { loadOrCreateMachineIdentity },
     { ready },
@@ -86,7 +86,7 @@ Promise.all([
     const port = rawPort ? Number.parseInt(rawPort, 10) : undefined
     const handle = await startA2AServer({
       agentName,
-      identity,
+      identity: withOwnKeyHandoffs(getAgentRoot(agentName), identity),
       // An agent whose product accepts delegated commands takes them from explicitly granted peers, each announced before it runs.
       ...delegationOptionsFor(agentName),
       ...escalationOptionsFor(agentName, (notice) => sendOwnerNoticeViaTelegram(agentName, notice)),

@@ -387,7 +387,7 @@ export function usage(): string {
     "  ouro a2a onboard [--agent <name>] (--card-url <url>|--did <did:key> --name <name>) [--trust <level>] [--name <name>]",
     "  ouro a2a serve [--agent <name>] [--host <host>] [--port <port>] [--base-url <url>] [--path <path>]",
     "  ouro gateway serve --keys-dir <dir> [--host <host>] [--port <port>] [--state <path>] [--upstream <url>] [--cooldown-minutes <n>]",
-    "  ouro a2a identity [--identity-file <path> | --agent <name> [--copy-for-v2]] [--json]",
+    "  ouro a2a identity [--identity-file <path> | --agent <name> [--copy-for-v2 | --change-key]] [--json]",
     "  ouro a2a message --to <card-url> --text <text> [--context <id>] [--delegated] [--identity-file <path>] [--json]",
     "  ouro a2a outbox list --to <card-url> [--since <cursor>] [--identity-file <path>] [--json]",
     "  ouro a2a outbox ack --to <card-url> --ids <id,id,...> [--identity-file <path>] [--json]",
@@ -1844,18 +1844,20 @@ function parseA2ACommand(args: string[]): OuroCliCommand {
   }
 
   if (sub === "identity") {
-    const usageText = "Usage: ouro a2a identity [--identity-file <path> | --agent <name> [--copy-for-v2]] [--json]"
+    const usageText = "Usage: ouro a2a identity [--identity-file <path> | --agent <name> [--copy-for-v2 | --change-key]] [--json]"
     let identityFile: string | undefined
     let copyForV2 = false
+    let changeKey = false
     let json = false
     for (let i = 0; i < rest.length; i += 1) {
       if (rest[i] === "--identity-file" && rest[i + 1]) { identityFile = rest[++i]; continue }
       if (rest[i] === "--copy-for-v2") { copyForV2 = true; continue }
+      if (rest[i] === "--change-key") { changeKey = true; continue }
       if (rest[i] === "--json") { json = true; continue }
       throw new Error(usageText)
     }
-    if (agent ? identityFile : copyForV2) throw new Error(usageText)
-    return { kind: "a2a.identity", ...(agent ? { agent } : {}), ...(copyForV2 ? { copyForV2: true } : {}), ...(identityFile ? { identityFile } : {}), ...(json ? { json: true } : {}) }
+    if (agent ? identityFile || (copyForV2 && changeKey) : copyForV2 || changeKey) throw new Error(usageText)
+    return { kind: "a2a.identity", ...(agent ? { agent } : {}), ...(copyForV2 ? { copyForV2: true } : {}), ...(changeKey ? { changeKey: true } : {}), ...(identityFile ? { identityFile } : {}), ...(json ? { json: true } : {}) }
   }
 
   if (sub === "message") {

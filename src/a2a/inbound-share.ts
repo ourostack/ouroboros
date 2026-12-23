@@ -163,7 +163,7 @@ export async function receiveInboundShare(
   }
 
   const verifiedDid = opened.fromAgentId
-  if (!(await deps.didResolution.settleSender({ did: verifiedDid, pinStore: deps.pinStore, handoffs: readKeyHandoffs(message.metadata) }))) {
+  if (!(await deps.didResolution.settleSender({ did: verifiedDid, pinStore: deps.pinStore, handoffs: readKeyHandoffs(opened.envelope) }))) {
     emitNervesEvent({
       component: "channels",
       event: "channel.a2a_inbound_rejected",

@@ -17,6 +17,7 @@ import { emitNervesEvent } from "../nerves/runtime"
 import { endpointForCard, fetchA2AAgentCard, getA2ATask, sendA2AMessage } from "../a2a/client"
 import { onboardA2APeer } from "../a2a/onboarding"
 import { loadSelfA2AIdentity } from "../a2a/identity"
+import { withKeyHandoffs } from "../a2a/key-handoff"
 import { A2AUnreachableError, makeA2ATransport, type DeliveredRung } from "../a2a/transport"
 import { A2A_DEFAULT_CONTEXT, a2aPeerSessionId } from "../a2a/config"
 import { pushTarget } from "../a2a/outbox-push"
@@ -191,7 +192,7 @@ async function sealEnvelopeToPeer(input: {
     toPeer: { a2a: input.peer.agentMeta?.a2a },
     recipientDid: input.did,
     recipientX25519Pub: keyAgreementFromDidKey({ sodium: input.sodium, ed25519Pub: parsed.ed25519Pub }),
-    plaintextEnvelope: input.envelope,
+    plaintextEnvelope: withKeyHandoffs(input.envelope, input.self),
     friendsKind: input.friendsKind,
   })
   /* v8 ignore next 3 -- unreachable behind the resolveReachability pre-check above: sendShare only returns ok:false on the SAME `unreachable` plan we already rejected; a redundant guard. @preserve */
@@ -784,7 +785,7 @@ export const a2aToolDefinitions: ToolDefinition[] = [
         // direct. The inbound side routes it to importMissionResult (NOT receiveShare).
         const sealed = sealEnvelope({
           sodium,
-          envelope: prepared.envelope as unknown as Record<string, unknown>,
+          envelope: withKeyHandoffs(prepared.envelope as unknown as Record<string, unknown>, self),
           friendsKind: "coordination",
           fromIdentity: { did: self.did, keyId: self.keyId, ed25519Priv: self.ed25519Priv },
           recipientDid: delegatorDid,
