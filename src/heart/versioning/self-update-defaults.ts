@@ -333,8 +333,8 @@ export function ensureDefaultUpdaterAgent(options: { homeDir?: string } = {}): U
   // A throwaway HOME (integration tests, synthetic bundles) must never touch the machine-wide label.
   if (!isHostUserHome(homeDir, os.userInfo().homedir)) return null
   // Where ouro-v2's hourly job updates `ouro`, a second job would be v1's on a Mac that has nothing else of v1's.
-  const updates = macUpdates(homeDir).by
-  if (updates === "ouro-v2" || updates === "held") return "left-to-ouro-v2"
+  // That holds with an old v1 job on disk too: writing or loading it again would put v1's back in charge.
+  if (agentsOnV2OnlyMachine(path.join(homeDir, "AgentBundles")).length > 0) return "left-to-ouro-v2"
   const result = ensureUpdaterAgent({
     homeDir,
     userUid: os.userInfo().uid,
@@ -375,8 +375,17 @@ export function restoreDefaultUpdaterAgentIfMissing(options: { homeDir?: string 
   })
 }
 
+function isUpdaterLoaded(): boolean {
+  try {
+    execFileSync("launchctl", ["list", UPDATER_PLIST_LABEL], { stdio: "ignore", timeout: 10_000 })
+    return true
+  } catch {
+    return false
+  }
+}
+
 /** What keeps `ouro` up to date here by itself; null on hosts without launchd, whose own setting answers. */
 export function defaultMacUpdates(): MacUpdates | null {
-  return process.platform === "darwin" ? macUpdates(os.homedir()) : null
+  return process.platform === "darwin" ? macUpdates(os.homedir(), isUpdaterLoaded) : null
 }
 /* v8 ignore stop */

@@ -30,29 +30,55 @@ pub fn tool_path() -> std::ffi::OsString {
         ]
         .map(Into::into),
     );
-    dirs.extend(std::env::home_dir().iter().flat_map(|home| nvm_bins(home)));
+    dirs.extend(std::env::home_dir().and_then(|home| nvm_bin(&home)));
     std::env::join_paths(dirs).unwrap_or(path)
 }
 
-/// The folders nvm keeps each Node in, which only an interactive shell puts on `PATH`.
-fn nvm_bins(home: &std::path::Path) -> Vec<std::path::PathBuf> {
+/// The folder of the newest Node that nvm keeps and `ouro` can run on (22.12, package.json's
+/// `engines`). Only an interactive shell puts it on `PATH`. One folder, so that `node` and `npm`
+/// come from the same Node.
+fn nvm_bin(home: &std::path::Path) -> Option<std::path::PathBuf> {
+    let version = |name: &std::ffi::OsStr| -> Option<Vec<u32>> {
+        let parts = name.to_str()?.strip_prefix('v')?.split('.');
+        parts.map(|part| part.parse().ok()).collect()
+    };
     std::fs::read_dir(home.join(".nvm/versions/node"))
-        .map(|versions| versions.flatten().map(|v| v.path().join("bin")).collect())
-        .unwrap_or_default()
+        .ok()?
+        .flatten()
+        .filter_map(|v| Some((version(&v.file_name())?, v.path().join("bin"))))
+        .filter(|(version, bin)| *version >= vec![22, 12] && bin.join("node").exists())
+        .max()
+        .map(|(_, bin)| bin)
 }
 
 #[cfg(test)]
 mod tool_path_tests {
     #[test]
     #[allow(clippy::unwrap_used)]
-    fn a_node_from_nvm_is_found() {
+    fn nvms_newest_node_that_runs_ouro_is_found() {
         let home = std::env::temp_dir().join(format!("ouro-nvm-{}", std::process::id()));
-        assert!(super::nvm_bins(&home).is_empty());
-        let bin = home.join(".nvm/versions/node/v22.12.0/bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        let found = super::nvm_bins(&home);
+        let install = |version: &str| {
+            let bin = home.join(".nvm/versions/node").join(version).join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::write(bin.join("node"), "").unwrap();
+            bin
+        };
+        let mut found = vec![super::nvm_bin(&home)];
+        for version in ["v9.11.2", "v22.5.0", "v22.12.0", "v24.9.0", "v24.10.0"] {
+            install(version);
+            found.push(super::nvm_bin(&home));
+        }
+        let bin = |version| Some(install(version));
+        let expected = [
+            None,
+            None,
+            None,
+            bin("v22.12.0"),
+            bin("v24.9.0"),
+            bin("v24.10.0"),
+        ];
         std::fs::remove_dir_all(&home).unwrap();
-        assert_eq!(found, [bin]);
+        assert_eq!(found, expected);
     }
 }
 
