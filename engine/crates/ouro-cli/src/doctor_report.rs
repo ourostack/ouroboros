@@ -443,7 +443,8 @@ pub(crate) struct Line {
     pub actor: Option<String>,
     /// Which problem a red line is, when its words change while the problem doesn't.
     pub problem: Option<String>,
-    /// Part of this area couldn't be read, so a problem missing from it may still be there.
+    /// Part of this area couldn't be read or proven, so a problem missing from it may still be
+    /// there. Such a line that is `ok` prints as `unproven`, not `green`.
     pub unread: bool,
 }
 
@@ -1311,6 +1312,19 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
             l.unread = true;
         }
     }
+    // Quiet proves nothing, so it isn't green; it isn't a fault either, so it isn't red.
+    if let Some(quiet) = data["self_healing"]["imessage_probe"]["unproven_for_ms"].as_u64() {
+        for l in out.iter_mut().filter(|l| l.area == "imessage") {
+            l.unread = true;
+            if l.ok {
+                l.says = format!(
+                    "{}; not proven yet: since it last failed or started, {} ago, no text has come in and none has a delivery receipt",
+                    l.says,
+                    imessage_health::age_text(quiet)
+                );
+            }
+        }
+    }
     for d in diagnostics.iter().filter(finding) {
         if text(&d["code"]).starts_with("imessage_") {
             // Its count and last error change while it stays the same problem.
@@ -1542,26 +1556,37 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     out
 }
 
-/// `agent: all green` or `agent: N red`, then one line per [`Line`]:
+/// `all green`, `N red` or, when nothing is red, `N unproven`.
+pub(crate) fn headline(lines: &[Line]) -> String {
+    let red = lines.iter().filter(|l| !l.ok).count();
+    let unproven = lines.iter().filter(|l| l.ok && l.unread).count();
+    match (red, unproven) {
+        (0, 0) => "all green".into(),
+        (0, n) => format!("nothing red, {n} unproven"),
+        (n, _) => format!("{n} red"),
+    }
+}
+
+/// `agent: ` and its [`headline`], then one line per [`Line`]:
 /// `agent  area  green|red  says[. Fix (actor): fix]`, the columns padded to line up.
 pub(crate) fn render(agent: &str, lines: &[Line]) -> Vec<String> {
-    let red = lines.iter().filter(|l| !l.ok).count();
-    let head = match red {
-        0 => format!("{agent}: all green"),
-        n => format!("{agent}: {n} red"),
-    };
+    let head = format!("{agent}: {}", headline(lines));
     let width = lines.iter().map(|l| l.area.len()).max().unwrap_or(0);
     let mut out = vec![head];
     out.extend(lines.iter().map(|l| format!("  {}", row(l, width))));
     out
 }
 
-/// One line's text: `area  green|red  says[. Fix (actor): fix]`, the area padded to `width`.
+/// One line's text: `area  green|red|unproven  says[. Fix (actor): fix]`, the area padded to `width`.
 pub(crate) fn row(l: &Line, width: usize) -> String {
     let mut row = format!(
         "{:<width$}  {:<5}  {}",
         l.area,
-        if l.ok { "green" } else { "red" },
+        match (l.ok, l.unread) {
+            (true, false) => "green",
+            (true, true) => "unproven",
+            (false, _) => "red",
+        },
         l.says.trim_end_matches('.')
     );
     if let Some(fix) = &l.fix {
@@ -2061,6 +2086,26 @@ mod tests {
         );
         assert_eq!(printed[4], "  voice   green  connected");
         assert_eq!(d["ok"], json!(false));
+    }
+
+    #[test]
+    fn a_quiet_imessage_is_unproven_not_green_or_red() {
+        let mut d = data();
+        d["senses"] = json!([{"sense": "imessage", "ok": true, "says": "connected"}]);
+        d["diagnostics"] = json!([]);
+        d["checks"] = json!([]);
+        d["self_healing"] = json!({"imessage_probe": {"reachable": true, "ok": true,
+            "unproven_for_ms": 3 * 3_600_000}});
+        let unproven = lines(&d);
+        let printed = render("a", &unproven);
+        assert_eq!(printed[0], "a: nothing red, 1 unproven");
+        assert!(
+            printed[1].starts_with("  imessage  unproven  connected; not proven yet: since it last failed or started, 3 h ago"),
+            "{printed:?}"
+        );
+        assert!(unproven.iter().all(|l| l.ok), "quiet wakes no one");
+        d["self_healing"]["imessage_probe"]["unproven_for_ms"] = Value::Null;
+        assert_eq!(render("a", &lines(&d))[0], "a: all green");
     }
 
     #[test]

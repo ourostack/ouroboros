@@ -47,6 +47,8 @@ pub struct OutboundConfig {
     pub throttle: StreamThrottle,
     pub typing_refresh_ms: u64,
     pub typing_max_ms: u64,
+    /// How long a send waits for Messages to say it was delivered or failed.
+    pub verdict_wait: Duration,
 }
 
 impl Default for OutboundConfig {
@@ -56,6 +58,10 @@ impl Default for OutboundConfig {
             throttle: StreamThrottle::default(),
             typing_refresh_ms: 4_000,
             typing_max_ms: 120_000,
+            // 3 s: harness-small-fixes lane 2026-12-23, from the 16 receipts read that day: 15
+            // came within 0.5 s and one took 2.2 s. How long a failure takes wasn't measured. A
+            // chat that gives no receipts waits this long on every send, so raise it with care.
+            verdict_wait: Duration::from_secs(3),
         }
     }
 }
@@ -81,14 +87,14 @@ impl ShutdownSignal {
     }
 }
 
-struct BoundedMap<T> {
+pub(crate) struct BoundedMap<T> {
     cap: usize,
     order: VecDeque<String>,
     items: HashMap<String, T>,
 }
 
 impl<T> BoundedMap<T> {
-    fn new(cap: usize) -> Self {
+    pub(crate) fn new(cap: usize) -> Self {
         Self {
             cap: cap.max(1),
             order: VecDeque::new(),
@@ -96,7 +102,7 @@ impl<T> BoundedMap<T> {
         }
     }
 
-    fn insert(&mut self, k: &str, v: T) {
+    pub(crate) fn insert(&mut self, k: &str, v: T) {
         if self.items.insert(k.to_string(), v).is_none() {
             self.order.push_back(k.to_string());
             while self.order.len() > self.cap {
@@ -107,8 +113,14 @@ impl<T> BoundedMap<T> {
         }
     }
 
-    fn get(&self, k: &str) -> Option<&T> {
+    pub(crate) fn get(&self, k: &str) -> Option<&T> {
         self.items.get(k)
+    }
+
+    fn remove(&mut self, k: &str) {
+        if self.items.remove(k).is_some() {
+            self.order.retain(|kept| kept != k);
+        }
     }
 }
 
@@ -409,9 +421,7 @@ impl IMessageHandler {
                             if idx == 0 { reply_to.as_deref() } else { None },
                             &temp_guid,
                         )?;
-                        if parts.len() > 1 {
-                            self.record_receipt(&progress_key, &guid);
-                        }
+                        self.record_receipt(&progress_key, &guid);
                         guid
                     }
                 };
@@ -420,7 +430,37 @@ impl IMessageHandler {
                 }
             }
         }
+        self.check_none_failed(p, parts.len())?;
         Ok(self.record_receipt(&p.idempotency_key, &first_guid))
+    }
+
+    /// BlueBubbles accepts a text before Messages has sent it. One that Messages then fails is
+    /// forgotten, so a retry sends it again and not the rest, and the agent hears it failed.
+    fn check_none_failed(&self, p: &OutboundParams, parts: usize) -> Result<(), RpcError> {
+        // Only iMessage gives receipts.
+        if p.conversation_id.starts_with("SMS;") {
+            return Ok(());
+        }
+        let key = &p.idempotency_key;
+        let files = (0..p.attachments.len()).map(|idx| format!("{key}:att:{idx}"));
+        let texts = (0..parts).map(|idx| format!("{key}:part:{idx}"));
+        let (keys, guids): (Vec<String>, Vec<String>) = {
+            let receipts = lock(&self.receipts);
+            files
+                .chain(texts)
+                .filter_map(|k| {
+                    let guid = receipts.get(&k)?.external_message_id.clone();
+                    Some((k, guid))
+                })
+                .unzip()
+        };
+        let health = self.api.send_health();
+        let Some((place, why)) = health.undelivered(&guids, self.cfg.verdict_wait) else {
+            return Ok(());
+        };
+        lock(&self.receipts).remove(&keys[place]);
+        self.emit("message_undelivered", Level::Warn, &why);
+        Err(RpcError::new(code::RETRYABLE, why))
     }
 
     fn stream_start(&self, p: &OutboundParams) -> Result<DeliveryReceipt, RpcError> {

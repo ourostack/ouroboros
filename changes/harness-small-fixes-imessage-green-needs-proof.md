@@ -1,0 +1,2 @@
+- The doctor calls iMessage green only once a text has a delivery receipt or one has come in since iMessage last failed or started. Until then it says `unproven` and for how long, and wakes no one for it.
+- A text that Messages marks failed within 3 seconds of being accepted is now reported to your agent as failed, with the Messages error number, instead of as delivered.

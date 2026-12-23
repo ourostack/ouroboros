@@ -93,6 +93,9 @@ pub struct IMessageHealthSnapshot {
     pub last_success_ms: Option<u64>,
     #[serde(default)]
     pub last_inbound_ms: Option<u64>,
+    /// Set while nothing since then (a failure or the sense's start) shows iMessage works.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unproven_since_ms: Option<u64>,
     #[serde(default)]
     pub rejected_webhooks: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -117,6 +120,7 @@ impl IMessageHealthReport {
             "last_failure_ms": self.snapshot.last_failure_ms,
             "last_success_ms": self.snapshot.last_success_ms,
             "last_inbound_ms": self.snapshot.last_inbound_ms,
+            "unproven_since_ms": self.snapshot.unproven_since_ms,
             "rejected_webhooks": self.snapshot.rejected_webhooks,
             "last_webhook_rejection": self.snapshot.last_webhook_rejection,
         })
@@ -371,6 +375,7 @@ fn redact_snapshot(
         last_failure_ms: snap.last_failure_ms,
         last_success_ms: snap.last_success_ms,
         last_inbound_ms: snap.last_inbound_ms,
+        unproven_since_ms: snap.unproven_since_ms,
         rejected_webhooks: snap.rejected_webhooks,
         last_webhook_rejection,
     }
@@ -1005,6 +1010,7 @@ pub struct IMessageLive {
     pub ok: bool,
     pub rejected_webhooks: u64,
     pub consecutive_send_failures: u32,
+    pub unproven_since_ms: Option<u64>,
 }
 
 impl IMessageLive {
@@ -1013,6 +1019,7 @@ impl IMessageLive {
             ok: snapshot.ok,
             rejected_webhooks: snapshot.rejected_webhooks,
             consecutive_send_failures: snapshot.consecutive_send_failures,
+            unproven_since_ms: snapshot.unproven_since_ms,
         }
     }
 }
@@ -1182,7 +1189,9 @@ impl SelfHealingScorecard {
             "rejected_webhooks": imessage.map(|c| c.rejected_webhooks),
             "consecutive_send_failures": imessage.map(|c| c.consecutive_send_failures),
             "senses": senses,
-            "imessage_probe": self.imessage.to_json(|c| json!({"ok": c.ok})),
+            "imessage_probe": self.imessage.to_json(|c| {
+                json!({"ok": c.ok, "unproven_for_ms": age(c.unproven_since_ms)})
+            }),
             "breaches": self.breaches.iter().map(|b| b.code.as_str()).collect::<Vec<_>>(),
         })
     }
@@ -2037,6 +2046,7 @@ mod tests {
             ok: true,
             rejected_webhooks: 0,
             consecutive_send_failures: 0,
+            unproven_since_ms: Some(NOW - 5 * MIN),
         });
         let scorecard = SelfHealingScorecard::new(
             NOW,
@@ -2083,7 +2093,7 @@ mod tests {
         assert_eq!(v["consecutive_send_failures"], 0);
         assert_eq!(
             v["imessage_probe"],
-            json!({"probed": true, "reachable": true, "ok": true})
+            json!({"probed": true, "reachable": true, "ok": true, "unproven_for_ms": 5 * MIN})
         );
         assert_eq!(
             v["senses"]["teams"],

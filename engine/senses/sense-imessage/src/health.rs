@@ -7,14 +7,15 @@
 //! diagnostics.
 //!
 //! The last failure is kept on disk, because the daemon restarts this sense with itself: a new
-//! process has proved nothing, so only a send that worked, or a message received after the
-//! failure, clears it.
+//! process has proved nothing. BlueBubbles accepting a send proves nothing either: Messages can
+//! fail it afterwards. Only a delivery receipt or a message received after the failure clears it.
 
-use crate::outbound::lock;
-use ouro_sense_sdk::OffsetFile;
+use crate::outbound::{BoundedMap, lock};
+use ouro_sense_sdk::{OffsetFile, now_ms};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 /// Consecutive outbound send failures required before `GET /health` reports `503 Service
 /// Unavailable`. A single transient blip keeps health `200 OK` while sustained breakage fails
@@ -41,6 +42,10 @@ pub struct SendHealthSnapshot {
     pub last_failure_ms: Option<u64>,
     pub last_success_ms: Option<u64>,
     pub last_inbound_ms: Option<u64>,
+    /// The last failure or this process's start, whichever is newer, while no delivery receipt
+    /// or received message since then shows that iMessage works.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unproven_since_ms: Option<u64>,
     pub rejected_webhooks: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_webhook_rejection: Option<WebhookRejection>,
@@ -53,6 +58,8 @@ struct SendHealthState {
     last_failure_ms: Option<u64>,
     last_success_ms: Option<u64>,
     last_inbound_ms: Option<u64>,
+    started_ms: u64,
+    proven_ms: Option<u64>,
     rejected_webhooks: u64,
     last_webhook_rejection: Option<WebhookRejection>,
     redacted_secrets: Vec<String>,
@@ -66,11 +73,32 @@ struct Failing {
     last_failure_ms: Option<u64>,
 }
 
+/// What Messages said of a text after BlueBubbles accepted it: delivered, or why it failed.
+type Verdict = Result<(), String>;
+
+/// How many texts' verdicts are remembered: as many as the webhook's own list of seen messages.
+const VERDICTS_KEPT: usize = 4096;
+
 /// Thread-safe tracker for BlueBubbles outbound `send_text` / reply / edit health.
-#[derive(Default)]
 pub struct SendHealth {
     state: Mutex<SendHealthState>,
     file: Option<OffsetFile<Failing>>,
+    verdicts: Mutex<BoundedMap<Verdict>>,
+    judged: Condvar,
+}
+
+impl Default for SendHealth {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(SendHealthState {
+                started_ms: now_ms(),
+                ..SendHealthState::default()
+            }),
+            file: None,
+            verdicts: Mutex::new(BoundedMap::new(VERDICTS_KEPT)),
+            judged: Condvar::new(),
+        }
+    }
 }
 
 impl SendHealth {
@@ -91,9 +119,11 @@ impl SendHealth {
                 consecutive_send_failures: failing.consecutive_send_failures,
                 last_error: failing.last_error,
                 last_failure_ms: failing.last_failure_ms,
+                started_ms: now_ms(),
                 ..SendHealthState::default()
             }),
             file: Some(file),
+            ..Self::default()
         }
     }
 
@@ -134,12 +164,9 @@ impl SendHealth {
         }
     }
 
-    /// Records a successful outbound send, immediately resetting consecutive failures and clearing
-    /// `last_error`.
+    /// Records a send BlueBubbles accepted. Messages may still fail it, so it clears nothing.
     pub fn record_ok(&self, now_ms: u64) {
-        let mut s = lock(&self.state);
-        self.clear(&mut s);
-        s.last_success_ms = Some(now_ms);
+        lock(&self.state).last_success_ms = Some(now_ms);
     }
 
     /// Records a failed outbound send with a sanitized error message.
@@ -155,9 +182,63 @@ impl SendHealth {
     /// Records a person's message that reached the agent. One sent after the last failure shows
     /// iMessage works again; one sent before it, and only delivered now, shows nothing.
     pub fn record_received(&self, sent_at_ms: u64) {
+        self.prove(sent_at_ms);
+    }
+
+    fn prove(&self, at_ms: u64) {
         let mut s = lock(&self.state);
-        if Some(sent_at_ms) > s.last_failure_ms {
+        s.proven_ms = s.proven_ms.max(Some(at_ms));
+        if Some(at_ms) > s.last_failure_ms {
             self.clear(&mut s);
+        }
+    }
+
+    /// Records a delivery receipt for a text sent from this Mac.
+    pub fn record_delivered(&self, guid: &str, at_ms: u64) {
+        self.judge(guid, Ok(()));
+        self.prove(at_ms);
+    }
+
+    /// Records that Messages failed a text BlueBubbles had accepted, once for each text.
+    pub fn record_undelivered(&self, now_ms: u64, guid: &str, why: &str) {
+        if self.judge(guid, Err(why.to_string())) {
+            self.record_failure(now_ms, why);
+        }
+    }
+
+    /// Keeps the verdict on a text; `false` when it already had the same one.
+    fn judge(&self, guid: &str, verdict: Verdict) -> bool {
+        let mut verdicts = lock(&self.verdicts);
+        if verdicts.get(guid) == Some(&verdict) {
+            return false;
+        }
+        verdicts.insert(guid, verdict);
+        self.judged.notify_all();
+        true
+    }
+
+    /// The first of these texts that Messages failed, by its place, and why. Waits up to `wait`
+    /// for word on each: `None` when all were delivered or no word came.
+    pub fn undelivered(&self, guids: &[String], wait: Duration) -> Option<(usize, String)> {
+        let until = Instant::now() + wait;
+        let mut verdicts = lock(&self.verdicts);
+        loop {
+            let mut waiting = false;
+            for (place, guid) in guids.iter().enumerate() {
+                match verdicts.get(guid) {
+                    Some(Err(why)) => return Some((place, why.clone())),
+                    Some(Ok(())) => {}
+                    None => waiting = true,
+                }
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if !waiting || left.is_zero() {
+                return None;
+            }
+            verdicts = match self.judged.wait_timeout(verdicts, left) {
+                Ok((guard, _)) => guard,
+                Err(e) => e.into_inner().0,
+            };
         }
     }
 
@@ -199,6 +280,7 @@ impl SendHealth {
     /// Captures a point-in-time health snapshot suitable for JSON serialization on `GET /health`.
     pub fn snapshot(&self) -> SendHealthSnapshot {
         let s = lock(&self.state);
+        let since = s.started_ms.max(s.last_failure_ms.unwrap_or(0));
         SendHealthSnapshot {
             ok: s.consecutive_send_failures < UNHEALTHY_CONSECUTIVE_FAILURES,
             consecutive_send_failures: s.consecutive_send_failures,
@@ -206,6 +288,7 @@ impl SendHealth {
             last_failure_ms: s.last_failure_ms,
             last_success_ms: s.last_success_ms,
             last_inbound_ms: s.last_inbound_ms,
+            unproven_since_ms: (s.proven_ms <= Some(since)).then_some(since),
             rejected_webhooks: s.rejected_webhooks,
             last_webhook_rejection: s.last_webhook_rejection.clone(),
         }

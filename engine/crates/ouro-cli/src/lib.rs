@@ -3665,11 +3665,7 @@ fn execute(
             data["ok"] = json!(red == 0);
             data["lines"] = Value::Array(lines.iter().map(doctor_report::Line::to_json).collect());
             let ok = red == 0;
-            let summary = if ok {
-                "all green".to_string()
-            } else {
-                format!("{red} red")
-            };
+            let summary = doctor_report::headline(&lines);
             let text = doctor_report::render(&agent, &lines).join("\n");
             let text = if repairs > 0 {
                 format!(
