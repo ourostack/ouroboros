@@ -179,6 +179,8 @@ describe("engine.turn_summary", () => {
   it("counts a find_tools call that loaded nothing", async () => {
     mockCreate.mockReturnValueOnce(call("find_tools", { query: "qqqxxyy zzvvkk" }, "f1"))
     mockCreate.mockReturnValueOnce(call("settle", { answer: "none", intent: "complete" }, "s1"))
+    // The search led to nothing, so the first settle is asked once about a report.
+    mockCreate.mockReturnValueOnce(call("settle", { answer: "none", intent: "complete" }, "s2"))
     await withCatalog("find something")
     const meta = summary()
     expect(meta).toMatchObject({ findToolsCalls: 1, findToolsLoaded: 0, loadedThenCalled: 0 })
@@ -264,6 +266,8 @@ describe("engine.turn_summary", () => {
   it("never carries a find_tools query (content canary, default menu)", async () => {
     mockCreate.mockReturnValueOnce(call("find_tools", { query: `look up ${CANARY} for me` }, "f1"))
     mockCreate.mockReturnValueOnce(call("settle", { answer: `nothing on ${CANARY}`, intent: "complete" }, "s1"))
+    // The search led to nothing, so the first settle is asked once about a report.
+    mockCreate.mockReturnValueOnce(call("settle", { answer: `nothing on ${CANARY}`, intent: "complete" }, "s2"))
     await withCatalog(`what is ${CANARY}?`)
     expect(summary().findToolsCalls).toBe(1)
     expect(JSON.stringify(summaries())).not.toContain(CANARY)
