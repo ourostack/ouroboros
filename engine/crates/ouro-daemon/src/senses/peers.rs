@@ -277,6 +277,13 @@ pub fn kvm_here(host: &str) -> bool {
     has_kvm(Path::new("housesitter"), host, PROBE_TIMEOUT)
 }
 
+/// The name Housesitter knows this machine by, when it keeps a KVM for it.
+pub fn this_kvm() -> Option<String> {
+    let host = ouro_core::turn::read_local_machine_name()
+        .unwrap_or_else(|| ouro_core::turn::local_host_id().into());
+    machine_name(&host).filter(|name| kvm_here(name))
+}
+
 /// How to bring back an agent on `host`, for the wake and doctor alike. `tailnet` is what the
 /// tailnet watch last saw of the machine (`None` without one), which tells a dead agent from a
 /// machine that is gone; `kvm` says whether Housesitter keeps a KVM for it.

@@ -35,4 +35,5 @@ mod surface_usage;
 mod tasks_run_on_time;
 mod teams_endpoint;
 mod voice_call;
+mod what_only_a_person_can_do;
 mod whereabouts;

@@ -1922,6 +1922,7 @@ pub fn build_base_tools_with_credentials(
     if let Some(home) = ouro_mind::user_home_dir().filter(|_| cfg!(target_os = "macos")) {
         members.push(Arc::new(MessagesTools {
             home,
+            kvm: crate::senses::peers::this_kvm,
             clock: spec.clock,
         }));
     }
