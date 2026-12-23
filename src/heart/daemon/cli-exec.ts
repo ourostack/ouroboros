@@ -1098,6 +1098,11 @@ function v2AgentCheckLines(agent: string, deps: OuroCliDeps): string[] {
   ]
 }
 
+/** The command that says whether an ouro-v2 agent's iMessage works. */
+function v2MessagesCheck(agent: string, deps: OuroCliDeps): string {
+  return `ouro-v2 doctor --bundle ${shellArg(agentBundleRoot(agent, deps))}`
+}
+
 /**
  * What `ouro up` says instead of starting the v1 daemon when every agent on this machine runs on ouro-v2; null when it
  * should go on. The v1 daemon would run no agent there, and its launchd job can replace ouro-v2's.
@@ -3482,7 +3487,6 @@ async function applyLocalSenseChangeToRunningDaemon(
   deps: OuroCliDeps,
   onProgress?: (message: string) => void,
 ): Promise<string> {
-  if (runsOnV2(agent, deps)) return `${agent} runs on ouro-v2; run \`${startCommand(agent, deps)}\` to load the change`
   try {
     onProgress?.("checking whether Ouro is already running")
     const alive = await deps.checkSocketAlive(deps.socketPath)
@@ -4492,7 +4496,8 @@ async function buildConnectMenu(
       ? "ready"
       : "missing"
     : runtimeConfigReadStatus(runtimeConfig)
-  const blueBubblesStatus = machineRuntime.ok
+  const messagesOnV2 = runsOnV2(agent, deps)
+  const blueBubblesStatus = messagesOnV2 ? "run by ouro-v2" : machineRuntime.ok
     ? hasRuntimeConfigValue(machineRuntime.config, "bluebubbles.serverUrl")
       && hasRuntimeConfigValue(machineRuntime.config, "bluebubbles.password")
       && blueBubblesEnabled
@@ -4609,8 +4614,8 @@ async function buildConnectMenu(
       name: "BlueBubbles iMessage",
       section: "This machine",
       status: blueBubblesStatus,
-      description: "Local Mac Messages bridge.",
-      nextAction: connectEntryNeedsAttention({
+      description: messagesOnV2 ? "Check it with ouro-v2; this menu can't set it up." : "Local Mac Messages bridge.",
+      nextAction: messagesOnV2 ? v2MessagesCheck(agent, deps) : connectEntryNeedsAttention({
         option: "5",
         name: "BlueBubbles iMessage",
         section: "This machine",
@@ -5123,6 +5128,13 @@ export async function setupBlueBubblesHostForConnect(
 async function executeConnectBlueBubbles(agent: string, deps: OuroCliDeps): Promise<string> {
   if (agent === "SerpentGuide") {
     throw new Error("SerpentGuide has no persistent runtime credentials. Attach BlueBubbles on the hatchling agent instead.")
+  }
+  if (runsOnV2(agent, deps)) {
+    throw new Error([
+      `${agent} runs on ouro-v2, whose own iMessage program (sense-imessage) doesn't read what this command saves. Nothing was changed.`,
+      `  Check iMessage: ${v2MessagesCheck(agent, deps)}`,
+      "  Set it up: https://github.com/ourostack/ouroboros/blob/main/docs/migrations/v1-to-v2-cutover.md#32-imessage-sense-sense-imessage",
+    ].join("\n"))
   }
   const promptInput = requirePromptInput(deps, "BlueBubbles setup")
   const promptSecret = requirePromptSecret(deps, "BlueBubbles password entry")
@@ -6371,7 +6383,7 @@ async function executeConnect(
       `Run: ouro connect perplexity --agent ${command.agent}`,
       `Run: ouro connect embeddings --agent ${command.agent}`,
       `Run: ouro connect teams --agent ${command.agent}`,
-      `Run: ouro connect bluebubbles --agent ${command.agent}`,
+      `Run: ${runsOnV2(command.agent, deps) ? v2MessagesCheck(command.agent, deps) : `ouro connect bluebubbles --agent ${command.agent}`}`,
       `Run: ouro connect mail --agent ${command.agent}`,
       `Run: ouro connect voice --agent ${command.agent}`,
       `Run: ouro connect a2a --agent ${command.agent}`,
