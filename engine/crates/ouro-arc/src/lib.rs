@@ -70,7 +70,9 @@ pub use journals::{
     SideEffectWithPayloadOutcome, TurnAttempt, TurnRecovery, TurnStart, TurnStatus,
 };
 pub use now::{Mark, Moment, MomentKind, RunningInbound, Span, UNIFIED_THREAD_TRANSPORTS};
-pub use owed::{OWED_REPLAY_PREFIX, OwedChat, OwedMessage, REPLY_UNCONFIRMED, answered_sql};
+pub use owed::{
+    HEARD_BY_EVERY_COPY, OWED_REPLAY_PREFIX, OwedChat, OwedMessage, REPLY_UNCONFIRMED, answered_sql,
+};
 pub use query::{
     CompactReceipt, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, DbStats, MAX_QUERY_BYTES_CAP,
     MAX_QUERY_ROWS_CAP, QUERYABLE_TABLES, QueryOptions, ReadOnlyQueryResult, TableLookupFilter,

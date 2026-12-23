@@ -1,11 +1,6 @@
 #![cfg(unix)]
 //! One agent on two machines, as two real daemons on this one: each with its own home folder and
 //! machine id, the second set up from a copy of the first one's database while the first runs.
-//! It runs on the real clock, so it takes about 13 minutes and only runs when asked for:
-//!
-//! `cargo test -p ouro-cli --test ouro-cli two_machines -- --ignored --nocapture`
-//!
-//! `ouro-daemon`'s `copies` tests check the same on a simulated clock in every pull request.
 
 use ouro_arc::{ArcStore, KIND_SCHEDULED_TASKS, ScheduledTask, bundle_db_path};
 use ouro_daemon::{ControlClient, read_descriptor};
@@ -137,6 +132,82 @@ impl Machine {
     }
 }
 
+/// How often `file`'s command has started.
+fn starts(file: &Path) -> usize {
+    std::fs::read_to_string(file).map_or(0, |text| text.lines().count())
+}
+
+#[test]
+fn a_live_monitor_and_a_running_turn_stay_on_their_machine() {
+    let dir = tempfile::tempdir().unwrap();
+    git(
+        dir.path(),
+        &["init", "-q", "--bare", "-b", "main", "remote.git"],
+    );
+    let mut first = Machine::new(dir.path(), "old-mac", "old-mac");
+    let mut second = Machine::new(dir.path(), "new-mac", "old-mac");
+    first.start();
+    let (watched, asked) = (dir.path().join("watched"), dir.path().join("asked"));
+    let go_on = dir.path().join("go-on");
+    let until_told = |file: &Path| {
+        let (file, go_on) = (file.display(), go_on.display());
+        format!("echo started >> {file}; until [ -e {go_on} ]; do sleep 1; done")
+    };
+    let watch = json!({"command": until_told(&watched), "wake_on": "exit"});
+    first.tool("shell", &watch);
+    let ask = json!({"command": until_told(&asked), "timeout_ms": 300_000});
+    let (desc, message) = (
+        read_descriptor(&first.root()).unwrap(),
+        json!({"message": format!("/tool shell {ask}"), "trust": "family", "inbound_key": "asked"}),
+    );
+    let turn = std::thread::spawn(move || {
+        ControlClient::from_descriptor(&desc).post_message("terminal", &message)
+    });
+    wait_for("both commands run", Duration::from_secs(30), || {
+        (starts(&watched) == 1 && starts(&asked) == 1).then_some(())
+    });
+    let copy = bundle_db_path(&second.root());
+    first.store().backup_to(&copy).unwrap();
+    // On another machine the first one's process ids are nobody's.
+    let nobody = 2_000_000_000;
+    let db = rusqlite::Connection::open(&copy).unwrap();
+    db.execute("UPDATE jobs SET pid = ?1", [nobody]).unwrap();
+    db.execute(
+        "UPDATE inbound_journal SET payload = json_set(payload, '$.owner.owner_pid', ?1)",
+        [nobody],
+    )
+    .unwrap();
+    drop(db);
+    second.start();
+    // It goes on with cut-off turns as it starts, and looks at its monitors every second.
+    std::thread::sleep(Duration::from_secs(10));
+
+    assert_eq!((starts(&watched), starts(&asked)), (1, 1), "ran again");
+    let jobs = second.store().list_jobs(None).unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].machine_id.as_deref(), Some("machine_old-mac"));
+    let again = second.tool("shell", &json!({"command": "echo works"}));
+    assert!(
+        again.contains("works"),
+        "the new machine is usable: {again}"
+    );
+
+    std::fs::write(&go_on, "").unwrap();
+    assert!(turn.join().unwrap().is_ok(), "the turn ends on its machine");
+    let monitor = first.store().list_scheduled_tasks().unwrap().remove(0).id;
+    let chat = format!("scheduled:{monitor}");
+    wait_for("its monitor wakes it", Duration::from_secs(90), || {
+        (first.ran(&chat) == 1).then_some(())
+    });
+    assert_eq!(second.ran(&chat), 0);
+    assert_eq!((starts(&watched), starts(&asked)), (1, 1), "ran again");
+}
+
+/// It takes about 13 minutes, so it only runs when asked for:
+///
+/// `cargo test -p ouro-cli --test ouro-cli two_machines -- --ignored --nocapture`
+///
+/// `ouro-daemon`'s `copies` tests check the same on a simulated clock in every pull request.
 #[test]
 #[ignore = "takes about 13 minutes of real time"]
 fn a_task_and_a_habit_stay_on_their_machine_until_it_stops() {

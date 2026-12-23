@@ -3060,13 +3060,15 @@ impl Daemon {
         ouro_sandbox::note_foreground(commands, hands::tools::child_registry::owner());
         let mut in_doubt = self.in_doubt.lock().unwrap_or_else(PoisonError::into_inner);
         let left = RefCell::new(BTreeMap::new());
+        let elsewhere = arc.elsewhere();
         let found = arc.recover_incomplete_where(MAX_TURN_ATTEMPTS, |t| {
             let cut_off = t.payload["sense_id"].is_null()
                 && t.last_error.is_none()
                 && in_doubt
                     .as_ref()
                     .is_none_or(|turns| turns.contains_key(&t.inbound_key));
-            let gone = cut_off && owner_stopped(&t.payload["owner"]);
+            let gone = cut_off
+                && (elsewhere(t.machine_id.as_deref()) || owner_stopped(&t.payload["owner"]));
             #[cfg(windows)]
             let gone = gone
                 && match self.recheck_foreground() {
@@ -3128,6 +3130,10 @@ impl Daemon {
                 (Some(true), _) => continue,
                 (Some(false), _) => {
                     "the daemon stopped while this turn ran, and its habit or task is no longer on"
+                }
+                _ if elsewhere(turn.machine_id.as_deref()) => {
+                    "another machine was running this turn when the database was copied here, and \
+                     finishes it there"
                 }
                 (None, Ok(_)) if turn.payload["command"] == true => {
                     "the command running this turn was stopped; send the message again if it is \

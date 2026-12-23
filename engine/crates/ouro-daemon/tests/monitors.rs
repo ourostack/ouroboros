@@ -450,6 +450,38 @@ fn a_job_the_machines_restart_ended_is_started_again_and_any_other_end_is_told()
     assert_ne!(monitor.job_id, first_job);
 }
 
+/// Its process id means nothing on the machine the database was copied to.
+#[test]
+fn a_monitor_of_another_machine_is_left_to_it() {
+    let w = world();
+    let arc = w.arc();
+    arc.set_machine("old-mac").unwrap();
+    let Some(id) = w.monitor("sleep 20", json!({"wake_on": "exit"})) else {
+        return;
+    };
+    let job = w.job(&id);
+    assert_eq!(job.machine_id.as_deref(), Some("old-mac"));
+    arc.set_machine("new-mac").unwrap();
+    let jobs = w.daemon.job_manager().unwrap();
+    let refused = jobs.kill(&job.job_id).unwrap_err().to_string();
+    assert!(
+        refused.contains("another of your machines (old-mac)"),
+        "{refused}"
+    );
+    // As it looks where no such process runs.
+    rusqlite::Connection::open(ouro_arc::bundle_db_path(&w.root))
+        .unwrap()
+        .execute("UPDATE jobs SET pid = 2000000000", [])
+        .unwrap();
+
+    assert!(jobs.reconcile().unwrap().is_empty());
+    assert_eq!(w.job(&id).status, JobStatus::Running);
+    assert!(w.scheduler.tick().monitors_fired.is_empty());
+    let monitor = w.record(&id);
+    assert_eq!((monitor.relaunches, monitor.done), (0, false));
+    assert_eq!(monitor.job_id, job.job_id);
+}
+
 #[test]
 fn a_monitor_whose_task_or_record_is_gone_is_retired_or_reported() {
     let w = world();

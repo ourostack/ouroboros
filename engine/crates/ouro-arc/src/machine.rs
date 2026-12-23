@@ -8,16 +8,27 @@ use std::path::Path;
 
 const MACHINE: &str = "machine";
 
+/// Stands for the machine a database came from when it can't say which that was.
+const UNKNOWN: &str = "another machine";
+
 impl ArcStore {
     /// The machine this database is on, once [`Self::set_machine`] has said.
     pub fn machine(&self) -> Option<String> {
         self.transaction(remembered).ok().flatten()
     }
 
+    /// Tells whether work that a machine made is another machine's, so that its process, pid and
+    /// files are too. Work that doesn't say is this machine's. It reads the store once, up front,
+    /// so it can be asked inside a transaction.
+    pub fn elsewhere(&self) -> impl Fn(Option<&str>) -> bool + use<> {
+        let here = self.machine();
+        move |machine| machine.is_some() && here.is_some() && machine != here.as_deref()
+    }
+
     /// Says that this database is now on `machine`. The rows that don't say who made them become
     /// the machine's it was on before. One that never knew its machine was on this one, unless
-    /// its first job ran from a folder this machine doesn't have: then nobody can tell whose its
-    /// rows are, and they stay without a machine until another copy says.
+    /// its first job ran from a folder this machine doesn't have. Then its jobs and turns are
+    /// [`UNKNOWN`]'s, and its tasks stay without a machine until another copy says.
     pub fn set_machine(&self, machine: &str) -> Result<()> {
         self.transaction(|tx| {
             let before = remembered(tx)?;
@@ -28,6 +39,12 @@ impl ArcStore {
                 None if !came_from_elsewhere(tx)? => Some(machine.to_string()),
                 before => before,
             };
+            for table in ["jobs", "turn_attempts"] {
+                tx.conn().execute(
+                    &format!("UPDATE {table} SET machine_id = ?1 WHERE machine_id IS NULL"),
+                    params![made_by.as_deref().unwrap_or(UNKNOWN)],
+                )?;
+            }
             if let Some(made_by) = made_by {
                 tx.conn().execute(
                     "UPDATE scheduled_tasks SET body = json_set(body, '$.machine_id', ?1), \
@@ -45,7 +62,7 @@ impl ArcStore {
     }
 }
 
-fn remembered(tx: &Tx<'_>) -> Result<Option<String>> {
+pub(crate) fn remembered(tx: &Tx<'_>) -> Result<Option<String>> {
     Ok(tx
         .conn()
         .query_row(
@@ -108,6 +125,45 @@ mod tests {
             .unwrap();
     }
 
+    fn jobs_machine(store: &ArcStore) -> Option<String> {
+        store.get_job("job-1").unwrap().unwrap().machine_id
+    }
+
+    fn turn(store: &ArcStore, key: &str) {
+        let payload = json!({});
+        let event = crate::InboundEvent {
+            transport: "cli",
+            idempotency_key: key,
+            payload: &payload,
+        };
+        store.record_inbound(&event, 1).unwrap();
+    }
+
+    #[test]
+    fn a_message_that_failed_before_the_copy_is_owed_where_it_came_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        store.set_machine("old").unwrap();
+        for sense in ["teams", "imessage"] {
+            let payload = json!({"sense_id": sense, "params": {
+                "conversation_id": "c1", "content_blocks": [{"kind": "text", "text": "hi"}]}});
+            let event = crate::InboundEvent {
+                transport: sense,
+                idempotency_key: sense,
+                payload: &payload,
+            };
+            store.record_inbound(&event, 1).unwrap();
+            store.fail_turn(sense, "down", 0).unwrap();
+        }
+        let owed = || -> Vec<String> {
+            let chats = store.owed_inbound(0).unwrap();
+            chats.into_iter().map(|c| c.transport).collect()
+        };
+        assert_eq!(owed(), ["teams", "imessage"]);
+        store.set_machine("new").unwrap();
+        assert_eq!(owed(), ["imessage"], "every copy hears that one");
+    }
+
     #[test]
     fn a_copied_database_keeps_its_rows_for_the_machine_it_was_on() {
         let dir = tempfile::tempdir().unwrap();
@@ -117,6 +173,9 @@ mod tests {
         job(&store, &dir.path().join("state/jobs/job-1/out.log"));
         store.set_machine("old").unwrap();
         assert_eq!(made_by(&store, "before-the-record").as_deref(), Some("old"));
+        assert_eq!(jobs_machine(&store).as_deref(), Some("old"));
+        assert!(!store.elsewhere()(Some("old")) && !store.elsewhere()(None));
+        turn(&store, "asked-there");
 
         task(&store, "by-an-older-build", None);
         store.set_machine("new").unwrap();
@@ -124,6 +183,18 @@ mod tests {
         store.set_machine("new").unwrap();
         assert_eq!(made_by(&store, "by-an-older-build").as_deref(), Some("old"));
         assert_eq!(made_by(&store, "made-after").as_deref(), Some("new"));
+        assert!(store.elsewhere()(jobs_machine(&store).as_deref()));
+        turn(&store, "asked-here");
+        let turns = store.recover_incomplete(3).unwrap().replay;
+        let on: Vec<_> = turns.iter().map(|t| t.machine_id.as_deref()).collect();
+        assert_eq!(on, [Some("old"), Some("new")]);
+        store.begin_turn("asked-there", 3, 2).unwrap();
+        let turns = store.recover_incomplete(3).unwrap().replay;
+        assert_eq!(
+            turns[0].machine_id.as_deref(),
+            Some("new"),
+            "it runs here now"
+        );
     }
 
     #[test]
@@ -135,6 +206,7 @@ mod tests {
         job(&store, &gone.join("state/jobs/job-1/out.log"));
         store.set_machine("new").unwrap();
         assert_eq!(made_by(&store, "whose"), None);
+        assert!(store.elsewhere()(jobs_machine(&store).as_deref()));
         assert_eq!(store.machine().as_deref(), Some("new"));
     }
 }
