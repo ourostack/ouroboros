@@ -1585,7 +1585,7 @@ describe("ouro CLI execution", () => {
       const result = await runFreshOuroCli(["auth", "--agent", "slugger"], deps)
 
       expect(result).toBe("authenticated slugger with minimax")
-      expect(readAgentConfigForAgent).toHaveBeenCalledWith("slugger", undefined)
+      expect(readAgentConfigForAgent).toHaveBeenCalledWith("slugger", undefined, "checked")
       expect(defaultRunRuntimeAuthFlow).toHaveBeenCalledWith({
         agentName: "slugger",
         provider: "minimax",
