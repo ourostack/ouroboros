@@ -1805,3 +1805,82 @@ fn the_chat_shows_whether_the_agent_wrote_after_a_message() {
     // Neither the person's own message nor a tapback is one.
     assert!(!handler.answered(chat, 500).unwrap());
 }
+
+#[test]
+fn text_after_a_slow_or_failed_photo_reaches_the_host_while_it_downloads() {
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let bb_addr = server.server_addr().to_ip().unwrap();
+    // The slow photo's bytes come only once the test has seen the text after it.
+    let (arrived, slow_photo) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        for req in server.incoming_requests() {
+            let url = req.url().to_string();
+            let _ = if url.starts_with("/api/v1/attachment/att-slow/") {
+                let _ = slow_photo.recv();
+                req.respond(tiny_http::Response::from_data(
+                    b"\x89PNG\r\n\x1a\nimg".to_vec(),
+                ))
+            } else if url.starts_with("/api/v1/attachment/") {
+                req.respond(tiny_http::Response::from_string("gone").with_status_code(404))
+            } else {
+                req.respond(tiny_http::Response::from_string(r#"{"status":200}"#))
+            };
+        }
+    });
+    let (host, connector) = MockHost::new("tok-slow", Limits::default(), true);
+    let staging = tempfile::tempdir().unwrap();
+    let mut cfg = IMessageConfig::new(
+        "127.0.0.1:0",
+        &format!("http://{bb_addr}"),
+        "bb-pass",
+        "hook-secret",
+        staging.path().to_path_buf(),
+    );
+    cfg.request_timeout = Duration::from_secs(60);
+    let sense =
+        IMessageSense::start(cfg, "tok-slow", Arc::new(connector), Arc::new(NullSink)).unwrap();
+    assert!(sense.client().wait_connected(Duration::from_secs(3)));
+    let listen = sense.local_addr().unwrap();
+    let post = move |guid: &str, text: &str, photo: Option<&str>| {
+        let files: Vec<Value> = (photo.iter())
+            .map(|photo| json!({"guid": photo, "mimeType": "image/png", "transferName": "a.png"}))
+            .collect();
+        let body = json!({"type": "new-message", "data": {
+            "guid": guid, "isFromMe": false, "chatGuid": "iMessage;-;+15550199",
+            "handle": {"address": "+15550199"}, "text": text, "attachments": files,
+        }});
+        let reply = ureq::post(&format!("http://{listen}/webhook"))
+            .set("X-BlueBubbles-Secret", "hook-secret")
+            .send_string(&body.to_string())
+            .unwrap();
+        reply.into_string().unwrap()
+    };
+    let next = || {
+        let frame = host.recv_method(method::INBOUND, Duration::from_secs(10));
+        let Some(Frame::Request { params, .. }) = frame else {
+            panic!("expected an inbound message");
+        };
+        params
+    };
+
+    // A photo, the same one again, one already gone, and text after them.
+    let slow = std::thread::spawn(move || post("photo-1", "", Some("att-slow")));
+    std::thread::sleep(Duration::from_millis(100));
+    let again = std::thread::spawn(move || post("photo-1", "", Some("att-slow")));
+    std::thread::sleep(Duration::from_millis(100));
+    let failed = std::thread::spawn(move || post("photo-2", "", Some("att-gone")));
+    assert_eq!(post("text-1", "what do you think?", None), "ok");
+    assert_eq!(next()["transport_meta"]["message_id"], "text-1");
+
+    arrived.send(()).unwrap();
+    let photo = next();
+    assert_eq!(photo["transport_meta"]["message_id"], "photo-1");
+    assert_eq!(photo["attachments"][0]["mime"], "image/png");
+    let gone = next();
+    assert_eq!(gone["transport_meta"]["message_id"], "photo-2");
+    let errors = &gone["transport_meta"]["attachment_errors"];
+    assert_eq!(errors[0]["name"], "a.png");
+    assert_eq!(slow.join().unwrap(), "ok");
+    assert_eq!(again.join().unwrap(), "duplicate");
+    assert_eq!(failed.join().unwrap(), "ok");
+}

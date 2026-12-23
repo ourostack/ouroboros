@@ -876,7 +876,7 @@ fn a_message_taken_in_by_a_turn_that_asks_for_approval_gets_its_own_answer() {
 }
 
 #[test]
-fn only_plain_words_a_sense_lets_steer_can_steer() {
+fn only_words_and_files_a_sense_lets_steer_can_steer() {
     let words = |text: &str| steer::guidance(&steering(dm("u", text)));
     assert_eq!(words("also check prices"), Some("also check prices".into()));
 
@@ -902,8 +902,7 @@ fn only_plain_words_a_sense_lets_steer_can_steer() {
     });
     assert_eq!(steer::guidance(&lines), Some("first\nsecond".into()));
 
-    // Blank words, control phrases, reactions, approval answers and attachments each need a
-    // turn of their own.
+    // Blank words, control phrases, reactions and approval answers never steer.
     assert_eq!(words("  "), None);
     assert_eq!(words("/pause"), None);
     let mut reaction = steering(dm("u", "nice"));
@@ -927,7 +926,268 @@ fn only_plain_words_a_sense_lets_steer_can_steer() {
         name: None,
         path: None,
     });
-    assert_eq!(steer::guidance(&photo), None);
+    assert_eq!(steer::guidance(&photo), Some("this one".into()));
+    photo.content_blocks.clear();
+    assert_eq!(steer::guidance(&photo), Some(String::new()));
+    let mut lost = steering(dm("u", ""));
+    lost.transport_meta["attachment_errors"] = json!([]);
+    assert_eq!(steer::guidance(&lost), None);
+    lost.transport_meta["attachment_errors"] = json!([{"name": "a.heic"}]);
+    assert_eq!(steer::guidance(&lost), Some(String::new()));
+}
+
+/// Hears "call me back" in any file, once the test lets it.
+#[derive(Default)]
+struct SlowEar(Gate);
+
+impl std::fmt::Debug for SlowEar {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SlowEar")
+    }
+}
+
+impl ouro_sense_host::transcribe::Transcriber for SlowEar {
+    fn transcribe(&self, _: &std::path::Path) -> Result<String, String> {
+        self.0.pass();
+        Ok("call me back".into())
+    }
+}
+
+/// Each turn's words, then the guidance it took: its words, and how many pictures came along.
+type Turns = Arc<Mutex<Vec<(String, Vec<(String, usize)>)>>>;
+
+/// A rig whose turns wait at the gate, and whose transcriber waits for the test.
+fn files_rig() -> (Rig, Arc<Gate>, Arc<SlowEar>, Turns) {
+    let (gate, ear, turns) = (
+        Arc::new(Gate::default()),
+        Arc::new(SlowEar::default()),
+        Turns::default(),
+    );
+    let (g, t, transcriber) = (gate.clone(), turns.clone(), ear.clone());
+    let runner = Scripted::new(move |req, _| {
+        g.pass();
+        let taken = req.cancel.take_guidance().into_iter();
+        let taken = taken.map(|(words, pictures)| (words, pictures.len()));
+        t.lock().unwrap().push((req.text.clone(), taken.collect()));
+        TurnReply::Text("ok".into())
+    });
+    let rig = rig_with(runner, |c| c.media.transcriber = Some(transcriber));
+    (rig, gate, ear, turns)
+}
+
+/// `p` with a file of `bytes` its sense staged.
+fn with_file(
+    rig: &Rig,
+    mut p: InboundParams,
+    name: &str,
+    mime: &str,
+    bytes: &[u8],
+) -> InboundParams {
+    let path = rig.dir.path().join("staging").join(name);
+    std::fs::write(&path, bytes).unwrap();
+    p.attachments.push(AttachmentRef {
+        handle: format!("attachment:chat-dm:{name}"),
+        mime: mime.into(),
+        bytes: bytes.len() as u64,
+        name: Some(name.into()),
+        path: Some(path.to_string_lossy().into()),
+    });
+    p
+}
+
+fn photo(rig: &Rig, key: &str, words: &str) -> InboundParams {
+    let png = b"\x89PNG\r\n\x1a\npixels";
+    with_file(rig, dm(key, words), &format!("{key}.png"), "image/png", png)
+}
+
+fn voice_note(rig: &Rig, key: &str) -> InboundParams {
+    let mut p = dm(key, "");
+    p.content_blocks.clear();
+    let m4a = b"\x00\x00\x00\x1cftypM4A ";
+    with_file(rig, p, &format!("{key}.m4a"), "audio/mp4", m4a)
+}
+
+fn steered(rig: &Rig) -> u64 {
+    let events = counts(&host_events(rig, "turn_steered"));
+    events.iter().filter_map(Value::as_u64).sum()
+}
+
+#[test]
+fn files_join_the_running_turn_with_their_content_and_the_text_after_them() {
+    let (rig, gate, ear, turns) = files_rig();
+    let (client, _rec) = connected(&rig, text_caps());
+    client.send_inbound(&dm("t1", "plan my evening")).unwrap();
+    gate.wait_reached(1);
+
+    // A photo and the text after it join at once; the same photo delivered again changes nothing.
+    let menu = photo(&rig, "p1", "this menu");
+    client.send_inbound(&menu).unwrap();
+    client.send_inbound(&dm("t2", "any good?")).unwrap();
+    wait_for("the photo and its text", || steered(&rig) == 2);
+    assert!(client.send_inbound(&menu).unwrap().duplicate);
+
+    // A download that failed joins as what was lost, with the text after it.
+    let mut lost = dm("p2", "");
+    lost.content_blocks.clear();
+    lost.transport_meta = json!({"attachment_errors": [{"name": "a.heic", "reason": "timed out"}]});
+    client.send_inbound(&lost).unwrap();
+    client.send_inbound(&dm("t3", "did you get it?")).unwrap();
+    assert_eq!(steered(&rig), 4);
+
+    // A voice note joins once it is transcribed, and the text after it follows it.
+    client.send_inbound(&voice_note(&rig, "v1")).unwrap();
+    client.send_inbound(&dm("t4", "sorry, at 6")).unwrap();
+    ear.0.wait_reached(1);
+    assert_eq!(steered(&rig), 4);
+    ear.0.release();
+    wait_for("the voice note and its text", || steered(&rig) == 6);
+
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+    let turns = turns.lock().unwrap();
+    let [(_, heard)] = turns.as_slice() else {
+        panic!("one turn takes it all: {turns:?}");
+    };
+    let expected = [
+        ("this menu\n[attachment attachment:chat-dm:p1.png", 1),
+        ("any good?", 0),
+        (
+            "[attachment \"a.heic\" could not be received: timed out]",
+            0,
+        ),
+        ("did you get it?", 0),
+        ("[attachment attachment:chat-dm:v1.m4a", 0),
+        ("sorry, at 6", 0),
+    ];
+    assert_eq!(heard.len(), expected.len(), "{heard:?}");
+    for ((words, pictures), (start, shown)) in heard.iter().zip(expected) {
+        assert!(words.starts_with(start), "{words:?}");
+        assert_eq!(*pictures, shown, "{words:?}");
+    }
+    assert!(heard[4].0.contains("call me back"), "{heard:?}");
+    for key in ["t1", "p1", "t2", "p2", "t3", "v1", "t4"] {
+        let key = format!("chat:chat-dm:{key}");
+        assert_eq!(status(&rig, &key), Some(TurnStatus::Completed), "{key}");
+    }
+    client.shutdown();
+}
+
+#[test]
+fn a_bare_reaction_holds_up_nothing_sent_after_it() {
+    let (rig, gate, _ear, turns) = files_rig();
+    let (client, rec) = connected(&rig, text_caps());
+    let heart = |key: &str| {
+        let mut p = dm(key, "");
+        p.content_blocks = vec![ContentBlock::Reaction {
+            target_external_id: "m1".into(),
+            name: "heart".into(),
+        }];
+        p
+    };
+    client.send_inbound(&dm("t1", "plan my evening")).unwrap();
+    gate.wait_reached(1);
+    for p in [
+        dm("t2", "not too late"),
+        heart("r1"),
+        dm("t3", "and somewhere near"),
+        heart("r2"),
+        photo(&rig, "p1", "like this"),
+    ] {
+        client.send_inbound(&p).unwrap();
+    }
+    wait_for("the texts and the photo", || steered(&rig) == 3);
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+    // One turn, one answer: no reaction ran a model.
+    let taken = turns.lock().unwrap().clone();
+    let [(_, heard)] = taken.as_slice() else {
+        panic!("one turn takes it all: {turns:?}");
+    };
+    let words: Vec<&str> = heard.iter().map(|(words, _)| words.as_str()).collect();
+    assert_eq!(words[..2], ["not too late", "and somewhere near"]);
+    assert!(words[2].starts_with("like this"), "{words:?}");
+    assert_eq!(rec.texts(), ["ok"]);
+    for key in ["t1", "t2", "r1", "t3", "r2", "p1"] {
+        let key = format!("chat:chat-dm:{key}");
+        assert_eq!(status(&rig, &key), Some(TurnStatus::Completed), "{key}");
+    }
+
+    // What needs a turn of its own still holds up what follows it, a reaction before it or not.
+    client.send_inbound(&dm("t4", "plan tomorrow")).unwrap();
+    gate.wait_reached(2);
+    client.send_inbound(&heart("r3")).unwrap();
+    client
+        .send_inbound(&queued(dm("q1", "its own turn")))
+        .unwrap();
+    client.send_inbound(&dm("t5", "after it")).unwrap();
+    assert_eq!(steered(&rig), 3);
+    gate.release();
+    gate.wait_reached(3);
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+    let after = vec![("after it".to_string(), 0)];
+    assert_eq!(
+        turns.lock().unwrap()[1..],
+        [
+            ("plan tomorrow".to_string(), vec![]),
+            ("its own turn".into(), after)
+        ]
+    );
+    client.shutdown();
+}
+
+#[test]
+fn a_voice_note_still_being_heard_when_the_turn_ends_runs_next_and_is_heard_once() {
+    let (rig, gate, ear, turns) = files_rig();
+    let (client, _rec) = connected(&rig, text_caps());
+    client.send_inbound(&dm("t1", "plan my evening")).unwrap();
+    gate.wait_reached(1);
+    client.send_inbound(&voice_note(&rig, "v1")).unwrap();
+    client.send_inbound(&dm("t2", "sorry, at 6")).unwrap();
+    ear.0.wait_reached(1);
+    gate.release();
+    wait_for("the first turn", || turns.lock().unwrap().len() == 1);
+    // Heard once: a second hearing would wait at the ear for good.
+    ear.0.release();
+    gate.wait_reached(2);
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+    let turns = turns.lock().unwrap();
+    assert_eq!(turns[0].1, []);
+    assert!(turns[1].0.contains("call me back"), "{turns:?}");
+    assert_eq!(turns[1].1, [("sorry, at 6".to_string(), 0)]);
+    client.shutdown();
+}
+
+#[test]
+fn a_photo_that_waited_out_a_restart_joins_the_turn_ahead_of_it() {
+    let (rig, gate, _ear, turns) = files_rig();
+    for p in [
+        dm("t1", "plan my evening"),
+        photo(&rig, "p1", "this menu"),
+        dm("t2", "any good?"),
+    ] {
+        let key = format!("chat:chat-dm:{}", p.idempotency_key);
+        let payload = json!({"sense_id": "chat", "key": key, "params": p, "bound_approval": null});
+        let event = ouro_arc::InboundEvent {
+            transport: "chat-dm",
+            idempotency_key: &key,
+            payload: &payload,
+        };
+        rig.store.record_inbound(&event, 1).unwrap();
+    }
+    let (client, _rec) = connected(&rig, text_caps());
+    gate.wait_reached(1);
+    wait_for("the photo and its text", || steered(&rig) == 2);
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+    let turns = turns.lock().unwrap();
+    let [(_, heard)] = turns.as_slice() else {
+        panic!("one turn takes it all: {turns:?}");
+    };
+    assert!(heard[0].0.starts_with("this menu"), "{heard:?}");
+    assert_eq!((heard[0].1, heard[1].0.as_str()), (1, "any good?"));
+    client.shutdown();
 }
 
 fn typing_caps() -> Capabilities {

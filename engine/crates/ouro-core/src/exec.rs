@@ -12,11 +12,20 @@ use std::time::{Duration, Instant};
 /// still be working, so `scheduler.detachedTurnIdleMinutes` starts above it.
 pub const MAX_SHELL_TIMEOUT_MS: u64 = 600_000;
 
+/// One piece of guidance for a running turn.
+#[derive(Debug)]
+struct Guidance {
+    text: String,
+    /// The pictures that go with the words.
+    pictures: Vec<ContentBlock>,
+    /// Whether it should change what the turn is about to do.
+    urgent: bool,
+}
+
 #[derive(Debug, Default)]
 struct TurnSignals {
     cancelled: AtomicBool,
-    /// Each piece of guidance, and whether it should change what the turn is about to do.
-    steering: Mutex<Vec<(String, bool)>>,
+    steering: Mutex<Vec<Guidance>>,
     beats: AtomicU64,
     /// The limit of each tool call under way that can say nothing for long, by its number.
     limits: Mutex<Vec<(u64, Duration)>>,
@@ -112,23 +121,32 @@ impl CancelToken {
 
     /// Queues guidance for the running turn. Blank text is ignored.
     pub fn steer(&self, text: impl Into<String>) {
-        self.queue(text.into(), true);
+        self.steer_with(text, Vec::new());
+    }
+
+    /// [`Self::steer`], with the pictures the words describe.
+    pub fn steer_with(&self, text: impl Into<String>, pictures: Vec<ContentBlock>) {
+        self.queue(text.into(), pictures, true);
     }
 
     /// Queues words for the turn to read with its next step, skipping and interrupting nothing.
     pub fn note(&self, text: impl Into<String>) {
-        self.queue(text.into(), false);
+        self.queue(text.into(), Vec::new(), false);
     }
 
-    fn queue(&self, text: String, urgent: bool) {
+    fn queue(&self, text: String, pictures: Vec<ContentBlock>, urgent: bool) {
         if !text.trim().is_empty() {
-            self.steering().push((text, urgent));
+            self.steering().push(Guidance {
+                text,
+                pictures,
+                urgent,
+            });
         }
     }
 
     /// True while guidance queued with [`Self::steer`] is not yet delivered.
     pub fn has_steering(&self) -> bool {
-        self.steering().iter().any(|(_, urgent)| *urgent)
+        self.steering().iter().any(|piece| piece.urgent)
     }
 
     /// How many pieces of guidance are queued and not yet delivered.
@@ -138,14 +156,20 @@ impl CancelToken {
 
     /// Drains queued guidance in arrival order. The turn loop calls this to deliver it; a host
     /// calls it after a turn returns to pick up guidance that arrived too late for that turn.
-    pub fn take_steering(&self) -> Vec<String> {
+    pub fn take_guidance(&self) -> Vec<(String, Vec<ContentBlock>)> {
         std::mem::take(&mut *self.steering())
             .into_iter()
-            .map(|(text, _)| text)
+            .map(|piece| (piece.text, piece.pictures))
             .collect()
     }
 
-    fn steering(&self) -> MutexGuard<'_, Vec<(String, bool)>> {
+    /// The words of [`Self::take_guidance`], which it drains the same way.
+    pub fn take_steering(&self) -> Vec<String> {
+        let guidance = self.take_guidance().into_iter();
+        guidance.map(|(text, _)| text).collect()
+    }
+
+    fn steering(&self) -> MutexGuard<'_, Vec<Guidance>> {
         self.0
             .root()
             .steering

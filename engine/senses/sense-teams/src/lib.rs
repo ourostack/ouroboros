@@ -71,6 +71,7 @@ pub mod jwt;
 pub mod markdown;
 pub mod outbound;
 pub mod server;
+mod smiley;
 pub mod token;
 pub mod webhook;
 

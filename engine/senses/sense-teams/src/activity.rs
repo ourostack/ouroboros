@@ -191,9 +191,33 @@ impl Activity {
         })
     }
 
-    /// Message text with the bot's own `<at>` mention removed and other mentions as `@Name`.
+    /// The html copies of the message Teams attaches beside its text.
+    pub fn html(&self) -> impl Iterator<Item = &str> {
+        self.attachments
+            .iter()
+            .filter(|a| {
+                a.content_type
+                    .trim_start()
+                    .to_ascii_lowercase()
+                    .starts_with("text/html")
+            })
+            .filter_map(|a| a.content.as_str())
+    }
+
+    /// Message text with the bot's own `<at>` mention removed, other mentions as `@Name`, and
+    /// the smileys Teams leaves out of it.
     pub fn clean_text(&self) -> String {
-        let mut text = self.text.clone().unwrap_or_default();
+        let text = self.text.as_deref().unwrap_or_default();
+        let html = self.html().next().unwrap_or_default();
+        self.clean(crate::smiley::put_back(text, html))
+    }
+
+    /// [`Self::clean_text`] without the smileys.
+    pub fn typed_text(&self) -> String {
+        self.clean(self.text.clone().unwrap_or_default())
+    }
+
+    fn clean(&self, mut text: String) -> String {
         for e in self.entities.iter().filter(|e| e.kind == "mention") {
             let Some(tag) = e.text.as_deref().filter(|t| !t.is_empty()) else {
                 continue;
@@ -210,7 +234,7 @@ impl Activity {
         }
         let stripped: String = strip_quote_placeholders(&text)
             .chars()
-            .filter(|c| !matches!(c, '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}'))
+            .filter(|c| !matches!(c, '\u{200b}' | '\u{200c}' | '\u{feff}'))
             .collect();
         stripped.split_whitespace().collect::<Vec<_>>().join(" ")
     }
