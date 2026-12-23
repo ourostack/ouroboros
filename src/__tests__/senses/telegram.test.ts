@@ -1488,29 +1488,6 @@ describe("Telegram sense", () => {
     expect(fs.readFileSync(receiptPath(root), "utf8")).toBe("")
   })
 
-  it("rejects a newly generated schema-valid receipt above the row-byte bound", async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "telegram-oversized-incoming-receipt-"))
-    // A hundred paragraphs, each too long to share a message: a hundred messages.
-    const text = Array.from({ length: 100 }, () => "x".repeat(1_300)).join("\n\n")
-    expect(splitTelegramMarkdown(text)).toHaveLength(100)
-    let messageId = 100
-    const api: TelegramBotApi = { request: vi.fn(async () => ({ message_id: ++messageId })), stop: vi.fn() }
-    const runTurn = vi.fn(async (options: any) => {
-      await options.deliverySink.onDelivery({ kind: "settle", text })
-      return { response: text, ponderDeferred: false, deliveries: [{ kind: "settle", text }], deliveryFailures: [], providerInvocationCount: 1, toolInvocationCount: 100 }
-    })
-    const runWithToolReceiptCollection = async (operation: () => Promise<unknown>, observer: { toolResultDigests: string[] }) => {
-      observer.toolResultDigests.push(...Array(100).fill(HEX_DIGEST))
-      return { result: await operation(), toolResultDigests: [...observer.toolResultDigests] }
-    }
-    const f = fixture({ api, runTurn, runWithToolReceiptCollection, acceptanceMarker: () => ({ scenarioHandleDigest: HEX_DIGEST }), acceptanceReceiptRoot: root })
-
-    await f.getOnMessage()({ updateId: 30, messageId: "31", userId: "42", chatId: "42", text: "large" })
-
-    expect(sent(api.request)).toHaveLength(100)
-    expect(fs.existsSync(receiptPath(root))).toBe(false)
-  })
-
   it("retains exactly the newest 500 valid receipts", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "telegram-500-ledger-"))
     const oldestDigest = "b".repeat(64)

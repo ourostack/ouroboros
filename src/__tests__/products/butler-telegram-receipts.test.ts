@@ -52,6 +52,21 @@ describe("the Butler's Telegram receipts", () => {
     fs.rmSync(agentRoot, { recursive: true })
   })
 
+  it("refuses a valid receipt whose row is over the ledger's 16 KiB, and leaves the ledger alone", async () => {
+    const agentRoot = fs.mkdtempSync(path.join(os.tmpdir(), "butler-receipt-row-"))
+    const record = (count: number) => butlerTelegramAcceptance.recordTurn({
+      marker: { scenarioHandleDigest }, agentRoot, identityKey: "k".repeat(43), status: "success", errorCategory: null, updateId: 1, messageId: "2",
+      deliveries: Array.from({ length: count }, (_, index) => ({ messageId: index + 1, text: "x" })), redact: (text) => text,
+      toolReceipts: { toolResultDigests: Array<string>(count).fill("b".repeat(64)) }, providerInvocationCount: 1, toolInvocationCount: count,
+    })
+    // A hundred of each is the most a receipt may list, so only the row's size can refuse it.
+    await expect(record(100)).rejects.toThrow("Telegram turn receipt exceeds its bound")
+    expect(fs.existsSync(path.join(agentRoot, "state", "acceptance", "telegram-turns.ndjson"))).toBe(false)
+    await record(1)
+    expect(fs.existsSync(path.join(agentRoot, "state", "acceptance", "telegram-turns.ndjson"))).toBe(true)
+    fs.rmSync(agentRoot, { recursive: true })
+  })
+
   it.each([
     ["unit-16d-whats-up", " What’s up? ", "unraid_get_system"],
     ["unit-16d-whats-up", "status", "unraid_get_system"],
