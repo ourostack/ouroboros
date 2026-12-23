@@ -237,7 +237,9 @@ const VOLATILE_CIPHER_KEYS = new Set(["revisiondate", "creationdate", "encrypted
 /** A canonical string of a cipher with the fields a counter write legitimately changes removed, so two can be compared
  * for "only the counter moved". Lower-cases every key (so camelCase and PascalCase compare equal, as the reader
  * tolerates both), drops the volatile stamps and any null/undefined entry at every depth, and blanks any `counter`
- * field — the one value this write means to change. A dropped or altered *present* value still shows as a difference. */
+ * field — the one value this write means to change. A dropped or altered *present* value still shows as a difference.
+ * The top-level `data` is the server's stored record as JSON text, which it rebuilds on every write with the new
+ * counter inside, so it is parsed and compared the same way. Text that isn't a JSON object is compared as it is. */
 function itemShapeWithoutCounter(cipher: Record<string, unknown> | null): string {
   if (!cipher) return "∅"
   const canon = (value: unknown): unknown => {
@@ -254,7 +256,19 @@ function itemShapeWithoutCounter(cipher: Record<string, unknown> | null): string
     }
     return value
   }
-  return JSON.stringify(canon(cipher))
+  const opened = Object.entries(cipher).map(([key, value]) => [key, key.toLowerCase() === "data" ? parsedRecord(value) : value])
+  return JSON.stringify(canon(Object.fromEntries(opened)))
+}
+
+/** `value` parsed when it is the text of a JSON object, otherwise `value` itself. */
+function parsedRecord(value: unknown): unknown {
+  if (typeof value !== "string") return value
+  try {
+    const parsed: unknown = JSON.parse(value)
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : value
+  } catch {
+    return value
+  }
 }
 
 /**
