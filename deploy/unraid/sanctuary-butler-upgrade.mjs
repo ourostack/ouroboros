@@ -91,7 +91,11 @@ const UPGRADE_STEPS = ["stop", "switch", "resident", "migrate", "start"]
 
 const sh = (file, args, opts = {}) => execFileSync(file, args, { encoding: "utf8", maxBuffer: 64 << 20, ...opts })
 const docker = (args, opts = {}) => sh("/usr/bin/docker", args, opts)
-const image = (version) => `ghcr.io/ourostack/ouroboros-butler:${version}`
+/** The two places his image has been published: from the harness's repo, then from his own (ourostack/butler). */
+export const IMAGE_REPOS = ["ghcr.io/ourostack/ouroboros-butler", "ghcr.io/ourostack/butler"]
+/** Where a version's image is. The harness only ever published 0.1.x, and his own repo starts at 0.2.0, so a ship or a rollback can cross between the two by version alone. */
+export const imageReference = (version) => `${IMAGE_REPOS[/^0\.[01]\./u.test(version) ? 0 : 1]}:${version}`
+const image = imageReference
 
 // ---- the Butler's name --------------------------------------------------------
 // The Butler's names, as src/heart/butler-agent.ts has them. This script is staged on its own, so it carries the rule itself.
@@ -1454,7 +1458,7 @@ export function withButlerTargets(text, name, parse) {
 export function pinTemplateText(text, reference, name, parse, parserError) {
   const needsName = templateNeedsButlerName(text, name)
   const repository = `<Repository>${reference}</Repository>`
-  let next = text.replace(/<Repository>ghcr\.io\/ourostack\/ouroboros-butler:[^<]+<\/Repository>/u, repository)
+  let next = text.replace(/<Repository>ghcr\.io\/ourostack\/(?:ouroboros-)?butler:[^<]+<\/Repository>/u, repository)
   if (!next.includes(repository)) {
     return needsName ? { problem: "the DockerMan template's Repository is not recognised" } : { text, warnings: ["DockerMan template Repository not recognised; left unchanged"], skipped: true }
   }
@@ -1478,14 +1482,14 @@ export function pinTemplateText(text, reference, name, parse, parserError) {
 // Every release pulls a ~1 GB Butler image, and Unraid's docker.img filled to 88% with
 // twenty of them (D-046). After a successful upgrade keep only the live image and the
 // authority's recorded rollback image; Docker itself refuses to remove an image in use.
-function pruneButlerImages() {
-  const activation = JSON.parse(readFileSync(`${ROOT}/activation.json`, "utf8"))
+export function pruneButlerImages(run = docker, activation = JSON.parse(readFileSync(`${ROOT}/activation.json`, "utf8"))) {
   const keep = new Set([activation.targetImageId, activation.rollbackImageId])
   let removed = 0
-  for (const line of docker(["images", "--no-trunc", "--format", "{{.ID}} {{.Tag}}", "ghcr.io/ourostack/ouroboros-butler"]).trim().split("\n").filter(Boolean)) {
-    const [id, tag] = line.split(" ")
+  const listed = IMAGE_REPOS.flatMap((repo) => run(["images", "--no-trunc", "--format", "{{.ID}} {{.Repository}} {{.Tag}}", repo]).trim().split("\n").filter(Boolean))
+  for (const line of listed) {
+    const [id, repo, tag] = line.split(" ")
     if (keep.has(id) || !tag || tag === "<none>") continue
-    try { docker(["rmi", `ghcr.io/ourostack/ouroboros-butler:${tag}`], { stdio: ["ignore", "pipe", "pipe"] }); removed += 1 } catch { /* in use */ }
+    try { run(["rmi", `${repo}:${tag}`], { stdio: ["ignore", "pipe", "pipe"] }); removed += 1 } catch { /* in use */ }
   }
   ok(`pruned ${removed} old Butler image(s); kept the live and rollback images`)
 }

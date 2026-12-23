@@ -78,7 +78,7 @@ const EXPECTED_TEMPLATE_URLS: ReadonlySet<string> = new Set([
 ])
 const EXPECTED_ICON = "https://raw.githubusercontent.com/ourostack/ouroboros/main/assets/ouroboros.png"
 const EXACT_IMAGE = /^sha256:[a-f0-9]{64}$/u
-const VERSION_REFERENCE = /^ghcr\.io\/ourostack\/ouroboros-butler:[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$/u
+const VERSION_REFERENCE = /^ghcr\.io\/ourostack\/(?:ouroboros-)?butler:[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$/u
 // The image names the Butler `butler` from M2 on; images from before the rename name it `sanctuary`. Either runs its one bundle.
 const packageDaemonArgs = (name: ButlerAgentName) => ["/opt/ouro/dist/heart/daemon/daemon-entry.js", "--package-managed-agent", name]
 const LEGACY_DAEMON_ARGS = ["/opt/ouro/dist/heart/daemon/daemon-entry.js"] as const

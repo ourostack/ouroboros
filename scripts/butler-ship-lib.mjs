@@ -1,9 +1,9 @@
 // Pure logic and the injected-I/O orchestrator behind scripts/butler-ship.mjs.
 // Nothing here touches the network or the host directly: every effect goes through `deps`.
 import semver from "semver"
+import { imageReference } from "../deploy/unraid/sanctuary-butler-upgrade.mjs"
 
 export const REPO = "ourostack/ouroboros"
-export const IMAGE_REPO = "ghcr.io/ourostack/ouroboros-butler"
 export const REMOTE_NODE = "/usr/local/bin/node"
 const AUTHORITY = "/mnt/user/appdata/ouro-authority"
 // The live release's own copy of the upgrade script. It verifies whatever is live, and a dry run's preflight uses it.
@@ -141,7 +141,7 @@ export function coverageState(runs) {
 }
 
 export function imageFromConfig(text) {
-  const m = /^(?:[^\s]*\/)?ouroboros-butler:(\S+)$/.exec(String(text).trim())
+  const m = /^(?:[^\s]*\/)?(?:ouroboros-)?butler:(\S+)$/.exec(String(text).trim())
   return m ? m[1] : undefined
 }
 
@@ -275,7 +275,7 @@ export async function ship(opts, deps, timing = {}) {
   }
 
   say(`plan for ${version} on ${host}${dryRun ? " (dry run: read-only steps only)" : ""}`)
-  for (const step of ["resolve the release merge commit", "wait for its coverage-gate", `wait for ${IMAGE_REPO}:${version} on the host`, "read what the host runs before each step: a release already live is only verified, one still shipping is followed, and an upgrade that died partway is rolled back", "stage the release's upgrade and gate scripts", "preflight", ...(noGate || noBaseline ? [] : ["run the release's gate against the live version (the baseline)"]), `start the detached ${noGate ? "UNGATED " : ""}upgrade${plant ? ` (plant ${plant})` : ""}`, "follow the log to a terminal line", "verify"]) deps.log(`  - ${step}`)
+  for (const step of ["resolve the release merge commit", "wait for its coverage-gate", `wait for ${imageReference(version)} on the host`, "read what the host runs before each step: a release already live is only verified, one still shipping is followed, and an upgrade that died partway is rolled back", "stage the release's upgrade and gate scripts", "preflight", ...(noGate || noBaseline ? [] : ["run the release's gate against the live version (the baseline)"]), `start the detached ${noGate ? "UNGATED " : ""}upgrade${plant ? ` (plant ${plant})` : ""}`, "follow the log to a terminal line", "verify"]) deps.log(`  - ${step}`)
 
   say("1. resolve the release commit")
   const commits = JSON.parse(must(await deps.gh(["api", `repos/${REPO}/commits?sha=main&per_page=100`]), "listing main commits"))
@@ -313,14 +313,14 @@ export async function ship(opts, deps, timing = {}) {
   await waitFor(`coverage-gate on ${sha}`, t.coverage, async () => {
     const runs = JSON.parse(must(await deps.gh(["run", "list", "--repo", REPO, "--workflow", "coverage-gate", "--commit", sha, "--event", "push", "--json", "status,conclusion"]), "listing coverage-gate runs"))
     const state = coverageState(runs)
-    if (runs.length === 0 && mergedAt !== undefined && deps.now() - mergedAt >= PUSH_RUN_GRACE_MS) throw new ShipError(`no push-triggered coverage-gate run exists for ${sha} ${Math.round((deps.now() - mergedAt) / 60_000)} minutes after the merge, so publish-container will never publish ${IMAGE_REPO}:${version}; a workflow_dispatch run does not publish. Re-trigger a push-event run (for example a new commit on main) instead of waiting`)
+    if (runs.length === 0 && mergedAt !== undefined && deps.now() - mergedAt >= PUSH_RUN_GRACE_MS) throw new ShipError(`no push-triggered coverage-gate run exists for ${sha} ${Math.round((deps.now() - mergedAt) / 60_000)} minutes after the merge, so publish-container will never publish ${imageReference(version)}; a workflow_dispatch run does not publish. Re-trigger a push-event run (for example a new commit on main) instead of waiting`)
     if (state === "failure") throw new ShipError(`coverage-gate failed on ${sha}`)
     return state === "success"
   })
   deps.log("  ok   coverage-gate succeeded")
 
   say("3. wait for the image on the host")
-  await waitFor(`${IMAGE_REPO}:${version} to resolve on the host`, t.image, async () => (await deps.ssh(host, `docker manifest inspect ${IMAGE_REPO}:${version} >/dev/null 2>&1`)).code === 0)
+  await waitFor(`${imageReference(version)} to resolve on the host`, t.image, async () => (await deps.ssh(host, `docker manifest inspect ${imageReference(version)} >/dev/null 2>&1`)).code === 0)
   deps.log("  ok   image resolves")
 
   const preflight = async (script) => {

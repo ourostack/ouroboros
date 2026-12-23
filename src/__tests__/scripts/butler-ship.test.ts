@@ -54,6 +54,7 @@ describe("butler-ship pure logic", () => {
   it("extracts the version from a container image reference", async () => {
     const { imageFromConfig } = await lib()
     expect(imageFromConfig("ghcr.io/ourostack/ouroboros-butler:0.1.0-alpha.868\n")).toBe("0.1.0-alpha.868")
+    expect(imageFromConfig("ghcr.io/ourostack/butler:0.2.0-alpha.1\n")).toBe("0.2.0-alpha.1")
     expect(imageFromConfig("ouroboros-butler:1.0.0")).toBe("1.0.0")
     expect(imageFromConfig("sha256:abc")).toBeUndefined()
   })

@@ -65,7 +65,7 @@ const INCOMING_REQUEST = `${ROOT}/incoming-request.json`
 const INCOMING_MANIFEST = `${ROOT}/incoming-package-manifest.json`
 const EVENTS = "/boot/config/custom/ouro-events/spool"
 const ICON = "https://raw.githubusercontent.com/ourostack/ouroboros/main/assets/ouroboros.png"
-const IMAGE_REFERENCE = /^ghcr\.io\/ourostack\/ouroboros-butler:[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$/u
+const IMAGE_REFERENCE = /^ghcr\.io\/ourostack\/(?:ouroboros-)?butler:[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$/u
 // A rollback restores the bundle files the migrate rewrote from the copies it took before, so edits made while held go too.
 const HELD_ROLLBACK_UNDOES = "a rollback puts agent.json, state/attachments/recent.json, state/replay-client/provision.json, skills/*.md and house/HOUSE.md back as they were before the migrate, so edits made to them during the hold are lost"
 export const SANCTUARY_UPGRADE_STEPS = ["stop", "switch", "resident", "migrate", "start"] as const
