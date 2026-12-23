@@ -1,0 +1,1 @@
+- A bundle's MCP server that thinks with the agent's own model (`"sampling": true`) is now told when the answer was cut off (`stopReason: "maxTokens"`), where it always heard that the answer was complete. It also gets the room it asks for, up to what the model can write, instead of 8,000 tokens at most. friends' reflection needs both to finish its longer answers.
