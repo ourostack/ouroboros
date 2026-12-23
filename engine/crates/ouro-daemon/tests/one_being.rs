@@ -278,6 +278,67 @@ fn a_silent_final_step_never_streams_the_marker_after_progress() {
     assert_eq!(visible, "Checking.");
 }
 
+/// Ouroboros's inbound #909 and #910: a peer asked, the model's reply had nothing in it, and the
+/// turn closed as completed with neither a reply nor a rest.
+#[test]
+fn an_empty_reply_to_a_chat_fails_the_turn_and_only_rest_ends_it_quietly() {
+    use ouro_core::{ModelEvent::*, StopReason};
+    let refusal = || Ok(vec![Stop(StopReason::Other("refusal".into()))]);
+    let blank = || Ok(vec![TextDelta(" \n".into()), Stop(StopReason::EndTurn)]);
+    let calls = |tool, input| {
+        Ok(vec![
+            Block(ContentBlock::tool_use("c", tool, input)),
+            Stop(StopReason::ToolUse),
+        ])
+    };
+    let say = || {
+        Ok(vec![
+            TextDelta("Approve.".into()),
+            Stop(StopReason::EndTurn),
+        ])
+    };
+    let look = || calls("sense_status", json!({}));
+    let rest = || calls("rest", json!({"reason":"already answered"}));
+    let run = |session: &str, mut script: Vec<_>| {
+        let dir = tempfile::tempdir().unwrap();
+        let d = Daemon::open(&bundle(dir.path())).unwrap();
+        script.reverse();
+        let script = std::sync::Mutex::new(script);
+        let model = ouro_mind::testing::ScriptedModel::new(Box::new(move |_, _| {
+            script.lock().unwrap().pop().expect("one call too many")
+        }));
+        let mut req = TurnRequest::new(session, "Please reply approve or changes needed.");
+        req.transport = session.split_once(':').map(|(sense, _)| sense.into());
+        d.run_turn(&req, &model)
+            .map(|r| r.text)
+            .map_err(|e| e.to_string())
+    };
+
+    for script in [
+        vec![refusal(), refusal()],
+        vec![blank(), blank()],
+        vec![look(), blank(), blank()],
+    ] {
+        let why = run("a2a:peer", script).unwrap_err();
+        assert!(why.contains("the model's reply was empty"), "{why}");
+    }
+    let why = run("a2a:peer", vec![refusal(), refusal()]).unwrap_err();
+    assert!(why.contains("refusal"), "{why}");
+    // One more try is enough when it answers, and a rest is still a rest.
+    assert_eq!(run("a2a:peer", vec![refusal(), say()]).unwrap(), "Approve.");
+    let after_work = vec![look(), blank(), say()];
+    assert_eq!(run("a2a:peer", after_work).unwrap(), "Approve.");
+    let rested = run("a2a:peer", vec![look(), rest()]).unwrap();
+    assert!(ouro_core::is_silent_reply(&rested));
+    // Work nobody is waiting on may end with nothing to say.
+    assert!(
+        run("nightly", vec![look(), blank()])
+            .unwrap()
+            .trim()
+            .is_empty()
+    );
+}
+
 #[test]
 fn malformed_or_blocked_rest_does_not_end_the_turn() {
     let dir = tempfile::tempdir().unwrap();

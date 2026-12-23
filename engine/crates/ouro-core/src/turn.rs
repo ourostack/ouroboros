@@ -5842,19 +5842,24 @@ fn drive(
             })
             .collect();
         if calls.is_empty() {
-            if stop == StopReason::EndTurn
-                && text.trim().is_empty()
-                && !ran_tool
-                && !empty_retried
-                && !continuing
-                && steps_left
-            {
+            // Nothing said, and nothing written to the chat earlier: a refusal looks like this too.
+            let blank =
+                text.trim().is_empty() && stop != StopReason::MaxTokens && !continuing && !wrote;
+            let answers_a_chat = can_rest && cfg.chat.is_some();
+            if blank && (!ran_tool || answers_a_chat) && !empty_retried && steps_left {
                 empty_retried = true;
                 deps.telemetry.emit(
                     event(deps, cfg, "empty_end_turn_retry", Level::Warn)
                         .attr("step", breaker.steps()),
                 );
                 continue;
+            }
+            // Only `rest` ends a chat's turn quietly. This fails instead, so it is recovered.
+            if blank && answers_a_chat {
+                return Err(ModelError::Invalid(format!(
+                    "the model's reply was empty (it stopped with {stop:?})"
+                ))
+                .into());
             }
             // Hand an unsent answer back, unless that is what it was just answering.
             let handed_back = history.last().is_some_and(|m| m.text() == NOT_SENT);
