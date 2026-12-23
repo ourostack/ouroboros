@@ -11,7 +11,8 @@ import { useButlerProduct } from "../test-helpers/butler-product"
 /**
  * Pins the menu every agent gets on every channel under every relationship profile, as tool names in order, so moving
  * the Butler's tool rules behind its product (M3) is proven not to change one turn's menu. The snapshot was recorded on
- * main before the move.
+ * main before the move. With no product loaded nobody holds the Butler's roles, so those rows lost its house tools when
+ * the roles moved to the product, and gained nothing.
  */
 const AGENTS = ["butler", "sanctuary", "slugger"] as const
 const CHANNELS = ["telegram", "a2a", "inner", "cli", "mcp", "teams", "voice", undefined] as const
