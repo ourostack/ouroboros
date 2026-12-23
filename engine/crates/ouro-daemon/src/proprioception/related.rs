@@ -37,8 +37,8 @@ const EXCHANGE: usize = 4;
 const PASSAGE: f64 = 0.45;
 
 /// What comes before the cards of the agent's own that a chat has worked with.
-const HERE: &str = "cards named in this chat, as they read now; if you told anyone something else, \
-                    tell them:";
+const HERE: &str = "cards named in this chat, as they read now (each next step's first sentence; its \
+                    task.md has the rest); if you told anyone something else, tell them:";
 
 /// What a card says of itself: its fields and its body.
 pub(super) struct Page {
@@ -261,6 +261,13 @@ impl Page {
         let next = rest.split("\n\n").next()?.trim();
         (!next.is_empty()).then_some(next)
     }
+}
+
+/// The first sentence of `text` that says something: `1.` or `e.g.` alone doesn't.
+fn first_sentence(text: &str) -> &str {
+    let ends = text.match_indices(". ").map(|(at, _)| &text[..=at]);
+    let mut said = ends.filter(|s| s.split_whitespace().count() > 3);
+    said.next().unwrap_or(text)
 }
 
 fn closed(status: &str) -> bool {
@@ -507,19 +514,21 @@ impl Desk {
         history: impl IntoIterator<Item = &'a Message>,
         redactor: &SecretRedactor,
     ) -> Option<String> {
-        // What the agent itself wrote and what the harness showed it. A card in a listing that a
-        // tool returned is not one the chat has worked with.
+        // What a person or the agent wrote names a card; what the harness or a tool showed doesn't.
         let mut named = String::new();
         let mut held = String::new();
-        for block in history.into_iter().flat_map(|m| &m.content) {
-            match block {
-                ContentBlock::Text { text, .. } => named.push_str(text),
-                ContentBlock::ToolUse { input, .. } => named.push_str(&input.to_string()),
-                ContentBlock::ToolResult { content, .. } => held.push_str(content),
-                _ => {}
+        for message in history {
+            named.push_str(&spoken(message));
+            for block in &message.content {
+                match block {
+                    ContentBlock::ToolUse { input, .. } => named.push_str(&input.to_string()),
+                    ContentBlock::Text { text, .. } => held.push_str(text),
+                    ContentBlock::ToolResult { content, .. } => held.push_str(content),
+                    _ => {}
+                }
+                named.push('\n');
+                held.push('\n');
             }
-            named.push('\n');
-            held.push('\n');
         }
         let clean = |text: &str| {
             let text = redactor.redact(text);
@@ -536,7 +545,7 @@ impl Desk {
                     format!("{id} is now {now}"),
                 ),
                 None => {
-                    let next = clean(page.next_step()?);
+                    let next = clean(first_sentence(page.next_step()?));
                     (HERE.to_string(), format!("{id}, next: "), next)
                 }
             })
@@ -554,7 +563,8 @@ impl Desk {
                 return worked_with.then_some((heading, String::new(), now));
             }
             let waiting: Vec<String> = row.waiting.iter().map(|w| clean(w)).collect();
-            let news = clean(&format!("{} {}", row.next, waiting.join(" ")));
+            let next = first_sentence(&row.next);
+            let news = clean(&format!("{next} {}", waiting.join(" ")));
             let shown = (t.here || worked_with) && !news.is_empty();
             shown.then(|| (heading, format!("{}: ", clean(&row.id)), news))
         });
