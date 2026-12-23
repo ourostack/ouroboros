@@ -724,6 +724,82 @@ fn a_text_messages_fails_after_bluebubbles_accepted_it_is_not_delivered() {
     sense.stop();
 }
 
+/// A failure the send waited for is new, whatever came in meanwhile, and one found later never
+/// moves the last failure back.
+#[test]
+fn a_failure_is_timed_by_when_it_was_found() {
+    let health = sense_imessage::SendHealth::new();
+    let now = ouro_sense_sdk::now_ms();
+    let failed = Err("Messages error 22".to_string());
+    health.record_accepted(now - 2_000, "a");
+    health.record_received(now + 3_600_000);
+    health.record_verdict("a", &failed);
+    assert_eq!(health.snapshot().consecutive_send_failures, 1);
+    assert!(health.snapshot().unproven_since_ms.is_some());
+
+    let health = sense_imessage::SendHealth::new();
+    health.record_accepted(now, "b");
+    health.record_failure(now + 30_000, "refused");
+    assert_eq!(health.due_a_look(now + 61_000), ["b"]);
+    health.record_verdict("b", &failed);
+    assert_eq!(health.snapshot().last_failure_ms, Some(now + 30_000));
+}
+
+/// A message in parts names the ones that failed, and a retry sends only those.
+#[test]
+fn a_message_in_parts_says_which_did_not_go_out() {
+    let accepted = |guid: &str| {
+        ScriptedReply::Status(
+            200,
+            json!({"status": 200, "data": {"guid": guid}}).to_string(),
+        )
+    };
+    let bb = start_scripted_bb(vec![
+        accepted("part-1"),
+        accepted("part-error-22"),
+        accepted("part-2-again"),
+    ])
+    .unwrap();
+    let handler = sense_imessage::IMessageHandler::new(
+        Arc::new(
+            sense_imessage::BlueBubblesApi::new(sense_imessage::BlueBubblesConfig {
+                base_url: format!("http://{bb}"),
+                password: "pass".into(),
+                allow_loopback_http: true,
+                timeout: Duration::from_secs(5),
+            })
+            .unwrap(),
+        ),
+        sense_imessage::OutboundConfig::default(),
+        Arc::new(NullSink),
+        Arc::new(sense_imessage::ShutdownSignal::default()),
+    );
+    let send = || {
+        handler.outbound(OutboundParams {
+            meta: ouro_sense_sdk::HostMeta {
+                nonce: "n".into(),
+                seq: 1,
+            },
+            idempotency_key: "k".into(),
+            transport: "imessage".into(),
+            conversation_id: "iMessage;-;+15550199".into(),
+            thread_id: None,
+            in_reply_to: None,
+            kind: OutboundKind::Message,
+            stream_id: None,
+            text: format!("{}\n\n{}", "a".repeat(1_500), "b".repeat(1_500)),
+            composed_ui: None,
+            attachments: vec![],
+        })
+    };
+    let failed = send().unwrap_err().message;
+    assert!(
+        failed.ends_with("(Messages error 22). Not sent: text 2. Not known yet: text 1"),
+        "{failed}"
+    );
+    assert_eq!(send().unwrap().external_message_id, "part-1");
+}
+
 #[test]
 fn a_late_verdict_counts_once_and_only_when_nothing_newer_got_through() {
     let health = sense_imessage::SendHealth::new();
@@ -826,6 +902,9 @@ fn a_send_failure_outlives_a_restart_until_a_receipt_or_a_later_message_disprove
     };
     receive("sent-before", failed_at - 1);
     assert_eq!(failures(), 1, "it was on its way before the failure");
+    while ouro_sense_sdk::now_ms() <= failed_at {
+        std::thread::sleep(Duration::from_millis(1));
+    }
     receive("sent-after", failed_at + 1);
     assert_eq!(failures(), 0);
     sense.stop();

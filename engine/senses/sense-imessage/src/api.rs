@@ -136,7 +136,7 @@ impl BlueBubblesApi {
                 temp_guid,
             )
         };
-        let outcome = if bubble.formatting.is_empty() || !self.is_imessage(chat_guid) {
+        let outcome = if bubble.formatting.is_empty() || !self.is_imessage(chat_guid, None) {
             send(&[])
         } else {
             send(&bubble.formatting).or_else(|refused| {
@@ -158,11 +158,11 @@ impl BlueBubblesApi {
     /// Whether a chat is iMessage, which shows rich text and gives receipts. Since macOS 26 a chat's guid says
     /// `any` instead of its service, so its people's service answers. A lookup that fails
     /// answers no, since plain text reads right everywhere.
-    pub(crate) fn is_imessage(&self, chat_guid: &str) -> bool {
+    pub(crate) fn is_imessage(&self, chat_guid: &str, limit: Option<Duration>) -> bool {
         match chat_guid.split(';').next() {
             Some("iMessage") => true,
             Some("any") => self
-                .fetch_chat_info(chat_guid)
+                .chat_info(chat_guid, limit)
                 .is_ok_and(|chat| chat.all_imessage),
             _ => false,
         }
@@ -360,9 +360,22 @@ impl BlueBubblesApi {
     /// A chat's member handles and display name (`GET api/v1/chat/<guid>?with=participants`):
     /// new-message webhooks leave `chats[0].participants` empty, even in groups.
     pub fn fetch_chat_info(&self, chat_guid: &str) -> Result<ChatInfo, RpcError> {
+        self.chat_info(chat_guid, None)
+    }
+
+    /// A GET that gives up after `limit` when that is given, else after the usual timeout.
+    fn get(&self, url: &str, limit: Option<Duration>) -> Result<ureq::Response, ureq::Error> {
+        let request = self.agent.get(url);
+        match limit {
+            Some(limit) => request.timeout(limit).call(),
+            None => request.call(),
+        }
+    }
+
+    fn chat_info(&self, chat_guid: &str, limit: Option<Duration>) -> Result<ChatInfo, RpcError> {
         let path = format!("api/v1/chat/{}", encode_segment(chat_guid));
         let url = format!("{}&with=participants", self.endpoint(&path)?);
-        let body = handle_json_response(&path, self.agent.get(&url).call(), &self.password)?;
+        let body = handle_json_response(&path, self.get(&url, limit), &self.password)?;
         let data = body.get("data").unwrap_or(&Value::Null);
         let participants = data.get("participants").and_then(Value::as_array);
         Ok(ChatInfo {
@@ -484,8 +497,15 @@ impl BlueBubblesApi {
 
     /// What Messages says of a text it was given, kept in the send health; `None` while it has
     /// said nothing.
-    pub fn look_up_verdict(&self, guid: &str) -> Result<Option<Verdict>, RpcError> {
-        let verdict = verdict_of(&self.fetch_message(guid, "chats")?);
+    pub fn look_up_verdict(
+        &self,
+        guid: &str,
+        limit: Option<Duration>,
+    ) -> Result<Option<Verdict>, RpcError> {
+        let path = format!("api/v1/message/{}", encode_segment(guid));
+        let url = self.endpoint(&path)?;
+        let body = handle_json_response(&path, self.get(&url, limit), &self.password)?;
+        let verdict = verdict_of(&body["data"]);
         if let Some(verdict) = &verdict {
             self.send_health.record_verdict(guid, verdict);
         }
