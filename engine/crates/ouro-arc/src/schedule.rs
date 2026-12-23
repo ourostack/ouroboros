@@ -1424,14 +1424,15 @@ impl ArcStore {
         })
     }
 
-    /// When a person (or another agent) last messaged the agent after `since_ms`: inbound on any
-    /// transport but the agent's own habits, scheduled tasks and sub-agents.
+    /// When someone last messaged the agent through a sense after `since_ms`. Those are the
+    /// conversations friends observes. Messages over MCP and the CLI are mostly coding sessions,
+    /// which can go on all day, so they aren't counted.
     pub fn last_activity_ms(&self, since_ms: u64) -> Result<Option<u64>> {
         let since = crate::util::to_i64(since_ms, "since_ms")?;
         self.transaction(|tx| {
             let at: Option<i64> = tx.conn().query_row(
                 "SELECT max(received_at_ms) FROM inbound_journal WHERE received_at_ms > ?1 \
-                 AND transport NOT IN ('habit', 'scheduler', 'subagent')",
+                 AND json_type(payload, '$.sense_id') IS NOT NULL",
                 rusqlite::params![since],
                 |r| r.get(0),
             )?;

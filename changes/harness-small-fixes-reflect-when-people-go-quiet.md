@@ -1,0 +1,1 @@
+Habits that run once people have gone quiet, such as reflecting on conversations, no longer wait for coding sessions to go quiet too. Only messages from a chat or another sense count, not ones over MCP or the CLI.

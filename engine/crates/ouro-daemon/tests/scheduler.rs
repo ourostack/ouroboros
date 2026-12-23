@@ -1484,6 +1484,16 @@ fn person_says(daemon: &Daemon, id: &str, text: &str) {
         .unwrap();
 }
 
+fn lane_says(daemon: &Daemon, transport: &str, n: usize) {
+    let event = ouro_arc::InboundEvent {
+        transport,
+        idempotency_key: &format!("{transport}:{n}"),
+        payload: &json!({"session": "lane", "message": "done"}),
+    };
+    let arc = daemon.arc_store().unwrap();
+    arc.record_inbound(&event, daemon.clock().now_ms()).unwrap();
+}
+
 #[test]
 fn a_habit_runs_once_after_people_go_quiet_and_not_on_its_own_turns() {
     let dir = tempfile::tempdir().unwrap();
@@ -1509,8 +1519,12 @@ fn a_habit_runs_once_after_people_go_quiet_and_not_on_its_own_turns() {
     person_says(&daemon, "m1", "hi");
     clock.advance(5 * 60_000);
     person_says(&daemon, "m2", "one more thing");
-    clock.advance(9 * 60_000);
-    assert!(scheduler.tick().habits_ran.is_empty());
+    // Coding sessions talk to the agent all the while, which holds nothing up.
+    for minute in 0..9 {
+        clock.advance(60_000);
+        lane_says(&daemon, ["mcp", "cli"][minute % 2], minute);
+        assert!(scheduler.tick().habits_ran.is_empty());
+    }
     clock.advance(60_000);
     assert_eq!(scheduler.tick().habits_ran, vec!["dream"]);
     assert!(
