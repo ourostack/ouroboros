@@ -1,7 +1,7 @@
 import * as fs from "fs"
 import * as path from "path"
 
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 
 const gh = require(path.resolve(__dirname, "../../../scripts/github-owner-browser.cjs"))
 
@@ -214,6 +214,23 @@ describe("github owner browser, shared sign-in", () => {
     await expect(gh.withSharedTab(async () => { throw new Error("flow blew up") }, { sharedPasskey, launch: edge.launch }))
       .rejects.toThrow("flow blew up") // not "socket already gone": a close failure never masks the run's error
     expect(fs.existsSync(edge.profiles[0])).toBe(false) // the temp profile is removed even though close threw
+  })
+
+  it("asks rmSync to retry, and prints the path (without throwing) when the delete still fails", () => {
+    const calls: Array<Record<string, unknown>> = []
+    const said: string[] = []
+    const rm = vi.fn((_p: string, opts: Record<string, unknown>) => { calls.push(opts); throw new Error("ENOTEMPTY: directory not empty") })
+    // A persistent delete failure never throws out of removeProfile -- cleanup must not mask the caller's error.
+    expect(() => gh.removeProfile("/tmp/github-shared-abc", (l: string) => said.push(l), rm)).not.toThrow()
+    expect(calls[0]).toMatchObject({ recursive: true, force: true, maxRetries: 5, retryDelay: 100 }) // retry is requested
+    expect(said.some((l) => l.includes("delete it by hand") && l.includes("/tmp/github-shared-abc"))).toBe(true)
+  })
+
+  it("deletes the profile with one rm call on the happy path", () => {
+    const rm = vi.fn()
+    gh.removeProfile("/tmp/github-shared-xyz", () => {}, rm)
+    expect(rm).toHaveBeenCalledTimes(1)
+    expect(rm).toHaveBeenCalledWith("/tmp/github-shared-xyz", expect.objectContaining({ maxRetries: 5 }))
   })
 
   it("does not press the passkey, and still cleans up, when the shared count won't save", async () => {
