@@ -2,8 +2,9 @@
 //! process-tree termination.
 
 use crate::procinfo;
-use crate::spec::{BackendKind, CommandSpec, ContainerRuntime, Limits, SandboxError};
+use crate::spec::{BackendKind, CommandSpec, ContainerRuntime, Limits, SYSTEM_PATH, SandboxError};
 use crate::stop::Foreground;
+use crate::timeout;
 use ouro_core::CancelToken;
 use serde::Serialize;
 use std::io::Read;
@@ -52,7 +53,9 @@ pub struct Detached {
 /// `cmd` with no confinement, in the daemon's own environment.
 pub(crate) fn unsandboxed(cmd: &CommandSpec) -> Launch {
     let mut command = Command::new(&cmd.program);
+    let path = std::env::var_os("PATH").unwrap_or_else(|| SYSTEM_PATH.into());
     command
+        .env("PATH", timeout::on_path(path))
         .args(&cmd.args)
         .current_dir(&cmd.cwd)
         .envs(cmd.env.iter().map(|(k, v)| (k, v)));

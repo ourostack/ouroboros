@@ -25,6 +25,7 @@ mod seatbelt;
 mod seccomp;
 mod spec;
 mod stop;
+mod timeout;
 mod windows;
 #[cfg(windows)]
 mod winfile;

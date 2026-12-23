@@ -612,3 +612,74 @@ fn macos_shells_write_heredocs_and_their_own_streams_from_a_read_only_folder() {
         assert!(!Path::new(&path).exists());
     }
 }
+
+/// As the owner and in a Friend's profile: exit codes are GNU's, and a command that starts others
+/// is stopped with them, so nothing holds the output open.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_commands_have_a_timeout() {
+    let work = tempfile::tempdir().unwrap();
+    for spec in [
+        net_deny().writes(work.path()),
+        SandboxSpec::unsandboxed("owner"),
+    ] {
+        let sb = real(&spec).expect("macOS enforces the profile");
+        for (script, code) in [
+            ("timeout 1 sleep 30", 124),
+            ("timeout 1 sh -c 'sleep 30; echo no'", 124),
+            (
+                "timeout -k 1 1 sh -c 'trap \"\" TERM; sleep 30; sleep 30'",
+                137,
+            ),
+            ("timeout 20 true", 0),
+            ("timeout 20 sh -c 'exit 7'", 7),
+            ("timeout 20 no-such-command", 127),
+            ("timeout soon true", 125),
+            ("sleep 30 & kill $!", 0),
+            (
+                "printf '#!/bin/sh\\nexit 42' > timeout; chmod +x timeout; PATH=$PWD:$PATH timeout 1 true",
+                42,
+            ),
+        ] {
+            let started = std::time::Instant::now();
+            let out = run(&sb, &spec, work.path(), &["/bin/sh", "-c", script]);
+            assert_eq!(out.exit_code, Some(code), "{script}: {out:?}");
+            assert!(started.elapsed().as_secs() < 20, "{script} was not stopped");
+        }
+    }
+}
+
+/// `timeout` puts its command in a group of its own, which stopping the call's group misses.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_stopping_a_call_stops_what_timeout_runs() {
+    let work = tempfile::tempdir().unwrap();
+    let spec = net_deny().writes(work.path()).timeout_ms(2_000);
+    let sb = real(&spec).expect("macOS enforces the profile");
+    let script = "timeout 60 sh -c 'echo $$; sleep 60; echo no'; echo after";
+    let started = std::time::Instant::now();
+    let out = run(&sb, &spec, work.path(), &["/bin/sh", "-c", script]);
+    assert!(out.timed_out, "{out:?}");
+    assert!(started.elapsed().as_secs() < 30, "the command ran on");
+    assert!(!is_alive(out.stdout.trim().parse().unwrap()));
+}
+
+/// One sandboxed command can signal what it started, and nothing else of the user's.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_sandboxed_commands_signal_only_their_own() {
+    let work = tempfile::tempdir().unwrap();
+    let spec = net_deny().writes(work.path());
+    let sb = real(&spec).expect("macOS enforces the profile");
+    let log = work.path().join("job.log");
+    let sleep = CommandSpec::new("/bin/sleep", &["60"], work.path());
+    for owner in [&spec, &SandboxSpec::unsandboxed("owner")] {
+        let mut other = sb.spawn_detached(owner, &sleep, &log).unwrap();
+        let kill = format!("kill -9 {}", other.pid);
+        let out = run(&sb, &spec, work.path(), &["/bin/sh", "-c", &kill]);
+        assert_ne!(out.exit_code, Some(0), "{out:?}");
+        assert!(is_alive(other.pid));
+        kill_tree(other.pid, None);
+        let _ = other.child.wait();
+    }
+}
