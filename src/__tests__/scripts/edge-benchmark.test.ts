@@ -267,12 +267,14 @@ describe("edge-benchmark same-runner baseline", () => {
   const os = require("os") as typeof import("os")
   const linuxArm = { platform: "linux", arch: "arm64" }
 
-  it("only considers engine changes with optional change notes for skipping measurement", () => {
+  it("only considers engine changes with optional docs and change notes for skipping measurement", () => {
     const engine = "engine/crates/core/src/lib.rs\0engine/tests/fixture.json\0"
     const note = "changes/fix.md\0"
     expect(bench.engineOnlyChange(2, engine)).toBe(true)
     expect(bench.engineOnlyChange(3, note + engine)).toBe(true)
+    expect(bench.engineOnlyChange(4, `${note}${engine}docs/architecture/rust-v2-architecture.md\0`)).toBe(true)
     expect(bench.engineOnlyChange(1, note)).toBe(false)
+    expect(bench.engineOnlyChange(1, "docs/testing-guide.md\0")).toBe(false)
     for (const other of ["src/heart/daemon/ouro-entry.ts", ".github/scripts/edge-benchmark.cjs", "changes/README.md", "changes/sub/file.md"]) {
       expect(bench.engineOnlyChange(4, `${note}${engine}${other}\0`)).toBe(false)
     }

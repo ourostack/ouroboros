@@ -45,7 +45,9 @@ function engineOnlyChange(changedFiles, diff = mergeDiff()) {
   if (!diff.endsWith("\0")) return false
   const paths = diff.slice(0, -1).split("\0")
   const inEngine = (file) => file.startsWith("engine/")
-  return paths.length === changedFiles && paths.some(inEngine) && paths.every((file) => inEngine(file) || isChangeNotePath(file))
+  // docs/ isn't packed either; if a build ever reads it, the packages' digests differ and the measuring goes ahead.
+  const unpacked = (file) => inEngine(file) || file.startsWith("docs/") || isChangeNotePath(file)
+  return paths.length === changedFiles && paths.some(inEngine) && paths.every(unpacked)
 }
 
 // ── pure helpers (unit-tested) ─────────────────────────────────────────────
