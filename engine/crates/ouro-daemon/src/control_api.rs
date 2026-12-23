@@ -1218,6 +1218,35 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &TcpStream) ->
                     "no sense host is active on this daemon",
                 );
             };
+            if !host.is_connected(&sense_id)
+                && let Some(copies) = state.daemon.copies().filter(|c| c.has_others())
+            {
+                let input = json!({
+                    "sense": sense_id,
+                    "conversation_id": conversation_id,
+                    "text": text,
+                });
+                return match copies.send_through_another(
+                    &sense_id,
+                    "api",
+                    Trust::Family,
+                    &idempotency_key,
+                    &input,
+                    &CancelToken::new(),
+                ) {
+                    Ok(receipt) => {
+                        let mut receipt: Value =
+                            serde_json::from_str(&receipt).unwrap_or_else(|_| json!({}));
+                        receipt["ok"] = json!(true);
+                        receipt["idempotency_key"] = json!(idempotency_key);
+                        HttpResp::json(200, "OK", &receipt)
+                    }
+                    Err(e) if e.never_sent => {
+                        HttpResp::err(503, "Service Unavailable", "sense_disconnected", &e.why)
+                    }
+                    Err(e) => HttpResp::err(502, "Bad Gateway", "outbound_failed", &e.why),
+                };
+            }
             let recorder = state.daemon.outbound_recorder("the Control API");
             match recorder.send(
                 &host,
