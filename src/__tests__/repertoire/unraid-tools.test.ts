@@ -57,7 +57,7 @@ import { consumeRoutineActionGrant, readStewardPolicy, transitionRoutineActionRe
 import { approvalPolicyForInvocation, classifyApprovalForInvocation, execTool } from "../../repertoire/tools"
 import { readObligations } from "../../arc/obligations"
 import { claimExternalEvent, readExternalEventRecord, recordExternalEvent } from "../../heart/external-events/router"
-import * as relationshipAuthorizationOwner from "../../repertoire/relationship-authorization"
+import * as relationshipAuthorizationOwner from "../../repertoire/unraid-restart-requester"
 import type { ToolContext } from "../../repertoire/tools-base"
 import { useButlerProduct } from "../test-helpers/butler-product"
 
@@ -828,6 +828,20 @@ describe("Unraid typed read tools", () => {
       authorization.profileVersion += 1
       const result = await execTool("unraid_restart_container", { container: "jellyfin" }, { ...context, routineActionSelection: classification.routineActionSelection })
       expect(JSON.parse(result)).toMatchObject({ ok: false, error: { message: expect.stringContaining("profile version changed") } })
+    })
+
+    it("binds an approval only to the owner's own request, never to a household member's or an event's", async () => {
+      const { ownerApproval } = unraidToolDefinitions.find((definition) => definition.tool.function.name === "unraid_restart_container")!
+      const args = { container: "jellyfin" }
+      const owner = fixture("owner")
+      const bound = await ownerApproval!.authorize(args, owner.context)
+      expect(bound).toEqual({ allowed: true, binding: { friendId: "ari", requestId: "request-current", sessionEventId: "evt-current", sessionKey: "telegram_ari", profileVersion: 7 } })
+      if (!bound.allowed) throw new Error("the owner's request must bind")
+      await expect(ownerApproval!.authorize(args, owner.context, bound.binding)).resolves.toEqual(bound)
+      await expect(ownerApproval!.authorize(args, owner.context, { ...bound.binding, requestId: "request-other" })).resolves.toMatchObject({ allowed: false })
+      for (const kind of ["household_request", "owner_event"] as const) {
+        await expect(ownerApproval!.authorize(args, fixture(kind).context)).resolves.toEqual({ allowed: false, reason: "only the owner's own request can be approved" })
+      }
     })
 
     it.each(["session", "relationship"] as const)("rejects %s binding drift between the real authorization return and its consumer", async (field) => {

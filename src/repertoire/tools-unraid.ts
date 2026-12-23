@@ -4,7 +4,8 @@ import { emitNervesEvent } from "../nerves/runtime"
 import { UnraidClient, UnraidClientError, type UnraidErrorCode } from "./unraid-client"
 import { withCode } from "./tool-error-code"
 import type { ToolContext, ToolDefinition, ToolDoorCard, ToolErrorCard } from "./tools-base"
-import { authorizeRestartApprovalRequester, authorizeRoutineActionRequester, routineActionDenied, routineActionRequester } from "./relationship-authorization"
+import { routineActionDenied } from "./relationship-authorization"
+import { authorizeRestartApprovalRequester, authorizeRoutineActionRequester, restartOwnerApproval, routineActionRequester } from "./unraid-restart-requester"
 import { canonicalApprovalArguments } from "../heart/approval-store"
 import { inspectRoutineActionGrant } from "../heart/steward-policy"
 import { ApprovalExecutionFailedError } from "../heart/tool-approval"
@@ -560,12 +561,12 @@ export const unraidToolDefinitions: ToolDefinition[] = [
     handler: async (args, ctx) => {
       if (ctx?.routineActionSelection?.kind === "denied") return denied(ctx.routineActionSelection.reason)
       if (!ctx?.sanctuary) return missingRuntime()
-      if (!ctx.routineActionSelection && !ctx.restartApproval && (ctx.relationshipAuthorization || ctx.currentExternalEvent)) return denied("routine action requires its standing selection or owner approval")
+      if (!ctx.routineActionSelection && !ctx.ownerApproval && (ctx.relationshipAuthorization || ctx.currentExternalEvent)) return denied("routine action requires its standing selection or owner approval")
       const target = String(args.container)
       let execution: UnraidRestartExecution | undefined
-      if (ctx.restartApproval) {
-        const approval = ctx.restartApproval
-        const unchanged = () => ctx.restartApproval === approval && !ctx.routineActionSelection && !ctx.currentExternalEvent
+      if (ctx.ownerApproval) {
+        const approval = ctx.ownerApproval
+        const unchanged = () => ctx.ownerApproval === approval && !ctx.routineActionSelection && !ctx.currentExternalEvent
           && ctx.agentRoot === approval.agentRoot && !!approval.ownerBinding && !!approval.target && approval.target.name === target
           && !!approval.sessionPath && ctx.currentSession?.sessionPath === approval.sessionPath
         const reauthorize = async (): ReturnType<typeof authorizeRestartApprovalRequester> => {
@@ -619,6 +620,7 @@ export const unraidToolDefinitions: ToolDefinition[] = [
     riskProfile: { mutates: "external_side_effect", risk: "high", reason: "restarts one existing allowlisted Docker container" },
     standingGrant: standingRestartGrant,
     verifyApproved: verifyApprovedRestart,
+    ownerApproval: restartOwnerApproval,
     approvalPolicy: () => ({
       kind: "required",
       policyId: "sanctuary.unraid.restart.v1",
