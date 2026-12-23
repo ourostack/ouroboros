@@ -109,7 +109,7 @@ pub struct CancelToken(
 /// The daemon session to which a running Windows command belongs. The turn's workers
 /// share the scope, including workers with their own cancellation fence.
 #[cfg(windows)]
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ForegroundScope {
     pub directory: std::path::PathBuf,
     pub session: String,

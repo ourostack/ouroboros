@@ -2972,20 +2972,48 @@ impl Daemon {
             .map_err(|e| DaemonError::ControlApi(format!("checking Windows foreground exits: {e}")))
     }
 
+    #[cfg(windows)]
+    fn foreground_scope(&self, session: &str) -> Option<ouro_core::ForegroundScope> {
+        self.observe_commands
+            .load(Ordering::SeqCst)
+            .then(|| ouro_core::ForegroundScope {
+                directory: self.bundle().root().join("state/foreground-jobs"),
+                session: self.canonical_session(session).into_owned(),
+                host: heart::copies::host_id().into(),
+            })
+    }
+
+    #[cfg(windows)]
+    fn admit_foreground(&self, session: &str) -> Result<()> {
+        self.recheck_foreground()?;
+        if self.foreground_exits.sessions().contains(session) {
+            // Standalone approvals have no server recheck loop. Leave the checkpoint
+            // untouched and let the next invocation inspect the evidence again.
+            if !self.serves.load(Ordering::SeqCst) || !self.foreground_exits.wait(session) {
+                return Err(DaemonError::ControlApi(format!(
+                    "waiting for the previous Windows foreground command in {session} to exit"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// At start: the turns the previous run was cut off in, ready to run again, oldest first.
     /// The scheduler runs its own again when it claims their occurrence, and each sense its own
     /// when it connects. One that can't run again is told in the log and by `doctor`. A turn whose
     /// process may still live is left [`Self::in_doubt`], and each later call looks at those again.
     /// Commands a killed daemon left running are ended first.
     pub fn interrupted_turns(&self) -> Result<Vec<TurnRequest>> {
+        self.recover_turns(hands::tools::child_registry::owner_stopped)
+    }
+
+    fn recover_turns(&self, owner_stopped: impl Fn(&Value) -> bool) -> Result<Vec<TurnRequest>> {
         self.serves.store(true, Ordering::SeqCst);
         let arc = self.arc_store()?;
         // Before any turn goes on, end the commands of a daemon that was killed: one of them may
         // still be doing what the turn would do again.
         #[cfg(windows)]
         self.recheck_foreground()?;
-        #[cfg(windows)]
-        let waiting = self.foreground_exits.sessions();
         let commands = self.bundle().root().join("state/foreground");
         let stopped =
             ouro_sandbox::stop_left_behind(&commands, hands::tools::child_registry::owner_stopped);
@@ -3005,12 +3033,26 @@ impl Daemon {
                 && in_doubt
                     .as_ref()
                     .is_none_or(|turns| turns.contains_key(&t.inbound_key));
-            let gone = cut_off && hands::tools::child_registry::owner_stopped(&t.payload["owner"]);
+            let gone = cut_off && owner_stopped(&t.payload["owner"]);
             #[cfg(windows)]
             let gone = gone
-                && !t.payload["session"]
-                    .as_str()
-                    .is_some_and(|s| waiting.contains(s));
+                && match self.recheck_foreground() {
+                    Ok(()) => !t.payload["session"]
+                        .as_str()
+                        .is_some_and(|s| self.foreground_exits.sessions().contains(s)),
+                    Err(error) => {
+                        self.sink.emit(
+                            TelemetryEvent::new(
+                                "daemon",
+                                "foreground_recheck_failed",
+                                Level::Warn,
+                                self.clock.now_ms(),
+                            )
+                            .attr("error", error.to_string()),
+                        );
+                        false
+                    }
+                };
             if cut_off && !gone {
                 let session = t.payload["session"].clone();
                 if in_doubt.is_none() {
@@ -3867,6 +3909,8 @@ impl Daemon {
             .map(|d| d.name)
             .collect();
         let spawner = DaemonSubagentSpawner::new(DaemonSubagentRuntime {
+            #[cfg(windows)]
+            foreground: self.foreground_scope(parent_session),
             model,
             tools: Arc::clone(&shared.base_tools),
             policy: self.policy.clone(),
@@ -4063,14 +4107,9 @@ impl Daemon {
             }
         };
         #[cfg(windows)]
-        let token = if self.observe_commands.load(Ordering::SeqCst) {
-            token.with_foreground_scope(ouro_core::ForegroundScope {
-                directory: self.bundle().root().join("state/foreground-jobs"),
-                session: session.into(),
-                host: heart::copies::host_id().into(),
-            })
-        } else {
-            token
+        let token = match self.foreground_scope(session) {
+            Some(scope) => token.with_foreground_scope(scope),
+            None => token,
         };
         (token, listing)
     }
@@ -4945,11 +4984,7 @@ impl Daemon {
         on_delta: Option<&mut dyn FnMut(&str)>,
     ) -> Result<TurnReport> {
         #[cfg(windows)]
-        if !self.foreground_exits.wait(&req.session) {
-            return Err(DaemonError::ControlApi(
-                "stopped while waiting for foreground exit".into(),
-            ));
-        }
+        self.admit_foreground(&req.session)?;
         let arc = &shared.arc;
         let now = self.clock.now_ms();
         let key = req
@@ -5565,6 +5600,8 @@ impl Daemon {
             return base;
         };
         let spawner = Arc::new(DaemonSubagentSpawner::new(DaemonSubagentRuntime {
+            #[cfg(windows)]
+            foreground: self.foreground_scope(&cfg_preview.session_id),
             model,
             tools: Arc::clone(&base),
             policy: self.policy.clone(),
@@ -5712,6 +5749,10 @@ impl Daemon {
         self.refresh_bundle();
         let canonical = self.canonical_request(req);
         let req: &TurnRequest = &canonical;
+        #[cfg(windows)]
+        if let Err(error) = self.admit_foreground(&req.session) {
+            return early_err(error);
+        }
         let (model_name, pinned) = match self.pin_lane(req.lane) {
             Ok(pin) => pin,
             Err(err) => return early_err(err),
@@ -6034,6 +6075,87 @@ mod approval_durability_tests {
         .unwrap();
         std::fs::write(root.join("psyche/SOUL.md"), "Truthful and reversible.").unwrap();
         root
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_prior_owner_publishes_a_command_between_scan_and_owner_death() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = make_test_bundle(dir.path());
+        let daemon = Daemon::open(&root).unwrap();
+        let store = daemon.arc_store().unwrap();
+        let mut request = TurnRequest::new("desk", "hello");
+        request.inbound_key = Some("late".into());
+        let mut payload = json!(request);
+        payload["owner"] = json!({"boot":"prior"});
+        store
+            .record_inbound(
+                &InboundEvent {
+                    transport: "cli",
+                    idempotency_key: "late",
+                    payload: &payload,
+                },
+                1,
+            )
+            .unwrap();
+        store.begin_turn("late", 3, 1).unwrap();
+        let path = root.join("state/foreground-jobs/late.job");
+        let recovered = daemon
+            .recover_turns(|_| {
+                std::fs::write(&path, "{\"session\":\"desk\"}\n").unwrap();
+                true
+            })
+            .unwrap();
+        assert!(
+            recovered.is_empty(),
+            "the command appeared before the prior owner died"
+        );
+        std::fs::write(&path, "{\"session\":\"desk\"}\nexited\n").unwrap();
+        assert_eq!(daemon.recover_turns(|_| true).unwrap().len(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_direct_approval_does_not_consume_a_checkpoint_before_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = make_test_bundle(dir.path());
+        let runs = Arc::new(AtomicUsize::new(0));
+        let daemon = Daemon::open(&root)
+            .unwrap()
+            .with_tools(Box::new(DeployOnceTool(runs.clone())));
+        let model = SuspendThenOutageModel {
+            outage: AtomicBool::new(false),
+        };
+        let mut req = TurnRequest::new("desk", "synthetic");
+        req.trust = Trust::Family;
+        let cp = daemon.run_turn(&req, &model).unwrap().approval.unwrap();
+        let answer = ApprovalAnswer {
+            checkpoint_id: cp["checkpoint_id"].as_str().unwrap().into(),
+            digest: cp["digest"].as_str().unwrap().into(),
+            approved: true,
+            actor_trust: Trust::Family,
+        };
+        let gates = root.join("state/foreground-jobs");
+        std::fs::create_dir_all(&gates).unwrap();
+        let path = gates.join("pending.job");
+        std::fs::write(&path, "{\"session\":\"desk\"}\n").unwrap();
+        let decide = || daemon.decide_approval(&answer, None, LaneName::Outward, &model);
+        assert!(
+            decide().is_err(),
+            "a standalone caller must not claim the approval"
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        assert!(
+            daemon
+                .arc_store()
+                .unwrap()
+                .get(&answer.checkpoint_id)
+                .unwrap()
+                .is_some()
+        );
+        std::fs::write(path, "{\"session\":\"desk\"}\nexited\n").unwrap();
+        assert_eq!(decide().unwrap().status, "completed");
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
     }
 
     #[test]

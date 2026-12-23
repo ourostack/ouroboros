@@ -78,7 +78,7 @@ fn query<T: Copy + Default>(file: &File, class: i32) -> io::Result<T> {
     Ok(info)
 }
 
-fn facts(file: &File) -> io::Result<WindowsFile> {
+pub(crate) fn facts(file: &File) -> io::Result<WindowsFile> {
     let tag: FILE_ATTRIBUTE_TAG_INFO = query(file, FileAttributeTagInfo)?;
     let id: FILE_ID_INFO = query(file, FileIdInfo)?;
     Ok(WindowsFile {
@@ -118,9 +118,16 @@ fn dispose<T>(file: &File, class: i32, info: &T) -> bool {
 /// through one handle, so nothing put at the path in between is touched. `Ok(false)` when it is
 /// another file, or not an AF_UNIX socket whatever `expected` says.
 pub fn remove_windows_socket(path: &Path, expected: &WindowsFile) -> io::Result<bool> {
+    remove_matching(path, |found| found.af_unix_socket && found == *expected)
+}
+
+pub(crate) fn remove_matching(
+    path: &Path,
+    matches: impl FnOnce(WindowsFile) -> bool,
+) -> io::Result<bool> {
     let file = open(path, DELETE | FILE_READ_ATTRIBUTES)?;
     let found = facts(&file)?;
-    if !found.af_unix_socket || found != *expected {
+    if !matches(found) {
         return Ok(false);
     }
     // POSIX semantics free the name at once; a volume without them deletes on close.

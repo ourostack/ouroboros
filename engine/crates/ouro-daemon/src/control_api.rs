@@ -364,7 +364,22 @@ impl ControlServer {
             }
         });
         let watched = Arc::downgrade(&state);
+        #[cfg(not(windows))]
         std::thread::spawn(move || recheck_turns(&watched, RECHECK_TURNS));
+        #[cfg(windows)]
+        std::thread::spawn(move || {
+            loop {
+                recheck_turns(&watched, RECHECK_TURNS);
+                let Some(state) = watched.upgrade() else {
+                    return;
+                };
+                if state.stop.load(Ordering::SeqCst)
+                    || !state.daemon.foreground_exits.wait_for_pending()
+                {
+                    return;
+                }
+            }
+        });
 
         let conn_state = Arc::clone(&state);
         let accept = AcceptLoop::start(
@@ -2620,6 +2635,70 @@ mod tests {
         // Nothing is looked at for a server that is gone.
         drop(server);
         recheck_turns(&Weak::new(), Duration::from_secs(60));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_late_command_wakes_the_idle_recheck_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("keeper.ouro");
+        write_bundle(&root);
+        let daemon = Arc::new(Daemon::open(&root).unwrap());
+        let server = ControlServer::start(
+            daemon.clone(),
+            Arc::new(SyntheticModel),
+            None,
+            ControlConfig::default(),
+        )
+        .unwrap();
+        assert!(!daemon.has_turns_in_doubt());
+        let gate = root.join("state/foreground-jobs/late.job");
+        fs::write(&gate, "{\"session\":\"late\"}\n").unwrap();
+        let watching = {
+            let state = Arc::downgrade(&server.state);
+            let daemon = daemon.clone();
+            std::thread::spawn(move || {
+                if daemon.foreground_exits.wait_for_pending() {
+                    recheck_turns(&state, Duration::from_millis(5));
+                }
+            })
+        };
+        let client = server.client();
+        let (done, result) = std::sync::mpsc::channel();
+        let caller = std::thread::spawn(move || {
+            done.send(client.post_message("late", &json!({"message":"hello","inbound_key":"new"})))
+                .unwrap();
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !daemon.has_turns_in_doubt() {
+            assert!(std::time::Instant::now() < deadline && !caller.is_finished());
+            std::thread::yield_now();
+        }
+        assert!(
+            daemon
+                .arc_store()
+                .unwrap()
+                .turn_attempt("new")
+                .unwrap()
+                .is_none()
+        );
+        fs::write(gate, "{\"session\":\"late\"}\nexited\n").unwrap();
+        result
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap()
+            .unwrap();
+        caller.join().unwrap();
+        watching.join().unwrap();
+        assert_eq!(
+            daemon
+                .arc_store()
+                .unwrap()
+                .turn_attempt("new")
+                .unwrap()
+                .unwrap()
+                .attempts,
+            1
+        );
     }
 
     /// A daemon on a fresh bundle at `T0`, with one care, serving the Control API.

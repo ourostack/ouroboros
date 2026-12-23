@@ -1774,13 +1774,25 @@ impl Host {
     /// Returns whether the turn was settled (completed), which the messages it took in follow.
     fn process(&self, job: &Job, ck: &str) -> bool {
         #[cfg(windows)]
-        if !self
-            .inner
-            .runner
-            .wait_for_foreground(&session_of(ck, &job.params))
-        {
-            return false;
-        }
+        let link = {
+            if !self
+                .inner
+                .runner
+                .wait_for_foreground(&session_of(ck, &job.params))
+            {
+                return false;
+            }
+            // The sense can disconnect while this conversation waits. Its next
+            // connection owns recovery; do not spend an attempt on the absent link.
+            let Some(link) = lock(&self.inner.links)
+                .get(&job.sense_id)
+                .filter(|l| l.is_open())
+                .cloned()
+            else {
+                return false;
+            };
+            link
+        };
         let max = self.inner.config.max_turn_attempts;
         // Whatever took the turn up (a fresh message, a reconnect or a replay), it no longer
         // waits; a failed attempt books the next replay.
@@ -1800,6 +1812,7 @@ impl Host {
         if let Some(conv) = lock(&self.inner.convs).get_mut(ck) {
             conv.turn.attempt = Some(attempt);
         }
+        #[cfg(not(windows))]
         let Some(link) = lock(&self.inner.links).get(&job.sense_id).cloned() else {
             // The plugin is gone; the turn stays incomplete and replays when it returns.
             let _ = self

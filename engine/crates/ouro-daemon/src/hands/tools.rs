@@ -1936,6 +1936,8 @@ pub fn build_base_tools_with_credentials(
 /// - each child's record saved to `ouro-arc` when it starts and when it reports, with no polling,
 /// - children a stopped daemon left `running` marked `interrupted` when the next daemon starts.
 pub struct DaemonSubagentRuntime {
+    #[cfg(windows)]
+    pub foreground: Option<ouro_core::ForegroundScope>,
     pub model: Arc<dyn ModelExecutor>,
     pub tools: Arc<dyn ToolExecutor>,
     pub policy: PolicyEngine,
@@ -2111,6 +2113,11 @@ impl SubagentSpawner for DaemonSubagentSpawner {
         let now = self.rt.clock.now_ms();
         let id = format!("sub-{now}-{}", random_hex(self.rt.rng.as_ref(), 4));
         let cancel = CancelToken::new();
+        #[cfg(windows)]
+        let cancel = match self.rt.foreground.clone() {
+            Some(scope) => cancel.with_foreground_scope(scope),
+            None => cancel,
+        };
         // Held under the id every lookup of this spawner uses, so it reaches what it starts.
         self.children.start(
             &id,

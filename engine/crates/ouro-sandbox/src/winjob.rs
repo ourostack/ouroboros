@@ -10,6 +10,7 @@ use std::io::{self, Read, Seek, Write};
 use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 use windows_spawn::{Child, Command, Job, Stdio};
 use windows_sys::Win32::Foundation::{
     DuplicateHandle, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, HANDLE, WAIT_OBJECT_0,
@@ -25,7 +26,77 @@ use windows_sys::Win32::System::Threading::{
 };
 
 const OBSERVE: &str = "--observe-foreground-exit";
+const READY: &str = "observing\n";
 const EXITED: &str = "exited\n";
+
+/// Only the record number of a positive kernel event, never log contents. A
+/// missing, cleared or inaccessible channel cannot establish a fresh boot.
+fn system_record(filter: &str) -> Option<u64> {
+    use windows_sys::Win32::System::EventLog::*;
+    struct Event(EVT_HANDLE);
+    impl Drop for Event {
+        fn drop(&mut self) {
+            // SAFETY: this guard owns exactly one successful Windows Event Log handle.
+            #[allow(unsafe_code)]
+            unsafe {
+                EvtClose(self.0);
+            }
+        }
+    }
+    let owned = |h| if h == 0 { None } else { Some(Event(h)) };
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<_>>();
+    let (channel, query, field) = (
+        wide("System"),
+        wide(filter),
+        wide("Event/System/EventRecordID"),
+    );
+    // SAFETY: all strings are terminated and outlive their calls. Request exactly
+    // one event and one typed value, checking the variant before reading its union.
+    #[allow(unsafe_code)]
+    unsafe {
+        let result = owned(EvtQuery(
+            0,
+            channel.as_ptr(),
+            query.as_ptr(),
+            EvtQueryChannelPath | EvtQueryReverseDirection,
+        ))?;
+        let (mut event, mut n, mut used) = (0, 0, 0);
+        if EvtNext(result.0, 1, &mut event, 0, 0, &mut n) == 0 || n != 1 {
+            return None;
+        }
+        let event = owned(event)?;
+        let context = owned(EvtCreateRenderContext(
+            1,
+            &field.as_ptr(),
+            EvtRenderContextValues,
+        ))?;
+        let mut value = EVT_VARIANT::default();
+        if EvtRender(
+            context.0,
+            event.0,
+            EvtRenderEventValues,
+            size_of::<EVT_VARIANT>() as u32,
+            std::ptr::from_mut(&mut value).cast(),
+            &mut used,
+            &mut n,
+        ) == 0
+            || n != 1
+            || value.Type != EvtVarTypeUInt64 as u32
+        {
+            return None;
+        }
+        Some(value.Anonymous.UInt64Val)
+    }
+}
+
+fn startup_records() -> Option<(u64, u64)> {
+    static START: OnceLock<Option<(u64, u64)>> = OnceLock::new();
+    *START.get_or_init(|| {
+        let kernel = system_record("*[System[Provider[@Name='Microsoft-Windows-Kernel-General'] and EventID=12]]")?;
+        let cold = system_record("*[System[Provider[@Name='Microsoft-Windows-Kernel-Boot'] and EventID=27] and EventData[Data[@Name='BootType']=0]]")?;
+        Some((kernel,cold))
+    })
+}
 
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default)]
@@ -33,6 +104,7 @@ struct Boot {
     host: String,
     sequence: u32,
     uptime: u64,
+    startup: Option<(u64, u64)>,
 }
 
 impl Boot {
@@ -88,19 +160,26 @@ impl Boot {
                 host: host.into(),
                 sequence: (data[7] >> 32) as u32,
                 uptime: GetTickCount64(),
+                startup: startup_records(),
             })
         }
     }
 
     fn replaced_by(&self, now: &Self) -> bool {
-        // A loader attempt is not a reboot. Interrupt time must also have restarted
-        // on the same machine. Sleep, hibernation and clock changes do not reset it.
+        // A loader attempt is not a reboot. Require either reset interrupt time
+        // or both a newer OS start and a full boot (not hibernation or hybrid start).
+        let restarted =
+            self.startup
+                .zip(now.startup)
+                .is_some_and(|((os, cold), (new_os, new_cold))| {
+                    os != 0 && cold != 0 && new_os.min(new_cold) > os.max(cold)
+                });
         !self.host.is_empty()
             && self.host == now.host
             && self.sequence != 0
             && now.sequence != 0
             && self.sequence != now.sequence
-            && now.uptime < self.uptime
+            && (restarted || (now.uptime != 0 && now.uptime < self.uptime))
     }
 }
 
@@ -124,7 +203,12 @@ pub(crate) struct Observer {
 }
 
 impl Observer {
-    pub(crate) fn start(scope: &ForegroundScope, job: Job) -> io::Result<Self> {
+    pub(crate) fn start(
+        scope: &ForegroundScope,
+        job: Job,
+        cancel: &ouro_core::CancelToken,
+        deadline: Instant,
+    ) -> io::Result<Self> {
         const JOB_OBJECT_QUERY: u32 = 0x0004;
         let mut handle = std::ptr::null_mut();
         // SAFETY: borrow the live outer job, taking ownership of the returned
@@ -160,15 +244,20 @@ impl Observer {
         serde_json::to_writer(&mut *file, &record)?;
         file.write_all(b"\n")?;
         file.sync_all()?;
-        let child = Command::new(std::env::current_exe()?)
+        let mut child = Command::new(std::env::current_exe()?)
             .arg(OBSERVE)
             .arg_handle(&query)?
             .stdin(Stdio::null())
             .stdout(Stdio::from_borrowed(file)?)
             .stderr(Stdio::null())
             .spawn()?;
+        if let Err(error) = wait_until_ready(&mut child, staging.path(), cancel, deadline) {
+            stop_observer(&mut child)?;
+            return Err(error);
+        }
         // The suspended command cannot run until its complete record is visible.
         let file = staging.persist_noclobber(&path).map_err(|e| e.error)?;
+        Registration::store(&path, &file, &record)?;
         Ok(Self {
             child,
             job,
@@ -178,16 +267,56 @@ impl Observer {
     }
 
     pub(crate) fn finish(&mut self) -> io::Result<()> {
-        if !self.child.wait()?.success() {
-            // If only the observer died, the daemon can still confirm the exact job.
+        // The observer is insurance against our death, not a dependency for
+        // cancellation. Confirm the job ourselves if the observer hasn't finished.
+        if !self.child.try_wait()?.is_some_and(|exit| exit.success()) {
             wait_for_members(self.job.as_handle().as_raw_handle())?;
+            stop_observer(&mut self.child)?;
             self.file.write_all(EXITED.as_bytes())?;
             self.file.sync_data()?;
         }
-        match fs::remove_file(&self.path) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            result => result,
+        retire(&self.path, &crate::winfile::facts(&self.file)?.id_text())
+    }
+}
+
+fn stop_observer(child: &mut Child) -> io::Result<()> {
+    if child.try_wait()?.is_none()
+        && let Err(error) = child.kill()
+        && child.try_wait()?.is_none()
+    {
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn wait_until_ready(
+    child: &mut Child,
+    path: &Path,
+    cancel: &ouro_core::CancelToken,
+    deadline: Instant,
+) -> io::Result<()> {
+    loop {
+        if cancel.is_cancelled() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "cancelled before foreground launch",
+            ));
         }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "foreground observer did not start within the command deadline",
+            ));
+        }
+        if let Some(exit) = child.try_wait()? {
+            return Err(io::Error::other(format!(
+                "foreground observer exited before launch: {exit}"
+            )));
+        }
+        if fs::read(path)?.ends_with(READY.as_bytes()) {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -204,8 +333,14 @@ pub fn observe_foreground_exit() -> Option<io::Result<()>> {
             .and_then(|a| a.to_str()?.parse::<usize>().ok())
             .filter(|h| *h != 0 && *h != usize::MAX)
             .ok_or_else(|| io::Error::other("expected an inherited observation handle"))?;
-        wait_for_members(job as HANDLE)?;
         let mut output = io::stdout().lock();
+        // Only acknowledge readiness after the inherited handle has been
+        // queried successfully. The command is still suspended at this point.
+        if !members(job as HANDLE)?.is_empty() {
+            output.write_all(READY.as_bytes())?;
+            output.flush()?;
+        }
+        wait_for_members(job as HANDLE)?;
         output.write_all(EXITED.as_bytes())?;
         output.flush()
     })())
@@ -290,15 +425,96 @@ fn wait_for_members(job: HANDLE) -> io::Result<()> {
     }
 }
 
+/// The registration outlives both the observer and its output path. A new file
+/// at the same name cannot supply exit evidence for a prior invocation.
+#[derive(Deserialize, Serialize)]
+struct Registration {
+    record: Record,
+    identity: String,
+}
+
+impl Registration {
+    fn store(path: &Path, file: &File, record: &Record) -> io::Result<()> {
+        let dir = path
+            .parent()
+            .ok_or_else(|| io::Error::other("missing foreground directory"))?;
+        let mut staging = tempfile::NamedTempFile::new_in(dir)?;
+        let identity = crate::winfile::facts(file)?.id_text();
+        serde_json::to_writer(
+            staging.as_file_mut(),
+            &serde_json::json!({"record":record, "identity":identity}),
+        )?;
+        staging.as_file().sync_all()?;
+        staging
+            .persist_noclobber(path.with_extension("pending"))
+            .map_err(|e| e.error)?;
+        Ok(())
+    }
+
+    fn load(path: &Path) -> io::Result<Self> {
+        let saved = path.with_extension("pending");
+        let missing = match fs::read(&saved)
+            .and_then(|bytes| serde_json::from_slice(&bytes).map_err(io::Error::from))
+        {
+            Ok(registration) => return Ok(registration),
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+        };
+        // Older in-flight commands have only the observer's file. Pin its
+        // identity durably on the first scan, before admitting any work.
+        let mut file = File::open(path)?;
+        let mut text = String::new();
+        io::BufRead::read_line(&mut io::BufReader::new(&mut file), &mut text)?;
+        let record: Record = serde_json::from_str(&text)?;
+        if !missing {
+            // The header can identify the affected session, but a broken
+            // registration cannot authenticate this file as its original proof.
+            return Ok(Self {
+                record,
+                identity: String::new(),
+            });
+        }
+        let identity = crate::winfile::facts(&file)?.id_text();
+        if record.owner.as_deref() != Some(owner())
+            && let Err(e) = Self::store(path, &file, &record)
+            && e.kind() != io::ErrorKind::AlreadyExists
+        {
+            return Err(e);
+        }
+        Ok(Self { record, identity })
+    }
+}
+
+fn retire(path: &Path, identity: &str) -> io::Result<()> {
+    if let Err(e) = crate::winfile::remove_matching(path, |f| f.id_text() == identity)
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        return Err(e);
+    }
+    if let Err(e) = fs::remove_file(path.with_extension("pending"))
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        return Err(e);
+    }
+    Ok(())
+}
+
 struct Pending {
     path: PathBuf,
-    file: File,
-    record: Record,
+    file: Option<File>,
+    registration: Registration,
 }
 
 impl Pending {
     fn confirmed(&mut self, now: Option<&Boot>) -> io::Result<bool> {
+        if self.registration.identity.is_empty() {
+            let restored = Registration::load(&self.path)?;
+            if restored.record.session != self.registration.record.session {
+                return Ok(false);
+            }
+            self.registration = restored;
+        }
         if self
+            .registration
             .record
             .boot
             .as_ref()
@@ -307,12 +523,20 @@ impl Pending {
         {
             return Ok(true);
         }
-        self.file.rewind()?;
-        let mut text = String::new();
-        self.file.read_to_string(&mut text)?;
-        Ok(text
-            .split_once('\n')
-            .is_some_and(|(_, result)| result == EXITED))
+        if self.file.is_none() {
+            let file = File::open(&self.path)?;
+            if crate::winfile::facts(&file)?.id_text() != self.registration.identity {
+                return Ok(false);
+            }
+            self.file = Some(file);
+        }
+        let Some(file) = self.file.as_mut() else {
+            return Ok(false);
+        };
+        file.rewind()?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(bytes.ends_with(b"\nexited\n"))
     }
 }
 
@@ -332,38 +556,61 @@ pub struct ForegroundExits {
 
 impl ForegroundExits {
     pub fn recheck(&self, dir: &Path, host: &str) -> io::Result<()> {
+        self.recheck_at(dir, Boot::current(host).as_ref())
+    }
+
+    fn recheck_at(&self, dir: &Path, now: Option<&Boot>) -> io::Result<()> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         // Another live owner can still start a command after our first scan.
         fs::create_dir_all(dir)?;
         let pending = &mut state.pending;
+        let mut paths = BTreeSet::new();
         for entry in fs::read_dir(dir)? {
             let path = entry?.path();
-            if path.extension().is_none_or(|s| s != "job") || pending.iter().any(|p| p.path == path)
+            if path
+                .extension()
+                .is_some_and(|s| s == "job" || s == "pending")
             {
-                continue;
-            }
-            let mut file = File::open(&path)?;
-            let mut text = String::new();
-            file.read_to_string(&mut text)?;
-            let record: Record = serde_json::from_str(text.lines().next().unwrap_or_default())?;
-            if record.owner.as_deref() != Some(owner()) {
-                pending.push(Pending { path, file, record });
+                paths.insert(path.with_extension("job"));
             }
         }
-        let now = Boot::current(host);
+        for path in paths {
+            if pending.iter().any(|p| p.path == path) {
+                continue;
+            }
+            let registration = Registration::load(&path)?;
+            if registration.record.owner.as_deref() != Some(owner()) {
+                pending.push(Pending {
+                    path,
+                    file: None,
+                    registration,
+                });
+            }
+        }
         for index in (0..pending.len()).rev() {
-            if pending[index].confirmed(now.as_ref())? {
-                let path = &pending[index].path;
-                if let Err(e) = fs::remove_file(path)
-                    && e.kind() != io::ErrorKind::NotFound
-                {
-                    return Err(e);
-                }
+            // A missing or unreadable proof keeps only its registered session
+            // visibly in doubt. Other sessions must still be checked.
+            if matches!(pending[index].confirmed(now), Ok(true)) {
+                retire(&pending[index].path, &pending[index].registration.identity)?;
                 pending.swap_remove(index);
                 self.changed.notify_all();
             }
         }
+        if !pending.is_empty() {
+            self.changed.notify_all();
+        }
         Ok(())
+    }
+
+    /// Park the existing recheck worker when idle. A late admission can discover
+    /// an older owner's command after startup's last recheck.
+    pub fn wait_for_pending(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = self
+            .changed
+            .wait_while(state, |s| !s.stopping && s.pending.is_empty())
+            .unwrap_or_else(PoisonError::into_inner);
+        !state.stopping
     }
 
     pub fn sessions(&self) -> BTreeSet<String> {
@@ -371,7 +618,7 @@ impl ForegroundExits {
         state
             .pending
             .iter()
-            .map(|p| p.record.session.clone())
+            .map(|p| p.registration.record.session.clone())
             .collect()
     }
 
@@ -380,10 +627,16 @@ impl ForegroundExits {
         let state = self
             .changed
             .wait_while(state, |s| {
-                !s.stopping && s.pending.iter().any(|p| p.record.session == session)
+                !s.stopping
+                    && s.pending
+                        .iter()
+                        .any(|p| p.registration.record.session == session)
             })
             .unwrap_or_else(PoisonError::into_inner);
-        !state.pending.iter().any(|p| p.record.session == session)
+        !state
+            .pending
+            .iter()
+            .any(|p| p.registration.record.session == session)
     }
 
     pub fn shutdown(&self) {
@@ -397,7 +650,110 @@ impl ForegroundExits {
 
 #[cfg(test)]
 mod tests {
-    use super::Boot;
+    use super::*;
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn windows_observer_readiness_respects_command_cancellation_and_deadline() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("unready");
+        fs::write(&path, b"").unwrap();
+        let mut child = Command::new("cmd")
+            .args(["/D", "/C", "set /p input="])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let cancel = ouro_core::CancelToken::new();
+        let expired = wait_until_ready(&mut child, &path, &cancel, Instant::now()).unwrap_err();
+        cancel.cancel();
+        let stopped = wait_until_ready(
+            &mut child,
+            &path,
+            &cancel,
+            Instant::now() + Duration::from_secs(30),
+        )
+        .unwrap_err();
+        stop_observer(&mut child).unwrap();
+        assert_eq!(expired.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(stopped.kind(), io::ErrorKind::Interrupted);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn windows_stalled_observer_cannot_hold_cancellation_after_the_job_ends() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("held.job");
+        let file = File::create_new(&path).unwrap();
+        let child = Command::new("powershell").current_dir(temp.path())
+            .args(["-NoProfile","-NonInteractive","-Command",
+                "$end = [DateTime]::UtcNow.AddSeconds(30); while (-not (Test-Path release) -and [DateTime]::UtcNow -lt $end) { Start-Sleep -Milliseconds 20 }"])
+            .spawn().unwrap();
+        let mut observer = Observer {
+            child,
+            job: Job::create().unwrap(),
+            file,
+            path,
+        };
+        let (send, received) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || send.send(observer.finish()).unwrap());
+            let completed = received.recv_timeout(std::time::Duration::from_secs(5));
+            fs::write(temp.path().join("release"), "go").unwrap();
+            assert!(
+                completed.is_ok(),
+                "finish blocked on the observer instead of checking the empty job"
+            );
+            completed.unwrap().unwrap();
+        });
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn windows_replaced_proof_or_unreadable_registration_cannot_release_a_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fixture.job");
+        let data = "{\"session\":\"held\"}\n";
+        fs::write(&path, data).unwrap();
+        let exits = ForegroundExits::default();
+        exits.recheck_at(dir.path(), None).unwrap();
+        fs::rename(&path, dir.path().join("original")).unwrap();
+        fs::write(&path, format!("{data}exited\n")).unwrap();
+        let restarted = ForegroundExits::default();
+        restarted.recheck_at(dir.path(), None).unwrap();
+        assert!(restarted.sessions().contains("held"));
+        fs::write(path.with_extension("pending"), [0xff]).unwrap();
+        let next = ForegroundExits::default();
+        next.recheck_at(dir.path(), None).unwrap();
+        assert!(next.sessions().contains("held"));
+        assert!(next.wait("unrelated"));
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn windows_recheck_accepts_a_proven_cold_boot_even_after_longer_uptime() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fixture.job");
+        let mut boot = Boot {
+            host: "fixture".into(),
+            sequence: 41,
+            uptime: 100,
+            startup: Some((15, 16)),
+        };
+        let record = serde_json::json!({"session":"one", "boot":boot});
+        fs::write(&path, format!("{record}\n")).unwrap();
+        let exits = ForegroundExits::default();
+        exits.recheck_at(dir.path(), None).unwrap();
+        fs::rename(&path, dir.path().join("lost")).unwrap();
+        let after = ForegroundExits::default();
+        boot.sequence += 1;
+        boot.uptime = 200;
+        boot.startup = Some((25, 16));
+        after.recheck_at(dir.path(), Some(&boot)).unwrap();
+        assert!(after.sessions().contains("one"));
+        boot.startup = Some((25, 26));
+        after.recheck_at(dir.path(), Some(&boot)).unwrap();
+        assert!(after.sessions().is_empty());
+    }
 
     #[test]
     fn a_boot_attempt_or_hibernation_is_not_proof_of_exit() {
@@ -405,6 +761,7 @@ mod tests {
             host: host.into(),
             sequence,
             uptime,
+            startup: Some((100, 99)),
         };
         let old = boot("one", 7, 100);
         assert!(old.replaced_by(&boot("one", 8, 10)));
@@ -419,5 +776,14 @@ mod tests {
             assert!(!old.replaced_by(&current));
         }
         assert!(!boot("", 7, 100).replaced_by(&boot("", 8, 10)));
+        let mut later = boot("one", 8, 200);
+        for evidence in [None, Some((101, 99)), Some((100, 101)), Some((1, 2))] {
+            later.startup = evidence;
+            assert!(!old.replaced_by(&later));
+        }
+        later.startup = Some((202, 201));
+        assert!(old.replaced_by(&later));
+        assert!(!boot("another", 7, 100).replaced_by(&later));
+        assert!(!boot("one", 8, 100).replaced_by(&later));
     }
 }

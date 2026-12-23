@@ -155,9 +155,22 @@ impl DaemonTurnRunner {
 impl TurnRunner for DaemonTurnRunner {
     #[cfg(windows)]
     fn wait_for_foreground(&self, session: &str) -> bool {
-        self.daemon
-            .foreground_exits
-            .wait(&self.daemon.canonical_session(session))
+        if let Err(error) = self
+            .daemon
+            .admit_foreground(&self.daemon.canonical_session(session))
+        {
+            self.daemon.telemetry_sink().emit(
+                ouro_core::telemetry::TelemetryEvent::new(
+                    "daemon",
+                    "sense_foreground_wait_failed",
+                    ouro_core::telemetry::Level::Warn,
+                    self.daemon.clock().now_ms(),
+                )
+                .attr("error", error.to_string()),
+            );
+            return false;
+        }
+        true
     }
 
     fn run(&self, req: &SenseTurnRequest, on_delta: &mut dyn FnMut(&str)) -> TurnReply {
