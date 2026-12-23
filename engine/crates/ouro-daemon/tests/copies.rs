@@ -2500,15 +2500,19 @@ fn the_send_tool_and_the_control_api_reach_a_sense_on_another_machine() {
     let input = json!({"sense": "teams", "conversation_id": "chat-ari", "text": "from the tool"});
     *w.tool.lock().unwrap() = Some(("send_message", input));
     second.remind("tell", w.clock.now_ms());
-    let until = std::time::Instant::now() + Duration::from_secs(60);
-    let scheduler = Arc::clone(&second.scheduler);
-    let turn = std::thread::spawn(move || scheduler.tick());
-    while sent_by(&teams) == 0 {
-        assert!(std::time::Instant::now() < until, "the tool sent nothing");
-        first.copies.make_calls();
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    turn.join().unwrap();
+    // The task's turn waits on the first machine, which goes on making calls meanwhile.
+    let (making, done) = (Arc::clone(&first.copies), Arc::new(AtomicBool::new(false)));
+    let over = Arc::clone(&done);
+    let made = std::thread::spawn(move || {
+        while !over.load(SeqCst) {
+            making.make_calls();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+    w.pass(3 * MINUTE, &up);
+    done.store(true, SeqCst);
+    made.join().unwrap();
+    assert_eq!(*teams.sent.lock().unwrap(), ["from the tool"]);
     let server = ControlServer::start(
         second.daemon.clone(),
         second.model.clone(),

@@ -2461,7 +2461,8 @@ impl ControlClient {
         sense_id: &str,
         body: &Value,
     ) -> std::result::Result<Value, String> {
-        expect_200(self.post(
+        // Another machine may have to send it.
+        expect_200(self.post_turn(
             &format!("/v1/senses/{}/send", percent_encode_segment(sense_id)),
             body,
         ))
