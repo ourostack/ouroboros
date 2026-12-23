@@ -1063,7 +1063,16 @@ function runsOnV2(agent: string, deps: OuroCliDeps): boolean {
  */
 async function openV2Chat(agent: string, deps: OuroCliDeps): Promise<boolean> {
   if (!runsOnV2(agent, deps)) return false
-  const exitCode = await (deps.startV2Chat ?? startV2Chat)(agent, agentBundleRoot(agent, deps))
+  const bundleRoot = agentBundleRoot(agent, deps)
+  const exitCode = await (deps.startV2Chat ?? startV2Chat)(agent, bundleRoot)
+  if (exitCode === null) {
+    const message = [
+      `${agent} runs on ouro-v2, and ouro-v2 isn't on this terminal's PATH or in ~/.local/bin, so the chat can't open.`,
+      `If it is installed somewhere else, run it from there: <path to ouro-v2> chat --bundle ${shellArg(bundleRoot)}`,
+      "If it isn't installed, install it, then run this again: https://github.com/ourostack/ouroboros/blob/main/engine/README.md#install-a-shared-binary",
+    ].join("\n")
+    throw Object.assign(new Error(message), { code: "v2-missing" })
+  }
   if (exitCode !== 0) deps.setExitCode?.(exitCode)
   return true
 }

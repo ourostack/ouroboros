@@ -224,8 +224,8 @@ export interface OuroCliDeps {
   handOffDaemonRuntimeReplacement?: () => { pid: number | null; logPath: string } | null
   ensureDaemonBootPersistence?: (socketPath: string) => Promise<void> | void
   startChat?: (agentName: string) => Promise<void>
-  /** Opens an ouro-v2 agent's chat and resolves with its exit code; the real one is startV2Chat in v2-daemon.ts. */
-  startV2Chat?: (agentName: string, bundleRoot: string) => Promise<number>
+  /** Opens an ouro-v2 agent's chat and resolves with its exit code, or null when ouro-v2 isn't installed; the real one is startV2Chat in v2-daemon.ts. */
+  startV2Chat?: (agentName: string, bundleRoot: string) => Promise<number | null>
   /** Opens a URL in the person's browser; `ouro desk` admin sign-in uses it. */
   openUrl?: (url: string) => Promise<void> | void
   startShepherdChat?: (options: { agent: string; session?: string; socketPath: string; web?: boolean }) => Promise<void>
