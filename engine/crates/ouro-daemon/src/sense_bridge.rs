@@ -240,6 +240,12 @@ impl TurnRunner for DaemonTurnRunner {
         );
         let reply = match outcome.result {
             Ok(report) => self.reply(report, &req),
+            // The approval is still open: a replay carries on from the step that was answered.
+            Err(err @ crate::DaemonError::TurnPanicked(_)) => TurnReply::Failed {
+                retryable: true,
+                outage: false,
+                detail: err.to_string(),
+            },
             Err(err) => reply_from_error(err),
         };
         ResumeReply {

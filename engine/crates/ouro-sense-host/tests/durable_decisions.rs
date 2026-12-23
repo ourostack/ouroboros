@@ -988,12 +988,40 @@ fn a_denial_cut_off_by_an_outage_carries_on_with_what_was_decided() {
 }
 
 #[test]
+fn a_panic_while_resuming_is_replayed_while_the_sense_stays_connected() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let resumes = AtomicUsize::new(0);
+    let mut runner = FnRunner::new(|_, _| TurnReply::NeedsApproval(deploy_prompt()));
+    Arc::get_mut(&mut runner).unwrap().resume = Box::new(move |d: &ApprovalDecision| {
+        assert!(resumes.fetch_add(1, Ordering::SeqCst) > 0, "a bug");
+        TurnReply::Text(format!("approved={}", d.approved))
+    });
+    let rig = host_on(dir.path(), &clock, runner);
+    let (client, rec) = connected(&rig);
+    client.send_inbound(&dm("a1", "deploy it")).unwrap();
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    client.send_inbound(&dm("a2", "1")).unwrap();
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    assert_eq!(turn(&rig, "a2"), (TurnStatus::Pending, 1));
+
+    clock.advance(15_000);
+    assert_eq!(rig.host.poll_outage_replays(), 1);
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    assert_eq!(turn(&rig, "a2"), (TurnStatus::Completed, 2));
+    assert_eq!(rec.texts()[1], "approved=true");
+    stop(rig, client);
+}
+
+#[test]
 fn a_panicking_turn_does_not_end_the_daemons_process() {
     let child = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--ignored", "--exact", "durable_decisions::the_process"])
         .output()
         .unwrap();
     assert!(child.status.success(), "{child:?}");
+    let said = String::from_utf8_lossy(&child.stdout);
+    assert!(said.contains("1 passed"), "{said}");
 }
 
 /// The process [`a_panicking_turn_does_not_end_the_daemons_process`] starts.
@@ -1001,7 +1029,7 @@ fn a_panicking_turn_does_not_end_the_daemons_process() {
 #[ignore = "started by a_panicking_turn_does_not_end_the_daemons_process"]
 fn the_process() {
     ouro_core::panics::end_process_on_panic();
-    a_crash_while_resuming_resumes_again_when_the_turn_is_recovered();
+    a_panic_while_resuming_is_replayed_while_the_sense_stays_connected();
 }
 
 // ---- what a restart reads ------------------------------------------------------------------

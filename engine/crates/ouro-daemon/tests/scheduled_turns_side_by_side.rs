@@ -388,8 +388,8 @@ fn a_chat_turn_that_panics_fails_and_the_next_one_runs() {
 fn a_sub_agent_that_panics_reports_it() {
     let w = World::new();
     let spawned = w.call("subagent_spawn", json!({"task": "Run boom."}));
-    let spawned: serde_json::Value = serde_json::from_str(&spawned).unwrap();
-    let said = w.call("subagent_wait", json!({"id": spawned["id"]}));
+    let id = spawned.split('"').find(|part| part.starts_with("sub-"));
+    let said = w.call("subagent_wait", json!({"id": id.expect(&spawned)}));
     assert!(said.contains("interrupted"), "{said}");
     assert!(said.contains("boom went off"), "{said}");
 }
@@ -402,6 +402,8 @@ fn no_turn_that_panics_ends_the_daemons_process() {
         .output()
         .unwrap();
     assert!(child.status.success(), "{child:?}");
+    let said = String::from_utf8_lossy(&child.stdout);
+    assert!(said.contains("1 passed"), "{said}");
 }
 
 /// The process [`no_turn_that_panics_ends_the_daemons_process`] starts, where a panic that
