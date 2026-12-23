@@ -30,6 +30,19 @@ pub(crate) fn settled_flag(inbound_key: &str) -> String {
     format!("owed-settled:{inbound_key}")
 }
 
+/// SQL that says whether the inbound turn whose key is `key` was answered though it may have
+/// failed: its recovery turn settled it, or an answer of its own has a receipt.
+pub fn answered_sql(key: &str) -> String {
+    format!(
+        "(EXISTS (SELECT 1 FROM control_flags f \
+           WHERE f.name = 'owed-settled:' || {key} AND f.value = 1) \
+         OR EXISTS (SELECT 1 FROM side_effect_journal j \
+           WHERE j.idempotency_key > 'out:' || {key} || ':' \
+           AND j.idempotency_key < 'out:' || {key} || ';' \
+           AND j.receipt IS NOT NULL))"
+    )
+}
+
 /// The flag that says `inbound_key` joined the running turn `turn_key`. No key holds a newline.
 fn joined_flag(turn_key: &str, inbound_key: &str) -> String {
     format!("joined:{inbound_key}\n{turn_key}")

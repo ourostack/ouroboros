@@ -1,0 +1,1 @@
+`ouro-v2 doctor`'s "work" line no longer counts a turn that failed but was answered all the same, by its recovery turn or by a reply that arrived. For a turn that did fail, it no longer advises a restart, which fixed none of the causes. And `doctor --tell` no longer tells an agent the same red lines again when the agent's daemon restarted while it was reading them.
