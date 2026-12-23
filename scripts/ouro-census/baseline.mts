@@ -1,7 +1,7 @@
 // The baseline ratchet (design section 5): `ax/census.baseline.json` lists today's gaps, and the list only shrinks.
 // A gap not on the list fails, an entry that is no longer a gap fails, and a pull request that adds an entry compared
 // with its base fails. There is no override: agents merge their own pull requests, so a flag would be self-approved.
-import type { BookletAllow, ProductWalker } from "./types.mts";
+import type { ApprovalDrop, BookletAllow, ProductWalker } from "./types.mts";
 
 export interface BaselineInput {
   /** The ids the census counts against zero in this run (weak, undeclared, unwalked and stale). */
@@ -96,29 +96,69 @@ function tightens(mine: string, base: string): boolean {
   return now.length > 0 && now.every((s) => before.some((b) => s === b || s.startsWith(`${b}.`)));
 }
 
+// A changed parser or kinds type, an added claim or passthrough, a dropped approvals resolver or a renamed server
+// can hide doors as surely as a removed source. Cards only describe doors already found, and a handlers file only
+// raises codes a card declares, so a base source with no cards matches a branch source that is the same apart from
+// gaining cards, a handlers file, or both.
+const key = (s: WalkerSource, withCards: boolean, exact = false): string =>
+  [
+    s.walker, s.module, s.source, ...(s.parser ? [s.parser] : []), ...(s.kinds ? [s.kinds] : []), ...(s.claims ?? []).map((c) => `claims ${c.entry}=${c.parser}`),
+    ...(withCards && s.cards ? [`cards ${s.cards}`] : []), ...(s.passthrough ?? []).map((p) => `passthrough ${exact ? p : passthroughFunction(p)}`), ...(s.approvals ?? []).map((a) => `approvals ${a}`),
+    ...(s.reshape ?? []).map((r) => `reshape ${r}`), ...(s.server ? [`server ${s.server}`] : []),
+  ].join(" ");
+
+/** The branch's source that still does all the base's `s` does, or -1. */
+function keeps(sources: readonly WalkerSource[], s: WalkerSource): number {
+  const wanted = key(s, Boolean(s.cards));
+  const index = sources.map((mine) => key(mine, Boolean(s.cards))).lastIndexOf(wanted);
+  return index >= 0 && (s.passthrough ?? []).every((p, i) => tightens(sources[index]!.passthrough![i]!, p)) ? index : -1;
+}
+
+/** The approvals resolvers the source at `source` in this branch's config dropped. */
+export interface DroppedApprovals {
+  source: number;
+  specs: string[];
+}
+
+/** What the walk of the source at `source` proved about a dropped resolver: null when it names no tool. */
+export interface ApprovalProof extends ApprovalDrop {
+  source: number;
+}
+
+/** The branch's source that keeps the base's tool-schemas source `s` apart from dropping approvals resolvers, if any. */
+function dropping(sources: readonly WalkerSource[], s: WalkerSource): DroppedApprovals | null {
+  const before = s.approvals ?? [];
+  if (s.walker !== "tool-schemas" || before.length === 0 || keeps(sources, s) >= 0) return null;
+  for (const [source, mine] of sources.entries()) {
+    const now = mine.approvals ?? [];
+    if (now.length < before.length && keeps([mine], { ...s, approvals: now }) === 0 && now.every((a) => before.includes(a))) return { source, specs: before.filter((a) => !now.includes(a)) };
+  }
+  return null;
+}
+
+/** The approvals resolvers this branch's config dropped, for the walkers to judge from this branch's code. */
+export function droppedApprovals(sources: readonly WalkerSource[], baseSources: readonly WalkerSource[] | null): DroppedApprovals[] {
+  return (baseSources ?? []).flatMap((s) => dropping(sources, s) ?? []);
+}
+
 /**
  * The walker sources the base branch's config has that this branch's config lacks. Removing or narrowing a source
  * would make its doors vanish from the count, so it fails like a growing baseline does; adding one is fine. A
  * passthrough that declares sources the base's didn't, or fewer or narrower ones, is the same passthrough, tightened.
+ * A tool-schemas source may drop an approvals resolver only when `proofs` shows the function names no tool any more:
+ * the walker fails such an entry as stale, so it finds no doors to lose.
  */
-export function checkSources(sources: readonly WalkerSource[], baseSources: readonly WalkerSource[] | null): string[] {
+export function checkSources(sources: readonly WalkerSource[], baseSources: readonly WalkerSource[] | null, proofs: readonly ApprovalProof[] = []): string[] {
   if (!baseSources) return [];
-  // A changed parser or kinds type, an added claim or passthrough, a dropped approvals resolver or a renamed server
-  // can hide doors as surely as a removed source. Cards only describe doors already found, and a handlers file only
-  // raises codes a card declares, so a base source with no cards matches a branch source that is the same apart from
-  // gaining cards, a handlers file, or both.
-  const key = (s: WalkerSource, withCards: boolean, exact = false) =>
-    [
-      s.walker, s.module, s.source, ...(s.parser ? [s.parser] : []), ...(s.kinds ? [s.kinds] : []), ...(s.claims ?? []).map((c) => `claims ${c.entry}=${c.parser}`),
-      ...(withCards && s.cards ? [`cards ${s.cards}`] : []), ...(s.passthrough ?? []).map((p) => `passthrough ${exact ? p : passthroughFunction(p)}`), ...(s.approvals ?? []).map((a) => `approvals ${a}`),
-      ...(s.reshape ?? []).map((r) => `reshape ${r}`), ...(s.server ? [`server ${s.server}`] : []),
-    ].join(" ");
-  const hereWithCards = new Map(sources.map((s) => [key(s, true), s]));
-  const hereWithoutCards = new Map(sources.map((s) => [key(s, false), s]));
   return baseSources.flatMap((s) => {
-    const found = s.cards ? hereWithCards.get(key(s, true)) : hereWithoutCards.get(key(s, false));
-    const mine = found && (s.passthrough ?? []).every((p, i) => tightens(found.passthrough![i]!, p)) ? found : undefined;
-    if (!mine) return [`${key(s, true, true)}: a walker source on the base branch is missing here. Fix: restore it in ax/census.config.json; removing a source makes its doors vanish from the count.`];
+    const drop = dropping(sources, s);
+    const proofOf = (spec: string) => proofs.find((p) => p.source === drop!.source && p.spec === spec);
+    const mine = drop?.specs.every((spec) => proofOf(spec)?.reason === null) ? sources[drop.source] : sources[keeps(sources, s)];
+    if (!mine) {
+      const why = (drop?.specs ?? []).map((spec) => ({ spec, reason: proofOf(spec)?.reason })).filter((d) => d.reason)
+        .map((d) => ` approvals ${d.spec} can't be dropped: ${d.reason}. The census lets one go only when it can read, in this branch's code, that the function is still there and names no tool.`);
+      return [`${key(s, true, true)}: a walker source on the base branch is missing here. Fix: restore it in ax/census.config.json; removing a source makes its doors vanish from the count.${why.join("")}`];
+    }
     // No card on the base means no code it declares could count as raised, so a gained handlers file is harmless.
     if (!s.cards) return [];
     // Dropping a handlers file only makes codes harder to count as raised; adding one can make them all count.

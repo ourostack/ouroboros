@@ -4,7 +4,7 @@
     {
       "id": "ourostack-ouro-ui-ax",
       "repository": "ourostack/ouro-ui",
-      "commit": "90456b7ae7f00b28e7fc9b371b0c7893f009845e",
+      "commit": "72fac2e50cd7eae8a496fe57544f2b4d42dd8af1",
       "license": "MIT",
       "files": [
         {
@@ -160,7 +160,7 @@
         {
           "sourcePath": "scripts/ouro-census/dist-manifest.json",
           "generatedPath": "scripts/ouro-census/dist-manifest.json",
-          "sha256": "756fd9309124b453a4e0d3c32b8613c0fb0efbddb09fa6b843cc3f948a3fa667"
+          "sha256": "e5963e9fd73f64c077a0a249608e6df1ec0eb8a6a1268000d4a047f8d980b607"
         },
         {
           "sourcePath": "scripts/ouro-census/base.mts",
@@ -170,7 +170,7 @@
         {
           "sourcePath": "scripts/ouro-census/baseline.mts",
           "generatedPath": "scripts/ouro-census/baseline.mts",
-          "sha256": "2537fdc114d0f12705e08374951bb5b41d50b17399d95bb286339b21fcd64571"
+          "sha256": "3782931b949fa602efe92cfa2a22d577877149ef35801bd0d8b09ae60a255e7a"
         },
         {
           "sourcePath": "scripts/ouro-census/cards.mts",
@@ -180,7 +180,7 @@
         {
           "sourcePath": "scripts/ouro-census/census.mts",
           "generatedPath": "scripts/ouro-census/census.mts",
-          "sha256": "033ea267afef0887d865ca268f0067661b617c482def2721c3bc29b41a0caaed"
+          "sha256": "d0c4766c0e7902c6858958d3b62b94650a2e3111a741f1118bca70c3e0329c2b"
         },
         {
           "sourcePath": "scripts/ouro-census/checker.mts",
@@ -190,7 +190,7 @@
         {
           "sourcePath": "scripts/ouro-census/child.mts",
           "generatedPath": "scripts/ouro-census/child.mts",
-          "sha256": "7c612dafcabf67eae068c35a01428da8330c4a4a5d4434ff978e726e9ee52cf3"
+          "sha256": "81cdc367407d8b28a8d22eefa283b783b457a80f2139865c5c8faf76c506c8e8"
         },
         {
           "sourcePath": "scripts/ouro-census/guard.mjs",
@@ -205,7 +205,7 @@
         {
           "sourcePath": "scripts/ouro-census/types.mts",
           "generatedPath": "scripts/ouro-census/types.mts",
-          "sha256": "b33ce38f7f0805b9ae5e73e97dff339563d7dafea533b7add0017504404371e8"
+          "sha256": "387b825b4fc262e91c700507edb93a9610d82cdaa8033e42719b4ea007ee24d9"
         },
         {
           "sourcePath": "scripts/ouro-census/walkers/argv-entries.mts",
@@ -245,7 +245,7 @@
         {
           "sourcePath": "scripts/ouro-census/walkers/tool-schemas.mts",
           "generatedPath": "scripts/ouro-census/walkers/tool-schemas.mts",
-          "sha256": "b8ce498c36ab97812db925325e415bf0d6a7360b05f59fe91824660559d95a2a"
+          "sha256": "7bcb38585884cc24f6b6f28faab4cd80fe2f471a48c4e28af69da283f79137a8"
         },
         {
           "sourcePath": "scripts/ouro-census/walkers/ts-argv.mts",

@@ -1,17 +1,17 @@
 {
   "tool": "ouro-census",
   "version": "0.1.0",
-  "checker": "1ceeb854abaeac8415b0c89eb82de85140b6c0a8fd5df02f509075119e7c65fe",
+  "checker": "efe578dc7c039b89ab7a72bc5313385a91888664faa9d3a80beb8e3e68fa9b92",
   "files": {
     "base.mts": "b5ef17d10c1540c3e7007ad252e7bd23131efadcad9ba3380f6afc683845b0c0",
-    "baseline.mts": "2537fdc114d0f12705e08374951bb5b41d50b17399d95bb286339b21fcd64571",
+    "baseline.mts": "3782931b949fa602efe92cfa2a22d577877149ef35801bd0d8b09ae60a255e7a",
     "cards.mts": "60e786192d06d4d34874ad62904f68dfd23cac02fa3fb2ee06856ef15a1aabd5",
-    "census.mts": "033ea267afef0887d865ca268f0067661b617c482def2721c3bc29b41a0caaed",
+    "census.mts": "d0c4766c0e7902c6858958d3b62b94650a2e3111a741f1118bca70c3e0329c2b",
     "checker.mts": "0abc2e0c5a50a6b1aab3f341f5d60199a6ee335e0c1924d219aceec6eba520fa",
-    "child.mts": "7c612dafcabf67eae068c35a01428da8330c4a4a5d4434ff978e726e9ee52cf3",
+    "child.mts": "81cdc367407d8b28a8d22eefa283b783b457a80f2139865c5c8faf76c506c8e8",
     "guard.mjs": "dc1f6da80c7168e042f90c3ca5333337351b7177ac476d679f34e818e0b16f0c",
     "report.mts": "8ea2498edd3ff10363ed90a32feee6c58bc0796acb0475da0afad2246e6641f4",
-    "types.mts": "b33ce38f7f0805b9ae5e73e97dff339563d7dafea533b7add0017504404371e8",
+    "types.mts": "387b825b4fc262e91c700507edb93a9610d82cdaa8033e42719b4ea007ee24d9",
     "walkers/argv-entries.mts": "4359358c115dfc320294edd39f52f8c7af0824ba4985669932829040dabdb82b",
     "walkers/cli-cards.mts": "0bc8b21d7da196a09cf302ebeda14f6ef3631b4e7a396e70cf21ac7f61ec533c",
     "walkers/declared-tools.mts": "979604f93bf798479de2a1cb808393c4345f392c9608453a034794abaf30b128",
@@ -19,7 +19,7 @@
     "walkers/mcp-schemas.mts": "4ea014694750d9c0e80a85bfcdf2442ce5524904cc9874532720793263f4c991",
     "walkers/registry.mts": "4fec511eecec992e8cd37f7c1772d6085f69b36ec547f8aebfd8e6ce44c79d6c",
     "walkers/source-files.mts": "4f12c2e19b930e44d23391679180f1d060a27552d949c4a7edf920940eb7b0bb",
-    "walkers/tool-schemas.mts": "b8ce498c36ab97812db925325e415bf0d6a7360b05f59fe91824660559d95a2a",
+    "walkers/tool-schemas.mts": "7bcb38585884cc24f6b6f28faab4cd80fe2f471a48c4e28af69da283f79137a8",
     "walkers/ts-argv.mts": "b427cee6802aa2f5d76afdb1511ab24fc62d6b86bdb264aff5495d74ba36915c",
     "walkers/ts-parser.mts": "0ce06b5c80a9179f6b6f178ef23bf55be0f4906bdfaa1ce8396ddb2bbd827820"
   }

@@ -30,7 +30,8 @@
 // a built definition with an `approvalPolicy` the literal doesn't show, and each tool name a configured `approvals`
 // resolver (`<file>#<function>`) checks with `===`, `!==`, a `case` or a list's `has`/`includes`. Those are the
 // special cases that decide approval apart from the policy, such as a standing grant that skips the prompt. Each is
-// declared by its tool's card.
+// declared by its tool's card. A resolver the branch's config dropped (`droppedApprovals`) is judged too: the drop holds
+// only when `whyNamesTools` proves the function names no tool any more.
 //
 // Cards and effect evidence come from the built modules, as the CLI walker reads its declarations: `ax` on an
 // exported definition (`{ tool, handler }`), or an exported `toolCards` list for a bare schema. A static `riskProfile`
@@ -456,6 +457,134 @@ function parsePassthroughSpec(spec: string, errors: string[]): Spec | null {
     return null;
   }
   return { file: spec.slice(0, first), fn, spec, ...(sources ? { sources } : {}) };
+}
+
+/** Properties of a tool definition that say which tool it is. */
+const IDENTITY = new Set(["name", "tool", "function", "ax", "id", "description"]);
+
+/**
+ * Why an approvals resolver isn't proved to name no tool, or null when it is. It is a closed list of what the census
+ * can read, so anything else is a reason: the function, and each function in its file it calls, may use its own
+ * parameters and locals, literals that name no tool, and the tool's name for one thing only, finding that tool's
+ * definition in one list by name, whose own `approvalPolicy` (a door already counted) it must then read. An import, a
+ * module's const, a regex, a template, a computed key, a method given a literal or the name, and a definition's
+ * identity could each single a tool out where the census can't see it.
+ */
+function whyNamesTools(sf: ts.SourceFile, fnToProve: string, isTool: (text: string) => boolean): string | null {
+  const functions: Fn[] = [];
+  const collect = (n: ts.Node): void => {
+    if (isFn(n) && n.body && fnName(n) !== null) functions.push(n);
+    ts.forEachChild(n, collect);
+  };
+  collect(sf);
+  const called = (name: string): Fn[] => functions.filter((f) => fnName(f) === name);
+  const reasons: string[] = [];
+  const no = (reason: string): void => void reasons.push(reason);
+  const text = (n: ts.Node): string => collapse(n.getText(sf));
+  const cantRead = (n: ts.Node): void => no(`the census can't read ${text(n)}`);
+  const seen = new Set<string>();
+  const lookups = new Set<ts.Node>();
+  let readsPolicy = false;
+
+  const prove = (fn: Fn, passed: readonly number[]): void => {
+    const names = new Set<string>();
+    for (const [i, p] of fn.parameters.entries()) {
+      if (p.dotDotDotToken) return no(`the census can't read its parameter ${text(p)}`);
+      // A string parameter may be the name too, whatever its place.
+      if (ts.isIdentifier(p.name) && (passed.includes(i) || !p.type || p.type.kind === ts.SyntaxKind.StringKeyword)) names.add(p.name.text);
+    }
+    if (passed.some((i) => !fn.parameters[i] || !ts.isIdentifier(fn.parameters[i]!.name))) return no("the census can't tell which parameter is the tool's name");
+    const id = `${fn.pos} ${[...names].join(" ")}`;
+    if (seen.has(id)) return;
+    seen.add(id);
+
+    // Each name the function declares, with the node it is visible in.
+    const locals: { name: string; scope: ts.Node }[] = [];
+    const declare = (n: ts.Node): void => {
+      if (isText(n) && isTool(n.text)) no(`it names the tool ${n.text}`);
+      if (n !== fn && (ts.isVariableDeclaration(n) || ts.isParameter(n) || ts.isBindingElement(n) || ts.isFunctionDeclaration(n)) && n.name && ts.isIdentifier(n.name)) {
+        let scope: ts.Node = n.parent;
+        while (scope !== fn && !ts.isBlock(scope) && !ts.isIterationStatement(scope, false) && !ts.isCaseBlock(scope) && !ts.isCatchClause(scope) && !isFn(scope)) scope = scope.parent;
+        locals.push({ name: n.name.text, scope });
+      }
+      ts.forEachChild(n, declare);
+    };
+    declare(fn);
+    const isLocal = (n: ts.Identifier): boolean => locals.some((l) => l.name === n.text && l.scope.pos <= n.pos && n.end <= l.scope.end);
+    const isName = (n: ts.Node): boolean => ts.isIdentifier(n) && names.has(n.text);
+
+    /** `<list>.find((d) => d.tool.function.name === name)`: the list, or null for any other call. */
+    const lookedUpIn = (n: ts.CallExpression): ts.Expression | null => {
+      const by = n.arguments[0];
+      if (!ts.isPropertyAccessExpression(n.expression) || n.expression.name.text !== "find" || n.arguments.length !== 1 || !by || !ts.isArrowFunction(by)) return null;
+      const element = by.parameters[0]?.name.getText(sf);
+      const test = by.body;
+      if (by.parameters.length !== 1 || !ts.isBinaryExpression(test) || test.operatorToken.kind !== ts.SyntaxKind.EqualsEqualsEqualsToken) return null;
+      return test.left.getText(sf) === `${element}.tool.function.name` && isName(test.right) && test.right.getText(sf) !== element ? n.expression.expression : null;
+    };
+    // A list of definitions: whole lists only, since an element of its own would single a tool out.
+    const list = (e: ts.Expression): void => {
+      const v = unwrap(e);
+      if (ts.isBinaryExpression(v) && v.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken) {
+        list(v.left);
+        list(v.right);
+      } else if (ts.isArrayLiteralExpression(v) && v.elements.every(ts.isSpreadElement)) v.elements.forEach((s) => list((s as ts.SpreadElement).expression));
+      else if (ts.isPropertyAccessExpression(v)) visit(v);
+      else if (!(ts.isIdentifier(v) && !isName(v)) && !(ts.isCallExpression(v) && ts.isIdentifier(v.expression) && v.arguments.length === 0)) no(`the census can't read the list ${text(v)}`);
+    };
+    const call = (n: ts.CallExpression): void => {
+      const from = lookedUpIn(n);
+      if (from) {
+        lookups.add(n);
+        return list(from);
+      }
+      const callee = unwrap(n.expression);
+      const spread = n.arguments.find(ts.isSpreadElement);
+      if (spread) return cantRead(spread);
+      if (ts.isPropertyAccessExpression(callee)) {
+        if (n.arguments.some((a) => isText(unwrap(a)))) no(`it passes a literal to ${text(callee)}`);
+      } else if (!ts.isIdentifier(callee) || (!isLocal(callee) && called(callee.text).length !== 1)) {
+        return no(`the census can't follow ${text(callee)}, which isn't one function in the same file`);
+      } else if (!isLocal(callee)) {
+        n.arguments.filter((a) => !isName(a)).forEach(visit);
+        return prove(called(callee.text)[0]!, n.arguments.flatMap((a, i) => (isName(a) ? [i] : [])));
+      }
+      n.arguments.forEach(visit);
+      visit(callee);
+    };
+    const visit = (n: ts.Node): void => {
+      if (ts.isTypeNode(n)) return;
+      if (ts.isCallExpression(n)) return call(n);
+      if (ts.isRegularExpressionLiteral(n) || ts.isTemplateExpression(n) || ts.isTaggedTemplateExpression(n) || ts.isElementAccessExpression(n) || ts.isClassLike(n) || ts.isComputedPropertyName(n) || n.kind === ts.SyntaxKind.ThisKeyword) return cantRead(n);
+      if (ts.isPropertyAccessExpression(n)) {
+        if (IDENTITY.has(n.name.text)) return no(`it reads a definition's ${n.name.text}: ${text(n)}`);
+        if (n.name.text === "approvalPolicy") readsPolicy = true;
+        return visit(n.expression);
+      }
+      if (ts.isBindingElement(n) && ts.isObjectBindingPattern(n.parent)) {
+        const from = n.propertyName ?? n.name;
+        if ((ts.isIdentifier(from) || isText(from)) && IDENTITY.has(from.text)) return no(`it reads a definition's ${from.text}: ${text(n)}`);
+      }
+      if (ts.isIdentifier(n)) {
+        const p = n.parent;
+        // A declaration's own name and an object's or pattern's key read nothing.
+        if ((ts.isVariableDeclaration(p) || ts.isParameter(p) || ts.isBindingElement(p) || ts.isPropertyAssignment(p) || isFn(p)) && (p.name === n || (ts.isBindingElement(p) && p.propertyName === n))) return;
+        if (names.has(n.text)) no(`it uses the tool's name other than to find its definition: ${text(p)}`);
+        else if (!isLocal(n) && n.text !== "undefined") no(`it reads ${n.text}, which isn't its own`);
+        return;
+      }
+      ts.forEachChild(n, visit);
+    };
+    fn.parameters.forEach(visit);
+    visit(fn.body!);
+  };
+
+  const target = called(fnToProve);
+  if (target.length !== 1) return target.length === 0 ? "no function has that name now" : "more than one function in the file has that name";
+  prove(target[0]!, [0]);
+  if (lookups.size > 1) no("it looks the tool up in more than one list");
+  if (lookups.size === 1 && !readsPolicy) no("it looks the tool up without reading its approvalPolicy");
+  return reasons[0] ?? null;
 }
 
 interface Definition {
@@ -903,7 +1032,14 @@ export async function walkToolSchemas(opts: WalkerOptions): Promise<WalkResult> 
     if (names.size === 0) errors.push(`tool-schemas: approvals ${a.spec} compares no tool name. Fix: remove it from the config.`);
   }
 
+  // The resolvers this branch's config dropped: each may go only when its code still shows it names no tool.
+  const approvalDrops = opts.droppedApprovals?.map((spec) => {
+    const parsed = parseSpec(spec, "approvals", []);
+    if (!parsed) return { spec, reason: "it isn't <file>#<function>" };
+    return { spec, reason: whyNamesTools(parse(resolve(opts.root, parsed.file)), parsed.fn, (text) => byName.has(text)) };
+  });
+
   // A schema the census reaches more than once (a factory found from two of its schemas) is one gap.
   const gaps = [...new Map(unwalked.map((g) => [g.id, g])).values()].sort(byPlace);
-  return { doors, errors, unwalked: gaps, excluded };
+  return { doors, errors, unwalked: gaps, excluded, ...(approvalDrops ? { approvalDrops } : {}) };
 }
