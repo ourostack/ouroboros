@@ -50,8 +50,10 @@ function runExtensionApiSmoke({ installDir, contract, env }, deps) {
     fs.writeFileSync(path.join(installDir, "contract.json"), JSON.stringify(contract))
     fs.writeFileSync(path.join(installDir, "fixture.ts"), typecheckSource(contract))
     fs.writeFileSync(path.join(installDir, "run.cjs"), RUN_SOURCE)
+    // skipLibCheck stays off: with it on, a declaration missing from the package turns its types into `any` without an error.
+    // A product installs @types/better-sqlite3 itself, as it does @types/node.
     fs.writeFileSync(path.join(installDir, "tsconfig.json"), JSON.stringify({
-      compilerOptions: { target: "ES2022", module: "node16", moduleResolution: "node16", strict: true, skipLibCheck: true, esModuleInterop: true, typeRoots: [deps.typeRoots], types: ["node"] },
+      compilerOptions: { target: "ES2022", module: "node16", moduleResolution: "node16", strict: true, skipLibCheck: false, esModuleInterop: true, typeRoots: [deps.typeRoots], types: ["node"], paths: { "better-sqlite3": [path.join(deps.typeRoots, "better-sqlite3")] } },
       files: ["fixture.ts"],
     }))
     deps.execFileSync(deps.execPath, [deps.resolveTsc(), "-p", "tsconfig.json"], options)

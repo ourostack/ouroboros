@@ -407,7 +407,8 @@
   "senses/telegram": {
     "values": [
       "opaqueTelegramSubject",
-      "readOrCreateTelegramIdentityKey"
+      "readOrCreateTelegramIdentityKey",
+      "sendTelegramDelegatedAuditNotice"
     ],
     "types": []
   },
