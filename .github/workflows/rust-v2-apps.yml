@@ -6,7 +6,6 @@ on:
       - "engine/actions/**"
       - "engine/apps/**"
       - ".github/workflows/rust-v2-apps.yml"
-  merge_group:
   push:
     branches:
       - main
