@@ -213,6 +213,8 @@ export interface OuroCliDeps {
   runSerpentGuide?: () => Promise<string | null>
   runAuthFlow?: (input: RuntimeAuthInput) => Promise<RuntimeAuthResult>
   promptInput?: (question: string) => Promise<string>
+  /** Whether someone at a terminal can see a question and answer it; `promptInput` alone waits on any open stdin. Unset means yes. */
+  canAskPerson?: () => boolean
   promptSecret?: (question: string) => Promise<string>
   registerOuroBundleType?: () => Promise<unknown> | unknown
   installOuroCommand?: () => OuroPathInstallResult

@@ -27,7 +27,7 @@ import {
 } from "../hatch/specialist-orchestrator"
 import { buildSpecialistSystemPrompt } from "../hatch/specialist-prompt"
 import { detectRuntimeMode } from "./runtime-mode"
-import { listEnabledBundleAgents, listHomeBundleAgents } from "./agent-discovery"
+import { listHomeBundleAgents } from "./agent-discovery"
 import { getPackageVersion } from "../../mind/bundle-manifest"
 import { syncGlobalOuroBotWrapper as defaultSyncGlobalOuroBotWrapper } from "../versioning/ouro-bot-global-installer"
 import { readVersionIntent as defaultReadVersionIntent, writeVersionIntent as defaultWriteVersionIntent } from "../versioning/version-intent"
@@ -62,7 +62,7 @@ import {
 import { defaultIsProcessAlive } from "./startup-tui"
 import { portableGitAsset } from "./portable-git"
 import { readDaemonTombstone } from "./daemon-tombstone"
-import { isV2Bundle } from "./v2-daemon"
+import { isV2Bundle, listChoosableAgents } from "./v2-daemon"
 
 // ── Default implementations ──
 
@@ -617,7 +617,7 @@ export function defaultListHomeAgents(): string[] {
 }
 
 export function defaultListDiscoveredAgents(): string[] {
-  return listEnabledBundleAgents({
+  return listChoosableAgents({
     bundlesRoot: getAgentBundlesRoot(),
     readdirSync: fs.readdirSync,
     readFileSync: fs.readFileSync,
@@ -934,6 +934,7 @@ export function createDefaultOuroCliDeps(socketPath = DEFAULT_DAEMON_SOCKET_PATH
     listHomeAgents: defaultListHomeAgents,
     runHatchFlow: defaultRunHatchFlow,
     promptInput: defaultPromptInput,
+    canAskPerson: () => process.stdin.isTTY === true && process.stdout.isTTY === true && process.env.OURO_UNATTENDED !== "1",
     promptSecret: defaultPromptSecret,
     runSerpentGuide: defaultRunSerpentGuide,
     runAuthFlow: defaultRunRuntimeAuthFlow,

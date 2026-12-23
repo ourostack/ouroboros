@@ -15,7 +15,8 @@ vi.mock("child_process", async (original) => {
 })
 
 import { runOuroCli, type OuroCliDeps } from "../../../heart/daemon/daemon-cli"
-import { findLiveV2Daemon, findOuroV2Binary, isV2Bundle, startV2Chat } from "../../../heart/daemon/v2-daemon"
+import { findLiveV2Daemon, findOuroV2Binary, isV2Bundle, listChoosableAgents, startV2Chat } from "../../../heart/daemon/v2-daemon"
+import { listHomeBundleAgents } from "../../../heart/daemon/agent-discovery"
 import { runtimeReplacementMarkerPath } from "../../../heart/daemon/runtime-replacement-handoff"
 import { createDefaultSelfUpdateDeps } from "../../../heart/versioning/self-update-defaults"
 
@@ -477,5 +478,47 @@ describe("startV2Chat", () => {
   it("returns null when ouro-v2 is missing", async () => {
     const homeDir = path.dirname(tempRoot())
     expect(await startV2Chat("slugger", homeDir, { searchPath: "", homeDir })).toBeNull()
+  })
+})
+
+describe("choosing the agent when none is named", () => {
+  const V2_META = { engine: "rust-v2" }
+
+  it("uses the one ouro-v2 agent, which v1's daemon still leaves alone", async () => {
+    const bundlesRoot = tempRoot()
+    writeBundle(bundlesRoot, "slugger", { agentJson: V2_AGENT_JSON, meta: V2_META })
+
+    const output = await runOuroCli(["friend", "list"], msgDeps(bundlesRoot))
+
+    expect(output).toContain("no friends found")
+    expect(listHomeBundleAgents({ bundlesRoot })).toEqual([])
+  })
+
+  it("offers v1's agents and enabled ouro-v2 agents only", () => {
+    const bundlesRoot = tempRoot()
+    const plain = { ...V2_AGENT_JSON, providerFallback: undefined }
+    writeBundle(bundlesRoot, "butler", { agentJson: { ...plain, vault: { email: "b@ouro.bot", serverUrl: "https://vault.ouroboros.bot" } } })
+    writeBundle(bundlesRoot, "slugger", { agentJson: V2_AGENT_JSON, meta: V2_META })
+    writeBundle(bundlesRoot, "resting", { agentJson: { ...V2_AGENT_JSON, enabled: false }, meta: V2_META })
+    writeBundle(bundlesRoot, "guide", { agentJson: { ...V2_AGENT_JSON, kind: "library" }, meta: V2_META })
+    writeBundle(bundlesRoot, "bare", { agentJson: plain })
+
+    expect(listChoosableAgents({ bundlesRoot })).toEqual(["butler", "slugger"])
+  })
+
+  it.each([
+    ["friend list", ["friend", "list"]],
+    ["whoami", ["whoami"]],
+    ["chat", ["chat"]],
+    ["ouro alone", []],
+  ])("names the agents and exits 1 without asking when no one can answer: %s", async (_name, args) => {
+    const deps = { ...chatDeps(tempRoot(), ["butler", "slugger"]), canAskPerson: () => false }
+
+    const output = await runOuroCli(args, deps)
+
+    expect(output).toContain("butler, slugger")
+    expect(deps.setExitCode).toHaveBeenCalledWith(1)
+    expect(deps.promptInput).not.toHaveBeenCalled()
+    expect(deps.startV2Chat).not.toHaveBeenCalled()
   })
 })

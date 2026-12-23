@@ -7,7 +7,7 @@ import * as fs from "fs"
 import * as os from "os"
 import * as path from "path"
 import { emitNervesEvent } from "../../nerves/runtime"
-import { isLibraryKind, listAllBundleAgents } from "./agent-discovery"
+import { isLibraryKind, listAllBundleAgents, type AgentDiscoveryOptions } from "./agent-discovery"
 
 /** The ouro-v2 daemon serving a bundle now. */
 export interface LiveV2Daemon {
@@ -78,6 +78,17 @@ export function agentsOnV2OnlyMachine(bundlesRoot: string): string[] {
     else if (row ? row.enabled && row.managementBlockedReason === undefined : fs.existsSync(path.join(bundleRoot, "agent.json"))) return []
   }
   return v2Agents
+}
+
+/**
+ * The agents a person can pick for a command: the ones v1 can run, and every enabled ouro-v2 agent, which needs no vault,
+ * sync or v1 sense. The v1 daemon starts from listHomeBundleAgents, which leaves those ouro-v2 agents out.
+ */
+export function listChoosableAgents(options: AgentDiscoveryOptions & { bundlesRoot: string }): string[] {
+  return listAllBundleAgents(options)
+    .filter((row) => row.enabled && !isLibraryKind(row.kind))
+    .filter((row) => row.managementBlockedReason === undefined || runsOnOuroV2(path.join(options.bundlesRoot, `${row.name}.ouro`)))
+    .map((row) => row.name)
 }
 
 function bundleNames(bundlesRoot: string): string[] {
