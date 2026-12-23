@@ -3,7 +3,7 @@ import * as os from "node:os"
 import * as path from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import {
-  loadImageProduct, loadProduct, productAcceptanceEventMeta, productAcceptanceMarker, productPrivilegedEventSource, productRunAcceptanceApproved, PRODUCT_SEAM_VERSION, productActiveWorkSections, productAgentAmong, productEventSource, productExplainsCareRisk, productFor, productHabit, productIntroduction,
+  loadImageProduct, loadProduct, productAcceptanceEventMeta, productAcceptanceMarker, productStandingPolicy, productPrivilegedEventSource, productRunAcceptanceApproved, PRODUCT_SEAM_VERSION, productActiveWorkSections, productAgentAmong, productEventSource, productExplainsCareRisk, productFor, productHabit, productIntroduction,
   productOpensTelegramGateway, productSense, productSenseOwnerName, productSenseOwnerReply, productSenseReadiness, productSenseRepairHint, productToolDefinitions, productTelegramGateway, productTelegramOwnerSession, productEvalHouse, hasRelationshipRole, isRelationshipProfile, relationshipProfileId, requiredRelationshipProfileId, productTools, productToolSelection, productTurnContext,
 } from "../../../heart/product/active"
 import type { ProductToolSelectionInput } from "../../../heart/product/types"
@@ -424,6 +424,19 @@ describe("the product seam", () => {
     expect(productAcceptanceEventMeta("helper")).toEqual({})
     loadProduct(PATH, () => ({ product: { ...product, acceptance: { ...acceptance, marker: () => { throw new Error("marker is invalid") } } } }))
     expect(() => productAcceptanceMarker("helper")).toThrow("marker is invalid")
+  })
+
+  it("gives the owner's standing policy to the product's own agent only, and lets a policy that can't be read fail the caller", () => {
+    expect(productStandingPolicy("helper", "/agent")).toBeNull()
+    loadProduct(PATH, () => ({ product }))
+    expect(productStandingPolicy("helper", "/agent")).toBeNull()
+    const standingPolicy = vi.fn((_agentRoot: string) => ({ version: 3, keys: ["service:books"] }))
+    loadProduct(PATH, () => ({ product: { ...product, standingPolicy } }))
+    expect(productStandingPolicy("helper", "/agent")).toEqual({ version: 3, keys: ["service:books"] })
+    expect(standingPolicy).toHaveBeenCalledWith("/agent")
+    expect(productStandingPolicy("slugger", "/agent")).toBeNull()
+    standingPolicy.mockImplementationOnce(() => { throw new Error("policy is corrupt") })
+    expect(() => productStandingPolicy("helper", "/agent")).toThrow("policy is corrupt")
   })
 
   it("runs an approved call inside the product's acceptance run for its own agent, and plainly otherwise", () => {
