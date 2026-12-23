@@ -1,0 +1,1 @@
+A slow MCP tool call is no longer reported as failed after 15 seconds while it is still working. That limit now covers only a server's start. A call may go ten minutes without a sign of progress, as a shell command may, and the clock stops while the agent's own model answers the server. A call that does run out of time says it may still have taken effect.

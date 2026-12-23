@@ -4,6 +4,7 @@
 use super::sse::read_events;
 use super::transport::Transport;
 use crate::error::{McpError, Result};
+use crate::jsonrpc::{RpcError, response_err};
 use crate::oauth::BearerSource;
 use crate::util::lock;
 use serde_json::Value;
@@ -231,8 +232,17 @@ impl Transport for HttpTransport {
         if is_sse(&resp) {
             let shared = Arc::clone(shared);
             let reader = resp.into_reader();
+            let id = message.get("id").cloned();
             std::thread::spawn(move || {
                 shared.pump_sse(reader);
+                // Without an event id the rest can't be asked for again, so if the answer hasn't
+                // come it won't. If it has, nobody waits for this.
+                if let Some(id) = id
+                    && lock(&shared.last_event_id).is_none()
+                {
+                    let lost = "the server ended its reply without an answer";
+                    shared.push(response_err(id, &RpcError::new(-32000, lost)));
+                }
             });
             return Ok(());
         }
