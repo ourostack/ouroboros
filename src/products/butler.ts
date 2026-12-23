@@ -24,6 +24,7 @@ import { DEFAULT_SANCTUARY_HOUSE, readSanctuaryHouse } from "../senses/sanctuary
 import { isManagedDockerCareIncidentBinding } from "../senses/sanctuary-full-visibility-contract"
 import { presentSanctuaryDownloadCreditReply } from "../senses/sanctuary-download-credit-presentation"
 import type { DaemonResponse } from "../heart/daemon/daemon"
+import { butlerTelegramAcceptance } from "./butler-telegram-receipts"
 
 
 /** The acceptance run that proves a cron fire reaches the health sweep (Unit 16f), when one is running. */
@@ -303,6 +304,7 @@ export const product: OuroProduct = {
   acceptance: {
     marker: (agentName) => readSanctuaryAcceptanceMarker(agentName),
     runApproved: (approval, operation) => runWithSanctuaryAcceptanceApproval(approval, operation),
+    telegram: butlerTelegramAcceptance,
   },
   // J5: the house check runs in the daemon, and only Supercronic may fire it on its cron schedule.
   habits: {

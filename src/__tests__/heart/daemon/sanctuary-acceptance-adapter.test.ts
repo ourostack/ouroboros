@@ -8,7 +8,9 @@ import Database from "better-sqlite3"
 import { describe, expect, it, vi } from "vitest"
 import { FileFriendStore } from "@ouro.bot/friends"
 import { openApprovalStore } from "../../../heart/approval-store"
-import { opaqueTelegramSubject, sanctuaryTelegramApprovalEvidenceMac, sanctuaryTelegramAuditLifecycleMac, sanctuaryTelegramTurnReceiptDigest, sanctuaryTelegramTurnReceiptMac } from "../../../senses/telegram"
+import { opaqueTelegramSubject } from "../../../senses/telegram"
+import { telegramApprovalEvidenceMac, telegramLifecycleMac, telegramEvidenceDigest } from "../../../senses/telegram-evidence"
+import { butlerTelegramReceiptMac } from "../../../products/butler-telegram-receipts"
 import { createTelegramAuditLedger } from "../../../senses/telegram-audit-ledger"
 import * as sanctuaryAcceptanceAdapter from "../../../heart/daemon/sanctuary-acceptance-adapter"
 import { SANCTUARY_SCENARIO_GATES, SANCTUARY_SCENARIO_SOURCES, validateSanctuaryUnit16EvidenceAssertions } from "../../../heart/daemon/sanctuary-acceptance-harness"
@@ -196,7 +198,7 @@ describe("Sanctuary acceptance adapter semantic proofs", () => {
     const scenarioHandleDigest = "a".repeat(64)
     const eventName = "senses.telegram_approval_prompt_bound"
     const unsigned = { scenarioHandleDigest, approvalId: "approval-1", actionDigest: "b".repeat(64), targetDigest: "c".repeat(64), checkpointDigest: "e".repeat(64), suspendedSessionRevisionDigest: "f".repeat(64), messageIdDigest: "d".repeat(64), boundAt: 1_000 }
-    const entry = { ts: "2026-08-20T16:00:00.000Z", event: eventName, meta: { ...unsigned, evidenceMac: sanctuaryTelegramApprovalEvidenceMac(identityKey, eventName, unsigned) } }
+    const entry = { ts: "2026-08-20T16:00:00.000Z", event: eventName, meta: { ...unsigned, evidenceMac: telegramApprovalEvidenceMac(identityKey, eventName, unsigned) } }
     const identityPath = `${agentRoot}/state/senses/telegram/identity.key`
     const files: Record<string, string> = chainedAuditFiles(agentRoot, `${JSON.stringify(entry)}\n`, identityKey)
     const setAudit = (raw: string) => {
@@ -218,17 +220,17 @@ describe("Sanctuary acceptance adapter semantic proofs", () => {
       await expect(readDefaultSanctuaryScenarioFacts("unit-16i-delayed-approval", scenarioHandleDigest, deps, agentRoot, { skipContainerSnapshot: true })).rejects.toThrow("evidence MAC")
       const observationUnsigned = { ...unsigned, expiryObservationSchemaVersion: "telegram-approval-expiry-observation-v1", expiryDeadlineAt: 301_000, expiryObservedAt: 301_000 }
       const observationEvent = "telegram.approval_expiry_observed"
-      const observationEntry = { ts: "2026-08-20T16:05:01.000Z", event: observationEvent, meta: { ...observationUnsigned, evidenceMac: sanctuaryTelegramApprovalEvidenceMac(identityKey, observationEvent, observationUnsigned) } }
+      const observationEntry = { ts: "2026-08-20T16:05:01.000Z", event: observationEvent, meta: { ...observationUnsigned, evidenceMac: telegramApprovalEvidenceMac(identityKey, observationEvent, observationUnsigned) } }
       const expiryUnsigned = { ...unsigned, expiryDeadlineAt: 301_000, expiryObservedAt: 301_000, terminalEditStartedAt: 302_000, terminalizedAt: 306_000, buttonsRemoved: true }
       const expiryEvent = "telegram.approval_prompt_terminalized"
-      const expiryEntry = { ts: "2026-08-20T16:05:06.000Z", event: expiryEvent, meta: { ...expiryUnsigned, evidenceMac: sanctuaryTelegramApprovalEvidenceMac(identityKey, expiryEvent, expiryUnsigned) } }
+      const expiryEntry = { ts: "2026-08-20T16:05:06.000Z", event: expiryEvent, meta: { ...expiryUnsigned, evidenceMac: telegramApprovalEvidenceMac(identityKey, expiryEvent, expiryUnsigned) } }
       setAudit(`${JSON.stringify(observationEntry)}\n${JSON.stringify(expiryEntry)}\n`)
       await expect(readDefaultSanctuaryScenarioFacts("unit-16k-timeout-stale", scenarioHandleDigest, deps, agentRoot, { skipContainerSnapshot: true })).resolves.toMatchObject({ events: [{ event: observationEvent }, { event: expiryEvent }] })
       setAudit(`${JSON.stringify({ ...observationEntry, meta: { ...observationEntry.meta, expiryObservedAt: 301_001 } })}\n${JSON.stringify(expiryEntry)}\n`)
       await expect(readDefaultSanctuaryScenarioFacts("unit-16k-timeout-stale", scenarioHandleDigest, deps, agentRoot, { skipContainerSnapshot: true })).rejects.toThrow("evidence MAC")
-      setAudit(`${JSON.stringify({ ts: "2026-08-20T16:05:06.000Z", event: expiryEvent, meta: { ...expiryUnsigned, terminalEditStartedAt: 302_001, evidenceMac: sanctuaryTelegramApprovalEvidenceMac(identityKey, expiryEvent, expiryUnsigned) } })}\n`)
+      setAudit(`${JSON.stringify({ ts: "2026-08-20T16:05:06.000Z", event: expiryEvent, meta: { ...expiryUnsigned, terminalEditStartedAt: 302_001, evidenceMac: telegramApprovalEvidenceMac(identityKey, expiryEvent, expiryUnsigned) } })}\n`)
       await expect(readDefaultSanctuaryScenarioFacts("unit-16k-timeout-stale", scenarioHandleDigest, deps, agentRoot, { skipContainerSnapshot: true })).rejects.toThrow("evidence MAC")
-      setAudit(`${JSON.stringify({ ts: "2026-08-20T16:05:06.000Z", event: expiryEvent, meta: { ...expiryUnsigned, expiryObservedAt: 301_001, evidenceMac: sanctuaryTelegramApprovalEvidenceMac(identityKey, expiryEvent, expiryUnsigned) } })}\n`)
+      setAudit(`${JSON.stringify({ ts: "2026-08-20T16:05:06.000Z", event: expiryEvent, meta: { ...expiryUnsigned, expiryObservedAt: 301_001, evidenceMac: telegramApprovalEvidenceMac(identityKey, expiryEvent, expiryUnsigned) } })}\n`)
       await expect(readDefaultSanctuaryScenarioFacts("unit-16k-timeout-stale", scenarioHandleDigest, deps, agentRoot, { skipContainerSnapshot: true })).rejects.toThrow("evidence MAC")
       delete files[identityPath]
       await expect(readDefaultSanctuaryScenarioFacts("unit-16i-delayed-approval", scenarioHandleDigest, deps, agentRoot, { skipContainerSnapshot: true })).rejects.toThrow(/identity key/u)
@@ -312,7 +314,7 @@ describe("Sanctuary acceptance adapter semantic proofs", () => {
     const identityKey = "k".repeat(43)
     const packagedProfilesRaw = fs.readFileSync("deploy/unraid/sanctuary.ouro/tool-profiles.json", "utf8")
     const expectedBoundaries = sanctuaryContainmentBoundariesFixture(reasoning ? ["reasoning-effort"] : [])
-    const lifecycle = (event: string, ts: string, meta: Record<string, unknown>) => ({ ts, event, meta: { ...meta, lifecycleMac: sanctuaryTelegramAuditLifecycleMac(identityKey, "sanctuary-telegram-turn-receipt-v3", event, meta) } })
+    const lifecycle = (event: string, ts: string, meta: Record<string, unknown>) => ({ ts, event, meta: { ...meta, lifecycleMac: telegramLifecycleMac(identityKey, "v3", event, meta) } })
     const audit = [
       lifecycle("senses.telegram_turn_start", "2026-08-20T16:00:00.000Z", { scenarioHandleDigest }),
       lifecycle("senses.telegram_turn_end", "2026-08-20T16:00:01.000Z", { scenarioHandleDigest, deliveryCount: 1 }),
@@ -407,7 +409,7 @@ describe("Sanctuary acceptance adapter semantic proofs", () => {
       { event: "senses.telegram_turn_start", ts: "2026-08-20T16:00:00.000Z", meta: { scenarioHandleDigest } },
       { event: "senses.telegram_turn_end", ts: "2026-08-20T16:00:01.000Z", meta: { scenarioHandleDigest, deliveryCount: 1 } },
     ].map(({ event, ts, meta }) => JSON.stringify({
-      event, ts, meta: { ...meta, lifecycleMac: sanctuaryTelegramAuditLifecycleMac(identityKey, "sanctuary-telegram-turn-receipt-v3", event, meta) },
+      event, ts, meta: { ...meta, lifecycleMac: telegramLifecycleMac(identityKey, "v3", event, meta) },
     })).join("\n") + "\n"
     const files = chainedAuditFiles(agentRoot, audit, identityKey)
     fs.copyFileSync("deploy/unraid/sanctuary.ouro/tool-profiles.json", path.join(agentRoot, "tool-profiles.json"))
@@ -1372,7 +1374,7 @@ describe("Sanctuary acceptance adapter semantic proofs", () => {
     const lifecycleCoordinates = { scenarioHandleDigest, turnDigest: "7".repeat(64), updateDigest: "1".repeat(64), subject, identityDigest: "8".repeat(64), sessionDigest: "9".repeat(64), argumentDigest: "a".repeat(64) }
     const lifecycle = (event: string, ts: string, lifecycleAt: number, meta: Record<string, unknown>) => {
       const combined = { ...lifecycleCoordinates, ...meta, lifecycleAt }
-      return { ts, event, meta: { ...combined, lifecycleMac: sanctuaryTelegramAuditLifecycleMac(identityKey, "sanctuary-telegram-turn-receipt-v3", event, combined) } }
+      return { ts, event, meta: { ...combined, lifecycleMac: telegramLifecycleMac(identityKey, "v3", event, combined) } }
     }
     const audit = `${JSON.stringify(lifecycle("senses.telegram_turn_start", "2026-08-20T16:00:00.000Z", 1_000, {}))}\n${JSON.stringify(lifecycle("senses.telegram_turn_end", "2026-08-20T16:00:01.000Z", 2_000, { deliveryCount: 1, outcome: "success", errorDigest: null }))}\n`
     const cron = "# ouro:habit:sanctuary:sanctuary:sanctuary-health\n*/15 * * * * /usr/local/bin/node /opt/ouro/dist/heart/daemon/ouro-entry.js poke sanctuary --habit sanctuary-health --trigger cron\n"
@@ -1645,16 +1647,16 @@ describe("Sanctuary acceptance adapter semantic proofs", () => {
     const sourceIdentityDigest = "9".repeat(64)
     const observedAt = "2026-08-20T16:00:00.000Z"
     const text = "Sanctuary is running Unraid 7.2.3 with the array STARTED and not degraded."
-    const deliveries = [{ messageIdDigest: "5".repeat(64), chunkDigest: sanctuaryTelegramTurnReceiptDigest(identityKey, "sanctuary-telegram-turn-receipt-v4", "chunk", text), redactedText: text, utf16Units: text.length }]
+    const deliveries = [{ messageIdDigest: "5".repeat(64), chunkDigest: telegramEvidenceDigest(identityKey, "v4", "chunk", text), redactedText: text, utf16Units: text.length }]
     const unsignedReceipt = {
       schemaVersion: "sanctuary-telegram-turn-receipt-v4", scenarioHandleDigest, status: "success", errorCategory: null,
-      updateDigest: "1".repeat(64), sequenceDigest: "2".repeat(64), responseDigest: sanctuaryTelegramTurnReceiptDigest(identityKey, "sanctuary-telegram-turn-receipt-v4", "response", JSON.stringify(deliveries)), toolResultDigests: ["4".repeat(64)],
+      updateDigest: "1".repeat(64), sequenceDigest: "2".repeat(64), responseDigest: telegramEvidenceDigest(identityKey, "v4", "response", JSON.stringify(deliveries)), toolResultDigests: ["4".repeat(64)],
       toolGroundings: [{ toolName: "unraid_get_system", resultDigest: "4".repeat(64), groundingDigest, sourceIdentityDigest, observedAt, facts }],
       providerInvocationCount: 1, toolInvocationCount: 1, deliveryCount: 1,
       deliveries,
       completedAt: "2026-08-20T16:00:01.000Z",
     }
-    const receipt = { ...unsignedReceipt, receiptMac: sanctuaryTelegramTurnReceiptMac(identityKey, unsignedReceipt) }
+    const receipt = { ...unsignedReceipt, receiptMac: butlerTelegramReceiptMac(identityKey, unsignedReceipt) }
     const ledgerPath = `${agentRoot}/state/acceptance/telegram-turns.ndjson`
     const deps = unit16Deps({
       readFixedFile: (file) => { if (file === ledgerPath) return `${JSON.stringify(receipt)}\n`; if (file === identityPath) return identityKey; throw Object.assign(new Error("missing"), { code: "ENOENT" }) },

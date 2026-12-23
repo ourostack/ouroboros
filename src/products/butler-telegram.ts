@@ -8,7 +8,7 @@ import { authorizeRootHostContext, rootHostToolDefinition, type ButlerRootHost }
 import type { RootHostApprovalPort } from "./root-host-approval-port"
 import { createRootHostApprovalRuntime } from "./root-host-approval-runtime"
 import { openSanctuaryResidentAuthority } from "../senses/sanctuary-authority-resident"
-import { renderSanctuaryGroundedResponse, sanctuaryGroundingDigest, type SanctuaryGroundingToolName } from "../senses/sanctuary-grounding"
+import { renderSanctuaryGroundedResponse, type SanctuaryGroundingToolName } from "../senses/sanctuary-grounding"
 import { createSanctuaryInteractiveControl } from "../senses/sanctuary-interactive-control"
 import { loadSanctuarySabApiKey, runWithSanctuaryToolReceiptCollection, type SanctuaryToolReceiptObserver } from "../senses/sanctuary-runtime"
 import { createSanctuarySabClient } from "../senses/sanctuary-sab"
@@ -57,7 +57,6 @@ export const butlerOwnerSession: ProductOwnerSession = {
   profileId: "sanctuary-owner",
   collectToolReceipts: (operation, receipts) => runWithSanctuaryToolReceiptCollection(operation, receipts as SanctuaryToolReceiptObserver),
   recover: async (context) => { await context.sanctuary?.recoverRoutineActions?.() },
-  groundingDigest: (facts) => sanctuaryGroundingDigest(facts),
   groundedReply: (toolName, facts) => renderSanctuaryGroundedResponse(toolName as SanctuaryGroundingToolName, facts),
   hostApprovals: {
     toolName: rootHostToolDefinition.tool.function.name,

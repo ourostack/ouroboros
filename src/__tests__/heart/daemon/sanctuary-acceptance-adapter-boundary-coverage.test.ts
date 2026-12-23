@@ -9,7 +9,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import { openApprovalStore } from "../../../heart/approval-store"
 import { writeSanctuaryAcceptanceMarker } from "../../../heart/daemon/sanctuary-acceptance-marker"
 import { createTelegramAuditLedger } from "../../../senses/telegram-audit-ledger"
-import { sanctuaryTelegramApprovalEvidenceMac, sanctuaryTelegramTurnReceiptDigest, sanctuaryTelegramUnauthorizedDropMac } from "../../../senses/telegram"
+import { telegramApprovalEvidenceMac, telegramEvidenceDigest, telegramDroppedUpdateMac } from "../../../senses/telegram-evidence"
 import { sanctuarySchedulerLivenessReceiptMac } from "../../../heart/daemon/sanctuary-scheduler-liveness"
 
 const boundary = vi.hoisted(() => ({
@@ -497,7 +497,7 @@ describe("Sanctuary production boundary adapter coverage", () => {
     const audit = createTelegramAuditLedger({ root, identityKey })
     audit.append({ ts: "2026-08-20T16:00:01.000Z", level: "info", event: "approval.acceptance_transition", component: "heart", trace_id: "trace", message: "claimed", meta: { scenarioHandleDigest: scenario, approvalId, state: "claimed", acknowledged: true, reason: "expired" } })
     const staleUnsigned = { accepted: false, acknowledged: true, actionDigest: "7".repeat(64), approvalId, boundAt: 1, checkpointDigest: "5".repeat(64), messageIdDigest: "8".repeat(64), reason: "stale_callback", scenarioHandleDigest: scenario, staleAt: 2, suspendedSessionRevisionDigest: createHash("sha256").update("6".repeat(64)).digest("hex"), targetDigest: "9".repeat(64) }
-    audit.append({ ts: "2026-08-20T16:00:02.000Z", level: "info", event: "telegram.approval_stale_callback_settled", component: "senses", trace_id: "trace-2", message: "stale", meta: { ...staleUnsigned, evidenceMac: sanctuaryTelegramApprovalEvidenceMac(identityKey, "telegram.approval_stale_callback_settled", staleUnsigned) } })
+    audit.append({ ts: "2026-08-20T16:00:02.000Z", level: "info", event: "telegram.approval_stale_callback_settled", component: "senses", trace_id: "trace-2", message: "stale", meta: { ...staleUnsigned, evidenceMac: telegramApprovalEvidenceMac(identityKey, "telegram.approval_stale_callback_settled", staleUnsigned) } })
     const missing = Object.assign(new Error("missing"), { code: "ENOENT" })
     try {
       const facts = await readDefaultSanctuaryScenarioFacts(label, scenario, {
@@ -1083,9 +1083,9 @@ describe("Sanctuary production boundary adapter coverage", () => {
     store.close()
     const audit = createTelegramAuditLedger({ root, identityKey })
     const terminal = { actionDigest: "6".repeat(64), approvalId: prepared.record.approvalId, boundAt: "2026-08-20T16:00:00.000Z", buttonsRemoved: true, checkpointDigest: prepared.record.checkpointDigest, messageIdDigest: "7".repeat(64), scenarioHandleDigest: digest, suspendedSessionRevisionDigest: "8".repeat(64), targetDigest: "9".repeat(64), terminalEditStartedAt: "2026-08-20T16:00:01.000Z", terminalizedAt: "2026-08-20T16:00:02.000Z" }
-    audit.append({ ts: "2026-08-20T16:00:02.000Z", level: "info", event: "telegram.approval_prompt_terminalized", component: "senses", trace_id: "t1", message: "terminal", meta: { ...terminal, evidenceMac: sanctuaryTelegramApprovalEvidenceMac(identityKey, "telegram.approval_prompt_terminalized", terminal) } })
+    audit.append({ ts: "2026-08-20T16:00:02.000Z", level: "info", event: "telegram.approval_prompt_terminalized", component: "senses", trace_id: "t1", message: "terminal", meta: { ...terminal, evidenceMac: telegramApprovalEvidenceMac(identityKey, "telegram.approval_prompt_terminalized", terminal) } })
     const callback = { accepted: false, acknowledged: true, acknowledgementState: "expired", actionDigest: "6".repeat(64), approvalId: prepared.record.approvalId, boundAt: "2026-08-20T16:00:00.000Z", callbackAt: "2026-08-20T16:00:03.000Z", checkpointDigest: prepared.record.checkpointDigest, decisionAttemptDigest: "a".repeat(64), messageIdDigest: "7".repeat(64), reason: "expired", scenarioHandleDigest: digest, suspendedSessionRevisionDigest: "8".repeat(64), targetDigest: "9".repeat(64) }
-    audit.append({ ts: "2026-08-20T16:00:03.000Z", level: "info", event: "telegram.callback_settled", component: "senses", trace_id: "t2", message: "expired", meta: { ...callback, evidenceMac: sanctuaryTelegramApprovalEvidenceMac(identityKey, "telegram.callback_settled", callback) } })
+    audit.append({ ts: "2026-08-20T16:00:03.000Z", level: "info", event: "telegram.callback_settled", component: "senses", trace_id: "t2", message: "expired", meta: { ...callback, evidenceMac: telegramApprovalEvidenceMac(identityKey, "telegram.callback_settled", callback) } })
     const missing = Object.assign(new Error("missing"), { code: "ENOENT" })
     try {
       const facts = await readDefaultSanctuaryScenarioFacts("unit-16i-delayed-approval", digest, {

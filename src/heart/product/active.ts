@@ -3,7 +3,7 @@ import { readContainerRuntimePolicy } from "../daemon/container-runtime"
 import type { TelegramTurnHouse } from "../../eval/transport/telegram-turn"
 import type { ToolDefinition } from "../../repertoire/tools-base"
 import type {
-  OuroProduct, ProductAcceptanceMarker, ProductEventSource, ProductPrivilegedEventKind, ProductNotice, ProductIntroduction, ProductOwnerReply, ProductOwnerSession, ProductHabit, ProductSense, ProductSenseReadiness, ProductSenseReadinessInput, ProductSenses, ProductStatusInput, ProductTelegramGateway, ProductTelegramGatewayInput,
+  OuroProduct, ProductAcceptanceMarker, ProductTelegramAcceptance, ProductEventSource, ProductPrivilegedEventKind, ProductNotice, ProductIntroduction, ProductOwnerReply, ProductOwnerSession, ProductHabit, ProductSense, ProductSenseReadiness, ProductSenseReadinessInput, ProductSenses, ProductStatusInput, ProductTelegramGateway, ProductTelegramGatewayInput,
   ProductRelationshipRole, ProductToolSelectionInput, ProductTools, ProductTurnContracts, ProductTurnContractsInput, ProductTurnContext, ProductTurnContextInput,
 } from "./types"
 
@@ -343,6 +343,11 @@ export function productAcceptanceMarker(agentName: string): ProductAcceptanceMar
     hookFailed(product!, "acceptance.marker", agentName, error, "the product's acceptance marker can't be read, so the caller fails")
     throw error
   }
+}
+
+/** How the product records its owner's Telegram turns in an acceptance run, or null. */
+export function productTelegramAcceptance(agentName: string): ProductTelegramAcceptance | null {
+  return productFor(agentName)?.acceptance?.telegram ?? null
 }
 
 /** The acceptance run's evidence fields for an event: its digest while a run is in progress, nothing otherwise. */

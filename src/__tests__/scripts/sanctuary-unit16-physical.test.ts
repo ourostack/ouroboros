@@ -14,7 +14,7 @@ import * as runtimeCredentials from "../../heart/runtime-credentials"
 import { UnraidClient } from "../../repertoire/unraid-client"
 import { resolveToolDefinition } from "../../repertoire/tools"
 import { SANCTUARY_SYSTEM_QUERY } from "../../repertoire/tools-unraid"
-import { sanctuaryTelegramAuditLifecycleMac } from "../../senses/telegram"
+import { telegramLifecycleMac } from "../../senses/telegram-evidence"
 import { createTelegramAuditLedger, TELEGRAM_ACCEPTANCE_AUDIT_HEAD_RELATIVE_PATH, TELEGRAM_ACCEPTANCE_AUDIT_RELATIVE_PATH } from "../../senses/telegram-audit-ledger"
 import { sanctuaryContainerInspectFixture } from "../fixtures/sanctuary-container"
 import { useButlerProduct } from "../test-helpers/butler-product"
@@ -309,7 +309,7 @@ describe("native Sanctuary physical evidence producer", () => {
     ] as const) {
       ledger.append({
         ts, event, level: "info", component: "senses", trace_id: "fixture", message: "fixture",
-        meta: { ...meta, lifecycleMac: sanctuaryTelegramAuditLifecycleMac(identityKey, "sanctuary-telegram-turn-receipt-v3", event, meta) },
+        meta: { ...meta, lifecycleMac: telegramLifecycleMac(identityKey, "v3", event, meta) },
       })
     }
     fs.copyFileSync("deploy/unraid/sanctuary.ouro/tool-profiles.json", path.join(agentRoot, "tool-profiles.json"))

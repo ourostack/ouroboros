@@ -6,7 +6,9 @@ import { describe, expect, it, vi } from "vitest"
 
 import { createLogger } from "../../nerves"
 import { emitNervesEvent, setRuntimeLogger } from "../../nerves/runtime"
-import { createTelegramSenseApp, opaqueTelegramSubject, sanctuaryTelegramApprovalEvidenceMac, sanctuaryTelegramTurnReceiptDigest, sanctuaryTelegramTurnReceiptMac, telegramAcceptanceAuditOwnerDigest } from "../../senses/telegram"
+import { createTelegramSenseApp, opaqueTelegramSubject, telegramAcceptanceAuditOwnerDigest } from "../../senses/telegram"
+import { telegramApprovalEvidenceMac, telegramEvidenceDigest } from "../../senses/telegram-evidence"
+import { butlerTelegramAcceptance, butlerTelegramReceiptMac, recordButlerTelegramTurn } from "../../products/butler-telegram-receipts"
 import { butlerOwnerSession } from "../../products/butler-telegram"
 import { TELEGRAM_ACCEPTANCE_AUDIT_HEAD_RELATIVE_PATH, TELEGRAM_ACCEPTANCE_AUDIT_RELATIVE_PATH, verifyTelegramAuditLedger } from "../../senses/telegram-audit-ledger"
 import { splitTelegramText, type TelegramBotApi, type TelegramInboundMessage, type TelegramLongPoll } from "../../senses/telegram-client"
@@ -149,7 +151,7 @@ function fixture(input: {
     acceptanceReceiptRoot: input.acceptanceReceiptRoot,
     _agentRoot: agentRoot,
     _runWithToolReceiptCollection: input.runWithToolReceiptCollection,
-    _afterAcceptanceLedgerPreReadStat: input.afterAcceptanceLedgerPreReadStat,
+    acceptanceEvidence: { ...butlerTelegramAcceptance, recordTurn: (turn) => recordButlerTelegramTurn(turn, input.afterAcceptanceLedgerPreReadStat) },
     authorizeEffect: input.authorizeEffect,
     authorizeRelationshipEffect: input.authorizeRelationshipEffect,
     privilegedFailsafe: input.privilegedFailsafe,
@@ -461,9 +463,9 @@ describe("Telegram sense", () => {
   })
 
   it("rejects unsupported receipt MAC values and invalid acceptance scenario handles", () => {
-    expect(sanctuaryTelegramTurnReceiptMac("k".repeat(43), { omitted: undefined }))
-      .toBe(sanctuaryTelegramTurnReceiptMac("k".repeat(43), {}))
-    expect(() => sanctuaryTelegramTurnReceiptMac("k".repeat(43), { unsupported: () => undefined })).toThrow("unsupported value")
+    expect(butlerTelegramReceiptMac("k".repeat(43), { omitted: undefined }))
+      .toBe(butlerTelegramReceiptMac("k".repeat(43), {}))
+    expect(() => butlerTelegramReceiptMac("k".repeat(43), { unsupported: () => undefined })).toThrow("unsupported value")
     expect(() => createTelegramSenseApp({
       ownerSession: butlerOwnerSession,
       agentName: "sanctuary", credentials: { botToken: "test-token", authorizedUserId: "42", authorizedChatId: "42" },
@@ -849,7 +851,7 @@ describe("Telegram sense", () => {
       boundAt: 1_000, callbackAt: 1_100, acknowledgementState: "indeterminate_after_restart", accepted: true,
       reason: "accepted", recoveredAt: 1_200, decisionAttemptDigest: "6".repeat(64),
     }
-    const meta = { ...unsigned, evidenceMac: sanctuaryTelegramApprovalEvidenceMac(identityKey, "telegram.callback_recovery_settled", unsigned) }
+    const meta = { ...unsigned, evidenceMac: telegramApprovalEvidenceMac(identityKey, "telegram.callback_recovery_settled", unsigned) }
     const approvalRuntime = {
       transport: { sendApproval: vi.fn(), handleUpdate: vi.fn(), recoverDecisionAttempt: vi.fn(), reconcileExpired: vi.fn(), terminalizeOrphaned: vi.fn(), terminalizeRecovered: vi.fn(), listPendingDeliveries: vi.fn(() => []) },
       coordinator: vi.fn(),
@@ -941,7 +943,7 @@ describe("Telegram sense", () => {
       boundAt: 1_000, callbackAt: 1_100, acknowledged: true, acknowledgementState: "acknowledged",
       accepted: true, reason: "accepted", decisionAttemptDigest: "6".repeat(64),
     }
-    const meta = { ...unsigned, evidenceMac: sanctuaryTelegramApprovalEvidenceMac("k".repeat(43), "telegram.callback_settled", unsigned) }
+    const meta = { ...unsigned, evidenceMac: telegramApprovalEvidenceMac("k".repeat(43), "telegram.callback_settled", unsigned) }
     const ledgerPath = path.join(root, TELEGRAM_ACCEPTANCE_AUDIT_RELATIVE_PATH)
     fs.chmodSync(ledgerPath, 0o400)
     const durableSink = Object.assign(vi.fn(), { barrier: vi.fn(async () => undefined) })
@@ -1270,11 +1272,11 @@ describe("Telegram sense", () => {
     await f.getOnMessage()({ updateId: 9, messageId: "10", userId: "42", chatId: "42", text: "status" })
 
     const receipt = JSON.parse(fs.readFileSync(path.join(root, "state", "acceptance", "telegram-turns.ndjson"), "utf8"))
-    const v4Digest = (purpose: string, value: string) => sanctuaryTelegramTurnReceiptDigest(RECEIPT_KEY, "sanctuary-telegram-turn-receipt-v4", purpose, value)
+    const v4Digest = (purpose: string, value: string) => telegramEvidenceDigest(RECEIPT_KEY, "v4", purpose, value)
     const canonicalText = "Sanctuary is running Unraid 7.2.3 with the array STARTED and not degraded."
     const deliveries = [{ messageIdDigest: v4Digest("delivery", "71"), chunkDigest: v4Digest("chunk", canonicalText), redactedText: canonicalText, utf16Units: canonicalText.length }]
     expect(receipt).toMatchObject({ schemaVersion: "sanctuary-telegram-turn-receipt-v4", scenarioHandleDigest: "a".repeat(64), status: "success", errorCategory: null, providerInvocationCount: 2, toolInvocationCount: 1, deliveryCount: 1, updateDigest: v4Digest("update", ["9", "10"].join("\0")), sequenceDigest: v4Digest("sequence", "9"), responseDigest: v4Digest("response", JSON.stringify(deliveries)), deliveries, toolGroundings: [{ toolName: "unraid_get_system", resultDigest: HEX_DIGEST, groundingDigest: groundingHash, sourceIdentityDigest: "9".repeat(64), observedAt: "2026-08-20T16:00:00.000Z", facts: grounding }], receiptMac: expect.stringMatching(/^[0-9a-f]{64}$/u) })
-    expect(receipt.receiptMac).toBe(sanctuaryTelegramTurnReceiptMac(RECEIPT_KEY, receipt))
+    expect(receipt.receiptMac).toBe(butlerTelegramReceiptMac(RECEIPT_KEY, receipt))
     expect(f.api.request).toHaveBeenCalledWith("sendMessage", { chat_id: "42", text: canonicalText, parse_mode: "HTML" }, undefined)
     expect(JSON.stringify(receipt)).not.toContain('"updateId":9')
     expect(JSON.stringify(receipt)).not.toContain('"messageId":"10"')

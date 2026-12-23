@@ -23,7 +23,9 @@ import {
 import { FileTelegramAdmissionStore } from "../../senses/telegram-admission"
 import { executeSanctuaryInteractiveEngine, proveSanctuaryAttemptedRecoveryWithoutRetry, type SanctuaryInteractiveEngineDependencies } from "../../senses/sanctuary-interactive-control"
 import { getSenseSessionPath } from "../../senses/shared-turn"
-import { opaqueTelegramSubject, readOrCreateTelegramIdentityKey, sanctuaryTelegramApprovalEvidenceMac, sanctuaryTelegramAuditLifecycleMac, sanctuaryTelegramTurnReceiptDigest, sanctuaryTelegramTurnReceiptMac } from "../../senses/telegram"
+import { opaqueTelegramSubject, readOrCreateTelegramIdentityKey } from "../../senses/telegram"
+import { telegramApprovalEvidenceMac, telegramLifecycleMac, telegramEvidenceDigest } from "../../senses/telegram-evidence"
+import { butlerTelegramReceiptMac } from "../../products/butler-telegram-receipts"
 import type { TelegramGatewaySenseCredentials } from "../../senses/telegram-client"
 import { TELEGRAM_ACCEPTANCE_AUDIT_HEAD_RELATIVE_PATH, TELEGRAM_ACCEPTANCE_AUDIT_RELATIVE_PATH, verifyTelegramAuditLedger } from "../../senses/telegram-audit-ledger"
 import { createSanctuaryToolContext, runWithSanctuaryToolReceiptCollection } from "../../senses/sanctuary-runtime"
@@ -597,7 +599,7 @@ async function projectTelegramAdmissions(
         && JSON.stringify(ownerCard.effect.buttons) === JSON.stringify(expectedButtons)
         && ownerCard.parts.every((part) => part.state === "session_recorded"))
       return {
-        admissionDigest: sanctuaryTelegramTurnReceiptDigest(identityKey, "sanctuary-telegram-turn-receipt-v3", "admission", `${record.id}\0${record.botId}\0${record.userId}\0${record.chatId}\0${record.updateId}\0${record.messageId}`),
+        admissionDigest: telegramEvidenceDigest(identityKey, "v3", "admission", `${record.id}\0${record.botId}\0${record.userId}\0${record.chatId}\0${record.updateId}\0${record.messageId}`),
         status: record.status,
         identityExact: record.botId === botId && record.userId === record.chatId && record.userId !== credentials.authorizedUserId,
         acknowledgementExact,
@@ -880,10 +882,10 @@ function parseTelegramTurnReceipts(raw: string, scenarioHandleDigest: string, id
     const authenticatedDeliveries = grounded && typeof identityKey === "string" && /^[A-Za-z0-9_-]{43}$/u.test(identityKey) && Array.isArray(deliveries)
       && deliveries.every((value) => {
         const delivery = object(value, "Telegram authenticated delivery receipt")
-        return typeof delivery.redactedText === "string" && delivery.chunkDigest === sanctuaryTelegramTurnReceiptDigest(identityKey, "sanctuary-telegram-turn-receipt-v4", "chunk", delivery.redactedText)
+        return typeof delivery.redactedText === "string" && delivery.chunkDigest === telegramEvidenceDigest(identityKey, "v4", "chunk", delivery.redactedText)
       })
-      && receipt.responseDigest === sanctuaryTelegramTurnReceiptDigest(identityKey, "sanctuary-telegram-turn-receipt-v4", "response", JSON.stringify(deliveries))
-      && receipt.receiptMac === sanctuaryTelegramTurnReceiptMac(identityKey, receipt)
+      && receipt.responseDigest === telegramEvidenceDigest(identityKey, "v4", "response", JSON.stringify(deliveries))
+      && receipt.receiptMac === butlerTelegramReceiptMac(identityKey, receipt)
     if (JSON.stringify(Object.keys(receipt).sort()) !== JSON.stringify(exactKeys)
       || (!grounded && receipt.schemaVersion !== "sanctuary-telegram-turn-receipt-v3")
       || typeof receipt.scenarioHandleDigest !== "string" || !SHA256.test(receipt.scenarioHandleDigest)
@@ -1320,10 +1322,10 @@ export async function readDefaultSanctuaryScenarioFacts(
   if (identityRaw && /^[A-Za-z0-9_-]{43}\n?$/u.test(identityRaw)) {
     const credentials = deps.telegramCredentials ? deps.telegramCredentials() : acceptanceTelegramIdentity()
     const identityKey = identityRaw.trim()
-    const auditSchema = label === "unit-16d-whats-up" || label === "unit-16d-1-space" ? "sanctuary-telegram-turn-receipt-v4" : "sanctuary-telegram-turn-receipt-v3"
+    const evidenceVersion = label === "unit-16d-whats-up" || label === "unit-16d-1-space" ? "v4" : "v3"
     for (const entry of auditEntries.filter((candidate) => candidate.event === "senses.telegram_turn_start" || candidate.event === "senses.telegram_turn_end" || candidate.event === "senses.telegram_turn_error")) {
       if (typeof entry.meta.lifecycleMac !== "string" || !SHA256.test(entry.meta.lifecycleMac)
-        || entry.meta.lifecycleMac !== sanctuaryTelegramAuditLifecycleMac(identityKey, auditSchema, entry.event, entry.meta)) {
+        || entry.meta.lifecycleMac !== telegramLifecycleMac(identityKey, evidenceVersion, entry.event, entry.meta)) {
         throw new Error("Telegram audit lifecycle MAC is invalid")
       }
     }
@@ -1343,7 +1345,7 @@ export async function readDefaultSanctuaryScenarioFacts(
       && candidate.meta.scenarioHandleDigest === scenarioHandleDigest && typeof candidate.meta.approvalId === "string")) {
       if (!approvalEvidenceKeys[entry.event]!.some((keys) => JSON.stringify(Object.keys(entry.meta).sort()) === JSON.stringify([...keys].sort()))
         || typeof entry.meta.evidenceMac !== "string" || !SHA256.test(entry.meta.evidenceMac)
-        || entry.meta.evidenceMac !== sanctuaryTelegramApprovalEvidenceMac(identityKey, entry.event, entry.meta)) {
+        || entry.meta.evidenceMac !== telegramApprovalEvidenceMac(identityKey, entry.event, entry.meta)) {
         throw new Error("Telegram approval evidence MAC is invalid")
       }
     }
