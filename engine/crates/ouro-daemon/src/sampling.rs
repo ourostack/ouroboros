@@ -6,14 +6,11 @@
 //! Servers without the key are still refused, as before.
 
 use crate::providers::LaneExecutorRegistry;
-use ouro_core::{CancelToken, Effort, Message, ModelRequest, SystemBlock};
+use ouro_core::{CancelToken, Effort, Message, ModelRequest, StopReason, SystemBlock};
 use ouro_mcp::{ClientHandler, RpcError};
 use ouro_mind::bundle::LaneName;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex, PoisonError};
-
-/// The most a sampling request may ask for, whatever it says.
-const MAX_SAMPLING_TOKENS: u32 = 8_000;
 
 pub struct LaneSampler {
     lanes: Arc<Mutex<Option<LaneExecutorRegistry>>>,
@@ -73,9 +70,8 @@ pub fn sampling_request(params: &Value, model: &str) -> Result<ModelRequest, Rpc
         request.system = vec![SystemBlock::plain(system)];
     }
     if let Some(max) = params.get("maxTokens").and_then(Value::as_u64) {
-        request.max_tokens = u32::try_from(max)
-            .unwrap_or(u32::MAX)
-            .clamp(1, MAX_SAMPLING_TOKENS);
+        // The provider lowers this to what the model can write.
+        request.max_tokens = u32::try_from(max).unwrap_or(u32::MAX);
     }
     let intelligence = params
         .pointer("/modelPreferences/intelligencePriority")
@@ -106,11 +102,17 @@ impl ClientHandler for LaneSampler {
             .complete(&request, &CancelToken::new())
             .and_then(ouro_core::collect_response)
             .map_err(|e| RpcError::new(-1, format!("the agent's inner lane failed: {e}")))?;
+        let stop = match &response.stop {
+            StopReason::EndTurn => "endTurn",
+            StopReason::ToolUse => "toolUse",
+            StopReason::MaxTokens => "maxTokens",
+            StopReason::Other(reason) => reason,
+        };
         Ok(json!({
             "role": "assistant",
             "content": {"type": "text", "text": response.text()},
             "model": self.model,
-            "stopReason": "endTurn",
+            "stopReason": stop,
         }))
     }
 }
@@ -120,7 +122,7 @@ impl ClientHandler for LaneSampler {
 mod tests {
     use super::*;
     use crate::synthetic::SyntheticModel;
-    use ouro_core::{ModelError, ModelExecutor, ModelStream};
+    use ouro_core::{ModelError, ModelEvent, ModelExecutor, ModelStream};
 
     fn ask(intelligence: f64) -> Value {
         json!({
@@ -143,16 +145,16 @@ mod tests {
     }
 
     #[test]
-    fn dreaming_keeps_the_lanes_effort_and_tokens_are_capped() {
+    fn dreaming_keeps_the_lanes_effort_and_the_tokens_it_asked_for() {
         let mut params = ask(0.9);
-        params["maxTokens"] = json!(1_000_000);
+        params["maxTokens"] = json!(32_000);
         params["messages"] = json!([
             { "role": "user", "content": [{ "type": "text", "text": "a" }, { "type": "text", "text": "b" }] },
             { "role": "assistant", "content": { "type": "text", "text": "c" } },
         ]);
         let req = sampling_request(&params, "m").unwrap();
         assert_eq!(req.effort, None);
-        assert_eq!(req.max_tokens, MAX_SAMPLING_TOKENS);
+        assert_eq!(req.max_tokens, 32_000);
         assert_eq!(
             req.messages,
             vec![Message::user_text("a\nb"), Message::assistant_text("c")]
@@ -190,6 +192,7 @@ mod tests {
         let reply = sampler.create_message(&ask(0.2)).unwrap();
         assert_eq!(reply["role"], "assistant");
         assert_eq!(reply["model"], "inner-model");
+        assert_eq!(reply["stopReason"], "endTurn");
         assert_eq!(reply["content"]["type"], "text");
         assert!(
             reply["content"]["text"]
@@ -197,5 +200,31 @@ mod tests {
                 .unwrap()
                 .contains("what happened?")
         );
+    }
+
+    #[test]
+    fn an_answer_that_ran_out_of_room_says_so() {
+        struct CutOff;
+        impl ModelExecutor for CutOff {
+            fn complete(
+                &self,
+                _: &ModelRequest,
+                _: &CancelToken,
+            ) -> Result<ModelStream, ModelError> {
+                Ok(Box::new(
+                    [
+                        Ok(ModelEvent::TextDelta("[{\"op\":\"ad".into())),
+                        Ok(ModelEvent::Stop(StopReason::MaxTokens)),
+                    ]
+                    .into_iter(),
+                ))
+            }
+        }
+        let lanes = LaneExecutorRegistry::new(Arc::new(CutOff));
+        let reply = LaneSampler::new(Arc::new(Mutex::new(Some(lanes))), "m")
+            .create_message(&ask(0.2))
+            .unwrap();
+        assert_eq!(reply["stopReason"], "maxTokens");
+        assert_eq!(reply["content"]["text"], "[{\"op\":\"ad");
     }
 }

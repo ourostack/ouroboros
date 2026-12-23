@@ -167,9 +167,6 @@
   "engine/crates/ouro-daemon/src/nerves/surface_usage.rs": {
     "MAX_OPEN_FAILURES": 1
   },
-  "engine/crates/ouro-daemon/src/sampling.rs": {
-    "MAX_SAMPLING_TOKENS": 1
-  },
   "engine/crates/ouro-daemon/src/synthetic.rs": {
     "ECHO_LIMIT": 1
   },
