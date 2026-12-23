@@ -1,0 +1,1 @@
+- An agent's file tools, attachments and bundle sync no longer open its own running database (`state/ouro.db`, `-wal`, `-shm`), under any name or link. Doing so dropped the daemon's locks on it, and the next program to open the database could then crash the daemon or lose what it wrote. A search skips these files, and a tool pointed at one says to use `arc_query`.

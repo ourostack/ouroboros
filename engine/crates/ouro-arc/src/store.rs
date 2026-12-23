@@ -12,6 +12,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, param
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -639,6 +640,9 @@ impl ArcStore {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| io_err(parent, e))?;
         }
+        LIVE.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(path.to_path_buf());
         let mut wait = OpenWait::new(budget);
         let mut conn = wait
             .retry(|_| Connection::open(path).map_err(ArcError::from))
@@ -811,6 +815,36 @@ impl ArcStore {
                 .transpose()
         })
     }
+}
+
+/// The databases this process has opened, which it keeps open or opens again until it ends.
+static LIVE: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+/// `path`, or an error when it is, under any name or link, one of this process's own databases or
+/// its `-wal` or `-shm`. Closing any handle to one drops the locks SQLite holds on it (POSIX), and
+/// then another process truncates the `-shm` this one has mapped, or deletes its `-wal`
+/// (sqlite.org/howtocorrupt.html, section 2.2). Ask before opening a path that an agent, or what is
+/// in a folder, chose.
+pub fn not_live_db(path: &Path) -> std::io::Result<&Path> {
+    #[cfg(unix)]
+    if let Ok(file) = std::fs::metadata(path) {
+        use std::os::unix::fs::MetadataExt;
+        let live = LIVE.lock().unwrap_or_else(PoisonError::into_inner);
+        let same = |live: PathBuf| {
+            std::fs::metadata(live).is_ok_and(|l| (l.dev(), l.ino()) == (file.dev(), file.ino()))
+        };
+        if live.iter().any(|db| {
+            ["", "-wal", "-shm"]
+                .iter()
+                .any(|suffix| same(crate::query::sidecar_path(db, suffix)))
+        }) {
+            return Err(std::io::Error::other(format!(
+                "`{}` is this agent's own running database, which only SQLite can open safely. Fix: query it with `arc_query`.",
+                path.display()
+            )));
+        }
+    }
+    Ok(path)
 }
 
 pub fn bundle_db_path(bundle_dir: &Path) -> PathBuf {

@@ -553,6 +553,18 @@ fn prepare_outbound_works_without_a_host() {
     assert!(Path::new(m.attachment_ref().path.as_deref().unwrap()).is_file());
 }
 
+#[cfg(unix)]
+#[test]
+fn the_running_database_is_never_attached() {
+    let dir = tempfile::tempdir().unwrap();
+    let _store = ouro_arc::ArcStore::open_bundle(dir.path()).unwrap();
+    let link = dir.path().join("notes.txt");
+    std::fs::hard_link(dir.path().join("state/ouro.db-shm"), &link).unwrap();
+    let policy = ouro_sense_host::media::MediaPolicy::new(&dir.path().join("staging"));
+    let refused = prepare_outbound(&policy, &file(&link.to_string_lossy())).unwrap_err();
+    assert!(refused.to_string().contains("`arc_query`"), "{refused}");
+}
+
 #[test]
 fn sniffing_knows_the_formats_senses_send() {
     let ftyp = |brand: &[u8]| [b"\0\0\0\x18ftyp".as_slice(), brand, b"\0\0\0\0"].concat();
