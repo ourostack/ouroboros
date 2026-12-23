@@ -756,15 +756,16 @@ pub fn recent_turn_failures(db: &Path, now_ms: u64, redactor: &SecretRedactor) -
     json!({"count": failed.count, "window_ms": window_ms, "latest": latest})
 }
 
-/// The latest turns whose latest attempt failed since `cutoff_ms`, each row carrying how many
-/// there are in all.
+/// The latest turns whose latest attempt failed since `cutoff_ms` and that nothing answered, each
+/// row carrying how many there are in all.
 fn failed_turns_sql(cutoff_ms: u64) -> String {
+    let answered = ouro_arc::answered_sql("inbound_key");
     format!(
         "SELECT inbound_key, status, attempts, last_started_ms, last_error, \
            COUNT(*) OVER () AS total \
          FROM turn_attempts \
          WHERE last_error IS NOT NULL AND last_error <> '{STOPPED_ON_REQUEST}' \
-           AND last_started_ms >= {cutoff_ms} \
+           AND last_started_ms >= {cutoff_ms} AND NOT {answered} \
          ORDER BY last_started_ms DESC, inbound_key ASC LIMIT {MAX_NAMED_FAILED_TURNS}"
     )
 }
@@ -890,7 +891,7 @@ pub fn runtime_diagnostics(
             "find out why that step hung (the session's history ends with it) and fix that; the agent was told where the turn had got to, so it can finish what still matters. The daemon needs nothing".into()
         } else {
             format!(
-                "fix what the error names (for a model the provider does not offer, `ouro-v2 doctor --bundle {root}` lists the ones it does and `ouro use` picks one), then run {restart}. The messages stay owed: a daemon on a new build answers them on its own, and the next turn in that chat answers them with its own message; don't ask the person to send them again"
+                "fix what the error names (for a model the provider does not offer, `ouro-v2 doctor --bundle {root}` lists the ones it does and `ouro use` picks one). The daemon needs no restart: it reads the change at its next turn. A chat's message stays owed, and the next turn in that chat answers it with its own; don't ask the person to send it again"
             )
         };
         out.push(Diagnostic::new(
@@ -1779,6 +1780,19 @@ mod tests {
             )
             .unwrap();
         }
+        // Two that failed and were answered all the same: by a recovery turn, and by a reply of
+        // their own that landed.
+        for key in ["a2a:a2a:recovered", "a2a:a2a:landed"] {
+            sense_turn(&arc, key, NOW - 30 * MIN);
+            arc.begin_turn(key, 3, NOW - 30 * MIN).unwrap();
+            arc.note_turn_error(key, TURN_ERROR).unwrap();
+            arc.complete_turn(key).unwrap();
+        }
+        arc.settle_owed("a2a:a2a:recovered", NOW - 20 * MIN)
+            .unwrap();
+        send(&arc, "out:a2a:a2a:landed:1", true, NOW - 20 * MIN);
+        arc.record_receipt("out:a2a:a2a:landed:1", &json!({"id": "m"}), NOW - 19 * MIN)
+            .unwrap();
         sense_turn(&arc, "imessage:imessage:done", NOW - 120 * MIN);
         arc.begin_turn("imessage:imessage:done", 3, NOW - 120 * MIN)
             .unwrap();
@@ -1976,7 +1990,8 @@ mod tests {
             )
         );
         assert!(
-            diagnostics[1].repair.contains("ouro-v2 doctor --bundle"),
+            diagnostics[1].repair.contains("ouro-v2 doctor --bundle")
+                && !diagnostics[1].repair.contains("ouro-v2 restart"),
             "{}",
             diagnostics[1].repair
         );

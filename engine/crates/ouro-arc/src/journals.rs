@@ -130,19 +130,16 @@ pub struct RecentTurn {
     pub limit_ms: u64,
 }
 
-const RECENT_TURNS_SQL: &str = "\
+fn recent_turns_sql() -> String {
+    let answered = crate::owed::answered_sql("i.idempotency_key");
+    format!(
+        "\
 SELECT i.idempotency_key,
        coalesce(i.transport || ':' || json_extract(i.payload, '$.params.conversation_id'),
                 json_extract(i.payload, '$.session'), ''),
        t.last_started_ms,
        CASE
-         WHEN (t.status = 'completed' AND t.last_error IS NULL)
-           OR EXISTS (SELECT 1 FROM control_flags f
-                      WHERE f.name = 'owed-settled:' || i.idempotency_key AND f.value = 1)
-           OR EXISTS (SELECT 1 FROM side_effect_journal j
-                      WHERE j.idempotency_key > 'out:' || i.idempotency_key || ':'
-                      AND j.idempotency_key < 'out:' || i.idempotency_key || ';'
-                      AND j.receipt IS NOT NULL) THEN 'done'
+         WHEN (t.status = 'completed' AND t.last_error IS NULL) OR {answered} THEN 'done'
          WHEN t.status = 'running' THEN 'running'
          WHEN t.status = 'pending' AND t.attempts = 0 THEN 'queued'
          ELSE 'open'
@@ -151,7 +148,9 @@ SELECT i.idempotency_key,
                  'session_history:' || json_extract(i.payload, '$.session')), 0)
 FROM inbound_journal i JOIN turn_attempts t ON t.inbound_key = i.idempotency_key
 WHERE i.received_at_ms >= ?1
-ORDER BY i.seq DESC LIMIT ?2";
+ORDER BY i.seq DESC LIMIT ?2"
+    )
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SideEffectStatus {
@@ -437,7 +436,7 @@ impl ArcStore {
     pub fn recent_turns(&self, since_ms: u64, limit: u32) -> Result<Vec<RecentTurn>> {
         let since = to_i64(since_ms, "since_ms")?;
         self.transaction(|tx| {
-            let mut stmt = tx.conn().prepare(RECENT_TURNS_SQL)?;
+            let mut stmt = tx.conn().prepare(&recent_turns_sql())?;
             let rows = stmt.query_map(params![since, limit], |r| {
                 Ok(RecentTurn {
                     key: r.get(0)?,
