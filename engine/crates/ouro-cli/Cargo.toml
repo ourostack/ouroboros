@@ -32,6 +32,9 @@ tempfile.workspace = true
 [dev-dependencies]
 tiny_http = "0.12"
 
+[target.'cfg(windows)'.dev-dependencies]
+windows-spawn = "0.1.0"
+
 [lints]
 workspace = true
 

@@ -144,7 +144,9 @@ pub fn run(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let (mut child, foreground) = Foreground::start(&mut launch)?;
+    let (mut child, foreground) = Foreground::start(&mut launch, cancel)?;
+    #[cfg(windows)]
+    let mut foreground = foreground;
     let out = child
         .stdout
         .take()
@@ -176,6 +178,8 @@ pub fn run(
     };
     // The tool call is over: nothing it started may keep running.
     foreground.stop();
+    #[cfg(windows)]
+    foreground.finish()?;
     let join = |h: Option<JoinHandle<Vec<u8>>>| h.and_then(|h| h.join().ok()).unwrap_or_default();
     let (out_bytes, err_bytes) = (join(out), join(err));
     let out_full = String::from_utf8_lossy(&out_bytes).into_owned();

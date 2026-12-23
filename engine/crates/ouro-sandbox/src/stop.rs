@@ -106,14 +106,22 @@ pub fn stop_left_behind(dir: &Path, gone: impl Fn(&Value) -> bool) -> usize {
 }
 
 /// A foreground command, until it is dropped.
-pub(crate) struct Foreground(Arc<Running>, Option<PathBuf>);
+pub(crate) struct Foreground(
+    Arc<Running>,
+    Option<PathBuf>,
+    #[cfg(windows)] Option<crate::winjob::Observer>,
+);
 
 impl Foreground {
-    pub(crate) fn start(launch: &mut Launch) -> Result<(Child, Self), SandboxError> {
+    pub(crate) fn start(
+        launch: &mut Launch,
+        _cancel: &ouro_core::CancelToken,
+    ) -> Result<(Child, Self), SandboxError> {
         let mut running = running();
         #[cfg(windows)]
-        let (child, job) = crate::windows::spawn_foreground(&launch.command)
-            .map_err(|e| SandboxError::Spawn(e.to_string()))?;
+        let (child, job, observer) =
+            crate::windows::spawn_foreground(&launch.command, _cancel.foreground_scope())
+                .map_err(|e| SandboxError::Spawn(e.to_string()))?;
         #[cfg(not(windows))]
         let child = crate::exec::start(&mut launch.command)
             .map_err(|e| SandboxError::Spawn(e.to_string()))?;
@@ -126,12 +134,30 @@ impl Foreground {
         running.push(Arc::clone(&command));
         drop(running);
         let path = note(command.pid, command.container.as_ref());
-        Ok((child, Self(command, path)))
+        Ok((
+            child,
+            Self(
+                command,
+                path,
+                #[cfg(windows)]
+                observer,
+            ),
+        ))
     }
 
     /// Close the job before joining the readers: a descendant may still hold a pipe open.
     pub(crate) fn stop(&self) {
         self.0.stop();
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn finish(&mut self) -> Result<(), SandboxError> {
+        if let Some(observer) = &mut self.2 {
+            observer
+                .finish()
+                .map_err(|e| SandboxError::Spawn(format!("confirming foreground exit: {e}")))?;
+        }
+        Ok(())
     }
 }
 

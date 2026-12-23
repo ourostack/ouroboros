@@ -1773,6 +1773,14 @@ impl Host {
 
     /// Returns whether the turn was settled (completed), which the messages it took in follow.
     fn process(&self, job: &Job, ck: &str) -> bool {
+        #[cfg(windows)]
+        if !self
+            .inner
+            .runner
+            .wait_for_foreground(&session_of(ck, &job.params))
+        {
+            return false;
+        }
         let max = self.inner.config.max_turn_attempts;
         // Whatever took the turn up (a fresh message, a reconnect or a replay), it no longer
         // waits; a failed attempt books the next replay.

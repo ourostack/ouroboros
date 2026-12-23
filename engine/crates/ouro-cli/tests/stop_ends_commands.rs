@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-fn wait_for<T>(what: &str, look: impl Fn() -> Option<T>) -> T {
+fn wait_for<T>(what: &str, mut look: impl FnMut() -> Option<T>) -> T {
     let give_up = Instant::now() + Duration::from_secs(60);
     loop {
         if let Some(found) = look() {
@@ -159,10 +159,13 @@ fn killing_a_daemon_ends_its_foreground_shell_and_child_before_resume() {
         $leaf = Get-Process -Id {leaf}; \
         $shell = Get-Process -Id (Get-CimInstance Win32_Process -Filter 'ProcessId={leaf}').ParentProcessId; \
         if ($shell.ProcessName -ne 'cmd') {{ throw 'expected cmd' }}; \
-        $null = $leaf.Handle, $shell.Handle; \
+        $leafHandle = $leaf.Handle; $shellHandle = $shell.Handle; \
         Set-Content watching ready; \
         try {{ \
         if (-not $shell.WaitForExit(60000) -or -not $leaf.WaitForExit(60000)) {{ throw 'fixture still running' }}; \
+        $end = [DateTime]::UtcNow.AddSeconds(90); \
+        while (-not (Test-Path replayed) -and [DateTime]::UtcNow -lt $end) {{ Start-Sleep -Milliseconds 20 }}; \
+        if (-not (Test-Path replayed) -or $leaf.Handle -ne $leafHandle -or $shell.Handle -ne $shellHandle) {{ throw 'handles did not survive replay' }}; \
         $s = ([DateTimeOffset]$shell.ExitTime).ToUnixTimeMilliseconds(); \
         $c = ([DateTimeOffset]$leaf.ExitTime).ToUnixTimeMilliseconds(); \
         Set-Content -Encoding ascii result (ConvertTo-Json -Compress -InputObject @($s, $c)) \
@@ -175,6 +178,15 @@ fn killing_a_daemon_ends_its_foreground_shell_and_child_before_resume() {
     wait_for("the background job holds both handles", || {
         root.join("watching").exists().then_some(())
     });
+    let jobs = root.join("state/foreground-jobs");
+    let pending: Vec<_> = std::fs::read_dir(&jobs)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(pending.len(), 1, "only the foreground command is watched");
+    let record = std::fs::read_to_string(&pending[0]).unwrap();
+    let record: serde_json::Value = serde_json::from_str(&record).unwrap();
+    assert_eq!(record["session"], "desk");
     daemon.0.kill().unwrap();
     daemon.0.wait().unwrap();
     let (_next, _) = start(&root);
@@ -184,6 +196,11 @@ fn killing_a_daemon_ends_its_foreground_shell_and_child_before_resume() {
     });
     // Let a surviving command finish, so even a failing run waits for both processes.
     std::fs::write(root.join("release"), "now").unwrap();
+    wait_for("attempt 2 completes while both handles remain open", || {
+        let turn = store.turn_attempt("k").unwrap().unwrap();
+        (turn.status == TurnStatus::Completed && turn.attempts == 2).then_some(())
+    });
+    std::fs::write(root.join("replayed"), "now").unwrap();
     assert!(asked.join().unwrap().is_err());
     let [shell, child]: [u64; 2] = wait_for("the background job sees both exits", || {
         let text = std::fs::read_to_string(root.join("result")).ok()?;
@@ -202,8 +219,113 @@ fn killing_a_daemon_ends_its_foreground_shell_and_child_before_resume() {
         "attempt 2 started at {resumed}, shell exited at {shell}, child exited at {child}, original marker written: {finished}"
     );
     assert!(shell < resumed && child < resumed && !finished);
-    wait_for("the new daemon finishes the interrupted turn", || {
-        let turn = store.turn_attempt("k").unwrap().unwrap();
-        (turn.status == TurnStatus::Completed && turn.attempts == 2).then_some(())
+    assert!(!pending[0].exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn recovery_waits_for_actual_job_exit_even_after_the_original_owner_is_gone() {
+    delayed_recovery(false);
+}
+
+#[cfg(windows)]
+#[test]
+fn losing_the_observer_keeps_a_command_in_doubt_across_restarts() {
+    delayed_recovery(true);
+}
+
+#[cfg(windows)]
+fn delayed_recovery(lose_observer: bool) {
+    use ouro_arc::{ArcStore, InboundEvent, TurnStatus};
+    use ouro_daemon::{Daemon as Runtime, SyntheticModel, TurnRequest};
+    use std::io::Write;
+    use windows_spawn::{Job, SpawnOptions};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let store = ArcStore::open_bundle(&root).unwrap();
+    let gates = root.join("state/foreground-jobs");
+    std::fs::create_dir_all(&gates).unwrap();
+    let path = gates.join("held.job");
+    let mut file = std::fs::File::create_new(&path).unwrap();
+    writeln!(file, "{}", json!({"session":"desk","boot":null})).unwrap();
+
+    // Keep one last handle until recovery has actually tried to claim the turn.
+    let outer = Job::create().unwrap();
+    let inner = Job::create().unwrap();
+    inner.set_kill_on_close(true).unwrap();
+    let mut shell = windows_spawn::Command::new("cmd");
+    let mut child = shell.current_dir(&root).args(["/C",
+        "powershell -NoProfile -NonInteractive -Command Set-Content running yes; Start-Sleep -Seconds 60; Set-Content late yes"
+    ]).spawn_with(SpawnOptions::new().job(&outer).job(&inner)).unwrap();
+    let mut observer = windows_spawn::Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+        .arg("--observe-foreground-exit")
+        .arg_handle(&outer)
+        .unwrap()
+        .stdout(file)
+        .spawn()
+        .unwrap();
+    wait_for("the command is in flight", || {
+        root.join("running").exists().then_some(())
     });
+
+    let mut req = TurnRequest::new("desk", "synthetic");
+    req.inbound_key = Some("held".into());
+    let mut payload = json!(req);
+    payload["owner"] = json!({"boot":"previous","owner_pid":std::process::id()});
+    store
+        .record_inbound(
+            &InboundEvent {
+                transport: "cli",
+                idempotency_key: "held",
+                payload: &payload,
+            },
+            1,
+        )
+        .unwrap();
+    store.begin_turn("held", 3, 1).unwrap();
+    let daemon = Runtime::open(&root).unwrap();
+    let attempt = || store.turn_attempt("held").unwrap().unwrap();
+    assert!(daemon.interrupted_turns().unwrap().is_empty());
+    assert_eq!(attempt().attempts, 1);
+    assert!(child.try_wait().unwrap().is_none());
+    assert!(observer.try_wait().unwrap().is_none());
+    assert_eq!(
+        daemon
+            .run_turn(&TurnRequest::new("other", "unrelated"), &SyntheticModel)
+            .unwrap()
+            .status,
+        "completed"
+    );
+    assert_eq!(attempt().status, TurnStatus::Running);
+    if lose_observer {
+        observer.kill().unwrap();
+        observer.wait().unwrap();
+        drop(inner);
+        wait_for("the fixture command exits", || child.try_wait().unwrap());
+        // The test has seen exit. Neither daemon has: an absent pid is not proof.
+        for runtime in [daemon, Runtime::open(&root).unwrap()] {
+            assert!(runtime.interrupted_turns().unwrap().is_empty());
+            assert_eq!(
+                runtime.status().unwrap()["waiting_for_foreground_exit"][0],
+                "desk"
+            );
+            assert_eq!(attempt().attempts, 1);
+        }
+        return;
+    }
+    drop(inner);
+    assert!(
+        wait_for("the real observer confirms exit", || observer
+            .try_wait()
+            .unwrap())
+        .success()
+    );
+    assert!(child.try_wait().unwrap().is_some());
+    assert!(!root.join("late").exists());
+    let recovered = daemon.interrupted_turns().unwrap();
+    assert_eq!(recovered.len(), 1);
+    daemon.run_turn(&recovered[0], &SyntheticModel).unwrap();
+    assert_eq!(attempt().attempts, 2);
+    assert_eq!(attempt().status, TurnStatus::Completed);
 }

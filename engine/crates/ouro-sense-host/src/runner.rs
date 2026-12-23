@@ -191,6 +191,13 @@ pub struct FrictionNote {
 /// still queued on the token when the runner returns is the host's to settle; a runner leaves it
 /// there.
 pub trait TurnRunner: Send + Sync {
+    /// Waits for the old Windows foreground tree before taking another attempt.
+    /// False only when the server is shutting down.
+    #[cfg(windows)]
+    fn wait_for_foreground(&self, _session: &str) -> bool {
+        true
+    }
+
     /// `on_delta` receives text as it is produced; a runner that cannot stream just returns
     /// the final text.
     fn run(&self, req: &TurnRequest, on_delta: &mut dyn FnMut(&str)) -> TurnReply;

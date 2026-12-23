@@ -786,6 +786,7 @@ dependencies = [
  "tempfile",
  "tiny_http",
  "ureq",
+ "windows-spawn",
  "zeroize",
 ]
 

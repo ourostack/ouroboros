@@ -257,6 +257,7 @@ fn cut_off(store: &ArcStore, session: &str, key: &str, attempts: u32, command: b
 /// The same for a turn that process `pid` ran. When that process started was never saved.
 fn cut_off_in(pid: u32, store: &ArcStore, session: &str, key: &str, attempts: u32, command: bool) {
     let mut payload = serde_json::to_value(TurnRequest::new(session, "note it")).unwrap();
+    payload["inbound_key"] = json!(key);
     payload["owner"] = json!({"boot": "gone", "owner_pid": pid, "owner_start": 0});
     payload["command"] = json!(command);
     let event = InboundEvent {
@@ -302,6 +303,65 @@ fn a_turn_every_restart_cut_off_is_given_up_and_told() {
     assert!(turn.last_error.unwrap().contains("3 times"));
     let status = daemon.status().unwrap();
     assert_eq!(status["recent_turn_failures"]["count"], 1, "{status}");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_waits_for_the_last_foreground_exit_before_starting_another_attempt() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let (daemon, model, store) = quiet(&root);
+    cut_off(&store, "desk", AFTER_CALL, 1, false);
+    cut_off(&store, "kitchen", IN_CALL, 1, false);
+    let gates = root.join("state/foreground-jobs");
+    std::fs::create_dir_all(&gates).unwrap();
+    let pending = |id: &str| {
+        let path = gates.join(format!("{id}.job"));
+        std::fs::write(
+            &path,
+            format!("{}\n", json!({"session":"desk","boot":null})),
+        )
+        .unwrap();
+        path
+    };
+    let first = pending("first");
+    let last = pending("last");
+    let release = |path| {
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .unwrap()
+            .write_all(b"exited\n")
+            .unwrap();
+    };
+    let resume = || {
+        for turn in daemon.interrupted_turns().unwrap() {
+            daemon.run_turn(&turn, model.as_ref()).unwrap();
+        }
+    };
+    resume();
+    let attempts = |key| store.turn_attempt(key).unwrap().unwrap().attempts;
+    assert_eq!(attempts(IN_CALL), 2, "the unrelated turn runs");
+    assert_eq!(attempts(AFTER_CALL), 1, "the command may still be running");
+    assert_eq!(
+        daemon.status().unwrap()["waiting_for_foreground_exit"][0],
+        "desk"
+    );
+    release(first);
+    resume();
+    assert_eq!(
+        attempts(AFTER_CALL),
+        1,
+        "another command still holds the turn"
+    );
+    release(last);
+    resume();
+    assert_eq!(attempts(AFTER_CALL), 2);
+    assert_eq!(
+        store.turn_attempt(AFTER_CALL).unwrap().unwrap().status,
+        TurnStatus::Completed
+    );
+    assert!(daemon.interrupted_turns().unwrap().is_empty());
 }
 
 #[test]
@@ -484,6 +544,58 @@ fn a_turn_whose_daemon_may_still_live_goes_on_once_it_is_gone() {
     let untouched = store.turn_attempt(IN_CALL).unwrap().unwrap();
     assert_eq!(untouched.status, TurnStatus::Running);
     assert!(daemon.interrupted_turns().unwrap().is_empty());
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_lost_observer_keeps_only_its_scheduled_task_in_doubt() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let (daemon, model, store) = quiet(&root);
+    for id in ["rem-1", "other"] {
+        let task: ScheduledTask = serde_json::from_value(json!({
+            "id": id, "title":"Synthetic", "prompt":"note it",
+            "schedule":"1970-01-01T00:00:01Z", "next_run_ms":1000, "last_run_ms":null,
+            "enabled":true, "one_shot":true, "status":"active",
+        }))
+        .unwrap();
+        store.create_scheduled_task(&task).unwrap();
+    }
+    cut_off(&store, "scheduled:rem-1", REMINDER, 1, false);
+    let gates = root.join("state/foreground-jobs");
+    std::fs::create_dir_all(&gates).unwrap();
+    let gate = gates.join("previous.job");
+    std::fs::write(
+        &gate,
+        format!("{}\n", json!({"session":"scheduled:rem-1","boot":null})),
+    )
+    .unwrap();
+    let scheduler =
+        BackgroundScheduler::new(Arc::clone(&daemon), model, SchedulerConfig::default());
+    assert!(daemon.interrupted_turns().unwrap().is_empty());
+    assert_eq!(scheduler.tick().tasks_ran, ["other"]);
+    std::fs::rename(&gate, gates.join("moved")).unwrap();
+    assert!(daemon.interrupted_turns().unwrap().is_empty());
+    assert!(scheduler.tick().tasks_ran.is_empty());
+    assert_eq!(store.turn_attempt(REMINDER).unwrap().unwrap().attempts, 1);
+    assert_eq!(
+        store
+            .get_scheduled_task("rem-1")
+            .unwrap()
+            .unwrap()
+            .body
+            .next_run_ms,
+        Some(1000)
+    );
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(gates.join("moved"))
+        .unwrap()
+        .write_all(b"exited\n")
+        .unwrap();
+    assert!(daemon.interrupted_turns().unwrap().is_empty());
+    assert_eq!(scheduler.tick().tasks_ran, ["rem-1"]);
+    assert_eq!(store.turn_attempt(REMINDER).unwrap().unwrap().attempts, 2);
 }
 
 /// A model whose provider is down.
