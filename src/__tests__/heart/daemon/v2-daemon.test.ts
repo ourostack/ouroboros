@@ -521,4 +521,14 @@ describe("choosing the agent when none is named", () => {
     expect(deps.promptInput).not.toHaveBeenCalled()
     expect(deps.startV2Chat).not.toHaveBeenCalled()
   })
+
+  it.each([
+    ["session list", ["session", "list", "--json"]],
+    ["whoami", ["whoami"]],
+  ])("still answers with exit 0 on a Mac with no agents: %s", async (_name, args) => {
+    const deps = { ...chatDeps(tempRoot(), []), canAskPerson: () => false }
+
+    expect(await runOuroCli(args, deps)).toContain("no agents found")
+    expect(deps.setExitCode).not.toHaveBeenCalled()
+  })
 })
