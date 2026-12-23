@@ -1,5 +1,5 @@
 {
-  "version": "0.1.0",
+  "version": "0.2.0",
   "claims": [
     {
       "id": "action.one-declaration",
@@ -56,6 +56,20 @@
       },
       "check": "test/actions.test.mts (consent classes onto annotations, the CLI's effect, and requestConfirmation only in the consequential intent).",
       "fix": "Declare the action consent \"consequential\" and run generate."
+    },
+    {
+      "id": "action.gate-source",
+      "tier": "must",
+      "appliesTo": ["cli", "mcp", "webmcp", "web-control", "app-intent"],
+      "rule": "A consequential or person-only action, the two that stop an agent, links to whoever asked for the stop in `source`: one https link to a maintainer's decision, a platform's policy or the account owner's setting.",
+      "why": "A tool the agent calls does what it is asked; a stop stands only where someone with the standing to ask for it did, and the link is how anyone checks that. A stop nobody asked for is a write that reaches others: logged with the agent's --why, and not asked first.",
+      "evidence": {
+        "basis": "hazard",
+        "source": "https://github.com/ourostack/ouroboros-website/blob/main/src/pages/blog/trust-the-agent.astro",
+        "finding": "A tool refused to archive an agent's own sessions on a rule nobody had asked for, and nothing in the declaration said where the rule came from."
+      },
+      "check": "test/actions.test.mts (a consequential or person-only action without a source fails the report, and one with a link holds).",
+      "fix": "Set source to the decision, issue or policy that asked for the stop, or declare the action consent \"write\" with reaches: \"others\" and run generate."
     },
     {
       "id": "action.agent-description",

@@ -480,9 +480,9 @@ fn a_context_overflow_drops_the_oldest_messages_once_and_sends_the_step_again() 
     assert_completed(&report);
     assert_eq!(report.text, "Back on batch 7.");
     assert_eq!(report.overflow_retries, 1);
-    assert_eq!(report.trimmed_messages, 4);
+    assert_eq!(report.trimmed_messages, 3);
     assert_eq!(report.to_json()["overflow_retries"], 1);
-    assert_eq!(report.to_json()["trimmed_messages"], 4);
+    assert_eq!(report.to_json()["trimmed_messages"], 3);
 
     let calls = model.requests(Call::Loop);
     assert_eq!(calls.len(), 2, "one rejected step, one retry");
@@ -491,25 +491,25 @@ fn a_context_overflow_drops_the_oldest_messages_once_and_sends_the_step_again() 
     assert_eq!(rejected.system, retried.system);
     assert_eq!(rejected.tools, retried.tools);
 
-    // Measured as twice the window, the earlier turns go; the current user turn stays exactly
+    // Measured as twice the window, the oldest three of five go; the current user turn stays exactly
     // as first sent, its evidence included, and nothing summarizes what went.
     assert_eq!(
         unmarked(&retried.messages),
-        unmarked(&rejected.messages[4..])
+        unmarked(&rejected.messages[3..])
     );
-    assert!(turn_context_of(&retried.messages[0]).is_some());
+    assert!(turn_context_of(&retried.messages[1]).is_some());
     assert!(summary_text(&retried.messages).is_none());
 
     let saved = saved_history(&root, "ledger");
-    assert_eq!(saved.len(), 2);
-    assert_eq!(spoken(&saved[0]), "Where were we?");
-    assert_eq!(saved[1].text(), "Back on batch 7.");
+    assert_eq!(saved.len(), 3);
+    assert_eq!(spoken(&saved[1]), "Where were we?");
+    assert_eq!(saved[2].text(), "Back on batch 7.");
     assert!(summary_text(&saved).is_none());
 
     let retries = events(&d, "context_overflow_retry");
     assert_eq!(retries.len(), 1);
     assert_eq!(attr(&retries[0], "session_id"), "ledger");
-    assert_eq!(attr(&retries[0], "messages_dropped"), 4);
+    assert_eq!(attr(&retries[0], "messages_dropped"), 3);
     assert!(
         attr(&retries[0], "error")
             .as_str()
@@ -517,7 +517,7 @@ fn a_context_overflow_drops_the_oldest_messages_once_and_sends_the_step_again() 
     );
     let usage_events = events(&d, "turn_usage");
     assert_eq!(attr(&usage_events[0], "overflow_retries"), 1);
-    assert_eq!(attr(&usage_events[0], "trimmed_messages"), 4);
+    assert_eq!(attr(&usage_events[0], "trimmed_messages"), 3);
 }
 
 #[test]
@@ -543,7 +543,7 @@ fn an_overflow_the_stream_reports_before_any_output_is_retried_the_same_way() {
     assert_eq!(report.overflow_retries, 1);
     let calls = model.requests(Call::Loop);
     assert_eq!(calls.len(), 2);
-    assert_eq!(calls[1].messages.len(), 1);
+    assert_eq!(calls[1].messages.len(), 2);
 }
 
 #[test]
@@ -614,18 +614,18 @@ fn context_trim_oldest_to_max_tokens_less_margin_before_the_turn_never_summarize
     let dropped = report.trimmed_messages;
     assert!(dropped > 0 && dropped < earlier.len(), "{report:?}");
     let sent = &model.requests(Call::Loop)[0].messages;
-    // The newest messages go out word for word, starting at a person's message.
+    // The newest messages go out word for word.
     assert_eq!(
         unmarked(&sent[..earlier.len() - dropped]),
         unmarked(&earlier[dropped..])
     );
-    assert_eq!(sent[0].role, ouro_core::Role::User);
     assert_eq!(spoken(sent.last().unwrap()), "Where were we?");
     assert!(summary_text(sent).is_none(), "nothing is summarized");
 
     let trimmed = events(&d, "context_trimmed");
     assert_eq!(trimmed.len(), 1);
     assert_eq!(attr(&trimmed[0], "target_tokens"), 16_000);
+    assert_eq!(attr(&trimmed[0], "messages_before"), earlier.len());
     assert_eq!(attr(&trimmed[0], "messages_dropped"), dropped);
     assert!(attr(&trimmed[0], "measured_tokens").as_u64().unwrap() > 16_000);
     assert_eq!(
@@ -928,9 +928,9 @@ fn a_mid_turn_trim_before_approval_suspend_resumes_and_expires_cleanly() {
         ])
     };
 
-    // Part A: A mid-turn overflow trim drops the 4 earlier messages BEFORE the model emits
+    // Part A: A mid-turn overflow trim drops 3 of the 4 earlier messages BEFORE the model emits
     // [read_ledger, send_money], so the raw index is 5 while the saved history places the
-    // assistant message at index 1. Normal resume MUST succeed cleanly.
+    // assistant message at index 2. Normal resume MUST succeed cleanly.
     {
         let dir = tempfile::tempdir().unwrap();
         let root = bundle(dir.path(), json!({}));
@@ -953,17 +953,17 @@ fn a_mid_turn_trim_before_approval_suspend_resumes_and_expires_cleanly() {
             )
             .unwrap();
         assert_eq!(report.status, "awaiting_approval");
-        assert_eq!(report.trimmed_messages, 4);
+        assert_eq!(report.trimmed_messages, 3);
         assert_eq!(report.overflow_retries, 1);
 
         let saved = saved_history(&root, "ledger");
         assert_eq!(
             saved.len(),
-            2,
-            "trimmed history must hold [User, Assistant]"
+            3,
+            "trimmed history must hold [Assistant, User, Assistant]"
         );
-        assert_eq!(saved[1].role, Role::Assistant);
-        let step_id = saved[1]
+        assert_eq!(saved[2].role, Role::Assistant);
+        let step_id = saved[2]
             .id
             .clone()
             .expect("trimmed assistant tail must preserve its durable step id");
@@ -990,7 +990,7 @@ fn a_mid_turn_trim_before_approval_suspend_resumes_and_expires_cleanly() {
         assert_eq!(pay_runs.load(Ordering::SeqCst), 1);
 
         let after = saved_history(&root, "ledger");
-        assert_eq!(after.len(), 4, "{after:?}");
+        assert_eq!(after.len(), 5, "{after:?}");
         assert_eq!(
             after
                 .iter()
@@ -1002,7 +1002,7 @@ fn a_mid_turn_trim_before_approval_suspend_resumes_and_expires_cleanly() {
     }
 
     // Part B: Same mid-turn trim + approval suspend, then checkpoint expires before
-    // resume -> expiry recovery finds the assistant message at trimmed index 1 and preserves
+    // resume -> expiry recovery finds the assistant message at trimmed index 2 and preserves
     // read_ledger's completed output + send_money's expired marker WITHOUT duplicating the
     // assistant message!
     {
@@ -1029,8 +1029,8 @@ fn a_mid_turn_trim_before_approval_suspend_resumes_and_expires_cleanly() {
         assert_eq!(report.status, "awaiting_approval");
 
         let saved_before = saved_history(&root, "ledger");
-        assert_eq!(saved_before.len(), 2);
-        let step_id = saved_before[1].id.clone().unwrap();
+        assert_eq!(saved_before.len(), 3);
+        let step_id = saved_before[2].id.clone().unwrap();
 
         let arc = ArcStore::open_bundle(&root).unwrap();
         let cp = arc.list_session_approvals("ledger").unwrap().remove(0);
@@ -1057,14 +1057,14 @@ fn a_mid_turn_trim_before_approval_suspend_resumes_and_expires_cleanly() {
         let saved_after = saved_history(&root, "ledger");
         assert_eq!(
             saved_after.len(),
-            3,
-            "expired recovery must attach results after trimmed index 1 without duplicating assistant message: {saved_after:?}"
+            4,
+            "expired recovery must attach results after trimmed index 2 without duplicating assistant message: {saved_after:?}"
         );
-        assert_eq!(saved_after[1].id.as_deref(), Some(step_id.as_str()));
-        assert_eq!(saved_after[2].role, Role::User);
-        assert_eq!(saved_after[2].content.len(), 2);
+        assert_eq!(saved_after[2].id.as_deref(), Some(step_id.as_str()));
+        assert_eq!(saved_after[3].role, Role::User);
+        assert_eq!(saved_after[3].content.len(), 2);
         assert!(matches!(
-            &saved_after[2].content[0],
+            &saved_after[3].content[0],
             ContentBlock::ToolResult {
                 tool_use_id,
                 content,
@@ -1073,7 +1073,7 @@ fn a_mid_turn_trim_before_approval_suspend_resumes_and_expires_cleanly() {
             } if tool_use_id == "call-read" && content == "ledger-balance-42"
         ));
         assert!(matches!(
-            &saved_after[2].content[1],
+            &saved_after[3].content[1],
             ContentBlock::ToolResult {
                 tool_use_id,
                 content,
@@ -1165,8 +1165,15 @@ fn a_refused_stored_item_is_named_removed_by_the_recovery_turn_and_the_next_turn
     stored.extend([
         Message::user_text("Batch 7?"),
         Message::assistant_text(" "),
-        Message::user_text("Here is the POISON block."),
-        Message::assistant_text("Noted."),
+        Message::assistant(vec![
+            ContentBlock::Thinking {
+                provider: "anthropic".into(),
+                thinking: "left out of later turns' requests".into(),
+                signature: Some("sig".into()),
+            },
+            ContentBlock::text("Here is the POISON block."),
+        ]),
+        Message::user_text("Noted."),
     ]);
     let poison = stored.len() - 2;
     seed_history(&root, "ledger", &stored);

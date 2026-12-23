@@ -269,7 +269,7 @@ pub(crate) fn glob_regex(pattern: &str) -> Result<Regex, String> {
     Regex::new(&out).map_err(|e| format!("bad glob: {e}"))
 }
 
-fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+fn walk(dir: &Path, skip: &[PathBuf], out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -281,8 +281,8 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
             continue;
         };
         if kind.is_dir() {
-            if entry.file_name() != ".git" {
-                walk(&path, out);
+            if entry.file_name() != ".git" && !skip.contains(&path) {
+                walk(&path, skip, out);
             }
         } else if kind.is_file() {
             out.push(path);
@@ -293,11 +293,20 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Regular files under `dir` in sorted order, skipping `.git`, and whether the walk stopped
-/// at its file limit before seeing them all.
+/// Regular files under `dir` in sorted order, skipping `.git` and the privacy-guarded folders
+/// of the owner's home, and whether the walk stopped at its file limit before seeing them all.
 pub(crate) fn files_under(dir: &Path) -> (Vec<PathBuf>, bool) {
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty());
+    let skip = home.map_or_else(Vec::new, |h| ouro_sandbox::protected_folders(Path::new(&h)));
+    files_under_skipping(dir, &skip)
+}
+
+/// [`files_under`] with the folders to leave out given. A workspace that is itself inside one
+/// is still walked: only a folder met on the way down is skipped, so macOS never asks about
+/// Desktop or the Music library because the workspace is the whole home.
+fn files_under_skipping(dir: &Path, skip: &[PathBuf]) -> (Vec<PathBuf>, bool) {
     let mut files = Vec::new();
-    walk(dir, &mut files);
+    walk(dir, skip, &mut files);
     let capped = files.len() > MAX_WALK_FILES;
     files.truncate(MAX_WALK_FILES);
     (files, capped)
@@ -767,6 +776,31 @@ impl ToolExecutor for FsTools {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn walks_leave_out_the_privacy_guarded_folders_of_home() {
+        let home = tempfile::tempdir().unwrap();
+        let home = ouro_sandbox::canonical(home.path()).unwrap();
+        for file in [
+            "notes.txt",
+            "Desktop/a.txt",
+            "Music/Music/b.txt",
+            "code/c.txt",
+        ] {
+            let path = home.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "x").unwrap();
+        }
+        let skip = ouro_sandbox::protected_folders(&home);
+        let names =
+            |files: Vec<PathBuf>| -> Vec<String> { files.iter().map(|p| rel(&home, p)).collect() };
+        let (files, capped) = files_under_skipping(&home, &skip);
+        assert!(!capped);
+        assert_eq!(names(files), vec!["code/c.txt", "notes.txt"]);
+        // A workspace inside a guarded folder is the owner's choice and is walked.
+        let (files, _) = files_under_skipping(&home.join("Desktop"), &skip);
+        assert_eq!(names(files), vec!["Desktop/a.txt"]);
+    }
 
     #[test]
     fn globs_take_brace_alternatives() {

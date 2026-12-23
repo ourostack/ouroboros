@@ -169,9 +169,12 @@ impl ChatHistory {
 }
 
 /// Where `message` is in `history`: at `near` when it is there, or else the same message
-/// nearest `near`. A removal mark doesn't count.
+/// nearest `near`. A removal mark doesn't count, nor does thinking, which requests leave out.
 pub fn locate(history: &[Message], message: &Message, near: usize) -> Option<usize> {
-    let same = |m: &Message| m.role == message.role && m.content == message.content;
+    let said = |m: &Message| -> Vec<ContentBlock> {
+        (m.content.iter().filter(|b| !b.is_thinking()).cloned()).collect()
+    };
+    let same = |m: &Message| m.role == message.role && said(m) == said(message);
     if history.get(near).is_some_and(same) {
         return Some(near);
     }

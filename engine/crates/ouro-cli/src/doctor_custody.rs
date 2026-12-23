@@ -2,7 +2,7 @@
 //! credential has a copy in the agent's vault, and whether v2 can read that copy.
 //!
 //! A finding claims only what was checked:
-//! - **readable**: the vault v2 reads holds a copy. No finding.
+//! - **readable**: v2 read a copy from the agent's vault.
 //! - **backup only** (`custody_provider_backup_only`): v2 reads no vault yet, and the agent's
 //!   vault holds the provider's item. That proves the backup, not a copy on this machine.
 //! - **absent** (`custody_provider_not_backed_up`): the vault was asked and holds no copy.
@@ -11,7 +11,7 @@
 //! - **unknown** (`custody_provider_backup_unknown`): the vault couldn't be asked, or its answer
 //!   couldn't be read; the finding says which, never what was printed.
 //!
-//! While v2 reads no vault itself, the vault is asked with the installed
+//! For a provider v2 cannot read, the vault is asked with the installed
 //! `~/.ouro-cli/bin/ouro vault item status`, which says whether an item is there and never prints
 //! a value. It is asked only for the bundle `ouro` knows by its folder, `~/AgentBundles/<name>.ouro`,
 //! and only that bundle's findings name `ouro` commands. None of this can bring a lost credential
@@ -35,7 +35,7 @@ const UNKNOWN: &str = "custody_provider_backup_unknown";
 // 30 s: drain worker 12-22, a vault sign-in and sync answers in seconds, and a remote `--probe` has 90 s for this and its live model calls; guess, not measured
 const VAULT_ASK_LIMIT: Duration = Duration::from_secs(30);
 
-pub(crate) fn findings(daemon: &Daemon) -> Vec<Diagnostic> {
+pub(crate) fn probe(daemon: &Daemon) -> (Vec<Diagnostic>, Vec<String>) {
     let bundle = daemon.bundle();
     let home = ouro_mind::user_home_dir();
     let deadline = Instant::now() + VAULT_ASK_LIMIT;
@@ -44,7 +44,7 @@ pub(crate) fn findings(daemon: &Daemon) -> Vec<Diagnostic> {
         Some(home) => trusted_ouro(home, bundle.root()),
         None => Err("there is no home folder to find `~/.ouro-cli/bin/ouro` in".into()),
     };
-    check(bundle, daemon.credentials(), known, |agent, provider| {
+    check_with_readable(bundle, daemon.credentials(), known, |agent, provider| {
         let ouro = ouro.as_ref().map_err(|why| Unasked {
             why: why.clone(),
             fix: "check `~/.ouro-cli/bin/ouro`: doctor runs only that `ouro`, and only when it resolves to a file outside every agent bundle. Then run `ouro-v2 doctor --probe` again".into(),
@@ -129,16 +129,25 @@ fn trusted_ouro(home: &Path, bundle: &Path) -> Result<PathBuf, String> {
     Ok(real)
 }
 
-/// The findings for `bundle`'s lane providers. `known` is the name `ouro` knows this very bundle
-/// by, or why it knows none; only then do findings name `ouro` commands. `ask` says whether the
-/// agent's vault holds a provider's item; it runs only when v2 reads no vault itself, agent.json
-/// names one, and `ouro` knows this bundle.
+#[cfg(test)]
 fn check(
     bundle: &Bundle,
     creds: &CredentialManager,
     known: Result<String, String>,
-    mut ask: impl FnMut(&str, &str) -> Result<bool, Unasked>,
+    ask: impl FnMut(&str, &str) -> Result<bool, Unasked>,
 ) -> Vec<Diagnostic> {
+    check_with_readable(bundle, creds, known, ask).0
+}
+
+/// Findings and confirmed reads for the bundle's lane providers. Only `known` bundles may
+/// use `ask` to check a backup v2 cannot read.
+fn check_with_readable(
+    bundle: &Bundle,
+    creds: &CredentialManager,
+    known: Result<String, String>,
+    mut ask: impl FnMut(&str, &str) -> Result<bool, Unasked>,
+) -> (Vec<Diagnostic>, Vec<String>) {
+    let mut readable = Vec::new();
     let agent = &bundle.agent;
     let providers: BTreeSet<String> = [LaneName::Outward, LaneName::Inner]
         .into_iter()
@@ -151,9 +160,8 @@ fn check(
         })
         .filter(|provider| provider != ouro_daemon::SYNTHETIC_PROVIDER)
         .collect();
-    let connected = creds.vault_connected();
     let configured = agent.vault.email.is_some();
-    providers
+    let findings = providers
         .into_iter()
         .filter_map(|p| {
             let (code, message, actor, repair) = if !plain(&p) {
@@ -165,16 +173,25 @@ fn check(
                     RepairActor::AgentRunnable,
                     "check the lanes' provider names in agent.json".to_string(),
                 )
-            } else if connected {
+            } else if creds.vault_reads_provider(&p) {
                 match creds.provider_has_vault_copy(&p) {
-                    Ok(true) => return None,
+                    Ok(true) => {
+                        readable.push(p);
+                        return None;
+                    }
                     Ok(false) => (
                         ABSENT,
                         format!("the `{p}` credential has no copy in the vault v2 reads"),
                         RepairActor::HumanRequired,
-                        format!(
-                            "the owner gives the credential to `ouro-v2 auth --bundle <bundle> --provider {p} --credential-stdin`, which stores it in that vault"
-                        ),
+                        if creds.vault_connected() {
+                            format!(
+                                "the owner gives the credential to `ouro-v2 auth --bundle <bundle> --provider {p} --credential-stdin`, which stores it in that vault"
+                            )
+                        } else if let Ok(name) = &known {
+                            format!("save `{p}` to this agent's vault on a supported host: `ouro auth --agent {name} --provider {p}`")
+                        } else {
+                            format!("save `{p}` to this agent's vault on a supported host")
+                        },
                     ),
                     Err(_) => (
                         UNKNOWN,
@@ -183,6 +200,9 @@ fn check(
                         ),
                         RepairActor::AgentRunnable,
                         match &known {
+                            Ok(name) if !creds.vault_connected() => format!(
+                                "verify the Windows vault reader is installed, then run `ouro vault unlock --agent {name}` under the Windows account running the copy and retry `ouro-v2 doctor --probe`"
+                            ),
                             Ok(name) => see_why(name, &p),
                             Err(_) => "make the vault v2 reads answer again, then run `ouro-v2 doctor --probe` again".into(),
                         },
@@ -245,7 +265,8 @@ fn check(
             };
             Some(Diagnostic::new(Severity::Error, code, message, actor, repair))
         })
-        .collect()
+        .collect();
+    (findings, readable)
 }
 
 /// Runs `ouro vault item status` for `providers/<provider>` with no shell, no stdin and its
@@ -495,6 +516,40 @@ mod tests {
         assert!(found.message.contains("agent.json names no vault"));
         assert!(!found.message.contains("no copy"));
         assert!(found.repair.contains("ouro vault create --agent loner"));
+    }
+
+    #[test]
+    fn a_read_only_provider_vault_clears_custody_without_a_local_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = vaulted(dir.path());
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = calls.clone();
+        let reader = creds().with_provider_vault(Arc::new(move || {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(Some(zeroize::Zeroizing::new("synthetic-vault-copy".into())))
+        }));
+        let status = reader.status("github-copilot", false);
+        assert_eq!(status.source, Some(ouro_daemon::CredentialSource::Vault));
+        let (findings, readable) = check_with_readable(&bundle, &reader, keeper(), not_asked);
+        assert!(findings.is_empty());
+        assert_eq!(readable, ["github-copilot"]);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(
+            reader
+                .store("github-copilot", "synthetic-local-copy")
+                .unwrap(),
+            ouro_daemon::CredentialSource::Keychain
+        );
+    }
+
+    #[test]
+    fn a_refused_provider_read_is_unknown_not_missing_or_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = vaulted(dir.path());
+        let reader = creds().with_provider_vault(Arc::new(|| Err("fixture refusal".into())));
+        let (findings, readable) = check_with_readable(&bundle, &reader, keeper(), not_asked);
+        assert_eq!(one(findings).code, UNKNOWN);
+        assert!(readable.is_empty());
     }
 
     #[test]

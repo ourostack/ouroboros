@@ -63,6 +63,57 @@ pub struct Newer {
     pub lanes: Vec<(LaneName, String)>,
 }
 
+impl Newer {
+    /// `provider/model`: what `state/models-told.json` remembers.
+    pub fn key(&self) -> String {
+        format!("{}/{}", self.provider, self.model)
+    }
+}
+
+/// Where a bundle's `state/` keeps the later releases the agent has been told of.
+pub const TOLD_FILE: &str = "models-told.json";
+
+/// The `provider/model` keys in a told file; none when it is missing or unreadable.
+pub fn read_told(path: &Path) -> std::collections::BTreeSet<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+pub fn write_told(path: &Path, told: &std::collections::BTreeSet<String>) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let text = serde_json::to_string_pretty(told).map_err(std::io::Error::other)?;
+    std::fs::write(path, text)
+}
+
+/// What a turn is told of later releases it hasn't heard of.
+pub fn notice(fresh: &[&Newer]) -> String {
+    let lines: Vec<String> = fresh
+        .iter()
+        .map(|n| {
+            let on: Vec<String> = n
+                .lanes
+                .iter()
+                .map(|(l, m)| format!("your {} lane runs {m}", l.as_str()))
+                .collect();
+            format!(
+                "{} now offers {}, a later release ({}); `ouro-v2 models --use {}` tests it on each lane and moves you onto it only if it answers.",
+                n.provider,
+                n.model,
+                on.join(", "),
+                n.model
+            )
+        })
+        .collect();
+    format!(
+        "New model news (said once; worth telling the person you are with): {}",
+        lines.join(" ")
+    )
+}
+
 /// The models in `offers` that are later releases of a lane's model on the same provider,
 /// newest first. A model already on one lane is not newer for it.
 pub fn newer_models(agent: &AgentConfig, offers: &[ProviderOffer]) -> Vec<Newer> {

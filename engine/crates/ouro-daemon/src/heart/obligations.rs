@@ -159,6 +159,8 @@ pub struct Swept {
     pub pruned: usize,
     /// Records moved here from the old `intentions` and `commitments` tables.
     pub folded: usize,
+    /// Why those could not be moved. Nothing shows them until a later sweep moves them.
+    pub fold_error: Option<String>,
 }
 
 /// When a closed promise last changed: the latest of its close and change times, so one closed
@@ -188,10 +190,11 @@ fn closed_ms(body: &Value) -> Option<u64> {
 /// that cannot be read, is left for the next sweep.
 pub fn sweep(arc: &ArcStore, bundle_root: &Path, now_ms: u64) -> Swept {
     let now = format_iso8601_utc(now_ms);
-    let mut swept = Swept {
-        folded: arc.fold_old_promises().unwrap_or_default(),
-        ..Swept::default()
-    };
+    let mut swept = Swept::default();
+    match arc.fold_old_promises() {
+        Ok(folded) => swept.folded = folded,
+        Err(e) => swept.fold_error = Some(e.to_string()),
+    }
     for kind in PROMISE_KINDS {
         for record in arc.list(kind).unwrap_or_default() {
             if lifecycle_open(kind, &record.body) != Some(true) {
@@ -363,6 +366,18 @@ mod tests {
         assert_eq!(arc.list(KIND_OBLIGATIONS).unwrap().len(), 3);
         assert_eq!(arc.list(KIND_OBLIGATIONS_INNER).unwrap().len(), 1);
         assert_eq!(diary(root), "", "nothing closed by itself");
+    }
+
+    #[test]
+    fn old_promises_that_cannot_be_moved_are_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open_bundle(dir.path()).unwrap();
+        rusqlite::Connection::open(ouro_arc::bundle_db_path(dir.path()))
+            .unwrap()
+            .execute_batch("DROP TABLE intentions")
+            .unwrap();
+        let error = sweep(&arc, dir.path(), NOW).fold_error.unwrap();
+        assert!(error.contains("intentions"), "{error}");
     }
 
     #[test]

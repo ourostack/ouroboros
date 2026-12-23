@@ -17,10 +17,10 @@ import { SANCTUARY_SYSTEM_QUERY } from "../../repertoire/tools-unraid"
 import { sanctuaryTelegramAuditLifecycleMac } from "../../senses/telegram"
 import { createTelegramAuditLedger, TELEGRAM_ACCEPTANCE_AUDIT_HEAD_RELATIVE_PATH, TELEGRAM_ACCEPTANCE_AUDIT_RELATIVE_PATH } from "../../senses/telegram-audit-ledger"
 import { sanctuaryContainerInspectFixture } from "../fixtures/sanctuary-container"
-import { useRelationshipRoles } from "../test-helpers/relationship-roles"
+import { useButlerProduct } from "../test-helpers/butler-product"
 import { SANCTUARY_OWNER_ADDITIONS, sanctuaryContainmentBoundariesFixture } from "../fixtures/sanctuary-containment"
 
-useRelationshipRoles()
+useButlerProduct()
 
 const state = vi.hoisted((): {
   root: string

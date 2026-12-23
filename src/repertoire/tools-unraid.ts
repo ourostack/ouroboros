@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto"
 import { emitNervesEvent } from "../nerves/runtime"
 import { UnraidClient, UnraidClientError, type UnraidErrorCode } from "./unraid-client"
-import { routineActionDenied, withCode, type ToolContext, type ToolDefinition, type ToolDoorCard, type ToolErrorCard } from "./tools-base"
-import { authorizeRestartApprovalRequester, authorizeRoutineActionRequester } from "./relationship-authorization"
+import { withCode } from "./tool-error-code"
+import type { ToolContext, ToolDefinition, ToolDoorCard, ToolErrorCard } from "./tools-base"
+import { authorizeRestartApprovalRequester, authorizeRoutineActionRequester, routineActionDenied } from "./relationship-authorization"
 import { canonicalApprovalArguments } from "../heart/approval-store"
 import { inspectRoutineActionGrant } from "../heart/steward-policy"
 import { advanceObligation, createObligation, findPendingObligationForRequest, markObligationReturnReady, type Obligation } from "../arc/obligations"
@@ -476,7 +477,7 @@ export const unraidToolDefinitions: ToolDefinition[] = [
   {
     tool: { type: "function", function: { name: "sanctuary_resume_download_queue", description: "Resume the household download queue, then independently verify paused=false.", parameters: emptyParameters } },
     ax: card("sanctuary_resume_download_queue", "Pick this only when the owner wants paused usenet downloads to go on, knowing that spends prepaid credit.", gatedErrors("sanctuary_resume_download_queue"), {
-      effect: "consequential", idempotent: true,
+      effect: "consequential", idempotent: true, approvalSource: "https://github.com/ourostack/ouroboros/pull/910",
       confirm: "Resume household downloads? This can spend prepaid download credit. I’ll verify the queue actually resumed.",
     }),
     handler: async (_args, ctx) => JSON.stringify(ctx?.sanctuary ? await ctx.sanctuary.resumeDownloadQueue() : JSON.parse(missingRuntime())),
@@ -504,7 +505,7 @@ export const unraidToolDefinitions: ToolDefinition[] = [
       { code: "invalid-response", means: "Unraid answered the restart with data the Butler doesn't trust, so the outcome is unknown.", fix: "Don't restart again; call unraid_list_containers to see the container's state and tell the owner." },
       { code: "routine-action-denied", means: "No standing grant or owner approval covers restarting this container now.", fix: "Tell the person what you'd restart and why, and let the owner approve it." },
       unwired,
-    ], { effect: "consequential", confirm: "Restart <container>?" }),
+    ], { effect: "consequential", approvalSource: "https://github.com/ourostack/ouroboros/pull/910", confirm: "Restart <container>?" }),
     handler: async (args, ctx) => {
       if (ctx?.routineActionSelection?.kind === "denied") return denied(ctx.routineActionSelection.reason)
       if (!ctx?.sanctuary) return missingRuntime()

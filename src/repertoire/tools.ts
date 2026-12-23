@@ -14,7 +14,7 @@ import { emitNervesEvent } from "../nerves/runtime";
 import type { ProviderCapability } from "../heart/core";
 import { guardInvocation } from "./guardrails";
 import { getAgentRoot } from "../heart/identity";
-import { productToolDefinitions, productTools, productToolSelection, hasRelationshipRole, isRelationshipProfile } from "../heart/product/active"
+import { productToolDefinitions, productTools, productToolSelection, isRelationshipProfile } from "../heart/product/active"
 import type { ProductToolSelectionContext } from "../heart/product/types"
 import { releaseReservedCommerceAuthority, reserveCommerceAuthority } from "../commerce/store";
 import { surfaceToolDefinition } from "./tools-surface";
@@ -23,11 +23,8 @@ import { McpCallRejectedError, McpToolExecutionError, mcpToolsAsDefinitions } fr
 import { assertRelationshipToolOwner, freezeToolValue, validateAdvertisedToolArguments } from "./tool-arguments";
 import { voiceToolDefinitions } from "./tools-voice";
 import { detectDestructivePatterns } from "./shell-sessions";
-import { unraidToolDefinitions } from "./tools-unraid";
 import { observeTool, ponderTool, restTool, SETTLE_DESCRIPTION, settleTool, speakTool } from "./tools-flow";
 import { offersMidTurnSpeech } from "../heart/keep-in-touch";
-import { stewardPolicyToolDefinition } from "./tools-steward-policy";
-import { houseCareToolDefinitions } from "./tools-house-care";
 import { shepherdToolDefinitions, shepherdToolsEnabled } from "./tools-shepherd";
 import { mailToolDefinitions, mailToolsEnabled } from "./tools-mail";
 import { mailboxToolDefinitions, mailboxToolRefusal } from "../heart/letters/doors-tools";
@@ -48,47 +45,8 @@ function safeGetAgentRoot(): string | undefined {
   }
 }
 
-const SANCTUARY_RELATIONSHIP_BASE_TOOLS = new Set([
-  "external_event_disposition",
-  "query_active_work",
-  "save_friend_note",
-  "telegram_contact_manage",
-  "query_cares",
-  "care_manage",
-  "await_condition",
-  "report_failure",
-  "resolve_await",
-  "cancel_await",
-  "list_recent_attachments",
-  "materialize_attachment",
-  "describe_image",
-  "send_message",
-])
-/**
- * Sanctuary tool names that the packaged owner profile authorizes but that are
- * supplied at runtime by the packaged `media` MCP server rather than by a native
- * definition. They resolve only when an MCP manager is attached to the turn, so
- * containment audits that select tools without one must exclude them before
- * comparing the profile against the resolved schema list.
- */
-export const SANCTUARY_MCP_PROVIDED_TOOLS: ReadonlySet<string> = new Set([
-  "media_search", "media_request", "media_request_status",
-  "media_diagnose_and_fix", "media_chain_health", "media_play_or_resolve",
-  "media_search_now", "media_queue", "media_blocklist_stalled", "media_episodes", "media_monitor", "media_watch_history", "media_indexer_search", "media_release_search", "media_release_grab", "media_blocklist", "media_manual_import", "media_quality_profile", "media_release_profile", "media_fill_missing",
-])
-
 /** Channels a Sanctuary turn can arrive on from the host itself, not from a remote party. */
 const SANCTUARY_LOCAL_CHANNELS: ReadonlySet<string> = new Set(["inner", "cli", "mcp"])
-
-export const SANCTUARY_OWNER_ADDITIONS: ReadonlySet<string> = new Set([
-  "shell", "shell_status", "shell_tail", "read_file", "write_file", "edit_file", "glob", "grep",
-  "web_search", "search_facts", "consult_diary", "consult_notes", "get_friend_note",
-  "session_summary", "query_session", "set_reasoning_effort", "restart_runtime", "revive_sense",
-  "ls", "fetch_url", "note", "diary_write", "load_skill", "failure_reports",
-])
-
-/** The bundle sync tools, granted to the Sanctuary owner alone. */
-const SANCTUARY_OWNER_SYNC_TOOLS: ReadonlySet<string> = new Set(["bundle_push", "bundle_pull_rebase"])
 
 // Re-export types and constants used by the rest of the codebase
 export { tools, settleTool, observeTool, ponderTool, restTool, speakTool } from "./tools-base";
@@ -119,7 +77,7 @@ export { surfaceToolDef } from "./tools-surface";
 const mailboxDefinitions = mailboxToolDefinitions()
 
 // All tool definitions in a single registry
-const additionalDefinitions: ToolDefinition[] = [...chatToolDefinitions, ...teamsToolDefinitions, ...adoSemanticToolDefinitions, ...githubToolDefinitions, ...bundleToolDefinitions, ...voiceToolDefinitions, ...unraidToolDefinitions, stewardPolicyToolDefinition, ...houseCareToolDefinitions, surfaceToolDefinition, ...shepherdToolDefinitions, ...appSessionsToolDefinitions, ...mailToolDefinitions,
+const additionalDefinitions: ToolDefinition[] = [...chatToolDefinitions, ...teamsToolDefinitions, ...adoSemanticToolDefinitions, ...githubToolDefinitions, ...bundleToolDefinitions, ...voiceToolDefinitions, surfaceToolDefinition, ...shepherdToolDefinitions, ...appSessionsToolDefinitions, ...mailToolDefinitions,
   ...mailboxDefinitions];
 const COMMERCE_AUTHORITY_TOOLS = new Set(["stripe_create_card", "flight_hold", "flight_book"])
 
@@ -175,11 +133,6 @@ export function selectToolsForChannel(
   const product = productTools(context?.agentName)
   const sanctuary = (product?.relationshipScoped === true && (relationship !== undefined || remote))
     || isRelationshipProfile(profileId)
-  const owner = hasRelationshipRole(profileId, "owner")
-  // A trusted peer agent acting for the owner gets the owner's chat tool menu. Host
-  // execution and approval-gated routine actions stay Telegram-owner-only: the host
-  // tool is only ever added on the Telegram channel, and the peer profile omits them.
-  const ownerLike = owner || hasRelationshipRole(profileId, "agentPeer")
   const knownSanctuaryProfile = isRelationshipProfile(profileId)
   const mcp = mcpManager ? mcpToolsAsDefinitions(mcpManager) : []
   const native = [...baseToolDefinitions, ...additionalDefinitions]
@@ -188,22 +141,9 @@ export function selectToolsForChannel(
     ...native.map((definition) => definition.tool), ...productDefinitions.map((definition) => definition.tool), ...mcp.map((definition) => definition.tool),
     ponderTool, restTool, observeTool, settleTool, speakTool,
   ])
-  let ordinary: ToolDefinition[]
-  if (sanctuary) {
-    ordinary = knownSanctuaryProfile
-      ? [
-        ...baseToolDefinitions.filter((definition) =>
-          SANCTUARY_RELATIONSHIP_BASE_TOOLS.has(definition.tool.function.name)
-          || (ownerLike && SANCTUARY_OWNER_ADDITIONS.has(definition.tool.function.name))),
-        ...chatToolDefinitions, ...unraidToolDefinitions, stewardPolicyToolDefinition, ...(ownerLike ? houseCareToolDefinitions : []),
-        ...(owner ? bundleToolDefinitions.filter((definition) => SANCTUARY_OWNER_SYNC_TOOLS.has(definition.tool.function.name)) : []),
-        ...(ownerLike ? mcp : []),
-        // A friend gets only the Butler's own media server, and of it only what the profile lists;
-        // mcp-write-guard keeps the family-only arguments to family.
-        ...(hasRelationshipRole(profileId, "household") ? mcp.filter((definition) => definition.mcpBinding?.server === "media" && definition.mcpBinding.source === "builtin") : []),
-      ]
-      : []
-  } else {
+  // A scoped turn starts from nothing: its whole menu is what the product gives that relationship.
+  let ordinary: ToolDefinition[] = []
+  if (!sanctuary) {
     const available = new Set(capabilities?.availableIntegrations ?? [])
     const integrations = [...teamsToolDefinitions, ...adoSemanticToolDefinitions, ...githubToolDefinitions]
       .filter(() => available.size > 0)
@@ -230,11 +170,11 @@ export function selectToolsForChannel(
   const added = productToolSelection(context?.agentName, {
     channel, relationshipScoped: sanctuary, providerCapabilities,
     context: { ...context, context: _context ?? context?.context },
-    registered: (name) => native.find((definition) => definition.tool.function.name === name),
+    core: native, mcp,
   })
   for (const definition of added) {
     const own = productDefinitions.find((candidate) => candidate.tool.function.name === definition.tool.function.name)
-    if (!native.includes(definition) && own?.handler !== definition.handler) {
+    if (!native.includes(definition) && !mcp.includes(definition) && own?.handler !== definition.handler) {
       emitNervesEvent({
         level: "error", component: "tools", event: "tool.product_selection_rejected",
         message: "the product selected a tool that isn't registered", meta: { name: definition.tool.function.name },
@@ -243,7 +183,8 @@ export function selectToolsForChannel(
     }
   }
   // A product adds to a turn's menu but never widens one core scoped to nothing: a scoped turn without a known profile gets none.
-  if (!sanctuary || knownSanctuaryProfile) ordinary.push(...added)
+  // It may name a core tool the turn already has, which stays listed once.
+  if (!sanctuary || knownSanctuaryProfile) ordinary.push(...added.filter((definition) => !ordinary.includes(definition)))
   const inner = capabilities?.channel === "inner"
   const habit = context?.habitSession
   if (inner) {
@@ -303,7 +244,7 @@ export function reduceToolSelection(selection: ToolSelection, requested: readonl
 }
 
 export function resolveToolDefinition(toolName: string, selection?: ToolSelection): ToolDefinition | undefined {
-  return (selection?.ordinary ?? [...baseToolDefinitions, ...additionalDefinitions]).find((definition) => definition.tool.function.name === toolName)
+  return (selection?.ordinary ?? [...baseToolDefinitions, ...additionalDefinitions, ...productToolDefinitions()]).find((definition) => definition.tool.function.name === toolName)
 }
 
 /** Every in-turn tool definition the harness registers, before any channel or relationship narrows it. */
@@ -534,8 +475,7 @@ export async function preflightToolCall(name: string, args: Record<string, strin
         : isRelationshipProfile(relationship?.profileId) || (relationship && productTools(ctx?.agentName)?.relationshipScoped)
         ? selectToolsForChannel(undefined, undefined, undefined, undefined, undefined, undefined, ctx)
         : undefined)
-    const current = currentSelection ? findDefinition(name, currentSelection) : def?.mcpBinding ? def
-      : findDefinition(name) ?? productToolDefinitions().find((definition) => definition.tool.function.name === name)
+    const current = currentSelection ? findDefinition(name, currentSelection) : def?.mcpBinding ? def : findDefinition(name)
     const currentSchema = current?.tool ?? currentSelection?.engine.find((tool) => tool.function.name === name)
       ?? (!currentSelection ? selection?.engine.find((tool) => tool.function.name === name) : undefined)
     if (!currentSchema || !isDeepStrictEqual(schema, currentSchema)

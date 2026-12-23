@@ -1,6 +1,7 @@
 import type OpenAI from "openai"
 import { emitNervesEvent } from "../nerves/runtime"
-import { withCode, type ChatActions, type ReplyTargetRequest, type SenseChatActions, type ToolContext, type ToolDefinition } from "./tools-base"
+import { withCode } from "./tool-error-code"
+import type { ChatActions, ReplyTargetRequest, SenseChatActions, ToolContext, ToolDefinition } from "./tools-base"
 
 // Every chat app lets you react to a message, reply to a specific one and send a file. These tools are the same on
 // every sense; each sense binds `ctx.chatActions` to its own app, and a missing action means the app can't do it.

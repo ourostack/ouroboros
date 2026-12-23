@@ -22,9 +22,9 @@ import { loadSession, postTurnPersist } from "../../mind/context"
 import { withTurnExecutionLease } from "../../heart/turn-execution-lease"
 import { digestJson, validateAdvertisedToolArguments } from "../../repertoire/tool-arguments"
 import { createMinimaxProviderRuntime } from "../../heart/providers/minimax"
-import { useRelationshipRoles } from "../test-helpers/relationship-roles"
+import { useButlerProduct } from "../test-helpers/butler-product"
 
-useRelationshipRoles()
+useButlerProduct()
 
 function turn(): FrontendTurnRequest {
   return {

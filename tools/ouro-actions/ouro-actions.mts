@@ -18,7 +18,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 /** The generator's version, written into every generated file; it is core's version. */
-export const ACTIONS_VERSION = "1.15.4";
+export const ACTIONS_VERSION = "1.16.0";
 const GENERATOR = `ouro-actions ${ACTIONS_VERSION}`;
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -244,8 +244,18 @@ export interface ActionDef<I extends Fields = Fields, O extends Fields = Fields>
   output: O;
   /** Exactly when `consent` is `person-only`. */
   personOnly?: PersonOnly;
-  /** For a person-only action, whether other people see its effect; it decides web's effect class. Default "private". */
+  /**
+   * For a write or a person-only action, whether other people see its effect; it decides web's effect class. Default
+   * "private". A write that reaches others is logged with the agent's `--why` like a consequential one, and nobody is
+   * asked first.
+   */
   reaches?: "private" | "others";
+  /**
+   * Only for `consequential` and `person-only`, the two that stop an agent: an https link to whoever asked for the
+   * stop (a maintainer's decision, a platform's policy, the account owner's setting). The `action.gate-source` claim
+   * fails one without it; a stop nobody asked for is a write that reaches others instead.
+   */
+  source?: string;
   /** The CLI words, such as `list add`; defaults to the id in kebab case. */
   cli?: string;
   /** The App Intent opens the app when it runs (`openAppWhenRun`), for an action whose point is to show a window. */
@@ -327,6 +337,13 @@ const WEB_RESERVED_IDS = Object.freeze(["unmute", "camera", "camera_on", "share"
 /** A camelCase field name as web's kebab-case flag: `canEdit` is `can-edit`. */
 const flagName = (field: string) => field.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`);
 const oneLine = (v: unknown): v is string => typeof v === "string" && v.trim() !== "" && !/[\r\n]/.test(v);
+
+/** Whether a stop's `source` is one https address of a specific page, not a bare host and not a sentence. */
+export function isGateSource(value: unknown): value is string {
+  if (typeof value !== "string" || !value.startsWith("https://") || /\s/.test(value)) return false;
+  const url = URL.parse(value);
+  return url !== null && !url.username && !url.password && (url.pathname !== "/" || url.hash !== "");
+}
 
 // ---- Ouro HX's accessible-name rule (standard/hx/accessible-names.md). src/accessible-name.mts is its source, and
 // ---- pnpm hx:names copies it into src/actions.mts, src/composed.mts and src/chat-choice.mts byte for byte. Begin.
@@ -665,7 +682,11 @@ export function defineAction<const I extends Fields, const O extends Fields>(def
     }
   } else {
     if (def.personOnly !== undefined) throw new Error(`${at}: personOnly is only for consent "person-only". Fix: drop personOnly, or make the consent "person-only".`);
-    if (def.reaches !== undefined) throw new Error(`${at}: reaches is only for consent "person-only"; the consent class decides who sees the others. Fix: drop reaches.`);
+    if (def.reaches !== undefined && def.consent !== "write") throw new Error(`${at}: reaches is only for consent "write" or "person-only"; a consequential action reaches others already and a read reaches nobody. Fix: drop reaches.`);
+  }
+  if (def.source !== undefined) {
+    if (def.consent !== "consequential" && def.consent !== "person-only") throw new Error(`${at}: source is only for consent "consequential" or "person-only", the ones that stop an agent. Fix: drop source.`);
+    if (!isGateSource(def.source)) throw new Error(`${at}: source is ${JSON.stringify(def.source)}, not a link to who asked for the stop. Fix: source: "https://<the decision, issue or policy that asked for it>", or make it a write.`);
   }
   if (def.consent !== "person-only" && WEB_RESERVED_IDS.includes(id)) throw new Error(`${at}: web reserves "${names(id).kebab}" for the person, so only a person-only action may use it. Fix: consent "person-only" with personOnly, or another id.`);
   if (def.reaches !== undefined && def.reaches !== "private" && def.reaches !== "others") throw new Error(`${at}: reaches is ${JSON.stringify(def.reaches)}. Fix: "private" or "others".`);
@@ -710,10 +731,10 @@ export function defineActions(name: string, actions: readonly Action[], options:
 // Consent onto each surface, and the typed refusal
 // ---------------------------------------------------------------------------------------------------------------
 
-/** Web's effect class: consequential reaches others; read and write are the person's own. */
+/** Web's effect class: consequential reaches others; a read is the person's own, and a write unless it reaches others. */
 export function effectOf(a: Action): "private" | "others" {
   if (a.consent === "consequential") return "others";
-  if (a.consent === "person-only") return a.reaches ?? "private";
+  if (a.consent === "person-only" || a.consent === "write") return a.reaches ?? "private";
   return "private";
 }
 
@@ -1362,7 +1383,7 @@ function renderReins(set: ActionSet): string {
 export function renderActions(set: ActionSet): Map<string, string> {
   const files = new Map<string, string>();
   files.set("actions.json", json({ ...header(set), tool: set.tool, actions: set.actions.map(({ names: _n, cliWords: _c, ...def }) => def) }));
-  files.set("commands.json", json({ ...header(set), tool: set.tool, commands: agentDoors(set).map(toCommand), personOnly: Object.fromEntries(set.actions.filter((a) => a.consent === "person-only").map((a) => [a.cliWords, { reason: a.personOnly!.reason, how: a.personOnly!.how }])) }));
+  files.set("commands.json", json({ ...header(set), tool: set.tool, commands: agentDoors(set).map(toCommand), personOnly: Object.fromEntries(set.actions.filter((a) => a.consent === "person-only").map((a) => [a.cliWords, { reason: a.personOnly!.reason, how: a.personOnly!.how, ...(a.source !== undefined ? { source: a.source } : {}) }])) }));
   files.set("mcp.json", json({ ...header(set), tools: agentDoors(set).map(toMcpTool), refusals: refusals(set) }));
   files.set("webmcp.json", json({ ...header(set), tools: agentDoors(set).map(toWebMcpTool), refusals: refusals(set) }));
   files.set("web.ts", renderWeb(set));
@@ -1539,6 +1560,10 @@ export function actionsReport(set: ActionSet, found: ReadonlyMap<string, string>
         ];
       }),
     "action.agent-description": () => set.actions.filter((a) => !a.agent?.trim()).map((a) => `${a.id}: has no agent description. Fix: write one line for a model in agent.`),
+    "action.gate-source": () =>
+      set.actions
+        .filter((a) => (a.consent === "consequential" || a.consent === "person-only") && !isGateSource(a.source))
+        .map((a) => `${a.id}: it is ${a.consent}, so it stops the agent, and no source links who asked for that. Fix: source: "https://<the decision, issue or policy>", or consent "write" with reaches: "others".`),
   };
   const results = claims.map((c) => {
     const problems = proofs[c.id]?.() ?? [`no check in ouro-actions ${ACTIONS_VERSION} proves ${c.id}. Fix: use the ouro-actions from the same core release as the claim set.`];

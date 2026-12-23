@@ -255,3 +255,64 @@ fn an_edit_made_while_the_test_runs_is_kept_and_nothing_is_written_over_it() {
     let after = std::fs::read_to_string(root.join("agent.json")).unwrap();
     assert_eq!(after, AGENT_JSON.replace("\"high\"", "\"low\""));
 }
+
+#[derive(Default)]
+struct Capturing {
+    seen: std::sync::Mutex<Vec<ouro_core::ModelRequest>>,
+}
+
+impl ouro_core::ModelExecutor for Capturing {
+    fn complete(
+        &self,
+        r: &ouro_core::ModelRequest,
+        c: &ouro_core::CancelToken,
+    ) -> Result<ouro_core::ModelStream, ouro_core::ModelError> {
+        self.seen.lock().unwrap().push(r.clone());
+        ouro_daemon::SyntheticModel.complete(r, c)
+    }
+}
+
+impl Capturing {
+    fn last_said(&self) -> String {
+        let seen = self.seen.lock().unwrap();
+        format!("{:?}", seen.last().unwrap().messages)
+    }
+}
+
+#[test]
+fn a_later_release_is_told_to_a_family_turn_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("teller.ouro");
+    std::fs::create_dir_all(root.join("psyche")).unwrap();
+    std::fs::write(
+        root.join("agent.json"),
+        json!({
+            "name": "teller",
+            "outward": {"provider": "synthetic", "model": "synthetic-1"},
+            "inner": {"provider": "synthetic", "model": "synthetic-1"},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(root.join("psyche/SOUL.md"), "I keep promises.").unwrap();
+    let d = ouro_daemon::Daemon::open(&root).unwrap();
+    d.set_newer_models(vec![models::Newer {
+        provider: "synthetic".into(),
+        model: "synthetic-2".into(),
+        lanes: vec![(LaneName::Outward, "synthetic-1".into())],
+    }]);
+    let model = Capturing::default();
+    let turn = |session: &str, trust: ouro_core::Trust| {
+        let mut req = ouro_daemon::TurnRequest::new(session, "hello");
+        req.trust = trust;
+        d.run_turn(&req, &model).unwrap();
+        model.last_said()
+    };
+    assert!(!turn("a", ouro_core::Trust::Friend).contains("New model news"));
+    let told = turn("b", ouro_core::Trust::Family);
+    assert!(told.contains("New model news"), "{told}");
+    assert!(told.contains("ouro-v2 models --use synthetic-2"), "{told}");
+    assert!(!turn("c", ouro_core::Trust::Family).contains("New model news"));
+    let kept = std::fs::read_to_string(root.join("state").join(models::TOLD_FILE)).unwrap();
+    assert!(kept.contains("synthetic/synthetic-2"), "{kept}");
+}

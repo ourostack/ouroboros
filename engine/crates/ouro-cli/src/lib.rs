@@ -323,6 +323,18 @@ const COMMANDS: &[Command] = &[
         example: "ouro-v2 restart --agent me --json",
     },
     Command {
+        name: "connect-messages",
+        aliases: &[],
+        summary: "Let agents read this Mac's iMessage and SMS chats with `read_chat`: installs the imsg reader for launchd to start, and says whether macOS lets it read",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        args: &[],
+        flags: &[],
+        refusals: &["connect_messages_failed"],
+        example: "ouro-v2 connect-messages --json",
+    },
+    Command {
         name: "cancel",
         aliases: &[],
         summary: "Stop the turn running in one session at its current step; the daemon and every other turn keep going",
@@ -1501,6 +1513,29 @@ pub(crate) fn failure(action: &str, code: &str, problem: String, fix: String) ->
     )
 }
 
+fn connect_messages() -> ExecResult {
+    let installed = user_home_dir()
+        .filter(|_| cfg!(target_os = "macos"))
+        .ok_or_else(|| "Messages chats can only be read on a Mac".to_string())
+        .and_then(|home| {
+            let run = &ouro_daemon::heart::launchd::system;
+            let now = ouro_core::Clock::now_ms(&ouro_core::SystemClock);
+            ouro_daemon::hands::messages::install(run, &home, now)
+        });
+    let (out, text) = match installed {
+        Ok(text) => (OutcomeBuilder::done("connect-messages", &text), text),
+        Err(problem) => {
+            let fix = match ouro_daemon::hands::messages::needs_person(&problem) {
+                true => "`imsg` is installed; ask the person at this Mac to give it the access, and `read_chat` works from then on".into(),
+                false => format!("clear what it names, then run `{TOOL_NAME} connect-messages` again"),
+            };
+            let out = failure("connect-messages", "connect_messages_failed", problem, fix);
+            (out, String::new())
+        }
+    };
+    backup_cli::reply(out, text)
+}
+
 fn credential_input_error(action: &str, problem: String) -> OutcomeBuilder {
     OutcomeBuilder::failed(
         action,
@@ -1858,6 +1893,8 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         daemon.log_unread_agent_json_keys();
         let checking = Arc::clone(&daemon);
         std::thread::spawn(move || checking.log_lane_problems());
+        let watching = Arc::downgrade(&daemon);
+        std::thread::spawn(move || Daemon::watch_for_newer_models(watching));
         let sense_host = build_sense_host(Arc::clone(&daemon), Arc::clone(&model), lane, vec![])
             .ok()
             .map(Arc::new);
@@ -3054,7 +3091,7 @@ fn execute(
     if p.command == "help" {
         let text = COMMANDS
             .iter()
-            .map(|c| format!("{:<16}{}", c.name, c.summary))
+            .map(|c| format!("{:<18}{}", c.name, c.summary))
             .collect::<Vec<_>>()
             .join("\n");
         return Ok(ExecResult::Help {
@@ -3337,6 +3374,11 @@ fn execute(
     // A backup is checked anywhere, before it is restored: no bundle needed.
     if p.command == "backup verify" {
         return backup_cli::verify(p);
+    }
+
+    // The reader serves every agent on the Mac: no bundle needed.
+    if p.command == "connect-messages" {
+        return Ok(connect_messages());
     }
 
     let lane = parse_lane(p);

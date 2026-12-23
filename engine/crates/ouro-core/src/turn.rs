@@ -748,10 +748,12 @@ pub fn run_turn_observed(
 ) -> Result<TurnOutcome, TurnError> {
     deps.telemetry
         .emit(event(deps, cfg, "turn_start", Level::Info));
+    let turn_start = history.len();
     history.push(user);
     let mut usage = Usage::default();
     let mut no_commit: Option<OnHistoryCommit<'_>> = None;
     let mut dctx = DriveContext {
+        turn_start,
         prior_tool_effect: false,
         observer: &mut observer,
         commit_history: &mut no_commit,
@@ -3156,6 +3158,7 @@ fn run_fenced_executed_turn(
             cancel: fence.cancel,
         };
         let mut dctx = DriveContext {
+            turn_start: current_turn_start(history),
             prior_tool_effect: true,
             observer,
             commit_history,
@@ -5635,6 +5638,8 @@ fn deliver_steering(
 }
 
 struct DriveContext<'a, 'b, 'c> {
+    /// Where this turn began in the history: requests leave out the thinking before it.
+    turn_start: usize,
     prior_tool_effect: bool,
     observer: &'a mut TurnObserver<'b>,
     commit_history: &'a mut Option<OnHistoryCommit<'c>>,
@@ -5696,6 +5701,11 @@ fn drive(
             )?;
         }
         let mut req_messages = history.clone();
+        // A provider needs all of the running turn's thinking to go on with it. An earlier turn's
+        // may be signed for another route, which refuses the request.
+        for m in &mut req_messages[..dctx.turn_start] {
+            m.content.retain(|b| !b.is_thinking());
+        }
         apply_conversation_cache_checkpoint(&mut req_messages, 1);
         let mut tools = deps.tools.descriptors();
         sort_tool_descriptors(&mut tools);

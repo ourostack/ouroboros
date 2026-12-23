@@ -110,6 +110,7 @@ import * as fs from "fs"
 import * as identity from "../../heart/identity"
 import type { ChannelCallbacks, RunAgentOutcome } from "../../heart/core"
 import { emitNervesEvent } from "../../nerves/runtime"
+import { loadButlerProductNow } from "../test-helpers/butler-product"
 
 vi.mock("../../nerves/runtime", () => ({
   emitNervesEvent: vi.fn(),
@@ -190,6 +191,7 @@ describe("rest tool in runAgent", () => {
     mockRequestInnerWake.mockReset().mockResolvedValue(undefined)
     vi.mocked(emitNervesEvent).mockClear()
     await setupMinimax()
+    await loadButlerProductNow()
     const core = await import("../../heart/core")
     runAgent = core.runAgent
   })

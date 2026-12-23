@@ -640,9 +640,9 @@ impl BackgroundScheduler {
     }
 
     /// At most once an hour, deletes week-old shell overflow logs and cuts oversized log files
-    /// in `state/` ([`crate::heart::upkeep`]), closes promises whose work is done or that are a
-    /// week past due, and deletes long closed ones ([`crate::heart::obligations`]), so nothing the
-    /// bundle leaves behind grows forever.
+    /// in `state/` ([`crate::heart::upkeep`]), closes promises whose work is done, and
+    /// deletes long closed ones ([`crate::heart::obligations`]), so nothing the bundle leaves
+    /// behind grows forever.
     fn sweep_state(&self) {
         const EVERY_MS: u64 = 60 * 60 * 1000;
         let now_ms = self.daemon.clock().now_ms();
@@ -654,15 +654,19 @@ impl BackgroundScheduler {
         let now = std::time::UNIX_EPOCH + Duration::from_millis(now_ms);
         let root = self.daemon.bundle().root();
         let swept = crate::heart::upkeep::sweep(root, now);
-        let promises = if bundle_db_path(root).exists() {
-            self.daemon
-                .arc_store()
-                .ok()
-                .map(|arc| crate::heart::obligations::sweep(&arc, root, now_ms))
-                .unwrap_or_default()
-        } else {
-            crate::heart::obligations::Swept::default()
-        };
+        let mut promises = crate::heart::obligations::Swept::default();
+        if bundle_db_path(root).exists() {
+            match self.daemon.arc_store() {
+                Ok(arc) => promises = crate::heart::obligations::sweep(&arc, root, now_ms),
+                Err(e) => promises.fold_error = Some(e.to_string()),
+            }
+        }
+        if let Some(error) = promises.fold_error.take() {
+            self.emit(
+                TelemetryEvent::new("scheduler", "old_promises_not_moved", Level::Warn, now_ms)
+                    .attr("error", error),
+            );
+        }
         if promises != crate::heart::obligations::Swept::default() {
             self.daemon.mark_snapshots_dirty();
         }

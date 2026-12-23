@@ -3,7 +3,6 @@ import {
   ready,
   didKeyIdentityFromEd25519,
   sealEnvelope,
-  signFullSuccessor,
   wrapInDataPart,
   type DidKeyIdentity,
   type Sodium,
@@ -18,7 +17,8 @@ import {
 import { createTmpBundle, type TmpBundleHandle } from "../test-helpers/tmpdir-bundle"
 import { FileA2APinStore } from "../../a2a/pin-store"
 import { FileA2ASeenLedger } from "../../a2a/seen-ledger"
-import { makeDidResolution, type SuccessorStatement } from "../../a2a/did-resolution"
+import { makeDidResolution } from "../../a2a/did-resolution"
+import { KEY_HANDOFFS_METADATA, signKeyHandoff, type KeyHandoff } from "../../a2a/key-handoff"
 import { receiveInboundShare, type InboundShareDeps } from "../../a2a/inbound-share"
 import { delegationStoresFor } from "../../a2a/delegation-stores"
 import { receiveInboundMissionResult, wrapMissionResultDataPart } from "../../a2a/mission-result-wire"
@@ -48,8 +48,8 @@ function coordination(from: DidKeyIdentity, to: DidKeyIdentity): A2AMessage {
 }
 
 /**
- * A family peer pinned at `old` that has rotated to `next`. The successor statement reaches this agent through the
- * host channel, and the peer's first message comes from the new DID.
+ * A family peer pinned at `old` that has rotated to `next`. `carrying` puts its signed handoff on a message, as the
+ * peer's own send does.
  */
 async function rotatedPeer(options: { notifyOwner?: (notice: { noticeId: string; text: string }) => Promise<void> } = {}) {
   tmp = createTmpBundle({ agentName: `rot-recv-${Math.random().toString(36).slice(2, 8)}` })
@@ -62,17 +62,18 @@ async function rotatedPeer(options: { notifyOwner?: (notice: { noticeId: string;
   await upsertAgentPeer(store, { name: "Peer", agentId: old.did, trustLevel: "family", a2a: { did: old.did, agentId: old.did, endpointUrl: "https://peer.example/a2a" } })
   await makeDidResolution({ sodium }).resolveAndPin({ fromAgentId: old.did, did: old.did, pinStore, trustOfSource: "family" })
   const issuedAt = new Date(Date.now() - 1000).toISOString()
-  const statement = { oldDid: old.did, ...signFullSuccessor({ sodium, oldDid: old.did, oldEd25519Priv: old.ed25519Priv, newDid: next.did, newEd25519Pub: next.ed25519Pub, newEd25519Priv: next.ed25519Priv, issuedAt }) } as SuccessorStatement
+  const handoff = signKeyHandoff({ sodium, from: old, to: next, issuedAt })
+  const carrying = (message: A2AMessage, handoffs: KeyHandoff[] = [handoff]): A2AMessage => ({ ...message, metadata: { ...message.metadata, [KEY_HANDOFFS_METADATA]: handoffs } })
   const deps: InboundShareDeps = {
     sodium,
     store,
     missionStore: delegationStoresFor(root).missionStore,
     pinStore,
     seen: new FileA2ASeenLedger(root),
-    didResolution: makeDidResolution({ sodium, store, agentName: "slugger", successorFor: (did) => (did === next.did ? statement : undefined), ...options }),
+    didResolution: makeDidResolution({ sodium, store, agentName: "slugger", ...options }),
     identity: { ...self, seed: "x" },
   }
-  return { root, store, pinStore, self, old, next, statement, deps }
+  return { root, store, pinStore, self, old, next, handoff, carrying, deps }
 }
 
 async function resultFrom(peer: DidKeyIdentity, self: DidKeyIdentity, root: string, assignee: string): Promise<A2AMessage> {
@@ -100,8 +101,8 @@ async function resultFrom(peer: DidKeyIdentity, self: DidKeyIdentity, root: stri
 /** The rotation is settled before the sender's trust is read, so the first message after it is judged as the moved record. */
 describe("a rotated peer's first message (rotation settles before trust is read)", () => {
   it("accepts the first share from the new DID at the moved record's trust", async () => {
-    const { deps, store, pinStore, old, next, self } = await rotatedPeer()
-    const out = await receiveInboundShare(coordination(next, self), deps)
+    const { deps, store, pinStore, old, next, self, carrying } = await rotatedPeer()
+    const out = await receiveInboundShare(carrying(coordination(next, self)), deps)
     expect(out).toMatchObject({ outcome: "completed", verifiedDid: next.did, trust: "family" })
     expect((await findFriendByDid(store, next.did))?.trustLevel).toBe("family")
     expect(pinStore.get(old.did)?.retiredBy).toBe(next.did)
@@ -110,24 +111,39 @@ describe("a rotated peer's first message (rotation settles before trust is read)
   })
 
   it("imports the first mission result from the new DID", async () => {
-    const { deps, root, next, self } = await rotatedPeer()
+    const { deps, root, next, self, carrying } = await rotatedPeer()
     // The task was delegated to the peer's new DID: the delegator learnt it out of band.
-    const out = await receiveInboundMissionResult(await resultFrom(next, self, root, next.did), deps)
+    const out = await receiveInboundMissionResult(carrying(await resultFrom(next, self, root, next.did)), deps)
     expect(out).toEqual({ outcome: "imported", verifiedDid: next.did })
   })
 
   it("still refuses a share or a result carried by an invalid rotation, without consuming it", async () => {
-    const { deps, store, pinStore, root, old, next, self, statement } = await rotatedPeer()
-    const broken = makeDidResolution({ sodium, store, successorFor: () => ({ ...statement, rotationProof: "not-a-signature" }) })
+    const { deps, pinStore, root, old, next, self, handoff, carrying } = await rotatedPeer()
+    const broken = [{ ...handoff, rotationProof: "not-a-signature" }]
     const share = coordination(next, self)
-    expect(await receiveInboundShare(share, { ...deps, didResolution: broken })).toEqual({ outcome: "rejected", reason: "resolve_failed" })
+    expect(await receiveInboundShare(carrying(share, broken), deps)).toEqual({ outcome: "rejected", reason: "resolve_failed" })
     const result = await resultFrom(next, self, root, next.did)
-    expect(await receiveInboundMissionResult(result, { ...deps, didResolution: broken })).toEqual({ outcome: "rejected", reason: "resolve_failed" })
+    expect(await receiveInboundMissionResult(carrying(result, broken), deps)).toEqual({ outcome: "rejected", reason: "resolve_failed" })
     expect(pinStore.get(next.did)).toBeUndefined()
     expect(pinStore.get(old.did)?.retiredBy).toBeUndefined()
-    // Nothing was consumed: once the valid statement arrives, the same messages go through.
-    expect(await receiveInboundShare(share, deps)).toMatchObject({ outcome: "completed", trust: "family" })
-    expect(await receiveInboundMissionResult(result, deps)).toMatchObject({ outcome: "imported" })
+    // Nothing was consumed: once the valid handoff arrives, the same messages go through.
+    expect(await receiveInboundShare(carrying(share), deps)).toMatchObject({ outcome: "completed", trust: "family" })
+    expect(await receiveInboundMissionResult(carrying(result), deps)).toMatchObject({ outcome: "imported" })
+  })
+
+  it("follows a handoff that arrives after a message without one was refused", async () => {
+    const { deps, pinStore, next, self, carrying } = await rotatedPeer()
+    expect(await receiveInboundShare(coordination(next, self), deps)).toMatchObject({ outcome: "rejected", reason: "untrusted_source" })
+    // The refused message still pinned the new key.
+    expect(pinStore.get(next.did)?.did).toBe(next.did)
+    expect(await receiveInboundShare(carrying(coordination(next, self)), deps)).toMatchObject({ outcome: "completed", trust: "family" })
+  })
+
+  it("does not let someone else use a peer's handoff", async () => {
+    const { deps, store, old, self, carrying } = await rotatedPeer()
+    const thief = mint()
+    expect(await receiveInboundShare(carrying(coordination(thief, self)), deps)).toMatchObject({ outcome: "rejected", reason: "untrusted_source" })
+    expect((await findFriendByDid(store, old.did))?.trustLevel).toBe("family")
   })
 })
 
@@ -140,13 +156,13 @@ describe("a rotation whose record could not follow", () => {
   it("refuses, tells the owner once with the fix, and finishes the move once the operator applies it", async () => {
     const notices: Array<{ noticeId: string; text: string }> = []
     const notifyOwner = vi.fn(async (notice: { noticeId: string; text: string }) => { notices.push(notice) })
-    const { deps, store, pinStore, root, old, next, self } = await rotatedPeer({ notifyOwner })
+    const { deps, store, pinStore, root, old, next, self, carrying } = await rotatedPeer({ notifyOwner })
     const peer = (await store.findByExternalId("a2a-agent", old.did))!
     await upsertAgentPeer(store, { name: "Squatter", agentId: next.did, trustLevel: "stranger", a2a: { did: next.did, agentId: next.did, endpointUrl: "https://other.example/a2a" } })
     const squatter = (await store.findByExternalId("a2a-agent", next.did))!
 
     // First message: the rotation verifies and the pins move, but the record cannot follow.
-    expect(await receiveInboundShare(coordination(next, self), deps)).toEqual({ outcome: "rejected", reason: "resolve_failed" })
+    expect(await receiveInboundShare(carrying(coordination(next, self)), deps)).toEqual({ outcome: "rejected", reason: "resolve_failed" })
     expect(pinStore.get(old.did)?.retiredBy).toBe(next.did)
     // Next message: the mismatch is detected, the move is retried and fails again; still refused.
     expect(await receiveInboundShare(coordination(next, self), deps)).toEqual({ outcome: "rejected", reason: "resolve_failed" })

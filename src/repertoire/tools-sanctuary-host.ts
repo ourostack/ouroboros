@@ -157,7 +157,7 @@ export const rootHostToolDefinition: ToolDefinition = freezeToolValue({
     },
   },
   ax: {
-    id: "tool:sanctuary_host_execute", group: "turn-sanctuary", effect: "consequential", destructive: true,
+    id: "tool:sanctuary_host_execute", group: "turn-sanctuary", effect: "consequential", destructive: true, approvalSource: "https://github.com/ourostack/ouroboros/pull/993",
     when: "Pick this only when the owner asks, in their own Telegram chat, for a root command on the house server that no typed Sanctuary tool covers.",
     confirm: "OURO ROOT HOST APPROVAL. Effect: unrestricted root, potentially destructive and persistent. Namespaces: real Sanctuary host namespaces. Target: <host> / <resource>. Executable: <executable>",
     errors: [

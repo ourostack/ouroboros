@@ -691,6 +691,8 @@ pub struct Daemon {
     /// The running turns whose process wasn't gone for certain when [`Self::interrupted_turns`]
     /// last looked, each with its session. `None` until it first does.
     in_doubt: Mutex<Option<BTreeMap<String, Value>>>,
+    /// The later releases of the lanes' models their providers last listed ([Self::check_for_newer_models]).
+    newer_models: Mutex<Vec<models::Newer>>,
 }
 
 /// Maps a session id to a filesystem-safe filename. Pure ASCII `[A-Za-z0-9_-]` ids up to 64
@@ -1778,6 +1780,7 @@ impl ModelExecutor for TrimmingExecutor<'_> {
             )
             .attr("session_id", self.session_id)
             .attr("error", overflow.to_string())
+            .attr("messages_before", trim.messages_before)
             .attr("messages_dropped", trim.messages_dropped),
         );
         let sent = self.send(request, Some(&working), cancel, &measured);
@@ -1826,10 +1829,13 @@ impl Daemon {
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let redactor = Arc::new(SecretRedactor::new());
         let extensions = Arc::new(BundleExtensions::load(bundle.root(), None));
-        let credentials = Arc::new(CredentialManager::new(
-            bundle.agent.name.clone(),
-            Arc::clone(&redactor),
-        ));
+        let credentials = CredentialManager::new(bundle.agent.name.clone(), Arc::clone(&redactor));
+        #[cfg(windows)]
+        let credentials = match credentials::windows_provider_vault(&bundle) {
+            Some(reader) => credentials.with_provider_vault(reader),
+            None => credentials,
+        };
+        let credentials = Arc::new(credentials);
         let lanes = Arc::new(Mutex::new(None));
         let sink = Arc::new(surface_usage::LedgerSink::default());
         let mcp_tools = Arc::new(
@@ -1872,6 +1878,7 @@ impl Daemon {
             serves: AtomicBool::new(false),
             logs_providers: AtomicBool::new(false),
             in_doubt: Mutex::default(),
+            newer_models: Mutex::default(),
         })
     }
 
@@ -2085,13 +2092,14 @@ impl Daemon {
         Arc::clone(&self.sink) as Arc<dyn TelemetrySink>
     }
 
-    /// Writes the waits, fallbacks and refusals of the lanes built from here on to stderr too,
-    /// scrubbed. For a daemon, whose stderr is its log; in a chat it is the person's terminal.
+    /// Writes every trim, and the waits, fallbacks and refusals of the lanes built from here on,
+    /// to stderr too, scrubbed. For a daemon, whose stderr is its log; in a chat it is the
+    /// person's terminal.
     pub fn log_provider_events(&self) {
         self.logs_providers.store(true, Ordering::SeqCst);
     }
 
-    fn provider_sink(&self) -> Arc<dyn TelemetrySink> {
+    fn log_sink(&self) -> Arc<dyn TelemetrySink> {
         if !self.logs_providers.load(Ordering::SeqCst) {
             return self.telemetry_sink();
         }
@@ -2445,7 +2453,7 @@ impl Daemon {
             lookup,
             transport,
             Arc::clone(&self.clock),
-            self.provider_sink(),
+            self.log_sink(),
         )
     }
 
@@ -2483,7 +2491,7 @@ impl Daemon {
                 agent.clone(),
                 Arc::clone(&self.credentials),
                 Arc::clone(&self.clock),
-                self.provider_sink(),
+                self.log_sink(),
             )
             .with_lookup(lookup),
         )
@@ -2811,6 +2819,86 @@ impl Daemon {
             &self.redactor(),
             self.telemetry_sink().as_ref(),
         )
+    }
+
+    /// Asks each lane provider what it lists now and keeps the later releases of the lanes'
+    /// models ([`models::newer_models`]) for [`Self::newer_model_notice`]. A provider that can't
+    /// be asked leaves what was known.
+    pub fn check_for_newer_models(&self) -> Vec<models::Newer> {
+        let polled = self.provider_offers();
+        if !polled.is_empty() && polled.iter().all(|(_, offer)| offer.is_err()) {
+            return self.newer_models();
+        }
+        let offers: Vec<providers::ProviderOffer> =
+            polled.into_iter().filter_map(|(_, o)| o.ok()).collect();
+        self.set_newer_models(models::newer_models(&self.bundle().agent, &offers))
+    }
+
+    /// Keeps `newer` as the later releases on offer, and logs each (`newer_model_offered`).
+    pub fn set_newer_models(&self, newer: Vec<models::Newer>) -> Vec<models::Newer> {
+        let now = self.clock.now_ms();
+        for n in &newer {
+            self.sink.emit(
+                TelemetryEvent::new("daemon", "newer_model_offered", Level::Info, now)
+                    .attr("model", format!("{}/{}", n.provider, n.model)),
+            );
+        }
+        *self
+            .newer_models
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = newer.clone();
+        newer
+    }
+
+    fn newer_models(&self) -> Vec<models::Newer> {
+        self.newer_models
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Checks for later releases now and every six hours after, until the daemon is gone.
+    pub fn watch_for_newer_models(daemon: std::sync::Weak<Self>) {
+        // 6 h: Copilot agent 12-22, the model catalog's own refresh; guess, not measured
+        let every = std::time::Duration::from_secs(6 * 60 * 60);
+        while let Some(d) = daemon.upgrade() {
+            d.check_for_newer_models();
+            drop(d);
+            std::thread::sleep(every);
+        }
+    }
+
+    /// For a Family turn: a later release of a lane's model that the agent hasn't been told
+    /// of, once per model (kept in `state/models-told.json`), with the command that moves it.
+    fn newer_model_notice(&self, req: &TurnRequest) -> Option<String> {
+        if req.trust != Trust::Family || req.transport.as_deref() == Some("subagent") {
+            return None;
+        }
+        let newer = self.newer_models();
+        if newer.is_empty() {
+            return None;
+        }
+        let path = self.bundle().root().join("state").join(models::TOLD_FILE);
+        let mut told = models::read_told(&path);
+        let fresh: Vec<&models::Newer> =
+            newer.iter().filter(|n| !told.contains(&n.key())).collect();
+        if fresh.is_empty() {
+            return None;
+        }
+        told.extend(fresh.iter().map(|n| n.key()));
+        if let Err(e) = models::write_told(&path, &told) {
+            self.sink.emit(
+                TelemetryEvent::new(
+                    "daemon",
+                    "newer_model_told_unsaved",
+                    Level::Warn,
+                    self.clock.now_ms(),
+                )
+                .attr("error", e.to_string()),
+            );
+            return None;
+        }
+        Some(models::notice(&fresh))
     }
 
     /// Logs lane problems to stderr too, off the daemon's startup thread.
@@ -4424,6 +4512,9 @@ impl Daemon {
                 push_line(&mut evidence, &self.redactor.redact(&owed));
             }
         }
+        if let Some(text) = self.newer_model_notice(req) {
+            push_line(&mut evidence, &text);
+        }
         if let Some(text) = self.social_picture(req) {
             push_line(&mut evidence, &self.redactor.redact(&text));
         }
@@ -5134,18 +5225,20 @@ impl Daemon {
             ),
         };
         let trim = trim_messages(&mut history, &budget, measured, own);
+        let log = self.log_sink();
         if trim.trimmed() {
-            self.sink.emit(
+            log.emit(
                 TelemetryEvent::new(
                     "daemon",
                     "context_trimmed",
-                    Level::Info,
+                    Level::Warn,
                     self.clock.now_ms(),
                 )
                 .attr("session_id", req.session.as_str())
                 .attr("target_tokens", trim.target_tokens)
                 .attr("measured_tokens", trim.measured_tokens)
                 .attr("measured_by", measured_by)
+                .attr("messages_before", trim.messages_before)
                 .attr("messages_dropped", trim.messages_dropped),
             );
         }
@@ -5154,7 +5247,7 @@ impl Daemon {
             &model,
             budget,
             &req.session,
-            self.sink.as_ref(),
+            log.as_ref(),
             self.clock.as_ref(),
             TurnGuard {
                 start: turn_start,
@@ -5593,11 +5686,12 @@ impl Daemon {
         );
         // Everything from here on is new: the turn's evidence is already in the saved history.
         let turn_start = history.len();
+        let log = self.log_sink();
         let looped = TrimmingExecutor::new(
             &model,
             self.budget(&cfg.model),
             &req.session,
-            self.sink.as_ref(),
+            log.as_ref(),
             self.clock.as_ref(),
             TurnGuard {
                 start: turn_start,

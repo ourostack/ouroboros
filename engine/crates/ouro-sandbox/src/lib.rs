@@ -39,7 +39,9 @@ pub use landlock::{
     MAX_KNOWN_ABI, RulesetPlan, file_only, handled_fs, plan as landlock_plan, read_rights,
     write_rights,
 };
-pub use paths::{ResolvedPaths, canonical, resolve as resolve_paths, system_read_paths};
+pub use paths::{
+    ResolvedPaths, canonical, protected_folders, resolve as resolve_paths, system_read_paths,
+};
 pub use probe::{
     CanaryResult, Capabilities, ContainerObservation, ContainerProbe, HostOs, LandlockProbe,
     SeatbeltProbe, Selection, WindowsProbe, container_report, landlock_report, seatbelt_report,

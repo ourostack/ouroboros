@@ -10,6 +10,7 @@ use ouro_core::redact::SecretRedactor;
 use ouro_core::subagent::*;
 use ouro_core::telemetry::*;
 use ouro_core::turn::*;
+use ouro_core::waiting::Waiting;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -704,6 +705,88 @@ fn guidance_sent_while_tools_run_is_delivered_before_the_next_model_step() {
     assert_eq!(texts(last), ["also check the logs"]);
     // History keeps the guidance where it arrived, so later turns see it too.
     assert_eq!(texts(&history[2]), ["also check the logs"]);
+}
+
+/// A stored turn, then one whose every step thinks: each request keeps all the running turn's
+/// thinking and none of the stored turn's, whatever the harness adds beside the tool results.
+#[test]
+fn a_running_turn_keeps_its_thinking_when_the_harness_adds_text() {
+    let thinking = |n: &str| ContentBlock::Thinking {
+        provider: "anthropic".into(),
+        thinking: n.into(),
+        signature: Some("sig".into()),
+    };
+    let thought = |request: &ModelRequest| -> Vec<String> {
+        (request.sendable().messages.iter().flat_map(|m| &m.content))
+            .filter_map(|b| match b {
+                ContentBlock::Thinking { thinking, .. } => Some(thinking.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    for added in ["has waited", "news", "guidance", "approval"] {
+        let step = |n: &str, id: &str| {
+            let (name, input) = match added {
+                "guidance" => ("steer", json!({"text": "guidance"})),
+                "approval" if n == "2" => ("send_money", json!({"amount": 5})),
+                _ => ("read", json!({"tag": n})),
+            };
+            let mut events = calls(&[(id, name, input)]);
+            events.insert(0, ModelEvent::Block(thinking(n)));
+            events
+        };
+        let rig = Rig::new(Scripted::new(vec![
+            step("1", "t1"),
+            step("2", "t2"),
+            say("done"),
+        ]));
+        let mut cfg = cfg();
+        if ["has waited", "approval"].contains(&added) {
+            cfg.waiting = Some(Waiting {
+                who: Some("Sam".into()),
+                since_ms: 0,
+                sense: "teams".into(),
+                conversation_id: "chat-1".into(),
+                streams: false,
+                wrote: false,
+            });
+        }
+        let mut news = |_: &[Message]| match added {
+            "news" => vec!["news".to_string()],
+            _ => Vec::new(),
+        };
+        let observer = TurnObserver {
+            news: Some(&mut news),
+            ..TurnObserver::default()
+        };
+        let mut history = vec![
+            Message::user_text("hi"),
+            Message::assistant(vec![thinking("0"), ContentBlock::text("hello")]),
+        ];
+        let user = Message::user_text("go");
+        let out = run_turn_observed(&rig.deps(), &cfg, &mut history, user, observer).unwrap();
+        if let TurnOutcome::AwaitingApproval(cp) = out {
+            let answer = ApprovalAnswer {
+                checkpoint_id: cp.id.clone(),
+                digest: cp.digest.clone(),
+                approved: true,
+                actor_trust: Trust::Friend,
+            };
+            resume_turn(&rig.deps(), &cfg, &mut history, &answer).unwrap();
+        }
+        let sent = rig.model.requests();
+        let beside_results = texts(&sent[1].messages[4]).join(" ");
+        assert!(
+            added == "approval" || beside_results.contains(added),
+            "{added}: {beside_results}"
+        );
+        assert_eq!(
+            sent.iter().map(thought).collect::<Vec<_>>(),
+            [vec![], vec!["1"], vec!["1", "2"]],
+            "{added}"
+        );
+        assert!(history[1].content[0].is_thinking(), "history keeps it all");
+    }
 }
 
 #[test]

@@ -1,0 +1,2 @@
+- When one of the agent's other sessions (another agent's, a scheduled one, another chat) messages a chat while a turn is running there, the message now goes out through that turn, so the person gets one coherent reply instead of an unrelated message beside it. Before, only MCP sessions did this.
+- A message the turn ends without saying is sent once, as written, right after it. It never costs a model turn of its own.

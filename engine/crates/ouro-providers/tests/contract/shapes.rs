@@ -146,21 +146,6 @@ pub fn shapes() -> Vec<Shape> {
             ],
         ),
         shape(
-            "anthropic_thinking_signed_elsewhere",
-            vec![
-                user("synthetic request"),
-                Message::assistant(vec![
-                    ContentBlock::Thinking {
-                        provider: "anthropic".into(),
-                        thinking: "synthetic reasoning".into(),
-                        signature: Some("c3ludGhldGljLXNpZ25hdHVyZQ==".into()),
-                    },
-                    ContentBlock::text("synthetic answer"),
-                ]),
-                user("synthetic follow-up"),
-            ],
-        ),
-        shape(
             "consecutive_user_messages",
             vec![
                 user("synthetic one"),
@@ -173,6 +158,19 @@ pub fn shapes() -> Vec<Shape> {
             vec![
                 assistant("synthetic greeting sent first"),
                 user("synthetic reply"),
+            ],
+        ),
+        // What a trim leaves of a long tool run (docs/design/context.md).
+        shape(
+            "starts_with_a_tool_call",
+            vec![
+                Message::assistant(vec![call("toolu_first", json!({"q": "synthetic"}))]),
+                Message::user(vec![
+                    result("toolu_first", "synthetic output"),
+                    ContentBlock::text("synthetic text sent meanwhile"),
+                ]),
+                assistant("synthetic answer"),
+                user("synthetic follow-up"),
             ],
         ),
         shape(

@@ -6,7 +6,6 @@ import type { FlightRecorderProducedRef, HabitPermissionEnvelope, HabitSurfaceAt
 import type { RsvpHabitRuntimePolicy } from "../rsvp/habit-policy";
 import type { RoutineActionRequester } from "../heart/steward-policy";
 import type { ApprovalOwnerBinding } from "../heart/approval-store";
-import { emitNervesEvent } from "../nerves/runtime";
 import type { McpToolBinding } from "./mcp-manager";
 
 import { fileToolDefinitions } from "./tools-files";
@@ -46,11 +45,8 @@ export { ponderTool, observeTool, settleTool, restTool, speakTool } from "./tool
 
 // Re-export renderInnerProgressStatus for consumers
 export { renderInnerProgressStatus } from "./tools-session";
-export { routineActionRequester } from "./relationship-authorization";
+export { routineActionDenied, routineActionRequester, SELF_FRIEND_ID } from "./relationship-authorization";
 export type { RoutineActionRequester } from "../heart/steward-policy";
-
-/** The friend id of the agent talking to itself: every private-runtime turn (awaits and its own reflection) runs with this friend. */
-export const SELF_FRIEND_ID = "self"
 
 export interface CodingFeedbackTarget {
   send: (message: string) => Promise<void>;
@@ -279,12 +275,6 @@ export interface ToolContext {
 
 export { withCode } from "./tool-error-code";
 
-export function routineActionDenied(reason: string): string {
-  const message = reason.slice(0, 500)
-  emitNervesEvent({ component: "repertoire", event: "repertoire.routine_action_denied", message: "routine action denied", meta: { reason: message } })
-  return JSON.stringify({ ok: false, error: { code: "routine_action_denied", message, degraded: true } })
-}
-
 export type ToolHandler = (args: Record<string, string>, ctx?: ToolContext) => string | Promise<string>;
 export type ToolMutationKind = "none" | "private_attention_write" | "durable_state_write" | "external_side_effect"
 export type ToolHighRiskMutationKind = Exclude<ToolMutationKind, "none">
@@ -328,6 +318,8 @@ export interface ToolDoorCard {
   destructive?: true;
   idempotent?: true;
   confirm?: string;
+  /** The decision, issue or policy that asked for this tool's approval step; the Ouro AX X-ray's `tools.approval-source` reads it. */
+  approvalSource?: string;
   eager?: true;
 }
 

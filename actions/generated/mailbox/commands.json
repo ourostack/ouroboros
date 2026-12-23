@@ -1,5 +1,5 @@
 {
-  "generator": "ouro-actions 1.15.4",
+  "generator": "ouro-actions 1.16.0",
   "set": "mailbox",
   "tool": "ouro",
   "commands": [
@@ -175,7 +175,8 @@
   "personOnly": {
     "mailbox answer": {
       "reason": "You can't answer a letter for the person; only they can",
-      "how": "by replying to the letter in their chat, such as \"L7 2\""
+      "how": "by replying to the letter in their chat, such as \"L7 2\"",
+      "source": "https://github.com/ourostack/ouroboros/pull/1842"
     }
   }
 }

@@ -72,13 +72,9 @@ export function captureIntention(
   return intention
 }
 
-export function readOpenIntentions(
-  agentRoot: string,
-  options?: { limit?: number },
-): IntentionRecord[] {
+export function readOpenIntentions(agentRoot: string): IntentionRecord[] {
   const dir = intentionsDir(agentRoot)
   const all = readJsonDir<IntentionRecord>(dir)
-  const limit = options?.limit ?? 20
   const intentions = all.filter((i) => i.status === "open")
 
   // Sort by salience descending, then createdAt descending
@@ -88,16 +84,14 @@ export function readOpenIntentions(
     return b.createdAt.localeCompare(a.createdAt)
   })
 
-  const result = intentions.slice(0, limit)
-
   emitNervesEvent({
     component: "heart",
     event: "heart.intentions_read",
-    message: `read ${result.length} open intentions`,
-    meta: { count: result.length, total: intentions.length, limit },
+    message: `read ${intentions.length} open intentions`,
+    meta: { count: intentions.length },
   })
 
-  return result
+  return intentions
 }
 
 function readIntentionFile(agentRoot: string, id: string): IntentionRecord {

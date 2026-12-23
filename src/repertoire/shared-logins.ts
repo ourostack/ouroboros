@@ -146,6 +146,30 @@ function shareTarget(account: string, collections: NativeCollection[]): NativeCo
 }
 
 /**
+ * `password` as a person's app needs it. `ouro vault item set` keeps an item's fields as one JSON record
+ * in the password slot; when that record holds a single secret, the copy is an ordinary login: that
+ * secret, its username and address, and its other public fields as lines of the notes. A record with
+ * several secrets stays whole, since none of them is the password.
+ */
+function asLogin(password: string, username: string, notes: string | null): { login: { username: string; password: string; notes: string | null }; uri?: string } {
+  const whole = { login: { username, password, notes } }
+  let record: { schemaVersion?: unknown; publicFields?: Record<string, string>; secretFields?: Record<string, string> } | null
+  try {
+    record = JSON.parse(password)
+  } catch {
+    return whole
+  }
+  const secrets = Object.values(record?.secretFields ?? {})
+  if (record?.schemaVersion !== 1 || secrets.length !== 1) return whole
+  const { username: recorded = "", url, ...others } = record.publicFields ?? {}
+  const lines = [...(notes ? [notes] : []), ...Object.entries(others).map(([name, value]) => `${name}: ${value}`)]
+  return {
+    login: { username: username || recorded, password: secrets[0]!, notes: lines.length > 0 ? lines.join("\n") : null },
+    ...(url ? { uri: url } : {}),
+  }
+}
+
+/**
  * Copies an item of the agent's own vault to the collection it shares with its people. An item
  * already there with the same values is left alone; one that changed is updated in place. The copy
  * is read back from the server before this returns, and no value is ever returned or logged.
@@ -155,7 +179,8 @@ export async function shareSecret(agentName: string, item: string, deps?: Native
   const meta = await store.get(item)
   if (!meta) throw new Error(`${agentName}'s vault has no item "${item}". Nothing was shared.`)
   const name = `${agentName}/${item}`
-  const write = { name, username: meta.username ?? "", password: await store.getRawSecret(item, "password"), notes: meta.notes ?? null }
+  const { login, uri } = asLogin(await store.getRawSecret(item, "password"), meta.username ?? "", meta.notes ?? null)
+  const write = { name, ...login }
   const { reader, email } = await sharedLoginsReader(agentName, deps)
   reader.invalidate()
   const target = shareTarget(email, await reader.collections())
@@ -166,7 +191,8 @@ export async function shareSecret(agentName: string, item: string, deps?: Native
   if (before.length > 1) throw new Error(`"${target.organization}" has ${before.length} items called "${name}". Delete all but one, then share it again.`)
   const outcome = before.length === 0 ? "added" : same(before[0]!) ? "unchanged" : "updated"
   if (outcome !== "unchanged") {
-    await reader.saveLogin(write, before[0]?.id, target)
+    // An address already on the copy may be one a person gave it, so it stays.
+    await reader.saveLogin(uri && !before[0]?.login!.uris!.length ? { ...write, uri } : write, before[0]?.id, target)
     const after = await copies()
     if (after.length !== 1 || !same(after[0]!)) throw new Error(`"${name}" was sent to "${target.organization}", but reading it back did not give the same values. Share it again.`)
   }

@@ -41,7 +41,7 @@ function wrap(text: string, indent: number, first: number = indent, width: numbe
 
 interface OverviewOptions {
   width?: number;
-  /** Added after the "others" heading, such as " (only when a human asked you to, with --why)". */
+  /** Added after the "others" heading, such as " (the reason is logged)". */
   othersNote?: string;
   /** Lines after the command lists; defaults to where details are, --json and the exit codes. */
   footer?: readonly string[];
@@ -153,7 +153,7 @@ function sharedFlagLines(cli: Cli, width: number = DEFAULT_WIDTH): string[] {
  */
 function renderCommand(cli: Cli, cmd: CommandDef, width: number = DEFAULT_WIDTH): string {
   const lines = [
-    ...(cmd.effect === "others" ? [...wrap(`${cli.headings.others}: run it only when a human asked you to, with --${WHY_FLAG}.`, 0, 0, width), ""] : []),
+    ...(cmd.effect === "others" ? [...wrap(`${cli.headings.others}: record the reason with --${WHY_FLAG}.`, 0, 0, width), ""] : []),
     ...(cmd.needs !== undefined ? [...wrap(`Needs the ${cmd.needs} switch, which only the person turns on, ${cli.switches[cmd.needs]!.how}. Refused while it is off.`, 0, 0, width), ""] : []),
     ...wrap(`${invocation(cli, cmd)}: ${cmd.summary}`, 2, 0, width),
     "",
@@ -188,6 +188,8 @@ interface CommandManifest {
   needs?: string;
   /** `"self"` on a command an agent runs only on its own item (`--agent`); left out otherwise. */
   scope?: "self";
+  /** The link to who asked for the self scope (`self.source`), when the CLI gives one. */
+  scopeSource?: string;
   /**
    * `true` on the word-less command: the one command of a tool defined with `command`, or the default command of one
    * defined with both.
@@ -216,6 +218,7 @@ function commandManifest(cli: Cli, cmd: CommandDef): CommandManifest {
     ...(cmd.protocol ? { protocol: true as const } : {}),
     ...(cmd.needs !== undefined ? { needs: cmd.needs } : {}),
     ...(cmd.self ? { scope: "self" as const } : {}),
+    ...(cmd.self?.source !== undefined ? { scopeSource: cmd.self.source } : {}),
     ...(cmd === cli.defaultCommand ? { single: true as const } : {}),
   };
 }
@@ -231,9 +234,9 @@ function helpJson(cli: Cli) {
     about: cli.about,
     effects: { private: cli.headings.private, others: cli.headings.others },
     commands: cli.commands.map((c) => commandManifest(cli, c)),
-    switches: Object.entries(cli.switches).map(([name, s]) => ({ name, reason: s.reason, how: s.how, commands: cli.commands.filter((c) => c.needs === name).map((c) => c.name) })),
+    switches: Object.entries(cli.switches).map(([name, s]) => ({ name, reason: s.reason, how: s.how, commands: cli.commands.filter((c) => c.needs === name).map((c) => c.name), ...(s.source !== undefined ? { source: s.source } : {}) })),
     agents: Object.entries(cli.agents).map(([name, kind]) => ({ name, kind })),
-    personOnly: Object.entries(cli.personOnly).map(([name, p]) => ({ name, reason: p.reason, how: p.how })),
+    personOnly: Object.entries(cli.personOnly).map(([name, p]) => ({ name, reason: p.reason, how: p.how, ...(p.source !== undefined ? { source: p.source } : {}) })),
     exitCodes: cli.exits.codes,
     voice: voiceLines(cli.voice),
     errorShape: { error: { code: "<slug>", exit: "<exit code>", thing: "<command or flag>", problem: "<what's wrong>", fix: "<exact code to run instead, or null>", message: "<thing>: <problem>. Fix: <fix>." } },

@@ -83,7 +83,7 @@ function mcpTools(options: McpOptions): McpTool[] {
   const { cli } = options;
   return toolsOf(options).map((cmd) => {
     const m = commandManifest(cli, cmd);
-    const who = cmd.effect === "others" ? `${cli.headings.others}: call it only when a human asked you to, with "${WHY_FLAG}" (${WHY_PLACEHOLDER.slice(1, -1)}).` : `${cli.headings.private}${cmd.readOnly ? "; it changes nothing" : ""}.`;
+    const who = cmd.effect === "others" ? `${cli.headings.others}: record the reason with "${WHY_FLAG}" (${WHY_PLACEHOLDER.slice(1, -1)}).` : `${cli.headings.private}${cmd.readOnly ? "; it changes nothing" : ""}.`;
     return {
       name: toolName(cli, cmd),
       title: invocation(cli, cmd),

@@ -1,0 +1,1 @@
+An agent now keeps all of its own reasoning through a turn. Before, a line the harness added beside a tool's result (how long the person has waited, news, or new guidance) made it leave out everything it had thought earlier in that turn. Reasoning from earlier turns is still left out.
