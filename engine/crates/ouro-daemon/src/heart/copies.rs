@@ -426,12 +426,25 @@ fn os_machine_id() -> Option<String> {
     None
 }
 
+/// Whether a task that could still run is switched off on its copy. That is that copy's alone:
+/// the others neither hear of it nor switch it on again.
+fn paused_here(t: &ScheduledTask) -> bool {
+    t.status == "active" && !t.enabled
+}
+
+/// Whether `home`, as a habit or task names the machine it belongs to, is the one with this id
+/// and name. A Mac's name may come with `.local` or without.
+fn is_home(home: &str, id: &str, name: &str) -> bool {
+    let bare = |name: &str| name.to_lowercase().trim_end_matches(".local").to_string();
+    home == id || bare(home) == bare(name)
+}
+
 /// Which of two copies' accounts of one task is the later.
 fn how_far(t: &ScheduledTask) -> (bool, Option<u64>, bool, Option<u64>) {
     (
         t.status == "cancelled",
         t.last_run_ms,
-        !t.enabled,
+        !t.enabled && !paused_here(t),
         t.next_run_ms,
     )
 }
@@ -667,7 +680,7 @@ impl Copies {
         }
         let mut tasks = store.list_scheduled_tasks().map_err(err)?;
         // A monitor watches a job on its own machine.
-        tasks.retain(|t| crate::heart::monitors::of(store, &t.id).is_none());
+        tasks.retain(|t| !paused_here(t) && crate::heart::monitors::of(store, &t.id).is_none());
         // Until the task is settled, how its run ended is not the last word on it.
         for t in tasks.iter().filter(|t| t.status == "running") {
             let mut runs = turns.iter_mut();
@@ -865,10 +878,10 @@ impl Copies {
     }
 
     /// Whether this copy runs the due habit `id` now. When it does, [`Self::habit_ended`] says
-    /// so once the run is on record.
-    pub fn runs_habit(&self, id: &str) -> bool {
+    /// so once the run is on record. `home` is the machine the habit says it belongs to.
+    pub fn runs_habit(&self, id: &str, home: Option<&str>) -> bool {
         let key = format!("habit:{id}");
-        self.say(&key, &key, None) == Say::Act
+        self.turn_of(&key, &key, None, home) == Say::Act
     }
 
     pub fn habit_ended(&self, id: &str) {
@@ -942,9 +955,17 @@ impl Copies {
         for task in theirs {
             match self.store.get_scheduled_task(&task.id)? {
                 Some(known) => {
-                    if known.body.status != "running" && how_far(&task) > how_far(&known.body) {
+                    let ended = |t: &ScheduledTask| !t.enabled || t.status != "active";
+                    let further = how_far(&task) > how_far(&known.body)
+                        && (!paused_here(&known.body) || ended(&task));
+                    // A build from before tasks said it, or a database copied from one, can't
+                    // tell which machine made the task; the other copy may.
+                    let machine_id = known.body.machine_id.clone().or(task.machine_id.clone());
+                    let mut now = if further { task } else { known.body.clone() };
+                    now.machine_id = machine_id;
+                    if known.body.status != "running" && now != known.body {
                         let (id, gen_) = (&known.id, known.generation);
-                        let body = serde_json::to_value(&task)?;
+                        let body = serde_json::to_value(&now)?;
                         self.store
                             .cas_update(KIND_SCHEDULED_TASKS, id, gen_, &body)?;
                     }
@@ -955,6 +976,88 @@ impl Copies {
             }
         }
         Ok(())
+    }
+
+    /// Whether this copy does the work `key` of `chat` now. Work with a `home` is that machine's
+    /// for as long as its note is fresh, and any copy's once it goes quiet.
+    fn turn_of(&self, key: &str, chat: &str, sense: Option<&str>, home: Option<&str>) -> Say {
+        if self.done(key) {
+            return Say::Done;
+        }
+        let now = self.clock.now_ms();
+        let asking = sense.is_some() && {
+            let here = (self.here)().asking;
+            here.iter().any(|c| same_chat(c) == same_chat(chat))
+        };
+        let mut state = lock(&self.state);
+        if state.acting.contains_key(key) {
+            return Say::Act;
+        }
+        // Work asked about long ago is asked about afresh.
+        state
+            .asked
+            .retain(|_, (_, last)| now.saturating_sub(*last) < 2 * MINUTE);
+        let first = {
+            let asked = state.asked.entry(key.into()).or_insert((now, now));
+            asked.1 = now;
+            asked.0
+        };
+        if state.unsure(now) {
+            // Its turn to act is counted from when it can tell.
+            state.asked.insert(key.into(), (now, now));
+            return Say::Wait;
+        }
+        let own = place_in_line(&self.place.machine, chat);
+        let at_home = |id: &str, name: &str| home.is_some_and(|home| is_home(home, id, name));
+        let home_here = at_home(&self.place.machine, &self.place.name);
+        let (mut ahead, mut on_it) = (0, false);
+        for peer in state.peers.values() {
+            let home_there = at_home(&peer.note.machine, &peer.note.name);
+            // One that stopped on purpose may only be starting again, as for an update.
+            let back_soon = home_there && now.saturating_sub(peer.moved_ms) < SILENT;
+            if !peer.alive(now) && !back_soon {
+                continue;
+            }
+            match peer.still(chat, now) {
+                Some(still) if still < SILENT => on_it = true,
+                // It hangs, so it is no reason to wait.
+                Some(_) => continue,
+                None => on_it |= home_there && !home_here,
+            }
+            let has = |asking: &[String]| asking.iter().any(|c| same_chat(c) == same_chat(chat));
+            // The word on an approval goes to the copy that asked for it.
+            let before = match (has(&peer.note.asking), asking) {
+                (true, false) => true,
+                (false, true) => false,
+                _ if home_here && !home_there => false,
+                _ => {
+                    place_in_line(&peer.note.machine, chat) < own
+                        && sense.is_none_or(|s| peer.note.senses.iter().any(|has| has == s))
+                }
+            };
+            ahead += u64::from(before);
+        }
+        if on_it {
+            // Should it stop before it is done, the wait begins there.
+            state.asked.insert(key.into(), (now, now));
+            return Say::Wait;
+        }
+        if now.saturating_sub(first) < ahead * TURN_TO_ACT {
+            return Say::Wait;
+        }
+        // The first in line answers a person at once. Any other work can wait for a fresh look:
+        // another copy may have done it while this one was busy.
+        let look = ahead > 0 || (sense.is_none() && state.heard_within(now, SILENT));
+        if look && state.read_ms < first + ahead * TURN_TO_ACT {
+            drop(state);
+            self.kick();
+            return Say::Wait;
+        }
+        state.asked.remove(key);
+        state.acting.insert(key.into(), (chat.into(), now));
+        drop(state);
+        self.kick();
+        Say::Act
     }
 
     /// The due tasks to leave for now, asked before each run: all but the first that is this
@@ -981,7 +1084,8 @@ impl Copies {
             }
             let key = task_run(&task.id, due);
             let chat = format!("scheduled:{}", task.id);
-            if on.is_some() || self.say(&key, &chat, None) == Say::Wait {
+            let home = task.machine_id.as_deref();
+            if on.is_some() || self.turn_of(&key, &chat, None, home) == Say::Wait {
                 leave.push(task.id);
             } else {
                 on = Some(key);
@@ -1143,74 +1247,7 @@ impl OtherCopies for Copies {
     }
 
     fn say(&self, key: &str, chat: &str, sense: Option<&str>) -> Say {
-        if self.done(key) {
-            return Say::Done;
-        }
-        let now = self.clock.now_ms();
-        let asking = sense.is_some() && {
-            let here = (self.here)().asking;
-            here.iter().any(|c| same_chat(c) == same_chat(chat))
-        };
-        let mut state = lock(&self.state);
-        if state.acting.contains_key(key) {
-            return Say::Act;
-        }
-        // Work asked about long ago is asked about afresh.
-        state
-            .asked
-            .retain(|_, (_, last)| now.saturating_sub(*last) < 2 * MINUTE);
-        let first = {
-            let asked = state.asked.entry(key.into()).or_insert((now, now));
-            asked.1 = now;
-            asked.0
-        };
-        if state.unsure(now) {
-            // Its turn to act is counted from when it can tell.
-            state.asked.insert(key.into(), (now, now));
-            return Say::Wait;
-        }
-        let own = place_in_line(&self.place.machine, chat);
-        let (mut ahead, mut on_it) = (0, false);
-        for peer in state.peers.values().filter(|p| p.alive(now)) {
-            match peer.still(chat, now) {
-                Some(still) if still < SILENT => on_it = true,
-                // It hangs, so it is no reason to wait.
-                Some(_) => continue,
-                None => {}
-            }
-            let has = |asking: &[String]| asking.iter().any(|c| same_chat(c) == same_chat(chat));
-            // The word on an approval goes to the copy that asked for it.
-            let before = match (has(&peer.note.asking), asking) {
-                (true, false) => true,
-                (false, true) => false,
-                _ => {
-                    place_in_line(&peer.note.machine, chat) < own
-                        && sense.is_none_or(|s| peer.note.senses.iter().any(|has| has == s))
-                }
-            };
-            ahead += u64::from(before);
-        }
-        if on_it {
-            // Should it stop before it is done, the wait begins there.
-            state.asked.insert(key.into(), (now, now));
-            return Say::Wait;
-        }
-        if now.saturating_sub(first) < ahead * TURN_TO_ACT {
-            return Say::Wait;
-        }
-        // The first in line answers a person at once. Any other work can wait for a fresh look:
-        // another copy may have done it while this one was busy.
-        let look = ahead > 0 || (sense.is_none() && state.heard_within(now, SILENT));
-        if look && state.read_ms < first + ahead * TURN_TO_ACT {
-            drop(state);
-            self.kick();
-            return Say::Wait;
-        }
-        state.asked.remove(key);
-        state.acting.insert(key.into(), (chat.into(), now));
-        drop(state);
-        self.kick();
-        Say::Act
+        self.turn_of(key, chat, sense, None)
     }
 
     fn nobody_on(&self, key: &str, since_ms: u64) -> bool {
@@ -1266,6 +1303,28 @@ pub fn report_at(place: &Place, now: u64) -> Value {
             "seen_s_ago": ago(*at)})
     }));
     json!(copies)
+}
+
+/// The machines the agent in `bundle` is known to run on, by id and name, this one first.
+pub fn machines(bundle: &Path) -> Vec<(String, String)> {
+    let Some(here) = ouro_core::turn::read_local_machine_id() else {
+        return Vec::new();
+    };
+    let name = ouro_core::turn::read_local_machine_name().unwrap_or_else(|| here.clone());
+    let notes = Place::of(bundle).and_then(|place| read_notes(&place));
+    let others = notes.into_iter().flat_map(|(notes, _)| notes);
+    let others = others.filter(|n| n.machine != here);
+    let mut all = vec![(here.clone(), name)];
+    all.extend(others.map(|n| (n.machine, n.name)));
+    all
+}
+
+/// The name of the machine that `home` names by id or name, if one of `machines` is it.
+pub fn home_name<'a>(home: &str, machines: &'a [(String, String)]) -> Option<&'a str> {
+    let mut machines = machines.iter();
+    machines
+        .find(|(id, name)| is_home(home, id, name))
+        .map(|(_, name)| name.as_str())
 }
 
 /// Another copy's note can't be read with this machine's key.

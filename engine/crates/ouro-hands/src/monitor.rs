@@ -206,6 +206,7 @@ impl Request {
                 }
                 .into(),
             ),
+            machine_id: store.machine(),
         };
         let monitor = JobMonitor {
             job_id: job_id.to_string(),

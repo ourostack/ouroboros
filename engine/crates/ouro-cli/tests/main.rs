@@ -18,3 +18,4 @@ mod ends_on_panic;
 mod memory_cli;
 mod relative_bundle;
 mod stop_ends_commands;
+mod two_machines;

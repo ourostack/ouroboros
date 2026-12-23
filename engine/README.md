@@ -148,7 +148,23 @@ With `"sync": {"enabled": true}` in `agent.json`, the running daemon commits the
 
 ### One agent on several machines (`ouro-v2`)
 
-An agent whose bundle has `sync.enabled` in `agent.json` can run on several machines at once. Every copy runs everything, and none is in charge. For each habit, scheduled task and iMessage or mail chat, the copies work out the same order. The first acts at once; each later one waits 45 seconds longer and acts only if the work isn't done by then. A copy that is working on something holds the others off only while the work gets on: its transcript, a command's output, a sub-agent's steps, an MCP server's progress reports or the model's answer grows. After 3 minutes without growth, the next one goes ahead. A command or a wait that says nothing for longer is left alone until its own time limit, and the 3 minutes count from there. When a copy comes back and finds a habit or recurring task it was cut off in more than a day ago, or before the start of a busy copy's note, it can't tell whether another copy finished that run. It gives the run up, `ouro-v2 doctor` says so, and the next one runs as usual. Just before a copy answers an iMessage, it reads the chat. If a newer message from the agent is there, it waits up to 3 minutes for the other copies to say whether that was the answer, and keeps quiet if it was. When a reply can come late or twice is set out next.
+An agent whose bundle has `sync.enabled` in `agent.json` can run on several machines at once. Every copy can run everything, and none is in charge. For each habit, scheduled task and iMessage or mail chat, the copies work out the same order. The first acts at once; each later one waits 45 seconds longer and acts only if the work isn't done by then. A copy that is working on something holds the others off only while the work gets on: its transcript, a command's output, a sub-agent's steps, an MCP server's progress reports or the model's answer grows. After 3 minutes without growth, the next one goes ahead. A command or a wait that says nothing for longer is left alone until its own time limit, and the 3 minutes count from there. When a copy comes back and finds a habit or recurring task it was cut off in more than a day ago, or before the start of a busy copy's note, it can't tell whether another copy finished that run. It gives the run up, `ouro-v2 doctor` says so, and the next one runs as usual. Just before a copy answers an iMessage, it reads the chat. If a newer message from the agent is there, it waits up to 3 minutes for the other copies to say whether that was the answer, and keeps quiet if it was. When a reply can come late or twice is set out next.
+
+#### Work that belongs to one machine
+
+A scheduled task belongs to the machine it was made on, because its files are probably there. A habit's file is the same on every machine, so it says where it belongs: `machine: <name or id>` in its frontmatter, or `tune_habit` with `machine`. A habit that names no machine runs on any copy, in the order above. `list_scheduled_tasks` shows the machine of each task and habit.
+
+The other copies leave that work alone while the machine's note is less than 3 minutes old, even if the machine is busy or restarting. After that any copy runs it, so a machine that is off holds nothing up. If the machine's own run stands still for 3 minutes, another copy takes that over too.
+
+A task switched off (`enabled: false`) on one copy is off on that copy only. Cancelling it ends it on all of them.
+
+**A copied database.** You can set a new machine up from a copy of another's `state/ouro.db`. The database remembers the machine it was on, so the daemon that opens the copy leaves the old tasks to that machine. For this to work:
+
+- Update the first machine, and let its daemon start once, before you copy the database. An older build doesn't write down which machine it is.
+- Leave `~/.ouro-cli/machine.json` out of the copy. Two machines with one id count as one copy.
+- Update both machines. An older build doesn't know that work belongs anywhere, and can still run it after 45 seconds.
+
+`cargo test -p ouro-cli --test ouro-cli two_machines -- --ignored` checks this with two real daemons on one machine. It takes about 15 minutes.
 
 #### One answer per message
 

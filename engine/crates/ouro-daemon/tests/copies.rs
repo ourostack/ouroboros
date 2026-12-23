@@ -255,7 +255,10 @@ impl World {
     fn start_as(&self, machine: &'static str, id: &str, on: &str) -> Copy {
         let root = self.root(machine);
         let clock: Arc<dyn Clock> = self.clock.clone();
-        let mut daemon = Daemon::open(&root).unwrap().with_clock(clock.clone());
+        let mut daemon = Daemon::open(&root)
+            .unwrap()
+            .with_clock(clock.clone())
+            .with_machine(id);
         if let Some(limit) = self.mcp_limit {
             daemon = daemon.with_tools(Box::new(slow_mcp(&root, limit)));
         }
@@ -430,6 +433,7 @@ impl Copy {
             "id": id, "title": id, "prompt": format!("remember {id}"),
             "schedule": ouro_arc::format_iso8601_utc(at_ms), "next_run_ms": at_ms,
             "last_run_ms": null, "enabled": true, "one_shot": true, "status": "active",
+            "machine_id": self.store.machine(),
         }))
         .unwrap();
         self.store.create_scheduled_task(&task).unwrap();
@@ -764,6 +768,151 @@ fn a_task_cancelled_on_one_copy_runs_on_none() {
     b.store.cancel_scheduled_task("bins").unwrap();
     w.pass(8 * MINUTE, &[&a, &b]);
     assert_eq!(total(&[&a, &b], "remember bins"), 0);
+}
+
+/// A second machine set up from a copy of the first one's database, while the first runs on. Two
+/// names, so that each is first in the usual order for some of the work.
+fn set_up_from_a_copy(home: &'static str, second: &'static str) -> (World, Copy, Copy) {
+    let w = World::new();
+    let first = w.start(home);
+    w.pass(MINUTE, &[&first]);
+    for bundle in [home, second] {
+        std::fs::write(
+            w.root(bundle).join("habits/pulse.md"),
+            format!("---\ntitle: Pulse\ninterval: 1h\nmachine: {home}\n---\nTake the pulse.\n"),
+        )
+        .unwrap();
+    }
+    for id in ["bins", "post", "milk"] {
+        first.remind(id, T0 + 6 * MINUTE);
+    }
+    first.remind("later", T0 + 40 * MINUTE);
+    let to = w.root(second).join("state/ouro.db");
+    let live = ouro_arc::bundle_db_path(&w.root(home));
+    let db = rusqlite::Connection::open(live).unwrap();
+    db.execute("VACUUM INTO ?1", [to.to_str().unwrap()])
+        .unwrap();
+    let copy = w.start(second);
+    (w, first, copy)
+}
+
+const WORK: [&str; 4] = [
+    "Take the pulse",
+    "remember bins",
+    "remember post",
+    "remember milk",
+];
+
+#[test]
+fn work_stays_on_the_machine_it_belongs_to_until_that_machine_goes_quiet() {
+    for (home, second) in [("mini", "studio"), ("studio", "mini")] {
+        let (w, first, copy) = set_up_from_a_copy(home, second);
+        assert_eq!(copy.store.machine().as_deref(), Some(second));
+        w.pass(12 * MINUTE, &[&first, &copy]);
+        for what in WORK {
+            let ran = (first.asked(what), copy.asked(what));
+            assert_eq!(ran, (1, 0), "{what} belongs to {home}");
+        }
+        drop(first);
+        w.pass(80 * MINUTE, &[&copy]);
+        assert_eq!(copy.asked("remember later"), 1, "{home} went quiet");
+        assert!(copy.asked("Take the pulse") >= 1, "{home} went quiet");
+        for what in &WORK[1..] {
+            assert_eq!(copy.asked(what), 0, "{what} was done on {home}");
+        }
+    }
+}
+
+/// A machine busy with one long run gets to its other work late, and that work still waits for it.
+#[test]
+fn work_waits_for_its_machine_while_that_one_is_busy_or_restarts() {
+    for (home, second) in [("mini", "studio"), ("studio", "mini")] {
+        let (w, first, copy) = set_up_from_a_copy(home, second);
+        for _ in 0..40 {
+            w.clock.advance(15 * SECOND);
+            first.copies.beat();
+            copy.copies.beat();
+            copy.scheduler.tick();
+        }
+        assert_eq!(WORK.map(|what| copy.asked(what)), [0; 4], "{home} is busy");
+        drop(first);
+        w.pass(2 * MINUTE, &[&copy]);
+        let first = w.start(home);
+        w.pass(5 * MINUTE, &[&first, &copy]);
+        for what in WORK {
+            let ran = (first.asked(what), copy.asked(what));
+            assert_eq!(ran, (1, 0), "{what} belongs to {home}, which restarted");
+        }
+    }
+}
+
+/// The database was copied while the task ran, so its copy there reads as interrupted; then the
+/// run failed on its own machine, which will try again.
+#[test]
+fn a_failed_task_is_tried_again_only_on_the_machine_it_belongs_to() {
+    for (home, second) in [("mini", "studio"), ("studio", "mini")] {
+        let (w, first, copy) = set_up_from_a_copy(home, second);
+        first.remind("rent", w.clock.now_ms());
+        let mut cut_off = first
+            .store
+            .get_scheduled_task("rent")
+            .unwrap()
+            .unwrap()
+            .body;
+        (cut_off.status, cut_off.enabled) = ("interrupted".into(), false);
+        cut_off.next_run_ms = None;
+        copy.store.create_scheduled_task(&cut_off).unwrap();
+        w.clock.advance(SECOND);
+        let now = w.clock.now_ms();
+        let claimed = first
+            .store
+            .claim_due_scheduled_task(now, "its-run", true, &[]);
+        assert_eq!(claimed.unwrap().unwrap().task.id, "rent");
+        let retry = first
+            .store
+            .retry_scheduled_task("rent", "its-run", now + 4 * MINUTE);
+        assert!(retry.unwrap());
+        w.pass(3 * MINUTE, &[&first, &copy]);
+        let taken_in = copy.store.get_scheduled_task("rent").unwrap().unwrap().body;
+        assert_eq!(taken_in.status, "active", "the copy heard of the retry");
+        w.pass(9 * MINUTE, &[&first, &copy]);
+        let ran = (first.asked("remember rent"), copy.asked("remember rent"));
+        assert_eq!(ran, (1, 0), "{home} tries its own task again");
+    }
+}
+
+#[test]
+fn a_task_switched_off_on_one_copy_runs_on_the_machine_it_belongs_to() {
+    for (home, second) in [("mini", "studio"), ("studio", "mini")] {
+        let (w, first, copy) = set_up_from_a_copy(home, second);
+        let mut off = copy.store.get_scheduled_task("bins").unwrap().unwrap();
+        off.body.enabled = false;
+        let body = serde_json::to_value(&off.body).unwrap();
+        let kind = ouro_arc::KIND_SCHEDULED_TASKS;
+        copy.store
+            .cas_update(kind, "bins", off.generation, &body)
+            .unwrap();
+        w.pass(12 * MINUTE, &[&first, &copy]);
+        assert_eq!(
+            (first.asked("remember bins"), copy.asked("remember bins")),
+            (1, 0)
+        );
+    }
+}
+
+#[test]
+fn a_task_whose_copied_database_never_knew_its_machine_learns_it_from_the_other_copy() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    a.remind("bins", T0 + 30 * MINUTE);
+    let mut old = a.store.get_scheduled_task("bins").unwrap().unwrap().body;
+    old.machine_id = None;
+    b.store.create_scheduled_task(&old).unwrap();
+    w.pass(5 * MINUTE, &[&a, &b]);
+    for c in [&a, &b] {
+        let task = c.store.get_scheduled_task("bins").unwrap().unwrap().body;
+        assert_eq!(task.machine_id.as_deref(), Some("mini"));
+    }
 }
 
 #[test]

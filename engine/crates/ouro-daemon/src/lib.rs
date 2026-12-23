@@ -663,6 +663,8 @@ pub struct Daemon {
     policy: PolicyEngine,
     /// Lazily opened so pure read operations (`inspect`, `status`, `doctor`) never create `state/`.
     state: OnceLock<Arc<SharedState>>,
+    /// This machine's id; asked for once the state opens unless given.
+    machine: Option<String>,
     copies: OnceLock<Arc<heart::copies::Copies>>,
     /// Serializes cold initialization of [`Self::state`] (and cold [`Self::open_arc_readonly`]
     /// checks) so concurrent callers inside one daemon open a single shared SQLite connection.
@@ -1854,6 +1856,7 @@ impl Daemon {
             extra_tools: Vec::new(),
             policy: PolicyEngine::default(),
             state: OnceLock::new(),
+            machine: None,
             copies: OnceLock::new(),
             state_init: Mutex::new(()),
             sense_host: Arc::clone(&sense_host),
@@ -1960,6 +1963,12 @@ impl Daemon {
 
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
+        self
+    }
+
+    /// Runs as machine `id` rather than the one `~/.ouro-cli/machine.json` names.
+    pub fn with_machine(mut self, id: &str) -> Self {
+        self.machine = Some(id.into());
         self
     }
 
@@ -2156,6 +2165,11 @@ impl Daemon {
             return Ok(s);
         }
         let arc = Arc::new(ArcStore::open_bundle(self.bundle().root())?);
+        // Before anything is made here, so a copied database's rows aren't taken for this one's.
+        let machine = self.machine.clone();
+        if let Some(machine) = machine.or_else(|| ouro_core::turn::local_machine_id().ok()) {
+            arc.set_machine(&machine)?;
+        }
         self.sink
             .attach(surface_usage::UsageLedger::new(Arc::clone(&arc)));
         // Refresh `bundle-meta.json` `runtimeVersion` non-destructively.

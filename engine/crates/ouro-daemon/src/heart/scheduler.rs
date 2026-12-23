@@ -1283,7 +1283,8 @@ impl BackgroundScheduler {
             // Every copy of the agent has the same habits: one of them runs each.
             let mut given_up = Vec::new();
             if let Some(copies) = copies {
-                if !copies.runs_habit(&rec.id) {
+                let home = rec.body["frontmatter"]["machine"].as_str();
+                if !copies.runs_habit(&rec.id, home) {
                     continue;
                 }
                 // Asking may have brought word that another copy just ran it.

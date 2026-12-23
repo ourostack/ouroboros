@@ -940,6 +940,9 @@ pub struct ScheduledTask {
     pub created_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust: Option<String>,
+    /// The machine it was made on ([`ArcStore::machine`]), whose files it may need.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_id: Option<String>,
 }
 
 /// A scheduled task atomically claimed for execution; its `next_run_ms` is the occurrence it was
@@ -1650,6 +1653,7 @@ mod tests {
             claimed_at_ms: None,
             created_at_ms: Some(t0 - 60_000),
             trust: Some("family".into()),
+            machine_id: None,
         };
         store.create_scheduled_task(&one_shot).unwrap();
 
@@ -1670,6 +1674,7 @@ mod tests {
             claimed_at_ms: None,
             created_at_ms: Some(t0 - 60_000),
             trust: Some("friend".into()),
+            machine_id: None,
         };
         store.create_scheduled_task(&recurring).unwrap();
 
@@ -1782,6 +1787,7 @@ mod tests {
             claimed_at_ms: None,
             created_at_ms: Some(t0),
             trust: None,
+            machine_id: None,
         };
         store.create_scheduled_task(&task("rem-1", true)).unwrap();
 

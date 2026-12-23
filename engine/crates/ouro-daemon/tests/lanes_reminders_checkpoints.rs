@@ -213,6 +213,7 @@ fn reminder(id: &str, at_ms: u64) -> ScheduledTask {
         claimed_at_ms: None,
         created_at_ms: Some(at_ms),
         trust: Some("family".into()),
+        machine_id: None,
     }
 }
 

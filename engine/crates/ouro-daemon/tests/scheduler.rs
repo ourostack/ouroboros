@@ -461,6 +461,7 @@ fn inner_lane_falls_back_to_outward_when_inner_is_unconfigured() {
             claimed_at_ms: None,
             created_at_ms: Some(t0),
             trust: Some("family".into()),
+            machine_id: None,
         })
         .unwrap();
 
@@ -507,6 +508,7 @@ fn paused_flag_suppresses_all_runs_until_unpaused() {
             claimed_at_ms: None,
             created_at_ms: Some(t0),
             trust: Some("family".into()),
+            machine_id: None,
         })
         .unwrap();
 
@@ -551,6 +553,7 @@ fn due_task(id: &str, at: u64, one_shot: bool) -> ScheduledTask {
         claimed_at_ms: None,
         created_at_ms: Some(at),
         trust: Some("friend".into()),
+        machine_id: None,
     }
 }
 
@@ -694,6 +697,7 @@ fn a_recurring_task_runs_while_the_chat_that_made_it_is_busy_and_only_its_own_se
             claimed_at_ms: None,
             created_at_ms: Some(t0),
             trust: Some("family".into()),
+            machine_id: None,
         })
         .unwrap();
 
@@ -1321,6 +1325,7 @@ fn control_server_autostarts_background_scheduler_and_stops_cleanly_on_drop() {
             claimed_at_ms: None,
             created_at_ms: Some(t0),
             trust: Some("family".into()),
+            machine_id: None,
         })
         .unwrap();
 
@@ -1422,6 +1427,7 @@ fn a_scheduled_task_into_a_chat_sees_the_recent_exchange_there() {
                 claimed_at_ms: None,
                 created_at_ms: Some(t0),
                 trust: Some("family".into()),
+                machine_id: None,
             })
             .unwrap();
     }
@@ -1588,6 +1594,34 @@ fn the_agent_tunes_its_own_habits_rhythm() {
     assert_eq!(out["rhythm"], "after 5m quiet");
     // The owner's own messages here are activity: it runs 5 minutes after they go quiet.
     assert_eq!(out["next_run"], "2026-12-10T08:05:00Z");
+
+    let (raw, err) = tune(
+        json!({"id": "heartbeat", "machine": "nobody's-mac"}),
+        Trust::Family,
+    );
+    assert!(
+        err && raw.contains("is none of the machines you run on: "),
+        "{raw}"
+    );
+    let here = ouro_core::turn::read_local_machine_id().unwrap();
+    let (raw, err) = tune(json!({"id": "heartbeat", "machine": here}), Trust::Family);
+    assert!(!err, "{raw}");
+    let file = std::fs::read_to_string(root.join("habits/heartbeat.md")).unwrap();
+    assert!(file.contains(&format!("\nmachine: {here}\n")), "{file}");
+    clock.advance(1);
+    let mut req = TurnRequest::new("owner", "/tool list_scheduled_tasks {}");
+    req.trust = Trust::Family;
+    daemon
+        .run_turn_arc(&req, Arc::clone(&model) as Arc<dyn ModelExecutor>)
+        .unwrap();
+    let (raw, _) = last_tool_result_for_session(&root, "owner");
+    let listed: Value = serde_json::from_str(&raw).unwrap();
+    let habits = listed["habits"].as_array().unwrap();
+    let heartbeat = habits.iter().find(|h| h["id"] == "heartbeat").unwrap();
+    let name = ouro_core::turn::read_local_machine_name().unwrap_or_else(|| here.clone());
+    assert_eq!(heartbeat["machine"], json!(name));
+    let (raw, _) = tune(json!({"id": "heartbeat", "machine": ""}), Trust::Family);
+    assert!(!raw.contains(&here), "{raw}");
 
     let (raw, err) = tune(
         json!({"id": "heartbeat", "status": "paused"}),
