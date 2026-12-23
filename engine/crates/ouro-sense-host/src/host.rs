@@ -1716,7 +1716,7 @@ impl Host {
             }
         };
         let friends = self.inner.friends.as_ref();
-        let Ok(mut sender) = identity::bind_inbound(binding, friends, p, vouched) else {
+        let Ok(sender) = identity::bind_inbound(binding, friends, p, vouched) else {
             return self.inner.store.complete_turn(&job.key).is_ok();
         };
         // A message another of the agent's sessions left for this chat is the agent's own words.
