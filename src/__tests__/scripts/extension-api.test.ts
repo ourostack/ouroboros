@@ -84,6 +84,24 @@ describe("the modules a product may import (docs/extension-api.json)", () => {
   })
 })
 
+describe("the type declarations the package ships", () => {
+  it("keeps what an open module leads to, through imports, re-exports and import types, and deletes the rest", () => {
+    const root = repo({
+      "docs/extension-api.json": JSON.stringify({ "heart/open": { values: [], types: [] } }),
+      "dist/heart/open.d.ts": `import type { A } from "./a"; export * from "../mind"; export declare const b: import("./b.js").B; import type OpenAI from "openai"; export type { A, OpenAI }`,
+      "dist/heart/a.d.ts": `export type A = 1`,
+      "dist/heart/b.d.ts": `export type B = 1`,
+      "dist/heart/closed.d.ts": `export type C = 1`,
+      "dist/heart/closed.js": "",
+      "dist/mind/index.d.ts": `export type M = 1`,
+    })
+    const said: string[] = []
+    expect(main(["--prune-types"], root, (text) => said.push(text))).toBe(0)
+    expect(said.join("")).toContain("kept 4 type declarations, removed 1")
+    expect(fs.readdirSync(path.join(root, "dist", "heart")).sort()).toEqual(["a.d.ts", "b.d.ts", "closed.js", "open.d.ts"])
+  })
+})
+
 describe("the packed package's extension check", () => {
   const contract = { "heart/core": { values: ["a"], types: ["B"] } }
 

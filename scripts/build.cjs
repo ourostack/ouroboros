@@ -19,6 +19,11 @@ function buildSteps(repoRoot, deps = defaultDeps()) {
       args: [deps.resolveTypeScriptTsc()],
     },
     {
+      label: "keep only the type declarations a product can reach",
+      command: deps.execPath,
+      args: [deps.join(repoRoot, "scripts", "extension-api.cjs"), "--prune-types"],
+    },
+    {
       label: "build Ouro AX kit programs",
       command: deps.execPath,
       args: [deps.join(repoRoot, "scripts", "build-ouro-ax.cjs"), repoRoot],
