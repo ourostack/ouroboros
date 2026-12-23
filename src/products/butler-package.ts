@@ -1,4 +1,4 @@
-import * as fs from "node:fs"
+import { createRequire } from "node:module"
 import * as path from "node:path"
 import { emitNervesEvent } from "../nerves/runtime"
 
@@ -11,8 +11,9 @@ export function butlerPackageRoot(): string {
   return path.resolve(__dirname, "../..")
 }
 
+/** The version that is running: Node keeps what it loads first, so a package replaced on disk later doesn't change it. */
 export function butlerPackageVersion(): string {
-  const { version } = JSON.parse(fs.readFileSync(path.join(butlerPackageRoot(), "package.json"), "utf-8")) as { version: string }
+  const { version } = createRequire(__filename)(path.join(butlerPackageRoot(), "package.json")) as { version: string }
   emitNervesEvent({ component: "daemon", event: "daemon.butler_package_version_read", message: "read the Butler's package version", meta: { version } })
   return version
 }
