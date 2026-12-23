@@ -2,8 +2,9 @@
  * Logins a person shares with an agent from their own Bitwarden: they move a login into a
  * collection of an organization the agent's own Bitwarden account belongs to, and the agent reads
  * it here. The other way, {@link shareSecret} copies an item of the agent's own vault there, so a
- * secret the agent holds has a second copy its people can reach. Nothing here edits or deletes a
- * login a person shared.
+ * secret the agent holds has a second copy its people can reach. The one edit this makes to a login
+ * a person shared is {@link sharedPasskeySignIn} raising that passkey's signature counter by one on
+ * each use, the way Bitwarden's own app does, so the person's own copy keeps signing in.
  *
  * The agent's Bitwarden account is configured by two items in its own Ouro vault:
  * `ops/bitwarden/<agent>` (username = account email, password = master password) and
@@ -13,7 +14,7 @@
 
 import * as crypto from "node:crypto"
 import { emitNervesEvent } from "../nerves/runtime"
-import { NativeVaultReader, type NativeCollection, type NativeMember, type NativeVaultItem, type NativeVaultReaderDeps } from "./bitwarden-native"
+import { NativeNoFido2Error, NativeVaultReader, type NativeCollection, type NativeFido2Credential, type NativeMember, type NativeVaultItem, type NativeVaultReaderDeps } from "./bitwarden-native"
 import { getCredentialStore } from "./credential-access"
 
 /** Bitwarden's US cloud, where agents' accounts live; its /identity and /api paths serve the reader. */
@@ -198,4 +199,91 @@ export async function shareSecret(agentName: string, item: string, deps?: Native
   }
   emitNervesEvent({ component: "repertoire", event: "repertoire.secret_shared", message: "copied a secret to the shared vault", meta: { agentName, item, outcome } })
   return { name, organization: target.organization, collection: target.name, outcome }
+}
+
+/** A shared passkey ready for a virtual authenticator, with the counter handling its sign-in needs. */
+export interface SharedPasskeySignIn {
+  /** The agent's own Bitwarden account email, for the error messages that name it. */
+  account: string
+  /** The GitHub (or other site) username the passkey signs in as, from the shared login item. */
+  username?: string
+  /** The passkey as a DevTools virtual authenticator takes it; base64 fields, including the private key. */
+  credential: { credentialId: string; rpId: string; privateKey: string; userHandle?: string; isResidentCredential: true }
+  /** The counter stored right now, refused when 0 (the owner's own copy keeps none). */
+  counter: number
+  /**
+   * The number to sign the next assertion with: a fresh read of the stored counter plus one, saved
+   * to the server and read back before it returns, so a lost or refused save never signs. Call it
+   * once before each passkey press; each press gets its own number.
+   */
+  next: () => Promise<number>
+}
+
+/** A server refusal that means the item changed since the read, so the save should start over. */
+const COUNTER_CONFLICT = /counter update for .* failed: HTTP (?:400|409)/
+
+/**
+ * The one passkey a person shares with the agent for `rpId`, with a counter that climbs by one on
+ * each use. Stops unless exactly one shared login carries a passkey for `rpId`, and refuses a
+ * counter of 0 (the owner's own copy keeps none, so raising it would lock the owner out). The only
+ * edit this module makes to a shared login. Logs no secret.
+ */
+export async function sharedPasskeySignIn(agentName: string, rpId: string, deps?: NativeVaultReaderDeps): Promise<SharedPasskeySignIn> {
+  const { reader, email } = await sharedLoginsReader(agentName, deps)
+  reader.invalidate()
+  const items = (await reader.items()).filter((item) => item.login)
+  const found: Array<{ item: NativeVaultItem; cred: NativeFido2Credential }> = []
+  for (const item of items) {
+    try {
+      found.push({ item, cred: await reader.fido2Credential(item.id, rpId) })
+    } catch (error) {
+      if (!(error instanceof NativeNoFido2Error)) throw error
+    }
+  }
+  if (found.length !== 1) throw new Error(`${email} shares ${found.length} passkeys for ${rpId}; expected exactly one`)
+  const { item, cred } = found[0]!
+  if (!Number.isInteger(cred.counter) || cred.counter < 1) {
+    throw new Error(`the shared passkey for ${rpId} has counter ${cred.counter}; the owner's own copy counts from there, so raising it could lock the owner out — refusing`)
+  }
+  emitNervesEvent({ component: "repertoire", event: "repertoire.shared_passkey_resolved", message: "resolved a shared passkey", meta: { agentName, rpId } })
+  const next = async (): Promise<number> => {
+    let lastConflict = "unknown"
+    for (let attempt = 0; attempt < 3; attempt++) {
+      reader.invalidate()
+      await reader.items()
+      const current = await reader.fido2Credential(item.id, rpId)
+      if (!Number.isInteger(current.counter) || current.counter < 1) throw new Error(`the shared passkey for ${rpId} now reads counter ${current.counter}; refusing to sign`)
+      const raised = current.counter + 1
+      try {
+        await reader.updateFido2Counter(item.id, rpId, raised)
+      } catch (error) {
+        // A conflict means the item changed under us, so read again and retry; any other error is not ours to swallow.
+        if (error instanceof Error && COUNTER_CONFLICT.test(error.message)) { lastConflict = error.message; continue }
+        throw error
+      }
+      reader.invalidate()
+      await reader.items()
+      // Confirm the server kept exactly what we sent. A mismatch (including the owner signing in from their own copy
+      // between our write and this read, which leaves a number above `raised`) is fail-safe: we throw and never press,
+      // so the vault is never behind what GitHub saw.
+      const after = await reader.fido2Credential(item.id, rpId)
+      if (after.counter !== raised) throw new Error(`the shared passkey counter did not take (wanted ${raised}, found ${after.counter}); not signing`)
+      emitNervesEvent({ component: "repertoire", event: "repertoire.shared_passkey_counter_raised", message: "raised a shared passkey counter", meta: { agentName, rpId } })
+      return raised
+    }
+    throw new Error(`could not raise the shared passkey counter for ${rpId} after repeated conflicts; not signing (${lastConflict})`)
+  }
+  return {
+    account: email,
+    ...(item.login!.username ? { username: item.login!.username } : {}),
+    credential: {
+      credentialId: cred.credentialId.toString("base64"),
+      rpId: cred.rpId,
+      privateKey: cred.privateKeyPkcs8.toString("base64"),
+      ...(cred.userHandle ? { userHandle: cred.userHandle.toString("base64") } : {}),
+      isResidentCredential: true,
+    },
+    counter: cred.counter,
+    next,
+  }
 }

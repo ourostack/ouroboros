@@ -152,3 +152,50 @@ describe("github owner browser", () => {
     await expect(gh.main(["nope"])).rejects.toThrow("usage: github-owner-browser.cjs enrol | check")
   })
 })
+
+// A shared passkey resolver like the installed shared-logins module returns: a factory that feature-detects, then
+// resolves the one shared passkey with a next() that stands in for the counter save-and-read-back.
+const sharedCredential = { credentialId: "shared", rpId: "github.com", privateKey: "pk", isResidentCredential: true }
+const resolver = (signin: Record<string, unknown>) => () => async () => ({ username: "owner", credential: sharedCredential, counter: 102, next: async () => 103, ...signin })
+
+describe("github owner browser, shared passkey", () => {
+  it("signs in with the shared passkey, saving its next count before the press", async () => {
+    const edge = fakeEdge([{ passwordForm: true, url: "https://github.com/login" }, {}, {}, signedIn])
+    const saved: number[] = []
+    const result = await gh.checkShared({ sharedPasskey: resolver({ next: async () => { saved.push(103); return 103 } }), launch: edge.launch, drive: quiet() })
+    expect(result).toBe("signed in to github.com as owner with the shared passkey, its counter kept in step")
+    expect(saved).toEqual([103]) // arm() ran next() before the press
+    expect((edge.credential() as { credentialId: string }).credentialId).toBe("shared")
+    expect(edge.closed()).toBe(1)
+    expect(fs.existsSync(edge.profiles[0])).toBe(false)
+  })
+
+  it("does not press the passkey, and still cleans up, when the shared count won't save", async () => {
+    const edge = fakeEdge([{ passwordForm: true, url: "https://github.com/login" }])
+    const sharedPasskey = resolver({ next: async () => { throw new Error("the save did not land") } })
+    await expect(gh.checkShared({ sharedPasskey, launch: edge.launch, drive: quiet() })).rejects.toThrow("the save did not land")
+    expect(edge.actions.some((a) => a.includes("Sign in with a passkey"))).toBe(false)
+    expect(edge.closed()).toBe(1)
+    expect(fs.existsSync(edge.profiles[0])).toBe(false)
+  })
+
+  it("stops before opening a browser when the installed CLI has no shared sign-in", async () => {
+    const edge = fakeEdge([])
+    const sharedPasskey = () => { throw new Error("the installed Ouro CLI has no shared-passkey sign-in (update it with `ouro-v2 update`, then try again)") }
+    await expect(gh.checkShared({ sharedPasskey, launch: edge.launch })).rejects.toThrow("no shared-passkey sign-in")
+    expect(edge.profiles).toEqual([])
+  })
+
+  it("refuses before opening a browser when the shared passkey can't be used", async () => {
+    const edge = fakeEdge([])
+    const sharedPasskey = () => async () => { throw new Error("the shared passkey for github.com has counter 0; the owner's own copy keeps none, so raising it would lock the owner out — refusing") }
+    await expect(gh.checkShared({ sharedPasskey, launch: edge.launch })).rejects.toThrow("counter 0")
+    expect(edge.profiles).toEqual([])
+  })
+
+  it("asks for a username on the shared item when it has none, before opening a browser", async () => {
+    const edge = fakeEdge([])
+    await expect(gh.checkShared({ sharedPasskey: resolver({ username: undefined }), launch: edge.launch, drive: quiet() })).rejects.toThrow("has no username")
+    expect(edge.profiles).toEqual([])
+  })
+})

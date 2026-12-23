@@ -57,12 +57,20 @@ async function launchEdge({ profile, beforeClose = async () => {}, app = EDGE })
 }
 
 /**
- * Opens a tab with a virtual authenticator plugged in that answers by itself. With `credential`, it holds that key;
- * its signature count starts from the clock, which only moves forward, because sites turn away a key whose count went
- * backwards and the vault keeps the count from enrolment. Returns the tab's page(method, params), evaluate(expression)
- * and credentials(), which reads back the keys the authenticator holds (a passkey made during enrolment).
+ * Opens a tab with a virtual authenticator plugged in that answers by itself. With `credential`, it holds that key.
+ *
+ * An agent-only key (no `shared`) starts its signature count from the clock, which only moves forward, because sites
+ * turn away a key whose count went backwards and the vault keeps the count from enrolment; the authenticator then adds
+ * one for each assertion, so repeated presses stay in order on their own.
+ *
+ * A `shared` key is one the owner also uses, so its count has to stay in step in the vault its copies read. Before each
+ * press, call arm(): for a shared key it reads the stored count fresh, saves count + 1, and only then sets the key to
+ * send that same number (shared.next() does the read-save-readback and returns it; it throws, and arm() with it, if the
+ * save did not land, so a lost save never signs). The authenticator adds one to a credential's count for each assertion,
+ * so to send exactly `n` the stored count is set to n - 1; a plain re-add of a key that already exists fails, so the
+ * reset removes it first. Returns the tab's page(method, params), evaluate(expression), credentials() and arm().
  */
-async function openTab(browser, { credential, transport = "usb" } = {}) {
+async function openTab(browser, { credential, transport = "usb", shared } = {}) {
   const { targetId } = await browser.send("Target.createTarget", { url: "about:blank" })
   const { sessionId } = await browser.send("Target.attachToTarget", { targetId, flatten: true })
   const page = (method, params) => browser.send(method, params, sessionId)
@@ -70,10 +78,19 @@ async function openTab(browser, { credential, transport = "usb" } = {}) {
   const { authenticatorId } = await page("WebAuthn.addVirtualAuthenticator", { options: {
     protocol: "ctap2", transport, hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true,
   } })
-  if (credential) await page("WebAuthn.addCredential", { authenticatorId, credential: { ...credential, signCount: Math.floor(Date.now() / 1000) } })
+  // An agent-only key is added once with the clock and left to auto-increment. A shared key is left out until arm()
+  // adds it with the saved number, so a press that somehow fired before its count was saved finds no key and fails
+  // rather than signing with a made-up count below the vault's — the very regression this path exists to avoid.
+  if (credential && !shared) await page("WebAuthn.addCredential", { authenticatorId, credential: { ...credential, signCount: Math.floor(Date.now() / 1000) } })
+  const arm = async () => {
+    if (!credential || !shared) return
+    const send = await shared.next() // Saves the count and reads it back first; throws, and arm() with it, if that did not land.
+    await page("WebAuthn.removeCredential", { authenticatorId, credentialId: credential.credentialId }).catch(() => {})
+    await page("WebAuthn.addCredential", { authenticatorId, credential: { ...credential, signCount: send - 1 } })
+  }
   const evaluate = async (expression) => (await page("Runtime.evaluate", { expression, returnByValue: true, userGesture: true })).result.value
   const credentials = async () => (await page("WebAuthn.getCredentials", { authenticatorId })).credentials
-  return { page, evaluate, credentials }
+  return { page, evaluate, credentials, arm }
 }
 
 /** Deletes every cookie of `site` (a domain such as npmjs.com) except those named in `keep`. */

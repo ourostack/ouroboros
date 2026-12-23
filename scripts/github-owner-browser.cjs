@@ -6,6 +6,8 @@
 //   enrol                 one time: sign in with the vault's password, wait for the owner's one GitHub Mobile
 //                         approval (the digits to pick are printed), add the passkey and keep it in the vault
 //   check                 sign in with the passkey alone, in a fresh profile, and say who it signed in as
+//   check-shared          sign in with the passkey the owner shares in Bitwarden, raising its counter by one on
+//                         each use so the owner's own copy keeps working (needs an up-to-date installed CLI)
 //   package-public <org>/<name>
 //                         make a container package public (GitHub has no API for this). It can't be made private again.
 //   device <code>         approve a gh (OAuth device flow) sign-in code, so `gh auth login` needs no phone
@@ -99,10 +101,11 @@ async function drive(tab, { url, done, steps = [], looks = 45, wait = edge.sleep
   throw new Error(`GitHub did not get there; the page stayed at ${last?.url.split("?")[0] ?? url}, offering: ${last?.buttons.join(" | ") || "nothing"}`)
 }
 
-// Passkey sign-in and "confirm access": the virtual key answers by itself once a passkey button is pressed.
+// Passkey sign-in and "confirm access": the virtual key answers by itself once a passkey button is pressed. arm() runs
+// first every time, so a shared key saves its next count before the press and a failed save stops before any click.
 const PASSKEY_STEPS = [
-  { name: "passkey sign-in", when: (s) => s.passwordForm, act: (tab) => tab.evaluate(click("/^(Sign in with a passkey|Continue with passkey)$/i")) },
-  { name: "confirm access", when: (s) => s.sudo, act: (tab) => tab.evaluate(click("/passkey|security key/i")) },
+  { name: "passkey sign-in", when: (s) => s.passwordForm, act: async (tab) => { await tab.arm(); return tab.evaluate(click("/^(Sign in with a passkey|Continue with passkey)$/i")) } },
+  { name: "confirm access", when: (s) => s.sudo, act: async (tab) => { await tab.arm(); return tab.evaluate(click("/passkey|security key/i")) } },
 ]
 
 /** A fresh Edge profile with the owner's passkey plugged in; run(tab) does the work; the profile is deleted afterwards. */
@@ -127,6 +130,43 @@ function check(options = {}) {
   return withOwnerTab(async (tab, who) => {
     await drive(tab, { url: "https://github.com/login", done: signedInAs(who.username), steps: PASSKEY_STEPS, ...options.drive })
     return `signed in to github.com as ${who.username} with the passkey alone`
+  }, options)
+}
+
+const SHARED_LOGINS = path.join(os.homedir(), ".ouro-cli/CurrentVersion/node_modules/@ouro.bot/cli/dist/repertoire/shared-logins.js")
+
+/** The installed CLI's shared-passkey sign-in, or a clear stop when it is too old to carry the count-safe save. */
+function loadSharedPasskey() {
+  let mod
+  try { mod = require(SHARED_LOGINS) } catch { mod = {} }
+  if (typeof mod.sharedPasskeySignIn !== "function") {
+    throw new Error("the installed Ouro CLI has no shared-passkey sign-in (update it with `ouro-v2 update`, then try again)")
+  }
+  return (rpId) => mod.sharedPasskeySignIn(VAULT_AGENT, rpId)
+}
+
+/** A fresh Edge profile with the already-resolved shared passkey plugged in; armed before each press; deleted after. */
+async function withSharedTab(signin, run, { launch = edge.launchEdge } = {}) {
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), "github-shared-"))
+  const browser = await launch({ profile })
+  try {
+    const tab = await edge.openTab(browser, { credential: signin.credential, transport: "internal", shared: { next: signin.next } })
+    return await run(tab, signin)
+  } finally {
+    await browser.close()
+    fs.rmSync(profile, { recursive: true, force: true })
+  }
+}
+
+/** Signs in to github.com with the passkey the owner shares in Bitwarden, its count kept in step on each use. */
+async function checkShared({ sharedPasskey = loadSharedPasskey, rpId = "github.com", ...options } = {}) {
+  // Feature-detect the installed CLI, resolve the one shared passkey (refusing a bad counter) and check it carries a
+  // username — all before any browser opens, so a stop leaves nothing on screen and spins up no Edge.
+  const signin = await sharedPasskey()(rpId)
+  if (!signin.username) throw new Error(`the shared login for ${rpId} has no username; add one to the shared item`)
+  return withSharedTab(signin, async (tab, who) => {
+    await drive(tab, { url: "https://github.com/login", done: signedInAs(who.username), steps: PASSKEY_STEPS, ...options.drive })
+    return `signed in to github.com as ${who.username} with the shared passkey, its counter kept in step`
   }, options)
 }
 
@@ -254,10 +294,11 @@ async function main(argv) {
   const run = {
     enrol: () => enrol(options),
     check: () => check(options),
+    "check-shared": () => checkShared(options),
     "package-public": () => packagePublic(arg ?? "", options),
     device: () => approveDevice(arg ?? "", options),
   }[command]
-  if (!run) throw new Error("usage: github-owner-browser.cjs enrol | check | package-public <org>/<name> | device <code>")
+  if (!run) throw new Error("usage: github-owner-browser.cjs enrol | check | check-shared | package-public <org>/<name> | device <code>")
   sayLine(await run())
 }
 
@@ -268,4 +309,4 @@ if (require.main === module) {
   })
 }
 
-module.exports = { approveDevice, check, drive, enrol, main, packagePublic, readOwner, storePasskey, PASSKEY_NAME, READ_PAGE, VAULT_ITEM }
+module.exports = { approveDevice, check, checkShared, drive, enrol, main, packagePublic, readOwner, storePasskey, PASSKEY_NAME, READ_PAGE, VAULT_ITEM }

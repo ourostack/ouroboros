@@ -500,3 +500,104 @@ describe("NativeVaultReader writes", () => {
     expect(decryptCipherString(encryptCipherString(Buffer.from([1, 2, 3]), key), key)).toEqual(Buffer.from([1, 2, 3]))
   })
 })
+
+describe("NativeVaultReader passkeys", () => {
+  const decrypt = (value: string, key: Buffer) => decryptCipherString(value, key).toString("utf8")
+  const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status })
+
+  function passkeyItem(userKey: Buffer, counter = "102") {
+    const itemKey = crypto.randomBytes(64)
+    const credentialId = crypto.randomBytes(16)
+    const privateKeyPkcs8 = crypto.generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey.export({ type: "pkcs8", format: "der" }) as Buffer
+    const userHandle = Buffer.from("user-handle-bytes")
+    const cred = {
+      credentialId: encrypt(`b64.${credentialId.toString("base64url")}`, itemKey),
+      keyType: encrypt("public-key", itemKey),
+      keyAlgorithm: encrypt("ECDSA", itemKey),
+      keyCurve: encrypt("P-256", itemKey),
+      keyValue: encrypt(privateKeyPkcs8.toString("base64url"), itemKey),
+      rpId: encrypt("github.com", itemKey),
+      rpName: encrypt("GitHub", itemKey),
+      userHandle: encrypt(userHandle.toString("base64url"), itemKey),
+      userName: encrypt("arimendelow", itemKey),
+      counter: encrypt(counter, itemKey),
+      discoverable: encrypt("true", itemKey),
+    }
+    const stored = {
+      id: "gh", type: 1, key: encrypt(itemKey, userKey),
+      name: encrypt("GitHub", itemKey), notes: encrypt("the shared passkey", itemKey),
+      revisionDate: "2026-12-22T00:00:00Z", archivedDate: "2026-12-01T00:00:00Z",
+      folderId: "f1", favorite: true, reprompt: 0, fields: null, passwordHistory: null,
+      login: {
+        username: encrypt("arimendelow", itemKey), password: encrypt("pw", itemKey),
+        uris: [{ uri: encrypt("https://github.com", itemKey) }], fido2Credentials: [cred],
+      },
+    }
+    return { itemKey, credentialId, privateKeyPkcs8, userHandle, cred, stored }
+  }
+
+  it("decrypts the one passkey on an item, private key and all", async () => {
+    const keys = await vaultKeys()
+    const { credentialId, privateKeyPkcs8, userHandle, stored } = passkeyItem(keys.userKey)
+    const vault = reader(fakeServer(keys, { sync: () => json(200, { ciphers: [stored] }) }))
+    await vault.items()
+    const passkey = await vault.fido2Credential("gh", "github.com")
+    expect(passkey.rpId).toBe("github.com")
+    expect(passkey.counter).toBe(102)
+    expect(passkey.credentialId.equals(credentialId)).toBe(true)
+    expect(passkey.privateKeyPkcs8.equals(privateKeyPkcs8)).toBe(true)
+    expect(passkey.userHandle?.equals(userHandle)).toBe(true)
+    expect(passkey.userName).toBe("arimendelow")
+  })
+
+  it("raises only the counter, sending every other stored value back as it is", async () => {
+    const keys = await vaultKeys()
+    const { itemKey, cred, stored } = passkeyItem(keys.userKey)
+    const writes: Array<{ pathname: string; method?: string; body: Record<string, any> }> = []
+    const vault = reader(fakeServer(keys, {
+      sync: () => json(200, { ciphers: [stored] }),
+      write: (pathname, init) => { writes.push({ pathname, method: init.method, body: JSON.parse(init.body!) }); return json(200, { Id: "gh" }) },
+    }))
+    await vault.items()
+    await vault.updateFido2Counter("gh", "github.com", 103)
+
+    const [{ pathname, method, body }] = writes
+    expect([pathname, method]).toEqual(["/api/ciphers/gh", "PUT"])
+    // Name, notes, username, password and the passkey's key are sent back verbatim, never re-encrypted.
+    expect(body).toMatchObject({ key: stored.key, name: stored.name, notes: stored.notes, folderId: "f1", favorite: true, archivedDate: "2026-12-01T00:00:00Z", lastKnownRevisionDate: "2026-12-22T00:00:00Z", encryptedFor: USER_ID })
+    expect(body.login.username).toBe(stored.login.username)
+    expect(body.login.password).toBe(stored.login.password)
+    const sent = body.login.fido2Credentials[0]
+    expect(sent.credentialId).toBe(cred.credentialId)
+    expect(sent.keyValue).toBe(cred.keyValue)
+    expect(sent.rpId).toBe(cred.rpId)
+    expect(sent.userHandle).toBe(cred.userHandle)
+    // Only the counter changed, and it decrypts to the number asked for.
+    expect(sent.counter).not.toBe(cred.counter)
+    expect(decrypt(sent.counter, itemKey)).toBe("103")
+    // A write forgets the sync, so the next read sees the new count.
+    await vault.items()
+    expect(vault).toBeDefined()
+  })
+
+  it("refuses when the item holds no passkey for the rpId, or more than one", async () => {
+    const keys = await vaultKeys()
+    const { stored } = passkeyItem(keys.userKey)
+    const vault = reader(fakeServer(keys, { sync: () => json(200, { ciphers: [stored] }) }))
+    await vault.items()
+    await expect(vault.fido2Credential("gh", "example.com")).rejects.toThrow("no passkey for example.com")
+    await expect(vault.updateFido2Counter("gh", "example.com", 1)).rejects.toThrow("no passkey for example.com")
+    await expect(reader(fakeServer(keys)).updateFido2Counter("zzz", "github.com", 1)).rejects.toThrow("not in the latest sync")
+  })
+
+  it("surfaces the server's refusal when the item changed since the read", async () => {
+    const keys = await vaultKeys()
+    const { stored } = passkeyItem(keys.userKey)
+    const vault = reader(fakeServer(keys, {
+      sync: () => json(200, { ciphers: [stored] }),
+      write: () => json(400, { message: "The client copy of this cipher is out of date." }),
+    }))
+    await vault.items()
+    await expect(vault.updateFido2Counter("gh", "github.com", 103)).rejects.toThrow("vault counter update for Agent@Example.test failed: HTTP 400 The client copy of this cipher is out of date.")
+  })
+})

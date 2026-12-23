@@ -307,6 +307,44 @@ function tokenUserId(accessToken: string): string | null {
 /** The fields of an item that a write keeps as they are: still encrypted, so never decrypted here. */
 const PRESERVED_CIPHER_FIELDS = ["folderId", "favorite", "reprompt", "fields", "passwordHistory"] as const
 
+/** The one passkey on a login item, decrypted. Its private key stays in memory; never log or persist it. */
+export interface NativeFido2Credential {
+  /** The raw credential id, as WebAuthn uses it. */
+  credentialId: Buffer
+  rpId: string
+  /** The account the passkey signs in as, when the item records one. */
+  userHandle?: Buffer
+  userName?: string
+  /** The passkey's signature counter, 0 when the authenticator keeps none. */
+  counter: number
+  /** The private key in DER PKCS#8, for a virtual authenticator to sign with. A secret. */
+  privateKeyPkcs8: Buffer
+}
+
+/** A login item carries no passkey for an rpId: a scan can skip it, where a count mismatch is an error. */
+export class NativeNoFido2Error extends Error {
+  constructor(where: string, rpId: string) {
+    super(`${where} has no passkey for ${rpId}`)
+    this.name = "NativeNoFido2Error"
+  }
+}
+
+/** Replace `name` on `object` (any case the server used) with `value`, so no two keys differ only by case. */
+function withField(object: Json, name: string, value: unknown): Json {
+  const existingKey = Object.keys(object).find((key) => key.toLowerCase() === name.toLowerCase())
+  return { ...object, [existingKey ?? name]: value }
+}
+
+/** The raw passkey of a login's `fido2Credentials` whose decrypted rpId is `rpId`; throws unless exactly one. */
+function fido2CredentialsFor(login: unknown, key: Buffer, rpId: string, where: string): { credentials: Json[]; index: number } {
+  const list = field(login, "fido2Credentials")
+  const credentials = (Array.isArray(list) ? list : []).filter((entry): entry is Json => !!entry && typeof entry === "object")
+  const indexes = credentials.map((entry, index) => (decryptText(field(entry, "rpId"), key) === rpId ? index : -1)).filter((index) => index >= 0)
+  if (indexes.length === 0) throw new NativeNoFido2Error(where, rpId)
+  if (indexes.length > 1) throw new Error(`${where} has ${indexes.length} passkeys for ${rpId}; expected exactly one`)
+  return { credentials, index: indexes[0]! }
+}
+
 /** How a reader logs in and which items it reads. The default is the agent's own vault. */
 export interface NativeVaultReaderOptions {
   /** Log in with the account's personal API key (client_credentials) instead of the master password hash. */
@@ -458,6 +496,94 @@ export class NativeVaultReader {
       meta: { email: this.email, update: existingId !== undefined },
     })
     return id
+  }
+
+  /**
+   * The one passkey on the login item `itemId` whose rpId is `rpId`, decrypted. The item must be in
+   * the latest sync (read items() first) and carry exactly one such passkey. The result holds the
+   * private key; keep it in memory and never log it.
+   */
+  async fido2Credential(itemId: string, rpId: string): Promise<NativeFido2Credential> {
+    const existing = this.cache?.raw.get(itemId)
+    if (!existing) throw new Error(`vault item ${itemId} is not in the latest sync; read the vault before reading its passkey`)
+    const session = await this.ensureSession()
+    const key = this.itemKey(existing, session)
+    const { credentials, index } = fido2CredentialsFor(field(existing, "login"), key, rpId, `vault item ${itemId}`)
+    const cred = credentials[index]!
+    const credentialIdText = decryptText(field(cred, "credentialId"), key)
+    const keyValue = decryptText(field(cred, "keyValue"), key)
+    if (!credentialIdText || !keyValue) throw new Error(`the passkey on vault item ${itemId} has no credential id or key`)
+    const userHandle = decryptText(field(cred, "userHandle"), key)
+    const counter = Number(decryptText(field(cred, "counter"), key) ?? "0")
+    return {
+      credentialId: credentialIdText.startsWith("b64.") ? Buffer.from(credentialIdText.slice(4), "base64url") : Buffer.from(credentialIdText.replace(/-/g, ""), "hex"),
+      rpId,
+      ...(userHandle ? { userHandle: Buffer.from(userHandle, "base64url") } : {}),
+      ...(decryptText(field(cred, "userName"), key) ? { userName: decryptText(field(cred, "userName"), key) } : {}),
+      counter: Number.isFinite(counter) ? counter : 0,
+      privateKeyPkcs8: Buffer.from(keyValue, "base64url"),
+    }
+  }
+
+  /**
+   * Raise the signature counter of the one passkey on login item `itemId` whose rpId is `rpId` to
+   * `counter`, re-encrypting only that one field and sending every other stored value — name, notes,
+   * username, password, the passkey's key and all its other fields, archivedDate — back exactly as
+   * the server holds them. The item must be in the latest sync (read items() first); the server
+   * refuses the write if it changed since, so invalidate() and read again on a conflict. Does not
+   * retry, so a lost answer never writes twice. Logs no secret.
+   */
+  async updateFido2Counter(itemId: string, rpId: string, counter: number): Promise<void> {
+    const existing = this.cache?.raw.get(itemId)
+    if (!existing) throw new Error(`vault item ${itemId} is not in the latest sync; read the vault before updating it`)
+    emitNervesEvent({
+      component: "repertoire",
+      event: "repertoire.native_vault_write_start",
+      message: "updating a passkey counter natively",
+      meta: { email: this.email, update: true },
+    })
+    const answer = await this.withSession(async (session) => {
+      if (!session.userId) throw new NativeVaultUnsupportedError("writes with an access token that names no user")
+      const key = this.itemKey(existing, session)
+      const login = field(existing, "login")
+      const { credentials, index } = fido2CredentialsFor(login, key, rpId, `vault item ${itemId}`)
+      const nextCredentials = credentials.map((entry, at) => (at === index ? withField(entry, "counter", encryptCipherString(String(counter), key)) : entry))
+      const body: Json = {
+        ...Object.fromEntries(PRESERVED_CIPHER_FIELDS.map((name) => [name, field(existing, name) ?? null])),
+        archivedDate: field(existing, "archivedDate") ?? null,
+        type: 1,
+        organizationId: stringField(existing, "organizationId") ?? null,
+        key: stringField(existing, "key") ?? null,
+        name: field(existing, "name") ?? null,
+        notes: field(existing, "notes") ?? null,
+        login: withField(login && typeof login === "object" ? (login as Json) : {}, "fido2Credentials", nextCredentials),
+        encryptedFor: session.userId,
+        lastKnownRevisionDate: stringField(existing, "revisionDate") ?? null,
+      }
+      return this.request(`/api/ciphers/${encodeURIComponent(itemId)}`, {
+        method: "PUT",
+        headers: { authorization: `Bearer ${session.accessToken}`, "content-type": "application/json" },
+        body: JSON.stringify(body),
+      })
+    })
+    this.cache = null
+    if (!ok(answer)) throw new Error(`vault counter update for ${this.email} failed: HTTP ${answer.status}${serverMessage(answer)}`)
+    emitNervesEvent({
+      component: "repertoire",
+      event: "repertoire.native_vault_write_end",
+      message: "updated a passkey counter natively",
+      meta: { email: this.email, update: true },
+    })
+  }
+
+  /** The key that decrypts and re-encrypts an item's own fields: its own item key, or the base key. */
+  private itemKey(existing: unknown, session: NativeSession): Buffer {
+    const organizationId = stringField(existing, "organizationId")
+    const orgKey = organizationId ? this.cache?.orgKeys.get(organizationId) : undefined
+    if (organizationId && !orgKey) throw new Error(`the key of organization ${organizationId} is not in the latest sync; read the vault before writing to it`)
+    const itemKeyString = stringField(existing, "key")
+    const baseKey = orgKey ?? session.userKey
+    return itemKeyString ? decryptKey(itemKeyString, baseKey, "item key") : baseKey
   }
 
   /** Move an item to the trash, as `bw delete item` does. */
