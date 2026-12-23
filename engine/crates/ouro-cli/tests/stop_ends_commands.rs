@@ -54,7 +54,8 @@ fn stopped_by(stop: impl FnOnce(&str, &ControlClient)) -> Option<i32> {
     std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
     let (mut daemon, client) = start(&root);
 
-    let command = "echo $$ > pid.tmp; mv pid.tmp pid; sleep 30; touch x";
+    // It outlasts any wait here, so it is gone only when a daemon ended it.
+    let command = "echo $$ > pid.tmp; mv pid.tmp pid; sleep 3600; true";
     let call = json!({"command": command, "cwd": root});
     let message = json!({"message": format!("/tool shell {call}"), "inbound_key": "k"});
     let asked = std::thread::spawn({
@@ -76,7 +77,6 @@ fn stopped_by(stop: impl FnOnce(&str, &ControlClient)) -> Option<i32> {
         start(&root).0
     });
     wait_for("the command is gone", || (!signal("-0", pid)).then_some(()));
-    assert!(!root.join("x").exists());
     assert!(asked.join().unwrap().is_err(), "no result is reported");
     if let Some(mut next) = next {
         next.kill().unwrap();

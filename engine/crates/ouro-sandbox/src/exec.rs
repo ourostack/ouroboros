@@ -95,9 +95,9 @@ pub(crate) fn remove_container(c: &ContainerHandle) {
         .status();
 }
 
-pub(crate) fn start(
-    mut launch: Launch,
-) -> Result<(Child, Option<ContainerHandle>, BackendKind), SandboxError> {
+pub(crate) type Started = (Child, Option<ContainerHandle>, BackendKind);
+
+pub(crate) fn start(mut launch: Launch) -> Result<Started, SandboxError> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -123,10 +123,7 @@ pub fn run(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let ((mut child, container, backend), _foreground) = Foreground::start(
-        || start(launch),
-        |(child, container, _)| (child.id(), container.clone()),
-    )?;
+    let ((mut child, container, backend), _foreground) = Foreground::start(launch)?;
     let pid = child.id();
     let out = child
         .stdout

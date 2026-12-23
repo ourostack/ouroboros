@@ -2,7 +2,8 @@
 //! without this it would run on, and a turn that goes on in the next process would repeat its
 //! work beside it.
 
-use crate::exec::{ContainerHandle, kill_tree, remove_container};
+use crate::SandboxError;
+use crate::exec::{ContainerHandle, Launch, Started, kill_tree, remove_container, start};
 use crate::procinfo;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -82,18 +83,70 @@ pub fn stop_left_behind(dir: &Path, gone: impl Fn(&Value) -> bool) -> usize {
 pub(crate) struct Foreground(u32, Option<PathBuf>);
 
 impl Foreground {
-    /// Starts one with `start`, which answers its process id and container.
-    pub(crate) fn start<T, E>(
-        start: impl FnOnce() -> Result<T, E>,
-        ids: impl FnOnce(&T) -> (u32, Option<ContainerHandle>),
-    ) -> Result<(T, Self), E> {
+    /// Starts `launch`. The command does nothing before it is written down, so a process killed
+    /// at any moment leaves none that the next one can't find.
+    pub(crate) fn start(launch: Launch) -> Result<(Started, Self), SandboxError> {
         let mut running = running();
-        let started = start()?;
-        let (pid, container) = ids(&started);
-        running.push((pid, container.clone()));
-        drop(running);
-        Ok((started, Self(pid, note(pid, container.as_ref()))))
+        let container = launch.container.clone();
+        let (started, noted) = start_noted(launch, |pid| note(pid, container.as_ref()))?;
+        let pid = started.0.id();
+        running.push((pid, container));
+        Ok((started, Self(pid, noted)))
     }
+}
+
+/// Starts `launch` and holds the new process before its command until `note` has its id. If this
+/// process ends first, so does that one.
+#[cfg(unix)]
+fn start_noted(
+    mut launch: Launch,
+    note: impl FnOnce(u32) -> Option<PathBuf> + Send,
+) -> Result<(Started, Option<PathBuf>), SandboxError> {
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::{net::UnixStream, process::CommandExt};
+    let (mut ours, mut theirs) =
+        UnixStream::pair().map_err(|e| SandboxError::Spawn(e.to_string()))?;
+    let ours_fd = ours.as_raw_fd();
+    // SAFETY: between fork and exec this only closes, writes and reads, and allocates nothing.
+    // `ours_fd` is open in the new process: `ours` outlives the spawn. The new process drops its
+    // copy so that its read ends when this process does.
+    #[allow(unsafe_code)]
+    unsafe {
+        launch.command.pre_exec(move || {
+            libc::close(ours_fd);
+            theirs.write_all(&std::process::id().to_ne_bytes())?;
+            theirs.read_exact(&mut [0])
+        });
+    }
+    // `spawn` returns only once the command runs, so another thread writes it down.
+    std::thread::scope(|threads| {
+        let noting = threads.spawn(move || {
+            let mut pid = [0; 4];
+            ours.read_exact(&mut pid).ok()?;
+            let noted = note(u32::from_ne_bytes(pid));
+            let _ = ours.write_all(&[1]);
+            noted
+        });
+        // This drops `theirs` too, so the thread ends even when no process started.
+        let started = start(launch);
+        let noted = noting.join().ok().flatten();
+        if let (Err(_), Some(noted)) = (&started, &noted) {
+            let _ = std::fs::remove_file(noted);
+        }
+        Ok((started?, noted))
+    })
+}
+
+/// Windows can't hold it, and nothing there acts on what is written down.
+#[cfg(not(unix))]
+fn start_noted(
+    launch: Launch,
+    note: impl FnOnce(u32) -> Option<PathBuf>,
+) -> Result<(Started, Option<PathBuf>), SandboxError> {
+    let started = start(launch)?;
+    let noted = note(started.0.id());
+    Ok((started, noted))
 }
 
 impl Drop for Foreground {

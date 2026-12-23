@@ -873,7 +873,7 @@ fn wait_for_exit(
 
 fn stop_and_reap(child: &mut Child) -> String {
     let kill = child.kill();
-    match wait_for_exit(child, Duration::from_secs(5), None) {
+    match wait_for_exit(child, WAIT * 3, None) {
         Ok(Some(status)) => format!("reaped {} ({status})", child.id()),
         result => format!(
             "could not reap {}: kill={kill:?}, wait={result:?}",
@@ -894,7 +894,7 @@ fn sample_running_turn(pid: u32, dir: &Path) -> String {
         Ok(sample) => sample,
         Err(error) => return format!("could not start sample: {error}"),
     };
-    match wait_for_exit(&mut sample, Duration::from_secs(5), None) {
+    match wait_for_exit(&mut sample, WAIT * 3, None) {
         Ok(Some(status)) if status.success() => std::fs::read_to_string(path)
             .unwrap_or_else(|error| format!("could not read sample: {error}")),
         Ok(Some(status)) => format!("sample failed: {status}"),

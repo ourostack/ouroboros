@@ -3,6 +3,7 @@
 use ouro_arc::{ArcStore, SharedHistory};
 use ouro_core::{ContentBlock, Message};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 const CHAT: &str = "chat";
 
@@ -339,9 +340,21 @@ fn copies_lose_nothing_repeat_nothing_and_end_up_the_same() {
 }
 
 #[test]
-#[ignore = "takes minutes: for a change to how histories join"]
+#[ignore = "takes minutes with --release: for a change to how histories join"]
 fn many_lives() {
-    lives(0..2000);
+    let next = AtomicU64::new(0);
+    std::thread::scope(|threads| {
+        for _ in 0..4 {
+            threads.spawn(|| {
+                while let Some(seed) = Some(next.fetch_add(1, Relaxed)).filter(|s| *s < 2000) {
+                    lives([seed].into_iter());
+                    if seed % 100 == 99 {
+                        eprintln!("seed {seed} done");
+                    }
+                }
+            });
+        }
+    });
 }
 
 fn joined(m: &Machine) -> Vec<Message> {
