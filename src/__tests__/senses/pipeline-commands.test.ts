@@ -374,10 +374,10 @@ describe("pipeline slash command interception", () => {
 
   it("emits episode when obligation status changes between pre/post turn", async () => {
     const beforeObligations = [
-      { id: "ob-1", content: "review PR", status: "pending", createdAt: "2026-04-01T10:00:00Z", updatedAt: "2026-04-01T10:00:00Z" },
+      { id: "ob-1", origin: { friendId: "ari", channel: "telegram", key: "k" }, content: "review PR", status: "pending", createdAt: "2026-04-01T10:00:00Z", updatedAt: "2026-04-01T10:00:00Z" },
     ]
     const afterObligations = [
-      { id: "ob-1", content: "review PR", status: "fulfilled", createdAt: "2026-04-01T10:00:00Z", updatedAt: "2026-04-02T10:00:00Z" },
+      { id: "ob-1", origin: { friendId: "ari", channel: "telegram", key: "k" }, content: "review PR", status: "fulfilled", createdAt: "2026-04-01T10:00:00Z", updatedAt: "2026-04-02T10:00:00Z" },
     ]
 
     // Default to beforeObligations; switch to afterObligations after runAgent
