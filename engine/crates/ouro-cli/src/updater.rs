@@ -626,6 +626,7 @@ impl HttpsReleaseTransport {
         }
         let mut gh = Command::new("gh");
         gh.args(["api", "--hostname", "github.com", path])
+            .env("PATH", ouro_core::exec::tool_path())
             .env_remove("GH_HOST")
             .env_remove("GITHUB_TOKEN")
             .env_remove("GH_TOKEN")
