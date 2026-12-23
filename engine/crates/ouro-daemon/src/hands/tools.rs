@@ -1987,27 +1987,6 @@ impl DaemonSubagentSpawner {
     }
 }
 
-/// Reports `Interrupted` for a child whose thread ends without reporting, such as when its turn
-/// panics. After a normal report it changes nothing, since the first result is final.
-struct ReportOnExit {
-    children: Arc<ChildRegistry>,
-    id: String,
-    clock: Arc<dyn Clock>,
-}
-
-impl Drop for ReportOnExit {
-    fn drop(&mut self) {
-        self.children.finish(
-            &self.id,
-            ended(
-                SubagentStatus::Interrupted,
-                "the sub-agent stopped before reporting a result",
-            ),
-            self.clock.now_ms(),
-        );
-    }
-}
-
 /// A status as records and tools spell it (`completed`, `interrupted`, ...).
 fn status_label(status: &SubagentStatus) -> String {
     serde_json::to_value(status)
@@ -2161,21 +2140,19 @@ impl SubagentSpawner for DaemonSubagentSpawner {
         let started = std::thread::Builder::new()
             .name(format!("ouro-{id}"))
             .spawn(move || {
-                // Made on the child's thread, so a thread that never starts reports `Failed`.
-                let report = ReportOnExit {
-                    children,
-                    id: child_id,
-                    clock: Arc::clone(&rt.clock),
-                };
-                let result = run_child(&rt, &spec, cfg, &cancel);
+                let ran = ouro_core::panics::catch(|| run_child(&rt, &spec, cfg, &cancel));
+                let result = ran.unwrap_or_else(|said| {
+                    let why = format!("the sub-agent hit a bug and stopped: {said}");
+                    ended(SubagentStatus::Interrupted, why)
+                });
                 let finished_at = rt.clock.now_ms();
                 rt.telemetry.emit(
                     TelemetryEvent::new("subagents", "subagent_finished", Level::Info, finished_at)
-                        .attr("subagent_id", report.id.as_str())
+                        .attr("subagent_id", child_id.as_str())
                         .attr("status", status_label(&result.status))
                         .attr("elapsed_ms", finished_at.saturating_sub(now)),
                 );
-                report.children.finish(&report.id, result, finished_at);
+                children.finish(&child_id, result, finished_at);
             });
         if let Err(e) = started {
             self.children.finish(

@@ -1560,14 +1560,7 @@ pub(crate) struct LiveHabitRunner {
 
 impl LiveHabitRunner {
     fn lock_for(&self, session: &str) -> Arc<Mutex<()>> {
-        let mut map = self
-            .session_locks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        Arc::clone(
-            map.entry(session.to_string())
-                .or_insert_with(|| Arc::new(Mutex::new(()))),
-        )
+        crate::lock_for_session(&self.session_locks, session)
     }
 
     fn history_path(&self, session: &str) -> PathBuf {

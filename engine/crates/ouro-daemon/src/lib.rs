@@ -730,10 +730,16 @@ pub type SessionLocks = Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>;
 /// The lock that serializes everything touching `session`'s history.
 pub(crate) fn lock_for_session(locks: &SessionLocks, session: &str) -> Arc<Mutex<()>> {
     let mut map = locks.lock().unwrap_or_else(PoisonError::into_inner);
-    Arc::clone(
-        map.entry(session.to_string())
-            .or_insert_with(|| Arc::new(Mutex::new(()))),
-    )
+    let lock = map.entry(session.to_string()).or_default();
+    // It holds no data, so a turn that panicked just let go of it.
+    lock.clear_poison();
+    Arc::clone(lock)
+}
+
+/// Runs a turn whose panic is that turn's failure alone.
+fn alone(turn: impl FnOnce() -> Result<TurnReport>) -> Result<TurnReport> {
+    let ran = ouro_core::panics::catch(turn);
+    ran.unwrap_or_else(|said| Err(DaemonError::TurnPanicked(said)))
 }
 
 /// Where `session`'s history lives in the bundle at `bundle_root`.
@@ -4812,16 +4818,18 @@ impl Daemon {
                 random_hex(&OsRng, 12)
             )
         });
-        let result = self.attempt(
-            req,
-            &model_name,
-            shared,
-            model,
-            child_model,
-            &key,
-            TurnMailbox::Caller(cancel),
-            on_delta,
-        )?;
+        let result = alone(|| {
+            self.attempt(
+                req,
+                &model_name,
+                shared,
+                model,
+                child_model,
+                &key,
+                TurnMailbox::Caller(cancel),
+                on_delta,
+            )
+        })?;
         let _ = shared.exporter.flush_if_due();
         Ok(result)
     }
@@ -4920,7 +4928,7 @@ impl Daemon {
         let session_lock = self.session_lock(&req.session);
         let _guard =
             held.unwrap_or_else(|| session_lock.lock().unwrap_or_else(PoisonError::into_inner));
-        let ran = ouro_core::panics::catch(|| {
+        let ran = alone(|| {
             self.attempt(
                 req,
                 model_name,
@@ -4932,7 +4940,7 @@ impl Daemon {
                 on_delta,
             )
         });
-        match ran.unwrap_or_else(|said| Err(DaemonError::TurnPanicked(said))) {
+        match ran {
             Ok(r) => {
                 arc.complete_turn(&key)?;
                 let _ = shared.exporter.flush_if_due();
@@ -5599,7 +5607,24 @@ impl Daemon {
             .result
     }
 
+    /// [`Self::resume_uncaught`], whose panic is this turn's failure alone.
     fn resume_inner_detailed(
+        &self,
+        req: &TurnRequest,
+        answer: &ApprovalAnswer,
+        model: &dyn ModelExecutor,
+        child_model: Option<Arc<dyn ModelExecutor>>,
+        mailbox: TurnMailbox,
+    ) -> DaemonResumeOutcome {
+        ouro_core::panics::catch(|| self.resume_uncaught(req, answer, model, child_model, mailbox))
+            .unwrap_or_else(|said| DaemonResumeOutcome {
+                disposition: None,
+                checkpoint_retired: false,
+                result: Err(DaemonError::TurnPanicked(said)),
+            })
+    }
+
+    fn resume_uncaught(
         &self,
         req: &TurnRequest,
         answer: &ApprovalAnswer,
