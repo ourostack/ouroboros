@@ -76,7 +76,15 @@ impl Machine {
             format!("{}=\n", "A".repeat(43)),
         );
         git(&root, &["init", "-q", "-b", "main"]);
-        git(&root, &["remote", "add", "origin", "../../remote.git"]);
+        git(
+            &root,
+            &[
+                "remote",
+                "add",
+                "origin",
+                world.join("remote.git").to_str().unwrap(),
+            ],
+        );
         machine
     }
 
@@ -146,21 +154,24 @@ fn a_task_and_a_habit_stay_on_their_machine_until_it_stops() {
     first.store().backup_to(&copy).unwrap();
     // A run that was under way at the copy reads as interrupted there; it then fails on its own
     // machine, which will try it again.
-    let set = |machine: &Machine, change: &dyn Fn(&mut ScheduledTask)| {
+    let set = |machine: &Machine, id: &str, change: &dyn Fn(&mut ScheduledTask)| {
         let store = machine.store();
-        let mut kept = store.get_scheduled_task(&soon[0]).unwrap().unwrap();
+        let mut kept = store.get_scheduled_task(id).unwrap().unwrap();
         change(&mut kept.body);
         let body = serde_json::to_value(&kept.body).unwrap();
         store
-            .cas_update(KIND_SCHEDULED_TASKS, &soon[0], kept.generation, &body)
+            .cas_update(KIND_SCHEDULED_TASKS, id, kept.generation, &body)
             .unwrap();
     };
-    set(&second, &|task| {
-        (task.status, task.enabled) = ("interrupted".into(), false);
-        task.next_run_ms = None;
-        task.last_run_ms = Some(1);
-    });
-    set(&first, &|task| task.last_run_ms = Some(2));
+    // Another reads as interrupted before it ever ran, as a clean-up of the copy can leave it.
+    for id in [&soon[0], &later[0]] {
+        set(&second, id, &|task| {
+            (task.status, task.enabled) = ("interrupted".into(), false);
+            task.next_run_ms = None;
+        });
+    }
+    set(&second, &soon[0], &|task| task.last_run_ms = Some(1));
+    set(&first, &soon[0], &|task| task.last_run_ms = Some(2));
     let pulses = second.ran("habit:heartbeat");
     second.start();
     let began = Instant::now();
