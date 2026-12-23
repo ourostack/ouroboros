@@ -12,12 +12,13 @@ use ouro_sense_sdk::transport::{Connector, stdio_connector};
 use sense_a2a::crypto::A2AIdentity;
 use sense_a2a::handoff::{keep_own_handoff, own_handoffs};
 use sense_a2a::keystore::{
-    A2AKeyStore, DEFAULT_IDENTITY_ID, DEFAULT_KEYCHAIN_SERVICE, KeyMove, OpenedIdentity,
-    OsKeychainKeyStore, canonical_store, choose_store, copy_key_file, keep_off_keychain,
-    move_key_file, open_identity, open_known_identity, reject_plaintext_key_path,
+    A2AKeyStore, DEFAULT_IDENTITY_ID, DEFAULT_KEYCHAIN_SERVICE, KeyMove, KeyStoreError,
+    OpenedIdentity, OsKeychainKeyStore, canonical_store, choose_store, copy_key_file,
+    keep_off_keychain, move_key_file, open_identity, reject_plaintext_key_path,
     v1_client_identity_file,
 };
 use sense_a2a::seen::FileSeenLedger;
+use sense_a2a::vault_key::{KeyVault, open_or_restore};
 use sense_a2a::{
     A2AConfig, A2ASense, DirectSendOptions, PeerFiles, board_file_in, bundle_of, bundle_state_dir,
     load_peers_file, publish_own_did, published_own_did, resolve_peers_file, send_direct,
@@ -400,7 +401,7 @@ fn change_key(home: &Path, id: &str, bundle: &Path) -> Result<String, String> {
         ));
     }
     lines.push(
-        "a copy of the old key, such as one in a vault, no longer restores this agent: replace it using --copy-key-to".into(),
+        "the restart also saves the new key in the agent's vault, for an agent that has one. Any other copy you made is of the old key and no longer restores this agent".into(),
     );
     // What a buddy sealed to the old key opens with nothing now.
     lines.push(format!(
@@ -536,13 +537,27 @@ fn run() -> Result<(), String> {
         .as_deref()
         .map(Path::to_path_buf)
         .or_else(|| bundle_state_dir(Some(&token_file), a.socket.as_deref().map(Path::new)));
-    let opened = open_known_identity(
-        store.as_ref(),
-        &id_key,
-        v1_key_file(&id_key).as_deref(),
-        state_dir.as_deref().and_then(published_own_did).as_deref(),
-    )
-    .map_err(|e| e.to_string())?;
+    let bundle = state_dir.as_deref().and_then(bundle_of);
+    let vault = bundle.as_deref().and_then(KeyVault::of);
+    let opened = loop {
+        match open_or_restore(
+            store.as_ref(),
+            &id_key,
+            v1_key_file(&id_key).as_deref(),
+            state_dir.as_deref().and_then(published_own_did).as_deref(),
+            vault.as_ref(),
+        ) {
+            Ok(opened) => break opened,
+            // It waits here rather than exit, because launchd would start it again in 5 s and
+            // each start opens the vault. A minute (this lane, 2026-12-23, a guess) is soon
+            // enough after someone unlocks the vault or puts the key back by hand.
+            Err(e @ KeyStoreError::NotInVault { .. }) => {
+                eprintln!("sense-a2a: {e}. Trying again in a minute");
+                std::thread::sleep(std::time::Duration::from_secs(60));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    };
     let telemetry: Arc<dyn TelemetrySink> = Arc::new(StderrSink);
     report_custody(telemetry.as_ref(), &id_key, &opened);
     if let Some(dir) = &state_dir
@@ -550,10 +565,35 @@ fn run() -> Result<(), String> {
     {
         eprintln!("sense-a2a: could not publish this agent's DID into its bundle: {e}");
     }
+    // Every start, so a changed key gets its copy without anyone remembering to make one. In the
+    // background: answering messages doesn't wait for the vault.
+    if let Some(vault) = vault {
+        let telemetry = telemetry.clone();
+        let did = opened.identity.did.clone();
+        std::thread::spawn(move || {
+            let saved = vault.save(store.as_ref(), &id_key);
+            let level = if saved.is_ok() {
+                Level::Info
+            } else {
+                Level::Warn
+            };
+            let mut event = TelemetryEvent::new(
+                "sense_a2a",
+                "identity_vault_copy",
+                level,
+                ouro_sense_sdk::now_ms(),
+            )
+            .attr("did", did)
+            .attr("in_vault", saved.is_ok());
+            if let Err(why) = saved {
+                event = event.attr("why", why);
+            }
+            telemetry.emit(event);
+        });
+    }
     let mut cfg = A2AConfig::new(&agent_name, &listen, &public_url);
     cfg.peers = peers;
     cfg.board_file = peers_file.as_deref().map(board_file_in);
-    let bundle = state_dir.as_deref().and_then(bundle_of);
     if let Some(bundle) = &bundle {
         cfg.own_handoffs = own_handoffs(bundle).unwrap_or_else(|e| {
             eprintln!("sense-a2a: peers that missed a key change may refuse this agent: {e}");

@@ -17,6 +17,7 @@ name = "sense-a2a"
 path = "src/main.rs"
 
 [dependencies]
+ouro-core.workspace = true
 ouro-sense-sdk.workspace = true
 base64 = "0.22"
 blake2 = "0.10"
@@ -32,7 +33,7 @@ tiny_http = "0.12"
 ureq = { workspace = true }
 url = "2"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
-zeroize = "1"
+zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

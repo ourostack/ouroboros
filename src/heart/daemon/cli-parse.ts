@@ -331,6 +331,7 @@ export function usage(): string {
     "  ouro vault share [--agent <name>] --item <path>",
     "  ouro vault shared-login [--agent <name>] [--item <name or host>]",
     "  ouro vault provider-credential [--agent <name>] [--save-from <file>]",
+    "  ouro vault a2a-key [--agent <name>] (--did <did> | --save-from <file>)",
     "  ouro vault item set [--agent <name>] --item <path> --secret-field <name> [--public-field <key=value>] [--note <text>]",
     "  ouro vault item status [--agent <name>] --item <path>",
     "  ouro vault item list [--agent <name>] [--prefix <path-prefix>]",
@@ -1015,6 +1016,13 @@ function isVaultUnlockStoreKind(value: unknown): value is VaultUnlockStoreKind {
   return value === "auto" || value === "macos-keychain" || value === "windows-dpapi" || value === "linux-secret-service" || value === "plaintext-file" || value === "sealed-file"
 }
 
+function parseVaultA2AKeyCommand(args: string[]): OuroCliCommand {
+  const { agent, rest } = extractAgentFlag(args)
+  const value = rest[1]?.trim()
+  if ((rest[0] !== "--did" && rest[0] !== "--save-from") || !value || rest.length > 2) throw new Error("Usage: ouro vault a2a-key [--agent <name>] (--did <did> | --save-from <file>)")
+  return { kind: "vault.a2a-key", ...(agent ? { agent } : {}), ...(rest[0] === "--did" ? { did: value } : { saveFrom: value }) }
+}
+
 function parseVaultCommand(args: string[]): OuroCliCommand {
   const sub = args[0]
   if (sub === "config") return parseVaultConfigCommand(args.slice(1))
@@ -1023,6 +1031,7 @@ function parseVaultCommand(args: string[]): OuroCliCommand {
   if (sub === "share") return parseVaultShareCommand(args.slice(1))
   if (sub === "shared-login") return parseVaultSharedLoginCommand(args.slice(1))
   if (sub === "provider-credential") return parseVaultProviderCredentialCommand(args.slice(1))
+  if (sub === "a2a-key") return parseVaultA2AKeyCommand(args.slice(1))
   if (sub === "item") return parseVaultItemCommand(args.slice(1))
   if (sub === "ops") return parseVaultOpsCommand(args.slice(1))
   const { agent, rest } = extractAgentFlag(args.slice(1))

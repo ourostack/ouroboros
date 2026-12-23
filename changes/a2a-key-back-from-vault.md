@@ -1,0 +1,1 @@
+- A v2 agent whose machine loses its A2A key now gets it back from its own vault, so its peers keep recognising it and nobody has to reconnect them. Each start saves a copy of the key in the vault, including after a deliberate key change. If the vault can't give the key back, the agent's A2A sense says why, tries again every minute and never makes a new key.

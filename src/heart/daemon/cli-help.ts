@@ -363,7 +363,7 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
     description: "Create, replace, recover, unlock, inspect, and populate the agent credential vault",
     usage: "ouro vault <create|replace|recover|unlock|escrow|status|config|item|ops> [--agent <name>]",
     example: "ouro vault status",
-    subcommands: ["create", "replace", "recover", "unlock", "escrow", "status", "config set", "config status", "vault copies-key", "vault share", "vault shared-login", "vault provider-credential", "vault item set", "vault item status", "vault item list", "vault ops porkbun set", "vault ops porkbun status"],
+    subcommands: ["create", "replace", "recover", "unlock", "escrow", "status", "config set", "config status", "vault copies-key", "vault share", "vault shared-login", "vault provider-credential", "vault a2a-key", "vault item set", "vault item status", "vault item list", "vault ops porkbun set", "vault ops porkbun status"],
   },
   thoughts: {
     category: "Internal",
@@ -711,6 +711,11 @@ const SUBCOMMAND_HELP: Record<string, CommandHelp> = {
     description: "Pass the agent's Copilot credential between the v2 daemon and its vault, using this machine's saved unlock. The daemon runs it alone when the keychain has lost v2's copy, and saves what it gets back there; it writes the credential only to a pipe. ouro-v2 auth runs it with --save-from to put a copy of the credential it was given in the vault; that prints no value.",
     usage: "ouro vault provider-credential [--agent <name>] [--save-from <file>]",
     example: "ouro vault provider-credential --agent <agent>",
+  },
+  "vault a2a-key": {
+    description: "Keep a copy of a v2 agent's A2A key in its vault, and get it back, using this machine's saved unlock. The agent's sense-a2a runs it alone: with --save-from on every start, and with --did when this machine lost the key for the DID the bundle publishes. It writes the key only to a pipe; saving prints no value.",
+    usage: "ouro vault a2a-key [--agent <name>] (--did <did> | --save-from <file>)",
+    example: "ouro vault a2a-key --agent <agent> --save-from <key-file>",
   },
   "vault item set": {
     description: "Store an ordinary vault item / credential with no assumed use. Prompts for hidden secret fields, stores optional public fields and notes, and secret values are not printed.",

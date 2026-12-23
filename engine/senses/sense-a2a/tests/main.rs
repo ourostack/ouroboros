@@ -5,3 +5,4 @@ mod a2a_health;
 mod delivery;
 mod handoff;
 mod keystore;
+mod vault_key;

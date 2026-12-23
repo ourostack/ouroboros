@@ -25,6 +25,7 @@ pub mod relay;
 pub mod seen;
 pub mod sense;
 pub mod server;
+pub mod vault_key;
 
 pub use crypto::{
     A2AIdentity, BindingOptions, BindingOutcome, BindingRejection, FriendsKind, OpenedEnvelope,

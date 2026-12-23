@@ -43,7 +43,7 @@ ALLOWED = {
     "sense-telegram": {"ouro-sense-sdk", "ouro-chat-sense"},
     "sense-mail": {"ouro-sense-sdk"},
     "sense-voice": {"ouro-sense-sdk", "ouro-voice-sense"},
-    "sense-a2a": {"ouro-sense-sdk"},
+    "sense-a2a": {"ouro-core", "ouro-sense-sdk"},
     "ouro-cli": {"ouro-core", "ouro-arc", "ouro-mind", "ouro-providers", "ouro-daemon", "ouro-mcp"},
     # Layer 5 (CI & verification): strictly acyclic downward edges only.
     "ouro-sim": {"ouro-core", "ouro-arc", "ouro-mind", "ouro-sense-sdk", "ouro-sense-host"},
