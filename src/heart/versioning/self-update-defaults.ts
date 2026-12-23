@@ -334,7 +334,7 @@ export function ensureDefaultUpdaterAgent(options: { homeDir?: string } = {}): U
   if (!isHostUserHome(homeDir, os.userInfo().homedir)) return null
   // Where ouro-v2's hourly job updates `ouro`, a second job would be v1's on a Mac that has nothing else of v1's.
   // That holds with an old v1 job on disk too: writing or loading it again would put v1's back in charge.
-  if (agentsOnV2OnlyMachine(path.join(homeDir, "AgentBundles")).length > 0) return "left-to-ouro-v2"
+  if (agentsOnV2OnlyMachine(path.join(homeDir, "AgentBundles")).length > 0) return isUpdaterLoaded() ? "unchanged" : "left-to-ouro-v2"
   const result = ensureUpdaterAgent({
     homeDir,
     userUid: os.userInfo().uid,
