@@ -4,7 +4,9 @@
 //! fenced code blocks (` ``` ` and `~~~`) cleanly across chunk boundaries, and avoids splitting
 //! inside Markdown links (`[label](url)`) or bare URLs.
 
+use crate::emoji;
 use ouro_chat_sense::format::mobile_format;
+use unicode_segmentation::UnicodeSegmentation;
 
 /// Default UTF-8 byte cap for a single Teams message's text so the full Bot Framework JSON
 /// activity envelope + escaping stays safely below Teams' ~28 KB limit.
@@ -13,7 +15,8 @@ pub const DEFAULT_TEAMS_MAX_BYTES: usize = 24_000;
 /// Formats Markdown for Teams (flattening tables for mobile, keeping every line break) and splits
 /// into chunks obeying both `max_chars` and `max_bytes`.
 pub fn chunk_teams_markdown(text: &str, max_chars: usize, max_bytes: usize) -> Vec<String> {
-    let formatted = keep_line_breaks(&mobile_format(text));
+    let wire = emoji::render(text, max_chars, max_bytes);
+    let formatted = keep_line_breaks(&mobile_format(&wire));
     chunk_markdown_bounded(&formatted, max_chars, max_bytes)
 }
 
@@ -94,17 +97,19 @@ pub fn chunk_markdown_bounded(text: &str, max_chars: usize, max_bytes: usize) ->
         return vec![text.to_string()];
     }
 
+    let text = fit_existing_pictures(text, max_chars, max_bytes);
+    let pictures: Vec<_> = emoji::pictures(&text).collect();
     let mut out = Vec::new();
     let mut open_fence: Option<OpenFence> = None;
-    let mut rest = text;
+    let mut rest = text.as_ref();
 
     while !rest.is_empty() {
         let prefix = open_fence
             .as_ref()
             .map(|f| format!("{}\n", f.header))
             .unwrap_or_default();
-        if prefix.chars().count() + rest.chars().count() <= max_chars
-            && prefix.len() + rest.len() <= max_bytes
+        if prefix.len() + rest.len() <= max_bytes
+            && prefix.chars().count() + rest.chars().count() <= max_chars
         {
             out.push(format!("{prefix}{rest}"));
             break;
@@ -120,7 +125,27 @@ pub fn chunk_markdown_bounded(text: &str, max_chars: usize, max_bytes: usize) ->
             .max(8);
 
         let hard = hard_limit(rest, char_budget, byte_budget);
-        let (cut, skip) = best_cut(rest, hard, open_fence.is_some());
+        let offset = text.len() - rest.len();
+        let first = pictures.partition_point(|r| r.end <= offset);
+        let mut spans = if open_fence.is_some() {
+            Vec::new()
+        } else {
+            protected_spans(rest, hard)
+        };
+        // A chunk that reopens a fence can close it and continue with a native emoji.
+        spans.extend(
+            pictures[first..]
+                .iter()
+                .take_while(|r| r.start < offset + hard)
+                .map(|r| (r.start.saturating_sub(offset), r.end - offset)),
+        );
+        let (cut, skip) = best_cut(
+            rest,
+            hard,
+            &spans,
+            max_chars.saturating_sub(prefix.chars().count()),
+            max_bytes.saturating_sub(prefix.len()),
+        );
 
         let mut piece = format!("{prefix}{}", &rest[..cut]);
         open_fence = active_fence(&piece);
@@ -128,7 +153,10 @@ pub fn chunk_markdown_bounded(text: &str, max_chars: usize, max_bytes: usize) ->
             piece.push('\n');
             piece.push_str(&fence.marker);
         }
-        out.push(piece);
+        // Two exact-fit pictures may leave just their separator between chunks.
+        if !piece.trim().is_empty() {
+            out.push(piece);
+        }
         rest = &rest[cut + skip..];
     }
 
@@ -142,13 +170,40 @@ fn fits(s: &str, max_chars: usize, max_bytes: usize) -> bool {
     s.len() <= max_bytes && s.chars().count() <= max_chars
 }
 
+/// Even a hand-written picture that cannot fit on its own keeps its alternative text.
+fn fit_existing_pictures(
+    text: &str,
+    max_chars: usize,
+    max_bytes: usize,
+) -> std::borrow::Cow<'_, str> {
+    let mut out = String::new();
+    let mut at = 0;
+    for range in emoji::pictures(text) {
+        let tag = &text[range.clone()];
+        if !fits(tag, max_chars, max_bytes)
+            && let Some(alt) = crate::smiley::attr(tag, "alt").filter(|s| !s.is_empty())
+        {
+            out.push_str(&text[at..range.start]);
+            out.push_str(&alt);
+            at = range.end;
+        }
+    }
+    if at == 0 {
+        return text.into();
+    }
+    out.push_str(&text[at..]);
+    out.into()
+}
+
 /// Largest valid UTF-8 byte index `<= s.len()` with both char count `<= char_budget` and byte
 /// length `<= byte_budget` (at least one full character when `s` is non-empty).
 fn hard_limit(s: &str, char_budget: usize, byte_budget: usize) -> usize {
     let mut last_end = 0;
-    for (count, (idx, ch)) in s.char_indices().enumerate() {
-        let end = idx + ch.len_utf8();
-        if count >= char_budget || end > byte_budget {
+    let mut count = 0;
+    for (idx, grapheme) in s.grapheme_indices(true) {
+        let end = idx + grapheme.len();
+        count += grapheme.chars().count();
+        if count > char_budget || end > byte_budget {
             return if last_end > 0 { last_end } else { end };
         }
         last_end = end;
@@ -208,7 +263,7 @@ fn track_fence(open: &mut Option<OpenFence>, line: &str) {
     }
 }
 
-/// Finds non-splittable Markdown link `[label](url)` and bare URL spans intersecting `..=hard`.
+/// Finds non-splittable Markdown links and bare URLs intersecting `..=hard`.
 fn protected_spans(s: &str, scan_limit: usize) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     let bytes = s.as_bytes();
@@ -225,7 +280,7 @@ fn protected_spans(s: &str, scan_limit: usize) -> Vec<(usize, usize)> {
             && (i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b'(')
         {
             let mut end = i;
-            while end < bytes.len() && !bytes[end].is_ascii_whitespace() {
+            while end < bytes.len() && !bytes[end].is_ascii_whitespace() && bytes[end] != b'<' {
                 end += 1;
             }
             if end > i + 8 {
@@ -290,20 +345,24 @@ fn parse_markdown_link(s: &str, start: usize) -> Option<usize> {
     None
 }
 
-fn best_cut(s: &str, hard: usize, in_fence: bool) -> (usize, usize) {
+fn best_cut(
+    s: &str,
+    hard: usize,
+    spans: &[(usize, usize)],
+    max_chars: usize,
+    max_bytes: usize,
+) -> (usize, usize) {
     if hard >= s.len() {
         return (s.len(), 0);
     }
-    let spans = if in_fence {
-        Vec::new()
-    } else {
-        protected_spans(s, hard)
-    };
-
     // If `hard` lands inside a protected link/URL span that starts > 0, cap the search window at
     // the start of that span so we cut cleanly before the link rather than breaking it.
     let mut effective_hard = hard;
-    for &(start, end) in &spans {
+    for &(start, end) in spans {
+        // A single span can fit exactly if we don't reserve a closing fence it doesn't need.
+        if start == 0 && hard < end && fits(&s[..end], max_chars, max_bytes) {
+            return (end, 0);
+        }
         if start < hard && hard < end && start > 0 {
             effective_hard = start;
             break;
@@ -319,9 +378,6 @@ fn best_cut(s: &str, hard: usize, in_fence: bool) -> (usize, usize) {
         if s[..effective_hard].ends_with('\n') && effective_hard > 1 {
             return (effective_hard - 1, 1);
         }
-        if s[..effective_hard].ends_with(' ') && effective_hard > 1 {
-            return (effective_hard - 1, 1);
-        }
     }
 
     let window = &s[..effective_hard];
@@ -332,7 +388,7 @@ fn best_cut(s: &str, hard: usize, in_fence: bool) -> (usize, usize) {
             if pos <= min_cut {
                 break;
             }
-            if !inside_span(pos, &spans) {
+            if !inside_span(pos, spans) {
                 return (pos, sep.len());
             }
             search_end = pos;
@@ -341,6 +397,9 @@ fn best_cut(s: &str, hard: usize, in_fence: bool) -> (usize, usize) {
 
     // Even if `pos <= min_cut`, prefer cutting before a link over breaking the link in half.
     if effective_hard < hard {
+        if window.ends_with(' ') && effective_hard > 1 {
+            return (effective_hard - 1, 1);
+        }
         return (effective_hard, 0);
     }
 

@@ -20,12 +20,15 @@ path = "src/main.rs"
 ouro-sense-sdk.workspace = true
 ouro-chat-sense.workspace = true
 base64 = "0.22"
+pulldown-cmark = { version = "0.13", default-features = false }
+regex.workspace = true
 rsa = "0.9"
 serde.workspace = true
 serde_json.workspace = true
 sha2 = { workspace = true, features = ["oid"] }
 thiserror.workspace = true
 tiny_http = "0.12"
+unicode-segmentation = "1"
 ureq = { version = "2", default-features = false, features = ["tls"] }
 
 [dev-dependencies]

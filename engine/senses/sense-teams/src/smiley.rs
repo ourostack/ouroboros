@@ -137,7 +137,7 @@ fn letters(text: &str) -> impl Iterator<Item = (usize, char)> {
     })
 }
 
-fn attr(tag_orig: &str, attr: &str) -> Option<String> {
+pub(crate) fn attr(tag_orig: &str, attr: &str) -> Option<String> {
     let tag_lower = tag_orig.to_ascii_lowercase();
     let needle = format!("{attr}=");
     let mut start = 0;

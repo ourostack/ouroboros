@@ -51,12 +51,14 @@ Most crates belong to one organ of the agent (senses in, mind between, hands out
 | Plugin | Transport | Highlights |
 |---|---|---|
 | `sense-ahp` | Agent Host Protocol `1.0.0` (loopback `ws://`) | Persistent `"Ouroboros"` peer session + task sessions, `dispatchAction` turns, `_meta["copilot.modelText"]` peer envelopes, `activeClient.tools` outbound calls, streaming replies, digest-bound `chat/inputRequested` |
-| `sense-teams` | Microsoft Teams Bot Framework | RS256 JWT + tenant verification, Adaptive Cards with plain-text fallback, streaming edits, attachment staging |
+| `sense-teams` | Microsoft Teams Bot Framework | RS256 JWT + tenant verification, native emoji, Adaptive Cards with plain-text fallback, streaming edits, attachment staging |
 | `sense-imessage` | BlueBubbles REST + Webhook | Constant-time webhook verification, single trunk + lane metadata, tapback reactions, typing keepalives |
 | `sense-telegram` | Telegram Bot API | Webhook/long-polling, tokenized digest-bound inline approval cards (`<= 64` bytes), streaming edits |
 | `sense-mail` | Hosted `ouro-work-substrate` / IMAP / HEY | Canonical `RSA_PKCS1_OAEP_PADDING` (SHA-256) + AES-256-GCM, fail-closed auth quarantine; **embedded cleartext SMTP removed** |
 | `sense-voice` | Twilio Media Streams bridged to OpenAI Realtime | Places calls (`voice_place_call`) onto the same media path as incoming ones; typed `voice_pass`, `voice_send_dtmf`, `voice_end_call`, `response.cancel`, single-use call admission tokens, PSTN trust ceiling |
 | `sense-a2a` | Signed Ed25519 / X25519 A2A + `friends-relay` | `did:key` + RFC 8785 JCS + XChaCha20-Poly1305 sealing, restart-safe replay seen-ledger, keys in the OS keychain or a file encrypted to the machine |
+
+**Writing in Teams.** The agent sees the [Teams writing tips](senses/sense-teams/writing.txt) in its turn context. Type ordinary emoji. On sends and edits the sense uses [Microsoft's Teams picker](https://statics.teams.cdn.office.net/evergreen-assets/personal-expressions/v1/metadata/ec4576179210cde40ce5494513213583/en-us.json) and [skin tone IDs](https://learn.microsoft.com/en-us/microsoftteams/platform/agents-in-teams/teams-reactions-reference#skin-tones) to send native emoji with the original characters as alternative text. Unknown sequences, emoji in code and links, and card contents stay as written. History keeps the text, so searching for the original still works. To refresh the offline list, review the manifest URL and digest in [the generator](senses/sense-teams/emoji-catalogue.mjs) and run `node senses/sense-teams/emoji-catalogue.mjs` from `engine/`.
 
 ## Quickstart (`ouro-v2`)
 

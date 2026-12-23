@@ -72,6 +72,7 @@
 pub mod activity;
 pub mod card;
 pub mod connector;
+mod emoji;
 pub mod health;
 pub mod hub;
 pub mod inbound;
