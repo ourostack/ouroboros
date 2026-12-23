@@ -837,20 +837,23 @@ describe("root-owned DockerMan template transaction", () => {
     expect(Array.from(new Set([readFileSync(state.journalPath, "utf8")]))).toHaveLength(1)
   })
 
-  it("still prepares, rolls back and commits a template that carries main's older template URL", async () => {
+  it.each([
+    ["main's older template URL", mainTemplateUrl],
+    ["the template URL of the Butler's own repository", templateUrl.replace("/ouroboros/", "/butler/")],
+  ])("prepares, rolls back and commits a template that carries %s", async (_name, url) => {
     const transaction = await load()
     const state = fixture("prior-template\n")
-    writeFileSync(state.sourceTemplatePath, template().replace(templateUrl, mainTemplateUrl))
+    writeFileSync(state.sourceTemplatePath, template().replace(templateUrl, url))
     const record = transaction.prepareDockerManTemplateTransaction(state.input, state.options)
-    expect(record.target.templateUrl).toBe(mainTemplateUrl)
+    expect(record.target.templateUrl).toBe(url)
     expect(transaction.inspectDockerManTemplateTransaction(state.options)).toEqual(record)
     expect(transaction.rollbackDockerManTemplateTransaction(state.options)).toBe(true)
 
     transaction.prepareDockerManTemplateTransaction(state.input, state.options)
     transaction.markDockerManTemplateTransactionCommitting(state.options)
     const proof = finalProof(state.targetPath)
-    proof.dockerMan.templateUrl = mainTemplateUrl
-    proof.communityApps.templateUrl = mainTemplateUrl
+    proof.dockerMan.templateUrl = url
+    proof.communityApps.templateUrl = url
     expect(transaction.commitDockerManTemplateTransaction(proof, state.options)).toBe(true)
   })
 

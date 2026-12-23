@@ -10,11 +10,12 @@ import xmlValidator from "./docker-man-template-xml.cjs"
 
 const TARGET_PATH = "/boot/config/plugins/dockerMan/templates-user/my-ouro-butler.xml"
 const JOURNAL_PATH = "/boot/config/custom/ouro-butler/docker-man-template-transaction.json"
-// The release's own template (the GitHub release job attaches the one the release job wrote), then main's copy, which
-// templates carried before releases moved off pull requests. An installed template, a rollback's prior bytes or an
-// open journal may still carry main's.
+// The release's own template (the GitHub release job attaches the one the release job wrote), from here or from the
+// Butler's own repository, then main's copy, which templates carried before releases moved off pull requests. An
+// installed template, a rollback's prior bytes or an open journal may carry any of them.
 const TEMPLATE_URLS = new Set([
   "https://github.com/ourostack/ouroboros/releases/latest/download/sanctuary.xml",
+  "https://github.com/ourostack/butler/releases/latest/download/sanctuary.xml",
   "https://raw.githubusercontent.com/ourostack/ouroboros/main/deploy/unraid/sanctuary.xml",
 ])
 const ICON = "https://raw.githubusercontent.com/ourostack/ouroboros/main/assets/ouroboros.png"
