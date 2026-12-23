@@ -147,7 +147,7 @@ Key runtime guarantees:
   "friends": {"command": "npx", "args": ["-y", "@ouro.bot/friends", "--dir", "friends"], "sampling": true}
   ```
 
-  Such a bundle also has two built-in habits, unless it defines its own file for either: `friends-reflect` runs friends' quick pass on every room with new observations once people have been quiet for 15 minutes (`after_activity: 15m`), and `friends-dream` runs the deep pass (dreaming) daily, first a day after friends was set up. The agent speeds either up, slows it down or pauses it with `tune_habit`, and runs it now with `run_habit_now`.
+  Such a bundle also has two built-in habits, unless it defines its own file for either: `friends-reflect` runs friends' quick pass on every room with new observations once people have been quiet for 15 minutes (`after_activity: 15m`), and `friends-dream` runs the deep pass (dreaming) daily, first a day after friends was set up. Each calls `reflect` again while its result says observations are still waiting (`unreflected`). The agent speeds either up, slows it down or pauses it with `tune_habit`, and runs it now with `run_habit_now`.
 
 ### Serving MCP & ACP
 

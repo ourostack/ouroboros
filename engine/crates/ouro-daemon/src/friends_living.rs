@@ -23,14 +23,14 @@ pub const HABITS: [(&str, &str, &str, &str, &str); 2] = [
         "Reflect on conversations",
         "after_activity",
         "15m",
-        "People have gone quiet after talking with you. Call `mcp__friends__reflect` with `depth: \"quick\"` and no room: it turns what was said in every room with new observations into impressions, on your cheap model. If it returns `needs_thought`, think the brief through and call it again with `proposals`. Then end the turn quietly, with no message.",
+        "People have gone quiet after talking with you. Call `mcp__friends__reflect` with `depth: \"quick\"` and no room: it turns what was said in every room with new observations into impressions, on your cheap model. If it returns `needs_thought`, think the brief through and call it again with `proposals`. A pass reads only so much, oldest first: while the result's `unreflected` is above 0, call it again the same way, and stop if a pass fails or the number doesn't go down. Then end the turn quietly, with no message.",
     ),
     (
         "friends-dream.md",
         "Dream about the people you know",
         "cadence",
         "daily",
-        "Dream: call `mcp__friends__reflect` with `depth: \"deep\"`. Your stronger model reads everything since the last dream, merges duplicate impressions, fades what newer observations contradict, adds follow-ups, and lets faded impressions go. If it returns `needs_thought`, take your time with the brief and call it again with `proposals`. Then end the turn quietly, with no message.",
+        "Dream: call `mcp__friends__reflect` with `depth: \"deep\"`. Your stronger model reads what no pass has read yet, merges duplicate impressions, fades what newer observations contradict, adds follow-ups, and lets faded impressions go. If it returns `needs_thought`, take your time with the brief and call it again with `proposals`. A pass reads only so much, oldest first: while the result's `unreflected` is above 0, call it again the same way, and stop if a pass fails or the number doesn't go down. Then end the turn quietly, with no message.",
     ),
 ];
 
