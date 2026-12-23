@@ -5862,7 +5862,48 @@ describe("provider CLI command execution", () => {
       mockProviderCredentials.pools.delete("Slugger")
     }
     expect(parseOuroCommand(["vault", "provider-credential"])).toEqual({ kind: "vault.provider-credential" })
-    expect(() => parseOuroCommand(["vault", "provider-credential", "github-copilot"])).toThrow("Usage: ouro vault provider-credential")
+    expect(parseOuroCommand(["vault", "provider-credential", "--save-from", "/dev/stdin"]))
+      .toEqual({ kind: "vault.provider-credential", saveFrom: "/dev/stdin" })
+    for (const args of [["github-copilot"], ["--save-from"], ["--save-from", "/a", "extra"]]) {
+      expect(() => parseOuroCommand(["vault", "provider-credential", ...args])).toThrow("Usage: ouro vault provider-credential")
+    }
+  })
+
+  it("saves the Copilot credential ouro-v2 auth was given in the vault, without printing it", async () => {
+    const { homeDir, bundlesRoot } = { homeDir: makeTempDir("provider-credential-save-home"), bundlesRoot: makeTempDir("provider-credential-save-bundles") }
+    writeAgentConfig(bundlesRoot, "Slugger")
+    const file = path.join(homeDir, "credential")
+    const save = (text: string, agent = "Slugger") => {
+      fs.writeFileSync(file, text)
+      return runOuroCli(["vault", "provider-credential", "--agent", agent, "--save-from", file], makeCliDeps(homeDir, bundlesRoot, { isTTY: true }))
+    }
+    const item = "Slugger:providers/github-copilot"
+    const saved = () => JSON.parse(mockVaultDeps.rawSecrets.get(item) ?? "{}")
+    try {
+      const said = await save('{"token":"gho_synthetic_saved","base_url":"https://copilot-api.example.ghe.com"}')
+      expect(said).toBe("saved Slugger's github-copilot credential in the vault\nitem: vault:Slugger:providers/github-copilot\nsecret values were not printed")
+      expect(saved()).toMatchObject({
+        provider: "github-copilot",
+        credentials: { githubToken: "gho_synthetic_saved" },
+        config: { baseUrl: "https://copilot-api.example.ghe.com" },
+        provenance: { source: "manual" },
+      })
+      await save("gho_synthetic_bare\n")
+      expect(saved()).toMatchObject({ credentials: { githubToken: "gho_synthetic_bare" }, config: {} })
+
+      for (const text of ['{"token":"t","integration_id":"x"}', "{nope", "[1]", '{"baseUrl":"https://a"}', '{"token":"t","baseUrl":" "}']) {
+        await expect(save(text)).rejects.toMatchObject({ code: "provider-credential-unsupported" })
+      }
+      await expect(save("   ")).rejects.toMatchObject({ code: "provider-credential-unsupported" })
+      expect(saved()).toMatchObject({ credentials: { githubToken: "gho_synthetic_bare" } })
+
+      mockProviderCredentials.refreshProviderCredentialPool.mockResolvedValueOnce({ ok: false, reason: "unavailable", poolPath: "p", error: "vault went away" })
+      await expect(save("gho_synthetic_late")).rejects.toMatchObject({ code: "vault-write-failed" })
+      await expect(save("gho_synthetic", "SerpentGuide")).rejects.toThrow("no provider credentials")
+    } finally {
+      mockVaultDeps.rawSecrets.delete(item)
+      mockVaultDeps.storedItems.delete(item)
+    }
   })
 
   it("vault item set guards hidden entry, blank secrets, SerpentGuide, and harness-managed item names", async () => {

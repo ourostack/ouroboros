@@ -95,6 +95,57 @@ fn a_lost_keychain_copy_comes_back_from_the_vault_and_is_put_back() {
     assert_eq!(reads.load(Ordering::Relaxed), 1);
 }
 
+#[test]
+fn auth_saves_a_copilot_copy_in_the_vault_and_says_when_it_could_not() {
+    let saved = Arc::new(Mutex::new(Vec::<String>::new()));
+    let into = saved.clone();
+    let manager = CredentialManager::new("auth-copy", Arc::new(SecretRedactor::new()))
+        .with_keychain(Arc::new(MemoryKeychain::new()))
+        .with_provider_vault_save(Arc::new(move |secret: &str| {
+            into.lock().unwrap().push(secret.to_string());
+            Ok(())
+        }));
+    let given = r#" {"token":"gho_synthetic_given"} "#;
+    assert!(matches!(
+        manager.store("github-copilot", given).unwrap(),
+        CredentialSource::Keychain
+    ));
+    assert_eq!(
+        manager.save_to_provider_vault("github-copilot", given),
+        Some(Ok(()))
+    );
+    assert_eq!(
+        *saved.lock().unwrap(),
+        [r#"{"token":"gho_synthetic_given"}"#]
+    );
+    assert_eq!(
+        manager.save_to_provider_vault("anthropic", "sk-synthetic"),
+        None
+    );
+
+    let refused = CredentialManager::new("auth-copy", Arc::new(SecretRedactor::new()))
+        .with_keychain(Arc::new(MemoryKeychain::new()))
+        .with_provider_vault_save(Arc::new(|_: &str| Err("vault locked".into())));
+    assert_eq!(
+        refused.save_to_provider_vault("github-copilot", given),
+        Some(Err("vault locked".into()))
+    );
+
+    // A connected vault already took it in `store`.
+    let connected = CredentialManager::new("auth-copy", Arc::new(SecretRedactor::new()))
+        .with_vault(Arc::new(MemoryVaultBackend::new()))
+        .with_provider_vault_save(Arc::new(|_: &str| Err("not asked".into())));
+    assert_eq!(
+        connected.save_to_provider_vault("github-copilot", given),
+        None
+    );
+    assert_eq!(
+        CredentialManager::new("auth-copy", Arc::new(SecretRedactor::new()))
+            .save_to_provider_vault("github-copilot", given),
+        None
+    );
+}
+
 fn agent(extra: Value) -> Value {
     let mut base = json!({
         "name": "synthetic",

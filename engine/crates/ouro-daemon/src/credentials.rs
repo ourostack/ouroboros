@@ -202,7 +202,16 @@ pub(crate) fn output_until(
     cmd: &mut Command,
     stop: &dyn Fn() -> bool,
 ) -> std::io::Result<std::process::Output> {
-    use std::io::ErrorKind;
+    output_fed_until(cmd, None, stop)
+}
+
+/// [`output_until`], with `input` on the child's stdin (wiped once written) instead of nothing.
+pub(crate) fn output_fed_until(
+    cmd: &mut Command,
+    input: Option<Zeroizing<Vec<u8>>>,
+    stop: &dyn Fn() -> bool,
+) -> std::io::Result<std::process::Output> {
+    use std::io::{ErrorKind, Write};
     use std::process::Stdio;
     use std::sync::mpsc::{RecvTimeoutError, channel};
     use std::time::Duration;
@@ -211,11 +220,21 @@ pub(crate) fn output_until(
         return Err(ErrorKind::TimedOut.into());
     }
     ouro_core::hooks::own_process_group(cmd);
-    let child = cmd
-        .stdin(Stdio::null())
+    let mut child = cmd
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    if let (Some(input), Some(mut pipe)) = (input, child.stdin.take()) {
+        // A child that exits without reading gets a broken pipe here; its status says why.
+        std::thread::spawn(move || {
+            let _ = pipe.write_all(&input);
+        });
+    }
     let pid = child.id();
     let (tx, rx) = channel();
     std::thread::spawn(move || tx.send(child.wait_with_output()));
@@ -339,6 +358,64 @@ pub(crate) fn unix_provider_vault(bundle: &Path) -> Option<Arc<ProviderVaultRead
     }))
 }
 
+/// Saves a Copilot credential in the vault of the agent in `bundle` through `ouro vault
+/// provider-credential --save-from /dev/stdin`, which writes it with this machine's saved unlock.
+/// `None` for an agent without a vault.
+#[cfg(unix)]
+pub(crate) fn unix_provider_vault_save(bundle: &Path) -> Option<Arc<ProviderVaultSaver>> {
+    let (ouro, agent) = vault_cli(bundle)?;
+    Some(Arc::new(move |secret: &str| {
+        let mut cmd = Command::new(&ouro);
+        cmd.args([
+            "vault",
+            "provider-credential",
+            "--agent",
+            &agent,
+            "--save-from",
+            "/dev/stdin",
+        ]);
+        // 30 s, as the read: a first vault sync takes seconds (Ari's agents, 2026-12-23).
+        save_with_ouro(
+            &mut cmd,
+            secret,
+            Instant::now() + std::time::Duration::from_secs(30),
+        )
+    }))
+}
+
+/// Runs `ouro vault provider-credential --save-from` with `secret` on its stdin. Only its `code:`
+/// line is kept from what it says on stderr.
+#[cfg(unix)]
+fn save_with_ouro(cmd: &mut Command, secret: &str, deadline: Instant) -> Result<(), String> {
+    let input = Zeroizing::new(secret.as_bytes().to_vec());
+    let out = output_fed_until(cmd, Some(input), &|| Instant::now() >= deadline).map_err(|e| {
+        format!(
+            "`ouro vault provider-credential --save-from` did not complete ({})",
+            e.kind()
+        )
+    })?;
+    if out.status.success() {
+        return Ok(());
+    }
+    Err(match said_code(&out.stderr).as_deref() {
+        Some("unknown-door") | Some("usage") => {
+            "the installed `ouro` can't save v2's credential to the vault yet; update it with `ouro up`".into()
+        }
+        Some(code) => {
+            format!("`ouro vault provider-credential --save-from` could not save it ({code})")
+        }
+        None => "`ouro vault provider-credential --save-from` could not save it".into(),
+    })
+}
+
+/// The `code:` line `ouro` wrote to stderr, and nothing else it said.
+#[cfg(unix)]
+fn said_code(stderr: &[u8]) -> Option<String> {
+    String::from_utf8_lossy(stderr)
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("code: ").map(str::to_owned))
+}
+
 /// Runs `ouro vault provider-credential` and reads the Copilot credential it prints to the pipe.
 /// Only its `code:` line is kept from what it says on stderr.
 #[cfg(unix)]
@@ -358,11 +435,7 @@ fn read_with_ouro(cmd: &mut Command, deadline: Instant) -> ProviderVaultRead {
             .map_err(|_| "the vault holds an invalid Copilot credential")?;
         return Ok(Some(Zeroizing::new(raw.into())));
     }
-    let said = String::from_utf8_lossy(&out.stderr);
-    match said
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("code: "))
-    {
+    match said_code(&out.stderr).as_deref() {
         Some("provider-item-missing") => Ok(None),
         Some("unknown-door") => Err(
             "the installed `ouro` can't hand v2 the vault's credential yet; update it with `ouro up`"
@@ -373,6 +446,38 @@ fn read_with_ouro(cmd: &mut Command, deadline: Instant) -> ProviderVaultRead {
         )),
         None => Err("`ouro vault provider-credential` could not read this agent's vault".into()),
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn ouro_saves_what_it_is_fed_or_says_why_it_could_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let got = dir.path().join("got");
+    let save = |script: &str| {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", script, "ouro", got.to_str().unwrap()]);
+        save_with_ouro(
+            &mut cmd,
+            r#"{"token":"gho_synthetic_saved"}"#,
+            Instant::now() + std::time::Duration::from_secs(10),
+        )
+    };
+    save(r#"cat > "$1""#).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&got).unwrap(),
+        r#"{"token":"gho_synthetic_saved"}"#
+    );
+    let refused =
+        save("echo 'gho_leaked' >&2; echo 'code: vault-write-failed' >&2; exit 1").unwrap_err();
+    assert!(refused.contains("(vault-write-failed)"));
+    assert!(!refused.contains("gho_leaked"), "only the code is kept");
+    assert!(
+        save("echo 'code: unknown-door' >&2; exit 1")
+            .unwrap_err()
+            .contains("ouro up")
+    );
+    assert!(save("exit 1").unwrap_err().contains("could not save"));
 }
 
 #[cfg(all(test, unix))]
@@ -680,11 +785,13 @@ pub struct CredentialManager {
     memory: RwLock<HashMap<String, Zeroizing<String>>>,
     vault: Option<Arc<dyn VaultSecretBackend>>,
     provider_vault: Option<ReadOnlyProviderVault>,
+    provider_vault_save: Option<Arc<ProviderVaultSaver>>,
     keychain: Arc<dyn KeychainBackend>,
     redactor: Arc<SecretRedactor>,
 }
 
 type ProviderVaultReader = dyn Fn() -> Result<Option<Zeroizing<String>>, String> + Send + Sync;
+type ProviderVaultSaver = dyn Fn(&str) -> Result<(), String> + Send + Sync;
 type ProviderVaultRead = Result<Option<Zeroizing<String>>, String>;
 
 struct ReadOnlyProviderVault {
@@ -985,6 +1092,7 @@ impl CredentialManager {
             memory: RwLock::new(HashMap::new()),
             vault: None,
             provider_vault: None,
+            provider_vault_save: None,
             keychain: Arc::new(OsKeychain),
             redactor,
         }
@@ -992,6 +1100,12 @@ impl CredentialManager {
 
     pub fn with_vault(mut self, vault: Arc<dyn VaultSecretBackend>) -> Self {
         self.vault = Some(vault);
+        self
+    }
+
+    /// How [`Self::save_to_provider_vault`] puts a Copilot credential in the agent's vault.
+    pub fn with_provider_vault_save(mut self, save: Arc<ProviderVaultSaver>) -> Self {
+        self.provider_vault_save = Some(save);
         self
     }
 
@@ -1309,6 +1423,29 @@ impl CredentialManager {
         };
         let _ = self.cache_secret(provider, trimmed);
         Ok(source)
+    }
+
+    /// Saves a copy of `secret` in the agent's vault through the provider vault, after
+    /// [`Self::store`] kept it on this machine. `None` when there is no such vault for `provider`
+    /// (or [`Self::store`] already wrote to a connected vault).
+    pub fn save_to_provider_vault(
+        &self,
+        provider: &str,
+        secret: &str,
+    ) -> Option<Result<(), String>> {
+        let save = self.provider_vault_save.as_ref()?;
+        if self.vault.is_some() || !matches!(provider, "github-copilot" | "copilot") {
+            return None;
+        }
+        let saved = save(secret.trim());
+        if saved.is_ok()
+            && let Some(vault) = &self.provider_vault
+            && let Ok(mut last) = vault.last.lock()
+        {
+            // The next custody check reads the vault again instead of an answer from before.
+            *last = None;
+        }
+        Some(saved)
     }
 
     /// Removes a provider credential from memory, vault, and keychain.

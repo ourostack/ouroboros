@@ -541,6 +541,8 @@ The daemon passes the unlock to the installed reader over a private pipe and kee
 
 If the read fails, `ouro-v2 doctor --probe` turns the custody line red with the reason. Run `ouro vault provider-credential --agent <agent> | wc -c` under the account running the copy: it says why on stderr without showing the credential. A missing unlock is fixed with `ouro vault unlock --agent <agent>`; a missing item, with `ouro auth --agent <agent> --provider github-copilot`. Other providers aren't read this way yet.
 
+The other way works too: `ouro-v2 auth --provider github-copilot --credential-stdin` stores the credential in the keychain, then saves a copy in the vault through `ouro vault provider-credential --agent <agent> --save-from /dev/stdin`, so a later reset finds it there. Its answer says whether the copy was saved; when it wasn't, the keychain still has the credential, and running the same `ouro-v2 auth` again once the vault can be unlocked saves the copy. The vault's Copilot record keeps a token and a base URL only, so a credential with another field, such as an integration id, is kept in the keychain and not saved to the vault. Windows doesn't save to the vault this way yet.
+
 ## Existing Agents
 
 There is no hidden recovery path for a lost vault unlock secret.

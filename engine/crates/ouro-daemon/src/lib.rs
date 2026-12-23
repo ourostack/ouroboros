@@ -1803,9 +1803,14 @@ impl Daemon {
             None => credentials,
         };
         #[cfg(unix)]
-        let credentials = match credentials::unix_provider_vault(bundle.root()) {
-            Some(reader) => credentials.with_provider_vault(reader),
-            None => credentials,
+        let credentials = match (
+            credentials::unix_provider_vault(bundle.root()),
+            credentials::unix_provider_vault_save(bundle.root()),
+        ) {
+            (Some(reader), Some(save)) => credentials
+                .with_provider_vault(reader)
+                .with_provider_vault_save(save),
+            _ => credentials,
         };
         let credentials = Arc::new(credentials);
         let lanes = Arc::new(Mutex::new(None));

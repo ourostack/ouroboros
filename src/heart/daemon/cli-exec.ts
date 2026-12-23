@@ -3674,12 +3674,14 @@ async function executeVaultSharedLogin(
 /**
  * Hands the v2 daemon the agent's Copilot credential from its vault, for a machine whose keychain
  * lost v2's copy. It reads the vault with this machine's saved unlock, as every other vault command
- * does, and writes only to a pipe.
+ * does, and writes only to a pipe. With `--save-from` it saves the one `ouro-v2 auth` was given
+ * there instead, so the vault has a copy, and prints no value.
  */
 async function executeVaultProviderCredential(
   command: Extract<ResolvedOuroCliCommand, { kind: "vault.provider-credential" }>,
   deps: OuroCliDeps,
 ): Promise<string> {
+  if (command.saveFrom) return saveVaultProviderCredential(command.agent, command.saveFrom, deps)
   if (deps.isTTY ?? process.stdout.isTTY === true) {
     throw Object.assign(
       new Error("ouro vault provider-credential prints a credential, so it writes only to a pipe. The v2 daemon runs it by itself; to see whether the vault has the credential, run ouro vault item status --item providers/github-copilot."),
@@ -3699,6 +3701,37 @@ async function executeVaultProviderCredential(
   const payload = JSON.stringify(copilotCredentialFromRecord(found.record))
   deps.writeStdout(payload)
   return payload
+}
+
+async function saveVaultProviderCredential(agent: string, file: string, deps: OuroCliDeps): Promise<string> {
+  if (agent === "SerpentGuide") {
+    throw new Error("SerpentGuide has no persistent credential vault, and no provider credentials.")
+  }
+  const { copilotCredentialFromV2 } = await import("../../repertoire/v2-provider-vault")
+  let credential: { githubToken: string; baseUrl?: string }
+  try {
+    credential = copilotCredentialFromV2(readSecretValueFile("--save-from", file))
+  } catch (error) {
+    throw Object.assign(new Error(error instanceof Error ? error.message : String(error)), { code: "provider-credential-unsupported" })
+  }
+  try {
+    await upsertProviderCredential({
+      agentName: agent,
+      provider: "github-copilot",
+      credentials: { githubToken: credential.githubToken },
+      config: credential.baseUrl ? { baseUrl: credential.baseUrl } : {},
+      provenance: { source: "manual" },
+    })
+  } catch (error) {
+    throw Object.assign(new Error(error instanceof Error ? error.message : String(error)), { code: "vault-write-failed" })
+  }
+  const message = [
+    `saved ${agent}'s github-copilot credential in the vault`,
+    `item: vault:${agent}:providers/github-copilot`,
+    "secret values were not printed",
+  ].join("\n")
+  deps.writeStdout(message)
+  return message
 }
 
 async function executeVaultItemSet(
