@@ -1,0 +1,1 @@
+- The Butler can close a stale promise himself. `let_go` is now on his tool list when he talks with his owner or a trusted agent, so a promise whose reminder file is already gone no longer stays open for good.

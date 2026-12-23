@@ -151,7 +151,8 @@ export function delegatedCommandNotice(input: { delegateName: string; text: stri
  * The most a relayed command may do, whatever the owner's own profile allows. A relay key can be copied or misused, so it
  * reaches only what relays are for: media, house status, cares, follow-ups and steward-policy notes. Left out on purpose:
  * restarts, deletions, shell, host execution, file and bundle writes, contacts, the agent's diary and settings, and
- * messages to other people, and `ponder`, which hands its text to a private turn with the agent's full tools. A tool that isn't named here isn't delegable, so a new one is refused until someone decides.
+ * messages to other people, `ponder`, which hands its text to a private turn with the agent's full tools, and `let_go`,
+ * which closes any promise without checking whose it is. A tool that isn't named here isn't delegable, so a new one is refused until someone decides.
  */
 export const DELEGABLE_TOOLS: ReadonlySet<string> = new Set([
   // Look things up.

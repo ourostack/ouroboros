@@ -6,6 +6,7 @@ import { TEST_HOUSE } from "../fixtures/sanctuary-house"
 import { FileFriendStore, getChannelCapabilities, type FriendRecord } from "@ouro.bot/friends"
 
 import { readActiveCares } from "../../arc/cares"
+import { createObligation, readObligations } from "../../arc/obligations"
 import { writeHabitRunReceipt } from "../../arc/flight-recorder"
 import { patchRuntimeConfig, resetConfigCache } from "../../heart/config"
 import { runAgent, type ProviderRuntime, type RunAgentOptions, type ToolCallBoundaryReceipt } from "../../heart/core"
@@ -103,7 +104,7 @@ function deniedResidentCalls(root: string) {
     query_session: { friendId: RESIDENT_OWNER, channel: "cli", key: "resident-target" }, set_reasoning_effort: { level: "high" },
     restart_runtime: { reason: "resident recovery fixture" }, revive_sense: { sense: "telegram", reason: "resident recovery fixture" },
     ls: { path: root }, fetch_url: { url: "https://example.invalid/forbidden" }, note: { content: "forbidden" }, diary_write: { entry: "forbidden" }, load_skill: { name: "forbidden" },
-    failure_reports: {},
+    failure_reports: {}, let_go: { id: "forbidden-obligation" },
   }
   expect(Object.keys(args).toSorted()).toEqual([...SANCTUARY_OWNER_ADDITIONS].toSorted())
   return SANCTUARY_OWNER_ADDITIONS.map((name) => residentCall(name, args[name]))
@@ -301,7 +302,8 @@ describe("Ouro Butler household UX", () => {
     const fixture = await residentFixture()
     const file = path.join(fixture.root, "scratch", "resident.txt")
     const owner = { agentName: "sanctuary", agentRoot: fixture.root }
-    const spies = new Map(SANCTUARY_OWNER_ADDITIONS.map((name) => [name, vi.spyOn(resolveToolDefinition(name)!, "handler")]))
+    // let_go has its own test below: this turn already makes the 24 tool calls the loop guard allows.
+    const spies = new Map(SANCTUARY_OWNER_ADDITIONS.filter((name) => name !== "let_go").map((name) => [name, vi.spyOn(resolveToolDefinition(name)!, "handler")]))
     for (const name of ["restart_runtime", "revive_sense"]) spies.get(name)!.mockImplementation(async () => { throw new Error(`production ${name} must not run`) })
     const message = vi.spyOn(resolveToolDefinition("send_message")!, "handler")
     fs.mkdirSync(path.join(fixture.root, "skills"), { recursive: true })
@@ -390,6 +392,20 @@ describe("Ouro Butler household UX", () => {
     expect(fixture.receipts.filter((receipt) => receipt.name === "set_reasoning_effort")).toEqual([{
       name: "set_reasoning_effort", reason: reasoning ? "dispatched" : "profile_excluded", globallyResolvable: true, invoked: reasoning, sideEffect: reasoning,
     }])
+  })
+
+  it("lets the owner's Telegram turn close a promise whose await file is gone", async () => {
+    const fixture = await residentFixture()
+    // cancel_await answers await-not-found for this one, so let_go is the only way to close it.
+    const orphaned = createObligation(fixture.root, { origin: { friendId: RESIDENT_OWNER, channel: "telegram", key: "resident-target" }, content: "resident orphaned await" })
+    const scripted = residentRuntime((step) => step === 1
+      ? [residentCall("cancel_await", { name: "resident-orphaned-await" }), residentCall("let_go", { id: orphaned.id, reason: "its await is gone" })]
+      : [residentCall("settle", { answer: RESIDENT_REPLY, intent: "complete" })])
+    const { result } = await fixture.runTelegram("sanctuary-owner", scripted.runtime)
+    expect(result?.turnOutcome, JSON.stringify(fixture.errors())).toBe("settled")
+    expect(scripted.outputs.get("cancel_await")).toContain("await-not-found")
+    expect(JSON.parse(scripted.outputs.get("let_go")!)).toEqual({ kind: "obligation", let_go: orphaned.id, reason: "its await is gone" })
+    expect(readObligations(fixture.root).find((obligation) => obligation.id === orphaned.id)).toMatchObject({ status: "fulfilled", latestNote: "its await is gone" })
   })
 
   it.each([
@@ -608,7 +624,7 @@ describe("Ouro Butler household UX", () => {
     expect(config.version).toBe(2)
     expect(config.profiles).toMatchObject({
       "sanctuary-owner": {
-        version: 26,
+        version: 27,
         contextScopes: expect.arrayContaining(["household.status", "household.policy"]),
         toolNames: expect.arrayContaining(["bundle_push", "bundle_pull_rebase", "steward_policy_manage", "unraid_restart_container", "unraid_check_services", "sanctuary_get_install_state", "sanctuary_get_download_queue", "sanctuary_resume_download_queue", "sanctuary_search_media_catalog", "list_recent_attachments", "materialize_attachment", "describe_image"]),
         effectScopes: expect.arrayContaining(["telegram.proactive", "telegram.request_return"]),
