@@ -1624,12 +1624,17 @@ describe("in-place authority upgrade", () => {
     const resident = { image: digest("new-image"), reference: currentReference, running: true, exists: true, healthy: "healthy" }
     const bundleOps: string[] = []
     let pendingMigration = false
-    const failing = { chowns: 0, bundle: 0 }
+    /** `notHis` is what find prints after a failed chown: a file that isn't the Butler's, nothing, or null when find fails too. */
+    const failing: { chowns: number; bundle: number; notHis: string | null } = { chowns: 0, bundle: 0, notHis: "" }
     const original = host.exec.getMockImplementation()!
     host.exec.mockImplementation((file: string, args: string[], options?: { input?: string }) => {
       if (file === "/bin/chown") {
         if (failing.chowns > 0 && failing.chowns-- > 0) throw new Error("chown: cannot access 'state/tmp': No such file or directory")
         return ""
+      }
+      if (file === "/usr/bin/find") {
+        if (failing.notHis === null) throw new Error("find: failed")
+        return failing.notHis
       }
       if (file.endsWith("/usr/local/bin/node") && String(args[0]).endsWith("migrate-sanctuary-bundle.mjs")) {
         const operation = args[args.indexOf("--operation") + 1]!
@@ -1943,11 +1948,23 @@ describe("in-place authority upgrade", () => {
     expect(f.snapshot()).toEqual(before)
   })
 
-  it("finishes a commit whose last step failed after the bundle's record was gone, and never rolls it back", async () => {
+  it("commits when the running Butler deletes a file while his folder is given back to him", async () => {
     const f = await upgradeFixture()
     const next = { targetImageId: digest("next-image"), imageReference: nextReference }
     await f.lifecycle.upgrade({ ...next, holdCommit: true })
     f.failing.chowns = 1
+    await f.lifecycleFor().upgrade(next)
+    expect(f.failing.chowns).toBe(0)
+    expect(f.resident).toMatchObject({ image: digest("next-image"), running: true })
+    for (const leftover of ["upgrade.json", "upgrade-previous"]) expect(fs.existsSync(f.p(`${rootPath}/${leftover}`))).toBe(false)
+  })
+
+  it.each([["a file is left that isn't his", "/bundle/state/x\n"], ["what is left can't be read", null]])("finishes a commit whose last step failed after the bundle's record was gone, and never rolls it back: %s", async (_why, notHis) => {
+    const f = await upgradeFixture()
+    const next = { targetImageId: digest("next-image"), imageReference: nextReference }
+    await f.lifecycle.upgrade({ ...next, holdCommit: true })
+    f.failing.chowns = 1
+    f.failing.notHis = notHis
     await expect(f.lifecycleFor().upgrade(next)).rejects.toThrow(/chown/u)
     await expect(f.lifecycleFor().rollbackUpgrade()).resolves.toBe(false)
     expect(f.resident).toMatchObject({ image: digest("next-image"), running: true })

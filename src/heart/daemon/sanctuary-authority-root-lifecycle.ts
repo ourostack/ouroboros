@@ -986,7 +986,17 @@ export class SanctuaryAuthorityRootLifecycle {
     })
   }
   #ownBundle(): void {
-    execFileSync("/bin/chown", ["-R", "10001:10001", this.#p(this.#hostBundle())], { stdio: "ignore" })
+    const bundle = this.#p(this.#hostBundle())
+    try { execFileSync("/bin/chown", ["-R", "10001:10001", bundle], { stdio: "ignore" }) } catch (error) {
+      // A commit runs while the Butler does, and chown fails when he deletes a file it is about to reach, though it goes
+      // on to do the rest. So what counts is whether anything is left that isn't his.
+      let left: string
+      try {
+        left = execFileSync("/usr/bin/find", [bundle, "-ignore_readdir_race", "(", "!", "-user", "10001", "-o", "!", "-group", "10001", ")", "-print", "-quit"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] })
+      } catch { throw error }
+      if (left !== "") throw error
+      emitNervesEvent({ level: "warn", component: "daemon", event: "daemon.sanctuary_bundle_owned_while_busy", message: "Some of the Butler's files went away while his folder was given back to him; everything left is his", meta: { bundle } })
+    }
     this.#restoreReplayRoot()
   }
 
