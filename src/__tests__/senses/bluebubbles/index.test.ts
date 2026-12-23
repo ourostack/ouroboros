@@ -4778,12 +4778,12 @@ describe("BlueBubbles sense runtime", () => {
     const { getAgentRoot } = await import("../../../heart/identity")
     vi.mocked(getAgentRoot).mockReturnValue(tempAgentRoot)
     const capture = await queueStoredSemanticCapture()
-    const { recordedOutboundText } = await import("../../../mind/outbound-record")
+    const { recordedOutboundMessages } = await import("../../../mind/outbound-record")
     mocks.loadSession.mockReturnValue({
       messages: [
         { role: "system", content: "system prompt" },
         { role: "user", content: dmTopLevelPayload.data.text },
-        { role: "assistant", content: recordedOutboundText({ originLabel: "a proactive message", content: "unrelated heads-up" }) },
+        ...recordedOutboundMessages({ friendId: "ari", channel: "bluebubbles", key: "session" }, { originLabel: "a proactive message", content: "unrelated heads-up", deliveryId: "d-1" }, "2026-12-23T07:20:00.000Z"),
       ],
     })
 

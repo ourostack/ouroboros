@@ -24,7 +24,7 @@ import { buildSystem, flattenSystemPrompt } from "../../mind/prompt"
 import { getSharedMcpManager } from "../../repertoire/mcp-manager"
 import { emitNervesEvent } from "../../nerves/runtime"
 import { withSessionTurnLease, type SessionTurnLease } from "../../mind/session-transaction"
-import { drainOutboundRecords, isRecordedOutboundText, OUTBOUND_ORIGIN_LABELS, recordOutboundInSession } from "../../mind/outbound-record"
+import { drainOutboundRecords, isRecordedOutbound, OUTBOUND_ORIGIN_LABELS, recordOutboundInSession } from "../../mind/outbound-record"
 import { resolveAlertKey } from "../../heart/awaiting/await-alert"
 import { stampIngressRelations, type OutboundOrigin, type SessionEvent } from "../../heart/session-events"
 import {
@@ -581,7 +581,7 @@ export interface ProactiveBlueBubblesSessionSendParams {
   }
   /** Identifies this delivery when it is saved into the chat's session; one is generated per send when absent. */
   deliveryId?: string
-  /** Who is sending, for the `[you sent this via ...]` prefix the saved message carries. Defaults to `proactive`. */
+  /** Who is sending, for the label the saved message carries. Defaults to `proactive`. */
   origin?: OutboundOrigin
   /** Absolute path of a local image sent just before the text; the text becomes its caption. */
   imagePath?: string
@@ -1020,7 +1020,7 @@ function sessionAlreadyAnsweredMessage(
 ): boolean {
   const index = sessionUserMessageIndex(event, existingMessages)
   return index >= 0 && existingMessages.slice(index + 1).some((message) => (
-    message.role === "assistant" && !isRecordedOutboundText(extractMessageText(message.content))
+    message.role === "assistant" && !isRecordedOutbound(message)
   ))
 }
 

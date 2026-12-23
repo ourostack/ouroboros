@@ -1421,8 +1421,8 @@ function relationshipFriendContextSection(context?: ResolvedContext): string {
   return lines.join("\n")
 }
 
-/** Explains the mark `recordedOutboundText` (./outbound-record) leaves, so an agent owns what it sent from another chat. */
-export const SENT_FROM_ELSEWHERE_GUIDANCE = "## what i sent from another chat\nwhen i send a message into a chat from outside it, my runtime adds it there among my own words, marked `[you sent this via`, on its own or right after my last reply. i did send it, even when that chat has no other trace of it, and an answer to it is an answer to me."
+/** Explains how a send from outside a chat is saved there (./outbound-record), so an agent owns it. The text mark is on sends saved before 2026-12-23. */
+export const SENT_FROM_ELSEWHERE_GUIDANCE = "## what i sent from another chat\nwhen i send a message into a chat from outside it, my runtime adds it there as my send_message call, or in older chats as my own words marked `[you sent this via`. i did send it, even when that chat has no other trace of it, and an answer to it is an answer to me."
 
 /** One rule for every sense that turns speech into text: voice notes from any chat sense and live voice calls. */
 export const SPEECH_TRANSCRIPT_GUIDANCE = "## speech transcripts\nvoice notes and live calls reach me as speech-to-text, which can mishear words. i read a transcript for what the person most likely meant; when a misreading would change what i do, i check briefly instead of acting on the literal words."

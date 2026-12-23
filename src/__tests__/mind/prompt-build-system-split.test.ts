@@ -312,11 +312,11 @@ describe("buildSystem marks delegated turns (review of #1064, round 2, finding 8
     resetConfigCache()
     patchRuntimeConfig({ providers: { minimax: { apiKey: "test-key" } } })
     const { buildSystem, resetPsycheCache, SENT_FROM_ELSEWHERE_GUIDANCE } = await import("../../mind/prompt")
-    const { recordedOutboundText } = await import("../../mind/outbound-record")
+    const { isRecordedOutbound } = await import("../../mind/outbound-record")
     resetPsycheCache()
-    // The prompt quotes the mark the record really carries.
+    // The prompt quotes the mark that sends saved before 2026-12-23 carry.
     const quoted = /`([^`]+)`/.exec(SENT_FROM_ELSEWHERE_GUIDANCE)![1]!
-    expect(recordedOutboundText({ originLabel: "send_message", content: "tea?" }).startsWith(quoted)).toBe(true)
+    expect(isRecordedOutbound({ role: "assistant", content: `${quoted} send_message] tea?` })).toBe(true)
     for (const prompt of [
       await buildSystem("a2a", {}, undefined),
       await buildSystem("cli", { relationshipContextScopes: ["own_requests"] }, undefined),
