@@ -662,6 +662,10 @@ impl Narrator {
 }
 
 impl ModelExecutor for Narrator {
+    fn effort_levels(&self, model: &str) -> Vec<ouro_core::Effort> {
+        self.inner.effort_levels(model)
+    }
+
     fn complete(
         &self,
         request: &ModelRequest,

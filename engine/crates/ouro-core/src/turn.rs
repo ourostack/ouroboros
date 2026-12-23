@@ -73,6 +73,9 @@ pub struct TurnConfig {
     pub max_tokens: u32,
     pub thinking: Option<ThinkingConfig>,
     pub effort: Option<Effort>,
+    /// The agent's own hold on its effort: what it sets there replaces `effort` from the next
+    /// model call on.
+    pub effort_dial: Option<Arc<EffortDial>>,
     pub trust: Trust,
     pub breaker: BreakerConfig,
     pub approval_ttl_ms: u64,
@@ -141,6 +144,7 @@ impl TurnConfig {
             max_tokens: DEFAULT_MAX_TOKENS,
             thinking: None,
             effort: None,
+            effort_dial: None,
             trust: Trust::Friend,
             breaker: BreakerConfig::default(),
             approval_ttl_ms: 15 * 60 * 1000,
@@ -5710,7 +5714,12 @@ fn drive(
         request.tools = tools;
         request.max_tokens = cfg.max_tokens;
         request.thinking = cfg.thinking.clone();
-        request.effort = cfg.effort;
+        if let Some(dial) = &cfg.effort_dial {
+            // The batch that just ran, a resumed approval's among them.
+            dial.follow(&history[history.len().saturating_sub(2)..]);
+            request.effort = dial.chosen();
+        }
+        request.effort = request.effort.or(cfg.effort);
 
         if let Some(fence) = dctx.ownership_fence {
             fence.verify_still_owner()?;

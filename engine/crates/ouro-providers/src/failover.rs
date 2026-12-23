@@ -131,6 +131,12 @@ impl PooledExecutor {
 }
 
 impl ModelExecutor for PooledExecutor {
+    fn effort_levels(&self, model: &str) -> Vec<ouro_core::Effort> {
+        self.accounts
+            .first()
+            .map_or_else(Vec::new, |a| a.effort_levels(model))
+    }
+
     fn complete(
         &self,
         request: &ModelRequest,
@@ -421,6 +427,14 @@ impl Iterator for FailoverStream {
 }
 
 impl ModelExecutor for FailoverChain {
+    fn effort_levels(&self, model: &str) -> Vec<ouro_core::Effort> {
+        // A turn starts on the first model, so its levels are the ones on offer.
+        self.state.entries.first().map_or_else(Vec::new, |entry| {
+            debug_assert_eq!(entry.model, model);
+            entry.executor.effort_levels(&entry.model)
+        })
+    }
+
     fn cached_token_expiry_ms(&self) -> Option<u64> {
         self.state
             .entries

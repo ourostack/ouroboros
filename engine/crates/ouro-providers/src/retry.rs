@@ -227,6 +227,10 @@ impl RetryingExecutor {
 }
 
 impl ModelExecutor for RetryingExecutor {
+    fn effort_levels(&self, model: &str) -> Vec<ouro_core::Effort> {
+        self.inner.effort_levels(model)
+    }
+
     fn cached_token_expiry_ms(&self) -> Option<u64> {
         self.inner.cached_token_expiry_ms()
     }

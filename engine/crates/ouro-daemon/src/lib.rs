@@ -1491,6 +1491,10 @@ impl<'a> SessionMediaExecutor<'a> {
 }
 
 impl ModelExecutor for SessionMediaExecutor<'_> {
+    fn effort_levels(&self, model: &str) -> Vec<ouro_core::Effort> {
+        self.inner.effort_levels(model)
+    }
+
     fn complete(
         &self,
         request: &ModelRequest,
@@ -1731,6 +1735,10 @@ impl<'a> TrimmingExecutor<'a> {
 }
 
 impl ModelExecutor for TrimmingExecutor<'_> {
+    fn effort_levels(&self, model: &str) -> Vec<ouro_core::Effort> {
+        self.model.effort_levels(model)
+    }
+
     fn complete(
         &self,
         request: &ModelRequest,

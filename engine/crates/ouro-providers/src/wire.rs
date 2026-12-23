@@ -439,6 +439,11 @@ pub fn anthropic_effort(effort: Effort, model: &str) -> &'static str {
         .unwrap_or("low")
 }
 
+/// The levels in a model's list; names Ouro has no level for (`none`, `minimal`) are left out.
+pub(crate) fn parse_efforts<S: AsRef<str>>(names: &[S]) -> Vec<Effort> {
+    names.iter().filter_map(|n| Effort::parse(n.as_ref())).collect()
+}
+
 fn effort_str(effort: Effort) -> &'static str {
     match effort {
         Effort::Low => "low",

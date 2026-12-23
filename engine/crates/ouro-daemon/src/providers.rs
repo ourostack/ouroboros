@@ -309,6 +309,11 @@ impl DeferredLaneExecutor {
 }
 
 impl ModelExecutor for DeferredLaneExecutor {
+    fn effort_levels(&self, model: &str) -> Vec<ouro_core::Effort> {
+        self.executor()
+            .map_or_else(|_| Vec::new(), |built| built.effort_levels(model))
+    }
+
     fn cached_token_expiry_ms(&self) -> Option<u64> {
         self.built.lock().ok()?.as_ref()?.cached_token_expiry_ms()
     }

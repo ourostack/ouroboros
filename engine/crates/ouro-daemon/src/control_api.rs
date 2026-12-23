@@ -1879,6 +1879,10 @@ struct TurnModel {
 }
 
 impl ModelExecutor for TurnModel {
+    fn effort_levels(&self, model: &str) -> Vec<ouro_core::Effort> {
+        self.inner.effort_levels(model)
+    }
+
     fn complete(
         &self,
         request: &ModelRequest,

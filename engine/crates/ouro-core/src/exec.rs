@@ -260,7 +260,7 @@ pub enum StopReason {
 }
 
 /// Reasoning effort level requested from models that support it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Effort {
     Low,
@@ -271,6 +271,9 @@ pub enum Effort {
 }
 
 impl Effort {
+    /// Every level, lowest first.
+    pub const ALL: [Self; 5] = [Self::Low, Self::Medium, Self::High, Self::Xhigh, Self::Max];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Low => "low",
@@ -477,6 +480,12 @@ pub trait ModelExecutor: Send + Sync {
     /// refresh a session to answer this.
     fn cached_token_expiry_ms(&self) -> Option<u64> {
         None
+    }
+
+    /// The reasoning effort levels `model` is known to accept here; empty when it takes none or
+    /// nothing says which.
+    fn effort_levels(&self, _model: &str) -> Vec<Effort> {
+        Vec::new()
     }
 
     fn complete(

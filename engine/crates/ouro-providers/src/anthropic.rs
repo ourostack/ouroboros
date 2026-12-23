@@ -7,7 +7,7 @@ use crate::sse::SseEvent;
 use crate::transport::{HttpRequest, HttpTransport};
 use crate::wire::{
     DecodedStream, Decoder, ThinkingShape, anthropic_effort, anthropic_effort_levels,
-    anthropic_effort_needs_beta, anthropic_thinking_shape, effort_for, join_url, map_http_error,
+    anthropic_effort_needs_beta, anthropic_thinking_shape, effort_for, join_url, map_http_error, parse_efforts,
     map_stream_error, map_transport_error, parse_json,
 };
 use ouro_core::exec::{
@@ -105,6 +105,10 @@ impl AnthropicProvider {
 }
 
 impl ModelExecutor for AnthropicProvider {
+    fn effort_levels(&self, model: &str) -> Vec<ouro_core::Effort> {
+        anthropic_effort_levels(model).map_or_else(Vec::new, parse_efforts)
+    }
+
     fn complete(
         &self,
         request: &ModelRequest,

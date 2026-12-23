@@ -11,7 +11,10 @@ use crate::chat::{self, ChatOptions, MaxTokensField};
 use crate::media::has_media;
 use crate::responses;
 use crate::transport::{HttpRequest, HttpTransport};
-use crate::wire::{anthropic_effort, effort_for, join_url, openai_effort, send_checked};
+use crate::wire::{
+    anthropic_effort, anthropic_effort_levels, effort_for, join_url, openai_effort, parse_efforts,
+    send_checked,
+};
 use ouro_core::exec::{CancelToken, Clock, ModelError, ModelExecutor, ModelRequest, ModelStream};
 use serde_json::Value;
 use std::fmt;
@@ -837,6 +840,20 @@ fn is_exchange_auth_rejected(err: &ModelError) -> bool {
 }
 
 impl ModelExecutor for CopilotProvider {
+    fn effort_levels(&self, model: &str) -> Vec<ouro_core::Effort> {
+        let info = self.route(model);
+        if !info.reasoning_effort.value {
+            return Vec::new();
+        }
+        match (info.supported_reasoning_efforts, info.endpoint.value) {
+            (Some(listed), _) => parse_efforts(&listed),
+            (None, EndpointFamily::Messages) => {
+                anthropic_effort_levels(model).map_or_else(Vec::new, parse_efforts)
+            }
+            (None, _) => Vec::new(),
+        }
+    }
+
     fn cached_token_expiry_ms(&self) -> Option<u64> {
         match self.session.lock().ok()?.as_ref()? {
             CachedSession::Exchanged(token) => token.reported_expiry_ms,
