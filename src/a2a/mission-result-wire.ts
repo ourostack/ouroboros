@@ -16,6 +16,7 @@ import {
   type MissionResultEnvelope,
   type TrustLevel,
 } from "@ouro.bot/friends"
+import { readKeyHandoffs, type KeyHandoff } from "./key-handoff"
 import { emitNervesEvent } from "../nerves/runtime"
 import type { HarnessDidResolution } from "./did-resolution"
 import type { A2AIdentity } from "./identity"
@@ -244,7 +245,7 @@ export async function receiveInboundMissionResult(message: A2AMessage, deps: Inb
   if (claimed.some((key) => inFlight.has(key))) return rejectResult("in_flight", "rejected inbound mission_result (the same result is being processed)")
   for (const key of claimed) inFlight.add(key)
   try {
-    return await processClaimedResult(opened, senderDid, claimed, deps)
+    return await processClaimedResult(opened, senderDid, claimed, readKeyHandoffs(message.metadata), deps)
   } finally {
     for (const key of claimed) inFlight.delete(key)
   }
@@ -254,10 +255,11 @@ async function processClaimedResult(
   opened: Extract<ReturnType<typeof openSealedEnvelope>, { ok: true }>,
   senderDid: string,
   claimed: string[],
+  handoffs: KeyHandoff[],
   deps: InboundResultDeps,
 ): Promise<InboundResultOutcome> {
   // Settle a rotation to this DID first, so the first result after it is judged against the moved record.
-  if (!(await deps.didResolution.settleSender({ did: senderDid, pinStore: deps.pinStore }))) {
+  if (!(await deps.didResolution.settleSender({ did: senderDid, pinStore: deps.pinStore, handoffs }))) {
     return rejectResult("resolve_failed", "rejected inbound mission_result (the sender's key rotation could not be applied)", { verifiedDid: senderDid })
   }
 
