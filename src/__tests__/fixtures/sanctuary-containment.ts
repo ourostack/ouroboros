@@ -8,7 +8,7 @@ export const SANCTUARY_OWNER_ADDITIONS = [
   "shell", "shell_status", "shell_tail", "read_file", "write_file", "edit_file", "glob", "grep",
   "web_search", "search_facts", "consult_diary", "consult_notes", "get_friend_note",
   "session_summary", "query_session", "set_reasoning_effort", "restart_runtime", "revive_sense",
-  "ls", "fetch_url", "note", "diary_write", "load_skill", "failure_reports",
+  "ls", "fetch_url", "note", "diary_write", "load_skill", "failure_reports", "let_go",
 ]
 
 export function sanctuaryContainmentBoundariesFixture(providerCapabilities: ProviderCapability[] = ["reasoning-effort"]) {
@@ -37,7 +37,7 @@ export function sanctuaryContainmentBoundariesFixture(providerCapabilities: Prov
     }
   }
   return {
-    "sanctuary-owner": boundary("sanctuary-owner", 26),
+    "sanctuary-owner": boundary("sanctuary-owner", 27),
     "sanctuary-household": boundary("sanctuary-household", 9),
     "sanctuary-event": boundary("sanctuary-event", 4),
   }

@@ -285,7 +285,7 @@ describe("admitDelegatedCommand", () => {
   it("covers every owner tool by a decision: delegable, or refused here by name", () => {
     // A tool added to the owner's profile fails this until someone decides which side it belongs on.
     const refused = ["shell", "shell_status", "shell_tail", "sanctuary_host_execute", "write_file", "edit_file", "bundle_push", "bundle_pull_rebase", "restart_runtime", "revive_sense",
-      "unraid_restart_container", "telegram_contact_manage", "set_reasoning_effort", "external_event_disposition", "save_friend_note", "diary_write", "note", "send_message", "ponder"]
+      "unraid_restart_container", "telegram_contact_manage", "set_reasoning_effort", "external_event_disposition", "save_friend_note", "diary_write", "note", "send_message", "ponder", "let_go"]
     expect([...DELEGABLE_TOOLS, ...refused].sort()).toEqual([...PROFILES.profiles["sanctuary-owner"].toolNames].sort())
   })
 

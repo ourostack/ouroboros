@@ -42,9 +42,9 @@ describe("Sanctuary active tool profile", () => {
     const packaged = JSON.parse(fs.readFileSync("deploy/unraid/sanctuary.ouro/tool-profiles.json", "utf8"))
     const owner = packaged.profiles["sanctuary-owner"]
     const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex")
-    expect(owner.version).toBe(26)
-    expect(owner.toolNames).toHaveLength(85)
-    expect(new Set(owner.toolNames).size).toBe(85)
+    expect(owner.version).toBe(27)
+    expect(owner.toolNames).toHaveLength(86)
+    expect(new Set(owner.toolNames).size).toBe(86)
     expect(owner.toolNames).toEqual(expect.arrayContaining(SKILL_TOOLS))
     expect(owner.toolNames).toEqual(expect.arrayContaining([...CHAT_TOOLS, ...FILE_TOOLS]))
     expect(owner.toolNames).toEqual(expect.arrayContaining([...HOUSE_CARE_TOOLS, ...SYNC_TOOLS]))
@@ -73,7 +73,7 @@ describe("Sanctuary active tool profile", () => {
     expect(names).toContain("send_message")
     expect(names).toEqual(expect.arrayContaining(SYNC_TOOLS))
     expect(packaged.version).toBe(2)
-    expect(packaged.profiles["sanctuary-owner"].version).toBe(26)
+    expect(packaged.profiles["sanctuary-owner"].version).toBe(27)
     expect(packaged.profiles["sanctuary-household"].version).toBe(9)
     expect(packaged.profiles["sanctuary-event"].version).toBe(4)
     expect(packaged.profiles["sanctuary-owner"].toolNames).toEqual(expect.arrayContaining(names))
@@ -105,7 +105,7 @@ describe("Sanctuary active tool profile", () => {
     const packaged = JSON.parse(fs.readFileSync("deploy/unraid/sanctuary.ouro/tool-profiles.json", "utf8"))
     const owner = packaged.profiles["sanctuary-owner"]
     const peer = packaged.profiles["sanctuary-agent-peer"]
-    expect(peer.version).toBe(16)
+    expect(peer.version).toBe(17)
     expect(peer.toolNames).toEqual(owner.toolNames.filter((name: string) => name !== "sanctuary_host_execute" && name !== "unraid_restart_container" && !SYNC_TOOLS.includes(name) && !OWNER_ONLY_HOME_TOOLS.includes(name)))
     expect(peer.contextScopes).toEqual(owner.contextScopes)
     expect(peer.effectScopes).toEqual(owner.effectScopes)
@@ -119,6 +119,18 @@ describe("Sanctuary active tool profile", () => {
         agentName: "sanctuary", relationshipAuthorization: { profileId: id, advertisedToolNames: packaged.profiles[id].toolNames },
       })
       expect(selection.engine.map((tool) => tool.function.name).includes("observe")).toBe(expected)
+    }
+  })
+
+  it("offers let_go to the owner and the agent peer only, since it doesn't check whose promise it closes", () => {
+    setAgentName("sanctuary")
+    const packaged = JSON.parse(fs.readFileSync("deploy/unraid/sanctuary.ouro/tool-profiles.json", "utf8"))
+    for (const [id, channel, expected] of [["sanctuary-owner", "telegram", true], ["sanctuary-agent-peer", "a2a", true], ["sanctuary-household", "telegram", false], ["sanctuary-event", "inner", false]] as const) {
+      const names = getToolsForChannel(getChannelCapabilities(channel), undefined, undefined, new Set(["reasoning-effort"]), undefined, undefined, {
+        agentName: "sanctuary", relationshipAuthorization: { profileId: id, advertisedToolNames: [...packaged.profiles[id].toolNames, "let_go"] },
+      }).map((tool) => tool.function.name)
+      expect(names.includes("let_go"), id).toBe(expected)
+      expect(packaged.profiles[id].toolNames.includes("let_go"), id).toBe(expected)
     }
   })
 
