@@ -6,7 +6,7 @@
 use ouro_arc::{ArcStore, JobRecord, JobStatus, NewJob};
 use ouro_core::{OsRng, random_hex};
 use ouro_sandbox::{
-    CommandSpec, ContainerHandle, ContainerRuntime, Sandbox, SandboxError, SandboxSpec,
+    CommandSpec, ContainerHandle, ContainerRuntime, Sandbox, SandboxError, SandboxSpec, booted_at,
     inspect_process, kill_tree,
 };
 use serde_json::{Value, json};
@@ -198,6 +198,17 @@ impl JobManager {
                 .ok_or_else(|| JobError::Unknown(id.into()))?;
         }
         Ok(job)
+    }
+
+    /// Whether the machine's restart ended the job: a signal did, before the machine last started.
+    /// A shutdown signals every process, and a job's shell can note its command's end before it
+    /// is stopped itself, which reads like an end of the command's own.
+    pub fn ended_by_restart(&self, job: &JobRecord) -> bool {
+        job.status == JobStatus::Exited
+            && job.exit_code.is_some_and(|code| code > 128)
+            && std::fs::metadata(exit_file(&self.dir, &job.job_id))
+                .and_then(|file| file.modified())
+                .is_ok_and(|ended| booted_at().is_some_and(|boot| ended < boot))
     }
 
     pub fn list(&self) -> Result<Vec<JobRecord>, JobError> {

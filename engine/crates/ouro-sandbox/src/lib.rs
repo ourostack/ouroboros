@@ -54,8 +54,8 @@ pub use probe::{
     windows_report,
 };
 pub use procinfo::{
-    ProcInfo, holds_lock, inspect as inspect_process, is_alive, kill_group, parse_linux_stat,
-    parse_ps,
+    ProcInfo, booted_at, holds_lock, inspect as inspect_process, is_alive, kill_group,
+    parse_linux_stat, parse_ps,
 };
 pub use seatbelt::profile as seatbelt_profile;
 pub use seccomp::{
