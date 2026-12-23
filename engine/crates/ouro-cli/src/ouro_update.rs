@@ -28,9 +28,9 @@ const PASS_ENDS_WITHIN: Duration = Duration::from_secs(45 * 60);
 // updater stale, so one lost connection isn't a red line; derived from formatUpdateStatusLine.
 const UNREACHABLE_IS_RED: u32 = 3;
 
-// 48 h: this session for #3238 12-23, a guess: the job is hourly, and a laptop can sleep through a
-// day without its updates having stopped.
-const STOPPED_AFTER_MS: u64 = 48 * 60 * 60 * 1000;
+// 4 days: this session for #3238 12-23, a guess: the job is hourly, and a laptop can sleep through
+// a long weekend without its updates having stopped.
+const STOPPED_AFTER_MS: u64 = 4 * 24 * 60 * 60 * 1000;
 
 /// What the last pass did, in `~/.ouro-cli/auto-update-ouro.json`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -40,6 +40,10 @@ pub(crate) struct Kept {
     pub says: String,
     /// Passes in a row that reached no release source.
     pub unreachable: u32,
+    /// The agent whose `autoUpdate` kept the job from running a pass. Only the job sees every
+    /// agent its install starts; doctor and `ouro` read the one in another folder here.
+    #[serde(default)]
+    pub held: Option<String>,
 }
 
 /// Who keeps this Mac's `ouro` up to date.
@@ -179,8 +183,20 @@ fn run_within(
     now_ms: u64,
     time: Duration,
 ) -> Option<String> {
-    let Keeper::Us(ouro) = keeper(home, agents, launchctl) else {
-        return None;
+    let ouro = match keeper(home, agents, launchctl) {
+        Keeper::Us(ouro) => ouro,
+        Keeper::Held(agent) => {
+            let kept = Kept {
+                at_ms: now_ms,
+                ok: true,
+                says: held(&agent),
+                unreachable: 0,
+                held: Some(agent),
+            };
+            keep(home, &kept);
+            return Some(kept.says);
+        }
+        Keeper::V1 | Keeper::NoOuro => return None,
     };
     let mut cmd = Command::new(ouro);
     cmd.args(["self-update", "--unattended"])
@@ -211,9 +227,18 @@ fn run_within(
         ok,
         says,
         unreachable,
+        held: None,
     };
-    let _ = serde_json::to_vec_pretty(&kept).map(|text| std::fs::write(kept_file(home), text));
+    keep(home, &kept);
     Some(kept.says)
+}
+
+fn keep(home: &Path, kept: &Kept) {
+    let _ = serde_json::to_vec_pretty(kept).map(|text| std::fs::write(kept_file(home), text));
+}
+
+fn held(agent: &str) -> String {
+    format!("`autoUpdate` is off for {agent}, so `ouro` updates only by hand")
 }
 
 /// The pass's own result, or why there is none.
@@ -245,30 +270,51 @@ pub(crate) fn line(home: &Path, launchctl: launchd::Runner<'_>) -> Option<Line> 
         return None;
     }
     match keeper(home, &[], launchctl) {
-        Keeper::Us(_) => Some(says(kept(home).as_ref(), SystemClock.now_ms())),
-        Keeper::Held(agent) => Some(Line::green(
-            AREA,
-            format!("`autoUpdate` is off for {agent}, so `ouro` updates only by hand"),
+        Keeper::Us(_) => Some(says(
+            kept(home).as_ref(),
+            installed_ms().unwrap_or(u64::MAX),
+            SystemClock.now_ms(),
         )),
+        Keeper::Held(agent) => Some(Line::green(AREA, held(&agent))),
         Keeper::V1 | Keeper::NoOuro => None,
     }
 }
 
-fn says(kept: Option<&Kept>, now_ms: u64) -> Line {
+/// When this build was installed; its first hourly job should have followed.
+fn installed_ms() -> Option<u64> {
+    let exe = std::env::current_exe().ok()?;
+    let at = std::fs::metadata(exe).ok()?.modified().ok()?;
+    let since = at.duration_since(std::time::UNIX_EPOCH).ok()?;
+    u64::try_from(since.as_millis()).ok()
+}
+
+fn says(kept: Option<&Kept>, installed_ms: u64, now_ms: u64) -> Line {
+    let stopped = |since: u64| now_ms.saturating_sub(since) > STOPPED_AFTER_MS;
+    let start = || {
+        red(format!(
+            "`{TOOL_NAME}`'s hourly update job does it: `{TOOL_NAME} update --at-lull` starts that job now, or says why it can't"
+        ))
+    };
     let Some(kept) = kept else {
+        if stopped(installed_ms) {
+            let installed = ouro_arc::format_iso8601_utc(installed_ms);
+            return Line {
+                says: format!(
+                    "no update check since this `{TOOL_NAME}` was installed at {installed}"
+                ),
+                ..start()
+            };
+        }
         return Line::green(
             AREA,
             format!("no update check yet; `{TOOL_NAME}`'s hourly update job does it"),
         );
     };
     let when = ouro_arc::format_iso8601_utc(kept.at_ms);
-    let stopped = now_ms.saturating_sub(kept.at_ms) > STOPPED_AFTER_MS;
-    if stopped {
+    if stopped(kept.at_ms) {
         return Line {
             says: format!("no update check since {when}: {}", kept.says),
-            ..red(format!(
-                "`{TOOL_NAME}`'s hourly update job does it: `{TOOL_NAME} update --at-lull` starts that job now, or says why it can't"
-            ))
+            ..start()
         };
     }
     if kept.ok || (1..UNREACHABLE_IS_RED).contains(&kept.unreachable) {
@@ -336,7 +382,7 @@ mod tests {
             run(self.path(), &[], &no_job, 1_000)
         }
         fn red(&self) -> bool {
-            !says(kept(self.path()).as_ref(), 2_000).ok
+            !says(kept(self.path()).as_ref(), 0, 2_000).ok
         }
     }
 
@@ -380,9 +426,10 @@ echo "self-update: updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744""#;
     #[test]
     fn an_agent_with_auto_update_off_holds_ouro_too() {
         // The one that opts out need not be started by this install.
+        let says_held = |who: &str| Some(held(who));
         for off in [json!(false), json!("no")] {
             let home = Home::new(OLD_OURO, &[v2(json!({"autoUpdate": off}))]);
-            assert_eq!(home.run(), None);
+            assert_eq!(home.run(), says_held("slugger"));
             assert_eq!(home.read("version"), "");
             assert_eq!(
                 keeper(home.path(), &[], &no_job),
@@ -395,8 +442,14 @@ echo "self-update: updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744""#;
             root: "/elsewhere/boss.ouro".into(),
             auto_update: false,
         };
-        assert_eq!(run(home.path(), &[elsewhere], &no_job, 1_000), None);
+        assert_eq!(
+            run(home.path(), &[elsewhere], &no_job, 1_000),
+            says_held("boss")
+        );
         assert_eq!(home.read("version"), "");
+        // Doctor can't see that agent, so it reads the job's own word.
+        let line = says(kept(home.path()).as_ref(), 0, 2_000);
+        assert!(line.ok && line.says.contains("boss"), "{}", line.says);
     }
 
     #[test]
@@ -449,7 +502,7 @@ echo "self-update: updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744""#;
         let failing = "echo 'self-update: install-failed: npm said no'; exit 1";
         let home = Home::new(failing, &agents);
         assert_eq!(home.run().unwrap(), "install-failed: npm said no");
-        let red = says(kept(home.path()).as_ref(), 2_000);
+        let red = says(kept(home.path()).as_ref(), 0, 2_000);
         assert!(!red.ok && red.says.contains("npm said no"), "{}", red.says);
         assert!(red.fix.unwrap().contains("ouro-v2 update --at-lull"));
 
@@ -458,8 +511,15 @@ echo "self-update: updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744""#;
         std::fs::copy(works.path().join(ouro), home.path().join(ouro)).unwrap();
         home.run();
         assert!(!home.red());
-        let stopped = says(kept(home.path()).as_ref(), 2_000 + STOPPED_AFTER_MS);
+        let stopped = says(kept(home.path()).as_ref(), 0, 2_000 + STOPPED_AFTER_MS);
         assert!(!stopped.ok && stopped.says.starts_with("no update check since"));
+    }
+
+    #[test]
+    fn a_job_that_never_ran_is_red_once_it_should_have() {
+        assert!(says(None, 1_000, 2_000).ok);
+        let never = says(None, 1_000, 2_000 + STOPPED_AFTER_MS);
+        assert!(!never.ok && never.fix.unwrap().contains("update --at-lull"));
     }
 
     #[test]
@@ -467,7 +527,7 @@ echo "self-update: updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744""#;
         let agents = [v2(json!({}))];
         let home = Home::new("echo 'ouro needs Node 22' >&2; exit 1", &agents);
         assert!(home.run().unwrap().contains("needs Node 22 or newer"));
-        let line = says(kept(home.path()).as_ref(), 2_000);
+        let line = says(kept(home.path()).as_ref(), 0, 2_000);
         assert!(!line.ok && line.fix.unwrap().contains("brew install node"));
 
         let hangs = Home::new("exec sleep 60", &agents);
